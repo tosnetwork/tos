@@ -99,7 +99,9 @@ def target_roots(repo: Path, files: list[str]) -> list[Path]:
     return sorted(roots)
 
 
-def check(repo: Path, files: list[str], allowed: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+def check(
+    repo: Path, files: list[str], allowed: dict[str, list[str]]
+) -> tuple[list[str], list[str]]:
     report, failures = [], []
     for root in target_roots(repo, files):
         relative = root.relative_to(repo).as_posix()
@@ -140,35 +142,37 @@ def self_test() -> int:
         (repo / "a/examples/shared").mkdir(parents=True)
         (repo / "a/examples/shared/mod.rs").write_text("fn go() { exec.execute_with_params(x); }\n")
         (repo / "a/examples/good.rs").write_text(
-            "mod shared;\nfn main() { tos_vm::run_with_execution_stack(\"t\", serve).unwrap() }\n"
+            'mod shared;\nfn main() { tos_vm::run_with_execution_stack("t", serve).unwrap() }\n'
         )
         (repo / "a/examples/bad.rs").write_text(
             '#[path = "shared/mod.rs"]\nmod inner;\nfn main() { serve() }\n'
         )
-        (repo / "a/examples/sized.rs").write_text("fn main() { run_smc_method(a); thread_stack_size(B) }\n")
-        (repo / "a/examples/clean.rs").write_text("fn main() { println!(\"no vm\") }\n")
+        (repo / "a/examples/sized.rs").write_text(
+            "fn main() { run_smc_method(a); thread_stack_size(B) }\n"
+        )
+        (repo / "a/examples/clean.rs").write_text('fn main() { println!("no vm") }\n')
         # The wrapper is named but the work runs on the main thread first.
         (repo / "a/examples/probe.rs").write_text(
             "mod shared;\nfn main() -> Result<()> {\n    serve()?;\n"
-            "    tos_vm::run_with_execution_stack(\"txn-conformance\", || ())?;\n    Ok(())\n}\n"
+            '    tos_vm::run_with_execution_stack("txn-conformance", || ())?;\n    Ok(())\n}\n'
         )
         (repo / "a/examples/wrapped.rs").write_text(
             "mod shared;\nfn main() -> Result<()> {\n    // Runs on the execution stack.\n"
-            "    tos_vm::run_with_execution_stack(\"t\", serve)?\n}\nfn serve() -> Result<()> { Ok(()) }\n"
+            '    tos_vm::run_with_execution_stack("t", serve)?\n}\nfn serve() -> Result<()> { Ok(()) }\n'
         )
         # A look-alike wrapper from another module.
         (repo / "a/examples/fake.rs").write_text(
             "mod shared;\nmod fake { pub fn run_with_execution_stack<F>(_: &str, f: F) {} }\n"
-            "fn main() -> Result<()> {\n    fake::run_with_execution_stack(\"txn-conformance\", serve)?\n}\n"
+            'fn main() -> Result<()> {\n    fake::run_with_execution_stack("txn-conformance", serve)?\n}\n'
         )
         # A bare name without importing the VM crate's wrapper.
         (repo / "a/examples/bare.rs").write_text(
-            "mod shared;\nfn main() -> Result<()> {\n    run_with_execution_stack(\"t\", serve)?\n}\n"
+            'mod shared;\nfn main() -> Result<()> {\n    run_with_execution_stack("t", serve)?\n}\n'
         )
         # A bare name imported from the VM crate is the real wrapper.
         (repo / "a/examples/imported.rs").write_text(
             "mod shared;\nuse tos_vm::{run_with_execution_stack, Other};\n"
-            "fn main() -> Result<()> {\n    run_with_execution_stack(\"t\", serve)?\n}\n"
+            'fn main() -> Result<()> {\n    run_with_execution_stack("t", serve)?\n}\n'
         )
         (repo / "a/benches").mkdir()
         (repo / "a/benches/bench.rs").write_text(
