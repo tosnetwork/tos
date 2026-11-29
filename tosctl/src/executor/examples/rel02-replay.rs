@@ -268,6 +268,11 @@ fn first_difference(actual: &Cell, original: &Cell) -> anyhow::Result<String> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Contract execution needs the contract execution stack, not the main
+    // thread's, so the whole tool runs on a thread that has it.
+    tos_vm::run_with_execution_stack("rel02-replay", serve)?
+}
+fn serve() -> anyhow::Result<()> {
     // Only the orchestrator can establish authenticated export provenance.
     // The digest binds this invocation to its successfully verified export.
     let args: Vec<_> = env::args().collect();

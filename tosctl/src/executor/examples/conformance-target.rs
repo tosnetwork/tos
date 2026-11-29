@@ -84,12 +84,19 @@ fn respond(harness: &str, line: Result<Vec<u8>, ()>) -> Value {
     };
     // A panic inside the VM or executor is a defect of the implementation under test, not a
     // refusal: it is reported as a response no harness accepts, so the runner counts it as a
-    // mismatch and shows it.
-    let outcome = panic::catch_unwind(|| match harness {
-        "vm" => vm::run(&context),
-        "txn" => txn::run(&context),
-        other => Err(anyhow::anyhow!("unknown harness {other}")),
+    // mismatch and shows it. A stack overflow aborts instead of unwinding, so the case runs on a
+    // thread with the contract execution stack, which the deepest dictionary recursion fits.
+    let outcome = tos_vm::run_with_execution_stack("conformance-target", || {
+        panic::catch_unwind(|| match harness {
+            "vm" => vm::run(&context),
+            "txn" => txn::run(&context),
+            other => Err(anyhow::anyhow!("unknown harness {other}")),
+        })
     });
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => return common::harness_error(&format!("{error:#}")),
+    };
     match outcome {
         Ok(Ok(effects)) => effects,
         Ok(Err(error)) => common::harness_error(&format!("{error:#}")),

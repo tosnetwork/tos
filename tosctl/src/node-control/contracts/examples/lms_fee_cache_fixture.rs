@@ -217,6 +217,11 @@ fn execute(
 }
 
 fn main() -> anyhow::Result<()> {
+    // Contract execution needs the contract execution stack, not the main
+    // thread's, so the whole tool runs on a thread that has it.
+    tos_vm::run_with_execution_stack("lms-fee-cache-fixture", serve)?
+}
+fn serve() -> anyhow::Result<()> {
     let args: Vec<_> = env::args().collect();
     let mut session = None;
     if args.len() == 2 && args[1] == "--serve-public-fixture" {

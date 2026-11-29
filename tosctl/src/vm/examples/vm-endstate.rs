@@ -125,6 +125,11 @@ fn raw_result(result: &Result<i32, Error>, stack: &Stack) -> anyhow::Result<(Str
 }
 
 fn main() -> anyhow::Result<()> {
+    // Contract execution needs the contract execution stack, not the main
+    // thread's, so the whole tool runs on a thread that has it.
+    tos_vm::run_with_execution_stack("vm-endstate", serve)?
+}
+fn serve() -> anyhow::Result<()> {
     let args: Vec<_> = env::args().collect();
     anyhow::ensure!(
         (2..=6).contains(&args.len()),

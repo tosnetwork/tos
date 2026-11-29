@@ -998,22 +998,27 @@ fn compile_inline_computed_cell(
         par[1].parse::<u64>().map_err(|_| ParameterError::NotSupported.parameter("capabilities"))?
     };
 
-    // initialize and run vm at the newest version, as Fift's runvm does
-    let mut vm = tos_vm::executor::Engine::with_capabilities(capabilities)
-        .setup(code, None, None, None, vec![])
-        .expect("Failed to load cell data");
-    vm.set_block_version(chain_block::SUPPORTED_VERSION);
-    match vm.execute() {
-        Err(_e) => return Err(OperationError::CellComputeError),
-        Ok(code) => {
-            if code != 0 {
-                return Err(OperationError::CellComputeError);
+    // initialize and run vm at the newest version, as Fift's runvm does, on a thread with the
+    // contract execution stack
+    let computed = tos_vm::run_with_execution_stack("inline-computed-cell", move || {
+        let mut vm = tos_vm::executor::Engine::with_capabilities(capabilities)
+            .setup(code, None, None, None, vec![])
+            .map_err(|_| OperationError::CellComputeError)?;
+        vm.set_block_version(chain_block::SUPPORTED_VERSION);
+        match vm.execute() {
+            Err(_e) => return Err(OperationError::CellComputeError),
+            Ok(code) => {
+                if code != 0 {
+                    return Err(OperationError::CellComputeError);
+                }
             }
-        }
-    };
+        };
 
-    // get a cell from the top of the stack
-    let cell = vm.stack().get(0)?.as_cell().map_err(|_| OperationError::CellComputeNotACell)?;
+        // get a cell from the top of the stack
+        vm.stack().get(0)?.as_cell().cloned().map_err(|_| OperationError::CellComputeNotACell)
+    });
+    let cell = computed.map_err(|_| OperationError::CellComputeError)??;
+    let cell = &cell;
 
     // pull refs and data from the cell separately
     let mut refs = Vec::new();
