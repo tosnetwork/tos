@@ -267,8 +267,6 @@ class Client {
   int fd_ = -1;
 };
 
-// Runs `scenario` on a client thread against a server started with `limits`,
-// pumping the actor scheduler on the current thread until the scenario ends.
 // Releases the reservation once the server listens; fails the test with the
 // reservation's message ("server never listened on port P") if it never does.
 void release_when_listening(ReservedTcpPort &reserved) {
@@ -279,6 +277,8 @@ void release_when_listening(ReservedTcpPort &reserved) {
   }
 }
 
+// Runs `scenario` on a client thread against a server started with `limits`,
+// pumping the actor scheduler on the current thread until the scenario ends.
 void with_server(tos::http::HttpServer::Limits limits, std::function<void(int port)> scenario,
                  std::shared_ptr<tos::http::HttpServer::Callback> callback = nullptr) {
   if (!callback)
