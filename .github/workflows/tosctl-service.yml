@@ -13,6 +13,7 @@ on:
       - "tosctl/src/secrets-vault/**"
       - "tosctl/src/adnl/**"
       - "tosctl/src/Cargo.toml"
+      - "tosctl/src/Cargo.lock"
       - "tosctl/scripts/**"
       - "validator-engine/json-rpc-server*.cpp"
       - "scripts/localnet-jsonrpc.py"
@@ -29,6 +30,7 @@ on:
       - "tosctl/src/secrets-vault/**"
       - "tosctl/src/adnl/**"
       - "tosctl/src/Cargo.toml"
+      - "tosctl/src/Cargo.lock"
       - "tosctl/scripts/**"
       - "validator-engine/json-rpc-server*.cpp"
       - "scripts/localnet-jsonrpc.py"
@@ -124,6 +126,33 @@ jobs:
           cargo test -p adnl --locked --lib rldp::
           cargo test -p adnl --locked --test test_overlay -- test_raptorq test_twostep
           TOKIO_WORKER_THREADS=2 cargo test -p adnl --locked --test test_overlay safe_overlay_broadcast_refuses_without_sending_and_fast_delivers -- --exact
+
+  # Each ADNL and RaptorQ bench runs once in criterion's test mode, so a bench
+  # whose inputs or expectations go stale fails on the change that broke it.
+  # It lives here because this workflow triggers on tosctl/src/adnl/**, which
+  # holds the RaptorQ crate too; a separate job because the bench profile
+  # compiles apart from the test profile of the raptorq job above.
+  adnl-benches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: tosctl/src
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: tl-${{ hashFiles('tl/generate/scheme/*.tl', 'tosctl/src/tl/codegen/**', 'tosctl/src/tl/api/tl/codegen.json') }}
+          workspaces: tosctl/src -> target
+      - name: RaptorQ bench smoke
+        run: |
+          cargo bench -p raptorq --locked --bench decode_benchmark --bench encode_benchmark -- --test
+          cargo bench -p raptorq --locked --features benchmarking --bench codec_benchmark --bench matrix_sparsity -- --test
+      - name: RLDP bench smoke
+        run: cargo bench -p adnl --locked --bench bench_rldp -- --test
 
   # This harness creates a new encrypted file Vault for one local child
   # process. It has no third-party Python dependency and must stay unable to
