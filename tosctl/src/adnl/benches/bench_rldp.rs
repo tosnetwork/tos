@@ -82,8 +82,9 @@ async fn bench_scenario(
     rldp1: Arc<RldpNode>,
     #[cfg(feature = "debug")] rldp2: Arc<RldpNode>,
 ) {
-    let sizes = vec![1, 1024, 1 << 20, 2 << 20, 3 << 20, 10 << 20, 16 << 20];
-    //let sizes = vec![16 << 20];
+    // A 16 MiB answer plus its framing exceeds the 16 MiB transfer ceiling
+    // (Constraints::MAX_TRANSFER_SIZE), so the largest size measured is 10 MiB.
+    let sizes = vec![1, 1024, 1 << 20, 2 << 20, 3 << 20, 10 << 20];
     for size in sizes {
         print!("Testing delivering data of size {:<9}...", size);
         #[cfg(not(feature = "debug"))]
@@ -98,9 +99,9 @@ async fn bench_scenario(
             tag: 0,
         };
         let res = rldp1.query(&data, Some(size as u64 + 1024), &peers, v2, None).await.unwrap();
+        // A failed delivery fails the run, so the bench smoke cannot pass over it.
         let (Some(reply), _) = res else {
-            println!(" failed: empty response");
-            break;
+            panic!("delivering {size} bytes failed: empty response");
         };
         let l = reply.len();
         if l > 4 {
@@ -109,10 +110,7 @@ async fn bench_scenario(
                 | ((reply[l - 3] as u32) << 16)
                 | ((reply[l - 2] as u32) << 8)
                 | ((reply[l - 1] as u32) << 0);
-            if crc1 != crc2 {
-                println!(" failed: CRC mismatch");
-                break;
-            }
+            assert_eq!(crc1, crc2, "delivering {size} bytes failed: CRC mismatch");
         }
         #[cfg(not(feature = "debug"))]
         println!(" success. Time = {}s", (start.elapsed().as_micros() as f32) / 1000000.0);
@@ -123,9 +121,13 @@ async fn bench_scenario(
 
 fn create_adnl_node(port: &str) -> (tokio::runtime::Runtime, Arc<AdnlNode>) {
     let rt = tokio::runtime::Runtime::new().unwrap();
+    // The node configuration goes to the temporary directory: a bare prefix
+    // needs a `target` directory beside the package, which a separate cargo
+    // target directory does not create.
+    let prefix = std::env::temp_dir().join("tos-bench-rldp");
     let config = rt
         .block_on(get_adnl_config(
-            "rldp",
+            prefix.to_str().expect("temporary directory is UTF-8"),
             format!("127.0.0.1:{}", port).as_str(),
             vec![KEY_1, KEY_2],
             true,

@@ -734,6 +734,8 @@ jobs:
         run: |
           cargo bench --manifest-path tosctl/src/Cargo.toml --locked -p tos_vm -p tos_executor -p chain_block --bench benchmarks -- --test
           cargo bench --manifest-path tosctl/src/Cargo.toml --locked -p raptorq --bench decode_benchmark --bench encode_benchmark -- --test
+          cargo bench --manifest-path tosctl/src/Cargo.toml --locked -p raptorq --features benchmarking --bench codec_benchmark --bench matrix_sparsity -- --test
+          cargo bench --manifest-path tosctl/src/Cargo.toml --locked -p adnl --bench bench_rldp -- --test
 
   # This only displays evidence; it never overrides the failing native job.
   executor_diagnostic:
