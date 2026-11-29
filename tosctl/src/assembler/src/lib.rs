@@ -529,15 +529,24 @@ mod poseidon2_tests {
     }
 
     #[test]
-    fn the_pair_survives_a_round_trip_beside_other_instructions() {
-        let source = "NOP\nPOSEIDON2_PERM8\nPOSEIDON2_HASH7\nDROP\n";
+    fn the_instructions_survive_a_round_trip_beside_other_instructions() {
+        let source = "NOP\nPOSEIDON2_PERM8\nPOSEIDON2_HASH7\nPOSEIDON2_PATH7\nDROP\n";
         let mut slice = compile_code(source).expect("assembles");
         let text = disasm(&mut slice).expect("disassembles");
         let mnemonics: Vec<&str> =
             text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
-        assert_eq!(mnemonics.len(), 4, "{mnemonics:?}");
+        assert_eq!(mnemonics.len(), 5, "{mnemonics:?}");
         assert_eq!(mnemonics[1], "POSEIDON2_PERM8", "{mnemonics:?}");
         assert_eq!(mnemonics[2], "POSEIDON2_HASH7", "{mnemonics:?}");
+        assert_eq!(mnemonics[3], "POSEIDON2_PATH7", "{mnemonics:?}");
+        assert_eq!(
+            compile_code(&text).expect("reassembles").get_bytestring(0),
+            slice_bytes(source)
+        );
+    }
+
+    fn slice_bytes(source: &str) -> Vec<u8> {
+        compile_code(source).expect("assembles").get_bytestring(0)
     }
 
     #[test]
