@@ -352,10 +352,16 @@ impl Blockchain {
             .cloned()
             .ok_or_else(|| SandboxError::AccountNotFound(addr_key.clone()))?;
 
-        let executor = TickTockTransactionExecutor::new(self.config.clone(), tick_tock);
-        let transaction = executor
-            .execute_with_params(None, &mut account, self.execute_params())
-            .map_err(|e| SandboxError::ExecutionFailed(e.into()))?;
+        let config = self.config.clone();
+        let params = self.execute_params();
+        let transaction = tos_vm::run_with_execution_stack("sandbox", || {
+            TickTockTransactionExecutor::new(config, tick_tock).execute_with_params(
+                None,
+                &mut account,
+                params,
+            )
+        })?
+        .map_err(|e| SandboxError::ExecutionFailed(e.into()))?;
 
         let mut out_messages: Vec<Message> = Vec::new();
         transaction
@@ -436,13 +442,18 @@ impl Blockchain {
         })?;
 
         // 4. Build executor and params.
-        let executor = OrdinaryTransactionExecutor::new(self.config.clone());
+        let config = self.config.clone();
         let params = self.execute_params();
 
-        // 5. Execute.
-        let transaction = executor
-            .execute_with_params(Some(msg_cell), &mut account, params)
-            .map_err(|e| SandboxError::ExecutionFailed(e.into()))?;
+        // 5. Execute, on a thread with the contract execution stack.
+        let transaction = tos_vm::run_with_execution_stack("sandbox", || {
+            OrdinaryTransactionExecutor::new(config).execute_with_params(
+                Some(msg_cell),
+                &mut account,
+                params,
+            )
+        })?
+        .map_err(|e| SandboxError::ExecutionFailed(e.into()))?;
 
         // 6. Collect output messages.
         let mut out_messages: Vec<Message> = Vec::new();
@@ -545,27 +556,29 @@ impl Blockchain {
         let libraries = vec![account.libraries().inner(), mc_state.libraries().clone().inner()];
 
         let caps = smc_info.config_params.capabilities();
-        let mut vm = Engine::with_capabilities(caps)
-            .setup_checked(code, ctrls, stack, gas, libraries)
-            .map_err(|e| SandboxError::ExecutionFailed(e.into()))?;
-
         // The same version as this sandbox's transactions: the default configuration has no
         // ConfigParam 8, and version 0 would refuse every instruction added since.
-        vm.set_block_version(self.config.block_version());
+        let block_version = self.config.block_version();
+        tos_vm::run_with_execution_stack("sandbox", move || {
+            let mut vm = Engine::with_capabilities(caps)
+                .setup_checked(code, ctrls, stack, gas, libraries)
+                .map_err(|e| SandboxError::ExecutionFailed(e.into()))?;
+            vm.set_block_version(block_version);
 
-        let result = vm.execute();
-        // The VM leaves its final stack as the C++ VM does; nothing is dropped from it.
-        let result_stack = mem::take(&mut vm.withdraw_stack().storage);
+            let result = vm.execute();
+            // The VM leaves its final stack as the C++ VM does; nothing is dropped from it.
+            let result_stack = mem::take(&mut vm.withdraw_stack().storage);
 
-        let exit_code = match result {
-            Ok(code) => code,
-            Err(err) => {
-                log::debug!(target: "sandbox", "get-method VM exception: {}", err);
-                tos_vm::error::tvm_exit_code(&err)
-            }
-        };
+            let exit_code = match result {
+                Ok(code) => code,
+                Err(err) => {
+                    log::debug!(target: "sandbox", "get-method VM exception: {}", err);
+                    tos_vm::error::tvm_exit_code(&err)
+                }
+            };
 
-        Ok(GetMethodResult { exit_code, gas_used: vm.gas_used(), stack: result_stack })
+            Ok(GetMethodResult { exit_code, gas_used: vm.gas_used(), stack: result_stack })
+        })?
     }
 
     // ------------------------------------------------------------------
