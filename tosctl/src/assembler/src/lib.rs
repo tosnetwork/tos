@@ -508,14 +508,18 @@ mod poseidon2_tests {
     use crate::compile_code;
     use crate::disasm::disasm;
 
-    // Both VMs execute raw F9 32 00 / F9 32 01 bytes, so nothing they check
+    const INSTRUCTIONS: [(&str, [u8; 3]); 3] = [
+        ("POSEIDON2_PERM8", [0xF9, 0x32, 0x00]),
+        ("POSEIDON2_HASH7", [0xF9, 0x32, 0x01]),
+        ("POSEIDON2_PATH7", [0xF9, 0x32, 0x02]),
+    ];
+
+    // Both VMs execute raw F9 32 00 / 01 / 02 bytes, so nothing they check
     // would notice a mnemonic registered at the wrong code or missing from the
     // disassembler. This closes that gap from both directions.
     #[test]
-    fn both_instructions_assemble_to_their_codes_and_disassemble_back() {
-        for (mnemonic, bytes) in
-            [("POSEIDON2_PERM8", [0xF9, 0x32, 0x00]), ("POSEIDON2_HASH7", [0xF9, 0x32, 0x01])]
-        {
+    fn every_instruction_assembles_to_its_code_and_disassembles_back() {
+        for (mnemonic, bytes) in INSTRUCTIONS {
             let mut slice = compile_code(mnemonic).expect("assembles");
             assert_eq!(slice.remaining_bits(), 24, "{mnemonic} is 24 bits wide");
             assert_eq!(slice.get_bytestring(0), bytes.to_vec(), "{mnemonic}");
@@ -537,23 +541,24 @@ mod poseidon2_tests {
     }
 
     #[test]
-    fn the_two_codes_are_not_confused_with_each_other_or_with_a_neighbour() {
-        let mut perm = compile_code("POSEIDON2_PERM8").expect("assembles");
-        let perm_text = disasm(&mut perm).expect("disassembles");
-        let mut hash = compile_code("POSEIDON2_HASH7").expect("assembles");
-        let hash_text = disasm(&mut hash).expect("disassembles");
-        assert!(perm_text.contains("POSEIDON2_PERM8"), "{perm_text}");
-        assert!(hash_text.contains("POSEIDON2_HASH7"), "{hash_text}");
-        assert!(
-            !hash_text.contains("POSEIDON2_PERM8"),
-            "the two codes decode the same: {hash_text}"
-        );
-        // F9 32 02 is not allocated and must not report either instruction.
-        let mut unallocated = chain_block::SliceData::new(vec![0xF9, 0x32, 0x02, 0x80]);
+    fn the_codes_are_not_confused_with_each_other_or_with_a_neighbour() {
+        for (mnemonic, _) in INSTRUCTIONS {
+            let mut code = compile_code(mnemonic).expect("assembles");
+            let text = disasm(&mut code).expect("disassembles");
+            for (other, _) in INSTRUCTIONS {
+                assert_eq!(text.contains(other), other == mnemonic, "{mnemonic} decoded as {text}");
+            }
+        }
+        // F9 32 03 is the first unallocated code after the range (as in the
+        // VM's codepage table) and must not report any Poseidon2 instruction.
+        // The disassembler reads cells, so the bytes are given as one.
+        let bytes = chain_block::SliceData::new(vec![0xF9, 0x32, 0x03, 0x80]);
+        let cell = bytes.into_cell().expect("a cell");
+        let mut unallocated = chain_block::SliceData::load_cell(cell).expect("a slice");
         let reported = disasm(&mut unallocated).unwrap_or_default();
         assert!(
             !reported.contains("POSEIDON2"),
-            "F93202 decoded as a Poseidon2 instruction: {reported}"
+            "F93203 decoded as a Poseidon2 instruction: {reported}"
         );
     }
 }
