@@ -357,7 +357,10 @@ jobs:
     # Each half rebuilds the native tools it needs from the shared compile
     # cache and then runs its share of the checks. One job held both halves and
     # sat close to its limit: on a slower runner it was cancelled at 90 minutes.
-    timeout-minutes: 90
+    # A change to any Cargo file misses the Rust dependency cache, and a cold
+    # build of this job takes about 90 minutes; with a warm cache it takes 56 to
+    # 72. The limit leaves room for the cold build.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
