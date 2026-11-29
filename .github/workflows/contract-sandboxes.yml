@@ -461,6 +461,11 @@ jobs:
       - name: VM crate suites
         run: cargo test --manifest-path tosctl/src/Cargo.toml -p tos_vm --locked --no-fail-fast
 
+      # Every assembler crate test as well. Other workflows run only named assembler tests,
+      # so a test outside those filters went stale unnoticed when an opcode was allocated.
+      - name: Assembler crate suites
+        run: cargo test --manifest-path tosctl/src/Cargo.toml -p tos_assembler --locked --no-fail-fast
+
       - name: Service Actor solvency guard controls
         env:
           TOS_ROOT: ${{ github.workspace }}
