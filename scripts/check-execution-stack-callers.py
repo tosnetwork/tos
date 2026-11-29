@@ -4,9 +4,12 @@
 Contract execution recurses once per dictionary key bit and needs several MiB
 of stack (see CONTRACT_EXECUTION_STACK_BYTES). The VM, executor, emulator and
 sandbox libraries own their threads where they can; a binary or example that
-calls a raw entry point below must run its `main` through
-`run_with_execution_stack`, or be listed in ALLOWED with the mechanism that
-sizes its threads, which this guard also checks.
+calls a raw entry point below must have a `main` that consists of nothing but
+`run_with_execution_stack("<name>", serve)` (optionally followed by `?`,
+`.unwrap()` or `.expect("...")`), or be listed in ALLOWED with the mechanism
+that sizes its threads, which this guard also checks. A criterion bench
+(`criterion_main!`, `harness = false`) is a target too: its generated `main`
+runs on the main thread, so it must spell `main` out in that form.
 
 The scan is conservative: any target whose module closure names an entry point
 must satisfy the rule, even when the call sits in a module the target shares.
@@ -27,8 +30,12 @@ ENTRY_POINTS = {
     "execute_with_history": r"\bexecute_with_history\s*\(",
     "run_smc_method": r"\brun_smc_method\w*\s*\(",
     "Engine::with_capabilities": r"\bEngine::with_capabilities\s*\(",
-    }
-WRAPPER = "run_with_execution_stack("
+}
+WRAPPED_MAIN = re.compile(
+    r'^\{\s*(?://[^\n]*\n\s*)*(?:[\w:]+::)?run_with_execution_stack\(\s*"[^"]*"\s*,\s*serve\s*,?\s*\)'
+    r'\s*(?:\?|\.unwrap\(\)|\.expect\(\s*"[^"]*"\s*\))?\s*;?\s*\}$'
+)
+CRITERION_MAIN = re.compile(r"^[^/\n]*\bcriterion_main!\s*\(", re.MULTILINE)
 TARGET_DIRS = ("examples", "bin", "benches")
 MOD_DECL = re.compile(r'(?:#\[path\s*=\s*"([^"]+)"\]\s*)?\bmod\s+(\w+)\s*;')
 MAIN = re.compile(r"\bfn\s+main\s*\(")
@@ -79,7 +86,10 @@ def target_roots(repo: Path, files: list[str]) -> list[Path]:
         path = repo / name
         parts = Path(name).parts
         is_target = name.endswith("src/main.rs") or any(part in TARGET_DIRS for part in parts[:-1])
-        if is_target and path.suffix == ".rs" and MAIN.search(path.read_text(errors="replace")):
+        if not is_target or path.suffix != ".rs":
+            continue
+        text = path.read_text(errors="replace")
+        if MAIN.search(text) or CRITERION_MAIN.search(text):
             roots.append(path)
     return sorted(roots)
 
@@ -102,8 +112,10 @@ def check(repo: Path, files: list[str], allowed: dict[str, list[str]]) -> tuple[
         if relative in allowed:
             missing = [needle for needle in allowed[relative] if needle not in text]
             verdict = "allowed" if not missing else f"ALLOWED BUT MISSING {missing}"
+        elif CRITERION_MAIN.search(text):
+            verdict = "UNWRAPPED (criterion_main! runs the benches on the main thread)"
         else:
-            verdict = "wrapped" if WRAPPER in body else "UNWRAPPED"
+            verdict = "wrapped" if WRAPPED_MAIN.match(body) else "UNWRAPPED"
         report.append(f"{relative}: {verdict}")
         report.extend(f"    {call}" for call in calls)
         if verdict not in ("wrapped", "allowed"):
@@ -127,9 +139,26 @@ def self_test() -> int:
         )
         (repo / "a/examples/sized.rs").write_text("fn main() { run_smc_method(a); thread_stack_size(B) }\n")
         (repo / "a/examples/clean.rs").write_text("fn main() { println!(\"no vm\") }\n")
-        files = [p.relative_to(repo).as_posix() for p in repo.rglob("*.rs")]
+        # The wrapper is named but the work runs on the main thread first.
+        (repo / "a/examples/probe.rs").write_text(
+            "mod shared;\nfn main() -> Result<()> {\n    serve()?;\n"
+            "    tos_vm::run_with_execution_stack(\"txn-conformance\", || ())?;\n    Ok(())\n}\n"
+        )
+        (repo / "a/examples/wrapped.rs").write_text(
+            "mod shared;\nfn main() -> Result<()> {\n    // Runs on the execution stack.\n"
+            "    tos_vm::run_with_execution_stack(\"t\", serve)?\n}\nfn serve() -> Result<()> { Ok(()) }\n"
+        )
+        (repo / "a/benches").mkdir()
+        (repo / "a/benches/bench.rs").write_text(
+            "fn b(c: &mut C) { Engine::with_capabilities(0); }\ncriterion_group!(benches, b);\ncriterion_main!(benches);\n"
+        )
+        files = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*.rs"))
         _, failures = check(repo, files, {"a/examples/sized.rs": ["thread_stack_size(B)"]})
-        expected = ["a/examples/bad.rs: UNWRAPPED"]
+        expected = [
+            "a/benches/bench.rs: UNWRAPPED (criterion_main! runs the benches on the main thread)",
+            "a/examples/bad.rs: UNWRAPPED",
+            "a/examples/probe.rs: UNWRAPPED",
+        ]
         if failures != expected:
             print(f"self-test failed: {failures} != {expected}", file=sys.stderr)
             return 1
