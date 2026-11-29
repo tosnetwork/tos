@@ -27,6 +27,11 @@ fn push(stack: &mut Stack, field: &str) -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Contract execution needs the contract execution stack, not the main
+    // thread's, so the whole tool runs on a thread that has it.
+    tos_vm::run_with_execution_stack("fee-native-cost", serve)?
+}
+fn serve() -> anyhow::Result<()> {
     let args: Vec<_> = env::args().collect();
     if args.len() == 5 && args[1] == "--storage" {
         let cell = read_single_root_boc(hex::decode(&args[2])?)?;

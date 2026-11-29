@@ -2002,6 +2002,14 @@ set_tests_properties(wallet-quantum-review-sources PROPERTIES LABELS "source-gua
 add_test(NAME wallet-quantum-review-sources-self-test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-wallet-quantum-review-sources.py --self-test)
 set_tests_properties(wallet-quantum-review-sources-self-test PROPERTIES LABELS "source-guard")
+# A bin or example that runs contract code must run it on a thread with the
+# contract execution stack.
+add_test(NAME execution-stack-callers
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-execution-stack-callers.py)
+set_tests_properties(execution-stack-callers PROPERTIES LABELS "source-guard")
+add_test(NAME execution-stack-callers-self-test
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-execution-stack-callers.py --self-test)
+set_tests_properties(execution-stack-callers-self-test PROPERTIES LABELS "source-guard")
 add_test(NAME varuint-codec-contract
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/executor-parity/test_varuint_codec.py)
 set_tests_properties(varuint-codec-contract PROPERTIES LABELS "source-guard")

@@ -21,6 +21,11 @@ fn hex_cell(value: &str) -> anyhow::Result<chain_block::Cell> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Contract execution needs the contract execution stack, not the main
+    // thread's, so the whole tool runs on a thread that has it.
+    tos_vm::run_with_execution_stack("pq-tx-parity", serve)?
+}
+fn serve() -> anyhow::Result<()> {
     let args: Vec<_> = env::args().collect();
     anyhow::ensure!(
         (3..=6).contains(&args.len()),
