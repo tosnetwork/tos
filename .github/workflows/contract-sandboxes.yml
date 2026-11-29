@@ -705,7 +705,9 @@ jobs:
   # Each bench runs once in criterion's test mode, so a bench whose inputs or
   # expectations go stale fails here instead of only when someone benchmarks.
   # A job of its own: compiling the bench profile takes minutes, and the suites
-  # job already runs close to its limit. The benches need no FunC or Fift.
+  # job already runs close to its limit. The benches need no FunC or Fift. The
+  # ADNL and RaptorQ benches run in tosctl-service.yml, which triggers on
+  # their sources.
   benches:
     name: contract-sandboxes (bench smoke)
     runs-on: ubuntu-24.04
@@ -731,9 +733,7 @@ jobs:
           workspaces: tosctl/src -> target
 
       - name: Bench smoke
-        run: |
-          cargo bench --manifest-path tosctl/src/Cargo.toml --locked -p tos_vm -p tos_executor -p chain_block --bench benchmarks -- --test
-          cargo bench --manifest-path tosctl/src/Cargo.toml --locked -p raptorq --bench decode_benchmark --bench encode_benchmark -- --test
+        run: cargo bench --manifest-path tosctl/src/Cargo.toml --locked -p tos_vm -p tos_executor -p chain_block --bench benchmarks -- --test
 
   # This only displays evidence; it never overrides the failing native job.
   executor_diagnostic:
