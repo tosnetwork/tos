@@ -1910,6 +1910,14 @@ add_test(NAME n6-instrumentation-byte-equivalence
 add_test(NAME n6-disabled-instrumentation-cost
   COMMAND test-measurement-contract --filter DisabledTraceIdProviderIsLazy)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+if (TARGET tos-adnl-transport)
+  # two or more real sidecars on loopback; the red controls are
+  # adnl/test-adnl-transport-mutants.py, run by hand (adnl/TRANSPORT.md)
+  add_test(NAME test-adnl-transport
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/adnl/test-adnl-transport.py
+            --binary $<TARGET_FILE:tos-adnl-transport>)
+  set_tests_properties(test-adnl-transport PROPERTIES LABELS "adnl-transport;linux-only" TIMEOUT 600)
+endif()
 add_test(NAME getter-context-fixture
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/validator/prepare-getter-context.py
           --source ${CMAKE_CURRENT_SOURCE_DIR} --build ${CMAKE_CURRENT_BINARY_DIR})

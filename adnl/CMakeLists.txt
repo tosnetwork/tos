@@ -86,6 +86,14 @@ add_executable(tos-adnl-probe tos-adnl-probe.cpp)
 target_include_directories(tos-adnl-probe PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>)
 target_link_libraries(tos-adnl-probe PUBLIC tdactor tos_crypto tl_api tdnet common tl-utils adnl rldp2 dht git)
 
+# the direct-path transport sidecar: Unix socket peer credentials and the
+# kernel routing table are read the Linux way
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(tos-adnl-transport tos-adnl-transport.cpp)
+  target_include_directories(tos-adnl-transport PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>)
+  target_link_libraries(tos-adnl-transport PUBLIC tdactor tos_crypto tl_api tdnet common tl-utils adnl rldp2 dht git)
+endif()
+
 add_library(adnltest STATIC ${ADNL_TEST_SOURCE})
 target_include_directories(adnltest PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>)
 target_link_libraries(adnltest PUBLIC adnl)
