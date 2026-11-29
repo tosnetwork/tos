@@ -163,7 +163,9 @@ impl EngineTraceInfo<'_> {
 
 impl GasConsumer for Engine {
     fn finalize_cell(&mut self, builder: BuilderData) -> Result<Cell> {
-        self.use_gas(Gas::finalize_price());
+        // From version 4 a creation the gas cannot pay for stops execution at
+        // once, as the reference's cell registration does.
+        self.consume_gas(Gas::finalize_price())?;
         builder
             .finalize(1024)
             .map_err(|err| error!(ExceptionCode::CellOverflow, "finalize cell error: {:?}", err))
