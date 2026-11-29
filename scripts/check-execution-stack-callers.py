@@ -27,7 +27,7 @@ ENTRY_POINTS = {
     "execute_with_history": r"\bexecute_with_history\s*\(",
     "run_smc_method": r"\brun_smc_method\w*\s*\(",
     "Engine::with_capabilities": r"\bEngine::with_capabilities\s*\(",
-    }
+}
 WRAPPER = "run_with_execution_stack("
 TARGET_DIRS = ("examples", "bin", "benches")
 MOD_DECL = re.compile(r'(?:#\[path\s*=\s*"([^"]+)"\]\s*)?\bmod\s+(\w+)\s*;')
@@ -84,7 +84,9 @@ def target_roots(repo: Path, files: list[str]) -> list[Path]:
     return sorted(roots)
 
 
-def check(repo: Path, files: list[str], allowed: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+def check(
+    repo: Path, files: list[str], allowed: dict[str, list[str]]
+) -> tuple[list[str], list[str]]:
     report, failures = [], []
     for root in target_roots(repo, files):
         relative = root.relative_to(repo).as_posix()
@@ -120,13 +122,15 @@ def self_test() -> int:
         (repo / "a/examples/shared").mkdir(parents=True)
         (repo / "a/examples/shared/mod.rs").write_text("fn go() { exec.execute_with_params(x); }\n")
         (repo / "a/examples/good.rs").write_text(
-            "mod shared;\nfn main() { run_with_execution_stack(\"t\", serve).unwrap() }\n"
+            'mod shared;\nfn main() { run_with_execution_stack("t", serve).unwrap() }\n'
         )
         (repo / "a/examples/bad.rs").write_text(
             '#[path = "shared/mod.rs"]\nmod inner;\nfn main() { serve() }\n'
         )
-        (repo / "a/examples/sized.rs").write_text("fn main() { run_smc_method(a); thread_stack_size(B) }\n")
-        (repo / "a/examples/clean.rs").write_text("fn main() { println!(\"no vm\") }\n")
+        (repo / "a/examples/sized.rs").write_text(
+            "fn main() { run_smc_method(a); thread_stack_size(B) }\n"
+        )
+        (repo / "a/examples/clean.rs").write_text('fn main() { println!("no vm") }\n')
         files = [p.relative_to(repo).as_posix() for p in repo.rglob("*.rs")]
         _, failures = check(repo, files, {"a/examples/sized.rs": ["thread_stack_size(B)"]})
         expected = ["a/examples/bad.rs: UNWRAPPED"]
