@@ -27,11 +27,17 @@ pub const CONTRACT_EXECUTION_STACK_BYTES: usize = 32 * 1024 * 1024;
 /// Runs `f` on a scoped thread whose stack is [`CONTRACT_EXECUTION_STACK_BYTES`]
 /// and returns its result. For callers that execute contract code on a thread
 /// they do not control (for example a library entry point).
+///
+/// Returns an error, without running `f`, when the thread cannot be created
+/// (including a `name` that contains a NUL byte), and an error when `f` panics.
 pub fn run_with_execution_stack<T, F>(name: &str, f: F) -> chain_block::Result<T>
 where
     T: Send,
     F: FnOnce() -> T + Send,
 {
+    if name.contains('\0') {
+        chain_block::fail!("thread name {name:?} contains a NUL byte")
+    }
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name(name.to_string())
@@ -40,4 +46,30 @@ where
             .map_err(|err| chain_block::error!("cannot spawn {name} thread: {err}"))?;
         handle.join().map_err(|_| chain_block::error!("{name} thread panicked"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_the_closure_and_returns_its_value() {
+        let value = run_with_execution_stack("execution-stack-test", || 7);
+        assert_eq!(value.ok(), Some(7));
+    }
+
+    #[test]
+    fn a_name_with_a_nul_byte_is_an_error_not_a_panic() {
+        let mut ran = false;
+        let result = run_with_execution_stack("review\0name", || ran = true);
+        assert!(result.is_err());
+        assert!(!ran);
+    }
+
+    #[test]
+    fn a_panicking_closure_is_an_error() {
+        let result =
+            run_with_execution_stack("execution-stack-test", || -> u8 { panic!("closure panic") });
+        assert!(result.is_err());
+    }
 }
