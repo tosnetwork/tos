@@ -466,6 +466,13 @@ jobs:
       - name: Assembler crate suites
         run: cargo test --manifest-path tosctl/src/Cargo.toml -p tos_assembler --locked --no-fail-fast
 
+      # Each bench runs once in criterion's test mode, so a bench whose inputs or
+      # expectations go stale fails here instead of only when someone benchmarks.
+      - name: Bench smoke
+        run: |
+          cargo bench --manifest-path tosctl/src/Cargo.toml --locked -p tos_vm -p tos_executor -p chain_block --bench benchmarks -- --test
+          cargo bench --manifest-path tosctl/src/Cargo.toml --locked -p raptorq --bench decode_benchmark --bench encode_benchmark -- --test
+
       - name: Service Actor solvency guard controls
         env:
           TOS_ROOT: ${{ github.workspace }}
