@@ -139,11 +139,24 @@ fn dictcont(engine: &mut Engine, name: &'static str, signed: bool, how: u8) -> S
     Ok(())
 }
 
+/// The key lengths a near/min/max instruction accepts, checked before anything
+/// else is read: at most 257 bits for signed and 256 bits for unsigned integer
+/// keys, 1023 bits for slice keys.
+fn key_bits_range(how: u8) -> std::ops::RangeInclusive<usize> {
+    if how.bit(SLC) {
+        0..=1023
+    } else if how.bit(SIGN) {
+        0..=257
+    } else {
+        0..=256
+    }
+}
+
 // (key slice nbits - (value' key' -1) | (0))
 fn dictiter(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 3)?;
-    let nbits = engine.cmd.var(0).as_integer_value(0..=1023)?;
+    let nbits = engine.cmd.var(0).as_integer_value(key_bits_range(how))?;
     let dict = HashmapE::with_hashmap(nbits, engine.cmd.var(1).as_dict()?.cloned());
     let result = match read_key(engine.cmd.var(2), nbits, how)? {
         (Some(key), _) => iter_reader(engine, &dict, key, how)?,
@@ -165,7 +178,7 @@ fn dictiter(engine: &mut Engine, name: &'static str, how: u8) -> Status {
 fn find(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    let nbits = engine.cmd.var(0).as_integer_value(0..=1023)?;
+    let nbits = engine.cmd.var(0).as_integer_value(key_bits_range(how))?;
     let mut dict = HashmapE::with_hashmap(nbits, engine.cmd.var(1).as_dict()?.cloned());
     if let Some((key, value)) = finder(engine, &dict, how)? {
         if how.bit(DEL) {
