@@ -13,7 +13,7 @@ use chain_block::{
     error, fail, Account, Cell, ConfigParams, Deserializable, Result, Serializable, Status,
     Transaction, TransactionDescr,
 };
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, Criterion};
 use serde::{Deserialize, Serialize};
 use tos_executor::{
     BlockchainConfig, ExecuteParams, ExecutorError, OrdinaryTransactionExecutor,
@@ -417,4 +417,12 @@ criterion_group!(
     bench_not_aborted_accepted_transaction,
     bench_block_0,
 );
-criterion_main!(benches);
+// The criterion main for `benches`, spelled out: the benches run contracts, so they run
+// on a thread with the contract execution stack rather than on the main thread.
+fn main() {
+    tos_vm::run_with_execution_stack("executor-benchmarks", serve).expect("benchmark thread")
+}
+fn serve() {
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+}
