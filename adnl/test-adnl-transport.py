@@ -295,7 +295,11 @@ def info(client):
 
 
 def pair(env):
-    """Two sidecars with an authenticated dialed channel from A to B."""
+    """Two sidecars with an authenticated dialed channel from A to B.
+
+    B answers pings only from a peer its driver chose, so A's first round
+    trip is the hello, which B's driver answers; the ping follows.
+    """
     a = env.started("a")
     b = env.started("b")
     ca = env.client(a)
@@ -307,6 +311,7 @@ def pair(env):
     dialed = ca.ok("dial", {"peer_adnl_key": ib["adnl_key"], "ipv4": LOOPBACK, "port": ib["port"]})
     check(dialed["local_adnl_key"] == ia["adnl_key"], f"dial local key: {dialed}")
     channel = dialed["channel"]
+    exchange_hello(ca, cb, ia, ib, channel)
     pong = ca.ok("ping", {"channel": channel, "timeout_ms": 5000})
     check(
         pong == {"local_adnl_key": ia["adnl_key"], "peer_adnl_key": ib["adnl_key"]},
@@ -560,6 +565,33 @@ def ping_until_ok(client, channel, peer_key, limit):
         check(time.monotonic() - started < limit, f"no ping within {limit} s")
 
 
+def hello_until_ok(ca, cb, ia, ib, channel, limit):
+    started = time.monotonic()
+    while True:
+        hello = hello_body()
+        request_id = ca.submit(
+            "query",
+            {"channel": channel, "body": b64(hello), "timeout_ms": 2000, "max_answer": HELLO_BYTES},
+        )
+        try:
+            event = cb.events.get(timeout=2.5)
+        except queue.Empty:
+            event = None
+        if event is not None:
+            check(base64.b64decode(event["body"]) == hello, "hello body changed in transit")
+            check(event["peer_adnl_key"] == ia["adnl_key"], "hello from an unexpected peer")
+            cb.ok("answer", {"incoming_id": event["incoming_id"], "body": b64(hello_body())})
+        reply = ca.wait_reply(request_id, timeout=6)
+        if reply.get("ok"):
+            check(
+                reply["result"]["peer_adnl_key"] == ib["adnl_key"],
+                "identity changed across the restart",
+            )
+            return time.monotonic() - started
+        check(reply.get("error") == "timeout", f"hello failed with {reply}")
+        check(time.monotonic() - started < limit, f"no hello within {limit} s")
+
+
 def case_reconnect(env):
     a = env.started("a")
     b = env.started("b")
@@ -572,8 +604,8 @@ def case_reconnect(env):
         channel = ca.ok(
             "dial", {"peer_adnl_key": ib["adnl_key"], "ipv4": LOOPBACK, "port": flap.port}
         )["channel"]
-        ca.ok("ping", {"channel": channel, "timeout_ms": 5000})
         exchange_hello(ca, cb, ia, ib, channel)
+        ca.ok("ping", {"channel": channel, "timeout_ms": 5000})
         # the path drops: two keepalives are missed, as the driver counts them
         flap.dropping = True
         for _ in range(2):
@@ -617,9 +649,11 @@ def case_reconnect(env):
         cb = env.client(b)
         check(info(cb)["adnl_key"] == ib["adnl_key"], "restarted peer changed identity")
         ca.ok("reset", {"channel": channel, "timeout_ms": 5000})
-        seconds = ping_until_ok(ca, channel, ib["adnl_key"], 30)
-        log(f"reconnect after a peer restart: first ping in {seconds:.2f} s")
-        exchange_hello(ca, cb, ia, ib, channel)
+        # the restarted driver has chosen nobody yet: pings get no answer
+        # until a hello it answers
+        seconds = hello_until_ok(ca, cb, ia, ib, channel, 30)
+        log(f"reconnect after a peer restart: first hello in {seconds:.2f} s")
+        ping_until_ok(ca, channel, ib["adnl_key"], 5)
 
         # the control connection drops and comes back; the channel is gone,
         # a new dial to the same address works
@@ -712,6 +746,31 @@ def case_bad_identity(env):
     open_dir = env.sidecar("open-dir")
     os.chmod(open_dir.dir, 0o755)
     expect_refusal(open_dir, "a socket directory others can read")
+
+    # a private socket directory inside a directory others may write to
+    # (not sticky) could be swapped by another user
+    swappable = env.sidecar("swappable")
+    parent = os.path.join(env.root, "open-parent")
+    os.mkdir(parent)
+    os.chmod(parent, 0o777)
+    inner = os.path.join(parent, "inner")
+    os.mkdir(inner, 0o700)
+    swappable.dir = inner
+    swappable.socket = os.path.join(inner, "control.sock")
+    swappable.key_file = os.path.join(inner, "adnl.key")
+    expect_refusal(swappable, "a socket directory under a directory others can write")
+    # the same layout under a sticky directory is accepted
+    os.chmod(parent, 0o1777)
+    swappable.start(port=0)
+    swappable.stop()
+
+    linked_dir = env.sidecar("linked-dir")
+    real = os.path.join(env.root, "real-dir")
+    os.mkdir(real, 0o700)
+    os.symlink(real, os.path.join(env.root, "dir-link"))
+    linked_dir.socket = os.path.join(env.root, "dir-link", "control.sock")
+    linked_dir.key_file = os.path.join(real, "adnl.key")
+    expect_refusal(linked_dir, "a symlinked socket directory")
 
     # the same bytes, privately held, are accepted and give the same identity
     copy = env.sidecar("copy")
@@ -838,6 +897,61 @@ def case_stranger(env):
         cb.error("answer", {"incoming_id": event["incoming_id"], "body": b64(b"late")}) == "closed",
         "an incoming query outlived 13 s",
     )
+
+
+def no_pong(client, channel, label):
+    check(
+        client.error("ping", {"channel": channel, "timeout_ms": 1000}) == "timeout",
+        f"{label}: answered",
+    )
+
+
+def case_stranger_ping(env):
+    a, b, ca, cb, ia, ib, channel = pair(env)
+    c = env.started("c")
+    cc = env.client(c)
+    ic = info(cc)
+    stranger = cc.ok(
+        "dial", {"peer_adnl_key": ib["adnl_key"], "ipv4": LOOPBACK, "port": ib["port"]}
+    )["channel"]
+    # an authenticated peer the driver never chose gets no pong
+    no_pong(cc, stranger, "a stranger's ping")
+    # nor once its hello was discarded
+    request_id = cc.submit(
+        "query",
+        {
+            "channel": stranger,
+            "body": b64(hello_body()),
+            "timeout_ms": 2000,
+            "max_answer": HELLO_BYTES,
+        },
+    )
+    event = cb.event()
+    check(event["peer_adnl_key"] == ic["adnl_key"], "stranger hello event")
+    cb.ok("discard", {"incoming_id": event["incoming_id"]})
+    check(
+        cc.wait_reply(request_id, timeout=6).get("error") == "timeout",
+        "a discarded hello was answered",
+    )
+    no_pong(cc, stranger, "a ping after a discarded hello")
+    # the admitted peer is answered all along
+    ca.ok("ping", {"channel": channel, "timeout_ms": 5000})
+    # a peer the driver dialled is answered, until that channel closes
+    to_c = cb.ok("dial", {"peer_adnl_key": ic["adnl_key"], "ipv4": LOOPBACK, "port": ic["port"]})[
+        "channel"
+    ]
+    pong = cc.ok("ping", {"channel": stranger, "timeout_ms": 5000})
+    check(pong["peer_adnl_key"] == ib["adnl_key"], "pong from the dialled side")
+    cb.ok("close", {"channel": to_c})
+    no_pong(cc, stranger, "a ping after the dialled channel closed")
+    # with no control connection nobody is admitted
+    cb.close()
+    time.sleep(0.2)
+    no_pong(ca, channel, "a ping while the driver is away")
+    cb = env.client(b)
+    no_pong(ca, channel, "a ping before the new driver chose the peer")
+    exchange_hello(ca, cb, ia, ib, channel)
+    ca.ok("ping", {"channel": channel, "timeout_ms": 5000})
 
 
 def expect_stream_closed(car, raw, label):
@@ -1022,6 +1136,7 @@ CASES = {
     "bad_identity": case_bad_identity,
     "timeout": case_timeout,
     "stranger": case_stranger,
+    "stranger_ping": case_stranger_ping,
     "conformance": case_conformance,
     "bounded": case_bounded,
 }

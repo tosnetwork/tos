@@ -593,17 +593,6 @@ class QueryCallback : public adnl::Adnl::Callback {
   Handler handler_;
 };
 
-class PingCallback : public adnl::Adnl::Callback {
- public:
-  void receive_message(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, td::BufferSlice) override {
-  }
-  void receive_query(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, td::BufferSlice data,
-                     td::Promise<td::BufferSlice> promise) override {
-    TRY_RESULT_PROMISE(promise, ping, fetch_tl_object<tos_api::adnl_ping>(std::move(data), true));
-    promise.set_value(create_serialize_tl_object<tos_api::adnl_pong>(ping->value_));
-  }
-};
-
 struct Config {
   std::string socket_path;
   std::string key_file;
@@ -660,8 +649,12 @@ class TransportCore : public td::actor::Actor {
     td::actor::send_closure(rldp2_, &rldp2::Rldp::add_id, local_id_);
 
     auto self = actor_id(this);
-    td::actor::send_closure(adnl_, &adnl::Adnl::subscribe, local_id_,
-                            adnl::Adnl::int_to_bytestring(tos_api::adnl_ping::ID), std::make_unique<PingCallback>());
+    td::actor::send_closure(
+        adnl_, &adnl::Adnl::subscribe, local_id_, adnl::Adnl::int_to_bytestring(tos_api::adnl_ping::ID),
+        std::make_unique<QueryCallback>(
+            [self](adnl::AdnlNodeIdShort src, td::BufferSlice data, td::Promise<td::BufferSlice> promise) {
+              td::actor::send_closure(self, &TransportCore::incoming_ping, src, std::move(data), std::move(promise));
+            }));
     td::actor::send_closure(adnl_, &adnl::Adnl::subscribe, local_id_, kHelloDomain.str(),
                             std::make_unique<QueryCallback>([self](adnl::AdnlNodeIdShort src, td::BufferSlice data,
                                                                    td::Promise<td::BufferSlice> promise) {
@@ -690,6 +683,20 @@ class TransportCore : public td::actor::Actor {
   }
 
   // ---- incoming queries from the network ----
+
+  // a pong only to a peer the driver chose (section 8.3: a stranger learns
+  // nothing from us, not even that the node runs); every other ping gets no
+  // answer. The native stack still acknowledges the packet itself, which
+  // only shows that something speaks ADNL at this address (TRANSPORT.md)
+  void incoming_ping(adnl::AdnlNodeIdShort src, td::BufferSlice data, td::Promise<td::BufferSlice> promise) {
+    if (gen_ == 0 || !peer_admitted(src)) {
+      dropped_incoming_++;
+      promise.set_error(td::Status::Error(ErrorCode::notready, "dropped"));
+      return;
+    }
+    TRY_RESULT_PROMISE(promise, ping, fetch_tl_object<tos_api::adnl_ping>(std::move(data), true));
+    promise.set_value(create_serialize_tl_object<tos_api::adnl_pong>(ping->value_));
+  }
 
   void incoming_query(adnl::AdnlNodeIdShort src, bool rldp, td::BufferSlice data,
                       td::Promise<td::BufferSlice> promise) {
@@ -771,6 +778,9 @@ class TransportCore : public td::actor::Actor {
     adnl::AdnlNodeIdShort peer;
     adnl::AdnlNodeIdFull peer_full;
     bool inbound{false};
+    // the driver chose this peer: it dialled it, or answered one of its
+    // queries on this inbound channel. Only such peers get a pong
+    bool admitted{false};
   };
 
   struct Incoming {
@@ -839,8 +849,17 @@ class TransportCore : public td::actor::Actor {
     do {
       td::Random::secure_bytes(td::MutableSlice(handle));
     } while (channels_.count(handle) > 0);
-    channels_.emplace(handle, Channel{peer, std::move(peer_full), inbound});
+    channels_.emplace(handle, Channel{peer, std::move(peer_full), inbound, !inbound});
     return handle;
+  }
+
+  bool peer_admitted(adnl::AdnlNodeIdShort peer) const {
+    for (auto &channel : channels_) {
+      if (channel.second.admitted && channel.second.peer == peer) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void drop_incoming(std::map<td::uint32, Incoming>::iterator it) {
@@ -1204,6 +1223,10 @@ class TransportCore : public td::actor::Actor {
       reply_error(id, "invalid");
       return;
     }
+    auto channel = channels_.find(it->second.channel);
+    if (channel != channels_.end()) {
+      channel->second.admitted = true;
+    }
     it->second.promise.set_value(td::BufferSlice{body});
     incoming_.erase(it);
     reply_ok(id, "{}");
@@ -1332,9 +1355,49 @@ class TransportCore : public td::actor::Actor {
 
 // ---- start-up checks ----
 
+// the socket directory must be private, and no directory above it may be
+// replaceable by another user: each ancestor is owned by root or this user
+// and is not writable by group or others unless it is sticky
 td::Status check_private_directory(const std::string &socket_path) {
-  auto slash = socket_path.rfind('/');
-  std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : socket_path.substr(0, slash));
+  std::string path = socket_path;
+  if (path.empty() || path[0] != '/') {
+    char cwd[4096];
+    if (::getcwd(cwd, sizeof(cwd)) == nullptr) {
+      return td::Status::Error("cannot resolve the socket path");
+    }
+    path = std::string(cwd) + "/" + path;
+  }
+  auto slash = path.rfind('/');
+  std::string dir = slash == 0 ? "/" : path.substr(0, slash);
+  std::vector<std::string> ancestors;
+  size_t start = 1;
+  while (start < dir.size()) {
+    auto next = dir.find('/', start);
+    if (next == std::string::npos) {
+      next = dir.size();
+    }
+    auto component = dir.substr(start, next - start);
+    if (component == "." || component == "..") {
+      return td::Status::Error("the socket path must not contain . or .. components");
+    }
+    if (!component.empty()) {
+      ancestors.push_back(dir.substr(0, next));
+    }
+    start = next + 1;
+  }
+  if (ancestors.empty()) {
+    return td::Status::Error("the socket directory must not be the root directory");
+  }
+  ancestors.pop_back();  // the socket directory itself is checked below
+  ancestors.insert(ancestors.begin(), "/");
+  for (auto &ancestor : ancestors) {
+    struct stat ast{};
+    if (::stat(ancestor.c_str(), &ast) != 0 || !S_ISDIR(ast.st_mode) ||
+        (ast.st_uid != 0 && ast.st_uid != ::geteuid()) ||
+        ((ast.st_mode & (S_IWGRP | S_IWOTH)) != 0 && (ast.st_mode & S_ISVTX) == 0)) {
+      return td::Status::Error("a directory above the socket directory can be replaced by another user");
+    }
+  }
   struct stat st{};
   if (::lstat(dir.c_str(), &st) != 0) {
     return td::Status::Error("the socket directory does not exist");
@@ -1366,10 +1429,15 @@ td::Result<PrivateKey> load_or_create_key(const std::string &path) {
     }
     auto slash = path.rfind('/');
     std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+    // the new name must be durable too, or a crash could lose the identity
     int dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir_fd >= 0) {
-      ::fsync(dir_fd);
-      ::close(dir_fd);
+    if (dir_fd < 0) {
+      return td::Status::Error("cannot open the key file directory");
+    }
+    bool synced = ::fsync(dir_fd) == 0;
+    ::close(dir_fd);
+    if (!synced) {
+      return td::Status::Error("cannot sync the key file directory");
     }
     return std::move(key);
   }
@@ -1418,6 +1486,8 @@ td::Status check_port_bindable(td::uint16 &port) {
   return td::Status::OK();
 }
 
+// must run before any other thread starts: the umask it narrows for the bind
+// is process-wide, so a file another thread created meanwhile would get it
 td::Result<int> open_control_socket(const std::string &path) {
   sockaddr_un addr{};
   if (path.empty() || path.size() >= sizeof(addr.sun_path)) {

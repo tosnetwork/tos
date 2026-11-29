@@ -24,13 +24,17 @@ tos-adnl-transport --socket PATH --key-file PATH --port N
 
 - `--port` is the UDP port of the ADNL listener, bound on `0.0.0.0`; `0`
   picks a free port, which `info` reports.
-- The socket's directory must exist, be owned by the effective uid and have
-  no group or other permission bits. The socket is created mode `0600`. An
+- The socket's directory must exist, not be a symlink, be owned by the
+  effective uid and have no group or other permission bits. Every directory
+  above it must be owned by root or the effective uid and must not be
+  writable by group or others unless it is sticky, so that no other user can
+  swap the socket directory. A path with `.` or `..` components is refused.
+  The socket is created mode `0600`. An
   existing socket at the path is replaced only when it is a socket owned by
   the effective uid; anything else there is a refusal.
 - The key file holds the native serialized Ed25519 private key (36 bytes).
   When absent it is created with `O_EXCL`, mode `0600`, and fsynced with its
-  directory. When present it must be a regular file (a symlink is refused),
+  directory; a failed sync is a refusal. When present it must be a regular file (a symlink is refused),
   owned by the effective uid, without group or other permission bits, exactly
   36 bytes, and an Ed25519 key. The same key file always gives the same ADNL
   identity.
@@ -123,8 +127,15 @@ authenticated peer, never echoed from a request.
   broadcast). A production driver should refuse a `test` sidecar.
 - `dial` registers the address with the native peer table and returns a new
   logical channel. It sends nothing and authenticates nothing.
-- `ping` is the native `adnl.ping` / `adnl.pong` query; the sidecar answers
-  pings for any authenticated peer.
+- `ping` is the native `adnl.ping` / `adnl.pong` query. The sidecar answers
+  a ping only from a peer the driver chose: one with an open channel the
+  driver dialled, or an inbound channel on which the driver answered a query
+  (a hello, or a deliver with a receipt). Every other ping, and every ping
+  while no control connection is open, gets no pong. So an initiator's first
+  round trip to a responder is the hello `query`, which the responder's
+  driver answers; `ping` works from then on (keepalive, and after a
+  `reset`). A responder that restarted, or whose driver reconnected, admits
+  nobody until it answers a hello again.
 - `query` is one ADNL query: body 1 .. 8192 bytes.
 - `send` is one RLDP2 query: body 1 .. 36 + 262144 bytes (the deliver domain
   and a maximal envelope).
@@ -181,9 +192,21 @@ over its transport's bound.
 
 ## Known native behaviour
 
+- **An authenticated query is always acknowledged.** For every ADNL query
+  from an authenticated peer, `AdnlPeerPairImpl::process_message` sends a
+  transport-level `nop` before the query is dispatched, whether or not
+  anything answers it. The sidecar cannot suppress this without changing the
+  native stack. A stranger who knows the ADNL key and address (from a hint)
+  therefore learns that *something speaks ADNL with that key at that
+  address*: no pong, no hello answer and no receipt, so nothing about
+  whether a driver runs, which Agent it serves or whether the stranger is
+  admitted. A stranger without the key gets nothing, because a packet that
+  does not decrypt under the key is dropped.
+
 - A peer that restarts with the same key **at the same address** answers
   again once the native stack resends its full source key, which it does
-  after about 15 s without traffic from the peer (the idle reinit). A `reset`
+  after about 15 s without traffic from the peer (the idle reinit); the first
+  hello it answers arrived 17.5 s after the restart on loopback. A `reset`
   does not shorten this.
 - A peer that restarts **at a different address** cannot be reached by
   dialling the new address while the native peer pair still holds the old
@@ -200,20 +223,21 @@ over its transport's bound.
 | Case | Shows |
 | --- | --- |
 | `identity` | key and socket modes; the same key file gives the same key; `adnl_id` is the short ID of `adnl_key`; default policy and `--ipv4-egress off` |
-| `dial_ping` | dial and an authenticated ping report both keys |
+| `dial_ping` | dial, a hello the responder answers, then an authenticated ping reporting both keys |
 | `hello` | a 402-byte hello query, its event and answer; the responder pings back over the inbound channel, which a second query reuses |
 | `rldp_max` | maximal envelopes (36 + 262144 bytes) both ways with 256-byte receipts; the bounds one byte over are refused; an oversized receipt is refused and the query stays live; a second answer is refused |
 | `keepalive` | pings every second, then after 16 s idle |
-| `reconnect` | a path drop (a loopback UDP forwarder discarding packets), two missed pings, one reset, same identities; a peer restart at the same address; a control reconnect |
+| `reconnect` | a path drop (a loopback UDP forwarder discarding packets), two missed pings, one reset, same identities; a peer restart at the same address, answered again after a new hello; a control reconnect |
 | `channels` | two channels to one peer; closing one leaves the other |
-| `bad_identity` | a key file of 35 or 37 bytes, of a non-Ed25519 key, of an unknown type, readable by the group or a symlink, and a socket directory others can read, are refused with no socket |
+| `bad_identity` | a key file of 35 or 37 bytes, of a non-Ed25519 key, of an unknown type, readable by the group or a symlink; a socket directory others can read, one that is a symlink, and one inside a non-sticky directory others can write, are refused with no socket (the same layout under a sticky directory starts) |
 | `timeout` | a stopped peer times out within the native timeout, for ping, query and send; a peer that never existed |
 | `stranger` | a discarded hello and an unknown-domain query get no answer at all; an unanswered query expires at 13 s |
+| `stranger_ping` | an authenticated peer the driver never chose gets no pong, also after its hello was discarded; a peer the driver dialled gets one until that channel closes; with no control connection, and after a driver reconnect until a hello is answered, nobody gets one |
 | `conformance` | every stream-closing frame, every `invalid`, `closed` and idempotent case above; the public policy; a second connection; a duplicate outstanding id |
 | `bounded` | 4 incoming per peer, 64 channels, 64 outstanding requests |
 
 `test-adnl-transport-mutants.py --build-dir BUILD` is the red control: it
-compiles the unmutated source and 28 mutants with the build directory's own
+compiles the unmutated source and 32 mutants with the build directory's own
 compile and link commands (the source tree is not touched), requires every
 named case to pass on the unmutated binary, and requires each mutant to fail
 its case. It takes a few minutes and is run by hand.

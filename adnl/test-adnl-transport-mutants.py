@@ -179,6 +179,31 @@ MUTANTS = [
         'if (channels_.size() >= kMaxChannels) {\n      reply_error(id, "capacity");',
         'if (channels_.size() >= kMaxChannels + 1) {\n      reply_error(id, "capacity");',
     ),
+    # a pong only to a peer the driver chose
+    (
+        "ping-answers-everyone",
+        "stranger_ping",
+        "if (gen_ == 0 || !peer_admitted(src)) {",
+        "if (false) {",
+    ),
+    (
+        "dial-not-admitted",
+        "stranger_ping",
+        "Channel{peer, std::move(peer_full), inbound, !inbound}",
+        "Channel{peer, std::move(peer_full), inbound, false}",
+    ),
+    (
+        "answer-does-not-admit",
+        "dial_ping",
+        "channel->second.admitted = true;",
+        "",
+    ),
+    (
+        "socket-ancestors-unchecked",
+        "bad_identity",
+        'return td::Status::Error("a directory above the socket directory can be replaced by another user");',
+        "continue;",
+    ),
     # the bound is checked by ping, query/send and reset alike
     (
         "outstanding-65",
