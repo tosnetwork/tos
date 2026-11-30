@@ -1,11 +1,14 @@
 # TOS Shielded-Pool Trusted Setup — Ceremony 3 Participant Guide
 
-> **CEREMONY 3 REGISTRATION OPEN; CRYPTOGRAPHIC CONTRIBUTIONS NOT OPEN (2026-11-16).**
-> Independent contributor **registration** is open through
-> [GitHub Issue #483](https://github.com/tosnetwork/tos/issues/483) from
-> **2026-11-16 07:42:00 UTC (16:42 JST)** to
-> **2026-11-23 07:42:00 UTC (16:42 JST)** — precisely seven days.
-> **Do not generate, submit, or accept a cryptographic contribution yet.**
+> **CEREMONY 3 RECRUITMENT CANCELLED (2026-11-30).** No one registered during
+> the seven-day registration period of
+> [GitHub Issue #483](https://github.com/tosnetwork/tos/issues/483)
+> (2026-11-16 07:42 UTC to 2026-11-23 07:42 UTC), and the cryptographic
+> contribution phase was never opened. The issue is closed; no transcript, key
+> or contribution exists for this round, and its 300 TOS contributor offer no
+> longer applies. Any future ceremony will be announced in a new issue.
+> **Do not generate, submit, or accept a cryptographic contribution.**
+> The rest of this page is kept as reference for a future ceremony.
 > The [2026-10-19 ceremony 2](../artifacts/phase2-ceremony-2/README.md) is
 > complete and closed. Its source commit, roster, inputs, close and beacon
 > **must not be reused**. Registration does not guarantee a 300 TOS payment.

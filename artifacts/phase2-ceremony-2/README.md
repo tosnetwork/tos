@@ -1,6 +1,6 @@
 # Phase-2 ceremony 2 — final parameters published; not deployed
 
-> **For potential new contributors:** this is the **completed historical ceremony 2**, not an active campaign. [Ceremony 3 registration is OPEN](https://github.com/tosnetwork/tos/issues/483) from 2026-11-16 07:42 UTC to 2026-11-23 07:42 UTC; its **cryptographic contribution phase is NOT OPEN**. See the [Ceremony 3 participation and reward guide](../../doc/shielded-pool-next-ceremony-participate.md). This ceremony's historical close at Bitcoin height 972111 cannot be extended.
+> **For potential new contributors:** this is the **completed historical ceremony 2**, not an active campaign. The [Ceremony 3 recruitment](https://github.com/tosnetwork/tos/issues/483) was **cancelled on 2026-11-30**: no one registered and no contribution phase was opened (see the [Ceremony 3 page](../../doc/shielded-pool-next-ceremony-participate.md)). This ceremony's historical close at Bitcoin height 972111 cannot be extended.
 
 **Status: ceremony 2 is complete. The independent participant's signed PASS
 has been verified and the project's own verification reproduces the same key
