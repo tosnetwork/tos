@@ -59,6 +59,15 @@ production network. Operators must leave free disk capacity for the RocksDB
 database, logs, snapshots, temporary synchronization data, and future chain
 growth; do not provision a disk that is already close to full.
 
+The testnet minimum above is a general statement, not the requirement of a
+particular public testnet. For the **December 2026 public testnet campaign**,
+the campaign's own requirements take precedence over it: 8 vCPUs, 12 GB RAM
+(at least 11 GiB visible to the operating system), 160 GiB free on an SSD or
+NVMe disk, a public IPv4 address, and Ubuntu 24.04 or 26.04 LTS, with the
+hardware SHA-256 acceleration described below. They are set in the campaign's
+[invitation](https://github.com/tosnetwork/tos-ops/blob/main/testnet/ANNOUNCEMENT-20261205.md),
+which is authoritative for that campaign.
+
 ### CPU instruction set
 
 Every validator, on testnet and in production, must verify with a hardware
