@@ -636,6 +636,11 @@ impl HashmapType for PfxHashmapE {
     fn is_leaf(slice: &mut SliceData) -> bool {
         matches!(slice.get_next_bit_opt(), Some(0))
     }
+    /// Prefix dictionary nodes start with a leaf/fork constructor bit after the
+    /// label; their shape is checked where that bit is read.
+    fn check_node(_remainder: &SliceData, _label_len: usize, _bit_len: usize) -> Result<()> {
+        Ok(())
+    }
     fn inner(self) -> Option<Cell> {
         self.data
     }
