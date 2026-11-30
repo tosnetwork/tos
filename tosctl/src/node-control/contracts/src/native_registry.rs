@@ -1967,8 +1967,16 @@ pub fn build_native_submission(
     }
     let auth = native_signature_chain(action, authority, false)?;
     let counter = native_signature_chain(action, counterparty, true)?;
+    // The opcode follows the target object, not the kind's number: an Agent
+    // action (kinds 1..=6 and 11) is a submit, a Capability action goes to its
+    // owning Agent for authorization. The contract refuses an Agent action
+    // sent as a Capability authorization with 2203.
+    let opcode = match native_action_target_kind(kind)? {
+        1 => NATIVE_REGISTRY_OP_SUBMIT,
+        _ => NATIVE_REGISTRY_OP_AUTHORIZE_CAPABILITY,
+    };
     let mut body = BuilderData::new();
-    body.append_u32(if kind <= 6 { 0x4e56_0001 } else { 0x4e56_0002 })?.append_u64(query_id)?;
+    body.append_u32(opcode)?.append_u64(query_id)?;
     body.checked_append_reference(action.clone())?;
     body.checked_append_reference(auth)?;
     body.checked_append_reference(counter)?;
@@ -2083,7 +2091,29 @@ mod signature_tests {
         assert_eq!(s.get_next_u32()?, 0x4e560002);
         Ok(())
     }
+    #[test]
+    fn opcode_follows_the_target_object_not_the_kind_number() -> Result<()> {
+        use chain_block::SliceData;
+        for kind in 1..=11u8 {
+            let (d, a) = fixture(kind)?;
+            let x = public_fixture_signature(&a, 76);
+            let counter =
+                if native_kind_takes_counterparty(kind) { vec![x.clone()] } else { Vec::new() };
+            let body = build_native_submission(&d, &a, 1, &[x], &counter)?;
+            let mut s = SliceData::load_cell(body)?;
+            let expected =
+                if native_action_target_kind(kind)? == 1 { 0x4e560001 } else { 0x4e560002 };
+            assert_eq!(s.get_next_u32()?, expected, "opcode of kind {kind}");
+        }
+        assert_eq!(native_action_target_kind(NATIVE_KIND_WITHDRAW_AGENT_DELEGATION)?, 1);
+        Ok(())
+    }
 }
+
+/// Message opcode of an Agent action sent to the Agent's registry object.
+pub const NATIVE_REGISTRY_OP_SUBMIT: u32 = 0x4e56_0001;
+/// Message opcode of a Capability action sent to its owning Agent for authorization.
+pub const NATIVE_REGISTRY_OP_AUTHORIZE_CAPABILITY: u32 = 0x4e56_0002;
 
 /// Action kinds, as numbered by the contract.
 pub const NATIVE_KIND_REGISTER_AGENT: u8 = 1;

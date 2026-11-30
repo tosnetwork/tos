@@ -3792,6 +3792,65 @@ mod builder_driven {
         assert_address_exit(&result, &a.address, ERR_TOMBSTONED);
     }
 
+    /// A delegation withdrawal is kind 11 but targets an Agent: the body the
+    /// client builds must be a submit, which the release code executes.
+    #[test]
+    fn delegation_withdrawal_through_the_builders() {
+        let mut net = Net::new();
+        let a = net.register_agent(0x65, 60);
+        let a_key = a.key.clone();
+        let digest = [0x74; 32];
+        let (result, _) = net.agent_action(
+            &a,
+            NATIVE_KIND_DELEGATE_AGENT,
+            build_native_delegate_payload(digest, 1).expect("payload"),
+            &[&a_key],
+            &[],
+            2,
+        );
+        assert_address_success(&result, &a.address);
+
+        let current = net.state(&a.address).expect("state");
+        let withdrawal = net.action(
+            &net.domain,
+            NATIVE_KIND_WITHDRAW_AGENT_DELEGATION,
+            a.id,
+            Some(&current),
+            3,
+            build_native_withdraw_delegation_payload(digest, 1).expect("payload"),
+        );
+        let body = build_native_submission(
+            &net.domain,
+            &withdrawal,
+            1,
+            &signatures(&[&a_key], &withdrawal),
+            &[],
+        )
+        .expect("withdrawal body");
+        let mut header = SliceData::load_cell(body.clone()).expect("body slice");
+        assert_eq!(header.get_next_u32().expect("opcode"), NATIVE_REGISTRY_OP_SUBMIT);
+        let result = net.send(&a.address, body);
+        assert_address_success(&result, &a.address);
+
+        let after = net.state(&a.address).expect("state");
+        assert_eq!((after.generation, after.sequence), (1, 3));
+        assert_eq!(after.last_action, *withdrawal.repr_hash().as_array());
+        let NativeRegistryStateDetail::Agent {
+            authorization_epoch,
+            live_delegations,
+            admitted_delegations,
+            ..
+        } = &after.detail
+        else {
+            panic!("agent")
+        };
+        assert_eq!((*authorization_epoch, *live_delegations, *admitted_delegations), (1, 0, 1));
+        assert_eq!(
+            native_delegation(&after.detail, &digest).expect("lookup"),
+            Some(NativeDelegationEntry { digest, admission_epoch: 1, withdrawn: true })
+        );
+    }
+
     #[test]
     fn refusals_wrong_network_controller_and_predecessor_leave_state_unchanged() {
         let mut net = Net::new();
