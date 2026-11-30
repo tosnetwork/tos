@@ -103,15 +103,15 @@ The guided-fuzzing family (`vm-fuzz-guided`, 7,573 fixtures) adds 109 more diffe
 
 ## Dictionary family
 
-`vm-dict-depth` (7,330 fixtures, all version 16) runs every dictionary instruction family on dictionaries of
+`vm-dict-depth` (7,347 fixtures, all version 16) runs every dictionary instruction family on dictionaries of
 every key-length class up to the deepest legal ones (a fork at every bit of a 1023-bit key). It also covers
-empty dictionaries (the zero-bit one included), prefix-heavy and sparse sets, prefix-code dictionaries, non-canonical labels, dictionaries read with a key length
-other than the one they were built with, damaged nodes deep in the tree, `SUBDICT*` on a pruned root or pruned
+empty dictionaries (the zero-bit one included), prefix-heavy and sparse sets, prefix-code dictionaries,
+non-canonical labels, dictionaries read with a key length other than the one they were built with, damaged nodes deep in the tree, `SUBDICT*` on a pruned root or pruned
 child (with and without the gas to load it), and gas that runs out mid-operation.
 `migrate/vm_dict_depth.py` generates the contexts (its docstring has the fill recipe); the effects come only from
 the C++ reference. The family is the frozen sample of a local differential of 1,052,426 cases (the generator's
 `full` and `campaign` profiles and their gas sweeps).
 
 `conformance-tosvm-dict-depth` runs this family alone against the tosctl VM, and it must stay at 0 mismatches.
-tosctl `main` before the dictionary conformance PRs (#555–#563) mismatched 1,469 of these fixtures. With all of
+tosctl `main` before the dictionary conformance PRs (#555–#563) mismatched 1,473 of these fixtures. With all of
 them it mismatches none, and the full differential goes from 333,182 mismatches to 0.
