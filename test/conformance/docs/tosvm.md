@@ -40,7 +40,7 @@ python3 test/conformance/runner/tosvm_controls.py $T test/conformance/vectors
 ```
 
 `parts/tosvm.cmake` adds these as ctests labelled `rust-target` when configured with `-DCONFORMANCE_RUST_TARGET=ON` and cargo is found
-(`conformance-tosvm-build`, `-vectors`, `-controls`, and `-rel02-chain` when `test-epoch-replay` is a
+(`conformance-tosvm-build`, `-vectors`, `-dict-depth`, `-controls`, and `-rel02-chain` when `test-epoch-replay` is a
 target); the adapter is built into `build/test/conformance/tosvm-target`:
 
 ```
@@ -100,3 +100,17 @@ work, separate from this suite.
 The codepage-0 instruction sweep (`vm-opcode-sweep`, 10,836 fixtures, all version 16) adds 35 differences: 21 in the
 0xcf builder/store range, 12 in the 0xd7 slice range and 2 in 0xf2.
 The guided-fuzzing family (`vm-fuzz-guided`, 7,573 fixtures) adds 109 more differences.
+
+## Dictionary family
+
+`vm-dict-depth` (5,913 fixtures, all version 16) runs every dictionary instruction family on dictionaries of
+every key-length class up to the deepest legal ones (a fork at every bit of a 1023-bit key). It also covers
+prefix-heavy and sparse sets, prefix-code dictionaries, non-canonical labels, dictionaries read with a key length
+other than the one they were built with, damaged nodes deep in the tree, and gas that runs out mid-operation.
+`migrate/vm_dict_depth.py` generates the contexts (its docstring has the fill recipe); the effects come only from
+the C++ reference. The family is the frozen sample of a local differential of 1,052,426 cases (the generator's
+`full` and `campaign` profiles and their gas sweeps).
+
+`conformance-tosvm-dict-depth` runs this family alone against the tosctl VM, and it must stay at 0 mismatches.
+tosctl `main` before the dictionary conformance PRs (#555–#563) mismatched 1,250 of these fixtures. With all of
+them it mismatches none, and the full differential goes from 333,182 mismatches to 0.
