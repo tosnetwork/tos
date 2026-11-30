@@ -361,7 +361,7 @@ fn pfx_set(
             break pfx_leaf(&key, n, value, gas_consumer)?;
         };
         let mut cursor = gas_consumer.load_cell(node)?;
-        let label = LabelReader::read_label_checked(&mut cursor, n)?;
+        let label = LabelReader::read_label(&mut cursor, n)?;
         let label_len = label.remaining_bits();
         let l = common_prefix_len(&label, &key)?;
         if l < label_len {
@@ -434,7 +434,7 @@ fn pfx_delete(
         };
         let m = key.remaining_bits();
         let mut cursor = gas_consumer.load_cell(node)?;
-        let label = LabelReader::read_label_checked(&mut cursor, n)?;
+        let label = LabelReader::read_label(&mut cursor, n)?;
         let label_len = label.remaining_bits();
         let l = common_prefix_len(&label, &key)?;
         if l < label_len {
@@ -469,7 +469,7 @@ fn pfx_delete(
         // merge this edge with the edge of the remaining child
         let other = children[1 - bit].take().ok_or(ExceptionCode::FatalError)?;
         let mut rest = gas_consumer.load_cell(other)?;
-        let rest_label = LabelReader::read_label_checked(&mut rest, child_n)?;
+        let rest_label = LabelReader::read_label(&mut rest, child_n)?;
         let mut merged = sub_key(&key, 0, l)?.as_builder()?;
         merged.append_bit_bool(bit == 0)?;
         merged.append_bytestring(&rest_label)?;
@@ -495,7 +495,7 @@ impl PfxHashmapE {
         let mut pos = 0;
         loop {
             let mut cursor = gas_consumer.load_cell(cell)?;
-            let label = LabelReader::read_label_checked(&mut cursor, n)?;
+            let label = LabelReader::read_label(&mut cursor, n)?;
             let label_len = label.remaining_bits();
             if common_prefix_len(&label, &key_tail(key, pos)?)? < label_len {
                 return Ok(None);

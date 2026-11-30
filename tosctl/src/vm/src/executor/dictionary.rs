@@ -1337,7 +1337,8 @@ fn subdict(
     let dict = HashmapE::with_hashmap(nbits, dict);
     let lbits = engine.cmd.var(2).as_integer_value(0..=nbits)?;
     let key = keyreader(engine.cmd.var(3), lbits)?;
-    let dict = into(&dict, &key, engine)?;
+    // a pruned node is a cell underflow here too, as in the other dictionary operations
+    let dict = convert_dict_error(into(&dict, &key, engine))?;
     engine.cc.stack.push(StackItem::dict(dict.data()));
     Ok(())
 }
