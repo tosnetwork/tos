@@ -31,6 +31,15 @@ add_test(NAME conformance-tosvm-vectors
 set_tests_properties(conformance-tosvm-vectors PROPERTIES
   LABELS "rust-target" TIMEOUT 1800 FIXTURES_REQUIRED conformance-tosvm-target)
 
+# The dictionary family on its own (docs/tosvm.md): the tosctl dictionary operations must equal the C++
+# reference on every fixture, so this test stays green while the full vector lane above reports the
+# differences of other families.
+add_test(NAME conformance-tosvm-dict-depth
+  COMMAND ${Python3_EXECUTABLE} -B ${CONFORMANCE_DIR}/runner/conformance.py run
+    --target ${CONFORMANCE_TOSVM} ${CONFORMANCE_TOSVM_VECTORS}/fixtures/vm-dict-depth.jsonl)
+set_tests_properties(conformance-tosvm-dict-depth PROPERTIES
+  LABELS "rust-target" TIMEOUT 600 FIXTURES_REQUIRED conformance-tosvm-target)
+
 add_test(NAME conformance-tosvm-controls
   COMMAND ${Python3_EXECUTABLE} -B ${CONFORMANCE_DIR}/runner/tosvm_controls.py
     ${CONFORMANCE_TOSVM} ${CONFORMANCE_DIR}/vectors)

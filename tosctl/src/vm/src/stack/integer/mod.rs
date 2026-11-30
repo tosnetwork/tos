@@ -136,9 +136,10 @@ impl IntegerData {
     }
 
     /// Returns true if signed value fits into a given bits size; otherwise false.
+    /// Zero fits in zero bits (the reference's signed bit size of zero is 0).
     #[inline]
     pub fn fits_in(&self, bits: usize) -> Result<bool> {
-        Ok(self.bitsize()? <= bits)
+        Ok(self.is_zero() || self.bitsize()? <= bits)
     }
 
     /// Returns true if unsigned value fits into a given bits size; otherwise false.

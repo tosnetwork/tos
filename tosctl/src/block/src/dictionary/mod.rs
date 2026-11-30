@@ -99,12 +99,28 @@ pub struct LabelReader {
 }
 
 impl LabelReader {
+    fn ensure_readable(cursor: &SliceData) -> Result<()> {
+        // A pruned branch commits to unknown contents. Its payload is not an
+        // HmLabel and must never produce an apparent dictionary miss.
+        if cursor.cell_opt().is_some_and(Cell::is_pruned) {
+            fail!(ExceptionCode::PrunedCellAccess)
+        }
+        Ok(())
+    }
     fn get_label_short(cursor: &mut SliceData, max: &mut usize) -> Result<SliceData> {
         let mut len = 0;
         while cursor.get_next_bit()? {
             len += 1;
         }
         *max = max.checked_sub(len).ok_or(ExceptionCode::CellUnderflow)?;
+        Self::take_label_bits(cursor, len)
+    }
+    /// The `len` label bits that follow a short or long label header; a label
+    /// whose bits are missing is malformed (cell underflow).
+    fn take_label_bits(cursor: &mut SliceData, len: usize) -> Result<SliceData> {
+        if cursor.remaining_bits() < len {
+            fail!(ExceptionCode::CellUnderflow)
+        }
         Ok(cursor.shrink_data(len..))
     }
     fn get_label_short_length(cursor: &mut SliceData, max: usize) -> Result<usize> {
@@ -112,7 +128,7 @@ impl LabelReader {
         while cursor.get_next_bit()? {
             len += 1;
         }
-        if len <= max {
+        if len <= max && cursor.remaining_bits() >= len {
             Ok(len)
         } else {
             fail!(ExceptionCode::CellUnderflow)
@@ -121,11 +137,11 @@ impl LabelReader {
     fn get_label_long(cursor: &mut SliceData, max: &mut usize) -> Result<SliceData> {
         let len = cursor.get_next_size(*max)? as usize;
         *max = max.checked_sub(len).ok_or(ExceptionCode::CellUnderflow)?;
-        Ok(cursor.shrink_data(len..))
+        Self::take_label_bits(cursor, len)
     }
     fn get_label_long_length(cursor: &mut SliceData, max: usize) -> Result<usize> {
         let len = cursor.get_next_size(max)? as usize;
-        if len <= max {
+        if len <= max && cursor.remaining_bits() >= len {
             Ok(len)
         } else {
             fail!(ExceptionCode::CellUnderflow)
@@ -154,8 +170,18 @@ impl LabelReader {
     pub fn new(cursor: SliceData) -> Self {
         Self { cursor, already_read: false }
     }
-    pub fn with_cell(cursor: &Cell) -> Result<Self> {
-        Ok(Self::new(SliceData::load_cell_ref(cursor)?))
+    pub fn with_cell(cell: &Cell) -> Result<Self> {
+        Self::with_gas_consumer(cell, &mut 0)
+    }
+    /// Loads the cell, charging the gas consumer for the load first, as the
+    /// reference does: a pruned cell runs out of gas when the load cannot be
+    /// paid for, and is refused only after the load is charged.
+    pub fn with_gas_consumer(cell: &Cell, gas_consumer: &mut dyn GasConsumer) -> Result<Self> {
+        let cursor = gas_consumer.load_cell(cell.clone())?;
+        if cell.is_pruned() {
+            fail!(ExceptionCode::PrunedCellAccess)
+        }
+        Ok(Self::new(cursor))
     }
     pub fn next_reader<T: HashmapType + ?Sized>(
         &mut self,
@@ -165,7 +191,7 @@ impl LabelReader {
         if !self.is_fork::<T>()? {
             fail!("this edge must contain fork")
         }
-        Ok(Self::new(gas_consumer.load_cell(self.reference(index)?)?))
+        Self::with_gas_consumer(&self.reference(index)?, gas_consumer)
     }
     pub fn already_read(&self) -> bool {
         self.already_read
@@ -194,8 +220,8 @@ impl LabelReader {
         max: &mut usize,
         mut key: BuilderData,
     ) -> Result<BuilderData> {
-        if cursor.is_empty_bitstring() {
-        } else if !cursor.get_next_bit()? {
+        Self::ensure_readable(cursor)?;
+        if !cursor.get_next_bit()? {
             key.append_bytestring(&Self::get_label_short(cursor, max)?)?;
         } else if !cursor.get_next_bit()? {
             key.append_bytestring(&Self::get_label_long(cursor, max)?)?;
@@ -205,9 +231,8 @@ impl LabelReader {
         Ok(key)
     }
     pub fn read_label_length(cursor: &mut SliceData, max: usize) -> Result<usize> {
-        if cursor.is_empty_bitstring() {
-            Ok(0)
-        } else if !cursor.get_next_bit()? {
+        Self::ensure_readable(cursor)?;
+        if !cursor.get_next_bit()? {
             Self::get_label_short_length(cursor, max)
         } else if !cursor.get_next_bit()? {
             Self::get_label_long_length(cursor, max)
@@ -222,12 +247,12 @@ impl LabelReader {
         self.already_read = true;
         Self::read_label(&mut self.cursor, max)
     }
+    /// Reads a node label. Every label has a header of at least two bits, so a
+    /// node with fewer bits (an empty cell included) is a cell underflow, as is
+    /// a label whose bits are missing; a null root is handled by the callers.
     pub fn read_label(cursor: &mut SliceData, mut max: usize) -> Result<SliceData> {
-        // note: in case of max is 0 it is normal to read bits from the slice
-        // but if you mistakely pass 0 to this function it causes undefined behavoiur
-        if cursor.is_empty_bitstring() {
-            Ok(SliceData::default())
-        } else if !cursor.get_next_bit()? {
+        Self::ensure_readable(cursor)?;
+        if !cursor.get_next_bit()? {
             Self::get_label_short(cursor, &mut max)
         } else if !cursor.get_next_bit()? {
             Self::get_label_long(cursor, &mut max)
@@ -245,10 +270,7 @@ impl LabelReader {
         }
         self.already_read = true;
         let mut len = 0;
-        // note: in case of max is 0 it is normal to read bits from the slice
-        // but if you mistakely pass 0 to this function it causes undefined behavoiur
-        if self.cursor.is_empty_bitstring() {
-        } else if !self.cursor.get_next_bit()? {
+        if !self.cursor.get_next_bit()? {
             while self.cursor.get_next_bit()? {
                 len += 1;
             }
@@ -265,6 +287,14 @@ impl LabelReader {
     }
     pub fn is_fork<T: HashmapType + ?Sized>(&mut self) -> Result<bool> {
         T::is_fork(&mut self.cursor)
+    }
+    /// Shape check of this node after its label (see [`HashmapType::check_node`]).
+    pub fn check_node<T: HashmapType + ?Sized>(
+        &self,
+        label_len: usize,
+        bit_len: usize,
+    ) -> Result<()> {
+        T::check_node(&self.cursor, label_len, bit_len)
     }
     pub fn is_leaf<T: HashmapType + ?Sized>(&mut self) -> Result<bool> {
         Ok(T::is_leaf(&mut self.cursor))
@@ -321,6 +351,7 @@ pub fn find_leaf<T: HashmapType + ?Sized>(
     let mut found = loop {
         let mut cursor = gas_consumer.load_cell(data.clone())?;
         let label = LabelReader::read_label(&mut cursor, bit_len)?;
+        T::check_node(&cursor, label.remaining_bits(), bit_len)?;
         match SliceData::common_prefix(&key, &label) {
             (_, None, Some(_)) => fail!(ExceptionCode::DictionaryError),
             (prefix_opt, Some(remainder), Some(_)) => {
@@ -394,6 +425,7 @@ pub fn get_min_max<T: HashmapType + ?Sized>(
         let mut cursor = gas_consumer.load_cell(data)?;
         let label = LabelReader::read_label(&mut cursor, bit_len)?;
         let label_length = label.remaining_bits();
+        T::check_node(&cursor, label_length, bit_len)?;
         if path.is_empty() && !label.is_empty_bitstring() {
             index = next_index;
         }
@@ -480,7 +512,12 @@ pub trait HashmapType {
             bit_len.checked_sub(key.remaining_bits() + 1).ok_or(ExceptionCode::CellUnderflow)?;
         let mut key = key.into_builder()?;
         key.append_bit_bool(!is_left)?;
+        let prefix_len = key.length_in_bits();
+        let child_bit_len = next_bit_len;
         let label = LabelReader::read_label_raw(&mut next, &mut next_bit_len, key)?;
+        let label_len =
+            label.length_in_bits().checked_sub(prefix_len).ok_or(ExceptionCode::CellUnderflow)?;
+        Self::check_node(&next, label_len, child_bit_len)?;
         let is_leaf = Self::is_leaf(&mut next);
         Self::make_cell_with_label_and_data(
             &SliceData::load_bitstring(label)?,
@@ -511,6 +548,22 @@ pub trait HashmapType {
         builder.checked_append_references_and_data(value)?;
         Ok(builder)
     }
+    /// Shape check of a visited node, applied right after its label is read
+    /// and before the label is compared with a key, as the reference label
+    /// parser does. Ordinary dictionaries use its strictest mode: a fork (a
+    /// node whose label is shorter than the remaining key length) holds exactly
+    /// the label bits and exactly two references.
+    /// A pruned branch reached inside a Merkle proof is not a node and keeps
+    /// its earlier handling: a walk into it finds nothing.
+    fn check_node(remainder: &SliceData, label_len: usize, bit_len: usize) -> Result<()> {
+        if label_len < bit_len
+            && !remainder.cell_opt().is_some_and(|cell| cell.is_pruned())
+            && (remainder.remaining_bits() != 0 || remainder.remaining_references() != 2)
+        {
+            fail!(ExceptionCode::DictionaryError, "invalid dictionary fork node")
+        }
+        Ok(())
+    }
     fn is_fork(slice: &mut SliceData) -> Result<bool>;
     fn is_leaf(slice: &mut SliceData) -> bool;
     fn inner(self) -> Option<Cell>;
@@ -534,6 +587,7 @@ pub trait HashmapType {
             _ => return Ok(None),
         };
         let mut label = LabelReader::read_label(&mut cursor, bit_len)?;
+        Self::check_node(&cursor, label.remaining_bits(), bit_len)?;
         while key.erase_prefix(&label) && !key.is_empty_bitstring() {
             if !Self::is_fork(&mut cursor)? {
                 return Ok(None);
@@ -544,6 +598,7 @@ pub trait HashmapType {
                 .checked_sub(label.remaining_bits() + 1)
                 .ok_or(ExceptionCode::CellUnderflow)?;
             label = LabelReader::read_label(&mut cursor, bit_len)?;
+            Self::check_node(&cursor, label.remaining_bits(), bit_len)?;
         }
         if key.is_empty_bitstring() && Self::is_leaf(&mut cursor) {
             Ok(Some(cursor))
@@ -1318,6 +1373,7 @@ impl<'a, T: HashmapType + ?Sized> HashmapInserter<'a, T> {
         let (mut changed, result) = loop {
             let mut slice = self.gas_consumer.load_cell(node.clone())?;
             let label = LabelReader::read_label(&mut slice, bit_len)?;
+            T::check_node(&slice, label.remaining_bits(), bit_len)?;
             // the label bits of a fork the key passes through, and the key below it
             let (prefix_len, rest) = if label == key {
                 // replace existing leaf
@@ -1475,6 +1531,7 @@ fn remove_node<T: HashmapType + ?Sized>(
     let removed = loop {
         let mut cursor = gas_consumer.load_cell(node)?;
         let label = LabelReader::read_label(&mut cursor, bit_len)?;
+        T::check_node(&cursor, label.remaining_bits(), bit_len)?;
         match SliceData::common_prefix(&label, &key) {
             // end of label - down by tree
             (_, None, Some(mut remainder)) => {
@@ -1893,7 +1950,7 @@ pub trait HashmapSubtree: HashmapRemover + Clone + Sized {
             fail!("Prefix too long {} more than {}", prefix_len, self.bit_len())
         }
         if let Some(root) = self.data() {
-            let mut cursor = LabelReader::new(gas_consumer.load_cell(root.clone())?);
+            let mut cursor = LabelReader::with_gas_consumer(root, gas_consumer)?;
             let (key, prefix_remainder_opt) =
                 down_by_tree::<Self>(prefix, &mut cursor, self.bit_len(), gas_consumer)?;
             Ok(Some((key, cursor.remainder()?, prefix_remainder_opt)))
@@ -1923,7 +1980,11 @@ where
 {
     let mut key = BuilderData::default();
     loop {
+        let (key_len, node_bit_len) = (key.length_in_bits(), bit_len);
         key = cursor.get_label_raw(&mut bit_len, key)?;
+        let label_len =
+            key.length_in_bits().checked_sub(key_len).ok_or(ExceptionCode::CellUnderflow)?;
+        cursor.check_node::<T>(label_len, node_bit_len)?;
         let label = SliceData::load_cell(key.clone().into_cell()?)?;
         match SliceData::common_prefix(&label, prefix) {
             (_, None, Some(mut rem_prefix)) => {
@@ -1938,9 +1999,11 @@ where
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+/// A reader that failed (a pruned or unreadable cell) stays in the queue and
+/// reports its error when the iteration reaches it.
+#[derive(Debug)]
 pub struct HashmapIterator<T: HashmapType + ?Sized> {
-    pos: Vec<(LabelReader, usize, BuilderData)>,
+    pos: Vec<(Result<LabelReader>, usize, BuilderData)>,
     phantom: PhantomData<T>,
 }
 
@@ -1948,15 +2011,14 @@ impl<T: HashmapType + ?Sized> HashmapIterator<T> {
     pub fn from_hashmap(tree: &T) -> Self {
         let mut pos = vec![];
         if let Some(root) = tree.data() {
-            // must be checked here for Pruned cell
-            let cursor = SliceData::load_cell_ref(root).expect("need to check root");
-            pos.push((LabelReader::new(cursor), tree.bit_len(), BuilderData::default()));
+            pos.push((LabelReader::with_cell(root), tree.bit_len(), BuilderData::default()));
         }
         Self { pos, phantom: PhantomData::<T> }
     }
     // is_leaf and is_fork are not used here
     pub fn next_item(&mut self) -> Result<Option<(BuilderData, SliceData)>> {
-        while let Some((mut cursor, mut bit_len, key)) = self.pos.pop() {
+        while let Some((cursor, mut bit_len, key)) = self.pos.pop() {
+            let mut cursor = cursor?;
             let key = cursor.get_label_raw(&mut bit_len, key)?;
             if bit_len == 0 {
                 return Ok(Some((key, cursor.remainder()?)));
@@ -1964,7 +2026,7 @@ impl<T: HashmapType + ?Sized> HashmapIterator<T> {
             for index in 0..2 {
                 let mut key = key.clone();
                 key.append_bit_bool(index == 0)?;
-                let cursor = cursor.next_reader::<T>(1 - index, &mut 0)?;
+                let cursor = cursor.next_reader::<T>(1 - index, &mut 0);
                 self.pos.push((cursor, bit_len - 1, key));
             }
         }
