@@ -410,7 +410,8 @@ pub trait HashmapType {
 
     fn check_key(bit_len: usize, key: &SliceData) -> bool;
     fn check_key_fail(bit_len: usize, key: &SliceData) -> Result<()> {
-        match !key.is_empty_bitstring() && Self::check_key(bit_len, key) {
+        // an empty key is the only key of a zero-bit dictionary
+        match (bit_len == 0 || !key.is_empty_bitstring()) && Self::check_key(bit_len, key) {
             true => Ok(()),
             false => fail!("Bad key {} for dict", key),
         }
