@@ -405,19 +405,34 @@ fn valwriter_add_ref(
     }
 }
 
+// The reference-valued forms that return only a flag (or nothing) never read
+// the old value, so it need not be a single reference: one traversal, as the
+// reference's plain `set_ref` does.
 fn valwriter_add_ref_without_unref(
     engine: &mut Engine,
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let new_val = engine.cmd.var(3).as_cell()?.clone();
-    match convert_dict_error(dict.get_with_gas(key.clone(), engine))? {
-        Some(val) => Ok(Some(StackItem::Slice(val))),
-        None => {
-            convert_dict_error(dict.setref_with_gas(key, new_val, engine))?;
-            Ok(None)
-        }
-    }
+    let value = engine.cmd.var(3).as_cell()?.clone();
+    Ok(convert_dict_error(dict.addref_with_gas(key, value, engine))?.map(StackItem::Slice))
+}
+
+fn valwriter_replace_ref_without_unref(
+    engine: &mut Engine,
+    dict: &mut HashmapE,
+    key: SliceData,
+) -> Result<Option<StackItem>> {
+    let value = engine.cmd.var(3).as_cell()?.clone();
+    Ok(convert_dict_error(dict.replaceref_with_gas(key, value, engine))?.map(StackItem::Slice))
+}
+
+fn valwriter_to_ref_without_unref(
+    engine: &mut Engine,
+    dict: &mut HashmapE,
+    key: SliceData,
+) -> Result<Option<StackItem>> {
+    let value = engine.cmd.var(3).as_cell()?.clone();
+    Ok(convert_dict_error(dict.setref_with_gas(key, value, engine))?.map(StackItem::Slice))
 }
 
 fn valwriter_add_or_remove_refopt(
@@ -806,7 +821,13 @@ pub(super) fn execute_dictireplacegetref(engine: &mut Engine) -> Status {
 
 // (cell int slice nbits - (slice -1) | (slice 0))
 pub(super) fn execute_dictireplaceref(engine: &mut Engine) -> Status {
-    dict(engine, "DICTIREPLACEREF", keyreader_from_int, RET | SET, valwriter_replace_ref)
+    dict(
+        engine,
+        "DICTIREPLACEREF",
+        keyreader_from_int,
+        RET | SET,
+        valwriter_replace_ref_without_unref,
+    )
 }
 
 // (value int slice nbits - slice)
@@ -836,7 +857,7 @@ pub(super) fn execute_dictisetgetref(engine: &mut Engine) -> Status {
 
 // (cell int slice nbits - slice)
 pub(super) fn execute_dictisetref(engine: &mut Engine) -> Status {
-    dict(engine, "DICTISETREF", keyreader_from_int, SET, valwriter_to_ref)
+    dict(engine, "DICTISETREF", keyreader_from_int, SET, valwriter_to_ref_without_unref)
 }
 
 // (slice nbits - (value key -1) | (0))
@@ -906,7 +927,13 @@ pub(super) fn execute_dictreplacegetref(engine: &mut Engine) -> Status {
 
 // (cell key slice nbits - (slice -1) | (slice 0))
 pub(super) fn execute_dictreplaceref(engine: &mut Engine) -> Status {
-    dict(engine, "DICTREPLACEREF", keyreader_from_slice, RET | SET, valwriter_replace_ref)
+    dict(
+        engine,
+        "DICTREPLACEREF",
+        keyreader_from_slice,
+        RET | SET,
+        valwriter_replace_ref_without_unref,
+    )
 }
 
 // (value key slice nbits - slice)
@@ -936,7 +963,7 @@ pub(super) fn execute_dictsetgetref(engine: &mut Engine) -> Status {
 
 // (cell key slice nbits - slice)
 pub(super) fn execute_dictsetref(engine: &mut Engine) -> Status {
-    dict(engine, "DICTSETREF", keyreader_from_slice, SET, valwriter_to_ref)
+    dict(engine, "DICTSETREF", keyreader_from_slice, SET, valwriter_to_ref_without_unref)
 }
 
 // (value uint slice nbits - (slice -1) | (slice 0))
@@ -1087,7 +1114,13 @@ pub(super) fn execute_dictureplacegetref(engine: &mut Engine) -> Status {
 
 // (cell uint slice nbits - (slice -1) | (slice 0))
 pub(super) fn execute_dictureplaceref(engine: &mut Engine) -> Status {
-    dict(engine, "DICTUREPLACEREF", keyreader_from_uint, RET | SET, valwriter_replace_ref)
+    dict(
+        engine,
+        "DICTUREPLACEREF",
+        keyreader_from_uint,
+        RET | SET,
+        valwriter_replace_ref_without_unref,
+    )
 }
 
 // (value uint slice nbits - slice)
@@ -1117,7 +1150,7 @@ pub(super) fn execute_dictusetgetref(engine: &mut Engine) -> Status {
 
 // (cell uint slice nbits - slice)
 pub(super) fn execute_dictusetref(engine: &mut Engine) -> Status {
-    dict(engine, "DICTUSETREF", keyreader_from_uint, SET, valwriter_to_ref)
+    dict(engine, "DICTUSETREF", keyreader_from_uint, SET, valwriter_to_ref_without_unref)
 }
 
 pub(super) fn execute_dictpushconst(engine: &mut Engine) -> Status {
