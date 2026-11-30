@@ -173,11 +173,14 @@ impl LabelReader {
     pub fn with_cell(cell: &Cell) -> Result<Self> {
         Self::with_gas_consumer(cell, &mut 0)
     }
+    /// Loads the cell, charging the gas consumer for the load first, as the
+    /// reference does: a pruned cell runs out of gas when the load cannot be
+    /// paid for, and is refused only after the load is charged.
     pub fn with_gas_consumer(cell: &Cell, gas_consumer: &mut dyn GasConsumer) -> Result<Self> {
+        let cursor = gas_consumer.load_cell(cell.clone())?;
         if cell.is_pruned() {
             fail!(ExceptionCode::PrunedCellAccess)
         }
-        let cursor = gas_consumer.load_cell(cell.clone())?;
         Ok(Self::new(cursor))
     }
     pub fn next_reader<T: HashmapType + ?Sized>(
