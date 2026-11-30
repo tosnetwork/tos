@@ -239,6 +239,30 @@ impl LabelReader {
             )?)
         }
     }
+    /// Reads a node label as the reference label parser does: a node with
+    /// fewer bits than its label header (an empty cell included), or whose
+    /// label bits are missing, is a cell underflow.
+    pub(crate) fn read_label_checked(cursor: &mut SliceData, mut max: usize) -> Result<SliceData> {
+        let len = if !cursor.get_next_bit()? {
+            let mut len = 0;
+            while cursor.get_next_bit()? {
+                len += 1;
+            }
+            len
+        } else if !cursor.get_next_bit()? {
+            cursor.get_next_size(max)? as usize
+        } else {
+            return SliceData::load_bitstring(Self::get_label_same(
+                cursor,
+                &mut max,
+                BuilderData::default(),
+            )?);
+        };
+        if len > max || cursor.remaining_bits() < len {
+            fail!(ExceptionCode::CellUnderflow)
+        }
+        Ok(cursor.shrink_data(len..))
+    }
     pub fn skip_label(&mut self, max: &mut usize) -> Result<()> {
         if self.already_read {
             fail!("label already read!")

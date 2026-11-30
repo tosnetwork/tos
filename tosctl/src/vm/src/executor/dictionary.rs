@@ -19,7 +19,7 @@ use crate::{
 };
 use chain_block::{
     fail, BuilderData, ExceptionCode, GasConsumer, HashmapE, HashmapSubtree, HashmapType, Mask,
-    PfxHashmapE, Result, SliceData, Status,
+    PfxHashmapE, Result, SliceData, Status, ADD, REPLACE,
 };
 use std::sync::Arc;
 
@@ -207,40 +207,32 @@ fn find(engine: &mut Engine, name: &'static str, how: u8) -> Status {
 // (value key slice nbits - slice -1|0)
 fn pfxdictset(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
+    // Before version 9 the setting forms check for three operands only.
+    let params = if how.bit(DEL) || engine.block_version() < 9 { 3 } else { 4 };
+    if engine.cc.stack.depth() < params {
+        fail!(ExceptionCode::StackUnderflow)
+    }
     let params = if how.bit(DEL) { 3 } else { 4 };
-    fetch_stack(engine, params)?;
+    let depth = engine.cc.stack.depth().min(params);
+    fetch_stack(engine, depth)?;
     let nbits = engine.cmd.var(0).as_integer_value(0..=1023)?;
     let mut dict = PfxHashmapE::with_hashmap(nbits, engine.cmd.var(1).as_dict()?.cloned());
     let key = engine.cmd.var(2).as_slice()?.clone();
     let key_valid = if how.bit(DEL) {
-        // remove
-        convert_dict_error(dict.remove_with_gas(key, engine))?.is_some()
+        convert_dict_error(dict.lookup_delete_with_gas(&key, engine))?
     } else {
-        let value = engine.cmd.var(3).as_slice()?.clone();
-        if how.bit(INV) {
-            // add
-            if !convert_dict_error(dict.is_prefix(key.clone()))?
-                && convert_dict_error(dict.get(key.clone()))?.is_none()
-            {
-                convert_dict_error(dict.set_with_gas(key, &value, engine))?;
-                true
-            } else {
-                convert_dict_error(dict.get_with_gas(key, engine))?;
-                false
-            }
-        } else if how.bit(GET) {
-            // replace
-            convert_dict_error(dict.replace_with_gas(key, &value, engine))?.is_some()
-        } else {
-            // set
-            if !convert_dict_error(dict.is_prefix(key.clone()))? {
-                convert_dict_error(dict.set_with_gas(key, &value, engine))?;
-                true
-            } else {
-                convert_dict_error(dict.get_prefix_leaf_with_gas(key, engine))?;
-                false
-            }
+        if engine.cmd.var_count() < 4 {
+            fail!(ExceptionCode::StackUnderflow)
         }
+        let value = engine.cmd.var(3).as_slice()?.as_builder()?;
+        let mode = if how.bit(INV) {
+            ADD
+        } else if how.bit(GET) {
+            REPLACE
+        } else {
+            ADD | REPLACE
+        };
+        convert_dict_error(dict.set_with_mode_and_gas(&key, &value, mode, engine))?
     };
     engine.cc.stack.push(StackItem::dict(dict.data()));
     engine.cc.stack.push(boolean!(key_valid));
@@ -266,17 +258,24 @@ fn pfxdictget(engine: &mut Engine, name: &'static str, how: u8) -> Status {
         dict = PfxHashmapE::with_hashmap(nbits, engine.cmd.var(1).as_dict()?.cloned());
         key = engine.cmd.var(2).as_slice()?.clone();
     }
-    if let (prefix, Some(value), suffix) =
-        convert_dict_error(dict.get_prefix_leaf_with_gas(key.clone(), engine))?
+    if let Some((value, prefix_len)) =
+        convert_dict_error(dict.lookup_prefix_with_gas(&key, engine))?
     {
-        engine.cc.stack.push(StackItem::Slice(key.shrink_data(prefix.remaining_bits()..)));
+        // the matched prefix (bits only: an empty reference window at the key's
+        // reference position, and bits from where the key starts, even when
+        // empty), the value, then the rest of the key
+        let mut prefix = key.clone();
+        prefix.shrink_data(..prefix_len);
+        prefix.shrink_references(..0);
+        key.move_by(prefix_len)?;
+        engine.cc.stack.push(StackItem::Slice(prefix));
         let cont = if get_cont {
             Some(Arc::new(ContinuationData::with_code(value)))
         } else {
             engine.cc.stack.push(StackItem::Slice(value));
             None
         };
-        engine.cc.stack.push(StackItem::Slice(suffix));
+        engine.cc.stack.push(StackItem::Slice(key));
         if how.bit(RET) {
             engine.cc.stack.push(boolean!(true));
         }
