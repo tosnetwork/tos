@@ -59,7 +59,10 @@ const SWITCH: u8 = 0x80; // SWITCH to found value
 
 const CMD: u8 = 0x01; // Get key from CMD
 
-type KeyReader = fn(&StackItem, usize) -> Result<SliceData>;
+/// Reads a dictionary key. `None` is a finite integer key that does not fit in
+/// the key width: look-ups treat it as absent, modifications as a range check
+/// error (the reference reads integer keys quietly only for look-ups).
+type KeyReader = fn(&StackItem, usize, u8) -> Result<Option<SliceData>>;
 type ValAccessor = fn(&mut Engine, &mut HashmapE, SliceData) -> Result<Option<StackItem>>;
 
 // Legend: ret = 0 if INV or -1
@@ -84,8 +87,8 @@ fn dict(
     fetch_stack(engine, params)?;
     let nbits = engine.cmd.var(0).as_integer_value(0..=1023)?;
     let mut dict = HashmapE::with_hashmap(nbits, engine.cmd.var(1).as_dict()?.cloned());
-    let key = keyreader(engine.cmd.var(2), nbits)?;
-    if !key.is_empty_bitstring() {
+    let key = keyreader(engine.cmd.var(2), nbits, how)?;
+    if let Some(key) = key {
         let val = handler(engine, &mut dict, key)?;
         if how.any(SET | DEL) {
             engine.cc.stack.push(StackItem::dict(dict.data()));
@@ -101,9 +104,12 @@ fn dict(
             engine.cc.stack.push(boolean!(ret));
         }
     } else if how.any(SET | DEL) {
-        fail!(ExceptionCode::RangeCheckError, "key cannot be empty for set or delete")
+        fail!(ExceptionCode::RangeCheckError, "dictionary index out of bounds")
     } else if how.bit(RET) {
         engine.cc.stack.push(boolean!(false));
+    } else if how.bit(GET) {
+        // optional-reference look-up of an absent key
+        engine.cc.stack.push(StackItem::None);
     }
     Ok(())
 }
@@ -298,36 +304,45 @@ fn pfxdictget(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     }
 }
 
-fn keyreader_from_slice(key: &StackItem, nbits: usize) -> Result<SliceData> {
+fn keyreader_from_slice(key: &StackItem, nbits: usize, _how: u8) -> Result<Option<SliceData>> {
     let mut key = key.as_slice()?.clone();
     if key.remaining_bits() < nbits {
         fail!(ExceptionCode::CellUnderflow)
     } else {
         key.shrink_data(..nbits);
         key.shrink_references(..0);
-        Ok(key)
+        Ok(Some(key))
     }
 }
 
-fn keyreader_from_int(key: &StackItem, nbits: usize) -> Result<SliceData> {
+fn keyreader_from_int(key: &StackItem, nbits: usize, how: u8) -> Result<Option<SliceData>> {
+    integer_key(key, nbits, true, how)
+}
+
+fn keyreader_from_uint(key: &StackItem, nbits: usize, how: u8) -> Result<Option<SliceData>> {
+    integer_key(key, nbits, false, how)
+}
+
+/// An integer key as `nbits` key bits, or `None` when it does not fit (a
+/// negative key does not fit an unsigned one). NaN is an integer overflow,
+/// except for the setting forms, which report it as out of range.
+fn integer_key(key: &StackItem, nbits: usize, signed: bool, how: u8) -> Result<Option<SliceData>> {
     let key = key.as_integer()?;
     if key.is_nan() {
+        if how.bit(SET) {
+            return Ok(None);
+        }
         fail!(ExceptionCode::IntegerOverflow);
     }
-    key.as_slice(nbits, true, true)
-}
-
-fn keyreader_from_uint(key: &StackItem, nbits: usize) -> Result<SliceData> {
-    let key = key.as_integer()?;
-    if key.is_nan() || key.is_neg() {
-        fail!(ExceptionCode::IntegerOverflow);
+    if !signed && key.is_neg() {
+        return Ok(None);
     }
-    key.as_slice(nbits, false, true)
+    Ok(key.as_slice(nbits, signed, true).ok())
 }
 
 fn read_key(key: &StackItem, nbits: usize, how: u8) -> Result<(Option<SliceData>, bool)> {
     if how.bit(SLC) {
-        return Ok((Some(keyreader_from_slice(key, nbits)?), false));
+        return Ok((keyreader_from_slice(key, nbits, 0)?, false));
     } else {
         let key = key.as_integer()?;
         if how.bit(SIGN) {
@@ -1336,7 +1351,10 @@ fn subdict(
     let dict = engine.cmd.var(1).as_dict()?.cloned();
     let dict = HashmapE::with_hashmap(nbits, dict);
     let lbits = engine.cmd.var(2).as_integer_value(0..=nbits)?;
-    let key = keyreader(engine.cmd.var(3), lbits)?;
+    // an integer prefix that does not fit is reported like a short slice prefix
+    let Some(key) = keyreader(engine.cmd.var(3), lbits, 0)? else {
+        fail!(ExceptionCode::CellUnderflow, "not enough bits for a dictionary key prefix")
+    };
     // a pruned node is a cell underflow here too, as in the other dictionary operations
     let dict = convert_dict_error(into(&dict, &key, engine))?;
     engine.cc.stack.push(StackItem::dict(dict.data()));
