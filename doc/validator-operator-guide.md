@@ -11,6 +11,11 @@ network you join. Resource sizing, retention flags and memory tuning are in
 [FullNode.md](FullNode.md); the container image is described in
 [docker/README.md](../docker/README.md).
 
+For the coordinated public testnet, start with the
+[tos-ops onboarding and monitoring guide](https://github.com/tosnetwork/tos-ops/blob/main/testnet/OPERATOR.md#start-here).
+It covers host preparation, the coordinator handoffs, and how to check sync
+and election duties.
+
 ## Keys and where they live
 
 A PQ validator has two independent authorities. Keep them apart.
