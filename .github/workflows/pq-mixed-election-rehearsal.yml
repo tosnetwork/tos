@@ -6,6 +6,11 @@ on:
       - .github/workflows/pq-mixed-election-rehearsal.yml
       - test/integration/pq_mixed_election_rehearsal.py
   workflow_dispatch:
+    inputs:
+      legacy_repair:
+        description: Start one validator with the original ML-DSA-44 binary and upgrade it during the rehearsal
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -56,6 +61,19 @@ jobs:
             tos-pq-consensus-key generate-random-id dht-server validator-engine tos-proof-verify
           cargo build --manifest-path tosctl/src/Cargo.toml --locked \
             -p contracts --example pq_pool_stake_order
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: inputs.legacy_repair
+        with:
+          ref: ae2f4f74cfd86293900e36b982a892ad5f9debe4
+          path: legacy-src
+          persist-credentials: false
+      - name: Build the original ML-DSA-44 validator
+        if: inputs.legacy_repair
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/legacy-src"
+          cmake -S legacy-src -B legacy-build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
+            -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
+          cmake --build legacy-build --parallel 4 --target validator-engine
       - name: Rotate each seat on a four-validator loopback chain
         timeout-minutes: 36
         env:
@@ -64,9 +82,15 @@ jobs:
           mkdir -p election-artifacts
           git rev-parse HEAD > election-artifacts/commit.txt
           build/validator-engine/validator-engine -V >> election-artifacts/commit.txt
+          legacy=()
+          if [[ "${{ inputs.legacy_repair }}" == true ]]; then
+            git -C legacy-src rev-parse HEAD >> election-artifacts/commit.txt
+            legacy-build/validator-engine/validator-engine -V >> election-artifacts/commit.txt
+            legacy=(--legacy-build legacy-build)
+          fi
           uv run python test/integration/pq_mixed_election_rehearsal.py \
             --build build --stake-order-tool tosctl/src/target/debug/examples/pq_pool_stake_order \
-            --out election-artifacts/proofs 2>&1 | tee election-artifacts/runtime.log
+            --out election-artifacts/proofs "${legacy[@]}" 2>&1 | tee election-artifacts/runtime.log
       - name: Record validator log tails
         if: always()
         run: |
@@ -86,5 +110,6 @@ jobs:
             election-artifacts/logs/
             election-artifacts/proofs/*.json
             election-artifacts/proofs/*.stderr
+            election-artifacts/proofs/legacy-node.log
             election-artifacts/proofs/*-material/
           retention-days: 14

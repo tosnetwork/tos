@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import shutil
 import subprocess
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -172,8 +173,9 @@ async def current_head(client: ToslibClient):
 
 
 class Rehearsal:
-    def __init__(self, build, order_tool, out):
+    def __init__(self, build, order_tool, out, legacy_build=None):
         self.install = Install(build, ROOT)
+        self.legacy_install = Install(legacy_build, ROOT) if legacy_build is not None else None
         self.verifier = build / "lite-client/proof-verify/tos-proof-verify"
         self.order_tool = order_tool
         self.out = out
@@ -332,8 +334,13 @@ class Rehearsal:
             return None
 
         await eventually(f"election {election} opens", open_election, 360)
+        seats = range(len(self.nodes))
+        if seat == 0 and self.legacy_install is not None:
+            # Obtain the old process's 44 authorization before the first 87 transaction.
+            await self.stake(len(self.nodes) - 1, election, seat + 1)
+            seats = range(len(self.nodes) - 1)
         async with asyncio.TaskGroup() as stakes:
-            for index in range(len(self.nodes)):
+            for index in seats:
                 stakes.create_task(self.stake(index, election, seat + 1))
 
         async def has_expected(index):
@@ -360,6 +367,58 @@ class Rehearsal:
             weights = require_mixed_quorum(decode_validator_set(proven_config(proof, 34)))
             print(f"finalized with both suites required, installed weights {weights}", flush=True)
         return active
+
+    async def repair_legacy_node(
+        self, net: Network, reader: ToslibClient, lite: Path, options: StartOptions
+    ):
+        node = self.nodes[-1]
+        target = await current_head(self.client)
+        canonical = await self.prove(self.client, self.lite, "legacy-cutover", [8, 34, 49], target)
+        samples = []
+        deadline = asyncio.get_running_loop().time() + 25
+        while asyncio.get_running_loop().time() < deadline:
+            try:
+                head = await asyncio.wait_for(current_head(reader), 5)
+            except TimeoutError:
+                samples.append({"timeout_seconds": 5})
+            except ToslibError as error:
+                if not _retryable_startup_lite_error(error):
+                    raise
+                samples.append({"error_code": error.code, "message": str(error)})
+            else:
+                samples.append({"height": head.seqno})
+                assert head.seqno < target.seqno, (
+                    "legacy process reached the cutover target",
+                    samples,
+                )
+            await asyncio.sleep(1)
+        (self.out / "legacy-observations.json").write_text(
+            json.dumps({"target": canonical["target"], "legacy_samples": samples}, indent=2) + "\n"
+        )
+
+        await node.stop()
+        shutil.copyfile(node.log_path, self.out / "legacy-node.log")
+        await node.run(options)
+        repaired = await node.toslib_client()
+        await asyncio.wait_for(net.wait_mc_block(target.seqno + 3), 120)
+
+        async def caught_up():
+            try:
+                head = await current_head(repaired)
+            except ToslibError as error:
+                if not _retryable_startup_lite_error(error):
+                    raise
+                return None
+            return head if head.seqno >= target.seqno + 3 else None
+
+        head = await eventually(
+            "upgraded validator catches up on the same database", caught_up, 120
+        )
+        replay = await self.prove(repaired, lite, "legacy-repaired-cutover", [8, 34, 49], target)
+        for field in ("anchor", "target", "config_params"):
+            assert replay[field] == canonical[field], field
+        await self.prove(repaired, lite, "legacy-repaired-head", [8, 34, 49], head)
+        print("V16_PARTIAL_UPGRADE_FORWARD_REPAIR_OK", flush=True)
 
     async def run(self, base_port):
         blueprints = [WalletV1Blueprint(-1) for _ in range(4)]
@@ -392,7 +451,12 @@ class Rehearsal:
 
             await dht.run(options)
             for node in self.nodes:
-                await node.run(options)
+                if node is self.nodes[-1] and self.legacy_install is not None:
+                    await node.run(
+                        StartOptions(install=self.legacy_install, threads=1, verbosity=3)
+                    )
+                else:
+                    await node.run(options)
             await asyncio.wait_for(net.wait_mc_block(4), 120)
             self._client = await self.nodes[0].toslib_client()
             self.lite.write_text(self.nodes[0].liteserver_config.to_json())
@@ -401,13 +465,36 @@ class Rehearsal:
                     [self.verifier, "anchor", "--zerostate", net.zerostate.masterchain.file]
                 )
             )
-            initial = await self.prove(self.client, self.lite, "initial", [8, 34])
+            initial_block = await current_head(self.client)
+            initial = await self.prove(self.client, self.lite, "initial", [8, 34], initial_block)
             committee = decode_validator_set(proven_config(initial, 34))
             assert committee_members(committee) == {
                 blueprint.address.hash_part.hex(): member
                 for blueprint, member in zip(blueprints, self.members, strict=True)
             }
             assert await read_parameter(self.client, 49) is None
+            legacy = None
+            if self.legacy_install is not None:
+                legacy_node = self.nodes[-1]
+                legacy_reader = await legacy_node.toslib_client()
+                legacy_lite = self.out / "lite-legacy.json"
+                legacy_lite.write_text(legacy_node.liteserver_config.to_json())
+
+                async def legacy_ready():
+                    try:
+                        head = await current_head(legacy_reader)
+                    except ToslibError as error:
+                        if not _retryable_startup_lite_error(error):
+                            raise
+                        return None
+                    return head if head.seqno >= initial_block.seqno else None
+
+                await eventually("legacy validator serves the all-44 chain", legacy_ready, 120)
+                legacy_initial = await self.prove(
+                    legacy_reader, legacy_lite, "legacy-all-44", [8, 34], initial_block
+                )
+                assert legacy_initial["target"] == initial["target"]
+                legacy = (legacy_reader, legacy_lite)
             faucet = net.zerostate.main_wallet(self.client)
             for blueprint in blueprints:
                 wallet = await faucet.deploy(blueprint, CurrencyCollection(tomis=FUNDING))
@@ -422,6 +509,8 @@ class Rehearsal:
             await self.vote(faucet, "admit-both", 49, admission(3), 3)
             for seat in range(4):
                 committee = await self.rotate(net, seat, committee)
+                if seat == 0 and legacy is not None:
+                    await self.repair_legacy_node(net, *legacy, options)
             await self.vote(faucet, "freeze-44", 50, retirement(1, 1), (1, 1, 1))
             await self.vote(faucet, "retire-44", 49, admission(2), 2)
             await self.vote(faucet, "clear-freeze", 50, retirement(2, 0), (2, 0, 0))
@@ -466,13 +555,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--stake-order-tool", type=Path, required=True)
+    parser.add_argument("--legacy-build", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--base-port", type=int, default=29840)
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True)
     asyncio.run(
-        Rehearsal(args.build.resolve(), args.stake_order_tool.resolve(), out).run(args.base_port)
+        Rehearsal(
+            args.build.resolve(), args.stake_order_tool.resolve(), out, args.legacy_build
+        ).run(args.base_port)
     )
 
 
