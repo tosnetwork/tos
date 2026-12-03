@@ -3,8 +3,12 @@
 import asyncio
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
+import pytest
+from pytosiq_core import begin_cell
 from tosapi import toslib_api
+from toslib.client import ToslibClient
 from toslib.toslibjson import ToslibError
 from tostester import network
 from tostester.network import FullNode, _retryable_startup_lite_error
@@ -12,6 +16,26 @@ from tostester.network import FullNode, _retryable_startup_lite_error
 
 def _error(code: int, message: str) -> ToslibError:
     return ToslibError(toslib_api.Error(code=code, message=message))
+
+
+def test_config_read_reports_an_empty_tvm_cell_as_an_absent_parameter():
+    client: Any = object.__new__(ToslibClient)
+    policy = begin_cell().store_uint(0xA203, 16).end_cell()
+    client._toslib_wrapper = SimpleNamespace(
+        execute=AsyncMock(
+            side_effect=[
+                toslib_api.ConfigInfo(config=toslib_api.Tvm_cell(bytes_=b"")).to_dict(),
+                toslib_api.ConfigInfo(config=toslib_api.Tvm_cell(bytes_=policy.to_boc())).to_dict(),
+            ]
+        )
+    )
+
+    async def read():
+        with pytest.raises(RuntimeError, match="^live ConfigParam 49 is absent$"):
+            await client.get_config_param(49)
+        assert (await client.get_config_param(49)).hash == policy.hash
+
+    asyncio.run(read())
 
 
 def test_startup_recognizes_real_no_connection_status_without_widening_other_errors():
