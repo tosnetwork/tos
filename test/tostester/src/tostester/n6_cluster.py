@@ -31,8 +31,9 @@ SUSTAINED_SESSION_LOG_FLUSH_SECONDS = 5.1
 # the underlying error appended verbatim (ToslibClient: Internal("get last block failed ")).
 LITE_LAST_BLOCK_SYNC_FAILED = "INTERNAL: get last block failed "
 LITE_TRANSPORT_FAILURE = "LITE_SERVER_NETWORK"
+LITE_SERVER_TIMEOUT = "LITE_SERVER_UNKNOWN: timeout"
 LITE_LAST_BLOCK_SYNC_TIMEOUT = (
-    LITE_LAST_BLOCK_SYNC_FAILED + "LITE_SERVER_UNKNOWN: timeout(during last block synchronization)"
+    LITE_LAST_BLOCK_SYNC_FAILED + LITE_SERVER_TIMEOUT + ("(during last block synchronization)")
 )
 # A lookup_block is lookupBlockWithProof plus getBlockProof, and toslib may first refresh
 # its last block with one getMasterchainInfo; a height poll is one getMasterchainInfo.
@@ -324,7 +325,7 @@ def _is_lite_transport_error(error: BaseException) -> bool:
     ):
         return False
     message = str(error)
-    return message == LITE_LAST_BLOCK_SYNC_TIMEOUT or message.startswith(
+    return message in (LITE_SERVER_TIMEOUT, LITE_LAST_BLOCK_SYNC_TIMEOUT) or message.startswith(
         (LITE_TRANSPORT_FAILURE, LITE_LAST_BLOCK_SYNC_FAILED + LITE_TRANSPORT_FAILURE)
     )
 

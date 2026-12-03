@@ -90,6 +90,11 @@ jobs:
             if test -d "$directory/network"; then
               du --one-file-system --block-size=1 --max-depth=2 "$directory/network" \
                 > "pq-comparison/$suite-disk-after-run.txt"
+              for log in "$directory"/network/node*/log; do
+                if test -f "$log"; then
+                  tail -n 200 "$log" > "$(dirname "$log")/node-tail.log"
+                fi
+              done
             fi
             python - "$base_port" "$validators" <<'PY'
           import socket
@@ -119,4 +124,5 @@ jobs:
             pq-comparison/*/network/node*/n6-resource.jsonl
             pq-comparison/*/network/node*/n6-trace.jsonl
             pq-comparison/*/network/node*/session-logs
+            pq-comparison/*/network/node*/node-tail.log
           retention-days: 14

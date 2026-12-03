@@ -224,6 +224,27 @@ async def check_sustained_agreement() -> None:
     block_id = await require_agreed_masterchain_block(clients, 7)
     require(",7):" in block_id, "agreed block id does not identify the requested height")
 
+    class ServerTimeoutClient(FakeBlockClient):
+        async def lookup_block(self, *, workchain: int, shard: int, seqno: int):
+            if not self.lookup_calls:
+                self.lookup_calls += 1
+                raise ToslibError(SimpleNamespace(code=500, message="LITE_SERVER_UNKNOWN: timeout"))
+            return await super().lookup_block(workchain=workchain, shard=shard, seqno=seqno)
+
+    timeout_client = ServerTimeoutClient(canonical)
+    retry_counts: dict[str, dict[str, int]] = {}
+    recovered = await require_agreed_masterchain_block(
+        {"flaky-node": timeout_client, "healthy-node": clients["node-a"]},
+        7,
+        transport_retry_counts=retry_counts,
+        transport_retry_budget_seconds=1.0,
+        transport_retry_delay_seconds=0,
+    )
+    require(
+        recovered == block_id and timeout_client.lookup_calls == 2, "server timeout did not retry"
+    )
+    require(retry_counts == {"flaky-node": {"lookup_block": 1}}, "uncounted server timeout")
+
     clients["node-c"] = FakeBlockClient(bytes.fromhex("22" * 32))
     calls_before_disagreement = {name: client.lookup_calls for name, client in clients.items()}
     try:
