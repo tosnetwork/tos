@@ -19,6 +19,12 @@ from tostester.n6_cluster import _is_lite_transport_error
             "INTERNAL: get last block failed LITE_SERVER_NETWORKtimeout for adnl query query",
             True,
         ),
+        (
+            500,
+            "INTERNAL: get last block failed LITE_SERVER_UNKNOWN: timeout(during last block synchronization)",
+            True,
+        ),
+        (500, "INTERNAL: get last block failed LITE_SERVER_UNKNOWN: invalid proof", False),
         (500, "INTERNAL: get last block failed NO_LITE_SERVERS", False),
         (500, "INTERNAL: get last block failed LITE_SERVER_NOTREADY: node not synced", False),
         (500, "INTERNAL: LITE_SERVER_NETWORKtimeout for adnl query query", False),
