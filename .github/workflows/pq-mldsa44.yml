@@ -81,7 +81,7 @@ jobs:
         run: |
           mkdir -p pq-results
           build/crypto/pq/test-pq-block-signature-conformance | tee pq-results/block-signature-conformance.txt
-          grep -Fx 'PQ_BLOCK_SIGNATURE_CONFORMANCE_OK positive_cases=9 negative_cases=132' pq-results/block-signature-conformance.txt
+          grep -Fx 'PQ_BLOCK_SIGNATURE_CONFORMANCE_OK positive_cases=10 negative_cases=132' pq-results/block-signature-conformance.txt
           build/crypto/pq/test-pq-block-signature-vectors | tee pq-results/block-signature-vectors.txt
           grep -Fx 'PQ_BLOCK_SIGNATURE_VECTORS_OK rows=23' pq-results/block-signature-vectors.txt
       - name: Prepare pinned public vectors
