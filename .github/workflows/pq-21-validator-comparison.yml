@@ -1,0 +1,119 @@
+name: PQ 21-validator comparison
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/pq-21-validator-comparison.yml
+      - scripts/pq-n6-cluster.py
+      - test/tostester/src/tostester/n6_cluster.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: pq-21-validator-comparison-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  paired-loopback-comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    container:
+      image: ghcr.io/${{ github.repository }}-builder:ubuntu-24.04
+      credentials:
+        username: ${{ github.repository_owner }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      TOS_AUTH_NETWORK_TAG: '8a19d71eb8b83ba92578a7d8f99d1b292f7c49663ad423dd53dcf8410e4347d6'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14'
+      - name: Prepare the local cluster harness
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          uv sync --frozen --no-dev
+          uv run test/tostester/generate_tl.py
+      - name: Restore native compiler cache
+        uses: ./.github/actions/native-cache
+        with:
+          profile: pq-mixed-election-release
+      - name: Build one native validator for both runs
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
+            -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 4 --target create-state toslibjson \
+            tos-pq-consensus-key generate-random-id dht-server validator-engine
+      - name: Measure both suites on the same runner
+        timeout-minutes: 32
+        run: |
+          mkdir -p pq-comparison
+          {
+            git rev-parse HEAD
+            build/validator-engine/validator-engine -V
+            uname -smr
+            lscpu
+            free -b
+            for limit in /sys/fs/cgroup/{cpu.max,memory.max,cpu/cpu.cfs_quota_us,cpu/cpu.cfs_period_us,memory/memory.limit_in_bytes}; do
+              if test -r "$limit"; then
+                printf '%s: ' "$limit"
+                cat "$limit"
+              fi
+            done
+          } > pq-comparison/host.txt
+
+          base_port=29400
+          validators=21
+          status=0
+          for suite in mldsa44 mldsa87; do
+            directory="$GITHUB_WORKSPACE/pq-comparison/$suite"
+            if ! timeout --signal=INT --kill-after=30s 14m uv run python scripts/pq-n6-cluster.py \
+              --build-dir build --artifact-dir "$directory" --base-port "$base_port" \
+              --validators "$validators" --consensus-algorithm "$suite" \
+              --scenario sustained-consensus --sustain-seconds 120 \
+              > "pq-comparison/$suite-run.log" 2>&1; then
+              status=1
+            fi
+            tail -n 200 "pq-comparison/$suite-run.log" > "pq-comparison/$suite-tail.log"
+            if test -d "$directory/network"; then
+              du --one-file-system --block-size=1 --max-depth=2 "$directory/network" \
+                > "pq-comparison/$suite-disk-after-run.txt"
+            fi
+            python - "$base_port" "$validators" <<'PY'
+          import socket
+          import sys
+
+          base, validators = map(int, sys.argv[1:])
+          # One DHT port and three for each validator and the verifier.
+          for port in range(base + 1, base + 2 + 3 * (validators + 1)):
+              for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                  with socket.socket(socket.AF_INET, kind) as probe:
+                      if kind == socket.SOCK_STREAM:
+                          probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                      probe.bind(("127.0.0.1", port))
+          PY
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pq-21-validator-comparison-${{ github.run_id }}
+          path: |
+            pq-comparison/host.txt
+            pq-comparison/*-tail.log
+            pq-comparison/*-disk-after-run.txt
+            pq-comparison/*/manifest.json
+            pq-comparison/*/result.json
+            pq-comparison/*/network/node*/n6-resource.jsonl
+            pq-comparison/*/network/node*/n6-trace.jsonl
+          retention-days: 14
