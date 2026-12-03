@@ -380,7 +380,7 @@ def main(out, *, include_mldsa87=False):
 
     # Dispatcher.
     add("unknown-suite-0", "E5", "int:0", msg, CTX_ML, msig, mpk)
-    add("unknown-suite-5", "E5", "int:5", msg, CTX_ML, msig, mpk)
+    add("unknown-suite-6", "E5", "int:6", msg, CTX_ML, msig, mpk)
     add("suite-256", "E5", "int:256", msg, CTX_ML, msig, mpk)
     add("suite-negative", "E5", "int:-1", msg, CTX_ML, msig, mpk)
     add("suite-is-a-cell", "E7", Cell().boc().hex(), msg, CTX_ML, msig, mpk)
@@ -539,10 +539,18 @@ def main(out, *, include_mldsa87=False):
     add_program("child-ends-normally-data-version-10", "R0", ends_normally, version=10)
 
     if include_mldsa87:
-        add("unknown-suite-6", "E5", "int:6", msg, CTX_ML, msig, mpk, version=17)
         mldsa87_key = bytes(2592)
         mldsa87_signature = bytes(4627)
-        add("mldsa87-before-v17", "E5", "int:5", msg, CTX_ML, mldsa87_signature, mldsa87_key)
+        add(
+            "mldsa87-before-v16",
+            "E6",
+            "int:5",
+            msg,
+            CTX_ML,
+            mldsa87_signature,
+            mldsa87_key,
+            version=15,
+        )
         add(
             "mldsa87-base-out-of-gas",
             "E-14",
@@ -552,7 +560,7 @@ def main(out, *, include_mldsa87=False):
             mldsa87_signature,
             mldsa87_key,
             budget=24_999,
-            version=17,
+            version=16,
         )
         add(
             "mldsa87-truncated-signature",
@@ -562,7 +570,7 @@ def main(out, *, include_mldsa87=False):
             CTX_ML,
             mldsa87_signature[:-1],
             mldsa87_key,
-            version=17,
+            version=16,
         )
         add(
             "mldsa87-invalid-signature",
@@ -572,7 +580,7 @@ def main(out, *, include_mldsa87=False):
             CTX_ML,
             mldsa87_signature,
             mldsa87_key,
-            version=17,
+            version=16,
         )
 
     Path(out).write_text("\n".join("\t".join(r) for r in rows) + "\n")

@@ -61,7 +61,7 @@ int pq::validator_key_id(int algorithm_id, cell stored) {
 
 const int pq::policy_parameter = 49;
 const int pq::policy_default = 1;
-const int pq::policy_min_version = 17;
+const int pq::policy_min_version = 16;
 
 int pq::read_policy(cell policy) {
   if (cell_null?(policy)) {

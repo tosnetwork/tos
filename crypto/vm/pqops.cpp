@@ -150,9 +150,6 @@ int exec_pq_suite(VmState* st) {
       return 0;
     }
     case pq_suite_mldsa87: {
-      if (st->get_global_version() < pq_mldsa87_min_version) {
-        throw VmError{Excno::range_chk, "PQ suite not active at this version"};
-      }
       st->consume_gas_chk(pq_mldsa87_base_gas);
       const auto public_key = read_pq_bytes(st, public_key_cell, tos::pq::mldsa87_public_key_bytes);
       const auto signature = read_pq_bytes(st, signature_cell, tos::pq::mldsa87_signature_bytes);

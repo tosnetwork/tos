@@ -35,7 +35,7 @@ int main() {
   std::cout << tos::SUPPORTED_VERSION << ' ' << vm::pq_mldsa44_min_version << ' '
             << vm::poseidon2_min_version << ' ' << vm::poseidon2_path7_min_version << ' '
             << vm::pq_falcon512_min_version << ' ' << vm::pq_suite_min_version << ' '
-            << vm::pq_lms_fee_hash_min_version << ' ' << vm::pq_mldsa87_min_version;
+            << vm::pq_lms_fee_hash_min_version;
 }
 """
 
@@ -48,7 +48,6 @@ GATES = {
     "PQCHECKSIG_FALCON512_PADDED": 16,
     "PQCHECKSIG_SUITE": 16,
     "LMSCHECKFEEHASH": 16,
-    "PQCHECKSIG_SUITE/ML-DSA-87": 17,
 }
 
 

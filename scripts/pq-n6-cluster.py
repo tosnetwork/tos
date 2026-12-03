@@ -22,7 +22,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--consensus-algorithm",
         choices=("mldsa44", "mldsa87"),
-        help="run an isolated version-17 comparison with one admitted suite",
+        help="run an isolated version-16 comparison with one admitted suite",
     )
     parser.add_argument("--base-port", type=int, default=29400)
     parser.add_argument(

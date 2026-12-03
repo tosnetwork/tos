@@ -242,7 +242,7 @@ void vm_boundaries(const Vector& good, std::ostream& out) {
 
 void check_mldsa87_vm() {
   using namespace tos::pq;
-  const int version = vm::pq_mldsa87_min_version;
+  const int version = 16;
   const auto store = ValidatorPQKeyStore::from_seed(std::string(32, 'u'), PQAlgorithmId::mldsa87);
   require(store.has_value(), "ML-DSA-87 test key generation failed");
   auto signature = store->sign_consensus("version boundary");
@@ -261,7 +261,7 @@ void check_mldsa87_vm() {
   const auto valid = verify_suite(fixture, version, 1000000);
   check_execution(fixture, valid);
   require(valid.gas >= vm::pq_mldsa87_base_gas, "ML-DSA-87 verification tariff was not charged");
-  require(verify_suite(fixture, version - 1, 1000000).exit == 5, "ML-DSA-87 accepted before version 17");
+  require(verify_suite(fixture, version - 1, 1000000).exit == 6, "ML-DSA-87 accepted before version 16");
   require(verify_suite(fixture, version, vm::pq_mldsa87_base_gas - 1).exit == -14,
           "ML-DSA-87 returned a result without sufficient gas");
 

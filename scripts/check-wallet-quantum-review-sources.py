@@ -15,19 +15,19 @@ bundle = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bundle)
 
 
-# This bundle is evidence for version 16. Version 17 adds one version-gated
-# ML-DSA-87 case to the shared opcode dispatcher. Pin that additive revision
-# separately so the reviewed wallet bundle keeps its original byte identities.
+# The reviewed wallet bundle predates ML-DSA-87. Its dispatcher gains one suite
+# and its unknown-suite test uses ID 6. Pin the updated sources separately so
+# the reviewed wallet bundle keeps its original byte identities.
 # These pairs are exact identities, not a rule that accepts later edits.
-COMPATIBLE_VM_EXTENSIONS = {
+COMPATIBLE_SOURCE_UPDATES = {
     "repository/tosctl/src/vm/src/executor/pq.rs": (
         {
             "bytes": 16471,
             "sha256": "c1a6a2ba318fc9ed106f0c0f208ce1c64b8eb02c060a8a2f25e17a47982bf6ab",
         },
         {
-            "bytes": 18655,
-            "sha256": "958bcc59f5e46f00da5b8362ead11b8183a72ac6aa1e6fd0ec4e7126c5476c5a",
+            "bytes": 18448,
+            "sha256": "ca002680d8e83c9336132e8543d9e982c2d3e3e1fa4b76f3f50514cd0fa0627d",
         },
     ),
     "repository/crypto/vm/pqops.cpp": (
@@ -36,8 +36,8 @@ COMPATIBLE_VM_EXTENSIONS = {
             "sha256": "de67838ae0d8f588227edb12a256a6652d70f6b82f1191aa0b91471f34894ef5",
         },
         {
-            "bytes": 12489,
-            "sha256": "8bb0837ee12635eda550252310404c12d997c584c7c86ccc4d2161e66941019c",
+            "bytes": 12338,
+            "sha256": "754996706f5765dd5e72da739bb6029b22563e7e509853a679d357328d8e0d9d",
         },
     ),
     "repository/crypto/vm/pqops.h": (
@@ -46,8 +46,28 @@ COMPATIBLE_VM_EXTENSIONS = {
             "sha256": "bcf3fbe94c6c621d8dea86fd2eca84c42d3ccb932c37498d696f844e776e864e",
         },
         {
-            "bytes": 3587,
-            "sha256": "357cb3c62cc5a133869711111cf4e0a1b817cfb33f4fd70446bc959711a50f12",
+            "bytes": 3523,
+            "sha256": "c0a4de3fb373c11f74974062e1ad59c5a3080ab1d908d97c608b1906add42a2b",
+        },
+    ),
+    "repository/test/rescue-fee-gate/suite-scenarios.tsv": (
+        {
+            "bytes": 1191533,
+            "sha256": "02e373d72b4ccf0418821dc861adeebf19558a14670f20ac1e81f0cb1b1296f5",
+        },
+        {
+            "bytes": 1191533,
+            "sha256": "861dc4b3d24efdd2966839d0e271720af5950e898fbfed5ad13245307a563136",
+        },
+    ),
+    "repository/test/rescue-fee-gate/suite-expected.tsv": (
+        {
+            "bytes": 5234,
+            "sha256": "c4fbcf35d5b5171160098f8805845141fef9c2f4770e6d3536d3439a439bb33a",
+        },
+        {
+            "bytes": 5234,
+            "sha256": "29de09da7fb1281f93579038360c263a9fad41e8e61d0c8add63e9a756f3ba6c",
         },
     ),
 }
@@ -70,7 +90,7 @@ def verify(manifest, inputs):
         current = bundle.digest(raw)
         if recorded[name] == current:
             continue
-        if COMPATIBLE_VM_EXTENSIONS.get(name) == (recorded[name], current):
+        if COMPATIBLE_SOURCE_UPDATES.get(name) == (recorded[name], current):
             continue
         raise ValueError("candidate bundle source digest differs: " + name)
 
@@ -105,15 +125,15 @@ def self_test(manifest, inputs):
     changed = dict(inputs)
     changed["repository/new-builder-input.rs"] = b"new input"
     refused("new-unrecorded-input", manifest, changed, "source set differs")
-    for index, (name, (reviewed, extension)) in enumerate(COMPATIBLE_VM_EXTENSIONS.items()):
+    for index, (name, (reviewed, extension)) in enumerate(COMPATIBLE_SOURCE_UPDATES.items()):
         if bundle.digest(inputs[name]) != extension:
             continue
         changed = dict(inputs)
-        changed[name] += b"\n// changed VM after the version-17 extension\n"
-        refused(f"changed-vm-extension-{index}", manifest, changed, name)
+        changed[name] += b"\n// changed source after adding suite 5\n"
+        refused(f"changed-suite-extension-{index}", manifest, changed, name)
         changed = copy.deepcopy(manifest)
         changed["files"][name] = {**reviewed, "sha256": "0" * 64}
-        refused(f"changed-reviewed-vm-{index}", changed, inputs, name)
+        refused(f"changed-reviewed-suite-source-{index}", changed, inputs, name)
     verify(manifest, inputs)
     return controls
 

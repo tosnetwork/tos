@@ -90,7 +90,7 @@ class NetworkConfig:
     split_merge_timings: tuple[int, int, int, int] = (20, 20, 10, 1000)
     persistent_state_split_depth: int = 0
     global_version: int = 16
-    # Optional ConfigParam 49 for disposable version-17 consensus rehearsals.
+    # Optional ConfigParam 49 for disposable version-16 consensus rehearsals.
     pq_consensus_suites: int | None = None
     # Mandatory public namespace for every version-16 Genesis. No implicit tag;
     # the test harness also accepts an explicitly supplied environment value.
@@ -749,8 +749,8 @@ def create_zerostate(
     suites = config.pq_consensus_suites
     pq_consensus_policy_param = ""
     if suites is not None:
-        if config.global_version < 17:
-            raise ValueError("Genesis consensus suite policy requires global version 17")
+        if config.global_version < 16:
+            raise ValueError("Genesis consensus suite policy requires global version 16")
         if type(suites) is not int or suites not in (1, 2, 3):
             raise ValueError("Genesis consensus suite mask must be 1, 2 or 3")
         if validator_keys:

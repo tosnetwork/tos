@@ -359,10 +359,10 @@ parameters).
 
 Use a disposable chain with its own genesis anchor, ports, database directories,
 and funded staking accounts. Keep a verifier anchored to that genesis and retain
-the last proof from the all-44 set. The v17 release must be running on the entire
-committee and the matching Config and Elector contracts must be installed before
-governance activates global version 17. Verify CP8, the active set and the
-installed contract code at a finalized masterchain block.
+the last proof from the all-44 set. Deploy the release that implements suite 5
+to every validator and install the matching Config and Elector contracts before
+proposing ConfigParam 49. Keep global version 16 in CP8. Verify the version,
+active set and installed contract code at a finalized masterchain block.
 
 Create the proposal values with Fift. These sequence numbers assume CP50 has
 never been used. If it already exists, read it first and use strictly increasing

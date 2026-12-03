@@ -1940,7 +1940,7 @@ static td::Result<unsigned> pq_consensus_policy_mask(vm::Dictionary& dict) {
   block::gen::GlobalVersion::Record version;
   auto version_cell = dict.lookup_ref(td::BitArray<32>{8});
   if (!tlb::unpack_cell(std::move(policy), policy_record) || policy_record.suites < 1 || policy_record.suites > 3 ||
-      version_cell.is_null() || !tlb::unpack_cell(std::move(version_cell), version) || version.version < 17) {
+      version_cell.is_null() || !tlb::unpack_cell(std::move(version_cell), version) || version.version < 16) {
     return td::Status::Error("invalid consensus signature policy (ConfigParam 49)");
   }
   return static_cast<unsigned>(policy_record.suites);

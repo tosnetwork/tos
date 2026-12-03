@@ -25,9 +25,9 @@ in existing genesis configurations. Bit 0 admits ML-DSA-44 and bit 1 admits
 ML-DSA-87. The valid masks are 1, 2 and 3.
 
 Validators install or change the value through a configuration-contract vote.
-Version 17 is required before a policy can be installed. Validator
-membership and stake admission follow this parameter. The VM version by
-itself does not enable ML-DSA-87 for elections. A policy must cover the
+The policy is available from global version 16. Validator membership and stake
+admission follow this parameter. On a version-16 chain, admitting ML-DSA-87
+changes ConfigParam 49 while the version in ConfigParam 8 stays at 16. A policy must cover the
 currently installed and next validator sets, including temporary sets.
 Governance can add a suite directly. Removal requires the committed Elector
 acknowledgement described under ConfigParam 50.
@@ -119,13 +119,12 @@ The only parameter that decides what a network executes is `version` here.
 
 ### VM version gates
 
-The compiled [SUPPORTED_VERSION](../common/global-version.h) is now **17**. It
-does not activate that version on a network. The configured value gates these
-instructions:
+The compiled [SUPPORTED_VERSION](../common/global-version.h) is **16**. The
+network's configured value gates these instructions.
 
 | Minimum version | Instruction | Reference |
 |---|---|---|
-| 17 | `PQCHECKSIG_SUITE` with suite 5 (ML-DSA-87) | [GlobalVersions.md](GlobalVersions.md#version-17) |
+| 16 | `PQCHECKSIG_SUITE` with suite 5 (ML-DSA-87) | [GlobalVersions.md](GlobalVersions.md#ml-dsa-87-validator-signatures) |
 | 16 | `PQCHECKSIG_MLDSA44` | [tvm-mldsa44.md](tvm-mldsa44.md) |
 | 16 | `PQCHECKSIG_FALCON512_PADDED` | [wallet-falcon-fndsa.md](wallet-falcon-fndsa.md) |
 | 16 | `POSEIDON2_PERM8`, `POSEIDON2_HASH7` | [GlobalVersions.md](GlobalVersions.md) |

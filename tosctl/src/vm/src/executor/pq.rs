@@ -205,7 +205,6 @@ const SUITE_FALCON512: i32 = 2;
 const SUITE_SLHDSA128S: i32 = 3;
 const SUITE_LMS_FEE: i32 = 4;
 const SUITE_MLDSA87: i32 = 5;
-const MLDSA87_MIN_VERSION: u32 = 17;
 const MLDSA87_BASE_GAS: i64 = 25_000;
 const MLDSA87_MESSAGE_BYTE_GAS: i64 = 1;
 const MLDSA87_PUBLIC_KEY_BYTES: usize = 2592;
@@ -277,9 +276,6 @@ pub(super) fn execute_pq_suite(engine: &mut Engine) -> Status {
             }
         }
         SUITE_MLDSA87 => {
-            if engine.block_version() < MLDSA87_MIN_VERSION {
-                fail!(ExceptionCode::RangeCheckError, "PQ suite not active at this version");
-            }
             engine.try_use_gas(MLDSA87_BASE_GAS)?;
             let key = read_bytes(engine, key, MLDSA87_PUBLIC_KEY_BYTES)?;
             let signature = read_bytes(engine, signature, MLDSA87_SIGNATURE_BYTES)?;

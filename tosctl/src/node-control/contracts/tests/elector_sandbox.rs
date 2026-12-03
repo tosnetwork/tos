@@ -2052,14 +2052,9 @@ fn retirement_cell(sequence: u64, mask: u8, acknowledged: bool) -> chain_block::
 
 #[test]
 fn consensus_suite_votes_and_elector_retirement_acknowledgement() {
-    use chain_block::IBitstring;
     let (mut chain, validators, pending_election) = elect_install_and_rotate();
     require_one_winning_round(&mut chain);
-    let mut version = chain_block::BuilderData::new();
-    version.append_u8(0xc4).expect("version tag");
-    version.append_u32(17).expect("version with consensus suite policy");
-    version.append_u64(0x1ee).expect("genesis capabilities");
-    set_contract_parameter(&mut chain, 8, version.into_cell().expect("configuration version"));
+    assert_eq!(chain.blockchain.config_params().global_version(), 16);
 
     for (query, mask) in [(4900, 0), (4910, 5)] {
         assert_eq!(
@@ -2107,8 +2102,6 @@ fn consensus_suite_votes_and_elector_retirement_acknowledgement() {
 
 #[test]
 fn consensus_suite_governance_rotates_the_same_seats_and_retires_44() {
-    use chain_block::IBitstring;
-
     fn elect_successors(
         chain: &mut Chain,
         seats: &[tos_sandbox::Treasury],
@@ -2159,16 +2152,8 @@ fn consensus_suite_governance_rotates_the_same_seats_and_retires_44() {
 
     let (mut chain, old, _, seats) = elect_install_and_rotate_with_seats(70_000 * TOS);
     require_one_winning_round(&mut chain);
-    let mut version = chain_block::BuilderData::new();
-    version.append_u8(0xc4).expect("version tag");
-    version.append_u32(17).expect("suite policy version");
-    version.append_u64(0x1ee).expect("genesis capabilities");
-    let version = version.into_cell().expect("configuration version");
-    assert_eq!(
-        govern_install(&mut chain, &old, 8, version.clone(), 4800),
-        Governed { decided: true, installed: true }
-    );
-    assert_eq!(raw_parameter(&chain, 8), Some(version));
+    assert_eq!(chain.blockchain.config_params().global_version(), 16);
+    let genesis_version = raw_parameter(&chain, 8).expect("version with consensus suite policy");
     assert_eq!(
         govern_install(&mut chain, &old, 49, consensus_policy_cell(3), 4810),
         Governed { decided: true, installed: true }
@@ -2190,6 +2175,7 @@ fn consensus_suite_governance_rotates_the_same_seats_and_retires_44() {
             );
         }
     }
+    assert_eq!(raw_parameter(&chain, 8), Some(genesis_version));
     let election =
         chain.blockchain.config_params().validator_set().expect("all-87 set").utime_since();
     assert_complaint_is_carried(&mut chain, &current_keys, election);
