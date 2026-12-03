@@ -199,7 +199,11 @@ class Network:
             )
 
             local_config_file = self._directory / "config.json"
-            _write_model(local_config_file, local_config)
+            extra = local_config.extraconfig
+            # A PQ validator persists custody changes here through its control API.
+            # Use the bootstrap configuration only when the database has no config.
+            if extra is None or extra.pq_consensus is None or not local_config_file.exists():
+                _write_model(local_config_file, local_config)
 
             l.info(f"Running {self.name} and saving its raw log to {self.log_path}")
 
