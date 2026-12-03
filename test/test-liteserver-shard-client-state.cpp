@@ -1,13 +1,18 @@
 // Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
 #include <filesystem>
 
+#include "adnl/adnl-ext-limits.h"
 #include "auto/tl/lite_api.hpp"
+#include "crypto/block/signature-set.h"
+#include "crypto/pq/pq-consensus.h"
 #include "quic/quic-sender.h"
 #include "td/actor/TestScheduler.h"
 #include "td/utils/filesystem.h"
 #include "td/utils/tests.h"
 #include "tl-utils/lite-utils.hpp"
+#include "tl-utils/tl-utils.hpp"
 #include "tos/lite-tl.hpp"
+#include "tos/tos-tl.hpp"
 #include "validator/fabric.h"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
 #include "validator/impl/ext-message-pool.hpp"
@@ -80,6 +85,58 @@ td::Result<tl_object_ptr<lite_api::liteServer_masterchainInfoExt>> parse_ext(td:
 }
 
 }  // namespace
+
+TEST(LiteServerProofPage, FourHundredSignerLinksFitTheExternalAnswer) {
+  const auto from = masterchain_id(0, 0x11);
+  const auto target = masterchain_id(16, 0x21);
+  std::vector<block::PQBlockSignature> signatures;
+  for (td::uint32 i = 1; i <= pq::PQConsensusLimits{}.max_certificate_signers; ++i) {
+    auto validator_id = td::Bits256::zero();
+    validator_id.bits().store_uint(i, 32);
+    signatures.push_back({ValidatorId{validator_id}, pq::PQAlgorithmId::mldsa87,
+                          td::BufferSlice(std::string(pq::mldsa87_signature_bytes, 's'))});
+  }
+  auto candidate = create_tl_object<tos_api::consensus_candidateHashDataEmpty>(
+      create_tl_block_id(target), create_tl_object<tos_api::consensus_candidateId>(1, target.root_hash));
+  const auto set = block::BlockSignatureSet::create_simplex_pq_final(std::move(signatures), 1, 1, target.root_hash, 2,
+                                                                     std::move(candidate))
+                       .move_as_ok();
+  const auto proof = vm::CellBuilder{}.store_long(1, 1).finalize();
+  auto page_from = [&](BlockIdExt start) {
+    block::BlockProofChain chain(start, target);
+    for (auto height = start.seqno() + 1; height <= target.seqno(); ++height) {
+      const auto end = masterchain_id(height, static_cast<unsigned char>(0x11 + height));
+      auto& link = chain.new_link(start, end, true);
+      link.proof = proof;
+      link.dest_proof = proof;
+      link.sig_set = set;
+      start = end;
+    }
+    return serialize_lite_block_proof_page(chain);
+  };
+  auto wire = page_from(from);
+  ASSERT_TRUE(wire.is_ok());
+  auto answer = create_serialize_tl_object<tos_api::adnl_message_answer>(td::Bits256::zero(), wire.ok().clone());
+  ASSERT_TRUE(adnl::check_adnl_ext_payload_size(answer.size()).is_ok());
+  auto first = fetch_tl_object<lite_api::liteServer_partialBlockProof>(wire.move_as_ok(), true).move_as_ok();
+  ASSERT_TRUE(!first->complete_);
+  ASSERT_EQ(first->steps_.size(), 8u);
+  ASSERT_TRUE(create_block_id(first->from_) == from);
+  const auto continuation = create_block_id(first->to_);
+  ASSERT_TRUE(continuation == masterchain_id(8, 0x19));
+  const auto& link = static_cast<const lite_api::liteServer_blockLinkForward&>(*first->steps_.back());
+  ASSERT_TRUE(create_block_id(link.to_) == continuation);
+
+  wire = page_from(continuation);
+  ASSERT_TRUE(wire.is_ok());
+  answer = create_serialize_tl_object<tos_api::adnl_message_answer>(td::Bits256::zero(), wire.ok().clone());
+  ASSERT_TRUE(adnl::check_adnl_ext_payload_size(answer.size()).is_ok());
+  auto second = fetch_tl_object<lite_api::liteServer_partialBlockProof>(wire.move_as_ok(), true).move_as_ok();
+  ASSERT_TRUE(second->complete_);
+  ASSERT_EQ(second->steps_.size(), 8u);
+  ASSERT_TRUE(create_block_id(second->from_) == continuation);
+  ASSERT_TRUE(create_block_id(second->to_) == target);
+}
 
 TEST(LiteServerShardClientState, ModeOneAnswersFromTheShardClientState) {
   auto file =

@@ -190,7 +190,7 @@ static_assert(pending_finality_max_validator_senders <=
 // holds one complete maximum-size committee; it does not promise independent
 // reservations across a validator-set rotation. These are hard upper bounds
 // rather than preallocations; together they cap retained unverified evidence at
-// 409452160 bytes (about 390.48 MiB).
+// 416 maximum-size carriers.
 inline constexpr std::size_t pending_finality_public_budget_bytes =
     pending_finality_public_candidate_slots * pending_finality_sender_per_block_budget_bytes;
 inline constexpr std::size_t pending_finality_validator_reserved_budget_bytes =

@@ -19,6 +19,7 @@
 */
 #include <ctime>
 
+#include "adnl/adnl-ext-limits.h"
 #include "adnl/utils.hpp"
 #include "auto/tl/lite_api.h"
 #include "auto/tl/lite_api.hpp"
@@ -35,6 +36,7 @@
 #include "td/utils/common.h"
 #include "td/utils/crypto.h"
 #include "td/utils/overloaded.h"
+#include "td/utils/tl_storers.h"
 #include "tl-utils/lite-utils.hpp"
 #include "tl/tlblib.hpp"
 #include "tos/lite-tl.hpp"
@@ -3084,6 +3086,68 @@ bool LiteQuery::construct_proof_link_back_cont(tos::BlockIdExt cur, tos::BlockId
   }
 }
 
+td::Result<td::BufferSlice> serialize_lite_block_proof_page(const block::BlockProofChain& chain) {
+  // Boxed TL replies are word-aligned. Encoding one as a TL bytes field
+  // adds one word of length and padding, even for an empty field.
+  constexpr std::size_t boxed_prefix = sizeof(td::int32);
+  constexpr auto packet_payload_limit = adnl::adnl_ext_max_packet_bytes - adnl::adnl_ext_packet_framing_bytes;
+  const auto answer_overhead = boxed_prefix + td::tl_calc_length(tos_api::adnl_message_answer{Bits256::zero(), {}});
+  auto page = create_tl_object<lite_api::liteServer_partialBlockProof>(
+      false, create_tl_lite_block_id(chain.from), create_tl_lite_block_id(chain.from),
+      std::vector<tl_object_ptr<lite_api::liteServer_BlockLink>>{});
+  auto payload_size = answer_overhead + boxed_prefix + td::tl_calc_length(*page);
+  auto reached = chain.from;
+  for (const auto& link : chain.links) {
+    td::BufferSlice dest_proof_boc;
+    if (link.to.seqno()) {
+      auto res = vm::std_boc_serialize(link.dest_proof);
+      if (res.is_error()) {
+        return td::Status::Error("error while serializing destination block Merkle proof in block proof link from "s +
+                                 link.from.to_str() + " to " + link.to.to_str() + " : " +
+                                 res.move_as_error().to_string());
+      }
+      dest_proof_boc = res.move_as_ok();
+    }
+    auto src_proof_boc = vm::std_boc_serialize(link.proof);
+    if (src_proof_boc.is_error()) {
+      return td::Status::Error("error while serializing source block Merkle proof in block proof link from "s +
+                               link.from.to_str() + " to " + link.to.to_str() + " : " +
+                               src_proof_boc.move_as_error().to_string());
+    }
+    tl_object_ptr<lite_api::liteServer_BlockLink> step;
+    if (link.is_fwd) {
+      // serialize forward link
+      step = create_tl_object<lite_api::liteServer_blockLinkForward>(
+          link.is_key, tos::create_tl_lite_block_id(link.from), tos::create_tl_lite_block_id(link.to),
+          std::move(dest_proof_boc), src_proof_boc.move_as_ok(), link.sig_set->tl_lite());
+    } else {
+      // serialize backward link
+      auto state_proof_boc = vm::std_boc_serialize(link.state_proof);
+      if (state_proof_boc.is_error()) {
+        return td::Status::Error("error while serializing source state Merkle proof in block proof link from "s +
+                                 link.from.to_str() + " to " + link.to.to_str() + " : " +
+                                 state_proof_boc.move_as_error().to_string());
+      }
+      step = create_tl_object<lite_api::liteServer_blockLinkBack>(
+          link.is_key, tos::create_tl_lite_block_id(link.from), tos::create_tl_lite_block_id(link.to),
+          std::move(dest_proof_boc), src_proof_boc.move_as_ok(), state_proof_boc.move_as_ok());
+    }
+    const auto step_size = boxed_prefix + td::tl_calc_length(*step);
+    if (step_size > packet_payload_limit - payload_size) {
+      if (page->steps_.empty()) {
+        return td::Status::Error("a single block proof link exceeds the external answer size limit");
+      }
+      break;
+    }
+    payload_size += step_size;
+    reached = link.to;
+    page->steps_.push_back(std::move(step));
+  }
+  page->complete_ = reached == chain.to;
+  page->to_ = create_tl_lite_block_id(reached);
+  return serialize_tl_object(page, true);
+}
+
 bool LiteQuery::finish_proof_chain(tos::BlockIdExt id) {
   CHECK(chain_);
   LOG(DEBUG) << "finish constructing block proof chain from " << chain_->from.to_str() << " to " << chain_->to.to_str()
@@ -3099,49 +3163,12 @@ bool LiteQuery::finish_proof_chain(tos::BlockIdExt id) {
         return false;
       }
     }
-    chain_->complete = (id == chain_->to);
-    chain_->to = id;
-    // serialize answer
-    std::vector<tos::tl_object_ptr<lite_api::liteServer_BlockLink>> a;
-    for (auto& link : chain_->links) {
-      td::BufferSlice dest_proof_boc;
-      if (link.to.seqno()) {
-        auto res = vm::std_boc_serialize(link.dest_proof);
-        if (res.is_error()) {
-          return fatal_error("error while serializing destination block Merkle proof in block proof link from "s +
-                             link.from.to_str() + " to " + link.to.to_str() + " : " + res.move_as_error().to_string());
-        }
-        dest_proof_boc = res.move_as_ok();
-      }
-      auto src_proof_boc = vm::std_boc_serialize(link.proof);
-      if (src_proof_boc.is_error()) {
-        return fatal_error("error while serializing source block Merkle proof in block proof link from "s +
-                           link.from.to_str() + " to " + link.to.to_str() + " : " +
-                           src_proof_boc.move_as_error().to_string());
-      }
-      if (link.is_fwd) {
-        // serialize forward link
-        a.push_back(create_tl_object<lite_api::liteServer_blockLinkForward>(
-            link.is_key, tos::create_tl_lite_block_id(link.from), tos::create_tl_lite_block_id(link.to),
-            std::move(dest_proof_boc), src_proof_boc.move_as_ok(), link.sig_set->tl_lite()));
-      } else {
-        // serialize backward link
-        auto state_proof_boc = vm::std_boc_serialize(link.state_proof);
-        if (state_proof_boc.is_error()) {
-          return fatal_error("error while serializing source state Merkle proof in block proof link from "s +
-                             link.from.to_str() + " to " + link.to.to_str() + " : " +
-                             state_proof_boc.move_as_error().to_string());
-        }
-        a.push_back(create_tl_object<lite_api::liteServer_blockLinkBack>(
-            link.is_key, tos::create_tl_lite_block_id(link.from), tos::create_tl_lite_block_id(link.to),
-            std::move(dest_proof_boc), src_proof_boc.move_as_ok(), state_proof_boc.move_as_ok()));
-      }
+    auto page = serialize_lite_block_proof_page(*chain_);
+    if (page.is_error()) {
+      return fatal_error(page.move_as_error());
     }
     LOG(DEBUG) << "getBlockProof() query completed";
-    auto c = tos::create_serialize_tl_object<tos::lite_api::liteServer_partialBlockProof>(
-        chain_->complete, tos::create_tl_lite_block_id(chain_->from), tos::create_tl_lite_block_id(chain_->to),
-        std::move(a));
-    return finish_query(std::move(c));
+    return finish_query(page.move_as_ok());
   } catch (vm::VmError& err) {
     return fatal_error("vm error while constructing block proof chain : "s + err.get_msg());
   } catch (vm::VmVirtError& err) {
