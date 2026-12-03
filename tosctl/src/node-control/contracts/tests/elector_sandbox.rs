@@ -2190,6 +2190,9 @@ fn consensus_suite_governance_rotates_the_same_seats_and_retires_44() {
             );
         }
     }
+    let election =
+        chain.blockchain.config_params().validator_set().expect("all-87 set").utime_since();
+    assert_complaint_is_carried(&mut chain, &current_keys, election);
     let freeze = retirement_cell(1, 1, false);
     assert_eq!(
         govern_install_with(&mut chain, &current_keys, 50, freeze, 4830),
@@ -4585,7 +4588,12 @@ fn complaint_vote_body(
 #[test]
 fn a_validator_votes_to_punish_a_validator_of_a_past_election() {
     let (mut chain, validators, election) = elect_install_and_rotate();
-    let accused = validator_id_at(&chain, index_of(&chain, &validators[3]));
+    let keys: Vec<_> = validators.iter().collect();
+    assert_complaint_is_carried(&mut chain, &keys, election);
+}
+
+fn assert_complaint_is_carried(chain: &mut Chain, validators: &[&PqValidator], election: u32) {
+    let accused = validator_id_at(chain, index_of(chain, validators[3]));
     let complainant =
         chain.blockchain.treasury("complainant", 1_000 * TOS).expect("a funded account");
 
@@ -4601,11 +4609,11 @@ fn a_validator_votes_to_punish_a_validator_of_a_past_election() {
     let tags = replies(&result);
     assert!(tags.contains(&COMPLAINT_ACCEPTED), "the elector refused the complaint: {tags:02x?}");
 
-    let hashes = complaint_hashes(&chain, election);
+    let hashes = complaint_hashes(chain, election);
     assert_eq!(hashes.len(), 1, "exactly one complaint should be registered");
     let complaint = hashes[0];
 
-    let before = frozen_stake(&chain, election, &accused);
+    let before = frozen_stake(chain, election, &accused);
     assert_ne!(before, 0, "the accused should have a frozen stake to be fined from");
 
     // One vote is counted and decides nothing; the complaint carries once enough weight
@@ -4614,8 +4622,8 @@ fn a_validator_votes_to_punish_a_validator_of_a_past_election() {
     let sender = chain.blockchain.treasury("complaint-relay", 100 * TOS).expect("an account");
     let mut carried = false;
     for (round, voter) in validators.iter().take(3).enumerate() {
-        let idx = index_of(&chain, voter);
-        let signature = voter.sign(&complaint_vote_preimage(&chain, idx, election, &complaint));
+        let idx = index_of(chain, voter);
+        let signature = voter.sign(&complaint_vote_preimage(chain, idx, election, &complaint));
 
         let result = chain
             .blockchain
@@ -4634,7 +4642,7 @@ fn a_validator_votes_to_punish_a_validator_of_a_past_election() {
                 "the first vote was not counted, or decided on its own: {tags:02x?}"
             );
             assert_eq!(
-                frozen_stake(&chain, election, &accused),
+                frozen_stake(chain, election, &accused),
                 before,
                 "a fine was taken before the complaint carried"
             );
@@ -4643,7 +4651,7 @@ fn a_validator_votes_to_punish_a_validator_of_a_past_election() {
     }
 
     assert!(carried, "three of four validators voted and the complaint did not carry");
-    let after = frozen_stake(&chain, election, &accused);
+    let after = frozen_stake(chain, election, &accused);
     assert_eq!(
         before - after,
         (500 * TOS) as u128,
