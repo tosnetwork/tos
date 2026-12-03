@@ -81,8 +81,9 @@ pq::ConsensusKeyIdBytes id_bytes(td::uint8 b) {
   return out;
 }
 
-std::shared_ptr<const pq::ValidatorPQKeyStore> key_from(char seed_byte, std::uint32_t expire_at = 0) {
-  auto store = pq::ValidatorPQKeyStore::from_seed(std::string(32, seed_byte));
+std::shared_ptr<const pq::ValidatorPQKeyStore> key_from(char seed_byte, std::uint32_t expire_at = 0,
+                                                        pq::PQAlgorithmId suite = pq::PQAlgorithmId::mldsa44) {
+  auto store = pq::ValidatorPQKeyStore::from_seed(std::string(32, seed_byte), suite);
   if (!store) {
     std::printf("FAIL key derivation for seed byte %d\n", seed_byte);
     std::exit(1);
@@ -199,7 +200,7 @@ void schedule_checks() {
 
 void custody_checks() {
   const auto key_a = key_from('\x0a');
-  const auto key_b = key_from('\x0b');
+  const auto key_b = key_from('\x0b', 0, pq::PQAlgorithmId::mldsa87);
   const auto key_c = key_from('\x0c');
   const auto id_a = validator::PqConsensusCustody::key_id_of(*key_a);
   const auto id_b = validator::PqConsensusCustody::key_id_of(*key_b);
@@ -244,14 +245,16 @@ void custody_checks() {
         pq::sign_stake_authorization(*stake_signer.ok(), global_id, election, 0x10000, validator_id.value, adnl);
     check("the_stake_signature_is_made", signed_stake.has_value());
     if (signed_stake) {
-      check("the_stake_names_key_b", signed_stake->key_id == id_b.value);
+      check("the_stake_names_key_b_and_its_suite",
+            signed_stake->key_id == id_b.value && signed_stake->signature.algorithm_id == pq::PQAlgorithmId::mldsa87);
       const auto preimage = pq::stake_preimage(global_id, election, 0x10000, validator_id.value, adnl);
       check("the_stake_verifies_under_b",
-            pq::verify_mldsa44(preimage, pq::validator_election_context, signed_stake->signature.signature,
-                               key_b->consensus_key().public_key) == pq::VerifyResult::valid);
+            pq::verify_consensus_signature(pq::PQAlgorithmId::mldsa87, preimage, pq::validator_election_context,
+                                           signed_stake->signature.signature,
+                                           key_b->consensus_key().public_key) == pq::VerifyResult::valid);
       check("the_stake_does_not_verify_under_a",
             pq::verify_mldsa44(preimage, pq::validator_election_context, signed_stake->signature.signature,
-                               key_a->consensus_key().public_key) == pq::VerifyResult::invalid);
+                               key_a->consensus_key().public_key) == pq::VerifyResult::malformed_input);
     }
   }
   // A cannot be named for that election: the schedule assigns it to B, and says so.
@@ -266,9 +269,16 @@ void custody_checks() {
   check("the_stake_before_bs_window_is_signed_with_a", current.is_ok() && current.ok() == key_a);
 
   // Once the next set lists B, the group for it signs with B.
-  const auto set_with_b = std::vector<ValidatorDescr>{descriptor(validator_id, *key_b, 0xc0)};
+  const auto set_with_b = std::vector<ValidatorDescr>{descriptor(validator_id, *key_b, 0xc0), set_with_a[1]};
   check("the_group_for_a_set_listing_b_signs_with_b",
         custody.get_matching_store(validator_id, set_with_b[0], now) == key_b);
+  auto vote_signer_b = validator::pq_signer_for_set(set_with_b, validator_id, custody, now);
+  check("a_vote_counted_by_the_mixed_set_uses_the_mldsa87_key",
+        vote_signer_b.is_ok() && vote_signer_b.ok().signer == key_b && vote_signer_b.ok().index == 0);
+  auto wrong_suite = set_with_b[0];
+  wrong_suite.algorithm_id = static_cast<td::uint16>(pq::PQAlgorithmId::mldsa44);
+  check("a_descriptor_with_bs_identity_and_as_suite_is_not_a_group_signer",
+        !custody.get_matching_store(validator_id, wrong_suite, now));
 
   // A set listing a key the node does not hold: no signer, no membership, exactly as
   // with a single key. The group is refused.
