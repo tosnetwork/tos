@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Rotate four real v16 validators from ML-DSA-44 to ML-DSA-87, one per election."""
+
+import argparse
+import asyncio
+import base64
+import hashlib
+import json
+import subprocess
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+from contract import WalletV1Blueprint
+from pytosiq_core import (
+    Address,
+    Cell,
+    CurrencyCollection,
+    InternalMsgInfo,
+    MessageAny,
+    WalletMessage,
+    begin_cell,
+)
+from tosapi import tos_api
+from toslib.toslibjson import ToslibError
+from tostester.install import Install
+from tostester.network import Network, StartOptions, _retryable_startup_lite_error
+from tostester.pq_election_fixture import (
+    build_production_pool_stake_order,
+    elector_body_from_pool_order,
+    elector_reply,
+)
+from tostester.pq_initial_validator import (
+    MLDSA44,
+    MLDSA87,
+    make_deterministic_pq_initial_validator,
+)
+from x02_config34_proof import decode_validator_set
+
+ROOT = Path(__file__).resolve().parents[2]
+CONFIG = Address("-1:" + "55" * 32)
+ELECTOR = Address("-1:" + "33" * 32)
+TOS = 10**9
+STAKE = 11_000 * TOS
+FUNDING = 80_000 * TOS
+SUITE_LENGTH = {MLDSA44: 2420, MLDSA87: 4627}
+
+
+async def eventually[T](
+    label: str, check: Callable[[], Awaitable[T | None]], timeout: int = 60
+) -> T:
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                result = await check()
+                if result is not None:
+                    return result
+                await asyncio.sleep(0.5)
+    except TimeoutError as error:
+        raise AssertionError(f"timed out waiting for {label}") from error
+
+
+async def read_parameter(client, index):
+    try:
+        return await client.get_config_param(index)
+    except RuntimeError as error:
+        if str(error) != f"live ConfigParam {index} is absent":
+            raise
+        return None
+
+
+def decode_policy(index, cell):
+    if cell is None:
+        return None
+    value = cell.begin_parse()
+    if index == 49:
+        assert value.load_uint(8) == 0xA2
+        result = value.load_uint(8)
+    else:
+        assert index == 50 and value.load_uint(8) == 0xA3
+        result = (value.load_uint(64), value.load_uint(8), value.load_uint(1))
+    assert value.remaining_bits == value.remaining_refs == 0
+    return result
+
+
+def admission(mask):
+    return begin_cell().store_uint(0xA2, 8).store_uint(mask, 8).end_cell()
+
+
+def retirement(sequence, mask):
+    return (
+        begin_cell()
+        .store_uint(0xA3, 8)
+        .store_uint(sequence, 64)
+        .store_uint(mask, 8)
+        .store_bit(0)
+        .end_cell()
+    )
+
+
+def proposal(index, value, current):
+    proposal_cell = begin_cell().store_uint(0xF3, 8).store_int(index, 32).store_bit(1)
+    proposal_cell.store_ref(value).store_bit(current is not None)
+    if current is not None:
+        proposal_cell.store_bytes(current.hash)
+    digest = proposal_cell.end_cell()
+    message = (
+        begin_cell()
+        .store_uint(0x6E565052, 32)
+        .store_uint(0, 64)
+        .store_uint(180, 32)
+        .store_ref(digest)
+        .store_bit(1)
+        .end_cell()
+    )
+    return digest.hash, message
+
+
+def transfer(wallet, destination, body, amount):
+    return WalletMessage(
+        send_mode=3,
+        message=MessageAny(
+            info=InternalMsgInfo(
+                ihr_disabled=True,
+                bounce=False,
+                bounced=False,
+                src=wallet.address,
+                dest=destination,
+                value=CurrencyCollection(tomis=amount),
+                ihr_fee=0,
+                fwd_fee=0,
+                created_lt=0,
+                created_at=0,
+            ),
+            init=None,
+            body=body,
+        ),
+    )
+
+
+def proven_config(result, index):
+    entry = next(entry for entry in result["config_params"] if entry["index"] == index)
+    return Cell.one_from_boc(base64.b64decode(entry["boc"]))
+
+
+def committee_members(committee):
+    return {
+        row["controller_id_hex"]: (
+            row["algorithm_id"],
+            row["consensus_key_id_hex"],
+            row["adnl_id_hex"],
+        )
+        for row in committee["validators"]
+    }
+
+
+def require_mixed_quorum(committee):
+    weights = {}
+    for member in committee["validators"]:
+        suite = member["algorithm_id"]
+        weights[suite] = weights.get(suite, 0) + member["weight"]
+    assert set(weights) == {MLDSA44, MLDSA87}, weights
+    assert all(weight * 3 <= sum(weights.values()) * 2 for weight in weights.values()), weights
+    return weights
+
+
+class Rehearsal:
+    def __init__(self, build, order_tool, out):
+        self.install = Install(build, ROOT)
+        self.verifier = build / "lite-client/proof-verify/tos-proof-verify"
+        self.order_tool = order_tool
+        self.out = out
+        self.anchor = out / "anchor.json"
+
+    async def prove(self, client, lite, label, indices, block=None):
+        if block is None:
+            block = (await client.get_masterchain_info()).last
+        target = {
+            "workchain": -1,
+            "shard": "8000000000000000",
+            "seqno": block.seqno,
+            "root_hash": block.root_hash.hex(),
+            "file_hash": block.file_hash.hex(),
+        }
+        request = self.out / f"{label}-request.json"
+        request.write_text(
+            json.dumps({"mode": "historical", "target": target, "config_params": indices})
+        )
+        process = await asyncio.create_subprocess_exec(
+            self.verifier,
+            "verify",
+            "--anchor",
+            self.anchor,
+            "--request",
+            request,
+            "--liteserver",
+            lite,
+            "--save-material",
+            self.out / f"{label}-material",
+            "--timeout-seconds",
+            "40",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        (self.out / f"{label}.json").write_bytes(stdout)
+        (self.out / f"{label}.stderr").write_bytes(stderr)
+        result = json.loads(stdout)
+        assert process.returncode == 0 and result["status"] == "verified", (label, result)
+        assert all(result["target"][key] == value for key, value in target.items()), label
+        version = proven_config(result, 8).begin_parse()
+        assert (version.load_uint(8), version.load_uint(32)) == (0xC4, 16)
+        print(f"{label} verified at height {block.seqno}", flush=True)
+        return result
+
+    async def vote(self, label, index, value, expected):
+        current = await read_parameter(self.client, index)
+        digest, body = proposal(index, value, current)
+        await self.faucet.send(transfer(self.faucet, CONFIG, body, 10 * TOS))
+
+        async def registered():
+            state = await self.client.raw_get_account_state(CONFIG)
+            data = Cell.one_from_boc(state.data).begin_parse()
+            data.load_ref()
+            return True if int.from_bytes(digest) in (data.load_dict(256) or {}) else None
+
+        await eventually(f"{label} proposal registration", registered)
+        # Each validator signs the same proposal with its own installed consensus key.
+        ballots = []
+        for node, member in zip(self.nodes, self.members, strict=True):
+            control = tos_api.Engine_validator_createProposalVoteRequest(
+                ("0x" + digest.hex()).encode()
+            )
+            signed = control.parse_result(await node.engine_console.request(control))
+            body = Cell.one_from_boc(signed.to_send)
+            signature = body.begin_parse()
+            signature.skip_bits(32 + 64 + 16 + 256)
+            assert signature.load_ref().begin_parse().load_uint(32) == SUITE_LENGTH[member[0]]
+            ballots.append(body)
+        for wallet, ballot in zip(self.wallets, ballots, strict=True):
+            await wallet.send(transfer(wallet, CONFIG, ballot, TOS))
+
+        async def adopted():
+            cell = await read_parameter(self.client, index)
+            return True if decode_policy(index, cell) == expected else None
+
+        await eventually(f"{label} adoption", adopted)
+        proof = await self.prove(self.client, self.lite, label, [8, 34, index])
+        assert decode_policy(index, proven_config(proof, index)) == expected
+
+    async def stake(self, seat, election, round_number):
+        node, wallet = self.nodes[seat], self.wallets[seat]
+        expected_suite, expected_key, adnl = self.members[seat]
+        authorization = tos_api.Engine_validator_createPqStakeAuthorizationRequest(
+            election_date=election,
+            max_factor=0x10000,
+            adnl_addr=bytes.fromhex(adnl),
+            src_addr=wallet.address.hash_part,
+        )
+        signed = authorization.parse_result(await node.engine_console.request(authorization))
+        assert signed.validator_id == wallet.address.hash_part
+        assert (signed.algorithm_id, signed.key_id.hex()) == (expected_suite, expected_key)
+        query = 0x4D4C0000 + 16 * round_number + seat
+        order = await asyncio.to_thread(
+            build_production_pool_stake_order,
+            self.order_tool,
+            query_id=query,
+            stake_amount=STAKE,
+            stake_at=election,
+            max_factor=authorization.max_factor,
+            adnl_addr=authorization.adnl_addr,
+            algorithm_id=signed.algorithm_id,
+            public_key=signed.public_key,
+            signature=signed.signature,
+        )
+        body = elector_body_from_pool_order(order)
+        await wallet.send(transfer(wallet, ELECTOR, body, STAKE))
+
+        async def receipt():
+            state = await self.client.raw_get_account_state(wallet.address)
+            if state.last_transaction_id is None:
+                return None
+            history = await self.client.raw_get_transactions(
+                wallet.address, state.last_transaction_id
+            )
+            return elector_reply(history.transactions, query)
+
+        result = await eventually(f"seat {seat + 1} stake in election {election}", receipt, 100)
+        assert result == (0xF374484C, 0), (seat, result)
+        print(f"election {election}: seat {seat + 1} accepted suite {expected_suite}", flush=True)
+
+    async def rotate(self, net, seat, committee):
+        election = committee["utime_until"]
+        node = self.nodes[seat]
+        seed = self.out / "network" / f"seat-{seat + 1}-successor.seed"
+        await asyncio.to_thread(
+            subprocess.run,
+            [self.install.pq_consensus_key_exe, "generate", seed, "--algorithm", "mldsa87"],
+            check=True,
+            capture_output=True,
+        )
+        stage = tos_api.Engine_validator_addPqConsensusKeyRequest(str(seed), election, 0)
+        successor = stage.parse_result(await node.engine_console.request(stage))
+        self.members[seat] = (MLDSA87, successor.key_id.hex(), self.members[seat][2])
+        expected = {
+            wallet.address.hash_part.hex(): member
+            for wallet, member in zip(self.wallets, self.members, strict=True)
+        }
+
+        async def open_election():
+            account = await self.client.raw_get_account_state(ELECTOR)
+            data = Cell.one_from_boc(account.data).begin_parse()
+            if data.load_bit() and data.load_ref().begin_parse().load_uint(32) == election:
+                return True
+            return None
+
+        await eventually(f"election {election} opens", open_election, 360)
+        async with asyncio.TaskGroup() as stakes:
+            for index in range(len(self.nodes)):
+                stakes.create_task(self.stake(index, election, seat + 1))
+
+        async def has_expected(index):
+            cell = await read_parameter(self.client, index)
+            if cell is None:
+                return None
+            decoded = decode_validator_set(cell)
+            if decoded["utime_since"] == election and committee_members(decoded) == expected:
+                return decoded
+            return None
+
+        await eventually(f"election {election} successor set", lambda: has_expected(36), 360)
+        queued = await self.prove(
+            self.client, self.lite, f"rotation-{seat + 1}-queued", [8, 34, 36, 49]
+        )
+        assert committee_members(decode_validator_set(proven_config(queued, 36))) == expected
+        active = await eventually(f"election {election} activation", lambda: has_expected(34), 180)
+        activation_height = (await self.client.get_masterchain_info()).last.seqno
+        await asyncio.wait_for(net.wait_mc_block(activation_height + 8), 120)
+        proof = await self.prove(self.client, self.lite, f"rotation-{seat + 1}-active", [8, 34, 49])
+        assert committee_members(decode_validator_set(proven_config(proof, 34))) == expected
+        if seat == 1:
+            # Neither suite can sign a valid finality proof alone in the two-by-two set.
+            weights = require_mixed_quorum(decode_validator_set(proven_config(proof, 34)))
+            print(f"finalized with both suites required, installed weights {weights}", flush=True)
+        return active
+
+    async def run(self, base_port):
+        blueprints = [WalletV1Blueprint(-1) for _ in range(4)]
+        options = StartOptions(threads=1, verbosity=3)
+        async with Network(self.install, self.out / "network", base_port=base_port) as net:
+            config = net.config
+            config.global_id = -879844
+            config.global_version = 16
+            config.shard_validators = len(blueprints)
+            config.auth_network_tag = hashlib.sha256(
+                b"isolated mixed v16 election rehearsal"
+            ).digest()
+            config.enable_config_voting = True
+            config.validator_economics_profile = True
+            config.validator_election_stage_a_profile = True
+            config.validator_election_stage_a_start_before = 220
+            config.bootstrap_validator_set_valid_for = 300
+            config.validator_election_experiment_faucet_balance_nanotos = 400_000 * TOS
+            dht = net.create_dht_node()
+            self.nodes = []
+            self.members = []
+            for seat, blueprint in enumerate(blueprints):
+                node = net.create_full_node()
+                make_deterministic_pq_initial_validator(
+                    node, seat, validator_id=blueprint.address.hash_part, algorithm_id=MLDSA44
+                )
+                node.announce_to(dht)
+                key = node.pq_initial_validator
+                self.nodes.append(node)
+                self.members.append((MLDSA44, key.key_id.hex(), key.adnl_id.hex()))
+
+            await dht.run(options)
+            for node in self.nodes:
+                await node.run(options)
+            await asyncio.wait_for(net.wait_mc_block(4), 120)
+            self.client = await self.nodes[0].toslib_client()
+            self.lite = self.out / "lite-primary.json"
+            self.lite.write_text(self.nodes[0].liteserver_config.to_json())
+            self.anchor.write_bytes(
+                subprocess.check_output(
+                    [self.verifier, "anchor", "--zerostate", net.zerostate.masterchain.file]
+                )
+            )
+            initial = await self.prove(self.client, self.lite, "initial", [8, 34])
+            committee = decode_validator_set(proven_config(initial, 34))
+            assert committee_members(committee) == {
+                blueprint.address.hash_part.hex(): member
+                for blueprint, member in zip(blueprints, self.members, strict=True)
+            }
+            assert await read_parameter(self.client, 49) is None
+            self.faucet = net.zerostate.main_wallet(self.client)
+            self.wallets = []
+            for blueprint in blueprints:
+                wallet = await self.faucet.deploy(blueprint, CurrencyCollection(tomis=FUNDING))
+
+                async def funded():
+                    account = await self.client.raw_get_account_state(wallet.address)
+                    return True if account.balance > 70_000 * TOS else None
+
+                await eventually(f"wallet {wallet.address} funding", funded)
+                self.wallets.append(wallet)
+
+            await self.vote("admit-both", 49, admission(3), 3)
+            for seat in range(4):
+                committee = await self.rotate(net, seat, committee)
+            await self.vote("freeze-44", 50, retirement(1, 1), (1, 1, 1))
+            await self.vote("retire-44", 49, admission(2), 2)
+            await self.vote("clear-freeze", 50, retirement(2, 0), (2, 0, 0))
+
+            restarted = self.nodes[-1]
+            await restarted.stop()
+            before = (await self.client.get_masterchain_info()).last.seqno
+            await asyncio.wait_for(net.wait_mc_block(before + 5), 120)
+            await restarted.run(options)
+            reader = await restarted.toslib_client()
+            lite = self.out / "lite-restarted.json"
+            lite.write_text(restarted.liteserver_config.to_json())
+
+            async def caught_up():
+                try:
+                    info = await reader.get_masterchain_info()
+                except ToslibError as error:
+                    if not _retryable_startup_lite_error(error):
+                        raise
+                    return None
+                return info.last if info.last.seqno >= before + 5 else None
+
+            head = await eventually("restarted validator catches up", caught_up, 120)
+            new = await self.prove(reader, lite, "restarted-head", [8, 34, 49], head)
+            assert decode_policy(49, proven_config(new, 49)) == 2
+            old_request = json.loads((self.out / "initial-request.json").read_text())
+            target = old_request["target"]
+            old = tos_api.TosNode_blockIdExt(
+                workchain=-1,
+                shard=-(1 << 63),
+                seqno=target["seqno"],
+                root_hash=bytes.fromhex(target["root_hash"]),
+                file_hash=bytes.fromhex(target["file_hash"]),
+            )
+            replay = await self.prove(reader, lite, "restarted-44-history", [8, 34], old)
+            assert replay["target"] == initial["target"]
+            print("V16_MIXED_ELECTION_REHEARSAL_OK", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", type=Path, required=True)
+    parser.add_argument("--stake-order-tool", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--base-port", type=int, default=29840)
+    args = parser.parse_args()
+    out = args.out.resolve()
+    out.mkdir(parents=True)
+    asyncio.run(
+        Rehearsal(args.build.resolve(), args.stake_order_tool.resolve(), out).run(args.base_port)
+    )
+
+
+if __name__ == "__main__":
+    main()
