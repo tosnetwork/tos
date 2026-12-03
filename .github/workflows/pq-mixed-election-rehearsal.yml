@@ -13,7 +13,8 @@ permissions:
 
 concurrency:
   group: pq-mixed-election-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Preserve a running election so a later commit cannot interrupt its evidence.
+  cancel-in-progress: false
 
 defaults:
   run:
