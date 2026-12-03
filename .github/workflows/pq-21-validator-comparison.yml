@@ -14,7 +14,8 @@ permissions:
 
 concurrency:
   group: pq-21-validator-comparison-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Keep the two measurements on the machine that started the pair.
+  cancel-in-progress: false
 
 defaults:
   run:
