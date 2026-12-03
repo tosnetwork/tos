@@ -307,7 +307,9 @@ fn elect_four() -> (Chain, u32, Vec<PqValidator>) {
     (chain, election, validators)
 }
 
-fn elect_four_with_seats(balance: u64) -> (Chain, u32, Vec<PqValidator>, Vec<tos_sandbox::Treasury>) {
+fn elect_four_with_seats(
+    balance: u64,
+) -> (Chain, u32, Vec<PqValidator>, Vec<tos_sandbox::Treasury>) {
     let (mut chain, treasury, election) = open_election("validator-set-a", 200_000 * TOS);
     require_post_quantum_version(&chain);
     let mut validators = Vec::new();
@@ -2082,22 +2084,36 @@ fn consensus_suite_votes_and_elector_retirement_acknowledgement() {
     // The preceding handover is committed, but the Elector still has its
     // accepted candidate dictionary until it processes the installed set.
     assert_eq!(active_election_id(&chain), i64::from(pending_election));
-    chain.blockchain.tick_tock(&chain.elector, TransactionTickTock::Tick)
-        .expect("Elector clears the prior election").expect_success();
-    assert_eq!(raw_parameter(&chain, 50), Some(request),
-               "Elector acknowledged while its candidate dictionary still used ML-DSA-44");
+    chain
+        .blockchain
+        .tick_tock(&chain.elector, TransactionTickTock::Tick)
+        .expect("Elector clears the prior election")
+        .expect_success();
+    assert_eq!(
+        raw_parameter(&chain, 50),
+        Some(request),
+        "Elector acknowledged while its candidate dictionary still used ML-DSA-44"
+    );
     assert_eq!(active_election_id(&chain), 0);
 
-    chain.blockchain.tick_tock(&chain.elector, TransactionTickTock::Tick)
-        .expect("Elector acknowledges after draining candidates").expect_success();
+    chain
+        .blockchain
+        .tick_tock(&chain.elector, TransactionTickTock::Tick)
+        .expect("Elector acknowledges after draining candidates")
+        .expect_success();
     assert_eq!(raw_parameter(&chain, 50), Some(retirement_cell(1, 1, true)));
-    chain.blockchain.set_config(configuration_from_contract(&chain))
+    chain
+        .blockchain
+        .set_config(configuration_from_contract(&chain))
         .expect("commit the elector acknowledgement");
 
     let outcome = govern_install(&mut chain, &validators, 49, consensus_policy_cell(2), 4950);
     assert!(outcome.decided, "the retirement vote did not reach a decision");
-    assert_eq!(raw_parameter(&chain, 49), Some(mixed),
-               "retirement was installed while the current validator set still used ML-DSA-44");
+    assert_eq!(
+        raw_parameter(&chain, 49),
+        Some(mixed),
+        "retirement was installed while the current validator set still used ML-DSA-44"
+    );
 }
 
 #[test]

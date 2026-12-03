@@ -9,16 +9,16 @@
  * This software is provided "AS IS", WITHOUT WARRANTY OF ANY KIND.
  */
 use crate::{
-    BuilderData, Cell, CellType, Deserializable, ED25519_PUBLIC_KEY_LENGTH,
-    ED25519_SIGNATURE_LENGTH, Ed25519KeyOption, HashmapE, HashmapType, IBitstring, KeyOption,
-    Result, Serializable, SliceData, UInt256,
     blocks::BlockIdExt,
     define_HashmapE,
     error::BlockError,
     fail,
     pq_bytes::{pack_pq_bytes, unpack_pq_bytes},
     read_single_root_boc,
-    validators::{ValidatorBaseInfo, ValidatorDescr, consensus_suite_lengths},
+    validators::{consensus_suite_lengths, ValidatorBaseInfo, ValidatorDescr},
+    BuilderData, Cell, CellType, Deserializable, Ed25519KeyOption, HashmapE, HashmapType,
+    IBitstring, KeyOption, Result, Serializable, SliceData, UInt256, ED25519_PUBLIC_KEY_LENGTH,
+    ED25519_SIGNATURE_LENGTH,
 };
 use std::{
     collections::{HashMap, HashSet},

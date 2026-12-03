@@ -214,7 +214,9 @@ pub(crate) fn check_value_shape(param_id: i32, value: &chain_block::Cell) -> any
 /// older nodes cannot validate is proposed only on the operator's explicit word
 /// that every validator has upgraded.
 pub(crate) fn require_schema_rollout(param_id: i32, assume_upgraded: bool) -> anyhow::Result<()> {
-    if !matches!(param_id, 49 | 50) && param_id != chain_block::SETTLEMENT_ASSETS_CONFIG_PARAM as i32 {
+    if !matches!(param_id, 49 | 50)
+        && param_id != chain_block::SETTLEMENT_ASSETS_CONFIG_PARAM as i32
+    {
         return Ok(());
     }
     anyhow::ensure!(
