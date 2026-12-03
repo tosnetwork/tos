@@ -320,6 +320,8 @@ int address_held_by_another_validator(int validator_id, int adnl_addr) inline {
   var adnl_addr = cs~load_uint(256);
   var signature = cs~load_ref();
   cs.end_parse();
+  throw_unless(pq::error::algorithm, (algorithm_id == pq::algorithm::mldsa44) |
+                                     (algorithm_id == pq::algorithm::mldsa87));
   ;; a member is named by the account that sends its stake, and its key by key_id
   var validator_id = src_addr;
   int suites = pq::read_policy(config_param(pq::policy_parameter));
@@ -812,11 +814,14 @@ int proceed_register_vote(election_id, chash, idx, weight) impure inline_ref {
     in_msg.end_parse();
     ;; the verification is paid for before it is performed: anyone may send this message,
     ;; and the elector's gas does not depend on the value it carries
+    throw_unless(47, msg_value >= pq::verification_value(-1, pq::algorithm::mldsa44));
     var (vset, total_weight, list) = get_current_vset();
     var (vdescr, found) = list.udict_get?(16, idx);
     throw_unless(41, found);
     var (validator_id, algorithm_id, key, weight) = unpack_validator_descr(vdescr);
-    throw_unless(47, msg_value >= pq::verification_value(-1, algorithm_id));
+    if (algorithm_id == pq::algorithm::mldsa87) {
+      throw_unless(47, msg_value >= pq::verification_value(-1, algorithm_id));
+    }
     throw_unless(34, pq::verify_validator_signature(algorithm_id,
       pq::complaint_vote_preimage(vset.cell_hash(), validator_id, idx, elect_id, chash),
       pq::election_context(), pq::validator_stored_signature(algorithm_id, signature), key));

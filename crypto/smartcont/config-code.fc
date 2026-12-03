@@ -830,6 +830,7 @@ int register_voting_proposal(slice cs, int msg_value) impure inline_ref {
     ;; The one expensive step is paid for before it is taken. Anyone may send this
     ;; message, so a verification reached before this gate is one an unauthorised sender
     ;; could make the chain perform for free, as often as it liked.
+    throw_unless(47, msg_value >= pq::verification_value(-1, pq::algorithm::mldsa44));
 
     (cell vset, int total_weight, cell list) = get_current_vset();
     (slice descr, int present) = list.udict_get?(16, idx);
@@ -839,7 +840,9 @@ int register_voting_proposal(slice cs, int msg_value) impure inline_ref {
 
     ;; The set the vote is counted against is signed over, so a signature made under an
     ;; earlier set cannot be replayed under this one.
-    throw_unless(47, msg_value >= pq::verification_value(-1, algorithm_id));
+    if (algorithm_id == pq::algorithm::mldsa87) {
+      throw_unless(47, msg_value >= pq::verification_value(-1, algorithm_id));
+    }
     throw_unless(34, pq::verify_validator_signature(algorithm_id,
       pq::config_vote_preimage(vset.cell_hash(), validator_id, idx, phash),
       pq::config_vote_context(),

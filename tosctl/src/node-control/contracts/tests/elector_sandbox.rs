@@ -2176,6 +2176,24 @@ fn consensus_suite_governance_rotates_the_same_seats_and_retires_44() {
         }
     }
     assert_eq!(raw_parameter(&chain, 8), Some(genesis_version));
+    let proposal = propose(&mut chain, 42, 0xc087);
+    let voter = current_keys[0];
+    let index = index_of(&chain, voter);
+    let signature = voter.sign_under(&vote_preimage(&chain, index, &proposal), CONFIG_VOTE_CONTEXT);
+    let relay = chain.blockchain.treasury("suite-87-config-fee", 100 * TOS).expect("a relay");
+    // This value covers the suite-44 verification floor and falls below the suite-87 floor.
+    let underfunded = chain
+        .blockchain
+        .send_message(relay.build_message(
+            &chain.config_contract,
+            TOS / 200,
+            true,
+            Some(vote_body(4821, &signature, index, &proposal)),
+        ))
+        .expect("the configuration vote is delivered");
+    underfunded.expect_aborted().expect_exit_code(ERROR_VOTE_UNDERFUNDED);
+    assert!(proposal_voters(&chain, &proposal).is_empty());
+
     let election =
         chain.blockchain.config_params().validator_set().expect("all-87 set").utime_since();
     assert_complaint_is_carried(&mut chain, &current_keys, election);
@@ -4611,6 +4629,20 @@ fn assert_complaint_is_carried(chain: &mut Chain, validators: &[&PqValidator], e
         let idx = index_of(chain, voter);
         let signature = voter.sign(&complaint_vote_preimage(chain, idx, election, &complaint));
 
+        if round == 0 && voter.algorithm_id() == 5 {
+            let underfunded = chain
+                .blockchain
+                .send_message(sender.build_message(
+                    &chain.elector,
+                    TOS / 200,
+                    true,
+                    Some(complaint_vote_body(9, &signature, idx, election, &complaint)),
+                ))
+                .expect("the complaint vote is delivered");
+            underfunded.expect_aborted().expect_exit_code(ERROR_VOTE_UNDERFUNDED);
+            assert!(complaint_voters(chain, election, &complaint).is_empty());
+        }
+
         let result = chain
             .blockchain
             .send_message(sender.build_message(
@@ -5809,12 +5841,8 @@ fn a_refused_rotation_leaves_both_members_as_they_were() {
     );
 }
 
-/// A request naming a suite the contract does not admit is refused before it is read as
-/// a key.
-///
-/// One suite is admitted, and a second would be a protocol change rather than a
-/// configuration value. The guard that says so has to be reachable from a request, or it
-/// is a claim about a constant instead of a rule about what arrives.
+/// A request with an unknown suite aborts before key decoding. A known suite that
+/// governance does not admit follows the stake return path checked by the handover test.
 #[test]
 fn a_stake_naming_an_unadmitted_suite_is_refused() {
     use chain_block::IBitstring;
