@@ -371,9 +371,33 @@ class Rehearsal:
     async def repair_legacy_node(
         self, net: Network, reader: ToslibClient, lite: Path, options: StartOptions
     ):
+        assert self.legacy_install is not None
         node = self.nodes[-1]
         target = await current_head(self.client)
         canonical = await self.prove(self.client, self.lite, "legacy-cutover", [8, 34, 49], target)
+        # Replay the same authenticated bytes with the original verifier to distinguish
+        # an unsupported certificate from a general networking or startup failure.
+        verifier = await asyncio.create_subprocess_exec(
+            self.legacy_install.build_dir / "lite-client/proof-verify/tos-proof-verify",
+            "verify",
+            "--anchor",
+            self.anchor,
+            "--request",
+            self.out / "legacy-cutover-request.json",
+            "--material",
+            self.out / "legacy-cutover-material",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await verifier.communicate()
+        (self.out / "legacy-cutover-refusal.json").write_bytes(stdout)
+        (self.out / "legacy-cutover-refusal.stderr").write_bytes(stderr)
+        refusal = json.loads(stdout)
+        assert verifier.returncode == 1 and refusal["status"] == "refused", refusal
+        assert refusal["reason"] == (
+            "proof chain is malformed: invalid lite signature set: pq tl: unsupported_algorithm"
+        ), refusal
+
         samples = []
         deadline = asyncio.get_running_loop().time() + 25
         while asyncio.get_running_loop().time() < deadline:
@@ -394,6 +418,10 @@ class Rehearsal:
             await asyncio.sleep(1)
         (self.out / "legacy-observations.json").write_text(
             json.dumps({"target": canonical["target"], "legacy_samples": samples}, indent=2) + "\n"
+        )
+        assert samples and "height" in samples[-1], (
+            "legacy validator did not serve a live head at the end of the cutover window",
+            samples,
         )
 
         await node.stop()

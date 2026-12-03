@@ -67,13 +67,13 @@ jobs:
           ref: ae2f4f74cfd86293900e36b982a892ad5f9debe4
           path: legacy-src
           persist-credentials: false
-      - name: Build the original ML-DSA-44 validator
+      - name: Build the original ML-DSA-44 validator and proof verifier
         if: inputs.legacy_repair
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE/legacy-src"
           cmake -S legacy-src -B legacy-build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
             -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
-          cmake --build legacy-build --parallel 4 --target validator-engine
+          cmake --build legacy-build --parallel 4 --target validator-engine tos-proof-verify
       - name: Rotate each seat on a four-validator loopback chain
         timeout-minutes: 36
         env:
