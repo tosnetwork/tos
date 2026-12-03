@@ -856,6 +856,14 @@ def check_sustained_timing_split(directory: Path) -> None:
         barriers,
         wall_clocks_comparable=True,
     )
+    require(
+        split.get("candidate_to_final_certificate_ms") == {"count": 3, "p95": 20.0, "p99": 20.0},
+        "same-host agreed candidate latency must retain p95 and p99",
+    )
+    require(
+        split.get("final_certificate_interval_ms") == {"count": 2, "p95": 400.0, "p99": 400.0},
+        "final certificate intervals must have their own p95 and p99",
+    )
     middle = split["intervals"][0]
     require(
         middle["consensus_finalization_interval_ms"] == 400.0
@@ -882,6 +890,11 @@ def check_sustained_timing_split(directory: Path) -> None:
         list(nodes),
         barriers,
         wall_clocks_comparable=False,
+    )
+    require(
+        remote.get("candidate_to_final_certificate_ms") == {"count": 0, "p95": None, "p99": None}
+        and remote.get("final_certificate_interval_ms") == {"count": 0, "p95": None, "p99": None},
+        "unsynchronized clocks produced finality percentiles",
     )
     require(
         remote["intervals"][0]["consensus_finalization_interval_ms"] is None

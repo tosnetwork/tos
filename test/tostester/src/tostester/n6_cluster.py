@@ -662,6 +662,14 @@ def _nearest_rank(values: list[float], percentile: float) -> float:
     return ordered[max(0, math.ceil(percentile * len(ordered)) - 1)]
 
 
+def _tail_percentiles_ms(values: list[float]) -> dict[str, float | int | None]:
+    return {
+        "count": len(values),
+        "p95": _nearest_rank(values, 0.95) if values else None,
+        "p99": _nearest_rank(values, 0.99) if values else None,
+    }
+
+
 def _lite_transport_retry_summary(
     retry_counts: dict[str, dict[str, int]],
 ) -> dict[str, Any]:
@@ -764,6 +772,12 @@ def _sustained_timing_split(
         earliest = min(item["first_exposed_monotonic_ns"] for item in exposures.values())
         lag_ms = (exposures[slowest]["first_exposed_monotonic_ns"] - earliest) / 1_000_000
         consensus = consensus_by_height.get(height)
+        candidate_latency_ms = None
+        if wall_clocks_comparable and consensus:
+            received = consensus.get("first_candidate_received_wall_unix_ns")
+            finalized = consensus["first_finalize_certificate_wall_unix_ns"]
+            if received is not None and received <= finalized:
+                candidate_latency_ms = (finalized - received) / 1_000_000
         accepted_to_exposure: dict[str, float | None] = {}
         for name in node_names:
             accepted_ns = (consensus or {}).get("block_accepted_wall_unix_ns_by_node", {}).get(name)
@@ -791,6 +805,7 @@ def _sustained_timing_split(
             "common_height_determining_nodes": barrier["determining_nodes"],
             "common_height_barrier_monotonic_ns": barrier["at_monotonic_ns"],
             "slowest_node_exposure_lag_ms": lag_ms,
+            "candidate_to_final_certificate_ms": candidate_latency_ms,
             "block_accepted_to_node_exposure_ms": accepted_to_exposure,
             "exposure_before_block_accepted_trace_nodes": sorted(
                 name
@@ -852,6 +867,21 @@ def _sustained_timing_split(
         "evidence_class": EVIDENCE_CLASS,
         "wall_clocks_comparable": wall_clocks_comparable,
         "consensus_timestamp_source": "earliest local Simplex certObserved(finalizeVote) for the agreed block",
+        "candidate_timestamp_source": "earliest local Simplex candidateReceived for the agreed block",
+        "candidate_to_final_certificate_ms": _tail_percentiles_ms(
+            [
+                value
+                for entry in per_height.values()
+                if (value := entry["candidate_to_final_certificate_ms"]) is not None
+            ]
+        ),
+        "final_certificate_interval_ms": _tail_percentiles_ms(
+            [
+                value
+                for entry in intervals
+                if (value := entry["consensus_finalization_interval_ms"]) is not None
+            ]
+        ),
         "node_exposure_timestamp_source": "first successful get_masterchain_info result at or above height",
         "node_exposure_is_upper_bound_when_height_jumps": True,
         "block_accepted_to_node_exposure_is_signed_diagnostic": True,
@@ -886,6 +916,7 @@ def _structured_masterchain_timing(
     """Join local finalization and block acceptance to full agreed block ids."""
     metadata: set[tuple[str, str]] = set()
     candidates: dict[tuple[str, int, str], tuple[int, str]] = {}
+    receptions: dict[tuple[str, int, str], dict[str, float]] = {}
     parents: dict[tuple[str, int, str], tuple[str, int, str] | None] = {}
     finalization: dict[tuple[str, int, str], list[tuple[str, float]]] = {}
     accepted: dict[tuple[str, int, str], list[tuple[str, float]]] = {}
@@ -992,6 +1023,8 @@ def _structured_masterchain_timing(
                             "N6_SUSTAINED_CONSENSUS_FAILURE: candidate block-id mapping "
                             f"conflicts for {candidate_key}"
                         )
+                    by_node = receptions.setdefault(candidate_key, {})
+                    by_node[node_name] = min(by_node.get(node_name, float(ts)), float(ts))
                 elif event_type == "consensus.simplex.stats.certObserved":
                     vote = event.get("vote")
                     if (
@@ -1043,6 +1076,14 @@ def _structured_masterchain_timing(
         if not finalized:
             continue
         earliest_node, earliest_ts, finalizing_key = min(finalized, key=lambda item: item[1])
+        received = min(
+            (
+                ts
+                for node, ts in receptions[candidate_key].items()
+                if (session_id, node) in metadata
+            ),
+            default=None,
+        )
         current = {
             "session_id": session_id,
             "candidate_slot": candidate_key[1],
@@ -1050,6 +1091,9 @@ def _structured_masterchain_timing(
             "first_finalize_certificate_node": earliest_node,
             "finalizing_candidate_slot": finalizing_key[1],
             "finalization_through_descendant": finalizing_key != candidate_key,
+            "first_candidate_received_wall_unix_ns": (
+                round(received * 1_000_000_000) if received is not None else None
+            ),
             "first_finalize_certificate_wall_unix_ns": round(earliest_ts * 1_000_000_000),
             "block_accepted_wall_unix_ns_by_node": {
                 node: round(ts * 1_000_000_000) for node, ts in accepted_by_node.items()
