@@ -1623,11 +1623,15 @@ async def run_cluster(
     require_lite: bool,
     latency_profile_path: Path | None = None,
     sustained: SustainedObservationConfig | None = None,
+    consensus_algorithm: int | None = None,
 ) -> dict[str, Any]:
     from .network import Network, StartOptions
+    from .pq_initial_validator import CONSENSUS_SUITE_BITS, MLDSA44
 
     if validators < 4:
         raise ValueError("N6.3 diagnostic Genesis requires at least four PQ validators")
+    if consensus_algorithm is not None and consensus_algorithm not in CONSENSUS_SUITE_BITS:
+        raise ValueError("unknown N6 consensus suite")
     latency_profile = load_latency_profile(
         latency_profile_path
         or install.source_dir / "test/pq-native/n6-scale-profiles/no-simulated-latency.json"
@@ -1662,6 +1666,8 @@ async def run_cluster(
         "n5_closure": "PARKED_GAPS_PREVENT_RELEASE_EVIDENCE",
         "sustained_observation": asdict(sustained) if sustained is not None else None,
     }
+    if consensus_algorithm is not None:
+        manifest["consensus_algorithm_id"] = consensus_algorithm
     (artifact_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n"
     )
@@ -1671,6 +1677,11 @@ async def run_cluster(
         install, network_dir, base_port=base_port, process_backend=backend
     ) as network:
         network.config.shard_validators = validators
+        if consensus_algorithm is not None:
+            # Both algorithm comparisons share v17, with distinct genesis domains.
+            network.config.global_version = 17
+            network.config.global_id = -87100 - consensus_algorithm
+            network.config.pq_consensus_suites = CONSENSUS_SUITE_BITS[consensus_algorithm]
         if sustained is not None:
             consensus = network.config.mc_consensus
             if (
@@ -1688,6 +1699,7 @@ async def run_cluster(
             node.make_initial_pq_validator(
                 hashlib.sha256(f"n6-validator-id-{index}".encode()).digest(),
                 hashlib.sha256(f"n6-validator-seed-{index}".encode()).digest(),
+                algorithm_id=MLDSA44 if consensus_algorithm is None else consensus_algorithm,
             )
             node.announce_to(dht)
             validator_nodes.append(node)
