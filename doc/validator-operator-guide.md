@@ -28,9 +28,11 @@ A PQ validator has two independent authorities. Keep them apart.
 The validator is named by its staking account: the masterchain account that
 sends the stake to the elector. That is the operator's wallet when it stakes
 directly, or a nominator pool when the stake comes from one. Its account id is
-the validator id the chain records. The elector accepts a stake only with an
-ML-DSA-44 authorization, made by the consensus key, over that account, the
-election, the weight factor and the node's ADNL address.
+the validator id the chain records. The Elector requires an authorization
+signed by the consensus key over that account, the election, the weight factor
+and the node's ADNL address. The key's algorithm must be admitted by the chain's
+finalized [ConfigParam 49](ConfigParam.md#configparam-49) and available for new
+candidates under [ConfigParam 50](ConfigParam.md#configparam-50).
 
 ## 1. Install the tools
 
@@ -63,13 +65,24 @@ Wallets and explorers use separate RPC nodes.
 
 ## 3. Generate the consensus key
 
-On the validator host, as the node's service account:
+Check ConfigParam 49 and ConfigParam 50 in a finalized masterchain block
+before generating a key for an election. An absent ConfigParam 49 admits
+ML-DSA-44. The following example uses that default. Run it on the validator
+host as the node's service account.
 
 ```bash
 umask 077
 install -d -m 700 KEYDIR
 tos-pq-consensus-key generate KEYDIR/pq-consensus.seed
 tos-pq-consensus-key show KEYDIR/pq-consensus.seed
+```
+
+If the chain admits ML-DSA-87 for new candidates, select the same algorithm in
+both commands:
+
+```bash
+tos-pq-consensus-key generate KEYDIR/pq-consensus.seed --algorithm mldsa87
+tos-pq-consensus-key show KEYDIR/pq-consensus.seed --algorithm mldsa87
 ```
 
 Both print `algorithm`, `key_id` and the `public` key in hex; neither prints
@@ -228,7 +241,10 @@ that names a window field it does not know or leaves one out. The console
 makes one key change at a time and reports a change as made only once the new
 configuration is flushed to disk.
 
-1. Offline: `tos-pq-consensus-key generate NEXT.seed` and note its `key_id` (B).
+1. Check ConfigParam 49 and ConfigParam 50 for the successor algorithm. Generate
+   `NEXT.seed` offline and note its `key_id` (B). Use
+   `tos-pq-consensus-key generate NEXT.seed --algorithm mldsa87` for an 87 key,
+   or `tos-pq-consensus-key generate NEXT.seed --algorithm mldsa44` for a 44 key.
 2. Move the key: `tos-pq-consensus-key export NEXT.seed | ENCRYPT > MEDIUM`
    offline, then `DECRYPT < MEDIUM | tos-pq-consensus-key import
    KEYDIR/pq-consensus-next.seed` on the host.
@@ -244,10 +260,10 @@ configuration is flushed to disk.
 4. The stake for election E is signed with B and carries B; nothing else
    changes, the staking account stays the same. Confirm the elector accepted
    it. Until then, A keeps signing every block and vote of the running set.
-5. Keep A until no validator set lists it: the set that lists A has ended (its
-   `utime_until` has passed, and ConfigParam 34, and ConfigParam 36 while a
-   next set is pending, list this validator with B) and no stake is still held
-   under A.
+5. Keep A until its last set's `utime_until` has passed, the previous, current
+   and next validator sets (including temporary sets in ConfigParams 32–37)
+   no longer list A, and no stake or open complaint obligation depends on A.
+   Confirm the active set lists this validator with B.
 6. Remove A: `del-pq-consensus-key <A key_id>` on the running node (it refuses
    while a current, previous or next set lists A, and refuses the last key),
    or `tos-pq-consensus-key remove-node-key DB_ROOT <A key_id or file>` on a

@@ -24,9 +24,11 @@ Validators are the verification backbone for AI actor workflows. Agent runners, 
 - global config, with a recent `validator.init_block`
   ([refresh](validator-operator-guide.md#9-refresh-the-global-configs-init-block))
 - local validator config (read only to create `<db>/config.json`)
-- the ML-DSA-44 consensus key file, owned by the node's service account
-  (`tos-pq-consensus-key generate`), bound in `<db>/config.json` as
-  `extraconfig.pq_consensus` (`tos-pq-consensus-key bind-node`)
+- a consensus key file for an algorithm admitted by the chain's finalized
+  [ConfigParam 49](ConfigParam.md#configparam-49), owned by the node's service
+  account (`tos-pq-consensus-key generate`) and bound in `<db>/config.json` as
+  `extraconfig.pq_consensus` (`tos-pq-consensus-key bind-node`). An absent
+  ConfigParam 49 selects the ML-DSA-44 default.
 - a masterchain staking account: the operator wallet, or a nominator pool that
   sends the stake; its account id is the validator id the node is bound to
 - persistent database directory
