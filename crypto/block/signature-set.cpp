@@ -951,6 +951,10 @@ static td::Result<std::vector<PQBlockSignature>> unpack_pq_signatures_dict(td::R
     vm::Dictionary dict{dict_root, 16};
     std::size_t expected_index = 0;
     const auto valid = dict.check_for_each([&](Ref<vm::CellSlice> value_ref, td::ConstBitPtr key, int key_bits) {
+      if (expected_index >= declared_count) {
+        failure = "pq signatures: dictionary extra entry";
+        return false;
+      }
       if (static_cast<std::size_t>(key.get_uint(key_bits)) != expected_index) {
         failure = "pq signatures: dictionary index";
         return false;
@@ -996,9 +1000,6 @@ static td::Result<std::vector<PQBlockSignature>> unpack_pq_signatures_dict(td::R
   }
   if (signatures.size() < declared_count) {
     return td::Status::Error("pq signatures: dictionary missing entry");
-  }
-  if (signatures.size() > declared_count) {
-    return td::Status::Error("pq signatures: dictionary extra entry");
   }
   // Every entry is already canonical on its own (fixed-width fields, strict
   // PQBytes), so what is left is the shape of the dictionary itself. This runs
