@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 
 import x02_config34_proof as proof
+from contract.pq_auth import byte_chain
+from pytosiq_core import Builder, HashMap
 from pytosiq_core.boc.cell import Cell
 
 FIXTURES = Path(__file__).resolve().parent / "x02-config34-fixtures"
@@ -105,6 +107,57 @@ class Config34Decoding(unittest.TestCase):
         )
         with self.assertRaises(proof.ProofRefused):
             proof.derive_key_id(1, public[:-1])
+
+    def test_ml_dsa_87_key_id_uses_its_own_suite_and_length(self):
+        public = bytes(range(256)) * 10 + bytes(32)
+        self.assertEqual(
+            proof.derive_key_id(5, public),
+            hashlib.sha256(b"TOS-PQ-CONSENSUS-KEY-v1" + b"\x05\x00" + public).digest(),
+        )
+        for suite, key in ((1, public), (5, public[:-1]), (6, public)):
+            with self.subTest(suite=suite, size=len(key)), self.assertRaises(proof.ProofRefused):
+                proof.derive_key_id(suite, key)
+
+    def test_decode_mixed_validator_set(self):
+        seats = HashMap(16)
+        expected = []
+        for index, (suite, length) in enumerate(((1, 1312), (5, 2592))):
+            public_key = bytes([0x10 + index]) * length
+            key_id = hashlib.sha256(
+                b"TOS-PQ-CONSENSUS-KEY-v1" + suite.to_bytes(2, "little") + public_key
+            ).digest()
+            stored_key = (
+                Builder().store_uint(length, 32).store_ref(byte_chain(public_key)).end_cell()
+            )
+            seats.set_int_key(
+                index,
+                Builder()
+                .store_uint(0xB3, 8)
+                .store_bytes(bytes([0x20 + index]) * 32)
+                .store_uint(suite, 16)
+                .store_bytes(key_id)
+                .store_uint(17, 64)
+                .store_bytes(bytes([0x30 + index]) * 32)
+                .store_ref(stored_key)
+                .end_cell(),
+            )
+            expected.append((suite, key_id.hex()))
+        cell = (
+            Builder()
+            .store_uint(0x12, 8)
+            .store_uint(ELECTION, 32)
+            .store_uint(ELECTION + 3600, 32)
+            .store_uint(2, 16)
+            .store_uint(2, 16)
+            .store_uint(34, 64)
+            .store_dict(seats.serialize())
+            .end_cell()
+        )
+        decoded = proof.decode_validator_set(cell)
+        self.assertEqual(
+            [(row["algorithm_id"], row["consensus_key_id_hex"]) for row in decoded["validators"]],
+            expected,
+        )
 
 
 class FrozenRowComparison(unittest.TestCase):

@@ -22,7 +22,7 @@ A PQ validator has two independent authorities. Keep them apart.
 
 | Authority | Created with | Lives on | Signs |
 |---|---|---|---|
-| Consensus key (ML-DSA-44, 32-byte seed) | `tos-pq-consensus-key generate` | the validator host, readable only by the node's service account | blocks, stake authorizations, configuration and complaint votes |
+| Consensus key | `tos-pq-consensus-key generate` | the validator host, readable only by the node's service account | blocks, stake authorizations, configuration and complaint votes |
 | Wallet keys | `tosctl key add` (vault) | wherever the operator's wallets are kept | transfers, including the stake itself |
 
 The validator is named by its staking account: the masterchain account that
@@ -75,8 +75,9 @@ tos-pq-consensus-key show KEYDIR/pq-consensus.seed
 Both print `algorithm`, `key_id` and the `public` key in hex; neither prints
 the seed. `generate` refuses to replace an existing file. The node, and every
 tool that reads the seed, accepts it only if it is a regular file (not a
-symbolic link) of exactly 32 bytes, owned by the reading user, with no group or
-other permission bits, in a directory that is not group- or world-writable.
+symbolic link), owned by the reading user, with no group or other permission
+bits, in a directory that is not group- or world-writable. The default
+ML-DSA-44 format is 32 bytes. ML-DSA-87 uses a 40-byte tagged format.
 
 Back the seed up encrypted and offline. The only command that writes the seed
 is `export`, and it writes only to a pipe or socket, never to a terminal or a
@@ -87,8 +88,9 @@ tos-pq-consensus-key export KEYDIR/pq-consensus.seed | ENCRYPT > BACKUP
 ```
 
 `ENCRYPT` stands for the encryption program you use. Restore with
-`DECRYPT < BACKUP | tos-pq-consensus-key import KEYFILE` (64 hex digits on
-standard input).
+`DECRYPT < BACKUP | tos-pq-consensus-key import KEYFILE`. Keep the entire export
+so the restore preserves the suite and key identity. The export contains 64 hex
+digits for ML-DSA-44 and 80 for ML-DSA-87.
 
 ## 4. Choose the staking account
 
@@ -341,8 +343,9 @@ Protocol changes are activated by configuration votes.
   prints a message body; send it from a wallet as an internal message to the
   configuration contract (ConfigParam 0). The contract refuses, before it checks
   the signature, a vote that brings less than the masterchain compute fee for
-  one ML-DSA-44 verification (4,000 gas), so send that plus enough for the
-  message's own processing.
+  the voting key's suite. The contract computes this minimum from 4,000 gas for
+  ML-DSA-44 or 32,000 gas for ML-DSA-87, using the chain's masterchain fee
+  schedule. Add enough value to cover the rest of the transaction.
   `tosctl vote offer cast` does not send PQ votes: it explains why and stops.
 
 A proposal passes after enough rounds in which validators holding strictly
@@ -351,6 +354,78 @@ quarters does not win a round: the contract starts the round at
 floor(3W/4) remaining weight and requires it to go below zero); the number of rounds and the
 proposal lifetime come from ConfigParam 11 (separately for critical
 parameters).
+
+## 12. Rehearse and verify an ML-DSA-44 to ML-DSA-87 migration
+
+Use a disposable chain with its own genesis anchor, ports, database directories,
+and funded staking accounts. Keep a verifier anchored to that genesis and retain
+the last proof from the all-44 set. The v17 release must be running on the entire
+committee and the matching Config and Elector contracts must be installed before
+governance activates global version 17. Verify CP8, the active set and the
+installed contract code at a finalized masterchain block.
+
+Create the proposal values with Fift. These sequence numbers assume CP50 has
+never been used. If it already exists, read it first and use strictly increasing
+sequence numbers for the freeze and its cancellation.
+
+```fift
+<b x{a2} s, 3 8 u, b> 2 boc+>B "admit-both.boc" B>file
+<b x{a3} s, 1 64 u, 1 8 u, 0 1 u, b> 2 boc+>B "freeze-44.boc" B>file
+<b x{a2} s, 2 8 u, b> 2 boc+>B "admit-87.boc" B>file
+<b x{a3} s, 2 64 u, 0 8 u, 0 1 u, b> 2 boc+>B "clear-freeze.boc" B>file
+```
+
+For each change, substitute its parameter number and file in this example.
+The command prints the proposal body and value unless a sender wallet is supplied.
+
+```bash
+tosctl vote offer create --config REHEARSAL.json --param 49 \
+  --value-boc-file admit-both.boc --bind-current --assume-all-validators-upgraded
+```
+
+At each voting round, take the CP34 cell hash, validator indices and key IDs
+from the same finalized block. Sign with each key listed in that set using the
+command in [Configuration proposals and votes](#11-configuration-proposals-and-votes).
+Check the recorded proposal and its vote weight. After adoption, record the
+masterchain block ID and inspect the final parameter value before proceeding.
+
+Use `getconfigfrom BLOCK 8 19 32 34 35 36 37 49 50` in a lite client anchored
+to the rehearsal chain. To obtain `SET_ID_HEX`, save that block's config with
+`saveconfig config.boc BLOCK`, then run this Fift script with `config.boc` as
+its first argument. It prints the representation hash of the CP34 cell.
+
+```fift
+34 $1 file>B B>boc 32 udict@ not abort"CP34 missing"
+ref@ hashu 256 u>B Bx. cr
+```
+
+1. Adopt `admit-both.boc` as CP49. Confirm mask 3 and record the first block
+   where a finalized state shows it.
+2. Select one seat and an election date before registering that seat. Generate its successor using
+   `tos-pq-consensus-key generate NEXT.seed --algorithm mldsa87` and read back
+   its public identity with `tos-pq-consensus-key show NEXT.seed --algorithm mldsa87`.
+   Use the key schedule in [the rotation procedure](#8-rotate-the-consensus-key)
+   to keep the old key serving the active set and make the successor sign the
+   stake for that election. Keep the same staking account. Verify the Elector
+   receipt, the successor's suite and key ID in CP36, and then its activation
+   in CP34. Verify finality through the handover and a proposal vote signed
+   by the successor once it is active. Repeat one seat per election.
+3. After CP34 and CP36, including any temporary sets in CP35 or CP37, contain
+   only suite 5, adopt `freeze-44.boc` as CP50. Verify that the Elector's
+   acknowledgement for the same sequence and mask is committed before
+   proposing `admit-87.boc` as CP49. A pending election can delay the
+   acknowledgement until its accepted 44 candidates clear.
+4. After confirming CP49 mask 2, adopt `clear-freeze.boc` as CP50. In the next
+   election check the outcome of a correctly signed 44 stake and a comparable
+   87 stake from a test account with an unused transport identity. Record the
+   Elector replies and the accepted candidate's key ID. Retain the public
+   identities and old proofs. Keep private keys needed by current or previous
+   sets and for the lifetime of any open complaint obligations.
+5. Restart an isolated verifier from the original genesis anchor. Check that
+   it can authenticate the retained all-44 proof, a mixed-set proof, and a proof
+   after retirement. Compare finalized block IDs from independent nodes across
+   each boundary. A running validator's local height alone does not establish
+   that a verifier can follow all three epochs.
 
 ## Exit statuses at a glance
 
