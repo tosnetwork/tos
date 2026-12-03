@@ -20,6 +20,16 @@ SPEC.loader.exec_module(bundle)
 # separately so the reviewed wallet bundle keeps its original byte identities.
 # These pairs are exact identities, not a rule that accepts later edits.
 COMPATIBLE_VM_EXTENSIONS = {
+    "repository/tosctl/src/vm/src/executor/pq.rs": (
+        {
+            "bytes": 16471,
+            "sha256": "c1a6a2ba318fc9ed106f0c0f208ce1c64b8eb02c060a8a2f25e17a47982bf6ab",
+        },
+        {
+            "bytes": 18655,
+            "sha256": "958bcc59f5e46f00da5b8362ead11b8183a72ac6aa1e6fd0ec4e7126c5476c5a",
+        },
+    ),
     "repository/crypto/vm/pqops.cpp": (
         {
             "bytes": 11673,

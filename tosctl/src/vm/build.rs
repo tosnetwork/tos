@@ -25,6 +25,16 @@ fn main() {
         .std("c90")
         .warnings(false)
         .compile("tos_rust_mldsa44");
+    println!("cargo:rerun-if-changed=pq-mldsa87-config.h");
+    println!("cargo:rerun-if-changed=../../../crypto/pq/mldsa87-config.h");
+    cc::Build::new()
+        .file(backend.join("mldsa_native.c"))
+        .include(&backend)
+        .include(&root)
+        .define("MLD_CONFIG_FILE", Some("\"pq-mldsa87-config.h\""))
+        .std("c90")
+        .warnings(false)
+        .compile("tos_rust_mldsa87");
     let falcon = root.join("../../../third-party/falcon-reference");
     let adapter = root.join("../../../crypto/pq");
     println!("cargo:rerun-if-changed={}", falcon.display());
