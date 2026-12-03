@@ -18,7 +18,6 @@ int main() {
   // unknown algorithm fails closed
   assert(!valid_public_key(PQAlgorithmId::unknown, pk));
   assert(!valid_signature(PQAlgorithmId::unknown, sig));
-  assert(!is_admitted(PQAlgorithmId::unknown) && is_admitted(PQAlgorithmId::mldsa44));
 
   // key_id: deterministic and key-dependent
   auto a = derive_key_id(PQAlgorithmId::mldsa44, pk);
@@ -28,7 +27,7 @@ int main() {
   pk2[0] ^= 1;
   assert(derive_key_id(PQAlgorithmId::mldsa44, pk2) != a);  // different key -> different id
 
-  // key_id fails closed: an unadmitted algorithm or a wrong-length key yields NO id.
+  // key_id fails closed for an unknown algorithm or a wrong-length key.
   // An unknown suite must never be able to acquire a usable consensus identity.
   assert(!derive_key_id(PQAlgorithmId::unknown, pk).has_value());
   assert(!derive_key_id(PQAlgorithmId::mldsa44, std::string(1311, 'x')).has_value());

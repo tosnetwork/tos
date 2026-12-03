@@ -151,7 +151,8 @@ int main() {
   assert(verify_consensus_signature(PQAlgorithmId::mldsa87, "changed message", simplex_sign_context,
                                     signature87->signature,
                                     key87->consensus_key().public_key) == VerifyResult::invalid);
-  assert(!is_admitted(PQAlgorithmId::mldsa87));
+  assert(valid_public_key(PQAlgorithmId::mldsa87, key87->consensus_key().public_key));
+  assert(valid_signature(PQAlgorithmId::mldsa87, signature87->signature));
 
   printf(
       "PQ_SIGNER_OK signer->verifier valid for all three signed surfaces; context-substitution(all 4 frozen "

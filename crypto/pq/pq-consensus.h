@@ -18,13 +18,9 @@
 
 namespace tos::pq {
 
-// The one consensus signature suite admitted at genesis. Unknown ids fail closed;
-// there is no local algorithm choice and no Ed25519 fallback.
+// The consensus signature suites implemented by the node. ConfigParam 49
+// controls validator admission. Unknown algorithm ids fail closed.
 enum class PQAlgorithmId : std::uint16_t { unknown = 0, mldsa44 = 1, mldsa87 = 5 };
-
-inline constexpr bool is_admitted(PQAlgorithmId a) noexcept {
-  return a == PQAlgorithmId::mldsa44;
-}
 
 // Fixed suite lengths (from the vendored backend), promoted into the consensus layer.
 struct PQSuite {
@@ -120,6 +116,8 @@ std::optional<std::array<std::uint8_t, 32>> derive_key_id(PQAlgorithmId algorith
 
 // Structural validation (size + admitted algorithm). Returns false, never throws, on
 // any malformed input; callers fail closed.
+// Check the format for the named suite. The caller supplies the suite from the
+// trusted validator descriptor when converting a certificate.
 bool valid_public_key(PQAlgorithmId algorithm_id, std::string_view public_key) noexcept;
 bool valid_signature(PQAlgorithmId algorithm_id, std::string_view signature) noexcept;
 

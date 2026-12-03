@@ -29,9 +29,6 @@ std::size_t suite_public_key_bytes(PQAlgorithmId a) noexcept {
       return 0;
   }
 }
-std::size_t suite_signature_bytes(PQAlgorithmId a) noexcept {
-  return a == PQAlgorithmId::mldsa44 ? mldsa44_signature_bytes : 0;
-}
 }  // namespace
 
 std::optional<std::array<std::uint8_t, 32>> derive_key_id(PQAlgorithmId algorithm_id, std::string_view public_key) {
@@ -64,16 +61,12 @@ std::optional<std::array<std::uint8_t, 32>> derive_key_id(PQAlgorithmId algorith
 }
 
 bool valid_public_key(PQAlgorithmId algorithm_id, std::string_view public_key) noexcept {
-  if (!is_admitted(algorithm_id))
-    return false;
   const auto expect = suite_public_key_bytes(algorithm_id);
   return expect != 0 && public_key.size() == expect;
 }
 
 bool valid_signature(PQAlgorithmId algorithm_id, std::string_view signature) noexcept {
-  if (!is_admitted(algorithm_id))
-    return false;
-  const auto expect = suite_signature_bytes(algorithm_id);
+  const auto expect = consensus_signature_bytes(algorithm_id);
   return expect != 0 && signature.size() == expect;
 }
 

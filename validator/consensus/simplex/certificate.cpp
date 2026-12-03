@@ -134,7 +134,7 @@ td::Result<td::Ref<block::BlockSignatureSet>> Certificate<T>::to_signature_set(c
     const auto& descriptor = bus.validator_set[index];
     if (!tos::pq::valid_public_key(descriptor.consensus_key.algorithm_id, descriptor.consensus_key.public_key)) {
       return td::Status::Error(PSTRING() << "pq certificate conversion: validator " << index
-                                         << " has a malformed or unadmitted consensus descriptor");
+                                         << " has an invalid consensus public key for its suite");
     }
     auto derived_key_id =
         tos::pq::derive_key_id(descriptor.consensus_key.algorithm_id, descriptor.consensus_key.public_key);

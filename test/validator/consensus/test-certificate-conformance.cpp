@@ -111,7 +111,8 @@ struct Fixture {
   c::CandidateHashData candidate_data = c::CandidateHashData::create_empty(block_id, c::CandidateId{6, fill(0x33)});
   c::CandidateId candidate_id = candidate_data.build_id_with(7);
 
-  explicit Fixture(const std::vector<tos::ValidatorWeight>& weights = {1, 1, 1}, unsigned char seed_base = 0x40) {
+  explicit Fixture(const std::vector<tos::ValidatorWeight>& weights = {1, 1, 1}, unsigned char seed_base = 0x40,
+                   bool mixed = false) {
     bus.session_id = fill(0x42);
     bus.shard = tos::ShardIdFull{tos::masterchainId};
     bus.cc_seqno = 11;
@@ -119,7 +120,8 @@ struct Fixture {
     bus.collator_schedule = td::make_ref<Schedule>();
     for (std::size_t i = 0; i < weights.size(); ++i) {
       // Deliberately public fixture seeds, never operational key material.
-      auto store = tos::pq::ValidatorPQKeyStore::from_seed(std::string(32, static_cast<char>(seed_base + i)));
+      const auto suite = mixed && i == 1 ? tos::pq::PQAlgorithmId::mldsa87 : tos::pq::PQAlgorithmId::mldsa44;
+      auto store = tos::pq::ValidatorPQKeyStore::from_seed(std::string(32, static_cast<char>(seed_base + i)), suite);
       expect(store.has_value(), "fixture-key-store");
       stores.push_back(std::move(*store));
       // The identity is the descriptor's own, unrelated to the consensus key, so anything
@@ -283,7 +285,8 @@ void carrier_conversion(Fixture& f) {
   for (const auto& item : final_cert->signatures) {
     short_signatures.push_back({item.validator, item.signature.clone()});
   }
-  short_signatures[0].signature = td::BufferSlice(std::string(2419, 's'));
+  auto& truncated = short_signatures.front().signature;
+  truncated.truncate(truncated.size() - 1);
   auto short_cert = td::make_ref<sx::FinalCert>(final_vote, std::move(short_signatures));
   reject(short_cert->to_signature_set(candidate, f.bus), "conversion-signature-length", "wrong length");
 
@@ -353,6 +356,8 @@ int main() {
   votes(f);
   certificates(f);
   carrier_conversion(f);
+  Fixture mixed({1, 1, 1}, 0x40, true);
+  carrier_conversion(mixed);
   empty_candidate(f);
   candidate_producer_identity(f);
   std::printf("CERTIFICATE_CONFORMANCE_OK %u checks over the live post-quantum Simplex entrypoints\n", checks);

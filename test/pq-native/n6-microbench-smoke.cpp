@@ -63,8 +63,8 @@ tos::ConsensusKeyId key_id_of(const tos::pq::ConsensusPQKey &key) {
   return tos::ConsensusKeyId{bits};
 }
 
-td::BufferSlice patterned_signature(std::size_t signer) {
-  td::BufferSlice out(tos::pq::mldsa44_signature_bytes);
+td::BufferSlice patterned_signature(std::size_t signer, std::size_t signature_bytes) {
+  td::BufferSlice out(signature_bytes);
   std::size_t offset = 0;
   std::string seed = "persisted-pq-signature-" + std::to_string(signer);
   while (offset < out.size()) {
@@ -77,12 +77,13 @@ td::BufferSlice patterned_signature(std::size_t signer) {
   return out;
 }
 
-std::vector<block::PQBlockSignature> frozen_pairs(std::size_t count) {
+std::vector<block::PQBlockSignature> frozen_pairs(std::size_t count, tos::pq::PQAlgorithmId algorithm) {
   std::vector<block::PQBlockSignature> pairs;
   pairs.reserve(count);
+  const auto signature_bytes = tos::pq::consensus_signature_bytes(algorithm);
   for (std::size_t i = 0; i < count; ++i) {
-    pairs.push_back({tos::ValidatorId{hash_of("persisted-validator-" + std::to_string(i))},
-                     tos::pq::PQAlgorithmId::mldsa44, patterned_signature(i)});
+    pairs.push_back({tos::ValidatorId{hash_of("persisted-validator-" + std::to_string(i))}, algorithm,
+                     patterned_signature(i, signature_bytes)});
   }
   return pairs;
 }
@@ -96,10 +97,10 @@ tos::tl_object_ptr<tos::tos_api::consensus_CandidateHashData> frozen_candidate()
       tos::create_tl_object<tos::tos_api::consensus_candidateId>(slot - 1, hash_of("carrier-parent")));
 }
 
-td::Ref<vm::Cell> frozen_signature_set_cell(std::size_t count) {
-  return require_ok(block::BlockSignatureSet::serialize_simplex_pq(frozen_pairs(count), 1789434, 0x31415926, count,
-                                                                   hash_of("persisted-pq-block-signature-session"),
-                                                                   2718281, frozen_candidate()),
+td::Ref<vm::Cell> frozen_signature_set_cell(std::size_t count, tos::pq::PQAlgorithmId algorithm) {
+  return require_ok(block::BlockSignatureSet::serialize_simplex_pq(
+                        frozen_pairs(count, algorithm), 1789434, 0x31415926, count,
+                        hash_of("persisted-pq-block-signature-session"), 2718281, frozen_candidate()),
                     "frozen #13 size fixture");
 }
 
@@ -198,7 +199,7 @@ struct Fixture {
   tos::tl_object_ptr<tos::tos_api::consensus_CandidateHashData> candidate;
   td::BufferSlice message;
 
-  Fixture() {
+  explicit Fixture(tos::pq::PQAlgorithmId algorithm) {
     candidate = tos::create_tl_object<tos::tos_api::consensus_candidateHashDataEmpty>(
         tos::create_tl_object<tos::tos_api::tosNode_blockIdExt>(
             block_id.id.workchain, static_cast<td::int64>(block_id.id.shard), block_id.id.seqno, block_id.root_hash,
@@ -214,7 +215,7 @@ struct Fixture {
       std::array<char, 32> seed{};
       const auto digest = hash_of("n6-smoke-key-" + std::to_string(i));
       std::memcpy(seed.data(), digest.data(), seed.size());
-      auto store = tos::pq::ValidatorPQKeyStore::from_seed(std::string_view(seed.data(), seed.size()));
+      auto store = tos::pq::ValidatorPQKeyStore::from_seed(std::string_view(seed.data(), seed.size()), algorithm);
       if (!store) {
         fail("smoke key derivation");
       }
@@ -298,10 +299,10 @@ std::unique_ptr<consensus::Bus> make_bus(const Fixture &fixture, std::size_t cou
 
 void verify_raw(const Fixture &fixture) {
   const auto &signature = fixture.signatures.front();
-  if (tos::pq::verify_mldsa44(std::string_view(fixture.message.data(), fixture.message.size()),
-                              tos::pq::simplex_sign_context,
-                              std::string_view(signature.signature.data(), signature.signature.size()),
-                              fixture.descriptors.front().pq_public_key) != tos::pq::VerifyResult::valid) {
+  if (tos::pq::verify_consensus_signature(
+          signature.algorithm_id, std::string_view(fixture.message.data(), fixture.message.size()),
+          tos::pq::simplex_sign_context, std::string_view(signature.signature.data(), signature.signature.size()),
+          fixture.descriptors.front().pq_public_key) != tos::pq::VerifyResult::valid) {
     fail("single verification");
   }
 }
@@ -339,6 +340,8 @@ void write_counted(std::ostream &out, const CountedStats &stats) {
 
 int main(int argc, char **argv) {
   std::string output_path;
+  auto algorithm = tos::pq::PQAlgorithmId::mldsa44;
+  bool report_algorithm = false;
   std::size_t samples = 100;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -346,6 +349,16 @@ int main(int argc, char **argv) {
       output_path = argv[i];
     } else if (arg == "--samples" && ++i < argc) {
       samples = std::stoull(argv[i]);
+    } else if (arg == "--algorithm" && ++i < argc) {
+      const std::string_view name = argv[i];
+      if (name == "mldsa87") {
+        algorithm = tos::pq::PQAlgorithmId::mldsa87;
+      } else if (name == "mldsa44") {
+        algorithm = tos::pq::PQAlgorithmId::mldsa44;
+      } else {
+        fail("--algorithm expects mldsa44 or mldsa87");
+      }
+      report_algorithm = true;
     } else {
       fail("unknown or incomplete argument " + arg);
     }
@@ -355,7 +368,7 @@ int main(int argc, char **argv) {
   }
 
   vm::init_vm().ensure();
-  Fixture fixture;
+  Fixture fixture(algorithm);
   const CertificateFixture certificate_fixture_21(fixture, 21);
   const CertificateFixture certificate_fixture_100(fixture, 100);
   auto vset_21 = fixture.validator_set(21);
@@ -397,8 +410,8 @@ int main(int argc, char **argv) {
   const auto proof_21 = counted(proof_21_operation);
   const auto lite_21 = counted(lite_21_operation);
 
-  const auto frozen_21 = frozen_signature_set_cell(21);
-  const auto frozen_100 = frozen_signature_set_cell(100);
+  const auto frozen_21 = frozen_signature_set_cell(21, algorithm);
+  const auto frozen_100 = frozen_signature_set_cell(100, algorithm);
   const auto boc_21 = require_ok(vm::std_boc_serialize(frozen_21, 0), "21-signer #13 BOC");
   const auto boc_100 = require_ok(vm::std_boc_serialize(frozen_100, 0), "100-signer #13 BOC");
   const auto block_proof_21 =
@@ -406,9 +419,9 @@ int main(int argc, char **argv) {
   const auto block_proof_100 =
       require_ok(vm::std_boc_serialize(frozen_block_proof_cell(frozen_100), 0), "100-signer BlockProof BOC");
 
-  auto over_limit = block::BlockSignatureSet::create_simplex_pq_final(frozen_pairs(401), Fixture::catchain_seqno,
-                                                                      0x31415926, hash_of("n6-smoke-cap-session"),
-                                                                      Fixture::slot, frozen_candidate());
+  auto over_limit = block::BlockSignatureSet::create_simplex_pq_final(
+      frozen_pairs(401, algorithm), Fixture::catchain_seqno, 0x31415926, hash_of("n6-smoke-cap-session"), Fixture::slot,
+      frozen_candidate());
   const bool cap_refused = over_limit.is_error() &&
                            over_limit.error().message().str().find("signer count exceeds maximum") != std::string::npos;
 
@@ -417,7 +430,11 @@ int main(int argc, char **argv) {
     fail("open output");
   }
   out << std::fixed << std::setprecision(3);
-  out << "{\"schema_version\":1,\"samples\":" << samples << ",\"operations\":{";
+  out << "{\"schema_version\":1,\"samples\":" << samples;
+  if (report_algorithm) {
+    out << ",\"consensus_algorithm_id\":" << static_cast<td::uint16>(algorithm);
+  }
+  out << ",\"operations\":{";
   out << "\"single_sign\":{" << "\"timing\":";
   write_stats(out, sign);
   out << ",\"iterations\":" << samples << "},\"single_verify\":";
