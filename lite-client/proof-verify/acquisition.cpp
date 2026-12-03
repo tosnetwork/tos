@@ -8,6 +8,9 @@
 #include "material.h"
 namespace tos::proofverify {
 namespace {
+constexpr int kProofToBlock = 1;
+constexpr int kProofUseBlockState = 0x1000;
+
 template <class T>
 td::Result<td::BufferSlice> ask(LiteTransport& transport, tos::tl_object_ptr<T> query) {
   return transport.query(tos::serialize_tl_object(query, true));
@@ -36,18 +39,26 @@ td::Result<Material> fetch_material(LiteTransport& transport, const Anchor& anch
     explicit BoundedTransport(LiteTransport& inner) : inner_(inner) {
     }
     td::Result<td::BufferSlice> query(td::BufferSlice query) override {
-      if (++queries_ > kMaxChainResponses + kMaxDescentLinks + 5)
+      transport_failed_ = false;
+      // The auxiliary budget includes one retry without the target state.
+      if (++queries_ > kMaxChainResponses + kMaxDescentLinks + 6)
         return td::Status::Error("proof acquisition query limit");
-      TRY_RESULT(answer, inner_.query(std::move(query)));
+      auto result = inner_.query(std::move(query));
+      transport_failed_ = result.is_error();
+      TRY_RESULT(answer, std::move(result));
       if (answer.empty() || answer.size() > kMaxFileBytes - bytes_)
         return td::Status::Error("proof acquisition byte limit");
       bytes_ += answer.size();
       return answer;
     }
+    bool transport_failed() const {
+      return transport_failed_;
+    }
 
    private:
     LiteTransport& inner_;
     std::size_t queries_{0}, bytes_{0};
+    bool transport_failed_{false};
   } bounded(transport);
   Material material;
   tos::BlockIdExt target;
@@ -67,12 +78,24 @@ td::Result<Material> fetch_material(LiteTransport& transport, const Anchor& anch
   }
   const auto start = chain_start(anchor, target, request, state);
   auto current = start;
+  // The latest state can steer a historical proof through a key block beyond the target.
+  // Using the target's state keeps the forward proof bounded by the requested block.
+  auto proof_mode = request.mode == Mode::Historical ? kProofToBlock | kProofUseBlockState : kProofToBlock;
   while (current != target) {
     if (material.chain.size() >= kMaxChainResponses) {
       return td::Status::Error("proof chain needs too many responses");
     }
-    TRY_RESULT(raw, ask(bounded, tos::create_tl_object<tos::lite_api::liteServer_getBlockProof>(
-                                     1, tos::create_tl_lite_block_id(current), tos::create_tl_lite_block_id(target))));
+    const auto fetch_page = [&] {
+      return ask(bounded, tos::create_tl_object<tos::lite_api::liteServer_getBlockProof>(
+                              proof_mode, tos::create_tl_lite_block_id(current), tos::create_tl_lite_block_id(target)));
+    };
+    auto page = fetch_page();
+    if (bounded.transport_failed() && proof_mode != kProofToBlock) {
+      // A node may have pruned the target state but retain the necessary proof links.
+      proof_mode = kProofToBlock;
+      page = fetch_page();
+    }
+    TRY_RESULT(raw, std::move(page));
     auto chain = tos::fetch_tl_object<tos::lite_api::liteServer_partialBlockProof>(raw.clone(), true);
     if (chain.is_error()) {
       return td::Status::Error("proof chain answer is malformed");
