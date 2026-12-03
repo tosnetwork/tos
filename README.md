@@ -89,10 +89,14 @@ described above.
 
 ### Governed migration to ML-DSA-87
 
-An absent ConfigParam 49 admits ML-DSA-44 only. On a version-16 chain, deploy
-validator software that implements suite 5 and install the matching Config and
-Elector contracts before validators vote to admit both suites. ConfigParam 8
-stays at version 16.
+An absent ConfigParam 49 admits ML-DSA-44 only. CP49 controls validator admission.
+Suite 5 is available to application transactions through `PQCHECKSIG_SUITE`
+at global version 16, so older version-16 binaries can produce a different VM
+result from the suite-5 release. Start a fresh chain with the new binary on
+every validator. Coordinate a common cutover and restart for an existing
+version-16 chain before it resumes transaction processing. Install the matching
+Config and Elector contracts before the vote to admit both validator suites.
+ConfigParam 8 stays at version 16.
 Operators can then keep their staking accounts and rotate their consensus keys
 at election boundaries. To retire ML-DSA-44, governance first freezes new 44
 registrations through ConfigParam 50 and waits for Elector to acknowledge that

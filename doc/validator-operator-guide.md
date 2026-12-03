@@ -359,10 +359,14 @@ parameters).
 
 Use a disposable chain with its own genesis anchor, ports, database directories,
 and funded staking accounts. Keep a verifier anchored to that genesis and retain
-the last proof from the all-44 set. Deploy the release that implements suite 5
-to every validator and install the matching Config and Elector contracts before
-proposing ConfigParam 49. Keep global version 16 in CP8. Verify the version,
-active set and installed contract code at a finalized masterchain block.
+the last proof from the all-44 set. Start every validator with the release that
+implements suite 5. Coordinate a common cutover and restart before resuming
+transaction processing on an existing version-16 chain. At version 16 the
+`PQCHECKSIG_SUITE` opcode can execute suite 5 even while CP49 admits only
+suite 44 validators, and an older version-16 binary rejects that suite. Install
+the matching Config and Elector contracts before proposing CP49. Keep global
+version 16 in CP8. Verify the version, active set and installed contract code
+at a finalized masterchain block.
 
 Create the proposal values with Fift. These sequence numbers assume CP50 has
 never been used. If it already exists, read it first and use strictly increasing
