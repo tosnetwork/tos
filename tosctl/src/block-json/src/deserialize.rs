@@ -995,6 +995,32 @@ impl StateParser {
             Ok(ConfigParamEnum::ConfigParam45(pl))
         })?;
 
+        self.parse_parameter(config, 49, |p| {
+            let suites = p
+                .get_item("suites")?
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| error!("ConfigParam 49 suites must be a uint8"))?;
+            Ok(ConfigParamEnum::ConfigParam49(ConsensusSuitePolicy { suites }))
+        })?;
+        self.parse_parameter(config, 50, |p| {
+            let sequence = p
+                .get_item("sequence")?
+                .as_u64()
+                .ok_or_else(|| error!("ConfigParam 50 sequence must be a uint64"))?;
+            let suites = p
+                .get_item("suites")?
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| error!("ConfigParam 50 suites must be a uint8"))?;
+            let acknowledged = p.get_bool("acknowledged")?;
+            Ok(ConfigParamEnum::ConfigParam50(ConsensusSuiteRetirement {
+                sequence,
+                suites,
+                acknowledged,
+            }))
+        })?;
+
         self.parse_parameter(config, 63, Self::parse_accelerated_consensus_config)?;
 
         self.parse_parameter(config, 71, |p| {

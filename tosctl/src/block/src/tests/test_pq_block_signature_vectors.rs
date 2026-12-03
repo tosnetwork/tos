@@ -1,6 +1,7 @@
 /* Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: LGPL-2.0-or-later */
 
 use super::*;
+use crate::MLDSA44_ALGORITHM_ID;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, str::FromStr};
 
@@ -93,9 +94,9 @@ fn shared_pq_block_signature_codec_parity_does_not_verify_finality() {
         });
         assert_eq!(row[2], "-", "RUST_VECTOR_METADATA_MISMATCH case={case}");
         assert_eq!(row[5], "#13", "RUST_VECTOR_METADATA_MISMATCH case={case}");
-        assert_eq!(parsed.validator_info.validator_list_hash_short, row[6].parse().unwrap());
-        assert_eq!(parsed.validator_info.catchain_seqno, row[7].parse().unwrap());
-        assert_eq!(parsed.sig_count, row[8].parse().unwrap());
+        assert_eq!(parsed.validator_info.validator_list_hash_short, row[6].parse::<u32>().unwrap());
+        assert_eq!(parsed.validator_info.catchain_seqno, row[7].parse::<u32>().unwrap());
+        assert_eq!(parsed.sig_count, row[8].parse::<u32>().unwrap());
         assert_eq!(
             parsed.signatures.iter().map(|pair| &pair.validator_id).collect::<Vec<_>>(),
             ids.iter().collect::<Vec<_>>()
@@ -105,7 +106,7 @@ fn shared_pq_block_signature_codec_parity_does_not_verify_finality() {
             algorithms
         );
         assert_eq!(parsed.session_id, UInt256::from_str(row[11]).unwrap());
-        assert_eq!(parsed.slot, row[12].parse().unwrap());
+        assert_eq!(parsed.slot, row[12].parse::<u32>().unwrap());
         let candidate = read_candidate_data(&parsed.candidate_data).unwrap();
         assert_eq!(hex::encode_upper(Sha256::digest(candidate)), row[13]);
 

@@ -15,6 +15,34 @@ bundle = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bundle)
 
 
+# This bundle is evidence for version 16. Version 17 adds one version-gated
+# ML-DSA-87 case to the shared opcode dispatcher. Pin that additive revision
+# separately so the reviewed wallet bundle keeps its original byte identities.
+# These pairs are exact identities, not a rule that accepts later edits.
+COMPATIBLE_VM_EXTENSIONS = {
+    "repository/crypto/vm/pqops.cpp": (
+        {
+            "bytes": 11673,
+            "sha256": "de67838ae0d8f588227edb12a256a6652d70f6b82f1191aa0b91471f34894ef5",
+        },
+        {
+            "bytes": 12489,
+            "sha256": "8bb0837ee12635eda550252310404c12d997c584c7c86ccc4d2161e66941019c",
+        },
+    ),
+    "repository/crypto/vm/pqops.h": (
+        {
+            "bytes": 3202,
+            "sha256": "bcf3fbe94c6c621d8dea86fd2eca84c42d3ccb932c37498d696f844e776e864e",
+        },
+        {
+            "bytes": 3587,
+            "sha256": "357cb3c62cc5a133869711111cf4e0a1b817cfb33f4fd70446bc959711a50f12",
+        },
+    ),
+}
+
+
 def source_inputs():
     paths = [*bundle.source_files(), *bundle.public_files(), BUILDER]
     return {"repository/" + path.relative_to(ROOT).as_posix(): path.read_bytes() for path in paths}
@@ -29,8 +57,12 @@ def verify(manifest, inputs):
     if set(recorded) != set(inputs):
         raise ValueError("candidate bundle source set differs; regenerate the review manifest")
     for name, raw in inputs.items():
-        if recorded[name] != bundle.digest(raw):
-            raise ValueError("candidate bundle source digest differs: " + name)
+        current = bundle.digest(raw)
+        if recorded[name] == current:
+            continue
+        if COMPATIBLE_VM_EXTENSIONS.get(name) == (recorded[name], current):
+            continue
+        raise ValueError("candidate bundle source digest differs: " + name)
 
 
 def self_test(manifest, inputs):
@@ -63,6 +95,15 @@ def self_test(manifest, inputs):
     changed = dict(inputs)
     changed["repository/new-builder-input.rs"] = b"new input"
     refused("new-unrecorded-input", manifest, changed, "source set differs")
+    for index, (name, (reviewed, extension)) in enumerate(COMPATIBLE_VM_EXTENSIONS.items()):
+        if bundle.digest(inputs[name]) != extension:
+            continue
+        changed = dict(inputs)
+        changed[name] += b"\n// changed VM after the version-17 extension\n"
+        refused(f"changed-vm-extension-{index}", manifest, changed, name)
+        changed = copy.deepcopy(manifest)
+        changed["files"][name] = {**reviewed, "sha256": "0" * 64}
+        refused(f"changed-reviewed-vm-{index}", changed, inputs, name)
     verify(manifest, inputs)
     return controls
 

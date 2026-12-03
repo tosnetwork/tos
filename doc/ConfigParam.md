@@ -18,6 +18,7 @@ The current node registers:
 ## ConfigParam 49
 
 The validator consensus signature policy is `pq_consensus_policy_v1#a2 suites:uint8`.
+The validator policy and retirement schemas are in [pq-consensus-config.tlb](../crypto/block/pq-consensus-config.tlb), which the block codec generator reads alongside the base schema.
 The slot follows the authentication policy at 48 and is separate from the bridge
 and settlement assignments at 81–84. An absent value admits ML-DSA-44 only, as
 in existing genesis configurations. Bit 0 admits ML-DSA-44 and bit 1 admits
@@ -50,6 +51,13 @@ when accepting an acknowledgement or removing a suite. A missing account,
 invalid pending-election state or pending candidate using the retiring
 suite prevents the change. After the policy change is committed, a new
 higher-sequence request with a zero mask clears the freeze.
+
+To propose either value, use `tosctl vote offer create --param 49` or
+`--param 50` with `--value-boc-file` and
+`--assume-all-validators-upgraded` after confirming rollout. Use
+`--bind-current` to bind the proposal to the committed parameter value.
+To inspect the adopted value, use `tosctl config-param 49` or
+`tosctl config-param 50` against a verified masterchain state.
 
 ## ConfigParam 8
 
@@ -472,7 +480,7 @@ only as trustworthy as the endpoint.
 
 ## Adding or changing a parameter
 
-- **A new index must be declared in [block.tlb](../crypto/block/block.tlb).** Config validation runs `block::gen::ConfigParam{idx}.validate_ref(...)`, and the generated `get_tag` returns `-1` for any index it does not know, which fails the whole configuration. A parameter file that compiles is therefore not enough: without a schema entry the slot can never be set on chain. `block-auto.cpp/h` are generated from `block.tlb` at build time and are not tracked, so only the schema source is committed.
+- **A new index must be declared in the block codec schema.** Config validation runs `block::gen::ConfigParam{idx}.validate_ref(...)`, and the generated `get_tag` returns `-1` for any index it does not know, which fails the whole configuration. A parameter file that compiles is therefore not enough: without a schema entry the slot can never be set on chain. `block-auto.cpp/h` are generated from the schema inputs at build time and are not tracked, so only the schema source is committed.
 - Negative indices are deliberately exempt from that validation (`check_one_config_param` returns true for `idx < 0`). The bridge contracts read `config_param(N)` and fall back to `config_param(-N)` for staging, so a negative slot carries no schema guarantee and must never be used to hold a value a production path depends on.
 - Update the TL-B schema if the cell shape changes.
 - Update zero-state generation if the initial value changes.

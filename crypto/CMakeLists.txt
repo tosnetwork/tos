@@ -482,20 +482,21 @@ set(SMARTCONT_AUTO_DIR "${CMAKE_CURRENT_BINARY_DIR}/smartcont/auto")
 file(MAKE_DIRECTORY "${SMARTCONT_AUTO_DIR}")
 if (NOT CMAKE_CROSSCOMPILING OR USE_EMSCRIPTEN)
   set(GENERATE_TLB_CMD tlbc)
+  set(TLB_BLOCK_SCHEMAS block/block.tlb block/pq-consensus-config.tlb)
   if (NOT USE_EMSCRIPTEN)
     add_custom_command(
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/block
-      COMMAND ${GENERATE_TLB_CMD} -o block-auto -n block::gen -z block.tlb
+      COMMAND ${GENERATE_TLB_CMD} -o block-auto -n block::gen -z block.tlb pq-consensus-config.tlb
       COMMENT "Generate block tlb source files"
       OUTPUT ${TLB_BLOCK_AUTO}
-      DEPENDS tlbc block/block.tlb
+      DEPENDS tlbc ${TLB_BLOCK_SCHEMAS}
     )
   else()
     add_custom_command(
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/block
       COMMENT "Generate block tlb source files"
       OUTPUT ${TLB_BLOCK_AUTO}
-      DEPENDS tlbc block/block.tlb
+      DEPENDS tlbc ${TLB_BLOCK_SCHEMAS}
     )
   endif()
   add_custom_target(tlb_generate_block DEPENDS ${TLB_BLOCK_AUTO})

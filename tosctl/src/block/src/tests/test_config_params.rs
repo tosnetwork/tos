@@ -1322,3 +1322,22 @@ mod config43_vectors {
         assert!(rejected >= 3, "expected the refused encodings, saw {rejected}");
     }
 }
+
+#[test]
+fn consensus_policy_and_retirement_round_trip() {
+    use crate::config_params::{ConsensusSuitePolicy, ConsensusSuiteRetirement};
+
+    let policy = ConsensusSuitePolicy { suites: 3 };
+    let policy_cell = policy.serialize().unwrap();
+    match ConfigParamEnum::construct_from_cell_and_number(policy_cell, 49).unwrap() {
+        ConfigParamEnum::ConfigParam49(decoded) => assert_eq!(decoded, policy),
+        _ => panic!("incorrect consensus policy variant"),
+    }
+
+    let acknowledgement = ConsensusSuiteRetirement { sequence: 7, suites: 1, acknowledged: true };
+    let retirement_cell = acknowledgement.serialize().unwrap();
+    match ConfigParamEnum::construct_from_cell_and_number(retirement_cell, 50).unwrap() {
+        ConfigParamEnum::ConfigParam50(decoded) => assert_eq!(decoded, acknowledgement),
+        _ => panic!("incorrect consensus retirement variant"),
+    }
+}

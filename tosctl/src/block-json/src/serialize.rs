@@ -1396,6 +1396,16 @@ pub fn serialize_known_config_param(
         ConfigParamEnum::ConfigParam45(ref c) => {
             return Ok(Some(serialize_precompiled_contracts_list(c)?));
         }
+        ConfigParamEnum::ConfigParam49(ref c) => {
+            return Ok(Some(serde_json::json!({ "suites": c.suites })));
+        }
+        ConfigParamEnum::ConfigParam50(ref c) => {
+            return Ok(Some(serde_json::json!({
+                "sequence": c.sequence,
+                "suites": c.suites,
+                "acknowledged": c.acknowledged,
+            })));
+        }
         ConfigParamEnum::ConfigParam63(ref c) => {
             return Ok(Some(serialize_accelerator(c)?));
         }
