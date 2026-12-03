@@ -74,19 +74,25 @@ int main(int argc, char **argv) {
     check(
         "acquired-real-proof-verifies",
         pv::verify(anchor.ok(), request.ok(), text.ok(), acquired.ok(), std::nullopt, pv::Policy{1791200932}).is_ok());
-  Replay fallback;
-  fallback.expected = {ids[0], ids[0], ids[1], ids[2], ids[3]};
-  fallback.block_proof_modes = {0x1001, 1};
-  fallback.answers.emplace_back();
-  fallback.answers.push_back(m.chain[0].clone());
-  fallback.answers.push_back(m.config->clone());
-  fallback.answers.push_back(m.account->clone());
-  fallback.answers.push_back(m.exec_config->clone());
-  auto alternative = pv::fetch_material(fallback, anchor.ok(), request.ok(), std::nullopt);
-  check("historical-fallback-verifies",
-        alternative.is_ok() && fallback.index == 5 &&
-            pv::verify(anchor.ok(), request.ok(), text.ok(), alternative.ok(), std::nullopt, pv::Policy{1791200932})
-                .is_ok());
+  auto check_fallback = [&](const char *name, td::BufferSlice first_reply) {
+    Replay fallback;
+    fallback.expected = {ids[0], ids[0], ids[1], ids[2], ids[3]};
+    fallback.block_proof_modes = {0x1001, 1};
+    fallback.answers.push_back(std::move(first_reply));
+    fallback.answers.push_back(m.chain[0].clone());
+    fallback.answers.push_back(m.config->clone());
+    fallback.answers.push_back(m.account->clone());
+    fallback.answers.push_back(m.exec_config->clone());
+    auto alternative = pv::fetch_material(fallback, anchor.ok(), request.ok(), std::nullopt);
+    check(name,
+          alternative.is_ok() && fallback.index == 5 &&
+              pv::verify(anchor.ok(), request.ok(), text.ok(), alternative.ok(), std::nullopt, pv::Policy{1791200932})
+                  .is_ok());
+  };
+  check_fallback("historical-fallback-verifies", {});
+  check_fallback(
+      "historical-boxed-server-error-fallback-verifies",
+      tos::serialize_tl_object(tos::create_tl_object<tos::lite_api::liteServer_error>(-400, "state pruned"), true));
   Replay oversized;
   oversized.expected = {ids[0]};
   oversized.answers.emplace_back(pv::kMaxFileBytes + 1);

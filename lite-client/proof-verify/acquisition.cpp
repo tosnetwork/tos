@@ -49,6 +49,12 @@ td::Result<Material> fetch_material(LiteTransport& transport, const Anchor& anch
       if (answer.empty() || answer.size() > kMaxFileBytes - bytes_)
         return td::Status::Error("proof acquisition byte limit");
       bytes_ += answer.size();
+      // Embedded transports may return the boxed server error as reply bytes.
+      auto error = tos::fetch_tl_object<tos::lite_api::liteServer_error>(answer.as_slice(), true);
+      if (error.is_ok()) {
+        transport_failed_ = true;
+        return td::Status::Error(PSLICE() << "lite-server error " << error.ok()->code_ << ": " << error.ok()->message_);
+      }
       return answer;
     }
     bool transport_failed() const {
