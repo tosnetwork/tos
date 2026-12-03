@@ -94,9 +94,10 @@ Suite 5 is available to application transactions through `PQCHECKSIG_SUITE`
 at global version 16, so older version-16 binaries can produce a different VM
 result from the suite-5 release. Start a fresh chain with the new binary on
 every validator. Coordinate a common cutover and restart for an existing
-version-16 chain before it resumes transaction processing. Install the matching
-Config and Elector contracts before the vote to admit both validator suites.
-ConfigParam 8 stays at version 16.
+version-16 chain before it resumes transaction processing. Verify that the new
+binary can replay pre-cutover transactions, or resume from a reviewed state
+boundary. Install the matching Config and Elector contracts before the vote to
+admit both validator suites. ConfigParam 8 stays at version 16.
 Operators can then keep their staking accounts and rotate their consensus keys
 at election boundaries. To retire ML-DSA-44, governance first freezes new 44
 registrations through ConfigParam 50 and waits for Elector to acknowledge that
