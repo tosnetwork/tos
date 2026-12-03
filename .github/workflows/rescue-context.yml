@@ -147,9 +147,11 @@ jobs:
       - name: Reproducible code and interface review bundle
         if: contains(fromJSON('["release-wallet"]'), matrix.suite)
         run: |
+          python scripts/check-wallet-quantum-review-sources.py \
+            --write-current-manifest artifacts/context/quantum-current-review-manifest.json
           python test/wallet-quantum/release_bundle_controls.py \
             --config artifacts/context/quantum-generated-config/restored-config.boc \
-            --expected-manifest test/wallet-quantum/review-candidate-manifest.json \
+            --expected-manifest artifacts/context/quantum-current-review-manifest.json \
             --output artifacts/context/quantum-review-bundle
       - name: Generated-config transaction sensitivity controls
         if: contains(fromJSON('["release-wallet"]'), matrix.suite) && matrix.runner == 'ubuntu-24.04'

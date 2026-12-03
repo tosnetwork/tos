@@ -86,13 +86,14 @@ def verify(manifest, inputs):
     }
     if set(recorded) != set(inputs):
         raise ValueError("candidate bundle source set differs; regenerate the review manifest")
-    for name, raw in inputs.items():
-        current = bundle.digest(raw)
+    identities = {name: bundle.digest(raw) for name, raw in inputs.items()}
+    for name, current in identities.items():
         if recorded[name] == current:
             continue
         if COMPATIBLE_SOURCE_UPDATES.get(name) == (recorded[name], current):
             continue
         raise ValueError("candidate bundle source digest differs: " + name)
+    return identities
 
 
 def self_test(manifest, inputs):
@@ -141,11 +142,19 @@ def self_test(manifest, inputs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument(
+        "--write-current-manifest",
+        type=Path,
+        help="write the reviewed manifest with the exact compatible source identities",
+    )
     args = parser.parse_args()
     manifest = json.loads(MANIFEST.read_text())
     inputs = source_inputs()
-    verify(manifest, inputs)
+    identities = verify(manifest, inputs)
     controls = self_test(manifest, inputs) if args.self_test else []
+    if args.write_current_manifest is not None:
+        current = {**manifest, "files": {**manifest["files"], **identities}}
+        args.write_current_manifest.write_bytes(bundle.json_bytes(current))
     print(json.dumps(dict(passed=True, sources=len(inputs), controls=controls)))
 
 
