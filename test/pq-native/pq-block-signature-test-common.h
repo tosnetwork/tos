@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -72,12 +73,13 @@ struct Fixture {
   tos::BlockIdExt id{block_id()};
   td::Bits256 session{hash_of("pq-finality-session")};
 
-  Fixture() {
+  explicit Fixture(std::optional<std::size_t> rotated_validator = std::nullopt) {
     std::vector<tos::ValidatorDescr> descriptors;
     for (std::size_t i = 0; i < weights.size(); ++i) {
       std::array<char, 32> seed{};
       seed.fill(static_cast<char>(0x31 + i));
-      auto store = tos::pq::ValidatorPQKeyStore::from_seed(std::string_view(seed.data(), seed.size()));
+      const auto algorithm = rotated_validator == i ? tos::pq::PQAlgorithmId::mldsa87 : tos::pq::PQAlgorithmId::mldsa44;
+      auto store = tos::pq::ValidatorPQKeyStore::from_seed(std::string_view(seed.data(), seed.size()), algorithm);
       if (!store.has_value()) {
         fail("PQ_BLOCK_SIGNATURE_FIXTURE_KEY_DERIVATION_FAILED");
       }

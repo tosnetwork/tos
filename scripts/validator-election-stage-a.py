@@ -91,6 +91,8 @@ from tostester.pq_election_fixture import (  # noqa: E402
     require_pq_stake_authorization_binding,
 )
 from tostester.pq_initial_validator import (  # noqa: E402
+    MLDSA44,
+    MLDSA87,
     make_deterministic_pq_initial_validator,
 )
 from tostester.zerostate import VALIDATOR_ECONOMICS_FAUCET_TOS  # noqa: E402
@@ -386,6 +388,7 @@ class ValidatorElectionRehearsal:
         fixture_only: bool = False,
         pq_election: bool = False,
         pq_full: bool = False,
+        consensus_algorithm: int = MLDSA44,
     ):
         self.run_dir = run_dir
         self.network_dir = run_dir / "network"
@@ -411,6 +414,7 @@ class ValidatorElectionRehearsal:
         # as the finite launch gate; transfer-soak does not place stakes.
         self.pq_election = pq_election or (experiment is not None and not soak_mode)
         self.pq_full = pq_full
+        self.consensus_algorithm = consensus_algorithm
         if pq_full and not self.pq_election:
             raise ValueError("the full PQ rehearsal requires the PQ election fixture")
         if pq_full and not profile.accelerated:
@@ -507,9 +511,10 @@ class ValidatorElectionRehearsal:
         if self.fixture_only or self.pq_election:
             if len(self.pools) != VALIDATOR_COUNT:
                 raise AssertionError("PQ staking pools were not derived before Genesis")
-            # This is an explicitly diagnostic fixture while canonical production
-            # genesis stays at v14 pending its coordinated v16 activation.
-            config.global_version = 16
+            config.global_version = 17 if self.consensus_algorithm == MLDSA87 else 16
+            if self.consensus_algorithm == MLDSA87:
+                config.global_id = -8705
+                config.pq_consensus_suites = 2
         if self.pq_full:
             config.validator_election_experiment_faucet_balance_nanotos = (
                 PQ_FULL_GENESIS_FAUCET_FUNDING
@@ -3384,10 +3389,15 @@ class ValidatorElectionRehearsal:
         if self.client is None:
             raise AssertionError("global version read-back has no lite client")
         version = ConfigParam8.deserialize((await self.client.get_config_param(8)).begin_parse())
-        if version.version != 16:
+        expected = 17 if self.consensus_algorithm == MLDSA87 else 16
+        if version.version != expected:
             raise AssertionError(
-                f"live PQ fixture global version is {version.version}, expected 16"
+                f"live PQ fixture global version is {version.version}, expected {expected}"
             )
+        if self.consensus_algorithm == MLDSA87:
+            policy = (await self.client.get_config_param(49)).begin_parse()
+            if policy.load_uint(16) != 0xA202 or policy.remaining_bits or policy.remaining_refs:
+                raise AssertionError("live PQ fixture does not admit only ML-DSA-87")
         self.event("global_version_read_back", global_version=version.version)
 
     async def deploy_pq_fixture_accounts(self, faucet: WalletV1) -> None:
@@ -3488,7 +3498,7 @@ class ValidatorElectionRehearsal:
             raise AssertionError(f"validator {index + 1} node is configured for another account")
         if auth.key_id != held.key_id:
             raise AssertionError(f"validator {index + 1} node authorized the wrong consensus key")
-        if auth.public_key != held.public_key or auth.algorithm_id != 1:
+        if auth.public_key != held.public_key or auth.algorithm_id != held.algorithm_id:
             raise AssertionError(f"validator {index + 1} authorization differs from the bound key")
         self.record_pq_authorization(index, election_id, query_id, auth)
         signature = auth.signature
@@ -4466,7 +4476,7 @@ class ValidatorElectionRehearsal:
                 src_addr=src_addr,
             )
             auth = request.parse_result(await node.engine_console.request(request))
-            if auth.algorithm_id != 1 or auth.public_key != held.public_key:
+            if auth.algorithm_id != held.algorithm_id or auth.public_key != held.public_key:
                 raise AssertionError(f"validator {index + 1} authorization differs from its key")
             signature = auth.signature
         else:
@@ -4483,7 +4493,7 @@ class ValidatorElectionRehearsal:
             stake_at=election_id,
             max_factor=MAX_FACTOR,
             adnl_addr=node.validator_key.id,
-            algorithm_id=1,
+            algorithm_id=held.algorithm_id,
             public_key=held.public_key,
             signature=signature,
         )
@@ -4745,7 +4755,10 @@ class ValidatorElectionRehearsal:
                 if self.fixture_only or self.pq_election:
                     pool = self.pools[validator_index]
                     make_deterministic_pq_initial_validator(
-                        node, validator_index, validator_id=pool.address.hash_part
+                        node,
+                        validator_index,
+                        validator_id=pool.address.hash_part,
+                        algorithm_id=self.consensus_algorithm,
                     )
                     assert_staking_identity(node, pool.address, index=validator_index + 1)
                     self.event(
@@ -5020,6 +5033,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="explicit frozen pool-order helper for the StageA artifact snapshot",
     )
     parser.add_argument(
+        "--consensus-algorithm",
+        choices=("mldsa44", "mldsa87"),
+        default="mldsa44",
+        help="consensus suite for a separate fixture-check or pq-election chain",
+    )
+    parser.add_argument(
         "--output-root",
         type=Path,
         default=None,
@@ -5095,6 +5114,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 async def async_main() -> int:
     args = parse_args()
+    if args.consensus_algorithm == "mldsa87" and args.mode not in ("fixture-check", "pq-election"):
+        raise ValueError("ML-DSA-87 requires fixture-check or pq-election mode")
     if args.f01_extended_election_window and args.mode not in ("launch-gate", "pq-launch-gate"):
         raise ValueError("F01 extended election window requires launch-gate mode")
     profile = f01_profile(PROFILES[args.stage], args.f01_extended_election_window)
@@ -5146,6 +5167,7 @@ async def async_main() -> int:
         fixture_only=(args.mode == "fixture-check"),
         pq_election=(args.mode in ("launch-gate", "pq-election", "pq-launch-gate")),
         pq_full=(args.mode in ("launch-gate", "pq-launch-gate")),
+        consensus_algorithm=MLDSA87 if args.consensus_algorithm == "mldsa87" else MLDSA44,
     )
     try:
         await stage.execute()

@@ -24,6 +24,7 @@ from tostester.pq_election_fixture import (
     participant_ids_from_runmethod,
     require_pq_stake_authorization_binding,
 )
+from tostester.pq_initial_validator import CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA87
 
 ROOT = Path(__file__).resolve().parents[4]
 STAKE_ORDER_BUILDER = Path(
@@ -167,11 +168,23 @@ def test_stake_order_reader_follows_the_pool_and_elector_parser_order():
     reason="production pool order builder not built "
     "(cargo build -p contracts --example pq_pool_stake_order)",
 )
-def test_production_builder_writes_the_pool_parser_order():
+@pytest.mark.parametrize("algorithm_id", [MLDSA44, MLDSA87])
+def test_production_builder_writes_the_pool_parser_order(algorithm_id):
     fields = _order_fields(23)
-    built = build_production_pool_stake_order(STAKE_ORDER_BUILDER, algorithm_id=1, **fields)
-    assert built.hash == _hand_built_pool_order(fields).hash
+    public_bytes, signature_bytes = CONSENSUS_SUITE_LENGTHS[algorithm_id]
+    fields["public_key"] = bytes([17]) * public_bytes
+    fields["signature"] = bytes([51]) * signature_bytes
+    built = build_production_pool_stake_order(
+        STAKE_ORDER_BUILDER, algorithm_id=algorithm_id, **fields
+    )
+    if algorithm_id == MLDSA44:
+        assert built.hash == _hand_built_pool_order(fields).hash
     parsed = parse_stake_order(built, with_amount=True)
+    assert (parsed.algorithm_id, parsed.public_key, parsed.signature) == (
+        algorithm_id,
+        fields["public_key"],
+        fields["signature"],
+    )
     assert (parsed.stake_at, parsed.max_factor, parsed.adnl_addr) == (
         fields["stake_at"],
         fields["max_factor"],
@@ -214,6 +227,7 @@ def test_live_rehearsal_arguments_reach_the_production_builder_bridge(monkeypatc
     )
     assert result == Cell.empty()
     assert set(seen) == {
+        "algorithm_id",
         "query_id",
         "stake_amount",
         "stake_at",
@@ -222,11 +236,12 @@ def test_live_rehearsal_arguments_reach_the_production_builder_bridge(monkeypatc
         "public_key_hex",
         "signature_hex",
     }
+    assert seen["algorithm_id"] == 1
     assert seen["query_id"] == 3 and seen["stake_at"] == 1_700_000_000
     assert seen["adnl_addr_hex"] == (bytes([0x22]) * 32).hex()
     assert seen["public_key_hex"] == (bytes([0x11]) * 1312).hex()
     assert seen["signature_hex"] == (bytes([0x33]) * 2420).hex()
-    with pytest.raises(ValueError, match="algorithm 1"):
+    with pytest.raises(ValueError, match="unknown consensus suite 2"):
         build_production_pool_stake_order(
             Path("/diagnostic/pq_pool_stake_order"), algorithm_id=2, **args
         )

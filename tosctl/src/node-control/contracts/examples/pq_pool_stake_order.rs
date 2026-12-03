@@ -2,13 +2,15 @@
 //! No key or signing operation is performed here; the node supplies the authorization.
 
 use anyhow::{Context, Result};
-use chain_block::write_boc;
+use chain_block::{MLDSA44_ALGORITHM_ID, write_boc};
 use contracts::nominator::{NewStakeParams, new_stake};
 use serde::Deserialize;
 use std::io::Read;
 
 #[derive(Deserialize)]
 struct OrderInput {
+    #[serde(default = "legacy_algorithm")]
+    algorithm_id: u16,
     query_id: u64,
     stake_amount: u64,
     stake_at: u32,
@@ -16,6 +18,10 @@ struct OrderInput {
     adnl_addr_hex: String,
     public_key_hex: String,
     signature_hex: String,
+}
+
+fn legacy_algorithm() -> u16 {
+    MLDSA44_ALGORITHM_ID
 }
 
 fn main() -> Result<()> {
@@ -26,7 +32,7 @@ fn main() -> Result<()> {
     let public_key = hex::decode(&input.public_key_hex).context("PQ public key hex")?;
     let signature = hex::decode(&input.signature_hex).context("PQ signature hex")?;
     let body = new_stake(&NewStakeParams {
-        algorithm_id: 1,
+        algorithm_id: input.algorithm_id,
         query_id: input.query_id,
         stake_amount: input.stake_amount,
         validator_pubkey: &public_key,

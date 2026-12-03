@@ -13,6 +13,7 @@ import pytest
 from contract.pq_auth import byte_chain as stage_a_byte_chain
 from pytosiq_core import Builder
 from tostester.pq_election_fixture import parse_stake_order
+from tostester.pq_initial_validator import CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA87
 
 REPO = Path(__file__).resolve().parents[4]
 SCRIPT = REPO / "scripts/validator-election-stage-a.py"
@@ -199,7 +200,10 @@ def test_pq_stake_reply_queries_are_distinct_across_elections(tmp_path, monkeypa
     assert len({call[1] for call in calls if call[0] == "send"}) == 3
 
 
-def test_shared_pq_pool_order_binds_node_authorization_to_the_pool(tmp_path, monkeypatch):
+@pytest.mark.parametrize("algorithm_id", [MLDSA44, MLDSA87])
+def test_shared_pq_pool_order_binds_node_authorization_to_the_pool(
+    tmp_path, monkeypatch, algorithm_id
+):
     """Drive the composition, not merely each of its checked inputs."""
     rehearsal = stage_a.ValidatorElectionRehearsal(
         run_dir=tmp_path / "pq",
@@ -212,14 +216,15 @@ def test_shared_pq_pool_order_binds_node_authorization_to_the_pool(tmp_path, mon
     other_id = bytes([0x11]) * 32
     pool_id = bytes([0x22]) * 32
     key_id = bytes([0x33]) * 32
-    public_key = bytes([0x44]) * 1312
-    signature = bytes([0x55]) * 2420
+    public_bytes, signature_bytes = CONSENSUS_SUITE_LENGTHS[algorithm_id]
+    public_key = bytes([0x44]) * public_bytes
+    signature = bytes([0x55]) * signature_bytes
     adnl_id = bytes([0x66]) * 32
     built_order = Builder().store_uint(0xCAFE, 16).end_cell()
     authorization = stage_a.tos_api.Engine_validator_pqStakeAuthorization(
         validator_id=pool_id,
         key_id=key_id,
-        algorithm_id=1,
+        algorithm_id=algorithm_id,
         public_key=public_key,
         signature=signature,
     )
@@ -238,7 +243,9 @@ def test_shared_pq_pool_order_binds_node_authorization_to_the_pool(tmp_path, mon
             engine_console=FakeConsole(),
             process_id=os.getpid(),
             transport_ports=(26_002, 26_003, 26_004),
-            pq_initial_validator=SimpleNamespace(key_id=key_id, public_key=public_key),
+            pq_initial_validator=SimpleNamespace(
+                key_id=key_id, public_key=public_key, algorithm_id=algorithm_id
+            ),
         )
     ]
     rehearsal.artifacts_dir.mkdir(parents=True)
@@ -262,7 +269,7 @@ def test_shared_pq_pool_order_binds_node_authorization_to_the_pool(tmp_path, mon
         "stake_at": 1_700_000_000,
         "max_factor": stage_a.MAX_FACTOR,
         "adnl_addr": adnl_id,
-        "algorithm_id": 1,
+        "algorithm_id": algorithm_id,
         "public_key": public_key,
         "signature": signature,
     }
@@ -411,7 +418,7 @@ def test_stake_authorized_for_the_pool_is_refused_from_another_wallet(tmp_path, 
             validator_key=SimpleNamespace(id=adnl_id),
             engine_console=FakeConsole(),
             pq_initial_validator=SimpleNamespace(
-                validator_id=pool.hash_part, public_key=public_key
+                validator_id=pool.hash_part, public_key=public_key, algorithm_id=MLDSA44
             ),
         )
     ]

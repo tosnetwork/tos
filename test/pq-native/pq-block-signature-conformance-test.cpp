@@ -394,6 +394,27 @@ int main() {
     fail("PQ_BLOCK_SIGNATURE_WEIGHT_MISMATCH case=trusted-session-boundary");
   }
 
+  Fixture mixed{1};
+  mixed.session = block::derive_validator_session_identity(
+                      global_id, opts_hash, param30_hash, shard, Fixture::catchain_seqno,
+                      mixed.validator_set->export_vector(), vertical_seqno, previous_key_block_seqno, new_catchain_ids)
+                      .session_id;
+  const auto mixed_quorum = mixed.sign(quorum_signers, mixed.session, Fixture::slot, base_candidate, true, mixed.id);
+  if (mixed.session == fixture.session || mixed_quorum[0].algorithm_id != tos::pq::PQAlgorithmId::mldsa44 ||
+      mixed_quorum[1].algorithm_id != tos::pq::PQAlgorithmId::mldsa87) {
+    fail("PQ_BLOCK_SIGNATURE_WRONG_SESSION_OR_SUITE case=mixed-quorum");
+  }
+  auto mixed_persisted = require_ok(
+      persisted(mixed, mixed_quorum, mixed.session, Fixture::slot, base_candidate, quorum_weight, mixed.validator_set),
+      "mixed-quorum-construction");
+  const block::PQFinalityVerificationContext mixed_context{mixed.validator_set, mixed.id, mixed.session};
+  if (require_ok(block::verify_pq_finality(mixed_context, *mixed_persisted, block::FinalityRole::Final),
+                 "mixed-quorum") != quorum_weight ||
+      require_ok(block::verify_pq_finality(trusted_context, *persisted_valid, block::FinalityRole::Final),
+                 "historical-quorum-after-rotation") != quorum_weight) {
+    fail("PQ_BLOCK_SIGNATURE_WEIGHT_MISMATCH case=mixed-quorum");
+  }
+
   const auto expect_alternate_session_rejected = [&](std::string_view name, td::Bits256 alternate_session) {
     if (alternate_session == fixture.session) {
       fail("PQ_BLOCK_SIGNATURE_ALTERNATE_SESSION_COLLISION case=" + std::string(name));
@@ -603,6 +624,6 @@ int main() {
       "pq signatures: validator key_id mismatch", "descriptor-key-id-mismatch");
 
   const auto noncanonical_refused = check_canonical_signature_dictionaries();
-  std::printf("PQ_BLOCK_SIGNATURE_CONFORMANCE_OK positive_cases=9 negative_cases=%zu\n", 29 + noncanonical_refused);
+  std::printf("PQ_BLOCK_SIGNATURE_CONFORMANCE_OK positive_cases=10 negative_cases=%zu\n", 29 + noncanonical_refused);
   return 0;
 }

@@ -11,7 +11,7 @@ from pytosiq_core import ShardStateUnsplit
 from pytosiq_core.boc.deserialize import Boc
 from pytosiq_core.tlb.tlb import require
 from tostester.install import Install
-from tostester.pq_initial_validator import deterministic_pq_initial_validator_seed
+from tostester.pq_initial_validator import MLDSA44, MLDSA87, deterministic_pq_initial_validator_seed
 from tostester.zerostate import NetworkConfig, PqInitialValidator, create_zerostate
 
 REPO = Path(__file__).resolve().parents[4]
@@ -28,13 +28,19 @@ CONFIG = NetworkConfig(
 VALIDATOR = PqInitialValidator(bytes([1]) * 32, bytes([2]) * 32, bytes([3]) * 1312, bytes([4]) * 32)
 
 
-def generate(directory, config=CONFIG):
+def generate(directory, config=CONFIG, algorithm_id=MLDSA44):
     directory.mkdir()
     directory.chmod(0o700)
     install = Install(BUILD, REPO)
+    key_file = directory / "validator.seed"
+    command = [install.pq_consensus_key_exe, "import", key_file]
+    seed = deterministic_pq_initial_validator_seed(1).hex() + "\n"
+    if algorithm_id == MLDSA87:
+        command = [install.pq_consensus_key_exe, "generate", key_file, "--algorithm", "mldsa87"]
+        seed = None
     generated = subprocess.run(
-        [install.pq_consensus_key_exe, "import", directory / "validator.seed"],
-        input=deterministic_pq_initial_validator_seed(1).hex() + "\n",
+        command,
+        input=seed,
         text=True,
         capture_output=True,
         check=True,
@@ -44,6 +50,7 @@ def generate(directory, config=CONFIG):
         VALIDATOR,
         key_id=bytes.fromhex(public["key_id"]),
         public_key=bytes.fromhex(public["public"]),
+        algorithm_id=algorithm_id,
     )
     genesis = create_zerostate(install, directory, config, [], [validator])
     root = Boc(genesis.masterchain.file.read_bytes()).deserialize()[0]
@@ -78,6 +85,26 @@ def test_genesis_preloads_next_pq_set_and_keeps_default_absent(tmp_path):
         tmp_path / "ordinary", replace(CONFIG, bootstrap_next_validator_set_since=None)
     )
     assert 36 not in ordinary
+    assert 49 not in ordinary
+
+
+def test_genesis_records_87_only_admission_and_descriptor(tmp_path):
+    config = generate(
+        tmp_path / "all-87",
+        replace(CONFIG, global_version=17, pq_consensus_suites=2),
+        algorithm_id=MLDSA87,
+    )
+    policy = config[49].copy()
+    assert policy.load_uint(16) == 0xA202
+    assert policy.remaining_bits == policy.remaining_refs == 0
+    for number in (34, 36):
+        header = config[number].copy()
+        header.load_uint(168)
+        validator = require(header.load_dict(16))[0]
+        assert validator.load_uint(8) == 0xB3
+        validator.load_uint(256)
+        assert validator.load_uint(16) == MLDSA87
+        assert validator.load_ref().begin_parse().load_uint(32) == 2592
 
 
 def test_missing_next_set_mutation_is_detected(tmp_path, monkeypatch):
@@ -120,3 +147,24 @@ def test_next_set_refuses_gaps_or_expiry_overflow(tmp_path, since):
             [],
             [VALIDATOR],
         )
+
+
+@pytest.mark.parametrize(
+    ("version", "policy", "algorithm", "error"),
+    [
+        (16, 2, 5, "requires global version 17"),
+        (17, 0, 1, "suite mask must be 1, 2 or 3"),
+        (17, 4, 1, "suite mask must be 1, 2 or 3"),
+        (17, None, 5, "suite is not admitted"),
+        (17, 1, 5, "suite is not admitted"),
+        (17, 2, 1, "suite is not admitted"),
+        (17, 3, 7, "unknown Genesis consensus suite"),
+    ],
+)
+def test_genesis_refuses_invalid_consensus_suite_policy(
+    tmp_path, version, policy, algorithm, error
+):
+    config = replace(CONFIG, global_version=version, pq_consensus_suites=policy)
+    validator = replace(VALIDATOR, algorithm_id=algorithm)
+    with pytest.raises(ValueError, match=error):
+        create_zerostate(Install(BUILD, REPO), tmp_path, config, [], [validator])
