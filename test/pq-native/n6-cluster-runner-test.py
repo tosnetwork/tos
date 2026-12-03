@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import os
+import runpy
 import sys
 import tempfile
+from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -60,6 +63,47 @@ class ToslibError(Exception):
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
+
+
+def check_threshold_proposal_source_binding() -> None:
+    checker = ROOT / "scripts/check-n6-threshold-proposal.py"
+    old_suite = "block::pq::pq_block_finality_broadcast_max_bytes"
+    new_suite = "block::pq::pq_block_finality_broadcast_mldsa87_max_bytes"
+    active_binding = f"pending_finality_sender_per_block_budget_bytes =\n    {new_suite};"
+    read_text = Path.read_text
+    comments = (
+        f"/* {active_binding} */",
+        "\n".join(f"// {line}" for line in active_binding.splitlines()),
+    )
+    for comment in comments:
+
+        def read_with_old_binding(path: Path, *args, **kwargs) -> str:
+            source = read_text(path, *args, **kwargs)
+            if path.name != "finality-cache-policy.h":
+                return source
+            require(
+                active_binding in source, "capacity source fixture lost its active 87 assignment"
+            )
+            return source.replace(
+                active_binding, active_binding.replace(new_suite, old_suite) + "\n" + comment, 1
+            )
+
+        stderr = io.StringIO()
+        with (
+            redirect_stderr(stderr),
+            patch.object(sys, "argv", [str(checker), str(ROOT)]),
+            patch.object(Path, "read_text", read_with_old_binding),
+        ):
+            try:
+                runpy.run_path(str(checker))
+            except SystemExit as error:
+                require(
+                    error.code == 1
+                    and "pending-finality resource derivation source changed" in stderr.getvalue(),
+                    "capacity guard failed without rejecting the changed cache assignment",
+                )
+            else:
+                raise AssertionError("a commented 87 charge hid the live 44 charge from the guard")
 
 
 def event(node: str, trace: str, stage: str, monotonic: int, wall: int, size: int | None = None):
@@ -1055,6 +1099,7 @@ def main() -> int:
             ]
         )
         validate_lite_transport_source(ROOT)
+        check_threshold_proposal_source_binding()
         asyncio.run(check_backends(root))
         asyncio.run(check_sustained_agreement())
         asyncio.run(check_sustained_transport_retry())

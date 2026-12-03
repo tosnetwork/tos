@@ -21,6 +21,13 @@ def collapsed(path: Path) -> str:
     return re.sub(r"\s+", " ", path.read_text(encoding="utf-8")).strip()
 
 
+def cpp_code(path: Path) -> str:
+    """Keep C++ comments and string literals from satisfying source assertions."""
+    source = path.read_text(encoding="utf-8").replace("\\\n", "")
+    code = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', " ", source, flags=re.S)
+    return re.sub(r"\s+", " ", code).strip()
+
+
 root = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]).resolve()
 proposal_path = root / "test/pq-native/fixtures/N6-ACCEPTANCE-CRITERIA-PROPOSAL.json"
 criteria_path = root / "test/pq-native/fixtures/N6-ACCEPTANCE-CRITERIA.json"
@@ -134,9 +141,9 @@ for name in positive_fields:
     if criteria.get(name) != 0:
         fail(f"live criteria field {name} was populated before owner review")
 
-limits = collapsed(root / "crypto/block/pq-signature-limits.h")
-policy = collapsed(root / "validator/finality-cache-policy.h")
-pq_consensus = collapsed(root / "crypto/pq/pq-consensus.h")
+limits = cpp_code(root / "crypto/block/pq-signature-limits.h")
+policy = cpp_code(root / "validator/finality-cache-policy.h")
+pq_consensus = cpp_code(root / "crypto/pq/pq-consensus.h")
 
 
 def source_number(source: str, name: str) -> int:
@@ -150,8 +157,8 @@ signers = source_number(pq_consensus, "max_certificate_signers")
 public_slots = source_number(policy, "pending_finality_public_candidate_slots")
 minimum_charge = source_number(policy, "pending_finality_minimum_charge_bytes")
 carrier44 = source_number(limits, "pq_block_finality_broadcast_max_bytes")
-signature44 = source_number(collapsed(root / "crypto/pq/mldsa44.h"), "mldsa44_signature_bytes")
-signature87 = source_number(collapsed(root / "crypto/pq/mldsa87.h"), "mldsa87_signature_bytes")
+signature44 = source_number(cpp_code(root / "crypto/pq/mldsa44.h"), "mldsa44_signature_bytes")
+signature87 = source_number(cpp_code(root / "crypto/pq/mldsa87.h"), "mldsa87_signature_bytes")
 carrier87 = carrier44 + signers * (((signature87 + 3) & ~3) - signature44)
 public_pool = public_slots * carrier87
 reserved_pool = signers * carrier87
