@@ -65,6 +65,7 @@ jobs:
             uname -smr
             lscpu
             free -b
+            printf 'CLK_TCK: %s\n' "$(getconf CLK_TCK)"
             for limit in /sys/fs/cgroup/{cpu.max,memory.max,cpu/cpu.cfs_quota_us,cpu/cpu.cfs_period_us,memory/memory.limit_in_bytes}; do
               if test -r "$limit"; then
                 printf '%s: ' "$limit"
@@ -117,4 +118,5 @@ jobs:
             pq-comparison/*/result.json
             pq-comparison/*/network/node*/n6-resource.jsonl
             pq-comparison/*/network/node*/n6-trace.jsonl
+            pq-comparison/*/network/node*/session-logs
           retention-days: 14
