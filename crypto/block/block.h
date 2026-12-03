@@ -740,7 +740,8 @@ bool config_params_present(vm::Dictionary& dict, Ref<vm::Cell> param_dict_root);
 // address-length shape, or zerostate hashes, and cannot disappear).
 // Both the collator and the validator must consult this predicate so that a
 // block producer never installs a configuration that every validator rejects.
-td::Status valid_config_transition(Ref<vm::Cell> old_cfg_root, Ref<vm::Cell> new_cfg_root);
+td::Status valid_config_transition(Ref<vm::Cell> old_cfg_root, Ref<vm::Cell> new_cfg_root,
+                                   vm::AugmentedDictionary* new_accounts = nullptr);
 
 bool add_extra_currency(Ref<vm::Cell> extra1, Ref<vm::Cell> extra2, Ref<vm::Cell>& res);
 bool sub_extra_currency(Ref<vm::Cell> extra1, Ref<vm::Cell> extra2, Ref<vm::Cell>& res);

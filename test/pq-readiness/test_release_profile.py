@@ -13,7 +13,7 @@ different ceiling from the same source is a second answer to "what does this
 binary implement", and the activation evidence then has to carry which one was
 built. One source commit, one ceiling.
 
-The instruction gates share the version-16 activation boundary. The
+Most instruction gates share the version-16 activation boundary. The
 ceiling must equal the highest gate. Below that, the shipped tools cannot reach
 an instruction this build implements; above it, the binary claims a version it
 has nothing to show for. This source profile requires a fresh development
@@ -35,7 +35,7 @@ int main() {
   std::cout << tos::SUPPORTED_VERSION << ' ' << vm::pq_mldsa44_min_version << ' '
             << vm::poseidon2_min_version << ' ' << vm::poseidon2_path7_min_version << ' '
             << vm::pq_falcon512_min_version << ' ' << vm::pq_suite_min_version << ' '
-            << vm::pq_lms_fee_hash_min_version;
+            << vm::pq_lms_fee_hash_min_version << ' ' << vm::pq_mldsa87_min_version;
 }
 """
 
@@ -48,6 +48,7 @@ GATES = {
     "PQCHECKSIG_FALCON512_PADDED": 16,
     "PQCHECKSIG_SUITE": 16,
     "LMSCHECKFEEHASH": 16,
+    "PQCHECKSIG_SUITE/ML-DSA-87": 17,
 }
 
 

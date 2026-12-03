@@ -26,6 +26,7 @@ fn main() -> Result<()> {
     let public_key = hex::decode(&input.public_key_hex).context("PQ public key hex")?;
     let signature = hex::decode(&input.signature_hex).context("PQ signature hex")?;
     let body = new_stake(&NewStakeParams {
+        algorithm_id: 1,
         query_id: input.query_id,
         stake_amount: input.stake_amount,
         validator_pubkey: &public_key,

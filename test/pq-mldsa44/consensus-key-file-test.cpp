@@ -191,6 +191,22 @@ int main() {
   // that decides whether a key reported as created survives a crash, so it is worth
   // knowing that it is the weaker of the checks here.
 
+  const auto path87 = dir + "/mldsa87.key";
+  const auto generated87 = create_consensus_key(path87, PQAlgorithmId::mldsa87);
+  assert(std::holds_alternative<ConsensusPQKey>(generated87));
+  ConsensusKeyMaterial material87;
+  assert(!read_consensus_key_material(path87, material87));
+  assert(material87.algorithm == PQAlgorithmId::mldsa87);
+  assert(material87.seed().size() == consensus_seed_bytes);
+  assert(material87.encoded().size() == tagged_consensus_key_bytes);
+  const auto restored87 = dir + "/restored87.key";
+  const auto imported87 = import_consensus_key(restored87, material87.encoded());
+  assert(std::get<ConsensusPQKey>(imported87) == std::get<ConsensusPQKey>(generated87));
+  auto loaded87 = load_consensus_key(restored87);
+  assert(std::get<ValidatorPQKeyStore>(loaded87).consensus_key() == std::get<ConsensusPQKey>(generated87));
+  const auto malformed87 = import_consensus_key(dir + "/invalid87.key", std::string(tagged_consensus_key_bytes, 'x'));
+  assert(std::get<ConsensusKeyFileError>(malformed87) == ConsensusKeyFileError::wrong_size);
+
   std::printf(
       "CONSENSUS_KEY_FILE_OK create/load/import round-trips; symlink, directory, "
       "group-readable, short, long, and world-writable-directory each refused on their "

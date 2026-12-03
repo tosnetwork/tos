@@ -81,10 +81,12 @@ inline td::BufferSlice signed_message() {
 struct SignatureInput {
   td::Bits256 validator_id;
   td::BufferSlice signature;
+  td::uint16 suite = algorithm_id;
 };
 
-inline td::BufferSlice patterned_signature(std::size_t signer) {
-  td::BufferSlice out(tos::pq::mldsa44_signature_bytes);
+inline td::BufferSlice patterned_signature(std::size_t signer,
+                                           std::size_t signature_bytes = tos::pq::mldsa44_signature_bytes) {
+  td::BufferSlice out(signature_bytes);
   std::size_t offset = 0;
   std::string seed = "persisted-pq-signature-" + std::to_string(signer);
   while (offset < out.size()) {
@@ -110,7 +112,7 @@ inline std::vector<SignatureInput> make_signatures(std::size_t count, bool crypt
       std::array<std::uint8_t, MLDSA44_SECRETKEYBYTES> secret{};
       const auto seed = hash_of("persisted-signature-key-" + std::to_string(i));
       if (!tos::pq::detail::derive_from_seed(std::string_view(reinterpret_cast<const char*>(seed.data()), 32), key,
-                                             secret.data())) {
+                                             secret.data(), tos::pq::PQAlgorithmId::mldsa44)) {
         std::fprintf(stderr, "deterministic key derivation failed for signer %zu\n", i);
         std::abort();
       }
@@ -148,7 +150,7 @@ inline td::Result<td::Ref<vm::Cell>> try_signature_set_cell(const std::vector<Si
       return td::Status::Error("measurement signature weight overflow");
     }
     pairs.push_back(block::PQBlockSignature{tos::ValidatorId{signature.validator_id},
-                                            static_cast<tos::pq::PQAlgorithmId>(algorithm_id),
+                                            static_cast<tos::pq::PQAlgorithmId>(signature.suite),
                                             signature.signature.clone()});
   }
   return block::BlockSignatureSet::serialize_simplex_pq(pairs, catchain_seqno, validator_set_hash, weight, session_id(),
@@ -191,8 +193,8 @@ inline tos::tl_object_ptr<tos::tos_api::tosNode_SignatureSet> node_signature_set
   std::vector<tos::tl_object_ptr<tos::tos_api::tosNode_pqBlockSignature>> pairs;
   pairs.reserve(signatures.size());
   for (const auto& signature : signatures) {
-    pairs.push_back(tos::create_tl_object<tos::tos_api::tosNode_pqBlockSignature>(signature.validator_id, algorithm_id,
-                                                                                  signature.signature.clone()));
+    pairs.push_back(tos::create_tl_object<tos::tos_api::tosNode_pqBlockSignature>(
+        signature.validator_id, signature.suite, signature.signature.clone()));
   }
   return tos::create_tl_object<tos::tos_api::tosNode_signatureSet_simplexPq>(
       true, catchain_seqno, validator_set_hash, std::move(pairs), session_id(), slot, candidate());
@@ -208,8 +210,8 @@ inline tos::tl_object_ptr<tos::lite_api::liteServer_SignatureSet> lite_signature
   std::vector<tos::tl_object_ptr<tos::lite_api::liteServer_pqSignature>> pairs;
   pairs.reserve(signatures.size());
   for (const auto& signature : signatures) {
-    pairs.push_back(tos::create_tl_object<tos::lite_api::liteServer_pqSignature>(signature.validator_id, algorithm_id,
-                                                                                 signature.signature.clone()));
+    pairs.push_back(tos::create_tl_object<tos::lite_api::liteServer_pqSignature>(
+        signature.validator_id, signature.suite, signature.signature.clone()));
   }
   return tos::create_tl_object<tos::lite_api::liteServer_signatureSet_simplexPq>(
       catchain_seqno, validator_set_hash, std::move(pairs), session_id(), slot, std::move(candidate_bytes));

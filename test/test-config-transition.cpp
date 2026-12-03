@@ -25,8 +25,11 @@
 
 #include "block/auth-policy.h"
 #include "block/block-auto.h"
+#include "block/block-parse.h"
 #include "block/block.h"
 #include "block/mc-config.h"
+#include "crypto/pq/pq-bytes.h"
+#include "crypto/pq/pq-consensus.h"
 #include "td/utils/crypto.h"
 #include "td/utils/filesystem.h"
 #include "td/utils/tests.h"
@@ -239,6 +242,170 @@ td::Ref<vm::Cell> auth_config(td::Ref<vm::Cell> policy, int version = 16, bool m
   return cfg.get_root_cell();
 }
 }  // namespace
+
+namespace {
+
+const td::Bits256& test_elector_address() {
+  static const auto address = [] {
+    td::Bits256 addr = td::Bits256::zero();
+    addr.data()[0] = 0xa7;
+    return addr;
+  }();
+  return address;
+}
+
+td::Ref<vm::Cell> consensus_config(unsigned suites, td::uint64 sequence, unsigned freeze, bool ack) {
+  vm::Dictionary cfg{auth_config(auth_policy_cell(), 17), 32};
+  vm::CellBuilder addr;
+  CHECK(addr.store_bits_bool(test_elector_address().cbits(), 256));
+  CHECK(cfg.set_ref(td::BitArray<32>{1}, addr.finalize()));
+  if (suites) {
+    CHECK(cfg.set_ref(td::BitArray<32>{49}, vm::CellBuilder{}.store_long(0xa2, 8).store_long(suites, 8).finalize()));
+  }
+  if (sequence) {
+    vm::CellBuilder state;
+    CHECK(state.store_long_bool(0xa3, 8) && state.store_long_bool(sequence, 64) && state.store_long_bool(freeze, 8) &&
+          state.store_bool_bool(ack));
+    CHECK(cfg.set_ref(td::BitArray<32>{50}, state.finalize()));
+  }
+  return cfg.get_root_cell();
+}
+
+td::Ref<vm::Cell> with_consensus_set(td::Ref<vm::Cell> config, int param, tos::pq::PQAlgorithmId suite) {
+  const auto key_size =
+      suite == tos::pq::PQAlgorithmId::mldsa44 ? tos::pq::mldsa44_public_key_bytes : tos::pq::mldsa87_public_key_bytes;
+  const std::string key(key_size, 'v');
+  const auto id = tos::pq::derive_key_id(suite, key);
+  CHECK(id);
+  td::Bits256 identity = td::Bits256::zero();
+  identity.data()[0] = 0x27;
+  auto encoded_key = tos::pq::pack_pq_bytes(td::Slice(key), key_size).move_as_ok();
+  vm::CellBuilder member;
+  CHECK(member.store_long_bool(0xb3, 8) && member.store_bits_bool(identity.cbits(), 256) &&
+        member.store_long_bool(static_cast<td::uint16>(suite), 16) &&
+        member.store_bytes_bool(reinterpret_cast<const char*>(id->data()), id->size()) &&
+        member.store_ref_bool(encoded_key) && member.store_long_bool(1, 64) &&
+        member.store_bits_bool(test_elector_address().cbits(), 256));
+  vm::Dictionary members{16};
+  td::BitArray<16> index;
+  index.store_ulong(0);
+  CHECK(members.set_builder(index, member));
+
+  vm::CellBuilder set;
+  CHECK(set.store_long_bool(0x12, 8) && set.store_long_bool(1, 32) && set.store_long_bool(2, 32) &&
+        set.store_long_bool(1, 16) && set.store_long_bool(1, 16) && set.store_long_bool(1, 64) &&
+        set.store_maybe_ref(members.get_root_cell()));
+  vm::Dictionary cfg{std::move(config), 32};
+  CHECK(cfg.set_ref(td::BitArray<32>{param}, set.finalize()));
+  return cfg.get_root_cell();
+}
+
+vm::AugmentedDictionary elector_accounts(unsigned algorithm) {
+  vm::Dictionary candidates{256};
+  vm::CellBuilder member;
+  CHECK(member.store_long_bool(0, 4) && member.store_long_bool(0, 64));
+  member.store_zeroes(512);
+  CHECK(member.store_long_bool(algorithm, 16) && member.store_ref_bool(vm::CellBuilder{}.finalize()));
+  CHECK(candidates.set_builder(td::Bits256::zero(), member));
+
+  vm::CellBuilder election;
+  CHECK(election.store_long_bool(0, 64) && election.store_long_bool(0, 8) &&
+        election.store_maybe_ref(candidates.get_root_cell()) && election.store_long_bool(0, 2));
+  vm::CellBuilder data;
+  CHECK(data.store_maybe_ref(election.finalize()));
+
+  const auto& elector = test_elector_address();
+  vm::CellBuilder account;
+  CHECK(account.store_bool_bool(true));
+  CHECK(block::tlb::t_MsgAddressInt.store_std_address(account, block::StdAddress{-1, elector}));
+  // Zero storage statistics, transaction LT and balance, followed by an active StateInit.
+  account.store_zeroes(3 + 3 + 3 + 32 + 1 + 64);
+  CHECK(block::CurrencyCollection{td::make_refint(0)}.store(account));
+  CHECK(account.store_long_bool(1, 1) && account.store_long_bool(0, 3) && account.store_maybe_ref(data.finalize()) &&
+        account.store_bool_bool(false));
+
+  vm::CellBuilder entry;
+  CHECK(entry.store_ref_bool(account.finalize()));
+  entry.store_zeroes(320);
+  vm::AugmentedDictionary accounts{256, block::tlb::aug_ShardAccounts};
+  CHECK(accounts.set_builder(elector, entry));
+  return accounts;
+}
+
+}  // namespace
+
+TEST(ConfigTransition, pq_consensus_retirement_checks_live_candidates) {
+  auto mixed = consensus_config(3, 0, 0, false);
+  auto freeze = consensus_config(3, 1, 1, false);
+  auto acknowledged = consensus_config(3, 1, 1, true);
+  auto retired = consensus_config(2, 1, 1, true);
+  auto pending87 = elector_accounts(5);
+
+  expect_ok(block::valid_config_transition(mixed, freeze));
+  expect_ok(block::valid_config_transition(freeze, acknowledged, &pending87));
+  expect_ok(block::valid_config_transition(acknowledged, retired, &pending87));
+}
+
+TEST(ConfigTransition, pq_retirement_cannot_start_acknowledged) {
+  auto accounts = elector_accounts(5);
+  ASSERT_TRUE(
+      block::valid_config_transition(consensus_config(3, 0, 0, false), consensus_config(3, 1, 1, true), &accounts)
+          .is_error());
+}
+
+TEST(ConfigTransition, pq_retirement_cannot_acknowledge_pending_candidate) {
+  auto accounts = elector_accounts(1);
+  ASSERT_TRUE(
+      block::valid_config_transition(consensus_config(3, 1, 1, false), consensus_config(3, 1, 1, true), &accounts)
+          .is_error());
+}
+
+TEST(ConfigTransition, pq_retirement_cannot_remove_pending_candidate) {
+  auto accounts = elector_accounts(1);
+  ASSERT_TRUE(
+      block::valid_config_transition(consensus_config(3, 1, 1, true), consensus_config(2, 1, 1, true), &accounts)
+          .is_error());
+}
+
+TEST(ConfigTransition, pq_retirement_requires_committed_acknowledgement) {
+  auto accounts = elector_accounts(5);
+  ASSERT_TRUE(
+      block::valid_config_transition(consensus_config(3, 1, 1, false), consensus_config(2, 1, 1, true), &accounts)
+          .is_error());
+}
+
+TEST(ConfigTransition, pq_retirement_requires_elector_state) {
+  ASSERT_TRUE(
+      block::valid_config_transition(consensus_config(3, 1, 1, true), consensus_config(2, 1, 1, true)).is_error());
+}
+
+TEST(ConfigTransition, pq_policy_rejects_empty_mask) {
+  auto old = consensus_config(0, 0, 0, false);
+  vm::Dictionary cfg{old, 32};
+  CHECK(cfg.set_ref(td::BitArray<32>{49}, vm::CellBuilder{}.store_long(0xa2, 8).store_long(0, 8).finalize()));
+  auto status = block::valid_config_transition(old, cfg.get_root_cell());
+  ASSERT_TRUE(status.is_error() && status.message() == "invalid consensus signature policy (ConfigParam 49)");
+}
+
+TEST(ConfigTransition, pq_policy_rejects_unknown_suite) {
+  auto status = block::valid_config_transition(consensus_config(1, 0, 0, false), consensus_config(5, 0, 0, false));
+  ASSERT_TRUE(status.is_error() && status.message() == "invalid consensus signature policy (ConfigParam 49)");
+}
+
+TEST(ConfigTransition, pq_policy_cannot_retire_current_or_next_suite) {
+  auto accounts = elector_accounts(5);
+  auto acknowledged = consensus_config(3, 1, 1, true);
+  auto retired = consensus_config(2, 1, 1, true);
+  for (int param : {34, 35, 36, 37}) {
+    auto old = with_consensus_set(acknowledged, param, tos::pq::PQAlgorithmId::mldsa44);
+    auto proposed = with_consensus_set(retired, param, tos::pq::PQAlgorithmId::mldsa44);
+    auto status = block::valid_config_transition(old, proposed, &accounts);
+    ASSERT_TRUE(status.is_error() &&
+                status.message().str().find("has a disallowed consensus signature suite") != std::string::npos);
+  }
+  auto historical = with_consensus_set(retired, 32, tos::pq::PQAlgorithmId::mldsa44);
+  expect_ok(block::valid_config_transition(acknowledged, historical, &accounts));
+}
 
 TEST(AuthPolicy, mandatory_version_and_membership) {
   ASSERT_TRUE(block::validate_auth_policy_config(auth_config({}, 15)).is_ok());

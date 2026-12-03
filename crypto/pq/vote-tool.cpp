@@ -48,7 +48,7 @@ td::Bits256 bits256_from_hex(const std::string& text) {
       "COMPLAINT_HEX\n"
       "  tos-pq-vote stake SEEDFILE GLOBAL_ID SRC_ADDR_HEX ELECTION_ID MAX_FACTOR ADNL_HEX\n"
       "\n"
-      "A vote prints a base64 message body. A stake prints the 2420 signature bytes in hex:\n"
+      "A vote prints a base64 message body. A stake prints the signature bytes in hex:\n"
       "the body that carries them is built by the wallet or pool that sends the stake.");
 }
 
@@ -114,7 +114,8 @@ int main(int argc, char** argv) {
       if (!signature.has_value()) {
         throw std::runtime_error("the consensus key could not sign this complaint vote");
       }
-      body = block::pq::complaint_vote_body(1, idx, election_id, complaint_hash, signature->signature);
+      body = block::pq::complaint_vote_body(1, idx, election_id, complaint_hash, signature->signature,
+                                            signature->algorithm_id);
     } else {
       const auto proposal_hash = bits256_from_hex(argv[7]);
       preimage = tos::pq::config_vote_preimage(global_id, set_id, validator_id, idx, proposal_hash);
@@ -122,7 +123,7 @@ int main(int argc, char** argv) {
       if (!signature.has_value()) {
         throw std::runtime_error("the consensus key could not sign this configuration vote");
       }
-      body = block::pq::config_vote_body(1, idx, proposal_hash, signature->signature);
+      body = block::pq::config_vote_body(1, idx, proposal_hash, signature->signature, signature->algorithm_id);
     }
     if (body.is_error()) {
       throw std::runtime_error(body.move_as_error().to_string());

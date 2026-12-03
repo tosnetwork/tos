@@ -169,7 +169,7 @@ struct PendingFinalityAdmissionResult {
 // shardchain seqnos are not comparable, and valid finality can precede local
 // block data, so no cheap generic trusted window exists at this boundary.
 inline constexpr std::size_t pending_finality_sender_per_block_budget_bytes =
-    block::pq::pq_block_finality_broadcast_max_bytes;
+    block::pq::pq_block_finality_broadcast_mldsa87_max_bytes;
 inline constexpr std::size_t pending_finality_sender_global_carrier_shares = 4;
 static_assert(pending_finality_sender_global_carrier_shares <=
               std::numeric_limits<std::size_t>::max() / pending_finality_sender_per_block_budget_bytes);

@@ -7085,7 +7085,7 @@ bool ValidateQuery::check_config_update(Ref<vm::CellSlice> old_conf_params, Ref<
   }
   // same predicate as in Collator::create_mc_state_extra(): a configuration
   // that fails the transition rules is never installed by an honest collator
-  auto transition_status = block::valid_config_transition(old_cfg_root, new_cfg_root);
+  auto transition_status = block::valid_config_transition(old_cfg_root, new_cfg_root, ns_.account_dict_.get());
   if (transition_status.is_error()) {
     return reject_query(transition_status.move_as_error_prefix("invalid configuration transition: ").to_string());
   }

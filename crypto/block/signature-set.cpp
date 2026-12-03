@@ -82,8 +82,8 @@ static td::Result<td::Ref<vm::Cell>> build_pq_signatures_dict(const std::vector<
   vm::Dictionary dict{16};  // HashmapE 16 PQBlockSignaturePair
   for (std::size_t i = 0; i < signatures.size(); ++i) {
     const auto& signature = signatures[i];
-    TRY_RESULT(packed_signature,
-               tos::pq::pack_pq_bytes(signature.signature.as_slice(), tos::pq::mldsa44_signature_bytes));
+    TRY_RESULT(packed_signature, tos::pq::pack_pq_bytes(signature.signature.as_slice(),
+                                                        tos::pq::consensus_signature_bytes(signature.algorithm_id)));
     vm::CellBuilder pair;
     if (!(pair.store_bits_bool(signature.validator_id.value.cbits(), 256) &&
           pair.store_long_bool(static_cast<td::uint16>(signature.algorithm_id), 16) &&
@@ -613,10 +613,11 @@ static td::Status validate_pq_signatures(const std::vector<PQBlockSignature>& si
   }
   std::set<tos::ValidatorId> validator_ids;
   for (const auto& signature : signatures) {
-    if (!tos::pq::is_admitted(signature.algorithm_id)) {
+    const auto expected = tos::pq::consensus_signature_bytes(signature.algorithm_id);
+    if (expected == 0) {
       return td::Status::Error("pq signatures: unsupported algorithm");
     }
-    if (signature.signature.size() != tos::pq::mldsa44_signature_bytes) {
+    if (signature.signature.size() != expected) {
       return td::Status::Error("pq signatures: signature length");
     }
     if (!validator_ids.insert(signature.validator_id).second) {
@@ -793,8 +794,8 @@ class BlockSignatureSetSimplexPQ final : public BlockSignatureSet {
       if (validator == nullptr) {
         return td::Status::Error("pq signatures: unknown validator_id");
       }
-      const auto result = tos::pq::verify_mldsa44(
-          std::string_view(message.data(), message.size()), tos::pq::simplex_sign_context,
+      const auto result = tos::pq::verify_consensus_signature(
+          signature.algorithm_id, std::string_view(message.data(), message.size()), tos::pq::simplex_sign_context,
           std::string_view(signature.signature.data(), signature.signature.size()), validator->pq_public_key);
       if (result == tos::pq::VerifyResult::malformed_input) {
         return td::Status::Error("pq signatures: malformed verification input");
@@ -961,22 +962,23 @@ static td::Result<std::vector<PQBlockSignature>> unpack_pq_signatures_dict(td::R
         return false;
       }
       const auto algorithm_id = static_cast<tos::pq::PQAlgorithmId>(pair.algorithm_id);
-      if (!tos::pq::is_admitted(algorithm_id)) {
+      const auto expected = tos::pq::consensus_signature_bytes(algorithm_id);
+      if (expected == 0) {
         failure = "pq signatures: unsupported algorithm";
         return false;
       }
-      auto decoded = tos::pq::unpack_pq_bytes(pair.signature, tos::pq::mldsa44_signature_bytes);
+      auto decoded = tos::pq::unpack_pq_bytes(pair.signature, expected);
       if (decoded.is_error()) {
         if (decoded.error().message() == "pq-bytes: oversize") {
-          failure = "pq signatures: signature length exceeds 2420";
+          failure = PSTRING() << "pq signatures: signature length exceeds " << expected;
         } else {
           failure = PSTRING() << "pq signatures: noncanonical PQBytes: " << decoded.error().message();
         }
         return false;
       }
       auto signature = decoded.move_as_ok();
-      if (signature.size() != tos::pq::mldsa44_signature_bytes) {
-        failure = PSTRING() << "pq signatures: signature length " << signature.size() << ", expected 2420";
+      if (signature.size() != expected) {
+        failure = PSTRING() << "pq signatures: signature length " << signature.size() << ", expected " << expected;
         return false;
       }
       tos::ValidatorId validator_id{pair.validator_id};
@@ -1180,10 +1182,11 @@ static td::Result<std::vector<PQBlockSignature>> fetch_pq_tl_signatures_checked(
       return td::Status::Error("pq tl: algorithm_range");
     }
     const auto algorithm = static_cast<tos::pq::PQAlgorithmId>(static_cast<td::uint16>(pair->algorithm_id_));
-    if (!tos::pq::is_admitted(algorithm)) {
+    const auto expected = tos::pq::consensus_signature_bytes(algorithm);
+    if (expected == 0) {
       return td::Status::Error("pq tl: unsupported_algorithm");
     }
-    if (pair->signature_.size() != tos::pq::mldsa44_signature_bytes) {
+    if (pair->signature_.size() != expected) {
       return td::Status::Error("pq tl: signature_length");
     }
     signatures.push_back(PQBlockSignature{tos::ValidatorId{pair->validator_id_}, algorithm, pair->signature_.clone()});

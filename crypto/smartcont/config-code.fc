@@ -153,7 +153,7 @@ _ get_vote_config(int critical?) inline {
 ;;
 ;; It throws rather than returning a verdict, and the caller runs it under `try`, so a
 ;; malformed set produces an explicit refusal to the elector instead of a silent abort.
-(int, int) check_validator_set(cell vset) {
+(int, int) check_validator_set(cell vset, int suites) {
   var cs = vset.begin_parse();
   throw_unless(9, cs~load_uint(8) == 0x12);  ;; validators_ext#12 only
   int utime_since = cs~load_uint(32);
@@ -193,7 +193,8 @@ _ get_vote_config(int critical?) inline {
     (index, slice descr, int found) = list.udict_get_next?(16, index);
     if (found) {
       throw_if(9, index >= total);
-      (int validator_id, _, int key_id, _, int weight, int adnl_addr) = pq::parse_descriptor(descr);
+      (int validator_id, int algorithm_id, int key_id, _, int weight, int adnl_addr) = pq::parse_descriptor(descr);
+      throw_unless(9, pq::policy_allows?(suites, algorithm_id));
       (_, int duplicate_validator) = seen_validators.udict_get?(256, validator_id);
       throw_if(9, duplicate_validator);
       (_, int duplicate_key) = seen_keys.udict_get?(256, key_id);
@@ -253,6 +254,80 @@ _ get_vote_config(int critical?) inline {
 ;; so it can be refused by name rather than merely happening not to be handled.
 const int config::appoint_administrator_param = -999;
 
+;; A policy change must accommodate every active and next regular or temporary
+;; set already installed. Previous sets retain their historical verification rules.
+int validator_suites_fit?(cell cfg_dict, int suites) {
+  int param = 34;
+  while (param <= 37) {
+    cell set = cfg_dict.idict_get_ref(32, param);
+    ifnot (cell_null?(set)) {
+      slice cs = set.pq::parse_ordinary();
+      throw_unless(9, cs~load_uint(8) == 0x12);
+      cs~skip_bits(160);
+      cell list = cs~load_dict();
+      cs.end_parse();
+      int index = -1;
+      do {
+        (index, slice descr, int found) = list.udict_get_next?(16, index);
+        if (found) {
+          throw_unless(9, descr~load_uint(8) == pq::descriptor_tag);
+          descr~skip_bits(256);
+          ifnot (pq::policy_allows?(suites, descr~load_uint(16))) {
+            return false;
+          }
+        }
+      } until (~ found);
+    }
+    param += 1;
+  }
+  return true;
+}
+
+int validator_policy_update_valid?(cell cfg_dict, int param_id, cell value) {
+  try {
+    cell old_retirement = cfg_dict.idict_get_ref(32, pq::retirement_parameter);
+    (int old_sequence, int retiring, int acknowledged) = pq::read_retirement(old_retirement);
+    if (param_id == pq::retirement_parameter) {
+      if (cell_null?(value) | cell_null?(cfg_dict.idict_get_ref(32, pq::policy_parameter))) {
+        return false;
+      }
+      (int sequence, int freeze, int ack) = pq::read_retirement(value);
+      int admitted = pq::read_policy(cfg_dict.idict_get_ref(32, pq::policy_parameter));
+      if (freeze) {
+        ;; Pin both addresses to the committed configuration when arming a freeze.
+        if ((cfg_dict.idict_get_ref(32, 0).cell_hash() != config_param(0).cell_hash()) |
+            (cfg_dict.idict_get_ref(32, 1).cell_hash() != config_param(1).cell_hash())) {
+          return false;
+        }
+      }
+      return (sequence > old_sequence) & (~ ack) & ((freeze & admitted) == freeze) & (freeze != admitted);
+    }
+    if (param_id == pq::policy_parameter) {
+      if (cell_null?(value) | (pq::version_from_config(cfg_dict.idict_get_ref(32, 8)) < pq::policy_min_version)) {
+        return false;
+      }
+      int suites = pq::read_policy(value);
+      int old_suites = pq::read_policy(cfg_dict.idict_get_ref(32, pq::policy_parameter));
+      int removed = old_suites & (~ suites);
+      int added = suites & (~ old_suites);
+      if ((added & retiring) | (removed & (~ retiring)) | ((removed != 0) & (~ acknowledged))) {
+        return false;
+      }
+      if (removed) {
+        (int committed_sequence, int committed_freeze, int committed_ack) =
+          pq::read_retirement(config_param(pq::retirement_parameter));
+        if ((committed_sequence != old_sequence) | (committed_freeze != retiring) | (~ committed_ack)) {
+          return false;
+        }
+      }
+      return validator_suites_fit?(cfg_dict, suites);
+    }
+    return pq::version_from_config(value) >= pq::policy_min_version;
+  } catch (_, _) {
+    return false;
+  }
+}
+
 ;; Installing a parameter goes through here, from the administrator action and from an
 ;; accepted proposal alike, so the rules about what may be installed live once. A rule
 ;; each path carries its own copy of is a rule one of them will eventually be missing.
@@ -281,6 +356,21 @@ const int config::appoint_administrator_param = -999;
       return (cfg_dict, false);
     }
   }
+  ;; Changing the sender while a freeze is armed would detach the acknowledgement
+  ;; from the Elector whose candidate dictionary it covers.
+  if ((param_id == 0) | (param_id == 1)) {
+    (_, int retiring, _) = pq::read_retirement(cfg_dict.idict_get_ref(32, pq::retirement_parameter));
+    (_, int committed_freeze, _) = pq::read_retirement(config_param(pq::retirement_parameter));
+    if (retiring | committed_freeze) {
+      return (cfg_dict, false);
+    }
+  }
+  if ((param_id == pq::policy_parameter) | (param_id == pq::retirement_parameter) |
+      ((param_id == 8) & (~ cell_null?(cfg_dict.idict_get_ref(32, pq::policy_parameter))))) {
+    ifnot (validator_policy_update_valid?(cfg_dict, param_id, param_val)) {
+      return (cfg_dict, false);
+    }
+  }
   if ((param_id == 16) & (~ valid_validator_limits?(cfg_dict, param_val))) {
     return (cfg_dict, false);
   }
@@ -297,7 +387,8 @@ const int config::appoint_administrator_param = -999;
     ifnot (cell_null?(param_val)) {
       int valid = true;
       try {
-        (int t_since, int t_until) = check_validator_set(param_val);
+        int suites = pq::read_policy(cfg_dict.idict_get_ref(32, pq::policy_parameter));
+        (int t_since, int t_until) = check_validator_set(param_val, suites);
         valid = t_until > t_since;
       } catch (_, _) {
         valid = false;
@@ -335,7 +426,7 @@ const int config::appoint_administrator_param = -999;
 (int, int, cell, int) unpack_validator_descr(slice cs) inline {
   (int validator_id, int algorithm_id, _, cell stored, int weight, _) =
     pq::parse_descriptor(cs);
-  (_, cell key_chain) = pq::stored_key(algorithm_id, stored);
+  (_, cell key_chain) = pq::validator_stored_key(algorithm_id, stored);
   return (validator_id, algorithm_id, key_chain, weight);
 }
 
@@ -662,6 +753,24 @@ int register_voting_proposal(slice cs, int msg_value) impure inline_ref {
   }
   int tag = in_msg~load_uint(32);
   int query_id = in_msg~load_uint(64);
+  if (tag == pq::retirement_ack_op) {
+    int suites = in_msg~load_uint(8);
+    in_msg.end_parse();
+    cell elector = config_param(1);
+    if (cell_null?(elector)) {
+      return ();
+    }
+    if (src_addr != elector.begin_parse().preload_uint(256)) {
+      return ();
+    }
+    (cell cfg_dict, _) = load_data();
+    (int sequence, int freeze, int acknowledged) =
+      pq::read_retirement(cfg_dict.idict_get_ref(32, pq::retirement_parameter));
+    if ((sequence == query_id) & (freeze != 0) & (suites == freeze) & (~ acknowledged)) {
+      set_conf_param(pq::retirement_parameter, pq::pack_retirement(sequence, freeze, true));
+    }
+    return ();
+  }
   if (tag == 0x4e565354) {
     ;; set next validator set
     var vset = in_msg~load_ref();
@@ -678,7 +787,9 @@ int register_voting_proposal(slice cs, int msg_value) impure inline_ref {
       ;; election learns it was refused instead of waiting for a confirmation that a
       ;; bounced message will never bring.
       try {
-        (var t_since, var t_until) = check_validator_set(vset);
+        (cell cfg_dict, _) = load_data();
+        int suites = pq::read_policy(cfg_dict.idict_get_ref(32, pq::policy_parameter));
+        (var t_since, var t_until) = check_validator_set(vset, suites);
         var t = now();
         ok = (t_since > t) & (t_until > t_since);
       } catch (_, _) {
@@ -719,7 +830,6 @@ int register_voting_proposal(slice cs, int msg_value) impure inline_ref {
     ;; The one expensive step is paid for before it is taken. Anyone may send this
     ;; message, so a verification reached before this gate is one an unauthorised sender
     ;; could make the chain perform for free, as often as it liked.
-    throw_unless(47, msg_value >= pq::verification_value(-1));
 
     (cell vset, int total_weight, cell list) = get_current_vset();
     (slice descr, int present) = list.udict_get?(16, idx);
@@ -729,10 +839,11 @@ int register_voting_proposal(slice cs, int msg_value) impure inline_ref {
 
     ;; The set the vote is counted against is signed over, so a signature made under an
     ;; earlier set cannot be replayed under this one.
-    throw_unless(34, pq_check_mldsa44(
+    throw_unless(47, msg_value >= pq::verification_value(-1, algorithm_id));
+    throw_unless(34, pq::verify_validator_signature(algorithm_id,
       pq::config_vote_preimage(vset.cell_hash(), validator_id, idx, phash),
       pq::config_vote_context(),
-      pq::stored_signature(algorithm_id, signature),
+      pq::validator_stored_signature(algorithm_id, signature),
       public_key));
 
     int res = proceed_register_vote(phash, idx, weight);

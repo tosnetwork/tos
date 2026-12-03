@@ -24,33 +24,25 @@
 
 #include <cstddef>
 
-#include "crypto/pq/mldsa44.h"
+#include "crypto/pq/mldsa87.h"
 #include "crypto/pq/pq-consensus.h"
 
 namespace tos::validator::consensus::simplex {
 
-// The exact serialized worst case, derived from the TL encoding so a change to either
-// side is caught by the static_assert rather than by a validator in production:
-//   - a boxed `consensus.simplex.voteSignature` = constructor id (4) + who:int (4) +
-//     signature:bytes (4-byte length prefix + 2420, no padding since 2420 % 4 == 0) =
-//     2432 bytes; the vote-signature vector is bare, writing only a 32-bit element count.
-//   - the enclosing `consensus.simplex.certificate` frame = certificate ctor id (4) +
-//     one boxed UnsignedVote (notarize/finalize is the largest at 44) + voteSignatureSet
-//     ctor id (4) + vector length (4) = 56 bytes.
-inline constexpr std::size_t kVoteSignatureMaxBytes = 4 + 4 + 4 + tos::pq::mldsa44_signature_bytes;  // 2432
-inline constexpr std::size_t kCertificateFrameBytes = 4 + 44 + 4 + 4;                                // 56
-
-// The structural signer ceiling, taken directly from the frozen limits so the two cannot
-// drift: raising that field raises this, and once the raised value no longer fits the
-// frozen envelope the static_assert below fails and forces a deliberate re-measure and
-// peer-MTU resize. (A rise that still fits the envelope is carried without change; the
-// first ceiling that fails the assert against a 1,000,000-byte envelope is 412 signers.)
+// The largest supported signature is ML-DSA-87. A boxed voteSignature
+// contains an 8-byte constructor/index prefix and a TL bytes value with a
+// 4-byte length prefix. TL pads the value to a multiple of four bytes.
+constexpr std::size_t vote_signature_bytes(std::size_t signature_bytes) {
+  return 4 + 4 + 4 + ((signature_bytes + 3) & ~std::size_t{3});
+}
+inline constexpr std::size_t kVoteSignatureMaxBytes = vote_signature_bytes(tos::pq::mldsa87_signature_bytes);
+// Certificate constructor, largest boxed unsigned vote, signature-set constructor and vector count.
+inline constexpr std::size_t kCertificateFrameBytes = 4 + 44 + 4 + 4;
 inline constexpr std::size_t kMaxCertificateSigners = tos::pq::PQConsensusLimits{}.max_certificate_signers;
 
-// The frozen hard maximum for one inner Simplex protocol message. A clean ceiling above
-// the exact worst-case certificate, with headroom for the small per-vote header. An
-// inbound message larger than this is refused before it is parsed.
-inline constexpr std::size_t simplex_protocol_hard_max_bytes = 1'000'000;
+// Reserve space for 400 ML-DSA-87 signatures (1,856,056 bytes with the certificate frame).
+// The ingress gate applies this limit before parsing.
+inline constexpr std::size_t simplex_protocol_hard_max_bytes = 2'000'000;
 
 static_assert(kCertificateFrameBytes + kMaxCertificateSigners * kVoteSignatureMaxBytes <=
                   simplex_protocol_hard_max_bytes,

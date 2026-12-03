@@ -48,7 +48,7 @@ void print_hex(std::string_view bytes) {
 // from the file every time rather than remembered, because the point of printing it is
 // to compare it against what the chain says.
 void report(const tos::pq::ConsensusPQKey& key) {
-  std::fputs("algorithm mldsa44\nkey_id    ", stdout);
+  std::printf("algorithm %s\nkey_id    ", key.algorithm_id == tos::pq::PQAlgorithmId::mldsa87 ? "mldsa87" : "mldsa44");
   print_hex(std::string_view(reinterpret_cast<const char*>(key.key_id.data()), key.key_id.size()));
   std::fputs("\npublic    ", stdout);
   print_hex(key.public_key);
@@ -68,12 +68,14 @@ int refuse(tos::pq::ConsensusKeyFileError error, std::string_view path) {
 // what they typed against what a key derives would have no reason to expect the same
 // answer.
 bool read_seed_hex(std::string& seed) {
-  constexpr std::size_t digits = 2 * tos::pq::consensus_seed_bytes;
+  constexpr std::size_t legacy_digits = 2 * tos::pq::consensus_seed_bytes;
+  constexpr std::size_t tagged_digits = 2 * tos::pq::tagged_consensus_key_bytes;
   // Every ASCII space, not a chosen few: a seed pasted from a file that ends in a form
   // feed is the same seed, and refusing it would be a rule about the operator's editor.
   auto is_space = [](int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'; };
 
   std::string text;
+  text.reserve(tagged_digits);
   bool ended = false;  // whitespace after the digits: nothing may follow it
   int c;
   while ((c = std::fgetc(stdin)) != EOF) {
@@ -81,13 +83,13 @@ bool read_seed_hex(std::string& seed) {
       ended = !text.empty();
       continue;
     }
-    if (ended || text.size() >= digits) {
+    if (ended || text.size() >= tagged_digits) {
       OPENSSL_cleanse(text.data(), text.size());
       return false;
     }
     text.push_back(static_cast<char>(c));
   }
-  if (text.size() != digits) {
+  if (std::ferror(stdin) || (text.size() != legacy_digits && text.size() != tagged_digits)) {
     OPENSSL_cleanse(text.data(), text.size());
     return false;
   }
@@ -103,8 +105,8 @@ bool read_seed_hex(std::string& seed) {
     }
     return -1;
   };
-  seed.assign(tos::pq::consensus_seed_bytes, '\0');
-  for (std::size_t i = 0; i < tos::pq::consensus_seed_bytes; i++) {
+  seed.assign(text.size() / 2, '\0');
+  for (std::size_t i = 0; i < seed.size(); i++) {
     const int hi = nibble(text[2 * i]);
     const int lo = nibble(text[2 * i + 1]);
     if (hi < 0 || lo < 0) {
@@ -120,9 +122,9 @@ bool read_seed_hex(std::string& seed) {
 
 int usage() {
   std::fputs(
-      "usage: tos-pq-consensus-key generate KEYFILE\n"
-      "       tos-pq-consensus-key import KEYFILE   (64 hex characters on stdin)\n"
-      "       tos-pq-consensus-key show KEYFILE\n"
+      "usage: tos-pq-consensus-key generate KEYFILE [--algorithm mldsa44|mldsa87]\n"
+      "       tos-pq-consensus-key import KEYFILE   (64 legacy or 80 tagged hex characters on stdin)\n"
+      "       tos-pq-consensus-key show KEYFILE [--algorithm mldsa44|mldsa87]\n"
       "       tos-pq-consensus-key export KEYFILE   (the seed to a pipe, never a terminal or file)\n"
       "       tos-pq-consensus-key bind-node [--replace] DB_ROOT KEYFILE VALIDATOR_ID\n"
       "       tos-pq-consensus-key add-node-key DB_ROOT KEYFILE VALID_FROM [EXPIRE_AT]\n"
@@ -197,7 +199,7 @@ int usage() {
   return 2;
 }
 
-// The seed, as the 64 digits `import` reads, to standard output -- but only when standard
+// The encoded seed, as the hexadecimal digits `import` reads, to standard output -- but only when standard
 // output is a pipe or a socket. A terminal would put the seed on a screen and in its
 // scrollback; a regular file would leave it on a disk, readable under whatever umask the
 // shell had. Both are refused before the key is read.
@@ -213,33 +215,34 @@ int export_seed(std::string_view path) {
     return 1;
   }
 
-  tos::pq::detail::SeedBuffer seed;
-  if (auto refused = tos::pq::detail::read_protected_seed(path, seed)) {
-    return refuse(tos::pq::consensus_key_refusal(*refused), path);
+  tos::pq::ConsensusKeyMaterial key;
+  if (auto refused = tos::pq::read_consensus_key_material(path, key)) {
+    return refuse(*refused, path);
   }
-  // The identity is derived from the bytes about to be written, not from a second read of
-  // the file, so what the operator is told is what they sent.
-  auto store = tos::pq::ValidatorPQKeyStore::from_seed(
-      std::string_view(reinterpret_cast<const char*>(seed.bytes.data()), seed.bytes.size()));
-  if (!store.has_value()) {
+  // Derive the identity from the same bytes that will be exported.
+  auto store = tos::pq::ValidatorPQKeyStore::from_seed(key.seed(), key.algorithm);
+  if (!store) {
     return refuse(tos::pq::ConsensusKeyFileError::derivation_failed, path);
   }
 
-  std::array<char, 2 * tos::pq::consensus_seed_bytes + 1> text{};
+  std::array<char, 2 * tos::pq::tagged_consensus_key_bytes + 1> text{};
   static const char digits[] = "0123456789abcdef";
-  for (std::size_t i = 0; i < seed.bytes.size(); i++) {
-    text[2 * i] = digits[seed.bytes[i] >> 4];
-    text[2 * i + 1] = digits[seed.bytes[i] & 15];
+  const auto encoded = key.encoded();
+  const std::size_t size = 2 * encoded.size() + 1;
+  for (std::size_t i = 0; i < encoded.size(); ++i) {
+    const auto byte = static_cast<unsigned char>(encoded[i]);
+    text[2 * i] = digits[byte >> 4];
+    text[2 * i + 1] = digits[byte & 15];
   }
-  text[text.size() - 1] = '\n';
+  text[size - 1] = '\n';
 
   // A reader that goes away must be an error this reports, not a signal that ends the
   // process before it can say the seed did not arrive.
   std::signal(SIGPIPE, SIG_IGN);
   std::size_t written = 0;
   bool complete = true;
-  while (written < text.size()) {
-    const auto n = ::write(STDOUT_FILENO, text.data() + written, text.size() - written);
+  while (written < size) {
+    const auto n = ::write(STDOUT_FILENO, text.data() + written, size - written);
     if (n < 0 && errno == EINTR) {
       continue;
     }
@@ -576,18 +579,31 @@ int main(int argc, char** argv) {
   if (argc >= 2 && std::string_view(argv[1]) == "list-node-keys") {
     return list_node_keys(argc, argv);
   }
-  if (argc != 3) {
+  if (argc != 3 && argc != 5) {
     return usage();
   }
   const std::string_view command(argv[1]);
   const std::string_view path(argv[2]);
+  auto algorithm = tos::pq::PQAlgorithmId::mldsa44;
+  if (argc == 5) {
+    if ((command != "generate" && command != "show") || std::string_view(argv[3]) != "--algorithm") {
+      return usage();
+    }
+    const std::string_view name(argv[4]);
+    if (name == "mldsa87") {
+      algorithm = tos::pq::PQAlgorithmId::mldsa87;
+    } else if (name != "mldsa44") {
+      std::fputs("unknown consensus algorithm; use mldsa44 or mldsa87\n", stderr);
+      return 1;
+    }
+  }
 
   if (command == "export") {
     return export_seed(path);
   }
 
   if (command == "generate") {
-    auto made = tos::pq::create_consensus_key(path);
+    auto made = tos::pq::create_consensus_key(path, algorithm);
     if (std::holds_alternative<tos::pq::ConsensusKeyFileError>(made)) {
       return refuse(std::get<tos::pq::ConsensusKeyFileError>(made), path);
     }
@@ -598,7 +614,9 @@ int main(int argc, char** argv) {
   if (command == "import") {
     std::string seed;
     if (!read_seed_hex(seed)) {
-      std::fputs("a consensus key is 64 hexadecimal characters, and nothing but space around them\n", stderr);
+      std::fputs(
+          "a consensus key needs 64 legacy or 80 tagged hexadecimal characters, with optional surrounding whitespace\n",
+          stderr);
       return 1;
     }
     auto placed = tos::pq::import_consensus_key(path, seed);
@@ -615,7 +633,12 @@ int main(int argc, char** argv) {
     if (std::holds_alternative<tos::pq::ConsensusKeyFileError>(loaded)) {
       return refuse(std::get<tos::pq::ConsensusKeyFileError>(loaded), path);
     }
-    report(std::get<tos::pq::ValidatorPQKeyStore>(loaded).consensus_key());
+    const auto& key = std::get<tos::pq::ValidatorPQKeyStore>(loaded).consensus_key();
+    if (key.algorithm_id != algorithm) {
+      std::fputs("key algorithm does not match --algorithm (default: mldsa44)\n", stderr);
+      return 1;
+    }
+    report(key);
     return 0;
   }
 

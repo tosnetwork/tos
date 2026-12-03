@@ -7,7 +7,7 @@
 #include <limits>
 
 #include "auto/tl/tos_api.hpp"
-#include "crypto/pq/mldsa44.h"
+#include "crypto/pq/pq-consensus.h"
 #include "keys/encryptor.h"
 #include "metrics/core-health.h"
 #include "td/utils/overloaded.h"
@@ -30,14 +30,15 @@ bool PeerValidator::check_signature(ValidatorSessionId session, td::Slice data, 
   auto signed_data = create_serialize_tl_object<tl::dataToSign>(session, td::BufferSlice(data));
   TD_PERF_COUNTER(check_signature_consensus);
   // The post-quantum consensus key the set records for this validator verifies its Simplex
-  // messages, under the frozen simplex_sign_context and no other. verify_mldsa44 applies the
+  // messages, under the frozen simplex_sign_context and no other. The verifier applies the
   // context itself, and fails closed on a malformed key, wrong length or bad signature, so a
   // key of the wrong shape is an invalid signature, not a crash.
   const auto msg = signed_data.as_slice();
   tos::health::OperationTimer timer(tos::health::pq_verify);
-  const auto valid = tos::pq::verify_mldsa44(std::string_view(msg.data(), msg.size()), tos::pq::simplex_sign_context,
-                                             std::string_view(signature.data(), signature.size()),
-                                             consensus_key.public_key) == tos::pq::VerifyResult::valid;
+  const auto valid = tos::pq::verify_consensus_signature(
+                         consensus_key.algorithm_id, std::string_view(msg.data(), msg.size()),
+                         tos::pq::simplex_sign_context, std::string_view(signature.data(), signature.size()),
+                         consensus_key.public_key) == tos::pq::VerifyResult::valid;
   timer.finish(valid);
   return valid;
 }

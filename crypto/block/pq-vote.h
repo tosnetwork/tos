@@ -16,6 +16,7 @@
 #include "common/bigint.hpp"
 #include "common/bitstring.h"
 #include "pq/pq-bytes.h"
+#include "pq/pq-consensus.h"
 #include "pq/pq-elector.h"
 #include "vm/cells.h"
 
@@ -33,11 +34,13 @@ td::uint64 vote_query_id(td::uint32 now, const td::Bits256& subject);
 
 // `PQvo`: a validator of the current set votes for a configuration proposal.
 td::Result<td::Ref<vm::Cell>> config_vote_body(td::uint64 query_id, td::uint16 idx, const td::Bits256& proposal_hash,
-                                               td::Slice signature);
+                                               td::Slice signature,
+                                               tos::pq::PQAlgorithmId algorithm = tos::pq::PQAlgorithmId::mldsa44);
 
 // `PQco`: a validator of the current set votes on a complaint against a validator of a
 // past election.
 td::Result<td::Ref<vm::Cell>> complaint_vote_body(td::uint64 query_id, td::uint16 idx, td::uint32 election_id,
-                                                  const td::Bits256& complaint_hash, td::Slice signature);
+                                                  const td::Bits256& complaint_hash, td::Slice signature,
+                                                  tos::pq::PQAlgorithmId algorithm = tos::pq::PQAlgorithmId::mldsa44);
 
 }  // namespace block::pq

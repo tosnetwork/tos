@@ -148,7 +148,7 @@ builder pack_complaint(int validator_id, cell description, int created_at, int s
   ;;   public_key:^Cell weight:uint64 adnl_addr:bits256 = ValidatorDescr;
   ;; the key comes back as the byte chain the verification instruction takes
   (int validator_id, int algorithm_id, _, cell stored, int weight, _) = pq::parse_descriptor(cs);
-  (_, cell key) = pq::stored_key(algorithm_id, stored);
+  (_, cell key) = pq::validator_stored_key(algorithm_id, stored);
   return (validator_id, algorithm_id, key, weight);
 }
 
@@ -322,10 +322,19 @@ int address_held_by_another_validator(int validator_id, int adnl_addr) inline {
   cs.end_parse();
   ;; a member is named by the account that sends its stake, and its key by key_id
   var validator_id = src_addr;
-  var key_id = pq::key_id(algorithm_id, public_key);
-  (_, cell key) = pq::stored_key(algorithm_id, public_key);
-  ifnot (pq_check_mldsa44(pq::stake_preimage(stake_at, max_factor, src_addr, adnl_addr),
-                          pq::election_context(), pq::stored_signature(algorithm_id, signature), key)) {
+  int suites = pq::read_policy(config_param(pq::policy_parameter));
+  (_, int retiring, _) = pq::read_retirement(config_param(pq::retirement_parameter));
+  suites &= ~ retiring;
+  ifnot (pq::policy_allows?(suites, algorithm_id)) {
+    return return_stake(s_addr, query_id, 1);
+  }
+  if ((algorithm_id == pq::algorithm::mldsa87) & (msg_value < pq::verification_value(-1, algorithm_id))) {
+    return return_stake(s_addr, query_id, 1);
+  }
+  var key_id = pq::validator_key_id(algorithm_id, public_key);
+  (_, cell key) = pq::validator_stored_key(algorithm_id, public_key);
+  ifnot (pq::verify_validator_signature(algorithm_id, pq::stake_preimage(stake_at, max_factor, src_addr, adnl_addr),
+                          pq::election_context(), pq::validator_stored_signature(algorithm_id, signature), key)) {
     ;; incorrect signature, return stake
     return return_stake(s_addr, query_id, 1);
   }
@@ -803,14 +812,14 @@ int proceed_register_vote(election_id, chash, idx, weight) impure inline_ref {
     in_msg.end_parse();
     ;; the verification is paid for before it is performed: anyone may send this message,
     ;; and the elector's gas does not depend on the value it carries
-    throw_unless(47, msg_value >= pq::verification_value(-1));
     var (vset, total_weight, list) = get_current_vset();
     var (vdescr, found) = list.udict_get?(16, idx);
     throw_unless(41, found);
     var (validator_id, algorithm_id, key, weight) = unpack_validator_descr(vdescr);
-    throw_unless(34, pq_check_mldsa44(
+    throw_unless(47, msg_value >= pq::verification_value(-1, algorithm_id));
+    throw_unless(34, pq::verify_validator_signature(algorithm_id,
       pq::complaint_vote_preimage(vset.cell_hash(), validator_id, idx, elect_id, chash),
-      pq::election_context(), pq::stored_signature(algorithm_id, signature), key));
+      pq::election_context(), pq::validator_stored_signature(algorithm_id, signature), key));
     int res = proceed_register_vote(elect_id, chash, idx, weight);
     return send_message_back(s_addr, res + 0xd6745240, query_id, op, 0, 64);
   }
@@ -1166,10 +1175,45 @@ int announce_new_elections(ds, elect, credits) {
   return true;
 }
 
+() acknowledge_suite_retirement(cell elect) impure {
+  (int sequence, int retiring, int acknowledged) = pq::read_retirement(config_param(pq::retirement_parameter));
+  if ((retiring == 0) | acknowledged) {
+    return ();
+  }
+  ifnot (cell_null?(elect)) {
+    (_, _, _, _, cell members, _, _) = elect.unpack_elect();
+    int index = -1;
+    do {
+      (index, slice member, int found) = members.udict_get_next?(256, index);
+      if (found) {
+        member~load_tomis();
+        member~skip_bits(32 + 32 + 256 + 256);
+        if (pq::policy_allows?(retiring, member~load_uint(16))) {
+          return ();
+        }
+      }
+    } until (~ found);
+  }
+  cell config = config_param(0);
+  if (cell_null?(config)) {
+    return ();
+  }
+  var msg = begin_cell()
+    .store_uint(0xc4ff, 17)
+    .store_uint(config.begin_parse().preload_uint(256), 256)
+    .store_tomis(1 << 30)
+    .store_uint(0, 1 + 4 + 4 + 64 + 32 + 1 + 1)
+    .store_uint(pq::retirement_ack_op, 32)
+    .store_uint(sequence, 64)
+    .store_uint(retiring, 8);
+  send_raw_message(msg.end_cell(), 2);
+}
+
 () run_ticktock(int is_tock) impure {
   ;; check whether an election is being conducted
   var ds = get_data().begin_parse();
   var (elect, credits) = (ds~load_dict(), ds~load_dict());
+  acknowledge_suite_retirement(elect);
   ifnot (elect.null?()) {
     ;; have an active election
     throw_if(0, conduct_elections(ds, elect, credits));  ;; elections conducted, exit

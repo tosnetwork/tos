@@ -2,7 +2,7 @@
 
 Global versioning is controlled by `ConfigParam 8`, defined in [block.tlb](../crypto/block/block.tlb).
 
-This source tree advertises `SUPPORTED_VERSION = 16` in
+This source tree advertises `SUPPORTED_VERSION = 17` in
 [`global-version.h`](../common/global-version.h). That is a binary capability;
 the active version of a network is its on-chain ConfigParam 8.
 
@@ -602,3 +602,28 @@ this sequence -- evidence bound to one release, explicit owner approvals, and a 
 every validator acknowledges the binary it runs -- and emits an unsigned `ConfigParam 8` payload.
 A validated proposal is not an activation. The proposal checker and its tests
 are under [`tools/pq/`](../tools/pq/) and [`test/pq-readiness/`](../test/pq-readiness/).
+
+## Version 17
+
+`PQCHECKSIG_SUITE` accepts suite 5 (Pure ML-DSA-87) at version 17. The
+instruction expects a 2,592-byte public key and a 4,627-byte signature in
+canonical ordinary-cell byte chains. Message and context limits are 8,192
+and 255 bytes, respectively. The VM charges 25,000 gas before verification
+and one gas per message byte in addition to ordinary cell-load charges.
+This initial tariff needs target-host calibration before public activation.
+Existing suites keep their version gates and charges. Consensus membership
+and election policy are governed separately from VM availability.
+
+ConfigParam 49 encodes the validator signature policy as
+`pq_consensus_policy_v1#a2 suites:uint8`. An absent parameter admits ML-DSA-44
+only. Bit 0 admits ML-DSA-44 and bit 1 admits ML-DSA-87. The allowed masks are
+1, 3 and 2. An explicit policy requires global version 17 or later. Governance
+cannot delete an installed policy or lower the version below 17 while it is
+present.
+
+A policy change must accommodate every current and next validator set,
+including temporary sets. The Elector checks the policy before accepting a
+new stake. Governance may add suites. Removing a suite requires an Elector
+acknowledgement committed under ConfigParam 50 and a check of the pending
+election in the new masterchain state. Previous sets remain available for
+historical proof verification.

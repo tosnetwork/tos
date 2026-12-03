@@ -27,6 +27,12 @@ inline constexpr int pq_suite_mldsa44 = 1;
 inline constexpr int pq_suite_falcon512 = 2;
 inline constexpr int pq_suite_slhdsa128s = 3;
 inline constexpr int pq_suite_lms_fee = 4;
+inline constexpr int pq_suite_mldsa87 = 5;
+inline constexpr int pq_mldsa87_min_version = 17;
+// Charge before verification, even for an invalid signature or warm operand cells.
+// This initial tariff requires calibration before enabling version 17 on a public network.
+inline constexpr long long pq_mldsa87_base_gas = 25000;
+inline constexpr long long pq_mldsa87_message_byte_gas = 1;
 // Rescue root, Pure SLH-DSA-SHA2-128s. Charged flat before verification so that false and true
 // results cost the same. One verification of an adversarially chosen signature takes about
 // 210-360 us with SHA-NI (required on validators); 4,500 plus the cold loads of the 65 operand

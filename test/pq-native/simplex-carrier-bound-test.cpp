@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "auto/tl/tos_api.h"
-#include "crypto/pq/mldsa44.h"
+#include "crypto/pq/mldsa87.h"
 #include "tl-utils/tl-utils.hpp"
 #include "validator/consensus/simplex/carrier-limits.h"
 
@@ -35,10 +35,11 @@ tos::tl_object_ptr<tos::tos_api::consensus_simplex_notarizeVote> a_notarize_vote
       tos::create_tl_object<tos::tos_api::consensus_candidateId>(1789434, fill(0x5a)));
 }
 
-td::BufferSlice serialized_certificate(std::size_t signers) {
+td::BufferSlice serialized_certificate(std::size_t signers,
+                                       std::size_t signature_bytes = tos::pq::mldsa87_signature_bytes) {
   // A signature-shaped buffer: the serialized size depends only on its length, so this is
-  // the exact wire size a real ML-DSA-44 certificate of this many signers reaches.
-  td::BufferSlice signature(tos::pq::mldsa44_signature_bytes);
+  // the exact wire size a certificate of this many signers reaches.
+  td::BufferSlice signature(signature_bytes);
   std::memset(signature.data(), 0x7c, signature.size());
   std::vector<tos::tl_object_ptr<tos::tos_api::consensus_simplex_voteSignature>> votes;
   votes.reserve(signers);
@@ -88,6 +89,9 @@ int main() {
          "re-serializing a parsed certificate must reproduce its byte size");
 
   // A smaller certificate fits too; a single vote is far under the bound.
+  assert(certificate_bytes(21) == 97'496);
+  assert(cert_ceiling == 1'856'056);
+  assert(serialized_certificate(400, tos::pq::mldsa44_signature_bytes).size() == 972'856);
   assert(carrier::simplex_carrier_accepts(certificate_bytes(21)));
   assert(carrier::simplex_carrier_accepts(certificate_bytes(100)));
 

@@ -25,6 +25,7 @@
 #include "block/workchain-execution-dispatch.h"
 #include "common/bigexp.h"
 #include "common/util.h"
+#include "crypto/pq/pq-consensus.h"
 #include "td/utils/Random.h"
 #include "td/utils/bits.h"
 #include "td/utils/crypto.h"
@@ -1930,6 +1931,160 @@ bool check_one_config_param(Ref<vm::CellSlice> cs_ref, td::ConstBitPtr key, td::
 
 const int mandatory_config_params[] = {18, 20, 21, 22, 23, 24, 25, 28, 34};
 
+static td::Result<unsigned> pq_consensus_policy_mask(vm::Dictionary& dict) {
+  auto policy = dict.lookup_ref(td::BitArray<32>{49});
+  if (policy.is_null()) {
+    return 1u;
+  }
+  block::gen::PqConsensusPolicy::Record policy_record;
+  block::gen::GlobalVersion::Record version;
+  auto version_cell = dict.lookup_ref(td::BitArray<32>{8});
+  if (!tlb::unpack_cell(std::move(policy), policy_record) || policy_record.suites < 1 || policy_record.suites > 3 ||
+      version_cell.is_null() || !tlb::unpack_cell(std::move(version_cell), version) || version.version < 17) {
+    return td::Status::Error("invalid consensus signature policy (ConfigParam 49)");
+  }
+  return static_cast<unsigned>(policy_record.suites);
+}
+
+static td::Status validate_pq_consensus_policy(vm::Dictionary& dict) {
+  TRY_RESULT(suites, pq_consensus_policy_mask(dict));
+  const bool explicit_policy = dict.int_key_exists(49);
+  // Previous validator sets remain available for proving earlier blocks.
+  for (int param : {34, 35, 36, 37}) {
+    auto root = dict.lookup_ref(td::BitArray<32>{param});
+    if (root.is_null()) {
+      continue;
+    }
+    TRY_RESULT(set, Config::unpack_validator_set(std::move(root), true));
+    for (const auto& validator : set->list) {
+      if (!validator.is_pq()) {
+        if (explicit_policy) {
+          return td::Status::Error("consensus signature policy requires post-quantum validator descriptors");
+        }
+        continue;
+      }
+      const auto algorithm = static_cast<tos::pq::PQAlgorithmId>(validator.algorithm_id);
+      const unsigned bit = algorithm == tos::pq::PQAlgorithmId::mldsa44 ? 1 : 2;
+      if ((suites & bit) == 0) {
+        return td::Status::Error(PSLICE() << "ConfigParam " << param << " has a disallowed consensus signature suite");
+      }
+    }
+  }
+  return td::Status::OK();
+}
+
+namespace {
+
+struct ConsensusRetirement {
+  td::uint64 sequence{0};
+  unsigned suites{0};
+  bool acknowledged{false};
+};
+
+td::Result<ConsensusRetirement> unpack_consensus_retirement(vm::Dictionary& dict) {
+  auto cell = dict.lookup_ref(td::BitArray<32>{50});
+  if (cell.is_null()) {
+    return ConsensusRetirement{};
+  }
+  block::gen::PqConsensusRetirement::Record record;
+  if (!dict.int_key_exists(49) || !tlb::unpack_cell(std::move(cell), record) || !record.sequence || record.suites > 3 ||
+      (record.suites == 0 && record.acknowledged)) {
+    return td::Status::Error("invalid consensus signature retirement request (ConfigParam 50)");
+  }
+  return ConsensusRetirement{record.sequence, static_cast<unsigned>(record.suites), record.acknowledged};
+}
+
+td::Result<Ref<vm::Cell>> get_active_account_data(Ref<vm::Cell> account);
+
+td::Status check_retiring_elector_candidates(vm::Dictionary& dict, vm::AugmentedDictionary* accounts,
+                                             unsigned retiring) {
+  if (!accounts) {
+    return td::Status::Error("Elector account state is required to retire a consensus signature suite");
+  }
+  auto address = dict.lookup_ref(td::BitArray<32>{1});
+  td::Bits256 elector;
+  if (address.is_null() || !vm::load_cell_slice(address).prefetch_bits_to(elector)) {
+    return td::Status::Error("cannot read Elector address from ConfigParam 1");
+  }
+  auto entry = accounts->lookup(elector);
+  if (entry.is_null() || entry->size_ext() != 0x10140) {
+    return td::Status::Error("cannot read Elector from the new masterchain state");
+  }
+
+  TRY_RESULT(data, get_active_account_data(entry->prefetch_ref()));
+  auto elector_data = vm::load_cell_slice(data);
+  Ref<vm::Cell> election;
+  if (!elector_data.fetch_maybe_ref(election)) {
+    return td::Status::Error("cannot read the active election from Elector");
+  }
+  if (election.is_null()) {
+    return td::Status::OK();
+  }
+
+  auto input = vm::load_cell_slice(election);
+  const auto skip_amount = [](vm::CellSlice& cs) {
+    return cs.have(4) && cs.advance(static_cast<unsigned>(cs.fetch_ulong(4)) * 8);
+  };
+  Ref<vm::Cell> members;
+  if (!input.advance(64) || !skip_amount(input) || !skip_amount(input) || !input.fetch_maybe_ref(members) ||
+      input.size_ext() != 2) {
+    return td::Status::Error("cannot read election candidates from Elector");
+  }
+  vm::Dictionary candidates{std::move(members), 256};
+  const auto admitted = candidates.check_for_each([&](Ref<vm::CellSlice> member, td::ConstBitPtr, int) {
+    auto& cs = member.write();
+    if (!skip_amount(cs) || !cs.advance(32 + 32 + 256 + 256) || cs.size_ext() != 0x10010) {
+      return false;
+    }
+    const auto algorithm = static_cast<tos::pq::PQAlgorithmId>(cs.fetch_ulong(16));
+    if (algorithm != tos::pq::PQAlgorithmId::mldsa44 && algorithm != tos::pq::PQAlgorithmId::mldsa87) {
+      return false;
+    }
+    const unsigned bit = algorithm == tos::pq::PQAlgorithmId::mldsa44 ? 1 : 2;
+    return (bit & retiring) == 0;
+  });
+  if (!admitted) {
+    return td::Status::Error("Elector still has a candidate using a retiring suite or an invalid candidate");
+  }
+  return td::Status::OK();
+}
+
+td::Status validate_consensus_retirement(vm::Dictionary& old_dict, vm::Dictionary& new_dict,
+                                         vm::AugmentedDictionary* accounts, unsigned old_suites, unsigned new_suites) {
+  TRY_RESULT(before, unpack_consensus_retirement(old_dict));
+  TRY_RESULT(after, unpack_consensus_retirement(new_dict));
+  if (after.sequence < before.sequence ||
+      (after.sequence == before.sequence &&
+       (after.suites != before.suites || (before.acknowledged && !after.acknowledged))) ||
+      (after.sequence > before.sequence && after.acknowledged)) {
+    return td::Status::Error("invalid consensus signature retirement sequence");
+  }
+  if (after.sequence > before.sequence && ((after.suites & new_suites) != after.suites || after.suites == new_suites)) {
+    return td::Status::Error("invalid suites in consensus signature retirement request");
+  }
+  if (before.suites || after.suites) {
+    for (int param : {0, 1}) {
+      auto old_address = old_dict.lookup_ref(td::BitArray<32>{param});
+      auto new_address = new_dict.lookup_ref(td::BitArray<32>{param});
+      if (old_address.is_null() || new_address.is_null() || old_address->get_hash() != new_address->get_hash()) {
+        return td::Status::Error("Config and Elector addresses are pinned during signature suite retirement");
+      }
+    }
+  }
+  const unsigned removed = old_suites & ~new_suites;
+  if (((new_suites & ~old_suites) & after.suites) ||
+      (removed && (!before.acknowledged || (removed & before.suites) != removed))) {
+    return td::Status::Error("consensus signature suite removal requires a committed Elector acknowledgement");
+  }
+  if ((!before.acknowledged && after.acknowledged) || removed) {
+    const unsigned check = removed | (after.acknowledged ? after.suites : 0u);
+    TRY_STATUS(check_retiring_elector_candidates(new_dict, accounts, check));
+  }
+  return td::Status::OK();
+}
+
+}  // namespace
+
 bool valid_config_data(Ref<vm::Cell> cell, const td::BitArray<256>& addr, bool catch_errors, bool relax_par0,
                        Ref<vm::Cell> old_mparams) {
   using namespace std::placeholders;
@@ -1950,6 +2105,9 @@ bool valid_config_data(Ref<vm::Cell> cell, const td::BitArray<256>& addr, bool c
   if (!dict.check_for_each(std::bind(check_one_config_param, _1, _2, addr.cbits(), relax_par0))) {
     return false;
   }
+  if (validate_pq_consensus_policy(dict).is_error() || unpack_consensus_retirement(dict).is_error()) {
+    return false;
+  }
   for (int x : mandatory_config_params) {
     if (!dict.int_key_exists(x)) {
       LOG(ERROR) << "mandatory configuration parameter #" << x << " is missing";
@@ -1960,7 +2118,8 @@ bool valid_config_data(Ref<vm::Cell> cell, const td::BitArray<256>& addr, bool c
          config_params_present(dict, std::move(old_mparams));
 }
 
-td::Status valid_config_transition(Ref<vm::Cell> old_cfg_root, Ref<vm::Cell> new_cfg_root) {
+td::Status valid_config_transition(Ref<vm::Cell> old_cfg_root, Ref<vm::Cell> new_cfg_root,
+                                   vm::AugmentedDictionary* new_accounts) {
   if (old_cfg_root.is_null() || new_cfg_root.is_null()) {
     return td::Status::Error("configuration root is missing");
   }
@@ -1968,6 +2127,13 @@ td::Status valid_config_transition(Ref<vm::Cell> old_cfg_root, Ref<vm::Cell> new
     TRY_STATUS(validate_auth_policy_transition(old_cfg_root, new_cfg_root));
     vm::Dictionary old_dict{std::move(old_cfg_root), 32};
     vm::Dictionary new_dict{std::move(new_cfg_root), 32};
+    if (old_dict.int_key_exists(49) && !new_dict.int_key_exists(49)) {
+      return td::Status::Error("consensus signature policy cannot be removed");
+    }
+    TRY_RESULT(old_suites, pq_consensus_policy_mask(old_dict));
+    TRY_RESULT(new_suites, pq_consensus_policy_mask(new_dict));
+    TRY_STATUS(validate_consensus_retirement(old_dict, new_dict, new_accounts, old_suites, new_suites));
+    TRY_STATUS(validate_pq_consensus_policy(new_dict));
     TRY_RESULT_PREFIX(old_workchains, Config::unpack_workchain_list(old_dict.lookup_ref(td::BitArray<32>{12})),
                       "cannot unpack old workchain list (ConfigParam 12): ");
     TRY_RESULT_PREFIX(new_workchains, Config::unpack_workchain_list(new_dict.lookup_ref(td::BitArray<32>{12})),
@@ -2414,19 +2580,25 @@ td::uint32 compute_validator_set_hash(tos::CatchainSeqno cc_seqno, tos::ShardIdF
   return td::crc32c(td::Slice(preimage));
 }
 
-td::Result<Ref<vm::Cell>> get_config_data_from_smc(Ref<vm::Cell> acc_root) {
-  if (acc_root.is_null()) {
-    return td::Status::Error("configuration smart contract not found or it has no state, cannot extract configuration");
+namespace {
+td::Result<Ref<vm::Cell>> get_active_account_data(Ref<vm::Cell> account) {
+  if (account.is_null()) {
+    return td::Status::Error("smart contract account not found");
   }
   block::gen::Account::Record_account acc;
   block::gen::AccountStorage::Record storage;
   block::gen::StateInit::Record state;
-  if (!(tlb::unpack_cell(acc_root, acc) && tlb::csr_unpack(acc.storage, storage) &&
+  if (!(tlb::unpack_cell(std::move(account), acc) && tlb::csr_unpack(acc.storage, storage) &&
         storage.state.write().fetch_ulong(1) == 1 && tlb::csr_unpack(storage.state, state) &&
         state.data->have_refs(1))) {
-    return td::Status::Error("cannot extract persistent data from configuration smart contract state");
+    return td::Status::Error("cannot extract persistent data from smart contract state");
   }
-  Ref<vm::Cell> data_cell = state.data->prefetch_ref();
+  return state.data->prefetch_ref();
+}
+}  // namespace
+
+td::Result<Ref<vm::Cell>> get_config_data_from_smc(Ref<vm::Cell> acc_root) {
+  TRY_RESULT(data_cell, get_active_account_data(std::move(acc_root)));
   auto res = vm::load_cell_slice(data_cell).prefetch_ref();
   if (res.is_null()) {
     return td::Status::Error(

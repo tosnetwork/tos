@@ -15,6 +15,42 @@ The current node registers:
 | masterchain (`-1`) | consensus/config | reserved |
 | basechain (`0`) | TVM | `vm_version = -1` |
 
+## ConfigParam 49
+
+The validator consensus signature policy is `pq_consensus_policy_v1#a2 suites:uint8`.
+The slot follows the authentication policy at 48 and is separate from the bridge
+and settlement assignments at 81–84. An absent value admits ML-DSA-44 only, as
+in existing genesis configurations. Bit 0 admits ML-DSA-44 and bit 1 admits
+ML-DSA-87. The valid masks are 1, 2 and 3.
+
+Validators install or change the value through a configuration-contract vote.
+Version 17 is required before a policy can be installed. Validator
+membership and stake admission follow this parameter. The VM version by
+itself does not enable ML-DSA-87 for elections. A policy must cover the
+currently installed and next validator sets, including temporary sets.
+Governance can add a suite directly. Removal requires the committed Elector
+acknowledgement described under ConfigParam 50.
+
+## ConfigParam 50
+
+A config-contract vote installs a retirement request with a strictly
+increasing sequence and a freeze mask covering a proper subset of the
+currently admitted suites. A zero mask cancels the freeze. A vote cannot set
+the acknowledgement bit.
+
+The Elector refuses fresh registrations using a frozen suite. It
+acknowledges the request from its own masterchain address only after its
+accepted candidate dictionary contains no member using that suite. The
+Config contract checks the address, sequence and mask before recording the
+acknowledgement. A later ConfigParam 49 vote can remove only suites covered
+by a committed acknowledgement and absent from current and next sets.
+
+The collator and validator also read the new masterchain Elector account
+when accepting an acknowledgement or removing a suite. A missing account,
+invalid pending-election state or pending candidate using the retiring
+suite prevents the change. After the policy change is committed, a new
+higher-sequence request with a zero mask clears the freeze.
+
 ## ConfigParam 8
 
 `ConfigParam 8` is the `GlobalVersion`: `version:uint32 capabilities:uint64`. It is
@@ -73,14 +109,15 @@ that field.
 
 The only parameter that decides what a network executes is `version` here.
 
-### Unified version 16 in this build
+### VM version gates
 
-The compiled [SUPPORTED_VERSION](../common/global-version.h) is now **16**. It
+The compiled [SUPPORTED_VERSION](../common/global-version.h) is now **17**. It
 does not activate that version on a network. The configured value gates these
 instructions:
 
 | Minimum version | Instruction | Reference |
 |---|---|---|
+| 17 | `PQCHECKSIG_SUITE` with suite 5 (ML-DSA-87) | [GlobalVersions.md](GlobalVersions.md#version-17) |
 | 16 | `PQCHECKSIG_MLDSA44` | [tvm-mldsa44.md](tvm-mldsa44.md) |
 | 16 | `PQCHECKSIG_FALCON512_PADDED` | [wallet-falcon-fndsa.md](wallet-falcon-fndsa.md) |
 | 16 | `POSEIDON2_PERM8`, `POSEIDON2_HASH7` | [GlobalVersions.md](GlobalVersions.md) |

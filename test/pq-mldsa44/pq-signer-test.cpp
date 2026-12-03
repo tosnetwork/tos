@@ -139,6 +139,20 @@ int main() {
   assert(a->consensus_key().key_id == b->consensus_key().key_id);
   assert(!ValidatorPQKeyStore::from_seed(std::string(31, 'x')).has_value());  // bad seed length refused
 
+  auto key87 = ValidatorPQKeyStore::from_seed(seed, PQAlgorithmId::mldsa87);
+  assert(key87);
+  assert(key87->consensus_key().key_id != a->consensus_key().key_id);
+  assert(key87->consensus_key().public_key.size() == mldsa87_public_key_bytes);
+  auto signature87 = key87->sign_consensus("consensus message");
+  assert(signature87 && signature87->algorithm_id == PQAlgorithmId::mldsa87);
+  assert(signature87->signature.size() == mldsa87_signature_bytes);
+  assert(verify_consensus_signature(PQAlgorithmId::mldsa87, "consensus message", simplex_sign_context,
+                                    signature87->signature, key87->consensus_key().public_key) == VerifyResult::valid);
+  assert(verify_consensus_signature(PQAlgorithmId::mldsa87, "changed message", simplex_sign_context,
+                                    signature87->signature,
+                                    key87->consensus_key().public_key) == VerifyResult::invalid);
+  assert(!is_admitted(PQAlgorithmId::mldsa87));
+
   printf(
       "PQ_SIGNER_OK signer->verifier valid for all three signed surfaces; context-substitution(all 4 frozen "
       "surfaces)+tamper+wrongmsg rejected; "

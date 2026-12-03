@@ -9,16 +9,16 @@
  * This software is provided "AS IS", WITHOUT WARRANTY OF ANY KIND.
  */
 use crate::{
+    BuilderData, Cell, CellType, Deserializable, ED25519_PUBLIC_KEY_LENGTH,
+    ED25519_SIGNATURE_LENGTH, Ed25519KeyOption, HashmapE, HashmapType, IBitstring, KeyOption,
+    Result, Serializable, SliceData, UInt256,
     blocks::BlockIdExt,
     define_HashmapE,
     error::BlockError,
     fail,
     pq_bytes::{pack_pq_bytes, unpack_pq_bytes},
     read_single_root_boc,
-    validators::{ValidatorBaseInfo, ValidatorDescr, MLDSA44_ALGORITHM_ID},
-    BuilderData, Cell, CellType, Deserializable, Ed25519KeyOption, HashmapE, HashmapType,
-    IBitstring, KeyOption, Result, Serializable, SliceData, UInt256, ED25519_PUBLIC_KEY_LENGTH,
-    ED25519_SIGNATURE_LENGTH,
+    validators::{ValidatorBaseInfo, ValidatorDescr, consensus_suite_lengths},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -612,9 +612,8 @@ impl Deserializable for BlockSignaturesSimplex {
 }
 
 const BLOCK_SIGNATURES_SIMPLEX_PQ_TAG: u8 = 0x13;
-const PQ_SIGNATURE_BYTES: usize = 2420;
 const PQ_SIGNATURE_MAX_SIGNERS: u32 = 400;
-const PQ_SIGNATURE_BOC_MAX_BYTES: usize = 1 << 20;
+const PQ_SIGNATURE_BOC_MAX_BYTES: usize = 2 << 20;
 const PQ_CANDIDATE_MAX_BYTES: usize = 1024;
 const PQ_CANDIDATE_MAX_CHAIN: usize = 16;
 const PQ_CANDIDATE_CHUNK_BYTES: usize = 127;
@@ -697,18 +696,18 @@ pub struct PqBlockSignaturePair {
 
 impl Serializable for PqBlockSignaturePair {
     fn write_to(&self, cell: &mut BuilderData) -> Result<()> {
-        if self.algorithm_id != MLDSA44_ALGORITHM_ID {
+        let Some((_, signature_bytes)) = consensus_suite_lengths(self.algorithm_id) else {
             return pq_reject(
                 PqBlockSignatureReasonCode::UnsupportedAlgorithm,
                 "unsupported algorithm",
             );
-        }
-        if self.signature.len() != PQ_SIGNATURE_BYTES {
+        };
+        if self.signature.len() != signature_bytes {
             return pq_reject(PqBlockSignatureReasonCode::SignatureLength, "signature length");
         }
         self.validator_id.write_to(cell)?;
         self.algorithm_id.write_to(cell)?;
-        cell.checked_append_reference(pack_pq_bytes(&self.signature, PQ_SIGNATURE_BYTES)?)?;
+        cell.checked_append_reference(pack_pq_bytes(&self.signature, signature_bytes)?)?;
         Ok(())
     }
 }
@@ -717,26 +716,26 @@ impl Deserializable for PqBlockSignaturePair {
     fn read_from(&mut self, cell: &mut SliceData) -> Result<()> {
         self.validator_id.read_from(cell)?;
         self.algorithm_id.read_from(cell)?;
-        if self.algorithm_id != MLDSA44_ALGORITHM_ID {
+        let Some((_, signature_bytes)) = consensus_suite_lengths(self.algorithm_id) else {
             return pq_reject(
                 PqBlockSignatureReasonCode::UnsupportedAlgorithm,
                 "unsupported algorithm",
             );
-        }
+        };
         let signature_cell = cell.checked_drain_reference()?;
-        self.signature = match unpack_pq_bytes(&signature_cell, PQ_SIGNATURE_BYTES) {
+        self.signature = match unpack_pq_bytes(&signature_cell, signature_bytes) {
             Ok(value) => value,
             Err(error) if error.to_string().contains("oversize") => {
-                return pq_reject(PqBlockSignatureReasonCode::SignatureLength, error.to_string())
+                return pq_reject(PqBlockSignatureReasonCode::SignatureLength, error.to_string());
             }
             Err(error) => {
                 return pq_reject(
                     PqBlockSignatureReasonCode::NoncanonicalPqbytes,
                     error.to_string(),
-                )
+                );
             }
         };
-        if self.signature.len() != PQ_SIGNATURE_BYTES {
+        if self.signature.len() != signature_bytes {
             return pq_reject(PqBlockSignatureReasonCode::SignatureLength, "signature length");
         }
         Ok(())

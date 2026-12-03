@@ -830,7 +830,7 @@ int main() {
   }
   static_assert(tos::validator::pending_finality_sender_global_budget_bytes ==
                 tos::validator::pending_finality_sender_global_carrier_shares *
-                    block::pq::pq_block_finality_broadcast_max_bytes);
+                    block::pq::pq_block_finality_broadcast_mldsa87_max_bytes);
   auto check_sender_monopoly = [](PendingFinalityCapacity capacity, const char *pool_name) {
     tos::validator::PendingFinalityStore<int, int, int> store;
     constexpr int flooding_sender = 700;
@@ -877,10 +877,10 @@ int main() {
   tos::validator::PendingFinalityStore<int, int, int> total_budget_check;
   static_assert(tos::validator::pending_finality_public_budget_bytes ==
                 tos::validator::pending_finality_public_candidate_slots *
-                    block::pq::pq_block_finality_broadcast_max_bytes);
+                    block::pq::pq_block_finality_broadcast_mldsa87_max_bytes);
   static_assert(tos::validator::pending_finality_validator_reserved_budget_bytes ==
                 tos::validator::pending_finality_max_validator_senders *
-                    block::pq::pq_block_finality_broadcast_max_bytes);
+                    block::pq::pq_block_finality_broadcast_mldsa87_max_bytes);
   constexpr auto public_sender_shares = tos::validator::pending_finality_public_candidate_slots;
   for (std::size_t i = 0; i < public_sender_shares; ++i) {
     if (!total_budget_check

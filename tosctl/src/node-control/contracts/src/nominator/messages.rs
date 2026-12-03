@@ -6,11 +6,13 @@
  *
  * This software is provided "AS IS", WITHOUT WARRANTY OF ANY KIND.
  */
+use anyhow::Context;
 use chain_block::{BuilderData, Cell, Coins, IBitstring, MsgAddressInt, Serializable, pq_bytes};
 
+#[cfg(test)]
 const MLDSA44_SIGNATURE_BYTES: usize = 2420;
+#[cfg(test)]
 const MLDSA44_PUBLIC_KEY_BYTES: usize = 1312;
-const MLDSA44_ALGORITHM_ID: u16 = 1;
 
 /// Opcodes for single-nominator contract messages
 pub mod opcodes {
@@ -31,11 +33,13 @@ pub mod opcodes {
 /// Parameters for new stake message
 #[derive(Debug, Clone)]
 pub struct NewStakeParams<'a> {
+    /// Consensus algorithm ID carried in the stake message.
+    pub algorithm_id: u16,
     /// Query ID for the message (must be > 0)
     pub query_id: u64,
     /// Stake amount in nanotos
     pub stake_amount: u64,
-    /// ML-DSA-44 consensus public key (1312 bytes); never a key-hash prefix.
+    /// Consensus public key; never a key-hash prefix.
     pub validator_pubkey: &'a [u8],
     /// Elections id fetched from elector
     pub stake_at: u32,
@@ -43,7 +47,7 @@ pub struct NewStakeParams<'a> {
     pub max_factor: u32,
     /// ADNL address (256 bits)
     pub adnl_addr: &'a [u8],
-    /// ML-DSA-44 signature of the stake authorization
+    /// Consensus signature of the stake authorization
     pub signature: &'a [u8],
 }
 
@@ -112,27 +116,28 @@ pub fn upgrade(query_id: u64, new_code: Cell) -> anyhow::Result<Cell> {
 /// id, ^public key, stake_at, max_factor, ADNL address, ^signature. A pool forwards
 /// these bits unchanged, so both the pool and the direct body end with them.
 fn append_stake_fields(builder: &mut BuilderData, params: &NewStakeParams) -> anyhow::Result<()> {
-    if params.validator_pubkey.len() != MLDSA44_PUBLIC_KEY_BYTES {
-        anyhow::bail!(
-            "a stake authorization needs an ML-DSA-44 public key of {MLDSA44_PUBLIC_KEY_BYTES} bytes, not {}",
-            params.validator_pubkey.len()
-        );
-    }
-    if params.adnl_addr.len() != 32 {
-        anyhow::bail!("a stake ADNL address is 32 bytes, not {}", params.adnl_addr.len());
-    }
-    if params.signature.len() != MLDSA44_SIGNATURE_BYTES {
-        anyhow::bail!(
-            "a stake authorization is signed with ML-DSA-44, which is {MLDSA44_SIGNATURE_BYTES} \
-             bytes, and this signature is {}",
-            params.signature.len()
-        );
-    }
-    let public_key_cell =
-        pq_bytes::pack_pq_bytes(params.validator_pubkey, MLDSA44_PUBLIC_KEY_BYTES)?;
-    let signature_cell = pq_bytes::pack_pq_bytes(params.signature, MLDSA44_SIGNATURE_BYTES)?;
+    let (key_bytes, signature_bytes) = chain_block::consensus_suite_lengths(params.algorithm_id)
+        .with_context(|| format!("unsupported PQ stake algorithm {}", params.algorithm_id))?;
+    let suite = if params.algorithm_id == 1 { "ML-DSA-44" } else { "ML-DSA-87" };
+    anyhow::ensure!(
+        params.validator_pubkey.len() == key_bytes,
+        "a stake authorization needs an {suite} public key of {key_bytes} bytes, not {}",
+        params.validator_pubkey.len()
+    );
+    anyhow::ensure!(
+        params.adnl_addr.len() == 32,
+        "a stake ADNL address is 32 bytes, not {}",
+        params.adnl_addr.len()
+    );
+    anyhow::ensure!(
+        params.signature.len() == signature_bytes,
+        "a stake authorization is signed with {suite}, which is {signature_bytes} bytes, and this signature is {}",
+        params.signature.len()
+    );
+    let public_key_cell = pq_bytes::pack_pq_bytes(params.validator_pubkey, key_bytes)?;
+    let signature_cell = pq_bytes::pack_pq_bytes(params.signature, signature_bytes)?;
     builder
-        .append_u16(MLDSA44_ALGORITHM_ID)?
+        .append_u16(params.algorithm_id)?
         .checked_append_reference(public_key_cell)?
         .append_u32(params.stake_at)?
         .append_u32(params.max_factor)?
@@ -263,6 +268,7 @@ mod tests {
 
     fn stake_params(signature: &[u8]) -> NewStakeParams<'_> {
         NewStakeParams {
+            algorithm_id: 1,
             query_id: 33333u64,
             stake_amount: 10_000_000_000_000u64,
             validator_pubkey: &[0x11u8; MLDSA44_PUBLIC_KEY_BYTES],
@@ -277,10 +283,10 @@ mod tests {
     /// The pool parses the same fields without interpreting them, so a transposition
     /// of two fixed-width fields is caught only by this value round trip.
     fn assert_elector_fields(slice: &mut SliceData, params: &NewStakeParams) {
-        assert_eq!(slice.get_next_u16().unwrap(), MLDSA44_ALGORITHM_ID);
+        assert_eq!(slice.get_next_u16().unwrap(), params.algorithm_id);
         let key_cell = slice.checked_drain_reference().unwrap();
         assert_eq!(
-            pq_bytes::unpack_pq_bytes(&key_cell, MLDSA44_PUBLIC_KEY_BYTES).unwrap(),
+            pq_bytes::unpack_pq_bytes(&key_cell, params.validator_pubkey.len()).unwrap(),
             params.validator_pubkey
         );
         assert_eq!(slice.get_next_u32().unwrap(), params.stake_at);
@@ -288,7 +294,7 @@ mod tests {
         assert_eq!(slice.get_next_bits(256).unwrap(), params.adnl_addr.to_vec());
         let sig_cell = slice.checked_drain_reference().unwrap();
         assert_eq!(
-            pq_bytes::unpack_pq_bytes(&sig_cell, MLDSA44_SIGNATURE_BYTES).unwrap(),
+            pq_bytes::unpack_pq_bytes(&sig_cell, params.signature.len()).unwrap(),
             params.signature
         );
         assert_eq!(slice.remaining_bits(), 0);
@@ -318,8 +324,23 @@ mod tests {
     }
 
     #[test]
+    fn test_mldsa87_stake_round_trip() {
+        let params = NewStakeParams {
+            algorithm_id: 5,
+            validator_pubkey: &[0x21; 2592],
+            signature: &[0x64; 4627],
+            ..stake_params(&[])
+        };
+        let mut slice = SliceData::load_cell(elector_new_stake(&params).unwrap()).unwrap();
+        assert_eq!(slice.get_next_u32().unwrap(), opcodes::NEW_STAKE);
+        assert_eq!(slice.get_next_u64().unwrap(), params.query_id);
+        assert_elector_fields(&mut slice, &params);
+    }
+
+    #[test]
     fn test_new_stake_refuses_classical_signature_before_building() {
         let params = NewStakeParams {
+            algorithm_id: 1,
             query_id: 1,
             stake_amount: 1,
             validator_pubkey: &[0x11; MLDSA44_PUBLIC_KEY_BYTES],
@@ -339,6 +360,7 @@ mod tests {
     fn test_new_stake_refuses_truncated_public_key() {
         let signature = vec![0x33; MLDSA44_SIGNATURE_BYTES];
         let params = NewStakeParams {
+            algorithm_id: 1,
             query_id: 1,
             stake_amount: 1,
             validator_pubkey: &[0x11; 32],

@@ -2018,6 +2018,79 @@ fn govern_install_with(
     Governed { decided, installed }
 }
 
+fn consensus_policy_cell(mask: u8) -> chain_block::Cell {
+    use chain_block::IBitstring;
+    let mut value = chain_block::BuilderData::new();
+    value.append_u8(0xa2).expect("policy tag");
+    value.append_u8(mask).expect("policy mask");
+    value.into_cell().expect("policy cell")
+}
+
+fn retirement_cell(sequence: u64, mask: u8, acknowledged: bool) -> chain_block::Cell {
+    use chain_block::IBitstring;
+    let mut value = chain_block::BuilderData::new();
+    value.append_u8(0xa3).expect("retirement tag");
+    value.append_u64(sequence).expect("retirement sequence");
+    value.append_u8(mask).expect("retirement mask");
+    value.append_bit_bool(acknowledged).expect("acknowledgement");
+    value.into_cell().expect("retirement cell")
+}
+
+#[test]
+fn consensus_suite_votes_and_elector_retirement_acknowledgement() {
+    use chain_block::IBitstring;
+    let (mut chain, validators, pending_election) = elect_install_and_rotate();
+    require_one_winning_round(&mut chain);
+    let mut version = chain_block::BuilderData::new();
+    version.append_u8(0xc4).expect("version tag");
+    version.append_u32(17).expect("version with consensus suite policy");
+    version.append_u64(0x1ee).expect("genesis capabilities");
+    set_contract_parameter(&mut chain, 8, version.into_cell().expect("configuration version"));
+
+    for (query, mask) in [(4900, 0), (4910, 5)] {
+        assert_eq!(
+            govern_install(&mut chain, &validators, 49, consensus_policy_cell(mask), query),
+            Governed { decided: true, installed: false }
+        );
+    }
+    let mixed = consensus_policy_cell(3);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, mixed.clone(), 4920),
+        Governed { decided: true, installed: true }
+    );
+    assert_eq!(raw_parameter(&chain, 49), Some(mixed.clone()));
+    assert_eq!(
+        govern_install(&mut chain, &validators, 50, retirement_cell(1, 1, true), 4930),
+        Governed { decided: true, installed: false },
+        "a governance vote must not manufacture the Elector acknowledgement"
+    );
+    let request = retirement_cell(1, 1, false);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 50, request.clone(), 4940),
+        Governed { decided: true, installed: true }
+    );
+
+    // The preceding handover is committed, but the Elector still has its
+    // accepted candidate dictionary until it processes the installed set.
+    assert_eq!(active_election_id(&chain), i64::from(pending_election));
+    chain.blockchain.tick_tock(&chain.elector, TransactionTickTock::Tick)
+        .expect("Elector clears the prior election").expect_success();
+    assert_eq!(raw_parameter(&chain, 50), Some(request),
+               "Elector acknowledged while its candidate dictionary still used ML-DSA-44");
+    assert_eq!(active_election_id(&chain), 0);
+
+    chain.blockchain.tick_tock(&chain.elector, TransactionTickTock::Tick)
+        .expect("Elector acknowledges after draining candidates").expect_success();
+    assert_eq!(raw_parameter(&chain, 50), Some(retirement_cell(1, 1, true)));
+    chain.blockchain.set_config(configuration_from_contract(&chain))
+        .expect("commit the elector acknowledgement");
+
+    let outcome = govern_install(&mut chain, &validators, 49, consensus_policy_cell(2), 4950);
+    assert!(outcome.decided, "the retirement vote did not reach a decision");
+    assert_eq!(raw_parameter(&chain, 49), Some(mixed),
+               "retirement was installed while the current validator set still used ML-DSA-44");
+}
+
 fn validator_count_limits(maximum: u16, main: u16, minimum: u16) -> chain_block::Cell {
     use chain_block::IBitstring;
     let mut value = chain_block::BuilderData::new();
@@ -2638,6 +2711,7 @@ fn pool_stake_order(
     let signature =
         key.sign(&pq_stake_preimage(global_id(chain), election, 0x10000, &pool_id, &key.adnl));
     contracts::nominator::new_stake(&contracts::nominator::NewStakeParams {
+        algorithm_id: 1,
         query_id: 1,
         stake_amount,
         validator_pubkey: &key.public_key,
@@ -4766,6 +4840,7 @@ fn pq_stake_body(
     signature: &[u8],
 ) -> chain_block::Cell {
     contracts::nominator::elector_new_stake(&contracts::nominator::NewStakeParams {
+        algorithm_id: 1,
         query_id,
         stake_amount: 0,
         validator_pubkey: &validator.public_key,
