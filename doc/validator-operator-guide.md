@@ -315,7 +315,8 @@ zerostate as a fallback.
 
 ## 10. Upgrade a validator
 
-Upgrade one validator at a time and keep the quorum: see
+For upgrades that preserve the active consensus and VM rules, upgrade one
+validator at a time and keep the quorum. See
 [Validator.md](Validator.md#recommended-upgrade-procedure). Stop the old
 process completely before starting the new one; while it still holds
 `<db>/config.json.lock` the new one exits with status 2. Read the release notes
@@ -323,6 +324,10 @@ for changed defaults: for example, consensus-database cleanup is now on unless
 `--disable-validator-consensus-cleanup` is given, and the two cleanup flags
 together are refused with status 2. The change process is in
 [tos-upgrade-process.md](tos-upgrade-process.md).
+
+For the release that first adds ML-DSA-87 at global version 16, use the
+[coordinated cutover](#12-rehearse-and-verify-an-ml-dsa-44-to-ml-dsa-87-migration)
+before resuming transaction processing.
 
 ## 11. Configuration proposals and votes
 
@@ -370,6 +375,28 @@ quarters does not win a round: the contract starts the round at
 floor(3W/4) remaining weight and requires it to go below zero); the number of rounds and the
 proposal lifetime come from ConfigParam 11 (separately for critical
 parameters).
+
+### Complaint votes
+
+Read ConfigParam 1 (Elector address) and ConfigParam 34 (current set) from the
+same finalized masterchain block. Use a lite client anchored to that chain to
+look up a registered complaint with
+`runmethod ELECTOR BLOCK list_complaints ELECTION_ID`. Use the hash of the
+registered complaint, encoded as 64 hexadecimal digits including any leading
+zeros. The election ID is the election named by the complaint. The key file
+and voter index come from the current set.
+
+```bash
+tos-pq-vote complaint KEYFILE GLOBAL_ID SET_ID_HEX VALIDATOR_ID_HEX IDX ELECTION_ID COMPLAINT_HEX
+```
+
+The command prints a base64 message body. Send it from a wallet as an
+internal message to the Elector. Its verification fee floor is the same as
+for a configuration vote for the selected suite. After the transaction is
+finalized, run `show_complaint ELECTION_ID COMPLAINT_HASH` on the Elector at
+the finalized block and check that the voter index is recorded. Pass the hash
+as an integer to the get method. If the current set changed before your vote
+was recorded, derive the index, set hash and key from the new set.
 
 ## 12. Rehearse and verify an ML-DSA-44 to ML-DSA-87 migration
 
