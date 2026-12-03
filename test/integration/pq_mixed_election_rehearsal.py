@@ -10,7 +10,7 @@ import subprocess
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-from contract import WalletV1Blueprint
+from contract import WalletV1, WalletV1Blueprint
 from pytosiq_core import (
     Address,
     Cell,
@@ -21,9 +21,10 @@ from pytosiq_core import (
     begin_cell,
 )
 from tosapi import tos_api
+from toslib.client import ToslibClient
 from toslib.toslibjson import ToslibError
 from tostester.install import Install
-from tostester.network import Network, StartOptions, _retryable_startup_lite_error
+from tostester.network import FullNode, Network, StartOptions, _retryable_startup_lite_error
 from tostester.pq_election_fixture import (
     build_production_pool_stake_order,
     elector_body_from_pool_order,
@@ -34,7 +35,8 @@ from tostester.pq_initial_validator import (
     MLDSA87,
     make_deterministic_pq_initial_validator,
 )
-from x02_config34_proof import decode_validator_set
+
+from scripts.x02_config34_proof import decode_validator_set
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = Address("-1:" + "55" * 32)
@@ -163,6 +165,12 @@ def require_mixed_quorum(committee):
     return weights
 
 
+async def current_head(client: ToslibClient):
+    head = (await client.get_masterchain_info()).last
+    assert head is not None
+    return head
+
+
 class Rehearsal:
     def __init__(self, build, order_tool, out):
         self.install = Install(build, ROOT)
@@ -170,10 +178,20 @@ class Rehearsal:
         self.order_tool = order_tool
         self.out = out
         self.anchor = out / "anchor.json"
+        self.lite = out / "lite-primary.json"
+        self.nodes: list[FullNode] = []
+        self.members: list[tuple[int, str, str]] = []
+        self.wallets: list[WalletV1] = []
+        self._client: ToslibClient | None = None
 
-    async def prove(self, client, lite, label, indices, block=None):
+    @property
+    def client(self) -> ToslibClient:
+        assert self._client is not None
+        return self._client
+
+    async def prove(self, client: ToslibClient, lite, label, indices, block=None):
         if block is None:
-            block = (await client.get_masterchain_info()).last
+            block = await current_head(client)
         target = {
             "workchain": -1,
             "shard": "8000000000000000",
@@ -212,10 +230,10 @@ class Rehearsal:
         print(f"{label} verified at height {block.seqno}", flush=True)
         return result
 
-    async def vote(self, label, index, value, expected):
+    async def vote(self, faucet: WalletV1, label, index, value, expected):
         current = await read_parameter(self.client, index)
         digest, body = proposal(index, value, current)
-        await self.faucet.send(transfer(self.faucet, CONFIG, body, 10 * TOS))
+        await faucet.send(transfer(faucet, CONFIG, body, 10 * TOS))
 
         async def registered():
             state = await self.client.raw_get_account_state(CONFIG)
@@ -333,7 +351,7 @@ class Rehearsal:
         )
         assert committee_members(decode_validator_set(proven_config(queued, 36))) == expected
         active = await eventually(f"election {election} activation", lambda: has_expected(34), 180)
-        activation_height = (await self.client.get_masterchain_info()).last.seqno
+        activation_height = (await current_head(self.client)).seqno
         await asyncio.wait_for(net.wait_mc_block(activation_height + 8), 120)
         proof = await self.prove(self.client, self.lite, f"rotation-{seat + 1}-active", [8, 34, 49])
         assert committee_members(decode_validator_set(proven_config(proof, 34))) == expected
@@ -361,8 +379,6 @@ class Rehearsal:
             config.bootstrap_validator_set_valid_for = 300
             config.validator_election_experiment_faucet_balance_nanotos = 400_000 * TOS
             dht = net.create_dht_node()
-            self.nodes = []
-            self.members = []
             for seat, blueprint in enumerate(blueprints):
                 node = net.create_full_node()
                 make_deterministic_pq_initial_validator(
@@ -370,6 +386,7 @@ class Rehearsal:
                 )
                 node.announce_to(dht)
                 key = node.pq_initial_validator
+                assert key is not None
                 self.nodes.append(node)
                 self.members.append((MLDSA44, key.key_id.hex(), key.adnl_id.hex()))
 
@@ -377,8 +394,7 @@ class Rehearsal:
             for node in self.nodes:
                 await node.run(options)
             await asyncio.wait_for(net.wait_mc_block(4), 120)
-            self.client = await self.nodes[0].toslib_client()
-            self.lite = self.out / "lite-primary.json"
+            self._client = await self.nodes[0].toslib_client()
             self.lite.write_text(self.nodes[0].liteserver_config.to_json())
             self.anchor.write_bytes(
                 subprocess.check_output(
@@ -392,10 +408,9 @@ class Rehearsal:
                 for blueprint, member in zip(blueprints, self.members, strict=True)
             }
             assert await read_parameter(self.client, 49) is None
-            self.faucet = net.zerostate.main_wallet(self.client)
-            self.wallets = []
+            faucet = net.zerostate.main_wallet(self.client)
             for blueprint in blueprints:
-                wallet = await self.faucet.deploy(blueprint, CurrencyCollection(tomis=FUNDING))
+                wallet = await faucet.deploy(blueprint, CurrencyCollection(tomis=FUNDING))
 
                 async def funded():
                     account = await self.client.raw_get_account_state(wallet.address)
@@ -404,16 +419,16 @@ class Rehearsal:
                 await eventually(f"wallet {wallet.address} funding", funded)
                 self.wallets.append(wallet)
 
-            await self.vote("admit-both", 49, admission(3), 3)
+            await self.vote(faucet, "admit-both", 49, admission(3), 3)
             for seat in range(4):
                 committee = await self.rotate(net, seat, committee)
-            await self.vote("freeze-44", 50, retirement(1, 1), (1, 1, 1))
-            await self.vote("retire-44", 49, admission(2), 2)
-            await self.vote("clear-freeze", 50, retirement(2, 0), (2, 0, 0))
+            await self.vote(faucet, "freeze-44", 50, retirement(1, 1), (1, 1, 1))
+            await self.vote(faucet, "retire-44", 49, admission(2), 2)
+            await self.vote(faucet, "clear-freeze", 50, retirement(2, 0), (2, 0, 0))
 
             restarted = self.nodes[-1]
             await restarted.stop()
-            before = (await self.client.get_masterchain_info()).last.seqno
+            before = (await current_head(self.client)).seqno
             await asyncio.wait_for(net.wait_mc_block(before + 5), 120)
             await restarted.run(options)
             reader = await restarted.toslib_client()
@@ -427,7 +442,8 @@ class Rehearsal:
                     if not _retryable_startup_lite_error(error):
                         raise
                     return None
-                return info.last if info.last.seqno >= before + 5 else None
+                head = info.last
+                return head if head is not None and head.seqno >= before + 5 else None
 
             head = await eventually("restarted validator catches up", caught_up, 120)
             new = await self.prove(reader, lite, "restarted-head", [8, 34, 49], head)

@@ -58,7 +58,7 @@ jobs:
       - name: Rotate each seat on a four-validator loopback chain
         timeout-minutes: 36
         env:
-          PYTHONPATH: scripts
+          PYTHONPATH: .
         run: |
           mkdir -p election-artifacts
           git rev-parse HEAD > election-artifacts/commit.txt
