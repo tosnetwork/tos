@@ -2258,6 +2258,22 @@ fn consensus_suite_governance_rotates_the_same_seats_and_retires_44() {
     let fresh_87 = fresh_44.mldsa87_successor([0x71; 32]);
     let installed = pq_stake(&mut chain, &sender, &fresh_87, election, 4871, 11_000 * TOS);
     assert_eq!(reply(&installed), (STAKE_ACCEPTED, 0));
+
+    // Stage an acknowledged freeze with an all-87 current set and a valid
+    // all-44 next set. CP36 alone must prevent the completed vote from removing 44.
+    set_contract_parameter(&mut chain, 49, consensus_policy_cell(3));
+    let next = validator_set_cell(&chain, &old, Flaw::None);
+    set_contract_parameter(&mut chain, 36, next.clone());
+    set_contract_parameter(&mut chain, 50, retirement_cell(3, 1, true));
+    let outcome =
+        govern_install_with(&mut chain, &current_keys, 49, consensus_policy_cell(2), 4880);
+    assert!(outcome.decided, "the vote with a queued set did not reach a decision");
+    assert_eq!(raw_parameter(&chain, 36), Some(next));
+    assert_eq!(
+        raw_parameter(&chain, 49),
+        Some(consensus_policy_cell(3)),
+        "retirement was installed while the next validator set still used ML-DSA-44"
+    );
 }
 
 fn validator_count_limits(maximum: u16, main: u16, minimum: u16) -> chain_block::Cell {
