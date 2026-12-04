@@ -2,7 +2,7 @@
 
 use chain_block::{
     AccountStatus, BuilderData, Cell, ConfigParamEnum, IBitstring, Message, MsgAddressInt,
-    OutAction, OutActions, Serializable, StateInit,
+    OutAction, OutActions, Serializable, StateInit, write_boc,
 };
 use contracts::agent_account_auth::byte_chain;
 use fips204::{
@@ -55,6 +55,8 @@ struct Wallet {
     address: MsgAddressInt,
     authority: Cell,
     secret: ml_dsa_87::PrivateKey,
+    global_id: u32,
+    namespace: [u8; 32],
 }
 
 impl Wallet {
@@ -63,11 +65,15 @@ impl Wallet {
     }
 
     fn with_rescue_key(code: Cell, rescue_key: &[u8; 32]) -> Self {
+        Self::with_domain(code, rescue_key, GLOBAL_ID, NAMESPACE)
+    }
+
+    fn with_domain(code: Cell, rescue_key: &[u8; 32], global_id: u32, namespace: [u8; 32]) -> Self {
         let (public, secret) = ml_dsa_87::KG::keygen_from_seed(&[7; 32]);
         let mut authority = BuilderData::new();
         authority.append_u8(2).unwrap();
-        authority.append_u32(GLOBAL_ID).unwrap();
-        authority.append_raw(&NAMESPACE, 256).unwrap();
+        authority.append_u32(global_id).unwrap();
+        authority.append_raw(&namespace, 256).unwrap();
         authority.append_u8(5).unwrap();
         authority.checked_append_reference(byte_chain(&public.into_bytes()).unwrap()).unwrap();
         authority.append_raw(rescue_key, 256).unwrap();
@@ -84,7 +90,7 @@ impl Wallet {
         data.checked_append_reference(authority.clone()).unwrap();
         let init = StateInit::with_code_and_data(code, data.into_cell().unwrap());
         let address = MsgAddressInt::with_params(0, init.serialize().unwrap().repr_hash()).unwrap();
-        Self { init, address, authority, secret }
+        Self { init, address, authority, secret, global_id, namespace }
     }
 
     fn payment_payload(&self, recipient: &MsgAddressInt) -> Cell {
@@ -102,8 +108,8 @@ impl Wallet {
     fn request(&self, role: u8, kind: u8, epoch: u64, deadline: u32, payload: Cell) -> Cell {
         let mut request = BuilderData::new();
         request.append_u32(0x51535032).unwrap();
-        request.append_u32(GLOBAL_ID).unwrap();
-        request.append_raw(&NAMESPACE, 256).unwrap();
+        request.append_u32(self.global_id).unwrap();
+        request.append_raw(&self.namespace, 256).unwrap();
         self.address.write_to(&mut request).unwrap();
         request.append_raw(self.authority.repr_hash().as_array(), 256).unwrap();
         request.append_u8(role).unwrap();
@@ -150,6 +156,28 @@ impl Wallet {
             AccountStatus::AccStateUninit
         );
     }
+}
+
+#[test]
+#[ignore = "exports a public-seed payment fixture for the isolated CP21 rehearsal"]
+fn export_self_pay_v2_governance_payment() {
+    let global_id = std::env::var("QSP_FIXTURE_GLOBAL_ID").unwrap().parse::<i32>().unwrap();
+    let namespace = hex::decode(std::env::var("QSP_FIXTURE_NAMESPACE").unwrap()).unwrap();
+    let deadline = std::env::var("QSP_FIXTURE_DEADLINE").unwrap().parse::<u32>().unwrap();
+    let output = std::env::var_os("QSP_FIXTURE_OUTPUT").unwrap();
+    let code = compile("wallet-quantum-self-pay-v2.fc");
+    let code_hash = hex::encode(code.repr_hash().as_array());
+    let wallet =
+        Wallet::with_domain(code, &[3; 32], global_id as u32, namespace.try_into().unwrap());
+    let recipient = format!("0:{}", "d7".repeat(32)).parse().unwrap();
+    let payment = wallet.payment(&recipient, deadline, PRIMARY_CONTEXT);
+    let fixture = serde_json::json!({
+        "wallet": wallet.address.to_string(),
+        "recipient": recipient.to_string(),
+        "code_hash": code_hash,
+        "payment_boc": hex::encode(write_boc(&payment.serialize().unwrap()).unwrap()),
+    });
+    std::fs::write(output, serde_json::to_vec(&fixture).unwrap()).unwrap();
 }
 
 #[test]

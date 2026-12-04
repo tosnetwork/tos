@@ -52,6 +52,7 @@ jobs:
         with:
           profile: pq-mixed-election-release
       - name: Build the validator and transaction tools
+        id: build-tools
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
             -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
@@ -59,6 +60,13 @@ jobs:
             tos-pq-consensus-key generate-random-id dht-server validator-engine tos-proof-verify
           cargo build --manifest-path tosctl/src/Cargo.toml --locked \
             -p contracts --example pq_pool_stake_order
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked --no-run \
+            -p contracts --test wallet_self_pay_v2_sandbox
+      - name: Check the wallet governance proposal encoding
+        id: wallet-encoding
+        env:
+          PYTHONPATH: .
+        run: uv run pytest -q test/integration/test_pq_wallet_governance.py
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ae2f4f74cfd86293900e36b982a892ad5f9debe4
@@ -94,15 +102,29 @@ jobs:
             --build build --stake-order-tool tosctl/src/target/debug/examples/pq_pool_stake_order \
             --legacy-genesis legacy-build legacy-src \
             --out election-artifacts/proofs "${legacy[@]}" 2>&1 | tee election-artifacts/runtime.log
+      - name: Vote CP21 from 20,000 to 32,000 and resubmit the exact v17 wallet payment
+        if: ${{ !cancelled() && steps.build-tools.outcome == 'success' && steps.wallet-encoding.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          PYTHONPATH: .
+        run: |
+          uv run python test/integration/pq_mixed_election_rehearsal.py \
+            --build build --stake-order-tool tosctl/src/target/debug/examples/pq_pool_stake_order \
+            --wallet-governance --base-port 30100 \
+            --out election-artifacts/wallet-proofs 2>&1 | tee election-artifacts/wallet-runtime.log
       - name: Record validator log tails
         if: always()
         run: |
-          mkdir -p election-artifacts/logs
-          for log in election-artifacts/proofs/network/node*/log; do
-            if test -f "$log"; then
-              tail -n 1000 "$log" > "election-artifacts/logs/$(basename "$(dirname "$log")").log"
-            fi
-          done
+          record_tails() {
+            mkdir -p "election-artifacts/$2"
+            for log in "election-artifacts/$1"/network/node*/log; do
+              if test -f "$log"; then
+                tail -n 1000 "$log" > "election-artifacts/$2/$(basename "$(dirname "$log")").log"
+              fi
+            done
+          }
+          record_tails proofs logs
+          record_tails wallet-proofs wallet-logs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -110,9 +132,14 @@ jobs:
           path: |
             election-artifacts/commit.txt
             election-artifacts/runtime.log
+            election-artifacts/wallet-runtime.log
             election-artifacts/logs/
+            election-artifacts/wallet-logs/
             election-artifacts/proofs/*.json
             election-artifacts/proofs/*.stderr
             election-artifacts/proofs/legacy-node.log
             election-artifacts/proofs/*-material/
+            election-artifacts/wallet-proofs/*.json
+            election-artifacts/wallet-proofs/*.stderr
+            election-artifacts/wallet-proofs/*-material/
           retention-days: 14
