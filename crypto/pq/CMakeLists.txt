@@ -248,6 +248,10 @@ if(TARGET tos_crypto)
   set_target_properties(test-simplex-carrier-bound PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   target_link_libraries(test-simplex-carrier-bound PRIVATE tos_block tos_crypto tos_mldsa44 tl_api tl-utils)
   add_test(NAME simplex-carrier-bound COMMAND test-simplex-carrier-bound)
+  add_test(NAME simplex-carrier-transport-source
+    COMMAND "${CMAKE_COMMAND}" -E env python3
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../test/pq-native/check-simplex-carrier-transport.py")
+  set_tests_properties(simplex-carrier-transport-source PROPERTIES LABELS "source-guard")
   # Exact cell/BOC and network-TL costs of the persisted post-quantum finality carrier.
   add_executable(block-signature-carrier-measure
     "${CMAKE_CURRENT_SOURCE_DIR}/../../test/pq-native/block-signature-carrier-measure.cpp")

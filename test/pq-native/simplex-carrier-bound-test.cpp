@@ -3,7 +3,7 @@
 // stops covering a real certificate at the structural signer ceiling.
 //
 // The measurement program prints the numbers; this pins them. It builds the exact
-// 400-signer certificate the node will send (a 2420-byte buffer per signer serializes to
+// 400-signer certificate the node will send (a 4,627-byte buffer per signer serializes to
 // the same bytes as a real signature, since TL length depends only on size) and requires
 // it to fit under `simplex_protocol_hard_max_bytes`. Lower the bound below the real
 // certificate and this goes red.
@@ -17,6 +17,7 @@
 
 #include "auto/tl/tos_api.h"
 #include "crypto/pq/mldsa87.h"
+#include "overlay/overlays.h"
 #include "tl-utils/tl-utils.hpp"
 #include "validator/consensus/simplex/carrier-limits.h"
 
@@ -102,6 +103,18 @@ int main() {
                                            carrier::kOverlayMessagePrefixBytes + carrier::kTransportWrapperMaxBytes;
   assert(carrier::simplex_carrier_peer_mtu_bytes >= rldp_framed_hard_max &&
          "the peer-MTU allowance must cover the inner hard max wrapped in overlay + transport framing");
+
+  constexpr td::uint32 low_candidate_broadcast_limit = (1U << 20) + 65'536 + 65'536;
+  constexpr td::uint32 high_candidate_broadcast_limit = 4U << 20;
+  tos::overlay::OverlayOptions overlay_options;
+  assert(overlay_options.peer_mtu_for_broadcast_limit(low_candidate_broadcast_limit) ==
+         low_candidate_broadcast_limit + tos::overlay::OverlayOptions::peer_mtu_envelope());
+  overlay_options.min_peer_mtu_ = carrier::simplex_carrier_peer_mtu_bytes;
+  assert(overlay_options.peer_mtu_for_broadcast_limit(low_candidate_broadcast_limit) ==
+             carrier::simplex_carrier_peer_mtu_bytes &&
+         "reducing the configured candidate broadcast size must preserve direct Simplex transport");
+  assert(overlay_options.peer_mtu_for_broadcast_limit(high_candidate_broadcast_limit) ==
+         high_candidate_broadcast_limit + tos::overlay::OverlayOptions::peer_mtu_envelope());
 
   std::printf("SIMPLEX_CARRIER_BOUND_OK hard_max=%zu cert400=%zu peer_mtu=%zu\n",
               carrier::simplex_protocol_hard_max_bytes, cert_ceiling, carrier::simplex_carrier_peer_mtu_bytes);

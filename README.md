@@ -105,6 +105,11 @@ no accepted 44 candidate remains. A later ConfigParam 49 vote can remove 44
 after all current, next and temporary validator sets have moved to 87.
 Historical proofs remain verifiable under their original validator sets.
 
+The production rollout limits masterchain committees to 21 validators
+throughout the migration. The Simplex carrier can fit an individual certificate
+with up to 400 signers, and standalone full-node proof downloads have a 4 MiB
+response limit.
+
 Use `tos-pq-consensus-key generate KEYFILE --algorithm mldsa87` to create a
 successor key and `tos-pq-consensus-key show KEYFILE --algorithm mldsa87` to
 read back its public identity. See the [migration runbook](doc/validator-operator-guide.md#12-rehearse-and-verify-an-ml-dsa-44-to-ml-dsa-87-migration)
