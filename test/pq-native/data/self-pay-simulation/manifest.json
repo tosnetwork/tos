@@ -42,7 +42,7 @@
     "test/mldsa-auth/protocol.py": "9d6a3d900d0eb86731a0df1f73e82a86a6931e9b20ab89042ac9f6c95aecb5aa",
     "test/wallet-quantum/fee_tx_parity.py": "37b2ed54faa7813f73fa1e9d9fdb3b1f6a4a6ceb65fee020b74e38f7ee85ee09",
     "test/wallet-quantum/test_auth_policy.py": "390ebacc6d3880ab41b3eb5eabeb8614a2efa6be00d9ec3476edc13964948dd5",
-    "test/wallet-quantum/test_self_pay.py": "e1dcb4e865321c64fa574d27522a6ef0edca7726ba27f596db0cf6c52dd62043",
+    "test/wallet-quantum/test_self_pay.py": "3aefd3ecf4f759b99765feada7d228355685bad189b811017517fc9a3b9f5344",
     "test/wallet-quantum/test_self_pay_recovery.py": "94d200b914bba18325f03bcec68e3f46b39b66cd4a056a4c94e98c17b665053f",
     "tosctl/src/executor/real_boc/default_config.boc": "e7f513e2177473b0a84aecad9266d4d7f7518029d07544f213b28b0fd0cbb3d0"
   },
