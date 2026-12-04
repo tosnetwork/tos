@@ -166,10 +166,18 @@ lock for suite 5. The receiver requires global version 17 for external
 messages. The v1 bytecode hash remains
 `4f4d4d55622992eeee9b4db05c2b447ca05d9c49e6ad5d027c7f9b16d759b93b`.
 
-With the 12,000 gas suite-5 opcode price, a real signed first payment on the
-v17 sandbox reaches ACCEPT at 28,603 gas and fails with the ordinary basechain
-20,000 gas credit. It deploys and pays at 32,000 in the sandbox. That is a
-measured limit for one PRIMARY request, with different paths including RESCUE
-still requiring qualification. Keep this profile out of wallet creation until
-the complete basechain acceptance budget is validated. No network fee
-parameter is changed by the contract.
+With the 12,000 gas suite-5 opcode price, the v17 sandbox measured the
+following minimum initial credits. These values are for the tested shapes.
+
+| Signed operation | Pre-ACCEPT gas credit |
+| --- | ---: |
+| PRIMARY first payment with StateInit | 28,603 |
+| SLH-DSA RESCUE lock with StateInit | 20,864 |
+| SLH-DSA RESCUE payment after lock | 20,594 |
+
+The three operations fit in the sandbox's 32,000 gas test profile. The
+ordinary 20,000 basechain gas credit is below each measured minimum. The
+sandbox also verifies that a paid out-of-gas first payment keeps the replay
+guard and emits no transfer. The profile stays out of wallet creation until
+the full acceptance budget and on-chain governance transition are validated.
+The contract does not change network fee parameters.

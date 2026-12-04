@@ -9,13 +9,14 @@ use fips204::{
     ml_dsa_87,
     traits::{KeyGen, SerDes, Signer},
 };
-use std::path::Path;
+use std::{path::Path, process::Command};
 use tos_sandbox::{Blockchain, MessageBuilder, compile_func_with_stdlib};
 
 const GLOBAL_ID: u32 = 42;
 const NAMESPACE: [u8; 32] = [0x42; 32];
 const TOS: u64 = 1_000_000_000;
 const PRIMARY_CONTEXT: &[u8] = b"TOS-QSP-MLDSA87-v2";
+const RESCUE_CONTEXT: &[u8] = b"TOS-QSP-SLH128S-v2";
 
 fn compile(filename: &str) -> Cell {
     let smartcont = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../crypto/smartcont");
@@ -58,6 +59,10 @@ struct Wallet {
 
 impl Wallet {
     fn new(code: Cell) -> Self {
+        Self::with_rescue_key(code, &[3; 32])
+    }
+
+    fn with_rescue_key(code: Cell, rescue_key: &[u8; 32]) -> Self {
         let (public, secret) = ml_dsa_87::KG::keygen_from_seed(&[7; 32]);
         let mut authority = BuilderData::new();
         authority.append_u8(2).unwrap();
@@ -65,7 +70,7 @@ impl Wallet {
         authority.append_raw(&NAMESPACE, 256).unwrap();
         authority.append_u8(5).unwrap();
         authority.checked_append_reference(byte_chain(&public.into_bytes()).unwrap()).unwrap();
-        authority.append_raw(&[3; 32], 256).unwrap();
+        authority.append_raw(rescue_key, 256).unwrap();
         authority.append_u8(1).unwrap();
         let authority = authority.into_cell().unwrap();
         let mut data = BuilderData::new();
@@ -82,7 +87,7 @@ impl Wallet {
         Self { init, address, authority, secret }
     }
 
-    fn payment(&self, recipient: &MsgAddressInt, deadline: u32, context: &[u8]) -> Message {
+    fn payment_payload(&self, recipient: &MsgAddressInt) -> Cell {
         let mut actions = OutActions::new();
         actions.push_back(OutAction::new_send(
             3,
@@ -91,30 +96,44 @@ impl Wallet {
         let mut payload = BuilderData::new();
         payload.append_u32(0x45584543).unwrap();
         payload.checked_append_reference(actions.serialize().unwrap()).unwrap();
+        payload.into_cell().unwrap()
+    }
+
+    fn request(&self, role: u8, kind: u8, epoch: u64, deadline: u32, payload: Cell) -> Cell {
         let mut request = BuilderData::new();
         request.append_u32(0x51535032).unwrap();
         request.append_u32(GLOBAL_ID).unwrap();
         request.append_raw(&NAMESPACE, 256).unwrap();
         self.address.write_to(&mut request).unwrap();
         request.append_raw(self.authority.repr_hash().as_array(), 256).unwrap();
-        request.append_u8(1).unwrap();
-        request.append_u64(0).unwrap();
+        request.append_u8(role).unwrap();
+        request.append_u64(epoch).unwrap();
         request.append_u64(0).unwrap();
         request.append_u32(deadline).unwrap();
-        request.append_u8(0).unwrap();
-        request.checked_append_reference(payload.into_cell().unwrap()).unwrap();
-        let request = request.into_cell().unwrap();
+        request.append_u8(kind).unwrap();
+        request.checked_append_reference(payload).unwrap();
+        request.into_cell().unwrap()
+    }
+
+    fn payment(&self, recipient: &MsgAddressInt, deadline: u32, context: &[u8]) -> Message {
+        let request = self.request(1, 0, 0, deadline, self.payment_payload(recipient));
+        self.sign_primary(request, context, true)
+    }
+
+    fn sign_primary(&self, request: Cell, context: &[u8], attach_init: bool) -> Message {
         let signature = self
             .secret
             .try_sign_with_seed(&[0; 32], request.repr_hash().as_array(), context)
             .unwrap();
+        self.external(request, &signature, attach_init)
+    }
+
+    fn external(&self, request: Cell, signature: &[u8], attach_init: bool) -> Message {
         let mut body = BuilderData::new();
         body.checked_append_reference(request).unwrap();
-        body.checked_append_reference(byte_chain(&signature).unwrap()).unwrap();
-        MessageBuilder::external(&self.address)
-            .state_init(self.init.clone())
-            .body(body.into_cell().unwrap())
-            .build()
+        body.checked_append_reference(byte_chain(signature).unwrap()).unwrap();
+        let message = MessageBuilder::external(&self.address).body(body.into_cell().unwrap());
+        if attach_init { message.state_init(self.init.clone()).build() } else { message.build() }
     }
 
     fn prefund(&self, chain: &mut Blockchain) {
@@ -203,4 +222,116 @@ fn self_pay_v2_signed_first_payment_and_pre_accept_envelope() {
         underfunded.get_account(&wallet.address).unwrap().status(),
         AccountStatus::AccStateUninit
     );
+}
+
+fn rescue_signature(tool: &std::ffi::OsStr, key: &str, request: &Cell) -> Vec<u8> {
+    let directory = tempfile::tempdir().unwrap();
+    let digest = directory.path().join("digest");
+    let signature = directory.path().join("signature");
+    std::fs::write(&digest, request.repr_hash().as_array()).unwrap();
+    let status = Command::new(tool)
+        .args(["sign", key, &hex::encode(RESCUE_CONTEXT)])
+        .arg(digest)
+        .arg(&signature)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::read(signature).unwrap()
+}
+
+#[test]
+#[ignore = "requires the repository's SLH_TOOL fixture signer"]
+fn self_pay_v2_rescue_can_retire_primary_and_still_pay() {
+    let tool = std::env::var_os("SLH_TOOL").expect("set SLH_TOOL to the fixture signer");
+    let keys = Command::new(&tool).args(["keygen", &"33".repeat(48)]).output().unwrap();
+    assert!(keys.status.success());
+    let keys = std::str::from_utf8(&keys.stdout).unwrap();
+    let (public, secret) = keys.split_once(' ').expect("fixture signer key pair");
+    let public = hex::decode(public).unwrap().try_into().unwrap();
+    let wallet = Wallet::with_rescue_key(compile("wallet-quantum-self-pay-v2.fc"), &public);
+
+    let mut chain_v17 = chain(17, 32_000);
+    let recipient = chain_v17.treasury("qsp-v2-rescue-recipient", TOS).unwrap();
+    let deadline = chain_v17.now() + 120;
+    let mut lock_payload = BuilderData::new();
+    lock_payload.append_u32(0x4c4f434b).unwrap();
+    lock_payload.append_u8(5).unwrap();
+    let lock = wallet.request(2, 3, 0, deadline, lock_payload.into_cell().unwrap());
+    let lock_signature = rescue_signature(&tool, secret.trim(), &lock);
+    let lock = wallet.external(lock, &lock_signature, true);
+    let payload = wallet.payment_payload(recipient.address());
+    let primary = wallet.request(1, 0, 1, deadline, payload.clone());
+    let primary = wallet.sign_primary(primary, PRIMARY_CONTEXT, false);
+    let payment = wallet.request(2, 0, 1, deadline, payload);
+    let signature = rescue_signature(&tool, secret.trim(), &payment);
+    let payment = wallet.external(payment, &signature, false);
+
+    wallet.prefund(&mut chain_v17);
+    chain_v17.send_message(lock.clone()).unwrap().expect_success().expect_out_msgs(0);
+    let error =
+        chain_v17.send_message(primary).err().expect("retired primary accepted").to_string();
+    assert!(error.contains("exit code: 1813"), "{error}");
+    chain_v17.send_message(payment.clone()).unwrap().expect_success().expect_out_msgs(1);
+    let error =
+        chain_v17.send_message(payment.clone()).err().expect("rescue replay accepted").to_string();
+    assert!(error.contains("exit code: 1804"), "{error}");
+
+    let lock_admitted = |credit| {
+        let mut sandbox = chain(17, credit);
+        wallet.prefund(&mut sandbox);
+        sandbox.send_message(lock.clone()).is_ok()
+    };
+    let payment_admitted = |credit| {
+        let mut sandbox = chain(17, 32_000);
+        wallet.prefund(&mut sandbox);
+        sandbox.send_message(lock.clone()).unwrap().expect_success();
+        sandbox.set_config(chain(17, credit).config_params().clone()).unwrap();
+        sandbox.send_message(payment.clone()).is_ok()
+    };
+    for (name, attempt, expected) in [
+        ("rescue lock", &lock_admitted as &dyn Fn(u64) -> bool, 20_864),
+        ("rescue payment after lock", &payment_admitted, 20_594),
+    ] {
+        assert!(!attempt(expected - 1), "{name} unexpectedly fit below {expected}");
+        assert!(attempt(expected), "{name} did not fit at {expected}");
+        eprintln!("ML-DSA-87 wallet {name} minimum pre-ACCEPT credit: {expected}");
+    }
+}
+
+#[test]
+fn self_pay_v2_paid_out_of_gas_preserves_primary_replay_guard() {
+    let wallet = Wallet::new(compile("wallet-quantum-self-pay-v2.fc"));
+    let mut sandbox = chain(17, 32_000);
+    let recipient = sandbox.treasury("qsp-v2-paid-oog-recipient", TOS).unwrap();
+    let mut actions = OutActions::new();
+    for _ in 0..32 {
+        actions.push_back(OutAction::new_send(
+            3,
+            MessageBuilder::internal(&wallet.address, recipient.address(), TOS / 100).build(),
+        ));
+    }
+    let mut payload = BuilderData::new();
+    payload.append_u32(0x45584543).unwrap();
+    payload.checked_append_reference(actions.serialize().unwrap()).unwrap();
+    let request = wallet.request(1, 0, 0, sandbox.now() + 120, payload.into_cell().unwrap());
+    let payment = wallet.sign_primary(request, PRIMARY_CONTEXT, true);
+
+    let mut config = sandbox.config_params().clone();
+    let mut prices = config.gas_prices(false).unwrap();
+    prices.gas_limit = 32_000;
+    config.set_config(ConfigParamEnum::ConfigParam21(prices)).unwrap();
+    sandbox.set_config(config).unwrap();
+    wallet.prefund(&mut sandbox);
+    let before = sandbox.get_account(&wallet.address).unwrap().balance().unwrap().coins.as_u128();
+    let result = sandbox.send_message(payment.clone()).expect("ACCEPT must create the transaction");
+    result.expect_exit_code(-14).expect_out_msgs(0);
+    let after = sandbox.get_account(&wallet.address).unwrap();
+    assert_eq!(after.status(), AccountStatus::AccStateActive);
+    assert!(after.balance().unwrap().coins.as_u128() < before, "execution fees were not paid");
+    let error = sandbox
+        .send_message(payment)
+        .err()
+        .expect("paid-out-of-gas request replay accepted")
+        .to_string();
+    assert!(error.contains("exit code: 1804"), "{error}");
 }
