@@ -199,7 +199,7 @@ fixtures are never production keys.
 
 | Path | Contents |
 | --- | --- |
-| `crypto/pq/` | PQ identities, signing, verification and key provisioning for all four suites |
+| `crypto/pq/` | PQ identities, signing, verification and key provisioning, including ML-DSA-87 consensus |
 | `crypto/vm/pqops.*` | TVM PQ signature instructions |
 | `crypto/smartcont/` | Contracts (including the Quantum and Falcon wallets), shielded primitives and canonical genesis |
 | `validator/`, `validator-engine/` | Consensus, chain validation and node services |

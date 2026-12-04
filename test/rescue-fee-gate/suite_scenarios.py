@@ -559,7 +559,7 @@ def main(out, *, include_mldsa87=False):
             CTX_ML,
             mldsa87_signature,
             mldsa87_key,
-            budget=24_999,
+            budget=11_999,
             version=17,
         )
         add(
