@@ -24,8 +24,8 @@ MUTANTS = [
     (
         "stake-signature",
         "elector-code.fc",
-        "  ifnot (pq_check_mldsa44(pq::stake_preimage(stake_at, max_factor, src_addr, adnl_addr),",
-        "  ifnot (true | pq_check_mldsa44(pq::stake_preimage(stake_at, max_factor, src_addr, adnl_addr),",
+        "  ifnot (pq::verify_validator_signature(algorithm_id, pq::stake_preimage(stake_at, max_factor, src_addr, adnl_addr),",
+        "  ifnot (true | pq::verify_validator_signature(algorithm_id, pq::stake_preimage(stake_at, max_factor, src_addr, adnl_addr),",
         "elector_sandbox",
         "a_post_quantum_stake_signed_by_another_key_is_returned",
     ),
@@ -155,8 +155,8 @@ MUTANTS = [
     (
         "vote-signature",
         "config-code.fc",
-        "    throw_unless(34, pq_check_mldsa44(\n      pq::config_vote_preimage(vset.cell_hash(), validator_id, idx, phash),",
-        "    throw_unless(34, true | pq_check_mldsa44(\n      pq::config_vote_preimage(vset.cell_hash(), validator_id, idx, phash),",
+        "    throw_unless(34, pq::verify_validator_signature(algorithm_id,\n      pq::config_vote_preimage(vset.cell_hash(), validator_id, idx, phash),",
+        "    throw_unless(34, true | pq::verify_validator_signature(algorithm_id,\n      pq::config_vote_preimage(vset.cell_hash(), validator_id, idx, phash),",
         "elector_sandbox",
         "a_vote_signed_by_a_key_that_is_not_at_that_index_is_refused",
     ),
@@ -179,7 +179,7 @@ MUTANTS = [
     (
         "vote-funding",
         "config-code.fc",
-        "    throw_unless(47, msg_value >= pq::verification_value(-1));\n\n    (cell vset, int total_weight, cell list) = get_current_vset();",
+        "    throw_unless(47, msg_value >= pq::verification_value(-1, pq::algorithm::mldsa44));\n\n    (cell vset, int total_weight, cell list) = get_current_vset();",
         "    throw_unless(47, true);\n\n    (cell vset, int total_weight, cell list) = get_current_vset();",
         "elector_sandbox",
         "an_underfunded_configuration_vote_is_refused_before_the_verification",
@@ -187,7 +187,7 @@ MUTANTS = [
     (
         "vote-minimum-value",
         "config-code.fc",
-        "    throw_unless(47, msg_value >= pq::verification_value(-1));\n\n    (cell vset, int total_weight, cell list) = get_current_vset();",
+        "    throw_unless(47, msg_value >= pq::verification_value(-1, pq::algorithm::mldsa44));\n\n    (cell vset, int total_weight, cell list) = get_current_vset();",
         "    throw_unless(47, true);\n\n    (cell vset, int total_weight, cell list) = get_current_vset();",
         "elector_sandbox",
         "the_minimum_value_a_configuration_vote_must_carry",
@@ -195,7 +195,7 @@ MUTANTS = [
     (
         "complaint-vote-funding",
         "elector-code.fc",
-        "    throw_unless(47, msg_value >= pq::verification_value(-1));\n    var (vset, total_weight, list) = get_current_vset();",
+        "    throw_unless(47, msg_value >= pq::verification_value(-1, pq::algorithm::mldsa44));\n    var (vset, total_weight, list) = get_current_vset();",
         "    throw_unless(47, true);\n    var (vset, total_weight, list) = get_current_vset();",
         "elector_sandbox",
         "an_underfunded_complaint_vote_is_refused_before_the_verification",
@@ -203,8 +203,8 @@ MUTANTS = [
     (
         "complaint-vote-signature",
         "elector-code.fc",
-        "    throw_unless(34, pq_check_mldsa44(\n      pq::complaint_vote_preimage(vset.cell_hash(), validator_id, idx, elect_id, chash),",
-        "    throw_unless(34, true | pq_check_mldsa44(\n      pq::complaint_vote_preimage(vset.cell_hash(), validator_id, idx, elect_id, chash),",
+        "    throw_unless(34, pq::verify_validator_signature(algorithm_id,\n      pq::complaint_vote_preimage(vset.cell_hash(), validator_id, idx, elect_id, chash),",
+        "    throw_unless(34, true | pq::verify_validator_signature(algorithm_id,\n      pq::complaint_vote_preimage(vset.cell_hash(), validator_id, idx, elect_id, chash),",
         "elector_sandbox",
         "a_complaint_vote_signed_by_another_validator_is_refused",
     ),

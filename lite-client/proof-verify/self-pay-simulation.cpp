@@ -1,7 +1,6 @@
 /* Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: LGPL-2.0-or-later */
 #include "block/block-auto.h"
 #include "block/block-parse.h"
-#include "common/global-version.h"
 #include "crypto/smc-envelope/QuantumSelfPayCode.h"
 #include "emulator/transaction-emulator.h"
 #include "td/utils/crypto.h"
@@ -99,8 +98,8 @@ td::Result<SelfPaySimulation> execute_prepared_self_pay(const tos::BlockIdExt& t
     result.message_bytes_hash = bound.bytes_hash;
     result.message_root_hash = bound.root_hash;
     result.config_root_hash = td::Bits256{config->get_root_cell()->get_hash().bits()};
-    if (config->get_global_version() < 16 || config->get_global_version() > tos::SUPPORTED_VERSION ||
-        prepared.account.workchain != 0 || prepared.account.library.not_null()) {
+    if (config->get_global_version() != kSelfPaySimulationGlobalVersion || prepared.account.workchain != 0 ||
+        prepared.account.library.not_null()) {
       result.context.reset();
       return result;
     }

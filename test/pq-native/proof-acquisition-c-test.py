@@ -84,5 +84,14 @@ check(
 )
 for mode in ["transport-failure", "oversized"]:
     status, collected, queries = run(mode)
-    check(mode + "-no-emission", status == -2 and not collected and len(queries) == 1)
+    check(mode + "-no-emission", status == -2 and not collected and len(queries) == 2)
+    # The C adapter treats both callback failures as transport failures.
+    initial, fallback = queries
+    check(
+        mode + "-bounded-fallback",
+        int.from_bytes(initial[4:8], "little") == 0x1001
+        and int.from_bytes(fallback[4:8], "little") == 1
+        and initial[:4] == fallback[:4]
+        and initial[8:] == fallback[8:],
+    )
 check("collector-failure-refused", run("collector-failure")[0] == -3)
