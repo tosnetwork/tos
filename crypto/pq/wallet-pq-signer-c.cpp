@@ -29,6 +29,8 @@ std::optional<WalletPQPurpose> purpose(int value) {
     return WalletPQPurpose::pop;
   if (value == TOS_WALLET_PQ_PREPARATION)
     return WalletPQPurpose::preparation;
+  if (value == TOS_WALLET_PQ_SELF_PAY)
+    return WalletPQPurpose::self_pay;
   return std::nullopt;
 }
 std::string_view view(const uint8_t* data, size_t size) {

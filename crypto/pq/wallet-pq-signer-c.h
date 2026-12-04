@@ -9,7 +9,7 @@ extern "C" {
 
 typedef struct tos_wallet_pq_signer tos_wallet_pq_signer;
 enum { TOS_WALLET_PQ_PRIMARY = 1, TOS_WALLET_PQ_RESCUE = 2 };
-enum { TOS_WALLET_PQ_AUTH = 1, TOS_WALLET_PQ_POP = 2, TOS_WALLET_PQ_PREPARATION = 3 };
+enum { TOS_WALLET_PQ_AUTH = 1, TOS_WALLET_PQ_POP = 2, TOS_WALLET_PQ_PREPARATION = 3, TOS_WALLET_PQ_SELF_PAY = 4 };
 
 /* Owned, non-copyable handle. NULL means failure. No exception crosses this ABI.
  * Import consumes no ownership: caller must wipe its seed (32 primary / 48 rescue).

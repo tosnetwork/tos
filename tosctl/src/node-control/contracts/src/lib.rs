@@ -56,6 +56,7 @@ pub mod stack_utils;
 pub mod task_escrow;
 pub mod wallet;
 pub mod wallet_quantum;
+pub mod wallet_self_pay;
 pub mod wallet_quantum_fee;
 pub mod wallet_quantum_genesis;
 pub mod wallet_quantum_manifest;
