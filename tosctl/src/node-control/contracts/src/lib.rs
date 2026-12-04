@@ -56,7 +56,6 @@ pub mod stack_utils;
 pub mod task_escrow;
 pub mod wallet;
 pub mod wallet_quantum;
-pub mod wallet_self_pay;
 pub mod wallet_quantum_fee;
 pub mod wallet_quantum_genesis;
 pub mod wallet_quantum_manifest;
@@ -68,6 +67,7 @@ pub mod wallet_quantum_state;
 #[cfg(feature = "native-wallet-vault")]
 pub mod wallet_quantum_vault;
 pub mod wallet_quantum_wallet_state;
+pub mod wallet_self_pay;
 
 pub use agent_account::{
     AGENT_ACCOUNT_MAX_ACTION_GAS, AGENT_ACCOUNT_MAX_ACTION_VALUE,
