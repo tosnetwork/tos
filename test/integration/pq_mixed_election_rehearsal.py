@@ -306,8 +306,14 @@ class Rehearsal:
         print(f"{label} verified at height {block.seqno}", flush=True)
         return result
 
-    async def submit_votes(self, faucet: WalletV1, index, value, label, *, critical=True):
+    async def submit_votes(
+        self, faucet: WalletV1, index, value, label, *, critical=True, expected_current=None
+    ):
         current = await read_parameter(self.client, index)
+        if expected_current is not None:
+            if current is None or current.hash != expected_current.hash:
+                raise AssertionError(f"CP{index} changed since the proof")
+            current = expected_current
         digest, body = proposal(index, value, current, critical=critical)
         await faucet.send(transfer(faucet, CONFIG, body, 10 * TOS))
 
@@ -333,8 +339,20 @@ class Rehearsal:
         for wallet, ballot in zip(self.wallets, ballots, strict=True):
             await wallet.send(transfer(wallet, CONFIG, ballot, TOS))
 
-    async def vote(self, faucet: WalletV1, label, index, value, expected, *, critical=True):
-        await self.submit_votes(faucet, index, value, label, critical=critical)
+    async def vote(
+        self,
+        faucet: WalletV1,
+        label,
+        index,
+        value,
+        expected,
+        *,
+        critical=True,
+        expected_current=None,
+    ):
+        await self.submit_votes(
+            faucet, index, value, label, critical=critical, expected_current=expected_current
+        )
 
         async def adopted():
             cell = await read_parameter(self.client, index)
@@ -422,7 +440,13 @@ class Rehearsal:
         prices = with_gas_credit(current_prices, 32_000)
         assert with_gas_credit(prices, 20_000).hash == current_prices.hash
         adopted = await self.vote(
-            faucet, "set-cp21-credit-32000", 21, prices, 32_000, critical=21 in critical_params
+            faucet,
+            "set-cp21-credit-32000",
+            21,
+            prices,
+            32_000,
+            critical=21 in critical_params,
+            expected_current=current_prices,
         )
         assert adopted.hash == prices.hash
         await self.client.raw_send_message(payment)
@@ -727,6 +751,7 @@ class Rehearsal:
                 b"isolated mixed v17 election rehearsal"
             ).digest()
             config.enable_config_voting = True
+            config.deployment_fee_schedule = wallet_governance
             config.validator_economics_profile = True
             config.validator_election_stage_a_profile = True
             config.validator_election_stage_a_start_before = 220

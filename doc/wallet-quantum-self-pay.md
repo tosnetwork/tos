@@ -183,7 +183,8 @@ the full acceptance budget and on-chain governance transition are validated.
 The contract does not change network fee parameters.
 
 The hosted PQ election workflow includes a separate four-validator wallet
-rehearsal. It proves the prefunded account and 20,000 gas credit, submits the
+rehearsal using the repository's deployment fee schedule. It proves the
+prefunded account and 20,000 gas credit, submits the
 signed first payment, and checks that it ran out of gas before acceptance.
 The validators vote to change only the CP21 credit field to 32,000. After
 proving adoption, the rehearsal resubmits the same BOC and verifies the
