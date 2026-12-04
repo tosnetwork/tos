@@ -200,7 +200,7 @@ cell pq::stake_preimage(int stake_at, int max_factor, int src_addr, int adnl_add
 const int pq::mldsa44_verify_gas = 4000;
 
 ;; Upper allowance for the suite-5 VM check and its bounded validator preimage.
-const int pq::mldsa87_verify_gas = 32000;
+const int pq::mldsa87_verify_gas = 19000;
 
 int pq::verification_value(int workchain, int algorithm_id) inline {
   int gas = algorithm_id == pq::algorithm::mldsa87 ? pq::mldsa87_verify_gas : pq::mldsa44_verify_gas;

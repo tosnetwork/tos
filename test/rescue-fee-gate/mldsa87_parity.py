@@ -40,7 +40,7 @@ def main():
     # The encoded cells have the same shape. The frozen gas difference is one.
     add("one-byte-message", "I")
     add("two-byte-message", "I", message=b"ab")
-    add("out-of-gas-reading-key", "E-14", gas=25_300)
+    add("out-of-gas-reading-key", "E-14", gas=12_300)
     rows.append("\t".join(pre_activation))
     legacy = (HERE / "suite-scenarios.tsv").read_text()
     args.output.write_text(legacy + "\n".join(rows) + "\n")

@@ -30,7 +30,7 @@ inline constexpr int pq_suite_lms_fee = 4;
 inline constexpr int pq_suite_mldsa87 = 5;
 // Charge before verification, even for an invalid signature or warm operand cells.
 // This initial tariff requires calibration before public deployment of suite 5.
-inline constexpr long long pq_mldsa87_base_gas = 25000;
+inline constexpr long long pq_mldsa87_base_gas = 12000;
 inline constexpr long long pq_mldsa87_message_byte_gas = 1;
 // Rescue root, Pure SLH-DSA-SHA2-128s. Charged flat before verification so that false and true
 // results cost the same. One verification of an adversarially chosen signature takes about

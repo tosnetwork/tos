@@ -584,7 +584,7 @@ same as having the mechanism.
 `PQCHECKSIG_SUITE` accepts suite 5 (Pure ML-DSA-87) from version 17. The
 instruction expects a 2,592-byte public key and a 4,627-byte signature in
 canonical ordinary-cell byte chains. Message and context limits are 8,192
-and 255 bytes, respectively. The VM charges 25,000 gas before verification
+and 255 bytes, respectively. The VM charges 12,000 gas before verification
 and one gas per message byte in addition to ordinary cell-load charges.
 This initial tariff needs target-host calibration before public activation.
 Existing suites keep their version gates and charges. Consensus membership

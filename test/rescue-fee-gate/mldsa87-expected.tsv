@@ -1,9 +1,9 @@
-mldsa87-live-stake	0	31119	-1	2
-mldsa87-short-key	9	31085	99	2
-mldsa87-short-signature	9	31085	99	2
-mldsa87-oversized-context	9	31184	99	2
-mldsa87-oversized-message	9	45612	99	2
-mldsa87-one-byte-message	0	31040	0	2
-mldsa87-two-byte-message	0	31041	0	2
-mldsa87-out-of-gas-reading-key	-14	25334	99	2
+mldsa87-live-stake	0	18119	-1	2
+mldsa87-short-key	9	18085	99	2
+mldsa87-short-signature	9	18085	99	2
+mldsa87-oversized-context	9	18184	99	2
+mldsa87-oversized-message	9	32612	99	2
+mldsa87-one-byte-message	0	18040	0	2
+mldsa87-two-byte-message	0	18041	0	2
+mldsa87-out-of-gas-reading-key	-14	12334	99	2
 mldsa87-valid-before-v17	5	84	99	2

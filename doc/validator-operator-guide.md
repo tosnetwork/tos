@@ -366,7 +366,7 @@ Protocol changes are activated by configuration votes.
   configuration contract (ConfigParam 0). The contract refuses, before it checks
   the signature, a vote that brings less than the masterchain compute fee for
   the voting key's suite. The contract computes this minimum from 4,000 gas for
-  ML-DSA-44 or 32,000 gas for ML-DSA-87, using the chain's masterchain fee
+  ML-DSA-44 or 19,000 gas for ML-DSA-87, using the chain's masterchain fee
   schedule. Add enough value to cover the rest of the transaction.
   `tosctl vote offer cast` does not send PQ votes: it explains why and stops.
 

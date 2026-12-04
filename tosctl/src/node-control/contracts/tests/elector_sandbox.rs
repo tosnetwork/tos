@@ -2570,12 +2570,19 @@ fn a_vote_costs_what_the_verification_it_asks_for_costs() {
 }
 
 fn assert_suite87_vote_checks_value_before_key_id(complaint: bool) {
+    use chain_block::{Deserializable, GasLimitsPrices};
+
     let mut chain = launch();
     let validator = PqValidator::new(0).mldsa87_successor([0x39; 32]);
     let set = validator_set_cell(&chain, &[validator], Flaw::MismatchedKeyId);
     // Supply a deliberately invalid key ID directly in the sandbox's CP34.
     // The key-ID error proves the funded path actually reached key decoding and hashing.
     set_contract_parameter(&mut chain, 34, set);
+    let prices = parameter_from_config(chain.blockchain.config_params(), 20)
+        .expect("masterchain gas schedule");
+    let prices = GasLimitsPrices::construct_from_cell(prices).expect("decode masterchain gas schedule");
+    let minimum = u64::try_from(prices.calc_gas_fee(19_000).expect("19,000 gas fee"))
+        .expect("positive bounded fee");
     let relay = chain.blockchain.treasury("suite87-funding", 100 * TOS).expect("an account");
     let mut send = |value, query| {
         let (destination, body) = if complaint {
@@ -2588,9 +2595,8 @@ fn assert_suite87_vote_checks_value_before_key_id(complaint: bool) {
             .send_message(relay.build_message(destination, value, true, Some(body)))
             .expect("the vote is delivered")
     };
-    // 0.005 TOS clears the suite-44 floor in this genesis, but not the suite-87 floor.
-    send(TOS / 200, 1).expect_aborted().expect_exit_code(ERROR_VOTE_UNDERFUNDED);
-    send(VOTE_VALUE, 2).expect_aborted().expect_exit_code(64);
+    send(minimum - 1, 1).expect_aborted().expect_exit_code(ERROR_VOTE_UNDERFUNDED);
+    send(minimum, 2).expect_aborted().expect_exit_code(64);
 }
 
 #[test]
