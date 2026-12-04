@@ -2580,7 +2580,8 @@ fn assert_suite87_vote_checks_value_before_key_id(complaint: bool) {
     set_contract_parameter(&mut chain, 34, set);
     let prices = parameter_from_config(chain.blockchain.config_params(), 20)
         .expect("masterchain gas schedule");
-    let prices = GasLimitsPrices::construct_from_cell(prices).expect("decode masterchain gas schedule");
+    let prices =
+        GasLimitsPrices::construct_from_cell(prices).expect("decode masterchain gas schedule");
     let minimum = u64::try_from(prices.calc_gas_fee(19_000).expect("19,000 gas fee"))
         .expect("positive bounded fee");
     let relay = chain.blockchain.treasury("suite87-funding", 100 * TOS).expect("an account");
