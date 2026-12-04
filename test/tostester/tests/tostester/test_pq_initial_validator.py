@@ -101,12 +101,14 @@ def test_network_zerostate_receives_four_pq_initial_validators_not_spare(
     network._status = network_module._Status.INITED
     network._directory = tmp_path
     network._install = object()
+    network._genesis_install = network._install
     network._Network__network_config = object()
     network._Network__full_nodes = [*initial, spare]
     network._Network__zerostate = None
     seen = {}
 
-    def fake_zerostate(_install, _state_dir, _config, classical, pq):
+    def fake_zerostate(install, _state_dir, _config, classical, pq):
+        assert install is network._genesis_install
         seen["classical"] = classical
         seen["pq"] = pq
         return object()
