@@ -9,6 +9,7 @@ on:
       - '.github/workflows/pq-v16-readiness.yml'
       - '.github/actions/native-cache/**'
       - 'test/pq-readiness/**'
+      - 'test/rescue-fee-gate/**'
       - 'test/falcon-auth/linked_roots.py'
       - 'test/executor-parity/**'
       - 'test/rel02/run_rust.py'
@@ -83,12 +84,12 @@ jobs:
       - name: Build native candidate tools and Rust opcode execution
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target func fift tol emulator test-pq-v16-parity -j"$(nproc)"
+          cmake --build build --target func fift tol emulator test-pq-v16-parity test-pq-suite-parity -j"$(nproc)"
           cmake -S crypto/pq/tools -B build-pq-key -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-pq-key -j"$(nproc)"
           cmake -S test/mldsa-auth -B build-auth-signer -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-auth-signer -j"$(nproc)"
-          cargo build --manifest-path tosctl/src/Cargo.toml --locked --release -p tos_vm --example pq-parity
+          cargo build --manifest-path tosctl/src/Cargo.toml --locked --release -p tos_vm --example pq-parity --example suite-parity
           cargo build --manifest-path tosctl/src/Cargo.toml --locked --release \
             -p tos_executor --example pq-tx-parity
       - name: Round-trip the mnemonic the parity driver bypasses
@@ -110,6 +111,14 @@ jobs:
           build/crypto/pq/test-pq-v16-parity artifacts/scenarios.tsv > artifacts/cpp.tsv
           tosctl/src/target/release/examples/pq-parity artifacts/scenarios.tsv > artifacts/rust.tsv
           python test/pq-readiness/compare.py artifacts/scenarios.tsv artifacts/cpp.tsv artifacts/rust.tsv --out artifacts/parity.json
+      - name: Verify ML-DSA-87 suite parity and gas
+        run: |
+          python test/rescue-fee-gate/mldsa87_parity.py artifacts/mldsa87-scenarios.tsv
+          build/crypto/pq/test-pq-suite-parity artifacts/mldsa87-scenarios.tsv > artifacts/mldsa87-cpp.tsv
+          tosctl/src/target/release/examples/suite-parity artifacts/mldsa87-scenarios.tsv > artifacts/mldsa87-rust.tsv
+          cat test/rescue-fee-gate/suite-expected.tsv test/rescue-fee-gate/mldsa87-expected.tsv > artifacts/mldsa87-expected.tsv
+          python test/rescue-fee-gate/compare.py artifacts/mldsa87-scenarios.tsv \
+            artifacts/mldsa87-cpp.tsv artifacts/mldsa87-rust.tsv artifacts/mldsa87-expected.tsv
       - name: Compare whole transactions, so the action phase is covered too
         run: |
           python test/pq-readiness/tx_parity.py --build build \
@@ -177,6 +186,9 @@ jobs:
           python3 test/falcon-auth/linked_roots.py --module-family module-pq --compare "$X/tx-parity" "$A/tx-parity"
           python3 test/falcon-auth/linked_roots.py --account-limit --compare "$X/account-limit" "$A/account-limit"
           for name in commit.txt scenarios.tsv cpp.tsv rust.tsv parity.json tx-parity/emulator.tsv tx-parity/rust.tsv sdk/sdk.json sdk/contracts.json sdk/module-func.boc sdk/module-tol.boc sdk/wallet-func.boc sdk/wallet-tol.boc sdk/agent.boc; do
+            cmp "$X/$name" "$A/$name"
+          done
+          for name in mldsa87-scenarios.tsv mldsa87-cpp.tsv mldsa87-rust.tsv mldsa87-expected.tsv; do
             cmp "$X/$name" "$A/$name"
           done
           python - <<'PY'
