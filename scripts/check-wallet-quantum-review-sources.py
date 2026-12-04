@@ -27,7 +27,7 @@ COMPATIBLE_SOURCE_UPDATES = {
         },
         {
             "bytes": 18612,
-            "sha256": "f55b8e90f8a581d97c396a4df1292732f00d22f0ee5c9652ebdd13733cab76eb",
+            "sha256": "88eed664e79155562beb72e18f5f6d2a7d82e8d429b8a41d1b60208837bd5fd8",
         },
     ),
     "repository/crypto/vm/pqops.cpp": (
@@ -47,7 +47,7 @@ COMPATIBLE_SOURCE_UPDATES = {
         },
         {
             "bytes": 3507,
-            "sha256": "15fc647b03f9191580a631551a08d1e8e9c8a6431d3d7f73dc71f15864dc631c",
+            "sha256": "8a5af69a16ac08f7515ca98956f59553cdcd9a2bd3d1726e4641b61a94ea3ff9",
         },
     ),
     "repository/test/rescue-fee-gate/suite-scenarios.tsv": (
