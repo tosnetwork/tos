@@ -23,7 +23,7 @@ path fails the run instead of being folded into an old code).
 | `ed25519/verify` | `td::Ed25519::PublicKey::verify_signature` (CHKSIGN*, classical block signatures) | verdict valid/invalid |
 | `mldsa44/verify` | `tos::pq::verify_mldsa44` | verdict |
 | `mldsa44/verify_consensus` | `verify_mldsa44` under the frozen surface context of `pq-consensus.h` (`simplex`, `validator_election`, `validator_config_vote`, `config_admin`) | verdict |
-| `mldsa44/derive_key_id` | `tos::pq::derive_key_id` | bytes, or rejected `refused` |
+| `mldsa44/derive_key_id` | `tos::pq::derive_key_id` for both consensus suites | bytes, or rejected `refused` |
 | `falcon512/verify_padded` | `tos::pq::verify_falcon512_padded` | verdict |
 | `slhdsa128s/verify` | `tos::pq::verify_slhdsa128s` | verdict |
 | `lms_fee/verify`, `lms_fee/worst_compressions` | `tos::pq::verify_lms_fee`, `lms_fee_worst_compressions` | verdict; integer or rejected `unsupported` |
@@ -63,7 +63,7 @@ path fails the run instead of being folded into an old code).
 | `poseidon2-kat` | 22 | `crypto/vm/poseidon2-kat.h` perm8 vectors, manifest digest of `crypto/poseidon2/PROVENANCE.md` | equal to the pinned upstream outputs |
 | `mldsa44-openssl` | 3 | `test/pq-mldsa44/fixtures.json` | all verify |
 | `falcon512-vectors` | 28 | `test/pq-falcon512/vectors.json` | equal to the stated verdict |
-| `crypto-negatives` | 112 | authored in `migrate/crypto_authored.py` | 96 with an authored expectation, 16 filled only |
+| `crypto-negatives` | 116 | authored in `migrate/crypto_authored.py` | 100 with an authored expectation, 16 filled only |
 
 The Rust tree's validator-session vector files are byte-identical to the C++ ones above, so they are
 covered by the two `validator-session-*` families rather than duplicated.

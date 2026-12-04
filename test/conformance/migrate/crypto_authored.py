@@ -308,6 +308,29 @@ def negatives(src: Path) -> list[Case]:
             )
         )
 
+    # Consensus key IDs bind the suite and the exact public-key length.
+    key87 = b"\x01" * 2592
+    key87_input = {"public_key": hexb(key87.hex())}
+    out.append(
+        (
+            "mldsa87/key-id",
+            ctx("mldsa44", "derive_key_id", {"algorithm_id": 5, **key87_input}),
+            out_bytes(bytes.fromhex(derive_key_id(5, key87))),
+        )
+    )
+    for name, algorithm, edits in [
+        ("key-id-as-mldsa44", 1, None),
+        ("key-id-short-key", 5, [resize("public_key", 2591)]),
+        ("key-id-long-key", 5, [resize("public_key", 2593)]),
+    ]:
+        out.append(
+            (
+                f"mldsa87/{name}",
+                ctx("mldsa44", "derive_key_id", {"algorithm_id": algorithm, **key87_input}, edits),
+                rejected("refused"),
+            )
+        )
+
     # Falcon-512 (padded), around the "auth" vector.
     falcon = next(
         v
