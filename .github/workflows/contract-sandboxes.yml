@@ -459,6 +459,13 @@ jobs:
         # hash assertions and nothing else.
         run: cargo test --manifest-path tosctl/src/Cargo.toml -p contracts --locked --no-fail-fast
 
+      - name: Quantum self-pay CLI and funded first payment
+        run: |
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p commands \
+            --features pq-wallet --lib wallet_version_choice_tests
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
+            --features native-wallet-vault --test wallet_self_pay_v1_sandbox
+
       # Every VM crate test, not a filtered subset: its get-method tests run against the
       # Elector fixtures the contracts suite above checks against the zerostate.
       - name: VM crate suites
