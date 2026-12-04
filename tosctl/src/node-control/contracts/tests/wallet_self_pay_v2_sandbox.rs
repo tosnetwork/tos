@@ -279,21 +279,22 @@ fn self_pay_v2_rescue_can_retire_primary_and_still_pay() {
     let lock_admitted = |credit| {
         let mut sandbox = chain(17, credit);
         wallet.prefund(&mut sandbox);
-        sandbox.send_message(lock.clone()).is_ok()
+        sandbox.send_message(lock.clone())
     };
     let payment_admitted = |credit| {
         let mut sandbox = chain(17, 32_000);
         wallet.prefund(&mut sandbox);
         sandbox.send_message(lock.clone()).unwrap().expect_success();
         sandbox.set_config(chain(17, credit).config_params().clone()).unwrap();
-        sandbox.send_message(payment.clone()).is_ok()
+        sandbox.send_message(payment.clone())
     };
     for (name, attempt, expected) in [
-        ("rescue lock", &lock_admitted as &dyn Fn(u64) -> bool, 20_864),
+        ("rescue lock", &lock_admitted as &dyn Fn(u64) -> _, 20_864),
         ("rescue payment after lock", &payment_admitted, 20_594),
     ] {
-        assert!(!attempt(expected - 1), "{name} unexpectedly fit below {expected}");
-        assert!(attempt(expected), "{name} did not fit at {expected}");
+        let below = attempt(expected - 1).err().expect("unexpected acceptance below the boundary");
+        assert!(below.to_string().contains("exit code: -14"), "{name}: {below}");
+        attempt(expected).unwrap().expect_success();
         eprintln!("ML-DSA-87 wallet {name} minimum pre-ACCEPT credit: {expected}");
     }
 }

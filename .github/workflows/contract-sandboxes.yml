@@ -73,6 +73,10 @@ on:
       - "crypto/vm/**"
       - "crypto/block/**"
       - "crypto/pq/**"
+      - "test/rescue-fee-gate/tools/**"
+      - "third-party/lms-reference/**"
+      - "third-party/mldsa-native/**"
+      - "third-party/slhdsa-c/**"
       - "test/regression-tests.ans"
       - "scripts/check-regression-db.sh"
       # The removed stablecoin escrow guard.
@@ -149,6 +153,10 @@ on:
       - "crypto/vm/**"
       - "crypto/block/**"
       - "crypto/pq/**"
+      - "test/rescue-fee-gate/tools/**"
+      - "third-party/lms-reference/**"
+      - "third-party/mldsa-native/**"
+      - "third-party/slhdsa-c/**"
       - "test/regression-tests.ans"
       - "scripts/check-regression-db.sh"
       # The removed stablecoin escrow guard.
