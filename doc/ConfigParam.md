@@ -36,8 +36,9 @@ acknowledgement described under ConfigParam 50.
 
 A config-contract vote installs a retirement request with a strictly
 increasing sequence and a freeze mask covering a proper subset of the
-currently admitted suites. A zero mask cancels the freeze. A vote cannot set
-the acknowledgement bit.
+currently admitted suites. A suite must already be admitted in the preceding
+committed configuration before it can be frozen. A zero mask cancels the
+freeze. A vote cannot set the acknowledgement bit.
 
 The Elector refuses fresh registrations using a frozen suite. It
 acknowledges the request from its own masterchain address only after its

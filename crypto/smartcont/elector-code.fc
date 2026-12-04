@@ -812,8 +812,8 @@ int proceed_register_vote(election_id, chash, idx, weight) impure inline_ref {
     var (idx, elect_id, chash) = (in_msg~load_uint(16), in_msg~load_uint(32), in_msg~load_uint(256));
     var signature = in_msg~load_ref();
     in_msg.end_parse();
-    ;; the verification is paid for before it is performed: anyone may send this message,
-    ;; and the elector's gas does not depend on the value it carries
+    ;; Require the minimum attached value before signature verification.
+    ;; Special-account execution does not debit that value as a verification fee.
     throw_unless(47, msg_value >= pq::verification_value(-1, pq::algorithm::mldsa44));
     var (vset, total_weight, list) = get_current_vset();
     var (vdescr, found) = list.udict_get?(16, idx);
@@ -1185,6 +1185,14 @@ int announce_new_elections(ds, elect, credits) {
   if ((retiring == 0) | acknowledged) {
     return ();
   }
+  cell current_elector = config_param(1);
+  var (my_wc, my_addr) = my_address().parse_std_addr();
+  if ((my_wc + 1) | cell_null?(current_elector)) {
+    return ();
+  }
+  if (my_addr != current_elector.begin_parse().preload_uint(256)) {
+    return ();
+  }
   ifnot (cell_null?(elect)) {
     (_, _, _, _, cell members, _, _) = elect.unpack_elect();
     int index = -1;
@@ -1206,7 +1214,7 @@ int announce_new_elections(ds, elect, credits) {
   var msg = begin_cell()
     .store_uint(0xc4ff, 17)
     .store_uint(config.begin_parse().preload_uint(256), 256)
-    .store_tomis(1 << 30)
+    .store_tomis(0)
     .store_uint(0, 1 + 4 + 4 + 64 + 32 + 1 + 1)
     .store_uint(pq::retirement_ack_op, 32)
     .store_uint(sequence, 64)

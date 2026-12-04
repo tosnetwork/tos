@@ -2053,6 +2053,61 @@ fn retirement_cell(sequence: u64, mask: u8, acknowledged: bool) -> chain_block::
 }
 
 #[test]
+fn a_newly_admitted_suite_cannot_be_frozen_in_the_same_block() {
+    let (mut chain, validators, _) = elect_install_and_rotate();
+    require_one_winning_round(&mut chain);
+    let committed = chain.blockchain.config_params().clone();
+    let mixed = consensus_policy_cell(3);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, mixed.clone(), 4970),
+        Governed { decided: true, installed: true }
+    );
+    // Keep proposal A in the Config account, but give proposal B the same
+    // committed VM configuration as A, as transactions in one block receive.
+    chain.blockchain.set_config(committed).expect("same block configuration");
+    let freeze = retirement_cell(1, 2, false);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 50, freeze.clone(), 4980),
+        Governed { decided: true, installed: false },
+        "retirement froze a suite admitted only by another transaction in the same block"
+    );
+    assert_eq!(raw_parameter(&chain, 49), Some(mixed));
+    assert_eq!(
+        govern_install(&mut chain, &validators, 50, freeze, 4990),
+        Governed { decided: true, installed: true },
+        "the freeze should work after the admission is committed"
+    );
+}
+
+#[test]
+fn a_replaced_elector_does_not_send_retirement_acknowledgements() {
+    use chain_block::IBitstring;
+
+    let (mut chain, validators, _) = elect_install_and_rotate();
+    require_one_winning_round(&mut chain);
+    assert!(govern_install(&mut chain, &validators, 49, consensus_policy_cell(3), 4970).installed);
+    let freeze = retirement_cell(1, 2, false);
+    assert!(govern_install(&mut chain, &validators, 50, freeze.clone(), 4980).installed);
+    let mut replacement = chain_block::BuilderData::new();
+    replacement.append_raw(&[0x71; 32], 256).expect("replacement Elector address");
+    set_contract_parameter(&mut chain, 1, replacement.into_cell().expect("Elector parameter"));
+
+    let before = balance_of(&chain, &chain.elector);
+    chain
+        .blockchain
+        .tick_tock(&chain.elector, TransactionTickTock::Tick)
+        .expect("tick from the replaced Elector")
+        .expect_success()
+        .expect_out_msgs(0);
+    assert_eq!(raw_parameter(&chain, 50), Some(freeze));
+    assert_eq!(
+        balance_of(&chain, &chain.elector),
+        before,
+        "a replaced Elector paid for an acknowledgement"
+    );
+}
+
+#[test]
 fn consensus_suite_votes_and_elector_retirement_acknowledgement() {
     let (mut chain, validators, pending_election) = elect_install_and_rotate();
     require_one_winning_round(&mut chain);

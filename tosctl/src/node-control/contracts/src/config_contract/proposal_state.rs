@@ -23,13 +23,14 @@ use anyhow::Context;
 use chain_block::{Cell, HashmapE, HashmapType, SliceData, read_single_root_boc};
 
 /// Representation hashes of the configuration-contract code whose storage layout
-/// this module decodes (`config-code.fc`, as the zerostate deploys it). Pinned by a
-/// test against a generated zerostate. Only the code the current zerostate deploys
-/// is listed: every network is launched from it, and a change to the code is a
-/// change to this list.
-pub const SUPPORTED_CONFIG_CODE_HASHES: [[u8; 32]; 1] = [CONFIG_CODE_HASH];
+/// this module decodes. The current code is pinned against a generated zerostate.
+/// Earlier networks can retain the previous Config code, which uses the same layout.
+pub const SUPPORTED_CONFIG_CODE_HASHES: [[u8; 32]; 2] =
+    [CONFIG_CODE_HASH, PREVIOUS_CONFIG_CODE_HASH];
 
 const CONFIG_CODE_HASH: [u8; 32] =
+    hex_literal("e68740a271b562ad0ef996e67aa9a54986fd97429493f231d9fa76673344a6ad");
+const PREVIOUS_CONFIG_CODE_HASH: [u8; 32] =
     hex_literal("0a529a33313678a4f7751afc87591b757328c37f2ad53b97f02241915d8fb42b");
 
 /// The hash `list_proposals` starts its downward walk from, exclusive.

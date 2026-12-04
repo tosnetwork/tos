@@ -294,6 +294,11 @@ int validator_policy_update_valid?(cell cfg_dict, int param_id, cell value) {
       (int sequence, int freeze, int ack) = pq::read_retirement(value);
       int admitted = pq::read_policy(cfg_dict.idict_get_ref(32, pq::policy_parameter));
       if (freeze) {
+        ;; A suite added by another transaction in this block cannot be frozen yet.
+        int committed = pq::read_policy(config_param(pq::policy_parameter));
+        if ((freeze & committed) != freeze) {
+          return false;
+        }
         ;; Pin both addresses to the committed configuration when arming a freeze.
         if ((cfg_dict.idict_get_ref(32, 0).cell_hash() != config_param(0).cell_hash()) |
             (cfg_dict.idict_get_ref(32, 1).cell_hash() != config_param(1).cell_hash())) {
@@ -827,9 +832,8 @@ int register_voting_proposal(slice cs, int msg_value) impure inline_ref {
     cell signature = in_msg~load_ref();
     in_msg.end_parse();
 
-    ;; The one expensive step is paid for before it is taken. Anyone may send this
-    ;; message, so a verification reached before this gate is one an unauthorised sender
-    ;; could make the chain perform for free, as often as it liked.
+    ;; Require the minimum attached value before signature verification.
+    ;; Special-account execution does not debit that value as a verification fee.
     throw_unless(47, msg_value >= pq::verification_value(-1, pq::algorithm::mldsa44));
 
     (cell vset, int total_weight, cell list) = get_current_vset();
