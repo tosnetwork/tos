@@ -1,15 +1,19 @@
 """Schema controls only; live cryptographic acceptance is exercised by the capture runner."""
 
+import asyncio
 import base64
 import importlib.util
+import json
 import os
 import signal
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
-from pytosiq_core import Builder
+from pytosiq_core import Address, Builder
 from quantum_self_pay_fixture import (
     GLOBAL_ID,
     NAMESPACE,
@@ -19,6 +23,81 @@ from quantum_self_pay_fixture import (
     one_cell,
     source_commit,
 )
+
+
+class CliReceiptTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "cli_e2e", Path(__file__).with_name("quantum-self-pay-cli-e2e.py")
+        )
+        self.cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cli)
+
+    def test_historical_target_allows_verifier_metadata_and_binds_identity(self):
+        cli = self.cli
+        address = Address("0:" + "d7" * 32)
+        head = SimpleNamespace(seqno=35, root_hash=bytes([1]) * 32, file_hash=bytes([2]) * 32)
+        account = {"address": address.to_str(is_user_friendly=False), "balance": str(cli.TOS)}
+        target = {
+            "workchain": -1,
+            "shard": "8000000000000000",
+            "seqno": head.seqno,
+            "root_hash": head.root_hash.hex(),
+            "file_hash": head.file_hash.hex(),
+            "gen_utime": 1796429000,
+            "is_key_block": False,
+        }
+
+        async def verify(refuse):
+            proof = {"status": "verified", "target": dict(target), "account": account}
+            if refuse:
+                proof["target"]["root_hash"] = (bytes([3]) * 32).hex()
+            result = subprocess.CompletedProcess([], 0, json.dumps(proof), "")
+            with (
+                tempfile.TemporaryDirectory() as out,
+                patch.object(cli, "run", AsyncMock(return_value=result)),
+            ):
+                return await cli.account_at(
+                    "verifier", "anchor", "lite", Path(out), "proof", address, head
+                )
+
+        self.assertEqual(asyncio.run(verify(False)), account)
+        with self.assertRaisesRegex(AssertionError, "proof"):
+            asyncio.run(verify(True))
+
+    def test_balance_proof_waits_for_the_shard_client_to_apply_the_observed_block(self):
+        cli = self.cli
+        address = Address("0:" + "d7" * 32)
+        observed = SimpleNamespace(seqno=22, workchain=-1)
+        client = Mock()
+        client.raw_get_account_state = AsyncMock(
+            return_value=SimpleNamespace(balance=cli.TOS, block_id=observed)
+        )
+        client.get_masterchain_info_ext = AsyncMock(
+            side_effect=[
+                SimpleNamespace(last=SimpleNamespace(seqno=n, workchain=-1)) for n in (21, 23)
+            ]
+        )
+        with patch.object(cli.asyncio, "sleep", AsyncMock()):
+            result = asyncio.run(cli.wait_for_balance(client, address, cli.TOS))
+        self.assertIs(result, observed)
+        self.assertEqual(client.get_masterchain_info_ext.await_count, 2)
+
+    def test_refuses_different_input_at_the_authenticated_transaction_hash(self):
+        cli = self.cli
+        sent = Builder().store_uint(1, 8).end_cell()
+        other = Builder().store_uint(2, 8).end_cell()
+        inbound = Builder().store_bit(1).store_ref(other).end_cell()
+        transaction = Builder().store_ref(inbound).end_cell()
+        recipient = Address("0:" + "d7" * 32)
+        info = SimpleNamespace(dest=recipient, value=SimpleNamespace(tomis=cli.TOS))
+        decoded = SimpleNamespace(
+            description=SimpleNamespace(aborted=False), out_msgs=[SimpleNamespace(info=info)]
+        )
+        with patch.object(cli.Transaction, "deserialize", return_value=decoded):
+            cli.check_committed_payment(transaction, transaction.hash, other.hash, recipient)
+            with self.assertRaisesRegex(AssertionError, "different input was committed"):
+                cli.check_committed_payment(transaction, transaction.hash, sent.hash, recipient)
 
 
 class FixtureTests(unittest.TestCase):

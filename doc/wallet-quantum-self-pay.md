@@ -57,6 +57,13 @@ preparing another payment. The signed payment expires 120 seconds after the
 proven checkpoint. Keep the live proof verifier's maximum age below that
 window.
 
+The branch chain CI rehearses this flow on a fresh v16 chain. It creates a
+wallet with the CLI, funds it from the disposable Genesis wallet, and
+broadcasts the first payment with a pin derived from the chain's local
+zerostate. It restores the backup into a second vault before broadcasting the
+next payment. The retained evidence binds both exact CLI messages to the
+finalized wallet transactions and the recipients' balances.
+
 ## Identity and wire format
 
 All integers use big-endian bit encoding. Every listed cell is ordinary and

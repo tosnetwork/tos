@@ -592,21 +592,6 @@ jobs:
             --input test/wallet-quantum/fixtures/public-self-pay-accounts.json \
             --out build/quantum-self-pay-candidate-ci
 
-      - name: Retain public self-pay proofs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: quantum-self-pay-proofs-${{ github.sha }}
-          path: |
-            build/quantum-self-pay-candidate-ci/mobile-fixture/
-            build/quantum-self-pay-candidate-ci/*-result.json
-            build/quantum-self-pay-candidate-ci/*-verifier.log
-            build/quantum-self-pay-candidate-ci/proof-controls.json
-            build/quantum-self-pay-candidate-ci/readiness.json
-            build/quantum-self-pay-candidate-ci/network-exit.json
-          if-no-files-found: warn
-          retention-days: 14
-
       - name: Broadcast disposable Quantum payment and verify execution linkage
         timeout-minutes: 15
         env:
@@ -698,6 +683,37 @@ jobs:
         run: >-
           uv run python test/integration/test_pq_consensus_key_rotation.py
           --build-dir build --artifact-dir test/integration/.pq-consensus-key-rotation-ci
+
+      - name: Build the Quantum wallet CLI
+        env:
+          CARGO_BUILD_JOBS: 4
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/operator-rust-target
+        run: cargo build --manifest-path tosctl/src/Cargo.toml --locked -p tosctl --features pq-wallet
+
+      - name: Create, fund, restore and pay with the Quantum wallet CLI
+        timeout-minutes: 10
+        run: |
+          uv run python scripts/quantum-self-pay-cli-e2e.py --build-dir build \
+            --tosctl build/operator-rust-target/debug/tosctl --out build/quantum-self-pay-cli-ci
+
+      - name: Retain public self-pay proofs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: quantum-self-pay-proofs-${{ github.sha }}
+          path: |
+            build/quantum-self-pay-candidate-ci/mobile-fixture/
+            build/quantum-self-pay-candidate-ci/*-result.json
+            build/quantum-self-pay-candidate-ci/*-verifier.log
+            build/quantum-self-pay-candidate-ci/proof-controls.json
+            build/quantum-self-pay-candidate-ci/readiness.json
+            build/quantum-self-pay-candidate-ci/network-exit.json
+            build/quantum-self-pay-cli-ci/*.json
+            build/quantum-self-pay-cli-ci/*.boc
+            build/quantum-self-pay-cli-ci/*-verifier.log
+            build/quantum-self-pay-cli-ci/*-material/
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Collect disposable node failure logs
         if: failure()
