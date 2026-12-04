@@ -22,6 +22,18 @@ namespace tos::pq {
 // controls validator admission. Unknown algorithm ids fail closed.
 enum class PQAlgorithmId : std::uint16_t { unknown = 0, mldsa44 = 1, mldsa87 = 5 };
 
+// ConfigParam 49 and 50 bit positions are independent of the wire algorithm IDs.
+constexpr unsigned consensus_suite_bit(PQAlgorithmId algorithm) noexcept {
+  switch (algorithm) {
+    case PQAlgorithmId::mldsa44:
+      return 1u;
+    case PQAlgorithmId::mldsa87:
+      return 2u;
+    default:
+      return 0u;
+  }
+}
+
 // Fixed suite lengths (from the vendored backend), promoted into the consensus layer.
 struct PQSuite {
   PQAlgorithmId algorithm_id;

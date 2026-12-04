@@ -742,6 +742,7 @@ td::Result<std::shared_ptr<TotalValidatorSet>> Config::unpack_validator_set(Ref<
     tos::ValidatorId validator_id;
     tos::ConsensusKeyId key_id;
     td::uint16 algorithm_id = 0;
+    unsigned suite_bit = 0;
     std::string pq_public_key;
 
     if (is_pq) {
@@ -761,8 +762,10 @@ td::Result<std::shared_ptr<TotalValidatorSet>> Config::unpack_validator_set(Ref<
       algorithm_id = static_cast<td::uint16>(pq.algorithm_id);
       // Derivation fails closed on an unadmitted algorithm or a wrong-length key, so
       // this one call rejects both of those as well.
-      auto derived = tos::pq::derive_key_id(static_cast<tos::pq::PQAlgorithmId>(algorithm_id), pq_public_key);
-      if (!derived) {
+      const auto algorithm = static_cast<tos::pq::PQAlgorithmId>(algorithm_id);
+      suite_bit = tos::pq::consensus_suite_bit(algorithm);
+      auto derived = tos::pq::derive_key_id(algorithm, pq_public_key);
+      if (suite_bit == 0 || !derived) {
         error = td::Status::Error(PSLICE() << "validator #" << i
                                            << " has an unknown consensus algorithm or a key of the wrong length");
         return false;
@@ -861,9 +864,11 @@ td::Result<std::shared_ptr<TotalValidatorSet>> Config::unpack_validator_set(Ref<
       return false;
     }
     if (is_pq) {
+      ptr->pq_suite_mask_ |= suite_bit;
       ptr->list.emplace_back(validator_id, algorithm_id, key_id, std::move(pq_public_key), weight, weight_offset,
                              adnl_addr);
     } else {
+      ptr->has_classical_validators_ = true;
       ptr->list.emplace_back(pubkey, weight, weight_offset, adnl_addr);
       ptr->list.back().validator_id = validator_id;
       ptr->list.back().key_id = key_id;

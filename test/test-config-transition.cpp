@@ -21,7 +21,9 @@
 // pin the external-message size default that applies whenever ConfigParam 43
 // is absent from the configuration.
 
+#include <cstdlib>
 #include <filesystem>
+#include <optional>
 
 #include "block/auth-policy.h"
 #include "block/block-auto.h"
@@ -30,6 +32,7 @@
 #include "block/mc-config.h"
 #include "crypto/pq/pq-bytes.h"
 #include "crypto/pq/pq-consensus.h"
+#include "td/utils/Timer.h"
 #include "td/utils/crypto.h"
 #include "td/utils/filesystem.h"
 #include "td/utils/tests.h"
@@ -271,33 +274,50 @@ td::Ref<vm::Cell> consensus_config(unsigned suites, td::uint64 sequence, unsigne
   return cfg.get_root_cell();
 }
 
-td::Ref<vm::Cell> with_consensus_set(td::Ref<vm::Cell> config, int param, tos::pq::PQAlgorithmId suite) {
-  const auto key_size =
-      suite == tos::pq::PQAlgorithmId::mldsa44 ? tos::pq::mldsa44_public_key_bytes : tos::pq::mldsa87_public_key_bytes;
-  const std::string key(key_size, 'v');
-  const auto id = tos::pq::derive_key_id(suite, key);
-  CHECK(id);
-  td::Bits256 identity = td::Bits256::zero();
-  identity.data()[0] = 0x27;
-  auto encoded_key = tos::pq::pack_pq_bytes(td::Slice(key), key_size).move_as_ok();
-  vm::CellBuilder member;
-  CHECK(member.store_long_bool(0xb3, 8) && member.store_bits_bool(identity.cbits(), 256) &&
-        member.store_long_bool(static_cast<td::uint16>(suite), 16) &&
-        member.store_bytes_bool(reinterpret_cast<const char*>(id->data()), id->size()) &&
-        member.store_ref_bool(encoded_key) && member.store_long_bool(1, 64) &&
-        member.store_bits_bool(test_elector_address().cbits(), 256));
+using ConsensusSuite = tos::pq::PQAlgorithmId;
+
+td::Ref<vm::Cell> with_consensus_set(td::Ref<vm::Cell> config, int param,
+                                     const std::vector<std::optional<ConsensusSuite>>& suites) {
   vm::Dictionary members{16};
-  td::BitArray<16> index;
-  index.store_ulong(0);
-  CHECK(members.set_builder(index, member));
+  for (unsigned i = 0; i < suites.size(); ++i) {
+    const td::BitArray<16> index{i};
+    td::Bits256 identity = td::Bits256::zero();
+    identity.bits().copy_from(index.cbits(), 16);
+    identity.data()[2] = 0x27;
+    vm::CellBuilder member;
+    if (const auto suite = suites[i]) {
+      const auto key_size =
+          *suite == ConsensusSuite::mldsa44 ? tos::pq::mldsa44_public_key_bytes : tos::pq::mldsa87_public_key_bytes;
+      std::string key(key_size, 'v');
+      key[0] = static_cast<char>(i >> 8);
+      key[1] = static_cast<char>(i);
+      const auto id = tos::pq::derive_key_id(*suite, key);
+      CHECK(id);
+      auto encoded_key = tos::pq::pack_pq_bytes(td::Slice(key), key_size).move_as_ok();
+      CHECK(member.store_long_bool(0xb3, 8) && member.store_bits_bool(identity.cbits(), 256) &&
+            member.store_long_bool(static_cast<td::uint16>(*suite), 16) &&
+            member.store_bytes_bool(reinterpret_cast<const char*>(id->data()), id->size()) &&
+            member.store_ref_bool(encoded_key) && member.store_long_bool(1, 64) &&
+            member.store_bits_bool(identity.cbits(), 256));
+    } else {
+      CHECK(member.store_long_bool(0x53, 8) && member.store_long_bool(0x8e81278a, 32) &&
+            member.store_bits_bool(identity.cbits(), 256) && member.store_long_bool(1, 64));
+    }
+    CHECK(members.set_builder(index, member));
+  }
 
   vm::CellBuilder set;
-  CHECK(set.store_long_bool(0x12, 8) && set.store_long_bool(1, 32) && set.store_long_bool(2, 32) &&
-        set.store_long_bool(1, 16) && set.store_long_bool(1, 16) && set.store_long_bool(1, 64) &&
+  const auto count = suites.size();
+  CHECK(set.store_long_bool(0x12, 8) && set.store_long_bool(1, 32) && set.store_long_bool(2 + param, 32) &&
+        set.store_long_bool(count, 16) && set.store_long_bool(count, 16) && set.store_long_bool(count, 64) &&
         set.store_maybe_ref(members.get_root_cell()));
   vm::Dictionary cfg{std::move(config), 32};
   CHECK(cfg.set_ref(td::BitArray<32>{param}, set.finalize()));
   return cfg.get_root_cell();
+}
+
+td::Ref<vm::Cell> with_consensus_set(td::Ref<vm::Cell> config, int param, ConsensusSuite suite) {
+  return with_consensus_set(std::move(config), param, std::vector<std::optional<ConsensusSuite>>{suite});
 }
 
 vm::AugmentedDictionary elector_accounts(unsigned algorithm) {
@@ -414,6 +434,47 @@ TEST(ConfigTransition, pq_policy_cannot_retire_current_or_next_suite) {
   }
   auto historical = with_consensus_set(retired, 32, tos::pq::PQAlgorithmId::mldsa44);
   expect_ok(block::valid_config_transition(acknowledged, historical, &accounts));
+}
+
+TEST(ConfigTransition, pq_cached_mixed_set_rechecks_new_policy) {
+  const std::vector<std::optional<ConsensusSuite>> suites{ConsensusSuite::mldsa44, ConsensusSuite::mldsa87};
+  auto mixed = with_consensus_set(consensus_config(3, 1, 2, true), 34, suites);
+  auto proposed = with_consensus_set(consensus_config(1, 1, 2, true), 34, suites);
+  expect_ok(block::valid_config_transition(mixed, mixed));
+  auto accounts = elector_accounts(1);
+  auto status = block::valid_config_transition(mixed, proposed, &accounts);
+  ASSERT_TRUE(status.is_error() && status.message() == "ConfigParam 34 has a disallowed consensus signature suite");
+}
+
+TEST(ConfigTransition, pq_cached_classical_set_requires_implicit_policy) {
+  const std::vector<std::optional<ConsensusSuite>> classical{std::nullopt};
+  auto legacy = with_consensus_set(consensus_config(0, 0, 0, false), 34, classical);
+  auto proposed = with_consensus_set(consensus_config(1, 0, 0, false), 34, classical);
+  expect_ok(block::valid_config_transition(legacy, legacy));
+  auto status = block::valid_config_transition(legacy, proposed);
+  ASSERT_TRUE(status.is_error() &&
+              status.message() == "consensus signature policy requires post-quantum validator descriptors");
+}
+
+// Four distinct cached validator roots isolate the recurring transition cost.
+TEST(ConfigTransition, PqUnchangedSetsBench) {
+  if (!std::getenv("TOS_PQ_TRANSITION_BENCH")) {
+    return;
+  }
+  constexpr unsigned repeats = 200'000;
+  for (unsigned count : {21u, 400u}) {
+    const std::vector<std::optional<ConsensusSuite>> suites(count, ConsensusSuite::mldsa87);
+    auto cfg = consensus_config(3, 0, 0, false);
+    for (int param : {34, 35, 36, 37}) {
+      cfg = with_consensus_set(std::move(cfg), param, suites);
+    }
+    expect_ok(block::valid_config_transition(cfg, cfg));
+    td::Timer timer;
+    for (unsigned i = 0; i < repeats; ++i) {
+      CHECK(block::valid_config_transition(cfg, cfg).is_ok());
+    }
+    LOG(ERROR) << "PQ transition, " << count << " validators per set: " << timer.elapsed() * 1e9 / repeats << " ns";
+  }
 }
 
 TEST(AuthPolicy, mandatory_version_and_membership) {

@@ -1956,18 +1956,11 @@ static td::Status validate_pq_consensus_policy(vm::Dictionary& dict) {
       continue;
     }
     TRY_RESULT(set, Config::unpack_validator_set(std::move(root), true));
-    for (const auto& validator : set->list) {
-      if (!validator.is_pq()) {
-        if (explicit_policy) {
-          return td::Status::Error("consensus signature policy requires post-quantum validator descriptors");
-        }
-        continue;
-      }
-      const auto algorithm = static_cast<tos::pq::PQAlgorithmId>(validator.algorithm_id);
-      const unsigned bit = algorithm == tos::pq::PQAlgorithmId::mldsa44 ? 1 : 2;
-      if ((suites & bit) == 0) {
-        return td::Status::Error(PSLICE() << "ConfigParam " << param << " has a disallowed consensus signature suite");
-      }
+    if (explicit_policy && set->has_classical_validators()) {
+      return td::Status::Error("consensus signature policy requires post-quantum validator descriptors");
+    }
+    if (set->pq_suite_mask() & ~suites) {
+      return td::Status::Error(PSLICE() << "ConfigParam " << param << " has a disallowed consensus signature suite");
     }
   }
   return td::Status::OK();
@@ -2036,12 +2029,8 @@ td::Status check_retiring_elector_candidates(vm::Dictionary& dict, vm::Augmented
     if (!skip_amount(cs) || !cs.advance(32 + 32 + 256 + 256) || cs.size_ext() != 0x10010) {
       return false;
     }
-    const auto algorithm = static_cast<tos::pq::PQAlgorithmId>(cs.fetch_ulong(16));
-    if (algorithm != tos::pq::PQAlgorithmId::mldsa44 && algorithm != tos::pq::PQAlgorithmId::mldsa87) {
-      return false;
-    }
-    const unsigned bit = algorithm == tos::pq::PQAlgorithmId::mldsa44 ? 1 : 2;
-    return (bit & retiring) == 0;
+    const unsigned bit = tos::pq::consensus_suite_bit(static_cast<tos::pq::PQAlgorithmId>(cs.fetch_ulong(16)));
+    return bit != 0 && (bit & retiring) == 0;
   });
   if (!admitted) {
     return td::Status::Error("Elector still has a candidate using a retiring suite or an invalid candidate");
