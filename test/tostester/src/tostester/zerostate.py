@@ -90,7 +90,7 @@ class NetworkConfig:
     split_merge_timings: tuple[int, int, int, int] = (20, 20, 10, 1000)
     persistent_state_split_depth: int = 0
     global_version: int = 16
-    # Optional ConfigParam 49 for disposable version-16 consensus rehearsals.
+    # Optional ConfigParam 49 for disposable version-17 consensus rehearsals.
     pq_consensus_suites: int | None = None
     # Mandatory public namespace for every version-16 Genesis. No implicit tag;
     # the test harness also accepts an explicitly supplied environment value.
@@ -464,10 +464,10 @@ blackhole_addr 0 1 config.burning!
 
 // ConfigParam 19 (global_id) is mandatory and critical, as in gen-zerostate.fif:
 // every wallet contract fails closed without it.
-( 0 1 9 10 12 14 15 16 17 18 19 20 21 22 23 24 25 28 34 {auth_policy_membership} ) config.mandatory_params!
+( 0 1 {version_voting_membership}9 10 12 14 15 16 17 18 19 20 21 22 23 24 25 28 34 {auth_policy_membership} ) config.mandatory_params!
 // ConfigParam 84 (recognized settlement assets) is critical and absent at
 // genesis, as in gen-zerostate.fif.
-( -999 -1000 -1001 0 1 3 4 5 9 10 12 14 15 16 17 19 32 34 36 {auth_policy_membership} 84 ) config.critical_params!
+( -999 -1000 -1001 0 1 3 4 5 {version_voting_membership}9 10 12 14 15 16 17 19 32 34 36 {auth_policy_membership} 84 ) config.critical_params!
 {auth_policy_param}{pq_consensus_policy_param}
 
 // [ min_tot_rounds max_tot_rounds min_wins max_losses min_store_sec max_store_sec bit_pps cell_pps ]
@@ -749,8 +749,8 @@ def create_zerostate(
     suites = config.pq_consensus_suites
     pq_consensus_policy_param = ""
     if suites is not None:
-        if config.global_version < 16:
-            raise ValueError("Genesis consensus suite policy requires global version 16")
+        if config.global_version < 17:
+            raise ValueError("Genesis consensus suite policy requires global version 17")
         if type(suites) is not int or suites not in (1, 2, 3):
             raise ValueError("Genesis consensus suite mask must be 1, 2 or 3")
         if validator_keys:
@@ -1053,6 +1053,7 @@ def create_zerostate(
             auth_policy_param=auth_policy_param,
             pq_consensus_policy_param=pq_consensus_policy_param,
             auth_policy_membership=auth_policy_membership,
+            version_voting_membership="8 " if config.enable_config_voting else "",
             block_limits=_block_limits_fift(config),
             validators="\n".join(keys),
             mc_validators=len(keys),

@@ -16,7 +16,7 @@ inline constexpr long long pq_falcon512_byte_gas = 1;
 // Generic instruction: message context signature public_key suite -> bool.
 // Suite 1 = ML-DSA-44 and suite 2 = Falcon-512 padded behave as F93100/F93101 (suite 2 shares
 // F93101's version gate); suite 3 is the SLH-DSA rescue root; suite 4 is the rescue fee gate's
-// one-level HSS/LMS verifier; suite 5 is Pure ML-DSA-87. Enabled at the genesis version.
+// one-level HSS/LMS verifier; suite 5 is Pure ML-DSA-87 from version 17.
 inline constexpr unsigned pq_suite_opcode = 0xf93102;
 // Fee admission: hash:uint256 leaf:uint20 signature key -> bool. Enabled at the genesis version.
 // Same H20/W4 compute tariff; implicit 32-byte message and empty context.

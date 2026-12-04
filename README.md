@@ -10,7 +10,7 @@
 
 TOS is an open-source Layer-1 blockchain with a masterchain, shardchains and
 native TVM smart-contract execution. Its canonical genesis uses **ML-DSA-44
-validator signatures**. Global version 16 supports **ML-DSA-87** verification in
+validator signatures**. Global version 17 enables **ML-DSA-87** verification in
 the TVM and lets governance admit it for validator consensus. The TVM also
 supports Falcon-512, SLH-DSA-SHA2-128s and an LMS fee profile. The PQ wallets
 use dedicated authorization, recovery and fee profiles. The shielded pool
@@ -30,7 +30,7 @@ quantum resistant.
 | --- | --- | --- |
 | Validator consensus | ML-DSA-44 (ID 1) by default. ML-DSA-87 (ID 5) when admitted by chain governance | Authenticity of PQ validator consensus signatures |
 | Validator stake | Authorization with an admitted consensus suite, bound to the staking account, election and ADNL | A stake registers only for the account that sends it and the key that signed it |
-| Contract verification | Native `PQCHECKSIG_SUITE` for suites 1–5 from version 16, plus dedicated `PQCHECKSIG_MLDSA44`, `PQCHECKSIG_FALCON512_PADDED` and `LMSCHECKFEEHASH` | Explicit PQ authorization in contracts that use it |
+| Contract verification | Native `PQCHECKSIG_SUITE` for suites 1–4 from version 16 and suite 5 from version 17, plus dedicated `PQCHECKSIG_MLDSA44`, `PQCHECKSIG_FALCON512_PADDED` and `LMSCHECKFEEHASH` | Explicit PQ authorization in contracts that use it |
 | Quantum wallet | ML-DSA-44 primary key, SLH-DSA-SHA2-128s protection and recovery key | Asset authority and recovery of a PQ-only wallet |
 | Wallet fees | LMS fee profile (hash-based, stateful) | Payment of the specified fee classes only; no asset authority |
 | Shielded note spending | One-time ML-DSA-44 key per note | Authorization bound to the private transaction intent |
@@ -45,8 +45,8 @@ remain visible within their respective interfaces.
 
 ## Post-quantum signature suites
 
-TVM suites 1–5 are available from global version 16, the canonical genesis
-version. The verifier enforces each suite's input bounds and gas schedule.
+The canonical genesis starts at global version 16 with TVM suites 1–4.
+Global version 17 activates suite 5. The verifier enforces each suite's input bounds and gas schedule.
 
 | Suite | Algorithm | Used by | Status |
 | --- | --- | --- | --- |
@@ -54,7 +54,7 @@ version. The verifier enforces each suite's input bounds and gas schedule.
 | 2 | Falcon-512, padded original profile | Falcon wallet authorization module | Experimental; formal FN-DSA will be a separately versioned profile |
 | 3 | SLH-DSA-SHA2-128s (FIPS 205) | Quantum wallet protection and recovery key | Implemented |
 | 4 | LMS fee profile | Quantum wallet fee authorization | Implemented; authorizes fees only |
-| 5 | ML-DSA-87 (FIPS 204) | Validator consensus keys, stake authorizations and validator votes | Available in the TVM from global version 16. Validator use requires ConfigParam 49 admission |
+| 5 | ML-DSA-87 (FIPS 204) | Validator consensus keys, stake authorizations and validator votes | Available in the TVM from global version 17. Validator use requires ConfigParam 49 admission |
 
 The wallet suites are implemented and tested in this repository. Production
 custody and default activation depend on the release gates in the
@@ -90,14 +90,13 @@ described above.
 ### Governed migration to ML-DSA-87
 
 An absent ConfigParam 49 admits ML-DSA-44 only. CP49 controls validator admission.
-Suite 5 is available to application transactions through `PQCHECKSIG_SUITE`
-at global version 16, so older version-16 binaries can produce a different VM
-result from the suite-5 release. Start a fresh chain with the new binary on
-every validator. Coordinate a common cutover and restart for an existing
-version-16 chain before it resumes transaction processing. Verify that the new
-binary can replay pre-cutover transactions, or resume from a reviewed state
-boundary. Install the matching Config and Elector contracts before the vote to
-admit both validator suites. ConfigParam 8 stays at version 16.
+Deploy the version-17 binary and matching Config and Elector contracts on the
+version-16 chain while it is still all-44. Once the validator committee runs
+the new binary, activate global version 17 through a critical ConfigParam 8
+vote. Verify the activation in a finalized masterchain block, then propose
+ConfigParam 49 to admit both validator suites.
+`PQCHECKSIG_SUITE` keeps its version-16 behavior when replaying blocks under
+the old version.
 Operators can then keep their staking accounts and rotate their consensus keys
 at election boundaries. To retire ML-DSA-44, governance first freezes new 44
 registrations through ConfigParam 50 and waits for Elector to acknowledge that

@@ -511,7 +511,7 @@ class ValidatorElectionRehearsal:
         if self.fixture_only or self.pq_election:
             if len(self.pools) != VALIDATOR_COUNT:
                 raise AssertionError("PQ staking pools were not derived before Genesis")
-            config.global_version = 16
+            config.global_version = 17 if self.consensus_algorithm == MLDSA87 else 16
             if self.consensus_algorithm == MLDSA87:
                 config.global_id = -8705
                 config.pq_consensus_suites = 2
@@ -3389,7 +3389,7 @@ class ValidatorElectionRehearsal:
         if self.client is None:
             raise AssertionError("global version read-back has no lite client")
         version = ConfigParam8.deserialize((await self.client.get_config_param(8)).begin_parse())
-        expected = 16
+        expected = 17 if self.consensus_algorithm == MLDSA87 else 16
         if version.version != expected:
             raise AssertionError(
                 f"live PQ fixture global version is {version.version}, expected {expected}"

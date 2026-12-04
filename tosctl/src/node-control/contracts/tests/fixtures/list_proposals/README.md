@@ -32,10 +32,10 @@ disposable development network; nothing in them is secret.
 
 The configuration contract's code as the generated zerostate deploys it
 (representation hash
-`e68740a271b562ad0ef996e67aa9a54986fd97429493f231d9fa76673344a6ad`; file SHA-256
-`0e03ae1f95ff47656a8c0bcfa5f5cb01f3b2efd2690496635d6e1304793d41827a`), serialized the
+`d40cbc4435095822e646b7b7acff29c389df4b8023fe82fd410ffeaf4c701c41`; file SHA-256
+`f082f4acc74be8bb6bacb55b0a237556b8fe2b67dc0f4ede50600dee4f22fa10`), serialized the
 way an account query returns it. The stored-state reader also accepts the previous
-Config code with the same storage layout. `config_list_proposals_sandbox.rs`
+Config revisions with the same storage layout. `config_list_proposals_sandbox.rs`
 checks this fixture against a generated zerostate.
 
 ## Read-path limits and measurements

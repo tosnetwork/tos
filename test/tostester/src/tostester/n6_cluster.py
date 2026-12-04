@@ -1726,8 +1726,8 @@ async def run_cluster(
     ) as network:
         network.config.shard_validators = validators
         if consensus_algorithm is not None:
-            # Both algorithm comparisons share v16, with distinct genesis domains.
-            network.config.global_version = 16
+            # Both algorithm comparisons share v17, with distinct genesis domains.
+            network.config.global_version = 17
             network.config.global_id = -87100 - consensus_algorithm
             network.config.pq_consensus_suites = CONSENSUS_SUITE_BITS[consensus_algorithm]
         if sustained is not None:

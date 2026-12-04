@@ -19,7 +19,7 @@ fn constant(file: &str, name: &str) -> u32 {
 fn frozen_profile_matches_the_shipped_unified_version() {
     let profile = std::fs::read_to_string(root().join("artifacts/shielded-pool/PROFILE.md"))
         .expect("normative profile");
-    assert_eq!(constant("common/global-version.h", "SUPPORTED_VERSION"), 16);
+    assert!(constant("common/global-version.h", "SUPPORTED_VERSION") >= 16);
     assert_eq!(constant("crypto/vm/poseidon2ops.h", "poseidon2_min_version"), 16);
     assert_eq!(constant("crypto/vm/poseidon2ops.h", "poseidon2_path7_min_version"), 16);
     assert_eq!(constant("crypto/vm/pqops.h", "pq_mldsa44_min_version"), 16);
@@ -33,5 +33,8 @@ fn frozen_profile_matches_the_shipped_unified_version() {
     ] {
         assert!(profile.contains(declaration), "profile omits shipped rule: {declaration}");
     }
-    assert!(!profile.contains("SUPPORTED_VERSION=17"), "profile advertises an unshipped version");
+    assert!(
+        !profile.contains("SUPPORTED_VERSION=17"),
+        "the frozen profile must retain its measured v16 runtime"
+    );
 }

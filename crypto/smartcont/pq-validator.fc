@@ -61,7 +61,7 @@ int pq::validator_key_id(int algorithm_id, cell stored) {
 
 const int pq::policy_parameter = 49;
 const int pq::policy_default = 1;
-const int pq::policy_min_version = 16;
+const int pq::policy_min_version = 17;
 
 int pq::read_policy(cell policy) {
   if (cell_null?(policy)) {
@@ -195,10 +195,8 @@ cell pq::stake_preimage(int stake_at, int max_factor, int src_addr, int adnl_add
   .end_cell();
 }
 
-;; What a paid ML-DSA-44 verification costs the chain: it is priced as the Ed25519 check,
-;; 4,000 gas once a transaction's free allowance is spent. A path that verifies for an
-;; unauthorised sender requires the message to bring at least this much first; the value
-;; is derived from the configured gas price rather than frozen as an amount.
+;; The attached-value minimum is derived from the configured gas price. These
+;; special accounts do not debit the attached amount for compute gas.
 const int pq::mldsa44_verify_gas = 4000;
 
 ;; Upper allowance for the suite-5 VM check and its bounded validator preimage.
@@ -207,6 +205,21 @@ const int pq::mldsa87_verify_gas = 32000;
 int pq::verification_value(int workchain, int algorithm_id) inline {
   int gas = algorithm_id == pq::algorithm::mldsa87 ? pq::mldsa87_verify_gas : pq::mldsa44_verify_gas;
   return get_compute_fee(workchain, gas);
+}
+
+;; Config and Elector check the suite-44 floor before looking up the voter.
+;; The fixed-width algorithm field lets them check the suite-87 floor before
+;; decoding and hashing the referenced public key.
+(int, int, cell, int) pq::unpack_vote_descriptor(slice cs, int msg_value) inline {
+  if (cs.preload_uint(8) == pq::descriptor_tag) {
+    int algorithm_id = cs.skip_bits(8 + 256).preload_uint(16);
+    if (algorithm_id == pq::algorithm::mldsa87) {
+      throw_unless(47, msg_value >= pq::verification_value(-1, algorithm_id));
+    }
+  }
+  (int validator_id, int algorithm_id, _, cell stored, int weight, _) = pq::parse_descriptor(cs);
+  (_, cell key_chain) = pq::validator_stored_key(algorithm_id, stored);
+  return (validator_id, algorithm_id, key_chain, weight);
 }
 
 ;; TAG u32 | global_id i32 | validator_set_id u256 | validator_id u256 | idx u16 |

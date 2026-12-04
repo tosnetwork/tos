@@ -24,13 +24,15 @@ use chain_block::{Cell, HashmapE, HashmapType, SliceData, read_single_root_boc};
 
 /// Representation hashes of the configuration-contract code whose storage layout
 /// this module decodes. The current code is pinned against a generated zerostate.
-/// Earlier networks can retain the previous Config code, which uses the same layout.
-pub const SUPPORTED_CONFIG_CODE_HASHES: [[u8; 32]; 2] =
-    [CONFIG_CODE_HASH, PREVIOUS_CONFIG_CODE_HASH];
+/// Earlier deployments can retain Config code that uses the same storage layout.
+pub const SUPPORTED_CONFIG_CODE_HASHES: [[u8; 32]; 3] =
+    [CONFIG_CODE_HASH, PREVIOUS_CONFIG_CODE_HASH, LEGACY_CONFIG_CODE_HASH];
 
 const CONFIG_CODE_HASH: [u8; 32] =
-    hex_literal("e68740a271b562ad0ef996e67aa9a54986fd97429493f231d9fa76673344a6ad");
+    hex_literal("d40cbc4435095822e646b7b7acff29c389df4b8023fe82fd410ffeaf4c701c41");
 const PREVIOUS_CONFIG_CODE_HASH: [u8; 32] =
+    hex_literal("e68740a271b562ad0ef996e67aa9a54986fd97429493f231d9fa76673344a6ad");
+const LEGACY_CONFIG_CODE_HASH: [u8; 32] =
     hex_literal("0a529a33313678a4f7751afc87591b757328c37f2ad53b97f02241915d8fb42b");
 
 /// The hash `list_proposals` starts its downward walk from, exclusive.

@@ -2034,6 +2034,57 @@ fn govern_install_with(
     Governed { decided, installed }
 }
 
+fn global_version_cell(chain: &Chain, version: u32) -> chain_block::Cell {
+    use chain_block::IBitstring;
+    let mut value = chain_block::BuilderData::new();
+    value.append_u8(0xc4).expect("global version tag");
+    value.append_u32(version).expect("global version");
+    value.append_u64(chain.blockchain.config_params().capabilities()).expect("capabilities");
+    value.into_cell().expect("global version cell")
+}
+
+fn upgrade_consensus_version(chain: &mut Chain, validators: &[PqValidator]) {
+    let version = global_version_cell(chain, 17);
+    assert_eq!(
+        govern_install(chain, validators, 8, version, 4700),
+        Governed { decided: true, installed: true }
+    );
+    assert_eq!(chain.blockchain.config_params().global_version(), 17);
+}
+
+#[test]
+fn consensus_suite_admission_needs_version_17() {
+    let (mut chain, validators, _) = elect_install_and_rotate();
+    require_one_winning_round(&mut chain);
+    assert_eq!(chain.blockchain.config_params().global_version(), 16);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, consensus_policy_cell(3), 4710),
+        Governed { decided: true, installed: false }
+    );
+    upgrade_consensus_version(&mut chain, &validators);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, consensus_policy_cell(3), 4720),
+        Governed { decided: true, installed: true }
+    );
+}
+
+#[test]
+fn consensus_suite_admission_uses_committed_version() {
+    let (mut chain, validators, _) = elect_install_and_rotate();
+    require_one_winning_round(&mut chain);
+    let committed = chain.blockchain.config_params().clone();
+    upgrade_consensus_version(&mut chain, &validators);
+    chain.blockchain.set_config(committed).expect("pre-upgrade block configuration");
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, consensus_policy_cell(3), 4710),
+        Governed { decided: true, installed: false }
+    );
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, consensus_policy_cell(3), 4720),
+        Governed { decided: true, installed: true }
+    );
+}
+
 fn consensus_policy_cell(mask: u8) -> chain_block::Cell {
     use chain_block::IBitstring;
     let mut value = chain_block::BuilderData::new();
@@ -2056,6 +2107,7 @@ fn retirement_cell(sequence: u64, mask: u8, acknowledged: bool) -> chain_block::
 fn a_newly_admitted_suite_cannot_be_frozen_in_the_same_block() {
     let (mut chain, validators, _) = elect_install_and_rotate();
     require_one_winning_round(&mut chain);
+    upgrade_consensus_version(&mut chain, &validators);
     let committed = chain.blockchain.config_params().clone();
     let mixed = consensus_policy_cell(3);
     assert_eq!(
@@ -2085,6 +2137,7 @@ fn a_replaced_elector_does_not_send_retirement_acknowledgements() {
 
     let (mut chain, validators, _) = elect_install_and_rotate();
     require_one_winning_round(&mut chain);
+    upgrade_consensus_version(&mut chain, &validators);
     assert!(govern_install(&mut chain, &validators, 49, consensus_policy_cell(3), 4970).installed);
     let freeze = retirement_cell(1, 2, false);
     assert!(govern_install(&mut chain, &validators, 50, freeze.clone(), 4980).installed);
@@ -2111,7 +2164,7 @@ fn a_replaced_elector_does_not_send_retirement_acknowledgements() {
 fn consensus_suite_votes_and_elector_retirement_acknowledgement() {
     let (mut chain, validators, pending_election) = elect_install_and_rotate();
     require_one_winning_round(&mut chain);
-    assert_eq!(chain.blockchain.config_params().global_version(), 16);
+    upgrade_consensus_version(&mut chain, &validators);
 
     for (query, mask) in [(4900, 0), (4910, 5)] {
         assert_eq!(
@@ -2223,7 +2276,7 @@ fn consensus_suite_governance_rotates_the_same_seats_and_retires_44() {
 
     let (mut chain, old, _, seats) = elect_install_and_rotate_with_seats(70_000 * TOS);
     require_one_winning_round(&mut chain);
-    assert_eq!(chain.blockchain.config_params().global_version(), 16);
+    upgrade_consensus_version(&mut chain, &old);
     let genesis_version = raw_parameter(&chain, 8).expect("version with consensus suite policy");
     assert_eq!(
         govern_install(&mut chain, &old, 49, consensus_policy_cell(3), 4810),
@@ -2516,6 +2569,40 @@ fn a_vote_costs_what_the_verification_it_asks_for_costs() {
     assert_eq!(proposal_voters(&chain, &proposal), vec![idx], "a funded vote was not registered");
 }
 
+fn assert_suite87_vote_checks_value_before_key_id(complaint: bool) {
+    let mut chain = launch();
+    let validator = PqValidator::new(0).mldsa87_successor([0x39; 32]);
+    let set = validator_set_cell(&chain, &[validator], Flaw::MismatchedKeyId);
+    // Supply a deliberately invalid key ID directly in the sandbox's CP34.
+    // The key-ID error proves the funded path actually reached key decoding and hashing.
+    set_contract_parameter(&mut chain, 34, set);
+    let relay = chain.blockchain.treasury("suite87-funding", 100 * TOS).expect("an account");
+    let mut send = |value, query| {
+        let (destination, body) = if complaint {
+            (&chain.elector, complaint_vote_body(query, &[0], 0, 1, &[0; 32]))
+        } else {
+            (&chain.config_contract, vote_body(query, &[0], 0, &[0; 32]))
+        };
+        chain
+            .blockchain
+            .send_message(relay.build_message(destination, value, true, Some(body)))
+            .expect("the vote is delivered")
+    };
+    // 0.005 TOS clears the suite-44 floor in this genesis, but not the suite-87 floor.
+    send(TOS / 200, 1).expect_aborted().expect_exit_code(ERROR_VOTE_UNDERFUNDED);
+    send(VOTE_VALUE, 2).expect_aborted().expect_exit_code(64);
+}
+
+#[test]
+fn an_underfunded_suite87_config_vote_is_refused_before_key_id_check() {
+    assert_suite87_vote_checks_value_before_key_id(false);
+}
+
+#[test]
+fn an_underfunded_suite87_complaint_vote_is_refused_before_key_id_check() {
+    assert_suite87_vote_checks_value_before_key_id(true);
+}
+
 /// A set that breaks any rule the node applies is refused before it can become
 /// ConfigParam 36.
 ///
@@ -2721,6 +2808,7 @@ enum Flaw {
     WeightSumDisagrees,
     /// The header states a count the list does not hold.
     CountDisagrees,
+    MismatchedKeyId,
 }
 
 /// A validator set carrying the given validators, with one stated flaw.
@@ -2758,10 +2846,13 @@ fn validator_set_cell(chain: &Chain, validators: &[PqValidator], flaw: Flaw) -> 
         let mut descr = chain_block::BuilderData::new();
         descr.append_u8(0xb3).expect("tag");
         descr.append_raw(&identity, 256).expect("validator identity");
-        descr.append_u16(1).expect("algorithm");
-        descr
-            .append_raw(chain_block::derive_consensus_key_id(1, key).as_slice(), 256)
-            .expect("key identity");
+        let algorithm = validator.algorithm_id();
+        descr.append_u16(algorithm).expect("algorithm");
+        let mut key_id = *chain_block::derive_consensus_key_id(algorithm, key).as_array();
+        if flaw == Flaw::MismatchedKeyId {
+            key_id[0] ^= 1;
+        }
+        descr.append_raw(&key_id, 256).expect("key identity");
         descr.checked_append_reference(stored_bytes(key)).expect("the key");
         descr.append_u64(weight).expect("weight");
         let adnl = if flaw == Flaw::DuplicateAdnl && index == 1 {

@@ -276,6 +276,9 @@ pub(super) fn execute_pq_suite(engine: &mut Engine) -> Status {
             }
         }
         SUITE_MLDSA87 => {
+            if engine.block_version() < chain_block::MLDSA87_MIN_VERSION {
+                fail!(ExceptionCode::RangeCheckError, "unknown PQ suite");
+            }
             engine.try_use_gas(MLDSA87_BASE_GAS)?;
             let key = read_bytes(engine, key, MLDSA87_PUBLIC_KEY_BYTES)?;
             let signature = read_bytes(engine, signature, MLDSA87_SIGNATURE_BYTES)?;

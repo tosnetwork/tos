@@ -28,7 +28,7 @@ defaults:
 jobs:
   four-validator-handover:
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
+    timeout-minutes: 150
     container:
       image: ghcr.io/${{ github.repository }}-builder:ubuntu-24.04
       credentials:
@@ -74,7 +74,7 @@ jobs:
           cmake -S legacy-src -B legacy-build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
             -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
           cmake --build legacy-build --parallel 4 --target validator-engine tos-proof-verify
-      - name: Rotate each seat on a four-validator loopback chain
+      - name: Activate v17 and rotate each seat on a four-validator loopback chain
         timeout-minutes: 36
         env:
           PYTHONPATH: .

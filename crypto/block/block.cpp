@@ -1931,16 +1931,20 @@ bool check_one_config_param(Ref<vm::CellSlice> cs_ref, td::ConstBitPtr key, td::
 
 const int mandatory_config_params[] = {18, 20, 21, 22, 23, 24, 25, 28, 34};
 
+static bool pq_consensus_policy_version_active(vm::Dictionary& dict) {
+  block::gen::GlobalVersion::Record version;
+  auto cell = dict.lookup_ref(td::BitArray<32>{8});
+  return cell.not_null() && tlb::unpack_cell(std::move(cell), version) && version.version >= tos::MLDSA87_MIN_VERSION;
+}
+
 static td::Result<unsigned> pq_consensus_policy_mask(vm::Dictionary& dict) {
   auto policy = dict.lookup_ref(td::BitArray<32>{49});
   if (policy.is_null()) {
     return 1u;
   }
   block::gen::PqConsensusPolicy::Record policy_record;
-  block::gen::GlobalVersion::Record version;
-  auto version_cell = dict.lookup_ref(td::BitArray<32>{8});
   if (!tlb::unpack_cell(std::move(policy), policy_record) || policy_record.suites < 1 || policy_record.suites > 3 ||
-      version_cell.is_null() || !tlb::unpack_cell(std::move(version_cell), version) || version.version < 16) {
+      !pq_consensus_policy_version_active(dict)) {
     return td::Status::Error("invalid consensus signature policy (ConfigParam 49)");
   }
   return static_cast<unsigned>(policy_record.suites);
@@ -2121,6 +2125,9 @@ td::Status valid_config_transition(Ref<vm::Cell> old_cfg_root, Ref<vm::Cell> new
     }
     TRY_RESULT(old_suites, pq_consensus_policy_mask(old_dict));
     TRY_RESULT(new_suites, pq_consensus_policy_mask(new_dict));
+    if (!old_dict.int_key_exists(49) && new_dict.int_key_exists(49) && !pq_consensus_policy_version_active(old_dict)) {
+      return td::Status::Error("consensus signature policy requires committed global version 17");
+    }
     TRY_STATUS(validate_consensus_retirement(old_dict, new_dict, new_accounts, old_suites, new_suites));
     TRY_STATUS(validate_pq_consensus_policy(new_dict));
     TRY_RESULT_PREFIX(old_workchains, Config::unpack_workchain_list(old_dict.lookup_ref(td::BitArray<32>{12})),

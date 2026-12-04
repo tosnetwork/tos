@@ -88,13 +88,20 @@ def test_genesis_preloads_next_pq_set_and_keeps_default_absent(tmp_path):
     assert 49 not in ordinary
 
 
+def test_voting_genesis_marks_global_version_mandatory_and_critical(tmp_path):
+    config = generate(tmp_path / "voting", replace(CONFIG, enable_config_voting=True))
+    for number in (9, 10):
+        members = config[number].copy().load_hashmap(32, value_deserializer=lambda _: True)
+        assert members is not None and 8 in members
+
+
 def test_genesis_records_87_only_admission_and_descriptor(tmp_path):
     config = generate(
         tmp_path / "all-87",
-        replace(CONFIG, global_version=16, pq_consensus_suites=2),
+        replace(CONFIG, global_version=17, pq_consensus_suites=2),
         algorithm_id=MLDSA87,
     )
-    assert config[8].copy().load_uint(40) == ((0xC4 << 32) | 16)
+    assert config[8].copy().load_uint(40) == ((0xC4 << 32) | 17)
     policy = config[49].copy()
     assert policy.load_uint(16) == 0xA202
     assert policy.remaining_bits == policy.remaining_refs == 0
@@ -153,13 +160,13 @@ def test_next_set_refuses_gaps_or_expiry_overflow(tmp_path, since):
 @pytest.mark.parametrize(
     ("version", "policy", "algorithm", "error"),
     [
-        (15, 2, 5, "^Genesis consensus suite policy requires global version 16$"),
-        (16, 0, 1, "suite mask must be 1, 2 or 3"),
-        (16, 4, 1, "suite mask must be 1, 2 or 3"),
+        (16, 2, 5, "^Genesis consensus suite policy requires global version 17$"),
+        (17, 0, 1, "suite mask must be 1, 2 or 3"),
+        (17, 4, 1, "suite mask must be 1, 2 or 3"),
         (16, None, 5, "suite is not admitted"),
-        (16, 1, 5, "suite is not admitted"),
-        (16, 2, 1, "suite is not admitted"),
-        (16, 3, 7, "unknown Genesis consensus suite"),
+        (17, 1, 5, "suite is not admitted"),
+        (17, 2, 1, "suite is not admitted"),
+        (17, 3, 7, "unknown Genesis consensus suite"),
     ],
 )
 def test_genesis_refuses_invalid_consensus_suite_policy(

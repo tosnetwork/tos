@@ -2,7 +2,7 @@
 
 Global versioning is controlled by `ConfigParam 8`, defined in [block.tlb](../crypto/block/block.tlb).
 
-This source tree advertises `SUPPORTED_VERSION = 16` in
+This source tree advertises `SUPPORTED_VERSION = 17` in
 [`global-version.h`](../common/global-version.h). That is a binary capability;
 the active version of a network is its on-chain ConfigParam 8.
 
@@ -579,9 +579,9 @@ and inventing a second gate that roughly ninety existing version-gated instructi
 not use. The Rust VM has a `check_capability` helper with no callers, which is not the
 same as having the mechanism.
 
-### ML-DSA-87 validator signatures
+## Version 17: ML-DSA-87 validator signatures
 
-`PQCHECKSIG_SUITE` accepts suite 5 (Pure ML-DSA-87) from version 16. The
+`PQCHECKSIG_SUITE` accepts suite 5 (Pure ML-DSA-87) from version 17. The
 instruction expects a 2,592-byte public key and a 4,627-byte signature in
 canonical ordinary-cell byte chains. Message and context limits are 8,192
 and 255 bytes, respectively. The VM charges 25,000 gas before verification
@@ -593,10 +593,12 @@ and election policy are governed separately from VM availability.
 ConfigParam 49 encodes the validator signature policy as
 `pq_consensus_policy_v1#a2 suites:uint8`. An absent parameter admits ML-DSA-44
 only. Bit 0 admits ML-DSA-44 and bit 1 admits ML-DSA-87. The allowed masks are
-1, 3 and 2. An explicit policy requires global version 16 or later. Governance
-cannot delete an installed policy or lower the version below 16 while it is
-present. Deploy software and contracts that implement suite 5 across the
-committee before proposing admission. This rollout keeps ConfigParam 8 at 16.
+1, 3 and 2. An explicit policy requires global version 17 or later. Governance
+cannot delete an installed policy or lower the version below 17 while it is
+present. Install the v17-capable binary and the matching contracts across the
+committee while CP8 is at v16. Activate v17 by critical CP8 vote and wait for
+the version to be committed before proposing suite admission. At v16 the VM
+still returns the original unknown-suite result for suite 5.
 
 A policy change must accommodate every current and next validator set,
 including temporary sets. The Elector checks the policy before accepting a
@@ -614,12 +616,12 @@ cannot prevent this in either direction: a node whose configuration is ahead of 
 and raising it activates nothing. The safe sequence:
 
 1. Ship a node binary whose `SUPPORTED_VERSION` covers the target -- the ceiling this binary is
-   capable of executing, currently 16 -- while `ConfigParam 8` on every live network stays at
+   capable of executing, currently 17 -- while `ConfigParam 8` on every live network stays at
    its current active version.
 2. Get every validator upgraded to such a binary before touching `ConfigParam 8`. This is the
    step that actually protects the network, because nothing downstream will refuse on its own.
-3. Activate the unified version 16 only after all validators implement the same
-   baseline. There are no intermediate development versions 17, 18 or 19 to activate.
+3. Adopt the target version through a critical ConfigParam 8 vote after the whole
+   committee implements it. Confirm the new version in a finalized block.
 4. Mainnet activation happens last, after the target version has proven stable on a public
    testnet.
 

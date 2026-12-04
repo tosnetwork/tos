@@ -143,15 +143,6 @@ builder pack_complaint(int validator_id, cell description, int created_at, int s
   return (value, total_weight);
 }
 
-(int, int, cell, int) unpack_validator_descr(slice cs) inline {
-  ;; validator_pq#b3 validator_id:bits256 algorithm_id:uint16 key_id:bits256
-  ;;   public_key:^Cell weight:uint64 adnl_addr:bits256 = ValidatorDescr;
-  ;; the key comes back as the byte chain the verification instruction takes
-  (int validator_id, int algorithm_id, _, cell stored, int weight, _) = pq::parse_descriptor(cs);
-  (_, cell key) = pq::validator_stored_key(algorithm_id, stored);
-  return (validator_id, algorithm_id, key, weight);
-}
-
 () send_message_back(addr, ans_tag, query_id, body, tomis, mode) impure inline_ref {
   ;; int_msg_info$0 ihr_disabled:Bool bounce:Bool bounced:Bool src:MsgAddress -> 011000
   var msg = begin_cell()
@@ -818,10 +809,7 @@ int proceed_register_vote(election_id, chash, idx, weight) impure inline_ref {
     var (vset, total_weight, list) = get_current_vset();
     var (vdescr, found) = list.udict_get?(16, idx);
     throw_unless(41, found);
-    var (validator_id, algorithm_id, key, weight) = unpack_validator_descr(vdescr);
-    if (algorithm_id == pq::algorithm::mldsa87) {
-      throw_unless(47, msg_value >= pq::verification_value(-1, algorithm_id));
-    }
+    var (validator_id, algorithm_id, key, weight) = pq::unpack_vote_descriptor(vdescr, msg_value);
     throw_unless(34, pq::verify_validator_signature(algorithm_id,
       pq::complaint_vote_preimage(vset.cell_hash(), validator_id, idx, elect_id, chash),
       pq::election_context(), pq::validator_stored_signature(algorithm_id, signature), key));

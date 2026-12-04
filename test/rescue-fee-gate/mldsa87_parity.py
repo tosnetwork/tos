@@ -13,6 +13,8 @@ def main():
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     valid = (HERE / "mldsa87-valid.tsv").read_text().rstrip("\n")
+    pre_activation = valid.split("\t")
+    pre_activation[:4] = ["mldsa87-valid-before-v17", "16", pre_activation[2], "E5"]
     rows = [valid]
     key = bytes(2592)
     signature = bytes(4627)
@@ -28,7 +30,7 @@ def main():
         public=key,
     ):
         encoded = [boc(operand) for operand in (message, context, sig, public)]
-        row = [f"mldsa87-{name}", "16", str(gas), expected, "int:5", *encoded]
+        row = [f"mldsa87-{name}", "17", str(gas), expected, "int:5", *encoded]
         rows.append("\t".join(row))
 
     add("short-key", "E9", public=key[:-1])
@@ -39,6 +41,7 @@ def main():
     add("one-byte-message", "I")
     add("two-byte-message", "I", message=b"ab")
     add("out-of-gas-reading-key", "E-14", gas=25_300)
+    rows.append("\t".join(pre_activation))
     legacy = (HERE / "suite-scenarios.tsv").read_text()
     args.output.write_text(legacy + "\n".join(rows) + "\n")
 

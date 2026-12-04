@@ -325,9 +325,10 @@ for changed defaults: for example, consensus-database cleanup is now on unless
 together are refused with status 2. The change process is in
 [tos-upgrade-process.md](tos-upgrade-process.md).
 
-For the release that first adds ML-DSA-87 at global version 16, use the
-[coordinated cutover](#12-rehearse-and-verify-an-ml-dsa-44-to-ml-dsa-87-migration)
-before resuming transaction processing.
+For the release that adds ML-DSA-87, deploy the version-17-capable binary
+while the network still runs version 16. Follow the
+[activation and rotation procedure](#12-rehearse-and-verify-an-ml-dsa-44-to-ml-dsa-87-migration)
+for the separate governance votes.
 
 ## 11. Configuration proposals and votes
 
@@ -402,16 +403,17 @@ was recorded, derive the index, set hash and key from the new set.
 
 Use a disposable chain with its own genesis anchor, ports, database directories,
 and funded staking accounts. Keep a verifier anchored to that genesis and retain
-the last proof from the all-44 set. Start every validator with the release that
-implements suite 5. Coordinate a common cutover and restart before resuming
-transaction processing on an existing version-16 chain. At version 16 the
-`PQCHECKSIG_SUITE` opcode can execute suite 5 even while CP49 admits only
-suite 44 validators, and an older version-16 binary rejects that suite. Earlier
-transactions that invoked suite 5 can produce different results on replay. Verify
-replay compatibility before resuming an existing chain, or use a reviewed state
-boundary. Install the matching Config and Elector contracts before proposing CP49.
-Keep global version 16 in CP8. Verify the version, active set and installed contract
-code at a finalized masterchain block.
+the last proof from the all-44 set. Upgrade every validator to the version-17
+binary while CP8 is still at version 16. Verify that every upgraded node follows
+the all-44 chain and that the Config and Elector accounts run the matching
+contracts. For CP8, build a `#c4` cell with version 17 and the existing 64-bit
+capability mask. Use a critical, current-hash-bound proposal. Wait for a
+finalized masterchain proof showing CP8 at version 17, then propose the mixed
+CP49 policy in a later block. Keep a proof for the pre-activation state for
+replay checks. At v16, TVM still uses the historical suite-5 rejection.
+Inventory applications with version allowlists before the CP8 vote.
+PredictionMarket V1 permits new risk only through v16 and preserves its exit
+operations after the transition.
 
 Create the proposal values with Fift. These sequence numbers assume CP50 has
 never been used. If it already exists, read it first and use strictly increasing
@@ -424,8 +426,10 @@ sequence numbers for the freeze and its cancellation.
 <b x{a3} s, 2 64 u, 0 8 u, 0 1 u, b> 2 boc+>B "clear-freeze.boc" B>file
 ```
 
-For each change, substitute its parameter number and file in this example.
-The command prints the proposal body and value unless a sender wallet is supplied.
+For the v17 activation, submit the CP8 BOC with `--param 8 --critical
+--bind-current`. For each subsequent change, substitute its parameter number
+and file in this example. The command prints the proposal body and value
+unless a sender wallet is supplied.
 
 ```bash
 tosctl vote offer create --config REHEARSAL.json --param 49 \

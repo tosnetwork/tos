@@ -311,6 +311,11 @@ int validator_policy_update_valid?(cell cfg_dict, int param_id, cell value) {
       if (cell_null?(value) | (pq::version_from_config(cfg_dict.idict_get_ref(32, 8)) < pq::policy_min_version)) {
         return false;
       }
+      ;; Activate the version in a committed block before admitting validator suites.
+      if (cell_null?(cfg_dict.idict_get_ref(32, pq::policy_parameter)) &
+          (pq::version_from_config(config_param(8)) < pq::policy_min_version)) {
+        return false;
+      }
       int suites = pq::read_policy(value);
       int old_suites = pq::read_policy(cfg_dict.idict_get_ref(32, pq::policy_parameter));
       int removed = old_suites & (~ suites);
@@ -418,21 +423,6 @@ int validator_policy_update_valid?(cell cfg_dict, int param_id, cell value) {
   var (total_weight, dict) = (cs~load_uint(64), cs~load_dict());
   cs.end_parse();
   return (vset, total_weight, dict);
-}
-
-;; The validator at an index: who it is, what key speaks for it, and what it weighs.
-;;
-;; All three come from the set, never from the message being checked, which is what stops
-;; a vote naming one validator and being counted for another.
-;;
-;; The key comes back as the byte chain the verification instruction takes, not as the
-;; length-prefixed cell the descriptor stores it in. Handing the instruction the wrapper
-;; would make it read a length where it expects a key.
-(int, int, cell, int) unpack_validator_descr(slice cs) inline {
-  (int validator_id, int algorithm_id, _, cell stored, int weight, _) =
-    pq::parse_descriptor(cs);
-  (_, cell key_chain) = pq::validator_stored_key(algorithm_id, stored);
-  return (validator_id, algorithm_id, key_chain, weight);
 }
 
 ;; cfg_proposal#f3 param_id:int32 param_value:(Maybe ^Cell) if_hash_equal:(Maybe uint256)
@@ -840,13 +830,10 @@ int register_voting_proposal(slice cs, int msg_value) impure inline_ref {
     (slice descr, int present) = list.udict_get?(16, idx);
     throw_unless(41, present);
     (int validator_id, int algorithm_id, cell public_key, int weight) =
-      unpack_validator_descr(descr);
+      pq::unpack_vote_descriptor(descr, msg_value);
 
     ;; The set the vote is counted against is signed over, so a signature made under an
     ;; earlier set cannot be replayed under this one.
-    if (algorithm_id == pq::algorithm::mldsa87) {
-      throw_unless(47, msg_value >= pq::verification_value(-1, algorithm_id));
-    }
     throw_unless(34, pq::verify_validator_signature(algorithm_id,
       pq::config_vote_preimage(vset.cell_hash(), validator_id, idx, phash),
       pq::config_vote_context(),

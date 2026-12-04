@@ -257,7 +257,7 @@ const td::Bits256& test_elector_address() {
   return address;
 }
 
-td::Ref<vm::Cell> consensus_config(unsigned suites, td::uint64 sequence, unsigned freeze, bool ack, int version = 16) {
+td::Ref<vm::Cell> consensus_config(unsigned suites, td::uint64 sequence, unsigned freeze, bool ack, int version = 17) {
   vm::Dictionary cfg{auth_config(auth_policy_cell(), version), 32};
   vm::CellBuilder addr;
   CHECK(addr.store_bits_bool(test_elector_address().cbits(), 256));
@@ -399,13 +399,25 @@ TEST(ConfigTransition, pq_retirement_requires_elector_state) {
       block::valid_config_transition(consensus_config(3, 1, 1, true), consensus_config(2, 1, 1, true)).is_error());
 }
 
-TEST(ConfigTransition, pq_policy_requires_global_version_16) {
-  auto absent_v16 = consensus_config(0, 0, 0, false);
-  auto mixed_v16 = consensus_config(3, 0, 0, false);
-  expect_ok(block::valid_config_transition(absent_v16, mixed_v16));
+TEST(ConfigTransition, pq_policy_requires_global_version_17) {
+  auto absent_v16 = consensus_config(0, 0, 0, false, 16);
+  auto mixed_v16 = consensus_config(3, 0, 0, false, 16);
+  auto mixed_v17 = consensus_config(3, 0, 0, false, 17);
+  auto absent_v17 = consensus_config(0, 0, 0, false, 17);
 
-  auto downgrade = block::valid_config_transition(mixed_v16, consensus_config(3, 0, 0, false, 15));
+  auto before = block::valid_config_transition(absent_v16, mixed_v16);
+  ASSERT_TRUE(before.is_error() && before.message() == "invalid consensus signature policy (ConfigParam 49)");
+  auto downgrade = block::valid_config_transition(mixed_v17, mixed_v16);
   ASSERT_TRUE(downgrade.is_error() && downgrade.message() == "invalid consensus signature policy (ConfigParam 49)");
+  expect_ok(block::valid_config_transition(absent_v16, absent_v17));
+  expect_ok(block::valid_config_transition(absent_v17, mixed_v17));
+}
+
+TEST(ConfigTransition, pq_policy_requires_version_17_in_previous_block) {
+  auto absent_v16 = consensus_config(0, 0, 0, false, 16);
+  auto mixed_v17 = consensus_config(3, 0, 0, false, 17);
+  auto simultaneous = block::valid_config_transition(absent_v16, mixed_v17);
+  ASSERT_TRUE(simultaneous.is_error());
 }
 
 TEST(ConfigTransition, pq_policy_rejects_empty_mask) {

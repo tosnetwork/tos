@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rotate four real v16 validators from ML-DSA-44 to ML-DSA-87, one per election."""
+"""Activate v17 and rotate four validators from ML-DSA-44 to ML-DSA-87."""
 
 import argparse
 import asyncio
@@ -71,11 +71,15 @@ async def read_parameter(client, index):
         return None
 
 
-def decode_policy(index, cell):
+def decode_governed_parameter(index, cell):
     if cell is None:
         return None
     value = cell.begin_parse()
-    if index == 49:
+    if index == 8:
+        assert value.load_uint(8) == 0xC4
+        result = value.load_uint(32)
+        value.load_uint(64)
+    elif index == 49:
         assert value.load_uint(8) == 0xA2
         result = value.load_uint(8)
     else:
@@ -83,6 +87,21 @@ def decode_policy(index, cell):
         result = (value.load_uint(64), value.load_uint(8), value.load_uint(1))
     assert value.remaining_bits == value.remaining_refs == 0
     return result
+
+
+def activated_version(current, version):
+    value = current.begin_parse()
+    assert value.load_uint(8) == 0xC4
+    value.load_uint(32)
+    capabilities = value.load_uint(64)
+    assert value.remaining_bits == value.remaining_refs == 0
+    return (
+        begin_cell()
+        .store_uint(0xC4, 8)
+        .store_uint(version, 32)
+        .store_uint(capabilities, 64)
+        .end_cell()
+    )
 
 
 def admission(mask):
@@ -191,7 +210,9 @@ class Rehearsal:
         assert self._client is not None
         return self._client
 
-    async def prove(self, client: ToslibClient, lite, label, indices, block=None):
+    async def prove(
+        self, client: ToslibClient, lite, label, indices, block=None, *, expected_version=17
+    ):
         if block is None:
             block = await current_head(client)
         target = {
@@ -227,8 +248,7 @@ class Rehearsal:
         result = json.loads(stdout)
         assert process.returncode == 0 and result["status"] == "verified", (label, result)
         assert all(result["target"][key] == value for key, value in target.items()), label
-        version = proven_config(result, 8).begin_parse()
-        assert (version.load_uint(8), version.load_uint(32)) == (0xC4, 16)
+        assert decode_governed_parameter(8, proven_config(result, 8)) == expected_version
         print(f"{label} verified at height {block.seqno}", flush=True)
         return result
 
@@ -261,11 +281,11 @@ class Rehearsal:
 
         async def adopted():
             cell = await read_parameter(self.client, index)
-            return True if decode_policy(index, cell) == expected else None
+            return True if decode_governed_parameter(index, cell) == expected else None
 
         await eventually(f"{label} adoption", adopted)
-        proof = await self.prove(self.client, self.lite, label, [8, 34, index])
-        assert decode_policy(index, proven_config(proof, index)) == expected
+        proof = await self.prove(self.client, self.lite, label, sorted({8, 34, index}))
+        assert decode_governed_parameter(index, proven_config(proof, index)) == expected
 
     async def stake(self, seat, election, round_number):
         node, wallet = self.nodes[seat], self.wallets[seat]
@@ -446,7 +466,7 @@ class Rehearsal:
         for field in ("anchor", "target", "config_params"):
             assert replay[field] == canonical[field], field
         await self.prove(repaired, lite, "legacy-repaired-head", [8, 34, 49], head)
-        print("V16_PARTIAL_UPGRADE_FORWARD_REPAIR_OK", flush=True)
+        print("V17_PARTIAL_UPGRADE_FORWARD_REPAIR_OK", flush=True)
 
     async def run(self, base_port):
         blueprints = [WalletV1Blueprint(-1) for _ in range(4)]
@@ -457,7 +477,7 @@ class Rehearsal:
             config.global_version = 16
             config.shard_validators = len(blueprints)
             config.auth_network_tag = hashlib.sha256(
-                b"isolated mixed v16 election rehearsal"
+                b"isolated mixed v17 election rehearsal"
             ).digest()
             config.enable_config_voting = True
             config.validator_economics_profile = True
@@ -494,7 +514,15 @@ class Rehearsal:
                 )
             )
             initial_block = await current_head(self.client)
-            initial = await self.prove(self.client, self.lite, "initial", [8, 34], initial_block)
+            initial = await self.prove(
+                self.client, self.lite, "initial", [8, 10, 34], initial_block, expected_version=16
+            )
+            critical = (
+                proven_config(initial, 10)
+                .begin_parse()
+                .load_hashmap(32, value_deserializer=lambda _: True)
+            )
+            assert critical is not None and 8 in critical, "CP8 must require a critical vote"
             committee = decode_validator_set(proven_config(initial, 34))
             assert committee_members(committee) == {
                 blueprint.address.hash_part.hex(): member
@@ -519,7 +547,12 @@ class Rehearsal:
 
                 await eventually("legacy validator serves the all-44 chain", legacy_ready, 120)
                 legacy_initial = await self.prove(
-                    legacy_reader, legacy_lite, "legacy-all-44", [8, 34], initial_block
+                    legacy_reader,
+                    legacy_lite,
+                    "legacy-all-44",
+                    [8, 34],
+                    initial_block,
+                    expected_version=16,
                 )
                 assert legacy_initial["target"] == initial["target"]
                 legacy = (legacy_reader, legacy_lite)
@@ -534,6 +567,9 @@ class Rehearsal:
                 await eventually(f"wallet {wallet.address} funding", funded)
                 self.wallets.append(wallet)
 
+            current_version = await read_parameter(self.client, 8)
+            assert decode_governed_parameter(8, current_version) == 16
+            await self.vote(faucet, "activate-v17", 8, activated_version(current_version, 17), 17)
             await self.vote(faucet, "admit-both", 49, admission(3), 3)
             for seat in range(4):
                 committee = await self.rotate(net, seat, committee)
@@ -564,7 +600,7 @@ class Rehearsal:
 
             head = await eventually("restarted validator catches up", caught_up, 120)
             new = await self.prove(reader, lite, "restarted-head", [8, 34, 49], head)
-            assert decode_policy(49, proven_config(new, 49)) == 2
+            assert decode_governed_parameter(49, proven_config(new, 49)) == 2
             old_request = json.loads((self.out / "initial-request.json").read_text())
             target = old_request["target"]
             old = tos_api.TosNode_blockIdExt(
@@ -574,9 +610,11 @@ class Rehearsal:
                 root_hash=bytes.fromhex(target["root_hash"]),
                 file_hash=bytes.fromhex(target["file_hash"]),
             )
-            replay = await self.prove(reader, lite, "restarted-44-history", [8, 34], old)
+            replay = await self.prove(
+                reader, lite, "restarted-44-history", [8, 34], old, expected_version=16
+            )
             assert replay["target"] == initial["target"]
-            print("V16_MIXED_ELECTION_REHEARSAL_OK", flush=True)
+            print("V17_MIXED_ELECTION_REHEARSAL_OK", flush=True)
 
 
 def main():
