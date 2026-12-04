@@ -17,7 +17,7 @@ use secrets_vault::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 use wallet_pq_signer::{
@@ -135,6 +135,36 @@ fn write_identity(path: &Path, identity: &Identity) -> anyhow::Result<()> {
     temporary.persist_noclobber(path)?;
     File::open(directory)?.sync_all()?;
     Ok(())
+}
+
+fn unused_output(path: &Path) -> anyhow::Result<PathBuf> {
+    let name = path.file_name().context("wallet output must name a file")?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let target = parent.canonicalize()?.join(name);
+    match target.symlink_metadata() {
+        Ok(_) => anyhow::bail!("wallet output already exists: {}", target.display()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(target),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save_enrollment(
+    identity_path: &Path,
+    backup_path: &Path,
+    identity: &Identity,
+    phrase: &str,
+) -> anyhow::Result<()> {
+    let identity_path = unused_output(identity_path)?;
+    let backup_path = unused_output(backup_path)?;
+    ensure!(identity_path != backup_path, "identity and backup require separate files");
+    super::wallet_pq_cmd::save_new_backup(&backup_path, phrase)?;
+    write_identity(&identity_path, identity)
+}
+
+fn payment_deadline(checkpoint_time: u32, now: u64) -> anyhow::Result<u32> {
+    let deadline = checkpoint_time.checked_add(120).context("wallet deadline overflow")?;
+    ensure!(now < u64::from(deadline), "the proven checkpoint is too old to prepare this payment");
+    Ok(deadline)
 }
 
 fn derive_context(global_id: i32, network: [u8; 32], wallet_id: u32) -> DerivationContext {
@@ -286,6 +316,22 @@ fn primary_state(data: Cell, birth_authority: &Cell) -> anyhow::Result<(u64, u64
     Ok((epoch, nonce))
 }
 
+fn bind_submission_pin(
+    pin: &RelayNetworkDomainPin,
+    anchor: Option<(&str, &str)>,
+    global_id: i32,
+) -> anyhow::Result<()> {
+    let (root, file) = anchor.context("broadcast requires a trusted zerostate anchor")?;
+    ensure!(
+        pin.global_id == global_id
+            && pin.workchain_id == 0
+            && pin.zero_state_root_hash.strip_prefix("sha256:") == Some(root)
+            && pin.zero_state_file_hash.strip_prefix("sha256:") == Some(file),
+        "RPC network pin differs from the trusted proof anchor"
+    );
+    Ok(())
+}
+
 impl SendCmd {
     pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
         let identity = read_identity(&self.quantum_identity)?;
@@ -299,11 +345,9 @@ impl SendCmd {
         let state = provider
             .read_funded_account_with_config(&address, &[8, 19, 48], &ReadPolicy::Live)
             .await?;
-        let deadline = state
-            .evidence()
-            .block_gen_utime
-            .checked_add(120)
-            .context("wallet deadline overflow")?;
+        let checkpoint_time = state.evidence().block_gen_utime;
+        let deadline =
+            payment_deadline(checkpoint_time, std::time::UNIX_EPOCH.elapsed()?.as_secs())?;
         check_network(&state, &birth, deadline)?;
         let balance: u128 =
             state.evidence().account.balance.parse().context("invalid proven wallet balance")?;
@@ -328,16 +372,7 @@ impl SendCmd {
         };
         let pin = if let Some(path) = &self.network_pin {
             let pin: RelayNetworkDomainPin = serde_json::from_reader(File::open(path)?)?;
-            let anchor: serde_json::Value =
-                serde_json::from_reader(File::open(provider.anchor_file())?)?;
-            ensure!(
-                pin.global_id == birth.global_id
-                    && pin.workchain_id == 0
-                    && anchor["kind"] == "zerostate"
-                    && anchor["root_hash"] == pin.zero_state_root_hash
-                    && anchor["file_hash"] == pin.zero_state_file_hash,
-                "RPC network pin differs from the trusted proof anchor"
-            );
+            bind_submission_pin(&pin, provider.zerostate_hashes(), birth.global_id)?;
             Some(pin)
         } else {
             None
@@ -369,6 +404,7 @@ impl SendCmd {
                 &birth.primary_key,
             )
             .await?;
+            payment_deadline(checkpoint_time, std::time::UNIX_EPOCH.elapsed()?.as_secs())?;
             signer.sign_bound(
                 Role::Primary,
                 &birth.primary_key,
@@ -392,6 +428,7 @@ impl SendCmd {
         File::open(directory)?.sync_all()?;
         println!("message_hash {}", hex::encode(message.repr_hash().as_array()));
         if let Some(pin) = pin {
+            payment_deadline(checkpoint_time, std::time::UNIX_EPOCH.elapsed()?.as_secs())?;
             let rpc = super::utils::try_create_rpc_client(&config).await?;
             let result = rpc.submit_exact_boc_pinned(&boc, &pin).await?;
             println!("{}", serde_json::to_string(&result)?);
@@ -440,8 +477,7 @@ impl CreateOptions {
         };
         // Preserve recovery inputs before the first vault write. A restore can retry
         // after a partially completed enrollment without replacing any existing key.
-        write_identity(identity_path, &identity)?;
-        super::wallet_pq_cmd::save_new_backup(backup_path, &phrase)?;
+        save_enrollment(identity_path, backup_path, &identity, &phrase)?;
         store_roles(&vault, &birth, &master, &identity.address).await?;
         println!("{}", serde_json::to_string_pretty(&identity)?);
         Ok(())
@@ -470,5 +506,54 @@ impl RestoreCmd {
         store_roles(&vault, &birth, &master, &identity.address).await?;
         println!("{}", identity.address);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_backup_does_not_publish_a_receiving_address() {
+        let scratch = tempfile::tempdir().unwrap();
+        let backup_path = scratch.path().join("existing-backup.txt");
+        let identity_path = scratch.path().join("wallet-identity.json");
+        std::fs::write(&backup_path, b"original file").unwrap();
+        let identity = Identity {
+            schema: SCHEMA.into(),
+            name: "fixture".into(),
+            address: "0:fixture".into(),
+            global_id: 42,
+            namespace: String::new(),
+            wallet_id: 7,
+            primary_key: String::new(),
+            rescue_key: String::new(),
+        };
+        assert!(save_enrollment(&identity_path, &backup_path, &identity, "fixture").is_err());
+        assert!(!identity_path.exists(), "receiving address published without a backup");
+        assert_eq!(std::fs::read(&backup_path).unwrap(), b"original file");
+    }
+
+    #[test]
+    fn payment_requires_time_left_before_signing() {
+        assert_eq!(payment_deadline(1_000, 1_119).unwrap(), 1_120);
+        assert!(payment_deadline(1_000, 1_120).is_err(), "expired payment was prepared");
+    }
+
+    #[test]
+    fn native_zerostate_anchor_binds_canonical_rpc_pin() {
+        let root_hash = "12".repeat(32);
+        let file_hash = "34".repeat(32);
+        let anchor = Some((root_hash.as_str(), file_hash.as_str()));
+        let mut pin = RelayNetworkDomainPin {
+            network_id: "isolated".into(),
+            global_id: 42,
+            workchain_id: 0,
+            zero_state_root_hash: format!("sha256:{root_hash}"),
+            zero_state_file_hash: format!("sha256:{file_hash}"),
+        };
+        bind_submission_pin(&pin, anchor, 42).expect("same zerostate must bind");
+        pin.zero_state_file_hash = format!("sha256:{}", "56".repeat(32));
+        assert!(bind_submission_pin(&pin, anchor, 42).is_err());
     }
 }

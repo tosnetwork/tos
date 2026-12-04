@@ -488,6 +488,12 @@ impl ProvenGetterProvider {
         &self.config.executable
     }
 
+    /// Hashes of the zerostate anchor validated when this provider was opened.
+    pub fn zerostate_hashes(&self) -> Option<(&str, &str)> {
+        (self.anchor.kind == "zerostate")
+            .then_some((self.anchor.root_hash.as_str(), self.anchor.file_hash.as_str()))
+    }
+
     pub fn anchor_file(&self) -> &PathBuf {
         &self.config.anchor_file
     }

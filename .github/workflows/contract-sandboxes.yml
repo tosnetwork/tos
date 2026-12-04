@@ -463,6 +463,8 @@ jobs:
         run: |
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p commands \
             --features pq-wallet --lib wallet_version_choice_tests
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p commands \
+            --features pq-wallet --lib wallet_self_pay_cmd::tests
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
             --features native-wallet-vault --test wallet_self_pay_v1_sandbox
 
