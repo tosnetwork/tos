@@ -37,6 +37,7 @@ SOURCES = [
     "crypto/smartcont/wallet-quantum-common.fc",
     "crypto/smartcont/wallet-quantum-possession-probe.fc",
     "crypto/smartcont/wallet-quantum-self-pay-common.fc",
+    "crypto/smartcont/wallet-quantum-self-pay-receiver.fc",
     "crypto/smartcont/wallet-quantum-self-pay.fc",
     "crypto/smartcont/wallet-v5-action-list.fc",
     "crypto/smc-envelope/QuantumSelfPayCode.h",

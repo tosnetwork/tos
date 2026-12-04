@@ -152,3 +152,24 @@ not protocol constants: rerun after compiler/source changes. Full migration
 costs more than admission credit because successor validation is paid after
 acceptance. The remaining admission margin is small and must remain a release
 gate. Fixture configuration is v16; live-genesis acceptance is still pending.
+
+
+## Experimental ML-DSA-87 profile
+
+The v2 profile uses a separate StateInit and address. Its state and authority
+version is 2, its request magic is `0x51535032`, and its fixed PRIMARY suite
+is 5 with a 2,592-byte public key and a 4,627-byte signature. The role contexts
+are `TOS-QSP-MLDSA87-v2` and `TOS-QSP-SLH128S-v2`. The local retirement bit
+is bit 5. ConfigParam 48 supplies the namespace. Its existing retirement
+fields govern suite 1, so an 87 wallet uses its own rescue-controlled local
+lock for suite 5. The receiver requires global version 17 for external
+messages. The v1 bytecode hash remains
+`4f4d4d55622992eeee9b4db05c2b447ca05d9c49e6ad5d027c7f9b16d759b93b`.
+
+With the 12,000 gas suite-5 opcode price, a real signed first payment on the
+v17 sandbox reaches ACCEPT at 28,603 gas and fails with the ordinary basechain
+20,000 gas credit. It deploys and pays at 32,000 in the sandbox. That is a
+measured limit for one PRIMARY request, with different paths including RESCUE
+still requiring qualification. Keep this profile out of wallet creation until
+the complete basechain acceptance budget is validated. No network fee
+parameter is changed by the contract.
