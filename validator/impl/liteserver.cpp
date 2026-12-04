@@ -2860,10 +2860,11 @@ bool LiteQuery::construct_proof_chain(tos::BlockIdExt id) {
     if (!(next_key_blk.is_masterchain_ext() && next_key_blk.seqno() > id.seqno())) {
       return fatal_error("block "s + next_key_blk.to_str() + " cannot be the next key block after " + id.to_str());
     }
-    return construct_proof_link_forward(id, next_key_blk);
-  } else {
-    return construct_proof_link_forward(id, chain_->to);
+    if (next_key_blk.seqno() <= chain_->to.seqno()) {
+      return construct_proof_link_forward(id, next_key_blk);
+    }
   }
+  return construct_proof_link_forward(id, chain_->to);
 }
 
 // adjust dest_proof and is_key of the last link of existing proof

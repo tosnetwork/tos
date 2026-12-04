@@ -7,10 +7,12 @@
 // - funcfiftlib reports the commit it was built from, compiles a contract to a
 //   code cell, and rejects a source with a syntax error (the negative control:
 //   a compiler that answered "ok" to everything would pass the first check);
-// - the emulator reports the same commit.
+// - the emulator reports the same commit and verifies an ML-DSA-87 signature
+//   through the v17 VM while preserving the v16 unknown-suite result.
 'use strict';
 
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 function fail(message) {
   console.error(`wasm smoke test: ${message}`);
@@ -63,6 +65,31 @@ async function main() {
   if (emulatorVersion.emulatorLibCommitHash !== commit) {
     fail(`the emulator reports ${JSON.stringify(emulatorVersion)}, not commit ${commit}`);
   }
+
+  const vector = JSON.parse(execFileSync('python3', [path.join(__dirname, 'mldsa87-smoke-input.py')], {
+    encoding: 'utf8',
+  }));
+  function getMethod(version, exitCode) {
+    const inputs = [JSON.stringify(vector.params), vector.stack, vector.versions[version]].map((input) => {
+      const size = emulator.lengthBytesUTF8(input) + 1;
+      const pointer = emulator._malloc(size);
+      emulator.stringToUTF8(input, pointer, size);
+      return pointer;
+    });
+    let resultPtr = 0;
+    try {
+      resultPtr = emulator._run_get_method(...inputs);
+      const reply = JSON.parse(emulator.UTF8ToString(resultPtr));
+      if (!reply.output?.success || reply.output.vm_exit_code !== exitCode) {
+        fail(`suite 5 under v${version} returned ${JSON.stringify(reply.output ?? reply)}`);
+      }
+    } finally {
+      for (const input of inputs) emulator._free(input);
+      if (resultPtr) emulator._free(resultPtr);
+    }
+  }
+  getMethod(16, 5);
+  getMethod(17, 0);
 
   console.log(`wasm smoke test: passed (code hash ${good.codeHashHex}, commit ${commit})`);
 }

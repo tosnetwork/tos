@@ -363,7 +363,7 @@ Not yet activated on any TOS network, same as version 14 above.
 
 The execution features listed below are enabled at version 16, the
 genesis version: ML-DSA-44, Falcon-512 padded, the generic `PQCHECKSIG_SUITE`
-instruction (suites 1–5), `LMSCHECKFEEHASH`, all three Poseidon2 instructions,
+instruction (suites 1–4), `LMSCHECKFEEHASH`, all three Poseidon2 instructions,
 the `c7[18]` import-statistics element and the frozen-account recovery fix.
 
 At version 16 and later, read-only getters expose `c7[18]` as `null` because
@@ -479,8 +479,8 @@ PATH7 adds no separate transaction-engine change.
   [implementation and remaining gates](wallet-falcon-fndsa.md).
 - `PQCHECKSIG_SUITE` (`F93102`, `message context signature public_key suite - valid`)
   dispatches suite 1 ML-DSA-44, suite 2 Falcon-512 padded, suite 3
-  SLH-DSA-SHA2-128s, suite 4 the one-level HSS/LMS fee verifier and suite 5
-  ML-DSA-87. Suite 2 shares `F93101`'s version gate.
+  SLH-DSA-SHA2-128s, and suite 4 the one-level HSS/LMS fee verifier.
+  Suite 2 shares `F93101`'s version gate.
 - Suite 3 charges a flat 4,500 gas after the stack and type checks and before
   reading any operand cell, then ordinary cell
   loads; there is no per-byte charge. Valid, invalid and malformed signatures

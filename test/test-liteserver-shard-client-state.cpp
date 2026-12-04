@@ -39,6 +39,15 @@ class ShardClientStateManagerProbe final : public ValidatorManagerImpl {
   void get_last_liteserver_state_block(td::Promise<std::pair<td::Ref<MasterchainState>, BlockIdExt>> promise) override {
     promise.set_value(std::pair<td::Ref<MasterchainState>, BlockIdExt>{state_, advertised_});
   }
+  void get_key_block_proof_link(BlockIdExt, td::Promise<td::BufferSlice> promise) override {
+    source_proof_ = std::move(promise);
+  }
+  void get_key_block_proof(BlockIdExt, td::Promise<td::BufferSlice> promise) override {
+    promise.set_error(td::Status::Error("no proof in the key-block archive"));
+  }
+  void get_block_proof_from_db_short(BlockIdExt id, td::Promise<td::Ref<Proof>> promise) override {
+    promise.set_error(td::Status::Error(PSTRING() << "recorded proof read at height " << id.seqno()));
+  }
   td::actor::Task<> set_heads(td::Ref<MasterchainState> state, BlockIdExt advertised) {
     state_ = std::move(state);
     advertised_ = advertised;
@@ -54,6 +63,7 @@ class ShardClientStateManagerProbe final : public ValidatorManagerImpl {
  private:
   td::Ref<MasterchainState> state_;
   BlockIdExt advertised_;
+  td::Promise<td::BufferSlice> source_proof_;
 };
 
 namespace {
@@ -63,6 +73,32 @@ BlockIdExt masterchain_id(BlockSeqno seqno, unsigned char tag) {
   hash.data()[0] = tag;
   return BlockIdExt{masterchainId, shardIdAll, seqno, hash, FileHash::zero()};
 }
+
+class ProofReferenceState final : public MasterchainStateQ {
+ public:
+  ProofReferenceState(BlockIdExt head, BlockIdExt source_key, BlockIdExt requested, BlockIdExt next_key)
+      : MasterchainStateQ(head, td::BufferSlice{})
+      , source_key_(source_key)
+      , requested_(requested)
+      , next_key_(next_key) {
+  }
+  bool check_old_mc_block_id(const BlockIdExt& id, bool) const override {
+    return id == source_key_ || id == requested_ || id == next_key_;
+  }
+  BlockIdExt prev_key_block_id(BlockSeqno seqno) const override {
+    CHECK(seqno == source_key_.seqno());
+    return source_key_;
+  }
+  BlockIdExt next_key_block_id(BlockSeqno seqno) const override {
+    CHECK(seqno == source_key_.seqno() + 1);
+    return next_key_;
+  }
+
+ private:
+  BlockIdExt source_key_;
+  BlockIdExt requested_;
+  BlockIdExt next_key_;
+};
 
 // Started on the caller's turn, as a production liteserver connection starts a query.
 td::actor::StartedTask<td::BufferSlice> query(td::actor::ActorId<ShardClientStateManagerProbe> manager,
@@ -85,6 +121,36 @@ td::Result<tl_object_ptr<lite_api::liteServer_masterchainInfoExt>> parse_ext(td:
 }
 
 }  // namespace
+
+TEST(LiteServerProofPage, HistoricalFallbackStopsBeforeLaterKeyBlock) {
+  auto source = masterchain_id(7, 0x17);
+  auto requested = masterchain_id(9, 0x19);
+  auto next_key = masterchain_id(11, 0x1b);
+  source.file_hash = source.root_hash;
+  requested.file_hash = requested.root_hash;
+  next_key.file_hash = next_key.root_hash;
+  const auto head = masterchain_id(13, 0x1d);
+  auto state = td::make_ref<ProofReferenceState>(head, source, requested, next_key);
+  bool completed = false;
+  td::actor::TestScheduler scheduler;
+  scheduler.run([&]() -> td::actor::Task<> {
+    auto manager = td::actor::create_actor<ShardClientStateManagerProbe>(
+        "proof-reference-manager", ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}));
+    auto cache = td::actor::create_actor<LiteServerCacheImpl>("proof-reference-cache");
+    co_await td::actor::ask(manager, &ShardClientStateManagerProbe::set_heads, state, head);
+
+    // Mode 1 uses the latest state, as when the state at the requested block was pruned.
+    auto answer = co_await query(manager.get(), cache.get(),
+                                 create_serialize_tl_object<lite_api::liteServer_getBlockProof>(
+                                     1, create_tl_lite_block_id(source), create_tl_lite_block_id(requested)))
+                      .wrap();
+    ASSERT_TRUE(answer.is_error());
+    EXPECT(answer.error().message().str().find("recorded proof read at height 9") != std::string::npos);
+    completed = true;
+    co_return td::Unit{};
+  });
+  ASSERT_TRUE(completed);
+}
 
 TEST(LiteServerProofPage, FourHundredSignerLinksFitTheExternalAnswer) {
   const auto from = masterchain_id(0, 0x11);

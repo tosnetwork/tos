@@ -13,6 +13,7 @@ from pathlib import Path
 
 from contract import WalletV1, WalletV1Blueprint
 from pytosiq_core import (
+    Account,
     Address,
     Cell,
     CurrencyCollection,
@@ -24,7 +25,7 @@ from pytosiq_core import (
 from tosapi import tos_api
 from toslib.client import ToslibClient
 from toslib.toslibjson import ToslibError
-from tostester.install import Install
+from tostester.install import Install, run_fift
 from tostester.network import FullNode, Network, StartOptions, _retryable_startup_lite_error
 from tostester.pq_election_fixture import (
     build_production_pool_stake_order,
@@ -121,9 +122,9 @@ def retirement(sequence, mask):
 
 def proposal(index, value, current):
     proposal_cell = begin_cell().store_uint(0xF3, 8).store_int(index, 32).store_bit(1)
-    proposal_cell.store_ref(value).store_bit(current is not None)
-    if current is not None:
-        proposal_cell.store_bytes(current.hash)
+    proposal_cell.store_ref(value).store_bit(1).store_bytes(
+        current.hash if current is not None else bytes(32)
+    )
     digest = proposal_cell.end_cell()
     message = (
         begin_cell()
@@ -135,6 +136,16 @@ def proposal(index, value, current):
         .end_cell()
     )
     return digest.hash, message
+
+
+def compiled_governance_code(install, contract, directory):
+    directory.mkdir()
+    run_fift(
+        install,
+        f'"PQ.fif" include\n"auto/{contract}-code.fif" include\n2 boc+>B "code.boc" B>file\n',
+        directory,
+    )
+    return Cell.one_from_boc((directory / "code.boc").read_bytes())
 
 
 def transfer(wallet, destination, body, amount):
@@ -192,9 +203,10 @@ async def current_head(client: ToslibClient):
 
 
 class Rehearsal:
-    def __init__(self, build, order_tool, out, legacy_build=None):
+    def __init__(self, build, order_tool, out, legacy_build=None, genesis_install=None):
         self.install = Install(build, ROOT)
         self.legacy_install = Install(legacy_build, ROOT) if legacy_build is not None else None
+        self.genesis_install = genesis_install
         self.verifier = build / "lite-client/proof-verify/tos-proof-verify"
         self.order_tool = order_tool
         self.out = out
@@ -211,7 +223,15 @@ class Rehearsal:
         return self._client
 
     async def prove(
-        self, client: ToslibClient, lite, label, indices, block=None, *, expected_version=17
+        self,
+        client: ToslibClient,
+        lite,
+        label,
+        indices,
+        block=None,
+        *,
+        expected_version=17,
+        account=None,
     ):
         if block is None:
             block = await current_head(client)
@@ -223,9 +243,10 @@ class Rehearsal:
             "file_hash": block.file_hash.hex(),
         }
         request = self.out / f"{label}-request.json"
-        request.write_text(
-            json.dumps({"mode": "historical", "target": target, "config_params": indices})
-        )
+        query = {"mode": "historical", "target": target, "config_params": indices}
+        if account is not None:
+            query["account"] = f"{account.wc}:{account.hash_part.hex()}"
+        request.write_text(json.dumps(query))
         process = await asyncio.create_subprocess_exec(
             self.verifier,
             "verify",
@@ -252,7 +273,7 @@ class Rehearsal:
         print(f"{label} verified at height {block.seqno}", flush=True)
         return result
 
-    async def vote(self, faucet: WalletV1, label, index, value, expected):
+    async def submit_votes(self, faucet: WalletV1, index, value, label):
         current = await read_parameter(self.client, index)
         digest, body = proposal(index, value, current)
         await faucet.send(transfer(faucet, CONFIG, body, 10 * TOS))
@@ -279,6 +300,9 @@ class Rehearsal:
         for wallet, ballot in zip(self.wallets, ballots, strict=True):
             await wallet.send(transfer(wallet, CONFIG, ballot, TOS))
 
+    async def vote(self, faucet: WalletV1, label, index, value, expected):
+        await self.submit_votes(faucet, index, value, label)
+
         async def adopted():
             cell = await read_parameter(self.client, index)
             return True if decode_governed_parameter(index, cell) == expected else None
@@ -286,6 +310,74 @@ class Rehearsal:
         await eventually(f"{label} adoption", adopted)
         proof = await self.prove(self.client, self.lite, label, sorted({8, 34, index}))
         assert decode_governed_parameter(index, proven_config(proof, index)) == expected
+
+    async def upgrade_governance(self, faucet, initial_block):
+        genesis_install = self.genesis_install
+        assert genesis_install is not None
+
+        async def upgrade(index: int, contract: str, address: Address):
+            old = compiled_governance_code(
+                genesis_install, contract, self.out / f"old-{contract}-code"
+            )
+            new = compiled_governance_code(
+                self.install, contract, self.out / f"new-{contract}-code"
+            )
+            assert old.hash != new.hash
+            before = await self.prove(
+                self.client,
+                self.lite,
+                f"old-{contract}-code",
+                [8],
+                initial_block,
+                expected_version=16,
+                account=address,
+            )
+            assert before["account"]["code_hash"] == old.hash.hex()
+
+            value = begin_cell().store_ref(new)
+            if index == -1001:
+                value.store_bit(1)  # Invoke the new Elector's installation hook.
+            label = f"upgrade-{contract}"
+            await self.submit_votes(faucet, index, value.end_cell(), label)
+
+            async def installed():
+                state = await self.client.raw_get_account_state(address)
+                return True if Cell.one_from_boc(state.code).hash == new.hash else None
+
+            await eventually(f"{label} installation", installed)
+            installed_block = await current_head(self.client)
+            after = await self.prove(
+                self.client,
+                self.lite,
+                label,
+                [8],
+                installed_block,
+                expected_version=16,
+                account=address,
+            )
+            assert after["account"]["code_hash"] == new.hash.hex()
+            return new.hash.hex(), installed_block, after
+
+        config_hash, _, _ = await upgrade(-1000, "config", CONFIG)
+        _, installed_block, elector = await upgrade(-1001, "elector", ELECTOR)
+        config = await self.prove(
+            self.client,
+            self.lite,
+            "upgraded-governance-config",
+            [8],
+            installed_block,
+            expected_version=16,
+            account=CONFIG,
+        )
+        assert config["target"] == elector["target"]
+        assert config["account"]["code_hash"] == config_hash
+        account_cell = Cell.one_from_boc(base64.b64decode(config["account"]["state_boc"]))
+        account = Account.deserialize(account_cell.begin_parse())
+        assert account is not None
+        state = account.storage.state.state_init
+        assert state is not None and state.data is not None
+        dictionary = state.data.begin_parse().load_ref().begin_parse().load_hashmap(32)
+        assert dictionary is not None and 49 not in dictionary
 
     async def stake(self, seat, election, round_number):
         node, wallet = self.nodes[seat], self.wallets[seat]
@@ -471,7 +563,12 @@ class Rehearsal:
     async def run(self, base_port):
         blueprints = [WalletV1Blueprint(-1) for _ in range(4)]
         options = StartOptions(threads=1, verbosity=3)
-        async with Network(self.install, self.out / "network", base_port=base_port) as net:
+        async with Network(
+            self.install,
+            self.out / "network",
+            base_port=base_port,
+            genesis_install=self.genesis_install,
+        ) as net:
             config = net.config
             config.global_id = -879844
             config.global_version = 16
@@ -569,6 +666,8 @@ class Rehearsal:
 
             current_version = await read_parameter(self.client, 8)
             assert decode_governed_parameter(8, current_version) == 16
+            if self.genesis_install is not None:
+                await self.upgrade_governance(faucet, initial_block)
             await self.vote(faucet, "activate-v17", 8, activated_version(current_version, 17), 17)
             await self.vote(faucet, "admit-both", 49, admission(3), 3)
             for seat in range(4):
@@ -622,14 +721,20 @@ def main():
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--stake-order-tool", type=Path, required=True)
     parser.add_argument("--legacy-build", type=Path)
+    parser.add_argument("--legacy-genesis", type=Path, nargs=2, metavar=("BUILD", "SOURCE"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--base-port", type=int, default=29840)
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True)
+    genesis_install = Install(*args.legacy_genesis) if args.legacy_genesis else None
     asyncio.run(
         Rehearsal(
-            args.build.resolve(), args.stake_order_tool.resolve(), out, args.legacy_build
+            args.build.resolve(),
+            args.stake_order_tool.resolve(),
+            out,
+            args.legacy_build,
+            genesis_install,
         ).run(args.base_port)
     )
 

@@ -405,8 +405,8 @@ Use a disposable chain with its own genesis anchor, ports, database directories,
 and funded staking accounts. Keep a verifier anchored to that genesis and retain
 the last proof from the all-44 set. Upgrade every validator to the version-17
 binary while CP8 is still at version 16. Verify that every upgraded node follows
-the all-44 chain and that the Config and Elector accounts run the matching
-contracts. For CP8, build a `#c4` cell with version 17 and the existing 64-bit
+the all-44 chain. Complete the two contract upgrades below before the CP8
+vote. For CP8, build a `#c4` cell with version 17 and the existing 64-bit
 capability mask. Use a critical, current-hash-bound proposal. Wait for a
 finalized masterchain proof showing CP8 at version 17, then propose the mixed
 CP49 policy in a later block. Keep a proof for the pre-activation state for
@@ -414,6 +414,43 @@ replay checks. At v16, TVM still uses the historical suite-5 rejection.
 Inventory applications with version allowlists before the CP8 vote.
 PredictionMarket V1 permits new risk only through v16 and preserves its exit
 operations after the transition.
+
+### Upgrade the on-chain governance contracts at v16
+
+Build the candidate release's `create-state` and `gen_fif` targets to generate
+`auto/config-code.fif` and `auto/elector-code.fif` under
+`BUILD/crypto/smartcont`. Assemble both code cells using the release's Fift
+and `PQ.fif` and record their cell hashes. Read CP0 and CP1 and verify the
+current Config and Elector account code hashes from the same finalized
+masterchain block. For an account proof, use a historical `tos-proof-verify`
+request with `account` set to the corresponding masterchain address and
+`config_params` including 8. Check `account.active`, `account.code_hash` and
+the proven CP8 version. Keep CP8 at 16 and CP49 absent for both upgrades.
+
+1. If Config needs an upgrade, use
+   `crypto/smartcont/create-config-upgrade-proposal.fif` with the candidate
+   `auto/config-code.fif` to create the critical `-1000` proposal body.
+   Send the body as a funded internal message to CP0, and have validators
+   vote using their current ML-DSA-44 keys. Use the chain's CP11 procedure
+   from section 11. Verify that the finalized CP0 account has the candidate
+   Config code hash and that CP8 is still 16 before proceeding.
+2. If Elector needs an upgrade, use
+   `crypto/smartcont/create-elector-upgrade-proposal.fif` with the candidate
+   `auto/elector-code.fif` to create the critical `-1001` proposal body.
+   Send and vote through CP0. The Config contract sends the installation
+   message to CP1. Verify that the finalized CP1 account has the candidate
+   Elector code hash. Proposal acceptance by itself does not establish
+   that the Elector has installed the code.
+3. Verify both finalized code hashes again at the same masterchain height,
+   along with CP8 at 16 and CP49 still absent. Retain these proofs and the
+   two proposal hashes before moving to the CP8 activation.
+
+For each proposal script, use `-H` with the current proposal-parameter cell
+hash, or `-H 0` if that parameter is absent. This binds the proposal to the
+configuration cell. Verify the actual contract code hash through the account
+proof. Use an expiration that covers the configured critical voting rounds.
+
+### Activate v17 and rotate the validators
 
 Create the proposal values with Fift. These sequence numbers assume CP50 has
 never been used. If it already exists, read it first and use strictly increasing

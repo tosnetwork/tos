@@ -1,11 +1,8 @@
 name: PQ 21-validator comparison
 
 on:
+  # The comparison depends on the entire validator build and cluster harness.
   pull_request:
-    paths:
-      - .github/workflows/pq-21-validator-comparison.yml
-      - scripts/pq-n6-cluster.py
-      - test/tostester/src/tostester/n6_cluster.py
   workflow_dispatch:
 
 permissions:

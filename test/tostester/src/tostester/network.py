@@ -336,10 +336,12 @@ class Network:
         event_loop: asyncio.AbstractEventLoop | None = None,
         *,
         base_port: int = 2000,
+        genesis_install: Install | None = None,
         process_backend: ProcessBackend | None = None,
         direct_node_logs: bool = False,
     ):
         self._install = install
+        self._genesis_install = genesis_install if genesis_install is not None else install
         self._directory = directory.absolute()
         self._port = base_port
         self._node_idx = 0
@@ -398,7 +400,7 @@ class Network:
         state_dir.mkdir()
 
         self.__zerostate = create_zerostate(
-            self._install,
+            self._genesis_install,
             state_dir,
             self.__network_config,
             [
