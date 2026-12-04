@@ -172,13 +172,18 @@ following minimum initial credits. These values are for the tested shapes.
 | Signed operation | Pre-ACCEPT gas credit |
 | --- | ---: |
 | PRIMARY first payment with StateInit | 28,603 |
+| PRIMARY subsequent payment | 28,603 |
+| SLH-DSA RESCUE configure with StateInit | 20,916 |
 | SLH-DSA RESCUE lock with StateInit | 20,864 |
 | SLH-DSA RESCUE payment after lock | 20,594 |
+| SLH-DSA RESCUE migrate on a deployed wallet | 20,846 |
 
-The three operations fit in the sandbox's 32,000 gas test profile. The
+These operations fit in the sandbox's 32,000 gas test profile. The
 ordinary 20,000 basechain gas credit is below each measured minimum. The
-sandbox also verifies that a paid out-of-gas first payment keeps the replay
-guard and emits no transfer. The profile stays out of wallet creation until
+sandbox verifies that configure puts the account in rescue-only mode and a
+subsequent migration authorizes both new keys at the original address. It also
+verifies that a paid out-of-gas first payment keeps the replay guard and emits
+no transfer. The profile stays out of wallet creation until
 the full acceptance budget and on-chain governance transition are validated.
 The contract does not change network fee parameters.
 

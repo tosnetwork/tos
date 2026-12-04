@@ -50,6 +50,65 @@ fn chain(version: u32, credit: u64) -> Blockchain {
     chain
 }
 
+fn measure_admission_credit(sandbox: &mut Blockchain, message: &Message, name: &str) -> u64 {
+    let state = sandbox.snapshot();
+    let original_config = sandbox.config_params().clone();
+    let mut accepts = |credit| {
+        sandbox.restore(state.clone());
+        let mut config = original_config.clone();
+        let mut prices = config.gas_prices(false).unwrap();
+        prices.gas_credit = credit;
+        config.set_config(ConfigParamEnum::ConfigParam21(prices)).unwrap();
+        sandbox.set_config(config).unwrap();
+        match sandbox.send_message(message.clone()) {
+            Ok(result) => {
+                result.expect_success();
+                true
+            }
+            Err(error) => {
+                assert!(error.to_string().contains("exit code: -14"), "{name}: {error}");
+                false
+            }
+        }
+    };
+    let mut low = 20_000;
+    let mut high = 32_000;
+    assert!(!accepts(low), "{name}: accepted with 20,000 gas");
+    assert!(accepts(high), "{name}: exceeded 32,000 gas");
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if accepts(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    assert!(!accepts(high - 1), "{name}: accepted below the measured boundary");
+    assert!(accepts(high), "{name}: rejected at the measured boundary");
+    sandbox.restore(state);
+    sandbox.set_config(original_config).unwrap();
+    eprintln!("ML-DSA-87 wallet {name} minimum pre-ACCEPT credit: {high}");
+    high
+}
+
+fn authority_cell(
+    public: ml_dsa_87::PublicKey,
+    rescue_key: &[u8; 32],
+    global_id: u32,
+    namespace: &[u8; 32],
+    policy: u8,
+) -> Cell {
+    let mut authority = BuilderData::new();
+    authority.append_u8(2).unwrap();
+    authority.append_u32(global_id).unwrap();
+    authority.append_raw(namespace, 256).unwrap();
+    authority.append_u8(5).unwrap();
+    authority.checked_append_reference(byte_chain(&public.into_bytes()).unwrap()).unwrap();
+    authority.append_raw(rescue_key, 256).unwrap();
+    authority.append_u8(policy).unwrap();
+    authority.into_cell().unwrap()
+}
+
 struct Wallet {
     init: StateInit,
     address: MsgAddressInt,
@@ -70,15 +129,7 @@ impl Wallet {
 
     fn with_domain(code: Cell, rescue_key: &[u8; 32], global_id: u32, namespace: [u8; 32]) -> Self {
         let (public, secret) = ml_dsa_87::KG::keygen_from_seed(&[7; 32]);
-        let mut authority = BuilderData::new();
-        authority.append_u8(2).unwrap();
-        authority.append_u32(global_id).unwrap();
-        authority.append_raw(&namespace, 256).unwrap();
-        authority.append_u8(5).unwrap();
-        authority.checked_append_reference(byte_chain(&public.into_bytes()).unwrap()).unwrap();
-        authority.append_raw(rescue_key, 256).unwrap();
-        authority.append_u8(1).unwrap();
-        let authority = authority.into_cell().unwrap();
+        let authority = authority_cell(public, rescue_key, global_id, &namespace, 1);
         let mut data = BuilderData::new();
         data.append_u8(2).unwrap();
         data.append_u32(0).unwrap();
@@ -106,6 +157,17 @@ impl Wallet {
     }
 
     fn request(&self, role: u8, kind: u8, epoch: u64, deadline: u32, payload: Cell) -> Cell {
+        self.request_with_counter(role, kind, (epoch, 0), deadline, payload)
+    }
+
+    fn request_with_counter(
+        &self,
+        role: u8,
+        kind: u8,
+        (epoch, nonce): (u64, u64),
+        deadline: u32,
+        payload: Cell,
+    ) -> Cell {
         let mut request = BuilderData::new();
         request.append_u32(0x51535032).unwrap();
         request.append_u32(self.global_id).unwrap();
@@ -114,7 +176,7 @@ impl Wallet {
         request.append_raw(self.authority.repr_hash().as_array(), 256).unwrap();
         request.append_u8(role).unwrap();
         request.append_u64(epoch).unwrap();
-        request.append_u64(0).unwrap();
+        request.append_u64(nonce).unwrap();
         request.append_u32(deadline).unwrap();
         request.append_u8(kind).unwrap();
         request.checked_append_reference(payload).unwrap();
@@ -231,6 +293,20 @@ fn self_pay_v2_signed_first_payment_and_pre_accept_envelope() {
         .to_string();
     assert!(error.contains("exit code: 1804"), "{error}");
 
+    let next = wallet.request_with_counter(
+        1,
+        0,
+        (0, 1),
+        chain_v17.now() + 120,
+        wallet.payment_payload(recipient.address()),
+    );
+    let next = wallet.sign_primary(next, PRIMARY_CONTEXT, false);
+    assert_eq!(measure_admission_credit(&mut chain_v17, &next, "repeat PRIMARY payment"), 28_603);
+    chain_v17.send_message(next).unwrap().expect_success().expect_out_msgs(1);
+    let paid_again =
+        chain_v17.get_account(recipient.address()).unwrap().balance().unwrap().coins.as_u128();
+    assert!((paid + u128::from(TOS - 10_000)..=paid + u128::from(TOS)).contains(&paid_again));
+
     let mut low = 0;
     let mut high = 50_000;
     while high - low > 1 {
@@ -267,15 +343,19 @@ fn rescue_signature(tool: &std::ffi::OsStr, key: &str, request: &Cell) -> Vec<u8
     std::fs::read(signature).unwrap()
 }
 
+fn fixture_rescue_keys(tool: &std::ffi::OsStr, seed: &str) -> ([u8; 32], String) {
+    let keys = Command::new(tool).args(["keygen", &seed.repeat(48)]).output().unwrap();
+    assert!(keys.status.success());
+    let keys = std::str::from_utf8(&keys.stdout).unwrap();
+    let (public, secret) = keys.split_once(' ').expect("fixture signer key pair");
+    (hex::decode(public).unwrap().try_into().unwrap(), secret.trim().to_owned())
+}
+
 #[test]
 #[ignore = "requires the repository's SLH_TOOL fixture signer"]
 fn self_pay_v2_rescue_can_retire_primary_and_still_pay() {
     let tool = std::env::var_os("SLH_TOOL").expect("set SLH_TOOL to the fixture signer");
-    let keys = Command::new(&tool).args(["keygen", &"33".repeat(48)]).output().unwrap();
-    assert!(keys.status.success());
-    let keys = std::str::from_utf8(&keys.stdout).unwrap();
-    let (public, secret) = keys.split_once(' ').expect("fixture signer key pair");
-    let public = hex::decode(public).unwrap().try_into().unwrap();
+    let (public, secret) = fixture_rescue_keys(&tool, "33");
     let wallet = Wallet::with_rescue_key(compile("wallet-quantum-self-pay-v2.fc"), &public);
 
     let mut chain_v17 = chain(17, 32_000);
@@ -285,13 +365,13 @@ fn self_pay_v2_rescue_can_retire_primary_and_still_pay() {
     lock_payload.append_u32(0x4c4f434b).unwrap();
     lock_payload.append_u8(5).unwrap();
     let lock = wallet.request(2, 3, 0, deadline, lock_payload.into_cell().unwrap());
-    let lock_signature = rescue_signature(&tool, secret.trim(), &lock);
+    let lock_signature = rescue_signature(&tool, &secret, &lock);
     let lock = wallet.external(lock, &lock_signature, true);
     let payload = wallet.payment_payload(recipient.address());
     let primary = wallet.request(1, 0, 1, deadline, payload.clone());
     let primary = wallet.sign_primary(primary, PRIMARY_CONTEXT, false);
     let payment = wallet.request(2, 0, 1, deadline, payload);
-    let signature = rescue_signature(&tool, secret.trim(), &payment);
+    let signature = rescue_signature(&tool, &secret, &payment);
     let payment = wallet.external(payment, &signature, false);
 
     wallet.prefund(&mut chain_v17);
@@ -325,6 +405,67 @@ fn self_pay_v2_rescue_can_retire_primary_and_still_pay() {
         attempt(expected).unwrap().expect_success();
         eprintln!("ML-DSA-87 wallet {name} minimum pre-ACCEPT credit: {expected}");
     }
+}
+
+#[test]
+#[ignore = "requires the repository's SLH_TOOL fixture signer"]
+fn self_pay_v2_rescue_configures_and_replaces_both_keys() {
+    let tool = std::env::var_os("SLH_TOOL").expect("set SLH_TOOL to the fixture signer");
+    let (public, secret) = fixture_rescue_keys(&tool, "33");
+    let (next_rescue, next_rescue_secret) = fixture_rescue_keys(&tool, "44");
+    let mut wallet = Wallet::with_rescue_key(compile("wallet-quantum-self-pay-v2.fc"), &public);
+    let mut sandbox = chain(17, 32_000);
+    let recipient = sandbox.treasury("qsp-v2-migration-recipient", TOS).unwrap();
+    let deadline = sandbox.now() + 120;
+    wallet.prefund(&mut sandbox);
+
+    let mut configure_payload = BuilderData::new();
+    configure_payload.append_u32(0x434f4e46).unwrap();
+    configure_payload.append_bits(2, 2).unwrap();
+    let configure = wallet.request(2, 1, 0, deadline, configure_payload.into_cell().unwrap());
+    let signature = rescue_signature(&tool, &secret, &configure);
+    let configure = wallet.external(configure, &signature, true);
+    assert_eq!(
+        measure_admission_credit(&mut sandbox, &configure, "RESCUE configure with StateInit"),
+        20_916
+    );
+    sandbox.send_message(configure).unwrap().expect_success().expect_out_msgs(0);
+    let original_public = ml_dsa_87::KG::keygen_from_seed(&[7; 32]).0;
+    wallet.authority = authority_cell(original_public, &public, GLOBAL_ID, &NAMESPACE, 2);
+    let payment_payload = wallet.payment_payload(recipient.address());
+    let payment = wallet.request(1, 0, 1, deadline, payment_payload.clone());
+    let payment = wallet.sign_primary(payment, PRIMARY_CONTEXT, false);
+    let error = sandbox.send_message(payment).err().expect("rescue-only wallet accepted PRIMARY");
+    assert!(error.to_string().contains("exit code: 1817"), "{error}");
+
+    let (new_primary, new_primary_secret) = ml_dsa_87::KG::keygen_from_seed(&[8; 32]);
+    let successor = authority_cell(new_primary, &next_rescue, GLOBAL_ID, &NAMESPACE, 1);
+    let mut migrate_payload = BuilderData::new();
+    migrate_payload.append_u32(0x4d494752).unwrap();
+    migrate_payload.checked_append_reference(successor.clone()).unwrap();
+    let migrate = wallet.request(2, 4, 1, deadline, migrate_payload.into_cell().unwrap());
+    let signature = rescue_signature(&tool, &secret, &migrate);
+    let migrate = wallet.external(migrate, &signature, false);
+    assert_eq!(measure_admission_credit(&mut sandbox, &migrate, "RESCUE migrate"), 20_846);
+    sandbox.send_message(migrate).unwrap().expect_success().expect_out_msgs(0);
+    wallet.authority = successor;
+
+    let request = wallet.request(1, 0, 2, deadline, payment_payload.clone());
+    let old_payment = wallet.sign_primary(request.clone(), PRIMARY_CONTEXT, false);
+    let error = sandbox.send_message(old_payment).err().expect("old PRIMARY key still accepted");
+    assert!(error.to_string().contains("exit code: 1808"), "{error}");
+    wallet.secret = new_primary_secret;
+    let payment = wallet.sign_primary(request, PRIMARY_CONTEXT, false);
+    sandbox.send_message(payment).unwrap().expect_success().expect_out_msgs(1);
+
+    let request = wallet.request(2, 0, 2, deadline, payment_payload);
+    let old_signature = rescue_signature(&tool, &secret, &request);
+    let old_payment = wallet.external(request.clone(), &old_signature, false);
+    let error = sandbox.send_message(old_payment).err().expect("old RESCUE key still accepted");
+    assert!(error.to_string().contains("exit code: 1808"), "{error}");
+    let signature = rescue_signature(&tool, &next_rescue_secret, &request);
+    let payment = wallet.external(request, &signature, false);
+    sandbox.send_message(payment).unwrap().expect_success().expect_out_msgs(1);
 }
 
 #[test]

@@ -467,7 +467,7 @@ jobs:
         # hash assertions and nothing else.
         run: cargo test --manifest-path tosctl/src/Cargo.toml -p contracts --locked --no-fail-fast
 
-      - name: Verify v17 self-pay retirement and paid execution
+      - name: Verify v17 self-pay admission, recovery and paid execution
         env:
           TOS_ROOT: ${{ github.workspace }}
           FUNC_PATH: ${{ github.workspace }}/build/crypto/func
@@ -475,8 +475,10 @@ jobs:
         run: |
           sh test/rescue-fee-gate/tools/build.sh "$RUNNER_TEMP/self-pay-signers"
           export SLH_TOOL="$RUNNER_TEMP/self-pay-signers/slh_tool"
+          # The fixture exporter requires the separate hosted governance rehearsal's chain domain.
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
-            --test wallet_self_pay_v2_sandbox -- --include-ignored --nocapture
+            --test wallet_self_pay_v2_sandbox -- --include-ignored --nocapture \
+            --skip export_self_pay_v2_governance_payment
 
       # Every VM crate test, not a filtered subset: its get-method tests run against the
       # Elector fixtures the contracts suite above checks against the zerostate.
