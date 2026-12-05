@@ -5,15 +5,9 @@ from unittest.mock import create_autospec
 
 import pytest
 from contract import WalletV1
+from pq_mixed_election_rehearsal import Rehearsal, gas_credit, proposal, with_gas_credit
 from pytosiq_core import Address, begin_cell
 from toslib.client import ToslibClient
-
-from test.integration.pq_mixed_election_rehearsal import (
-    Rehearsal,
-    gas_credit,
-    proposal,
-    with_gas_credit,
-)
 
 
 def prices(prefix, tag, credit):
