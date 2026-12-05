@@ -116,7 +116,7 @@ pub enum PaymentRole {
     Rescue = 2,
 }
 
-/// Build the exact request to hash and sign under the self-pay PRIMARY context.
+/// Build the exact request to hash and sign under the selected payment role.
 pub fn execute(
     birth: &Birth,
     role: PaymentRole,
