@@ -619,6 +619,12 @@ mod tests {
     #[test]
     fn enrollment_refuses_canonical_aliases_of_a_new_file_vault() {
         let scratch = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         let identity = scratch.path().join("identity.json");
         let backup = scratch.path().join("backup.txt");
         for path in [&identity, &backup] {
