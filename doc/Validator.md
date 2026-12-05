@@ -86,9 +86,9 @@ suite 3): 4,500 base gas at version 16 and 2,500 from version 17, plus cell
 loads. The original price was calibrated for validators that verify with
 SHA-NI: one verification of an adversarially chosen signature was put at
 210-360 µs (`crypto/vm/pqops.h`), the upper figure being the testnet VPS
-class. A
-price must hold on the slowest permitted validator, so a host is permitted
-when its verifier is no slower than that reference class. Where
+class. This establishes the reference class for the v16 price. The v17
+tariff still needs verification and sustained admission measurements on
+the minimum supported validator hardware. Where
 `crypto/vm/pqops.h` and [GlobalVersions.md](GlobalVersions.md) say SHA-NI,
 read: the hardware backend of the architecture.
 

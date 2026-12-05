@@ -596,6 +596,9 @@ single-attempt limit shared with child VMs continue to apply. The complete
 stack-prepared check is 9,039 gas (row `s3-valid-v17` in
 `test/rescue-fee-gate/mldsa87-expected.tsv`). This VM tariff applies to
 both ML-DSA-44 and ML-DSA-87 wallet recovery. ConfigParam 21 is independent.
+The v16 reference-hardware calibration predates this tariff. Before v17
+activation, measure verification cost and sustained admission capacity on
+the minimum supported validator hardware.
 
 ConfigParam 49 encodes the validator signature policy as
 `pq_consensus_policy_v1#a2 suites:uint8`. An absent parameter admits ML-DSA-44
