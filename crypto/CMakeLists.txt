@@ -401,6 +401,11 @@ set_target_properties(fift-lib PROPERTIES OUTPUT_NAME fift)
 
 add_executable(fift fift/fift-main.cpp)
 target_link_libraries(fift PUBLIC fift-lib git)
+if (USE_EMSCRIPTEN)
+  # Fift needs the same verifier stack as the emulator and must return VM exceptions as exit codes.
+  target_link_options(fift PRIVATE -sSTACK_SIZE=262144 -fexceptions)
+  target_compile_options(fift PRIVATE -fexceptions)
+endif()
 if (WINGETOPT_FOUND)
   target_link_libraries_system(fift wingetopt)
 endif()

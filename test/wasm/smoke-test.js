@@ -7,12 +7,12 @@
 // - funcfiftlib reports the commit it was built from, compiles a contract to a
 //   code cell, and rejects a source with a syntax error (the negative control:
 //   a compiler that answered "ok" to everything would pass the first check);
-// - the emulator reports the same commit and verifies an ML-DSA-87 signature
-//   through the v17 VM while preserving the v16 unknown-suite result.
+// - the emulator reports the same commit. The emulator and the standalone
+//   Fift executable reject suite 5 under v16 and verify its signature under v17.
 'use strict';
 
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 
 function fail(message) {
   console.error(`wasm smoke test: ${message}`);
@@ -69,6 +69,26 @@ async function main() {
   const vector = JSON.parse(execFileSync('python3', [path.join(__dirname, 'mldsa87-smoke-input.py')], {
     encoding: 'utf8',
   }));
+  const fift = path.resolve(dir, 'fift.js');
+  const fiftVersion = execFileSync(process.execPath, [fift, '-V'], { encoding: 'utf8' });
+  if (!fiftVersion.includes(`Commit: ${commit},`)) {
+    fail(`Fift reports ${JSON.stringify(fiftVersion.trim())}, not commit ${commit}`);
+  }
+  for (const [version, exitCode] of [[17, '0'], [16, '5']]) {
+    const input = `0 "${vector.params.code}" base64>B B>boc <s ${version} 1024 runvmx . cr\n`;
+    const result = spawnSync(process.execPath, [fift, '-v', '0', '-n', '-'], {
+      input,
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    const actual = result.stdout?.trim();
+    if (result.error || result.status !== 0 || actual !== exitCode) {
+      const detail = result.error?.message || result.stderr?.split('\n')
+        .filter((line) => line.length < 500).slice(0, 8).join('\n');
+      fail(`Fift suite 5 under v${version}: expected ${exitCode}, got ${JSON.stringify(actual)} (process status ${result.status})\n${detail}`);
+    }
+  }
+
   function getMethod(version, exitCode) {
     const inputs = [JSON.stringify(vector.params), vector.stack, vector.versions[version]].map((input) => {
       const size = emulator.lengthBytesUTF8(input) + 1;
