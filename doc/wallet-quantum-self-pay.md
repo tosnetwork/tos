@@ -166,20 +166,21 @@ lock for suite 5. The receiver requires global version 17 for external
 messages. The v1 bytecode hash remains
 `4f4d4d55622992eeee9b4db05c2b447ca05d9c49e6ad5d027c7f9b16d759b93b`.
 
-With the 12,000 gas suite-5 opcode price, the v17 sandbox measured the
-following minimum initial credits. These values are for the tested shapes.
+With the v17 base charges of 12,000 gas for suite 5 and 2,500 gas for
+SLH-DSA, the sandbox measured the following minimum initial credits for
+these transaction shapes.
 
 | Signed operation | Pre-ACCEPT gas credit |
 | --- | ---: |
 | PRIMARY first payment with StateInit | 28,603 |
 | PRIMARY subsequent payment | 28,603 |
-| SLH-DSA RESCUE configure with StateInit | 20,916 |
-| SLH-DSA RESCUE lock with StateInit | 20,864 |
-| SLH-DSA RESCUE payment after lock | 20,594 |
-| SLH-DSA RESCUE migrate on a deployed wallet | 20,846 |
+| SLH-DSA RESCUE configure with StateInit | 18,916 |
+| SLH-DSA RESCUE lock with StateInit | 18,864 |
+| SLH-DSA RESCUE payment after lock | 18,594 |
+| SLH-DSA RESCUE migrate on a deployed wallet | 18,846 |
 
-These operations fit in the sandbox's 32,000 gas test profile. The
-ordinary 20,000 basechain gas credit is below each measured minimum. The
+All tested recovery operations fit in the ordinary 20,000 basechain gas
+credit. PRIMARY payments require the sandbox's higher test credit. The
 sandbox verifies that configure puts the account in rescue-only mode and a
 subsequent migration authorizes both new keys at the original address. It also
 verifies that a paid out-of-gas first payment keeps the replay guard and emits

@@ -110,12 +110,12 @@ MUTATIONS = {
     "SLH attempt taken after the base charge": Mutation(
         PQ,
         [
+            ("            engine.slh_counter = engine.slh_counter.saturating_add(1);\n", ""),
             (
-                "            engine.slh_counter = engine.slh_counter.saturating_add(1);\n"
-                "            engine.try_use_gas(SLH_BASE_GAS)?;\n",
-                "            engine.try_use_gas(SLH_BASE_GAS)?;\n"
+                "            engine.try_use_gas(base_gas)?;\n",
+                "            engine.try_use_gas(base_gas)?;\n"
                 "            engine.slh_counter = engine.slh_counter.saturating_add(1);\n",
-            )
+            ),
         ],
         ("p-child-oog-base-then-parent",),
     ),

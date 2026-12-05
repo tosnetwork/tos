@@ -794,8 +794,10 @@ class BlockSignatureSetSimplexPQ final : public BlockSignatureSet {
       if (validator == nullptr) {
         return td::Status::Error("pq signatures: unknown validator_id");
       }
+      // Use the trusted descriptor's suite. get_weight() already rejects a conflicting signature label.
       const auto result = tos::pq::verify_consensus_signature(
-          signature.algorithm_id, std::string_view(message.data(), message.size()), tos::pq::simplex_sign_context,
+          static_cast<tos::pq::PQAlgorithmId>(validator->algorithm_id),
+          std::string_view(message.data(), message.size()), tos::pq::simplex_sign_context,
           std::string_view(signature.signature.data(), signature.signature.size()), validator->pq_public_key);
       if (result == tos::pq::VerifyResult::malformed_input) {
         return td::Status::Error("pq signatures: malformed verification input");

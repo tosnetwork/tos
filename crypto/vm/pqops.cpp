@@ -179,7 +179,11 @@ int exec_pq_suite(VmState* st) {
     }
     case pq_suite_slhdsa128s: {
       st->register_slh_attempt(pq_slhdsa128s_max_per_execution);
-      st->consume_gas_chk(pq_slhdsa128s_base_gas);
+      constexpr int reduced_price_min_version = 17;
+      constexpr long long reduced_base_gas = 2500;
+      const long long base_gas =
+          st->get_global_version() >= reduced_price_min_version ? reduced_base_gas : pq_slhdsa128s_base_gas;
+      st->consume_gas_chk(base_gas);
       const auto key = read_pq_bytes(st, public_key_cell, tos::pq::slhdsa128s_public_key_bytes, pq_slhdsa128s_byte_gas);
       const auto signature =
           read_pq_bytes(st, signature_cell, tos::pq::slhdsa128s_signature_bytes, pq_slhdsa128s_byte_gas);

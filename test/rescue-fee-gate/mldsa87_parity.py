@@ -1,4 +1,4 @@
-"""Add a production-signed ML-DSA-87 vector and focused boundary cases to the VM corpus."""
+"""Extend the VM corpus with version 17 signature and gas checks."""
 
 import argparse
 from pathlib import Path
@@ -43,6 +43,12 @@ def main():
     add("out-of-gas-reading-key", "E-14", gas=12_300)
     rows.append("\t".join(pre_activation))
     legacy = (HERE / "suite-scenarios.tsv").read_text()
+    for line in legacy.splitlines():
+        row = line.split("\t")
+        if row[0] in {"s3-valid", "s3-bitflip", "p-two-calls", "p-child-isolated-then-parent"}:
+            row[0] += "-v17"
+            row[1] = "17"
+            rows.append("\t".join(row))
     args.output.write_text(legacy + "\n".join(rows) + "\n")
 
 

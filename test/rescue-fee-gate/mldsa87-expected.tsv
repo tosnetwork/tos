@@ -7,3 +7,7 @@ mldsa87-one-byte-message	0	18040	0	2
 mldsa87-two-byte-message	0	18041	0	2
 mldsa87-out-of-gas-reading-key	-14	12334	99	2
 mldsa87-valid-before-v17	5	84	99	2
+s3-valid-v17	0	9039	-1	2
+s3-bitflip-v17	0	9039	0	2
+p-two-calls-v17	5	9536	99	16
+p-child-isolated-then-parent-v17	5	9759	99	20

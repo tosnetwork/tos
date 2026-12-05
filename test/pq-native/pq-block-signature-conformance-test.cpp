@@ -415,6 +415,17 @@ int main() {
     fail("PQ_BLOCK_SIGNATURE_WEIGHT_MISMATCH case=mixed-quorum");
   }
 
+  auto mislabelled_quorum = clone_pairs(mixed_quorum);
+  mislabelled_quorum[0].algorithm_id = mixed_quorum[1].algorithm_id;
+  mislabelled_quorum[0].signature = mixed_quorum[1].signature.clone();
+  auto mislabelled =
+      require_ok(block::BlockSignatureSet::create_simplex_pq_final(
+                     std::move(mislabelled_quorum), Fixture::catchain_seqno,
+                     mixed.validator_set->get_validator_set_hash(), mixed.session, Fixture::slot, candidate(mixed.id)),
+                 "mislabelled-signature-construction");
+  expect_error(block::verify_pq_finality(mixed_context, *mislabelled, block::FinalityRole::Final),
+               "pq signatures: validator algorithm mismatch", "mislabelled-signature-finality");
+
   const auto expect_alternate_session_rejected = [&](std::string_view name, td::Bits256 alternate_session) {
     if (alternate_session == fixture.session) {
       fail("PQ_BLOCK_SIGNATURE_ALTERNATE_SESSION_COLLISION case=" + std::string(name));

@@ -71,9 +71,9 @@ fn measure_admission_credit(sandbox: &mut Blockchain, message: &Message, name: &
             }
         }
     };
-    let mut low = 20_000;
+    let mut low = 10_000;
     let mut high = 32_000;
-    assert!(!accepts(low), "{name}: accepted with 20,000 gas");
+    assert!(!accepts(low), "{name}: accepted below the measurement range");
     assert!(accepts(high), "{name}: exceeded 32,000 gas");
     while high - low > 1 {
         let middle = low + (high - low) / 2;
@@ -358,7 +358,7 @@ fn self_pay_v2_rescue_can_retire_primary_and_still_pay() {
     let (public, secret) = fixture_rescue_keys(&tool, "33");
     let wallet = Wallet::with_rescue_key(compile("wallet-quantum-self-pay-v2.fc"), &public);
 
-    let mut chain_v17 = chain(17, 32_000);
+    let mut chain_v17 = chain(17, 20_000);
     let recipient = chain_v17.treasury("qsp-v2-rescue-recipient", TOS).unwrap();
     let deadline = chain_v17.now() + 120;
     let mut lock_payload = BuilderData::new();
@@ -390,15 +390,15 @@ fn self_pay_v2_rescue_can_retire_primary_and_still_pay() {
         sandbox.send_message(lock.clone())
     };
     let payment_admitted = |credit| {
-        let mut sandbox = chain(17, 32_000);
+        let mut sandbox = chain(17, 20_000);
         wallet.prefund(&mut sandbox);
         sandbox.send_message(lock.clone()).unwrap().expect_success();
         sandbox.set_config(chain(17, credit).config_params().clone()).unwrap();
         sandbox.send_message(payment.clone())
     };
     for (name, attempt, expected) in [
-        ("rescue lock", &lock_admitted as &dyn Fn(u64) -> _, 20_864),
-        ("rescue payment after lock", &payment_admitted, 20_594),
+        ("rescue lock", &lock_admitted as &dyn Fn(u64) -> _, 18_864),
+        ("rescue payment after lock", &payment_admitted, 18_594),
     ] {
         let below = attempt(expected - 1).err().expect("unexpected acceptance below the boundary");
         assert!(below.to_string().contains("exit code: -14"), "{name}: {below}");
@@ -414,7 +414,7 @@ fn self_pay_v2_rescue_configures_and_replaces_both_keys() {
     let (public, secret) = fixture_rescue_keys(&tool, "33");
     let (next_rescue, next_rescue_secret) = fixture_rescue_keys(&tool, "44");
     let mut wallet = Wallet::with_rescue_key(compile("wallet-quantum-self-pay-v2.fc"), &public);
-    let mut sandbox = chain(17, 32_000);
+    let mut sandbox = chain(17, 20_000);
     let recipient = sandbox.treasury("qsp-v2-migration-recipient", TOS).unwrap();
     let deadline = sandbox.now() + 120;
     wallet.prefund(&mut sandbox);
@@ -427,7 +427,7 @@ fn self_pay_v2_rescue_configures_and_replaces_both_keys() {
     let configure = wallet.external(configure, &signature, true);
     assert_eq!(
         measure_admission_credit(&mut sandbox, &configure, "RESCUE configure with StateInit"),
-        20_916
+        18_916
     );
     sandbox.send_message(configure).unwrap().expect_success().expect_out_msgs(0);
     let original_public = ml_dsa_87::KG::keygen_from_seed(&[7; 32]).0;
@@ -446,10 +446,11 @@ fn self_pay_v2_rescue_configures_and_replaces_both_keys() {
     let migrate = wallet.request(2, 4, 1, deadline, migrate_payload.into_cell().unwrap());
     let signature = rescue_signature(&tool, &secret, &migrate);
     let migrate = wallet.external(migrate, &signature, false);
-    assert_eq!(measure_admission_credit(&mut sandbox, &migrate, "RESCUE migrate"), 20_846);
+    assert_eq!(measure_admission_credit(&mut sandbox, &migrate, "RESCUE migrate"), 18_846);
     sandbox.send_message(migrate).unwrap().expect_success().expect_out_msgs(0);
     wallet.authority = successor;
 
+    sandbox.set_config(chain(17, 32_000).config_params().clone()).unwrap();
     let request = wallet.request(1, 0, 2, deadline, payment_payload.clone());
     let old_payment = wallet.sign_primary(request.clone(), PRIMARY_CONTEXT, false);
     let error = sandbox.send_message(old_payment).err().expect("old PRIMARY key still accepted");
