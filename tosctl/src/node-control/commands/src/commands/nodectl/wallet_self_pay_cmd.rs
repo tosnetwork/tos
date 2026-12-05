@@ -8,11 +8,16 @@ use chain_block::{
 use chain_rpc_client::v2::data_models::{ExactBocSubmissionStatus, RelayNetworkDomainPin};
 use common::app_config::ProofVerifierConfig;
 use contracts::proven_getters::{ProvenAccountState, ProvenGetterProvider, ReadPolicy};
-use contracts::wallet_self_pay::{self, Birth, Profile};
+use contracts::wallet::send_fees::{
+    AccountStorage, ENVELOPE_BITS, ENVELOPE_CELLS, forward_fee, gas_fee, outbound_forward_param,
+    storage_due, tree_size,
+};
+use contracts::wallet_self_pay::{self, Birth, PaymentRole, Profile};
 use secrets_vault::{
     secret_input::{SecretSource, read_secret},
     types::secret_id::SecretId,
     vault::SecretVault,
+    vault_builder::SecretVaultBuilder,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -112,11 +117,17 @@ pub struct SendCmd {
     output: PathBuf,
     #[arg(long, requires = "network_pin")]
     broadcast: bool,
+    /// Authorize this v2 payment with the enrolled SLH-DSA rescue key.
+    #[arg(long)]
+    rescue: bool,
 }
 
 const SCHEMA_V1: &str = "tos-quantum-self-pay-identity-v1";
 const SCHEMA_V2: &str = "tos-quantum-self-pay-identity-v2";
 const MLDSA87_MIN_GAS_CREDIT: u64 = 32_000;
+// The deployment-fee fixture spends 32,445 gas including the action, with or
+// without StateInit. Keep paid headroom for the supported single-transfer shape.
+const MLDSA87_MIN_PAYMENT_GAS_LIMIT: u64 = 34_000;
 
 fn identity_schema(profile: Profile) -> &'static str {
     match profile {
@@ -173,6 +184,23 @@ fn unused_output(path: &Path) -> anyhow::Result<PathBuf> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(target),
         Err(error) => Err(error.into()),
     }
+}
+
+fn enrollment_paths(
+    identity: &Path,
+    backup: &Path,
+    vault_url: &str,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let identity = unused_output(identity)?;
+    let backup = unused_output(backup)?;
+    ensure!(identity != backup, "identity and backup require separate files");
+    if let Some((vault, lock)) = SecretVaultBuilder::file_persistence_paths(vault_url)? {
+        ensure!(
+            identity != vault && backup != vault && identity != lock && backup != lock,
+            "identity and backup must be separate from the file vault and its lock"
+        );
+    }
+    Ok((identity, backup))
 }
 
 fn save_enrollment(
@@ -350,6 +378,74 @@ fn check_network(
     Ok(())
 }
 
+fn proven_config(state: &ProvenAccountState, number: u32) -> anyhow::Result<ConfigParamEnum> {
+    let cell = state
+        .config_param(number)
+        .with_context(|| format!("missing proven ConfigParam {number}"))?;
+    ensure!(
+        cell.cell_type() == CellType::Ordinary && cell.level() == 0,
+        "invalid proven configuration cell"
+    );
+    Ok(ConfigParamEnum::construct_from_cell_and_number(cell.clone(), number)?)
+}
+
+fn require_payment_balance(balance: u128, amount: u64, reserve: u128) -> anyhow::Result<()> {
+    let needed = u128::from(amount).checked_add(reserve).context("payment and fees overflow")?;
+    ensure!(
+        balance >= needed,
+        "wallet needs {needed} nanotons for payment and fees at the proven checkpoint"
+    );
+    Ok(())
+}
+
+fn payment_fee_reserve(
+    state: &ProvenAccountState,
+    deadline: u32,
+    request: &Cell,
+    install: Option<&chain_block::StateInit>,
+    payment: &Message,
+    recipient: &MsgAddressInt,
+    signature_bytes: u64,
+) -> anyhow::Result<u128> {
+    let ConfigParamEnum::ConfigParam18(storage) = proven_config(state, 18)? else {
+        anyhow::bail!("missing storage prices");
+    };
+    let ConfigParamEnum::ConfigParam21(gas) = proven_config(state, 21)? else {
+        anyhow::bail!("missing basechain gas prices");
+    };
+    let ConfigParamEnum::ConfigParam25(import) = proven_config(state, 25)? else {
+        anyhow::bail!("missing basechain forward prices");
+    };
+    let outbound = match outbound_forward_param(0, recipient.workchain_id()) {
+        25 => import.clone(),
+        number => match proven_config(state, number)? {
+            ConfigParamEnum::ConfigParam24(prices) => prices,
+            _ => anyhow::bail!("missing masterchain forward prices"),
+        },
+    };
+    let init = install.map(|state| state.serialize()).transpose()?;
+    let mut roots = vec![request];
+    roots.extend(init.as_ref());
+    let (cells, bits) = tree_size(&roots)?;
+    let signature_cells = signature_bytes.div_ceil(127);
+    let import_fee = forward_fee(
+        &import,
+        bits + signature_bytes * 8 + ENVELOPE_BITS,
+        cells + signature_cells + ENVELOPE_CELLS,
+    )?;
+    let outbound_cell = payment.serialize()?;
+    let (cells, bits) = tree_size(&[&outbound_cell])?;
+    let outbound_fee = forward_fee(&outbound, bits + ENVELOPE_BITS, cells + ENVELOPE_CELLS)?;
+    let compute_fee = gas_fee(&gas, gas.gas_limit)?;
+    let storage_fee =
+        storage_due(&storage.prices()?, &AccountStorage::from_account(state.account())?, deadline)?;
+    compute_fee
+        .checked_add(storage_fee)
+        .and_then(|sum| sum.checked_add(import_fee))
+        .and_then(|sum| sum.checked_add(outbound_fee))
+        .context("payment fee reserve overflows")
+}
+
 fn check_mldsa87_gas(gas: &Cell) -> anyhow::Result<()> {
     ensure!(
         gas.cell_type() == CellType::Ordinary && gas.level() == 0,
@@ -361,13 +457,22 @@ fn check_mldsa87_gas(gas: &Cell) -> anyhow::Result<()> {
         anyhow::bail!("invalid proven basechain gas prices");
     };
     ensure!(
-        prices.gas_credit.min(prices.gas_limit) >= MLDSA87_MIN_GAS_CREDIT,
-        "ML-DSA-87 payments require basechain ConfigParam 21 gas credit and gas limit of at least {MLDSA87_MIN_GAS_CREDIT}"
+        prices.gas_credit >= MLDSA87_MIN_GAS_CREDIT,
+        "ML-DSA-87 payments require basechain ConfigParam 21 gas credit of at least {MLDSA87_MIN_GAS_CREDIT}"
+    );
+    ensure!(
+        prices.gas_limit >= MLDSA87_MIN_PAYMENT_GAS_LIMIT,
+        "ML-DSA-87 payments require a paid gas limit of at least {MLDSA87_MIN_PAYMENT_GAS_LIMIT}"
     );
     Ok(())
 }
 
-fn primary_state(data: Cell, birth: &Birth, birth_authority: &Cell) -> anyhow::Result<(u64, u64)> {
+fn payment_state(
+    data: Cell,
+    birth: &Birth,
+    birth_authority: &Cell,
+    role: PaymentRole,
+) -> anyhow::Result<(u64, u64)> {
     let mut state = SliceData::load_cell(data)?;
     ensure!(
         state.get_next_byte()? == birth.profile.state_version(),
@@ -375,14 +480,18 @@ fn primary_state(data: Cell, birth: &Birth, birth_authority: &Cell) -> anyhow::R
     );
     let _seqno = state.get_next_u32()?;
     let _wallet_id = state.get_next_u32()?;
-    ensure!(state.get_next_u16()? == 0, "the wallet has retired PRIMARY");
+    let retired = state.get_next_u16()?;
+    if role == PaymentRole::Primary {
+        ensure!(retired == 0, "the wallet has retired PRIMARY");
+    }
     let epoch = state.get_next_u64()?;
-    let nonce = state.get_next_u64()?;
-    let _rescue_nonce = state.get_next_u64()?;
+    let primary_nonce = state.get_next_u64()?;
+    let rescue_nonce = state.get_next_u64()?;
     ensure!(
         state.checked_drain_reference()? == *birth_authority && state.is_empty_cell(),
         "the installed authority differs from the enrolled identity"
     );
+    let nonce = if role == PaymentRole::Rescue { rescue_nonce } else { primary_nonce };
     Ok((epoch, nonce))
 }
 
@@ -406,28 +515,40 @@ impl SendCmd {
     pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
         let identity = read_identity(&self.quantum_identity)?;
         let birth = identity.birth()?;
+        ensure!(!self.rescue || birth.profile == Profile::MlDsa87, "--rescue requires a v2 wallet");
+        let (payment_role, role, key, purpose) = if self.rescue {
+            (
+                PaymentRole::Rescue,
+                Role::Rescue,
+                birth.rescue_key.as_slice(),
+                Purpose::SelfPayV2Rescue,
+            )
+        } else {
+            (
+                PaymentRole::Primary,
+                primary_role(birth.profile),
+                birth.primary_key.as_slice(),
+                Purpose::SelfPay,
+            )
+        };
         let init = birth.build()?;
         let code = init.code().context("birth state has no code")?.clone();
         let address = wallet_self_pay::address(&init)?;
         let authority = init.data().context("birth state has no data")?.reference(0)?;
         let proof: ProofVerifierConfig = serde_json::from_reader(File::open(&self.proof_config)?)?;
         let provider = ProvenGetterProvider::new(&proof)?;
-        let params: &[u32] = match birth.profile {
-            Profile::MlDsa44 => &[8, 19, 48],
-            Profile::MlDsa87 => &[8, 19, 21, 48],
-        };
+        let mut params = vec![8, 18, 19, 21, 25, 48];
+        if self.recipient.workchain_id() == -1 {
+            params.push(24);
+        }
         let state =
-            provider.read_funded_account_with_config(&address, params, &ReadPolicy::Live).await?;
+            provider.read_funded_account_with_config(&address, &params, &ReadPolicy::Live).await?;
         let checkpoint_time = state.evidence().block_gen_utime;
         let deadline =
             payment_deadline(checkpoint_time, std::time::UNIX_EPOCH.elapsed()?.as_secs())?;
         check_network(&state, &birth, deadline)?;
         let balance: u128 =
             state.evidence().account.balance.parse().context("invalid proven wallet balance")?;
-        ensure!(
-            balance > u128::from(self.amount_nanotos),
-            "fund the wallet address before sending and leave a fee balance"
-        );
         let (epoch, nonce, install) = match state.account().status() {
             AccountStatus::AccStateUninit => (0, 0, Some(init)),
             AccountStatus::AccStateActive => {
@@ -435,10 +556,11 @@ impl SendCmd {
                     state.account().get_code() == Some(code),
                     "unexpected deployed Quantum wallet code"
                 );
-                let (epoch, nonce) = primary_state(
+                let (epoch, nonce) = payment_state(
                     state.account().get_data().context("wallet data is missing")?,
                     &birth,
                     &authority,
+                    payment_role,
                 )?;
                 (epoch, nonce, None)
             }
@@ -457,10 +579,11 @@ impl SendCmd {
             CurrencyCollection::with_coins(self.amount_nanotos),
         ));
         let mut actions = OutActions::new();
-        actions.push_back(OutAction::new_send(3, payment));
+        actions.push_back(OutAction::new_send(3, payment.clone()));
         let actions = actions.write_to_new_cell()?.into_cell()?;
-        let request = wallet_self_pay::primary_execute(
+        let request = wallet_self_pay::execute(
             &birth,
+            payment_role,
             &address,
             authority.repr_hash().as_array(),
             epoch,
@@ -468,26 +591,26 @@ impl SendCmd {
             deadline,
             actions,
         )?;
+        let reserve = payment_fee_reserve(
+            &state,
+            deadline,
+            &request,
+            install.as_ref(),
+            &payment,
+            &self.recipient,
+            u64::try_from(role.signature_bytes())?,
+        )?;
+        require_payment_balance(balance, self.amount_nanotos, reserve)?;
         let (config, vault) = super::utils::load_config_vault(Path::new(config_path)).await?;
-        let role = primary_role(birth.profile);
         let signature = {
-            let mut signer = vault::load_bound(
-                &vault,
-                &role_id(&identity.address, role),
-                role,
-                &birth.primary_key,
-            )
-            .await?;
+            let mut signer =
+                vault::load_bound(&vault, &role_id(&identity.address, role), role, key).await?;
             payment_deadline(checkpoint_time, std::time::UNIX_EPOCH.elapsed()?.as_secs())?;
-            signer.sign_bound(
-                role,
-                &birth.primary_key,
-                Purpose::SelfPay,
-                request.repr_hash().as_array(),
-            )?
+            signer.sign_bound(role, key, purpose, request.repr_hash().as_array())?
         };
-        let message = wallet_self_pay::primary_external(
+        let message = wallet_self_pay::external(
             birth.profile,
+            payment_role,
             address,
             request,
             &signature,
@@ -533,8 +656,12 @@ impl CreateOptions {
             self.quantum_identity.as_deref().context("--quantum-identity is required")?;
         let backup_path =
             self.mnemonic_backup_file.as_deref().context("--mnemonic-backup-file is required")?;
-        ensure!(identity_path != backup_path, "identity and backup require separate files");
-        let (_, vault) = super::utils::load_config_vault(Path::new(config_path)).await?;
+        let url = Zeroizing::new(
+            SecretVaultBuilder::read_url_from_env()?.context("VAULT_URL is not set")?,
+        );
+        let (identity_path, backup_path) = enrollment_paths(identity_path, backup_path, &url)?;
+        common::app_config::AppConfig::load(Path::new(config_path))?;
+        let vault = SecretVaultBuilder::from_url(&url).await?;
         let words = Zeroizing::new(tos_native_mnemonic::generate(24)?);
         let phrase = Zeroizing::new(words.join(" "));
         let master = Zeroizing::new(tos_native_mnemonic::private_seed(&phrase, "")?);
@@ -553,7 +680,7 @@ impl CreateOptions {
         };
         // Preserve recovery inputs before the first vault write. A restore can retry
         // after a partially completed enrollment without replacing any existing key.
-        save_enrollment(identity_path, backup_path, &identity, &phrase)?;
+        save_enrollment(&identity_path, &backup_path, &identity, &phrase)?;
         store_roles(&vault, &birth, &master, &identity.address).await?;
         println!("{}", serde_json::to_string_pretty(&identity)?);
         Ok(())
@@ -590,17 +717,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mldsa87_payment_requires_the_proven_gas_envelope() {
+    fn mldsa87_payment_requires_credit_and_paid_gas_independently() {
         use chain_block::GasLimitsPrices;
-        for (credit, limit, ready) in
-            [(20_000, 2_000_000, false), (32_000, 31_999, false), (32_000, 2_000_000, true)]
-        {
+        for (credit, limit, ready) in [
+            (31_999, 2_000_000, false),
+            (32_000, 32_000, false),
+            (32_000, 33_999, false),
+            (32_000, 34_000, true),
+        ] {
             let gas =
                 GasLimitsPrices { gas_credit: credit, gas_limit: limit, ..Default::default() }
                     .serialize()
                     .unwrap();
             assert_eq!(check_mldsa87_gas(&gas).is_ok(), ready);
         }
+    }
+
+    #[test]
+    fn enrollment_refuses_canonical_aliases_of_a_new_file_vault() {
+        let scratch = tempfile::tempdir().unwrap();
+        let identity = scratch.path().join("identity.json");
+        let backup = scratch.path().join("backup.txt");
+        for path in [&identity, &backup] {
+            let url = format!(
+                "file://{}/./{}?master_key=unused",
+                scratch.path().display(),
+                path.file_name().unwrap().display()
+            );
+            let error = enrollment_paths(&identity, &backup, &url).unwrap_err();
+            assert!(error.to_string().contains("separate from the file vault"));
+            assert!(!identity.exists() && !backup.exists());
+        }
+    }
+
+    #[test]
+    fn payment_requires_full_fees_in_addition_to_amount() {
+        assert!(require_payment_balance(1_099, 1_000, 100).is_err());
+        assert!(require_payment_balance(1_100, 1_000, 100).is_ok());
     }
 
     #[test]

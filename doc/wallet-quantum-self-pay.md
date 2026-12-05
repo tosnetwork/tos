@@ -250,7 +250,9 @@ verifies that a paid out-of-gas first payment keeps the replay guard and emits
 no transfer. For the CLI, wallet creation, restoration from the original
 identity and mnemonic, first payment with StateInit, and subsequent payment
 from the restored vault are one release check. The v17 payment command
-requires a proven basechain gas credit and gas limit of at least 32,000.
+requires proven basechain gas credit of at least 32,000 and a paid gas limit
+of at least 34,000. To pay with the enrolled v2 SLH-DSA rescue key, use
+`self-pay-send --rescue` with the same proof and payment options.
 Enable that credit through governance on the target chain. The wallet contract
 does not change network fee parameters.
 

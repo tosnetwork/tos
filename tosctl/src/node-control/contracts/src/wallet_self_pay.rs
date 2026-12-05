@@ -109,9 +109,17 @@ pub fn address(init: &StateInit) -> anyhow::Result<MsgAddressInt> {
     Ok(MsgAddressInt::with_params(0, cell.repr_hash())?)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PaymentRole {
+    Primary = 1,
+    Rescue = 2,
+}
+
 /// Build the exact request to hash and sign under the self-pay PRIMARY context.
-pub fn primary_execute(
+pub fn execute(
     birth: &Birth,
+    role: PaymentRole,
     wallet: &MsgAddressInt,
     authority_hash: &[u8; 32],
     epoch: u64,
@@ -134,7 +142,7 @@ pub fn primary_execute(
     request.append_raw(&birth.namespace, 256)?;
     wallet.write_to(&mut request)?;
     request.append_raw(authority_hash, 256)?;
-    request.append_u8(1)?; // PRIMARY
+    request.append_u8(role as u8)?;
     request.append_u64(epoch)?;
     request.append_u64(nonce)?;
     request.append_u32(deadline)?;
@@ -143,15 +151,19 @@ pub fn primary_execute(
     request.into_cell()
 }
 
-pub fn primary_external(
+pub fn external(
     profile: Profile,
+    role: PaymentRole,
     destination: MsgAddressInt,
     request: Cell,
     signature: &[u8],
     birth: Option<StateInit>,
 ) -> anyhow::Result<Cell> {
-    let (_, signature_bytes) = profile.key_and_signature_bytes();
-    ensure!(signature.len() == signature_bytes, "invalid PRIMARY signature size");
+    let signature_bytes = match role {
+        PaymentRole::Primary => profile.key_and_signature_bytes().1,
+        PaymentRole::Rescue => 7856,
+    };
+    ensure!(signature.len() == signature_bytes, "invalid self-pay signature size");
     let mut body = BuilderData::new();
     body.checked_append_reference(request)?;
     body.checked_append_reference(byte_chain(signature)?)?;

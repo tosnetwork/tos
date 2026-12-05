@@ -52,6 +52,7 @@ pub enum Purpose {
     Pop = 2,
     Preparation = 3,
     SelfPay = 4,
+    SelfPayV2Rescue = 5,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

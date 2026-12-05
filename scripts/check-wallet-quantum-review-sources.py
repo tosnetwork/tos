@@ -26,8 +26,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "d17bb7b0fede868aca2872674b454d217ae6eb84352a1421a3d4507a13a6ce6f",
         },
         {
-            "bytes": 1967,
-            "sha256": "9c06e12081425d072a724da128a8fe4e058993bdeb7da390e81d99fc8e329fbb",
+            "bytes": 2015,
+            "sha256": "f5de4e4e08b59720a12b0526e25580a14d6cef842007842aed58331bea46605d",
         },
     ),
     "repository/tosctl/src/node-control/contracts/src/wallet_quantum_manifest.rs": (

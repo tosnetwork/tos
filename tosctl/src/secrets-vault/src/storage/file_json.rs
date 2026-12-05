@@ -181,10 +181,7 @@ impl FileJsonStorage {
         })
     }
 
-    // Every file-backed instance, including readers with a cached snapshot,
-    // participates in this lock. Keep the stable sidecar inode after closing:
-    // deleting it would let a new opener lock a different inode concurrently.
-    fn acquire_writer(requested: &Path) -> anyhow::Result<(PathBuf, std::fs::File)> {
+    pub(crate) fn persistence_paths(requested: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
         let parent = requested
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -193,7 +190,16 @@ impl FileJsonStorage {
         let parent = std::fs::canonicalize(parent)?;
         let name =
             requested.file_name().ok_or_else(|| anyhow::anyhow!("Vault filename required"))?;
-        let path = parent.join(name);
+        let mut lock_name = name.to_os_string();
+        lock_name.push(".lock");
+        Ok((parent.join(name), parent.join(lock_name)))
+    }
+
+    // Every file-backed instance, including readers with a cached snapshot,
+    // participates in this lock. Keep the stable sidecar inode after closing:
+    // deleting it would let a new opener lock a different inode concurrently.
+    fn acquire_writer(requested: &Path) -> anyhow::Result<(PathBuf, std::fs::File)> {
+        let (path, lock_path) = Self::persistence_paths(requested)?;
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) => {
                 anyhow::ensure!(
@@ -209,9 +215,6 @@ impl FileJsonStorage {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let mut lock_name = name.to_os_string();
-        lock_name.push(".lock");
-        let lock_path = parent.join(lock_name);
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -616,7 +619,7 @@ impl Storage for FileJsonStorage {
 #[cfg(all(test, unix))]
 mod persistence_tests {
     use super::FileJsonStorage;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     async fn open(path: &std::path::Path) -> anyhow::Result<FileJsonStorage> {
         use crate::crypto::{

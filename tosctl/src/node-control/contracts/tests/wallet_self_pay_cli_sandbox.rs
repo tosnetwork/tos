@@ -5,7 +5,7 @@ use chain_block::{
     AccountStatus, BuilderData, ConfigParam31, ConfigParamEnum, Deserializable, IBitstring,
     Message, OutAction, OutActions, Serializable,
 };
-use contracts::wallet_self_pay::{self, Birth, Profile};
+use contracts::wallet_self_pay::{self, Birth, PaymentRole, Profile};
 use tos_sandbox::{Blockchain, MessageBuilder};
 use wallet_pq_signer::{
     Purpose, Role,
@@ -49,6 +49,8 @@ fn exercise(profile: Profile, primary_role: Role, credit: u64) {
     let mut restored_primary = derive_signer_and_wipe(&mut restored, domain, primary_role).unwrap();
     assert_eq!(restored_primary.public_key(), birth.primary_key);
     drop(primary);
+    let mut restored = tos_native_mnemonic::private_seed(&phrase, "").unwrap();
+    let mut restored_rescue = derive_signer_and_wipe(&mut restored, domain, Role::Rescue).unwrap();
 
     let init = birth.build().unwrap();
     let address = wallet_self_pay::address(&init).unwrap();
@@ -73,6 +75,9 @@ fn exercise(profile: Profile, primary_role: Role, credit: u64) {
     config.set_config(ConfigParamEnum::ConfigParam31(ConfigParam31::default())).unwrap();
     let mut gas = config.gas_prices(false).unwrap();
     gas.gas_credit = credit;
+    if profile == Profile::MlDsa87 {
+        gas.gas_limit = 34_000;
+    }
     config.set_config(ConfigParamEnum::ConfigParam21(gas)).unwrap();
     chain.set_config(config).unwrap();
     let funder = chain.treasury("qsp-v1-funder", 50 * TOS).unwrap();
@@ -84,7 +89,10 @@ fn exercise(profile: Profile, primary_role: Role, credit: u64) {
         .unwrap();
     assert_eq!(chain.get_account(&address).unwrap().status(), AccountStatus::AccStateUninit);
 
-    for nonce in 0..2 {
+    let count = if profile == Profile::MlDsa87 { 3 } else { 2 };
+    for payment in 0..count {
+        let (role, nonce) =
+            if payment == 2 { (PaymentRole::Rescue, 0) } else { (PaymentRole::Primary, payment) };
         let before =
             chain.get_account(recipient.address()).unwrap().balance().unwrap().coins.as_u128();
         let mut actions = OutActions::new();
@@ -92,8 +100,9 @@ fn exercise(profile: Profile, primary_role: Role, credit: u64) {
             3,
             MessageBuilder::internal(&address, recipient.address(), TOS).build(),
         ));
-        let request = wallet_self_pay::primary_execute(
+        let request = wallet_self_pay::execute(
             &birth,
+            role,
             &address,
             authority.as_array(),
             0,
@@ -102,24 +111,48 @@ fn exercise(profile: Profile, primary_role: Role, credit: u64) {
             actions.serialize().unwrap(),
         )
         .unwrap();
-        let signature = restored_primary
-            .sign_bound(
-                primary_role,
-                &birth.primary_key,
-                Purpose::SelfPay,
-                request.repr_hash().as_array(),
+        let digest = request.repr_hash();
+        let signature = if role == PaymentRole::Rescue {
+            let wrong = restored_rescue
+                .sign_bound(Role::Rescue, &birth.rescue_key, Purpose::SelfPay, digest.as_array())
+                .unwrap();
+            let wrong = wallet_self_pay::external(
+                profile,
+                role,
+                address.clone(),
+                request.clone(),
+                &wrong,
+                None,
             )
             .unwrap();
-        let external = wallet_self_pay::primary_external(
+            let wrong = Message::construct_from_cell(wrong).unwrap();
+            assert!(
+                chain.send_message(wrong).err().unwrap().to_string().contains("exit code: 1808")
+            );
+            restored_rescue
+                .sign_bound(
+                    Role::Rescue,
+                    &birth.rescue_key,
+                    Purpose::SelfPayV2Rescue,
+                    digest.as_array(),
+                )
+                .unwrap()
+        } else {
+            restored_primary
+                .sign_bound(primary_role, &birth.primary_key, Purpose::SelfPay, digest.as_array())
+                .unwrap()
+        };
+        let external = wallet_self_pay::external(
             birth.profile,
+            role,
             address.clone(),
             request,
             &signature,
-            (nonce == 0).then_some(init.clone()),
+            (payment == 0).then_some(init.clone()),
         )
         .unwrap();
         let external = Message::construct_from_cell(external).unwrap();
-        if profile == Profile::MlDsa87 && nonce == 0 {
+        if profile == Profile::MlDsa87 && payment == 0 {
             let configured = chain.config_params().clone();
             let mut below = configured.clone();
             let mut gas = below.gas_prices(false).unwrap();
@@ -132,6 +165,18 @@ fn exercise(profile: Profile, primary_role: Role, credit: u64) {
                 chain.get_account(&address).unwrap().status(),
                 AccountStatus::AccStateUninit
             );
+            let snapshot = chain.snapshot();
+            let mut capped = configured.clone();
+            let mut gas = capped.gas_prices(false).unwrap();
+            gas.gas_limit = 32_000;
+            capped.set_config(ConfigParamEnum::ConfigParam21(gas)).unwrap();
+            chain.set_config(capped).unwrap();
+            chain.send_message(external.clone()).unwrap().expect_out_msgs(0);
+            assert_eq!(
+                chain.get_account(recipient.address()).unwrap().balance().unwrap().coins.as_u128(),
+                before
+            );
+            chain.restore(snapshot);
             chain.set_config(configured).unwrap();
         }
         let result = chain.send_message(external.clone()).unwrap();
