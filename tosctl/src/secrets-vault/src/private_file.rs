@@ -108,6 +108,15 @@ fn check_target(path: &Path) -> anyhow::Result<()> {
 }
 
 pub fn write_private_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    persist_private(path, data, true)
+}
+
+#[cfg(feature = "file-storage-json")]
+pub(crate) fn write_private_new_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    persist_private(path, data, false)
+}
+
+fn persist_private(path: &Path, data: &[u8], replace: bool) -> anyhow::Result<()> {
     let parent = prepare_parent(path)?;
     let name = path.file_name().ok_or_else(|| anyhow::anyhow!("missing persistence filename"))?;
     let target = parent.join(name);
@@ -118,7 +127,11 @@ pub fn write_private_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     file.write_all(data)?;
     file.as_file().sync_all()?;
     check_target(&target)?;
-    file.persist(&target).map_err(|e| e.error)?;
+    if replace {
+        file.persist(&target).map_err(|e| e.error)?;
+    } else {
+        file.persist_noclobber(&target).map_err(|e| e.error)?;
+    }
     fs::File::open(&parent)?.sync_all()?;
     Ok(())
 }
