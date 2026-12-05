@@ -170,6 +170,19 @@ fn enrollment_paths(
     Ok((identity, backup))
 }
 
+async fn open_enrollment_vault(
+    identity: &Path,
+    backup: &Path,
+    url: &str,
+) -> anyhow::Result<(std::sync::Arc<SecretVault>, PathBuf, PathBuf)> {
+    let (identity, backup) = enrollment_paths(identity, backup, url)?;
+    let vault = SecretVaultBuilder::from_url_reserving_file(url).await?;
+    // The real files now exist, so filesystem aliases also fail this check.
+    let identity = unused_output(&identity)?;
+    let backup = unused_output(&backup)?;
+    Ok((vault, identity, backup))
+}
+
 fn save_enrollment(
     identity_path: &Path,
     backup_path: &Path,
@@ -560,9 +573,9 @@ impl CreateOptions {
         let url = Zeroizing::new(
             SecretVaultBuilder::read_url_from_env()?.context("VAULT_URL is not set")?,
         );
-        let (identity_path, backup_path) = enrollment_paths(identity_path, backup_path, &url)?;
         common::app_config::AppConfig::load(Path::new(config_path))?;
-        let vault = SecretVaultBuilder::from_url(&url).await?;
+        let (vault, identity_path, backup_path) =
+            open_enrollment_vault(identity_path, backup_path, &url).await?;
         let words = Zeroizing::new(tos_native_mnemonic::generate(24)?);
         let phrase = Zeroizing::new(words.join(" "));
         let master = Zeroizing::new(tos_native_mnemonic::private_seed(&phrase, "")?);
@@ -615,6 +628,32 @@ impl RestoreCmd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn enrollment_reserves_new_vault_before_outputs_or_keys() {
+        let scratch = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let path = scratch.path().join("Wallet.json");
+        let url = format!("file://{}?master_key={}", path.display(), "ab".repeat(32));
+        let identity = scratch.path().join("identity.json");
+        let backup = scratch.path().join("backup.txt");
+        let (vault, _, _) = open_enrollment_vault(&identity, &backup, &url).await.unwrap();
+        assert!(path.is_file(), "the vault must occupy its path before enrollment can write");
+        assert!(!identity.exists() && !backup.exists());
+        assert!(
+            SecretVaultBuilder::from_url(&url).await.is_err(),
+            "reservation must keep the writer lock"
+        );
+        let snapshot = std::fs::read(&path).unwrap();
+        drop(vault);
+        let (_vault, _, _) = open_enrollment_vault(&identity, &backup, &url).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+    }
 
     #[test]
     fn enrollment_refuses_canonical_aliases_of_a_new_file_vault() {

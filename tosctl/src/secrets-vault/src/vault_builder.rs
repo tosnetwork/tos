@@ -115,12 +115,27 @@ impl SecretVaultBuilder {
     }
 
     pub async fn from_url(url: &str) -> anyhow::Result<Arc<SecretVault>> {
+        Self::open_url(url, false).await
+    }
+
+    /// Open the vault and reserve its on-disk file while holding the writer lock.
+    #[cfg(feature = "file-storage-json")]
+    pub async fn from_url_reserving_file(url: &str) -> anyhow::Result<Arc<SecretVault>> {
+        Self::open_url(url, true).await
+    }
+
+    async fn open_url(
+        url: &str,
+        #[cfg_attr(not(feature = "file-storage-json"), allow(unused_variables))] reserve_file: bool,
+    ) -> anyhow::Result<Arc<SecretVault>> {
         let parsed = VaultUrl::parse(url)?;
 
         if parsed.storage_name == "file" {
             #[cfg(feature = "file-storage-json")]
             {
-                return Ok(Arc::new(Self::from_url_file(&parsed).await?.build().await?));
+                return Ok(Arc::new(
+                    Self::from_url_file(&parsed, reserve_file).await?.build().await?,
+                ));
             }
         } else if parsed.storage_name == "hashicorp" {
             #[cfg(feature = "hashicorp-storage")]
@@ -166,7 +181,7 @@ impl SecretVaultBuilder {
     }
 
     #[cfg(feature = "file-storage-json")]
-    async fn from_url_file(parsed: &VaultUrl<'_>) -> anyhow::Result<Self> {
+    async fn from_url_file(parsed: &VaultUrl<'_>, reserve_file: bool) -> anyhow::Result<Self> {
         use crate::{crypto::factory::AutoCryptoFactory, utils::hex::hex_val_to_pm};
 
         if parsed.path.is_empty() {
@@ -192,11 +207,12 @@ impl SecretVaultBuilder {
 
         let master_key = MasterKey::from_key_material(master_key_material).await?;
         let storage = Arc::new(
-            FileJsonStorage::new(
+            FileJsonStorage::open(
                 master_key,
                 &path_buf,
                 Box::new(AutoCryptoFactory {}),
                 auto_migrate,
+                reserve_file,
             )
             .await?,
         );

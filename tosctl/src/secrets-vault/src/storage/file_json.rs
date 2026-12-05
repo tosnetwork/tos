@@ -140,6 +140,16 @@ impl FileJsonStorage {
         crypto_factory: Box<dyn CryptoFactory>,
         auto_migrate: bool,
     ) -> anyhow::Result<Self> {
+        Self::open(master_key, file_path, crypto_factory, auto_migrate, false).await
+    }
+
+    pub(crate) async fn open(
+        master_key: MasterKey,
+        file_path: &Path,
+        crypto_factory: Box<dyn CryptoFactory>,
+        auto_migrate: bool,
+        reserve_file: bool,
+    ) -> anyhow::Result<Self> {
         crate::private_file::prepare_parent(file_path)?;
 
         let requested_path = file_path.to_owned();
@@ -148,7 +158,12 @@ impl FileJsonStorage {
         let file_path = owned_path.as_path();
         let crypto = crypto_factory.new_crypto()?;
 
-        let tree = if tokio::fs::symlink_metadata(&file_path).await.is_ok() {
+        let exists = match tokio::fs::symlink_metadata(file_path).await {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let tree = if exists {
             let mut json = crate::private_file::read_regular(file_path)?;
             let mut storage_file: StorageFile = serde_json::from_str(&json)?;
 
@@ -168,7 +183,17 @@ impl FileJsonStorage {
 
             storage_file.tree
         } else {
-            SecretNode::new()
+            let tree = SecretNode::new();
+            if reserve_file {
+                let path = file_path.to_owned();
+                let storage = StorageFile { version: Self::FORMAT_VERSION, tree: tree.clone() };
+                let json = serde_json::to_vec_pretty(&storage)?;
+                tokio::task::spawn_blocking(move || {
+                    crate::private_file::write_private_new_atomic(&path, &json)
+                })
+                .await??;
+            }
+            tree
         };
 
         Ok(Self {
