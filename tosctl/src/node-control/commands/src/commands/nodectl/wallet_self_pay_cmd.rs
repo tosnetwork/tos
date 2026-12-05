@@ -638,6 +638,7 @@ mod tests {
     fn fresh_vault_path_preflight_creates_private_directories() {
         use std::os::unix::fs::PermissionsExt;
         let scratch = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let parent = scratch.path().join("nested");
         let url = format!("file://{}/vault?master_key=unused", parent.display());
         enrollment_paths(
