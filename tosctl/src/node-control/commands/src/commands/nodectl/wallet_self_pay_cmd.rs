@@ -128,6 +128,10 @@ const MLDSA87_MIN_GAS_CREDIT: u64 = 32_000;
 // The deployment-fee fixture spends 32,445 gas including the action, with or
 // without StateInit. Keep paid headroom for the supported single-transfer shape.
 const MLDSA87_MIN_PAYMENT_GAS_LIMIT: u64 = 34_000;
+// A v17 SLH-DSA single transfer fits CP21's existing 20,000 credit,
+// but still needs a separate paid budget for the action.
+const V2_RESCUE_MIN_GAS_CREDIT: u64 = 20_000;
+const V2_RESCUE_MIN_PAYMENT_GAS_LIMIT: u64 = 24_000;
 
 fn identity_schema(profile: Profile) -> &'static str {
     match profile {
@@ -303,6 +307,7 @@ fn check_network(
     account: &ProvenAccountState,
     birth: &Birth,
     deadline_for_payment: u32,
+    payment_role: PaymentRole,
 ) -> anyhow::Result<()> {
     let read = |number| -> anyhow::Result<SliceData> {
         let cell = account.config_param(number).context("missing proven configuration")?;
@@ -320,7 +325,7 @@ fn check_network(
     );
     if birth.profile == Profile::MlDsa87 {
         let gas = account.config_param(21).context("missing proven basechain gas prices")?;
-        check_mldsa87_gas(gas)?;
+        check_mldsa87_gas(gas, payment_role)?;
     }
     let mut id = read(19)?;
     ensure!(
@@ -446,7 +451,7 @@ fn payment_fee_reserve(
         .context("payment fee reserve overflows")
 }
 
-fn check_mldsa87_gas(gas: &Cell) -> anyhow::Result<()> {
+fn check_mldsa87_gas(gas: &Cell, role: PaymentRole) -> anyhow::Result<()> {
     ensure!(
         gas.cell_type() == CellType::Ordinary && gas.level() == 0,
         "proven basechain gas prices are not an ordinary cell"
@@ -456,13 +461,21 @@ fn check_mldsa87_gas(gas: &Cell) -> anyhow::Result<()> {
     else {
         anyhow::bail!("invalid proven basechain gas prices");
     };
+    let (name, credit, limit) = match role {
+        PaymentRole::Primary => {
+            ("ML-DSA-87 PRIMARY", MLDSA87_MIN_GAS_CREDIT, MLDSA87_MIN_PAYMENT_GAS_LIMIT)
+        }
+        PaymentRole::Rescue => {
+            ("SLH-DSA RESCUE", V2_RESCUE_MIN_GAS_CREDIT, V2_RESCUE_MIN_PAYMENT_GAS_LIMIT)
+        }
+    };
     ensure!(
-        prices.gas_credit >= MLDSA87_MIN_GAS_CREDIT,
-        "ML-DSA-87 payments require basechain ConfigParam 21 gas credit of at least {MLDSA87_MIN_GAS_CREDIT}"
+        prices.gas_credit >= credit,
+        "{name} payments require basechain ConfigParam 21 gas credit of at least {credit}"
     );
     ensure!(
-        prices.gas_limit >= MLDSA87_MIN_PAYMENT_GAS_LIMIT,
-        "ML-DSA-87 payments require a paid gas limit of at least {MLDSA87_MIN_PAYMENT_GAS_LIMIT}"
+        prices.gas_limit >= limit,
+        "{name} payments require a paid gas limit of at least {limit}"
     );
     Ok(())
 }
@@ -472,7 +485,7 @@ fn payment_state(
     birth: &Birth,
     birth_authority: &Cell,
     role: PaymentRole,
-) -> anyhow::Result<(u64, u64)> {
+) -> anyhow::Result<(u64, u64, Cell)> {
     let mut state = SliceData::load_cell(data)?;
     ensure!(
         state.get_next_byte()? == birth.profile.state_version(),
@@ -487,12 +500,41 @@ fn payment_state(
     let epoch = state.get_next_u64()?;
     let primary_nonce = state.get_next_u64()?;
     let rescue_nonce = state.get_next_u64()?;
-    ensure!(
-        state.checked_drain_reference()? == *birth_authority && state.is_empty_cell(),
-        "the installed authority differs from the enrolled identity"
-    );
+    let authority = state.checked_drain_reference()?;
+    ensure!(state.is_empty_cell(), "unexpected self-pay wallet state fields");
+    if birth.profile == Profile::MlDsa87 && role == PaymentRole::Rescue {
+        ensure!(
+            authority.cell_type() == CellType::Ordinary && authority.level() == 0,
+            "the installed authority is not an ordinary cell"
+        );
+        let mut fields = SliceData::load_cell(authority.clone())?;
+        ensure!(
+            fields.get_next_byte()? == birth.profile.state_version()
+                && fields.get_next_i32()? == birth.global_id
+                && fields.get_next_u256()? == birth.namespace
+                && fields.get_next_byte()? == 5,
+            "the installed authority does not match the v2 wallet domain"
+        );
+        // The deployed contract binds the request to the whole authority cell.
+        // For RESCUE, the current primary key is irrelevant to the signing key.
+        fields.checked_drain_reference()?;
+        ensure!(
+            fields.get_next_u256()? == birth.rescue_key,
+            "the installed rescue key differs from the enrolled rescue key"
+        );
+        let policy = fields.get_next_byte()?;
+        ensure!(
+            matches!(policy, 1 | 2) && fields.is_empty_cell(),
+            "invalid installed rescue policy"
+        );
+    } else {
+        ensure!(
+            authority == *birth_authority,
+            "the installed authority differs from the enrolled identity"
+        );
+    }
     let nonce = if role == PaymentRole::Rescue { rescue_nonce } else { primary_nonce };
-    Ok((epoch, nonce))
+    Ok((epoch, nonce, authority))
 }
 
 fn bind_submission_pin(
@@ -546,23 +588,23 @@ impl SendCmd {
         let checkpoint_time = state.evidence().block_gen_utime;
         let deadline =
             payment_deadline(checkpoint_time, std::time::UNIX_EPOCH.elapsed()?.as_secs())?;
-        check_network(&state, &birth, deadline)?;
+        check_network(&state, &birth, deadline, payment_role)?;
         let balance: u128 =
             state.evidence().account.balance.parse().context("invalid proven wallet balance")?;
-        let (epoch, nonce, install) = match state.account().status() {
-            AccountStatus::AccStateUninit => (0, 0, Some(init)),
+        let (epoch, nonce, authority, install) = match state.account().status() {
+            AccountStatus::AccStateUninit => (0, 0, authority, Some(init)),
             AccountStatus::AccStateActive => {
                 ensure!(
                     state.account().get_code() == Some(code),
                     "unexpected deployed Quantum wallet code"
                 );
-                let (epoch, nonce) = payment_state(
+                let (epoch, nonce, authority) = payment_state(
                     state.account().get_data().context("wallet data is missing")?,
                     &birth,
                     &authority,
                     payment_role,
                 )?;
-                (epoch, nonce, None)
+                (epoch, nonce, authority, None)
             }
             _ => anyhow::bail!("wallet is absent or frozen"),
         };
@@ -717,6 +759,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mldsa87_rescue_payment_fits_twenty_thousand_credit() {
+        let gas = chain_block::GasLimitsPrices {
+            gas_credit: 20_000,
+            gas_limit: 24_000,
+            ..Default::default()
+        }
+        .serialize()
+        .unwrap();
+        check_mldsa87_gas(&gas, PaymentRole::Rescue).unwrap();
+    }
+
+    #[test]
+    fn mldsa87_rescue_uses_current_rescue_only_authority() {
+        use chain_block::{BuilderData, IBitstring};
+
+        let birth = Birth {
+            profile: Profile::MlDsa87,
+            global_id: -17,
+            namespace: [13; 32],
+            wallet_id: 5,
+            primary_key: vec![2; 2592],
+            rescue_key: [3; 32],
+        };
+        let birth_authority = birth.build().unwrap().data().unwrap().reference(0).unwrap();
+        let mut authority = BuilderData::new();
+        authority.append_u8(2).unwrap();
+        authority.append_u32(birth.global_id as u32).unwrap();
+        authority.append_raw(&birth.namespace, 256).unwrap();
+        authority.append_u8(5).unwrap();
+        authority.checked_append_reference(birth_authority.reference(0).unwrap()).unwrap();
+        authority.append_raw(&birth.rescue_key, 256).unwrap();
+        authority.append_u8(2).unwrap();
+        let authority = authority.into_cell().unwrap();
+        let mut data = BuilderData::new();
+        data.append_u8(2).unwrap();
+        data.append_u32(1).unwrap();
+        data.append_u32(birth.wallet_id).unwrap();
+        data.append_u16(0).unwrap();
+        data.append_u64(9).unwrap();
+        data.append_u64(6).unwrap();
+        data.append_u64(7).unwrap();
+        data.checked_append_reference(authority.clone()).unwrap();
+        let data = data.into_cell().unwrap();
+
+        assert!(
+            payment_state(data.clone(), &birth, &birth_authority, PaymentRole::Primary).is_err()
+        );
+        let (epoch, nonce, current) =
+            payment_state(data, &birth, &birth_authority, PaymentRole::Rescue).unwrap();
+        assert_eq!((epoch, nonce), (9, 7));
+        assert_eq!(current.repr_hash(), authority.repr_hash());
+        assert_ne!(current.repr_hash(), birth_authority.repr_hash());
+    }
+
+    #[test]
     fn mldsa87_payment_requires_credit_and_paid_gas_independently() {
         use chain_block::GasLimitsPrices;
         for (credit, limit, ready) in [
@@ -729,7 +826,7 @@ mod tests {
                 GasLimitsPrices { gas_credit: credit, gas_limit: limit, ..Default::default() }
                     .serialize()
                     .unwrap();
-            assert_eq!(check_mldsa87_gas(&gas).is_ok(), ready);
+            assert_eq!(check_mldsa87_gas(&gas, PaymentRole::Primary).is_ok(), ready);
         }
     }
 

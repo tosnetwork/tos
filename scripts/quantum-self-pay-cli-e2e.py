@@ -111,9 +111,10 @@ def check_committed_payment(transaction, receipt_hash, message_hash, recipient):
     assert outgoing.dest == recipient and outgoing.value.tomis == TOS
 
 
-async def exercise(build, tosctl, out, private, algorithm):
+async def exercise(build, tosctl, out, private, algorithm, rescue_at_default_credit):
     use_87 = algorithm == "mldsa87"
-    version, credit = (17, 32000) if use_87 else (16, 20000)
+    version = 17 if use_87 else 16
+    credit = 32_000 if use_87 and not rescue_at_default_credit else 20_000
     global_id = -5274187 if use_87 else -5274144
     namespace = bytes.fromhex(("87" if use_87 else "44") * 32)
     rpc = "127.0.0.1:38547"
@@ -165,7 +166,7 @@ async def exercise(build, tosctl, out, private, algorithm):
         network.config.global_id = global_id
         network.config.auth_network_tag = namespace
         network.config.deployment_fee_schedule = True
-        network.config.quantum_v17_cli_credit = use_87
+        network.config.quantum_v17_cli_credit = credit == 32_000
         dht = network.create_dht_node()
         node = network.create_full_node()
         make_deterministic_pq_initial_validator(node, 0)
@@ -229,15 +230,21 @@ async def exercise(build, tosctl, out, private, algorithm):
             str(5 * TOS - 1),
             "--output",
             low_balance_boc,
+            *(("--rescue",) if rescue_at_default_credit else ()),
             "-c",
             config,
             env=create_env,
         )
-        assert low_balance.returncode != 0 and "for payment and fees" in low_balance.stderr
+        assert low_balance.returncode != 0 and "for payment and fees" in low_balance.stderr, (
+            low_balance.returncode,
+            low_balance.stderr,
+        )
         assert not low_balance_boc.exists()
         code_hash = None
         payments = (
-            (create_env, restored_env, restored_env) if use_87 else (create_env, restored_env)
+            (create_env, restored_env, restored_env)
+            if use_87 and not rescue_at_default_credit
+            else (create_env, restored_env)
         )
         for number, env in enumerate(payments, start=1):
             if number == 2:
@@ -270,7 +277,7 @@ async def exercise(build, tosctl, out, private, algorithm):
                 str(TOS),
                 "--output",
                 payment,
-                *(("--rescue",) if number == 3 else ()),
+                *(("--rescue",) if rescue_at_default_credit or number == 3 else ()),
                 "--broadcast",
                 "--network-pin",
                 pin_file,
@@ -316,13 +323,25 @@ def main():
     parser.add_argument("--tosctl", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--algorithm", choices=("mldsa44", "mldsa87"), default="mldsa44")
+    parser.add_argument(
+        "--rescue-at-default-credit",
+        action="store_true",
+        help="Pay with the v2 rescue key at CP21 credit 20,000",
+    )
     args = parser.parse_args()
+    if args.rescue_at_default_credit and args.algorithm != "mldsa87":
+        parser.error("--rescue-at-default-credit requires --algorithm mldsa87")
     out = args.out.resolve()
     out.mkdir()
     with tempfile.TemporaryDirectory(prefix="tos-self-pay-cli-") as private:
         asyncio.run(
             exercise(
-                args.build_dir.resolve(), args.tosctl.resolve(), out, Path(private), args.algorithm
+                args.build_dir.resolve(),
+                args.tosctl.resolve(),
+                out,
+                Path(private),
+                args.algorithm,
+                args.rescue_at_default_credit,
             )
         )
 

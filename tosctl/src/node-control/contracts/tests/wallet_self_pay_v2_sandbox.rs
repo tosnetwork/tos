@@ -449,6 +449,30 @@ fn self_pay_v2_rescue_configures_and_replaces_both_keys() {
     let error = sandbox.send_message(payment).err().expect("rescue-only wallet accepted PRIMARY");
     assert!(error.to_string().contains("exit code: 1817"), "{error}");
 
+    let snapshot = sandbox.snapshot();
+    let original_config = sandbox.config_params().clone();
+    let mut rescue_config = original_config.clone();
+    let mut prices = rescue_config.gas_prices(false).unwrap();
+    prices.gas_limit = 24_000;
+    rescue_config.set_config(ConfigParamEnum::ConfigParam21(prices)).unwrap();
+    sandbox.set_config(rescue_config).unwrap();
+    let before =
+        sandbox.get_account(recipient.address()).unwrap().balance().unwrap().coins.as_u128();
+    let request = wallet.request(2, 0, 1, deadline, payment_payload.clone());
+    let signature = rescue_signature(&tool, &secret, &request);
+    let payment = wallet.external(request, &signature, false);
+    let result = sandbox.send_message(payment).unwrap();
+    result.expect_success().expect_out_msgs(1);
+    let delivered = result.transactions_for(recipient.address());
+    assert_eq!(delivered.len(), 1);
+    let inbound = delivered[0].read_in_msg().unwrap().unwrap();
+    assert_eq!(inbound.value().unwrap().coins.as_u128(), u128::from(TOS));
+    let after =
+        sandbox.get_account(recipient.address()).unwrap().balance().unwrap().coins.as_u128();
+    assert!((u128::from(TOS - 10_000)..=u128::from(TOS)).contains(&(after - before)));
+    sandbox.restore(snapshot);
+    sandbox.set_config(original_config).unwrap();
+
     let (new_primary, new_primary_secret) = ml_dsa_87::KG::keygen_from_seed(&[8; 32]);
     let successor = authority_cell(new_primary, &next_rescue, GLOBAL_ID, &NAMESPACE, 1);
     let mut migrate_payload = BuilderData::new();

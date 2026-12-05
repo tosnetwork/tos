@@ -20,8 +20,8 @@ tosctl wallet create --name my-quantum-wallet --type quantum --algorithm mldsa44
   --quantum-identity wallet-identity.json --mnemonic-backup-file wallet-words.txt
 ```
 
-`--type quantum` defaults to ML-DSA-44. For a target chain at global version 17 with proven basechain CP21 gas
-credit of at least 32,000, select `--algorithm mldsa87` in the same command.
+`--type quantum` defaults to ML-DSA-44. To create a v2 wallet, select
+`--algorithm mldsa87`. The v2 contract requires global version 17.
 Creation derives the address offline. Verify your target chain meets the v17
 payment prerequisites before funding it. The command derives a separate
 SLH-DSA rescue key, prints the public wallet address, and saves both secret
@@ -44,13 +44,21 @@ verifier configuration with live state, lite-server endpoints and your trusted
 zerostate anchor. The command checks the chain parameters and the wallet's
 authenticated account at one checkpoint. If the account is funded and
 uninitialized, the first payment includes the original StateInit and deploys
-the wallet. Later payments use the proven PRIMARY nonce and installed code.
+the wallet. Later payments verify the installed code and use the proven nonce
+for the selected signing role.
 
 ```sh
 tosctl wallet self-pay-send --quantum-identity wallet-identity.json \
   --proof-config proof-verifier.json --recipient "$RECIPIENT_RAW_ADDRESS" \
   --amount-nanotos 1000000000 --output payment.boc
 ```
+
+For v2, PRIMARY payments require CP21 gas credit of at least 32,000 and a
+paid execution limit of at least 34,000. Add `--rescue` to pay with the
+enrolled SLH-DSA key. A rescue payment requires at least 20,000 credit and
+a 24,000 paid execution limit. It uses the current proven authority, epoch
+and rescue nonce, including in rescue-only mode while the enrolled rescue
+key remains installed.
 
 To submit immediately, add `--broadcast --network-pin network-pin.json` when
 building the payment. Use a new output filename and a network pin that matches
@@ -61,7 +69,8 @@ proven checkpoint. Keep the live proof verifier's maximum age below that
 window.
 
 The branch chain CI rehearses this flow on disposable chains for v16 ML-DSA-44
-and v17 ML-DSA-87 at CP21 32,000. Each run creates a
+and v17 ML-DSA-87 at CP21 32,000. A separate v17 run deploys and pays
+through the rescue key at CP21 20,000. Each run creates a
 wallet with the CLI, funds it from the disposable Genesis wallet, and
 broadcasts the first payment with a pin derived from the chain's local
 zerostate. It restores the backup into a second vault before broadcasting the
