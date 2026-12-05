@@ -31,7 +31,8 @@ What it adds:
 - `crypto/vm/pqops.{h,cpp}` and `tosctl/src/vm/src/executor/{pq.rs,lms_fee.rs}`, `tosctl/src/vm/slh-shim.c`:
   `PQCHECKSIG_SUITE` — `message context signature public_key suite -> bool` — in both VMs.
   Suite 1 ML-DSA-44 and suite 2 Falcon-512 dispatch to the existing verifiers; suite 3 is
-  Pure SLH-DSA-SHA2-128s, charged a flat 4,500 gas before its operands are loaded, at most one
+  Pure SLH-DSA-SHA2-128s, charged 4,500 base gas at version 16 and 2,500 from version 17
+  before its operands are loaded, with at most one
   attempt per top-level execution including child VMs (see `doc/GlobalVersions.md`);
   suite 4 is the fee gate, charged 500 + 3 gas per worst-case compression before the signature
   is read (prototype tariff). The Rust suite 4 is an independent port.

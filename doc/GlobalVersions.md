@@ -587,17 +587,27 @@ canonical ordinary-cell byte chains. Message and context limits are 8,192
 and 255 bytes, respectively. The VM charges 12,000 gas before verification
 and one gas per message byte in addition to ordinary cell-load charges.
 This initial tariff needs target-host calibration before public activation.
-Existing suites keep their version gates and charges. Consensus membership
+Existing suites keep their version gates. Consensus membership
 and election policy are governed separately from VM availability.
+
+Starting at version 17, suite 3 (SLH-DSA-SHA2-128s) charges 2,500 base gas.
+Version 16 retains the 4,500 base charge. The operand cell charges and the
+single-attempt limit shared with child VMs continue to apply. The complete
+stack-prepared check is 9,039 gas (row `s3-valid-v17` in
+`test/rescue-fee-gate/mldsa87-expected.tsv`). This VM tariff applies to
+both ML-DSA-44 and ML-DSA-87 wallet recovery. ConfigParam 21 is independent.
+The v16 reference-hardware calibration predates this tariff. Before v17
+activation, measure verification cost and sustained admission capacity on
+the minimum supported validator hardware.
 
 ConfigParam 49 encodes the validator signature policy as
 `pq_consensus_policy_v1#a2 suites:uint8`. An absent parameter admits ML-DSA-44
 only. Bit 0 admits ML-DSA-44 and bit 1 admits ML-DSA-87. The allowed masks are
 1, 3 and 2. An explicit policy requires global version 17 or later. Governance
 cannot delete an installed policy or lower the version below 17 while it is
-present. Install the v17-capable binary and the matching contracts across the
-committee while CP8 is at v16. Activate v17 by critical CP8 vote and wait for
-the version to be committed before proposing suite admission. At v16 the VM
+present. Install the approved v17 activation build and matching contracts
+across the committee while CP8 is at v16. Activate v17 by critical CP8 vote
+and wait for the version to be committed before proposing suite admission. At v16 the VM
 still returns the original unknown-suite result for suite 5.
 
 A policy change must accommodate every current and next validator set,
@@ -624,6 +634,20 @@ and raising it activates nothing. The safe sequence:
    committee implements it. Confirm the new version in a finalized block.
 4. Mainnet activation happens last, after the target version has proven stable on a public
    testnet.
+
+### Version 17 activation build
+
+Pin one TOS release and its per-platform binary digests for the entire committee.
+That release must contain both the ML-DSA-87 transition and the v17 suite 3
+tariff in this document. Record each validator's installed build in the
+activation roster before submitting the CP8 vote. An earlier build can
+advertise support for version 17 and still charge 4,500 for suite 3. Mixing
+that build with the 2,500 build after CP8 activation can diverge on transaction
+fees and state hashes.
+
+Keep CP8 at v16 until every validator in the TOS activation roster has
+acknowledged the pinned TOS build. Standalone RTOS compatibility is tracked
+separately from this rollout.
 
 For the 15 -> 16 transition specifically, `tools/pq/activation.py` validates a proposal against
 this sequence -- evidence bound to one release, explicit owner approvals, and a roster in which
