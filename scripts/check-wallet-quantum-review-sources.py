@@ -16,8 +16,8 @@ SPEC.loader.exec_module(bundle)
 
 
 # The reviewed wallet bundle predates ML-DSA-87. Its dispatcher gains one suite
-# and its unknown-suite test uses ID 6. Pin the updated sources separately so
-# the reviewed wallet bundle keeps its original byte identities.
+# and its unknown-suite test uses ID 6. It also predates the v17 SLH-DSA tariff.
+# Pin the updated sources separately to preserve the reviewed bundle's identities.
 # These pairs are exact identities, not a rule that accepts later edits.
 COMPATIBLE_SOURCE_UPDATES = {
     "repository/tosctl/src/vm/src/executor/pq.rs": (
@@ -26,8 +26,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "c1a6a2ba318fc9ed106f0c0f208ce1c64b8eb02c060a8a2f25e17a47982bf6ab",
         },
         {
-            "bytes": 18612,
-            "sha256": "88eed664e79155562beb72e18f5f6d2a7d82e8d429b8a41d1b60208837bd5fd8",
+            "bytes": 18886,
+            "sha256": "45fb0bac346ba26c25c24bda4c7b79b1bc7eb51de1f33496bdb601e3f291bff3",
         },
     ),
     "repository/crypto/vm/pqops.cpp": (
@@ -36,8 +36,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "de67838ae0d8f588227edb12a256a6652d70f6b82f1191aa0b91471f34894ef5",
         },
         {
-            "bytes": 12472,
-            "sha256": "f0a1f087e418bc336dd7180ad5a7765d15280c23c9fffcdebeedf0d272d007fc",
+            "bytes": 12703,
+            "sha256": "5149790474de2ce5f498cccf383c5ce274d699ed91277a00d659fbac81a9c60b",
         },
     ),
     "repository/crypto/vm/pqops.h": (
