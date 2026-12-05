@@ -69,6 +69,12 @@ async function main() {
   const vector = JSON.parse(execFileSync('python3', [path.join(__dirname, 'mldsa87-smoke-input.py')], {
     encoding: 'utf8',
   }));
+  // A FunC assembly directive runs inside the compiler's embedded Fift.
+  const assembly = `0 B{${Buffer.from(vector.params.code, 'base64').toString('hex')}} B>boc <s 17 1024 runvmx { 0 0 / drop } if NOP`;
+  const compiledWithVerification = await compile(`() verify_at_compile_time() impure asm ${JSON.stringify(assembly)};\n() recv_internal() impure { verify_at_compile_time(); }`);
+  if (compiledWithVerification.status !== 'ok') {
+    fail(`embedded Fift failed to verify ML-DSA-87: ${compiledWithVerification.message}`);
+  }
   const fift = path.resolve(dir, 'fift.js');
   const fiftVersion = execFileSync(process.execPath, [fift, '-V'], { encoding: 'utf8' });
   if (!fiftVersion.includes(`Commit: ${commit},`)) {

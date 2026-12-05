@@ -605,9 +605,9 @@ ConfigParam 49 encodes the validator signature policy as
 only. Bit 0 admits ML-DSA-44 and bit 1 admits ML-DSA-87. The allowed masks are
 1, 3 and 2. An explicit policy requires global version 17 or later. Governance
 cannot delete an installed policy or lower the version below 17 while it is
-present. Install the v17-capable binary and the matching contracts across the
-committee while CP8 is at v16. Activate v17 by critical CP8 vote and wait for
-the version to be committed before proposing suite admission. At v16 the VM
+present. Install the approved v17 activation build and matching contracts
+across the committee while CP8 is at v16. Activate v17 by critical CP8 vote
+and wait for the version to be committed before proposing suite admission. At v16 the VM
 still returns the original unknown-suite result for suite 5.
 
 A policy change must accommodate every current and next validator set,
@@ -634,6 +634,21 @@ and raising it activates nothing. The safe sequence:
    committee implements it. Confirm the new version in a finalized block.
 4. Mainnet activation happens last, after the target version has proven stable on a public
    testnet.
+
+### Version 17 activation build
+
+Pin one release and its per-platform binary digests for the entire committee.
+That release must contain both the ML-DSA-87 transition and the v17 suite 3
+tariff in this document. Record each validator's installed build in the
+activation roster before submitting the CP8 vote. An earlier build can
+advertise support for version 17 and still charge 4,500 for suite 3. Mixing
+that build with the 2,500 build after CP8 activation can diverge on transaction
+fees and state hashes.
+
+For nodes that execute the standalone RTOS VM, record same-release parity
+evidence for the 4,500 charge at v16 and 2,500 at v17, the shared attempt
+limit across child VMs, and transaction effects. Keep CP8 at v16 until the
+roster and the required parity evidence are complete.
 
 For the 15 -> 16 transition specifically, `tools/pq/activation.py` validates a proposal against
 this sequence -- evidence bound to one release, explicit owner approvals, and a roster in which
