@@ -32,17 +32,23 @@ fn main() {
         .file(pq.join("wallet-lms-sign-c.cpp"))
         .file(pq.join("wallet-lms-tree-c.cpp"))
         .compile("tos_wallet_pq_signer_ffi");
-    cc::Build::new()
-        .cpp(true)
-        .std("c++17")
-        .include(&pq)
-        .include(&ml)
-        .define("MLD_CONFIG_FILE", Some("\"mldsa44-config.h\""))
-        .file(pq.join("mldsa44.cpp"))
-        .compile("tos_wallet_mldsa_verifier");
+    for (algorithm, config) in
+        [("mldsa44", "\"mldsa44-config.h\""), ("mldsa87", "\"mldsa87-config.h\"")]
+    {
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .include(&pq)
+            .include(&ml)
+            .define("MLD_CONFIG_FILE", Some(config))
+            .file(pq.join(format!("{algorithm}.cpp")))
+            .compile(&format!("tos_wallet_{algorithm}_verifier"));
+    }
     for (name, config) in [
         ("tos_wallet_mldsa_sign", "\"wallet-signer-config.h\""),
+        ("tos_wallet_mldsa87_sign", "\"wallet-signer87-config.h\""),
         ("tos_wallet_mldsa_verify", "\"mldsa44-config.h\""),
+        ("tos_wallet_mldsa87_verify", "\"mldsa87-config.h\""),
     ] {
         cc::Build::new()
             .std("c90")

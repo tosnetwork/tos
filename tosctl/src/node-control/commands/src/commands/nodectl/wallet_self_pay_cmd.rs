@@ -1,0 +1,649 @@
+// Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
+use anyhow::{Context, ensure};
+use chain_block::{
+    AccountStatus, Cell, CellType, ConfigParamEnum, CurrencyCollection, HashmapE, HashmapType,
+    InternalMessageHeader, Message, MsgAddressInt, OutAction, OutActions, Serializable, SliceData,
+    write_boc,
+};
+use chain_rpc_client::v2::data_models::{ExactBocSubmissionStatus, RelayNetworkDomainPin};
+use common::app_config::ProofVerifierConfig;
+use contracts::proven_getters::{ProvenAccountState, ProvenGetterProvider, ReadPolicy};
+use contracts::wallet_self_pay::{self, Birth, Profile};
+use secrets_vault::{
+    secret_input::{SecretSource, read_secret},
+    types::secret_id::SecretId,
+    vault::SecretVault,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+};
+use wallet_pq_signer::{
+    Purpose, Role,
+    kdf::{DerivationContext, derive_signer_and_wipe},
+    vault,
+};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum WalletType {
+    Quantum,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum QuantumAlgorithm {
+    #[value(name = "mldsa44")]
+    MlDsa44,
+    #[value(name = "mldsa87")]
+    MlDsa87,
+}
+
+impl From<QuantumAlgorithm> for Profile {
+    fn from(algorithm: QuantumAlgorithm) -> Self {
+        match algorithm {
+            QuantumAlgorithm::MlDsa44 => Self::MlDsa44,
+            QuantumAlgorithm::MlDsa87 => Self::MlDsa87,
+        }
+    }
+}
+
+fn primary_role(profile: Profile) -> Role {
+    match profile {
+        Profile::MlDsa44 => Role::Primary,
+        Profile::MlDsa87 => Role::Primary87,
+    }
+}
+
+#[derive(Clone, clap::Args)]
+pub struct CreateOptions {
+    #[arg(long = "type", value_enum, conflicts_with = "version")]
+    wallet_type: Option<WalletType>,
+    /// PRIMARY signing algorithm for a Quantum wallet. Defaults to mldsa44.
+    #[arg(long, value_enum, requires = "wallet_type")]
+    algorithm: Option<QuantumAlgorithm>,
+    /// Expected on-chain ConfigParam 19 for the selected network.
+    #[arg(
+        long,
+        requires = "wallet_type",
+        required_if_eq("wallet_type", "quantum"),
+        allow_negative_numbers = true
+    )]
+    quantum_global_id: Option<i32>,
+    /// Expected AUTH namespace from ConfigParam 48 of the selected network, in hex.
+    #[arg(long, requires = "wallet_type", required_if_eq("wallet_type", "quantum"))]
+    quantum_namespace: Option<String>,
+    /// New public identity file used to verify future deployments and recovery.
+    #[arg(long, requires = "wallet_type", required_if_eq("wallet_type", "quantum"))]
+    quantum_identity: Option<PathBuf>,
+    /// New private file containing the recoverable 24 words. Keep it offline.
+    #[arg(long, requires = "wallet_type", required_if_eq("wallet_type", "quantum"))]
+    mnemonic_backup_file: Option<PathBuf>,
+}
+
+#[derive(Clone, clap::Args)]
+#[command(about = "Restore the enrolled keys for a Quantum self-pay wallet")]
+pub struct RestoreCmd {
+    /// The originally enrolled public identity from a trusted copy.
+    #[arg(long)]
+    quantum_identity: PathBuf,
+    #[arg(long)]
+    mnemonic_backup_file: PathBuf,
+}
+
+#[derive(Clone, clap::Args)]
+#[command(about = "Prepare a proven Quantum payment, attaching StateInit to the first payment")]
+pub struct SendCmd {
+    #[arg(long)]
+    quantum_identity: PathBuf,
+    /// Local proof verifier configuration with a trusted zerostate and live state.
+    #[arg(long)]
+    proof_config: PathBuf,
+    /// Owner-pinned network domain for the broadcast endpoint.
+    #[arg(long, requires = "broadcast")]
+    network_pin: Option<PathBuf>,
+    #[arg(long)]
+    recipient: MsgAddressInt,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    amount_nanotos: u64,
+    /// New binary BOC file, saved before submission.
+    #[arg(long)]
+    output: PathBuf,
+    #[arg(long, requires = "network_pin")]
+    broadcast: bool,
+}
+
+const SCHEMA_V1: &str = "tos-quantum-self-pay-identity-v1";
+const SCHEMA_V2: &str = "tos-quantum-self-pay-identity-v2";
+const MLDSA87_MIN_GAS_CREDIT: u64 = 32_000;
+
+fn identity_schema(profile: Profile) -> &'static str {
+    match profile {
+        Profile::MlDsa44 => SCHEMA_V1,
+        Profile::MlDsa87 => SCHEMA_V2,
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    schema: String,
+    name: String,
+    address: String,
+    global_id: i32,
+    namespace: String,
+    wallet_id: u32,
+    primary_key: String,
+    rescue_key: String,
+}
+
+fn fixed_hex<const N: usize>(value: &str, field: &str) -> anyhow::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    hex::decode_to_slice(value, &mut bytes)
+        .with_context(|| format!("{field} must be {N} bytes in hex"))?;
+    Ok(bytes)
+}
+
+fn read_identity(path: &Path) -> anyhow::Result<Identity> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(8193).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 8192, "Quantum identity file exceeds 8192 bytes");
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn write_identity(path: &Path, identity: &Identity) -> anyhow::Result<()> {
+    let directory =
+        path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer_pretty(temporary.as_file_mut(), identity)?;
+    temporary.write_all(b"\n")?;
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(path)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+fn unused_output(path: &Path) -> anyhow::Result<PathBuf> {
+    let name = path.file_name().context("wallet output must name a file")?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let target = parent.canonicalize()?.join(name);
+    match target.symlink_metadata() {
+        Ok(_) => anyhow::bail!("wallet output already exists: {}", target.display()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(target),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save_enrollment(
+    identity_path: &Path,
+    backup_path: &Path,
+    identity: &Identity,
+    phrase: &str,
+) -> anyhow::Result<()> {
+    let identity_path = unused_output(identity_path)?;
+    let backup_path = unused_output(backup_path)?;
+    ensure!(identity_path != backup_path, "identity and backup require separate files");
+    super::wallet_pq_cmd::save_new_backup(&backup_path, phrase)?;
+    write_identity(&identity_path, identity)
+}
+
+fn payment_deadline(checkpoint_time: u32, now: u64) -> anyhow::Result<u32> {
+    let deadline = checkpoint_time.checked_add(120).context("wallet deadline overflow")?;
+    ensure!(now < u64::from(deadline), "the proven checkpoint is too old to prepare this payment");
+    Ok(deadline)
+}
+
+fn derive_context(global_id: i32, network: [u8; 32], wallet_id: u32) -> DerivationContext {
+    DerivationContext { network, global_id, account_index: wallet_id, key_generation: 0 }
+}
+
+fn birth_from_master(
+    profile: Profile,
+    master: &[u8; 32],
+    context: DerivationContext,
+) -> anyhow::Result<Birth> {
+    let mut primary_master = Zeroizing::new(*master);
+    let mut rescue_master = Zeroizing::new(*master);
+    let primary = derive_signer_and_wipe(&mut *primary_master, context, primary_role(profile))?;
+    let rescue = derive_signer_and_wipe(&mut *rescue_master, context, Role::Rescue)?;
+    Ok(Birth {
+        profile,
+        global_id: context.global_id,
+        namespace: context.network,
+        wallet_id: context.account_index,
+        primary_key: primary.public_key().to_vec(),
+        rescue_key: rescue.public_key().try_into()?,
+    })
+}
+
+fn identity_address(birth: &Birth) -> anyhow::Result<String> {
+    Ok(wallet_self_pay::address(&birth.build()?)?.to_string())
+}
+
+impl Identity {
+    fn birth(&self) -> anyhow::Result<Birth> {
+        let profile = match self.schema.as_str() {
+            SCHEMA_V1 => Profile::MlDsa44,
+            SCHEMA_V2 => Profile::MlDsa87,
+            _ => anyhow::bail!("unsupported Quantum identity format"),
+        };
+        let birth = Birth {
+            profile,
+            global_id: self.global_id,
+            namespace: fixed_hex(&self.namespace, "AUTH namespace")?,
+            wallet_id: self.wallet_id,
+            primary_key: hex::decode(&self.primary_key).context("invalid PRIMARY key hex")?,
+            rescue_key: fixed_hex(&self.rescue_key, "rescue key")?,
+        };
+        ensure!(identity_address(&birth)? == self.address, "Quantum identity address mismatch");
+        Ok(birth)
+    }
+}
+
+fn role_id(address: &str, role: Role) -> SecretId {
+    let name = format!("self-pay:{address}:{}", vault::role_tag(role));
+    SecretId::new(name.as_str())
+}
+
+async fn store_roles(
+    vault: &SecretVault,
+    birth: &Birth,
+    master: &[u8; 32],
+    address: &str,
+) -> anyhow::Result<()> {
+    let context = derive_context(birth.global_id, birth.namespace, birth.wallet_id);
+    for (role, key) in [
+        (primary_role(birth.profile), birth.primary_key.as_slice()),
+        (Role::Rescue, birth.rescue_key.as_slice()),
+    ] {
+        let id = role_id(address, role);
+        if vault.exists(&id).await? {
+            vault::load_bound(vault, &id, role, key)
+                .await
+                .context("wallet vault record differs from enrollment")?;
+        } else {
+            let mut role_master = Zeroizing::new(*master);
+            vault::restore_derived_and_wipe(vault, &id, role, &mut *role_master, context, key)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+fn check_network(
+    account: &ProvenAccountState,
+    birth: &Birth,
+    deadline_for_payment: u32,
+) -> anyhow::Result<()> {
+    let read = |number| -> anyhow::Result<SliceData> {
+        let cell = account.config_param(number).context("missing proven configuration")?;
+        ensure!(
+            cell.cell_type() == CellType::Ordinary && cell.level() == 0,
+            "proven configuration is not an ordinary cell"
+        );
+        Ok(SliceData::load_cell(cell.clone())?)
+    };
+    let mut version = read(8)?;
+    let minimum_version = birth.profile.min_global_version();
+    ensure!(
+        version.get_next_byte()? == 0xc4 && version.get_next_u32()? >= minimum_version,
+        "this Quantum wallet requires VM version {minimum_version} or later"
+    );
+    if birth.profile == Profile::MlDsa87 {
+        let gas = account.config_param(21).context("missing proven basechain gas prices")?;
+        check_mldsa87_gas(gas)?;
+    }
+    let mut id = read(19)?;
+    ensure!(
+        id.get_next_i32()? == birth.global_id && id.is_empty_cell(),
+        "wallet is enrolled on another network"
+    );
+    let mut policy = read(48)?;
+    ensure!(
+        policy.get_next_byte()? == 0xa1 && policy.get_next_u256()? == birth.namespace,
+        "proven AUTH policy does not match the enrolled namespace"
+    );
+    let _sequence = policy.get_next_u64()?;
+    let retired = policy.get_next_u16()?;
+    ensure!(retired & !2 == 0, "invalid AUTH retirement flags");
+    if birth.profile == Profile::MlDsa44 {
+        ensure!(retired == 0, "the proven network policy retires PRIMARY");
+    }
+    let schedule = policy.get_next_bit()?.then(|| policy.checked_drain_reference()).transpose()?;
+    ensure!(
+        policy.get_next_u256()?
+            == fixed_hex(
+                "5e4380aedc95f8cb72de55f7506de0269b47c03ad1d1ed0e5184c332544262c0",
+                "AUTH policy spec hash",
+            )?
+            && policy.is_empty_cell(),
+        "unexpected AUTH retirement policy format"
+    );
+    if let Some(schedule) = schedule {
+        ensure!(
+            schedule.cell_type() == CellType::Ordinary && schedule.level() == 0,
+            "AUTH retirement schedule is not an ordinary cell"
+        );
+        let mut deadline = None;
+        let complete =
+            HashmapE::with_hashmap(8, Some(schedule)).iterate_slices(|mut key, mut entry| {
+                if deadline.is_some() || key.get_next_byte()? != 1 {
+                    return Ok(false);
+                }
+                let value = entry.get_next_u32()?;
+                if value == 0 || !entry.is_empty_cell() {
+                    return Ok(false);
+                }
+                deadline = Some(value);
+                Ok(true)
+            })?;
+        ensure!(complete, "invalid AUTH retirement schedule");
+        ensure!(deadline.is_some(), "empty AUTH retirement schedule");
+        if birth.profile == Profile::MlDsa44 {
+            ensure!(
+                deadline.is_some_and(|retirement| retirement > deadline_for_payment),
+                "PRIMARY retirement overlaps the payment validity window"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_mldsa87_gas(gas: &Cell) -> anyhow::Result<()> {
+    ensure!(
+        gas.cell_type() == CellType::Ordinary && gas.level() == 0,
+        "proven basechain gas prices are not an ordinary cell"
+    );
+    let ConfigParamEnum::ConfigParam21(prices) =
+        ConfigParamEnum::construct_from_cell_and_number(gas.clone(), 21)?
+    else {
+        anyhow::bail!("invalid proven basechain gas prices");
+    };
+    ensure!(
+        prices.gas_credit.min(prices.gas_limit) >= MLDSA87_MIN_GAS_CREDIT,
+        "ML-DSA-87 payments require basechain ConfigParam 21 gas credit and gas limit of at least {MLDSA87_MIN_GAS_CREDIT}"
+    );
+    Ok(())
+}
+
+fn primary_state(data: Cell, birth: &Birth, birth_authority: &Cell) -> anyhow::Result<(u64, u64)> {
+    let mut state = SliceData::load_cell(data)?;
+    ensure!(
+        state.get_next_byte()? == birth.profile.state_version(),
+        "unexpected self-pay wallet state version"
+    );
+    let _seqno = state.get_next_u32()?;
+    let _wallet_id = state.get_next_u32()?;
+    ensure!(state.get_next_u16()? == 0, "the wallet has retired PRIMARY");
+    let epoch = state.get_next_u64()?;
+    let nonce = state.get_next_u64()?;
+    let _rescue_nonce = state.get_next_u64()?;
+    ensure!(
+        state.checked_drain_reference()? == *birth_authority && state.is_empty_cell(),
+        "the installed authority differs from the enrolled identity"
+    );
+    Ok((epoch, nonce))
+}
+
+fn bind_submission_pin(
+    pin: &RelayNetworkDomainPin,
+    anchor: Option<(&str, &str)>,
+    global_id: i32,
+) -> anyhow::Result<()> {
+    let (root, file) = anchor.context("broadcast requires a trusted zerostate anchor")?;
+    ensure!(
+        pin.global_id == global_id
+            && pin.workchain_id == 0
+            && pin.zero_state_root_hash.strip_prefix("sha256:") == Some(root)
+            && pin.zero_state_file_hash.strip_prefix("sha256:") == Some(file),
+        "RPC network pin differs from the trusted proof anchor"
+    );
+    Ok(())
+}
+
+impl SendCmd {
+    pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
+        let identity = read_identity(&self.quantum_identity)?;
+        let birth = identity.birth()?;
+        let init = birth.build()?;
+        let code = init.code().context("birth state has no code")?.clone();
+        let address = wallet_self_pay::address(&init)?;
+        let authority = init.data().context("birth state has no data")?.reference(0)?;
+        let proof: ProofVerifierConfig = serde_json::from_reader(File::open(&self.proof_config)?)?;
+        let provider = ProvenGetterProvider::new(&proof)?;
+        let params: &[u32] = match birth.profile {
+            Profile::MlDsa44 => &[8, 19, 48],
+            Profile::MlDsa87 => &[8, 19, 21, 48],
+        };
+        let state =
+            provider.read_funded_account_with_config(&address, params, &ReadPolicy::Live).await?;
+        let checkpoint_time = state.evidence().block_gen_utime;
+        let deadline =
+            payment_deadline(checkpoint_time, std::time::UNIX_EPOCH.elapsed()?.as_secs())?;
+        check_network(&state, &birth, deadline)?;
+        let balance: u128 =
+            state.evidence().account.balance.parse().context("invalid proven wallet balance")?;
+        ensure!(
+            balance > u128::from(self.amount_nanotos),
+            "fund the wallet address before sending and leave a fee balance"
+        );
+        let (epoch, nonce, install) = match state.account().status() {
+            AccountStatus::AccStateUninit => (0, 0, Some(init)),
+            AccountStatus::AccStateActive => {
+                ensure!(
+                    state.account().get_code() == Some(code),
+                    "unexpected deployed Quantum wallet code"
+                );
+                let (epoch, nonce) = primary_state(
+                    state.account().get_data().context("wallet data is missing")?,
+                    &birth,
+                    &authority,
+                )?;
+                (epoch, nonce, None)
+            }
+            _ => anyhow::bail!("wallet is absent or frozen"),
+        };
+        let pin = if let Some(path) = &self.network_pin {
+            let pin: RelayNetworkDomainPin = serde_json::from_reader(File::open(path)?)?;
+            bind_submission_pin(&pin, provider.zerostate_hashes(), birth.global_id)?;
+            Some(pin)
+        } else {
+            None
+        };
+        let payment = Message::with_int_header(InternalMessageHeader::with_addresses(
+            address.clone(),
+            self.recipient.clone(),
+            CurrencyCollection::with_coins(self.amount_nanotos),
+        ));
+        let mut actions = OutActions::new();
+        actions.push_back(OutAction::new_send(3, payment));
+        let actions = actions.write_to_new_cell()?.into_cell()?;
+        let request = wallet_self_pay::primary_execute(
+            &birth,
+            &address,
+            authority.repr_hash().as_array(),
+            epoch,
+            nonce,
+            deadline,
+            actions,
+        )?;
+        let (config, vault) = super::utils::load_config_vault(Path::new(config_path)).await?;
+        let role = primary_role(birth.profile);
+        let signature = {
+            let mut signer = vault::load_bound(
+                &vault,
+                &role_id(&identity.address, role),
+                role,
+                &birth.primary_key,
+            )
+            .await?;
+            payment_deadline(checkpoint_time, std::time::UNIX_EPOCH.elapsed()?.as_secs())?;
+            signer.sign_bound(
+                role,
+                &birth.primary_key,
+                Purpose::SelfPay,
+                request.repr_hash().as_array(),
+            )?
+        };
+        let message = wallet_self_pay::primary_external(
+            birth.profile,
+            address,
+            request,
+            &signature,
+            install,
+        )?;
+        let boc = write_boc(&message)?;
+        let directory =
+            self.output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        temporary.write_all(&boc)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist_noclobber(&self.output)?;
+        File::open(directory)?.sync_all()?;
+        println!("message_hash {}", hex::encode(message.repr_hash().as_array()));
+        if let Some(pin) = pin {
+            payment_deadline(checkpoint_time, std::time::UNIX_EPOCH.elapsed()?.as_secs())?;
+            let rpc = super::utils::try_create_rpc_client(&config).await?;
+            let result = rpc.submit_exact_boc_pinned(&boc, &pin).await?;
+            println!("{}", serde_json::to_string(&result)?);
+            ensure!(
+                result.status == ExactBocSubmissionStatus::Accepted,
+                "submission did not acknowledge the saved message"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl CreateOptions {
+    pub fn is_quantum(&self) -> bool {
+        self.wallet_type.is_some()
+    }
+
+    pub async fn run(&self, config_path: &str, name: &str, wallet_id: u32) -> anyhow::Result<()> {
+        let profile = Profile::from(self.algorithm.unwrap_or(QuantumAlgorithm::MlDsa44));
+        let global_id = self.quantum_global_id.context("--quantum-global-id is required")?;
+        let network = fixed_hex(
+            self.quantum_namespace.as_deref().context("--quantum-namespace is required")?,
+            "AUTH namespace",
+        )?;
+        ensure!(network != [0; 32], "an explicit AUTH namespace is required");
+        let identity_path =
+            self.quantum_identity.as_deref().context("--quantum-identity is required")?;
+        let backup_path =
+            self.mnemonic_backup_file.as_deref().context("--mnemonic-backup-file is required")?;
+        ensure!(identity_path != backup_path, "identity and backup require separate files");
+        let (_, vault) = super::utils::load_config_vault(Path::new(config_path)).await?;
+        let words = Zeroizing::new(tos_native_mnemonic::generate(24)?);
+        let phrase = Zeroizing::new(words.join(" "));
+        let master = Zeroizing::new(tos_native_mnemonic::private_seed(&phrase, "")?);
+        let birth =
+            birth_from_master(profile, &master, derive_context(global_id, network, wallet_id))?;
+        let address = identity_address(&birth)?;
+        let identity = Identity {
+            schema: identity_schema(birth.profile).to_owned(),
+            name: name.to_owned(),
+            address,
+            global_id,
+            namespace: hex::encode(network),
+            wallet_id,
+            primary_key: hex::encode(&birth.primary_key),
+            rescue_key: hex::encode(birth.rescue_key),
+        };
+        // Preserve recovery inputs before the first vault write. A restore can retry
+        // after a partially completed enrollment without replacing any existing key.
+        save_enrollment(identity_path, backup_path, &identity, &phrase)?;
+        store_roles(&vault, &birth, &master, &identity.address).await?;
+        println!("{}", serde_json::to_string_pretty(&identity)?);
+        Ok(())
+    }
+}
+
+impl RestoreCmd {
+    pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
+        let identity = read_identity(&self.quantum_identity)?;
+        let enrolled = identity.birth()?;
+        let phrase = read_secret(&SecretSource::File(self.mnemonic_backup_file.clone()))?;
+        let phrase = std::str::from_utf8(&phrase).context("mnemonic backup is not UTF-8")?;
+        let master = Zeroizing::new(tos_native_mnemonic::private_seed(phrase, "")?);
+        let birth = birth_from_master(
+            enrolled.profile,
+            &master,
+            derive_context(enrolled.global_id, enrolled.namespace, enrolled.wallet_id),
+        )?;
+        ensure!(
+            birth.primary_key == enrolled.primary_key
+                && birth.rescue_key == enrolled.rescue_key
+                && identity_address(&birth)? == identity.address,
+            "mnemonic does not match the enrolled identity"
+        );
+        let (_, vault) = super::utils::load_config_vault(Path::new(config_path)).await?;
+        store_roles(&vault, &birth, &master, &identity.address).await?;
+        println!("{}", identity.address);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mldsa87_payment_requires_the_proven_gas_envelope() {
+        use chain_block::GasLimitsPrices;
+        for (credit, limit, ready) in
+            [(20_000, 2_000_000, false), (32_000, 31_999, false), (32_000, 2_000_000, true)]
+        {
+            let gas =
+                GasLimitsPrices { gas_credit: credit, gas_limit: limit, ..Default::default() }
+                    .serialize()
+                    .unwrap();
+            assert_eq!(check_mldsa87_gas(&gas).is_ok(), ready);
+        }
+    }
+
+    #[test]
+    fn a_failed_backup_does_not_publish_a_receiving_address() {
+        let scratch = tempfile::tempdir().unwrap();
+        let backup_path = scratch.path().join("existing-backup.txt");
+        let identity_path = scratch.path().join("wallet-identity.json");
+        std::fs::write(&backup_path, b"original file").unwrap();
+        let identity = Identity {
+            schema: SCHEMA_V1.into(),
+            name: "fixture".into(),
+            address: "0:fixture".into(),
+            global_id: 42,
+            namespace: String::new(),
+            wallet_id: 7,
+            primary_key: String::new(),
+            rescue_key: String::new(),
+        };
+        assert!(save_enrollment(&identity_path, &backup_path, &identity, "fixture").is_err());
+        assert!(!identity_path.exists(), "receiving address published without a backup");
+        assert_eq!(std::fs::read(&backup_path).unwrap(), b"original file");
+    }
+
+    #[test]
+    fn payment_requires_time_left_before_signing() {
+        assert_eq!(payment_deadline(1_000, 1_119).unwrap(), 1_120);
+        assert!(payment_deadline(1_000, 1_120).is_err(), "expired payment was prepared");
+    }
+
+    #[test]
+    fn native_zerostate_anchor_binds_canonical_rpc_pin() {
+        let root_hash = "12".repeat(32);
+        let file_hash = "34".repeat(32);
+        let anchor = Some((root_hash.as_str(), file_hash.as_str()));
+        let mut pin = RelayNetworkDomainPin {
+            network_id: "isolated".into(),
+            global_id: 42,
+            workchain_id: 0,
+            zero_state_root_hash: format!("sha256:{root_hash}"),
+            zero_state_file_hash: format!("sha256:{file_hash}"),
+        };
+        bind_submission_pin(&pin, anchor, 42).expect("same zerostate must bind");
+        pin.zero_state_file_hash = format!("sha256:{}", "56".repeat(32));
+        assert!(bind_submission_pin(&pin, anchor, 42).is_err());
+    }
+}

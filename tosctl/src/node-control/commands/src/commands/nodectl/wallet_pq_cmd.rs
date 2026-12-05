@@ -216,7 +216,7 @@ pub struct PqCreateKeyCmd {
     vault_key_fd: Option<i32>,
 }
 
-fn save_new_backup(path: &Path, phrase: &str) -> anyhow::Result<()> {
+pub(super) fn save_new_backup(path: &Path, phrase: &str) -> anyhow::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(phrase.as_bytes())?;

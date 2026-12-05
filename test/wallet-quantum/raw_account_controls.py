@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -52,9 +53,12 @@ def main():
             marker = f'"raw account {guard} mismatch"'
             assert source.count(marker) == 1
             at = source.index(marker)
-            start = source.rfind("        anyhow::ensure!(", 0, at)
-            end = source.index("\n        );", at) + len("\n        );")
-            assert start >= 0
+            openings = list(re.finditer(r"(?m)^( +)anyhow::ensure!\(", source[:at]))
+            assert openings
+            opening = openings[-1]
+            closing = f"\n{opening[1]});"
+            start = opening.start()
+            end = source.index(closing, at) + len(closing)
             SOURCE.write_text(source[:start] + source[end:])
             code, log = test(witness, witness)
             assert code != 0 and f"test {witness} ... FAILED" in log, log[-3000:]
