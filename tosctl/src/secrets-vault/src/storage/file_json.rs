@@ -153,7 +153,7 @@ impl FileJsonStorage {
         crate::private_file::prepare_parent(file_path)?;
 
         let requested_path = file_path.to_owned();
-        let (owned_path, writer_lock) =
+        let (owned_path, mut writer_lock) =
             tokio::task::spawn_blocking(move || Self::acquire_writer(&requested_path)).await??;
         let file_path = owned_path.as_path();
         let crypto = crypto_factory.new_crypto()?;
@@ -188,8 +188,10 @@ impl FileJsonStorage {
                 let path = file_path.to_owned();
                 let storage = StorageFile { version: Self::FORMAT_VERSION, tree: tree.clone() };
                 let json = serde_json::to_vec_pretty(&storage)?;
-                tokio::task::spawn_blocking(move || {
-                    crate::private_file::write_private_new_atomic(&path, &json)
+                writer_lock = tokio::task::spawn_blocking(move || {
+                    // Keep the lock if the async opener is cancelled during publication.
+                    crate::private_file::write_private_new_atomic(&path, &json)?;
+                    Ok::<_, anyhow::Error>(writer_lock)
                 })
                 .await??;
             }
