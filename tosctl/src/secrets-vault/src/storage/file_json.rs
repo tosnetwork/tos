@@ -182,12 +182,7 @@ impl FileJsonStorage {
     }
 
     pub(crate) fn persistence_paths(requested: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
-        let parent = requested
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let parent = std::fs::canonicalize(parent)?;
+        let parent = crate::private_file::prepare_parent(requested)?;
         let name =
             requested.file_name().ok_or_else(|| anyhow::anyhow!("Vault filename required"))?;
         let mut lock_name = name.to_os_string();
