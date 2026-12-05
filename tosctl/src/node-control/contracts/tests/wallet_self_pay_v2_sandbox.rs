@@ -251,6 +251,17 @@ fn shared_receiver_preserves_the_v1_bytecode() {
 }
 
 #[test]
+fn embedded_v2_bytecode_matches_the_receiver_source() {
+    let embedded = contracts::wallet_self_pay::Profile::MlDsa87.code().unwrap();
+    let compiled = compile("wallet-quantum-self-pay-v2.fc");
+    assert_eq!(
+        embedded.repr_hash(),
+        compiled.repr_hash(),
+        "embedded v2 wallet differs from the compiled receiver"
+    );
+}
+
+#[test]
 fn self_pay_v2_signed_first_payment_and_pre_accept_envelope() {
     let wallet = Wallet::new(compile("wallet-quantum-self-pay-v2.fc"));
     let mut chain_v17 = chain(17, 32_000);
