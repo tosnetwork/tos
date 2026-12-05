@@ -614,7 +614,7 @@ impl Storage for FileJsonStorage {
 #[cfg(all(test, unix))]
 mod persistence_tests {
     use super::FileJsonStorage;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     async fn open(path: &std::path::Path) -> anyhow::Result<FileJsonStorage> {
         use crate::crypto::{
