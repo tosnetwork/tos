@@ -633,6 +633,22 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn fresh_vault_path_preflight_creates_private_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let parent = scratch.path().join("nested");
+        let url = format!("file://{}/vault?master_key=unused", parent.display());
+        enrollment_paths(
+            &scratch.path().join("identity.json"),
+            &scratch.path().join("backup.txt"),
+            &url,
+        )
+        .unwrap();
+        assert_eq!(parent.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+
     #[test]
     fn payment_requires_full_fees_in_addition_to_amount() {
         assert!(require_payment_balance(1_099, 1_000, 100).is_err());
