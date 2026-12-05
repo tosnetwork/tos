@@ -140,15 +140,30 @@ impl FileJsonStorage {
         crypto_factory: Box<dyn CryptoFactory>,
         auto_migrate: bool,
     ) -> anyhow::Result<Self> {
+        Self::open(master_key, file_path, crypto_factory, auto_migrate, false).await
+    }
+
+    pub(crate) async fn open(
+        master_key: MasterKey,
+        file_path: &Path,
+        crypto_factory: Box<dyn CryptoFactory>,
+        auto_migrate: bool,
+        reserve_file: bool,
+    ) -> anyhow::Result<Self> {
         crate::private_file::prepare_parent(file_path)?;
 
         let requested_path = file_path.to_owned();
-        let (owned_path, writer_lock) =
+        let (owned_path, mut writer_lock) =
             tokio::task::spawn_blocking(move || Self::acquire_writer(&requested_path)).await??;
         let file_path = owned_path.as_path();
         let crypto = crypto_factory.new_crypto()?;
 
-        let tree = if tokio::fs::symlink_metadata(&file_path).await.is_ok() {
+        let exists = match tokio::fs::symlink_metadata(file_path).await {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let tree = if exists {
             let mut json = crate::private_file::read_regular(file_path)?;
             let mut storage_file: StorageFile = serde_json::from_str(&json)?;
 
@@ -168,7 +183,19 @@ impl FileJsonStorage {
 
             storage_file.tree
         } else {
-            SecretNode::new()
+            let tree = SecretNode::new();
+            if reserve_file {
+                let path = file_path.to_owned();
+                let storage = StorageFile { version: Self::FORMAT_VERSION, tree: tree.clone() };
+                let json = serde_json::to_vec_pretty(&storage)?;
+                writer_lock = tokio::task::spawn_blocking(move || {
+                    // Keep the lock if the async opener is cancelled during publication.
+                    crate::private_file::write_private_new_atomic(&path, &json)?;
+                    Ok::<_, anyhow::Error>(writer_lock)
+                })
+                .await??;
+            }
+            tree
         };
 
         Ok(Self {
@@ -181,19 +208,20 @@ impl FileJsonStorage {
         })
     }
 
+    pub(crate) fn persistence_paths(requested: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
+        let parent = crate::private_file::prepare_parent(requested)?;
+        let name =
+            requested.file_name().ok_or_else(|| anyhow::anyhow!("Vault filename required"))?;
+        let mut lock_name = name.to_os_string();
+        lock_name.push(".lock");
+        Ok((parent.join(name), parent.join(lock_name)))
+    }
+
     // Every file-backed instance, including readers with a cached snapshot,
     // participates in this lock. Keep the stable sidecar inode after closing:
     // deleting it would let a new opener lock a different inode concurrently.
     fn acquire_writer(requested: &Path) -> anyhow::Result<(PathBuf, std::fs::File)> {
-        let parent = requested
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let parent = std::fs::canonicalize(parent)?;
-        let name =
-            requested.file_name().ok_or_else(|| anyhow::anyhow!("Vault filename required"))?;
-        let path = parent.join(name);
+        let (path, lock_path) = Self::persistence_paths(requested)?;
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) => {
                 anyhow::ensure!(
@@ -209,9 +237,6 @@ impl FileJsonStorage {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let mut lock_name = name.to_os_string();
-        lock_name.push(".lock");
-        let lock_path = parent.join(lock_name);
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]

@@ -27,12 +27,12 @@
   },
   "compiler_binaries": {
     "FIFT_PATH": {
-      "bytes": 10998144,
-      "sha256": "d1fa057c08a2afd9492daaaca2c833f3b33e98ca944c8f2b6722e5e0e66bbac9"
+      "bytes": 11034368,
+      "sha256": "189dcf8e0c7e5e739cb23d33d3a470122a317a386a421c631586548474a509cd"
     },
     "FUNC_PATH": {
-      "bytes": 1303360,
-      "sha256": "43b36c34f046a1efe8e116abe9575df54ce692e0633f0cdfae93b1ec15e5865d"
+      "bytes": 1291192,
+      "sha256": "0aa673b2a12fcfb3fa2356842e7689cced8582920fa930743d14c1262344658e"
     }
   },
   "config": {
@@ -104,8 +104,8 @@
       "sha256": "601bda498c7a67bc870b4248bd2036a2a14287f17e8dbb4c83dc7bb670885443"
     },
     "repository/crypto/pq/wallet-pq-signer-c.h": {
-      "bytes": 1893,
-      "sha256": "ae118544a5d14f10ebc733aec5b78494a01104f84018b2e074de42c23187b9e3"
+      "bytes": 1921,
+      "sha256": "d17bb7b0fede868aca2872674b454d217ae6eb84352a1421a3d4507a13a6ce6f"
     },
     "repository/crypto/smartcont/auth-policy.fc": {
       "bytes": 3347,
@@ -365,7 +365,7 @@
     "final-head CI and activation approval"
   ],
   "scope": "Build or reproduce a reviewable Quantum candidate from an explicit chain config.\n\nThe bundle contains ordinary, self-contained code, its exact source and public\nwire/crypto/KDF vectors. It is not a reviewed release, a wallet enrollment, a\ncustody backup, or authorization to activate the candidate configuration.\n",
-  "source_revision": "da4ef34c15459a1b973780c5bff55b9d4e73b764",
+  "source_revision": "c73b6e6209a2f2a52069d3895aa15f7b345800ab",
   "status": "unapproved-review-candidate",
   "tracked_working_tree_changes": false
 }

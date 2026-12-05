@@ -71,6 +71,10 @@ pub struct WalletCmd {
 
 #[derive(clap::Subcommand, Clone)]
 pub enum WalletAction {
+    #[cfg(feature = "pq-wallet")]
+    SelfPayRestore(super::wallet_self_pay_cmd::RestoreCmd),
+    #[cfg(feature = "pq-wallet")]
+    SelfPaySend(super::wallet_self_pay_cmd::SendCmd),
     /// Restore one enrolled PQ key into an encrypted local Vault
     #[cfg(feature = "pq-wallet")]
     PqRestoreKey(super::wallet_pq_cmd::PqRestoreKeyCmd),
@@ -132,8 +136,13 @@ pub enum WalletAction {
 pub struct WalletCreateCmd {
     #[arg(short = 'n', long = "name", help = "Wallet name")]
     name: String,
+    #[cfg_attr(feature = "pq-wallet", arg(required_unless_present = "wallet_type"))]
+    #[cfg_attr(not(feature = "pq-wallet"), arg(required = true))]
     #[arg(short = 'v', long = "version", help = WALLET_VERSION_HELP)]
-    version: String,
+    version: Option<String>,
+    #[cfg(feature = "pq-wallet")]
+    #[command(flatten)]
+    quantum: super::wallet_self_pay_cmd::CreateOptions,
     #[arg(
         short = 'w',
         long = "workchain",
@@ -469,6 +478,10 @@ impl WalletCmd {
     pub async fn run(&self, _cancellation_ctx: CancellationCtx) -> anyhow::Result<()> {
         match &self.action {
             #[cfg(feature = "pq-wallet")]
+            WalletAction::SelfPayRestore(cmd) => cmd.run(&self.config).await,
+            #[cfg(feature = "pq-wallet")]
+            WalletAction::SelfPaySend(cmd) => cmd.run(&self.config).await,
+            #[cfg(feature = "pq-wallet")]
             WalletAction::PqRestoreKey(cmd) => cmd.run().await,
             #[cfg(feature = "pq-wallet")]
             WalletAction::PqRestoreInitial(cmd) => cmd.run().await,
@@ -608,7 +621,24 @@ impl WalletBroadcastPreparedCmd {
 
 impl WalletCreateCmd {
     pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
+        #[cfg(feature = "pq-wallet")]
+        if self.quantum.is_quantum() {
+            anyhow::ensure!(
+                self.version.is_none(),
+                "--version selects a classical wallet contract"
+            );
+            anyhow::ensure!(self.workchain == 0, "Quantum self-pay requires workchain 0");
+            return self.quantum.run(config_path, &self.name, self.subwallet_id).await;
+        }
         let path = Path::new(config_path);
+        let requested_version = self.version.as_deref().context("--version is required")?;
+        let version: common::wallet_version::WalletVersion =
+            requested_version.parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid wallet version '{}'. Use V1R3, V3R2, V4R2, or V5R1",
+                    requested_version
+                )
+            })?;
         let (mut config, vault) = super::utils::load_config_vault(path).await?;
 
         if config.wallets.contains_key(&self.name) {
@@ -624,15 +654,6 @@ impl WalletCreateCmd {
         let secret_id = secret_name.as_str().into();
         vault.generate_secret(&spec, &secret_id).await?;
         vault.flush().await?;
-
-        // Parse version
-        let version: common::wallet_version::WalletVersion =
-            self.version.parse().map_err(|_| {
-                anyhow::anyhow!(
-                    "Invalid wallet version '{}'. Use V1R3, V3R2, V4R2, or V5R1",
-                    self.version
-                )
-            })?;
 
         // Add wallet to config
         let wallet_config = common::app_config::WalletConfig {
@@ -651,7 +672,7 @@ impl WalletCreateCmd {
                 let address = super::utils::calculate_wallet_address(&wallet_config, &pub_key)?;
                 println!("\n{} Wallet '{}' created\n", "OK".green().bold(), self.name);
                 println!("  Address:  {}", address);
-                println!("  Version:  {}", self.version);
+                println!("  Version:  {}", requested_version);
                 println!("  Key:      {} (in vault)", secret_name);
             }
         }
@@ -2124,15 +2145,49 @@ mod wallet_version_choice_tests {
 
     /// The `version` argument of `T` is required and carries no default, and an
     /// invocation that omits it is refused while parsing, before any command runs.
+    #[cfg(feature = "pq-wallet")]
+    #[test]
+    fn quantum_create_defaults_to_mldsa44_and_rejects_other_algorithms() {
+        use clap::Parser;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            wallet: super::WalletCreateCmd,
+        }
+
+        let args = [
+            "create",
+            "--name",
+            "quantum",
+            "--type",
+            "quantum",
+            "--quantum-global-id",
+            "-3",
+            "--quantum-namespace",
+            "4242",
+            "--quantum-identity",
+            "public.json",
+            "--mnemonic-backup-file",
+            "private.txt",
+        ];
+        assert!(Cli::try_parse_from(args).unwrap().wallet.quantum.is_quantum());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--algorithm", "mldsa44"])).is_ok());
+        for value in ["mldsa87", "unknown"] {
+            let error = Cli::try_parse_from(args.into_iter().chain(["--algorithm", value]))
+                .err()
+                .expect("unsupported algorithm was parsed");
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        }
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--version", "v5r1"])).is_err());
+    }
+
     fn version_is_explicit<T: Args>(name: &str, other_args: &[&str]) -> Vec<String> {
         let command = T::augment_args(Command::new("t"));
         let mut failures = Vec::new();
         match command.get_arguments().find(|arg| arg.get_id().as_str() == "version") {
             None => failures.push(format!("{name}: no version argument")),
             Some(arg) => {
-                if !arg.is_required_set() {
-                    failures.push(format!("{name}: version is optional"));
-                }
                 if !arg.get_default_values().is_empty() {
                     failures.push(format!(
                         "{name}: version defaults to {:?}",

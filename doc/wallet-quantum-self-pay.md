@@ -5,6 +5,65 @@ which is being retired; self-pay is the single Quantum wallet. The iOS and
 Android v1.0.4 wallets use it. It is not released: the open gates are listed in
 the [release status](wallet-quantum-release-status.md).
 
+## Create, restore, and fund a wallet with tosctl
+
+Build `tosctl` with its existing `pq-wallet` feature. Use the encrypted vault
+from your local `tosctl` configuration. Obtain the intended chain's signed
+global ID (ConfigParam 19), AUTH namespace (ConfigParam 48), zerostate, and
+lite-server configuration before creating an address.
+
+```sh
+cargo build --manifest-path tosctl/src/Cargo.toml --locked -p tosctl --features pq-wallet
+
+tosctl wallet create --name my-quantum-wallet --type quantum --algorithm mldsa44 \
+  --quantum-global-id "$GLOBAL_ID" --quantum-namespace "$AUTH_NAMESPACE_HEX" \
+  --quantum-identity wallet-identity.json --mnemonic-backup-file wallet-words.txt
+```
+
+`--type quantum` defaults to ML-DSA-44. The command derives a separate
+SLH-DSA rescue key, prints the public wallet address, and saves both secret
+roles in the vault. Keep the 24-word backup offline. Keep the original public
+identity with it, including the public keys and the network and subwallet IDs
+that reproduce the same address. Protect the backup from other users and
+processes. The command saves it to a new private file.
+
+To rebuild the encrypted vault records, use the original identity and words
+with the same wallet command and the configuration for the replacement vault.
+
+```sh
+tosctl wallet self-pay-restore --quantum-identity wallet-identity.json \
+  --mnemonic-backup-file wallet-words.txt
+```
+
+Send funds to the printed basechain address and leave a balance for fees.
+Construct a payment locally after that deposit is finalized. Provide a proof
+verifier configuration with live state, lite-server endpoints and your trusted
+zerostate anchor. The command checks the chain parameters and the wallet's
+authenticated account at one checkpoint. If the account is funded and
+uninitialized, the first payment includes the original StateInit and deploys
+the wallet. Later payments use the proven PRIMARY nonce and installed code.
+
+```sh
+tosctl wallet self-pay-send --quantum-identity wallet-identity.json \
+  --proof-config proof-verifier.json --recipient "$RECIPIENT_RAW_ADDRESS" \
+  --amount-nanotos 1000000000 --output payment.boc
+```
+
+To submit immediately, add `--broadcast --network-pin network-pin.json` when
+building the payment. Use a new output filename and a network pin that matches
+the trusted zerostate. The command saves the exact BOC before submitting and
+prints the message hash. Verify the finalized transfer by that hash before
+preparing another payment. The signed payment expires 120 seconds after the
+proven checkpoint. Keep the live proof verifier's maximum age below that
+window.
+
+The branch chain CI rehearses this flow on a fresh v16 chain. It creates a
+wallet with the CLI, funds it from the disposable Genesis wallet, and
+broadcasts the first payment with a pin derived from the chain's local
+zerostate. It restores the backup into a second vault before broadcasting the
+next payment. The retained evidence binds both exact CLI messages to the
+finalized wallet transactions and the recipients' balances.
+
 ## Identity and wire format
 
 All integers use big-endian bit encoding. Every listed cell is ordinary and

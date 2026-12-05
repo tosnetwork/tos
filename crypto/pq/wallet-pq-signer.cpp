@@ -29,6 +29,8 @@ std::string_view context(WalletPQRole role, WalletPQPurpose purpose) {
       return "TOS-RESCUE-POP-v1";
     case WalletPQPurpose::preparation:
       return role == WalletPQRole::rescue ? "TOS-RESCUE-FEE-PREP-v1" : "";
+    case WalletPQPurpose::self_pay:
+      return role == WalletPQRole::primary ? "TOS-QSP-MLDSA44-v1" : "TOS-QSP-SLH128S-v1";
   }
   return {};
 }

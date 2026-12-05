@@ -306,7 +306,18 @@ impl ProvenGetterProvider {
         params: &[u32],
         policy: &ReadPolicy,
     ) -> anyhow::Result<ProvenAccountState> {
-        Ok(self.read_account_request(address, params, &[], policy).await?.0)
+        Ok(self.read_account_request(address, params, &[], policy, false).await?.0)
+    }
+
+    /// Authenticate an active account or an existing uninitialized account proven
+    /// at the same checkpoint as the requested configuration.
+    pub async fn read_funded_account_with_config(
+        &self,
+        address: &MsgAddressInt,
+        params: &[u32],
+        policy: &ReadPolicy,
+    ) -> anyhow::Result<ProvenAccountState> {
+        Ok(self.read_account_request(address, params, &[], policy, true).await?.0)
     }
 
     /// Authenticate raw account state and the native verifier's execution
@@ -319,7 +330,8 @@ impl ProvenGetterProvider {
         call: GetMethodCall,
         policy: &ReadPolicy,
     ) -> anyhow::Result<(ProvenAccountState, serde_json::Value)> {
-        let (account, context) = self.read_account_request(address, &[], &[call], policy).await?;
+        let (account, context) =
+            self.read_account_request(address, &[], &[call], policy, false).await?;
         anyhow::ensure!(context.is_object(), "verified execution context absent");
         let root =
             context["config_root_hash"].as_str().context("execution configuration root absent")?;
@@ -333,9 +345,12 @@ impl ProvenGetterProvider {
         params: &[u32],
         calls: &[GetMethodCall],
         policy: &ReadPolicy,
+        allow_uninitialized: bool,
     ) -> anyhow::Result<(ProvenAccountState, serde_json::Value)> {
         let address = canonical_address(address)?;
-        let request = Request::build(&address, calls, policy, &self.config)?.with_config(params)?;
+        let mut request =
+            Request::build(&address, calls, policy, &self.config)?.with_config(params)?;
+        request.allow_uninitialized = allow_uninitialized;
         let output = self.invoke(&request.bytes, policy).await?;
         let evidence = check_verified(&output, &request, &self.anchor, (self.clock)())?;
         let wire: VerifiedOutput = serde_json::from_slice(&output)?;
@@ -353,13 +368,20 @@ impl ProvenGetterProvider {
                 == address,
             "raw account address mismatch"
         );
-        anyhow::ensure!(
-            account.get_code_hash().context("raw account has no code")?.to_hex_string()
-                == evidence.account.code_hash
-                && account.get_data_hash().context("raw account has no data")?.to_hex_string()
-                    == evidence.account.data_hash,
-            "raw account code/data mismatch"
-        );
+        if wire.account.active {
+            anyhow::ensure!(
+                account.get_code_hash().context("raw account has no code")?.to_hex_string()
+                    == evidence.account.code_hash
+                    && account.get_data_hash().context("raw account has no data")?.to_hex_string()
+                        == evidence.account.data_hash,
+                "raw account code/data mismatch"
+            );
+        } else {
+            anyhow::ensure!(
+                account.status() == chain_block::AccountStatus::AccStateUninit,
+                "raw funded account is not uninitialized"
+            );
+        }
         anyhow::ensure!(
             account.get_balance().context("raw account has no balance")?.coins.to_string()
                 == evidence.account.balance,
@@ -466,6 +488,12 @@ impl ProvenGetterProvider {
         &self.config.executable
     }
 
+    /// Hashes of the zerostate anchor validated when this provider was opened.
+    pub fn zerostate_hashes(&self) -> Option<(&str, &str)> {
+        (self.anchor.kind == "zerostate")
+            .then_some((self.anchor.root_hash.as_str(), self.anchor.file_hash.as_str()))
+    }
+
     pub fn anchor_file(&self) -> &PathBuf {
         &self.config.anchor_file
     }
@@ -538,6 +566,7 @@ struct Request {
     max_age_seconds: Option<u32>,
     methods: Vec<(String, Vec<serde_json::Value>)>,
     config_params: Vec<u32>,
+    allow_uninitialized: bool,
 }
 
 impl Request {
@@ -632,6 +661,7 @@ impl Request {
             max_age_seconds,
             methods,
             config_params: Vec::new(),
+            allow_uninitialized: false,
         })
     }
 }
@@ -725,7 +755,9 @@ struct AccountOutput {
     active: bool,
     state_hash: String,
     balance: String,
+    #[serde(default)]
     code_hash: String,
+    #[serde(default)]
     data_hash: String,
     last_trans_lt: u64,
     gen_utime: u32,
@@ -835,7 +867,10 @@ fn check_verified(
 
     let account = &verified.account;
     anyhow::ensure!(account.address == request.account, "proof verifier read another account");
-    anyhow::ensure!(account.exists && account.active, "proven account is not active");
+    anyhow::ensure!(
+        account.exists && (account.active || request.allow_uninitialized),
+        "proven account is not active"
+    );
     let shard = &account.shard_block;
     let account_workchain: i32 = if request.account.starts_with("-1:") { -1 } else { 0 };
     anyhow::ensure!(
@@ -853,12 +888,19 @@ fn check_verified(
     }
     for (value, what) in [
         (&account.state_hash, "account state hash"),
-        (&account.code_hash, "account code hash"),
-        (&account.data_hash, "account data hash"),
         (&shard.root_hash, "shard block root hash"),
         (&shard.file_hash, "shard block file hash"),
     ] {
         ensure_digest(value, what)?;
+    }
+    if account.active {
+        ensure_digest(&account.code_hash, "account code hash")?;
+        ensure_digest(&account.data_hash, "account data hash")?;
+    } else {
+        anyhow::ensure!(
+            account.code_hash.is_empty() && account.data_hash.is_empty(),
+            "inactive proof carries code or data identities"
+        );
     }
     anyhow::ensure!(
         !account.balance.is_empty() && account.balance.bytes().all(|b| b.is_ascii_digit()),
