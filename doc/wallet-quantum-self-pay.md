@@ -258,12 +258,10 @@ subsequent migration authorizes both new keys at the original address. It also
 verifies that a paid out-of-gas first payment keeps the replay guard and emits
 no transfer. For the CLI, wallet creation, restoration from the original
 identity and mnemonic, first payment with StateInit, and subsequent payment
-from the restored vault are one release check. The v17 payment command
-requires proven basechain gas credit of at least 32,000 and a paid gas limit
-of at least 34,000. To pay with the enrolled v2 SLH-DSA rescue key, use
-`self-pay-send --rescue` with the same proof and payment options.
-Enable that credit through governance on the target chain. The wallet contract
-does not change network fee parameters.
+from the restored vault are one release check. Enable 32,000 basechain gas
+credit through governance on the target chain for v2 PRIMARY payments.
+The v2 rescue command can use the ordinary 20,000 credit. The wallet
+contract does not change network fee parameters.
 
 The hosted PQ election workflow includes a separate four-validator wallet
 rehearsal using the repository's deployment fee schedule. It proves the
