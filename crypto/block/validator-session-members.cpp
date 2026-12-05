@@ -47,15 +47,6 @@ td::Status validate_pq_consensus_descriptor(const tos::ValidatorDescr& descr) {
     return td::Status::Error("validator descriptor is classical; the post-quantum consensus path does not accept it");
   }
   const auto algorithm_id = static_cast<tos::pq::PQAlgorithmId>(descr.algorithm_id);
-  if (!tos::pq::is_admitted(algorithm_id)) {
-    return td::Status::Error(PSTRING() << "validator descriptor names an unadmitted consensus algorithm "
-                                       << descr.algorithm_id);
-  }
-  if (descr.pq_public_key.size() != tos::pq::mldsa44_public_key_bytes) {
-    return td::Status::Error(PSTRING() << "validator descriptor's consensus public key is "
-                                       << descr.pq_public_key.size() << " bytes, expected "
-                                       << tos::pq::mldsa44_public_key_bytes);
-  }
   auto derived = tos::pq::derive_key_id(algorithm_id, descr.pq_public_key);
   if (!derived || std::memcmp(derived->data(), descr.key_id.value.data(), 32) != 0) {
     return td::Status::Error("validator descriptor's consensus key id does not derive from its public key");

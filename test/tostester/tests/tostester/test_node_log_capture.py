@@ -68,3 +68,47 @@ def test_node_stderr_destination_and_raw_bytes(
             return node.log_path.read_bytes()
 
     assert asyncio.run(run()) == (b"file" if direct else b"pipe") + b"\x00\xff\n"
+
+
+def test_restart_keeps_the_persisted_consensus_key_schedule(tmp_path: Path):
+    async def run():
+        with patch("tostester.network.ToslibEventLoop"):
+            async with Network(Mock(spec=Install), tmp_path) as network:
+                node = network.create_full_node()
+                validator_id = bytes([1]) * 32
+                initial = tos_api.Engine_validator_config(
+                    extraconfig=tos_api.Engine_validator_extraConfig(
+                        pq_consensus=tos_api.Engine_validator_pqConsensus(
+                            validator_id=validator_id, consensus_key_file="incumbent.seed"
+                        )
+                    )
+                )
+                await node._run(Path("/bin/true"), initial, None, StartOptions())
+                assert await node.wait(timeout=5.0) == 0
+                await node.stop()
+
+                # Model the config written by add-pq-consensus-key while the node was running.
+                config = node.directory / "config.json"
+                initial_state = config.read_text()
+                persisted = tos_api.Engine_validator_config.from_json(initial_state)
+                assert persisted.extraconfig is not None
+                persisted.extraconfig.pq_consensus = tos_api.Engine_validator_pqConsensus(
+                    validator_id=validator_id,
+                    keys=[
+                        tos_api.Engine_validator_pqConsensusKey(
+                            consensus_key_file="incumbent.seed"
+                        ),
+                        tos_api.Engine_validator_pqConsensusKey(
+                            consensus_key_file="successor.seed", valid_from=1000
+                        ),
+                    ],
+                )
+                saved = persisted.to_json()
+                assert saved != initial_state
+                config.write_text(saved)
+
+                await node._run(Path("/bin/true"), initial, None, StartOptions())
+                assert await node.wait(timeout=5.0) == 0
+                assert config.read_text() == saved
+
+    asyncio.run(run())

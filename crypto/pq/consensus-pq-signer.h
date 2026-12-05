@@ -21,9 +21,10 @@ class ValidatorPQKeyStore {
   ~ValidatorPQKeyStore();
 
   // Fresh consensus keypair from a secure random 32-byte seed; nullopt on RNG/backend failure.
-  static std::optional<ValidatorPQKeyStore> generate() noexcept;
+  static std::optional<ValidatorPQKeyStore> generate(PQAlgorithmId algorithm = PQAlgorithmId::mldsa44) noexcept;
   // Deterministic keypair from a caller-owned 32-byte seed (test vectors / recovery).
-  static std::optional<ValidatorPQKeyStore> from_seed(std::string_view seed) noexcept;
+  static std::optional<ValidatorPQKeyStore> from_seed(std::string_view seed,
+                                                      PQAlgorithmId algorithm = PQAlgorithmId::mldsa44) noexcept;
 
   const ConsensusPQKey& consensus_key() const noexcept {
     return key_;

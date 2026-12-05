@@ -1,0 +1,118 @@
+name: PQ mixed validator election rehearsal
+
+on:
+  # This builds the node, contracts, proof verifier, and transaction tools.
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      legacy_repair:
+        description: Start one validator with the original ML-DSA-44 binary and upgrade it during the rehearsal
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: pq-mixed-election-${{ github.event.pull_request.number || github.ref }}
+  # Preserve a running election so a later commit cannot interrupt its evidence.
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  four-validator-handover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    container:
+      image: ghcr.io/${{ github.repository }}-builder:ubuntu-24.04
+      credentials:
+        username: ${{ github.repository_owner }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14'
+      - name: Prepare test dependencies
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          uv sync --frozen --no-dev
+          uv run test/tostester/generate_tl.py
+          scripts/install-rust-toolchain.sh
+      - name: Restore native compiler cache
+        id: native-cache
+        uses: ./.github/actions/native-cache
+        with:
+          profile: pq-mixed-election-release
+      - name: Build the validator and transaction tools
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
+            -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 4 --target create-state toslibjson \
+            tos-pq-consensus-key generate-random-id dht-server validator-engine tos-proof-verify
+          cargo build --manifest-path tosctl/src/Cargo.toml --locked \
+            -p contracts --example pq_pool_stake_order
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ae2f4f74cfd86293900e36b982a892ad5f9debe4
+          path: legacy-src
+          persist-credentials: false
+      - name: Build the original v16 Genesis generator and optional legacy validator
+        env:
+          LEGACY_REPAIR: ${{ inputs.legacy_repair }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/legacy-src"
+          cmake -S legacy-src -B legacy-build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
+            -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
+          targets=(create-state gen_fif_smartcont_auto_config_code gen_fif_smartcont_auto_elector_code)
+          if [[ "$LEGACY_REPAIR" == true ]]; then
+            targets+=(validator-engine tos-proof-verify)
+          fi
+          cmake --build legacy-build --parallel 4 --target "${targets[@]}"
+      - name: Activate v17 and rotate each seat on a four-validator loopback chain
+        timeout-minutes: 36
+        env:
+          PYTHONPATH: .
+        run: |
+          mkdir -p election-artifacts
+          git rev-parse HEAD > election-artifacts/commit.txt
+          build/validator-engine/validator-engine -V >> election-artifacts/commit.txt
+          git -C legacy-src rev-parse HEAD >> election-artifacts/commit.txt
+          legacy=()
+          if [[ "${{ inputs.legacy_repair }}" == true ]]; then
+            legacy-build/validator-engine/validator-engine -V >> election-artifacts/commit.txt
+            legacy=(--legacy-build legacy-build)
+          fi
+          uv run python test/integration/pq_mixed_election_rehearsal.py \
+            --build build --stake-order-tool tosctl/src/target/debug/examples/pq_pool_stake_order \
+            --legacy-genesis legacy-build legacy-src \
+            --out election-artifacts/proofs "${legacy[@]}" 2>&1 | tee election-artifacts/runtime.log
+      - name: Record validator log tails
+        if: always()
+        run: |
+          mkdir -p election-artifacts/logs
+          for log in election-artifacts/proofs/network/node*/log; do
+            if test -f "$log"; then
+              tail -n 1000 "$log" > "election-artifacts/logs/$(basename "$(dirname "$log")").log"
+            fi
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pq-mixed-election-${{ github.run_id }}
+          path: |
+            election-artifacts/commit.txt
+            election-artifacts/runtime.log
+            election-artifacts/logs/
+            election-artifacts/proofs/*.json
+            election-artifacts/proofs/*.stderr
+            election-artifacts/proofs/legacy-node.log
+            election-artifacts/proofs/*-material/
+          retention-days: 14

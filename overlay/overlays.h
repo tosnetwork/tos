@@ -19,6 +19,7 @@
 */
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <vector>
 
@@ -295,6 +296,18 @@ class OverlayMemberCertificate {
 };
 
 struct OverlayOptions {
+  // Framing added to the authorized broadcast size by the transport.
+  static constexpr td::uint64 peer_mtu_envelope() {
+    return 1024;
+  }
+
+  td::uint64 peer_mtu_for_broadcast_limit(td::uint32 max_broadcast_size) const {
+    return std::max(static_cast<td::uint64>(max_broadcast_size) + peer_mtu_envelope(), min_peer_mtu_);
+  }
+
+  // Minimum transport allowance for direct messages between permanent peers.
+  td::uint64 min_peer_mtu_ = 0;
+
   std::string name_ = "";
   bool announce_self_ = true;
   bool frequent_dht_lookup_ = false;

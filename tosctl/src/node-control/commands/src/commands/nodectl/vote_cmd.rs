@@ -145,9 +145,8 @@ pub struct VoteOfferCreateCmd {
     /// Do not require the new value to decode as the parameter's known type
     #[arg(long)]
     skip_value_check: bool,
-    /// Required to propose a ConfigParam 84 value: confirm that every current
-    /// validator runs a node whose schema has ConfigParam 84. A node without it
-    /// refuses any configuration that holds 84, and the masterchain halts.
+    /// Required to propose ConfigParam 49, 50 or 84: confirm that every current
+    /// validator runs a node that understands the parameter.
     #[arg(long)]
     assume_all_validators_upgraded: bool,
     /// Output format: table or json
@@ -192,6 +191,9 @@ pub(crate) fn check_value_shape(param_id: i32, value: &chain_block::Cell) -> any
     chain_block::check_config_param_budget(index, value).map_err(|e| refuse(e.to_string()))?;
     let parsed = chain_block::ConfigParamEnum::construct_from_cell_and_number(value.clone(), index)
         .map_err(|e| refuse(e.to_string()))?;
+    if let chain_block::ConfigParamEnum::ConfigParam50(request) = &parsed {
+        anyhow::ensure!(!request.acknowledged, "only Elector can acknowledge a suite retirement");
+    }
     // Decoding stops at the fields it knows; only a value that re-encodes to the same
     // cell carries nothing else.
     let mut builder = chain_block::BuilderData::new();
@@ -212,20 +214,21 @@ pub(crate) fn check_value_shape(param_id: i32, value: &chain_block::Cell) -> any
 /// older nodes cannot validate is proposed only on the operator's explicit word
 /// that every validator has upgraded.
 pub(crate) fn require_schema_rollout(param_id: i32, assume_upgraded: bool) -> anyhow::Result<()> {
-    if param_id != chain_block::SETTLEMENT_ASSETS_CONFIG_PARAM as i32 {
+    if !matches!(param_id, 49 | 50)
+        && param_id != chain_block::SETTLEMENT_ASSETS_CONFIG_PARAM as i32
+    {
         return Ok(());
     }
     anyhow::ensure!(
         assume_upgraded,
-        "ConfigParam 84 can be installed only after every validator runs a node whose schema \
-         has ConfigParam 84: a node without it refuses the new configuration and the \
-         masterchain halts. No validator reports its schema, so this tool cannot check it. \
+        "ConfigParam {param_id} can be installed only after every validator supports its schema. \
+         A validator without support refuses the new configuration. \
          Confirm the rollout and pass --assume-all-validators-upgraded"
     );
     eprintln!(
-        "WARNING: proposing ConfigParam 84 on the operator's word that EVERY current validator \
-         runs a node with the ConfigParam 84 schema. If any does not, adopting this proposal \
-         halts the masterchain."
+        "WARNING: proposing ConfigParam {param_id} on the operator's confirmation that every \
+         current validator understands it. Adopting the proposal before the rollout can halt \
+         the masterchain."
     );
     Ok(())
 }

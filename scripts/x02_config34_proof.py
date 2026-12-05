@@ -33,8 +33,7 @@ import tempfile
 from pathlib import Path
 
 KEY_ID_DOMAIN = b"TOS-PQ-CONSENSUS-KEY-v1"
-ML_DSA_44 = 1
-ML_DSA_44_PUBLIC_KEY_BYTES = 1312
+CONSENSUS_PUBLIC_KEY_BYTES = {1: 1312, 5: 2592}
 PQ_BYTES_CHUNK = 127
 PQ_BYTES_HARD_MAX = 8192
 VERDICT = "X02_CONFIG34_SAME_BLOCK_PROOF_OK"
@@ -127,9 +126,11 @@ def open_contained(
 
 def derive_key_id(algorithm_id: int, public_key: bytes) -> bytes:
     """key_id = SHA-256(key_id_domain || u16_le(algorithm_id) || public_key) (crypto/pq/pq-consensus.h)."""
+    expected_size = CONSENSUS_PUBLIC_KEY_BYTES.get(algorithm_id)
+    require(expected_size is not None, f"unknown validator suite {algorithm_id}")
     require(
-        algorithm_id == ML_DSA_44 and len(public_key) == ML_DSA_44_PUBLIC_KEY_BYTES,
-        "only an ML-DSA-44 public key of 1312 bytes has a key_id",
+        len(public_key) == expected_size,
+        f"wrong public key length for validator suite {algorithm_id}",
     )
     return hashlib.sha256(KEY_ID_DOMAIN + algorithm_id.to_bytes(2, "little") + public_key).digest()
 

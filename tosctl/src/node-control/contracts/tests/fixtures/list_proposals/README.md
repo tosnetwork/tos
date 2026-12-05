@@ -32,12 +32,11 @@ disposable development network; nothing in them is secret.
 
 The configuration contract's code as the generated zerostate deploys it
 (representation hash
-`0a529a33313678a4f7751afc87591b757328c37f2ad53b97f02241915d8fb42b`; file SHA-256
-`b0af9179154fd10d0bb93faa1ac71585241849d988b173400d566f26a596eef8`), serialized the
-way an account query returns it. The stored-state reader interprets storage only
-under this code; `config_list_proposals_sandbox.rs` checks the fixture against the
-zerostate, so a change to the contract is a change to this file and to the hash the
-reader accepts.
+`62347d11f0297e197cd6494975602c20324dde86cb45ad6f057609a4dca0b8c9`; file SHA-256
+`4d9861ff66d28afc84370f13a24df4e99a8e5c8603c91fd90174203d9a487d6f`), serialized the
+way an account query returns it. The stored-state reader also accepts the previous
+Config revisions with the same storage layout. `config_list_proposals_sandbox.rs`
+checks this fixture against a generated zerostate.
 
 ## Read-path limits and measurements
 
@@ -83,6 +82,6 @@ are the remaining capacity work.
 The config-code fixture follows the contract: ConfigParam 48 monotonic AUTH policy
 validation, the removal of the `seqno` getter and the removal of the ConfigParam 47
 controller-policy rules each changed the code without changing the proposal storage
-layout. The decoder accepts exactly the current code
-hash and refuses any other; the genesis-code test checks both hash membership and
-exact BOC bytes.
+layout. The ML-DSA-87 calibration changes the bytecode again through the shared
+validator-vote fee. The decoder accepts the four supported Config code hashes.
+The genesis-code test checks both hash membership and exact BOC bytes.

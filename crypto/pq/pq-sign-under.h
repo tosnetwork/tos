@@ -21,12 +21,18 @@
 #include "mldsa_native.h"
 #include "pq-consensus.h"
 
+extern "C" {
+decltype(tos_pq_cs_native_signature_internal) tos_pq_cs87_native_signature_internal;
+decltype(tos_pq_cs_native_keypair_internal) tos_pq_cs87_native_keypair_internal;
+}
+
 namespace tos::pq::detail {
 
 inline std::optional<ConsensusPQSignature> sign_under(const ConsensusPQKey& key, const std::uint8_t* sk,
                                                       std::string_view context, std::string_view message) noexcept {
-  if (sk == nullptr || key.algorithm_id != PQAlgorithmId::mldsa44 || message.size() > mldsa44_max_message_bytes ||
-      context.size() > mldsa44_max_context_bytes) {
+  const bool use_87 = key.algorithm_id == PQAlgorithmId::mldsa87;
+  if (sk == nullptr || (!use_87 && key.algorithm_id != PQAlgorithmId::mldsa44) ||
+      message.size() > mldsa44_max_message_bytes || context.size() > mldsa44_max_context_bytes) {
     return std::nullopt;
   }
   std::vector<std::uint8_t> prefix;
@@ -40,35 +46,40 @@ inline std::optional<ConsensusPQSignature> sign_under(const ConsensusPQKey& key,
     OPENSSL_cleanse(rnd.data(), rnd.size());  // wipe on every exit, including RNG failure
     return std::nullopt;
   }
-  std::array<std::uint8_t, MLDSA44_BYTES> sig{};
-  const int rc = tos_pq_cs_native_signature_internal(sig.data(), reinterpret_cast<const std::uint8_t*>(message.data()),
-                                                     message.size(), prefix.data(), prefix.size(), rnd.data(), sk, 0);
+  std::array<std::uint8_t, MLDSA87_BYTES> sig{};
+  const auto sign = use_87 ? tos_pq_cs87_native_signature_internal : tos_pq_cs_native_signature_internal;
+  const int rc = sign(sig.data(), reinterpret_cast<const std::uint8_t*>(message.data()), message.size(), prefix.data(),
+                      prefix.size(), rnd.data(), sk, 0);
   OPENSSL_cleanse(rnd.data(), rnd.size());
   if (rc != 0) {
     return std::nullopt;
   }
   ConsensusPQSignature out;
-  out.algorithm_id = PQAlgorithmId::mldsa44;
-  out.signature.assign(reinterpret_cast<const char*>(sig.data()), sig.size());
+  out.algorithm_id = key.algorithm_id;
+  out.signature.assign(reinterpret_cast<const char*>(sig.data()), use_87 ? MLDSA87_BYTES : MLDSA44_BYTES);
   return out;
 }
 
-// Derive an ML-DSA-44 keypair from a caller-owned 32-byte seed, leaving the expanded
+// Derive a consensus keypair from a caller-owned 32-byte seed, leaving the expanded
 // secret in `sk` and the identity in `key`. Shared for the same reason: one place decides
 // what a key's identity is, so two stores cannot disagree about it.
-inline bool derive_from_seed(std::string_view seed, ConsensusPQKey& key, std::uint8_t* sk) noexcept {
-  if (seed.size() != MLDSA_SEEDBYTES || sk == nullptr) {
+inline bool derive_from_seed(std::string_view seed, ConsensusPQKey& key, std::uint8_t* sk,
+                             PQAlgorithmId algorithm) noexcept {
+  const bool use_87 = algorithm == PQAlgorithmId::mldsa87;
+  if ((!use_87 && algorithm != PQAlgorithmId::mldsa44) || seed.size() != MLDSA_SEEDBYTES || sk == nullptr) {
     return false;
   }
-  std::array<std::uint8_t, MLDSA44_PUBLICKEYBYTES> pk{};
-  if (tos_pq_cs_native_keypair_internal(pk.data(), sk, reinterpret_cast<const std::uint8_t*>(seed.data())) != 0) {
+  std::array<std::uint8_t, MLDSA87_PUBLICKEYBYTES> pk{};
+  const auto keypair = use_87 ? tos_pq_cs87_native_keypair_internal : tos_pq_cs_native_keypair_internal;
+  if (keypair(pk.data(), sk, reinterpret_cast<const std::uint8_t*>(seed.data())) != 0) {
     OPENSSL_cleanse(pk.data(), pk.size());  // wipe on every exit, not just the success path
     return false;
   }
-  key.algorithm_id = PQAlgorithmId::mldsa44;
-  key.public_key.assign(reinterpret_cast<const char*>(pk.data()), pk.size());
+  key.algorithm_id = algorithm;
+  key.public_key.assign(reinterpret_cast<const char*>(pk.data()),
+                        use_87 ? MLDSA87_PUBLICKEYBYTES : MLDSA44_PUBLICKEYBYTES);
   OPENSSL_cleanse(pk.data(), pk.size());
-  auto key_id = derive_key_id(PQAlgorithmId::mldsa44, key.public_key);
+  auto key_id = derive_key_id(algorithm, key.public_key);
   if (!key_id) {  // fail closed: no usable identity means no key store
     return false;
   }

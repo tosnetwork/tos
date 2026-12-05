@@ -20,14 +20,13 @@ from typing import Any
 from pytosiq_core import Address, Builder, Cell, StateInit
 from tosapi import toslib_api
 
+from .pq_initial_validator import CONSENSUS_SUITE_LENGTHS
+
 ELECTOR = Address((-1, bytes.fromhex("33" * 32)))
 NEW_STAKE_OP = 0x4E73744B
 STAKE_ACCEPTED_OP = 0xF374484C
 STAKE_RETURNED_OP = 0xEE6F454C
 RECOVERED_OP = 0xF96F7324
-MLDSA44_ALGORITHM_ID = 1
-MLDSA44_PUBLIC_KEY_BYTES = 1312
-MLDSA44_SIGNATURE_BYTES = 2420
 
 _AUTHORIZATION_FIELDS = {
     "validator_id",
@@ -95,13 +94,12 @@ def build_production_pool_stake_order(
     signature: bytes,
 ) -> Cell:
     """Invoke the Rust nominator::new_stake builder, not a second Python encoder."""
-    if algorithm_id != MLDSA44_ALGORITHM_ID:
-        raise ValueError(
-            f"production pool order requires ML-DSA-44 algorithm 1, got {algorithm_id}"
-        )
+    if algorithm_id not in CONSENSUS_SUITE_LENGTHS:
+        raise ValueError(f"unknown consensus suite {algorithm_id} in production pool order")
     if query_id <= 0 or stake_amount <= 0:
         raise ValueError("pool stake order needs a positive query ID and amount")
     payload = {
+        "algorithm_id": algorithm_id,
         "query_id": query_id,
         "stake_amount": stake_amount,
         "stake_at": stake_at,
@@ -160,11 +158,15 @@ def parse_stake_order(body: Cell, *, with_amount: bool) -> StakeOrder:
     query_id = view.load_uint(64)
     stake_amount = view.load_coins() if with_amount else None
     algorithm_id = view.load_uint(16)
-    public_key = _pq_bytes(view.load_ref(), MLDSA44_PUBLIC_KEY_BYTES, "public key")
+    lengths = CONSENSUS_SUITE_LENGTHS.get(algorithm_id)
+    if lengths is None:
+        raise ValueError(f"unknown consensus suite {algorithm_id} in NEW_STAKE order")
+    public_bytes, signature_bytes = lengths
+    public_key = _pq_bytes(view.load_ref(), public_bytes, "public key")
     stake_at = view.load_uint(32)
     max_factor = view.load_uint(32)
     adnl_addr = view.load_bytes(32)
-    signature = _pq_bytes(view.load_ref(), MLDSA44_SIGNATURE_BYTES, "signature")
+    signature = _pq_bytes(view.load_ref(), signature_bytes, "signature")
     if view.remaining_bits or view.remaining_refs:
         raise ValueError("NEW_STAKE order has trailing data")
     return StakeOrder(

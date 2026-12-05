@@ -2,7 +2,6 @@
 #include <exception>
 #include <limits>
 
-#include "common/global-version.h"
 #include "vm/cells/CellSlice.h"
 
 #include "self-pay-simulation.h"
@@ -110,8 +109,7 @@ td::Result<ProofBoundSelfPaySimulation> simulate_self_pay(const Anchor& anchor, 
     // Bind a structurally valid exact message before classifying unsupported
     // versions. No execution context is invented for those versions.
     TRY_RESULT(message, detail::bind_simulation_message(*request.account, message_boc));
-    if (config->get_global_version() < 16 || config->get_global_version() > tos::SUPPORTED_VERSION ||
-        request.account->workchain != 0) {
+    if (config->get_global_version() != kSelfPaySimulationGlobalVersion || request.account->workchain != 0) {
       SelfPaySimulation estimate;
       estimate.authenticated_balance = authenticated.ok().account->exists ? authenticated.ok().account->balance : "0";
       estimate.message_bytes_hash = message.bytes_hash;

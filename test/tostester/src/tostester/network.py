@@ -23,6 +23,7 @@ from toslib import EngineConsoleClient, ToslibClient, ToslibError, ToslibEventLo
 from .install import Install
 from .key import Key
 from .log_streamer import LogStreamer
+from .pq_initial_validator import CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA87
 from .process_backend import LocalProcessBackend, ProcessBackend
 from .zerostate import NetworkConfig, PqInitialValidator, Zerostate, create_zerostate
 
@@ -198,7 +199,11 @@ class Network:
             )
 
             local_config_file = self._directory / "config.json"
-            _write_model(local_config_file, local_config)
+            extra = local_config.extraconfig
+            # A PQ validator persists custody changes here through its control API.
+            # Use the bootstrap configuration only when the database has no config.
+            if extra is None or extra.pq_consensus is None or not local_config_file.exists():
+                _write_model(local_config_file, local_config)
 
             l.info(f"Running {self.name} and saving its raw log to {self.log_path}")
 
@@ -331,10 +336,12 @@ class Network:
         event_loop: asyncio.AbstractEventLoop | None = None,
         *,
         base_port: int = 2000,
+        genesis_install: Install | None = None,
         process_backend: ProcessBackend | None = None,
         direct_node_logs: bool = False,
     ):
         self._install = install
+        self._genesis_install = genesis_install if genesis_install is not None else install
         self._directory = directory.absolute()
         self._port = base_port
         self._node_idx = 0
@@ -393,7 +400,7 @@ class Network:
         state_dir.mkdir()
 
         self.__zerostate = create_zerostate(
-            self._install,
+            self._genesis_install,
             state_dir,
             self.__network_config,
             [
@@ -624,20 +631,28 @@ class FullNode(Network.Node):
         self._ensure_no_zerostate_yet()
         self._is_initial_validator = True
 
-    def make_initial_pq_validator(self, validator_id: bytes, seed: bytes):
-        self._provision_pq_validator(validator_id, seed)
+    def make_initial_pq_validator(self, validator_id: bytes, seed: bytes, *, algorithm_id: int = MLDSA44):
+        self._provision_pq_validator(validator_id, seed, algorithm_id=algorithm_id)
         self._is_initial_validator = True
 
-    def make_noninitial_pq_validator(self, validator_id: bytes, seed: bytes):
+    def make_noninitial_pq_validator(
+        self, validator_id: bytes, seed: bytes, *, algorithm_id: int = MLDSA44
+    ):
         """Custody a future candidate without putting it in the Genesis set."""
         if self._is_initial_validator:
             raise ValueError("an initial validator cannot become a noninitial PQ candidate")
-        self._provision_pq_validator(validator_id, seed)
+        self._provision_pq_validator(validator_id, seed, algorithm_id=algorithm_id)
 
-    def _provision_pq_validator(self, validator_id: bytes, seed: bytes):
+    def _provision_pq_validator(self, validator_id: bytes, seed: bytes, *, algorithm_id: int):
         self._ensure_no_zerostate_yet()
         if len(validator_id) != 32 or len(seed) != 32:
             raise ValueError("post-quantum validator id and seed must each be 32 bytes")
+        lengths = CONSENSUS_SUITE_LENGTHS.get(algorithm_id)
+        if lengths is None:
+            raise ValueError("unknown post-quantum consensus suite")
+        public_bytes, _ = lengths
+        # Import takes the same serialized seed used by the production backup tool.
+        encoded_seed = b"TOSPQ\x01\x05\x00" + seed if algorithm_id == MLDSA87 else seed
         # The production loader refuses a consensus seed in a group-writable directory.
         # Test worktrees commonly use umask 0002, so make this validator's directory
         # owner-only before asking the production provisioning tool to place the seed.
@@ -645,7 +660,7 @@ class FullNode(Network.Node):
         key_file = (self._directory / "pq-consensus.seed").resolve()
         result = subprocess.run(
             [str(self._network.install.pq_consensus_key_exe), "import", str(key_file)],
-            input=seed.hex() + "\n",
+            input=encoded_seed.hex() + "\n",
             text=True,
             capture_output=True,
             check=False,
@@ -655,7 +670,7 @@ class FullNode(Network.Node):
                 f"failed to provision post-quantum validator key: {result.stderr.strip()}"
             )
         key_id_match = re.search(r"^key_id\s+([0-9a-f]{64})$", result.stdout, re.MULTILINE)
-        public_match = re.search(r"^public\s+([0-9a-f]{2624})$", result.stdout, re.MULTILINE)
+        public_match = re.search(rf"^public\s+([0-9a-f]{{{2 * public_bytes}}})$", result.stdout, re.MULTILINE)
         if key_id_match is None or public_match is None:
             raise RuntimeError("post-quantum key tool did not report the key identity")
         self._pq_initial_validator = PqInitialValidator(
@@ -663,6 +678,7 @@ class FullNode(Network.Node):
             key_id=bytes.fromhex(key_id_match.group(1)),
             public_key=bytes.fromhex(public_match.group(1)),
             adnl_id=self._validator_key.id,
+            algorithm_id=algorithm_id,
         )
         self._local_config.extraconfig = tos_api.Engine_validator_extraConfig(
             state_serializer_enabled=True,

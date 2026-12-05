@@ -442,7 +442,8 @@ pub enum GlobalCapabilities {
     CapResolveMerkleCell      = 0x0000_0200_0000,
 }
 
-pub const SUPPORTED_VERSION: u32 = 16;
+pub const MLDSA87_MIN_VERSION: u32 = 17;
+pub const SUPPORTED_VERSION: u32 = 17;
 pub const LT_ALIGN: u64 = 1_000_000;
 
 impl ConfigParams {
@@ -637,6 +638,8 @@ pub enum ConfigParamEnum {
     ConfigParam43(SizeLimitsConfig),
     ConfigParam44(SuspendedAddressList),
     ConfigParam45(PrecompiledContractsList),
+    ConfigParam49(ConsensusSuitePolicy),
+    ConfigParam50(ConsensusSuiteRetirement),
     ConfigParam63(AcceleratedConsensusConfig),
     ConfigParam71(OracleBridgeParams), // Oracle bridge
     ConfigParam72(OracleBridgeParams), // Binance Smart Chain bridge
@@ -704,6 +707,8 @@ impl ConfigParamEnum {
             43 => read_config!(ConfigParam43, SizeLimitsConfig,             cell),
             44 => read_config!(ConfigParam44, SuspendedAddressList,         cell),
             45 => read_config!(ConfigParam45, PrecompiledContractsList,     cell),
+            49 => read_config!(ConfigParam49, ConsensusSuitePolicy,        cell),
+            50 => read_config!(ConfigParam50, ConsensusSuiteRetirement,    cell),
             63 => read_config!(ConfigParam63, AcceleratedConsensusConfig,   cell),
             71 => read_config!(ConfigParam71, OracleBridgeParams,           cell),
             72 => read_config!(ConfigParam72, OracleBridgeParams,           cell),
@@ -766,6 +771,8 @@ impl ConfigParamEnum {
             ConfigParamEnum::ConfigParam43(ref c) => serialize(builder, c, 43),
             ConfigParamEnum::ConfigParam44(ref c) => serialize(builder, c, 44),
             ConfigParamEnum::ConfigParam45(ref c) => serialize(builder, c, 45),
+            ConfigParamEnum::ConfigParam49(ref c) => serialize(builder, c, 49),
+            ConfigParamEnum::ConfigParam50(ref c) => serialize(builder, c, 50),
             ConfigParamEnum::ConfigParam63(ref c) => serialize(builder, c, 63),
             ConfigParamEnum::ConfigParam71(ref c) => serialize(builder, c, 71),
             ConfigParamEnum::ConfigParam72(ref c) => serialize(builder, c, 72),
@@ -779,6 +786,79 @@ impl ConfigParamEnum {
                 Ok(*index)
             }
         }
+    }
+}
+
+/// Bit 0 admits ML-DSA-44. Bit 1 admits ML-DSA-87.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConsensusSuitePolicy {
+    pub suites: u8,
+}
+
+impl Serializable for ConsensusSuitePolicy {
+    fn write_to(&self, cell: &mut BuilderData) -> Result<()> {
+        if !(1..=3).contains(&self.suites) {
+            fail!("invalid consensus suite mask")
+        }
+        cell.append_u8(0xa2)?.append_u8(self.suites)?;
+        Ok(())
+    }
+}
+
+impl Deserializable for ConsensusSuitePolicy {
+    fn read_from(&mut self, cell: &mut SliceData) -> Result<()> {
+        if cell.cell_type() != crate::CellType::Ordinary
+            || cell.remaining_bits() != 16
+            || cell.remaining_references() != 0
+            || cell.get_next_byte()? != 0xa2
+        {
+            fail!("invalid consensus suite policy cell")
+        }
+        self.suites = cell.get_next_byte()?;
+        if !(1..=3).contains(&self.suites) {
+            fail!("invalid consensus suite mask")
+        }
+        Ok(())
+    }
+}
+
+/// The Elector sets the acknowledgement after the pending candidates drain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConsensusSuiteRetirement {
+    pub sequence: u64,
+    pub suites: u8,
+    pub acknowledged: bool,
+}
+
+impl Serializable for ConsensusSuiteRetirement {
+    fn write_to(&self, cell: &mut BuilderData) -> Result<()> {
+        if self.sequence == 0 || self.suites > 3 || (self.suites == 0 && self.acknowledged) {
+            fail!("invalid consensus suite retirement")
+        }
+        cell.append_u8(0xa3)?
+            .append_u64(self.sequence)?
+            .append_u8(self.suites)?
+            .append_bit_bool(self.acknowledged)?;
+        Ok(())
+    }
+}
+
+impl Deserializable for ConsensusSuiteRetirement {
+    fn read_from(&mut self, cell: &mut SliceData) -> Result<()> {
+        if cell.cell_type() != crate::CellType::Ordinary
+            || cell.remaining_bits() != 81
+            || cell.remaining_references() != 0
+            || cell.get_next_byte()? != 0xa3
+        {
+            fail!("invalid consensus suite retirement cell")
+        }
+        self.sequence = cell.get_next_u64()?;
+        self.suites = cell.get_next_byte()?;
+        self.acknowledged = cell.get_next_bit()?;
+        if self.sequence == 0 || self.suites > 3 || (self.suites == 0 && self.acknowledged) {
+            fail!("invalid consensus suite retirement")
+        }
+        Ok(())
     }
 }
 

@@ -22,7 +22,40 @@ static_assert(seed_bytes == detail::seed_file_bytes, "a consensus seed is a seed
 using detail::Descriptor;
 using detail::directory_is_private;
 using detail::parent_directory;
-using detail::SeedBuffer;
+constexpr std::string_view mldsa87_header{"TOSPQ\x01\x05\x00", 8};
+
+std::string_view key_bytes(const ConsensusKeyMaterial& key) noexcept {
+  return {reinterpret_cast<const char*>(key.buffer.bytes.data()), key.buffer.bytes.size()};
+}
+
+PQAlgorithmId decode_algorithm(std::string_view bytes) noexcept {
+  if (bytes.size() == seed_bytes) {
+    return PQAlgorithmId::mldsa44;
+  }
+  if (bytes.size() == tagged_consensus_key_bytes && bytes.starts_with(mldsa87_header)) {
+    return PQAlgorithmId::mldsa87;
+  }
+  return PQAlgorithmId::unknown;
+}
+
+std::optional<ConsensusKeyFileError> read_material(int fd, std::string_view path, ConsensusKeyMaterial& key) noexcept {
+  key.algorithm = PQAlgorithmId::unknown;
+  auto bytes = std::span(key.buffer.bytes);
+  auto refused = detail::read_protected_seed_from(fd, path, bytes.first(seed_bytes));
+  std::size_t size = seed_bytes;
+  if (refused == detail::SeedFileRefusal::wrong_size) {
+    refused = detail::read_protected_seed_from(fd, path, bytes);
+    size = bytes.size();
+  }
+  if (refused) {
+    return consensus_key_refusal(*refused);
+  }
+  key.algorithm = decode_algorithm(key_bytes(key).substr(0, size));
+  if (key.algorithm == PQAlgorithmId::unknown) {
+    return ConsensusKeyFileError::wrong_size;
+  }
+  return std::nullopt;
+}
 
 }  // namespace
 
@@ -71,7 +104,7 @@ const char* describe(ConsensusKeyFileError error) noexcept {
     case ConsensusKeyFileError::directory_writable:
       return "the directory holding the consensus key is writable by group or others";
     case ConsensusKeyFileError::wrong_size:
-      return "the consensus key file is not a 32-byte seed";
+      return "the consensus key file has an unsupported encoding";
     case ConsensusKeyFileError::read_failed:
       return "the consensus key file could not be read to its end";
     case ConsensusKeyFileError::derivation_failed:
@@ -84,42 +117,43 @@ const char* describe(ConsensusKeyFileError error) noexcept {
   return "the consensus key file was refused";
 }
 
-namespace {
-
-std::variant<ValidatorPQKeyStore, ConsensusKeyFileError> derive_consensus_key(SeedBuffer& seed) noexcept {
-  auto store = ValidatorPQKeyStore::from_seed(
-      std::string_view(reinterpret_cast<const char*>(seed.bytes.data()), seed.bytes.size()));
-  if (!store.has_value()) {
-    return ConsensusKeyFileError::derivation_failed;
+std::string_view ConsensusKeyMaterial::encoded() const noexcept {
+  if (algorithm == PQAlgorithmId::mldsa44) {
+    return key_bytes(*this).substr(0, seed_bytes);
   }
-  return std::move(*store);
+  if (algorithm == PQAlgorithmId::mldsa87) {
+    return key_bytes(*this);
+  }
+  return {};
 }
 
-}  // namespace
+std::string_view ConsensusKeyMaterial::seed() const noexcept {
+  const auto bytes = encoded();
+  return algorithm == PQAlgorithmId::mldsa87 ? bytes.substr(mldsa87_header.size()) : bytes;
+}
+
+std::optional<ConsensusKeyFileError> read_consensus_key_material(std::string_view path,
+                                                                 ConsensusKeyMaterial& key) noexcept {
+  Descriptor fd(detail::open_seed_file(path));
+  return read_material(fd.get(), path, key);
+}
 
 std::variant<ValidatorPQKeyStore, ConsensusKeyFileError> load_consensus_key_from(int fd,
                                                                                  std::string_view path) noexcept {
-  SeedBuffer seed;
-  if (auto refused = detail::read_protected_seed_from(fd, path, seed)) {
-    return consensus_key_refusal(*refused);
+  ConsensusKeyMaterial key;
+  if (auto refused = read_material(fd, path, key)) {
+    return *refused;
   }
-  // The seed buffer is wiped by its destructor; what survives is the signer.
-  return derive_consensus_key(seed);
+  auto store = ValidatorPQKeyStore::from_seed(key.seed(), key.algorithm);
+  if (!store) {
+    return ConsensusKeyFileError::derivation_failed;
+  }
+  return std::move(*store);
 }
 
 std::variant<ValidatorPQKeyStore, ConsensusKeyFileError> load_consensus_key(std::string_view path) noexcept {
-  SeedBuffer seed;
-  if (auto refused = detail::read_protected_seed(path, seed)) {
-    return consensus_key_refusal(*refused);
-  }
-  auto store = ValidatorPQKeyStore::from_seed(
-      std::string_view(reinterpret_cast<const char*>(seed.bytes.data()), seed.bytes.size()));
-  if (!store.has_value()) {
-    return ConsensusKeyFileError::derivation_failed;
-  }
-  // The seed buffer is wiped by its destructor here; what survives is the signer, whose
-  // own destructor wipes the expanded secret.
-  return std::move(*store);
+  Descriptor fd(detail::open_seed_file(path));
+  return load_consensus_key_from(fd.get(), path);
 }
 
 namespace {
@@ -127,10 +161,11 @@ namespace {
 // One way to put a seed on disk, whether it was generated here or handed to us. A second
 // copy of this would be a second set of durability rules, and the one that got them
 // wrong would be the one nobody ran.
-std::variant<ConsensusPQKey, ConsensusKeyFileError> place_seed(std::string_view path, SeedBuffer& seed) noexcept {
+std::variant<ConsensusPQKey, ConsensusKeyFileError> place_seed(std::string_view path,
+                                                               const ConsensusKeyMaterial& key) noexcept {
   const std::string name(path);
-  auto store = ValidatorPQKeyStore::from_seed(
-      std::string_view(reinterpret_cast<const char*>(seed.bytes.data()), seed.bytes.size()));
+  auto store = ValidatorPQKeyStore::from_seed(key.seed(), key.algorithm);
+  const auto encoded = key.encoded();
   if (!store.has_value()) {
     return ConsensusKeyFileError::derivation_failed;
   }
@@ -159,8 +194,8 @@ std::variant<ConsensusPQKey, ConsensusKeyFileError> place_seed(std::string_view 
       return ConsensusKeyFileError::write_failed;
     }
     std::size_t written = 0;
-    while (written < seed.bytes.size()) {
-      const auto n = ::write(fd.get(), seed.bytes.data() + written, seed.bytes.size() - written);
+    while (written < encoded.size()) {
+      const auto n = ::write(fd.get(), encoded.data() + written, encoded.size() - written);
       if (n < 0 && errno == EINTR) {
         continue;
       }
@@ -240,30 +275,40 @@ ConsensusKeyFileError* nothing_is_there(std::string_view path, ConsensusKeyFileE
 
 }  // namespace
 
-std::variant<ConsensusPQKey, ConsensusKeyFileError> create_consensus_key(std::string_view path) noexcept {
+std::variant<ConsensusPQKey, ConsensusKeyFileError> create_consensus_key(std::string_view path,
+                                                                         PQAlgorithmId algorithm) noexcept {
   ConsensusKeyFileError slot{};
   if (auto* refusal = nothing_is_there(path, slot)) {
     return *refusal;
   }
-  SeedBuffer seed;
-  if (RAND_priv_bytes(seed.bytes.data(), static_cast<int>(seed.bytes.size())) != 1) {
+  ConsensusKeyMaterial key;
+  key.algorithm = algorithm;
+  auto* seed = key.buffer.bytes.data();
+  if (algorithm == PQAlgorithmId::mldsa87) {
+    std::memcpy(seed, mldsa87_header.data(), mldsa87_header.size());
+    seed += mldsa87_header.size();
+  } else if (algorithm != PQAlgorithmId::mldsa44) {
+    return ConsensusKeyFileError::derivation_failed;
+  }
+  if (RAND_priv_bytes(seed, static_cast<int>(seed_bytes)) != 1) {
     return ConsensusKeyFileError::write_failed;
   }
-  return place_seed(path, seed);
+  return place_seed(path, key);
 }
 
 std::variant<ConsensusPQKey, ConsensusKeyFileError> import_consensus_key(std::string_view path,
                                                                          std::string_view provided) noexcept {
-  if (provided.size() != consensus_seed_bytes) {
+  ConsensusKeyMaterial key;
+  key.algorithm = decode_algorithm(provided);
+  if (key.algorithm == PQAlgorithmId::unknown) {
     return ConsensusKeyFileError::wrong_size;
   }
   ConsensusKeyFileError slot{};
   if (auto* refusal = nothing_is_there(path, slot)) {
     return *refusal;
   }
-  SeedBuffer seed;
-  std::memcpy(seed.bytes.data(), provided.data(), seed.bytes.size());
-  return place_seed(path, seed);
+  std::memcpy(key.buffer.bytes.data(), provided.data(), provided.size());
+  return place_seed(path, key);
 }
 
 }  // namespace tos::pq

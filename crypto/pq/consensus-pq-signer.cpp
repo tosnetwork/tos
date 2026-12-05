@@ -17,7 +17,7 @@
 namespace tos::pq {
 
 struct ValidatorPQKeyStore::Secret {
-  std::array<std::uint8_t, MLDSA44_SECRETKEYBYTES> sk{};
+  std::array<std::uint8_t, MLDSA87_SECRETKEYBYTES> sk{};
   ~Secret() {
     OPENSSL_cleanse(sk.data(), sk.size());
   }
@@ -49,22 +49,23 @@ ValidatorPQKeyStore& ValidatorPQKeyStore::operator=(ValidatorPQKeyStore&& other)
 
 ValidatorPQKeyStore::~ValidatorPQKeyStore() = default;
 
-std::optional<ValidatorPQKeyStore> ValidatorPQKeyStore::from_seed(std::string_view seed) noexcept {
+std::optional<ValidatorPQKeyStore> ValidatorPQKeyStore::from_seed(std::string_view seed,
+                                                                  PQAlgorithmId algorithm) noexcept {
   ValidatorPQKeyStore store;
   store.secret_ = std::make_unique<Secret>();
-  if (!detail::derive_from_seed(seed, store.key_, store.secret_->sk.data())) {
+  if (!detail::derive_from_seed(seed, store.key_, store.secret_->sk.data(), algorithm)) {
     return std::nullopt;  // store's Secret dtor wipes the secret key
   }
   return std::optional<ValidatorPQKeyStore>(std::move(store));
 }
 
-std::optional<ValidatorPQKeyStore> ValidatorPQKeyStore::generate() noexcept {
+std::optional<ValidatorPQKeyStore> ValidatorPQKeyStore::generate(PQAlgorithmId algorithm) noexcept {
   std::array<std::uint8_t, MLDSA_SEEDBYTES> seed{};
   if (RAND_priv_bytes(seed.data(), static_cast<int>(seed.size())) != 1) {
     OPENSSL_cleanse(seed.data(), seed.size());  // wipe on every exit, including RNG failure
     return std::nullopt;
   }
-  auto out = from_seed(std::string_view(reinterpret_cast<const char*>(seed.data()), seed.size()));
+  auto out = from_seed(std::string_view(reinterpret_cast<const char*>(seed.data()), seed.size()), algorithm);
   OPENSSL_cleanse(seed.data(), seed.size());
   return out;
 }

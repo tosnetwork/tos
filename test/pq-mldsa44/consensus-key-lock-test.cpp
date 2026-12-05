@@ -236,6 +236,15 @@ int main(int argc, char** argv) {
   const std::string key = dir + "/consensus.key";
   assert(std::holds_alternative<ConsensusPQKey>(create_consensus_key(key)));
 
+  const std::string key87 = dir + "/mldsa87.key";
+  const auto created87 = create_consensus_key(key87, PQAlgorithmId::mldsa87);
+  {
+    auto store87 = load(key87);
+    assert(store87->consensus_key() == std::get<ConsensusPQKey>(created87));
+    assert(child_verdict(key87) == kHeldElsewhere);
+  }
+  assert(child_verdict(key87) == kLoaded);
+
   // Nobody holds it: a process loads it, and the identity it derives is the file's.
   assert(child_verdict(key) == kLoaded);
 

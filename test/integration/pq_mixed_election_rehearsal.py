@@ -1,0 +1,743 @@
+#!/usr/bin/env python3
+"""Activate v17 and rotate four validators from ML-DSA-44 to ML-DSA-87."""
+
+import argparse
+import asyncio
+import base64
+import hashlib
+import json
+import shutil
+import subprocess
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+from contract import WalletV1, WalletV1Blueprint
+from pytosiq_core import (
+    Account,
+    Address,
+    Cell,
+    CurrencyCollection,
+    InternalMsgInfo,
+    MessageAny,
+    WalletMessage,
+    begin_cell,
+)
+from tosapi import tos_api
+from toslib.client import ToslibClient
+from toslib.toslibjson import ToslibError
+from tostester.install import Install, run_fift
+from tostester.network import FullNode, Network, StartOptions, _retryable_startup_lite_error
+from tostester.pq_election_fixture import (
+    build_production_pool_stake_order,
+    elector_body_from_pool_order,
+    elector_reply,
+)
+from tostester.pq_initial_validator import (
+    MLDSA44,
+    MLDSA87,
+    make_deterministic_pq_initial_validator,
+)
+
+from scripts.x02_config34_proof import decode_validator_set
+
+ROOT = Path(__file__).resolve().parents[2]
+CONFIG = Address("-1:" + "55" * 32)
+ELECTOR = Address("-1:" + "33" * 32)
+TOS = 10**9
+STAKE = 11_000 * TOS
+FUNDING = 80_000 * TOS
+SUITE_LENGTH = {MLDSA44: 2420, MLDSA87: 4627}
+
+
+async def eventually[T](
+    label: str, check: Callable[[], Awaitable[T | None]], timeout: int = 60
+) -> T:
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                result = await check()
+                if result is not None:
+                    return result
+                await asyncio.sleep(0.5)
+    except TimeoutError as error:
+        raise AssertionError(f"timed out waiting for {label}") from error
+
+
+async def read_parameter(client, index):
+    try:
+        return await client.get_config_param(index)
+    except RuntimeError as error:
+        if str(error) != f"live ConfigParam {index} is absent":
+            raise
+        return None
+
+
+def decode_governed_parameter(index, cell):
+    if cell is None:
+        return None
+    value = cell.begin_parse()
+    if index == 8:
+        assert value.load_uint(8) == 0xC4
+        result = value.load_uint(32)
+        value.load_uint(64)
+    elif index == 49:
+        assert value.load_uint(8) == 0xA2
+        result = value.load_uint(8)
+    else:
+        assert index == 50 and value.load_uint(8) == 0xA3
+        result = (value.load_uint(64), value.load_uint(8), value.load_uint(1))
+    assert value.remaining_bits == value.remaining_refs == 0
+    return result
+
+
+def activated_version(current, version):
+    value = current.begin_parse()
+    assert value.load_uint(8) == 0xC4
+    value.load_uint(32)
+    capabilities = value.load_uint(64)
+    assert value.remaining_bits == value.remaining_refs == 0
+    return (
+        begin_cell()
+        .store_uint(0xC4, 8)
+        .store_uint(version, 32)
+        .store_uint(capabilities, 64)
+        .end_cell()
+    )
+
+
+def admission(mask):
+    return begin_cell().store_uint(0xA2, 8).store_uint(mask, 8).end_cell()
+
+
+def retirement(sequence, mask):
+    return (
+        begin_cell()
+        .store_uint(0xA3, 8)
+        .store_uint(sequence, 64)
+        .store_uint(mask, 8)
+        .store_bit(0)
+        .end_cell()
+    )
+
+
+def proposal(index, value, current):
+    proposal_cell = begin_cell().store_uint(0xF3, 8).store_int(index, 32).store_bit(1)
+    proposal_cell.store_ref(value).store_bit(1).store_bytes(
+        current.hash if current is not None else bytes(32)
+    )
+    digest = proposal_cell.end_cell()
+    message = (
+        begin_cell()
+        .store_uint(0x6E565052, 32)
+        .store_uint(0, 64)
+        .store_uint(180, 32)
+        .store_ref(digest)
+        .store_bit(1)
+        .end_cell()
+    )
+    return digest.hash, message
+
+
+def compiled_governance_code(install, contract, directory):
+    directory.mkdir()
+    run_fift(
+        install,
+        f'"PQ.fif" include\n"auto/{contract}-code.fif" include\n2 boc+>B "code.boc" B>file\n',
+        directory,
+    )
+    return Cell.one_from_boc((directory / "code.boc").read_bytes())
+
+
+def transfer(wallet, destination, body, amount):
+    return WalletMessage(
+        send_mode=3,
+        message=MessageAny(
+            info=InternalMsgInfo(
+                ihr_disabled=True,
+                bounce=False,
+                bounced=False,
+                src=wallet.address,
+                dest=destination,
+                value=CurrencyCollection(tomis=amount),
+                ihr_fee=0,
+                fwd_fee=0,
+                created_lt=0,
+                created_at=0,
+            ),
+            init=None,
+            body=body,
+        ),
+    )
+
+
+def proven_config(result, index):
+    entry = next(entry for entry in result["config_params"] if entry["index"] == index)
+    return Cell.one_from_boc(base64.b64decode(entry["boc"]))
+
+
+def committee_members(committee):
+    return {
+        row["controller_id_hex"]: (
+            row["algorithm_id"],
+            row["consensus_key_id_hex"],
+            row["adnl_id_hex"],
+        )
+        for row in committee["validators"]
+    }
+
+
+def require_mixed_quorum(committee):
+    weights = {}
+    for member in committee["validators"]:
+        suite = member["algorithm_id"]
+        weights[suite] = weights.get(suite, 0) + member["weight"]
+    assert set(weights) == {MLDSA44, MLDSA87}, weights
+    assert all(weight * 3 <= sum(weights.values()) * 2 for weight in weights.values()), weights
+    return weights
+
+
+async def current_head(client: ToslibClient):
+    head = (await client.get_masterchain_info()).last
+    assert head is not None
+    return head
+
+
+class Rehearsal:
+    def __init__(self, build, order_tool, out, legacy_build=None, genesis_install=None):
+        self.install = Install(build, ROOT)
+        self.legacy_install = Install(legacy_build, ROOT) if legacy_build is not None else None
+        self.genesis_install = genesis_install
+        self.verifier = build / "lite-client/proof-verify/tos-proof-verify"
+        self.order_tool = order_tool
+        self.out = out
+        self.anchor = out / "anchor.json"
+        self.lite = out / "lite-primary.json"
+        self.nodes: list[FullNode] = []
+        self.members: list[tuple[int, str, str]] = []
+        self.wallets: list[WalletV1] = []
+        self._client: ToslibClient | None = None
+
+    @property
+    def client(self) -> ToslibClient:
+        assert self._client is not None
+        return self._client
+
+    async def prove(
+        self,
+        client: ToslibClient,
+        lite,
+        label,
+        indices,
+        block=None,
+        *,
+        expected_version=17,
+        account=None,
+    ):
+        if block is None:
+            block = await current_head(client)
+        target = {
+            "workchain": -1,
+            "shard": "8000000000000000",
+            "seqno": block.seqno,
+            "root_hash": block.root_hash.hex(),
+            "file_hash": block.file_hash.hex(),
+        }
+        request = self.out / f"{label}-request.json"
+        query = {"mode": "historical", "target": target, "config_params": indices}
+        if account is not None:
+            query["account"] = f"{account.wc}:{account.hash_part.hex()}"
+        request.write_text(json.dumps(query))
+        process = await asyncio.create_subprocess_exec(
+            self.verifier,
+            "verify",
+            "--anchor",
+            self.anchor,
+            "--request",
+            request,
+            "--liteserver",
+            lite,
+            "--save-material",
+            self.out / f"{label}-material",
+            "--timeout-seconds",
+            "40",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        (self.out / f"{label}.json").write_bytes(stdout)
+        (self.out / f"{label}.stderr").write_bytes(stderr)
+        result = json.loads(stdout)
+        assert process.returncode == 0 and result["status"] == "verified", (label, result)
+        assert all(result["target"][key] == value for key, value in target.items()), label
+        assert decode_governed_parameter(8, proven_config(result, 8)) == expected_version
+        print(f"{label} verified at height {block.seqno}", flush=True)
+        return result
+
+    async def submit_votes(self, faucet: WalletV1, index, value, label):
+        current = await read_parameter(self.client, index)
+        digest, body = proposal(index, value, current)
+        await faucet.send(transfer(faucet, CONFIG, body, 10 * TOS))
+
+        async def registered():
+            state = await self.client.raw_get_account_state(CONFIG)
+            data = Cell.one_from_boc(state.data).begin_parse()
+            data.load_ref()
+            return True if int.from_bytes(digest) in (data.load_dict(256) or {}) else None
+
+        await eventually(f"{label} proposal registration", registered)
+        # Each validator signs the same proposal with its own installed consensus key.
+        ballots = []
+        for node, member in zip(self.nodes, self.members, strict=True):
+            control = tos_api.Engine_validator_createProposalVoteRequest(
+                ("0x" + digest.hex()).encode()
+            )
+            signed = control.parse_result(await node.engine_console.request(control))
+            body = Cell.one_from_boc(signed.to_send)
+            signature = body.begin_parse()
+            signature.skip_bits(32 + 64 + 16 + 256)
+            assert signature.load_ref().begin_parse().load_uint(32) == SUITE_LENGTH[member[0]]
+            ballots.append(body)
+        for wallet, ballot in zip(self.wallets, ballots, strict=True):
+            await wallet.send(transfer(wallet, CONFIG, ballot, TOS))
+
+    async def vote(self, faucet: WalletV1, label, index, value, expected):
+        await self.submit_votes(faucet, index, value, label)
+
+        async def adopted():
+            cell = await read_parameter(self.client, index)
+            return True if decode_governed_parameter(index, cell) == expected else None
+
+        await eventually(f"{label} adoption", adopted)
+        proof = await self.prove(self.client, self.lite, label, sorted({8, 34, index}))
+        assert decode_governed_parameter(index, proven_config(proof, index)) == expected
+
+    async def upgrade_governance(self, faucet, initial_block):
+        genesis_install = self.genesis_install
+        assert genesis_install is not None
+
+        async def upgrade(index: int, contract: str, address: Address):
+            old = compiled_governance_code(
+                genesis_install, contract, self.out / f"old-{contract}-code"
+            )
+            new = compiled_governance_code(
+                self.install, contract, self.out / f"new-{contract}-code"
+            )
+            assert old.hash != new.hash
+            before = await self.prove(
+                self.client,
+                self.lite,
+                f"old-{contract}-code",
+                [8],
+                initial_block,
+                expected_version=16,
+                account=address,
+            )
+            assert before["account"]["code_hash"] == old.hash.hex()
+
+            value = begin_cell().store_ref(new)
+            if index == -1001:
+                value.store_bit(1)  # Invoke the new Elector's installation hook.
+            label = f"upgrade-{contract}"
+            await self.submit_votes(faucet, index, value.end_cell(), label)
+
+            async def installed():
+                state = await self.client.raw_get_account_state(address)
+                return True if Cell.one_from_boc(state.code).hash == new.hash else None
+
+            await eventually(f"{label} installation", installed)
+            installed_block = await current_head(self.client)
+            after = await self.prove(
+                self.client,
+                self.lite,
+                label,
+                [8],
+                installed_block,
+                expected_version=16,
+                account=address,
+            )
+            assert after["account"]["code_hash"] == new.hash.hex()
+            return new.hash.hex(), installed_block, after
+
+        config_hash, _, _ = await upgrade(-1000, "config", CONFIG)
+        _, installed_block, elector = await upgrade(-1001, "elector", ELECTOR)
+        config = await self.prove(
+            self.client,
+            self.lite,
+            "upgraded-governance-config",
+            [8],
+            installed_block,
+            expected_version=16,
+            account=CONFIG,
+        )
+        assert config["target"] == elector["target"]
+        assert config["account"]["code_hash"] == config_hash
+        account_cell = Cell.one_from_boc(base64.b64decode(config["account"]["state_boc"]))
+        account = Account.deserialize(account_cell.begin_parse())
+        assert account is not None
+        state = account.storage.state.state_init
+        assert state is not None and state.data is not None
+        dictionary = state.data.begin_parse().load_ref().begin_parse().load_hashmap(32)
+        assert dictionary is not None and 49 not in dictionary
+
+    async def stake(self, seat, election, round_number):
+        node, wallet = self.nodes[seat], self.wallets[seat]
+        expected_suite, expected_key, adnl = self.members[seat]
+        authorization = tos_api.Engine_validator_createPqStakeAuthorizationRequest(
+            election_date=election,
+            max_factor=0x10000,
+            adnl_addr=bytes.fromhex(adnl),
+            src_addr=wallet.address.hash_part,
+        )
+        signed = authorization.parse_result(await node.engine_console.request(authorization))
+        assert signed.validator_id == wallet.address.hash_part
+        assert (signed.algorithm_id, signed.key_id.hex()) == (expected_suite, expected_key)
+        query = 0x4D4C0000 + 16 * round_number + seat
+        order = await asyncio.to_thread(
+            build_production_pool_stake_order,
+            self.order_tool,
+            query_id=query,
+            stake_amount=STAKE,
+            stake_at=election,
+            max_factor=authorization.max_factor,
+            adnl_addr=authorization.adnl_addr,
+            algorithm_id=signed.algorithm_id,
+            public_key=signed.public_key,
+            signature=signed.signature,
+        )
+        body = elector_body_from_pool_order(order)
+        await wallet.send(transfer(wallet, ELECTOR, body, STAKE))
+
+        async def receipt():
+            state = await self.client.raw_get_account_state(wallet.address)
+            if state.last_transaction_id is None:
+                return None
+            history = await self.client.raw_get_transactions(
+                wallet.address, state.last_transaction_id
+            )
+            return elector_reply(history.transactions, query)
+
+        result = await eventually(f"seat {seat + 1} stake in election {election}", receipt, 100)
+        assert result == (0xF374484C, 0), (seat, result)
+        print(f"election {election}: seat {seat + 1} accepted suite {expected_suite}", flush=True)
+
+    async def rotate(self, net, seat, committee):
+        election = committee["utime_until"]
+        node = self.nodes[seat]
+        seed = self.out / "network" / f"seat-{seat + 1}-successor.seed"
+        await asyncio.to_thread(
+            subprocess.run,
+            [self.install.pq_consensus_key_exe, "generate", seed, "--algorithm", "mldsa87"],
+            check=True,
+            capture_output=True,
+        )
+        stage = tos_api.Engine_validator_addPqConsensusKeyRequest(str(seed), election, 0)
+        successor = stage.parse_result(await node.engine_console.request(stage))
+        self.members[seat] = (MLDSA87, successor.key_id.hex(), self.members[seat][2])
+        expected = {
+            wallet.address.hash_part.hex(): member
+            for wallet, member in zip(self.wallets, self.members, strict=True)
+        }
+
+        async def open_election():
+            account = await self.client.raw_get_account_state(ELECTOR)
+            data = Cell.one_from_boc(account.data).begin_parse()
+            if data.load_bit() and data.load_ref().begin_parse().load_uint(32) == election:
+                return True
+            return None
+
+        await eventually(f"election {election} opens", open_election, 360)
+        seats = range(len(self.nodes))
+        if seat == 0 and self.legacy_install is not None:
+            # Obtain the old process's 44 authorization before the first 87 transaction.
+            await self.stake(len(self.nodes) - 1, election, seat + 1)
+            seats = range(len(self.nodes) - 1)
+        async with asyncio.TaskGroup() as stakes:
+            for index in seats:
+                stakes.create_task(self.stake(index, election, seat + 1))
+
+        async def has_expected(index):
+            cell = await read_parameter(self.client, index)
+            if cell is None:
+                return None
+            decoded = decode_validator_set(cell)
+            if decoded["utime_since"] == election and committee_members(decoded) == expected:
+                return decoded
+            return None
+
+        await eventually(f"election {election} successor set", lambda: has_expected(36), 360)
+        queued = await self.prove(
+            self.client, self.lite, f"rotation-{seat + 1}-queued", [8, 34, 36, 49]
+        )
+        assert committee_members(decode_validator_set(proven_config(queued, 36))) == expected
+        active = await eventually(f"election {election} activation", lambda: has_expected(34), 180)
+        activation_height = (await current_head(self.client)).seqno
+        await asyncio.wait_for(net.wait_mc_block(activation_height + 8), 120)
+        proof = await self.prove(self.client, self.lite, f"rotation-{seat + 1}-active", [8, 34, 49])
+        assert committee_members(decode_validator_set(proven_config(proof, 34))) == expected
+        if seat == 1:
+            # Neither suite can sign a valid finality proof alone in the two-by-two set.
+            weights = require_mixed_quorum(decode_validator_set(proven_config(proof, 34)))
+            print(f"finalized with both suites required, installed weights {weights}", flush=True)
+        return active
+
+    async def repair_legacy_node(
+        self, net: Network, reader: ToslibClient, lite: Path, options: StartOptions
+    ):
+        assert self.legacy_install is not None
+        node = self.nodes[-1]
+        target = await current_head(self.client)
+        canonical = await self.prove(self.client, self.lite, "legacy-cutover", [8, 34, 49], target)
+        # Replay the same authenticated bytes with the original verifier to distinguish
+        # an unsupported certificate from a general networking or startup failure.
+        verifier = await asyncio.create_subprocess_exec(
+            self.legacy_install.build_dir / "lite-client/proof-verify/tos-proof-verify",
+            "verify",
+            "--anchor",
+            self.anchor,
+            "--request",
+            self.out / "legacy-cutover-request.json",
+            "--material",
+            self.out / "legacy-cutover-material",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await verifier.communicate()
+        (self.out / "legacy-cutover-refusal.json").write_bytes(stdout)
+        (self.out / "legacy-cutover-refusal.stderr").write_bytes(stderr)
+        refusal = json.loads(stdout)
+        assert verifier.returncode == 1 and refusal["status"] == "refused", refusal
+        assert refusal["reason"] == (
+            "proof chain is malformed: invalid lite signature set: pq tl: unsupported_algorithm"
+        ), refusal
+
+        samples = []
+        deadline = asyncio.get_running_loop().time() + 25
+        while asyncio.get_running_loop().time() < deadline:
+            try:
+                head = await asyncio.wait_for(current_head(reader), 5)
+            except TimeoutError:
+                samples.append({"timeout_seconds": 5})
+            except ToslibError as error:
+                if not _retryable_startup_lite_error(error):
+                    raise
+                samples.append({"error_code": error.code, "message": str(error)})
+            else:
+                samples.append({"height": head.seqno})
+                assert head.seqno < target.seqno, (
+                    "legacy process reached the cutover target",
+                    samples,
+                )
+            await asyncio.sleep(1)
+        (self.out / "legacy-observations.json").write_text(
+            json.dumps({"target": canonical["target"], "legacy_samples": samples}, indent=2) + "\n"
+        )
+        assert samples and "height" in samples[-1], (
+            "legacy validator did not serve a live head at the end of the cutover window",
+            samples,
+        )
+
+        await node.stop()
+        shutil.copyfile(node.log_path, self.out / "legacy-node.log")
+        await node.run(options)
+        repaired = await node.toslib_client()
+        await asyncio.wait_for(net.wait_mc_block(target.seqno + 3), 120)
+
+        async def caught_up():
+            try:
+                head = await current_head(repaired)
+            except ToslibError as error:
+                if not _retryable_startup_lite_error(error):
+                    raise
+                return None
+            return head if head.seqno >= target.seqno + 3 else None
+
+        head = await eventually(
+            "upgraded validator catches up on the same database", caught_up, 120
+        )
+        replay = await self.prove(repaired, lite, "legacy-repaired-cutover", [8, 34, 49], target)
+        for field in ("anchor", "target", "config_params"):
+            assert replay[field] == canonical[field], field
+        await self.prove(repaired, lite, "legacy-repaired-head", [8, 34, 49], head)
+        print("V17_PARTIAL_UPGRADE_FORWARD_REPAIR_OK", flush=True)
+
+    async def run(self, base_port):
+        blueprints = [WalletV1Blueprint(-1) for _ in range(4)]
+        options = StartOptions(threads=1, verbosity=3)
+        async with Network(
+            self.install,
+            self.out / "network",
+            base_port=base_port,
+            genesis_install=self.genesis_install,
+        ) as net:
+            config = net.config
+            config.global_id = -879844
+            config.global_version = 16
+            config.shard_validators = len(blueprints)
+            config.auth_network_tag = hashlib.sha256(
+                b"isolated mixed v17 election rehearsal"
+            ).digest()
+            config.enable_config_voting = True
+            config.validator_economics_profile = True
+            config.validator_election_stage_a_profile = True
+            config.validator_election_stage_a_start_before = 220
+            config.bootstrap_validator_set_valid_for = 300
+            config.validator_election_experiment_faucet_balance_nanotos = 400_000 * TOS
+            dht = net.create_dht_node()
+            for seat, blueprint in enumerate(blueprints):
+                node = net.create_full_node()
+                make_deterministic_pq_initial_validator(
+                    node, seat, validator_id=blueprint.address.hash_part, algorithm_id=MLDSA44
+                )
+                node.announce_to(dht)
+                key = node.pq_initial_validator
+                assert key is not None
+                self.nodes.append(node)
+                self.members.append((MLDSA44, key.key_id.hex(), key.adnl_id.hex()))
+
+            await dht.run(options)
+            for node in self.nodes:
+                if node is self.nodes[-1] and self.legacy_install is not None:
+                    await node.run(
+                        StartOptions(install=self.legacy_install, threads=1, verbosity=3)
+                    )
+                else:
+                    await node.run(options)
+            await asyncio.wait_for(net.wait_mc_block(4), 120)
+            self._client = await self.nodes[0].toslib_client()
+            self.lite.write_text(self.nodes[0].liteserver_config.to_json())
+            self.anchor.write_bytes(
+                subprocess.check_output(
+                    [self.verifier, "anchor", "--zerostate", net.zerostate.masterchain.file]
+                )
+            )
+            initial_block = await current_head(self.client)
+            initial = await self.prove(
+                self.client, self.lite, "initial", [8, 10, 34], initial_block, expected_version=16
+            )
+            critical = (
+                proven_config(initial, 10)
+                .begin_parse()
+                .load_hashmap(32, value_deserializer=lambda _: True)
+            )
+            assert critical is not None and 8 in critical, "CP8 must require a critical vote"
+            committee = decode_validator_set(proven_config(initial, 34))
+            assert committee_members(committee) == {
+                blueprint.address.hash_part.hex(): member
+                for blueprint, member in zip(blueprints, self.members, strict=True)
+            }
+            assert await read_parameter(self.client, 49) is None
+            legacy = None
+            if self.legacy_install is not None:
+                legacy_node = self.nodes[-1]
+                legacy_reader = await legacy_node.toslib_client()
+                legacy_lite = self.out / "lite-legacy.json"
+                legacy_lite.write_text(legacy_node.liteserver_config.to_json())
+
+                async def legacy_ready():
+                    try:
+                        head = await current_head(legacy_reader)
+                    except ToslibError as error:
+                        if not _retryable_startup_lite_error(error):
+                            raise
+                        return None
+                    return head if head.seqno >= initial_block.seqno else None
+
+                await eventually("legacy validator serves the all-44 chain", legacy_ready, 120)
+                legacy_initial = await self.prove(
+                    legacy_reader,
+                    legacy_lite,
+                    "legacy-all-44",
+                    [8, 34],
+                    initial_block,
+                    expected_version=16,
+                )
+                assert legacy_initial["target"] == initial["target"]
+                legacy = (legacy_reader, legacy_lite)
+            faucet = net.zerostate.main_wallet(self.client)
+            for blueprint in blueprints:
+                wallet = await faucet.deploy(blueprint, CurrencyCollection(tomis=FUNDING))
+
+                async def funded():
+                    account = await self.client.raw_get_account_state(wallet.address)
+                    return True if account.balance > 70_000 * TOS else None
+
+                await eventually(f"wallet {wallet.address} funding", funded)
+                self.wallets.append(wallet)
+
+            current_version = await read_parameter(self.client, 8)
+            assert decode_governed_parameter(8, current_version) == 16
+            if self.genesis_install is not None:
+                await self.upgrade_governance(faucet, initial_block)
+            await self.vote(faucet, "activate-v17", 8, activated_version(current_version, 17), 17)
+            await self.vote(faucet, "admit-both", 49, admission(3), 3)
+            for seat in range(4):
+                committee = await self.rotate(net, seat, committee)
+                if seat == 0 and legacy is not None:
+                    await self.repair_legacy_node(net, *legacy, options)
+            await self.vote(faucet, "freeze-44", 50, retirement(1, 1), (1, 1, 1))
+            await self.vote(faucet, "retire-44", 49, admission(2), 2)
+            await self.vote(faucet, "clear-freeze", 50, retirement(2, 0), (2, 0, 0))
+
+            restarted = self.nodes[-1]
+            await restarted.stop()
+            before = (await current_head(self.client)).seqno
+            await asyncio.wait_for(net.wait_mc_block(before + 5), 120)
+            await restarted.run(options)
+            reader = await restarted.toslib_client()
+            lite = self.out / "lite-restarted.json"
+            lite.write_text(restarted.liteserver_config.to_json())
+
+            async def caught_up():
+                try:
+                    info = await reader.get_masterchain_info()
+                except ToslibError as error:
+                    if not _retryable_startup_lite_error(error):
+                        raise
+                    return None
+                head = info.last
+                return head if head is not None and head.seqno >= before + 5 else None
+
+            head = await eventually("restarted validator catches up", caught_up, 120)
+            new = await self.prove(reader, lite, "restarted-head", [8, 34, 49], head)
+            assert decode_governed_parameter(49, proven_config(new, 49)) == 2
+            old_request = json.loads((self.out / "initial-request.json").read_text())
+            target = old_request["target"]
+            old = tos_api.TosNode_blockIdExt(
+                workchain=-1,
+                shard=-(1 << 63),
+                seqno=target["seqno"],
+                root_hash=bytes.fromhex(target["root_hash"]),
+                file_hash=bytes.fromhex(target["file_hash"]),
+            )
+            replay = await self.prove(
+                reader, lite, "restarted-44-history", [8, 34], old, expected_version=16
+            )
+            assert replay["target"] == initial["target"]
+            print("V17_MIXED_ELECTION_REHEARSAL_OK", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", type=Path, required=True)
+    parser.add_argument("--stake-order-tool", type=Path, required=True)
+    parser.add_argument("--legacy-build", type=Path)
+    parser.add_argument("--legacy-genesis", type=Path, nargs=2, metavar=("BUILD", "SOURCE"))
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--base-port", type=int, default=29840)
+    args = parser.parse_args()
+    out = args.out.resolve()
+    out.mkdir(parents=True)
+    genesis_install = Install(*args.legacy_genesis) if args.legacy_genesis else None
+    asyncio.run(
+        Rehearsal(
+            args.build.resolve(),
+            args.stake_order_tool.resolve(),
+            out,
+            args.legacy_build,
+            genesis_install,
+        ).run(args.base_port)
+    )
+
+
+if __name__ == "__main__":
+    main()

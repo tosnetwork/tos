@@ -878,17 +878,14 @@ impl ElectionRunner {
             )
             .await?;
         anyhow::ensure!(
-            authorization.algorithm_id == 1,
-            "node returned unsupported PQ stake algorithm {}",
-            authorization.algorithm_id
-        );
-        anyhow::ensure!(
             authorization.validator_id == src_addr,
             "node [{node_id}] signs as validator {} but stakes from {}; set the node's validator id to the staking account",
             hex::encode(&authorization.validator_id),
             hex::encode(&src_addr)
         );
         let params = nominator::NewStakeParams {
+            algorithm_id: u16::try_from(authorization.algorithm_id)
+                .context("PQ stake algorithm is outside uint16")?,
             query_id: UnixTime::now(),
             stake_amount: match &node.pool {
                 Some(pool) => participant

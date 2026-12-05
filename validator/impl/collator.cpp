@@ -5336,7 +5336,8 @@ bool Collator::create_mc_state_extra() {
   // transition rules (see block::valid_config_transition). Refuse to produce
   // such a block here, with the same predicate, instead of emitting a
   // candidate that every validator will reject.
-  auto transition_status = block::valid_config_transition(state_extra.config->prefetch_ref(), cfg_smc_config);
+  auto transition_status =
+      block::valid_config_transition(state_extra.config->prefetch_ref(), cfg_smc_config, account_dict.get());
   if (transition_status.is_error()) {
     LOG(ERROR) << "configuration smart contract " << config_addr.to_hex()
                << " contains a configuration that cannot be installed: " << transition_status;

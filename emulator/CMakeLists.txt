@@ -66,6 +66,9 @@ if (USE_EMSCRIPTEN)
   target_link_options(emulator-emscripten PRIVATE -sENVIRONMENT=web,node)
   target_link_options(emulator-emscripten PRIVATE -sFORCE_FILESYSTEM=1)
   target_link_options(emulator-emscripten PRIVATE -sALLOW_MEMORY_GROWTH=1)
+  # The wasm32 ML-DSA-87 verifier alone needs more than the default 64 KiB.
+  # Leave space for its callers in the emulator, VM, and backend.
+  target_link_options(emulator-emscripten PRIVATE -sSTACK_SIZE=262144)
   target_link_options(emulator-emscripten PRIVATE -fexceptions)
   if (USE_EMSCRIPTEN_NO_WASM)
     target_link_options(emulator-emscripten PRIVATE -sWASM=0)

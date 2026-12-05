@@ -7,6 +7,7 @@ import pytest
 import tostester.network as network_module
 from tostester.network import FullNode
 from tostester.pq_initial_validator import (
+    MLDSA44,
     make_deterministic_pq_initial_validator,
     make_deterministic_pq_spare_validator,
 )
@@ -17,10 +18,14 @@ class FakeNode:
         self.calls: list[tuple[bytes, bytes]] = []
         self.spare_calls: list[tuple[bytes, bytes]] = []
 
-    def make_initial_pq_validator(self, validator_id: bytes, seed: bytes) -> None:
+    def make_initial_pq_validator(
+        self, validator_id: bytes, seed: bytes, *, algorithm_id: int = MLDSA44
+    ) -> None:
         self.calls.append((validator_id, seed))
 
-    def make_noninitial_pq_validator(self, validator_id: bytes, seed: bytes) -> None:
+    def make_noninitial_pq_validator(
+        self, validator_id: bytes, seed: bytes, *, algorithm_id: int = MLDSA44
+    ) -> None:
         self.spare_calls.append((validator_id, seed))
 
 
@@ -72,7 +77,7 @@ def test_full_node_spare_custody_does_not_mark_genesis(monkeypatch) -> None:
     monkeypatch.setattr(
         FullNode,
         "_provision_pq_validator",
-        lambda _self, validator_id, seed: observed.append((validator_id, seed)),
+        lambda _self, validator_id, seed, *, algorithm_id: observed.append((validator_id, seed)),
     )
     node = object.__new__(FullNode)
     node._is_initial_validator = False
@@ -96,12 +101,14 @@ def test_network_zerostate_receives_four_pq_initial_validators_not_spare(
     network._status = network_module._Status.INITED
     network._directory = tmp_path
     network._install = object()
+    network._genesis_install = network._install
     network._Network__network_config = object()
     network._Network__full_nodes = [*initial, spare]
     network._Network__zerostate = None
     seen = {}
 
-    def fake_zerostate(_install, _state_dir, _config, classical, pq):
+    def fake_zerostate(install, _state_dir, _config, classical, pq):
+        assert install is network._genesis_install
         seen["classical"] = classical
         seen["pq"] = pq
         return object()

@@ -8,10 +8,11 @@ code cell given as a BOC in the optional tenth column. `expect` is V (valid), I 
 E<code> (exception), or R<n> (normal exit with n alone on the stack), checked against both VMs.
 
 All inputs are PUBLIC TEST DATA. Needs SLH_TOOL, MLDSA_TOOL, LMS_TOOL and HASH_SIGS_DEMO.
-Usage: suite_scenarios.py <out.tsv>
+Usage: suite_scenarios.py <out.tsv> [--include-mldsa87]
 """
 
 # ruff: noqa: E402
+import argparse
 import json
 import os
 import subprocess
@@ -149,7 +150,7 @@ def prog(*parts):
     return program(*flat(*parts))
 
 
-def main(out):
+def main(out, *, include_mldsa87=False):
     rows = []
 
     def add(
@@ -379,7 +380,7 @@ def main(out):
 
     # Dispatcher.
     add("unknown-suite-0", "E5", "int:0", msg, CTX_ML, msig, mpk)
-    add("unknown-suite-5", "E5", "int:5", msg, CTX_ML, msig, mpk)
+    add("unknown-suite-6", "E5", "int:6", msg, CTX_ML, msig, mpk)
     add("suite-256", "E5", "int:256", msg, CTX_ML, msig, mpk)
     add("suite-negative", "E5", "int:-1", msg, CTX_ML, msig, mpk)
     add("suite-is-a-cell", "E7", Cell().boc().hex(), msg, CTX_ML, msig, mpk)
@@ -537,9 +538,58 @@ def main(out):
     ends_normally = prog(runvm(prog(), 12, 1_000), is_null)
     add_program("child-ends-normally-data-version-10", "R0", ends_normally, version=10)
 
+    if include_mldsa87:
+        mldsa87_key = bytes(2592)
+        mldsa87_signature = bytes(4627)
+        add(
+            "mldsa87-before-v17",
+            "E5",
+            "int:5",
+            msg,
+            CTX_ML,
+            mldsa87_signature,
+            mldsa87_key,
+            version=16,
+        )
+        add(
+            "mldsa87-base-out-of-gas",
+            "E-14",
+            "int:5",
+            msg,
+            CTX_ML,
+            mldsa87_signature,
+            mldsa87_key,
+            budget=11_999,
+            version=17,
+        )
+        add(
+            "mldsa87-truncated-signature",
+            "E9",
+            "int:5",
+            msg,
+            CTX_ML,
+            mldsa87_signature[:-1],
+            mldsa87_key,
+            version=17,
+        )
+        add(
+            "mldsa87-invalid-signature",
+            "I",
+            "int:5",
+            msg,
+            CTX_ML,
+            mldsa87_signature,
+            mldsa87_key,
+            version=17,
+        )
+
     Path(out).write_text("\n".join("\t".join(r) for r in rows) + "\n")
     print(f"{len(rows)} scenarios")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output")
+    parser.add_argument("--include-mldsa87", action="store_true")
+    args = parser.parse_args()
+    main(args.output, include_mldsa87=args.include_mldsa87)

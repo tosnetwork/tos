@@ -865,17 +865,14 @@ fn build_manual_stake_payload(
     anyhow::ensure!(stake_amount > 0, "stake amount must be positive");
     validate_max_factor_raw(max_factor)?;
     anyhow::ensure!(
-        authorization.algorithm_id == 1,
-        "node returned unsupported PQ stake algorithm {}",
-        authorization.algorithm_id
-    );
-    anyhow::ensure!(
         authorization.validator_id == route.staking_account_id,
         "node signs as validator {} but the stake is sent from {}; set the node's validator id to the staking account",
         hex::encode(&authorization.validator_id),
         hex::encode(&route.staking_account_id)
     );
     let params = nominator::NewStakeParams {
+        algorithm_id: u16::try_from(authorization.algorithm_id)
+            .context("PQ stake algorithm is outside uint16")?,
         query_id,
         stake_amount,
         validator_pubkey: &authorization.public_key,

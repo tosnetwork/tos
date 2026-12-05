@@ -12,7 +12,10 @@
 //! validator set. The identity of the voter is read from the descriptor at the index the
 //! vote names, so nothing here states who is voting: the index and what is being voted
 //! on are all the message carries, besides the signature.
-use chain_block::{BuilderData, Cell, IBitstring, UInt256, pq_bytes};
+use chain_block::{
+    BuilderData, Cell, IBitstring, MLDSA44_ALGORITHM_ID, MLDSA87_ALGORITHM_ID, UInt256,
+    consensus_suite_lengths, pq_bytes,
+};
 
 pub mod opcodes {
     /// `PQvo`: a post-quantum configuration vote, as an internal message.
@@ -23,7 +26,7 @@ pub mod opcodes {
 /// message body can never be mistaken for a preimage.
 const VOTE_SIGN_TAG: u32 = 0x5051564f;
 
-/// ML-DSA-44 signatures are this long. A signature of any other length is not one.
+#[cfg(test)]
 const MLDSA44_SIGNATURE_BYTES: usize = 2420;
 
 /// Exactly the bytes a validator signs to vote for a proposal.
@@ -64,10 +67,13 @@ pub fn signed_vote(
     proposal_hash: &[u8; 32],
     signature: &[u8],
 ) -> anyhow::Result<Cell> {
-    if signature.len() != MLDSA44_SIGNATURE_BYTES {
+    if ![MLDSA44_ALGORITHM_ID, MLDSA87_ALGORITHM_ID]
+        .into_iter()
+        .filter_map(consensus_suite_lengths)
+        .any(|(_, size)| signature.len() == size)
+    {
         anyhow::bail!(
-            "a validator vote is signed with ML-DSA-44, which is {MLDSA44_SIGNATURE_BYTES} \
-             bytes, and this signature is {}",
+            "a validator vote requires an ML-DSA-44 or ML-DSA-87 signature, got {} bytes",
             signature.len()
         );
     }
@@ -290,6 +296,19 @@ mod tests {
     /// An Ed25519 signature is 64 bytes. Handing one to this builder is what a caller
     /// that has not been converted would do, and it fails here rather than on chain,
     /// where it would have cost the sender the message.
+    #[test]
+    fn mldsa87_vote_payload_round_trips() {
+        let (_, size) = consensus_suite_lengths(MLDSA87_ALGORITHM_ID).unwrap();
+        let signature = vec![0xA5; size];
+        let mut body =
+            SliceData::load_cell(signed_vote(1, 2, &[0; 32], &signature).unwrap()).unwrap();
+        let stored = body.checked_drain_reference().unwrap();
+        assert_eq!(pq_bytes::unpack_pq_bytes(&stored, size).unwrap(), signature);
+        for wrong in [size - 1, size + 1] {
+            assert!(signed_vote(1, 2, &[0; 32], &vec![0; wrong]).is_err());
+        }
+    }
+
     #[test]
     fn a_signature_of_the_wrong_length_is_refused() {
         for wrong in [32usize, 64, MLDSA44_SIGNATURE_BYTES - 1, MLDSA44_SIGNATURE_BYTES + 1] {

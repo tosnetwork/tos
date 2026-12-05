@@ -16,7 +16,7 @@ inline constexpr long long pq_falcon512_byte_gas = 1;
 // Generic instruction: message context signature public_key suite -> bool.
 // Suite 1 = ML-DSA-44 and suite 2 = Falcon-512 padded behave as F93100/F93101 (suite 2 shares
 // F93101's version gate); suite 3 is the SLH-DSA rescue root; suite 4 is the rescue fee gate's
-// one-level HSS/LMS verifier. Enabled at the genesis version; tariffs are prototype values.
+// one-level HSS/LMS verifier; suite 5 is Pure ML-DSA-87 from version 17.
 inline constexpr unsigned pq_suite_opcode = 0xf93102;
 // Fee admission: hash:uint256 leaf:uint20 signature key -> bool. Enabled at the genesis version.
 // Same H20/W4 compute tariff; implicit 32-byte message and empty context.
@@ -27,6 +27,11 @@ inline constexpr int pq_suite_mldsa44 = 1;
 inline constexpr int pq_suite_falcon512 = 2;
 inline constexpr int pq_suite_slhdsa128s = 3;
 inline constexpr int pq_suite_lms_fee = 4;
+inline constexpr int pq_suite_mldsa87 = 5;
+// Charge before verification, even for an invalid signature or warm operand cells.
+// This initial tariff requires calibration before public deployment of suite 5.
+inline constexpr long long pq_mldsa87_base_gas = 12000;
+inline constexpr long long pq_mldsa87_message_byte_gas = 1;
 // Rescue root, Pure SLH-DSA-SHA2-128s. Charged flat before verification so that false and true
 // results cost the same. One verification of an adversarially chosen signature takes about
 // 210-360 us with SHA-NI (required on validators); 4,500 plus the cold loads of the 65 operand

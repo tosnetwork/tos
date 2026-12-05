@@ -138,10 +138,19 @@ that the C++ side rejects; it has been removed so both implementations accept
 exactly the same constructors.
 */
 
-/// The one consensus signature suite admitted at genesis. Mirrors `PQAlgorithmId` in
-/// crypto/pq/pq-consensus.h.
+/// Known consensus suite IDs. Membership policy is enforced by the chain.
 pub const MLDSA44_ALGORITHM_ID: u16 = 1;
 pub const MLDSA44_PUBLIC_KEY_BYTES: usize = 1312;
+
+pub const MLDSA87_ALGORITHM_ID: u16 = 5;
+
+pub fn consensus_suite_lengths(algorithm_id: u16) -> Option<(usize, usize)> {
+    match algorithm_id {
+        MLDSA44_ALGORITHM_ID => Some((MLDSA44_PUBLIC_KEY_BYTES, 2420)),
+        MLDSA87_ALGORITHM_ID => Some((2592, 4627)),
+        _ => None,
+    }
+}
 
 /// Frozen domain for the consensus key identity. Must stay byte-identical to
 /// `key_id_domain` in crypto/pq/pq-consensus.h, since both derive the same identity.
@@ -364,10 +373,10 @@ impl ValidatorDescr {
         match &self.key {
             ValidatorKey::Ed25519(_) => Ok(()),
             ValidatorKey::Pq(key) => {
-                if key.algorithm_id != MLDSA44_ALGORITHM_ID {
+                let Some((key_bytes, _)) = consensus_suite_lengths(key.algorithm_id) else {
                     fail!("validator descriptor names an unadmitted consensus algorithm")
-                }
-                if key.public_key.len() != MLDSA44_PUBLIC_KEY_BYTES {
+                };
+                if key.public_key.len() != key_bytes {
                     fail!("post-quantum consensus key has the wrong length")
                 }
                 // The declared key identity must be the one this key derives, otherwise a

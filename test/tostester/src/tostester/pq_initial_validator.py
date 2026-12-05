@@ -5,13 +5,22 @@ from __future__ import annotations
 import hashlib
 from typing import Protocol
 
+MLDSA44 = 1
+MLDSA87 = 5
+CONSENSUS_SUITE_LENGTHS = {MLDSA44: (1312, 2420), MLDSA87: (2592, 4627)}
+CONSENSUS_SUITE_BITS = {MLDSA44: 1, MLDSA87: 2}
+
 
 class InitialPqValidatorNode(Protocol):
-    def make_initial_pq_validator(self, validator_id: bytes, seed: bytes) -> None: ...
+    def make_initial_pq_validator(
+        self, validator_id: bytes, seed: bytes, *, algorithm_id: int = MLDSA44
+    ) -> None: ...
 
 
 class SparePqValidatorNode(Protocol):
-    def make_noninitial_pq_validator(self, validator_id: bytes, seed: bytes) -> None: ...
+    def make_noninitial_pq_validator(
+        self, validator_id: bytes, seed: bytes, *, algorithm_id: int = MLDSA44
+    ) -> None: ...
 
 
 _DOMAIN = b"tos-test-pq-initial-validator-v1\x00"
@@ -36,16 +45,20 @@ def _deterministic_identity(index: int, validator_id: bytes | None) -> tuple[byt
 
 
 def make_deterministic_pq_initial_validator(
-    node: InitialPqValidatorNode, index: int, *, validator_id: bytes | None = None
+    node: InitialPqValidatorNode,
+    index: int,
+    *,
+    validator_id: bytes | None = None,
+    algorithm_id: int = MLDSA44,
 ) -> None:
     """Provision a stable Genesis key, optionally bound to the account that stakes for it."""
     validator_id, seed = _deterministic_identity(index, validator_id)
-    node.make_initial_pq_validator(validator_id, seed)
+    node.make_initial_pq_validator(validator_id, seed, algorithm_id=algorithm_id)
 
 
 def make_deterministic_pq_spare_validator(
-    node: SparePqValidatorNode, index: int, *, validator_id: bytes
+    node: SparePqValidatorNode, index: int, *, validator_id: bytes, algorithm_id: int = MLDSA44
 ) -> None:
     """Configure node custody for a later election without changing Genesis."""
     validator_id, seed = _deterministic_identity(index, validator_id)
-    node.make_noninitial_pq_validator(validator_id, seed)
+    node.make_noninitial_pq_validator(validator_id, seed, algorithm_id=algorithm_id)

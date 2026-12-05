@@ -10,6 +10,7 @@ from pathlib import Path
 
 from tostester.install import Install
 from tostester.n6_cluster import SustainedObservationConfig, run_cluster
+from tostester.pq_initial_validator import MLDSA44, MLDSA87
 from tostester.process_backend import LocalProcessBackend, RemoteCommandBackend
 
 
@@ -18,6 +19,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--build-dir", type=Path, default=Path("build"))
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--validators", type=int, default=4)
+    parser.add_argument(
+        "--consensus-algorithm",
+        choices=("mldsa44", "mldsa87"),
+        help="run an isolated version-17 comparison with one admitted suite",
+    )
     parser.add_argument("--base-port", type=int, default=29400)
     parser.add_argument(
         "--scenario",
@@ -75,6 +81,7 @@ async def main() -> int:
         args.base_port,
         args.scenario == "lite-framed-tcp",
         sustained=sustained,
+        consensus_algorithm={"mldsa44": MLDSA44, "mldsa87": MLDSA87}.get(args.consensus_algorithm),
     )
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0

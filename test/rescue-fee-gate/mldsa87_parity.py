@@ -1,0 +1,50 @@
+"""Add a production-signed ML-DSA-87 vector and focused boundary cases to the VM corpus."""
+
+import argparse
+from pathlib import Path
+
+from suite_scenarios import boc
+
+HERE = Path(__file__).resolve().parent
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    valid = (HERE / "mldsa87-valid.tsv").read_text().rstrip("\n")
+    pre_activation = valid.split("\t")
+    pre_activation[:4] = ["mldsa87-valid-before-v17", "16", pre_activation[2], "E5"]
+    rows = [valid]
+    key = bytes(2592)
+    signature = bytes(4627)
+
+    def add(
+        name,
+        expected,
+        *,
+        gas=1_000_000,
+        message=b"a",
+        context=b"",
+        sig=signature,
+        public=key,
+    ):
+        encoded = [boc(operand) for operand in (message, context, sig, public)]
+        row = [f"mldsa87-{name}", "17", str(gas), expected, "int:5", *encoded]
+        rows.append("\t".join(row))
+
+    add("short-key", "E9", public=key[:-1])
+    add("short-signature", "E9", sig=signature[:-1])
+    add("oversized-context", "E9", context=bytes(256))
+    add("oversized-message", "E9", message=bytes(8193))
+    # The encoded cells have the same shape. The frozen gas difference is one.
+    add("one-byte-message", "I")
+    add("two-byte-message", "I", message=b"ab")
+    add("out-of-gas-reading-key", "E-14", gas=12_300)
+    rows.append("\t".join(pre_activation))
+    legacy = (HERE / "suite-scenarios.tsv").read_text()
+    args.output.write_text(legacy + "\n".join(rows) + "\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -15,6 +15,52 @@ The current node registers:
 | masterchain (`-1`) | consensus/config | reserved |
 | basechain (`0`) | TVM | `vm_version = -1` |
 
+## ConfigParam 49
+
+The validator consensus signature policy is `pq_consensus_policy_v1#a2 suites:uint8`.
+The validator policy and retirement schemas are in [pq-consensus-config.tlb](../crypto/block/pq-consensus-config.tlb), which the block codec generator reads alongside the base schema.
+The slot follows the authentication policy at 48 and is separate from the bridge
+and settlement assignments at 81–84. An absent value admits ML-DSA-44 only, as
+in existing genesis configurations. Bit 0 admits ML-DSA-44 and bit 1 admits
+ML-DSA-87. The valid masks are 1, 2 and 3.
+
+Validators install or change the value through a configuration-contract vote.
+The policy is available after global version 17 is committed in ConfigParam 8.
+On a version-16 chain, adopt version 17 in a prior masterchain block before
+installing the policy. Validator membership and stake admission follow this
+parameter. A policy must cover the
+currently installed and next validator sets, including temporary sets.
+Governance can add a suite directly. Removal requires the committed Elector
+acknowledgement described under ConfigParam 50.
+
+## ConfigParam 50
+
+A config-contract vote installs a retirement request with a strictly
+increasing sequence and a freeze mask covering a proper subset of the
+currently admitted suites. A suite must already be admitted in the preceding
+committed configuration before it can be frozen. A zero mask cancels the
+freeze. A vote cannot set the acknowledgement bit.
+
+The Elector refuses fresh registrations using a frozen suite. It
+acknowledges the request from its own masterchain address only after its
+accepted candidate dictionary contains no member using that suite. The
+Config contract checks the address, sequence and mask before recording the
+acknowledgement. A later ConfigParam 49 vote can remove only suites covered
+by a committed acknowledgement and absent from current and next sets.
+
+The collator and validator also read the new masterchain Elector account
+when accepting an acknowledgement or removing a suite. A missing account,
+invalid pending-election state or pending candidate using the retiring
+suite prevents the change. After the policy change is committed, a new
+higher-sequence request with a zero mask clears the freeze.
+
+To propose either value, use `tosctl vote offer create --param 49` or
+`--param 50` with `--value-boc-file` and
+`--assume-all-validators-upgraded` after confirming rollout. Use
+`--bind-current` to bind the proposal to the committed parameter value.
+To inspect the adopted value, use `tosctl config-param 49` or
+`tosctl config-param 50` against a verified masterchain state.
+
 ## ConfigParam 8
 
 `ConfigParam 8` is the `GlobalVersion`: `version:uint32 capabilities:uint64`. It is
@@ -73,14 +119,14 @@ that field.
 
 The only parameter that decides what a network executes is `version` here.
 
-### Unified version 16 in this build
+### VM version gates
 
-The compiled [SUPPORTED_VERSION](../common/global-version.h) is now **16**. It
-does not activate that version on a network. The configured value gates these
-instructions:
+The compiled [SUPPORTED_VERSION](../common/global-version.h) is **17**. The
+network's configured value gates these instructions.
 
 | Minimum version | Instruction | Reference |
 |---|---|---|
+| 17 | `PQCHECKSIG_SUITE` with suite 5 (ML-DSA-87) | [GlobalVersions.md](GlobalVersions.md#version-17-ml-dsa-87-validator-signatures) |
 | 16 | `PQCHECKSIG_MLDSA44` | [tvm-mldsa44.md](tvm-mldsa44.md) |
 | 16 | `PQCHECKSIG_FALCON512_PADDED` | [wallet-falcon-fndsa.md](wallet-falcon-fndsa.md) |
 | 16 | `POSEIDON2_PERM8`, `POSEIDON2_HASH7` | [GlobalVersions.md](GlobalVersions.md) |
@@ -435,7 +481,7 @@ only as trustworthy as the endpoint.
 
 ## Adding or changing a parameter
 
-- **A new index must be declared in [block.tlb](../crypto/block/block.tlb).** Config validation runs `block::gen::ConfigParam{idx}.validate_ref(...)`, and the generated `get_tag` returns `-1` for any index it does not know, which fails the whole configuration. A parameter file that compiles is therefore not enough: without a schema entry the slot can never be set on chain. `block-auto.cpp/h` are generated from `block.tlb` at build time and are not tracked, so only the schema source is committed.
+- **A new index must be declared in the block codec schema.** Config validation runs `block::gen::ConfigParam{idx}.validate_ref(...)`, and the generated `get_tag` returns `-1` for any index it does not know, which fails the whole configuration. A parameter file that compiles is therefore not enough: without a schema entry the slot can never be set on chain. `block-auto.cpp/h` are generated from the schema inputs at build time and are not tracked, so only the schema source is committed.
 - Negative indices are deliberately exempt from that validation (`check_one_config_param` returns true for `idx < 0`). The bridge contracts read `config_param(N)` and fall back to `config_param(-N)` for staging, so a negative slot carries no schema guarantee and must never be used to hold a value a production path depends on.
 - Update the TL-B schema if the cell shape changes.
 - Update zero-state generation if the initial value changes.

@@ -1,13 +1,18 @@
 // Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
 #include <filesystem>
 
+#include "adnl/adnl-ext-limits.h"
 #include "auto/tl/lite_api.hpp"
+#include "crypto/block/signature-set.h"
+#include "crypto/pq/pq-consensus.h"
 #include "quic/quic-sender.h"
 #include "td/actor/TestScheduler.h"
 #include "td/utils/filesystem.h"
 #include "td/utils/tests.h"
 #include "tl-utils/lite-utils.hpp"
+#include "tl-utils/tl-utils.hpp"
 #include "tos/lite-tl.hpp"
+#include "tos/tos-tl.hpp"
 #include "validator/fabric.h"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
 #include "validator/impl/ext-message-pool.hpp"
@@ -34,6 +39,15 @@ class ShardClientStateManagerProbe final : public ValidatorManagerImpl {
   void get_last_liteserver_state_block(td::Promise<std::pair<td::Ref<MasterchainState>, BlockIdExt>> promise) override {
     promise.set_value(std::pair<td::Ref<MasterchainState>, BlockIdExt>{state_, advertised_});
   }
+  void get_key_block_proof_link(BlockIdExt, td::Promise<td::BufferSlice> promise) override {
+    source_proof_ = std::move(promise);
+  }
+  void get_key_block_proof(BlockIdExt, td::Promise<td::BufferSlice> promise) override {
+    promise.set_error(td::Status::Error("no proof in the key-block archive"));
+  }
+  void get_block_proof_from_db_short(BlockIdExt id, td::Promise<td::Ref<Proof>> promise) override {
+    promise.set_error(td::Status::Error(PSTRING() << "recorded proof read at height " << id.seqno()));
+  }
   td::actor::Task<> set_heads(td::Ref<MasterchainState> state, BlockIdExt advertised) {
     state_ = std::move(state);
     advertised_ = advertised;
@@ -49,6 +63,7 @@ class ShardClientStateManagerProbe final : public ValidatorManagerImpl {
  private:
   td::Ref<MasterchainState> state_;
   BlockIdExt advertised_;
+  td::Promise<td::BufferSlice> source_proof_;
 };
 
 namespace {
@@ -58,6 +73,32 @@ BlockIdExt masterchain_id(BlockSeqno seqno, unsigned char tag) {
   hash.data()[0] = tag;
   return BlockIdExt{masterchainId, shardIdAll, seqno, hash, FileHash::zero()};
 }
+
+class ProofReferenceState final : public MasterchainStateQ {
+ public:
+  ProofReferenceState(BlockIdExt head, BlockIdExt source_key, BlockIdExt requested, BlockIdExt next_key)
+      : MasterchainStateQ(head, td::BufferSlice{})
+      , source_key_(source_key)
+      , requested_(requested)
+      , next_key_(next_key) {
+  }
+  bool check_old_mc_block_id(const BlockIdExt& id, bool) const override {
+    return id == source_key_ || id == requested_ || id == next_key_;
+  }
+  BlockIdExt prev_key_block_id(BlockSeqno seqno) const override {
+    CHECK(seqno == source_key_.seqno());
+    return source_key_;
+  }
+  BlockIdExt next_key_block_id(BlockSeqno seqno) const override {
+    CHECK(seqno == source_key_.seqno() + 1);
+    return next_key_;
+  }
+
+ private:
+  BlockIdExt source_key_;
+  BlockIdExt requested_;
+  BlockIdExt next_key_;
+};
 
 // Started on the caller's turn, as a production liteserver connection starts a query.
 td::actor::StartedTask<td::BufferSlice> query(td::actor::ActorId<ShardClientStateManagerProbe> manager,
@@ -80,6 +121,88 @@ td::Result<tl_object_ptr<lite_api::liteServer_masterchainInfoExt>> parse_ext(td:
 }
 
 }  // namespace
+
+TEST(LiteServerProofPage, HistoricalFallbackStopsBeforeLaterKeyBlock) {
+  auto source = masterchain_id(7, 0x17);
+  auto requested = masterchain_id(9, 0x19);
+  auto next_key = masterchain_id(11, 0x1b);
+  source.file_hash = source.root_hash;
+  requested.file_hash = requested.root_hash;
+  next_key.file_hash = next_key.root_hash;
+  const auto head = masterchain_id(13, 0x1d);
+  auto state = td::make_ref<ProofReferenceState>(head, source, requested, next_key);
+  bool completed = false;
+  td::actor::TestScheduler scheduler;
+  scheduler.run([&]() -> td::actor::Task<> {
+    auto manager = td::actor::create_actor<ShardClientStateManagerProbe>(
+        "proof-reference-manager", ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}));
+    auto cache = td::actor::create_actor<LiteServerCacheImpl>("proof-reference-cache");
+    co_await td::actor::ask(manager, &ShardClientStateManagerProbe::set_heads, state, head);
+
+    // Mode 1 uses the latest state, as when the state at the requested block was pruned.
+    auto answer = co_await query(manager.get(), cache.get(),
+                                 create_serialize_tl_object<lite_api::liteServer_getBlockProof>(
+                                     1, create_tl_lite_block_id(source), create_tl_lite_block_id(requested)))
+                      .wrap();
+    ASSERT_TRUE(answer.is_error());
+    EXPECT(answer.error().message().str().find("recorded proof read at height 9") != std::string::npos);
+    completed = true;
+    co_return td::Unit{};
+  });
+  ASSERT_TRUE(completed);
+}
+
+TEST(LiteServerProofPage, FourHundredSignerLinksFitTheExternalAnswer) {
+  const auto from = masterchain_id(0, 0x11);
+  const auto target = masterchain_id(16, 0x21);
+  std::vector<block::PQBlockSignature> signatures;
+  for (td::uint32 i = 1; i <= pq::PQConsensusLimits{}.max_certificate_signers; ++i) {
+    auto validator_id = td::Bits256::zero();
+    validator_id.bits().store_uint(i, 32);
+    signatures.push_back({ValidatorId{validator_id}, pq::PQAlgorithmId::mldsa87,
+                          td::BufferSlice(std::string(pq::mldsa87_signature_bytes, 's'))});
+  }
+  auto candidate = create_tl_object<tos_api::consensus_candidateHashDataEmpty>(
+      create_tl_block_id(target), create_tl_object<tos_api::consensus_candidateId>(1, target.root_hash));
+  const auto set = block::BlockSignatureSet::create_simplex_pq_final(std::move(signatures), 1, 1, target.root_hash, 2,
+                                                                     std::move(candidate))
+                       .move_as_ok();
+  const auto proof = vm::CellBuilder{}.store_long(1, 1).finalize();
+  auto page_from = [&](BlockIdExt start) {
+    block::BlockProofChain chain(start, target);
+    for (auto height = start.seqno() + 1; height <= target.seqno(); ++height) {
+      const auto end = masterchain_id(height, static_cast<unsigned char>(0x11 + height));
+      auto& link = chain.new_link(start, end, true);
+      link.proof = proof;
+      link.dest_proof = proof;
+      link.sig_set = set;
+      start = end;
+    }
+    return serialize_lite_block_proof_page(chain);
+  };
+  auto wire = page_from(from);
+  ASSERT_TRUE(wire.is_ok());
+  auto answer = create_serialize_tl_object<tos_api::adnl_message_answer>(td::Bits256::zero(), wire.ok().clone());
+  ASSERT_TRUE(adnl::check_adnl_ext_payload_size(answer.size()).is_ok());
+  auto first = fetch_tl_object<lite_api::liteServer_partialBlockProof>(wire.move_as_ok(), true).move_as_ok();
+  ASSERT_TRUE(!first->complete_);
+  ASSERT_EQ(first->steps_.size(), 8u);
+  ASSERT_TRUE(create_block_id(first->from_) == from);
+  const auto continuation = create_block_id(first->to_);
+  ASSERT_TRUE(continuation == masterchain_id(8, 0x19));
+  const auto& link = static_cast<const lite_api::liteServer_blockLinkForward&>(*first->steps_.back());
+  ASSERT_TRUE(create_block_id(link.to_) == continuation);
+
+  wire = page_from(continuation);
+  ASSERT_TRUE(wire.is_ok());
+  answer = create_serialize_tl_object<tos_api::adnl_message_answer>(td::Bits256::zero(), wire.ok().clone());
+  ASSERT_TRUE(adnl::check_adnl_ext_payload_size(answer.size()).is_ok());
+  auto second = fetch_tl_object<lite_api::liteServer_partialBlockProof>(wire.move_as_ok(), true).move_as_ok();
+  ASSERT_TRUE(second->complete_);
+  ASSERT_EQ(second->steps_.size(), 8u);
+  ASSERT_TRUE(create_block_id(second->from_) == continuation);
+  ASSERT_TRUE(create_block_id(second->to_) == target);
+}
 
 TEST(LiteServerShardClientState, ModeOneAnswersFromTheShardClientState) {
   auto file =

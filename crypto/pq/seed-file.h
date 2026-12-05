@@ -14,10 +14,12 @@
 // drifted would be the one nobody read until a key was readable by somebody else.
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <fcntl.h>
 #include <openssl/crypto.h>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -53,13 +55,16 @@ class Descriptor {
 };
 
 // A buffer that is wiped when it goes out of scope, however it goes out of scope.
-class SeedBuffer {
+template <std::size_t Size>
+class ProtectedBuffer {
  public:
-  ~SeedBuffer() {
+  ~ProtectedBuffer() {
     OPENSSL_cleanse(bytes.data(), bytes.size());
   }
-  std::array<unsigned char, seed_file_bytes> bytes{};
+  std::array<unsigned char, Size> bytes{};
 };
+
+using SeedBuffer = ProtectedBuffer<seed_file_bytes>;
 
 inline std::string parent_directory(std::string_view path) {
   const auto slash = path.find_last_of('/');
@@ -107,7 +112,7 @@ inline int open_seed_file(std::string_view path) noexcept {
 // where the file was opened from, for the directory check; the file judged and read is the
 // one the descriptor refers to, whatever the path names by now.
 inline std::optional<SeedFileRefusal> read_protected_seed_from(int fd, std::string_view path,
-                                                               SeedBuffer& seed) noexcept {
+                                                               std::span<unsigned char> bytes) noexcept {
   struct stat st{};
   if (::fstat(fd, &st) != 0) {
     return SeedFileRefusal::cannot_open;
@@ -130,16 +135,15 @@ inline std::optional<SeedFileRefusal> read_protected_seed_from(int fd, std::stri
   if (!directory_is_private(path)) {
     return SeedFileRefusal::directory_writable;
   }
-  if (st.st_size != static_cast<off_t>(seed_file_bytes)) {
+  if (st.st_size != static_cast<off_t>(bytes.size())) {
     return SeedFileRefusal::wrong_size;
   }
 
   // Positioned reads from the start, so the result does not depend on where the
   // descriptor's offset happens to be.
   std::size_t read_so_far = 0;
-  while (read_so_far < seed.bytes.size()) {
-    const auto n =
-        ::pread(fd, seed.bytes.data() + read_so_far, seed.bytes.size() - read_so_far, static_cast<off_t>(read_so_far));
+  while (read_so_far < bytes.size()) {
+    const auto n = ::pread(fd, bytes.data() + read_so_far, bytes.size() - read_so_far, static_cast<off_t>(read_so_far));
     if (n < 0 && errno == EINTR) {
       continue;
     }
@@ -149,6 +153,11 @@ inline std::optional<SeedFileRefusal> read_protected_seed_from(int fd, std::stri
     read_so_far += static_cast<std::size_t>(n);
   }
   return std::nullopt;
+}
+
+inline std::optional<SeedFileRefusal> read_protected_seed_from(int fd, std::string_view path,
+                                                               SeedBuffer& seed) noexcept {
+  return read_protected_seed_from(fd, path, seed.bytes);
 }
 
 // Read the seed at `path`, or say which protection refused it. A symlink is refused

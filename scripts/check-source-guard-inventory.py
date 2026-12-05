@@ -60,6 +60,7 @@ REQUIRED_SOURCE_GUARDS = frozenset(
         "local-token-refusal-fixture",
         "security-remediation-mutation-anchors",
         "security-remediation-tooling-self-test",
+        "simplex-carrier-transport-source",
         "simplex-exact-ancestor-source-guard",
         "snapshot-import-offline",
         "static-analysis-gate-self-test",

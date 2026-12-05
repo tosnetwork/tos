@@ -36,6 +36,8 @@ namespace tos {
 namespace validator {
 using td::Ref;
 
+td::Result<td::BufferSlice> serialize_lite_block_proof_page(const block::BlockProofChain& chain);
+
 class LiteQuery : public td::actor::Actor {
   td::BufferSlice query_;
   td::actor::ActorId<tos::validator::ValidatorManager> manager_;

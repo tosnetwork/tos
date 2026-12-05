@@ -251,6 +251,7 @@ fn stake_order(
     )
     .expect("hex");
     new_stake(&NewStakeParams {
+        algorithm_id: 1,
         query_id,
         stake_amount: value,
         validator_pubkey: &key.public_key,

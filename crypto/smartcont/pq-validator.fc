@@ -13,6 +13,116 @@
 ;; The key material the descriptor is built from: the admitted suite, the canonical
 ;; stored shape, the identity derived from a key, and the network this chain is.
 #include "pq-bytes.fc";
+#include "pq.fc";
+
+;; Validator-specific decoding keeps the frozen wallet and application codec
+;; byte-identical. Their ML-DSA-44 stored-key paths stay in pq-bytes.fc.
+const int pq::algorithm::mldsa87 = 5;
+const int pq::mldsa87_public_key_bytes = 2592;
+const int pq::mldsa87_signature_bytes = 4627;
+
+cell pq::validator_stored_87(int algorithm_id, cell stored, int expected) {
+  throw_unless(pq::error::algorithm, algorithm_id == pq::algorithm::mldsa87);
+  slice cs = pq::parse_ordinary(stored);
+  int declared = cs~load_uint(32);
+  cell chain = cs~load_ref();
+  cs.end_parse();
+  throw_unless(pq::error::key_length, declared == expected);
+  pq::check_chain_bytes(chain, expected);
+  return chain;
+}
+
+(int, cell) pq::validator_stored_key(int algorithm_id, cell stored) {
+  if (algorithm_id == pq::algorithm::mldsa44) {
+    return pq::stored_key(algorithm_id, stored);
+  }
+  return (pq::mldsa87_public_key_bytes,
+          pq::validator_stored_87(algorithm_id, stored, pq::mldsa87_public_key_bytes));
+}
+
+cell pq::validator_stored_signature(int algorithm_id, cell stored) {
+  if (algorithm_id == pq::algorithm::mldsa44) {
+    return pq::stored_signature(algorithm_id, stored);
+  }
+  return pq::validator_stored_87(algorithm_id, stored, pq::mldsa87_signature_bytes);
+}
+
+int pq::validator_key_id(int algorithm_id, cell stored) {
+  if (algorithm_id == pq::algorithm::mldsa44) {
+    return pq::key_id(algorithm_id, stored);
+  }
+  (_, cell chain) = pq::validator_stored_key(algorithm_id, stored);
+  return begin_cell()
+    .store_slice("TOS-PQ-CONSENSUS-KEY-v1")
+    .store_uint(algorithm_id << 8, 16)
+    .store_ref(chain)
+  .end_cell().snake_string_hash();
+}
+
+const int pq::policy_parameter = 49;
+const int pq::policy_default = 1;
+const int pq::policy_min_version = 17;
+
+int pq::read_policy(cell policy) {
+  if (cell_null?(policy)) {
+    return pq::policy_default;
+  }
+  slice cs = policy.pq::parse_ordinary();
+  throw_unless(pq::error::algorithm, cs~load_uint(8) == 0xa2);
+  int suites = cs~load_uint(8);
+  cs.end_parse();
+  throw_unless(pq::error::algorithm, (suites > 0) & (suites <= 3));
+  return suites;
+}
+
+int pq::policy_allows?(int suites, int algorithm_id) inline {
+  if (algorithm_id == pq::algorithm::mldsa44) {
+    return (suites & 1) != 0;
+  }
+  return (algorithm_id == pq::algorithm::mldsa87) & ((suites & 2) != 0);
+}
+
+const int pq::retirement_parameter = 50;
+const int pq::retirement_ack_op = 0x50517261;
+
+(int, int, int) pq::read_retirement(cell value) {
+  if (cell_null?(value)) {
+    return (0, 0, false);
+  }
+  slice cs = pq::parse_ordinary(value);
+  throw_unless(pq::error::algorithm, cs~load_uint(8) == 0xa3);
+  int sequence = cs~load_uint(64);
+  int suites = cs~load_uint(8);
+  int acknowledged = cs~load_int(1);
+  cs.end_parse();
+  throw_unless(pq::error::algorithm, (sequence > 0) & (suites <= 3) & ((suites != 0) | (~ acknowledged)));
+  return (sequence, suites, acknowledged);
+}
+
+cell pq::pack_retirement(int sequence, int suites, int acknowledged) inline {
+  return begin_cell().store_uint(0xa3, 8).store_uint(sequence, 64)
+    .store_uint(suites, 8).store_int(acknowledged, 1).end_cell();
+}
+
+int pq::version_from_config(cell global_version) {
+  if (cell_null?(global_version)) {
+    return 0;
+  }
+  slice cs = global_version.pq::parse_ordinary();
+  throw_unless(pq::error::algorithm, cs~load_uint(8) == 0xc4);
+  int version = cs~load_uint(32);
+  cs~skip_bits(64);
+  cs.end_parse();
+  return version;
+}
+
+int pq::verify_validator_signature(int algorithm_id, cell message, cell context, cell signature, cell public_key) {
+  if (algorithm_id == pq::algorithm::mldsa44) {
+    return pq_check_mldsa44(message, context, signature, public_key);
+  }
+  throw_unless(pq::error::algorithm, algorithm_id == pq::algorithm::mldsa87);
+  return pq_check_suite(message, context, signature, public_key, algorithm_id);
+}
 
 ;; The post-quantum descriptor's constructor, frozen in TL-B as validator_pq#b3.
 const int pq::descriptor_tag = 0xb3;
@@ -40,7 +150,7 @@ const int pq::error::zero_weight = 67;
   throw_if(pq::error::zero_validator_id, validator_id == 0);
   throw_if(pq::error::zero_adnl, adnl_addr == 0);
   throw_if(pq::error::zero_weight, weight == 0);
-  throw_unless(pq::error::key_id, key_id == pq::key_id(algorithm_id, public_key));
+  throw_unless(pq::error::key_id, key_id == pq::validator_key_id(algorithm_id, public_key));
   return (validator_id, algorithm_id, key_id, public_key, weight, adnl_addr);
 }
 
@@ -49,7 +159,7 @@ builder pq::pack_descriptor(int validator_id, int algorithm_id, cell public_key,
   throw_if(pq::error::zero_validator_id, validator_id == 0);
   throw_if(pq::error::zero_adnl, adnl_addr == 0);
   throw_if(pq::error::zero_weight, weight == 0);
-  int key_id = pq::key_id(algorithm_id, public_key);
+  int key_id = pq::validator_key_id(algorithm_id, public_key);
   return begin_cell()
     .store_uint(pq::descriptor_tag, 8)
     .store_uint(validator_id, 256)
@@ -85,14 +195,31 @@ cell pq::stake_preimage(int stake_at, int max_factor, int src_addr, int adnl_add
   .end_cell();
 }
 
-;; What a paid ML-DSA-44 verification costs the chain: it is priced as the Ed25519 check,
-;; 4,000 gas once a transaction's free allowance is spent. A path that verifies for an
-;; unauthorised sender requires the message to bring at least this much first; the value
-;; is derived from the configured gas price rather than frozen as an amount.
+;; The attached-value minimum is derived from the configured gas price. These
+;; special accounts do not debit the attached amount for compute gas.
 const int pq::mldsa44_verify_gas = 4000;
 
-int pq::verification_value(int workchain) inline {
-  return get_compute_fee(workchain, pq::mldsa44_verify_gas);
+;; Upper allowance for the suite-5 VM check and its bounded validator preimage.
+const int pq::mldsa87_verify_gas = 19000;
+
+int pq::verification_value(int workchain, int algorithm_id) inline {
+  int gas = algorithm_id == pq::algorithm::mldsa87 ? pq::mldsa87_verify_gas : pq::mldsa44_verify_gas;
+  return get_compute_fee(workchain, gas);
+}
+
+;; Config and Elector check the suite-44 floor before looking up the voter.
+;; The fixed-width algorithm field lets them check the suite-87 floor before
+;; decoding and hashing the referenced public key.
+(int, int, cell, int) pq::unpack_vote_descriptor(slice cs, int msg_value) inline {
+  if (cs.preload_uint(8) == pq::descriptor_tag) {
+    int algorithm_id = cs.skip_bits(8 + 256).preload_uint(16);
+    if (algorithm_id == pq::algorithm::mldsa87) {
+      throw_unless(47, msg_value >= pq::verification_value(-1, algorithm_id));
+    }
+  }
+  (int validator_id, int algorithm_id, _, cell stored, int weight, _) = pq::parse_descriptor(cs);
+  (_, cell key_chain) = pq::validator_stored_key(algorithm_id, stored);
+  return (validator_id, algorithm_id, key_chain, weight);
 }
 
 ;; TAG u32 | global_id i32 | validator_set_id u256 | validator_id u256 | idx u16 |

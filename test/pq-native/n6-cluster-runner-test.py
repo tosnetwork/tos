@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import os
+import runpy
 import sys
 import tempfile
+from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -60,6 +63,47 @@ class ToslibError(Exception):
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
+
+
+def check_threshold_proposal_source_binding() -> None:
+    checker = ROOT / "scripts/check-n6-threshold-proposal.py"
+    old_suite = "block::pq::pq_block_finality_broadcast_max_bytes"
+    new_suite = "block::pq::pq_block_finality_broadcast_mldsa87_max_bytes"
+    active_binding = f"pending_finality_sender_per_block_budget_bytes =\n    {new_suite};"
+    read_text = Path.read_text
+    comments = (
+        f"/* {active_binding} */",
+        "\n".join(f"// {line}" for line in active_binding.splitlines()),
+    )
+    for comment in comments:
+
+        def read_with_old_binding(path: Path, *args, **kwargs) -> str:
+            source = read_text(path, *args, **kwargs)
+            if path.name != "finality-cache-policy.h":
+                return source
+            require(
+                active_binding in source, "capacity source fixture lost its active 87 assignment"
+            )
+            return source.replace(
+                active_binding, active_binding.replace(new_suite, old_suite) + "\n" + comment, 1
+            )
+
+        stderr = io.StringIO()
+        with (
+            redirect_stderr(stderr),
+            patch.object(sys, "argv", [str(checker), str(ROOT)]),
+            patch.object(Path, "read_text", read_with_old_binding),
+        ):
+            try:
+                runpy.run_path(str(checker))
+            except SystemExit as error:
+                require(
+                    error.code == 1
+                    and "pending-finality resource derivation source changed" in stderr.getvalue(),
+                    "capacity guard failed without rejecting the changed cache assignment",
+                )
+            else:
+                raise AssertionError("a commented 87 charge hid the live 44 charge from the guard")
 
 
 def event(node: str, trace: str, stage: str, monotonic: int, wall: int, size: int | None = None):
@@ -179,6 +223,27 @@ async def check_sustained_agreement() -> None:
     clients = {name: FakeBlockClient(canonical) for name in ("node-a", "node-b", "node-c")}
     block_id = await require_agreed_masterchain_block(clients, 7)
     require(",7):" in block_id, "agreed block id does not identify the requested height")
+
+    class ServerTimeoutClient(FakeBlockClient):
+        async def lookup_block(self, *, workchain: int, shard: int, seqno: int):
+            if not self.lookup_calls:
+                self.lookup_calls += 1
+                raise ToslibError(SimpleNamespace(code=500, message="LITE_SERVER_UNKNOWN: timeout"))
+            return await super().lookup_block(workchain=workchain, shard=shard, seqno=seqno)
+
+    timeout_client = ServerTimeoutClient(canonical)
+    retry_counts: dict[str, dict[str, int]] = {}
+    recovered = await require_agreed_masterchain_block(
+        {"flaky-node": timeout_client, "healthy-node": clients["node-a"]},
+        7,
+        transport_retry_counts=retry_counts,
+        transport_retry_budget_seconds=1.0,
+        transport_retry_delay_seconds=0,
+    )
+    require(
+        recovered == block_id and timeout_client.lookup_calls == 2, "server timeout did not retry"
+    )
+    require(retry_counts == {"flaky-node": {"lookup_block": 1}}, "uncounted server timeout")
 
     clients["node-c"] = FakeBlockClient(bytes.fromhex("22" * 32))
     calls_before_disagreement = {name: client.lookup_calls for name, client in clients.items()}
@@ -856,6 +921,14 @@ def check_sustained_timing_split(directory: Path) -> None:
         barriers,
         wall_clocks_comparable=True,
     )
+    require(
+        split.get("candidate_to_final_certificate_ms") == {"count": 3, "p95": 20.0, "p99": 20.0},
+        "same-host agreed candidate latency must retain p95 and p99",
+    )
+    require(
+        split.get("final_certificate_interval_ms") == {"count": 2, "p95": 400.0, "p99": 400.0},
+        "final certificate intervals must have their own p95 and p99",
+    )
     middle = split["intervals"][0]
     require(
         middle["consensus_finalization_interval_ms"] == 400.0
@@ -882,6 +955,11 @@ def check_sustained_timing_split(directory: Path) -> None:
         list(nodes),
         barriers,
         wall_clocks_comparable=False,
+    )
+    require(
+        remote.get("candidate_to_final_certificate_ms") == {"count": 0, "p95": None, "p99": None}
+        and remote.get("final_certificate_interval_ms") == {"count": 0, "p95": None, "p99": None},
+        "unsynchronized clocks produced finality percentiles",
     )
     require(
         remote["intervals"][0]["consensus_finalization_interval_ms"] is None
@@ -1042,6 +1120,7 @@ def main() -> int:
             ]
         )
         validate_lite_transport_source(ROOT)
+        check_threshold_proposal_source_binding()
         asyncio.run(check_backends(root))
         asyncio.run(check_sustained_agreement())
         asyncio.run(check_sustained_transport_retry())

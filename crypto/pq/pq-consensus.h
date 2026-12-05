@@ -13,16 +13,25 @@
 #include <string_view>
 
 #include "mldsa44.h"
+#include "mldsa87.h"
 #include "pq-launch-limits.h"
 
 namespace tos::pq {
 
-// The one consensus signature suite admitted at genesis. Unknown ids fail closed;
-// there is no local algorithm choice and no Ed25519 fallback.
-enum class PQAlgorithmId : std::uint16_t { unknown = 0, mldsa44 = 1 };
+// The consensus signature suites implemented by the node. ConfigParam 49
+// controls validator admission. Unknown algorithm ids fail closed.
+enum class PQAlgorithmId : std::uint16_t { unknown = 0, mldsa44 = 1, mldsa87 = 5 };
 
-inline constexpr bool is_admitted(PQAlgorithmId a) noexcept {
-  return a == PQAlgorithmId::mldsa44;
+// ConfigParam 49 and 50 bit positions are independent of the wire algorithm IDs.
+constexpr unsigned consensus_suite_bit(PQAlgorithmId algorithm) noexcept {
+  switch (algorithm) {
+    case PQAlgorithmId::mldsa44:
+      return 1u;
+    case PQAlgorithmId::mldsa87:
+      return 2u;
+    default:
+      return 0u;
+  }
 }
 
 // Fixed suite lengths (from the vendored backend), promoted into the consensus layer.
@@ -32,6 +41,23 @@ struct PQSuite {
   std::size_t signature_bytes;
 };
 inline constexpr PQSuite mldsa44_suite{PQAlgorithmId::mldsa44, mldsa44_public_key_bytes, mldsa44_signature_bytes};
+
+inline constexpr PQSuite mldsa87_suite{PQAlgorithmId::mldsa87, mldsa87_public_key_bytes, mldsa87_signature_bytes};
+
+constexpr std::size_t consensus_signature_bytes(PQAlgorithmId algorithm) noexcept {
+  switch (algorithm) {
+    case PQAlgorithmId::mldsa44:
+      return mldsa44_signature_bytes;
+    case PQAlgorithmId::mldsa87:
+      return mldsa87_signature_bytes;
+    default:
+      return 0;
+  }
+}
+
+// Cryptographic support is independent of validator-set admission.
+VerifyResult verify_consensus_signature(PQAlgorithmId algorithm, std::string_view message, std::string_view context,
+                                        std::string_view signature, std::string_view public_key) noexcept;
 
 // Structural hard bounds enforced before allocation/verification. max_certificate_bytes
 // is the worst-case a mainnet config must stay within; a config exceeding it is
@@ -102,6 +128,8 @@ std::optional<std::array<std::uint8_t, 32>> derive_key_id(PQAlgorithmId algorith
 
 // Structural validation (size + admitted algorithm). Returns false, never throws, on
 // any malformed input; callers fail closed.
+// Check the format for the named suite. The caller supplies the suite from the
+// trusted validator descriptor when converting a certificate.
 bool valid_public_key(PQAlgorithmId algorithm_id, std::string_view public_key) noexcept;
 bool valid_signature(PQAlgorithmId algorithm_id, std::string_view signature) noexcept;
 

@@ -169,7 +169,7 @@ struct PendingFinalityAdmissionResult {
 // shardchain seqnos are not comparable, and valid finality can precede local
 // block data, so no cheap generic trusted window exists at this boundary.
 inline constexpr std::size_t pending_finality_sender_per_block_budget_bytes =
-    block::pq::pq_block_finality_broadcast_max_bytes;
+    block::pq::pq_block_finality_broadcast_mldsa87_max_bytes;
 inline constexpr std::size_t pending_finality_sender_global_carrier_shares = 4;
 static_assert(pending_finality_sender_global_carrier_shares <=
               std::numeric_limits<std::size_t>::max() / pending_finality_sender_per_block_budget_bytes);
@@ -190,7 +190,7 @@ static_assert(pending_finality_max_validator_senders <=
 // holds one complete maximum-size committee; it does not promise independent
 // reservations across a validator-set rotation. These are hard upper bounds
 // rather than preallocations; together they cap retained unverified evidence at
-// 409452160 bytes (about 390.48 MiB).
+// 416 maximum-size carriers.
 inline constexpr std::size_t pending_finality_public_budget_bytes =
     pending_finality_public_candidate_slots * pending_finality_sender_per_block_budget_bytes;
 inline constexpr std::size_t pending_finality_validator_reserved_budget_bytes =

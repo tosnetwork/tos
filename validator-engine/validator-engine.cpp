@@ -1198,7 +1198,7 @@ class ValidatorProposalVoteCreator : public td::actor::Actor {
     }
     auto bodyR = block::pq::config_vote_body(
         block::pq::vote_query_id(static_cast<td::uint32>(td::Clocks::system()), proposal_hash), idx, proposal_hash,
-        td::Slice{signature->signature});
+        td::Slice{signature->signature}, signature->algorithm_id);
     if (bodyR.is_error()) {
       abort_query(bodyR.move_as_error());
       return;
@@ -1278,7 +1278,7 @@ class ValidatorPunishVoteCreator : public td::actor::Actor {
     }
     auto bodyR = block::pq::complaint_vote_body(
         block::pq::vote_query_id(static_cast<td::uint32>(td::Clocks::system()), complaint_hash), idx, election_id_,
-        complaint_hash, td::Slice{signature->signature});
+        complaint_hash, td::Slice{signature->signature}, signature->algorithm_id);
     if (bodyR.is_error()) {
       abort_query(bodyR.move_as_error());
       return;

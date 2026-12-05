@@ -39,7 +39,7 @@
         "change required_scales explicitly with written and machine-enforced extrapolation",
         "virtual machines cannot produce release evidence because their host frequency policy is unobservable"
       ],
-      "rationale": "The machine-enforced required scale and section 0.5 require 21 real hosts. Each host needs at least 16 GiB because the 390.48 MiB pending-finality budget is only one component of node RSS and 12 GiB was already marginal; at least 1 Gbps because a 984260-byte maximum carrier consumes 78.7 ms at 100 Mbps before fan-out and 157.5 ms after accepted network headroom; NVMe SSD for state-database write amplification; and at least 8 physical cores. Release timing is attributable only with governor performance and boost/turbo disabled, because throttling changes latency and tail variance while boost makes peak frequency depend on thermals. A virtual guest cannot truthfully report host governor or boost state, so it cannot satisfy this profile. The actual CPU model is recorded only after the 21 hosts exist; the live criteria sentinel remains until then."
+      "rationale": "The machine-enforced required scale and section 0.5 require 21 real hosts. Each host needs at least 16 GiB because the 740.87 MiB pending-finality budget is only one component of node RSS and 12 GiB was already marginal; at least 1 Gbps because a 1867460-byte maximum ML-DSA-87 carrier consumes 149.4 ms at 100 Mbps before fan-out and 298.8 ms at the accepted 50% utilization ceiling; NVMe SSD for state-database write amplification; and at least 8 physical cores. Release timing is attributable only with governor performance and boost/turbo disabled, because throttling changes latency and tail variance while boost makes peak frequency depend on thermals. A virtual guest cannot truthfully report host governor or boost state, so it cannot satisfy this profile. The actual CPU model is recorded only after the 21 hosts exist; the live criteria sentinel remains until then."
     },
     "headroom_fractions": {
       "status": "OWNER_ACCEPTED",
@@ -71,12 +71,12 @@
     "simplex_standstill_timeout_ms": 10000,
     "block_signature_context_timeout_ms": 2000,
     "lite_query_timeout_ms": 10000,
-    "maximum_boxed_finality_carrier_bytes": 984260,
+    "maximum_boxed_finality_carrier_bytes": 1867460,
     "pending_finality_public_carrier_shares": 16,
     "pending_finality_validator_carrier_shares": 400,
     "pending_finality_minimum_charge_bytes": 4096,
-    "pending_finality_total_bytes": 409452160,
-    "pending_finality_maximum_candidates": 99963,
+    "pending_finality_total_bytes": 776863360,
+    "pending_finality_maximum_candidates": 189663,
     "launch_validator_cap": 21,
     "simplex_fork_point_commit": "628506c9e",
     "simplex_files_at_fork_point": 16,
@@ -129,7 +129,7 @@
     "max_rss_fraction": {
       "proposal": 0.70,
       "formula": "1 - headroom_fractions.rss",
-      "rationale": "RSS includes the 409452160-byte hostile-input finality cap and must retain reviewed memory for the database, actors and recovery."
+      "rationale": "RSS includes the 776863360-byte hostile-input finality cap and must retain reviewed memory for the database, actors and recovery."
     },
     "max_network_fraction": {
       "proposal": 0.50,
@@ -147,12 +147,12 @@
       "rationale": "The permitted backpressured fraction must leave an owner-reviewed progress margin rather than accepting a run that spends nearly all of its time throttled."
     },
     "max_pending_finality_bytes": {
-      "proposal": 409452160,
-      "rationale": "This is the enforced sum of the 16-carrier public pool and 400-carrier validator-reserved pool at 984260 bytes each; the RSS criterion supplies system headroom above this hostile-input ceiling."
+      "proposal": 776863360,
+      "rationale": "This is the enforced sum of the 16-carrier public pool and 400-carrier validator-reserved pool at 1867460 bytes each; the RSS criterion supplies system headroom above this hostile-input ceiling."
     },
     "max_pending_finality_candidates": {
-      "proposal": 99963,
-      "rationale": "This is the conservative structural count floor(15748160/4096) + floor(393704000/4096) from the two disjoint byte pools and minimum per-entry charge."
+      "proposal": 189663,
+      "rationale": "This is the conservative structural count floor(29879360/4096) + floor(746984000/4096) from the two disjoint byte pools and minimum per-entry charge."
     },
     "max_authority_classification_p99_ms": {
       "proposal": 80,

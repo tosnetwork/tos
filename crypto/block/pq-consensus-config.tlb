@@ -1,0 +1,9 @@
+// Validator consensus algorithm admission and retirement configuration.
+
+// Bit 0 admits ML-DSA-44, bit 1 admits ML-DSA-87. Absence means ML-DSA-44 only.
+pq_consensus_policy_v1#a2 suites:uint8 = PqConsensusPolicy;
+_ PqConsensusPolicy = ConfigParam 49;
+
+// An election-admission freeze requested by governance and acknowledged by the Elector.
+pq_consensus_retirement_v1#a3 sequence:uint64 suites:uint8 acknowledged:Bool = PqConsensusRetirement;
+_ PqConsensusRetirement = ConfigParam 50;

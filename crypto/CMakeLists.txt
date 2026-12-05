@@ -401,6 +401,11 @@ set_target_properties(fift-lib PROPERTIES OUTPUT_NAME fift)
 
 add_executable(fift fift/fift-main.cpp)
 target_link_libraries(fift PUBLIC fift-lib git)
+if (USE_EMSCRIPTEN)
+  # Fift needs the same verifier stack as the emulator and must return VM exceptions as exit codes.
+  target_link_options(fift PRIVATE -sSTACK_SIZE=262144 -fexceptions)
+  target_compile_options(fift PRIVATE -fexceptions)
+endif()
 if (WINGETOPT_FOUND)
   target_link_libraries_system(fift wingetopt)
 endif()
@@ -454,7 +459,8 @@ if (USE_EMSCRIPTEN)
   target_link_options(funcfiftlib PRIVATE -sALLOW_TABLE_GROWTH=1)
   target_link_options(funcfiftlib PRIVATE --embed-file ${CMAKE_CURRENT_SOURCE_DIR}/fift/lib@/fiftlib)
   target_link_options(funcfiftlib PRIVATE --pre-js ${CMAKE_CURRENT_SOURCE_DIR}/funcfiftlib/funcfiftlib-prejs.js)
-  target_link_options(funcfiftlib PRIVATE -fexceptions)
+  # The compiler runs Fift while assembling FunC output and can enter the same VM.
+  target_link_options(funcfiftlib PRIVATE -sSTACK_SIZE=262144 -fexceptions)
   target_compile_options(funcfiftlib PRIVATE -fexceptions -fno-stack-protector)
 endif()
 
@@ -482,20 +488,21 @@ set(SMARTCONT_AUTO_DIR "${CMAKE_CURRENT_BINARY_DIR}/smartcont/auto")
 file(MAKE_DIRECTORY "${SMARTCONT_AUTO_DIR}")
 if (NOT CMAKE_CROSSCOMPILING OR USE_EMSCRIPTEN)
   set(GENERATE_TLB_CMD tlbc)
+  set(TLB_BLOCK_SCHEMAS block/block.tlb block/pq-consensus-config.tlb)
   if (NOT USE_EMSCRIPTEN)
     add_custom_command(
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/block
-      COMMAND ${GENERATE_TLB_CMD} -o block-auto -n block::gen -z block.tlb
+      COMMAND ${GENERATE_TLB_CMD} -o block-auto -n block::gen -z block.tlb pq-consensus-config.tlb
       COMMENT "Generate block tlb source files"
       OUTPUT ${TLB_BLOCK_AUTO}
-      DEPENDS tlbc block/block.tlb
+      DEPENDS tlbc ${TLB_BLOCK_SCHEMAS}
     )
   else()
     add_custom_command(
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/block
       COMMENT "Generate block tlb source files"
       OUTPUT ${TLB_BLOCK_AUTO}
-      DEPENDS tlbc block/block.tlb
+      DEPENDS tlbc ${TLB_BLOCK_SCHEMAS}
     )
   endif()
   add_custom_target(tlb_generate_block DEPENDS ${TLB_BLOCK_AUTO})

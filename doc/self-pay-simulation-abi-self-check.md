@@ -102,8 +102,9 @@ input reaching an impossible internal state.
 
 Node capture tools remain explicitly f2d while the adapter is this candidate.
 The active and absent public corpora were captured from fresh isolated VM16
-networks with cleanup receipts and no broadcast. The existing VM18 Elector
-corpus is an unsupported-profile replay, not a basechain payment test. Public
+networks with cleanup receipts and no broadcast. The V1 simulation profile
+uses VM16. The authenticated VM17 basechain fixture and VM18 Elector
+composition case exercise the unsupported-profile response. Public
 hexadecimal11 fixture signing material is not a real wallet secret; private
 runtime files and databases remain outside Git. Only bounded required inputs,
 schemas/tests and result/hash indexes are committed.

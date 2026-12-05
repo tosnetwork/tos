@@ -101,6 +101,18 @@ struct TotalValidatorSet {
   int lookup_public_key(const td::Bits256& pubkey) const {
     return lookup_public_key(pubkey.bits());
   }
+  unsigned pq_suite_mask() const {
+    return pq_suite_mask_;
+  }
+  bool has_classical_validators() const {
+    return has_classical_validators_;
+  }
+
+ private:
+  friend class Config;
+  // Populated during decoding and retained with the set in the cell-hash cache.
+  unsigned pq_suite_mask_{0};
+  bool has_classical_validators_{false};
 };
 
 #pragma pack(push, 1)

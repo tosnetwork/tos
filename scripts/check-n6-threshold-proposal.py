@@ -8,9 +8,10 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 
-def fail(message: str) -> None:
+def fail(message: str) -> NoReturn:
     print(f"N6_THRESHOLD_PROPOSAL_FAILURE: {message}", file=sys.stderr)
     raise SystemExit(1)
 
@@ -18,6 +19,13 @@ def fail(message: str) -> None:
 def collapsed(path: Path) -> str:
     """Return source text with formatting-only whitespace made irrelevant."""
     return re.sub(r"\s+", " ", path.read_text(encoding="utf-8")).strip()
+
+
+def cpp_code(path: Path) -> str:
+    """Keep C++ comments and string literals from satisfying source assertions."""
+    source = path.read_text(encoding="utf-8").replace("\\\n", "")
+    code = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', " ", source, flags=re.S)
+    return re.sub(r"\s+", " ", code).strip()
 
 
 root = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]).resolve()
@@ -133,6 +141,28 @@ for name in positive_fields:
     if criteria.get(name) != 0:
         fail(f"live criteria field {name} was populated before owner review")
 
+limits = cpp_code(root / "crypto/block/pq-signature-limits.h")
+policy = cpp_code(root / "validator/finality-cache-policy.h")
+pq_consensus = cpp_code(root / "crypto/pq/pq-consensus.h")
+
+
+def source_number(source: str, name: str) -> int:
+    match = re.search(rf"\b{re.escape(name)} = ([0-9]+);", source)
+    if match is None:
+        fail(f"cannot resolve numeric source fact: {name}")
+    return int(match[1])
+
+
+signers = source_number(pq_consensus, "max_certificate_signers")
+public_slots = source_number(policy, "pending_finality_public_candidate_slots")
+minimum_charge = source_number(policy, "pending_finality_minimum_charge_bytes")
+carrier44 = source_number(limits, "pq_block_finality_broadcast_max_bytes")
+signature44 = source_number(cpp_code(root / "crypto/pq/mldsa44.h"), "mldsa44_signature_bytes")
+signature87 = source_number(cpp_code(root / "crypto/pq/mldsa87.h"), "mldsa87_signature_bytes")
+carrier87 = carrier44 + signers * (((signature87 + 3) & ~3) - signature44)
+public_pool = public_slots * carrier87
+reserved_pool = signers * carrier87
+
 facts = proposal["source_facts"]
 expected_facts = {
     "simplex_target_rate_ms": 400,
@@ -143,12 +173,13 @@ expected_facts = {
     "simplex_standstill_timeout_ms": 10000,
     "block_signature_context_timeout_ms": 2000,
     "lite_query_timeout_ms": 10000,
-    "maximum_boxed_finality_carrier_bytes": 984260,
-    "pending_finality_public_carrier_shares": 16,
-    "pending_finality_validator_carrier_shares": 400,
-    "pending_finality_minimum_charge_bytes": 4096,
-    "pending_finality_total_bytes": 409452160,
-    "pending_finality_maximum_candidates": 99963,
+    "maximum_boxed_finality_carrier_bytes": carrier87,
+    "pending_finality_public_carrier_shares": public_slots,
+    "pending_finality_validator_carrier_shares": signers,
+    "pending_finality_minimum_charge_bytes": minimum_charge,
+    "pending_finality_total_bytes": public_pool + reserved_pool,
+    "pending_finality_maximum_candidates": public_pool // minimum_charge
+    + reserved_pool // minimum_charge,
     "launch_validator_cap": 21,
     "simplex_fork_point_commit": "628506c9e",
     "simplex_files_at_fork_point": 16,
@@ -241,20 +272,27 @@ if not re.search(
 lite = (root / "lite-client/lite-client.cpp").read_text(encoding="utf-8")
 if not re.search(r'ExtClient::send_query, "query".*?Timestamp::in\(10\.0\)', lite, re.S):
     fail("production lite query timeout is no longer ten seconds")
-limits = collapsed(root / "crypto/block/pq-signature-limits.h")
-if "pq_block_finality_broadcast_max_bytes = 984260" not in limits:
-    fail("maximum boxed finality carrier source changed")
-policy = collapsed(root / "validator/finality-cache-policy.h")
 for marker in (
-    "pending_finality_minimum_charge_bytes = 4096",
-    "pending_finality_public_candidate_slots = 16",
-    "pending_finality_max_validator_senders = tos::pq::PQConsensusLimits{}.max_certificate_signers",
+    "pq_block_signatures_max_signers = tos::pq::PQConsensusLimits{}.max_certificate_signers;",
+    "pq_block_finality_broadcast_mldsa87_max_bytes = pq_block_finality_broadcast_max_bytes + "
+    "pq_block_signatures_max_signers * (((tos::pq::mldsa87_signature_bytes + 3) & ~std::size_t{3}) - "
+    "tos::pq::mldsa44_signature_bytes);",
+):
+    if marker not in limits:
+        fail(f"maximum boxed finality carrier source changed: {marker}")
+for marker in (
+    "pending_finality_sender_per_block_budget_bytes = "
+    "block::pq::pq_block_finality_broadcast_mldsa87_max_bytes;",
+    "pending_finality_max_validator_senders = tos::pq::PQConsensusLimits{}.max_certificate_signers;",
+    "pending_finality_public_budget_bytes = "
+    "pending_finality_public_candidate_slots * pending_finality_sender_per_block_budget_bytes;",
+    "pending_finality_validator_reserved_budget_bytes = "
+    "pending_finality_max_validator_senders * pending_finality_sender_per_block_budget_bytes;",
+    "pending_finality_total_budget_bytes = "
+    "pending_finality_public_budget_bytes + pending_finality_validator_reserved_budget_bytes;",
 ):
     if marker not in policy:
         fail(f"pending-finality resource derivation source changed: {marker}")
-pq_consensus = collapsed(root / "crypto/pq/pq-consensus.h")
-if "max_certificate_signers = 400" not in pq_consensus:
-    fail("structural validator-reserved sender count changed")
 
 if (
     proposed_criteria["max_pending_finality_bytes"]["proposal"]

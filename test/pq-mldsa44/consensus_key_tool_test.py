@@ -62,6 +62,49 @@ def check(tool: Path, work: Path, shim: Path | None) -> None:
     if (home / "a.key").stat().st_size != 32:
         raise Failure("a generated key is not a 32-byte seed")
 
+    for command in ("generate", "show"):
+        target = home / ("a.key" if command == "show" else "unknown.key")
+        refused = run(tool, [command, str(target), "--algorithm", "unknown"])
+        if refused.returncode == 0 or b"unknown consensus algorithm" not in refused.stderr:
+            raise Failure(f"{command} did not explicitly reject an unknown algorithm")
+    if (home / "unknown.key").exists():
+        raise Failure("an unknown algorithm wrote a key file")
+
+    explicit44 = home / "explicit44.key"
+    generated44 = run(tool, ["generate", str(explicit44), "--algorithm", "mldsa44"])
+    shown44 = run(tool, ["show", str(explicit44), "--algorithm", "mldsa44"])
+    if (
+        generated44.returncode != 0
+        or shown44.returncode != 0
+        or shown44.stdout != generated44.stdout
+    ):
+        raise Failure("explicit ML-DSA-44 generate/show failed")
+    if not shown44.stdout.startswith(b"algorithm mldsa44\n") or explicit44.stat().st_size != 32:
+        raise Failure("explicit ML-DSA-44 changed the legacy encoding")
+
+    key87 = home / "mldsa87.key"
+    generated87 = run(tool, ["generate", str(key87), "--algorithm", "mldsa87"])
+    if generated87.returncode != 0 or not generated87.stdout.startswith(b"algorithm mldsa87\n"):
+        raise Failure("ML-DSA-87 generation failed")
+    if key87.stat().st_size != 40 or key87.stat().st_mode & 0o077:
+        raise Failure("the tagged key file has an incorrect size or permissions")
+    exported87 = run(tool, ["export", str(key87)])
+    if exported87.returncode != 0 or len(exported87.stdout.strip()) != 80:
+        raise Failure("ML-DSA-87 export did not preserve the tagged encoding")
+    restored87 = home / "restored87.key"
+    imported87 = run(tool, ["import", str(restored87)], exported87.stdout)
+    for flags in ([], ["--algorithm", "mldsa44"]):
+        mismatch = run(tool, ["show", str(restored87), *flags])
+        if mismatch.returncode == 0 or b"key algorithm does not match" not in mismatch.stderr:
+            raise Failure("show treated an ML-DSA-87 key as ML-DSA-44")
+    shown87 = run(tool, ["show", str(restored87), "--algorithm", "mldsa87"])
+    if imported87.returncode != 0 or shown87.returncode != 0:
+        raise Failure("ML-DSA-87 reimport failed")
+    if not shown87.stdout.startswith(b"algorithm mldsa87\n"):
+        raise Failure("ML-DSA-87 reimport lost its algorithm")
+    if key_id_of(shown87.stdout) != key_id_of(generated87.stdout):
+        raise Failure("ML-DSA-87 reimport changed its key identity")
+
     # Two generated keys are two keys.
     other = run(tool, ["generate", str(home / "b.key")])
     if key_id_of(other.stdout) == key_id_of(made.stdout):
@@ -1323,8 +1366,8 @@ def main() -> int:
             print(f"CONSENSUS_KEY_TOOL_FAILED {failure}", file=sys.stderr)
             return 1
     print(
-        "CONSENSUS_KEY_TOOL_OK generate/import/show round-trip; a seed that is not exactly "
-        "64 digits is refused and writes nothing; only export prints a seed, only into a "
+        "CONSENSUS_KEY_TOOL_OK ML-DSA-44 and ML-DSA-87 generate/import/show round-trips; invalid "
+        "encodings and algorithm selections are refused; only export prints a seed, only into a "
         "pipe, and export | import moves it; bind-node binds a stopped node's configuration "
         "under the configuration lock and refuses everything else; add-node-key, "
         "remove-node-key and list-node-keys hold several keys for a rotation and refuse an "

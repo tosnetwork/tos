@@ -303,22 +303,31 @@ fn replies(result: &tos_sandbox::SendResult) -> Vec<u32> {
 /// An election with enough validators and enough total stake to succeed: the
 /// configuration requires four participants and forty thousand TOS between them.
 fn elect_four() -> (Chain, u32, Vec<PqValidator>) {
+    let (chain, election, validators, _) = elect_four_with_seats(40_000 * TOS);
+    (chain, election, validators)
+}
+
+fn elect_four_with_seats(
+    balance: u64,
+) -> (Chain, u32, Vec<PqValidator>, Vec<tos_sandbox::Treasury>) {
     let (mut chain, treasury, election) = open_election("validator-set-a", 200_000 * TOS);
     require_post_quantum_version(&chain);
     let mut validators = Vec::new();
+    let mut seats = Vec::new();
     for index in 0..4u8 {
         let validator = PqValidator::new(0x40 + index);
         let account = chain
             .blockchain
-            .treasury(&format!("validator-set-{index}"), 40_000 * TOS)
+            .treasury(&format!("validator-set-{index}"), balance)
             .expect("a funded account");
         let result =
             pq_stake(&mut chain, &account, &validator, election, 10 + index as u64, 11_000 * TOS);
         assert_eq!(reply(&result), (STAKE_ACCEPTED, 0), "validator {index} could not stake");
         validators.push(validator);
+        seats.push(account);
     }
     let _ = treasury;
-    (chain, election, validators)
+    (chain, election, validators, seats)
 }
 
 /// The answer the elector gives a query it does not recognise.
@@ -1448,7 +1457,14 @@ const VOTE_VALUE: u64 = 10 * TOS;
 /// A set elected by this test, rotated into place, so the current validators are keys the
 /// test holds and can sign with.
 fn elect_install_and_rotate() -> (Chain, Vec<PqValidator>, u32) {
-    let (mut chain, election, validators) = elect_four();
+    let (chain, validators, election, _) = elect_install_and_rotate_with_seats(40_000 * TOS);
+    (chain, validators, election)
+}
+
+fn elect_install_and_rotate_with_seats(
+    balance: u64,
+) -> (Chain, Vec<PqValidator>, u32, Vec<tos_sandbox::Treasury>) {
+    let (mut chain, election, validators, seats) = elect_four_with_seats(balance);
     let closes = election - chain.elect_end_before;
     chain.blockchain.set_now(closes);
     chain
@@ -1476,7 +1492,7 @@ fn elect_install_and_rotate() -> (Chain, Vec<PqValidator>, u32) {
         .blockchain
         .set_config(configuration_from_contract(&chain))
         .expect("the chain adopts the rotated set");
-    (chain, validators, election)
+    (chain, validators, election, seats)
 }
 
 /// `cfg_proposal#f3 param_id:int32 param_value:(Maybe ^Cell) if_hash_equal:(Maybe uint256)`
@@ -2018,6 +2034,356 @@ fn govern_install_with(
     Governed { decided, installed }
 }
 
+fn global_version_cell(chain: &Chain, version: u32) -> chain_block::Cell {
+    use chain_block::IBitstring;
+    let mut value = chain_block::BuilderData::new();
+    value.append_u8(0xc4).expect("global version tag");
+    value.append_u32(version).expect("global version");
+    value.append_u64(chain.blockchain.config_params().capabilities()).expect("capabilities");
+    value.into_cell().expect("global version cell")
+}
+
+fn upgrade_consensus_version(chain: &mut Chain, validators: &[PqValidator]) {
+    let version = global_version_cell(chain, 17);
+    assert_eq!(
+        govern_install(chain, validators, 8, version, 4700),
+        Governed { decided: true, installed: true }
+    );
+    assert_eq!(chain.blockchain.config_params().global_version(), 17);
+}
+
+#[test]
+fn consensus_suite_admission_needs_version_17() {
+    let (mut chain, validators, _) = elect_install_and_rotate();
+    require_one_winning_round(&mut chain);
+    assert_eq!(chain.blockchain.config_params().global_version(), 16);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, consensus_policy_cell(3), 4710),
+        Governed { decided: true, installed: false }
+    );
+    upgrade_consensus_version(&mut chain, &validators);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, consensus_policy_cell(3), 4720),
+        Governed { decided: true, installed: true }
+    );
+}
+
+#[test]
+fn consensus_suite_admission_uses_committed_version() {
+    let (mut chain, validators, _) = elect_install_and_rotate();
+    require_one_winning_round(&mut chain);
+    let committed = chain.blockchain.config_params().clone();
+    upgrade_consensus_version(&mut chain, &validators);
+    chain.blockchain.set_config(committed).expect("pre-upgrade block configuration");
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, consensus_policy_cell(3), 4710),
+        Governed { decided: true, installed: false }
+    );
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, consensus_policy_cell(3), 4720),
+        Governed { decided: true, installed: true }
+    );
+}
+
+fn consensus_policy_cell(mask: u8) -> chain_block::Cell {
+    use chain_block::IBitstring;
+    let mut value = chain_block::BuilderData::new();
+    value.append_u8(0xa2).expect("policy tag");
+    value.append_u8(mask).expect("policy mask");
+    value.into_cell().expect("policy cell")
+}
+
+fn retirement_cell(sequence: u64, mask: u8, acknowledged: bool) -> chain_block::Cell {
+    use chain_block::IBitstring;
+    let mut value = chain_block::BuilderData::new();
+    value.append_u8(0xa3).expect("retirement tag");
+    value.append_u64(sequence).expect("retirement sequence");
+    value.append_u8(mask).expect("retirement mask");
+    value.append_bit_bool(acknowledged).expect("acknowledgement");
+    value.into_cell().expect("retirement cell")
+}
+
+#[test]
+fn a_newly_admitted_suite_cannot_be_frozen_in_the_same_block() {
+    let (mut chain, validators, _) = elect_install_and_rotate();
+    require_one_winning_round(&mut chain);
+    upgrade_consensus_version(&mut chain, &validators);
+    let committed = chain.blockchain.config_params().clone();
+    let mixed = consensus_policy_cell(3);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, mixed.clone(), 4970),
+        Governed { decided: true, installed: true }
+    );
+    // Keep proposal A in the Config account, but give proposal B the same
+    // committed VM configuration as A, as transactions in one block receive.
+    chain.blockchain.set_config(committed).expect("same block configuration");
+    let freeze = retirement_cell(1, 2, false);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 50, freeze.clone(), 4980),
+        Governed { decided: true, installed: false },
+        "retirement froze a suite admitted only by another transaction in the same block"
+    );
+    assert_eq!(raw_parameter(&chain, 49), Some(mixed));
+    assert_eq!(
+        govern_install(&mut chain, &validators, 50, freeze, 4990),
+        Governed { decided: true, installed: true },
+        "the freeze should work after the admission is committed"
+    );
+}
+
+#[test]
+fn a_replaced_elector_does_not_send_retirement_acknowledgements() {
+    use chain_block::IBitstring;
+
+    let (mut chain, validators, _) = elect_install_and_rotate();
+    require_one_winning_round(&mut chain);
+    upgrade_consensus_version(&mut chain, &validators);
+    assert!(govern_install(&mut chain, &validators, 49, consensus_policy_cell(3), 4970).installed);
+    let freeze = retirement_cell(1, 2, false);
+    assert!(govern_install(&mut chain, &validators, 50, freeze.clone(), 4980).installed);
+    let mut replacement = chain_block::BuilderData::new();
+    replacement.append_raw(&[0x71; 32], 256).expect("replacement Elector address");
+    set_contract_parameter(&mut chain, 1, replacement.into_cell().expect("Elector parameter"));
+
+    let before = balance_of(&chain, &chain.elector);
+    chain
+        .blockchain
+        .tick_tock(&chain.elector, TransactionTickTock::Tick)
+        .expect("tick from the replaced Elector")
+        .expect_success()
+        .expect_out_msgs(0);
+    assert_eq!(raw_parameter(&chain, 50), Some(freeze));
+    assert_eq!(
+        balance_of(&chain, &chain.elector),
+        before,
+        "a replaced Elector paid for an acknowledgement"
+    );
+}
+
+#[test]
+fn consensus_suite_votes_and_elector_retirement_acknowledgement() {
+    let (mut chain, validators, pending_election) = elect_install_and_rotate();
+    require_one_winning_round(&mut chain);
+    upgrade_consensus_version(&mut chain, &validators);
+
+    for (query, mask) in [(4900, 0), (4910, 5)] {
+        assert_eq!(
+            govern_install(&mut chain, &validators, 49, consensus_policy_cell(mask), query),
+            Governed { decided: true, installed: false }
+        );
+    }
+    let mixed = consensus_policy_cell(3);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 49, mixed.clone(), 4920),
+        Governed { decided: true, installed: true }
+    );
+    assert_eq!(raw_parameter(&chain, 49), Some(mixed.clone()));
+    assert_eq!(
+        govern_install(&mut chain, &validators, 50, retirement_cell(1, 1, true), 4930),
+        Governed { decided: true, installed: false },
+        "a governance vote must not manufacture the Elector acknowledgement"
+    );
+    let request = retirement_cell(1, 1, false);
+    assert_eq!(
+        govern_install(&mut chain, &validators, 50, request.clone(), 4940),
+        Governed { decided: true, installed: true }
+    );
+
+    // The preceding handover is committed, but the Elector still has its
+    // accepted candidate dictionary until it processes the installed set.
+    assert_eq!(active_election_id(&chain), i64::from(pending_election));
+    chain
+        .blockchain
+        .tick_tock(&chain.elector, TransactionTickTock::Tick)
+        .expect("Elector clears the prior election")
+        .expect_success();
+    assert_eq!(
+        raw_parameter(&chain, 50),
+        Some(request),
+        "Elector acknowledged while its candidate dictionary still used ML-DSA-44"
+    );
+    assert_eq!(active_election_id(&chain), 0);
+
+    chain
+        .blockchain
+        .tick_tock(&chain.elector, TransactionTickTock::Tick)
+        .expect("Elector acknowledges after draining candidates")
+        .expect_success();
+    assert_eq!(raw_parameter(&chain, 50), Some(retirement_cell(1, 1, true)));
+    chain
+        .blockchain
+        .set_config(configuration_from_contract(&chain))
+        .expect("commit the elector acknowledgement");
+
+    let outcome = govern_install(&mut chain, &validators, 49, consensus_policy_cell(2), 4950);
+    assert!(outcome.decided, "the retirement vote did not reach a decision");
+    assert_eq!(
+        raw_parameter(&chain, 49),
+        Some(mixed),
+        "retirement was installed while the current validator set still used ML-DSA-44"
+    );
+}
+
+#[test]
+fn consensus_suite_governance_rotates_the_same_seats_and_retires_44() {
+    fn elect_successors(
+        chain: &mut Chain,
+        seats: &[tos_sandbox::Treasury],
+        keys: &[&PqValidator],
+        query: u64,
+    ) {
+        tick(chain);
+        let current = chain.blockchain.config_params().validator_set().expect("current set");
+        let until = current.utime_until();
+        chain.blockchain.set_now(until - chain.elect_begin_before);
+        tick(chain);
+        let election = u32::try_from(active_election_id(chain)).expect("election timestamp");
+        assert_eq!(election, until);
+
+        for (seat, (owner, key)) in seats.iter().zip(keys).enumerate() {
+            let result = pq_stake(chain, owner, key, election, query + seat as u64, 11_000 * TOS);
+            assert_eq!(reply(&result), (STAKE_ACCEPTED, 0), "stake for seat {seat}");
+            eprintln!(
+                "handover election={election} suite={} stake_gas={}",
+                key.algorithm_id(),
+                compute_gas(&result)
+            );
+        }
+
+        chain.blockchain.set_now(election - chain.elect_end_before);
+        tick(chain);
+        chain.blockchain.set_config(configuration_from_contract(chain)).expect("install next set");
+        let next = chain.blockchain.config_params().next_validator_set().expect("next set");
+        let takes_over = next.utime_since();
+        chain.blockchain.set_now(takes_over);
+        chain
+            .blockchain
+            .tick_tock(&chain.config_contract, TransactionTickTock::Tock)
+            .expect("configuration tock")
+            .expect_success();
+        chain.blockchain.set_config(configuration_from_contract(chain)).expect("activate next set");
+        let installed = chain.blockchain.config_params().validator_set().expect("installed set");
+        assert_eq!(installed.utime_since(), takes_over);
+        assert_eq!(installed.list().len(), keys.len());
+        for (owner, key) in seats.iter().zip(keys) {
+            let index = index_of(chain, key);
+            assert_eq!(
+                validator_id_at(chain, index).as_slice(),
+                owner.address().address().get_bytestring(0)
+            );
+        }
+    }
+
+    let (mut chain, old, _, seats) = elect_install_and_rotate_with_seats(70_000 * TOS);
+    require_one_winning_round(&mut chain);
+    upgrade_consensus_version(&mut chain, &old);
+    let genesis_version = raw_parameter(&chain, 8).expect("version with consensus suite policy");
+    assert_eq!(
+        govern_install(&mut chain, &old, 49, consensus_policy_cell(3), 4810),
+        Governed { decided: true, installed: true }
+    );
+
+    let new: Vec<_> = old
+        .iter()
+        .enumerate()
+        .map(|(seat, old_key)| old_key.mldsa87_successor([seat as u8 + 1; 32]))
+        .collect();
+    let mut current_keys: Vec<_> = old.iter().collect();
+    for (seat, successor) in new.iter().enumerate() {
+        current_keys[seat] = successor;
+        elect_successors(&mut chain, &seats, &current_keys, 4900 + 10 * seat as u64);
+        if seat == 0 {
+            assert_eq!(
+                govern_install_with(&mut chain, &current_keys, 49, consensus_policy_cell(3), 4820),
+                Governed { decided: true, installed: true }
+            );
+        }
+    }
+    assert_eq!(raw_parameter(&chain, 8), Some(genesis_version));
+    let proposal = propose(&mut chain, 42, 0xc087);
+    let voter = current_keys[0];
+    let index = index_of(&chain, voter);
+    let signature = voter.sign_under(&vote_preimage(&chain, index, &proposal), CONFIG_VOTE_CONTEXT);
+    let relay = chain.blockchain.treasury("suite-87-config-fee", 100 * TOS).expect("a relay");
+    // This value covers the suite-44 verification floor and falls below the suite-87 floor.
+    let underfunded = chain
+        .blockchain
+        .send_message(relay.build_message(
+            &chain.config_contract,
+            TOS / 200,
+            true,
+            Some(vote_body(4821, &signature, index, &proposal)),
+        ))
+        .expect("the configuration vote is delivered");
+    underfunded.expect_aborted().expect_exit_code(ERROR_VOTE_UNDERFUNDED);
+    assert!(proposal_voters(&chain, &proposal).is_empty());
+
+    let election =
+        chain.blockchain.config_params().validator_set().expect("all-87 set").utime_since();
+    assert_complaint_is_carried(&mut chain, &current_keys, election);
+    let freeze = retirement_cell(1, 1, false);
+    assert_eq!(
+        govern_install_with(&mut chain, &current_keys, 50, freeze, 4830),
+        Governed { decided: true, installed: true }
+    );
+
+    tick(&mut chain);
+    tick(&mut chain);
+    let ack = retirement_cell(1, 1, true);
+    assert_eq!(raw_parameter(&chain, 50), Some(ack));
+    chain
+        .blockchain
+        .set_config(configuration_from_contract(&chain))
+        .expect("commit retirement acknowledgement");
+
+    let only_87 = consensus_policy_cell(2);
+    assert_eq!(
+        govern_install_with(&mut chain, &current_keys, 49, only_87.clone(), 4850),
+        Governed { decided: true, installed: true }
+    );
+    assert_eq!(raw_parameter(&chain, 49), Some(only_87));
+    let previous = chain.blockchain.config_params().prev_validator_set().expect("historical set");
+    assert!(
+        previous.list().iter().any(|seat| seat.consensus_key_id().ok() == Some(old[3].key_id()))
+    );
+
+    let clear = retirement_cell(2, 0, false);
+    assert_eq!(
+        govern_install_with(&mut chain, &current_keys, 50, clear.clone(), 4860),
+        Governed { decided: true, installed: true }
+    );
+    assert_eq!(raw_parameter(&chain, 50), Some(clear));
+    let current = chain.blockchain.config_params().validator_set().expect("current set");
+    chain.blockchain.set_now(current.utime_until() - chain.elect_begin_before);
+    tick(&mut chain);
+    let election = u32::try_from(active_election_id(&chain)).expect("election timestamp");
+    assert_eq!(election, current.utime_until());
+    let sender =
+        chain.blockchain.treasury("retired-validator", 50_000 * TOS).expect("funded sender");
+    let fresh_44 = PqValidator::new(0x71);
+    let retired = pq_stake(&mut chain, &sender, &fresh_44, election, 4870, 11_000 * TOS);
+    assert_eq!(reply(&retired), (STAKE_RETURNED, 1), "Elector accepted retired suite 44");
+    let fresh_87 = fresh_44.mldsa87_successor([0x71; 32]);
+    let installed = pq_stake(&mut chain, &sender, &fresh_87, election, 4871, 11_000 * TOS);
+    assert_eq!(reply(&installed), (STAKE_ACCEPTED, 0));
+
+    // Stage an acknowledged freeze with an all-87 current set and a valid
+    // all-44 next set. CP36 alone must prevent the completed vote from removing 44.
+    set_contract_parameter(&mut chain, 49, consensus_policy_cell(3));
+    let next = validator_set_cell(&chain, &old, Flaw::None);
+    set_contract_parameter(&mut chain, 36, next.clone());
+    set_contract_parameter(&mut chain, 50, retirement_cell(3, 1, true));
+    let outcome =
+        govern_install_with(&mut chain, &current_keys, 49, consensus_policy_cell(2), 4880);
+    assert!(outcome.decided, "the vote with a queued set did not reach a decision");
+    assert_eq!(raw_parameter(&chain, 36), Some(next));
+    assert_eq!(
+        raw_parameter(&chain, 49),
+        Some(consensus_policy_cell(3)),
+        "retirement was installed while the next validator set still used ML-DSA-44"
+    );
+}
+
 fn validator_count_limits(maximum: u16, main: u16, minimum: u16) -> chain_block::Cell {
     use chain_block::IBitstring;
     let mut value = chain_block::BuilderData::new();
@@ -2201,6 +2567,47 @@ fn a_vote_costs_what_the_verification_it_asks_for_costs() {
         .expect("the vote is delivered");
     assert_eq!(exit_code_of(&result), 0, "a funded vote was refused");
     assert_eq!(proposal_voters(&chain, &proposal), vec![idx], "a funded vote was not registered");
+}
+
+fn assert_suite87_vote_checks_value_before_key_id(complaint: bool) {
+    use chain_block::{Deserializable, GasLimitsPrices};
+
+    let mut chain = launch();
+    let validator = PqValidator::new(0).mldsa87_successor([0x39; 32]);
+    let set = validator_set_cell(&chain, &[validator], Flaw::MismatchedKeyId);
+    // Supply a deliberately invalid key ID directly in the sandbox's CP34.
+    // The key-ID error proves the funded path actually reached key decoding and hashing.
+    set_contract_parameter(&mut chain, 34, set);
+    let prices = parameter_from_config(chain.blockchain.config_params(), 20)
+        .expect("masterchain gas schedule");
+    let prices =
+        GasLimitsPrices::construct_from_cell(prices).expect("decode masterchain gas schedule");
+    let minimum = u64::try_from(prices.calc_gas_fee(19_000).expect("19,000 gas fee"))
+        .expect("positive bounded fee");
+    let relay = chain.blockchain.treasury("suite87-funding", 100 * TOS).expect("an account");
+    let mut send = |value, query| {
+        let (destination, body) = if complaint {
+            (&chain.elector, complaint_vote_body(query, &[0], 0, 1, &[0; 32]))
+        } else {
+            (&chain.config_contract, vote_body(query, &[0], 0, &[0; 32]))
+        };
+        chain
+            .blockchain
+            .send_message(relay.build_message(destination, value, true, Some(body)))
+            .expect("the vote is delivered")
+    };
+    send(minimum - 1, 1).expect_aborted().expect_exit_code(ERROR_VOTE_UNDERFUNDED);
+    send(minimum, 2).expect_aborted().expect_exit_code(64);
+}
+
+#[test]
+fn an_underfunded_suite87_config_vote_is_refused_before_key_id_check() {
+    assert_suite87_vote_checks_value_before_key_id(false);
+}
+
+#[test]
+fn an_underfunded_suite87_complaint_vote_is_refused_before_key_id_check() {
+    assert_suite87_vote_checks_value_before_key_id(true);
 }
 
 /// A set that breaks any rule the node applies is refused before it can become
@@ -2408,6 +2815,7 @@ enum Flaw {
     WeightSumDisagrees,
     /// The header states a count the list does not hold.
     CountDisagrees,
+    MismatchedKeyId,
 }
 
 /// A validator set carrying the given validators, with one stated flaw.
@@ -2445,10 +2853,13 @@ fn validator_set_cell(chain: &Chain, validators: &[PqValidator], flaw: Flaw) -> 
         let mut descr = chain_block::BuilderData::new();
         descr.append_u8(0xb3).expect("tag");
         descr.append_raw(&identity, 256).expect("validator identity");
-        descr.append_u16(1).expect("algorithm");
-        descr
-            .append_raw(chain_block::derive_consensus_key_id(1, key).as_slice(), 256)
-            .expect("key identity");
+        let algorithm = validator.algorithm_id();
+        descr.append_u16(algorithm).expect("algorithm");
+        let mut key_id = *chain_block::derive_consensus_key_id(algorithm, key).as_array();
+        if flaw == Flaw::MismatchedKeyId {
+            key_id[0] ^= 1;
+        }
+        descr.append_raw(&key_id, 256).expect("key identity");
         descr.checked_append_reference(stored_bytes(key)).expect("the key");
         descr.append_u64(weight).expect("weight");
         let adnl = if flaw == Flaw::DuplicateAdnl && index == 1 {
@@ -2638,6 +3049,7 @@ fn pool_stake_order(
     let signature =
         key.sign(&pq_stake_preimage(global_id(chain), election, 0x10000, &pool_id, &key.adnl));
     contracts::nominator::new_stake(&contracts::nominator::NewStakeParams {
+        algorithm_id: 1,
         query_id: 1,
         stake_amount,
         validator_pubkey: &key.public_key,
@@ -3799,11 +4211,12 @@ fn seed_file_for(validator: &PqValidator) -> std::path::PathBuf {
     std::fs::create_dir_all(&home).expect("a private directory for the seed");
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))
         .expect("only this process may write it");
-    let seed = home.join(validator.key_file.file_name().expect("the seed has a name"));
+    let key_file = validator.key_file();
+    let seed = home.join(key_file.file_name().expect("the seed has a name"));
     // Concurrent native-tool tests may provision the same fixture. Publish a
     // complete file atomically so no reader observes a truncation in progress.
     let temporary = tempfile::NamedTempFile::new_in(&home).expect("private staging file");
-    std::fs::copy(&validator.key_file, temporary.path()).expect("the test seed is provisioned");
+    std::fs::copy(key_file, temporary.path()).expect("the test seed is provisioned");
     std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o600))
         .expect("owner-only, as the node insists");
     temporary.persist(&seed).expect("publish complete test seed");
@@ -4364,7 +4777,12 @@ fn complaint_vote_body(
 #[test]
 fn a_validator_votes_to_punish_a_validator_of_a_past_election() {
     let (mut chain, validators, election) = elect_install_and_rotate();
-    let accused = validator_id_at(&chain, index_of(&chain, &validators[3]));
+    let keys: Vec<_> = validators.iter().collect();
+    assert_complaint_is_carried(&mut chain, &keys, election);
+}
+
+fn assert_complaint_is_carried(chain: &mut Chain, validators: &[&PqValidator], election: u32) {
+    let accused = validator_id_at(chain, index_of(chain, validators[3]));
     let complainant =
         chain.blockchain.treasury("complainant", 1_000 * TOS).expect("a funded account");
 
@@ -4380,11 +4798,11 @@ fn a_validator_votes_to_punish_a_validator_of_a_past_election() {
     let tags = replies(&result);
     assert!(tags.contains(&COMPLAINT_ACCEPTED), "the elector refused the complaint: {tags:02x?}");
 
-    let hashes = complaint_hashes(&chain, election);
+    let hashes = complaint_hashes(chain, election);
     assert_eq!(hashes.len(), 1, "exactly one complaint should be registered");
     let complaint = hashes[0];
 
-    let before = frozen_stake(&chain, election, &accused);
+    let before = frozen_stake(chain, election, &accused);
     assert_ne!(before, 0, "the accused should have a frozen stake to be fined from");
 
     // One vote is counted and decides nothing; the complaint carries once enough weight
@@ -4393,8 +4811,22 @@ fn a_validator_votes_to_punish_a_validator_of_a_past_election() {
     let sender = chain.blockchain.treasury("complaint-relay", 100 * TOS).expect("an account");
     let mut carried = false;
     for (round, voter) in validators.iter().take(3).enumerate() {
-        let idx = index_of(&chain, voter);
-        let signature = voter.sign(&complaint_vote_preimage(&chain, idx, election, &complaint));
+        let idx = index_of(chain, voter);
+        let signature = voter.sign(&complaint_vote_preimage(chain, idx, election, &complaint));
+
+        if round == 0 && voter.algorithm_id() == 5 {
+            let underfunded = chain
+                .blockchain
+                .send_message(sender.build_message(
+                    &chain.elector,
+                    TOS / 200,
+                    true,
+                    Some(complaint_vote_body(9, &signature, idx, election, &complaint)),
+                ))
+                .expect("the complaint vote is delivered");
+            underfunded.expect_aborted().expect_exit_code(ERROR_VOTE_UNDERFUNDED);
+            assert!(complaint_voters(chain, election, &complaint).is_empty());
+        }
 
         let result = chain
             .blockchain
@@ -4413,7 +4845,7 @@ fn a_validator_votes_to_punish_a_validator_of_a_past_election() {
                 "the first vote was not counted, or decided on its own: {tags:02x?}"
             );
             assert_eq!(
-                frozen_stake(&chain, election, &accused),
+                frozen_stake(chain, election, &accused),
                 before,
                 "a fine was taken before the complaint carried"
             );
@@ -4422,7 +4854,7 @@ fn a_validator_votes_to_punish_a_validator_of_a_past_election() {
     }
 
     assert!(carried, "three of four validators voted and the complaint did not carry");
-    let after = frozen_stake(&chain, election, &accused);
+    let after = frozen_stake(chain, election, &accused);
     assert_eq!(
         before - after,
         (500 * TOS) as u128,
@@ -4596,9 +5028,14 @@ fn run_key_tool(args: &[&str]) -> Vec<String> {
 
 /// A post-quantum validator: a key of its own, and the transport address it claims.
 struct PqValidator {
-    key_file: std::path::PathBuf,
+    signing_key: PqTestSigningKey,
     public_key: Vec<u8>,
     adnl: [u8; 32],
+}
+
+enum PqTestSigningKey {
+    Mldsa44(std::path::PathBuf),
+    Mldsa87(Box<fips204::ml_dsa_87::PrivateKey>),
 }
 
 impl PqValidator {
@@ -4633,7 +5070,7 @@ impl PqValidator {
         // states uniform addresses, and a candidate restating one of those is refused.
         let mut adnl = [0xd0 ^ index; 32];
         adnl[0] = 0xad;
-        PqValidator { key_file, public_key, adnl }
+        PqValidator { signing_key: PqTestSigningKey::Mldsa44(key_file), public_key, adnl }
     }
 
     /// A validator whose key is derived from a fixed public seed, so every machine derives
@@ -4661,7 +5098,31 @@ impl PqValidator {
         assert_eq!(public_key.len(), MLDSA44_PUBLIC_KEY_BYTES);
         let mut adnl = [0xd0 ^ index; 32];
         adnl[0] = 0xad;
-        PqValidator { key_file, public_key, adnl }
+        PqValidator { signing_key: PqTestSigningKey::Mldsa44(key_file), public_key, adnl }
+    }
+
+    fn mldsa87_successor(&self, seed: [u8; 32]) -> Self {
+        use fips204::traits::{KeyGen, SerDes};
+        let (public, private) = fips204::ml_dsa_87::KG::keygen_from_seed(&seed);
+        Self {
+            signing_key: PqTestSigningKey::Mldsa87(Box::new(private)),
+            public_key: public.into_bytes().to_vec(),
+            adnl: self.adnl,
+        }
+    }
+
+    fn key_file(&self) -> &std::path::Path {
+        match &self.signing_key {
+            PqTestSigningKey::Mldsa44(file) => file,
+            PqTestSigningKey::Mldsa87(_) => panic!("the test-only ML-DSA-87 signer is in memory"),
+        }
+    }
+
+    fn algorithm_id(&self) -> u16 {
+        match self.signing_key {
+            PqTestSigningKey::Mldsa44(_) => chain_block::MLDSA44_ALGORITHM_ID,
+            PqTestSigningKey::Mldsa87(_) => chain_block::MLDSA87_ALGORITHM_ID,
+        }
     }
 
     fn sign(&self, message: &[u8]) -> Vec<u8> {
@@ -4669,10 +5130,17 @@ impl PqValidator {
     }
 
     fn sign_under(&self, message: &[u8], context: &[u8]) -> Vec<u8> {
+        if let PqTestSigningKey::Mldsa87(secret) = &self.signing_key {
+            use fips204::traits::Signer;
+            return secret
+                .try_sign_with_seed(&[0; 32], message, context)
+                .expect("test ML-DSA-87 signature")
+                .to_vec();
+        }
         let signature = hex::decode(
             &run_key_tool(&[
                 "sign",
-                self.key_file.to_str().expect("path"),
+                self.key_file().to_str().expect("path"),
                 &hex::encode(message),
                 &hex::encode(context),
             ])[0],
@@ -4683,7 +5151,7 @@ impl PqValidator {
     }
 
     fn key_id(&self) -> chain_block::UInt256 {
-        chain_block::derive_consensus_key_id(1, &self.public_key)
+        chain_block::derive_consensus_key_id(self.algorithm_id(), &self.public_key)
     }
 }
 
@@ -4766,6 +5234,7 @@ fn pq_stake_body(
     signature: &[u8],
 ) -> chain_block::Cell {
     contracts::nominator::elector_new_stake(&contracts::nominator::NewStakeParams {
+        algorithm_id: validator.algorithm_id(),
         query_id,
         stake_amount: 0,
         validator_pubkey: &validator.public_key,
@@ -5557,12 +6026,8 @@ fn a_refused_rotation_leaves_both_members_as_they_were() {
     );
 }
 
-/// A request naming a suite the contract does not admit is refused before it is read as
-/// a key.
-///
-/// One suite is admitted, and a second would be a protocol change rather than a
-/// configuration value. The guard that says so has to be reachable from a request, or it
-/// is a claim about a constant instead of a rule about what arrives.
+/// A request with an unknown suite aborts before key decoding. A known suite that
+/// governance does not admit follows the stake return path checked by the handover test.
 #[test]
 fn a_stake_naming_an_unadmitted_suite_is_refused() {
     use chain_block::IBitstring;

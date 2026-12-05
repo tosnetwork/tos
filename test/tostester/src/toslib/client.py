@@ -107,7 +107,7 @@ class ToslibClient:
         assert self._toslib_wrapper is not None
         request = toslib_api.GetConfigParamRequest(mode=0, param=param)
         result = request.parse_result(await self._toslib_wrapper.execute(request))
-        if result.config is None:
+        if result.config is None or not result.config.bytes_:
             raise RuntimeError(f"live ConfigParam {param} is absent")
         return Cell.one_from_boc(result.config.bytes_)
 

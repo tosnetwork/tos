@@ -12,12 +12,14 @@
 #include <string>
 #include <vector>
 #ifdef TOS_PQ_TEST_VM
-#include "Ed25519.h"
 #include "td/utils/logging.h"
 #include "vm/boc.h"
 #include "vm/cells/CellBuilder.h"
 #include "vm/pqops.h"
 #include "vm/vm.h"
+
+#include "Ed25519.h"
+#include "consensus-pq-signer.h"
 #endif
 
 namespace {
@@ -129,11 +131,13 @@ struct Execution {
   bool committed;
   std::string c4, c5;
 };
-Execution execute(const Cells& input, int version = 16, long long budget = 1000000,
-                  bool ignore_classic = false, Cell code = {}, bool method_id = false, int repeats = 1) {
+Execution execute(const Cells& input, int version = 16, long long budget = 1000000, bool ignore_classic = false,
+                  Cell code = {}, bool method_id = false, int repeats = 1, int suite = 0) {
   td::Ref<vm::Stack> stack{true};
   for (int i = 0; i < repeats; ++i) for (const auto& cell : input) stack.write().push_cell(cell);
   if (method_id) stack.write().push_smallint(0);
+  if (suite)
+    stack.write().push_smallint(suite);
   if (code.is_null()) code = opcode();
   vm::VmState state{vm::load_cell_slice_ref(code), version, std::move(stack), vm::GasLimits{budget, budget}};
   state.set_chksig_always_succeed(ignore_classic);
@@ -236,6 +240,42 @@ void vm_boundaries(const Vector& good, std::ostream& out) {
   print_execution(out, "eleventh-paid-call", eleven);
 }
 
+void check_mldsa87_vm() {
+  using namespace tos::pq;
+  const int version = tos::MLDSA87_MIN_VERSION;
+  const auto store = ValidatorPQKeyStore::from_seed(std::string(32, 'u'), PQAlgorithmId::mldsa87);
+  require(store.has_value(), "ML-DSA-87 test key generation failed");
+  auto signature = store->sign_consensus("version boundary");
+  require(signature.has_value(), "ML-DSA-87 test signing failed");
+  const Vector fixture{"mldsa87",
+                       'V',
+                       "version boundary",
+                       std::string(simplex_sign_context),
+                       signature->signature,
+                       store->consensus_key().public_key};
+  const auto code = vm::CellBuilder().store_long(vm::pq_suite_opcode, 24).finalize();
+  auto verify_suite = [&](const Vector& input, int v, long long gas) {
+    return execute(cells(input), v, gas, false, code, false, 1, vm::pq_suite_mldsa87);
+  };
+
+  const auto valid = verify_suite(fixture, version, 1000000);
+  check_execution(fixture, valid);
+  require(valid.gas >= vm::pq_mldsa87_base_gas, "ML-DSA-87 verification tariff was not charged");
+  require(verify_suite(fixture, version - 1, 1000000).exit == 5, "ML-DSA-87 accepted before version 17");
+  require(verify_suite(fixture, version, vm::pq_mldsa87_base_gas - 1).exit == -14,
+          "ML-DSA-87 returned a result without sufficient gas");
+
+  auto changed = fixture;
+  changed.message[0] ^= 1;
+  changed.expected = 'I';
+  const auto invalid = verify_suite(changed, version, 1000000);
+  check_execution(changed, invalid);
+  require(invalid.gas == valid.gas, "ML-DSA-87 validity changed the gas charge");
+  changed.signature.pop_back();
+  changed.expected = 'M';
+  check_execution(changed, verify_suite(changed, version, 1000000));
+}
+
 #include "vm-extra-tests.h"
 #endif
 }  // namespace
@@ -287,6 +327,7 @@ int main(int argc, char** argv) {
     }
     require(positives >= 3 && negatives >= 18, "positive and negative controls did not execute");
 #ifdef TOS_PQ_TEST_VM
+    check_mldsa87_vm();
     vm_boundaries(control, transcript);
     extended_boundaries(control, compiled, transcript);
 #endif

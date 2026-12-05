@@ -31,6 +31,12 @@ one per `--min-interval-ms`, default 200) or reads material saved earlier
 (`--material`). `--save-material` keeps the raw answers of a fetch for later
 offline re-verification.
 
+Historical acquisition first asks the server to build a forward chain using
+the state at the requested block. If that query fails, it tries the server's
+latest state. The same exact-target and forward finality checks apply to both
+answers. Use an archival server or retain the original proof material when a
+server can no longer provide the required blocks and state.
+
 Exactly one JSON object is written to stdout, followed by a newline.
 
 | Exit | stdout |

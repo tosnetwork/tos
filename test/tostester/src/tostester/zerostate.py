@@ -10,6 +10,7 @@ from tosapi import tos_api
 
 from .install import Install, run_fift
 from .key import Key
+from .pq_initial_validator import CONSENSUS_SUITE_BITS, CONSENSUS_SUITE_LENGTHS, MLDSA44
 from .pq_launch_limits import (
     MAX_MASTERCHAIN_COMMITTEE,
     MAX_SHARD_COMMITTEE,
@@ -89,6 +90,8 @@ class NetworkConfig:
     split_merge_timings: tuple[int, int, int, int] = (20, 20, 10, 1000)
     persistent_state_split_depth: int = 0
     global_version: int = 16
+    # Optional ConfigParam 49 for disposable version-17 consensus rehearsals.
+    pq_consensus_suites: int | None = None
     # Mandatory public namespace for every version-16 Genesis. No implicit tag;
     # the test harness also accepts an explicitly supplied environment value.
     auth_network_tag: bytes | None = field(default_factory=_auth_namespace_from_environment)
@@ -211,6 +214,7 @@ class PqInitialValidator:
     key_id: bytes
     public_key: bytes
     adnl_id: bytes
+    algorithm_id: int = MLDSA44
 
 
 def _pq_byte_chain(data: bytes) -> Cell:
@@ -226,8 +230,9 @@ def _pq_validator_descriptor(validator: PqInitialValidator, weight: int) -> Cell
         len(value) == 32 for value in (validator.validator_id, validator.key_id, validator.adnl_id)
     ):
         raise ValueError("post-quantum validator identities must be 32 bytes")
-    if len(validator.public_key) != 1312:
-        raise ValueError("ML-DSA-44 validator public key must be 1312 bytes")
+    lengths = CONSENSUS_SUITE_LENGTHS.get(validator.algorithm_id)
+    if lengths is None or len(validator.public_key) != lengths[0]:
+        raise ValueError("invalid Genesis consensus public key length for its suite")
     packed_key = (
         Builder()
         .store_uint(len(validator.public_key), 32)
@@ -238,7 +243,7 @@ def _pq_validator_descriptor(validator: PqInitialValidator, weight: int) -> Cell
         Builder()
         .store_uint(0xB3, 8)
         .store_bytes(validator.validator_id)
-        .store_uint(1, 16)
+        .store_uint(validator.algorithm_id, 16)
         .store_bytes(validator.key_id)
         .store_ref(packed_key)
         .store_uint(weight, 64)
@@ -459,11 +464,11 @@ blackhole_addr 0 1 config.burning!
 
 // ConfigParam 19 (global_id) is mandatory and critical, as in gen-zerostate.fif:
 // every wallet contract fails closed without it.
-( 0 1 9 10 12 14 15 16 17 18 19 20 21 22 23 24 25 28 34 {auth_policy_membership} ) config.mandatory_params!
+( 0 1 {version_voting_membership}9 10 12 14 15 16 17 18 19 20 21 22 23 24 25 28 34 {auth_policy_membership} ) config.mandatory_params!
 // ConfigParam 84 (recognized settlement assets) is critical and absent at
 // genesis, as in gen-zerostate.fif.
-( -999 -1000 -1001 0 1 3 4 5 9 10 12 14 15 16 17 19 32 34 36 {auth_policy_membership} 84 ) config.critical_params!
-{auth_policy_param}
+( -999 -1000 -1001 0 1 3 4 5 {version_voting_membership}9 10 12 14 15 16 17 19 32 34 36 {auth_policy_membership} 84 ) config.critical_params!
+{auth_policy_param}{pq_consensus_policy_param}
 
 // [ min_tot_rounds max_tot_rounds min_wins max_losses min_store_sec max_store_sec bit_pps cell_pps ]
 // first for ordinary proposals, then for critical proposals
@@ -741,6 +746,23 @@ def create_zerostate(
         if not isinstance(wallet_seed, bytes) or len(wallet_seed) != 32:
             raise ValueError("Genesis wallet seed must be exactly 32 bytes")
     pq_validators = [] if pq_validators is None else pq_validators
+    suites = config.pq_consensus_suites
+    pq_consensus_policy_param = ""
+    if suites is not None:
+        if config.global_version < 17:
+            raise ValueError("Genesis consensus suite policy requires global version 17")
+        if type(suites) is not int or suites not in (1, 2, 3):
+            raise ValueError("Genesis consensus suite mask must be 1, 2 or 3")
+        if validator_keys:
+            raise ValueError("Genesis consensus suite policy requires PQ validators")
+        pq_consensus_policy_param = f"\n<b x{{a2}} s, {suites} 8 u, b> 49 config!"
+    admitted_suites = CONSENSUS_SUITE_BITS[MLDSA44] if suites is None else suites
+    for validator in pq_validators:
+        suite_bit = CONSENSUS_SUITE_BITS.get(validator.algorithm_id)
+        if suite_bit is None:
+            raise ValueError("unknown Genesis consensus suite")
+        if not admitted_suites & suite_bit:
+            raise ValueError("Genesis consensus suite is not admitted")
     validator_count = len(validator_keys) + len(pq_validators)
     weights = config.pq_validator_weights
     if weights is not None:
@@ -1029,7 +1051,9 @@ def create_zerostate(
             global_id=config.global_id,
             global_version=config.global_version,
             auth_policy_param=auth_policy_param,
+            pq_consensus_policy_param=pq_consensus_policy_param,
             auth_policy_membership=auth_policy_membership,
+            version_voting_membership="8 " if config.enable_config_voting else "",
             block_limits=_block_limits_fift(config),
             validators="\n".join(keys),
             mc_validators=len(keys),

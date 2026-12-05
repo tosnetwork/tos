@@ -109,6 +109,15 @@ void the_two_bodies_are_distinct_and_carry_the_signature_behind_a_reference() {
   assert(cc.size() == 0);
   assert(cc.size_refs() == 1);
 
+  const std::string signature87(tos::pq::mldsa87_signature_bytes, '\x67');
+  const auto suite87 = tos::pq::PQAlgorithmId::mldsa87;
+  auto vote87 = config_vote_body(7, 9, subject, signature87, suite87);
+  assert(vote87.is_ok());
+  vm::CellSlice vote87_slice{vm::NoVm(), vote87.move_as_ok()};
+  auto decoded87 = tos::pq::unpack_pq_bytes(vote87_slice.prefetch_ref(), signature87.size());
+  assert(decoded87.is_ok() && decoded87.ok().as_slice() == td::Slice(signature87));
+  assert(complaint_vote_body(7, 9, 1, subject, signature87, suite87).is_ok());
+
   // A signature that is not the suite's length is not a signature.
   assert(config_vote_body(7, 9, subject, signature.substr(1)).is_error());
   assert(complaint_vote_body(7, 9, 1, subject, signature.substr(1)).is_error());

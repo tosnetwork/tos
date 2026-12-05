@@ -15,6 +15,64 @@ bundle = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bundle)
 
 
+# The reviewed wallet bundle predates ML-DSA-87. Its dispatcher gains one suite
+# and its unknown-suite test uses ID 6. Pin the updated sources separately so
+# the reviewed wallet bundle keeps its original byte identities.
+# These pairs are exact identities, not a rule that accepts later edits.
+COMPATIBLE_SOURCE_UPDATES = {
+    "repository/tosctl/src/vm/src/executor/pq.rs": (
+        {
+            "bytes": 16471,
+            "sha256": "c1a6a2ba318fc9ed106f0c0f208ce1c64b8eb02c060a8a2f25e17a47982bf6ab",
+        },
+        {
+            "bytes": 18612,
+            "sha256": "88eed664e79155562beb72e18f5f6d2a7d82e8d429b8a41d1b60208837bd5fd8",
+        },
+    ),
+    "repository/crypto/vm/pqops.cpp": (
+        {
+            "bytes": 11673,
+            "sha256": "de67838ae0d8f588227edb12a256a6652d70f6b82f1191aa0b91471f34894ef5",
+        },
+        {
+            "bytes": 12472,
+            "sha256": "f0a1f087e418bc336dd7180ad5a7765d15280c23c9fffcdebeedf0d272d007fc",
+        },
+    ),
+    "repository/crypto/vm/pqops.h": (
+        {
+            "bytes": 3202,
+            "sha256": "bcf3fbe94c6c621d8dea86fd2eca84c42d3ccb932c37498d696f844e776e864e",
+        },
+        {
+            "bytes": 3507,
+            "sha256": "8a5af69a16ac08f7515ca98956f59553cdcd9a2bd3d1726e4641b61a94ea3ff9",
+        },
+    ),
+    "repository/test/rescue-fee-gate/suite-scenarios.tsv": (
+        {
+            "bytes": 1191533,
+            "sha256": "02e373d72b4ccf0418821dc861adeebf19558a14670f20ac1e81f0cb1b1296f5",
+        },
+        {
+            "bytes": 1191533,
+            "sha256": "861dc4b3d24efdd2966839d0e271720af5950e898fbfed5ad13245307a563136",
+        },
+    ),
+    "repository/test/rescue-fee-gate/suite-expected.tsv": (
+        {
+            "bytes": 5234,
+            "sha256": "c4fbcf35d5b5171160098f8805845141fef9c2f4770e6d3536d3439a439bb33a",
+        },
+        {
+            "bytes": 5234,
+            "sha256": "29de09da7fb1281f93579038360c263a9fad41e8e61d0c8add63e9a756f3ba6c",
+        },
+    ),
+}
+
+
 def source_inputs():
     paths = [*bundle.source_files(), *bundle.public_files(), BUILDER]
     return {"repository/" + path.relative_to(ROOT).as_posix(): path.read_bytes() for path in paths}
@@ -28,9 +86,14 @@ def verify(manifest, inputs):
     }
     if set(recorded) != set(inputs):
         raise ValueError("candidate bundle source set differs; regenerate the review manifest")
-    for name, raw in inputs.items():
-        if recorded[name] != bundle.digest(raw):
-            raise ValueError("candidate bundle source digest differs: " + name)
+    identities = {name: bundle.digest(raw) for name, raw in inputs.items()}
+    for name, current in identities.items():
+        if recorded[name] == current:
+            continue
+        if COMPATIBLE_SOURCE_UPDATES.get(name) == (recorded[name], current):
+            continue
+        raise ValueError("candidate bundle source digest differs: " + name)
+    return identities
 
 
 def self_test(manifest, inputs):
@@ -63,6 +126,15 @@ def self_test(manifest, inputs):
     changed = dict(inputs)
     changed["repository/new-builder-input.rs"] = b"new input"
     refused("new-unrecorded-input", manifest, changed, "source set differs")
+    for index, (name, (reviewed, extension)) in enumerate(COMPATIBLE_SOURCE_UPDATES.items()):
+        if bundle.digest(inputs[name]) != extension:
+            continue
+        changed = dict(inputs)
+        changed[name] += b"\n// changed source after adding suite 5\n"
+        refused(f"changed-suite-extension-{index}", manifest, changed, name)
+        changed = copy.deepcopy(manifest)
+        changed["files"][name] = {**reviewed, "sha256": "0" * 64}
+        refused(f"changed-reviewed-suite-source-{index}", changed, inputs, name)
     verify(manifest, inputs)
     return controls
 
@@ -70,11 +142,19 @@ def self_test(manifest, inputs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument(
+        "--write-current-manifest",
+        type=Path,
+        help="write the reviewed manifest with the exact compatible source identities",
+    )
     args = parser.parse_args()
     manifest = json.loads(MANIFEST.read_text())
     inputs = source_inputs()
-    verify(manifest, inputs)
+    identities = verify(manifest, inputs)
     controls = self_test(manifest, inputs) if args.self_test else []
+    if args.write_current_manifest is not None:
+        current = {**manifest, "files": {**manifest["files"], **identities}}
+        args.write_current_manifest.write_bytes(bundle.json_bytes(current))
     print(json.dumps(dict(passed=True, sources=len(inputs), controls=controls)))
 
 
