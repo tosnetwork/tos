@@ -25,18 +25,21 @@ impl Drop for WipeSeed<'_> {
 pub enum Role {
     Primary = 1,
     Rescue = 2,
+    Primary87 = 3,
 }
 
 impl Role {
     pub fn public_key_bytes(self) -> usize {
         match self {
             Self::Primary => 1312,
+            Self::Primary87 => 2592,
             Self::Rescue => 32,
         }
     }
     pub fn signature_bytes(self) -> usize {
         match self {
             Self::Primary => 2420,
+            Self::Primary87 => 4627,
             Self::Rescue => 7856,
         }
     }
@@ -49,6 +52,7 @@ pub enum Purpose {
     Pop = 2,
     Preparation = 3,
     SelfPay = 4,
+    SelfPayV2Rescue = 5,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

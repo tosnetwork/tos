@@ -6,8 +6,10 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -19,10 +21,12 @@ from pytosiq_core import (
     CurrencyCollection,
     InternalMsgInfo,
     MessageAny,
+    Transaction,
     WalletMessage,
     begin_cell,
 )
 from tosapi import tos_api
+from tosapi.toslib_api import Internal_transactionId
 from toslib.client import ToslibClient
 from toslib.toslibjson import ToslibError
 from tostester.install import Install, run_fift
@@ -80,6 +84,8 @@ def decode_governed_parameter(index, cell):
         assert value.load_uint(8) == 0xC4
         result = value.load_uint(32)
         value.load_uint(64)
+    elif index == 21:
+        return gas_credit(cell)
     elif index == 49:
         assert value.load_uint(8) == 0xA2
         result = value.load_uint(8)
@@ -88,6 +94,33 @@ def decode_governed_parameter(index, cell):
         result = (value.load_uint(64), value.load_uint(8), value.load_uint(1))
     assert value.remaining_bits == value.remaining_refs == 0
     return result
+
+
+def gas_credit_offset(cell):
+    prices = cell.begin_parse()
+    tag = prices.load_uint(8)
+    prefix = 0
+    if tag == 0xD1:
+        prices.skip_bits(128)
+        tag = prices.load_uint(8)
+        prefix = 136
+    fields = {0xDD: 6, 0xDE: 7}.get(tag)
+    if fields is None or prices.remaining_bits != fields * 64 or prices.remaining_refs:
+        raise ValueError("invalid CP21 GasLimitsPrices cell")
+    return prefix + 8 + (192 if tag == 0xDE else 128)
+
+
+def gas_credit(cell):
+    prices = cell.begin_parse()
+    prices.skip_bits(gas_credit_offset(cell))
+    return prices.load_uint(64)
+
+
+def with_gas_credit(cell, credit):
+    prices = cell.begin_parse()
+    prefix = prices.load_bits(gas_credit_offset(cell))
+    prices.skip_bits(64)
+    return begin_cell().store_bits(prefix).store_uint(credit, 64).store_slice(prices).end_cell()
 
 
 def activated_version(current, version):
@@ -120,7 +153,7 @@ def retirement(sequence, mask):
     )
 
 
-def proposal(index, value, current):
+def proposal(index, value, current, *, critical=True):
     proposal_cell = begin_cell().store_uint(0xF3, 8).store_int(index, 32).store_bit(1)
     proposal_cell.store_ref(value).store_bit(1).store_bytes(
         current.hash if current is not None else bytes(32)
@@ -132,7 +165,7 @@ def proposal(index, value, current):
         .store_uint(0, 64)
         .store_uint(180, 32)
         .store_ref(digest)
-        .store_bit(1)
+        .store_bit(critical)
         .end_cell()
     )
     return digest.hash, message
@@ -273,9 +306,15 @@ class Rehearsal:
         print(f"{label} verified at height {block.seqno}", flush=True)
         return result
 
-    async def submit_votes(self, faucet: WalletV1, index, value, label):
+    async def submit_votes(
+        self, faucet: WalletV1, index, value, label, *, critical=True, expected_current=None
+    ):
         current = await read_parameter(self.client, index)
-        digest, body = proposal(index, value, current)
+        if expected_current is not None:
+            if current is None or current.hash != expected_current.hash:
+                raise AssertionError(f"CP{index} changed since the proof")
+            current = expected_current
+        digest, body = proposal(index, value, current, critical=critical)
         await faucet.send(transfer(faucet, CONFIG, body, 10 * TOS))
 
         async def registered():
@@ -300,8 +339,20 @@ class Rehearsal:
         for wallet, ballot in zip(self.wallets, ballots, strict=True):
             await wallet.send(transfer(wallet, CONFIG, ballot, TOS))
 
-    async def vote(self, faucet: WalletV1, label, index, value, expected):
-        await self.submit_votes(faucet, index, value, label)
+    async def vote(
+        self,
+        faucet: WalletV1,
+        label,
+        index,
+        value,
+        expected,
+        *,
+        critical=True,
+        expected_current=None,
+    ):
+        await self.submit_votes(
+            faucet, index, value, label, critical=critical, expected_current=expected_current
+        )
 
         async def adopted():
             cell = await read_parameter(self.client, index)
@@ -309,7 +360,130 @@ class Rehearsal:
 
         await eventually(f"{label} adoption", adopted)
         proof = await self.prove(self.client, self.lite, label, sorted({8, 34, index}))
-        assert decode_governed_parameter(index, proven_config(proof, index)) == expected
+        proven = proven_config(proof, index)
+        assert decode_governed_parameter(index, proven) == expected
+        return proven
+
+    async def wallet_governance(self, faucet, critical_params, global_id, namespace):
+        fixture_file = self.out / "wallet-fixture.json"
+        subprocess.run(
+            [
+                "cargo",
+                "test",
+                "--manifest-path",
+                ROOT / "tosctl/src/Cargo.toml",
+                "--locked",
+                "-p",
+                "contracts",
+                "--test",
+                "wallet_self_pay_v2_sandbox",
+                "export_self_pay_v2_governance_payment",
+                "--",
+                "--ignored",
+                "--exact",
+            ],
+            check=True,
+            env={
+                **os.environ,
+                "TOS_ROOT": str(ROOT),
+                "FUNC_PATH": str(self.install.build_dir / "crypto/func"),
+                "FIFT_PATH": str(self.install.build_dir / "crypto/fift"),
+                "QSP_FIXTURE_GLOBAL_ID": str(global_id),
+                "QSP_FIXTURE_NAMESPACE": namespace.hex(),
+                "QSP_FIXTURE_DEADLINE": str(int(time.time()) + 1200),
+                "QSP_FIXTURE_OUTPUT": str(fixture_file),
+            },
+        )
+        fixture = json.loads(fixture_file.read_text())
+        wallet = Address(fixture["wallet"])
+        recipient = Address(fixture["recipient"])
+        payment = bytes.fromhex(fixture["payment_boc"])
+        payment_cell = Cell.one_from_boc(payment)
+        assert wallet.wc == recipient.wc == 0 and wallet != recipient
+        await faucet.send(transfer(faucet, wallet, begin_cell().end_cell(), 5 * TOS))
+
+        async def funded():
+            state = await self.client.raw_get_account_state(wallet)
+            return True if state.balance == 5 * TOS and not state.code else None
+
+        await eventually("uninitialized basechain wallet receives 5 TOS", funded)
+        before = await current_head(self.client)
+        old_wallet, old_recipient = await asyncio.gather(
+            self.prove(self.client, self.lite, "wallet-funded", [8, 21], before, account=wallet),
+            self.prove(
+                self.client, self.lite, "recipient-before", [8, 21], before, account=recipient
+            ),
+        )
+        funded_account = old_wallet["account"]
+        funded_cell = Cell.one_from_boc(base64.b64decode(funded_account["state_boc"]))
+        funded_state = Account.deserialize(funded_cell.begin_parse())
+        assert funded_account["balance"] == str(5 * TOS)
+        assert funded_state is not None and funded_state.storage.state.type_ == "account_uninit"
+        assert old_recipient["account"]["exists"] is False
+        current_prices = proven_config(old_wallet, 21)
+        assert gas_credit(current_prices) == 20_000
+        try:
+            await self.client.raw_send_message(payment)
+        except ToslibError as error:
+            assert "inbound external message rejected by transaction" in str(error), str(error)
+            assert "exitcode=-14," in str(error), str(error)
+            (self.out / "wallet-before-admission.stderr").write_text(str(error))
+        else:
+            raise AssertionError("the node accepted the first payment under 20,000 gas")
+        rejected = await self.prove(
+            self.client, self.lite, "wallet-rejected-at-20000", [8, 21], account=wallet
+        )
+        assert proven_config(rejected, 21).hash == current_prices.hash
+        assert rejected["account"]["state_hash"] == funded_account["state_hash"]
+        assert rejected["account"]["last_trans_hash"] == funded_account["last_trans_hash"]
+
+        prices = with_gas_credit(current_prices, 32_000)
+        assert with_gas_credit(prices, 20_000).hash == current_prices.hash
+        adopted = await self.vote(
+            faucet,
+            "set-cp21-credit-32000",
+            21,
+            prices,
+            32_000,
+            critical=21 in critical_params,
+            expected_current=current_prices,
+        )
+        assert adopted.hash == prices.hash
+        await self.client.raw_send_message(payment)
+
+        async def paid():
+            state = await self.client.raw_get_account_state(recipient)
+            return True if state.balance == TOS else None
+
+        await eventually("recipient receives 1 TOS from the first payment", paid)
+        after = await current_head(self.client)
+        new_wallet, new_recipient = await asyncio.gather(
+            self.prove(
+                self.client, self.lite, "wallet-paid-at-32000", [8, 21], after, account=wallet
+            ),
+            self.prove(self.client, self.lite, "recipient-paid", [8, 21], after, account=recipient),
+        )
+        account = new_wallet["account"]
+        assert account["active"] is True and account["code_hash"] == fixture["code_hash"]
+        assert new_recipient["account"]["balance"] == str(TOS)
+        assert proven_config(new_wallet, 21).hash == prices.hash
+        cursor = Internal_transactionId(
+            account["last_trans_lt"], bytes.fromhex(account["last_trans_hash"])
+        )
+        history = await self.client.raw_get_transactions(wallet, cursor)
+        raw = next(tx for tx in history.transactions if tx.transaction_id == cursor)
+        transaction = Cell.one_from_boc(raw.data)
+        assert transaction.hash == cursor.hash
+        committed_input = transaction.begin_parse().load_ref().begin_parse().load_maybe_ref()
+        assert committed_input is not None and committed_input.hash == payment_cell.hash
+        parsed = Transaction.deserialize(transaction.begin_parse())
+        assert not parsed.description.aborted and len(parsed.out_msgs) == 1
+        outgoing = parsed.out_msgs[0].info
+        assert outgoing.dest == recipient and outgoing.value.tomis == TOS
+        (self.out / "wallet-first-payment-transaction.json").write_text(
+            json.dumps({"hash": cursor.hash.hex(), "boc": raw.data.hex()})
+        )
+        print("V17_WALLET_CP21_GOVERNANCE_OK", flush=True)
 
     async def upgrade_governance(self, faucet, initial_block):
         genesis_install = self.genesis_install
@@ -560,7 +734,7 @@ class Rehearsal:
         await self.prove(repaired, lite, "legacy-repaired-head", [8, 34, 49], head)
         print("V17_PARTIAL_UPGRADE_FORWARD_REPAIR_OK", flush=True)
 
-    async def run(self, base_port):
+    async def run(self, base_port, *, wallet_governance=False):
         blueprints = [WalletV1Blueprint(-1) for _ in range(4)]
         options = StartOptions(threads=1, verbosity=3)
         async with Network(
@@ -577,6 +751,7 @@ class Rehearsal:
                 b"isolated mixed v17 election rehearsal"
             ).digest()
             config.enable_config_voting = True
+            config.deployment_fee_schedule = wallet_governance
             config.validator_economics_profile = True
             config.validator_election_stage_a_profile = True
             config.validator_election_stage_a_start_before = 220
@@ -669,6 +844,11 @@ class Rehearsal:
             if self.genesis_install is not None:
                 await self.upgrade_governance(faucet, initial_block)
             await self.vote(faucet, "activate-v17", 8, activated_version(current_version, 17), 17)
+            if wallet_governance:
+                await self.wallet_governance(
+                    faucet, critical, config.global_id, config.auth_network_tag
+                )
+                return
             await self.vote(faucet, "admit-both", 49, admission(3), 3)
             for seat in range(4):
                 committee = await self.rotate(net, seat, committee)
@@ -722,6 +902,7 @@ def main():
     parser.add_argument("--stake-order-tool", type=Path, required=True)
     parser.add_argument("--legacy-build", type=Path)
     parser.add_argument("--legacy-genesis", type=Path, nargs=2, metavar=("BUILD", "SOURCE"))
+    parser.add_argument("--wallet-governance", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--base-port", type=int, default=29840)
     args = parser.parse_args()
@@ -735,7 +916,7 @@ def main():
             out,
             args.legacy_build,
             genesis_install,
-        ).run(args.base_port)
+        ).run(args.base_port, wallet_governance=args.wallet_governance)
     )
 
 

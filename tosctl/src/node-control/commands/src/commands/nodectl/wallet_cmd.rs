@@ -2173,12 +2173,11 @@ mod wallet_version_choice_tests {
         ];
         assert!(Cli::try_parse_from(args).unwrap().wallet.quantum.is_quantum());
         assert!(Cli::try_parse_from(args.into_iter().chain(["--algorithm", "mldsa44"])).is_ok());
-        for value in ["mldsa87", "unknown"] {
-            let error = Cli::try_parse_from(args.into_iter().chain(["--algorithm", value]))
-                .err()
-                .expect("unsupported algorithm was parsed");
-            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
-        }
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--algorithm", "mldsa87"])).is_ok());
+        let error = Cli::try_parse_from(args.into_iter().chain(["--algorithm", "unknown"]))
+            .err()
+            .expect("unsupported algorithm was parsed");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
         assert!(Cli::try_parse_from(args.into_iter().chain(["--version", "v5r1"])).is_err());
     }
 

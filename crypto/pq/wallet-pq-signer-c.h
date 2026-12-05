@@ -8,8 +8,14 @@ extern "C" {
 #endif
 
 typedef struct tos_wallet_pq_signer tos_wallet_pq_signer;
-enum { TOS_WALLET_PQ_PRIMARY = 1, TOS_WALLET_PQ_RESCUE = 2 };
-enum { TOS_WALLET_PQ_AUTH = 1, TOS_WALLET_PQ_POP = 2, TOS_WALLET_PQ_PREPARATION = 3, TOS_WALLET_PQ_SELF_PAY = 4 };
+enum { TOS_WALLET_PQ_PRIMARY = 1, TOS_WALLET_PQ_RESCUE = 2, TOS_WALLET_PQ_PRIMARY87 = 3 };
+enum {
+  TOS_WALLET_PQ_AUTH = 1,
+  TOS_WALLET_PQ_POP = 2,
+  TOS_WALLET_PQ_PREPARATION = 3,
+  TOS_WALLET_PQ_SELF_PAY = 4,
+  TOS_WALLET_PQ_SELF_PAY_V2_RESCUE = 5
+};
 
 /* Owned, non-copyable handle. NULL means failure. No exception crosses this ABI.
  * Import consumes no ownership: caller must wipe its seed (32 primary / 48 rescue).
@@ -19,7 +25,7 @@ tos_wallet_pq_signer* tos_wallet_pq_import(int role, const uint8_t* seed, size_t
 void tos_wallet_pq_destroy(tos_wallet_pq_signer* signer);
 
 /* Return 1 on success, 0 on failure. Output buffers are untouched on failure.
- * Exact sizes only: public key 1312 primary / 32 rescue; signature 2420 / 7856.
+ * Public key / signature sizes: ML-DSA-44 1312 / 2420, ML-DSA-87 2592 / 4627, SLH-DSA 32 / 7856.
  * All non-NULL pointers must designate valid memory of the stated size, and a
  * live handle must not be destroyed concurrently with any operation. */
 int tos_wallet_pq_public_key(const tos_wallet_pq_signer* signer, uint8_t* output, size_t output_size);

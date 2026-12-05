@@ -1363,7 +1363,7 @@ mod fee_state_tests {
             .with_tag(wallet_pq_signer::vault::ROLE_TAG, wallet_pq_signer::vault::role_tag(role));
         let secret = Secret::from_protected_data(
             ProtectedMemory::from_slice(match role {
-                wallet_pq_signer::Role::Primary => &[0x11; 32],
+                wallet_pq_signer::Role::Primary | wallet_pq_signer::Role::Primary87 => &[0x11; 32],
                 wallet_pq_signer::Role::Rescue => &[0x22; 48],
             })
             .await

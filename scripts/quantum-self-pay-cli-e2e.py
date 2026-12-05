@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove two real tosctl payments on a disposable v16 ML-DSA-44 chain."""
+"""Prove two real tosctl payments on a disposable Quantum self-pay chain."""
 
 import argparse
 import asyncio
@@ -13,14 +13,13 @@ from pathlib import Path
 
 from contract.pq_auth import transfer_message
 from pytosiq_core import Account, Address, Cell, MessageAny, Transaction, WalletMessage
+from pytosiq_core.tlb.config import ConfigParam21
 from tosapi.toslib_api import Internal_transactionId
 from tostester.install import Install
 from tostester.network import Network, StartOptions
 from tostester.pq_initial_validator import make_deterministic_pq_initial_validator
 
 ROOT = Path(__file__).resolve().parents[1]
-GLOBAL_ID = -5274144
-NAMESPACE = bytes.fromhex("44" * 32)
 TOS = 10**9
 
 
@@ -112,7 +111,12 @@ def check_committed_payment(transaction, receipt_hash, message_hash, recipient):
     assert outgoing.dest == recipient and outgoing.value.tomis == TOS
 
 
-async def exercise(build, tosctl, out, private):
+async def exercise(build, tosctl, out, private, algorithm, rescue_at_default_credit):
+    use_87 = algorithm == "mldsa87"
+    version = 17 if use_87 else 16
+    credit = 32_000 if use_87 and not rescue_at_default_credit else 20_000
+    global_id = -5274187 if use_87 else -5274144
+    namespace = bytes.fromhex(("87" if use_87 else "44") * 32)
     rpc = "127.0.0.1:38547"
     config = private / "tosctl.json"
     await successful(tosctl, "config", "generate", "-o", config)
@@ -137,11 +141,11 @@ async def exercise(build, tosctl, out, private):
         "--type",
         "quantum",
         "--algorithm",
-        "mldsa44",
+        algorithm,
         "--quantum-global-id",
-        str(GLOBAL_ID),
+        str(global_id),
         "--quantum-namespace",
-        NAMESPACE.hex(),
+        namespace.hex(),
         "--quantum-identity",
         identity,
         "--mnemonic-backup-file",
@@ -158,10 +162,11 @@ async def exercise(build, tosctl, out, private):
     anchor, lite = out / "anchor.json", out / "lite.json"
     proof_config, pin_file = out / "proof-config.json", out / "network-pin.json"
     async with Network(Install(build, ROOT), out / "network", base_port=39240) as network:
-        network.config.global_version = 16
-        network.config.global_id = GLOBAL_ID
-        network.config.auth_network_tag = NAMESPACE
+        network.config.global_version = version
+        network.config.global_id = global_id
+        network.config.auth_network_tag = namespace
         network.config.deployment_fee_schedule = True
+        network.config.quantum_v17_cli_credit = credit == 32_000
         dht = network.create_dht_node()
         node = network.create_full_node()
         make_deterministic_pq_initial_validator(node, 0)
@@ -178,7 +183,7 @@ async def exercise(build, tosctl, out, private):
         genesis = json.loads(anchor.read_text())
         pin = {
             "network_id": "tos:isolated-self-pay-cli",
-            "global_id": GLOBAL_ID,
+            "global_id": global_id,
             "zero_state_root_hash": f"sha256:{genesis['root_hash']}",
             "zero_state_file_hash": f"sha256:{genesis['file_hash']}",
             "workchain_id": 0,
@@ -196,6 +201,12 @@ async def exercise(build, tosctl, out, private):
             },
         )
         client = await node.toslib_client()
+        live_gas = ConfigParam21.deserialize((await client.get_config_param(21)).begin_parse())
+        assert live_gas.other.gas_credit == credit
+        write_json(
+            out / "payment-profile.json",
+            {"algorithm": algorithm, "version": version, "gas_credit": credit},
+        )
         faucet = network.zerostate.main_wallet(client)
         await faucet.send(
             WalletMessage(send_mode=3, message=transfer_message(faucet.address, wallet, 5 * TOS))
@@ -219,14 +230,23 @@ async def exercise(build, tosctl, out, private):
             str(5 * TOS - 1),
             "--output",
             low_balance_boc,
+            *(("--rescue",) if rescue_at_default_credit else ()),
             "-c",
             config,
             env=create_env,
         )
-        assert low_balance.returncode != 0 and "for payment and fees" in low_balance.stderr
+        assert low_balance.returncode != 0 and "for payment and fees" in low_balance.stderr, (
+            low_balance.returncode,
+            low_balance.stderr,
+        )
         assert not low_balance_boc.exists()
         code_hash = None
-        for number, env in enumerate((create_env, restored_env), start=1):
+        payments = (
+            (create_env, restored_env, restored_env)
+            if use_87 and not rescue_at_default_credit
+            else (create_env, restored_env)
+        )
+        for number, env in enumerate(payments, start=1):
             if number == 2:
                 await successful(
                     tosctl,
@@ -257,6 +277,7 @@ async def exercise(build, tosctl, out, private):
                 str(TOS),
                 "--output",
                 payment,
+                *(("--rescue",) if rescue_at_default_credit or number == 3 else ()),
                 "--broadcast",
                 "--network-pin",
                 pin_file,
@@ -301,11 +322,28 @@ def main():
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--tosctl", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--algorithm", choices=("mldsa44", "mldsa87"), default="mldsa44")
+    parser.add_argument(
+        "--rescue-at-default-credit",
+        action="store_true",
+        help="Pay with the v2 rescue key at CP21 credit 20,000",
+    )
     args = parser.parse_args()
+    if args.rescue_at_default_credit and args.algorithm != "mldsa87":
+        parser.error("--rescue-at-default-credit requires --algorithm mldsa87")
     out = args.out.resolve()
     out.mkdir()
     with tempfile.TemporaryDirectory(prefix="tos-self-pay-cli-") as private:
-        asyncio.run(exercise(args.build_dir.resolve(), args.tosctl.resolve(), out, Path(private)))
+        asyncio.run(
+            exercise(
+                args.build_dir.resolve(),
+                args.tosctl.resolve(),
+                out,
+                Path(private),
+                args.algorithm,
+                args.rescue_at_default_credit,
+            )
+        )
 
 
 if __name__ == "__main__":

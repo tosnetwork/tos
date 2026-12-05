@@ -774,8 +774,10 @@ def main():
 
     # Sensitivity: removing signature authorization admits an actual forgery;
     # removing the explicit commit loses nonce state after a signed bad action.
-    source_path = ROOT / "crypto/smartcont/wallet-quantum-self-pay.fc"
-    source = source_path.read_text()
+    smartcont = ROOT / "crypto/smartcont"
+    profile = (smartcont / "wallet-quantum-self-pay.fc").read_text()
+    receiver_name = "wallet-quantum-self-pay-receiver.fc"
+    source = (smartcont / receiver_name).read_text()
     mutations = {}
     for label, old, new in [
         (
@@ -786,14 +788,17 @@ def main():
         ("commit", "  commit();", "  ;; TEST MUTATION: replay fallback removed"),
     ]:
         assert source.count(old) == 1
-        mutant = source.replace(old, new)
-        for include in ("wallet-quantum-self-pay-common.fc", "wallet-v5-action-list.fc"):
-            mutant = mutant.replace(
-                f'"{include}"',
-                f'"{os.path.relpath(ROOT / "crypto/smartcont" / include, h.output)}"',
+        action_list = os.path.relpath(smartcont / "wallet-v5-action-list.fc", h.output)
+        mutant = source.replace(old, new).replace('"wallet-v5-action-list.fc"', f'"{action_list}"')
+        receiver = h.output / f"mutation-{label}-receiver.fc"
+        receiver.write_text(mutant)
+        common = os.path.relpath(smartcont / "wallet-quantum-self-pay-common.fc", h.output)
+        path = h.output / f"mutation-{label}.fc"
+        path.write_text(
+            profile.replace(f'"{receiver_name}"', f'"{receiver.name}"').replace(
+                '"wallet-quantum-self-pay-common.fc"', f'"{common}"'
             )
-        path = h.output / ("mutation-" + label + ".fc")
-        path.write_text(mutant)
+        )
         code = native.compile_contract(str(path), path.with_suffix(".boc"))
         account = native.active_account(h.address, code, h.data)
         msg = (

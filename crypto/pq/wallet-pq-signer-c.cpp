@@ -3,6 +3,8 @@
 #include <optional>
 #include <utility>
 
+#include "mldsa44.h"
+#include "mldsa87.h"
 #include "wallet-pq-signer-c.h"
 #include "wallet-pq-signer.h"
 
@@ -20,6 +22,8 @@ std::optional<WalletPQRole> role(int value) {
     return WalletPQRole::primary;
   if (value == TOS_WALLET_PQ_RESCUE)
     return WalletPQRole::rescue;
+  if (value == TOS_WALLET_PQ_PRIMARY87)
+    return WalletPQRole::primary87;
   return std::nullopt;
 }
 std::optional<WalletPQPurpose> purpose(int value) {
@@ -31,6 +35,8 @@ std::optional<WalletPQPurpose> purpose(int value) {
     return WalletPQPurpose::preparation;
   if (value == TOS_WALLET_PQ_SELF_PAY)
     return WalletPQPurpose::self_pay;
+  if (value == TOS_WALLET_PQ_SELF_PAY_V2_RESCUE)
+    return WalletPQPurpose::self_pay_v2_rescue;
   return std::nullopt;
 }
 std::string_view view(const uint8_t* data, size_t size) {
@@ -79,7 +85,9 @@ extern "C" int tos_wallet_pq_sign(const tos_wallet_pq_signer* signer, int expect
       return 0;
     if (signer->signer.role() != *selected || signer->signer.public_key() != view(expected_key, key_size))
       return 0;
-    const size_t required_size = *selected == WalletPQRole::primary ? 2420 : 7856;
+    const size_t required_size = *selected == WalletPQRole::primary87 ? tos::pq::mldsa87_signature_bytes
+                                 : *selected == WalletPQRole::primary ? tos::pq::mldsa44_signature_bytes
+                                                                      : 7856;
     if (signature_size != required_size || digest_size != 32)
       return 0;
     const auto result = signer->signer.sign(*operation, view(digest, digest_size));

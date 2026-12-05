@@ -20,6 +20,36 @@ SPEC.loader.exec_module(bundle)
 # Pin the updated sources separately to preserve the reviewed bundle's identities.
 # These pairs are exact identities, not a rule that accepts later edits.
 COMPATIBLE_SOURCE_UPDATES = {
+    "repository/crypto/pq/wallet-pq-signer-c.h": (
+        {
+            "bytes": 1921,
+            "sha256": "d17bb7b0fede868aca2872674b454d217ae6eb84352a1421a3d4507a13a6ce6f",
+        },
+        {
+            "bytes": 2015,
+            "sha256": "f5de4e4e08b59720a12b0526e25580a14d6cef842007842aed58331bea46605d",
+        },
+    ),
+    "repository/tosctl/src/node-control/contracts/src/wallet_quantum_manifest.rs": (
+        {
+            "bytes": 29743,
+            "sha256": "058c170afeda46b05ce93b5f16bac201c70c4e4bef0c9ba01af00f25874681ee",
+        },
+        {
+            "bytes": 29931,
+            "sha256": "fdc2baad0a0495acac0c80ad7592f408207235c3ea1bd3c5dc7c88ad0249519c",
+        },
+    ),
+    "repository/tosctl/src/wallet-pq-signer/src/kdf.rs": (
+        {
+            "bytes": 9772,
+            "sha256": "7fafeb1316d17ef27d2d7bf368e2a3451dced935c9210f5f1554423bf46c999f",
+        },
+        {
+            "bytes": 9973,
+            "sha256": "73814be070c50ddeb099512fb67fbe52a1496d396285ad27b3d9db978586bf6f",
+        },
+    ),
     "repository/tosctl/src/vm/src/executor/pq.rs": (
         {
             "bytes": 16471,
