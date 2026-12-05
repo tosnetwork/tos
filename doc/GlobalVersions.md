@@ -637,7 +637,7 @@ and raising it activates nothing. The safe sequence:
 
 ### Version 17 activation build
 
-Pin one release and its per-platform binary digests for the entire committee.
+Pin one TOS release and its per-platform binary digests for the entire committee.
 That release must contain both the ML-DSA-87 transition and the v17 suite 3
 tariff in this document. Record each validator's installed build in the
 activation roster before submitting the CP8 vote. An earlier build can
@@ -645,10 +645,9 @@ advertise support for version 17 and still charge 4,500 for suite 3. Mixing
 that build with the 2,500 build after CP8 activation can diverge on transaction
 fees and state hashes.
 
-For nodes that execute the standalone RTOS VM, record same-release parity
-evidence for the 4,500 charge at v16 and 2,500 at v17, the shared attempt
-limit across child VMs, and transaction effects. Keep CP8 at v16 until the
-roster and the required parity evidence are complete.
+Keep CP8 at v16 until every validator in the TOS activation roster has
+acknowledged the pinned TOS build. Standalone RTOS compatibility is tracked
+separately from this rollout.
 
 For the 15 -> 16 transition specifically, `tools/pq/activation.py` validates a proposal against
 this sequence -- evidence bound to one release, explicit owner approvals, and a roster in which
