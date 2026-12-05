@@ -204,6 +204,27 @@ async def exercise(build, tosctl, out, private):
         before = await account_at(verifier, anchor, lite, out, "funded", wallet, funded)
         assert before["balance"] == str(5 * TOS) and account_state(before).type_ == "account_uninit"
 
+        low_balance_boc = out / "insufficient-fees.boc"
+        low_balance = await run(
+            tosctl,
+            "wallet",
+            "self-pay-send",
+            "--quantum-identity",
+            identity,
+            "--proof-config",
+            proof_config,
+            "--recipient",
+            "0:" + "d6" * 32,
+            "--amount-nanotos",
+            str(5 * TOS - 1),
+            "--output",
+            low_balance_boc,
+            "-c",
+            config,
+            env=create_env,
+        )
+        assert low_balance.returncode != 0 and "for payment and fees" in low_balance.stderr
+        assert not low_balance_boc.exists()
         code_hash = None
         for number, env in enumerate((create_env, restored_env), start=1):
             if number == 2:

@@ -82,7 +82,9 @@ impl SecretVaultBuilder {
         let url_from_env = Self::read_url_from_env()?;
 
         if url_from_env.is_some() && url.is_some() {
-            anyhow::bail!(VaultError::invalid_config_url("Set vault config either in a file or in the ENV variable VAULT_URL, but not both. Currently, both are set."))
+            anyhow::bail!(VaultError::invalid_config_url(
+                "Set vault config either in a file or in the ENV variable VAULT_URL, but not both. Currently, both are set."
+            ))
         }
 
         let Some(url) = url.or(url_from_env.as_deref()) else {
@@ -100,6 +102,16 @@ impl SecretVaultBuilder {
         ))?;
 
         Ok(vault)
+    }
+
+    /// File paths reserved by this exact vault configuration.
+    #[cfg(feature = "file-storage-json")]
+    pub fn file_persistence_paths(url: &str) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
+        let parsed = VaultUrl::parse(url)?;
+        if parsed.storage_name != "file" {
+            return Ok(None);
+        }
+        Ok(Some(FileJsonStorage::persistence_paths(Path::new(parsed.path))?))
     }
 
     pub async fn from_url(url: &str) -> anyhow::Result<Arc<SecretVault>> {
