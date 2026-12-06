@@ -47,8 +47,24 @@ is not also running unrelated workloads.
 | CPU instruction set | Hardware SHA-256 visible to the host or guest: x86-64 with SHA (SHA-NI), SSSE3, SSE4.1 and SSE4.2, or arm64 with AES, PMULL, SHA1 and SHA2; see [CPU instruction set](#cpu-instruction-set) | Same as testnet; a validator on the portable SHA-256 backend is not allowed |
 | Memory | 4 GB RAM | 128 GB RAM |
 | Storage | 100 GB SSD | 2 × 1.92 TB enterprise NVMe SSD; target at least 250k read IOPS and 83k write IOPS per device |
-| Network | 10 Mbps symmetric bandwidth; a public IPv4 address is strongly preferred | 1 Gbps symmetric bandwidth with a fixed public IP |
+| Network | 200 Mbps symmetric bandwidth and about 70 TB of monthly transfer in and out combined, unmetered preferred; a public IPv4 address is strongly preferred. See [Bandwidth](#bandwidth) | 1 Gbps symmetric bandwidth, unmetered, with a fixed public IP |
 | Operating system | Ubuntu 24.04, 64-bit, or macOS on Apple silicon; see [macOS validators](#macos-validators) | Ubuntu 24.04, 64-bit, or macOS on Apple silicon, on a dedicated host |
+
+### Bandwidth
+
+Consensus traffic is sustained, not occasional, and it grows with the number of
+validators taking part. A validator of the 20-validator public testnet in December
+2026, with every validator signing and no user load, received 110 to 130 Mbps and
+sent 70 to 80 Mbps on average over each 30 minutes, with one-second peaks above
+200 Mbps in and 140 Mbps out. Nearly all of it is the validator's UDP traffic on
+its two public ports. That is about 1.3 TB received and 0.9 TB sent a day.
+
+- Provision at least 200 Mbps symmetric. A link near the average falls behind
+  at every peak.
+- Check the provider's transfer quota and how it counts traffic. Many VPS plans
+  include 20 TB a month or less, or count inbound traffic too; such a quota runs
+  out within weeks and the provider then throttles or bills the link.
+- Expect more with more validators or with user traffic.
 
 The production values are aligned with the validator-engine, consensus,
 storage, and peer-to-peer operating model that TOS inherits from the network
