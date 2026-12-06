@@ -681,6 +681,7 @@ impl BackupVerifyCmd {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::nodectl::utils::test_vault::process_test_guard;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn mode_of(path: &Path) -> u32 {
@@ -741,6 +742,7 @@ mod tests {
 
     #[test]
     fn the_archive_is_owner_only_whatever_the_umask() -> anyhow::Result<()> {
+        let _guard = process_test_guard();
         let staging = private_temp_dir("tosctl_backup_")?;
         std::fs::write(staging.path().join("key"), b"validator key")?;
         let out = tempfile::tempdir()?;
@@ -837,6 +839,7 @@ mod tests {
 
     #[test]
     fn archives_with_links_special_files_or_unsafe_names_are_refused() -> anyhow::Result<()> {
+        let _guard = process_test_guard();
         let out = tempfile::tempdir()?;
         let outside = tempfile::NamedTempFile::new()?;
         // A symlink member.
@@ -865,6 +868,7 @@ mod tests {
 
     #[test]
     fn the_archive_cannot_open_up_the_private_directory() -> anyhow::Result<()> {
+        let _guard = process_test_guard();
         let src = tempfile::tempdir()?;
         std::fs::write(src.path().join("key"), b"key")?;
         std::fs::set_permissions(src.path(), std::fs::Permissions::from_mode(0o777))?;
@@ -879,7 +883,12 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "keep the backup and restore forks outside Vault fixture drops"
+    )]
     async fn a_backup_restores_into_a_fresh_config_dir() -> anyhow::Result<()> {
+        let _guard = process_test_guard();
         let config = tempfile::tempdir()?;
         std::fs::create_dir_all(config.path().join("db/keyring"))?;
         std::fs::create_dir_all(config.path().join("keys"))?;
@@ -921,6 +930,7 @@ mod tests {
 
     #[test]
     fn restore_reads_the_archive_it_screened_not_a_later_swap() -> anyhow::Result<()> {
+        let _guard = process_test_guard();
         // A good archive, copied privately before screening.
         let good = tempfile::tempdir()?;
         std::fs::write(good.path().join("key"), b"good key")?;

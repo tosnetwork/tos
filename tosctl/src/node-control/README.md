@@ -1355,7 +1355,13 @@ Configuration is specified in JSON format.
   },
   "tick_interval": 40,
   // optional, default true
-  "indexer_enabled": true
+  "indexer_enabled": true,
+  // optional, defaults shown
+  "indexer_scan": {
+    "read_ahead_heights": 16,
+    "read_concurrency": 8,
+    "max_requests_per_second": 40
+  }
 }
 ```
 
@@ -1476,6 +1482,16 @@ Whether `tosctl service` runs the chain-wide explorer indexer (default: `true`).
 - `false` — for hosts that only need elections and voting, such as validator hosts. The indexer task is not started and `tosctl-indexer.db` is neither created nor opened. Elections, voting and the control API run as before. Every HTTP route that reads the index (`/explorer/*`, `/disputes`, `/services`, `/registry` and their per-address forms) answers `503` with error kind `indexer_disabled`; `/tasks` lists only the locally configured tasks.
 
 The key is read when the service starts; restart the service after changing it. `tosctl explorer` refuses to start with `indexer_enabled: false`, since the index is all it serves.
+
+#### `indexer_scan` (optional)
+
+How the indexer reads the chain. Masterchain heights are still applied strictly in order, one durable step at a time, with the same checks; these keys only decide how far ahead, how many at once and how fast the indexer may read what those steps need.
+
+- `read_ahead_heights` — masterchain heights read ahead of the one being applied (default: `16`, at most `128`; `0` turns read-ahead off). For each height the indexer reads ahead its identity, its transaction pages, and the transaction pages and parents of the shard blocks it references. A step never waits for read-ahead: what is not ready yet, it reads itself. Two reads per height are always made live: the height's shard list (the node's answer does not name the masterchain block it came from) and the pre-publish identity re-check. Everything read ahead is dropped if a height is replaced before it is published.
+- `read_concurrency` — read-ahead reads in flight at once (default: `8`, `1`–`64`).
+- `max_requests_per_second` — ceiling on all of the indexer's node requests, read-ahead included (default: `40`, `1`–`10000`). The default stays under a node's default per-source JSON-RPC budget of 600 requests per 10 s, with room for another local consumer. Raise it only together with that node's budget for the indexer's address (for example with the node option `--json-rpc-source-budget`); otherwise the node refuses the excess and the indexer repeats the interrupted pass. The ceiling counts the indexer's calls; a call that a multi-endpoint client retries on another endpoint is not counted again, so give the indexer one endpoint per node.
+
+When a pass makes progress and the index is still behind the chain, the next pass starts immediately rather than after `tick_interval`; any other pass, including one that failed or took longer than `tick_interval`, is followed by a full `tick_interval`. Shutdown stops a pass in progress at its next node read; the next start resumes from what was written. Unknown keys in this section are refused when the configuration is loaded. Read once at service start.
 
 ### Default Config Example
 

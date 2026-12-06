@@ -360,8 +360,17 @@ pub(crate) mod test_vault {
         _dir: tempfile::TempDir,
     }
 
+    /// Forked test children briefly inherit other tests' open Vault locks,
+    /// even with close-on-exec. Keep process spawning apart from fixture drops.
+    pub(crate) fn process_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// A vault holding one Ed25519 key per `(name, extractable)` pair.
+    #[allow(clippy::await_holding_lock, reason = "keep forks outside the fixture's open and drop")]
     pub(crate) async fn with_ed25519_keys(keys: &[(&str, bool)]) -> TestVault {
+        let _guard = process_test_guard();
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -378,6 +387,7 @@ pub(crate) mod test_vault {
             vault.generate_secret(&spec, &SecretId::new(*name)).await.expect("generate key");
         }
         vault.flush().await.expect("flush test vault");
+        drop(vault);
         test_vault
     }
 
@@ -491,6 +501,7 @@ mod tests {
             tick_interval: 40,
             indexer_retention_blocks: 0,
             indexer_enabled: true,
+            indexer_scan: Default::default(),
             log: None,
             bookmarks: HashMap::new(),
             alerts: Default::default(),

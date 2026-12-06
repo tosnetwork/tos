@@ -827,6 +827,87 @@ pub fn default_indexer_retention_blocks() -> u32 {
 pub fn default_indexer_enabled() -> bool {
     true
 }
+
+/// Masterchain heights the indexer reads ahead of the one it is applying.
+pub const DEFAULT_INDEXER_READ_AHEAD_HEIGHTS: u32 = 16;
+/// Upper bound on `read_ahead_heights`: every height held ahead keeps its
+/// blocks' transaction rows in memory until it is applied.
+pub const MAX_INDEXER_READ_AHEAD_HEIGHTS: u32 = 128;
+/// Node reads the read-ahead keeps in flight at once.
+pub const DEFAULT_INDEXER_READ_CONCURRENCY: u32 = 8;
+pub const MAX_INDEXER_READ_CONCURRENCY: u32 = 64;
+/// Requests per second the indexer sends its node, read-ahead included.
+/// The default stays under a node's default per-source JSON-RPC budget
+/// (600 per 10 s) with room left for another local consumer, so the indexer
+/// paces itself instead of being refused and repeating its work.
+pub const DEFAULT_INDEXER_MAX_REQUESTS_PER_SECOND: u32 = 40;
+pub const MAX_INDEXER_MAX_REQUESTS_PER_SECOND: u32 = 10_000;
+
+/// How the explorer indexer reads the chain.
+///
+/// Blocks are still applied strictly in order, one durable step at a time;
+/// these settings only decide how far ahead, how many at once, and how fast
+/// the indexer may fetch what those steps will need. Raise
+/// `max_requests_per_second` only together with the node's per-source
+/// budget for this indexer's address.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IndexerScanConfig {
+    /// Masterchain heights fetched ahead of the one being applied. 0 turns
+    /// read-ahead off, so every read happens when its step needs it.
+    #[serde(default = "default_indexer_read_ahead_heights")]
+    pub read_ahead_heights: u32,
+    /// Node reads the read-ahead keeps in flight at once.
+    #[serde(default = "default_indexer_read_concurrency")]
+    pub read_concurrency: u32,
+    /// Ceiling on all of the indexer's node requests per second.
+    #[serde(default = "default_indexer_max_requests_per_second")]
+    pub max_requests_per_second: u32,
+}
+
+pub fn default_indexer_read_ahead_heights() -> u32 {
+    DEFAULT_INDEXER_READ_AHEAD_HEIGHTS
+}
+
+pub fn default_indexer_read_concurrency() -> u32 {
+    DEFAULT_INDEXER_READ_CONCURRENCY
+}
+
+pub fn default_indexer_max_requests_per_second() -> u32 {
+    DEFAULT_INDEXER_MAX_REQUESTS_PER_SECOND
+}
+
+impl Default for IndexerScanConfig {
+    fn default() -> Self {
+        Self {
+            read_ahead_heights: DEFAULT_INDEXER_READ_AHEAD_HEIGHTS,
+            read_concurrency: DEFAULT_INDEXER_READ_CONCURRENCY,
+            max_requests_per_second: DEFAULT_INDEXER_MAX_REQUESTS_PER_SECOND,
+        }
+    }
+}
+
+impl IndexerScanConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.read_ahead_heights <= MAX_INDEXER_READ_AHEAD_HEIGHTS,
+            "indexer_scan.read_ahead_heights must be at most {MAX_INDEXER_READ_AHEAD_HEIGHTS}, got {}",
+            self.read_ahead_heights
+        );
+        anyhow::ensure!(
+            (1..=MAX_INDEXER_READ_CONCURRENCY).contains(&self.read_concurrency),
+            "indexer_scan.read_concurrency must be between 1 and {MAX_INDEXER_READ_CONCURRENCY}, got {}",
+            self.read_concurrency
+        );
+        anyhow::ensure!(
+            (1..=MAX_INDEXER_MAX_REQUESTS_PER_SECOND).contains(&self.max_requests_per_second),
+            "indexer_scan.max_requests_per_second must be between 1 and \
+             {MAX_INDEXER_MAX_REQUESTS_PER_SECOND}, got {}",
+            self.max_requests_per_second
+        );
+        Ok(())
+    }
+}
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct ElectionsConfig {
     #[serde(default)]
@@ -1201,6 +1282,9 @@ pub struct AppConfig {
     /// the `explorer` profile refuses to start with it off.
     #[serde(default = "default_indexer_enabled")]
     pub indexer_enabled: bool,
+    /// How the explorer indexer reads the chain. See [`IndexerScanConfig`].
+    #[serde(default)]
+    pub indexer_scan: IndexerScanConfig,
     pub log: Option<LogConfig>,
     #[serde(default)]
     pub bookmarks: HashMap<String, String>,
@@ -1274,6 +1358,7 @@ impl AppConfig {
         self.elections.as_ref().map(|e| e.validate()).transpose()?;
         self.http.auth.as_ref().map(|a| a.validate()).transpose()?;
         self.proof_verifier.as_ref().map(|v| v.validate()).transpose()?;
+        self.indexer_scan.validate()?;
         Ok(())
     }
 }
@@ -1293,6 +1378,31 @@ mod tests {
             timeout_seconds: 300,
             min_interval_ms: 200,
         }
+    }
+
+    #[test]
+    fn indexer_scan_defaults_apply_when_absent_and_bounds_are_enforced() {
+        let defaults: IndexerScanConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults, IndexerScanConfig::default());
+        assert_eq!(defaults.read_ahead_heights, DEFAULT_INDEXER_READ_AHEAD_HEIGHTS);
+        assert_eq!(defaults.read_concurrency, DEFAULT_INDEXER_READ_CONCURRENCY);
+        assert_eq!(defaults.max_requests_per_second, DEFAULT_INDEXER_MAX_REQUESTS_PER_SECOND);
+        assert!(defaults.validate().is_ok());
+
+        let config = |read_ahead_heights, read_concurrency, max_requests_per_second| {
+            IndexerScanConfig { read_ahead_heights, read_concurrency, max_requests_per_second }
+        };
+        assert!(config(0, 1, 1).validate().is_ok(), "read-ahead may be off");
+        assert!(config(MAX_INDEXER_READ_AHEAD_HEIGHTS, 64, 10_000).validate().is_ok());
+        assert!(config(MAX_INDEXER_READ_AHEAD_HEIGHTS + 1, 8, 40).validate().is_err());
+        assert!(config(16, 0, 40).validate().is_err());
+        assert!(config(16, MAX_INDEXER_READ_CONCURRENCY + 1, 40).validate().is_err());
+        assert!(config(16, 8, 0).validate().is_err(), "zero must not mean unpaced");
+        assert!(config(16, 8, MAX_INDEXER_MAX_REQUESTS_PER_SECOND + 1).validate().is_err());
+
+        let typo: Result<IndexerScanConfig, _> =
+            serde_json::from_str(r#"{"read_ahead_height": 4}"#);
+        assert!(typo.is_err(), "an unknown key is refused, not silently ignored");
     }
 
     #[test]

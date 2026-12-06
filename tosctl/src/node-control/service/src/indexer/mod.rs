@@ -7,6 +7,8 @@
  * This software is provided "AS IS", WITHOUT WARRANTY OF ANY KIND.
  */
 pub mod indexer_task;
+mod paced_provider;
+mod read_ahead;
 pub mod store;
 
 pub use store::{
