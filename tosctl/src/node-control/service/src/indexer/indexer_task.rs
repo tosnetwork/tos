@@ -318,6 +318,9 @@ struct ScanLimits {
     read_ahead_heights: u32,
     /// Read-ahead reads in flight at once.
     read_concurrency: u32,
+    /// Let test fixtures choose exactly when speculative results become ready.
+    #[cfg(test)]
+    settle_read_ahead: bool,
 }
 
 /// Bounds of one drain of the address refresh queue.
@@ -349,6 +352,8 @@ impl ScanLimits {
             refresh: RefreshBudget::production(),
             read_ahead_heights: DEFAULT_INDEXER_READ_AHEAD_HEIGHTS,
             read_concurrency: DEFAULT_INDEXER_READ_CONCURRENCY,
+            #[cfg(test)]
+            settle_read_ahead: false,
         }
     }
 
@@ -523,7 +528,15 @@ async fn scan_new_blocks(
             if next > target {
                 break;
             }
-            let id = match ahead.master_id(next, target) {
+            let ready = ahead.master_id(next, target);
+            #[cfg(test)]
+            let ready = if limits.settle_read_ahead {
+                ahead.settle().await;
+                ahead.master_id(next, target)
+            } else {
+                ready
+            };
+            let id = match ready {
                 Some(id) => id,
                 None => masterchain_block_id(chain_provider, master_shard, next).await?,
             };
@@ -785,6 +798,14 @@ pub(super) async fn scan_exact_block(
     let mut after_lt: Option<u64> = None;
     let mut after_account: Option<String> = None;
     let mut pages = 0u32;
+    let check_page_size = |size: usize| -> anyhow::Result<()> {
+        anyhow::ensure!(
+            size <= TRANSACTIONS_PAGE_SIZE as usize,
+            "block {workchain}:{shard}:{seqno} returned {size} transactions in a page of at most \
+             {TRANSACTIONS_PAGE_SIZE}"
+        );
+        Ok(())
+    };
     loop {
         pages = pages.saturating_add(1);
         anyhow::ensure!(
@@ -803,23 +824,26 @@ pub(super) async fn scan_exact_block(
             )
             .await;
         let (page_id, incomplete, transactions) = match extended {
-            Ok(page) => (
-                page.id,
-                page.incomplete,
-                page.transactions
-                    .into_iter()
-                    .map(|tx| {
-                        (
-                            tx.account,
-                            tx.lt,
-                            tx.hash,
-                            (!tx.fee.is_empty()).then_some(tx.fee),
-                            (!tx.in_msg_hash.is_empty()).then_some(tx.in_msg_hash),
-                            tx.utime,
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            ),
+            Ok(page) => {
+                check_page_size(page.transactions.len())?;
+                (
+                    page.id,
+                    page.incomplete,
+                    page.transactions
+                        .into_iter()
+                        .map(|tx| {
+                            (
+                                tx.account,
+                                tx.lt,
+                                tx.hash,
+                                (!tx.fee.is_empty()).then_some(tx.fee),
+                                (!tx.in_msg_hash.is_empty()).then_some(tx.in_msg_hash),
+                                tx.utime,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
             Err(error) => {
                 tracing::debug!(
                     target: "indexer",
@@ -839,6 +863,7 @@ pub(super) async fn scan_exact_block(
                         TRANSACTIONS_PAGE_SIZE,
                     )
                     .await?;
+                check_page_size(page.transactions.len())?;
                 (
                     page.id,
                     page.incomplete,
@@ -2272,6 +2297,8 @@ mod tests {
                 contracts::chain_provider::BlockTransactionsPage,
             >,
         >,
+        extended_page:
+            std::sync::Mutex<Option<contracts::chain_provider::BlockTransactionsExtPage>>,
         /// Total `get_block_transactions_page` calls made so far.
         call_count: std::sync::Mutex<usize>,
         masterchain_info: std::sync::Mutex<Option<contracts::chain_provider::MasterchainInfo>>,
@@ -2314,6 +2341,7 @@ mod tests {
                 hang_masterchain_info: std::sync::Mutex::new(false),
                 endless_pages: std::sync::Mutex::new(std::collections::HashSet::new()),
                 by_seqno: std::sync::Mutex::new(std::collections::HashMap::new()),
+                extended_page: std::sync::Mutex::new(None),
                 call_count: std::sync::Mutex::new(0),
                 masterchain_info: std::sync::Mutex::new(None),
                 shards: std::sync::Mutex::new(None),
@@ -2596,6 +2624,22 @@ mod tests {
             }
             anyhow::bail!("no proof-derived predecessor for scripted block")
         }
+        async fn get_block_transactions_ext_page(
+            &self,
+            _workchain: i32,
+            _shard: i64,
+            _seqno: u32,
+            _after_lt: Option<u64>,
+            _after_account: Option<&str>,
+            _count: u32,
+        ) -> anyhow::Result<contracts::chain_provider::BlockTransactionsExtPage> {
+            self.extended_page
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no scripted extended page"))
+        }
+
         async fn get_block_transactions_page(
             &self,
             workchain: i32,
@@ -2680,8 +2724,12 @@ mod tests {
         )
         .await;
         let ahead = IndexerStore::open_in_memory().unwrap();
-        scan_with(&Arc::new(ScriptedBlocksProvider::linear_chain(heights)), &ahead, &reading(8, 4))
-            .await;
+        let ahead_provider = Arc::new(ScriptedBlocksProvider::linear_chain(heights));
+        let limits = ScanLimits { settle_read_ahead: true, ..reading(8, 4) };
+        scan_with(&ahead_provider, &ahead, &limits).await;
+        // The height lookup, prefetched transaction scan and live pre-publish recheck
+        // are three page reads. A foreground scan in addition would make four.
+        assert_eq!(ahead_provider.page_reads.lock().unwrap()[&(-1, i64::MIN, 1)], 3);
 
         assert_eq!(stepwise.published_mc_seqno().unwrap(), heights);
         assert_eq!(ahead.published_mc_seqno().unwrap(), heights);
@@ -2829,6 +2877,26 @@ mod tests {
         assert!(blocks <= 1, "shard reads for passed heights are dropped: {blocks}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_shard_read_releases_the_only_read_ahead_permit() {
+        let provider = Arc::new(ScriptedBlocksProvider::linear_chain(2));
+        let key = (0, i64::MIN, 1);
+        provider.hang_next_read.lock().unwrap().insert(key);
+        let mut ahead = ReadAhead::new(provider.clone(), i64::MIN, 1, 1, Vec::new());
+        ahead.master_id(1, 2);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while provider.hang_next_read.lock().unwrap().contains(&key) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("shard page read was started");
+        let next = tokio::time::timeout(Duration::from_secs(1), opened(&mut ahead, 2, 2))
+            .await
+            .expect("advancing the window releases the blocked permit");
+        assert_eq!(next.unwrap().seqno, 2);
+    }
+
     #[tokio::test]
     async fn read_ahead_never_fetches_a_zerostate_descriptor() {
         let provider = Arc::new(ScriptedBlocksProvider::new());
@@ -2862,18 +2930,20 @@ mod tests {
         let provider = Arc::new(ScriptedBlocksProvider::linear_chain(2));
         let shard = i64::MIN;
         let store = IndexerStore::open_in_memory().unwrap();
+        let limits = ScanLimits { settle_read_ahead: true, ..reading(8, 4) };
         provider.set_masterchain_info(1, shard);
-        scan_with(&provider, &store, &reading(8, 4)).await;
+        scan_with(&provider, &store, &limits).await;
         assert_eq!(store.published_mc_seqno().unwrap(), 1);
 
         // Height 2 is read ahead (its identity, then its own page), and the
         // chain replaces it just before the pre-publish re-check reads it.
         provider.set_masterchain_info(2, shard);
         provider.swap_before_read((-1, shard, 2), 3, &"f2".repeat(32));
-        scan_with(&provider, &store, &reading(8, 4)).await;
+        scan_with(&provider, &store, &limits).await;
 
         assert_eq!(store.published_mc_seqno().unwrap(), 2);
         assert_eq!(store.canonical_state().unwrap().unwrap().root_hash, "f2".repeat(32));
+        assert_eq!(provider.page_reads.lock().unwrap()[&(-1, shard, 2)], 6);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3093,6 +3163,49 @@ mod tests {
             usize::try_from(MAX_TRANSACTION_PAGES_PER_BLOCK).unwrap(),
             "reading stops at the bound"
         );
+    }
+
+    #[tokio::test]
+    async fn refuses_actual_page_lengths_above_the_requested_limit() {
+        let key = (0, i64::MIN, 1);
+        for extended in [false, true] {
+            let provider = Arc::new(ScriptedBlocksProvider::linear_chain(1));
+            let mut page = provider.by_seqno.lock().unwrap()[&key].clone();
+            let id = full_id(page.id.as_ref().unwrap()).unwrap();
+            let limit = TRANSACTIONS_PAGE_SIZE as usize;
+            let short = chain_rpc_client::v2::data_models::ShortTxId {
+                r#type: None,
+                account: String::new(),
+                lt: 0,
+                hash: String::new(),
+            };
+            let rich: chain_rpc_client::v2::data_models::BlockTransactionExt =
+                serde_json::from_str("{}").unwrap();
+            let dyn_provider: Arc<dyn ChainProvider> = provider.clone();
+            for size in [limit, limit + 1] {
+                if extended {
+                    *provider.extended_page.lock().unwrap() =
+                        Some(contracts::chain_provider::BlockTransactionsExtPage {
+                            r#type: None,
+                            id: page.id.clone(),
+                            req_count: Some(TRANSACTIONS_PAGE_SIZE),
+                            incomplete: false,
+                            transactions: vec![rich.clone(); size],
+                        });
+                } else {
+                    page.req_count = Some(TRANSACTIONS_PAGE_SIZE);
+                    page.transactions = vec![short.clone(); size];
+                    provider.by_seqno.lock().unwrap().insert(key, page.clone());
+                }
+                let result = scan_exact_block(&dyn_provider, &id, 1).await;
+                if size == limit {
+                    assert!(result.is_ok());
+                } else {
+                    let error = result.err().expect("refuse the oversized response");
+                    assert!(error.to_string().contains("returned 257 transactions"), "{error:#}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
