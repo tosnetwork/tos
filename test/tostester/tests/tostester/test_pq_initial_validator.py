@@ -90,13 +90,19 @@ def test_full_node_spare_custody_does_not_mark_genesis(monkeypatch) -> None:
         node.make_noninitial_pq_validator(bytes([0x45]) * 32, bytes([0x46]) * 32)
 
 
+@pytest.mark.parametrize("spare_in_next_set", [False, True])
 def test_network_zerostate_receives_four_pq_initial_validators_not_spare(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, spare_in_next_set: bool
 ) -> None:
     initial = [
-        SimpleNamespace(is_initial_validator=True, pq_initial_validator=index) for index in range(4)
+        SimpleNamespace(
+            is_initial_validator=True, pq_initial_validator=index, in_bootstrap_next_set=False
+        )
+        for index in range(4)
     ]
-    spare = SimpleNamespace(is_initial_validator=False, pq_initial_validator=4)
+    spare = SimpleNamespace(
+        is_initial_validator=False, pq_initial_validator=4, in_bootstrap_next_set=spare_in_next_set
+    )
     network: Any = object.__new__(network_module.Network)
     network._status = network_module._Status.INITED
     network._directory = tmp_path
@@ -107,12 +113,15 @@ def test_network_zerostate_receives_four_pq_initial_validators_not_spare(
     network._Network__zerostate = None
     seen = {}
 
-    def fake_zerostate(install, _state_dir, _config, classical, pq):
+    def fake_zerostate(install, _state_dir, _config, classical, pq, next_pq):
         assert install is network._genesis_install
         seen["classical"] = classical
         seen["pq"] = pq
+        seen["next"] = next_pq
         return object()
 
     monkeypatch.setattr(network_module, "create_zerostate", fake_zerostate)
     network._get_or_generate_zerostate()
-    assert seen == {"classical": [], "pq": [0, 1, 2, 3]}
+    # A spare is never a genesis validator; only one marked for the next set is passed on,
+    # and only as the next set.
+    assert seen == {"classical": [], "pq": [0, 1, 2, 3], "next": [4] if spare_in_next_set else []}
