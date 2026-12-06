@@ -73,6 +73,10 @@ on:
       - "crypto/vm/**"
       - "crypto/block/**"
       - "crypto/pq/**"
+      - "test/rescue-fee-gate/tools/**"
+      - "third-party/lms-reference/**"
+      - "third-party/mldsa-native/**"
+      - "third-party/slhdsa-c/**"
       - "test/regression-tests.ans"
       - "scripts/check-regression-db.sh"
       # The removed stablecoin escrow guard.
@@ -149,6 +153,10 @@ on:
       - "crypto/vm/**"
       - "crypto/block/**"
       - "crypto/pq/**"
+      - "test/rescue-fee-gate/tools/**"
+      - "third-party/lms-reference/**"
+      - "third-party/mldsa-native/**"
+      - "third-party/slhdsa-c/**"
       - "test/regression-tests.ans"
       - "scripts/check-regression-db.sh"
       # The removed stablecoin escrow guard.
@@ -459,6 +467,19 @@ jobs:
         # hash assertions and nothing else.
         run: cargo test --manifest-path tosctl/src/Cargo.toml -p contracts --locked --no-fail-fast
 
+      - name: Verify v17 self-pay admission, recovery and paid execution
+        env:
+          TOS_ROOT: ${{ github.workspace }}
+          FUNC_PATH: ${{ github.workspace }}/build/crypto/func
+          FIFT_PATH: ${{ github.workspace }}/build/crypto/fift
+        run: |
+          sh test/rescue-fee-gate/tools/build.sh "$RUNNER_TEMP/self-pay-signers"
+          export SLH_TOOL="$RUNNER_TEMP/self-pay-signers/slh_tool"
+          # The fixture exporter requires the separate hosted governance rehearsal's chain domain.
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
+            --test wallet_self_pay_v2_sandbox -- --include-ignored --nocapture \
+            --skip export_self_pay_v2_governance_payment
+
       - name: Quantum self-pay CLI and funded first payment
         run: |
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p commands \
@@ -466,7 +487,7 @@ jobs:
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p commands \
             --features pq-wallet --lib wallet_self_pay_cmd::tests
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
-            --features native-wallet-vault --test wallet_self_pay_v1_sandbox
+            --features native-wallet-vault --test wallet_self_pay_cli_sandbox
 
       # Every VM crate test, not a filtered subset: its get-method tests run against the
       # Elector fixtures the contracts suite above checks against the zerostate.

@@ -129,6 +129,12 @@ failOnWarnings = false
 root = "bench"
 extraPaths = ["bench", "test/tostester/src", "scripts"]
 
+# CI runs rehearsals as scripts and pytest collects their tests by file.
+# Both put the integration directory on sys.path alongside the project root.
+[[tool.pyright.executionEnvironments]]
+root = "test/integration"
+extraPaths = ["."]
+
 # The conformance runner tests import the runner from their own directory.
 [[tool.pyright.executionEnvironments]]
 root = "test/conformance/runner"

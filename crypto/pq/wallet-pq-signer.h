@@ -6,8 +6,8 @@
 #include <string_view>
 
 namespace tos::pq {
-enum class WalletPQRole { primary, rescue };
-enum class WalletPQPurpose { auth, pop, preparation, self_pay };
+enum class WalletPQRole { primary, rescue, primary87 };
+enum class WalletPQPurpose { auth, pop, preparation, self_pay, self_pay_v2_rescue };
 
 // In-memory cryptographic backend only. Callers must approve the exact request,
 // prove current wallet policy and protect custody/backup before invoking it.

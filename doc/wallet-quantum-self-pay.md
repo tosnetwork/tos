@@ -1,4 +1,4 @@
-# Quantum self-pay v1 candidate
+# Quantum self-pay wallets
 
 This is a separate contract and ABI from the module/fee-vault Quantum wallet,
 which is being retired; self-pay is the single Quantum wallet. The iOS and
@@ -20,7 +20,10 @@ tosctl wallet create --name my-quantum-wallet --type quantum --algorithm mldsa44
   --quantum-identity wallet-identity.json --mnemonic-backup-file wallet-words.txt
 ```
 
-`--type quantum` defaults to ML-DSA-44. The command derives a separate
+`--type quantum` defaults to ML-DSA-44. To create a v2 wallet, select
+`--algorithm mldsa87`. The v2 contract requires global version 17.
+Creation derives the address offline. Verify your target chain meets the v17
+payment prerequisites before funding it. The command derives a separate
 SLH-DSA rescue key, prints the public wallet address, and saves both secret
 roles in the vault. Keep the 24-word backup offline. Keep the original public
 identity with it, including the public keys and the network and subwallet IDs
@@ -41,13 +44,21 @@ verifier configuration with live state, lite-server endpoints and your trusted
 zerostate anchor. The command checks the chain parameters and the wallet's
 authenticated account at one checkpoint. If the account is funded and
 uninitialized, the first payment includes the original StateInit and deploys
-the wallet. Later payments use the proven PRIMARY nonce and installed code.
+the wallet. Later payments verify the installed code and use the proven nonce
+for the selected signing role.
 
 ```sh
 tosctl wallet self-pay-send --quantum-identity wallet-identity.json \
   --proof-config proof-verifier.json --recipient "$RECIPIENT_RAW_ADDRESS" \
   --amount-nanotos 1000000000 --output payment.boc
 ```
+
+For v2, PRIMARY payments require CP21 gas credit of at least 32,000 and a
+paid execution limit of at least 34,000. Add `--rescue` to pay with the
+enrolled SLH-DSA key. A rescue payment requires at least 20,000 credit and
+a 24,000 paid execution limit. It uses the current proven authority, epoch
+and rescue nonce, including in rescue-only mode while the enrolled rescue
+key remains installed.
 
 To submit immediately, add `--broadcast --network-pin network-pin.json` when
 building the payment. Use a new output filename and a network pin that matches
@@ -57,7 +68,9 @@ preparing another payment. The signed payment expires 120 seconds after the
 proven checkpoint. Keep the live proof verifier's maximum age below that
 window.
 
-The branch chain CI rehearses this flow on a fresh v16 chain. It creates a
+The branch chain CI rehearses this flow on disposable chains for v16 ML-DSA-44
+and v17 ML-DSA-87 at CP21 32,000. A separate v17 run deploys and pays
+through the rescue key at CP21 20,000. Each run creates a
 wallet with the CLI, funds it from the disposable Genesis wallet, and
 broadcasts the first payment with a pin derived from the chain's local
 zerostate. It restores the backup into a second vault before broadcasting the
@@ -211,3 +224,49 @@ not protocol constants: rerun after compiler/source changes. Full migration
 costs more than admission credit because successor validation is paid after
 acceptance. The remaining admission margin is small and must remain a release
 gate. Fixture configuration is v16; live-genesis acceptance is still pending.
+
+
+## ML-DSA-87 wallet profile (v17)
+
+The v2 profile uses a separate StateInit and address. Its state and authority
+version is 2, its request magic is `0x51535032`, and its fixed PRIMARY suite
+is 5 with a 2,592-byte public key and a 4,627-byte signature. The role contexts
+are `TOS-QSP-MLDSA87-v2` and `TOS-QSP-SLH128S-v2`. The local retirement bit
+is bit 5. ConfigParam 48 supplies the namespace. Its existing retirement
+fields govern suite 1, so an 87 wallet uses its own rescue-controlled local
+lock for suite 5. The receiver requires global version 17 for external
+messages. The v1 bytecode hash remains
+`4f4d4d55622992eeee9b4db05c2b447ca05d9c49e6ad5d027c7f9b16d759b93b`.
+
+With the v17 base charges of 12,000 gas for suite 5 and 2,500 gas for
+SLH-DSA, the sandbox measured the following minimum initial credits for
+these transaction shapes.
+
+| Signed operation | Pre-ACCEPT gas credit |
+| --- | ---: |
+| PRIMARY first payment with StateInit | 28,603 |
+| PRIMARY subsequent payment | 28,603 |
+| SLH-DSA RESCUE configure with StateInit | 18,916 |
+| SLH-DSA RESCUE lock with StateInit | 18,864 |
+| SLH-DSA RESCUE payment after lock | 18,594 |
+| SLH-DSA RESCUE migrate on a deployed wallet | 18,846 |
+
+All tested recovery operations fit in the ordinary 20,000 basechain gas
+credit. PRIMARY payments require the sandbox's higher test credit. The
+sandbox verifies that configure puts the account in rescue-only mode and a
+subsequent migration authorizes both new keys at the original address. It also
+verifies that a paid out-of-gas first payment keeps the replay guard and emits
+no transfer. For the CLI, wallet creation, restoration from the original
+identity and mnemonic, first payment with StateInit, and subsequent payment
+from the restored vault are one release check. Enable 32,000 basechain gas
+credit through governance on the target chain for v2 PRIMARY payments.
+The v2 rescue command can use the ordinary 20,000 credit. The wallet
+contract does not change network fee parameters.
+
+The hosted PQ election workflow includes a separate four-validator wallet
+rehearsal using the repository's deployment fee schedule. It proves the
+prefunded account and 20,000 gas credit, submits the
+signed first payment, and checks that it ran out of gas before acceptance.
+The validators vote to change only the CP21 credit field to 32,000. After
+proving adoption, the rehearsal resubmits the same BOC and verifies the
+committed input, deployed code and recipient balance against chain proofs.

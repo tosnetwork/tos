@@ -147,6 +147,8 @@ class NetworkConfig:
     #     a transaction above the network's limit, so such a contract is not
     #     slow here, it is refused.
     deployment_fee_schedule: bool = False
+    # Test-only CP21 credit override for the version-17 Quantum CLI release check.
+    quantum_v17_cli_credit: bool = False
     validator_economics_profile: bool = False
     validator_election_stage_a_profile: bool = False
     # TEST-ONLY: the unaccelerated Stage B rehearsal. It keeps every production
@@ -577,9 +579,14 @@ def fee_schedule_for(config: "NetworkConfig") -> dict[str, str]:
         raise ValueError(
             "Quantum admission candidate requires version 16, deployment fees and the frozen 0x42 AUTH network tag"
         )
+    if config.quantum_v17_cli_credit and (
+        config.global_version != 17 or not config.deployment_fee_schedule
+    ):
+        raise ValueError("Quantum CLI credit fixture requires version 17 and deployment fees")
     if config.deployment_fee_schedule:
+        credit = 32000 if config.quantum_v17_cli_credit else 20000
         return {
-            "gas_prices": "436907 2 *M 2 *M 20000 20 *M TM$0.1 TM$1.0 100 667 config.gas_prices!",
+            "gas_prices": f"436907 2 *M 2 *M {credit} 20 *M TM$0.1 TM$1.0 100 667 config.gas_prices!",
             "mc_gas_prices": "32768000 1 *M 70 *M 10000 2500000 TM$0.1 TM$1.0 100 50000"
             " config.mc_gas_prices!",
             "fwd_prices": "66667 4369067 436906667 3/2 sg*/ 1/3 sg*/ 1/3 sg*/ config.fwd_prices!",
