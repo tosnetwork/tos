@@ -634,6 +634,9 @@ class ValidatorEngine : public td::actor::Actor {
   // public listeners attribute strictly off the real peer IP.
   void set_json_rpc_trust_proxy_headers(bool trust);
   void add_json_rpc_trusted_proxy(std::string ip);
+  // Per-source JSON-RPC request budget, already validated and canonicalised
+  // by tos::add_source_budget during option parsing.
+  void set_json_rpc_source_budgets(std::map<std::string, td::uint64> budgets);
 
   // What this node is in the current validator set, if it is anything.
   //

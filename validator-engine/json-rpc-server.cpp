@@ -265,8 +265,10 @@ JsonRpcServer::JsonRpcServer(td::actor::ActorId<validator::ValidatorManagerInter
     : validator_manager_(std::move(validator_manager))
     , opts_(std::move(options))
     , cache_(std::make_shared<JsonRpcResponseCache>(opts_.cache_max_entries, opts_.cache_max_body_bytes))
-    , per_ip_gate_(opts_.per_ip_rate_window, opts_.per_ip_rate_requests, opts_.per_ip_rate_max_sources)
-    , ingress_gate_(opts_.per_ip_ingress_window, opts_.per_ip_ingress_requests, opts_.per_ip_rate_max_sources) {
+    , per_ip_gate_(opts_.per_ip_rate_window, opts_.per_ip_rate_requests, opts_.per_ip_rate_max_sources,
+                   opts_.per_ip_source_budgets)
+    , ingress_gate_(opts_.per_ip_ingress_window, opts_.per_ip_ingress_requests, opts_.per_ip_rate_max_sources,
+                    opts_.per_ip_source_budgets) {
   // Arm periodic cache cleanup if caching is enabled
   if (opts_.cache_ttl > 0) {
     alarm_timestamp() = td::Timestamp::in(10.0);

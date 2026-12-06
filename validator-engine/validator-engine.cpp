@@ -6469,6 +6469,10 @@ void ValidatorEngine::add_json_rpc_trusted_proxy(std::string ip) {
   json_rpc_opts_.trusted_proxies.push_back(std::move(ip));
 }
 
+void ValidatorEngine::set_json_rpc_source_budgets(std::map<std::string, td::uint64> budgets) {
+  json_rpc_opts_.per_ip_source_budgets = std::move(budgets);
+}
+
 void ValidatorEngine::get_local_pq_identity(td::uint32 election_date, std::optional<tos::ConsensusKeyId> requested,
                                             td::Promise<LocalIdentity> promise) {
   if (state_.is_null()) {
@@ -6610,6 +6614,9 @@ int main(int argc, char *argv[]) {
   LOG_STATUS(td::change_maximize_rlimit(td::RlimitType::nofile, 1572864));
 
   std::vector<std::function<void()>> acts;
+  // Filled while options are parsed so each --json-rpc-source-budget is
+  // validated against the ones before it, then handed over in one action.
+  std::map<std::string, td::uint64> json_rpc_source_budgets;
   std::set<tos::adnl::AdnlNodeIdShort> full_node_master_trusted;
   // The full-node rate limits as the options set them, checked once parsing
   // is complete.
@@ -7333,6 +7340,24 @@ int main(int argc, char *argv[]) {
     });
     return td::Status::OK();
   });
+  p.add_checked_option(
+      '\0', "json-rpc-source-budget",
+      "<ip>=<requests>: give one source its own JSON-RPC budget per 10 s window, in place of the default 600, "
+      "for both the per-call and the per-HTTP-request gate. Intended for co-located consumers such as an "
+      "indexer on loopback. Every other source keeps the default. The source is matched after proxy-header "
+      "resolution, so with --json-rpc-trust-proxy-headers a visitor forwarded by a loopback proxy is not "
+      "loopback. Repeatable, at most 16 sources, 1 to 100000 requests each.",
+      [&](td::Slice arg) {
+        bool first = json_rpc_source_budgets.empty();
+        TRY_STATUS_PREFIX(tos::add_source_budget(json_rpc_source_budgets, arg), "json-rpc-source-budget: ");
+        if (first) {
+          // One action, run after parsing, hands over the final map.
+          acts.push_back([&x, &json_rpc_source_budgets] {
+            td::actor::send_closure(x, &ValidatorEngine::set_json_rpc_source_budgets, json_rpc_source_budgets);
+          });
+        }
+        return td::Status::OK();
+      });
   p.add_checked_option(
       '\0', "quic-flood-control", "per-IP limit for QUIC connections (-1 to disable)", [&](td::Slice arg) {
         TRY_RESULT(l, td::to_integer_safe<int64_t>(arg));

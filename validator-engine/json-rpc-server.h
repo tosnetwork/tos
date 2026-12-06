@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <functional>
 #include <list>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -273,6 +274,14 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
     // it never meets this one first. A zero window or budget disables it.
     double per_ip_ingress_window = 10.0;
     td::uint64 per_ip_ingress_requests = 600;
+    // Operator overrides of both budgets above for specific sources, keyed
+    // by canonical IP text (see add_source_budget). A listed source gets
+    // its own budget in each gate; every other source keeps the defaults,
+    // so raising one co-located consumer's room does not raise the ceiling
+    // public callers meet. Sources are matched after proxy-header
+    // resolution: with --json-rpc-trust-proxy-headers on, a request a
+    // loopback proxy forwards for a visitor is that visitor, not loopback.
+    std::map<std::string, td::uint64> per_ip_source_budgets;
     // Optional explicit allow-list of trusted proxy IPs. Loopback
     // addresses (127.0.0.1, ::1) are always implicit. Each entry is a
     // single IPv4 / IPv6 address in textual form; CIDR ranges are not
