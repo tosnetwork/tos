@@ -20,6 +20,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--validators", type=int, default=4)
     parser.add_argument(
+        "--validator-verbosity",
+        type=int,
+        choices=(3, 4),
+        default=4,
+        help="validator log level (3 for informational logs, 4 for debug logs)",
+    )
+    parser.add_argument(
         "--consensus-algorithm",
         choices=("mldsa44", "mldsa87"),
         help="run an isolated version-17 comparison with one admitted suite",
@@ -81,6 +88,7 @@ async def main() -> int:
         args.base_port,
         args.scenario == "lite-framed-tcp",
         sustained=sustained,
+        validator_verbosity=args.validator_verbosity,
         consensus_algorithm={"mldsa44": MLDSA44, "mldsa87": MLDSA87}.get(args.consensus_algorithm),
     )
     print(json.dumps(result, indent=2, sort_keys=True))
