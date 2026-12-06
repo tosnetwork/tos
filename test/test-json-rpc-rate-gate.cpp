@@ -214,6 +214,16 @@ TEST(JsonRpcRateGate, a_proxy_spelling_of_a_listed_address_gets_its_budget) {
   ASSERT_EQ(4u, gate.limit_for("2001:DB8:0:0:0:0:0:1"));
   ASSERT_EQ(2u, gate.limit_for("2001:db8::2"));
   ASSERT_EQ(2u, gate.limit_for("not an address"));
+  for (const auto &limits : {budgets, std::map<std::string, td::uint64>{}}) {
+    tos::PerIpRateGate shared(10.0, 2, 4096, limits);
+    const int allowance = limits.empty() ? 2 : 4;
+    for (int i = 0; i < allowance; ++i) {
+      ASSERT_TRUE(shared.consume(i % 2 ? "2001:db8::1" : "2001:DB8:0:0:0:0:0:1", at(1000.0)));
+    }
+    ASSERT_EQ(1u, shared.tracked_sources());
+    ASSERT_TRUE(!shared.consume("2001:db8::1", at(1000.0)));
+    ASSERT_TRUE(!shared.consume("2001:0db8:0:0::1", at(1000.0)));
+  }
 }
 
 TEST(JsonRpcRateGate, disabled_gate_ignores_source_budgets) {

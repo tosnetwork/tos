@@ -1824,6 +1824,8 @@ TEST(JsonRpcTransport, a_source_budget_reaches_the_per_call_gate) {
     // A listed visitor in the proxy's own spelling still gets its budget.
     ASSERT_EQ(refused_calls_of_a_batch(port, INADDR_LOOPBACK + 3, "X-Real-IP: 2001:DB8:0:0:0:0:0:1"),
               static_cast<size_t>(1));
+    ASSERT_EQ(refused_calls_of_a_batch(port, INADDR_LOOPBACK + 3, "X-Forwarded-For: 2001:db8::1"),
+              static_cast<size_t>(6));
   });
 }
 
@@ -1832,13 +1834,17 @@ TEST(JsonRpcTransport, a_source_budget_reaches_the_per_call_gate) {
 TEST(JsonRpcTransport, a_source_budget_reaches_the_ingress_gate) {
   auto options = options_for(false);
   options.per_ip_ingress_requests = 2;
+  options.trust_proxy_headers = true;
   ASSERT_TRUE(tos::add_source_budget(options.per_ip_source_budgets, "127.0.0.1=4").is_ok());
+  ASSERT_TRUE(tos::add_source_budget(options.per_ip_source_budgets, "2001:db8::1=4").is_ok());
   with_json_rpc(options, [](int port) {
-    auto rejected_of_five = [port](uint32_t source) {
+    auto rejected_of_five = [port](uint32_t source, bool forward = false) {
       size_t rejected = 0;
       for (int i = 0; i < 5; i++) {
         Client client(port, 0, source);
-        if (!client.connect() || !client.send_all(post(request_object("1"), false))) {
+        auto header = i % 2 ? "X-Forwarded-For: 2001:db8::1" : "X-Real-IP: 2001:DB8:0:0:0:0:0:1";
+        auto request = forward ? post_with_header(request_object("1"), header) : post(request_object("1"), false);
+        if (!client.connect() || !client.send_all(request)) {
           return SIZE_MAX;
         }
         std::string status, body;
@@ -1853,5 +1859,6 @@ TEST(JsonRpcTransport, a_source_budget_reaches_the_ingress_gate) {
     };
     ASSERT_EQ(rejected_of_five(INADDR_LOOPBACK), static_cast<size_t>(1));
     ASSERT_EQ(rejected_of_five(INADDR_LOOPBACK + 1), static_cast<size_t>(3));
+    ASSERT_EQ(rejected_of_five(INADDR_LOOPBACK + 2, true), static_cast<size_t>(1));
   });
 }

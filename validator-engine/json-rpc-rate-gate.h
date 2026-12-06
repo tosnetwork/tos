@@ -71,6 +71,11 @@ class PerIpRateGate {
     }
 
     auto it = budgets_.find(source);
+    std::string key;
+    if (it == budgets_.end()) {
+      key = canonical_source(source);
+      it = budgets_.find(key);
+    }
     if (it == budgets_.end()) {
       if (max_sources_ > 0 && budgets_.size() >= max_sources_) {
         // Reclaim only a source whose window holds nothing: check(now,
@@ -96,9 +101,9 @@ class PerIpRateGate {
         budgets_.erase(victim);
       }
       Budget budget;
-      budget.limit = limit_for(source);
+      budget.limit = limit_for_key(key);
       budget.window = td::RateLimiterWindow{window_, static_cast<size_t>(budget.limit)};
-      it = budgets_.emplace(source, std::move(budget)).first;
+      it = budgets_.emplace(std::move(key), std::move(budget)).first;
     }
 
     it->second.last_seen = now;
@@ -113,28 +118,23 @@ class PerIpRateGate {
     return budgets_.size();
   }
 
-  // The budget `source` receives for one window. Overrides are stored in
-  // canonical form; a source named by a trusted proxy header keeps the
-  // proxy's spelling (an expanded or upper-case IPv6 address, say), so a
-  // miss is retried under the canonical form of that address. This runs
-  // only when a source is first tracked, not on every request.
   td::uint64 limit_for(const std::string &source) const {
-    auto it = source_limits_.find(source);
-    if (it != source_limits_.end()) {
-      return it->second;
-    }
-    if (source_limits_.empty()) {
-      return limit_;
-    }
-    auto r_ip = td::IPAddress::get_ip_address(td::CSlice(source));
-    if (r_ip.is_error()) {
-      return limit_;
-    }
-    it = source_limits_.find(r_ip.ok().get_ip_str().str());
-    return it == source_limits_.end() ? limit_ : it->second;
+    return limit_for_key(canonical_source(source));
   }
 
  private:
+  // Direct peers already arrive in canonical form. Proxy headers may name
+  // the same address differently, but each address has only one window.
+  static std::string canonical_source(const std::string &source) {
+    auto r_ip = td::IPAddress::get_ip_address(td::CSlice(source));
+    return r_ip.is_ok() ? r_ip.ok().get_ip_str().str() : source;
+  }
+
+  td::uint64 limit_for_key(const std::string &key) const {
+    auto it = source_limits_.find(key);
+    return it == source_limits_.end() ? limit_ : it->second;
+  }
+
   struct Budget {
     td::RateLimiterWindow window;
     td::uint64 limit = 0;
