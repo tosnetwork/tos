@@ -772,7 +772,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock, reason = "the guard covers the Vault drop and reopen")]
     async fn enrollment_reserves_new_vault_before_outputs_or_keys() {
+        #[cfg(unix)]
+        let _guard = super::super::utils::test_vault::process_test_guard();
         let scratch = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
