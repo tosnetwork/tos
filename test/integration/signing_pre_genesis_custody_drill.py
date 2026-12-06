@@ -363,12 +363,13 @@ def analyze_handover(summary: dict[str, Any]) -> None:
     summary["population_problems"] = handover_population(summary, incoming, genesis)
     genesis_time = summary["genesis_time"]
     # The handover: the first basechain group an incoming validator started.
-    started = [
-        (stamp(line), int(m["cc"]))
-        for lines in incoming
-        for line in lines
-        if (m := STARTED.search(line)) and m["shard"] == BASECHAIN and stamp(line) is not None
-    ]
+    started: list[tuple[float, int]] = []
+    for lines in incoming:
+        for line in lines:
+            m = STARTED.search(line)
+            at = stamp(line)
+            if m is not None and m["shard"] == BASECHAIN and at is not None:
+                started.append((at, int(m["cc"])))
     handover = min(started) if started else None
     summary["handover_observed_at"] = handover[0] if handover else None
     summary["incoming_first_basechain_cc"] = handover[1] if handover else None
