@@ -6646,10 +6646,15 @@ int main(int argc, char *argv[]) {
   p.add_option('\0', "measurement-node-id", "stable node name written into N6 trace events",
                [&](td::Slice value) { measurement_node_id = value.str(); });
   p.add_option('h', "help", "prints_help", [&]() {
-    char b[10240];
-    td::StringBuilder sb(td::MutableSlice{b, 10000});
+    // Sized for every registered option; a fixed stack buffer silently cut
+    // the listing short once options were added past it.
+    std::string b(1 << 17, '\0');
+    td::StringBuilder sb(td::MutableSlice{b});
     sb << p;
     std::cout << sb.as_cslice().c_str();
+    if (sb.is_error()) {
+      std::cout << "\n(help text truncated)\n";
+    }
     std::exit(2);
   });
   p.add_option('C', "global-config", "file to read global config", [&](td::Slice fname) {
@@ -7346,7 +7351,9 @@ int main(int argc, char *argv[]) {
       "for both the per-call and the per-HTTP-request gate. Intended for co-located consumers such as an "
       "indexer on loopback. Every other source keeps the default. The source is matched after proxy-header "
       "resolution, so with --json-rpc-trust-proxy-headers a visitor forwarded by a loopback proxy is not "
-      "loopback. Repeatable, at most 16 sources, 1 to 100000 requests each.",
+      "loopback. A proxy that forwards a request without naming its client is charged as itself, so a "
+      "budget for the proxy's address covers such requests. Repeatable, at most 16 sources, 1 to 100000 "
+      "requests each.",
       [&](td::Slice arg) {
         bool first = json_rpc_source_budgets.empty();
         TRY_STATUS_PREFIX(tos::add_source_budget(json_rpc_source_budgets, arg), "json-rpc-source-budget: ");

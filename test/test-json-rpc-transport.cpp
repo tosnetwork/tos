@@ -1762,3 +1762,96 @@ TEST(JsonRpcTransport, wallet_index_history_reads_serve_only_the_window) {
   tos_wallet_index::set_wallet_index_db(nullptr);
   td::rmrf(dir).ignore();
 }
+
+namespace {
+std::string batch_of(int n) {
+  std::string batch = "[";
+  for (int i = 0; i < n; i++) {
+    batch += request_object(std::to_string(i + 1));
+    batch += i + 1 < n ? "," : "]";
+  }
+  return batch;
+}
+
+size_t occurrences(const std::string &haystack, const std::string &needle) {
+  size_t count = 0;
+  for (size_t at = haystack.find(needle); at != std::string::npos; at = haystack.find(needle, at + 1)) {
+    ++count;
+  }
+  return count;
+}
+
+std::string post_with_header(const std::string &body, const std::string &header) {
+  return "POST /jsonRPC HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n" + header +
+         "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+}
+
+// Sends one batch of six and returns how many of its calls were refused by
+// the per-call gate.
+size_t refused_calls_of_a_batch(int port, uint32_t source, const std::string &header) {
+  Client client(port, 0, source);
+  if (!client.connect()) {
+    return SIZE_MAX;
+  }
+  auto request = header.empty() ? post(batch_of(6), false) : post_with_header(batch_of(6), header);
+  if (!client.send_all(request)) {
+    return SIZE_MAX;
+  }
+  std::string status, body;
+  if (!client.read_response(5000, status, body) || status != "HTTP/1.1 200 OK") {
+    return SIZE_MAX;
+  }
+  return occurrences(body, "-32005");
+}
+}  // namespace
+
+// A listed source gets its own budget in the per-call gate of the running
+// server, every other source keeps the default, and a visitor a loopback
+// proxy names is charged as that visitor (in any spelling of its address).
+TEST(JsonRpcTransport, a_source_budget_reaches_the_per_call_gate) {
+  auto options = options_for(false);
+  options.per_ip_rate_requests = 2;
+  options.trust_proxy_headers = true;
+  ASSERT_TRUE(tos::add_source_budget(options.per_ip_source_budgets, "127.0.0.1=4").is_ok());
+  ASSERT_TRUE(tos::add_source_budget(options.per_ip_source_budgets, "2001:db8::1=5").is_ok());
+  with_json_rpc(options, [](int port) {
+    // Listed loopback peer: four of six admitted.
+    ASSERT_EQ(refused_calls_of_a_batch(port, INADDR_LOOPBACK, ""), static_cast<size_t>(2));
+    // Another loopback address is another source with the default two.
+    ASSERT_EQ(refused_calls_of_a_batch(port, INADDR_LOOPBACK + 1, ""), static_cast<size_t>(4));
+    // Forwarded by the loopback proxy: the visitor, not the proxy's budget.
+    ASSERT_EQ(refused_calls_of_a_batch(port, INADDR_LOOPBACK + 2, "X-Real-IP: 198.51.100.7"), static_cast<size_t>(4));
+    // A listed visitor in the proxy's own spelling still gets its budget.
+    ASSERT_EQ(refused_calls_of_a_batch(port, INADDR_LOOPBACK + 3, "X-Real-IP: 2001:DB8:0:0:0:0:0:1"),
+              static_cast<size_t>(1));
+  });
+}
+
+// The same list reaches the ingress gate: whole HTTP requests are admitted
+// up to the listed budget, and an unlisted source still meets the default.
+TEST(JsonRpcTransport, a_source_budget_reaches_the_ingress_gate) {
+  auto options = options_for(false);
+  options.per_ip_ingress_requests = 2;
+  ASSERT_TRUE(tos::add_source_budget(options.per_ip_source_budgets, "127.0.0.1=4").is_ok());
+  with_json_rpc(options, [](int port) {
+    auto rejected_of_five = [port](uint32_t source) {
+      size_t rejected = 0;
+      for (int i = 0; i < 5; i++) {
+        Client client(port, 0, source);
+        if (!client.connect() || !client.send_all(post(request_object("1"), false))) {
+          return SIZE_MAX;
+        }
+        std::string status, body;
+        if (!client.read_response(5000, status, body)) {
+          return SIZE_MAX;
+        }
+        if (status == "HTTP/1.1 429 Too Many Requests") {
+          ++rejected;
+        }
+      }
+      return rejected;
+    };
+    ASSERT_EQ(rejected_of_five(INADDR_LOOPBACK), static_cast<size_t>(1));
+    ASSERT_EQ(rejected_of_five(INADDR_LOOPBACK + 1), static_cast<size_t>(3));
+  });
+}

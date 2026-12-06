@@ -206,6 +206,16 @@ TEST(JsonRpcRateGate, eviction_judges_each_source_by_its_own_budget) {
   ASSERT_EQ(1u, gate.tracked_sources());
 }
 
+TEST(JsonRpcRateGate, a_proxy_spelling_of_a_listed_address_gets_its_budget) {
+  std::map<std::string, td::uint64> budgets;
+  ASSERT_TRUE(tos::add_source_budget(budgets, "2001:db8::1=4").is_ok());
+  tos::PerIpRateGate gate(10.0, 2, 4096, budgets);
+  ASSERT_EQ(4u, gate.limit_for("2001:db8::1"));
+  ASSERT_EQ(4u, gate.limit_for("2001:DB8:0:0:0:0:0:1"));
+  ASSERT_EQ(2u, gate.limit_for("2001:db8::2"));
+  ASSERT_EQ(2u, gate.limit_for("not an address"));
+}
+
 TEST(JsonRpcRateGate, disabled_gate_ignores_source_budgets) {
   tos::PerIpRateGate off(10.0, 0, 4096, {{"127.0.0.1", 1}});
   for (int i = 0; i < 10; i++) {
@@ -245,6 +255,9 @@ TEST(JsonRpcSourceBudget, refuses_malformed_arguments_without_changing_the_list)
       "198.51.100.7=18446744073709551616",  // overflows u64
       "198.51.100.7=1e3",                   // not an integer
       "198.51.100.7= 10",                   // stray whitespace
+      "192.0.2.1 =ignored=10",              // address followed by junk
+      "192.0.2.1\t=10",                     // trailing tab
+      "192.0.2.1junk=10",                   // trailing letters
   };
   for (auto arg : bad) {
     auto status = tos::add_source_budget(budgets, td::Slice(arg));
@@ -261,6 +274,12 @@ TEST(JsonRpcSourceBudget, refuses_a_source_listed_twice_in_any_spelling) {
   std::map<std::string, td::uint64> budgets;
   ASSERT_TRUE(tos::add_source_budget(budgets, "127.0.0.1=10").is_ok());
   ASSERT_TRUE(tos::add_source_budget(budgets, "127.0.0.1=20").is_error());
+  // The hexadecimal alias is accepted on its own (so its refusal below is a
+  // duplicate, not a parse failure) ...
+  std::map<std::string, td::uint64> alias;
+  ASSERT_TRUE(tos::add_source_budget(alias, "0x7f.0.0.2=7").is_ok());
+  ASSERT_EQ(7u, alias.at("127.0.0.2"));
+  // ... and refused here because it names the address already listed.
   ASSERT_TRUE(tos::add_source_budget(budgets, "0x7f.0.0.1=20").is_error());
   ASSERT_TRUE(tos::add_source_budget(budgets, "::1=10").is_ok());
   ASSERT_TRUE(tos::add_source_budget(budgets, "0:0:0:0:0:0:0:1=20").is_error());

@@ -280,7 +280,8 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
     // so raising one co-located consumer's room does not raise the ceiling
     // public callers meet. Sources are matched after proxy-header
     // resolution: with --json-rpc-trust-proxy-headers on, a request a
-    // loopback proxy forwards for a visitor is that visitor, not loopback.
+    // loopback proxy forwards for a visitor is that visitor, not loopback;
+    // one forwarded without a client header is charged to the proxy itself.
     std::map<std::string, td::uint64> per_ip_source_budgets;
     // Optional explicit allow-list of trusted proxy IPs. Loopback
     // addresses (127.0.0.1, ::1) are always implicit. Each entry is a

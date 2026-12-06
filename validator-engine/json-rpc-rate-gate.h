@@ -113,9 +113,24 @@ class PerIpRateGate {
     return budgets_.size();
   }
 
-  // The budget `source` receives for one window.
+  // The budget `source` receives for one window. Overrides are stored in
+  // canonical form; a source named by a trusted proxy header keeps the
+  // proxy's spelling (an expanded or upper-case IPv6 address, say), so a
+  // miss is retried under the canonical form of that address. This runs
+  // only when a source is first tracked, not on every request.
   td::uint64 limit_for(const std::string &source) const {
     auto it = source_limits_.find(source);
+    if (it != source_limits_.end()) {
+      return it->second;
+    }
+    if (source_limits_.empty()) {
+      return limit_;
+    }
+    auto r_ip = td::IPAddress::get_ip_address(td::CSlice(source));
+    if (r_ip.is_error()) {
+      return limit_;
+    }
+    it = source_limits_.find(r_ip.ok().get_ip_str().str());
     return it == source_limits_.end() ? limit_ : it->second;
   }
 
@@ -133,11 +148,12 @@ class PerIpRateGate {
   std::map<std::string, Budget> budgets_;
 };
 
-// Bounds on operator-supplied per-source budgets. A budget is held as one
-// 16-byte window entry per admitted request, in each of the two gates, so
-// the request ceiling caps the memory a single override can pin, and the
-// entry ceiling caps how many such sources there can be. Together they
-// bound the worst case at about 50 MB, independent of public traffic.
+// Bounds on operator-supplied per-source budgets. A window holds at most one
+// 16-byte entry per admitted request (requests at the same instant share
+// one), in each of the two gates, so the request ceiling caps the entries a
+// single override can pin, and the list ceiling caps how many such sources
+// there can be: at most 16 x 100000 x 2 entries, 51.2 MB of entry payload
+// before container and allocator overhead, independent of public traffic.
 constexpr std::size_t kMaxSourceBudgets = 16;
 constexpr td::uint64 kMaxSourceBudgetRequests = 100000;
 
@@ -147,6 +163,10 @@ constexpr td::uint64 kMaxSourceBudgetRequests = 100000;
 // so `0x7f.0.0.1` or an uncompressed IPv6 spelling still matches the
 // connections it names. The split is on the last '=' because an IPv6
 // address never contains one.
+//
+// Only hex digits, '.', ':' and the IPv4 'x' prefix may appear in the
+// address: the system parser accepts a valid address followed by spaces and
+// anything at all, which would let a malformed argument install a budget.
 //
 // Refuses: a missing '=', an empty or non-numeric address, a request count
 // that is not an integer in [1, kMaxSourceBudgetRequests], an address
@@ -161,6 +181,12 @@ inline td::Status add_source_budget(std::map<std::string, td::uint64> &budgets, 
   auto count_text = arg.substr(eq + 1);
   if (ip_text.empty()) {
     return td::Status::Error("source address must not be empty");
+  }
+  for (char c : ip_text) {
+    bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!hex && c != '.' && c != ':' && c != 'x' && c != 'X') {
+      return td::Status::Error(PSLICE() << "source address is not a numeric IP address: " << ip_text);
+    }
   }
   auto r_ip = td::IPAddress::get_ip_address(td::CSlice(ip_text));
   if (r_ip.is_error()) {
