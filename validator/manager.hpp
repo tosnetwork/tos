@@ -355,6 +355,26 @@ class ValidatorManagerImpl : public ValidatorManager {
   // half the ceiling. Diagnostic only; admission enforces the refusal.
   void check_signing_capacity_at_start();
   bool signing_capacity_checked_ = false;
+  // The workchains that the configuration of the last masterchain block has started: active
+  // and enabled at or before its generation time.
+  std::vector<std::int32_t> signing_started_workchains() const;
+  // Tells the ledger the started workchains when they differ from what it was last told, so
+  // that it reports a gap in an established fence at startup, before any session of the
+  // workchain is offered. At most one note is in flight; changes meanwhile coalesce into
+  // the latest, which is sent when the ledger answers.
+  void note_signing_started_workchains();
+  td::actor::Task<> send_signing_started_workchains();
+  struct SigningStartedNote {
+    // At most kMaxStartedWorkchains entries, allocated for no more.
+    std::vector<std::int32_t> workchains;
+    std::size_t total = 0;
+    bool operator==(const SigningStartedNote &) const = default;
+  };
+  std::optional<SigningStartedNote> signing_started_noted_;
+  // Set from the first scheduling of the sender until it returns.
+  bool signing_started_in_flight_ = false;
+  // Notes sent to the ledger since start, for diagnostics and tests.
+  std::size_t signing_started_notes_sent_ = 0;
   td::actor::Task<> fetch_signing_floor();
   td::actor::Task<> fetch_signing_admission(ValidatorSessionId session_id, tos::ValidatorId validator,
                                             ShardIdFull shard, CatchainSeqno cc,

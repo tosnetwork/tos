@@ -921,6 +921,9 @@ td::Status create_ledger(const std::string& dir, const td::Bits256& validator, s
 // ===== The fence =====
 
 std::optional<std::string> fence_block_refusal(const FenceBlock& block, std::uint64_t t0) {
+  if (block.block.id.seqno == 0) {
+    return std::string("masterchain block 0 is the zerostate, whose shard configuration has no workchain yet");
+  }
   // In 64 bits, as everything about the margin is.
   if (static_cast<std::uint64_t>(block.gen_utime) < t0 + kHistoryMarginSeconds) {
     return PSTRING() << "generated at " << block.gen_utime << ", before " << t0 + kHistoryMarginSeconds;
@@ -929,12 +932,48 @@ std::optional<std::string> fence_block_refusal(const FenceBlock& block, std::uin
     return PSTRING() << "a fence of " << block.lineages.size() << " lineages cannot be recorded (between 1 and "
                      << kMaxFenceEntries << ")";
   }
+  bool has_masterchain = false;
   for (const auto& entry : block.lineages) {
     if (entry.cc == kCounterSentinel) {
       return PSTRING() << "no catchain counter for shard " << ShardIdFull{entry.workchain, entry.shard}.to_str();
     }
+    has_masterchain = has_masterchain || entry.workchain == masterchainId;
+  }
+  if (!has_masterchain) {
+    return std::string("no masterchain lineage");
+  }
+  for (const auto workchain : block.started_workchains) {
+    if (workchain == masterchainId) {
+      continue;
+    }
+    const bool covered = std::any_of(block.lineages.begin(), block.lineages.end(),
+                                     [&](const FenceEntry& entry) { return entry.workchain == workchain; });
+    if (!covered) {
+      return PSTRING() << "no lineage for workchain " << workchain << ", which its configuration has started";
+    }
   }
   return std::nullopt;
+}
+
+std::vector<std::int32_t> bounded_started_workchains(const std::vector<std::int32_t>& started) {
+  const auto count = std::min(started.size(), kMaxStartedWorkchains);
+  return std::vector<std::int32_t>(started.begin(), started.begin() + static_cast<std::ptrdiff_t>(count));
+}
+
+std::vector<std::int32_t> workchains_missing_from_fence(const std::vector<FenceEntry>& fence,
+                                                        const std::vector<std::int32_t>& started) {
+  std::vector<std::int32_t> missing;
+  for (const auto workchain : started) {
+    if (workchain == masterchainId || std::find(missing.begin(), missing.end(), workchain) != missing.end()) {
+      continue;
+    }
+    const bool covered =
+        std::any_of(fence.begin(), fence.end(), [&](const FenceEntry& entry) { return entry.workchain == workchain; });
+    if (!covered) {
+      missing.push_back(workchain);
+    }
+  }
+  return missing;
 }
 
 std::uint64_t custody_time(double unix_seconds) {
@@ -944,15 +983,17 @@ std::uint64_t custody_time(double unix_seconds) {
   return static_cast<std::uint64_t>(std::ceil(unix_seconds));
 }
 
-bool fenced_by_history(const std::vector<FenceEntry>& fence, ShardIdFull shard, std::uint32_t cc) {
+FenceVerdict fence_verdict(const std::vector<FenceEntry>& fence, ShardIdFull shard, std::uint32_t cc) {
   if (cc == kCounterSentinel) {
-    return true;
+    return FenceVerdict::AtOrBelow;
   }
+  bool in_workchain = false;
   bool related = false;
   for (const auto& entry : fence) {
     if (entry.workchain != shard.workchain) {
       continue;
     }
+    in_workchain = true;
     if (entry.shard != shard.shard && !shard_is_ancestor(entry.shard, shard.shard) &&
         !shard_is_ancestor(shard.shard, entry.shard)) {
       continue;
@@ -960,11 +1001,18 @@ bool fenced_by_history(const std::vector<FenceEntry>& fence, ShardIdFull shard, 
     related = true;
     // In 64 bits: an entry near the top of the range fences everything above it.
     if (static_cast<std::uint64_t>(cc) <= static_cast<std::uint64_t>(entry.cc) + kFenceCounterMargin) {
-      return true;
+      return FenceVerdict::AtOrBelow;
     }
   }
   // No entry relates to this lineage: what was signed in it before the fence is unknown.
-  return !related;
+  if (!in_workchain) {
+    return FenceVerdict::AbsentWorkchain;
+  }
+  return related ? FenceVerdict::Above : FenceVerdict::UnrelatedLineage;
+}
+
+bool fenced_by_history(const std::vector<FenceEntry>& fence, ShardIdFull shard, std::uint32_t cc) {
+  return fence_verdict(fence, shard, cc) != FenceVerdict::Above;
 }
 
 // ===== SigningLedger =====
@@ -1107,6 +1155,9 @@ td::Status SigningLedger::establish(const FenceBlock& block) {
                << block.gen_utime << ", waiting from " << header_.t0 << ") over " << header_.fence.size()
                << " lineages; sessions more than " << kFenceCounterMargin
                << " catchain counters above them sign again; counters:" << lineages_text;
+  // A fence taken before a workchain started is reported now, not only when the started
+  // workchains next change.
+  report_fence_gaps();
   return td::Status::OK();
 }
 
@@ -1149,6 +1200,8 @@ td::Status SigningLedger::start_unknown_history(const td::Bits256& validator, co
   TRY_STATUS(fsync_directory(parent));
   header_ = std::move(header);
   status_ = LedgerStatus::Trusted;
+  // A pending history has no fence and so no gap; the next fence is reported afresh.
+  report_fence_gaps();
   LOG(WARNING) << "signing ledger: this node's earlier signing is unknown; every session is fenced until a "
                   "masterchain block generated at or after "
                << header_.t0 + kHistoryMarginSeconds;
@@ -1197,9 +1250,25 @@ std::shared_ptr<const Admission> SigningLedger::admit_now(const td::Bits256& val
                                << std::max(header_.t0, history.t0) + kHistoryMarginSeconds;
     return fenced;
   }
-  if (header_.history == History::Established && fenced_by_history(header_.fence, shard, cc)) {
-    return Admission::fence(session, PSTRING() << "the session of " << shard.to_str() << " with catchain counter " << cc
-                                               << " is at or below the unknown-history fence");
+  if (header_.history == History::Established) {
+    switch (fence_verdict(header_.fence, shard, cc)) {
+      case FenceVerdict::Above:
+        break;
+      case FenceVerdict::AtOrBelow:
+        return Admission::fence(session, PSTRING() << "the session of " << shard.to_str() << " with catchain counter "
+                                                   << cc << " is at or below the unknown-history fence");
+      case FenceVerdict::UnrelatedLineage:
+        return Admission::fence(session, PSTRING() << "the session of " << shard.to_str()
+                                                   << " is on a lineage no entry of the unknown-history fence "
+                                                      "relates to");
+      case FenceVerdict::AbsentWorkchain:
+        return Admission::fence(session, PSTRING() << "workchain " << shard.workchain
+                                                   << " has no entry in the unknown-history fence; its sessions "
+                                                      "sign only after this identity's ledger "
+                                                   << dir_
+                                                   << " is moved aside on the stopped node and a new fence block is "
+                                                      "taken");
+    }
   }
   const std::string path = log_path(session);
   auto entry = std::find_if(header_.entries.begin(), header_.entries.end(),
@@ -1363,6 +1432,52 @@ td::actor::Task<std::string> SigningLedger::untrusted_reason() {
 
 td::actor::Task<History> SigningLedger::history() {
   co_return header_.history;
+}
+
+td::actor::Task<> SigningLedger::note_started_workchains(std::vector<std::int32_t> started, std::size_t total) {
+  if (started.size() > kMaxStartedWorkchains) {
+    started = bounded_started_workchains(started);
+  }
+  if (total > started.size()) {
+    LOG(ERROR) << "signing ledger " << dir_ << ": the configuration has started " << total
+               << " workchains; only the first " << started.size()
+               << " are checked against the unknown-history fence, which cannot record more lineages";
+  }
+  started_workchains_ = std::move(started);
+  report_fence_gaps();
+  co_return td::Unit{};
+}
+
+void SigningLedger::report_fence_gaps() {
+  std::vector<std::int32_t> gaps;
+  if (status_ == LedgerStatus::Trusted && header_.history == History::Established) {
+    gaps = workchains_missing_from_fence(header_.fence, started_workchains_);
+  }
+  std::size_t logged = 0;
+  std::size_t unlogged = 0;
+  for (const auto workchain : gaps) {
+    if (std::find(reported_gaps_.begin(), reported_gaps_.end(), workchain) != reported_gaps_.end()) {
+      continue;
+    }
+    if (logged == kMaxGapErrorsPerCheck) {
+      ++unlogged;
+      continue;
+    }
+    ++logged;
+    LOG(ERROR) << "signing ledger " << dir_ << ": the unknown-history fence of validator " << header_.validator.to_hex()
+               << " has no entry for workchain " << workchain
+               << ", which the current configuration has started; this identity signs no session of workchain "
+               << workchain << " until this ledger is moved aside on the stopped node and a new fence block is taken";
+  }
+  if (unlogged != 0) {
+    LOG(ERROR) << "signing ledger " << dir_ << ": the unknown-history fence also has no entry for " << unlogged
+               << " more started workchains; the same recovery applies";
+  }
+  reported_gaps_ = std::move(gaps);
+}
+
+td::actor::Task<std::vector<std::int32_t>> SigningLedger::fence_gaps() {
+  co_return reported_gaps_;
 }
 
 td::actor::Task<std::uint64_t> SigningLedger::history_start(td::Bits256 validator, std::uint64_t custody) {
