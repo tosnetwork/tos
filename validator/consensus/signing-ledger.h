@@ -331,9 +331,16 @@ struct HeaderEntry {
 //
 // The ledger then records, for every shard lineage at M, its catchain counter, and from
 // then on fences every session whose lineage is related to an entry with a counter at most
-// kFenceCounterMargin above it. A session of a lineage no entry relates to, a workchain
-// absent at M included, stays fenced: no session of such a workchain is proven to be built
-// after M, so a validator restarts (taking a new t0 and M) after a workchain is added.
+// kFenceCounterMargin above it. M must give a lineage for every workchain its configuration
+// has started (active, enabled at or before gen_utime(M)): the masterchain collator adds
+// such a workchain to the shard configuration of the block it builds, so every collated
+// block has one, but the zerostate does not, and masterchain block 0 is never M.
+//
+// A session of a lineage no entry relates to, a workchain absent at M included, stays
+// fenced: the ledger cannot show that the identity did not sign it elsewhere after M. A
+// restart keeps an established fence, so a validator signs in a workchain created after its
+// M only once, with the node stopped, this identity's ledger directory is moved aside, which
+// takes a new t0 and M; other identities' ledgers stay in place.
 
 inline constexpr std::uint32_t kHistoryMarginSeconds = 91;
 // The largest counter a session built before M can carry, above the counter its lineage has
@@ -368,10 +375,26 @@ struct FenceEntry {
   bool operator==(const FenceEntry& other) const = default;
 };
 
+// How the fence relates to the session of `shard` with catchain counter `cc`. Only Above
+// signs; the others say why the session is fenced.
+enum class FenceVerdict : std::uint8_t {
+  // Above every related entry by more than kFenceCounterMargin.
+  Above = 0,
+  // At or below a related entry + kFenceCounterMargin, or a sentinel counter.
+  AtOrBelow = 1,
+  // Its workchain has entries, none related to its lineage.
+  UnrelatedLineage = 2,
+  // The stored fence has no entry in its workchain, as for a workchain created after the
+  // fence block or a fence taken where the workchain had no lineage yet.
+  AbsentWorkchain = 3,
+};
+
+// The bound is computed in 64 bits, so an entry near the top of the counter range fences
+// everything above it rather than wrapping.
+FenceVerdict fence_verdict(const std::vector<FenceEntry>& fence, ShardIdFull shard, std::uint32_t cc);
+
 // Whether the fence keeps the session of `shard` with catchain counter `cc` from signing.
-// Fails closed: a sentinel counter, or no related entry, is fenced. The bound is computed
-// in 64 bits, so an entry near the top of the counter range fences everything above it
-// rather than wrapping.
+// Fails closed: anything but FenceVerdict::Above is fenced.
 bool fenced_by_history(const std::vector<FenceEntry>& fence, ShardIdFull shard, std::uint32_t cc);
 
 // A masterchain block offered as the fence block M: its id, its generation time and the
@@ -380,11 +403,15 @@ struct FenceBlock {
   BlockIdExt block;
   std::uint32_t gen_utime = 0;
   std::vector<FenceEntry> lineages;
+  // The workchains, other than the masterchain, that the block's configuration has started:
+  // active, and enabled at or before gen_utime. Not recorded; checked against `lineages`.
+  std::vector<std::int32_t> started_workchains = {};
 };
 
 // Why `block` cannot be the fence block of a history waiting from `t0`; nullopt when it can.
-// It can when it was generated at t0 + kHistoryMarginSeconds or later and gives a counter
-// for each of between one and kMaxFenceEntries lineages.
+// It can when it is not masterchain block 0, was generated at t0 + kHistoryMarginSeconds or
+// later, gives a counter for each of between one and kMaxFenceEntries lineages, one of them
+// the masterchain, and has a lineage in every started workchain.
 std::optional<std::string> fence_block_refusal(const FenceBlock& block, std::uint64_t t0);
 
 // A custody time as t0 is kept: unix seconds, rounded up. A later t0 only ever fences more.

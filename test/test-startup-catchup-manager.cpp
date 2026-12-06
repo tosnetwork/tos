@@ -102,6 +102,13 @@ struct ShardSpec {
 
 // One masterchain state: the validator sets, the catchain seqno of the masterchain
 // shard, the consensus config, and the workchain shards (none by default).
+// A workchain in ConfigParam 12.
+struct WorkchainSpec {
+  WorkchainId workchain = basechainId;
+  bool active = true;
+  UnixTime enabled_since = 0;
+};
+
 struct Snapshot {
   td::Ref<block::ValidatorSet> previous, current, next;
   CatchainSeqno cc = 1;
@@ -109,6 +116,10 @@ struct Snapshot {
   td::int32 global_id = 3;
   // ConfigParam 28's catchain lifetime in seconds; nothing when the holder cannot read it.
   std::optional<td::uint32> catchain_lifetime = 250;
+  // ConfigParam 12's workchains.
+  std::vector<WorkchainSpec> workchains = {};
+  // The tip's generation time; when absent, the tip's age decides it.
+  std::optional<UnixTime> gen_utime = std::nullopt;
 };
 
 class StateConfig : public ConfigHolder {
@@ -277,6 +288,17 @@ class State : public MasterchainStateQ {
   }
   td::Ref<McShardHash> get_shard_from_config(ShardIdFull, bool) const override {
     return {};
+  }
+  block::WorkchainSet get_workchain_list() const override {
+    block::WorkchainSet out;
+    for (const auto& spec : snapshot_.workchains) {
+      auto info = td::make_ref<block::WorkchainInfo>();
+      info.write().workchain = spec.workchain;
+      info.write().active = spec.active;
+      info.write().enabled_since = spec.enabled_since;
+      out.emplace(spec.workchain, std::move(info));
+    }
+    return out;
   }
   ValidatorSessionConfig get_consensus_config() const override {
     return StateConfig(snapshot_).get_consensus_config();
@@ -510,13 +532,14 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
   // Install a masterchain tip (and the same shard-client block) aged `age` seconds,
   // without running the group update.
   void set_tip(Snapshot snapshot, BlockSeqno height, double age) {
+    const auto gen_utime = snapshot.gen_utime.value_or(static_cast<UnixTime>(td::Clocks::system() - age));
     last_masterchain_seqno_ = height;
     last_masterchain_block_id_ = BlockIdExt{masterchainId, shardIdAll, height, hash(PSTRING() << "root-" << height),
                                             hash(PSTRING() << "file-" << height)};
     last_masterchain_state_ = td::make_ref<State>(last_masterchain_block_id_, std::move(snapshot));
     last_masterchain_block_handle_ = create_empty_block_handle(last_masterchain_block_id_);
     last_masterchain_block_handle_->set_is_key_block(false);
-    last_masterchain_block_handle_->set_unix_time(static_cast<UnixTime>(td::Clocks::system() - age));
+    last_masterchain_block_handle_->set_unix_time(gen_utime);
     last_masterchain_block_handle_->flushed_upto(last_masterchain_block_handle_->version());
     shard_client_handle_ = last_masterchain_block_handle_;
   }
@@ -1549,6 +1572,60 @@ TEST(StartupCatchupManager, UnknownHistoryMergedParentTentative) {
   auto later = with_shards(f.snapshot(f.current, 1), {{kBase, 10}});
   f.advance(later, 13, kAfterTheMarginOfStart);
   ASSERT_EQ(std::string("admitted"), admission_of(f, f.session_for(later, kBase, 10)));
+}
+
+// A workchain the configuration has started is in the shard configuration of every collated
+// block, but not of the zerostate. A block without it is not the fence block; the next one
+// that lists it is, and the workchain's sessions sign above it.
+TEST(StartupCatchupManager, UnknownHistoryFenceWaitsForEveryStartedWorkchain) {
+  Fixture f;
+  auto without_basechain = f.snapshot(f.current, 1);
+  without_basechain.workchains = {WorkchainSpec{}};
+  settle_fence_at(f, f.snapshot(f.current, 1), without_basechain);
+  auto record = f.identity_record(f.current, 0);
+  ASSERT_TRUE(record.has_value());
+  ASSERT_EQ(td::int64{-1}, record->second);
+  auto with_basechain = with_shards(f.snapshot(f.current, 1), {{kBase, 1}});
+  with_basechain.workchains = {WorkchainSpec{}};
+  f.advance(with_basechain, 12, kAfterTheMarginOfStart);
+  f.run_for(0.5);
+  record = f.identity_record(f.current, 0);
+  ASSERT_TRUE(record.has_value());
+  ASSERT_EQ(td::int64{12}, record->second);
+  auto above = with_shards(f.snapshot(f.current, 1), {{kBase, 4}});
+  above.workchains = {WorkchainSpec{}};
+  f.advance(above, 13, kAfterTheMarginOfStart);
+  ASSERT_EQ(std::string("admitted"), admission_of(f, f.session_for(above, kBase, 4)));
+}
+
+// A workchain the configuration lists but has not started (inactive, or enabled in the
+// future) is not yet in the shard configuration and needs no lineage: the block is the fence.
+TEST(StartupCatchupManager, UnknownHistoryFenceIgnoresWorkchainsNotStarted) {
+  Fixture f;
+  auto at_m = f.snapshot(f.current, 1);
+  at_m.workchains = {WorkchainSpec{basechainId, false, 0}, WorkchainSpec{7, true, 0x7fffffff}};
+  settle_fence_at(f, f.snapshot(f.current, 1), at_m);
+  auto record = f.identity_record(f.current, 0);
+  ASSERT_TRUE(record.has_value());
+  ASSERT_EQ(td::int64{11}, record->second);
+}
+
+// The activation boundary is inclusive and measured at the block's generation time, which
+// here is fixed and later than the host clock: a workchain enabled exactly then needs a
+// lineage, one enabled a second later does not.
+TEST(StartupCatchupManager, UnknownHistoryFenceActivationIsInclusiveAtBlockTime) {
+  const auto at = static_cast<UnixTime>(td::Clocks::system() + 600);
+  for (const auto& [enabled_since, fence_seqno] :
+       {std::pair<UnixTime, td::int64>{at, -1}, std::pair<UnixTime, td::int64>{at + 1, 11}}) {
+    Fixture f;
+    auto at_m = f.snapshot(f.current, 1);
+    at_m.workchains = {WorkchainSpec{basechainId, true, enabled_since}};
+    at_m.gen_utime = at;
+    settle_fence_at(f, f.snapshot(f.current, 1), at_m);
+    auto record = f.identity_record(f.current, 0);
+    ASSERT_TRUE(record.has_value());
+    ASSERT_EQ(fence_seqno, record->second);
+  }
 }
 
 // A tentative group, once built, is kept while no related active group passes its

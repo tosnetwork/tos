@@ -65,7 +65,12 @@ restored or recreated. Such a node:
    - the catchain counter of every shard in M's configuration.
 
    At most 256 lineages are recorded. If a lineage has no counter, or there are
-   more than 256, nothing is recorded, and the next block is tried.
+   more than 256, nothing is recorded, and the next block is tried. The same
+   happens when M has no lineage for a workchain its configuration has started
+   (active, and enabled at or before M's generation time): the masterchain
+   collator adds such a workchain to the shard configuration of the block it
+   builds, but the zerostate has none, so masterchain block 0 is never M. A node
+   that runs before genesis therefore takes block 1 or a later block as M.
 4. **From then on.** A session of shard `x` with counter `c` is fenced in three
    cases:
    - a recorded lineage is related to `x` (equal, ancestor or descendant) and
@@ -125,8 +130,19 @@ Limits, stated plainly:
   attestation tool, which is not provided; it is on the roadmap with the
   exclusive signer.
 - A workchain created after a validator's M has no related lineage at M, so the
-  validator never signs in it until it restarts (taking a new `t0` and M).
-  Roll-restart validators, one at a time, after a workchain is added.
+  validator never signs in it; such a session is fenced with the reason
+  `workchain N has no entry in the unknown-history fence`. A restart keeps the
+  established fence. The validator takes a new `t0` and M only when, with the
+  node stopped, the affected identity's ledger directory is moved aside: its
+  `consensus/signing-ledger.<VALIDATOR_ID_HEX>/` directory when it has one,
+  otherwise `consensus/signing-ledger/` (see [Rebinding a stopped
+  node](#rebinding-a-stopped-node)). Leave other identities' directories in
+  place. Start once the applied masterchain state lists the new workchain in its
+  shard configuration, and go one validator at a time, each signing nothing for
+  about 15 minutes, keeping more than two thirds of the weight signing.
+- A ledger established by an earlier release at the zerostate has only the
+  masterchain lineage and fences every basechain session in the same way.
+  Recover it as above.
 
 ## Rebinding a stopped node
 

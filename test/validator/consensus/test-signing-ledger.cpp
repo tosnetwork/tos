@@ -127,7 +127,8 @@ void test_fence_rule() {
   // A merge of unequal children: the prospective parent's tentative counter is
   // max(children) + 2, fenced through the larger child's entry.
   {
-    const std::vector<FenceEntry> fence = {{basechainId, left.shard, 5}, {basechainId, right.shard, 7}};
+    const std::vector<FenceEntry> fence = {
+        {masterchainId, shardIdAll, 1}, {basechainId, left.shard, 5}, {basechainId, right.shard, 7}};
     require(fenced_by_history(fence, all, 9), "the merged parent's tentative counter max + 2 is fenced");
     require(!fenced_by_history(fence, all, 10), "the merged parent above max + 2 is admitted");
   }
@@ -164,11 +165,27 @@ void test_fence_rule() {
     const std::vector<FenceEntry> low = {{masterchainId, shardIdAll, 3}};
     require(fenced_by_history(low, masterchain, kCounterSentinel), "the sentinel is fenced whatever the entry");
   }
-  // A workchain absent at the fence block is fenced, whatever its configuration says.
+  // A workchain absent at the fence block is fenced, whatever its configuration says: the
+  // ledger cannot show the identity did not sign in it elsewhere after the fence block.
   {
+    const std::vector<FenceEntry> genesis = {{masterchainId, shardIdAll, 0}};
+    require(fence_verdict(genesis, all, 413) == FenceVerdict::AbsentWorkchain,
+            "a workchain absent at the fence block is told apart");
+    require(fenced_by_history(genesis, all, 413), "and fenced");
+    require(!fenced_by_history(genesis, masterchain, 3), "the masterchain above the margin signs");
     const std::vector<FenceEntry> fence = {{masterchainId, shardIdAll, 10}, {basechainId, shardIdAll, 10}};
     require(fenced_by_history(fence, ShardIdFull{7, shardIdAll}, 1000), "an absent workchain is fenced");
+    require(fence_verdict({}, all, 1000) == FenceVerdict::AbsentWorkchain, "an empty fence has no entry for it");
     require(fenced_by_history({}, all, 1000), "an empty fence fences everything");
+    require(fenced_by_history({}, masterchain, 1000), "the masterchain too");
+  }
+  // Within a workchain that has entries, a lineage none relates to stays fenced.
+  {
+    const std::vector<FenceEntry> fence = {{masterchainId, shardIdAll, 10}, {basechainId, left.shard, 5}};
+    require(fence_verdict(fence, right, 1000) == FenceVerdict::UnrelatedLineage, "an unrelated lineage");
+    require(fenced_by_history(fence, right, 1000), "is fenced");
+    require(fence_verdict(fence, left, 1000) == FenceVerdict::Above, "a related one above the margin");
+    require(fence_verdict(fence, left, 7) == FenceVerdict::AtOrBelow, "a related one within it");
   }
   // A split child not yet in the configuration reads its parent's counter (the ancestor
   // branch), so the parent's entry fences the child's tentative session at parent + 2.
@@ -194,8 +211,8 @@ void test_fence_block_rule() {
   require(fence_block_refusal(FenceBlock{id, 1091, two}, t0).has_value(), "t0 + 90 is refused");
   require(!fence_block_refusal(FenceBlock{id, 1092, two}, t0).has_value(), "t0 + 91 is accepted");
   // Exactly kMaxFenceEntries lineages are accepted, one more is refused.
-  std::vector<FenceEntry> at_cap;
-  for (std::size_t i = 0; i < kMaxFenceEntries; ++i) {
+  std::vector<FenceEntry> at_cap = {{masterchainId, shardIdAll, 50}};
+  for (std::size_t i = 1; i < kMaxFenceEntries; ++i) {
     at_cap.push_back({basechainId, static_cast<std::uint64_t>(i) * 2 + 1, 70});
   }
   require(at_cap.size() == 256, "the cap is 256 lineages");
@@ -205,6 +222,25 @@ void test_fence_block_rule() {
   require(fence_block_refusal(FenceBlock{id, 2000, {}}, t0).has_value(), "an empty fence is refused");
   require(fence_block_refusal(FenceBlock{id, 2000, {{masterchainId, shardIdAll, kCounterSentinel}}}, t0).has_value(),
           "a lineage without a counter is refused");
+  require(fence_block_refusal(FenceBlock{id, 2000, {{basechainId, shardIdAll, 70}}}, t0).has_value(),
+          "a fence without a masterchain lineage is refused");
+  // Every workchain the configuration has started needs a lineage. At the zerostate the
+  // basechain is started but not yet in the shard configuration: the masterchain collator
+  // adds it in block 1.
+  const std::vector<FenceEntry> masterchain_only = {{masterchainId, shardIdAll, 0}};
+  require(fence_block_refusal(FenceBlock{id, 2000, masterchain_only, {basechainId}}, t0).has_value(),
+          "a started workchain without a lineage is refused");
+  require(!fence_block_refusal(FenceBlock{id, 2000, two, {basechainId}}, t0).has_value(),
+          "a started workchain with a lineage is accepted");
+  require(!fence_block_refusal(FenceBlock{id, 2000, masterchain_only, {}}, t0).has_value(),
+          "a workchain the configuration has not started needs no lineage");
+  require(!fence_block_refusal(FenceBlock{id, 2000, masterchain_only, {masterchainId}}, t0).has_value(),
+          "the masterchain is covered by its own lineage");
+  require(fence_block_refusal(FenceBlock{id, 2000, two, {basechainId, 7}}, t0).has_value(),
+          "each started workchain is checked");
+  const BlockIdExt zerostate{masterchainId, shardIdAll, 0, fill(0x00), fill(0x5f)};
+  require(fence_block_refusal(FenceBlock{zerostate, 2000, two, {basechainId}}, t0).has_value(),
+          "masterchain block 0 is refused even when it lists every workchain");
   // No admission is never "sign without a record".
   auto fenced = admission_for_validator_group(nullptr, fill(0x31));
   require(fenced != nullptr && fenced->fenced && fenced->signing_stopped(),
@@ -469,6 +505,7 @@ class Driver : public td::actor::Actor {
     co_await test_prune_and_floor();
     co_await test_unknown_history();
     co_await test_identity_history();
+    co_await test_genesis_fence();
     co_await test_bound_identity();
     co_await test_untrusted_becomes_pending();
     co_await test_genesis_ledger();
@@ -726,6 +763,71 @@ class Driver : public td::actor::Actor {
     co_return td::Unit{};
   }
 
+  // A node whose custody began before genesis. Its first qualifying block is the zerostate,
+  // which has no basechain lineage yet; it must wait for block 1 and then sign basechain
+  // sessions above the fence.
+  td::actor::Task<> test_genesis_fence() {
+    const ShardIdFull mc{masterchainId, shardIdAll};
+    const ShardIdFull base{basechainId, shardIdAll};
+    const std::vector<FenceEntry> at_zerostate = {{masterchainId, shardIdAll, 0}};
+    const std::vector<FenceEntry> at_block_1 = {{masterchainId, shardIdAll, 0}, {basechainId, shardIdAll, 0}};
+    auto with_basechain_started = [](FenceBlock block) {
+      block.started_workchains = {basechainId};
+      return block;
+    };
+    {
+      const auto dir = scratch() + "/signing-ledger";
+      auto ledger =
+          td::actor::create_actor<SigningLedger>("pre-genesis", dir, default_file_ops(), nullptr, clock_at(1000));
+      auto at_genesis =
+          co_await td::actor::ask(ledger.get(), &SigningLedger::admit, validator_, fill(0x60), base, std::uint32_t{3},
+                                  IdentityHistory{1000, with_basechain_started(fence_block(0, 2000, at_zerostate))});
+      require(at_genesis->fenced && at_genesis->history_unknown, "the zerostate does not settle the history");
+      require(co_await td::actor::ask(ledger.get(), &SigningLedger::history) == History::Pending, "still pending");
+      require(co_await td::actor::ask(ledger.get(), &SigningLedger::offer_fence_block, validator_, std::uint64_t{1000},
+                                      with_basechain_started(fence_block(1, 2001, at_block_1))),
+              "block 1 settles it");
+      require(!(co_await admit(ledger.get(), fill(0x61), base, 3))->fenced, "a basechain session above it signs");
+      require((co_await admit(ledger.get(), fill(0x62), base, 2))->fenced, "the basechain margin holds");
+      require(!(co_await admit(ledger.get(), fill(0x63), mc, 3))->fenced, "a masterchain session above it signs");
+    }
+    {
+      // A ledger an earlier release established at the zerostate: floor at masterchain
+      // block 0 and a fence over the masterchain alone. The basechain stays fenced, with a
+      // reason naming the workchain and the recovery; the masterchain signs above the margin.
+      const auto dir = scratch() + "/signing-ledger";
+      require(std::filesystem::create_directories(dir), "the ledger directory");
+      auto binding = binding_of(dir);
+      require(binding.is_ok(), "the ledger directory's binding");
+      Header header;
+      header.validator = validator_;
+      header.dir = binding.move_as_ok();
+      header.floor = BlockIdExt{masterchainId, shardIdAll, 0, fill(0x00), fill(0x5f)};
+      header.history = History::Established;
+      header.t0 = 1000;
+      header.fence = at_zerostate;
+      {
+        std::ofstream out(dir + "/ledger", std::ios::binary);
+        out << encode_header(header);
+      }
+      auto ledger =
+          td::actor::create_actor<SigningLedger>("zerostate-fenced", dir, default_file_ops(), nullptr, clock_at(3000));
+      require(co_await td::actor::ask(ledger.get(), &SigningLedger::history) == History::Established,
+              "the stored zerostate fence is loaded");
+      auto floor = co_await td::actor::ask(ledger.get(), &SigningLedger::floor);
+      require(floor.has_value() && floor->seqno() == 0, "with its zerostate floor");
+      auto fenced = co_await admit(ledger.get(), fill(0x65), base, 413);
+      require(fenced->fenced, "the basechain stays fenced");
+      require(fenced->reason.find("workchain 0 has no entry") != std::string::npos &&
+                  fenced->reason.find("this identity's ledger " + dir + " is moved aside") != std::string::npos,
+              "and the reason names the workchain and this identity's ledger directory to move aside");
+      require((co_await admit(ledger.get(), fill(0x66), mc, 2))->fenced, "the masterchain within the margin is fenced");
+      require(!(co_await admit(ledger.get(), fill(0x67), mc, 3))->fenced, "the masterchain above the margin signs");
+    }
+    std::printf("genesis fence: ok\n");
+    co_return td::Unit{};
+  }
+
   td::actor::Task<> test_unknown_history() {
     const auto dir = scratch() + "/signing-ledger";
     const ShardIdFull mc{masterchainId, shardIdAll};
@@ -778,8 +880,9 @@ class Driver : public td::actor::Actor {
       auto above = co_await admit(ledger.get(), fill(0x13), mc, 53);
       require(!above->fenced, "the masterchain at +3 is admitted");
       require((co_await reserve(above, skip(1))).result == ReserveResult::Reserved, "and records");
-      require((co_await admit(ledger.get(), fill(0x14), ShardIdFull{9, shardIdAll}, 1000))->fenced,
-              "a workchain absent at the fence block is fenced");
+      auto absent = co_await admit(ledger.get(), fill(0x14), ShardIdFull{9, shardIdAll}, 1000);
+      require(absent->fenced, "a workchain absent at the fence block is fenced");
+      require(absent->reason.find("workchain 9 has no entry") != std::string::npos, "and says why");
       require(co_await offer(ledger.get(), 13, 9999, at_m), "a settled history stays settled");
     }
     std::printf("unknown history: ok\n");

@@ -4499,6 +4499,13 @@ void ValidatorManagerImpl::record_signing_fence_blocks() {
     const auto id = shard->shard();
     block.lineages.push_back({id.workchain, id.shard, last_masterchain_state_->get_shard_cc_seqno(id)});
   }
+  // The workchains the masterchain collator adds to the shard configuration of a block it
+  // builds at this time; a fence block must have a lineage in each.
+  for (const auto &[workchain, info] : last_masterchain_state_->get_workchain_list()) {
+    if (info.not_null() && info->active && info->enabled_since <= block.gen_utime) {
+      block.started_workchains.push_back(workchain);
+    }
+  }
   for (auto &[validator_id, identity] : signing_identities_) {
     if (identity.fence_block.has_value()) {
       continue;
