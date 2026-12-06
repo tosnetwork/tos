@@ -38,7 +38,11 @@ use chain_block::{
     Cell, Deserializable, MsgAddressInt, SliceData, UInt256, read_single_root_boc, write_boc,
 };
 use chain_rpc_client::v2::data_models::BlockIdExt;
-use common::{app_config::AppConfig, task_cancellation::CancellationCtx, time_format};
+use common::app_config::{
+    AppConfig, DEFAULT_INDEXER_READ_AHEAD_HEIGHTS, DEFAULT_INDEXER_READ_CONCURRENCY,
+    IndexerScanConfig,
+};
+use common::{task_cancellation::CancellationCtx, time_format};
 use contracts::contract_codes::NOMINATOR_POOL_CODE;
 use contracts::{
     AgentAccountContract, CapabilityRegistryContract, ChainProvider, DisputeContract,
@@ -51,6 +55,8 @@ const DNS_COLLECTION_ADDRESS: &str =
     "0:cec242160fa821bc402586947649f25d4a0c1b02808d1dce93c893e98061bb8a";
 const DNS_ITEM_CODE_DEPTH: u16 = 11;
 
+use crate::indexer::paced_provider::PacedChainProvider;
+use crate::indexer::read_ahead::ReadAhead;
 use crate::indexer::store::{
     AddressRefresh, AddressTouch, BatchPhase, BlockFullId, DnsDomainHistoryRecord,
     ExplorerBlockRecord, ExplorerTransactionRecord, IndexedRecord, IndexerStore, LedgerStatus,
@@ -165,7 +171,13 @@ pub async fn run(
     runtime_cfg: Arc<dyn RuntimeConfig>,
     indexer_store: Arc<IndexerStore>,
 ) -> anyhow::Result<()> {
-    let chain_provider = runtime_cfg.chain_provider();
+    // Every read the indexer makes, read-ahead included, is paced below the
+    // node's per-source budget rather than being refused by it.
+    let chain_provider: Arc<dyn ChainProvider> = Arc::new(PacedChainProvider::new(
+        runtime_cfg.chain_provider(),
+        app_config.indexer_scan.max_requests_per_second,
+    ));
+    let limits = ScanLimits::from_config(&app_config.indexer_scan);
     let pool_snapshots = pool_snapshot_source(&app_config);
     let known = KnownCodeHashes::compute()?;
     let probe_budget = ProbeBudget::new();
@@ -179,19 +191,25 @@ pub async fn run(
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if let Err(e) = tick(
+                match tick(
                     &chain_provider,
                     pool_snapshots.as_ref(),
                     &indexer_store,
                     &known,
                     &probe_budget,
-                    &ScanLimits::production(),
+                    &limits,
                     retention_blocks,
                     &mut prune,
                 )
                 .await
                 {
-                    tracing::error!(target: "indexer", "scan error: {:#}", e);
+                    // Still behind after a pass that made progress: start the
+                    // next pass now. The per-pass bounds keep each pass short;
+                    // waiting a whole interval between them would cap how fast
+                    // a lagging index can catch up.
+                    Ok(outcome) if outcome.keep_going() => interval.reset_immediately(),
+                    Ok(_) => {}
+                    Err(e) => tracing::error!(target: "indexer", "scan error: {:#}", e),
                 }
             }
             _ = cancel.changed() => {
@@ -274,6 +292,10 @@ struct ScanLimits {
     max_shard_work: usize,
     /// Bounds of one drain of the address refresh queue.
     refresh: RefreshBudget,
+    /// Masterchain heights read ahead of the one being applied; 0 is off.
+    read_ahead_heights: u32,
+    /// Read-ahead reads in flight at once.
+    read_concurrency: u32,
 }
 
 /// Bounds of one drain of the address refresh queue.
@@ -303,6 +325,16 @@ impl ScanLimits {
             max_batches: MAX_BLOCKS_PER_TICK,
             max_shard_work: MAX_SHARD_WORK_PER_TICK,
             refresh: RefreshBudget::production(),
+            read_ahead_heights: DEFAULT_INDEXER_READ_AHEAD_HEIGHTS,
+            read_concurrency: DEFAULT_INDEXER_READ_CONCURRENCY,
+        }
+    }
+
+    fn from_config(config: &IndexerScanConfig) -> Self {
+        Self {
+            read_ahead_heights: config.read_ahead_heights,
+            read_concurrency: config.read_concurrency,
+            ..Self::production()
         }
     }
 }
@@ -313,6 +345,17 @@ impl ScanLimits {
 struct ScanOutcome {
     remote_tip: u32,
     published_mc_seqno: u32,
+    /// Masterchain heights this pass published.
+    published_now: u32,
+}
+
+impl ScanOutcome {
+    /// Whether another pass should start without waiting: this one made
+    /// progress and the index is still behind the tip it observed. A pass
+    /// that published nothing waits, so a stuck height cannot spin.
+    fn keep_going(&self) -> bool {
+        self.published_now > 0 && self.published_mc_seqno < self.remote_tip
+    }
 }
 
 /// Retention bookkeeping carried across ticks.
@@ -441,6 +484,14 @@ async fn scan_new_blocks(
 
     let mut published_now = 0u32;
     let mut work_left = limits.max_shard_work;
+    // Lives for this pass only: nothing read ahead outlives the checks above.
+    let mut ahead = ReadAhead::new(
+        chain_provider.clone(),
+        master_shard,
+        limits.read_ahead_heights,
+        limits.read_concurrency,
+        store.canonical_shard_frontier()?,
+    );
     loop {
         let Some(batch) = store.pending_batch()? else {
             if published_now >= limits.max_batches {
@@ -450,12 +501,22 @@ async fn scan_new_blocks(
             if next > target {
                 break;
             }
-            let id = masterchain_block_id(chain_provider, master_shard, next).await?;
+            let id = match ahead.master_id(next, target).await {
+                Some(id) => id,
+                None => masterchain_block_id(chain_provider, master_shard, next).await?,
+            };
             store.begin_batch(&checkpoint_of(&id))?;
             continue;
         };
-        match advance_batch(chain_provider, store, &batch.anchor, master_shard, &mut work_left)
-            .await?
+        match advance_batch(
+            chain_provider,
+            store,
+            &batch.anchor,
+            master_shard,
+            &mut work_left,
+            &mut ahead,
+        )
+        .await?
         {
             BatchProgress::Pending => break,
             BatchProgress::Assembled => {
@@ -468,6 +529,8 @@ async fn scan_new_blocks(
                         "masterchain block changed while its batch was assembled; discarding it",
                     );
                     store.discard_pending_batch()?;
+                    // Whatever was read ahead may belong to the replaced block.
+                    ahead.clear();
                     continue;
                 }
                 store.publish_batch(master_shard, &batch.anchor)?;
@@ -484,10 +547,14 @@ async fn scan_new_blocks(
             }
         }
     }
-    Ok(ScanOutcome { remote_tip: target, published_mc_seqno: store.published_mc_seqno()? })
+    Ok(ScanOutcome {
+        remote_tip: target,
+        published_mc_seqno: store.published_mc_seqno()?,
+        published_now,
+    })
 }
 
-fn is_anchor(actual: &BlockFullId, anchor: &MasterchainCheckpoint) -> bool {
+pub(super) fn is_anchor(actual: &BlockFullId, anchor: &MasterchainCheckpoint) -> bool {
     actual.workchain == -1
         && actual.seqno == anchor.seqno
         && actual.root_hash == anchor.root_hash
@@ -517,6 +584,7 @@ async fn advance_batch(
     anchor: &MasterchainCheckpoint,
     master_shard: i64,
     work_left: &mut usize,
+    ahead: &mut ReadAhead,
 ) -> anyhow::Result<BatchProgress> {
     loop {
         let batch = store
@@ -536,7 +604,10 @@ async fn advance_batch(
                     root_hash: anchor.root_hash.clone(),
                     file_hash: anchor.file_hash.clone(),
                 };
-                let scanned = scan_exact_block(chain_provider, &id, anchor.seqno).await?;
+                let scanned = match ahead.take_master_scan(anchor) {
+                    Some(scanned) => scanned,
+                    None => scan_exact_block(chain_provider, &id, anchor.seqno).await?,
+                };
                 store.commit_scanned_block(
                     anchor.seqno,
                     &ScannedTarget::Master,
@@ -546,7 +617,10 @@ async fn advance_batch(
                 )?;
             }
             BatchPhase::SeedShards => {
-                let shards = chain_provider.get_shards(anchor.seqno).await?.shards;
+                let shards = match ahead.take_shards(anchor) {
+                    Some(shards) => shards,
+                    None => chain_provider.get_shards(anchor.seqno).await?.shards,
+                };
                 let heads = shards.iter().map(full_id).collect::<anyhow::Result<Vec<_>>>()?;
                 store.seed_batch_heads(anchor.seqno, &heads)?;
             }
@@ -564,12 +638,18 @@ async fn advance_batch(
                         if store.resolve_at_frontier(anchor.seqno, &id)? {
                             continue;
                         }
-                        let parents = chain_provider.get_block_parents(&rpc_block_id(&id)?).await?;
+                        let parents = match ahead.take_parents(&id) {
+                            Some(parents) => parents,
+                            None => chain_provider.get_block_parents(&rpc_block_id(&id)?).await?,
+                        };
                         let parents = proof_parents(&id, &parents)?;
                         store.record_parents(anchor.seqno, &id, &parents)?;
                     }
                     ShardStep::Scan(id) => {
-                        let scanned = scan_exact_block(chain_provider, &id, anchor.seqno).await?;
+                        let scanned = match ahead.take_scan(&id, anchor.seqno) {
+                            Some(scanned) => scanned,
+                            None => scan_exact_block(chain_provider, &id, anchor.seqno).await?,
+                        };
                         store.commit_scanned_block(
                             anchor.seqno,
                             &ScannedTarget::Shard(id),
@@ -662,15 +742,15 @@ fn proof_parents(child: &BlockFullId, parents: &[BlockIdExt]) -> anyhow::Result<
 }
 
 /// One exact block's explorer rows and per-address touch counts.
-struct ScannedBlock {
-    block: ExplorerBlockRecord,
-    transactions: Vec<ExplorerTransactionRecord>,
-    touches: Vec<AddressTouch>,
+pub(super) struct ScannedBlock {
+    pub(super) block: ExplorerBlockRecord,
+    pub(super) transactions: Vec<ExplorerTransactionRecord>,
+    pub(super) touches: Vec<AddressTouch>,
 }
 
 /// Reads every transaction page of one exact block. Every page must report
 /// exactly the requested identity; nothing is written here.
-async fn scan_exact_block(
+pub(super) async fn scan_exact_block(
     chain_provider: &Arc<dyn ChainProvider>,
     id: &BlockFullId,
     observed_mc_seqno: u32,
@@ -998,7 +1078,7 @@ async fn visit_address(
 
 /// Converts an RPC block id into a full identity, refusing ids whose hashes
 /// are not 32 bytes: a truncated hash is not an identity.
-fn full_id(id: &BlockIdExt) -> anyhow::Result<BlockFullId> {
+pub(super) fn full_id(id: &BlockIdExt) -> anyhow::Result<BlockFullId> {
     anyhow::ensure!(
         id.root_hash.len() == 32 && id.file_hash.len() == 32,
         "block id {}:{}:{} lacks full 32-byte hashes",
@@ -1016,7 +1096,7 @@ fn full_id(id: &BlockIdExt) -> anyhow::Result<BlockFullId> {
 }
 
 /// The exact identity the chain currently reports for one masterchain seqno.
-async fn masterchain_block_id(
+pub(super) async fn masterchain_block_id(
     chain_provider: &Arc<dyn ChainProvider>,
     master_shard: i64,
     seqno: u32,
@@ -2162,11 +2242,24 @@ mod tests {
         shards_by_mc:
             std::sync::Mutex<std::collections::HashMap<u32, contracts::chain_provider::ShardsInfo>>,
         parents: std::sync::Mutex<std::collections::HashMap<(i32, i64, u32), Vec<BlockIdExt>>>,
+        /// Simulated node latency of every block, shard and parent read.
+        delay: std::sync::Mutex<Duration>,
+        /// Reads in flight now, and the most ever in flight at once.
+        in_flight: std::sync::Mutex<(usize, usize)>,
+        /// Page reads per block, and a block to swap in just before its n-th read.
+        page_reads: std::sync::Mutex<std::collections::HashMap<(i32, i64, u32), usize>>,
+        swap_before_read: std::sync::Mutex<
+            Option<((i32, i64, u32), usize, contracts::chain_provider::BlockTransactionsPage)>,
+        >,
     }
 
     impl ScriptedBlocksProvider {
         fn new() -> Self {
             Self {
+                delay: std::sync::Mutex::new(Duration::ZERO),
+                in_flight: std::sync::Mutex::new((0, 0)),
+                page_reads: std::sync::Mutex::new(std::collections::HashMap::new()),
+                swap_before_read: std::sync::Mutex::new(None),
                 by_seqno: std::sync::Mutex::new(std::collections::HashMap::new()),
                 call_count: std::sync::Mutex::new(0),
                 masterchain_info: std::sync::Mutex::new(None),
@@ -2200,6 +2293,64 @@ mod tests {
 
         fn calls_made(&self) -> usize {
             *self.call_count.lock().unwrap()
+        }
+
+        /// From the `nth` page read of `key` on (counting from now), the
+        /// chain reports the block tagged `block_hash` there instead.
+        fn swap_before_read(&self, key: (i32, i64, u32), nth: usize, block_hash: &str) {
+            let mut page = self.by_seqno.lock().unwrap()[&key].clone();
+            if let Some(id) = page.id.as_mut() {
+                id.root_hash = hex::decode(block_hash).unwrap();
+            }
+            self.page_reads.lock().unwrap().insert(key, 0);
+            *self.swap_before_read.lock().unwrap() = Some((key, nth, page));
+        }
+
+        fn set_delay(&self, delay: Duration) {
+            *self.delay.lock().unwrap() = delay;
+        }
+
+        fn max_in_flight(&self) -> usize {
+            self.in_flight.lock().unwrap().1
+        }
+
+        /// One simulated node round trip.
+        async fn round_trip(&self) {
+            {
+                let mut in_flight = self.in_flight.lock().unwrap();
+                in_flight.0 += 1;
+                in_flight.1 = in_flight.1.max(in_flight.0);
+            }
+            let delay = *self.delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            self.in_flight.lock().unwrap().0 -= 1;
+        }
+
+        /// A chain of `heights` masterchain blocks, each referencing one new
+        /// basechain block whose parent is the previous one, with a
+        /// transaction in every third basechain block.
+        fn linear_chain(heights: u32) -> Self {
+            let provider = Self::new();
+            let shard = i64::MIN;
+            for seqno in 1..=heights {
+                provider.set_on(-1, shard, seqno, &format!("a{seqno:063x}"));
+                provider.set_on(0, shard, seqno, &format!("b{seqno:063x}"));
+                if seqno > 1 {
+                    provider.set_parents((0, shard, seqno), vec![(0, shard, seqno - 1)]);
+                }
+                if seqno % 3 == 0 {
+                    provider.set_transaction_on(
+                        (0, shard, seqno),
+                        &format!("{seqno:064x}"),
+                        &format!("c{seqno:063x}"),
+                    );
+                }
+                provider.set_shards_at(seqno, &[(0, shard, seqno)]);
+            }
+            provider.set_masterchain_info(heights, shard);
+            provider
         }
 
         fn set_masterchain_info(&self, seqno: u32, shard: i64) {
@@ -2324,12 +2475,14 @@ mod tests {
             &self,
             seqno: u32,
         ) -> anyhow::Result<contracts::chain_provider::ShardsInfo> {
+            self.round_trip().await;
             if let Some(shards) = self.shards_by_mc.lock().unwrap().get(&seqno) {
                 return Ok(shards.clone());
             }
             self.shards.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("no scripted shards"))
         }
         async fn get_block_parents(&self, id: &BlockIdExt) -> anyhow::Result<Vec<BlockIdExt>> {
+            self.round_trip().await;
             if let Some(parents) =
                 self.parents.lock().unwrap().get(&(id.workchain, id.shard, id.seqno))
             {
@@ -2357,6 +2510,21 @@ mod tests {
             _count: u32,
         ) -> anyhow::Result<contracts::chain_provider::BlockTransactionsPage> {
             *self.call_count.lock().unwrap() += 1;
+            self.round_trip().await;
+            let key = (workchain, shard, seqno);
+            let reads = {
+                let mut reads = self.page_reads.lock().unwrap();
+                let count = reads.entry(key).or_insert(0);
+                *count += 1;
+                *count
+            };
+            let mut swap = self.swap_before_read.lock().unwrap();
+            if swap.as_ref().is_some_and(|(at, nth, _)| *at == key && *nth == reads) {
+                if let Some((_, _, page)) = swap.take() {
+                    self.by_seqno.lock().unwrap().insert(key, page);
+                }
+            }
+            drop(swap);
             self.by_seqno.lock().unwrap().get(&(workchain, shard, seqno)).cloned().ok_or_else(
                 || anyhow::anyhow!("no scripted block for ({workchain}, {shard}, {seqno})"),
             )
@@ -2365,6 +2533,248 @@ mod tests {
 
     fn known_code_hashes_for_test() -> KnownCodeHashes {
         KnownCodeHashes::compute().unwrap()
+    }
+
+    // ─── Read-ahead ────────────────────────────────────────────────────────
+
+    fn reading(read_ahead_heights: u32, read_concurrency: u32) -> ScanLimits {
+        ScanLimits { read_ahead_heights, read_concurrency, ..ScanLimits::production() }
+    }
+
+    async fn scan_with(
+        provider: &Arc<ScriptedBlocksProvider>,
+        store: &IndexerStore,
+        limits: &ScanLimits,
+    ) {
+        let dyn_provider: Arc<dyn ChainProvider> = provider.clone();
+        scan_new_blocks(
+            &dyn_provider,
+            &no_pool_snapshots(),
+            store,
+            &known_code_hashes_for_test(),
+            &ProbeBudget::new(),
+            limits,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_ahead_indexes_exactly_what_step_by_step_reading_indexes() {
+        let heights = 30;
+        let stepwise = IndexerStore::open_in_memory().unwrap();
+        scan_with(
+            &Arc::new(ScriptedBlocksProvider::linear_chain(heights)),
+            &stepwise,
+            &reading(0, 1),
+        )
+        .await;
+        let ahead = IndexerStore::open_in_memory().unwrap();
+        scan_with(&Arc::new(ScriptedBlocksProvider::linear_chain(heights)), &ahead, &reading(8, 4))
+            .await;
+
+        assert_eq!(stepwise.published_mc_seqno().unwrap(), heights);
+        assert_eq!(ahead.published_mc_seqno().unwrap(), heights);
+        let shard = i64::MIN;
+        assert_eq!(
+            stepwise.checkpoint(&format!("0:{shard}")).unwrap(),
+            ahead.checkpoint(&format!("0:{shard}")).unwrap()
+        );
+        for seqno in 1..=heights {
+            for workchain in [-1, 0] {
+                let expected = stepwise.explorer_block_root(workchain, shard, seqno).unwrap();
+                assert!(expected.is_some(), "step-by-step missed {workchain}:{seqno}");
+                assert_eq!(
+                    ahead.explorer_block_root(workchain, shard, seqno).unwrap(),
+                    expected,
+                    "block {workchain}:{seqno}"
+                );
+            }
+            assert_eq!(
+                ahead.masterchain_block(seqno).unwrap().is_some(),
+                stepwise.masterchain_block(seqno).unwrap().is_some()
+            );
+            if seqno % 3 == 0 {
+                let hash = format!("c{seqno:063x}");
+                let expected = stepwise.explorer_transaction(&hash).unwrap().unwrap();
+                let actual = ahead.explorer_transaction(&hash).unwrap().unwrap();
+                assert_eq!((actual.seqno, actual.account), (expected.seqno, expected.account));
+            }
+        }
+        assert_eq!(
+            ahead.canonical_shard_frontier().unwrap()[0].root_hash,
+            stepwise.canonical_shard_frontier().unwrap()[0].root_hash
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_ahead_overlaps_node_reads_that_stepwise_reading_waits_for() {
+        let heights = 24;
+        let delay = Duration::from_millis(20);
+
+        let stepwise_provider = Arc::new(ScriptedBlocksProvider::linear_chain(heights));
+        stepwise_provider.set_delay(delay);
+        let started = tokio::time::Instant::now();
+        scan_with(&stepwise_provider, &IndexerStore::open_in_memory().unwrap(), &reading(0, 1))
+            .await;
+        let stepwise = started.elapsed();
+        assert_eq!(stepwise_provider.max_in_flight(), 1, "stepwise reading has one read at a time");
+
+        let ahead_provider = Arc::new(ScriptedBlocksProvider::linear_chain(heights));
+        ahead_provider.set_delay(delay);
+        let started = tokio::time::Instant::now();
+        scan_with(&ahead_provider, &IndexerStore::open_in_memory().unwrap(), &reading(8, 8)).await;
+        let ahead = started.elapsed();
+
+        assert!(
+            ahead * 3 < stepwise,
+            "read-ahead should hide most of the latency: {ahead:?} vs {stepwise:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_ahead_keeps_its_reads_in_flight_within_the_concurrency() {
+        let provider = Arc::new(ScriptedBlocksProvider::linear_chain(40));
+        provider.set_delay(Duration::from_millis(5));
+        scan_with(&provider, &IndexerStore::open_in_memory().unwrap(), &reading(16, 3)).await;
+        // Three read-ahead permits plus the one step that reads for itself
+        // (the pre-publish identity re-check is never read ahead).
+        assert!(provider.max_in_flight() <= 4, "{} reads in flight", provider.max_in_flight());
+        assert!(provider.max_in_flight() >= 2, "read-ahead should overlap reads");
+    }
+
+    fn checkpoint_for(seqno: u32, tag: &str) -> MasterchainCheckpoint {
+        MasterchainCheckpoint { seqno, root_hash: tag.repeat(32), file_hash: "00".repeat(32) }
+    }
+
+    #[tokio::test]
+    async fn cleared_read_ahead_reads_the_chain_again() {
+        let provider = Arc::new(ScriptedBlocksProvider::linear_chain(3));
+        let shard = i64::MIN;
+        provider.set_on(-1, shard, 1, &"a1".repeat(32));
+        let dyn_provider: Arc<dyn ChainProvider> = provider.clone();
+        let mut ahead = ReadAhead::new(dyn_provider, shard, 4, 2, Vec::new());
+        assert_eq!(ahead.master_id(1, 3).await.unwrap().root_hash, "a1".repeat(32));
+
+        // The chain now reports another block at height 1.
+        provider.set_on(-1, shard, 1, &"f1".repeat(32));
+        assert_eq!(
+            ahead.master_id(1, 3).await.unwrap().root_hash,
+            "a1".repeat(32),
+            "until cleared, what was read stays"
+        );
+        ahead.clear();
+        assert_eq!(ahead.master_id(1, 3).await.unwrap().root_hash, "f1".repeat(32));
+    }
+
+    #[tokio::test]
+    async fn reads_for_another_block_at_the_same_height_are_not_served() {
+        let provider = Arc::new(ScriptedBlocksProvider::linear_chain(3));
+        let shard = i64::MIN;
+        provider.set_on(-1, shard, 1, &"a1".repeat(32));
+        let dyn_provider: Arc<dyn ChainProvider> = provider.clone();
+        let mut ahead = ReadAhead::new(dyn_provider, shard, 4, 2, Vec::new());
+        assert!(ahead.master_id(1, 3).await.is_some());
+
+        let other = checkpoint_for(1, "e1");
+        assert!(ahead.take_master_scan(&other).is_none());
+        assert!(ahead.take_shards(&other).is_none());
+
+        let read = checkpoint_for(1, "a1");
+        let scanned = ahead.take_master_scan(&read).expect("read for this block");
+        assert_eq!(scanned.block.observed_mc_seqno, 1);
+        assert!(ahead.take_shards(&read).is_some());
+        assert!(ahead.take_master_scan(&read).is_none(), "a read is served once");
+    }
+
+    #[tokio::test]
+    async fn read_ahead_drops_heights_below_the_one_opened() {
+        let provider = Arc::new(ScriptedBlocksProvider::linear_chain(12));
+        let shard = i64::MIN;
+        let dyn_provider: Arc<dyn ChainProvider> = provider.clone();
+        let mut ahead = ReadAhead::new(dyn_provider, shard, 4, 4, Vec::new());
+
+        assert!(ahead.master_id(1, 12).await.is_some());
+        let (pending, ready, _) = ahead.held();
+        assert!(pending + ready <= 4, "at most four heights are held: {pending} + {ready}");
+
+        assert!(ahead.master_id(9, 12).await.is_some());
+        let (pending, ready, _) = ahead.held();
+        assert!(pending + ready <= 4, "at most four heights are held: {pending} + {ready}");
+        // Let the reads for 9..=12 finish, then open 12: only 12 is left.
+        for seqno in 10..=12 {
+            assert!(ahead.master_id(seqno, 12).await.is_some());
+        }
+        let (pending, ready, blocks) = ahead.held();
+        assert_eq!((pending, ready), (0, 1));
+        assert!(blocks <= 1, "shard reads for passed heights are dropped: {blocks}");
+    }
+
+    #[tokio::test]
+    async fn a_scanned_shard_block_is_stamped_with_the_height_that_applies_it() {
+        let provider = Arc::new(ScriptedBlocksProvider::linear_chain(3));
+        let shard = i64::MIN;
+        let dyn_provider: Arc<dyn ChainProvider> = provider.clone();
+        let mut ahead = ReadAhead::new(dyn_provider, shard, 1, 1, Vec::new());
+        assert!(ahead.master_id(2, 3).await.is_some());
+        let id = full_id(&provider.by_seqno.lock().unwrap()[&(0, shard, 2)].id.clone().unwrap())
+            .unwrap();
+        let scanned = ahead.take_scan(&id, 7).expect("head of height 2 was read");
+        assert_eq!(scanned.block.observed_mc_seqno, 7);
+        assert!(ahead.take_scan(&id, 7).is_none(), "a read is served once");
+        assert!(ahead.take_parents(&id).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_height_replaced_before_publish_is_read_again_not_served_from_read_ahead() {
+        let provider = Arc::new(ScriptedBlocksProvider::linear_chain(2));
+        let shard = i64::MIN;
+        let store = IndexerStore::open_in_memory().unwrap();
+        provider.set_masterchain_info(1, shard);
+        scan_with(&provider, &store, &reading(8, 4)).await;
+        assert_eq!(store.published_mc_seqno().unwrap(), 1);
+
+        // Height 2 is read ahead (its identity, then its own page), and the
+        // chain replaces it just before the pre-publish re-check reads it.
+        provider.set_masterchain_info(2, shard);
+        provider.swap_before_read((-1, shard, 2), 3, &"f2".repeat(32));
+        scan_with(&provider, &store, &reading(8, 4)).await;
+
+        assert_eq!(store.published_mc_seqno().unwrap(), 2);
+        assert_eq!(store.canonical_state().unwrap().unwrap().root_hash, "f2".repeat(32));
+    }
+
+    #[tokio::test]
+    async fn a_published_shard_head_is_not_read_ahead_again() {
+        // The basechain stalls: heights 2..=6 all reference the head height 1
+        // published, which the step settles without a read.
+        let provider = Arc::new(ScriptedBlocksProvider::linear_chain(6));
+        let shard = i64::MIN;
+        for seqno in 2..=6 {
+            provider.set_shards_at(seqno, &[(0, shard, 1)]);
+        }
+        let store = IndexerStore::open_in_memory().unwrap();
+        provider.set_masterchain_info(1, shard);
+        scan_with(&provider, &store, &reading(8, 4)).await;
+        let reads_of_head = || provider.page_reads.lock().unwrap().get(&(0, shard, 1)).copied();
+        assert_eq!(reads_of_head(), Some(1));
+
+        provider.set_masterchain_info(6, shard);
+        scan_with(&provider, &store, &reading(8, 4)).await;
+        assert_eq!(store.published_mc_seqno().unwrap(), 6);
+        assert_eq!(reads_of_head(), Some(1), "the published head was read again");
+    }
+
+    #[test]
+    fn another_pass_starts_at_once_only_after_progress_while_behind() {
+        let outcome = |published_now, published_mc_seqno, remote_tip| ScanOutcome {
+            remote_tip,
+            published_mc_seqno,
+            published_now,
+        };
+        assert!(outcome(200, 300, 1000).keep_going());
+        assert!(!outcome(0, 300, 1000).keep_going(), "no progress: wait for the interval");
+        assert!(!outcome(5, 1000, 1000).keep_going(), "caught up: wait for the interval");
     }
 
     #[tokio::test]

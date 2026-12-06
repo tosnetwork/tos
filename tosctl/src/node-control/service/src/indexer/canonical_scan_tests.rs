@@ -493,7 +493,10 @@ impl ChainProvider for FakeChain {
 }
 
 pub(super) fn limits(max_batches: u32, max_shard_work: usize) -> ScanLimits {
-    ScanLimits { max_batches, max_shard_work, refresh: RefreshBudget::production() }
+    // These scenarios script faults and count reads by their position in the
+    // step-by-step sequence, so they run without read-ahead; read-ahead is
+    // checked against step-by-step results in the indexer task's own tests.
+    ScanLimits { max_batches, max_shard_work, read_ahead_heights: 0, ..ScanLimits::production() }
 }
 
 pub(super) async fn run_tick(
@@ -635,7 +638,10 @@ async fn deep_ancestry_yields_pending_and_resumes_across_a_restart() {
     chain.add_master(1, 0, &[&blocks[0]]);
     chain.add_master(2, 0, &[&blocks[(depth - 1) as usize]]);
     let (_dir, path) = temp_db();
-    let production = ScanLimits::production();
+    // Exactly-once reads are a property of step-by-step reading. Read-ahead
+    // may read a head again when its batch outlasts the pass that read it
+    // ahead; see the read-ahead variant below.
+    let production = ScanLimits { read_ahead_heights: 0, ..ScanLimits::production() };
     let mut trace = Vec::new();
     let mut tick_number = 0;
     loop {
@@ -667,6 +673,46 @@ async fn deep_ancestry_yields_pending_and_resumes_across_a_restart() {
     if let Ok(dir) = std::env::var("INDEXER_TRACE_DIR") {
         std::fs::write(format!("{dir}/deep-ancestry-trace.txt"), trace.join("\n") + "\n").unwrap();
     }
+}
+
+/// The same deep ancestry with read-ahead on: the result is identical, and a
+/// batch that spans several passes costs at most a few repeated head reads
+/// per pass, never a re-walk of the ancestry.
+#[tokio::test]
+async fn deep_ancestry_with_read_ahead_indexes_every_block_and_bounds_repeat_reads() {
+    let chain = FakeChain::new();
+    let depth = 600u32;
+    let blocks = chain.shard_chain(ROOT, 1, depth, 0);
+    chain.add_master(1, 0, &[&blocks[0]]);
+    chain.add_master(2, 0, &[&blocks[(depth - 1) as usize]]);
+    let (_dir, path) = temp_db();
+    let limits =
+        ScanLimits { max_shard_work: 100, read_ahead_heights: 8, ..ScanLimits::production() };
+    let mut passes = 0u32;
+    loop {
+        let store = IndexerStore::open_for_tests(&path).unwrap();
+        let outcome = run_tick(&chain, &store, &limits).await.unwrap();
+        passes += 1;
+        if outcome.published_mc_seqno == 2 {
+            break;
+        }
+        assert!(passes < 40, "no progress after {passes} passes");
+    }
+    assert!(passes >= 3, "600 blocks cannot fit one 100-unit pass");
+    let store = IndexerStore::open_for_tests(&path).unwrap();
+    assert_eq!(store.explorer_stats().unwrap().blocks, depth as usize + 2);
+    let head = &blocks[(depth - 1) as usize];
+    for block in &blocks[..(depth - 1) as usize] {
+        assert_eq!(chain.parent_calls_of(block), 1, "parents of {} refetched", block.seqno);
+        assert_eq!(chain.scans_of(block), 1, "block {} rescanned", block.seqno);
+    }
+    // Only the head is read ahead, and only by passes that open height 2.
+    assert!(chain.scans_of(head) <= 2, "head scanned {} times", chain.scans_of(head));
+    assert!(
+        chain.parent_calls_of(head) <= 2,
+        "head parents read {} times",
+        chain.parent_calls_of(head)
+    );
 }
 
 #[tokio::test]

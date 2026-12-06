@@ -1017,6 +1017,7 @@ mod tests {
             tick_interval: 30,
             indexer_retention_blocks: 0,
             indexer_enabled: true,
+            indexer_scan: Default::default(),
             log: None,
             bookmarks: Default::default(),
             alerts: Default::default(),
