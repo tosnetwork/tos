@@ -11,83 +11,105 @@
 //! The indexer applies masterchain heights strictly in order, one durable
 //! step at a time, and each step used to wait for its own node reads. Most of
 //! those reads do not depend on anything the indexer writes: the exact
-//! identity of a masterchain height, its transaction pages, the shard heads it
-//! references, and those heads' transaction pages and proof-derived parents.
-//! This module fetches them for the next few heights in the background, so a
-//! step usually finds its input already read.
+//! identity of a masterchain height, its transaction pages, and the
+//! transaction pages and proof-derived parents of the shard blocks it
+//! references. This module fetches them for the next few heights in the
+//! background, so a step usually finds its input already read.
 //!
 //! What it does not change:
 //! - The store is written by the indexer task alone, in the same order and
 //!   with the same checks as without read-ahead. Nothing here writes.
 //! - Every prefetched read is the same call the step would make, and goes
 //!   through the same validation when the step consumes it (exact page
-//!   identity, proof-parent shape). Block reads are keyed by full identity,
-//!   both hashes included, so a prefetched answer can only stand for the
-//!   block it was read for.
+//!   identity, proof-parent shape). Reads are served only for the exact
+//!   block they were read for: masterchain reads for the batch anchored on
+//!   that block, shard-block reads by full identity, both hashes included.
+//! - A height's shard list is never served from here. The node's answer does
+//!   not name the masterchain block it was read from, so the step reads it
+//!   itself. Read-ahead uses its own copy only to decide which shard blocks
+//!   to prefetch; a wrong guess costs a read, never a wrong row.
 //! - The pre-publish re-check of a masterchain height's identity is never
 //!   served from here: it exists to observe the chain as it is now.
-//! - A failed or missing prefetch is not an error. The step then reads for
-//!   itself and fails, or succeeds, exactly as it would have.
+//! - A step never waits for read-ahead. What is not ready when the step
+//!   needs it is a miss: the step reads for itself and fails, or succeeds,
+//!   exactly as it would have.
 //!
-//! Memory: at most `heights` heights are pending or ready at once, plus the
-//! shard-head reads they started; entries for heights below the one being
-//! opened are dropped, and the whole read-ahead is dropped (aborting its
-//! tasks) when the scan pass ends or anything it holds is discarded.
-use std::collections::{BTreeMap, HashMap, HashSet};
+//! Memory: at most `heights` heights are in flight or ready at once, plus the
+//! shard-block reads they started. Entries whose last referencing height is
+//! below the one being opened are dropped. Discarding (`clear`) and dropping
+//! the read-ahead abort every task it started; tasks of a discarded
+//! generation can only write into that generation, which nothing reads.
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use chain_rpc_client::v2::data_models::BlockIdExt;
 use common::time_format;
 use contracts::{ChainProvider, MasterchainCheckpoint};
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
+use tokio::task::AbortHandle;
 
 use super::indexer_task::{
     ScannedBlock, full_id, is_anchor, masterchain_block_id, scan_exact_block,
 };
 use super::store::BlockFullId;
 
+/// Seed entries for blocks the index already holds: never read, never evicted.
+const ALREADY_INDEXED: u32 = u32::MAX;
+
 /// What was read ahead for one masterchain height.
 struct HeightReads {
     master: BlockFullId,
     master_scan: Option<ScannedBlock>,
-    shards: Option<Vec<BlockIdExt>>,
 }
 
 /// What was read ahead for one exact shard block.
 struct BlockReads {
-    /// The height whose task read it; dropped once that height is passed.
-    height: u32,
     parents: Option<Vec<BlockIdExt>>,
     scan: Option<ScannedBlock>,
 }
 
-/// Aborts its task when dropped, so abandoning the read-ahead stops its
-/// reads instead of leaving them running against the node.
-struct AbortOnDrop(JoinHandle<Option<HeightReads>>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// State shared with the background tasks.
+/// Connection to the node, shared by every generation so the concurrency
+/// bound holds across a discard as well.
 struct Shared {
     provider: Arc<dyn ChainProvider>,
     master_shard: i64,
     permits: Semaphore,
-    /// Shard blocks some task has taken on, so a head referenced by several
-    /// consecutive heights is read once.
-    claimed: Mutex<HashSet<BlockFullId>>,
+}
+
+/// Everything read since the last discard. Tasks write only into the
+/// generation they were started in.
+#[derive(Default)]
+struct Generation {
+    heights: Mutex<BTreeMap<u32, HeightReads>>,
+    /// Shard blocks some task has taken on, with the highest height that
+    /// references them, so a head referenced by consecutive heights is read
+    /// once and kept until the last of them is opened.
+    claimed: Mutex<HashMap<BlockFullId, u32>>,
     blocks: Mutex<HashMap<BlockFullId, BlockReads>>,
+    block_tasks: Mutex<Vec<AbortHandle>>,
+}
+
+impl Generation {
+    fn seeded(already_indexed: &[BlockFullId]) -> Self {
+        let claimed = already_indexed.iter().map(|id| (id.clone(), ALREADY_INDEXED)).collect();
+        Self { claimed: Mutex::new(claimed), ..Self::default() }
+    }
+
+    fn abort_block_tasks(&self) {
+        if let Ok(mut tasks) = self.block_tasks.lock() {
+            for task in tasks.drain(..) {
+                task.abort();
+            }
+        }
+    }
 }
 
 pub(super) struct ReadAhead {
     heights: u32,
     shared: Arc<Shared>,
-    pending: BTreeMap<u32, AbortOnDrop>,
-    ready: BTreeMap<u32, HeightReads>,
+    seed: Vec<BlockFullId>,
+    generation: Arc<Generation>,
+    height_tasks: BTreeMap<u32, AbortHandle>,
 }
 
 impl ReadAhead {
@@ -102,25 +124,25 @@ impl ReadAhead {
         concurrency: u32,
         already_indexed: Vec<BlockFullId>,
     ) -> Self {
+        let generation = Arc::new(Generation::seeded(&already_indexed));
         Self {
             heights,
             shared: Arc::new(Shared {
                 provider,
                 master_shard,
                 permits: Semaphore::new(usize::try_from(concurrency.max(1)).unwrap_or(1)),
-                claimed: Mutex::new(already_indexed.into_iter().collect()),
-                blocks: Mutex::new(HashMap::new()),
             }),
-            pending: BTreeMap::new(),
-            ready: BTreeMap::new(),
+            seed: already_indexed,
+            generation,
+            height_tasks: BTreeMap::new(),
         }
     }
 
-    /// The identity read ahead for masterchain height `seqno`, after making
-    /// sure heights `seqno ..= min(seqno + heights - 1, target)` are being
-    /// read. `None` when read-ahead is off or the read failed; the caller
-    /// then looks the height up itself.
-    pub(super) async fn master_id(&mut self, seqno: u32, target: u32) -> Option<BlockFullId> {
+    /// Makes sure heights `seqno ..= min(seqno + heights - 1, target)` are
+    /// being read, and returns the identity read for `seqno` if it is
+    /// already there. Never waits: `None` (read-ahead off, the read not
+    /// finished, or failed) means the caller looks the height up itself.
+    pub(super) fn master_id(&mut self, seqno: u32, target: u32) -> Option<BlockFullId> {
         if self.heights == 0 {
             return None;
         }
@@ -128,25 +150,16 @@ impl ReadAhead {
         let last = seqno.saturating_add(self.heights.saturating_sub(1)).min(target);
         let mut height = seqno;
         while height <= last {
-            if !self.pending.contains_key(&height) && !self.ready.contains_key(&height) {
-                let shared = self.shared.clone();
-                let task = tokio::spawn(read_height(shared, height));
-                self.pending.insert(height, AbortOnDrop(task));
+            if !self.height_tasks.contains_key(&height) {
+                let task =
+                    tokio::spawn(read_height(self.shared.clone(), self.generation.clone(), height));
+                self.height_tasks.insert(height, task.abort_handle());
             }
             let Some(next) = height.checked_add(1) else { break };
             height = next;
         }
-        if let Some(mut task) = self.pending.remove(&seqno) {
-            // A cancelled or panicked task is a miss. Aborting the finished
-            // task when the wrapper drops is harmless.
-            match (&mut task.0).await {
-                Ok(Some(reads)) => {
-                    self.ready.insert(seqno, reads);
-                }
-                Ok(None) | Err(_) => return None,
-            }
-        }
-        self.ready.get(&seqno).map(|reads| reads.master.clone())
+        let heights = self.generation.heights.lock().ok()?;
+        heights.get(&seqno).map(|reads| reads.master.clone())
     }
 
     /// The masterchain block's own scan, if it was read for exactly `anchor`.
@@ -154,29 +167,20 @@ impl ReadAhead {
         &mut self,
         anchor: &MasterchainCheckpoint,
     ) -> Option<ScannedBlock> {
-        let reads = self.ready.get_mut(&anchor.seqno)?;
+        let mut heights = self.generation.heights.lock().ok()?;
+        let reads = heights.get_mut(&anchor.seqno)?;
         if !is_anchor(&reads.master, anchor) {
             return None;
         }
-        reads.master_scan.take().map(|scanned| restamp(scanned, anchor.seqno))
-    }
-
-    /// The shard heads read at `anchor`'s height, if read for exactly `anchor`.
-    pub(super) fn take_shards(
-        &mut self,
-        anchor: &MasterchainCheckpoint,
-    ) -> Option<Vec<BlockIdExt>> {
-        let reads = self.ready.get_mut(&anchor.seqno)?;
-        if !is_anchor(&reads.master, anchor) {
-            return None;
-        }
-        reads.shards.take()
+        let scanned = reads.master_scan.take()?;
+        drop(heights);
+        Some(restamp(scanned, anchor.seqno))
     }
 
     /// The raw proof-derived parents read for exactly `id`. The caller still
     /// validates them.
     pub(super) fn take_parents(&mut self, id: &BlockFullId) -> Option<Vec<BlockIdExt>> {
-        let mut blocks = self.shared.blocks.lock().ok()?;
+        let mut blocks = self.generation.blocks.lock().ok()?;
         blocks.get_mut(id)?.parents.take()
     }
 
@@ -186,38 +190,77 @@ impl ReadAhead {
         id: &BlockFullId,
         observed_mc_seqno: u32,
     ) -> Option<ScannedBlock> {
-        let mut blocks = self.shared.blocks.lock().ok()?;
+        let mut blocks = self.generation.blocks.lock().ok()?;
         let scanned = blocks.get_mut(id)?.scan.take()?;
         drop(blocks);
         Some(restamp(scanned, observed_mc_seqno))
     }
 
     /// Drops everything read ahead and stops the reads in flight. Called
-    /// whenever the indexer discards or rebuilds what it was assembling.
+    /// whenever the indexer discards what it was assembling. A task that
+    /// finishes after this writes into the discarded generation only.
     pub(super) fn clear(&mut self) {
-        self.pending.clear();
-        self.ready.clear();
-        if let Ok(mut claimed) = self.shared.claimed.lock() {
-            claimed.clear();
+        self.abort_all();
+        self.generation = Arc::new(Generation::seeded(&self.seed));
+    }
+
+    fn abort_all(&mut self) {
+        for (_, task) in std::mem::take(&mut self.height_tasks) {
+            task.abort();
         }
-        if let Ok(mut blocks) = self.shared.blocks.lock() {
-            blocks.clear();
-        }
+        self.generation.abort_block_tasks();
     }
 
     fn evict_below(&mut self, seqno: u32) {
-        self.pending.retain(|&height, _| height >= seqno);
-        self.ready.retain(|&height, _| height >= seqno);
-        if let Ok(mut blocks) = self.shared.blocks.lock() {
-            blocks.retain(|_, reads| reads.height >= seqno);
+        let passed = self.height_tasks.split_off(&seqno);
+        for (_, task) in std::mem::replace(&mut self.height_tasks, passed) {
+            task.abort();
+        }
+        if let Ok(mut heights) = self.generation.heights.lock() {
+            heights.retain(|&height, _| height >= seqno);
+        }
+        // Lock order everywhere: `claimed`, then `blocks`.
+        if let Ok(mut claimed) = self.generation.claimed.lock() {
+            claimed.retain(|_, height| *height >= seqno);
+            if let Ok(mut blocks) = self.generation.blocks.lock() {
+                blocks.retain(|id, _| claimed.contains_key(id));
+            }
+        }
+        if let Ok(mut tasks) = self.generation.block_tasks.lock() {
+            tasks.retain(|task| !task.is_finished());
         }
     }
 
-    /// Heights pending, heights ready, and shard-block reads held.
+    /// Height tasks, ready heights, and shard-block reads held.
     #[cfg(test)]
     pub(super) fn held(&self) -> (usize, usize, usize) {
-        let blocks = self.shared.blocks.lock().map(|b| b.len()).unwrap_or(usize::MAX);
-        (self.pending.len(), self.ready.len(), blocks)
+        let heights = self.generation.heights.lock().map(|h| h.len()).unwrap_or(usize::MAX);
+        let blocks = self.generation.blocks.lock().map(|b| b.len()).unwrap_or(usize::MAX);
+        (self.height_tasks.len(), heights, blocks)
+    }
+
+    /// Waits until every task started so far has finished.
+    #[cfg(test)]
+    pub(super) async fn settle(&self) {
+        loop {
+            let heights_done = self.height_tasks.values().all(AbortHandle::is_finished);
+            let blocks_done = self
+                .generation
+                .block_tasks
+                .lock()
+                .map(|tasks| tasks.iter().all(AbortHandle::is_finished))
+                .unwrap_or(true);
+            if heights_done && blocks_done {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+}
+
+impl Drop for ReadAhead {
+    fn drop(&mut self) {
+        self.abort_all();
     }
 }
 
@@ -233,12 +276,16 @@ fn restamp(mut scanned: ScannedBlock, observed_mc_seqno: u32) -> ScannedBlock {
     scanned
 }
 
-/// Reads one height: its identity, then its own scan and its shard heads
-/// side by side, then every head no other task has taken on.
-async fn read_height(shared: Arc<Shared>, height: u32) -> Option<HeightReads> {
+/// Reads one height: its identity, then its own scan and its shard list side
+/// by side. Publishes the height's reads, then starts a read of every shard
+/// block in the list that no other task has taken on.
+async fn read_height(shared: Arc<Shared>, generation: Arc<Generation>, height: u32) {
     let master = {
-        let _permit = shared.permits.acquire().await.ok()?;
-        masterchain_block_id(&shared.provider, shared.master_shard, height).await.ok()?
+        let Ok(_permit) = shared.permits.acquire().await else { return };
+        match masterchain_block_id(&shared.provider, shared.master_shard, height).await {
+            Ok(master) => master,
+            Err(_) => return,
+        }
     };
     let (master_scan, shards) = tokio::join!(
         async {
@@ -250,28 +297,47 @@ async fn read_height(shared: Arc<Shared>, height: u32) -> Option<HeightReads> {
             shared.provider.get_shards(height).await.ok().map(|info| info.shards)
         },
     );
-    if let Some(heads) = &shards {
-        // Dropping the set (when this task is aborted) aborts these too.
-        let mut reads = tokio::task::JoinSet::new();
-        for head in heads {
-            let Ok(id) = full_id(head) else { continue };
-            // A zerostate descriptor is settled without a read; it is not a
-            // block that can be fetched.
-            if id.seqno == 0 {
-                continue;
-            }
-            let newly_claimed =
-                shared.claimed.lock().map(|mut c| c.insert(id.clone())).unwrap_or(false);
-            if newly_claimed {
-                reads.spawn(read_block(shared.clone(), head.clone(), id, height));
+    if let Ok(mut heights) = generation.heights.lock() {
+        heights.insert(height, HeightReads { master, master_scan });
+    }
+    for head in shards.unwrap_or_default() {
+        let Ok(id) = full_id(&head) else { continue };
+        // A zerostate descriptor is settled without a read; it is not a
+        // block that can be fetched.
+        if id.seqno == 0 {
+            continue;
+        }
+        let newly_claimed = generation
+            .claimed
+            .lock()
+            .map(|mut claimed| match claimed.get_mut(&id) {
+                Some(last) => {
+                    *last = (*last).max(height);
+                    false
+                }
+                None => {
+                    claimed.insert(id.clone(), height);
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if newly_claimed {
+            let task =
+                tokio::spawn(read_block(shared.clone(), generation.clone(), head, id, height));
+            if let Ok(mut tasks) = generation.block_tasks.lock() {
+                tasks.push(task.abort_handle());
             }
         }
-        while reads.join_next().await.is_some() {}
     }
-    Some(HeightReads { master, master_scan, shards })
 }
 
-async fn read_block(shared: Arc<Shared>, head: BlockIdExt, id: BlockFullId, height: u32) {
+async fn read_block(
+    shared: Arc<Shared>,
+    generation: Arc<Generation>,
+    head: BlockIdExt,
+    id: BlockFullId,
+    height: u32,
+) {
     let (parents, scan) = tokio::join!(
         async {
             let _permit = shared.permits.acquire().await.ok()?;
@@ -282,7 +348,13 @@ async fn read_block(shared: Arc<Shared>, head: BlockIdExt, id: BlockFullId, heig
             scan_exact_block(&shared.provider, &id, height).await.ok()
         },
     );
-    if let Ok(mut blocks) = shared.blocks.lock() {
-        blocks.insert(id, BlockReads { height, parents, scan });
+    // Kept only while some height still references the block; a claim
+    // evicted while this read ran leaves nothing behind. Lock order:
+    // `claimed`, then `blocks`, as in eviction.
+    if let Ok(claimed) = generation.claimed.lock()
+        && claimed.contains_key(&id)
+        && let Ok(mut blocks) = generation.blocks.lock()
+    {
+        blocks.insert(id, BlockReads { parents, scan });
     }
 }

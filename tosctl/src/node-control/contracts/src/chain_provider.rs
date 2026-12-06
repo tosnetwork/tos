@@ -307,6 +307,13 @@ pub trait ChainProvider: Send + Sync {
     ) -> anyhow::Result<u32> {
         Ok(0)
     }
+
+    /// Generation time of exactly `id`. Providers that can check the block's
+    /// identity must refuse an answer for another block at the same
+    /// coordinate; the default only has the coordinate to go on.
+    async fn get_exact_block_timestamp(&self, id: &BlockIdExt) -> anyhow::Result<u32> {
+        self.get_block_timestamp(id.workchain, id.shard, id.seqno).await
+    }
 }
 
 // ─── JSON-RPC adapter implementation ─────────────────────────────────────────
@@ -554,6 +561,21 @@ impl ChainProvider for DefaultChainProvider {
         seqno: u32,
     ) -> anyhow::Result<u32> {
         Ok(self.client.get_block_header(workchain, &shard.to_string(), seqno).await?.gen_utime)
+    }
+
+    async fn get_exact_block_timestamp(&self, id: &BlockIdExt) -> anyhow::Result<u32> {
+        let header =
+            self.client.get_block_header(id.workchain, &id.shard.to_string(), id.seqno).await?;
+        let actual = header.id.as_ref().context("getBlockHeader omitted exact block id")?;
+        anyhow::ensure!(
+            actual.workchain == id.workchain
+                && actual.shard == id.shard
+                && actual.seqno == id.seqno
+                && actual.root_hash == id.root_hash
+                && actual.file_hash == id.file_hash,
+            "getBlockHeader resolved a different block at the requested coordinate"
+        );
+        Ok(header.gen_utime)
     }
 }
 

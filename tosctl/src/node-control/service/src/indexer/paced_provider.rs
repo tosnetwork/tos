@@ -14,6 +14,11 @@
 //! staying under it. Every read the indexer makes, the read-ahead's included,
 //! goes through one pacer and so cannot exceed the configured rate, however
 //! many reads are in flight.
+//!
+//! The pacer counts provider calls. A client configured with several
+//! endpoints may retry one call on another endpoint without spending another
+//! token; endpoints that are the same node share that node's budget, so the
+//! indexer should be pointed at one endpoint per node.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -255,6 +260,11 @@ impl ChainProvider for PacedChainProvider {
     ) -> anyhow::Result<u32> {
         self.pacer.acquire().await;
         self.inner.get_block_timestamp(workchain, shard, seqno).await
+    }
+
+    async fn get_exact_block_timestamp(&self, id: &BlockIdExt) -> anyhow::Result<u32> {
+        self.pacer.acquire().await;
+        self.inner.get_exact_block_timestamp(id).await
     }
 }
 
