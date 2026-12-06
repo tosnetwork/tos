@@ -212,6 +212,7 @@ LONG_OPTIONS_WITH_ARGUMENT="
   json-rpc-api-key
   json-rpc-cache-ttl
   json-rpc-trusted-proxy
+  json-rpc-source-budget
   quic-flood-control
   persistent-state-download-cap
   persistent-state-processing-cap

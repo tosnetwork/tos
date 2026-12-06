@@ -74,11 +74,13 @@ jobs:
           base_port=29400
           validators=21
           status=0
+          # Debug logs contend with 21 validators and the verifier on a four-vCPU runner.
+          # Keep the structured finality events and proof checks enabled at log level 3.
           for suite in mldsa44 mldsa87; do
             directory="$GITHUB_WORKSPACE/pq-comparison/$suite"
             if ! timeout --signal=INT --kill-after=30s 14m uv run python scripts/pq-n6-cluster.py \
               --build-dir build --artifact-dir "$directory" --base-port "$base_port" \
-              --validators "$validators" --consensus-algorithm "$suite" \
+              --validators "$validators" --validator-verbosity 3 --consensus-algorithm "$suite" \
               --scenario sustained-consensus --sustain-seconds 120 \
               > "pq-comparison/$suite-run.log" 2>&1; then
               status=1

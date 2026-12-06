@@ -1672,6 +1672,8 @@ async def run_cluster(
     latency_profile_path: Path | None = None,
     sustained: SustainedObservationConfig | None = None,
     consensus_algorithm: int | None = None,
+    *,
+    validator_verbosity: int = 4,
 ) -> dict[str, Any]:
     from .network import Network, StartOptions
     from .pq_initial_validator import CONSENSUS_SUITE_BITS, MLDSA44
@@ -1704,6 +1706,7 @@ async def run_cluster(
         "acceptance_criteria_sha256": hashlib.sha256(criteria.read_bytes()).hexdigest(),
         "backend": backend.manifest(),
         "validators": validators,
+        "validator_verbosity": validator_verbosity,
         "base_port": base_port,
         "latency_profile": asdict(latency_profile),
         "clock_domain": {
@@ -1766,7 +1769,7 @@ async def run_cluster(
             await node.run(
                 StartOptions(
                     threads=2,
-                    verbosity=4,
+                    verbosity=validator_verbosity,
                     env={"TOS_N6_RESOURCE_JSONL": str(resource_path)},
                     args=(
                         "--measurement-jsonl",
