@@ -413,6 +413,11 @@ class Network:
                 for node in self.__full_nodes
                 if node.is_initial_validator and node.pq_initial_validator is not None
             ],
+            [
+                node.pq_initial_validator
+                for node in self.__full_nodes
+                if node.in_bootstrap_next_set and node.pq_initial_validator is not None
+            ],
         )
         self._status = _Status.ZEROSTATE_GENERATED
         return self.__zerostate
@@ -617,6 +622,7 @@ class FullNode(Network.Node):
         )
 
         self._is_initial_validator = False
+        self._in_bootstrap_next_set = False
         self._pq_initial_validator: PqInitialValidator | None = None
         # Every genesis PQ validator gets a complete signing ledger before its first start
         # (the genesis ceremony); a drill of the chain without it turns this off.
@@ -642,6 +648,17 @@ class FullNode(Network.Node):
         if self._is_initial_validator:
             raise ValueError("an initial validator cannot become a noninitial PQ candidate")
         self._provision_pq_validator(validator_id, seed, algorithm_id=algorithm_id)
+
+    def make_next_set_pq_validator(
+        self, validator_id: bytes, seed: bytes, *, algorithm_id: int = MLDSA44
+    ):
+        """TEST-ONLY: custody a validator of the preloaded next set (ConfigParam 36).
+
+        It is not a genesis validator and has no genesis ceremony; the chain rotates to the
+        next set at `bootstrap_next_validator_set_since`.
+        """
+        self.make_noninitial_pq_validator(validator_id, seed, algorithm_id=algorithm_id)
+        self._in_bootstrap_next_set = True
 
     def _provision_pq_validator(self, validator_id: bytes, seed: bytes, *, algorithm_id: int):
         self._ensure_no_zerostate_yet()
@@ -726,6 +743,10 @@ class FullNode(Network.Node):
     @property
     def is_initial_validator(self):
         return self._is_initial_validator
+
+    @property
+    def in_bootstrap_next_set(self):
+        return self._in_bootstrap_next_set
 
     @property
     def pq_initial_validator(self):

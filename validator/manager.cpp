@@ -3617,6 +3617,7 @@ void ValidatorManagerImpl::update_shards() {
   // history is pending, never an admission, so the order of the two only ever errs towards
   // fencing.
   record_signing_fence_blocks();
+  note_signing_started_workchains();
   if ((last_masterchain_state_->rotated_all_shards() || last_masterchain_seqno_ == 0) &&
       opts_->get_last_fork_masterchain_seqno() <= last_masterchain_seqno_) {
     allow_validate_ = true;
@@ -4410,6 +4411,9 @@ void ValidatorManagerImpl::ensure_signing_ledger(tos::ValidatorId validator_id) 
     signing_ledger_ = td::actor::create_actor<consensus::signing::SigningLedger>(
         "SigningLedger", consensus::signing::ledger_dir(db_root_), consensus::signing::default_file_ops(), nullptr,
         nullptr, validator_id.value);
+    // A new ledger has been told nothing yet.
+    signing_started_noted_.reset();
+    note_signing_started_workchains();
   }
 }
 
@@ -4477,6 +4481,59 @@ consensus::signing::IdentityHistory ValidatorManagerImpl::signing_identity_histo
       .t0 = it->second.t0, .fence_block = it->second.history_ready ? it->second.fence_block : std::nullopt};
 }
 
+std::vector<std::int32_t> ValidatorManagerImpl::signing_started_workchains() const {
+  // The workchains the masterchain collator adds to the shard configuration of a block it
+  // builds at the last masterchain block's time; a fence block must have a lineage in each.
+  std::vector<std::int32_t> started;
+  for (const auto &[workchain, info] : last_masterchain_state_->get_workchain_list()) {
+    if (info.not_null() && info->active && info->enabled_since <= last_masterchain_block_handle_->unix_time()) {
+      started.push_back(workchain);
+    }
+  }
+  return started;
+}
+
+void ValidatorManagerImpl::note_signing_started_workchains() {
+  if (signing_ledger_.empty() || last_masterchain_state_.is_null() || !last_masterchain_block_handle_) {
+    return;
+  }
+  auto all = signing_started_workchains();
+  SigningStartedNote note{consensus::signing::bounded_started_workchains(all), all.size()};
+  if (signing_started_noted_ == note) {
+    return;
+  }
+  signing_started_noted_ = std::move(note);
+  if (!signing_started_in_flight_) {
+    // Set before the sender first runs, so that changes applied in the same turn queue no
+    // second sender.
+    signing_started_in_flight_ = true;
+    send_signing_started_workchains().start().detach();
+  }
+}
+
+td::actor::Task<> ValidatorManagerImpl::send_signing_started_workchains() {
+  // One note in flight; changes meanwhile coalesce into the latest list, sent next.
+  while (!signing_ledger_.empty() && signing_started_noted_.has_value()) {
+    auto sent = *signing_started_noted_;
+    ++signing_started_notes_sent_;
+    auto done =
+        co_await td::actor::ask(signing_ledger_.get(), &consensus::signing::SigningLedger::note_started_workchains,
+                                sent.workchains, sent.total)
+            .wrap();
+    if (done.is_error()) {
+      LOG(ERROR) << "signing ledger: the started workchains could not be noted: " << done.error();
+      // Sent again at the next change; until then the ledger keeps the previous list.
+      signing_started_noted_.reset();
+      break;
+    }
+    if (signing_started_noted_ == sent) {
+      break;
+    }
+  }
+  signing_started_in_flight_ = false;
+  co_return td::Unit{};
+}
+
 void ValidatorManagerImpl::record_signing_fence_blocks() {
   if (last_masterchain_state_.is_null() || !last_masterchain_block_handle_) {
     return;
@@ -4499,13 +4556,7 @@ void ValidatorManagerImpl::record_signing_fence_blocks() {
     const auto id = shard->shard();
     block.lineages.push_back({id.workchain, id.shard, last_masterchain_state_->get_shard_cc_seqno(id)});
   }
-  // The workchains the masterchain collator adds to the shard configuration of a block it
-  // builds at this time; a fence block must have a lineage in each.
-  for (const auto &[workchain, info] : last_masterchain_state_->get_workchain_list()) {
-    if (info.not_null() && info->active && info->enabled_since <= block.gen_utime) {
-      block.started_workchains.push_back(workchain);
-    }
-  }
+  block.started_workchains = signing_started_workchains();
   for (auto &[validator_id, identity] : signing_identities_) {
     if (identity.fence_block.has_value()) {
       continue;

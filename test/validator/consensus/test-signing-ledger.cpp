@@ -248,6 +248,20 @@ void test_fence_block_rule() {
   auto given = Admission::fence(fill(0x32), "given");
   require(admission_for_validator_group(given, fill(0x32)) == given, "a given admission is kept");
   std::printf("fence block rule: ok\n");
+  // The gaps of a stored fence against the started workchains.
+  const std::vector<FenceEntry> mc_only = {{masterchainId, shardIdAll, 0}};
+  const std::vector<FenceEntry> mc_and_base = {{masterchainId, shardIdAll, 0}, {basechainId, shardIdAll, 4}};
+  require(workchains_missing_from_fence(mc_only, {basechainId}) == std::vector<std::int32_t>{basechainId},
+          "a masterchain-only fence misses the started basechain");
+  require(workchains_missing_from_fence(mc_and_base, {basechainId}).empty(), "a covered basechain is no gap");
+  require(workchains_missing_from_fence(mc_only, {masterchainId}).empty(), "the masterchain is never a gap");
+  require(workchains_missing_from_fence({{basechainId, shardIdAll, 4}}, {masterchainId, basechainId}).empty(),
+          "the masterchain is never a gap, even when the fence has no masterchain entry");
+  require(workchains_missing_from_fence(mc_only, {}).empty(), "nothing started, no gap");
+  require(workchains_missing_from_fence({}, {basechainId, basechainId}) == std::vector<std::int32_t>{basechainId},
+          "an empty fence misses each started workchain once");
+  require(workchains_missing_from_fence(mc_and_base, {basechainId, 7}) == std::vector<std::int32_t>{7},
+          "only the uncovered workchain is a gap");
 }
 
 // ===== Records and logs =====
@@ -506,6 +520,7 @@ class Driver : public td::actor::Actor {
     co_await test_unknown_history();
     co_await test_identity_history();
     co_await test_genesis_fence();
+    co_await test_fence_gaps_in_process();
     co_await test_bound_identity();
     co_await test_untrusted_becomes_pending();
     co_await test_genesis_ledger();
@@ -766,6 +781,68 @@ class Driver : public td::actor::Actor {
   // A node whose custody began before genesis. Its first qualifying block is the zerostate,
   // which has no basechain lineage yet; it must wait for block 1 and then sign basechain
   // sessions above the fence.
+  // The gaps the ledger reports once told that `started` are started.
+  td::actor::Task<std::vector<std::int32_t>> gaps_after(td::actor::ActorId<SigningLedger> ledger,
+                                                        std::vector<std::int32_t> started) {
+    auto total = started.size();
+    co_await td::actor::ask(ledger, &SigningLedger::note_started_workchains, bounded_started_workchains(started),
+                            total);
+    co_return co_await td::actor::ask(ledger, &SigningLedger::fence_gaps);
+  }
+
+  // A fence established in this process is checked against the started workchains at once,
+  // whichever of the two the ledger learns first; a later new workchain is reported too.
+  td::actor::Task<> test_fence_gaps_in_process() {
+    const ShardIdFull base{basechainId, shardIdAll};
+    const std::vector<FenceEntry> masterchain_only = {{masterchainId, shardIdAll, 0}};
+    const std::vector<FenceEntry> both = {{masterchainId, shardIdAll, 5}, {basechainId, shardIdAll, 5}};
+    {
+      // Told first, established after: M predates the basechain's start, so the fence lacks it.
+      const auto dir = scratch() + "/signing-ledger";
+      auto ledger =
+          td::actor::create_actor<SigningLedger>("gap-told-first", dir, default_file_ops(), nullptr, clock_at(1000));
+      require((co_await admit(ledger.get(), fill(0x70), base, 9))->fenced, "pending: fenced");
+      require((co_await gaps_after(ledger.get(), {basechainId})).empty(), "pending: no gap yet");
+      require(co_await td::actor::ask(ledger.get(), &SigningLedger::offer_fence_block, validator_, std::uint64_t{1000},
+                                      fence_block(7, 2000, masterchain_only)),
+              "a block whose configuration had not started the basechain settles it");
+      require(
+          co_await td::actor::ask(ledger.get(), &SigningLedger::fence_gaps) == std::vector<std::int32_t>{basechainId},
+          "the gap is reported when the fence is established");
+    }
+    {
+      // Established first, a workchain started later.
+      const auto dir = scratch() + "/signing-ledger";
+      auto ledger =
+          td::actor::create_actor<SigningLedger>("gap-started-later", dir, default_file_ops(), nullptr, clock_at(1000));
+      require((co_await admit(ledger.get(), fill(0x71), base, 9))->fenced, "pending: fenced");
+      require(co_await td::actor::ask(ledger.get(), &SigningLedger::offer_fence_block, validator_, std::uint64_t{1000},
+                                      fence_block(7, 2000, both)),
+              "settled over both workchains");
+      require((co_await gaps_after(ledger.get(), {basechainId})).empty(), "a covered basechain is no gap");
+      require(co_await gaps_after(ledger.get(), {basechainId, 7}) == std::vector<std::int32_t>{7},
+              "a workchain started after the fence is reported");
+      require((co_await gaps_after(ledger.get(), {basechainId})).empty(), "and no longer once it is not started");
+      std::vector<std::int32_t> many;
+      for (std::int32_t w = 0; w < static_cast<std::int32_t>(kMaxStartedWorkchains) + 44; ++w) {
+        many.push_back(w);
+      }
+      auto cut = co_await gaps_after(ledger.get(), many);
+      require(cut.size() == kMaxStartedWorkchains - 1 && cut.front() == 1 &&
+                  cut.back() == static_cast<std::int32_t>(kMaxStartedWorkchains) - 1,
+              "a list longer than a fence can record is cut; the covered basechain is no gap");
+      auto bounded = bounded_started_workchains(many);
+      require(bounded.size() == kMaxStartedWorkchains && bounded.capacity() == kMaxStartedWorkchains,
+              "the bounded list holds no more than a fence can record");
+      require(bounded_started_workchains({}).empty(), "an empty list stays empty");
+      co_await td::actor::ask(ledger.get(), &SigningLedger::note_started_workchains, many, many.size());
+      auto direct = co_await td::actor::ask(ledger.get(), &SigningLedger::fence_gaps);
+      require(direct == cut, "a list longer than the bound is cut by the ledger too");
+    }
+    std::printf("fence gaps in process: ok\n");
+    co_return td::Unit{};
+  }
+
   td::actor::Task<> test_genesis_fence() {
     const ShardIdFull mc{masterchainId, shardIdAll};
     const ShardIdFull base{basechainId, shardIdAll};
@@ -784,12 +861,16 @@ class Driver : public td::actor::Actor {
                                   IdentityHistory{1000, with_basechain_started(fence_block(0, 2000, at_zerostate))});
       require(at_genesis->fenced && at_genesis->history_unknown, "the zerostate does not settle the history");
       require(co_await td::actor::ask(ledger.get(), &SigningLedger::history) == History::Pending, "still pending");
+      require((co_await gaps_after(ledger.get(), {basechainId})).empty(),
+              "a pending history has no fence yet, so no gap");
       require(co_await td::actor::ask(ledger.get(), &SigningLedger::offer_fence_block, validator_, std::uint64_t{1000},
                                       with_basechain_started(fence_block(1, 2001, at_block_1))),
               "block 1 settles it");
       require(!(co_await admit(ledger.get(), fill(0x61), base, 3))->fenced, "a basechain session above it signs");
       require((co_await admit(ledger.get(), fill(0x62), base, 2))->fenced, "the basechain margin holds");
       require(!(co_await admit(ledger.get(), fill(0x63), mc, 3))->fenced, "a masterchain session above it signs");
+      require((co_await gaps_after(ledger.get(), {masterchainId, basechainId})).empty(),
+              "a fence taken at block 1 has no gap");
     }
     {
       // A ledger an earlier release established at the zerostate: floor at masterchain
@@ -816,6 +897,10 @@ class Driver : public td::actor::Actor {
               "the stored zerostate fence is loaded");
       auto floor = co_await td::actor::ask(ledger.get(), &SigningLedger::floor);
       require(floor.has_value() && floor->seqno() == 0, "with its zerostate floor");
+      // Reported before any session is offered.
+      require((co_await gaps_after(ledger.get(), {})).empty(), "no started workchain, no gap");
+      require(co_await gaps_after(ledger.get(), {basechainId}) == std::vector<std::int32_t>{basechainId},
+              "the basechain gap is reported before any session is offered");
       auto fenced = co_await admit(ledger.get(), fill(0x65), base, 413);
       require(fenced->fenced, "the basechain stays fenced");
       require(fenced->reason.find("workchain 0 has no entry") != std::string::npos &&

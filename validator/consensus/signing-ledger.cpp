@@ -955,6 +955,27 @@ std::optional<std::string> fence_block_refusal(const FenceBlock& block, std::uin
   return std::nullopt;
 }
 
+std::vector<std::int32_t> bounded_started_workchains(const std::vector<std::int32_t>& started) {
+  const auto count = std::min(started.size(), kMaxStartedWorkchains);
+  return std::vector<std::int32_t>(started.begin(), started.begin() + static_cast<std::ptrdiff_t>(count));
+}
+
+std::vector<std::int32_t> workchains_missing_from_fence(const std::vector<FenceEntry>& fence,
+                                                        const std::vector<std::int32_t>& started) {
+  std::vector<std::int32_t> missing;
+  for (const auto workchain : started) {
+    if (workchain == masterchainId || std::find(missing.begin(), missing.end(), workchain) != missing.end()) {
+      continue;
+    }
+    const bool covered =
+        std::any_of(fence.begin(), fence.end(), [&](const FenceEntry& entry) { return entry.workchain == workchain; });
+    if (!covered) {
+      missing.push_back(workchain);
+    }
+  }
+  return missing;
+}
+
 std::uint64_t custody_time(double unix_seconds) {
   if (!(unix_seconds > 0)) {
     return 0;
@@ -1134,6 +1155,9 @@ td::Status SigningLedger::establish(const FenceBlock& block) {
                << block.gen_utime << ", waiting from " << header_.t0 << ") over " << header_.fence.size()
                << " lineages; sessions more than " << kFenceCounterMargin
                << " catchain counters above them sign again; counters:" << lineages_text;
+  // A fence taken before a workchain started is reported now, not only when the started
+  // workchains next change.
+  report_fence_gaps();
   return td::Status::OK();
 }
 
@@ -1176,6 +1200,8 @@ td::Status SigningLedger::start_unknown_history(const td::Bits256& validator, co
   TRY_STATUS(fsync_directory(parent));
   header_ = std::move(header);
   status_ = LedgerStatus::Trusted;
+  // A pending history has no fence and so no gap; the next fence is reported afresh.
+  report_fence_gaps();
   LOG(WARNING) << "signing ledger: this node's earlier signing is unknown; every session is fenced until a "
                   "masterchain block generated at or after "
                << header_.t0 + kHistoryMarginSeconds;
@@ -1406,6 +1432,52 @@ td::actor::Task<std::string> SigningLedger::untrusted_reason() {
 
 td::actor::Task<History> SigningLedger::history() {
   co_return header_.history;
+}
+
+td::actor::Task<> SigningLedger::note_started_workchains(std::vector<std::int32_t> started, std::size_t total) {
+  if (started.size() > kMaxStartedWorkchains) {
+    started = bounded_started_workchains(started);
+  }
+  if (total > started.size()) {
+    LOG(ERROR) << "signing ledger " << dir_ << ": the configuration has started " << total
+               << " workchains; only the first " << started.size()
+               << " are checked against the unknown-history fence, which cannot record more lineages";
+  }
+  started_workchains_ = std::move(started);
+  report_fence_gaps();
+  co_return td::Unit{};
+}
+
+void SigningLedger::report_fence_gaps() {
+  std::vector<std::int32_t> gaps;
+  if (status_ == LedgerStatus::Trusted && header_.history == History::Established) {
+    gaps = workchains_missing_from_fence(header_.fence, started_workchains_);
+  }
+  std::size_t logged = 0;
+  std::size_t unlogged = 0;
+  for (const auto workchain : gaps) {
+    if (std::find(reported_gaps_.begin(), reported_gaps_.end(), workchain) != reported_gaps_.end()) {
+      continue;
+    }
+    if (logged == kMaxGapErrorsPerCheck) {
+      ++unlogged;
+      continue;
+    }
+    ++logged;
+    LOG(ERROR) << "signing ledger " << dir_ << ": the unknown-history fence of validator " << header_.validator.to_hex()
+               << " has no entry for workchain " << workchain
+               << ", which the current configuration has started; this identity signs no session of workchain "
+               << workchain << " until this ledger is moved aside on the stopped node and a new fence block is taken";
+  }
+  if (unlogged != 0) {
+    LOG(ERROR) << "signing ledger " << dir_ << ": the unknown-history fence also has no entry for " << unlogged
+               << " more started workchains; the same recovery applies";
+  }
+  reported_gaps_ = std::move(gaps);
+}
+
+td::actor::Task<std::vector<std::int32_t>> SigningLedger::fence_gaps() {
+  co_return reported_gaps_;
 }
 
 td::actor::Task<std::uint64_t> SigningLedger::history_start(td::Bits256 validator, std::uint64_t custody) {

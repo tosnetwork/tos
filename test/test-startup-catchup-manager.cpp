@@ -548,6 +548,39 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
     new_masterchain_block();
     promise.set_value(td::Unit());
   }
+  // Every snapshot applied in one manager turn, from `height` on, as a catch-up drains
+  // several masterchain blocks; answers how many notes had been sent to the ledger before.
+  void advance_all(std::vector<Snapshot> snapshots, BlockSeqno height, double age, td::Promise<size_t> promise) {
+    const auto before = signing_started_notes_sent_;
+    for (auto& snapshot : snapshots) {
+      set_tip(std::move(snapshot), height++, age);
+      new_masterchain_block();
+    }
+    promise.set_value(size_t{before});
+  }
+  // Applies `first`, waits on this actor until its note is sent and so in flight, then
+  // applies `second` in that turn, before the ledger can answer. Answers whether the second
+  // change found the first note in flight.
+  void advance_in_flight(Snapshot first, Snapshot second, BlockSeqno height, double age, td::Promise<bool> promise) {
+    advance_in_flight_task(std::move(first), std::move(second), height, age, std::move(promise)).start().detach();
+  }
+  td::actor::Task<> advance_in_flight_task(Snapshot first, Snapshot second, BlockSeqno height, double age,
+                                           td::Promise<bool> promise) {
+    const auto before = signing_started_notes_sent_;
+    set_tip(std::move(first), height, age);
+    new_masterchain_block();
+    for (int i = 0; i < 1000 && signing_started_notes_sent_ == before; ++i) {
+      co_await td::actor::yield_on_current();
+    }
+    const bool in_flight = signing_started_in_flight_ && signing_started_notes_sent_ == before + 1;
+    set_tip(std::move(second), height + 1, age);
+    new_masterchain_block();
+    promise.set_value(bool{in_flight});
+    co_return td::Unit{};
+  }
+  void notes_sent(td::Promise<size_t> promise) {
+    promise.set_value(size_t{signing_started_notes_sent_});
+  }
   // Keep both applications in the same manager turn, before the ledger read can reply.
   // This makes the startup race deterministic instead of depending on actor scheduling.
   void hold_with_early_blocks(std::shared_ptr<const pq::ValidatorPQKeyStore> store, ValidatorId id, Snapshot snapshot,
@@ -806,6 +839,23 @@ class Fixture {
   void set_tip(Snapshot s, BlockSeqno height, double age) {
     scheduler_.step(
         [&] { td::actor::send_closure(manager_, &StartupCatchupManagerProbe::set_tip, std::move(s), height, age); });
+  }
+  size_t advance_all(std::vector<Snapshot> s, BlockSeqno height, double age) {
+    return ask<size_t>([&](td::Promise<size_t> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::advance_all, std::move(s), height, age,
+                              std::move(p));
+    });
+  }
+  bool advance_in_flight(Snapshot a, Snapshot b, BlockSeqno height, double age) {
+    return ask<bool>([&](td::Promise<bool> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::advance_in_flight, std::move(a), std::move(b),
+                              height, age, std::move(p));
+    });
+  }
+  size_t notes_sent() {
+    return ask<size_t>([&](td::Promise<size_t> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::notes_sent, std::move(p));
+    });
   }
   void advance(Snapshot s, BlockSeqno height, double age) {
     ask<td::Unit>([&](td::Promise<td::Unit> p) {
@@ -1608,6 +1658,128 @@ TEST(StartupCatchupManager, UnknownHistoryFenceIgnoresWorkchainsNotStarted) {
   auto record = f.identity_record(f.current, 0);
   ASSERT_TRUE(record.has_value());
   ASSERT_EQ(td::int64{11}, record->second);
+}
+
+// Records every log line with its level while installed; actors log from several threads.
+class CapturingLog final : public td::LogInterface {
+ public:
+  CapturingLog() : previous_(td::log_interface) {
+    td::log_interface = this;
+  }
+  CapturingLog(const CapturingLog&) = delete;
+  CapturingLog& operator=(const CapturingLog&) = delete;
+  ~CapturingLog() override {
+    td::log_interface = previous_;
+  }
+  void append(td::CSlice message, int level) override {
+    previous_->append(message, level);
+    std::lock_guard<std::mutex> guard(mutex_);
+    lines_.emplace_back(level, message.str());
+  }
+  // The lines containing every one of `parts`, with their levels.
+  std::vector<std::pair<int, std::string>> matching(const std::vector<std::string>& parts) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    std::vector<std::pair<int, std::string>> found;
+    for (const auto& line : lines_) {
+      if (std::all_of(parts.begin(), parts.end(),
+                      [&](const std::string& part) { return line.second.find(part) != std::string::npos; })) {
+        found.push_back(line);
+      }
+    }
+    return found;
+  }
+
+ private:
+  td::LogInterface* previous_;
+  std::mutex mutex_;
+  std::vector<std::pair<int, std::string>> lines_;
+};
+
+// A ledger an earlier release established over the masterchain alone is reported once, as
+// an ERROR naming the identity, the ledger and the workchain, at the first masterchain
+// block, while no basechain session exists; a fence that covers the basechain is not.
+TEST(StartupCatchupManager, EstablishedFenceGapIsReportedBeforeAnySession) {
+  for (const bool covers_basechain : {false, true}) {
+    CapturingLog log;
+    std::string dir;
+    Fixture f([&](const std::string& root) {
+      make_ledger(root, member_id(2, 0), std::nullopt);
+      dir = ledger_of(root);
+      consensus::signing::Header header;
+      header.validator = member_id(2, 0).value;
+      header.dir = consensus::signing::binding_of(dir).move_as_ok();
+      header.history = consensus::signing::History::Established;
+      header.t0 = 1000;
+      header.fence = {{masterchainId, shardIdAll, 0}};
+      if (covers_basechain) {
+        header.fence.push_back({basechainId, shardIdAll, 0});
+      }
+      consensus::signing::default_file_ops()
+          ->replace_file(dir, "ledger", consensus::signing::encode_header(header))
+          .ensure();
+    });
+    f.hold(f.current, 0);
+    // The masterchain only: no basechain shard, so no basechain session is ever offered.
+    auto first = f.snapshot(f.current, 1);
+    first.workchains = {WorkchainSpec{}};
+    f.set_tip(first, 10, kFresh);
+    f.advance(first, 10, kFresh);
+    f.advance(first, 11, kFresh);
+    f.run_for(0.5);
+    const auto gap = [&](int workchain) {
+      return log.matching({"signing ledger " + dir + ":", member_id(2, 0).value.to_hex(),
+                           PSTRING() << "has no entry for workchain " << workchain << ","});
+    };
+    if (covers_basechain) {
+      ASSERT_TRUE(gap(0).empty());
+    } else {
+      ASSERT_EQ(1u, gap(0).size());  // once, not at every block
+      ASSERT_EQ(VERBOSITY_NAME(ERROR), gap(0).front().first);
+    }
+    // A workchain started later is reported; one reported before is not reported again.
+    auto later = first;
+    later.workchains = {WorkchainSpec{}, WorkchainSpec{7, true, 0}};
+    f.advance(later, 12, kFresh);
+    f.run_for(0.5);
+    ASSERT_EQ(covers_basechain ? 0u : 1u, gap(0).size());
+    ASSERT_EQ(1u, gap(7).size());
+    ASSERT_EQ(VERBOSITY_NAME(ERROR), gap(7).front().first);
+    ASSERT_TRUE(log.matching({"signing ledger: session", "of (0,"}).empty());
+    // Changes applied in one turn, before the ledger can answer, send one note, of the
+    // latest list: workchain 9 is reported, workchain 8, started and stopped in the same
+    // turn, never is.
+    const auto sent = f.notes_sent();
+    auto with8 = first;
+    with8.workchains = {WorkchainSpec{}, WorkchainSpec{8, true, 0}};
+    auto with9 = first;
+    with9.workchains = {WorkchainSpec{}, WorkchainSpec{9, true, 0}};
+    ASSERT_EQ(sent, f.advance_all({with8, first, with9}, 13, kFresh));
+    f.run_for(0.5);
+    ASSERT_EQ(sent + 1, f.notes_sent());
+    ASSERT_TRUE(gap(8).empty());
+    ASSERT_EQ(1u, gap(9).size());
+    // A change while a note is in flight is sent when the ledger answers: workchain 11,
+    // started while the note of workchain 10 is in flight, is reported too.
+    auto with10 = first;
+    with10.workchains = {WorkchainSpec{}, WorkchainSpec{10, true, 0}};
+    auto with11 = first;
+    with11.workchains = {WorkchainSpec{}, WorkchainSpec{11, true, 0}};
+    const auto before_flight = f.notes_sent();
+    ASSERT_TRUE(f.advance_in_flight(with10, with11, 16, kFresh));
+    f.run_for(0.5);
+    ASSERT_EQ(before_flight + 2, f.notes_sent());
+    ASSERT_EQ(1u, gap(10).size());
+    ASSERT_EQ(1u, gap(11).size());
+    // A configuration that starts more workchains than a fence records is cut, logged once.
+    auto many = first;
+    for (td::int32 w = 1; w <= static_cast<td::int32>(consensus::signing::kMaxStartedWorkchains) + 4; ++w) {
+      many.workchains.push_back(WorkchainSpec{w, true, 0});
+    }
+    f.advance(many, 18, kFresh);
+    f.run_for(0.5);
+    ASSERT_EQ(1u, log.matching({"signing ledger " + dir + ":", "workchains; only the first"}).size());
+    ASSERT_EQ(1u, log.matching({"signing ledger " + dir + ":", "more started workchains"}).size());
+  }
 }
 
 // The activation boundary is inclusive and measured at the block's generation time, which

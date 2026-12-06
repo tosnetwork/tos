@@ -731,6 +731,7 @@ def create_zerostate(
     config: NetworkConfig,
     validator_keys: list[Key],
     pq_validators: list[PqInitialValidator] | None = None,
+    next_pq_validators: list[PqInitialValidator] | None = None,
 ) -> Zerostate:
     fee_schedule = fee_schedule_for(config)
     if config.global_version >= 16:
@@ -844,6 +845,28 @@ def create_zerostate(
                 "bootstrap validator-set lifetime must be a positive uint32 duration in seconds"
             )
     next_since = config.bootstrap_next_validator_set_since
+    if next_pq_validators and next_since is None:
+        raise ValueError("a distinct next validator set needs bootstrap_next_validator_set_since")
+    if next_pq_validators:
+        genesis_ids = {validator.validator_id for validator in pq_validators}
+        next_ids = [validator.validator_id for validator in next_pq_validators]
+        if len(set(next_ids)) != len(next_ids) or genesis_ids & set(next_ids):
+            raise ValueError(
+                "the next validator set must be distinct identities outside the Genesis set"
+            )
+        if len(next_pq_validators) > MAX_MASTERCHAIN_COMMITTEE:
+            raise ValueError(
+                f"next validator count {len(next_pq_validators)} exceeds the enforced launch cap "
+                f"{MAX_MASTERCHAIN_COMMITTEE}"
+            )
+        if validator_keys:
+            raise ValueError("a distinct next validator set requires a post-quantum Genesis set")
+        for validator in next_pq_validators:
+            suite_bit = CONSENSUS_SUITE_BITS.get(validator.algorithm_id)
+            if suite_bit is None:
+                raise ValueError("unknown consensus suite in the next validator set")
+            if not admitted_suites & suite_bit:
+                raise ValueError("a consensus suite of the next validator set is not admitted")
     if next_since is not None:
         if config.global_id != 3 or fixed_time is None or not pq_validators:
             raise ValueError("preloaded next validator set requires fixed local PQ Genesis")
@@ -976,9 +999,22 @@ def create_zerostate(
         assert fixed_time is not None
         if next_since >= fixed_time + valid_for or next_since + valid_for > 0xFFFF_FFFF:
             raise ValueError("next validator set must overlap the initial set and fit uint32")
-        next_validator_set = (
+        next_count = validator_count
+        if next_pq_validators:
+            # TEST-ONLY: other identities than the Genesis set, so that the rotation on chain
+            # is a handover to validators that were never genesis validators.
+            lines = ["dictnew 0 validator-dict 2!", "validators-weight 0!"]
+            for index, validator in enumerate(next_pq_validators):
+                descriptor_name = f"pq-next-validator-{index}.boc"
+                _ = (state_dir / descriptor_name).write_bytes(
+                    _pq_validator_descriptor(validator, 17).to_boc()
+                )
+                lines.append(f'17 "{descriptor_name}" file>B B>boc register-validator')
+            next_validator_set = "\n".join(lines) + "\n"
+            next_count = len(next_pq_validators)
+        next_validator_set += (
             f"<b x{{12}} s, {next_since} 32 u, {next_since + valid_for} 32 u, "
-            f"validator# 16 u, {validator_count} 16 u, "
+            f"validator# 16 u, {next_count} 16 u, "
             "validators-weight @ 64 u, validator-dict @ first dict, b> 36 config!"
         )
 

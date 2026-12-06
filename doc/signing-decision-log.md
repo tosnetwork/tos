@@ -143,6 +143,24 @@ Limits, stated plainly:
 - A ledger established by an earlier release at the zerostate has only the
   masterchain lineage and fences every basechain session in the same way.
   Recover it as above.
+- The node reports such a gap as an ERROR: `signing ledger <dir>: the
+  unknown-history fence of validator <id> has no entry for workchain N, which
+  the current configuration has started`. The message names the ledger
+  directory to move aside. It is checked at two moments:
+  - when the started workchains change, which includes the first applied
+    masterchain block after start. A ledger an earlier release left with a gap
+    is therefore reported at startup, before any session of the workchain is
+    offered;
+  - when a fence is established. A node that takes its fence while it is asked
+    to sign its first session reports the gap at that moment.
+
+  A gap is logged once while it stays present. A later change reports only
+  gaps that were not present at the previous check: a workchain that stops and
+  starts again is reported again, and a new fence is reported afresh. One check
+  logs at most 16 gaps by name and the rest as a count. Only the first 256
+  started workchains, as many as a fence records, are checked; a configuration
+  that starts more is logged as an ERROR. Check for the message after every
+  restart and before an election you stand in.
 
 ## Rebinding a stopped node
 
