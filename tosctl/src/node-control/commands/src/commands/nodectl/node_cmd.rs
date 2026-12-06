@@ -1160,6 +1160,7 @@ mod status_tests {
                 &serde_json::json!({"nodes":{},"chain_rpc":{"urls":[url],"api_key":null},"http":{}}),
             )?,
         )?;
+        let _guard = super::super::utils::test_vault::process_test_guard();
         let child=std::process::Command::new(std::env::current_exe()?)
             .args(["--exact","commands::nodectl::node_cmd::status_tests::standalone_status_keeps_rpc_only_contract_without_control_or_references","--nocapture"])
             .env("NODE_SYNC_STANDALONE_STATUS_CONFIG",&config).output()?;

@@ -24,6 +24,7 @@ fn via_agent_task_releases_outer_file_vault_before_delegation() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     if std::env::var_os("TOS_TEST_TASK_VAULT_DELEGATION_CHILD").is_none() {
         let vault = runtime.block_on(super::super::utils::test_vault::with_ed25519_keys(&[]));
+        let _guard = super::super::utils::test_vault::process_test_guard();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", EXACT, "--nocapture"])
             .env("TOS_TEST_TASK_VAULT_DELEGATION_CHILD", "1")

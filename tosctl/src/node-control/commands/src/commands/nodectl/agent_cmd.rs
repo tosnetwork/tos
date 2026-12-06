@@ -13141,6 +13141,7 @@ mod tests {
         });
         let path = directory.0.join("config.json");
         write_private_snapshot_file(&path, &serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let _guard = super::super::utils::test_vault::process_test_guard();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "commands::nodectl::agent_cmd::tests::legacy_generation_commands_require_explicit_choice", "--nocapture"])
             .env("TOS_TEST_GENERATION_CONFIG", &path)
