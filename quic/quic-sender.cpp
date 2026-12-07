@@ -665,16 +665,11 @@ td::actor::Task<> QuicSender::log_memory_diagnostics() {
   }
   const auto &impl = stats.summary.server_stats.impl_stats;
   LOG(WARNING) << "MEMORY_DIAGNOSTICS quic"
-               << " outbound_connections=" << outbound_.size()
-               << " inbound_connections=" << inbound_.size()
-               << " connection_ids=" << by_cid_.size()
-               << " pending_responses=" << responses
-               << " waiting_ready=" << waiting_ready
-               << " dial_backoffs=" << stats.dial_backoffs
-               << " open_sids=" << impl.open_sids
-               << " unsent_bytes=" << impl.bytes_unsent
-               << " unacked_bytes=" << impl.bytes_unacked
-               << " inbound_streams=" << stats.inbound_streams
+               << " outbound_connections=" << outbound_.size() << " inbound_connections=" << inbound_.size()
+               << " connection_ids=" << by_cid_.size() << " pending_responses=" << responses
+               << " waiting_ready=" << waiting_ready << " dial_backoffs=" << stats.dial_backoffs
+               << " open_sids=" << impl.open_sids << " unsent_bytes=" << impl.bytes_unsent
+               << " unacked_bytes=" << impl.bytes_unacked << " inbound_streams=" << stats.inbound_streams
                << " inbound_stream_bytes=" << stats.inbound_stream_bytes;
   co_return td::Unit{};
 }
