@@ -3,6 +3,7 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -92,6 +93,24 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // Sybil-resistant availability guarantee, since eight sources together
     // still fill the table.
     std::optional<size_t> max_connections_per_source = std::nullopt;
+    // Inbound connections whose handshake has not completed yet (half-open),
+    // counted from creation until the handshake completes, times out or the
+    // connection closes, and checked before the ceilings above. One source
+    // (keyed as for max_connections_per_source) holding this many half-open
+    // connections has its next one refused, so it cannot push out other
+    // sources' handshakes. Zero refuses every inbound connection.
+    size_t max_half_open_connections_per_source = 128;
+    // Half-open inbound connections in total. Unset means half of
+    // max_connections, and the value is never taken below one. A new inbound
+    // handshake that finds this many half-open connections, or a full
+    // connection table that still holds a half-open one, closes the oldest
+    // half-open connection and is admitted in its place, rather than being
+    // refused: the oldest has used most of its handshake deadline, the new one
+    // has all of its own. Established connections and outbound connections are
+    // never closed to make room, so a table full of established connections
+    // still refuses. Evictions happen only once the new peer has proven its
+    // address (after a Retry token when stateless_retry is on).
+    std::optional<size_t> max_half_open_connections = std::nullopt;
     // Inactivity window for an inbound QUIC stream, consumed by the sender's
     // inbound stream callback (not by QuicServer itself). Inbound streams
     // otherwise carry no timeout, so a peer can open a stream, send partial
@@ -167,6 +186,20 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     auto it = inbound_per_source_.find(source);
     return std::make_pair(it == inbound_per_source_.end() ? size_t{0} : it->second, inbound_per_source_.size());
   }
+  // Connection table and half-open counts, as seen by admission.
+  struct AdmissionCounts {
+    // Every live connection, inbound and outbound, established or not.
+    size_t connections = 0;
+    // Inbound connections whose handshake has not completed.
+    size_t half_open = 0;
+    // Of those, the ones charged to the queried source.
+    size_t half_open_from_source = 0;
+    // Live inbound connections charged to the queried source.
+    size_t inbound_from_source = 0;
+    // Half-open connections closed to admit a newer handshake, since start.
+    td::uint64 half_open_evicted = 0;
+  };
+  td::Result<AdmissionCounts> admission_counts(std::string source);
   void send_stream_end(QuicConnectionId cid, QuicStreamID sid);
   td::Result<QuicStreamID> open_stream(QuicConnectionId cid, StreamOptions options = {});
 
@@ -268,6 +301,9 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     std::set<QuicConnectionId> routed_cids;
     bool is_outbound;
     bool in_active_queue = false;
+    // Set while the connection is an inbound one whose handshake has not
+    // completed: its place in half_open_order_.
+    std::optional<std::list<QuicConnectionId>::iterator> half_open_pos;
     friend td::StringBuilder &operator<<(td::StringBuilder &sb, const ConnectionState &state) {
       sb << "Connection{" << (state.is_outbound ? "to" : "from") << " " << state.remote_address;
       sb << " cid=" << state.cid;
@@ -314,6 +350,18 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   void flood_on_inbound_connection_created(const std::string &flood_addr, const std::string &source);
   void flood_on_inbound_connection_closed(const std::string &flood_addr, const std::string &source);
   size_t max_connections_per_source() const;
+  size_t max_half_open_connections() const;
+  void enter_half_open(ConnectionState &state);
+  // Idempotent: a connection leaves the half-open set once, whichever of
+  // handshake completion or close comes first.
+  void leave_half_open(ConnectionState &state);
+  void on_inbound_handshake_completed(const QuicConnectionId &cid);
+  // Closes half-open connections, oldest first, until the half-open total and
+  // the connection table are back within their limits. `admitted` is the
+  // connection just created, which is never chosen.
+  void evict_half_open_over_limits(const QuicConnectionId &admitted);
+  // Reports evictions not yet logged, at most once per interval.
+  void log_half_open_evictions();
   QuicConnectionOptions build_connection_options(std::string source) const;
   bool handle_expiry(ConnectionState &state);
   void log_conn_stats(ConnectionState &state, const char *reason);
@@ -331,6 +379,16 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   // Live inbound connections per source key; an entry exists only while its
   // source holds a connection, so the map is bounded by max_connections.
   std::unordered_map<std::string, size_t> inbound_per_source_;
+  // Half-open inbound connections, oldest first, and their count per source.
+  // Every entry is a live connection in connections_, so both are bounded by
+  // max_connections; entries leave at handshake completion and on every close.
+  std::list<QuicConnectionId> half_open_order_;
+  std::unordered_map<std::string, size_t> half_open_per_source_;
+  td::uint64 half_open_evicted_total_ = 0;
+  // Evictions not yet reported, and when the next report is due. Evictions
+  // are logged as one line per interval, so a flood cannot flood the log.
+  td::uint64 half_open_evicted_unlogged_ = 0;
+  td::Timestamp half_open_eviction_log_at_;
 
   std::unique_ptr<Callback> callback_;
   td::actor::ActorId<QuicServer> self_id_;

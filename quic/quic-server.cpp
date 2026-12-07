@@ -190,6 +190,8 @@ td::Result<std::shared_ptr<QuicServer::ConnectionState>> QuicServer::install_con
       .bootstrap_routed_cid = {},
       .routed_cids = {},
       .is_outbound = is_outbound,
+      .in_active_queue = false,
+      .half_open_pos = std::nullopt,
   });
   LOG(INFO) << "creating " << *state;
 
@@ -228,13 +230,127 @@ size_t QuicServer::max_connections_per_source() const {
   return options_.max_connections_per_source.value_or(adnl::default_source_share(options_.max_connections));
 }
 
+size_t QuicServer::max_half_open_connections() const {
+  return std::max<size_t>(options_.max_half_open_connections.value_or(options_.max_connections / 2), 1);
+}
+
+td::Result<QuicServer::AdmissionCounts> QuicServer::admission_counts(std::string source) {
+  AdmissionCounts counts;
+  counts.connections = connections_.size();
+  counts.half_open = half_open_order_.size();
+  if (auto it = half_open_per_source_.find(source); it != half_open_per_source_.end()) {
+    counts.half_open_from_source = it->second;
+  }
+  if (auto it = inbound_per_source_.find(source); it != inbound_per_source_.end()) {
+    counts.inbound_from_source = it->second;
+  }
+  counts.half_open_evicted = half_open_evicted_total_;
+  return counts;
+}
+
+void QuicServer::enter_half_open(ConnectionState &state) {
+  CHECK(!state.is_outbound);
+  CHECK(!state.half_open_pos.has_value());
+  state.half_open_pos = half_open_order_.insert(half_open_order_.end(), state.cid);
+  half_open_per_source_[state.source]++;
+}
+
+void QuicServer::leave_half_open(ConnectionState &state) {
+  if (!state.half_open_pos.has_value()) {
+    return;
+  }
+  half_open_order_.erase(*state.half_open_pos);
+  state.half_open_pos.reset();
+  auto it = half_open_per_source_.find(state.source);
+  LOG_CHECK(it != half_open_per_source_.end() && it->second > 0) << "Missing half-open count for source of " << state;
+  if (--it->second == 0) {
+    half_open_per_source_.erase(it);
+  }
+}
+
+void QuicServer::on_inbound_handshake_completed(const QuicConnectionId &cid) {
+  auto state = find_connection(cid);
+  if (!state) {
+    return;
+  }
+  leave_half_open(*state);
+}
+
+void QuicServer::evict_half_open_over_limits(const QuicConnectionId &admitted) {
+  // Each admission adds one connection to limits that held before it (the
+  // half-open total is kept at its cap by this function, and a table already
+  // past max_connections refuses in ensure_flood_allowed), so closing one
+  // connection is always enough. Closing more would cost other peers their
+  // handshakes for nothing.
+  bool over_half_open = half_open_order_.size() > max_half_open_connections();
+  bool over_table = connections_.size() > options_.max_connections;
+  if (!over_half_open && !over_table) {
+    return;
+  }
+  if (half_open_order_.empty() || half_open_order_.front() == admitted) {
+    // Admission only lets a limit be exceeded while an older half-open
+    // connection exists, so this is not reached.
+    LOG(ERROR) << "no older half-open connection to evict for " << admitted;
+    return;
+  }
+  auto oldest = half_open_order_.front();
+  auto state = find_connection(oldest);
+  LOG_CHECK(state) << "Half-open connection " << oldest << " is not in the connection table";
+  LOG(DEBUG) << "evicting oldest half-open " << *state << " to admit " << admitted;
+  std::array<char, NGTCP2_MAX_UDP_PAYLOAD_SIZE> buffer;
+  UdpMessageBuffer message;
+  message.storage = td::MutableSlice(buffer.data(), buffer.size());
+  // Tell the peer, so a legitimate one retries at once instead of waiting out
+  // its own handshake timer.
+  state->impl().close_with_error(message, NGTCP2_ERR_HANDSHAKE_TIMEOUT);
+  send_connection_close(*state, message);
+  // The ordinary close path: releases the routes, the timer, the per-source
+  // and flood counts, the half-open entry and the transport state.
+  on_connection_closed(oldest);
+  half_open_evicted_total_++;
+  half_open_evicted_unlogged_++;
+  log_half_open_evictions();
+}
+
+void QuicServer::log_half_open_evictions() {
+  constexpr double kEvictionLogInterval = 10.0;
+  if (half_open_evicted_unlogged_ == 0) {
+    return;
+  }
+  if (!half_open_eviction_log_at_.is_in_past()) {
+    return;
+  }
+  LOG(INFO) << "evicted " << half_open_evicted_unlogged_
+            << " oldest half-open connection(s) to admit new handshakes (half-open " << half_open_order_.size() << "/"
+            << max_half_open_connections() << ", connections " << connections_.size() << "/" << options_.max_connections
+            << ", evicted since start " << half_open_evicted_total_ << ")";
+  half_open_evicted_unlogged_ = 0;
+  half_open_eviction_log_at_ = td::Timestamp::in(kEvictionLogInterval);
+}
+
 td::Status QuicServer::ensure_flood_allowed(const std::string &flood_addr, const std::string &source) {
+  // One source's half-open connections. Over this share the new connection is
+  // refused, never admitted by eviction: one source must not be able to push
+  // out the handshakes of others.
+  if (auto it = half_open_per_source_.find(source);
+      options_.max_half_open_connections_per_source == 0 ||
+      (it != half_open_per_source_.end() && it->second >= options_.max_half_open_connections_per_source)) {
+    return td::Status::Error("source half-open connection share exceeded");
+  }
   // Global connection count ceiling. The rate limiters below bound how fast new
   // connections arrive, not the live total, so a distributed source can still
   // accumulate connections without bound. Refuse a new inbound connection once
   // the table is full; this is checked unconditionally, before the optional
   // per-IP flood control, because it guards a distinct (aggregate) resource.
-  if (connections_.size() >= options_.max_connections) {
+  // While the table holds a half-open inbound connection, a full table admits
+  // the newcomer instead: the oldest half-open connection is closed for it once
+  // the connection is created (evict_half_open_over_limits). Established and
+  // outbound connections are never closed for room, so a table they fill
+  // refuses. The half-open total itself never refuses; it only evicts. A
+  // table already past its ceiling (outbound dials are not limited by it)
+  // refuses too, since one eviction would not bring it back.
+  if (connections_.size() > options_.max_connections ||
+      (connections_.size() == options_.max_connections && half_open_order_.empty())) {
     return td::Status::Error("global connection count limit exceeded");
   }
   // One source's share of the connection table, also unconditional: it is
@@ -515,6 +631,7 @@ void QuicServer::on_connection_closed(QuicConnectionId cid) {
   if (state->in_heap()) {
     timeout_heap_.erase(state.get());
   }
+  leave_half_open(*state);
   if (!state->is_outbound) {
     flood_on_inbound_connection_closed(state->remote_address.get_ip_host(), state->source);
   }
@@ -548,6 +665,7 @@ void QuicServer::handle_timeouts() {
     td::PerfWarningTimer w("cleanup_conn_rate_limiters", 0.1);
     conn_rate_limiters_.cleanup();
   }
+  log_half_open_evictions();
 }
 
 void QuicServer::erase_pending_connections() {
@@ -639,6 +757,10 @@ class QuicServer::PImplCallback final : public QuicConnectionPImpl::Callback {
   }
 
   void on_handshake_completed(HandshakeCompletedEvent event) override {
+    if (!is_outbound_) {
+      // Established from here on, whatever on_connected decides below.
+      server_.on_inbound_handshake_completed(cid_);
+    }
     auto status = callback_.on_connected(cid_, std::move(event.local_public_key), std::move(event.peer_public_key),
                                          is_outbound_, source_);
     if (status.is_error()) {
@@ -701,6 +823,10 @@ td::Result<std::shared_ptr<QuicServer::ConnectionState>> QuicServer::get_or_crea
   TRY_RESULT(state, install_connection(std::move(p_impl), msg_in.address, source, false, initial_packet.dcid));
 
   flood_on_inbound_connection_created(flood_addr, state->source);
+  enter_half_open(*state);
+  // Only now, with the peer's address proven and its connection in place, may
+  // an older half-open connection be closed to make room for it.
+  evict_half_open_over_limits(state->cid);
 
   return state;
 }
@@ -1001,6 +1127,9 @@ void QuicServer::update_alarm() {
   }
   alarm_ts.relax(callback_->next_alarm());
   alarm_ts.relax(conn_rate_limiters_.next_cleanup_at());
+  if (half_open_evicted_unlogged_ > 0) {
+    alarm_ts.relax(half_open_eviction_log_at_);
+  }
   alarm_timestamp() = alarm_ts;
 }
 
