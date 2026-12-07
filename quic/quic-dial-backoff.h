@@ -55,7 +55,10 @@ class DialBackoff {
     initial_delay_ = initial_delay;
     max_delay_ = std::isfinite(max_delay) ? std::max(max_delay, initial_delay) : initial_delay;
     // Every entry's collection time moved with the maximum.
-    next_collectable_ = 0.0;
+    next_collectable_ = std::numeric_limits<double>::infinity();
+    for (const auto &[_, entry] : entries_) {
+      next_collectable_ = std::min(next_collectable_, entry.next_dial_after + max_delay_);
+    }
   }
 
   bool enabled() const {
