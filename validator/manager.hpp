@@ -503,6 +503,12 @@ class ValidatorManagerImpl : public ValidatorManager {
   // initial-sync timer alone cannot open LiteServer queries on the stale tip.
   bool liteserver_waiting_after_archive_stall_ = false;
   void update_liteserver_readiness_after_archive_stall();
+  // After a stalled archive import, validator groups are not built or activated
+  // while the masterchain is behind a key block this node already knows of: the
+  // validator set read from the older state may no longer be current. Cleared
+  // once, when the masterchain reaches that key block.
+  bool validator_groups_waiting_after_archive_stall_ = false;
+  void update_validator_groups_hold_after_archive_stall();
   void completed_prestart_sync();
 
   // Startup archive catch-up of a stale validator (startup-catchup.h). The decision

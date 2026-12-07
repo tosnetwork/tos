@@ -433,7 +433,8 @@ void ValidatorManagerImpl::sync_complete(td::Promise<td::Unit> promise) {
 
   // Session activation is gated like group construction.
   if (!validator_groups_permitted()) {
-    LOG(WARNING) << "completed sync; not activating validator sessions while validator groups are fenced";
+    LOG(WARNING) << "completed sync; not activating validator sessions while validator groups are not permitted ("
+                 << (startup_catchup_.fence_closed() ? "startup catch-up fence" : "held after archive stall") << ")";
     return;
   }
   VLOG(VALIDATOR_WARNING) << "completed sync. Validating " << validator_groups_.size() << " groups";
@@ -3248,11 +3249,12 @@ void ValidatorManagerImpl::end_startup_catchup(startup_catchup::ExitReason reaso
 bool ValidatorManagerImpl::validator_groups_permitted() const {
   // Integration point: the consensus cleanup checkpoint's readiness condition joins
   // this predicate with AND.
-  return !startup_catchup_.fence_closed();
+  return !startup_catchup_.fence_closed() && !validator_groups_waiting_after_archive_stall_;
 }
 
 bool ValidatorManagerImpl::observer_groups_permitted() const {
-  // Observer groups open a consensus database too.
+  // Observer groups open a consensus database too. They sign nothing, so the hold
+  // after an archive stall does not apply to them.
   return !startup_catchup_.fence_closed();
 }
 
@@ -3431,6 +3433,18 @@ void ValidatorManagerImpl::update_liteserver_readiness_after_archive_stall() {
   }
 }
 
+void ValidatorManagerImpl::update_validator_groups_hold_after_archive_stall() {
+  if (!validator_groups_waiting_after_archive_stall_) {
+    return;
+  }
+  if (last_known_key_block_handle_ && last_masterchain_seqno_ < last_known_key_block_handle_->id().seqno()) {
+    return;
+  }
+  validator_groups_waiting_after_archive_stall_ = false;
+  LOG(WARNING) << "validator groups not held after the archive stall: masterchain "
+               << last_masterchain_block_id_.to_str() << " is not behind the last known key block";
+}
+
 void ValidatorManagerImpl::prestart_sync() {
   download_next_archive();
 }
@@ -3450,6 +3464,14 @@ void ValidatorManagerImpl::download_next_archive() {
                  << "s made no progress; masterchain " << last_masterchain_block_id_.to_str() << ", shard client "
                  << shard_client_seqno << ". Continuing on the next-block path";
     liteserver_waiting_after_archive_stall_ = true;
+    // Groups built from this state would use an outdated validator set when a newer
+    // key block is known; a node that is only stale is not held.
+    validator_groups_waiting_after_archive_stall_ = true;
+    update_validator_groups_hold_after_archive_stall();
+    if (validator_groups_waiting_after_archive_stall_) {
+      LOG(WARNING) << "validator groups held until the masterchain reaches the last known key block "
+                   << last_known_key_block_handle_->id().to_str();
+    }
     finish_prestart_sync();
     return;
   }
@@ -3573,6 +3595,8 @@ void ValidatorManagerImpl::new_masterchain_block() {
   }
 
   update_liteserver_readiness_after_archive_stall();
+  // Before the group update, so the block that reaches the key block builds the groups.
+  update_validator_groups_hold_after_archive_stall();
   update_shard_overlays();
   update_shards();
   update_shard_blocks();
@@ -4232,7 +4256,7 @@ td::actor::ActorOwn<IValidatorGroup> ValidatorManagerImpl::create_validator_grou
   if (!validator_groups_permitted()) {
     // Final defence; the callers are gated too. A group opens its consensus
     // database before its session starts.
-    LOG(ERROR) << "refusing to create validator group for " << shard.to_str() << ": validator groups are fenced";
+    LOG(ERROR) << "refusing to create validator group for " << shard.to_str() << ": validator groups are not permitted";
     return {};
   }
   td::actor::send_closure(ext_message_pool_, &ExtMessagePool::cleanup_external_messages, shard);
@@ -5004,6 +5028,7 @@ void ValidatorManagerImpl::update_shard_client_block_handle(BlockHandle handle, 
                                                             td::Promise<td::Unit> promise) {
   shard_client_handle_ = std::move(handle);
   update_liteserver_readiness_after_archive_stall();
+  update_validator_groups_hold_after_archive_stall();
   auto seqno = shard_client_handle_->id().seqno();
   if (state.not_null()) {
     shard_client_state_ = state;

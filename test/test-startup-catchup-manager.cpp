@@ -534,13 +534,16 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
   // Install a masterchain tip (and the same shard-client block) aged `age` seconds,
   // without running the group update.
   void set_tip(Snapshot snapshot, BlockSeqno height, double age) {
+    install_tip(std::move(snapshot), height, age, false);
+  }
+  void install_tip(Snapshot snapshot, BlockSeqno height, double age, bool key_block) {
     const auto gen_utime = snapshot.gen_utime.value_or(static_cast<UnixTime>(td::Clocks::system() - age));
     last_masterchain_seqno_ = height;
     last_masterchain_block_id_ = BlockIdExt{masterchainId, shardIdAll, height, hash(PSTRING() << "root-" << height),
                                             hash(PSTRING() << "file-" << height)};
     last_masterchain_state_ = td::make_ref<State>(last_masterchain_block_id_, std::move(snapshot));
     last_masterchain_block_handle_ = create_empty_block_handle(last_masterchain_block_id_);
-    last_masterchain_block_handle_->set_is_key_block(false);
+    last_masterchain_block_handle_->set_is_key_block(key_block);
     last_masterchain_block_handle_->set_unix_time(gen_utime);
     last_masterchain_block_handle_->flushed_upto(last_masterchain_block_handle_->version());
     shard_client_handle_ = last_masterchain_block_handle_;
@@ -731,6 +734,26 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
     last_key_block_handle_ = handle;
     last_known_key_block_handle_ = handle;
     promise.set_value(td::Unit());
+  }
+  // A key block learned from peers, ahead of the applied masterchain: only the last
+  // known key block moves.
+  void known_key_block(BlockSeqno seqno, td::Promise<td::Unit> promise) {
+    auto handle = create_empty_block_handle(BlockIdExt{
+        masterchainId, shardIdAll, seqno, hash(PSTRING() << "root-" << seqno), hash(PSTRING() << "file-" << seqno)});
+    handle->set_is_key_block(true);
+    handle->flushed_upto(handle->version());
+    last_known_key_block_handle_ = handle;
+    promise.set_value(td::Unit());
+  }
+  // Applies a masterchain key block at `height`, as block application does.
+  void advance_key(Snapshot snapshot, BlockSeqno height, double age, td::Promise<td::Unit> promise) {
+    install_tip(std::move(snapshot), height, age, true);
+    new_masterchain_block();
+    promise.set_value(td::Unit());
+  }
+  // Whether the startup sync has completed, so a group built now starts its session.
+  void sessions_start(td::Promise<bool> promise) {
+    promise.set_value(bool{started_});
   }
   void teardown(td::Promise<td::Unit> promise) {
     for (auto& [id, entry] : validator_groups_) {
@@ -1058,6 +1081,22 @@ class Fixture {
   void key_block(BlockSeqno seqno) {
     ask<td::Unit>([&](td::Promise<td::Unit> p) {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::key_block, seqno, std::move(p));
+    });
+  }
+  void known_key_block(BlockSeqno seqno) {
+    ask<td::Unit>([&](td::Promise<td::Unit> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::known_key_block, seqno, std::move(p));
+    });
+  }
+  void advance_key(Snapshot s, BlockSeqno height, double age) {
+    ask<td::Unit>([&](td::Promise<td::Unit> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::advance_key, std::move(s), height, age,
+                              std::move(p));
+    });
+  }
+  bool sessions_start() {
+    return ask<bool>([&](td::Promise<bool> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::sessions_start, std::move(p));
     });
   }
   // Whether the event happens within `timeout` seconds of virtual time. Every step has
@@ -2289,4 +2328,77 @@ TEST(StartupCatchupManager, LegacyArchiveLoopKeepsImportingWhileItProgresses) {
       ASSERT_TRUE(!f.query()[3]);
     }
   }
+}
+
+// A validator whose archive import stalls while it knows a key block newer than its
+// masterchain: the validator set its state selects may be outdated. The group the
+// startup update built on that state is not activated by the sync completion and is
+// retired; no group is built until the masterchain reaches the known key block. The
+// block that reaches it builds the group, after the sync completed, so its session
+// starts.
+TEST(StartupCatchupManager, ArchiveStallBehindAKnownKeyBlockHoldsValidatorGroups) {
+  Fixture f;
+  f.hold(f.current, 0);
+  auto snapshot = f.snapshot(f.current, 1);
+  f.set_tip(snapshot, 1000, kStale);
+  f.known_key_block(1005);
+  ASSERT_TRUE(!f.decide());           // a newer key block is a mandatory import: the mode is not entered
+  f.advance(snapshot, 1000, kStale);  // the startup group update, on the outdated state
+  auto outdated = f.session_of(snapshot);
+  ASSERT_TRUE(f.wait_event("group " + outdated.to_hex(), 30.0));
+  ASSERT_TRUE(f.query()[3]);  // out of sync: archive import
+  f.script_archive({});
+  f.begin_prestart();
+  ASSERT_TRUE(f.wait_event("shard client start", 300.0));
+  ASSERT_TRUE(f.journal->count("archive import") > 0);  // the stall exit ended the import
+  ASSERT_TRUE(!f.query()[2]);                           // held
+  f.sync_done();
+  f.run_for(10.0);
+  ASSERT_EQ(0u, f.journal->count("create_session"));
+
+  f.advance(snapshot, 1001, kStale);  // still behind the known key block
+  ASSERT_TRUE(f.wait_event("close " + outdated.to_hex(), 10.0));
+  f.run_for(10.0);
+  ASSERT_TRUE(!f.query()[2]);
+  {
+    std::lock_guard<std::mutex> lock(f.journal->mu);
+    ASSERT_EQ(1u, f.journal->validator_groups.size());
+  }
+  ASSERT_EQ(0u, f.journal->count("create_session"));
+
+  f.advance_key(snapshot, 1005, kStale);  // the known key block is applied
+  ASSERT_TRUE(f.query()[2]);
+  auto current = f.session_of(snapshot);
+  ASSERT_TRUE(current != outdated);
+  ASSERT_TRUE(f.wait_event("group " + current.to_hex(), 30.0));
+  ASSERT_TRUE(f.wait_event("start " + current.to_hex(), 30.0));
+  ASSERT_TRUE(f.sessions_start());  // built after the sync completed: its session starts
+}
+
+// A stale validator without a newer key block whose archive import stalls is not held:
+// the group the ended mode built is activated by the sync completion and kept.
+TEST(StartupCatchupManager, ArchiveStallWithoutANewerKeyBlockKeepsValidatorGroups) {
+  Fixture f;
+  f.hold(f.current, 0);
+  auto snapshot = f.snapshot(f.current, 1);
+  f.set_tip(snapshot, 1000, kStale);
+  ASSERT_TRUE(f.decide());
+  f.advance(snapshot, 1000, kStale);
+  f.set_shard_client(1000 - startup_catchup::kMaxShardClientGapAfterCatchup - 1);
+  f.end(ExitReason::NoVerifiedSuccessor);
+  auto session = f.session_of(snapshot);
+  ASSERT_TRUE(f.wait_event("group " + session.to_hex(), 30.0));
+  ASSERT_TRUE(f.query()[3]);  // beyond the bound: archive import
+  f.script_archive({});
+  f.begin_prestart();
+  ASSERT_TRUE(f.wait_event("shard client start", 300.0));
+  ASSERT_TRUE(f.journal->count("archive import") > 0);  // the stall exit ended the import
+  ASSERT_TRUE(f.query()[2]);
+  f.sync_done();
+  ASSERT_TRUE(f.wait_event("create_session " + session.to_hex(), 10.0));
+  f.advance(snapshot, 1001, kStale);
+  f.run_for(10.0);
+  ASSERT_EQ(0u, f.journal->count("close "));
+  std::lock_guard<std::mutex> lock(f.journal->mu);
+  ASSERT_EQ(1u, f.journal->validator_groups.size());
 }
