@@ -22,16 +22,15 @@
 #include <cerrno>
 #include <chrono>
 #include <fcntl.h>
-#include <filesystem>
 #include <future>
 #include <iostream>
 #include <map>
 #include <mutex>
 #include <netinet/in.h>
 #include <optional>
+#include <poll.h>
 #include <set>
 #include <string>
-#include <sys/file.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -65,6 +64,7 @@
 #include "td/utils/format.h"
 #include "td/utils/port/IPAddress.h"
 #include "td/utils/port/UdpSocketFd.h"
+#include "td/utils/port/detail/NativeFd.h"
 #include "td/utils/port/path.h"
 #include "td/utils/port/signals.h"
 #include "td/utils/tests.h"
@@ -73,6 +73,8 @@
 namespace tos::quic {
 
 struct QuicSenderTest : QuicSender {
+  using QuicSender::NODE_PORT_OFFSET;
+
   QuicSenderTest() : QuicSender({}, {}) {
   }
 
@@ -232,137 +234,88 @@ struct QuicSenderTest : QuicSender {
 
 namespace {
 
-// Hands out test ports so that concurrent test processes (parallel ctest jobs,
-// or several copies started by hand with different -p bases) never share one.
-//
-// Probing a port by binding it is not enough: every node socket sets
-// SO_REUSEADDR, and Linux then lets a second process bind the same UDP port
-// without an error and delivers unicast datagrams to the socket bound last.
-// One process's node would silently take another's traffic, and a responder
-// that is re-created on its old port would take it back from whoever bound it
-// in the meantime.
-//
-// Ports are therefore handed out from aligned blocks of kBlockSize ports, and
-// a process claims each block for its whole lifetime with an exclusive flock()
-// on a per-block file in a directory every test process shares. A block is
-// held by one process at a time, and the kernel drops the lock when the
-// process exits, however it exits; the small lock files stay and are reused. A
-// sender node also binds its QUIC port QuicSender::NODE_PORT_OFFSET above its
-// ADNL port, so a block is only handed out together with the block that offset
-// above it, and neither may already be held, by another process or by this
-// one. A busy block is skipped.
-//
-// The lock lives outside the port namespace, so it cannot keep any other
-// program from binding a port. Each claimed block holds two file descriptors
-// for the life of the process; a full run hands out about 150 ports, so it
-// claims two blocks.
+constexpr int kPortBlockSize = 100;
+constexpr int kQuicPortOffset = tos::quic::QuicSenderTest::NODE_PORT_OFFSET;
+constexpr int kLastAdnlPort = 65535 - kQuicPortOffset;
+static_assert(kQuicPortOffset % kPortBlockSize == 0);
+
+// An invalid starting port has an empty range. Validate it before the block arithmetic.
+constexpr int port_block_end(int port) {
+  if (port < 1 || port > kLastAdnlPort) {
+    return port;
+  }
+  return std::min((port / kPortBlockSize + 1) * kPortBlockSize, kLastAdnlPort + 1);
+}
+
+// UDP nodes use SO_REUSEADDR, so probing their ports cannot exclude another
+// test process. Reserve each ADNL block and its QUIC block with two bound TCP
+// sockets on loopback. Binds without address reuse are exclusive across users
+// in the network namespace. The kernel releases them when the descriptors close.
 class TestPortAllocator {
  public:
   void set_base(int port) {
     std::lock_guard<std::mutex> guard(mutex_);
-    LOG_CHECK(held_blocks_.empty()) << "the base port must be set before any port is handed out";
-    next_ = port;
-    block_end_ = port;
+    LOG_CHECK(locks_.empty()) << "the base port must be set before any port is handed out";
+    next_ = block_end_ = port;
   }
 
   int next() {
     std::lock_guard<std::mutex> guard(mutex_);
-    while (next_ >= block_end_) {
-      claim_block_at_or_after_next();
+    while (next_ == block_end_) {
+      block_end_ = port_block_end(next_);
+      LOG_CHECK(next_ < block_end_) << "no test port pair left at port " << next_;
+      if (!claim_pair(next_ / kPortBlockSize)) {
+        next_ = block_end_;
+      }
     }
     return next_++;
   }
 
  private:
-  static constexpr int kBlockSize = 100;
-  static constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
-  static_assert(kQuicPortOffset % kBlockSize == 0, "the QUIC block must be a whole block");
-  static constexpr int kQuicBlockOffset = kQuicPortOffset / kBlockSize;
-  static constexpr int kMaxPort = 65535;
-
-  // Claims the block holding next_, or the first free block after it, and
-  // moves next_ and block_end_ into the claimed block.
-  void claim_block_at_or_after_next() {
-    int block = next_ / kBlockSize;
-    LOG_CHECK(next_ >= kBlockSize && (block + kQuicBlockOffset + 1) * kBlockSize - 1 <= kMaxPort)
-        << "no test port block left at port " << next_ << " (a node also needs its QUIC port " << kQuicPortOffset
-        << " above)";
-    auto block_end = (block + 1) * kBlockSize;
-    if (held_blocks_.count(block) != 0 || held_blocks_.count(block + kQuicBlockOffset) != 0) {
-      next_ = block_end;
-      return;
-    }
-    auto adnl_lock = lock_block(block);
-    if (!adnl_lock) {
-      next_ = block_end;
-      return;
-    }
-    auto quic_lock = lock_block(block + kQuicBlockOffset);
-    if (!quic_lock) {
-      next_ = block_end;
-      return;
-    }
-    held_blocks_.insert(block);
-    held_blocks_.insert(block + kQuicBlockOffset);
-    locks_.push_back(std::move(*adnl_lock));
-    locks_.push_back(std::move(*quic_lock));
-    block_end_ = block_end;
-  }
-
-  // Owns the descriptor that holds a block's lock.
-  class BlockLock {
-   public:
-    explicit BlockLock(int fd) : fd_(fd) {
-    }
-    BlockLock(BlockLock&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {
-    }
-    BlockLock& operator=(BlockLock&&) = delete;
-    BlockLock(const BlockLock&) = delete;
-    BlockLock& operator=(const BlockLock&) = delete;
-    ~BlockLock() {
-      if (fd_ >= 0) {
-        ::close(fd_);
-      }
-    }
-
-   private:
-    int fd_;
-  };
-
-  static const std::string& lock_dir() {
-    static const std::string dir = [] {
-      auto path = (std::filesystem::temp_directory_path() / "tos-test-quic-sender-ports").string();
-      std::error_code error;
-      std::filesystem::create_directories(path, error);
-      LOG_CHECK(!error) << "test port lock directory " << path << ": " << error.message();
-      return path;
-    }();
-    return dir;
-  }
-
-  // Returns the lock for `block`, or nothing when another process holds that
-  // block. Any other failure ends the test with its cause.
-  static std::optional<BlockLock> lock_block(int block) {
-    auto first_port = block * kBlockSize;
-    auto path = PSTRING() << lock_dir() << "/" << first_port << ".lock";
-    int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    LOG_CHECK(fd >= 0) << "test port block lock " << path << ": " << OS_ERROR("open");
-    BlockLock lock(fd);
-    if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+  // Each UDP block maps to one unprivileged TCP port. An unrelated TCP bind
+  // there also makes us skip the block. These sockets never listen or connect.
+  static td::NativeFd lock_block(int block) {
+    constexpr int kFirstLockPort = 20000;
+#ifdef SOCK_CLOEXEC
+    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+#endif
+    LOG_CHECK(fd >= 0) << OS_ERROR("socket");
+    td::NativeFd lock(fd);
+#ifndef SOCK_CLOEXEC
+    LOG_CHECK(::fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) << OS_ERROR("fcntl");
+#endif
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(static_cast<uint16_t>(kFirstLockPort + block));
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) {
       return lock;
     }
-    auto error = OS_ERROR("flock");
-    LOG_CHECK(error.code() == EWOULDBLOCK) << "test port block lock " << path << ": " << error;
-    LOG(WARNING) << "test ports " << first_port << ".." << first_port + kBlockSize - 1
-                 << " are held by another process, skipping them";
-    return std::nullopt;
+    auto error = OS_ERROR("bind port block");
+    LOG_CHECK(error.code() == EADDRINUSE) << error;
+    return {};
+  }
+
+  bool claim_pair(int block) {
+    auto adnl = lock_block(block);
+    if (!adnl) {
+      return false;
+    }
+    auto quic = lock_block(block + kQuicPortOffset / kPortBlockSize);
+    if (!quic) {
+      return false;
+    }
+    locks_.push_back(std::move(adnl));
+    locks_.push_back(std::move(quic));
+    return true;
   }
 
   std::mutex mutex_;
   int next_{21000};
   int block_end_{21000};
-  std::set<int> held_blocks_;
-  std::vector<BlockLock> locks_;
+  std::vector<td::NativeFd> locks_;
 };
 
 struct Config {
@@ -4528,31 +4481,1043 @@ TEST(QuicSourceShare, DefaultSharesAreOneEighth) {
   ASSERT_EQ(0u, memory.tracked_sources());
 }
 
-// Two allocators stand for two test processes started with the same base port:
-// the per-block flock() conflicts between separate opens of the lock file, in
-// one process as across processes. The second allocator must not hand out a
-// port the first one holds, nor one whose ADNL or QUIC port meets either port
-// of the first one's nodes.
 TEST(QuicTestPorts, ConcurrentAllocatorsNeverShareAPort) {
-  constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
-  constexpr int kBase = 61000;
-  constexpr int kPortsEach = 150;  // more than one block, so a second claim is covered too
+  constexpr int kPortsEach = 150;
   TestPortAllocator first;
-  TestPortAllocator second;
-  first.set_base(kBase);
-  second.set_base(kBase);
+  first.set_base(15000);
+  std::set<int> bound;
+  for (int i = 0; i < kPortsEach; i++) {
+    int port = first.next();
+    ASSERT_TRUE(bound.insert(port).second);
+    ASSERT_TRUE(bound.insert(port + kQuicPortOffset).second);
+  }
 
-  std::set<int> first_bound;
-  for (int i = 0; i < kPortsEach; i++) {
-    auto port = first.next();
-    first_bound.insert(port);
-    first_bound.insert(port + kQuicPortOffset);
+  // Start on an actual reservation, even if another job displaced the first
+  // allocator. Exercise both ADNL-on-ADNL and ADNL-on-QUIC collisions.
+  for (int base : {*bound.begin(), *bound.begin() + kQuicPortOffset}) {
+    TestPortAllocator second;
+    second.set_base(base);
+    for (int i = 0; i < kPortsEach; i++) {
+      int port = second.next();
+      ASSERT_TRUE(!bound.contains(port) && !bound.contains(port + kQuicPortOffset));
+    }
   }
-  for (int i = 0; i < kPortsEach; i++) {
-    auto port = second.next();
-    LOG_CHECK(first_bound.count(port) == 0 && first_bound.count(port + kQuicPortOffset) == 0)
-        << "second allocator handed out port " << port << ", which meets a port the first one handed out";
+}
+
+TEST(QuicTestPorts, LastBlockEndsAfterLastValidPair) {
+  ASSERT_EQ(kLastAdnlPort + 1, port_block_end(kLastAdnlPort / kPortBlockSize * kPortBlockSize));
+  ASSERT_EQ(kLastAdnlPort + 1, port_block_end(kLastAdnlPort));
+  ASSERT_EQ(kLastAdnlPort + 1, port_block_end(kLastAdnlPort + 1));
+}
+
+// Half-open inbound connections: counted from creation until the handshake
+// completes, times out or the connection closes; one source's share refuses,
+// the total evicts the oldest. Every client endpoint sends from 127.0.0.1, so
+// the server is told which source each client port stands for.
+struct PortSources : std::enable_shared_from_this<PortSources> {
+  void assign(int port, std::string source) {
+    std::lock_guard lock(mutex);
+    sources[port] = std::move(source);
   }
+  // The lookup holds the table alive: a server may still be reading datagrams
+  // while it shuts down after the test has let go of it.
+  std::function<std::string(const td::IPAddress&)> source_key() {
+    return [self = shared_from_this()](const td::IPAddress& peer) {
+      std::lock_guard lock(self->mutex);
+      auto it = self->sources.find(peer.get_port());
+      return it != self->sources.end() ? it->second : tos::adnl::network_source_key(peer);
+    };
+  }
+  std::mutex mutex;
+  std::map<int, std::string> sources;
+};
+
+// Half-open evictions and refusals the server reports, per source.
+struct HalfOpenEvents : std::enable_shared_from_this<HalfOpenEvents> {
+  std::function<void(td::Slice, const std::string&)> recorder() {
+    return [self = shared_from_this()](td::Slice event, const std::string& source) {
+      std::lock_guard lock(self->mutex);
+      self->counts[{event.str(), source}]++;
+    };
+  }
+  size_t total(const std::string& event) {
+    std::lock_guard lock(mutex);
+    size_t sum = 0;
+    for (auto& [key, n] : counts) {
+      if (key.first == event) {
+        sum += n;
+      }
+    }
+    return sum;
+  }
+  size_t count(const std::string& event, const std::string& source) {
+    std::lock_guard lock(mutex);
+    auto it = counts.find({event, source});
+    return it == counts.end() ? 0 : it->second;
+  }
+  std::mutex mutex;
+  std::map<std::pair<std::string, std::string>, size_t> counts;
+};
+
+// Whether a datagram carries anything past Initial packets: a Handshake
+// packet (where the client's Finished goes), a 0-RTT or a 1-RTT packet.
+// Coalesced packets are walked by their Length fields; bytes that cannot be
+// parsed count as carrying more, so the caller errs towards silence.
+bool carries_more_than_initial(td::Slice datagram) {
+  auto byte_at = [&](size_t pos) { return static_cast<td::uint8>(datagram[pos]); };
+  auto read_varint = [&](size_t& pos, td::uint64& value) {
+    if (pos >= datagram.size()) {
+      return false;
+    }
+    size_t length = size_t{1} << (byte_at(pos) >> 6);
+    if (length > datagram.size() - pos) {
+      return false;
+    }
+    value = byte_at(pos) & 0x3f;
+    for (size_t i = 1; i < length; i++) {
+      value = (value << 8) | byte_at(pos + i);
+    }
+    pos += length;
+    return true;
+  };
+  auto skip = [&](size_t& pos, td::uint64 length) {
+    if (length > datagram.size() - pos) {
+      return false;
+    }
+    pos += static_cast<size_t>(length);
+    return true;
+  };
+  constexpr td::uint32 kQuicV2 = 0x6b3343cf;
+  size_t pos = 0;
+  while (pos < datagram.size()) {
+    auto flags = byte_at(pos);
+    if ((flags & 0x80) == 0) {
+      // A short-header (1-RTT) packet, or zero padding after the last packet.
+      return (flags & 0x40) != 0;
+    }
+    if (datagram.size() - pos < 7) {
+      return true;
+    }
+    td::uint32 version = (td::uint32{byte_at(pos + 1)} << 24) | (td::uint32{byte_at(pos + 2)} << 16) |
+                         (td::uint32{byte_at(pos + 3)} << 8) | td::uint32{byte_at(pos + 4)};
+    auto type = (flags >> 4) & 3;
+    if (type != (version == kQuicV2 ? 1 : 0)) {
+      return true;
+    }
+    size_t next = pos + 5;
+    td::uint64 length = 0;
+    if (!skip(next, byte_at(next) + 1u) || next >= datagram.size() || !skip(next, byte_at(next) + 1u) ||
+        !read_varint(next, length) || !skip(next, length) || !read_varint(next, length) || !skip(next, length)) {
+      return true;
+    }
+    pos = next;
+  }
+  return false;
+}
+
+// The token length of a datagram that starts with an Initial packet, or
+// nothing if it does not.
+std::optional<td::uint64> initial_token_length(td::Slice datagram) {
+  if (datagram.size() < 7 || (static_cast<td::uint8>(datagram[0]) & 0x80) == 0) {
+    return std::nullopt;
+  }
+  auto byte_at = [&](size_t pos) { return static_cast<td::uint8>(datagram[pos]); };
+  td::uint32 version = (td::uint32{byte_at(1)} << 24) | (td::uint32{byte_at(2)} << 16) | (td::uint32{byte_at(3)} << 8) |
+                       td::uint32{byte_at(4)};
+  constexpr td::uint32 kQuicV2 = 0x6b3343cf;
+  if (((byte_at(0) >> 4) & 3) != (version == kQuicV2 ? 1 : 0)) {
+    return std::nullopt;
+  }
+  size_t pos = 5;
+  pos += 1 + byte_at(pos);
+  if (pos >= datagram.size()) {
+    return std::nullopt;
+  }
+  pos += 1 + byte_at(pos);
+  if (pos >= datagram.size()) {
+    return std::nullopt;
+  }
+  size_t length = size_t{1} << (byte_at(pos) >> 6);
+  if (length > datagram.size() - pos) {
+    return std::nullopt;
+  }
+  td::uint64 value = byte_at(pos) & 0x3f;
+  for (size_t i = 1; i < length; i++) {
+    value = (value << 8) | byte_at(pos + i);
+  }
+  return value;
+}
+
+// Stands between one client and a server on loopback. It forwards datagrams
+// both ways, except that it damages the first Initial the client sends with a
+// Retry token, so the server's first read of the connection made for it
+// fails, and forwards nothing the client sends after that.
+class CorruptingRelay {
+ public:
+  explicit CorruptingRelay(int server_port) : server_port_(server_port), fd_(bound_udp_socket("127.0.0.1", 0)) {
+    port_ = local_port(fd_);
+    thread_ = std::thread([this] { run(); });
+  }
+  ~CorruptingRelay() {
+    stop_ = true;
+    thread_.join();
+    ::close(fd_);
+  }
+  CorruptingRelay(const CorruptingRelay&) = delete;
+  CorruptingRelay& operator=(const CorruptingRelay&) = delete;
+  int port() const {
+    return port_;
+  }
+  bool corrupted() const {
+    return corrupted_.load();
+  }
+
+ private:
+  void run() {
+    std::string buffer(65536, '\0');
+    sockaddr_in client{};
+    bool have_client = false;
+    sockaddr_in server{};
+    server.sin_family = AF_INET;
+    server.sin_port = htons(static_cast<uint16_t>(server_port_));
+    CHECK(::inet_pton(AF_INET, "127.0.0.1", &server.sin_addr) == 1);
+    while (!stop_) {
+      pollfd waiting{.fd = fd_, .events = POLLIN, .revents = 0};
+      if (::poll(&waiting, 1, 10) <= 0) {
+        continue;
+      }
+      sockaddr_in from{};
+      socklen_t from_len = sizeof(from);
+      auto n = ::recvfrom(fd_, buffer.data(), buffer.size(), 0, reinterpret_cast<sockaddr*>(&from), &from_len);
+      if (n <= 0) {
+        continue;
+      }
+      auto size = static_cast<size_t>(n);
+      if (ntohs(from.sin_port) == server_port_) {
+        if (have_client) {
+          ::sendto(fd_, buffer.data(), size, 0, reinterpret_cast<sockaddr*>(&client), sizeof(client));
+        }
+        continue;
+      }
+      client = from;
+      have_client = true;
+      if (corrupted_) {
+        continue;
+      }
+      auto token = initial_token_length(td::Slice(buffer.data(), size));
+      if (token.has_value() && *token > 0) {
+        // The last byte belongs to the packet's authentication tag.
+        buffer[size - 1] = static_cast<char>(buffer[size - 1] ^ 0x01);
+        corrupted_ = true;
+      }
+      ::sendto(fd_, buffer.data(), size, 0, reinterpret_cast<sockaddr*>(&server), sizeof(server));
+    }
+  }
+
+  int server_port_;
+  int fd_;
+  int port_ = 0;
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> corrupted_{false};
+  std::thread thread_;
+};
+
+// A client that answers a Retry and then falls silent: every Initial packet
+// goes out (the first Initial, however many datagrams its ClientHello takes,
+// and the Initial carrying the Retry token), but no datagram carrying a
+// Handshake packet, so its Finished never arrives and the server holds a
+// half-open connection from a proven address until its handshake deadline.
+// GSO is off so that the hook sees one datagram at a time.
+tos::quic::QuicServer::Options stalled_client_options() {
+  auto options = quic_test_options();
+  options.enable_gso = false;
+  options.drop_outgoing_datagram = [](td::Slice datagram) { return carries_more_than_initial(datagram); };
+  return options;
+}
+
+td::actor::Task<tos::quic::QuicServer::AdmissionCounts> admission_counts(RawQuicEndpoint& server, std::string source) {
+  auto counts = co_await td::actor::ask(server.server, &tos::quic::QuicServer::admission_counts, std::move(source));
+  co_return counts;
+}
+
+template <class Predicate>
+td::actor::Task<tos::quic::QuicServer::AdmissionCounts> wait_admission_counts(RawQuicEndpoint& server,
+                                                                              std::string source, Predicate&& predicate,
+                                                                              const char* what) {
+  // Shorter than the 5 s handshake deadline, so a wait that fails is not
+  // rescued by a stalled handshake timing out.
+  auto deadline = td::Timestamp::in(3.0);
+  while (true) {
+    auto counts = co_await admission_counts(server, source);
+    if (predicate(counts)) {
+      co_return counts;
+    }
+    LOG_CHECK(!deadline.is_in_past()) << "timed out waiting: " << what << " (connections=" << counts.connections
+                                      << " half_open=" << counts.half_open
+                                      << " half_open_from_source=" << counts.half_open_from_source
+                                      << " inbound_from_source=" << counts.inbound_from_source
+                                      << " evicted=" << counts.half_open_evicted << ")";
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.01));
+  }
+}
+
+// Starts a handshake that will never complete, charged to `source`, and
+// returns the client endpoint, which must be kept alive.
+td::actor::Task<RawQuicEndpoint> start_stalled_handshake(RawQuicTestRunner& t, RawQuicEndpoint& server,
+                                                         PortSources& sources, std::string source) {
+  auto client = co_await t.create_endpoint(stalled_client_options());
+  sources.assign(client.port, std::move(source));
+  auto started = co_await td::actor::ask(client.server, &tos::quic::QuicServer::connect, td::Slice("127.0.0.1"),
+                                         server.port, clone_quic_key(client.key), td::Slice("tos"), td::Slice(""))
+                     .wrap();
+  LOG_CHECK(started.is_ok()) << "connect failed before handshake: " << started.error();
+  co_return client;
+}
+
+// Starts a stalled handshake that the server is expected to admit, and waits
+// until it is counted half-open.
+td::actor::Task<RawQuicEndpoint> hold_half_open(RawQuicTestRunner& t, RawQuicEndpoint& server, PortSources& sources,
+                                                std::string source) {
+  auto client = co_await start_stalled_handshake(t, server, sources, source);
+  co_await wait_admission_counts(
+      server, source, [](const auto& c) { return c.half_open_from_source == 1; }, "stalled handshake held half-open");
+  co_return client;
+}
+
+// Connects a client that completes its handshake, charged to `source`.
+td::actor::Task<RawQuicEndpoint> connect_established(RawQuicTestRunner& t, RawQuicEndpoint& server,
+                                                     PortSources& sources, std::string source) {
+  auto client = co_await t.create_endpoint(quic_test_options());
+  sources.assign(client.port, source);
+  auto started = co_await td::actor::ask(client.server, &tos::quic::QuicServer::connect, td::Slice("127.0.0.1"),
+                                         server.port, clone_quic_key(client.key), td::Slice("tos"), td::Slice(""))
+                     .wrap();
+  LOG_CHECK(started.is_ok()) << "connect failed before handshake: " << started.error();
+  auto peer = pubkey_bytes(client.key);
+  auto deadline = td::Timestamp::in(5.0);
+  while (true) {
+    auto peers = server.state->get_inbound_peer_public_keys();
+    if (std::find(peers.begin(), peers.end(), peer) != peers.end()) {
+      break;
+    }
+    LOG_CHECK(!deadline.is_in_past()) << "handshake from " << source << " did not complete";
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.005));
+  }
+  co_await wait_admission_counts(
+      server, source, [](const auto& c) { return c.half_open_from_source == 0 && c.inbound_from_source == 1; },
+      "completed handshake left the half-open count");
+  co_return client;
+}
+
+// A connection is half-open from creation and leaves the count when its
+// handshake completes, when the handshake deadline passes, and when it is
+// closed for a failed handshake; nothing is left charged to its source.
+TEST(QuicHalfOpen, CountLeavesAtCompletionTimeoutAndClose) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    ASSERT_TRUE(server_options.stateless_retry);
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    // Completion.
+    auto established = co_await connect_established(t, server, *sources, "v4:10.0.0.1");
+    auto counts = co_await admission_counts(server, "v4:10.0.0.1");
+    ASSERT_EQ(0u, counts.half_open);
+    ASSERT_EQ(1u, counts.connections);
+
+    // Handshake timeout.
+    auto stalled = co_await hold_half_open(t, server, *sources, "v4:10.0.0.2");
+    counts = co_await admission_counts(server, "v4:10.0.0.2");
+    ASSERT_EQ(1u, counts.half_open);
+    ASSERT_EQ(1u, counts.inbound_from_source);
+    jump_time_by(6.0);
+    co_await wait_admission_counts(
+        server, "v4:10.0.0.2",
+        [](const auto& c) { return c.half_open == 0 && c.half_open_from_source == 0 && c.inbound_from_source == 0; },
+        "handshake timeout released the half-open connection");
+
+    // Close: the server refuses the TLS handshake (unknown SNI) and closes the
+    // connection it created for it. A second handshake from the same endpoint,
+    // started after it, is the barrier: once it has completed, the refused one
+    // has been decided.
+    auto client = co_await t.create_endpoint(quic_test_options());
+    sources->assign(client.port, "v4:10.0.0.3");
+    auto bogus_sni = tos::quic::ServerIdentity::sni(short_id_from_key(make_quic_key(server.port * 31 + 3)));
+    auto refused =
+        co_await td::actor::ask(client.server, &tos::quic::QuicServer::connect, td::Slice("127.0.0.1"), server.port,
+                                clone_quic_key(client.key), td::Slice("tos"), td::Slice(bogus_sni))
+            .wrap();
+    ASSERT_TRUE(refused.is_ok());
+    auto barrier_key = make_quic_key(server.port * 31 + 4);
+    auto barrier = co_await td::actor::ask(client.server, &tos::quic::QuicServer::connect, td::Slice("127.0.0.1"),
+                                           server.port, clone_quic_key(barrier_key), td::Slice("tos"), td::Slice(""))
+                       .wrap();
+    ASSERT_TRUE(barrier.is_ok());
+    co_await wait_admission_counts(
+        server, "v4:10.0.0.3", [](const auto& c) { return c.half_open == 0 && c.inbound_from_source == 1; },
+        "refused handshake closed and released its half-open count");
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.2));
+    counts = co_await admission_counts(server, "v4:10.0.0.3");
+    ASSERT_EQ(0u, counts.half_open);
+    ASSERT_EQ(0u, counts.half_open_from_source);
+    ASSERT_EQ(1u, counts.inbound_from_source);
+    ASSERT_EQ(0u, counts.half_open_evicted);
+    co_return td::Unit{};
+  });
+}
+
+// At the half-open total, a new proven handshake closes the oldest half-open
+// connection and is admitted; everything the evicted connection held (its
+// half-open and per-source counts, its transport memory) is released. An
+// Initial whose address is not yet proven by a Retry token evicts nothing.
+TEST(QuicHalfOpen, AtTheTotalCapTheOldestIsEvicted) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto initial = co_await capture_initial(t);
+    auto sources = std::make_shared<PortSources>();
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto transport = std::make_shared<tos::quic::QuicTransportMemoryBudget>(64 << 20, 8 << 20);
+    auto server_options = quic_test_options();
+    server_options.max_half_open_connections = 2;
+    server_options.transport_budget = transport;
+    server_options.source_key_for_test = sources->source_key();
+    server_options.half_open_event_for_test = events->recorder();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto a = co_await hold_half_open(t, server, *sources, "v4:10.0.1.1");
+    auto b = co_await hold_half_open(t, server, *sources, "v4:10.0.1.2");
+    ASSERT_TRUE(transport->source_used("v4:10.0.1.1") > 0);
+    auto counts = co_await admission_counts(server, "v4:10.0.1.1");
+    ASSERT_EQ(2u, counts.half_open);
+    ASSERT_EQ(0u, counts.half_open_evicted);
+
+    // Tokenless Initials draw only a Retry: no connection, no eviction.
+    auto retries = events->total("retry");
+    for (int i = 2; i < 10; i++) {
+      send_initial_from(PSTRING() << "127.0.0." << i, server.port, initial);
+    }
+    co_await poll_until([&] { return events->total("retry") >= retries + 8; }, 5.0,
+                        "each tokenless Initial drew a Retry");
+    counts = co_await admission_counts(server, "v4:10.0.1.1");
+    ASSERT_EQ(2u, counts.half_open);
+    ASSERT_EQ(1u, counts.half_open_from_source);
+    ASSERT_EQ(0u, counts.half_open_evicted);
+
+    // A proven handshake at the cap evicts the oldest (a), not b.
+    auto c = co_await hold_half_open(t, server, *sources, "v4:10.0.1.3");
+    counts = co_await wait_admission_counts(
+        server, "v4:10.0.1.1", [](const auto& x) { return x.inbound_from_source == 0; }, "oldest evicted");
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    ASSERT_EQ(2u, counts.half_open);
+    ASSERT_EQ(2u, counts.connections);
+    ASSERT_EQ(0u, counts.half_open_from_source);
+    ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.1.2")).half_open_from_source);
+    ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.1.3")).half_open_from_source);
+    co_await poll_until([&] { return transport->source_used("v4:10.0.1.1") == 0; }, 5.0,
+                        "evicted connection released its transport memory");
+
+    // A legitimate peer at the cap evicts the next oldest (b) and completes.
+    auto d = co_await connect_established(t, server, *sources, "v4:10.0.1.4");
+    counts = co_await admission_counts(server, "v4:10.0.1.2");
+    ASSERT_EQ(2u, counts.half_open_evicted);
+    ASSERT_EQ(0u, counts.inbound_from_source);
+    ASSERT_EQ(1u, counts.half_open);
+    ASSERT_EQ(2u, counts.connections);
+    ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.1.3")).half_open_from_source);
+    co_return td::Unit{};
+  });
+}
+
+// One source's half-open share refuses its next handshake rather than evicting:
+// even at the half-open total, a source at its share cannot push out others'
+// handshakes, while another source is still admitted.
+TEST(QuicHalfOpen, PerSourceCapRefusesRatherThanEvicts) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = quic_test_options();
+    server_options.max_half_open_connections_per_source = 2;
+    server_options.max_half_open_connections = 2;
+    server_options.source_key_for_test = sources->source_key();
+    server_options.half_open_event_for_test = events->recorder();
+    auto server = co_await t.create_endpoint(server_options);
+
+    std::vector<RawQuicEndpoint> held;
+    held.push_back(co_await start_stalled_handshake(t, server, *sources, "v4:10.0.2.1"));
+    co_await wait_admission_counts(
+        server, "v4:10.0.2.1", [](const auto& c) { return c.half_open_from_source == 1; }, "first half-open");
+    held.push_back(co_await start_stalled_handshake(t, server, *sources, "v4:10.0.2.1"));
+    co_await wait_admission_counts(
+        server, "v4:10.0.2.1", [](const auto& c) { return c.half_open_from_source == 2; }, "second half-open");
+
+    held.push_back(co_await start_stalled_handshake(t, server, *sources, "v4:10.0.2.1"));
+    co_await poll_until([&] { return events->count("refused", "v4:10.0.2.1") > 0; }, 5.0,
+                        "third handshake refused at the source's share");
+    auto counts = co_await admission_counts(server, "v4:10.0.2.1");
+    ASSERT_EQ(2u, counts.half_open_from_source);
+    ASSERT_EQ(2u, counts.inbound_from_source);
+    ASSERT_EQ(2u, counts.half_open);
+    ASSERT_EQ(2u, counts.connections);
+    ASSERT_EQ(0u, counts.half_open_evicted);
+
+    // Another source at the same total is admitted, by eviction.
+    auto other = co_await connect_established(t, server, *sources, "v4:10.0.2.2");
+    counts = co_await admission_counts(server, "v4:10.0.2.1");
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    ASSERT_EQ(1u, counts.half_open_from_source);
+    co_return td::Unit{};
+  });
+}
+
+// Only half-open connections are evicted: a full table that holds one evicts
+// it, never the established connection beside it, and a table full of
+// established connections refuses the new handshake as before.
+TEST(QuicHalfOpen, EstablishedConnectionsAreNeverEvicted) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = quic_test_options();
+    server_options.max_connections = 2;
+    server_options.max_connections_per_source = 2;
+    server_options.max_half_open_connections = 2;
+    server_options.source_key_for_test = sources->source_key();
+    server_options.half_open_event_for_test = events->recorder();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto first = co_await connect_established(t, server, *sources, "v4:10.0.3.1");
+    auto stalled_a = co_await hold_half_open(t, server, *sources, "v4:10.0.3.2");
+    auto counts = co_await admission_counts(server, "v4:10.0.3.1");
+    ASSERT_EQ(2u, counts.connections);
+    ASSERT_EQ(1u, counts.half_open);
+
+    // The table is full and the half-open total is not reached: the half-open
+    // connection is closed for the newcomer, the established one is kept.
+    auto stalled_b = co_await hold_half_open(t, server, *sources, "v4:10.0.3.3");
+    counts = co_await wait_admission_counts(
+        server, "v4:10.0.3.2", [](const auto& c) { return c.inbound_from_source == 0; }, "half-open evicted");
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    ASSERT_EQ(2u, counts.connections);
+    ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.3.1")).inbound_from_source);
+
+    // A legitimate peer takes the last half-open slot and completes.
+    auto second = co_await connect_established(t, server, *sources, "v4:10.0.3.4");
+    counts = co_await admission_counts(server, "v4:10.0.3.3");
+    ASSERT_EQ(2u, counts.half_open_evicted);
+    ASSERT_EQ(0u, counts.half_open);
+    ASSERT_EQ(0u, counts.inbound_from_source);
+    ASSERT_EQ(2u, counts.connections);
+
+    // Table full of established connections: the next handshake is refused.
+    auto stalled_c = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.3.5");
+    auto late = co_await t.create_endpoint(quic_test_options());
+    sources->assign(late.port, "v4:10.0.3.6");
+    auto started = co_await td::actor::ask(late.server, &tos::quic::QuicServer::connect, td::Slice("127.0.0.1"),
+                                           server.port, clone_quic_key(late.key), td::Slice("tos"), td::Slice(""))
+                       .wrap();
+    ASSERT_TRUE(started.is_ok());
+    co_await poll_until(
+        [&] {
+          return events->count("table_full", "v4:10.0.3.5") > 0 && events->count("table_full", "v4:10.0.3.6") > 0;
+        },
+        5.0, "both handshakes refused by the full table");
+    counts = co_await admission_counts(server, "v4:10.0.3.5");
+    ASSERT_EQ(2u, counts.connections);
+    ASSERT_EQ(0u, counts.half_open);
+    ASSERT_EQ(0u, counts.inbound_from_source);
+    ASSERT_EQ(2u, counts.half_open_evicted);
+    ASSERT_EQ(0u, (co_await admission_counts(server, "v4:10.0.3.6")).inbound_from_source);
+    ASSERT_TRUE(!late.state->get_outbound_cid().has_value());
+    ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.3.1")).inbound_from_source);
+    ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.3.4")).inbound_from_source);
+    co_return td::Unit{};
+  });
+}
+
+// Many addresses holding handshakes open, more than the table holds, do not
+// lock out a legitimate peer: its handshake is admitted and completes.
+TEST(QuicHalfOpen, LegitimateHandshakeCompletesAmidManyHalfOpen) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr int kHeld = 24;
+    constexpr size_t kTable = 8;
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    server_options.max_connections = kTable;
+    server_options.max_half_open_connections = kTable;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    std::vector<RawQuicEndpoint> held;
+    for (int i = 0; i < kHeld; i++) {
+      // Built before the co_await: a PSTRING temporary must not live across a suspension.
+      std::string source = "v4:10.0.4." + std::to_string(i + 1);
+      held.push_back(co_await hold_half_open(t, server, *sources, source));
+    }
+    auto counts = co_await admission_counts(server, "v4:10.0.4.1");
+    ASSERT_EQ(kTable, counts.half_open);
+    ASSERT_EQ(kTable, counts.connections);
+    ASSERT_EQ(static_cast<td::uint64>(kHeld - kTable), counts.half_open_evicted);
+
+    auto legit = co_await connect_established(t, server, *sources, "v4:10.0.5.1");
+    counts = co_await admission_counts(server, "v4:10.0.5.1");
+    ASSERT_EQ(1u, counts.inbound_from_source);
+    ASSERT_EQ(kTable - 1, counts.half_open);
+    ASSERT_EQ(kTable, counts.connections);
+    ASSERT_EQ(static_cast<td::uint64>(kHeld - kTable + 1), counts.half_open_evicted);
+    co_return td::Unit{};
+  });
+}
+
+// After an eviction, the evicted source's new connections are refused for a
+// short period, so the slot the eviction freed is not taken straight back. The
+// newcomer's source and every other source are admitted meanwhile, and once the
+// period has passed the refusal is gone from the table and the source connects.
+TEST(QuicHalfOpen, AnEvictedSourceIsRefusedForAWhile) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = quic_test_options();
+    ASSERT_EQ(3.0, server_options.half_open_evict_refusal);
+    server_options.max_half_open_connections = 2;
+    server_options.source_key_for_test = sources->source_key();
+    server_options.half_open_event_for_test = events->recorder();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto a = co_await hold_half_open(t, server, *sources, "v4:10.0.6.1");
+    auto b = co_await hold_half_open(t, server, *sources, "v4:10.0.6.2");
+    auto c = co_await hold_half_open(t, server, *sources, "v4:10.0.6.3");
+    auto counts = co_await wait_admission_counts(
+        server, "v4:10.0.6.1", [](const auto& x) { return x.inbound_from_source == 0; }, "oldest evicted");
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    ASSERT_EQ(1u, counts.refused_sources);
+    ASSERT_TRUE(counts.source_refused);
+    // The newcomer's source and the bystander's are not refused.
+    ASSERT_TRUE(!(co_await admission_counts(server, "v4:10.0.6.3")).source_refused);
+    ASSERT_TRUE(!(co_await admission_counts(server, "v4:10.0.6.2")).source_refused);
+
+    // The evicted source's next handshake is refused, and evicts nothing.
+    auto again = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.6.1");
+    co_await poll_until([&] { return events->count("refused", "v4:10.0.6.1") > 0; }, 5.0,
+                        "evicted source's handshake refused");
+    counts = co_await admission_counts(server, "v4:10.0.6.1");
+    ASSERT_EQ(0u, counts.inbound_from_source);
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    ASSERT_EQ(2u, counts.half_open);
+    // The refused client would keep resending its Initial and be admitted once
+    // the period ends; stop it, so that only the connection below is counted.
+    again.server.reset();
+
+    // Another source is admitted meanwhile (evicting b in turn), and the
+    // newcomer's source still connects.
+    auto other = co_await connect_established(t, server, *sources, "v4:10.0.6.4");
+    counts = co_await admission_counts(server, "v4:10.0.6.2");
+    ASSERT_EQ(2u, counts.half_open_evicted);
+    ASSERT_TRUE(counts.source_refused);
+    ASSERT_EQ(2u, counts.refused_sources);
+    ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.6.4")).inbound_from_source);
+    auto newcomer = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.6.3");
+    counts = co_await wait_admission_counts(
+        server, "v4:10.0.6.3", [](const auto& x) { return x.half_open_from_source == 2; },
+        "the evicting newcomer's source opens another connection");
+    ASSERT_EQ(2u, counts.half_open_evicted);
+
+    // Once the period has passed, the entries are cleaned up and the evicted
+    // source connects again.
+    jump_time_by(3.5);
+    co_await wait_admission_counts(
+        server, "v4:10.0.6.1", [](const auto& x) { return x.refused_sources == 0 && !x.source_refused; },
+        "refusals expired and were removed");
+    auto back = co_await connect_established(t, server, *sources, "v4:10.0.6.1");
+    ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.6.1")).inbound_from_source);
+    co_return td::Unit{};
+  });
+}
+
+// A refusal period of zero turns the refusal off: the evicted source's next
+// handshake is admitted at once.
+TEST(QuicHalfOpen, ZeroRefusalPeriodDisablesTheRefusal) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    server_options.max_half_open_connections = 1;
+    server_options.half_open_evict_refusal = 0;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto a = co_await hold_half_open(t, server, *sources, "v4:10.0.7.1");
+    auto b = co_await hold_half_open(t, server, *sources, "v4:10.0.7.2");
+    auto counts = co_await admission_counts(server, "v4:10.0.7.1");
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    ASSERT_EQ(0u, counts.refused_sources);
+    ASSERT_TRUE(!counts.source_refused);
+    auto again = co_await hold_half_open(t, server, *sources, "v4:10.0.7.1");
+    counts = co_await admission_counts(server, "v4:10.0.7.1");
+    ASSERT_EQ(2u, counts.half_open_evicted);
+    ASSERT_EQ(0u, counts.refused_sources);
+    co_return td::Unit{};
+  });
+}
+
+// The refusal table holds at most the half-open total. When it is full, the
+// newest eviction is recorded and the refusal nearest its end is given up.
+TEST(QuicHalfOpen, AFullRefusalTableDropsTheEntryNearestExpiry) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    // Two half-open connections, so two refusals.
+    server_options.max_half_open_connections = 2;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+    const std::string a = "v4:10.0.8.1";
+    const std::string b = "v4:10.0.8.2";
+    const std::string c = "v4:10.0.8.3";
+
+    // Each newcomer evicts the oldest half-open connection: a, then b, then c,
+    // with time between the evictions so their refusals end in that order.
+    std::vector<RawQuicEndpoint> held;
+    held.push_back(co_await hold_half_open(t, server, *sources, a));
+    held.push_back(co_await hold_half_open(t, server, *sources, b));
+    held.push_back(co_await hold_half_open(t, server, *sources, c));
+    held.push_back(co_await hold_half_open(t, server, *sources, "v4:10.0.8.4"));
+    auto counts = co_await admission_counts(server, a);
+    ASSERT_EQ(2u, counts.half_open_evicted);
+    ASSERT_EQ(2u, counts.refused_sources);
+    ASSERT_TRUE(counts.source_refused);
+    ASSERT_TRUE((co_await admission_counts(server, b)).source_refused);
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.05));
+    held.push_back(co_await hold_half_open(t, server, *sources, "v4:10.0.8.5"));
+
+    // The table is full when c is evicted: a, whose refusal ends first, gives
+    // up its entry; b and c stay refused.
+    counts = co_await admission_counts(server, a);
+    ASSERT_EQ(3u, counts.half_open_evicted);
+    ASSERT_EQ(2u, counts.refused_sources);
+    ASSERT_TRUE(!counts.source_refused);
+    ASSERT_TRUE((co_await admission_counts(server, b)).source_refused);
+    ASSERT_TRUE((co_await admission_counts(server, c)).source_refused);
+
+    // New connections from b and c are refused, and a is admitted within its
+    // old period.
+    auto refusals = counts.refused_after_eviction;
+    held.push_back(co_await start_stalled_handshake(t, server, *sources, b));
+    held.push_back(co_await start_stalled_handshake(t, server, *sources, c));
+    counts = co_await wait_admission_counts(
+        server, b, [&](const auto& x) { return x.refused_after_eviction >= refusals + 2; }, "b and c refused");
+    ASSERT_EQ(0u, counts.inbound_from_source);
+    ASSERT_EQ(0u, (co_await admission_counts(server, c)).inbound_from_source);
+    held.push_back(co_await hold_half_open(t, server, *sources, a));
+    co_return td::Unit{};
+  });
+}
+
+// The refusal after an eviction applies only to new connections: an
+// established connection of the evicted source keeps carrying data.
+TEST(QuicHalfOpen, EstablishedConnectionsOfAnEvictedSourceStayUsable) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    server_options.max_half_open_connections = 1;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto established = co_await connect_established(t, server, *sources, "v4:10.0.9.1");
+    auto stalled = co_await hold_half_open(t, server, *sources, "v4:10.0.9.1");
+    auto evictor = co_await hold_half_open(t, server, *sources, "v4:10.0.9.2");
+    auto counts = co_await admission_counts(server, "v4:10.0.9.1");
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    ASSERT_TRUE(counts.source_refused);
+    ASSERT_EQ(1u, counts.inbound_from_source);
+    ASSERT_EQ(0u, counts.half_open_from_source);
+
+    // A new connection from the source is refused...
+    auto refused = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.9.1");
+    co_await wait_admission_counts(
+        server, "v4:10.0.9.1", [](const auto& x) { return x.refused_after_eviction > 0; },
+        "new connection of the evicted source refused");
+    // ...while its established connection still carries a round trip.
+    auto cid = established.state->get_outbound_cid();
+    ASSERT_TRUE(cid.has_value());
+    auto sid = co_await t.send_and_fin_stream(established, *cid, 'e');
+    co_await t.wait_for_stream_close(established, sid);
+    counts = co_await admission_counts(server, "v4:10.0.9.1");
+    ASSERT_EQ(1u, counts.inbound_from_source);
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    co_return td::Unit{};
+  });
+}
+
+// Attempts refused during the period do not extend it: the source is admitted
+// once the period that the eviction started has passed, however recently it
+// was last refused.
+TEST(QuicHalfOpen, RefusedAttemptsDoNotExtendTheRefusal) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    server_options.max_half_open_connections = 1;
+    server_options.half_open_evict_refusal = 3.0;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto a = co_await hold_half_open(t, server, *sources, "v4:10.0.10.1");
+    auto b = co_await hold_half_open(t, server, *sources, "v4:10.0.10.2");
+    ASSERT_TRUE((co_await admission_counts(server, "v4:10.0.10.1")).source_refused);
+
+    auto first = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.10.1");
+    auto counts = co_await wait_admission_counts(
+        server, "v4:10.0.10.1", [](const auto& x) { return x.refused_after_eviction > 0; }, "first attempt refused");
+    auto refusals = counts.refused_after_eviction;
+    jump_time_by(2.0);
+    auto second = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.10.1");
+    co_await wait_admission_counts(
+        server, "v4:10.0.10.1", [&](const auto& x) { return x.refused_after_eviction > refusals; },
+        "second attempt, two seconds in, refused");
+    // The refused clients would keep resending their Initials and be admitted
+    // once the period ends; stop them, so that only the connection below is
+    // counted.
+    first.server.reset();
+    second.server.reset();
+    // 3.5 s after the eviction, 1.5 s after the last refusal.
+    jump_time_by(1.5);
+    auto admitted = co_await hold_half_open(t, server, *sources, "v4:10.0.10.1");
+    counts = co_await admission_counts(server, "v4:10.0.10.1");
+    ASSERT_EQ(1u, counts.half_open_from_source);
+    co_return td::Unit{};
+  });
+}
+
+// Under a churn of evicted sources the refusal table never holds more than its
+// bound, and it empties once their periods pass.
+TEST(QuicHalfOpen, RefusalTableStaysBoundedUnderSourceChurn) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr int kSources = 20;
+    constexpr size_t kHalfOpen = 4;
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    server_options.max_half_open_connections = kHalfOpen;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    std::vector<RawQuicEndpoint> held;
+    for (int i = 0; i < kSources; i++) {
+      std::string source = "v4:10.0.11." + std::to_string(i + 1);
+      held.push_back(co_await hold_half_open(t, server, *sources, source));
+      auto counts = co_await admission_counts(server, source);
+      ASSERT_TRUE(counts.refused_sources <= kHalfOpen);
+    }
+    auto counts = co_await admission_counts(server, "v4:10.0.11.1");
+    ASSERT_EQ(static_cast<td::uint64>(kSources - kHalfOpen), counts.half_open_evicted);
+    ASSERT_EQ(kHalfOpen, counts.refused_sources);
+    jump_time_by(3.5);
+    co_await wait_admission_counts(
+        server, "v4:10.0.11.1", [](const auto& x) { return x.refused_sources == 0; }, "refusal table emptied");
+    co_return td::Unit{};
+  });
+}
+
+// Legitimate peers handshake while half-open connections are still being
+// created and evicted, with the evicted sources being refused: every peer
+// connects, retrying a handshake that has not completed after a second.
+TEST(QuicHalfOpen, LegitimatePeersConnectWhileHalfOpenAreCreated) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr int kPeers = 4;
+    constexpr int kFloodSources = 6;
+    constexpr int kFloodBurst = 40;
+    // The flood alone fills the table: without eviction the peers would be
+    // refused for as long as it lasts.
+    constexpr size_t kTable = 10;
+    constexpr size_t kHalfOpen = 8;
+    auto sources = std::make_shared<PortSources>();
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = quic_test_options();
+    server_options.max_connections = kTable;
+    server_options.max_connections_per_source = kTable;
+    server_options.max_half_open_connections = kHalfOpen;
+    server_options.source_key_for_test = sources->source_key();
+    server_options.half_open_event_for_test = events->recorder();
+    auto server = co_await t.create_endpoint(server_options);
+
+    struct Peer {
+      RawQuicEndpoint endpoint;
+      std::string source;
+      std::string key;
+      td::Timestamp last_attempt;
+      int attempts = 0;
+    };
+    std::vector<Peer> peers;
+    for (int i = 0; i < kPeers; i++) {
+      auto endpoint = co_await t.create_endpoint(quic_test_options());
+      std::string source = "v4:10.0.12." + std::to_string(i + 1);
+      sources->assign(endpoint.port, source);
+      auto key = pubkey_bytes(endpoint.key);
+      peers.push_back(Peer{std::move(endpoint), std::move(source), std::move(key), td::Timestamp::now(), 0});
+    }
+    auto connected = [&](const Peer& peer) {
+      auto keys = server.state->get_inbound_peer_public_keys();
+      return std::find(keys.begin(), keys.end(), peer.key) != keys.end();
+    };
+    auto attempt = [&](Peer& peer) -> td::actor::Task<td::Unit> {
+      auto started =
+          co_await td::actor::ask(peer.endpoint.server, &tos::quic::QuicServer::connect, td::Slice("127.0.0.1"),
+                                  server.port, clone_quic_key(peer.endpoint.key), td::Slice("tos"), td::Slice(""))
+              .wrap();
+      LOG_CHECK(started.is_ok()) << "connect failed before handshake: " << started.error();
+      peer.last_attempt = td::Timestamp::now();
+      peer.attempts++;
+      co_return td::Unit{};
+    };
+
+    std::vector<RawQuicEndpoint> flood;
+    int flood_index = 0;
+    auto flood_one = [&]() -> td::actor::Task<td::Unit> {
+      std::string source = "v4:10.0.13." + std::to_string(flood_index++ % kFloodSources + 1);
+      flood.push_back(co_await start_stalled_handshake(t, server, *sources, source));
+      co_return td::Unit{};
+    };
+
+    // The flood starts first, and the peers start in the middle of it.
+    for (int i = 0; i < kFloodBurst; i++) {
+      co_await flood_one();
+      if (i == kFloodBurst / 4) {
+        // The peers start against a full set of half-open connections.
+        co_await wait_admission_counts(
+            server, peers[0].source, [&](const auto& x) { return x.half_open >= kHalfOpen; },
+            "the flood fills the half-open set");
+        for (auto& peer : peers) {
+          co_await attempt(peer);
+        }
+      }
+    }
+    // The flood goes on while the peers retry until all have connected.
+    auto deadline = td::Timestamp::in(20.0);
+    while (true) {
+      bool all = true;
+      for (auto& peer : peers) {
+        if (connected(peer)) {
+          continue;
+        }
+        all = false;
+        if (td::Timestamp::now().at() - peer.last_attempt.at() >= 1.0) {
+          co_await attempt(peer);
+        }
+      }
+      if (all) {
+        break;
+      }
+      LOG_CHECK(!deadline.is_in_past()) << "legitimate peers did not all connect";
+      co_await flood_one();
+      co_await td::actor::coro_sleep(td::Timestamp::in(0.05));
+    }
+    auto counts = co_await admission_counts(server, peers[0].source);
+    for (auto& peer : peers) {
+      // A retry may complete beside an earlier attempt, so at least one.
+      ASSERT_TRUE((co_await admission_counts(server, peer.source)).inbound_from_source >= 1);
+      LOG(INFO) << "peer " << peer.source << " connected after " << peer.attempts << " attempt(s)";
+      // The server never refused a peer's connection, though flood sources
+      // were being refused after their evictions all along.
+      ASSERT_EQ(0u, events->count("refused", peer.source));
+    }
+    LOG(INFO) << "flood handshakes " << flood.size() << ", evicted " << counts.half_open_evicted
+              << ", refused after eviction " << counts.refused_after_eviction;
+    // The flood was evicting and its sources were being refused throughout.
+    ASSERT_TRUE(counts.half_open_evicted > 0);
+    ASSERT_TRUE(counts.refused_after_eviction > 0);
+    co_return td::Unit{};
+  });
+}
+
+// A newcomer makes room only once the transport has accepted its first
+// packet. One whose first packet is rejected, at the half-open total, is closed
+// alone: the half-open connection it would have displaced stays, and its
+// source is not refused.
+TEST(QuicHalfOpen, ANewcomerWhoseFirstReadFailsEvictsNothing) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = quic_test_options();
+    ASSERT_TRUE(server_options.stateless_retry);
+    server_options.max_half_open_connections = 1;
+    server_options.source_key_for_test = sources->source_key();
+    server_options.half_open_event_for_test = events->recorder();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto held = co_await hold_half_open(t, server, *sources, "v4:10.0.14.1");
+    auto relay = std::make_unique<CorruptingRelay>(server.port);
+    sources->assign(relay->port(), "v4:10.0.14.2");
+    auto client = co_await t.create_endpoint(quic_test_options());
+    auto started = co_await td::actor::ask(client.server, &tos::quic::QuicServer::connect, td::Slice("127.0.0.1"),
+                                           relay->port(), clone_quic_key(client.key), td::Slice("tos"), td::Slice(""))
+                       .wrap();
+    ASSERT_TRUE(started.is_ok());
+    // The server must have created the newcomer's connection, rejected its
+    // first packet and closed it, before the absence of an eviction means
+    // anything.
+    co_await poll_until([&] { return events->count("first_read_failed", "v4:10.0.14.2") > 0; }, 5.0,
+                        "the newcomer's first read failed and it was closed");
+    ASSERT_TRUE(relay->corrupted());
+
+    auto counts = co_await admission_counts(server, "v4:10.0.14.1");
+    ASSERT_EQ(0u, counts.half_open_evicted);
+    ASSERT_EQ(1u, counts.half_open_from_source);
+    ASSERT_EQ(1u, counts.half_open);
+    ASSERT_EQ(1u, counts.connections);
+    ASSERT_EQ(0u, counts.refused_sources);
+    ASSERT_TRUE(!counts.source_refused);
+    ASSERT_EQ(0u, (co_await admission_counts(server, "v4:10.0.14.2")).inbound_from_source);
+    co_return td::Unit{};
+  });
+}
+
+// Without stateless Retry nothing proves a newcomer's address, so it may not
+// displace a handshake: at the half-open total, and at a full table that holds
+// a half-open connection, its tokenless Initial is refused and nothing is
+// evicted.
+TEST(QuicHalfOpen, WithoutRetryCapacityRefusesAndEvictsNothing) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto events = std::make_shared<HalfOpenEvents>();
+    {
+      auto sources = std::make_shared<PortSources>();
+      auto server_options = quic_test_options();
+      server_options.stateless_retry = false;
+      server_options.max_half_open_connections = 1;
+      server_options.source_key_for_test = sources->source_key();
+      server_options.half_open_event_for_test = events->recorder();
+      auto server = co_await t.create_endpoint(server_options);
+
+      auto held = co_await hold_half_open(t, server, *sources, "v4:10.0.15.1");
+      auto refused = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.15.2");
+      co_await poll_until([&] { return events->count("refused", "v4:10.0.15.2") > 0; }, 5.0,
+                          "Initial at the half-open total refused");
+      auto counts = co_await admission_counts(server, "v4:10.0.15.1");
+      ASSERT_EQ(0u, counts.half_open_evicted);
+      ASSERT_EQ(1u, counts.half_open_from_source);
+      ASSERT_EQ(1u, counts.half_open);
+      ASSERT_EQ(0u, counts.refused_sources);
+      ASSERT_EQ(0u, (co_await admission_counts(server, "v4:10.0.15.2")).inbound_from_source);
+    }
+    {
+      auto sources = std::make_shared<PortSources>();
+      auto server_options = quic_test_options();
+      server_options.stateless_retry = false;
+      server_options.max_connections = 2;
+      server_options.max_connections_per_source = 2;
+      server_options.max_half_open_connections = 2;
+      server_options.source_key_for_test = sources->source_key();
+      server_options.half_open_event_for_test = events->recorder();
+      auto server = co_await t.create_endpoint(server_options);
+
+      auto established = co_await connect_established(t, server, *sources, "v4:10.0.15.3");
+      auto held = co_await hold_half_open(t, server, *sources, "v4:10.0.15.4");
+      auto refused = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.15.5");
+      co_await poll_until([&] { return events->count("table_full", "v4:10.0.15.5") > 0; }, 5.0,
+                          "Initial at the full table refused");
+      auto counts = co_await admission_counts(server, "v4:10.0.15.4");
+      ASSERT_EQ(0u, counts.half_open_evicted);
+      ASSERT_EQ(1u, counts.half_open_from_source);
+      ASSERT_EQ(2u, counts.connections);
+      ASSERT_EQ(0u, (co_await admission_counts(server, "v4:10.0.15.5")).inbound_from_source);
+      ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.15.3")).inbound_from_source);
+    }
+    co_return td::Unit{};
+  });
 }
 
 int main(int argc, char* argv[]) {
@@ -4560,6 +5525,9 @@ int main(int argc, char* argv[]) {
   td::set_default_failure_signal_handler().ensure();
 
   td::OptionParser p;
+  bool hold_test_port = false;
+  p.add_option('\0', "hold-test-port", "print a reserved port and wait on stdin",
+               [&] { hold_test_port = true; });
   p.add_checked_option('p', "port", "base port (default 21000)", [](td::Slice arg) {
     TRY_RESULT(v, td::to_integer_safe<int>(arg));
     g_config.ports.set_base(v);
@@ -4595,6 +5563,12 @@ int main(int argc, char* argv[]) {
     return td::Status::OK();
   });
   p.run(argc, argv).ensure();
+
+  if (hold_test_port) {
+    std::cout << next_port() << std::endl;
+    std::cin.get();
+    return 0;
+  }
 
   auto& runner = td::TestsRunner::get_default();
   runner.run_all();
