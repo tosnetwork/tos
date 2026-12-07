@@ -245,7 +245,62 @@ td::Result<QuicServer::AdmissionCounts> QuicServer::admission_counts(std::string
     counts.inbound_from_source = it->second;
   }
   counts.half_open_evicted = half_open_evicted_total_;
+  counts.refused_sources = refused_source_until_.size();
+  if (auto it = refused_source_until_.find(source); it != refused_source_until_.end()) {
+    counts.source_refused = it->second > td::Timestamp::now().at();
+  }
   return counts;
+}
+
+size_t QuicServer::max_refused_sources() const {
+  // Every entry comes from an eviction, and evictions happen only at the
+  // half-open total, so the total is a natural size for the table.
+  return max_half_open_connections();
+}
+
+void QuicServer::refuse_evicted_source(const std::string &source) {
+  if (!(options_.half_open_evict_refusal > 0)) {
+    return;
+  }
+  double until = td::Timestamp::in(options_.half_open_evict_refusal).at();
+  if (auto it = refused_source_until_.find(source); it != refused_source_until_.end()) {
+    refused_source_expiry_.erase({it->second, source});
+    it->second = until;
+    refused_source_expiry_.emplace(until, source);
+    return;
+  }
+  if (refused_source_until_.size() >= max_refused_sources() && !refused_source_expiry_.empty()) {
+    // Full: the newest eviction is the one whose slot is about to be fought
+    // over, so it is recorded, and the refusal with the least time left is
+    // given up for it.
+    auto nearest = refused_source_expiry_.begin();
+    refused_source_until_.erase(nearest->second);
+    refused_source_expiry_.erase(nearest);
+  }
+  refused_source_until_.emplace(source, until);
+  refused_source_expiry_.emplace(until, source);
+}
+
+bool QuicServer::is_evicted_source_refused(const std::string &source) {
+  auto it = refused_source_until_.find(source);
+  if (it == refused_source_until_.end()) {
+    return false;
+  }
+  if (it->second > td::Timestamp::now().at()) {
+    return true;
+  }
+  refused_source_expiry_.erase({it->second, source});
+  refused_source_until_.erase(it);
+  return false;
+}
+
+void QuicServer::expire_evicted_sources() {
+  double now = td::Timestamp::now().at();
+  while (!refused_source_expiry_.empty() && refused_source_expiry_.begin()->first <= now) {
+    auto first = refused_source_expiry_.begin();
+    refused_source_until_.erase(first->second);
+    refused_source_expiry_.erase(first);
+  }
 }
 
 void QuicServer::enter_half_open(ConnectionState &state) {
@@ -297,6 +352,7 @@ void QuicServer::evict_half_open_over_limits(const QuicConnectionId &admitted) {
   auto state = find_connection(oldest);
   LOG_CHECK(state) << "Half-open connection " << oldest << " is not in the connection table";
   LOG(DEBUG) << "evicting oldest half-open " << *state << " to admit " << admitted;
+  auto evicted_source = state->source;
   std::array<char, NGTCP2_MAX_UDP_PAYLOAD_SIZE> buffer;
   UdpMessageBuffer message;
   message.storage = td::MutableSlice(buffer.data(), buffer.size());
@@ -307,6 +363,8 @@ void QuicServer::evict_half_open_over_limits(const QuicConnectionId &admitted) {
   // The ordinary close path: releases the routes, the timer, the per-source
   // and flood counts, the half-open entry and the transport state.
   on_connection_closed(oldest);
+  // Keep the evicted source from taking the freed slot straight back.
+  refuse_evicted_source(evicted_source);
   half_open_evicted_total_++;
   half_open_evicted_unlogged_++;
   log_half_open_evictions();
@@ -323,7 +381,8 @@ void QuicServer::log_half_open_evictions() {
   LOG(INFO) << "evicted " << half_open_evicted_unlogged_
             << " oldest half-open connection(s) to admit new handshakes (half-open " << half_open_order_.size() << "/"
             << max_half_open_connections() << ", connections " << connections_.size() << "/" << options_.max_connections
-            << ", evicted since start " << half_open_evicted_total_ << ")";
+            << ", evicted since start " << half_open_evicted_total_ << ", sources refused after eviction "
+            << refused_source_until_.size() << ")";
   half_open_evicted_unlogged_ = 0;
   half_open_eviction_log_at_ = td::Timestamp::in(kEvictionLogInterval);
 }
@@ -336,6 +395,11 @@ td::Status QuicServer::ensure_flood_allowed(const std::string &flood_addr, const
       options_.max_half_open_connections_per_source == 0 ||
       (it != half_open_per_source_.end() && it->second >= options_.max_half_open_connections_per_source)) {
     return td::Status::Error("source half-open connection share exceeded");
+  }
+  // A source whose half-open connection was just evicted waits out a short
+  // refusal before it may open another.
+  if (is_evicted_source_refused(source)) {
+    return td::Status::Error("source recently evicted");
   }
   // Global connection count ceiling. The rate limiters below bound how fast new
   // connections arrive, not the live total, so a distributed source can still
@@ -666,6 +730,7 @@ void QuicServer::handle_timeouts() {
     conn_rate_limiters_.cleanup();
   }
   log_half_open_evictions();
+  expire_evicted_sources();
 }
 
 void QuicServer::erase_pending_connections() {
@@ -1129,6 +1194,9 @@ void QuicServer::update_alarm() {
   alarm_ts.relax(conn_rate_limiters_.next_cleanup_at());
   if (half_open_evicted_unlogged_ > 0) {
     alarm_ts.relax(half_open_eviction_log_at_);
+  }
+  if (!refused_source_expiry_.empty()) {
+    alarm_ts.relax(td::Timestamp::at(refused_source_expiry_.begin()->first));
   }
   alarm_timestamp() = alarm_ts;
 }

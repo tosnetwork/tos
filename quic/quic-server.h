@@ -111,6 +111,12 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // still refuses. Evictions happen only once the new peer has proven its
     // address (after a Retry token when stateless_retry is on).
     std::optional<size_t> max_half_open_connections = std::nullopt;
+    // Seconds for which a source whose half-open connection was evicted has
+    // its new inbound connections refused, so the slot the eviction freed is
+    // not taken straight back by the same source. Only an eviction starts it;
+    // existing connections of the source and outbound dials are untouched.
+    // Zero disables it.
+    double half_open_evict_refusal = 3.0;
     // Inactivity window for an inbound QUIC stream, consumed by the sender's
     // inbound stream callback (not by QuicServer itself). Inbound streams
     // otherwise carry no timeout, so a peer can open a stream, send partial
@@ -198,6 +204,10 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     size_t inbound_from_source = 0;
     // Half-open connections closed to admit a newer handshake, since start.
     td::uint64 half_open_evicted = 0;
+    // Sources currently refused after an eviction, and whether the queried
+    // source is one of them.
+    size_t refused_sources = 0;
+    bool source_refused = false;
   };
   td::Result<AdmissionCounts> admission_counts(std::string source);
   void send_stream_end(QuicConnectionId cid, QuicStreamID sid);
@@ -362,6 +372,14 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   void evict_half_open_over_limits(const QuicConnectionId &admitted);
   // Reports evictions not yet logged, at most once per interval.
   void log_half_open_evictions();
+  // Starts the post-eviction refusal of `source`.
+  void refuse_evicted_source(const std::string &source);
+  // Whether `source` is refused after an eviction; drops its entry if expired.
+  bool is_evicted_source_refused(const std::string &source);
+  // Drops refusal entries whose period has passed.
+  void expire_evicted_sources();
+  // Entries the refusal table may hold.
+  size_t max_refused_sources() const;
   QuicConnectionOptions build_connection_options(std::string source) const;
   bool handle_expiry(ConnectionState &state);
   void log_conn_stats(ConnectionState &state, const char *reason);
@@ -389,6 +407,12 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   // are logged as one line per interval, so a flood cannot flood the log.
   td::uint64 half_open_evicted_unlogged_ = 0;
   td::Timestamp half_open_eviction_log_at_;
+  // Sources refused after an eviction, with the time each refusal ends, and
+  // the same entries ordered by that time for expiry. Bounded by
+  // max_refused_sources(); when full, the entry nearest its end is dropped to
+  // record the new one.
+  std::unordered_map<std::string, double> refused_source_until_;
+  std::set<std::pair<double, std::string>> refused_source_expiry_;
 
   std::unique_ptr<Callback> callback_;
   td::actor::ActorId<QuicServer> self_id_;

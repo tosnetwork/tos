@@ -4366,6 +4366,119 @@ TEST(QuicHalfOpen, LegitimateHandshakeCompletesAmidManyHalfOpen) {
   });
 }
 
+// After an eviction, the evicted source's new connections are refused for a
+// short period, so the slot the eviction freed is not taken straight back. The
+// newcomer's source and every other source are admitted meanwhile, and once the
+// period has passed the refusal is gone from the table and the source connects.
+TEST(QuicHalfOpen, AnEvictedSourceIsRefusedForAWhile) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    ASSERT_EQ(3.0, server_options.half_open_evict_refusal);
+    server_options.max_half_open_connections = 2;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto a = co_await hold_half_open(t, server, *sources, "v4:10.0.6.1");
+    auto b = co_await hold_half_open(t, server, *sources, "v4:10.0.6.2");
+    auto c = co_await hold_half_open(t, server, *sources, "v4:10.0.6.3");
+    auto counts = co_await wait_admission_counts(
+        server, "v4:10.0.6.1", [](const auto& x) { return x.inbound_from_source == 0; }, "oldest evicted");
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    ASSERT_EQ(1u, counts.refused_sources);
+    ASSERT_TRUE(counts.source_refused);
+    // The newcomer's source and the bystander's are not refused.
+    ASSERT_TRUE(!(co_await admission_counts(server, "v4:10.0.6.3")).source_refused);
+    ASSERT_TRUE(!(co_await admission_counts(server, "v4:10.0.6.2")).source_refused);
+
+    // The evicted source's next handshake is refused, and evicts nothing.
+    auto again = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.6.1");
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.5));
+    counts = co_await admission_counts(server, "v4:10.0.6.1");
+    ASSERT_EQ(0u, counts.inbound_from_source);
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    ASSERT_EQ(2u, counts.half_open);
+
+    // Another source is admitted meanwhile (evicting b in turn), and the
+    // newcomer's source still connects.
+    auto other = co_await connect_established(t, server, *sources, "v4:10.0.6.4");
+    counts = co_await admission_counts(server, "v4:10.0.6.2");
+    ASSERT_EQ(2u, counts.half_open_evicted);
+    ASSERT_TRUE(counts.source_refused);
+    ASSERT_EQ(2u, counts.refused_sources);
+    ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.6.4")).inbound_from_source);
+    auto newcomer = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.6.3");
+    counts = co_await wait_admission_counts(
+        server, "v4:10.0.6.3", [](const auto& x) { return x.half_open_from_source == 2; },
+        "the evicting newcomer's source opens another connection");
+    ASSERT_EQ(2u, counts.half_open_evicted);
+
+    // Once the period has passed, the entries are cleaned up and the evicted
+    // source connects again.
+    jump_time_by(3.5);
+    co_await wait_admission_counts(
+        server, "v4:10.0.6.1", [](const auto& x) { return x.refused_sources == 0 && !x.source_refused; },
+        "refusals expired and were removed");
+    auto back = co_await connect_established(t, server, *sources, "v4:10.0.6.1");
+    ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.6.1")).inbound_from_source);
+    co_return td::Unit{};
+  });
+}
+
+// A refusal period of zero turns the refusal off: the evicted source's next
+// handshake is admitted at once.
+TEST(QuicHalfOpen, ZeroRefusalPeriodDisablesTheRefusal) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    server_options.max_half_open_connections = 1;
+    server_options.half_open_evict_refusal = 0;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto a = co_await hold_half_open(t, server, *sources, "v4:10.0.7.1");
+    auto b = co_await hold_half_open(t, server, *sources, "v4:10.0.7.2");
+    auto counts = co_await admission_counts(server, "v4:10.0.7.1");
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    ASSERT_EQ(0u, counts.refused_sources);
+    ASSERT_TRUE(!counts.source_refused);
+    auto again = co_await hold_half_open(t, server, *sources, "v4:10.0.7.1");
+    counts = co_await admission_counts(server, "v4:10.0.7.1");
+    ASSERT_EQ(2u, counts.half_open_evicted);
+    ASSERT_EQ(0u, counts.refused_sources);
+    co_return td::Unit{};
+  });
+}
+
+// The refusal table holds at most the half-open total. When it is full, the
+// newest eviction is recorded and the refusal nearest its end is given up.
+TEST(QuicHalfOpen, AFullRefusalTableDropsTheEntryNearestExpiry) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    server_options.max_half_open_connections = 1;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto a = co_await hold_half_open(t, server, *sources, "v4:10.0.8.1");
+    auto b = co_await hold_half_open(t, server, *sources, "v4:10.0.8.2");
+    ASSERT_TRUE((co_await admission_counts(server, "v4:10.0.8.1")).source_refused);
+    auto c = co_await hold_half_open(t, server, *sources, "v4:10.0.8.3");
+    auto counts = co_await admission_counts(server, "v4:10.0.8.2");
+    ASSERT_EQ(2u, counts.half_open_evicted);
+    ASSERT_EQ(1u, counts.refused_sources);
+    ASSERT_TRUE(counts.source_refused);
+    ASSERT_TRUE(!(co_await admission_counts(server, "v4:10.0.8.1")).source_refused);
+    // The source whose entry was dropped is admitted within its old period.
+    auto again = co_await hold_half_open(t, server, *sources, "v4:10.0.8.1");
+    counts = co_await admission_counts(server, "v4:10.0.8.3");
+    ASSERT_EQ(3u, counts.half_open_evicted);
+    ASSERT_EQ(1u, counts.refused_sources);
+    ASSERT_TRUE(counts.source_refused);
+    co_return td::Unit{};
+  });
+}
+
 int main(int argc, char* argv[]) {
   SET_VERBOSITY_LEVEL(verbosity_INFO);
   td::set_default_failure_signal_handler().ensure();
