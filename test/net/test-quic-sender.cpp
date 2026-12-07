@@ -547,7 +547,7 @@ class TestRunner : public td::actor::Actor {
     co_return std::move(node);
   }
 
-  void add_peer(TestNode& from, const TestNode& to) {
+  static void add_peer(TestNode& from, const TestNode& to) {
     auto addr_list = make_addr_list(to.ip, to.port);
     td::actor::send_closure(from.adnl, &tos::adnl::Adnl::add_peer, from.id,
                             tos::adnl::AdnlNodeIdFull{to.key.compute_public_key()}, addr_list);
@@ -580,7 +580,7 @@ class TestRunner : public td::actor::Actor {
   }
 
   template <class Issue>
-  td::actor::Task<td::BufferSlice> retry_while_local_id_pending(Issue issue) {
+  static td::actor::Task<td::BufferSlice> retry_while_local_id_pending(Issue issue) {
     auto deadline = td::Timestamp::in(5.0);
     while (true) {
       auto result = co_await issue().wrap();
@@ -618,8 +618,8 @@ class TestRunner : public td::actor::Actor {
     });
   }
 
-  td::actor::Task<td::BufferSlice> send_query_ex(TestNode& from, TestNode& to, td::Slice data, double timeout,
-                                                 td::uint64 max_answer_size) {
+  static td::actor::Task<td::BufferSlice> send_query_ex(TestNode& from, TestNode& to, td::Slice data, double timeout,
+                                                        td::uint64 max_answer_size) {
     co_return co_await retry_while_local_id_pending([&]() -> td::actor::Task<td::BufferSlice> {
       td::BufferSlice query(1 + data.size());
       query.as_slice()[0] = 'Q';
@@ -5779,7 +5779,7 @@ TEST(QuicRetryFirst, InvalidTokensChargeNothing) {
     relay.send_to_server(tampered);
     int other_port = bound_udp_socket("127.0.0.1", 0);
     send_datagram(other_port, server.port, valid);
-    int other_address = bound_udp_socket("127.0.0.2", 0);
+    int other_address = bound_udp_socket("127.0.0.2", relay.port());
     send_datagram(other_address, server.port, valid);
     co_await poll_until(
         [&] {
@@ -5824,30 +5824,35 @@ TEST(QuicRetryFirst, ExistingConnectionsKeepWorkingWhileAdmissionIsExhausted) {
     auto server_options = retry_first_options(*events, 1, 3600);
     server_options.global_new_connection_rate_limit_capacity = 1;
     server_options.global_new_connection_rate_limit_period = 3600;
-    auto server = co_await t.create_endpoint(server_options);
-
-    auto established = co_await t.create_endpoint(quic_test_options());
-    ASSERT_TRUE(co_await handshake_completes(established, server, 5.0));
+    auto server = co_await t.create_sender_node("server", next_port(), server_options);
+    auto established = co_await t.create_sender_node("established", next_port(), quic_test_options());
+    TestRunner::add_peer(established, server);
+    TestRunner::add_peer(server, established);
+    auto warm = co_await TestRunner::send_query_ex(established, server, "warm", 5.0, 1024);
+    ASSERT_EQ(warm.as_slice(), td::Slice("Qwarm"));
 
     // Both budgets are spent: a new handshake gets no Retry, and neither do
     // forged Initials.
-    auto late = co_await t.create_endpoint(quic_test_options());
-    ASSERT_TRUE(!(co_await handshake_completes(late, server, 1.0)));
-    late.server.reset();
+    auto late = co_await t.create_sender_node("late", next_port(), quic_test_options());
+    TestRunner::add_peer(late, server);
+    TestRunner::add_peer(server, late);
+    auto denied = co_await TestRunner::send_query_ex(late, server, "late", 1.0, 1024).wrap();
+    ASSERT_TRUE(denied.is_error());
+    late.quic_sender.reset();
     auto withheld = events->total("retry_withheld");
     ASSERT_TRUE(withheld >= 1);
+    constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
     for (int i = 0; i < 5; i++) {
-      send_initial_from("127.0.0.1", server.port, initial);
+      send_initial_from("127.0.0.1", server.port + kQuicPortOffset, initial);
     }
     co_await poll_until([&] { return events->total("retry_withheld") >= withheld + 5; }, 5.0,
                         "forged Initials drew no Retry");
 
-    // The established connection still carries round trips.
-    auto cid = established.state->get_outbound_cid();
-    ASSERT_TRUE(cid.has_value());
+    // Only the established connection can return these application-level echoes.
     for (char byte : {'a', 'b', 'c'}) {
-      auto sid = co_await t.send_and_fin_stream(established, *cid, byte);
-      co_await t.wait_for_stream_close(established, sid);
+      std::string payload(1, byte);
+      auto reply = co_await TestRunner::send_query_ex(established, server, payload, 5.0, 1024);
+      ASSERT_EQ("Q" + payload, reply.as_slice().str());
     }
     co_return td::Unit{};
   });
