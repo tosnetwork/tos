@@ -54,6 +54,8 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     std::map<AdnlPath, Entry> per_path;
     size_t inbound_streams = 0;
     size_t inbound_stream_bytes = 0;
+    // Paths whose outbound dials are being backed off after a failure.
+    size_t dial_backoffs = 0;
 
     [[nodiscard]] std::vector<metrics::MetricFamily> dump() const;
   };
@@ -120,6 +122,13 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   std::map<int, td::actor::ActorOwn<QuicServer>> servers_by_port_;
   std::map<adnl::AdnlNodeIdShort, td::actor::ActorId<QuicServer>> servers_by_id_;
   std::map<adnl::AdnlNodeIdShort, td::Ed25519::PrivateKey> local_keys_;
+
+  // Paths whose last outbound dial closed before its handshake completed.
+  // Bounded by kDialBackoffMaxEntries; entries are erased by a completed
+  // handshake with the peer or by the periodic collection below.
+  DialBackoff<AdnlPath> dial_backoff_;
+  static constexpr double kDialBackoffGcPeriod = 60.0;
+  td::Timestamp next_dial_backoff_gc_;
 
   void start_up() override;
   void alarm() override;

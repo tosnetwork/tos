@@ -26,6 +26,7 @@
 #include "Ed25519.h"
 #include "quic-common.h"
 #include "quic-connection-rate-limiters.h"
+#include "quic-dial-backoff.h"
 #include "quic-inbound-budget.h"
 
 namespace tos::quic {
@@ -134,6 +135,15 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // Maximum total lifetime of a peer stream until closure, independent of
     // progress or input FIN. Enabled even when inactivity expiry is disabled.
     double inbound_stream_lifetime = 120.0;
+    // Per-peer backoff of failed outbound dials, consumed by the sender (not
+    // by QuicServer itself). An outbound connection that closes before its
+    // handshake completes arms a window of dial_backoff_initial seconds for
+    // that (local id, peer id) path, doubling on each further failure up to
+    // dial_backoff_max; new dials to the path fail fast inside the window. A
+    // completed handshake with the peer, in either direction, clears it. A
+    // non-positive dial_backoff_initial disables the backoff.
+    double dial_backoff_initial = kDialBackoffInitialDelay;
+    double dial_backoff_max = kDialBackoffMaxDelay;
     bool stateless_retry = true;
     // Peer-initiated streams and their buffered bytes, shared by every server
     // given the same budget, consumed by the sender's inbound stream callback.

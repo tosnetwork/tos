@@ -108,6 +108,120 @@ struct QuicSenderTest : QuicSender {
     ASSERT_TRUE(sender.outbound_.empty());
     co_return td::Unit{};
   }
+
+  static AdnlPath dial_path(int seed) {
+    td::Bits256 local = td::Bits256::zero();
+    td::Bits256 peer = td::Bits256::zero();
+    local.as_slice()[0] = 1;
+    peer.as_slice()[0] = static_cast<unsigned char>(seed);
+    return {adnl::AdnlNodeIdShort{local}, adnl::AdnlNodeIdShort{peer}};
+  }
+
+  // A caller that would start a dial inside the backoff window fails at once
+  // with the last dial's error; it starts no connection, leaves no waiter, and
+  // removes the placeholder so a later caller can dial afresh.
+  td::actor::Task<td::Unit> dial_backoff_fails_fast() {
+    auto& sender = *this;
+    auto path = dial_path(1);
+    sender.dial_backoff_.configure(30.0, 60.0);
+    ASSERT_EQ(30.0, sender.dial_backoff_.on_failure(path, td::Status::Error("handshake failed"), td::Time::now()));
+    auto connection = sender.get_or_create_connection(path);
+    ASSERT_EQ(1u, sender.outbound_.size());
+    // The deadline is short so that, were a dial started, the caller would get
+    // a timeout instead of the backoff error.
+    auto result = co_await sender.wait_connection_ready(connection, td::Timestamp::in(0.5)).wrap();
+    ASSERT_TRUE(result.is_error());
+    auto message = result.error().message().str();
+    ASSERT_TRUE(message.starts_with(kDialBackoffErrorPrefix));
+    ASSERT_TRUE(message.find("handshake failed") != std::string::npos);
+    ASSERT_TRUE(!connection->init_started);
+    ASSERT_TRUE(connection->waiting_ready.empty());
+    ASSERT_TRUE(sender.waiter_timeouts_.empty());
+    ASSERT_TRUE(sender.outbound_.empty());
+    // A path that is not backed off is unaffected.
+    ASSERT_TRUE(sender.dial_backoff_.check(dial_path(2), td::Time::now()).is_ok());
+    sender.dial_backoff_.on_success(path);
+    co_return td::Unit{};
+  }
+
+  td::Status close_connection_for_test(AdnlPath path, bool is_outbound, bool is_ready) {
+    auto connection = std::make_shared<Connection>();
+    connection->path = path;
+    connection->is_outbound = is_outbound;
+    connection->is_ready = is_ready;
+    connection->init_started = true;
+    connection->cid = QuicConnectionId::random();
+    by_cid_.emplace(connection->cid, connection);
+    (is_outbound ? outbound_ : inbound_)[path] = connection;
+    on_closed(connection->cid);
+    if (by_cid_.contains(connection->cid) || outbound_.contains(path) || inbound_.contains(path)) {
+      return td::Status::Error("closed connection still tracked");
+    }
+    return td::Status::OK();
+  }
+
+  // Only an outbound connection that closes before it became ready arms the
+  // backoff; a ready one closing later, or an inbound one, does not.
+  td::actor::Task<td::Unit> dial_backoff_arms_only_on_failed_dials() {
+    auto& sender = *this;
+    sender.dial_backoff_.configure(1.0, 60.0);
+    auto ready_out = dial_path(1);
+    auto inbound = dial_path(2);
+    auto failed_out = dial_path(3);
+    close_connection_for_test(ready_out, true, true).ensure();
+    close_connection_for_test(inbound, false, true).ensure();
+    ASSERT_EQ(0u, sender.dial_backoff_.size());
+    close_connection_for_test(failed_out, true, false).ensure();
+    ASSERT_EQ(1u, sender.dial_backoff_.size());
+    ASSERT_EQ(1.0, sender.dial_backoff_.delay(failed_out));
+    ASSERT_TRUE(sender.dial_backoff_.check(failed_out, td::Time::now()).is_error());
+    // A ready connection on a path that is already backed off neither grows
+    // nor clears its window when it closes.
+    close_connection_for_test(failed_out, true, true).ensure();
+    ASSERT_EQ(1.0, sender.dial_backoff_.delay(failed_out));
+    close_connection_for_test(failed_out, true, false).ensure();
+    ASSERT_EQ(2.0, sender.dial_backoff_.delay(failed_out));
+    sender.dial_backoff_.on_success(failed_out);
+    co_return td::Unit{};
+  }
+
+  // A completed handshake with the peer clears its backoff, whichever side
+  // dialed.
+  td::actor::Task<td::Unit> dial_backoff_cleared_by_handshake() {
+    auto& sender = *this;
+    sender.dial_backoff_.configure(30.0, 60.0);
+    auto inbound = dial_path(1);
+    auto outbound = dial_path(2);
+    auto other = dial_path(3);
+    for (auto path : {inbound, outbound, other}) {
+      sender.dial_backoff_.on_failure(path, td::Status::Error("handshake failed"), td::Time::now());
+    }
+    ASSERT_EQ(3u, sender.dial_backoff_.size());
+
+    auto cid = QuicConnectionId::random();
+    sender.on_connected({}, cid, inbound.first, inbound.second, false);
+    ASSERT_TRUE(sender.inbound_.contains(inbound));
+    ASSERT_TRUE(sender.dial_backoff_.check(inbound, td::Time::now()).is_ok());
+    ASSERT_EQ(2u, sender.dial_backoff_.size());
+
+    auto connection = std::make_shared<Connection>();
+    connection->path = outbound;
+    connection->is_outbound = true;
+    connection->init_started = true;
+    connection->cid = QuicConnectionId::random();
+    sender.by_cid_.emplace(connection->cid, connection);
+    sender.outbound_[outbound] = connection;
+    sender.on_connected({}, connection->cid, outbound.first, outbound.second, true);
+    ASSERT_TRUE(connection->is_ready);
+    ASSERT_TRUE(sender.dial_backoff_.check(outbound, td::Time::now()).is_ok());
+    ASSERT_EQ(1u, sender.dial_backoff_.size());
+    ASSERT_TRUE(sender.dial_backoff_.check(other, td::Time::now()).is_error());
+
+    sender.on_closed(cid);
+    sender.on_closed(connection->cid);
+    sender.dial_backoff_.on_success(other);
+    co_return td::Unit{};
+  }
 };
 
 }  // namespace tos::quic
@@ -386,7 +500,8 @@ class TestRunner : public td::actor::Actor {
   }
 
   td::actor::Task<TestNode> create_node(std::string name, int port, std::optional<tos::PrivateKey> key = std::nullopt,
-                                        std::string ip = "127.0.0.1") {
+                                        std::string ip = "127.0.0.1",
+                                        std::optional<tos::quic::QuicServer::Options> options = std::nullopt) {
     TestNode node;
     node.ip = ip;
     node.port = port;
@@ -424,7 +539,7 @@ class TestRunner : public td::actor::Actor {
 
     node.quic_sender = td::actor::create_actor<tos::quic::QuicSender>(
         "quic-" + name, td::actor::actor_dynamic_cast<tos::adnl::AdnlPeerTable>(node.adnl.get()), node.keyring.get(),
-        quic_test_options());
+        options ? std::move(*options) : quic_test_options());
 
     td::actor::send_closure(node.quic_sender, &tos::quic::QuicSender::add_id, node.id);
 
@@ -1692,8 +1807,21 @@ TEST(QuicSender, TlsKeyMismatchDoesNotPoisonOutboundPath) {
                             tos::adnl::AdnlNodeIdFull{b.key.compute_public_key()}, correct_addr_list);
     co_await td::actor::ask(a.adnl, &tos::adnl::Adnl::get_peer_node, a.id, b.id);
 
-    auto response = co_await t.send_prefixed_query_ex(a, b, "P", "second", 5.0, 1024);
-    ASSERT_EQ(response.as_slice(), td::Slice("victim"));
+    // The failed dials backed the path off for a few seconds. Once that window
+    // has passed, the corrected address connects: the path was not poisoned.
+    // Queries failing fast inside the window start no dial, so they do not
+    // lengthen it.
+    auto deadline = td::Timestamp::in(10.0);
+    while (true) {
+      auto response = co_await t.send_prefixed_query_ex(a, b, "P", "second", 5.0, 1024).wrap();
+      if (response.is_ok()) {
+        ASSERT_EQ(response.ok().as_slice(), td::Slice("victim"));
+        break;
+      }
+      ASSERT_TRUE(response.error().message().str().starts_with(tos::quic::kDialBackoffErrorPrefix));
+      ASSERT_TRUE(!deadline.is_in_past());
+      co_await td::actor::coro_sleep(td::Timestamp::in(0.2));
+    }
 
     co_return td::Unit{};
   });
@@ -2166,6 +2294,201 @@ TEST(QuicSender, ExpiredWaiterReleasesOnlyUnstartedConnection) {
   run_test([](TestRunner&) -> td::actor::Task<td::Unit> {
     auto sender = td::actor::create_actor<tos::quic::QuicSenderTest>("waiter-ownership");
     co_await td::actor::ask(sender, &tos::quic::QuicSenderTest::expired_waiter_ownership);
+    co_return td::Unit{};
+  });
+}
+
+TEST(QuicDialBackoff, FailedDialsDoubleTheWindowUpToTheMax) {
+  tos::quic::DialBackoff<int> backoff(1.0, 8.0);
+  double now = 1000.0;
+  ASSERT_TRUE(backoff.check(7, now).is_ok());
+  std::vector<double> delays;
+  for (int i = 0; i < 6; i++) {
+    delays.push_back(backoff.on_failure(7, td::Status::Error(652, PSLICE() << "failure " << i), now));
+    auto status = backoff.check(7, now);
+    ASSERT_TRUE(status.is_error());
+    ASSERT_EQ(652, status.code());
+    ASSERT_TRUE(status.message().str().starts_with(tos::quic::kDialBackoffErrorPrefix));
+    ASSERT_TRUE(status.message().str().find(PSTRING() << "failure " << i) != std::string::npos);
+    // The window ends exactly at the armed delay.
+    ASSERT_TRUE(backoff.check(7, now + delays.back() - 0.001).is_error());
+    ASSERT_TRUE(backoff.check(7, now + delays.back()).is_ok());
+    ASSERT_TRUE(backoff.check(8, now).is_ok());
+    now += delays.back();
+  }
+  ASSERT_TRUE((delays == std::vector<double>{1.0, 2.0, 4.0, 8.0, 8.0, 8.0}));
+  ASSERT_EQ(1u, backoff.size());
+}
+
+TEST(QuicDialBackoff, SuccessClearsOnlyItsKey) {
+  tos::quic::DialBackoff<int> backoff(1.0, 60.0);
+  backoff.on_failure(1, td::Status::Error("down"), 0.0);
+  backoff.on_failure(1, td::Status::Error("down"), 0.0);
+  backoff.on_failure(2, td::Status::Error("down"), 0.0);
+  backoff.on_success(1);
+  backoff.on_success(3);  // never tracked
+  ASSERT_TRUE(backoff.check(1, 0.0).is_ok());
+  ASSERT_TRUE(backoff.check(2, 0.0).is_error());
+  ASSERT_EQ(1u, backoff.size());
+  // A failure after a success starts again from the initial delay.
+  ASSERT_EQ(1.0, backoff.on_failure(1, td::Status::Error("down"), 0.0));
+}
+
+TEST(QuicDialBackoff, GcKeepsAGrownDelayUntilIdleForTheMax) {
+  tos::quic::DialBackoff<int> backoff(1.0, 4.0);
+  double now = 0.0;
+  for (int i = 0; i < 4; i++) {
+    now += backoff.on_failure(1, td::Status::Error("down"), now);
+  }
+  // Last failure at t=7 armed a 4 s window: dials allowed from t=11, entry
+  // collectable from t=15.
+  ASSERT_EQ(4.0, backoff.delay(1));
+  ASSERT_EQ(11.0, now);
+  backoff.on_failure(2, td::Status::Error("down"), 0.0);  // window ends at 1, collectable from 5
+
+  backoff.gc(now);  // past the window, not yet idle for the max
+  ASSERT_EQ(1u, backoff.size());
+  ASSERT_EQ(4.0, backoff.delay(1));
+  // Until then a peer that is still down keeps its grown delay.
+  backoff.gc(now + 4.0 - 0.001);
+  ASSERT_EQ(4.0, backoff.delay(1));
+  backoff.gc(now + 4.0);
+  ASSERT_EQ(0u, backoff.size());
+  ASSERT_EQ(1.0, backoff.on_failure(1, td::Status::Error("down"), now + 4.0));
+}
+
+TEST(QuicDialBackoff, TableIsBoundedAndDisabledByZero) {
+  tos::quic::DialBackoff<int> backoff(1.0, 4.0, 3);
+  for (int key = 0; key < 10; key++) {
+    backoff.on_failure(key, td::Status::Error("down"), 0.0);
+    ASSERT_TRUE(backoff.size() <= 3u);
+  }
+  ASSERT_EQ(3u, backoff.size());
+  // A key refused for space is not backed off; a tracked key still is.
+  ASSERT_TRUE(backoff.check(9, 0.0).is_ok());
+  ASSERT_TRUE(backoff.check(0, 0.0).is_error());
+  // Once tracked entries are collectable, a new key takes their place.
+  ASSERT_EQ(1.0, backoff.on_failure(9, td::Status::Error("down"), 5.0));
+  ASSERT_TRUE(backoff.size() <= 3u);
+  ASSERT_TRUE(backoff.check(9, 5.0).is_error());
+  // Stored error text is bounded.
+  backoff.on_failure(9, td::Status::Error(std::string(10000, 'x')), 5.0);
+  ASSERT_TRUE(backoff.check(9, 5.0).message().size() < tos::quic::kDialBackoffMaxErrorLength + 100);
+
+  backoff.configure(0.0, 60.0);
+  ASSERT_EQ(0u, backoff.size());
+  ASSERT_EQ(0.0, backoff.on_failure(1, td::Status::Error("down"), 0.0));
+  ASSERT_TRUE(backoff.check(1, 0.0).is_ok());
+}
+
+TEST(QuicSender, DialBackoffFailsFastWithoutStartingAConnection) {
+  run_test([](TestRunner&) -> td::actor::Task<td::Unit> {
+    auto sender = td::actor::create_actor<tos::quic::QuicSenderTest>("dial-backoff-fast");
+    co_await td::actor::ask(sender, &tos::quic::QuicSenderTest::dial_backoff_fails_fast);
+    co_return td::Unit{};
+  });
+}
+
+TEST(QuicSender, DialBackoffArmsOnlyOnFailedDials) {
+  run_test([](TestRunner&) -> td::actor::Task<td::Unit> {
+    auto sender = td::actor::create_actor<tos::quic::QuicSenderTest>("dial-backoff-arm");
+    co_await td::actor::ask(sender, &tos::quic::QuicSenderTest::dial_backoff_arms_only_on_failed_dials);
+    co_return td::Unit{};
+  });
+}
+
+TEST(QuicSender, DialBackoffClearedByHandshake) {
+  run_test([](TestRunner&) -> td::actor::Task<td::Unit> {
+    auto sender = td::actor::create_actor<tos::quic::QuicSenderTest>("dial-backoff-clear");
+    co_await td::actor::ask(sender, &tos::quic::QuicSenderTest::dial_backoff_cleared_by_handshake);
+    co_return td::Unit{};
+  });
+}
+
+td::actor::Task<size_t> dial_backoffs(TestNode& node) {
+  auto stats = co_await td::actor::ask(node.quic_sender, &tos::quic::QuicSender::collect_stats);
+  co_return stats.dial_backoffs;
+}
+
+// `from` knows `to`'s identity at `wrong`'s address, so every dial from `from`
+// to `to` reaches a peer with another key and closes before its handshake
+// completes.
+tos::adnl::AdnlAddressList misdirect(TestNode& from, const TestNode& to, const TestNode& wrong) {
+  auto addr_list = make_addr_list(wrong.ip, wrong.port);
+  td::actor::send_closure(from.adnl, &tos::adnl::Adnl::add_peer, from.id,
+                          tos::adnl::AdnlNodeIdFull{to.key.compute_public_key()}, addr_list);
+  return addr_list;
+}
+
+td::actor::Task<td::Unit> redirect(TestNode& from, const TestNode& to, const tos::adnl::AdnlAddressList& previous) {
+  auto addr_list = make_addr_list(to.ip, to.port);
+  addr_list.set_version(previous.version() + 1);
+  td::actor::send_closure(from.adnl, &tos::adnl::Adnl::add_peer, from.id,
+                          tos::adnl::AdnlNodeIdFull{to.key.compute_public_key()}, addr_list);
+  co_await td::actor::ask(from.adnl, &tos::adnl::Adnl::get_peer_node, from.id, to.id);
+  co_return td::Unit{};
+}
+
+bool backed_off(const td::Status& error) {
+  return error.message().str().starts_with(tos::quic::kDialBackoffErrorPrefix);
+}
+
+TEST(QuicSender, DialBackoffFailedDialThenInboundHandshake) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto options = quic_test_options();
+    options.dial_backoff_initial = 30.0;  // outlasts the test unless cleared
+    auto a = co_await t.create_node("dbi-a", next_port(), std::nullopt, "127.0.0.1", options);
+    auto b = co_await t.create_node("dbi-b", next_port());
+    auto c = co_await t.create_node("dbi-c", next_port());
+    auto wrong = misdirect(a, b, c);
+
+    // A real dial that fails during its handshake arms the backoff.
+    auto first = co_await t.send_query_ex(a, b, "first", 5.0, 1024).wrap();
+    ASSERT_TRUE(first.is_error());
+    ASSERT_TRUE(!backed_off(first.error()));
+    ASSERT_EQ(1u, co_await dial_backoffs(a));
+
+    // Inside the window a query fails at once, without a dial.
+    td::Timer timer;
+    auto second = co_await t.send_query_ex(a, b, "second", 5.0, 1024).wrap();
+    ASSERT_TRUE(second.is_error());
+    ASSERT_TRUE(backed_off(second.error()));
+    ASSERT_TRUE(timer.elapsed() < 0.5);
+    auto stats = co_await td::actor::ask(a.quic_sender, &tos::quic::QuicSender::collect_stats);
+    ASSERT_EQ(0u, stats.summary.server_stats.total_conns);
+
+    // The peer dialing us proves it reachable and clears the backoff.
+    t.add_peer(b, a);
+    auto inbound = co_await t.send_query(b, a, "inbound");
+    ASSERT_EQ(inbound.as_slice(), td::Slice("Qinbound"));
+    ASSERT_EQ(0u, co_await dial_backoffs(a));
+
+    co_await redirect(a, b, wrong);
+    auto after = co_await t.send_query_ex(a, b, "after", 5.0, 1024);
+    ASSERT_EQ(after.as_slice(), td::Slice("Qafter"));
+    co_return td::Unit{};
+  });
+}
+
+TEST(QuicSender, DialBackoffClearedByOutboundHandshake) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto options = quic_test_options();
+    options.dial_backoff_initial = 0.3;
+    auto a = co_await t.create_node("dbo-a", next_port(), std::nullopt, "127.0.0.1", options);
+    auto b = co_await t.create_node("dbo-b", next_port());
+    auto c = co_await t.create_node("dbo-c", next_port());
+    auto wrong = misdirect(a, b, c);
+
+    auto first = co_await t.send_query_ex(a, b, "first", 5.0, 1024).wrap();
+    ASSERT_TRUE(first.is_error());
+    ASSERT_EQ(1u, co_await dial_backoffs(a));
+
+    co_await redirect(a, b, wrong);
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.5));  // past the window
+    auto after = co_await t.send_query_ex(a, b, "after", 5.0, 1024);
+    ASSERT_EQ(after.as_slice(), td::Slice("Qafter"));
+    // Collection runs once a minute, so only the handshake can have cleared it.
+    ASSERT_EQ(0u, co_await dial_backoffs(a));
     co_return td::Unit{};
   });
 }
