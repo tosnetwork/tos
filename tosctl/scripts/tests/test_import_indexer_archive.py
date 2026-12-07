@@ -6,7 +6,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-
 script = Path(__file__).resolve().parents[1] / "import-indexer-archive.py"
 spec = importlib.util.spec_from_file_location("indexer_archive", script)
 archive = importlib.util.module_from_spec(spec)
@@ -41,8 +40,10 @@ class ImportTests(unittest.TestCase):
             root.chmod(0o555)
             try:
                 reader = sqlite3.connect(cache.as_uri() + "?mode=ro", uri=True)
-                self.assertEqual(reader.execute("SELECT boc FROM archive_blocks ORDER BY boc").fetchall(),
-                                 [(b"first",), (b"second",)])
+                self.assertEqual(
+                    reader.execute("SELECT boc FROM archive_blocks ORDER BY boc").fetchall(),
+                    [(b"first",), (b"second",)],
+                )
                 reader.close()
                 self.assertFalse(Path(str(cache) + "-shm").exists())
             finally:

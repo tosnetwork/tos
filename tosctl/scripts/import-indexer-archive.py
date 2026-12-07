@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Import block BOCs from closed validator .pack files into an explorer replay cache."""
+
 import argparse
 import hashlib
 import os
@@ -43,18 +44,24 @@ def import_pack(db, path):
             ).rowcount
         if signature(os.fstat(pack.fileno())) != signature(initial):
             raise ValueError(f"{path}: archive changed during import")
-        db.execute("INSERT OR REPLACE INTO imported_packs VALUES (?, ?, ?, ?, ?)",
-                   (str(path.resolve()), *signature(initial)))
+        db.execute(
+            "INSERT OR REPLACE INTO imported_packs VALUES (?, ?, ?, ?, ?)",
+            (str(path.resolve()), *signature(initial)),
+        )
     return inserted
 
 
 def initialize(db):
     # A closed cache can be mounted read-only without writable WAL sidecars.
     db.execute("PRAGMA journal_mode=DELETE")
-    db.execute("CREATE TABLE IF NOT EXISTS archive_blocks "
-               "(file_hash BLOB PRIMARY KEY, boc BLOB NOT NULL) WITHOUT ROWID")
-    db.execute("CREATE TABLE IF NOT EXISTS imported_packs "
-               "(path TEXT PRIMARY KEY, dev INTEGER, inode INTEGER, size INTEGER, mtime_ns INTEGER)")
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS archive_blocks "
+        "(file_hash BLOB PRIMARY KEY, boc BLOB NOT NULL) WITHOUT ROWID"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS imported_packs "
+        "(path TEXT PRIMARY KEY, dev INTEGER, inode INTEGER, size INTEGER, mtime_ns INTEGER)"
+    )
 
 
 def import_directory(db, directory):
@@ -62,8 +69,10 @@ def import_directory(db, directory):
         raise FileNotFoundError(directory)
     for path in sorted(directory.glob("arch*/archive.*.pack")):
         try:
-            seen = db.execute("SELECT dev, inode, size, mtime_ns FROM imported_packs WHERE path=?",
-                              (str(path.resolve()),)).fetchone()
+            seen = db.execute(
+                "SELECT dev, inode, size, mtime_ns FROM imported_packs WHERE path=?",
+                (str(path.resolve()),),
+            ).fetchone()
             if seen != signature(path.stat()):
                 count = import_pack(db, path)
                 print(f"{path}: {count} new blocks", flush=True)
@@ -77,8 +86,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("database", type=Path)
     parser.add_argument("packs", type=Path, nargs="*")
-    parser.add_argument("--watch", type=Path, metavar="PACKAGES_DIR",
-                        help="keep importing changed packs under archive/packages every 30 seconds")
+    parser.add_argument(
+        "--watch",
+        type=Path,
+        metavar="PACKAGES_DIR",
+        help="keep importing changed packs under archive/packages every 30 seconds",
+    )
     args = parser.parse_args()
     if not args.watch and not args.packs:
         parser.error("provide one or more .pack files or --watch PACKAGES_DIR")
@@ -90,7 +103,6 @@ def main():
             while True:
                 import_directory(db, args.watch)
                 time.sleep(30)
-
 
 
 if __name__ == "__main__":
