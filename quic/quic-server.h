@@ -154,9 +154,12 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // of them stand for other sources. Unset in production, where a peer's
     // source is its network_source_key (IPv4 address or IPv6 /64).
     std::function<std::string(const td::IPAddress &peer)> source_key_for_test = nullptr;
-    // Test hook: told of each half-open eviction ("evicted", with the evicted
-    // connection's source) and each half-open admission refusal ("refused",
-    // with the refused source). Unset in production.
+    // Test hook: told, with the source concerned, of each half-open eviction
+    // ("evicted"), half-open admission refusal ("refused"), refusal by the
+    // connection table ceiling ("table_full"), Retry sent for a tokenless
+    // Initial ("retry"), and newly created connection closed because the
+    // transport rejected its first packet ("first_read_failed"). Unset in
+    // production.
     std::function<void(td::Slice event, const std::string &source)> half_open_event_for_test = nullptr;
   };
   class Callback {

@@ -453,6 +453,7 @@ td::Status QuicServer::ensure_flood_allowed(const std::string &flood_addr, const
   // limited by it) refuses too, since one eviction would not bring it back.
   if (connections_.size() > options_.max_connections ||
       (connections_.size() == options_.max_connections && (half_open_order_.empty() || !may_evict))) {
+    notify_half_open_event_for_test("table_full", source);
     return td::Status::Error("global connection count limit exceeded");
   }
   // One source's share of the connection table, also unconditional: it is
@@ -918,6 +919,9 @@ td::Result<std::shared_ptr<QuicServer::ConnectionState>> QuicServer::get_or_crea
 
   TRY_RESULT(initial_info, prepare_server_initial_info(initial_packet, msg_in.address));
   if (!initial_info.has_value()) {
+    if (initial_packet.token.empty()) {
+      notify_half_open_event_for_test("retry", source);
+    }
     return std::shared_ptr<ConnectionState>{};
   }
 
@@ -1050,6 +1054,9 @@ void QuicServer::drain_ingress() {
             LOG(WARNING) << "failed to handle ingress from " << *state << ": " << handle_status;
           } else {
             LOG(DEBUG) << "closing connection after ingress from " << *state << ": " << handle_status;
+          }
+          if (created) {
+            notify_half_open_event_for_test("first_read_failed", state->source);
           }
           send_connection_close(*state, close_msg);
           on_connection_closed(state->cid);
