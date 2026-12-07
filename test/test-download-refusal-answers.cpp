@@ -654,8 +654,12 @@ void next_blocks_request_size() {
   {
     Neighbour unknown{k_server};
     require(unknown.request_many(), "a neighbour of unknown version is not asked for a batch");
-    // A neighbour this node has none of yet: the download picks a random peer.
-    require(Neighbour::zero.request_many(), "a download without a chosen neighbour is not asked for a batch");
+    // A neighbour this node has none of yet: the download picks a random peer,
+    // whose reply no entry remembers, so it is asked for one block.
+    require(!Neighbour::zero.request_many(), "a download without a chosen neighbour is asked for a batch");
+    Neighbour zero_after_batch{adnl::AdnlNodeIdShort::zero()};
+    zero_after_batch.note_next_blocks_reply(true, NextBlocksReply::answered);
+    require(!zero_after_batch.request_many(), "a neighbour with no peer is asked for a batch after an answer");
   }
   {
     Neighbour old{k_server};

@@ -85,6 +85,12 @@ void Neighbour::got_capabilities(tos_api::tosNode_capabilities &q, double t) {
 }
 
 bool Neighbour::request_many(td::Timestamp now) const {
+  if (adnl_id.is_zero()) {
+    // No neighbour was chosen: the download goes to a random overlay peer, and no
+    // entry remembers how it answered, so a batch it ignores would be asked of it
+    // again on every attempt. Ask for one block.
+    return false;
+  }
   if (version_known) {
     return version() >= std::make_pair<td::uint32, td::uint32>(3, 2);
   }
