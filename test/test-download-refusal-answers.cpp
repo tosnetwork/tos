@@ -23,6 +23,11 @@
 // not outlive the download's own deadline, on either path, and that deadline
 // is a property of the transport query separate from the token, which the
 // download releases when it gives up.
+//
+// The next-blocks downloads also run against a peer that never answers the
+// batch query, as a peer that does not know a query never answers it, to check
+// that the requester's neighbour policy asks for batches while a neighbour's
+// version is unknown and falls back to single blocks for that peer.
 
 #include <atomic>
 #include <cstdio>
@@ -49,6 +54,7 @@
 #include "tos/tos-tl.hpp"
 #include "validator/fabric.h"
 #include "validator/full-node-shard-admission.h"
+#include "validator/full-node-shard.hpp"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
 #include "validator/impl/ext-message-pool.hpp"
 #include "validator/impl/shard.hpp"
@@ -641,6 +647,171 @@ void download_next_blocks(Harness &h, Path path, bool allow_many) {
   std::printf("  ok: %s\n", what.c_str());
 }
 
+// The next-blocks query a neighbour gets, by what this node knows of it. Nothing
+// of its version is known until a capabilities reply arrives.
+void next_blocks_request_size() {
+  auto caps = [](td::int32 major, td::int32 minor) { return tos_api::tosNode_capabilities(major, minor, 0); };
+  {
+    Neighbour unknown{k_server};
+    require(unknown.request_many(), "a neighbour of unknown version is not asked for a batch");
+    // A neighbour this node has none of yet: the download picks a random peer.
+    require(Neighbour::zero.request_many(), "a download without a chosen neighbour is not asked for a batch");
+  }
+  {
+    Neighbour old{k_server};
+    auto c = caps(3, 1);
+    old.got_capabilities(c, 0.1);
+    require(!old.request_many(), "a neighbour at 3.1 is asked for a batch");
+    auto older = caps(2, 9);
+    old.got_capabilities(older, 0.1);
+    require(!old.request_many(), "a neighbour at 2.9 is asked for a batch");
+  }
+  {
+    Neighbour current{k_server};
+    auto c = caps(3, 2);
+    current.got_capabilities(c, 0.1);
+    require(current.request_many(), "a neighbour at 3.2 is not asked for a batch");
+    // A known version decides, whatever a lost batch query suggested.
+    current.note_next_blocks_reply(true, NextBlocksReply::none);
+    current.note_next_blocks_reply(false, NextBlocksReply::answered);
+    require(current.request_many(), "a neighbour at 3.2 lost the batch over one lost query");
+  }
+  {
+    // A lost batch query, then a lost single query: the path failed, not the
+    // query, so the batch is tried again.
+    Neighbour lossy{k_server};
+    lossy.note_next_blocks_reply(true, NextBlocksReply::none);
+    require(!lossy.request_many(), "a lost batch query is not compared with a single one");
+    lossy.note_next_blocks_reply(false, NextBlocksReply::none);
+    require(lossy.request_many(), "a path that loses both queries stopped the batch");
+  }
+  {
+    // A reply that is not a batch refuses it at once.
+    Neighbour odd{k_server};
+    odd.note_next_blocks_reply(true, NextBlocksReply::malformed);
+    require(!odd.request_many(), "a neighbour that answered the batch query with something else is asked again");
+  }
+  {
+    // A batch query answered: nothing changes.
+    Neighbour good{k_server};
+    good.note_next_blocks_reply(true, NextBlocksReply::answered);
+    require(good.request_many(), "an answered batch query stopped the batch");
+  }
+  std::printf("  ok: next-blocks request size\n");
+}
+
+// A capabilities reply later than the ping's liveness bound still records the
+// version, while the ping counts as failed for the neighbour's reliability.
+void late_capabilities_reply() {
+  require(Neighbour::kPingVersionSeconds > Neighbour::kPingLivenessSeconds,
+          "the version is not awaited longer than a live ping");
+  {
+    Neighbour late{k_server};
+    auto c = tos_api::tosNode_capabilities(3, 2, 0);
+    late.got_capabilities(c, 3.0);
+    require(late.version_known, "a late capabilities reply did not record the version");
+    require(late.version() == std::make_pair<td::uint32, td::uint32>(3, 2), "a late reply recorded another version");
+    require(late.unreliability == 1.0, "a late capabilities reply did not count as a failed ping");
+    require(late.roundtrip == 0.0, "a late capabilities reply changed the roundtrip");
+  }
+  {
+    // A refused batch, then the version: the version decides.
+    Neighbour refused{k_server};
+    refused.note_next_blocks_reply(true, NextBlocksReply::none);
+    refused.note_next_blocks_reply(false, NextBlocksReply::answered);
+    require(!refused.request_many(), "a refused batch is asked again");
+    auto c = tos_api::tosNode_capabilities(3, 2, 0);
+    refused.got_capabilities(c, 4.0);
+    require(refused.request_many(), "a late reply at 3.2 did not restore the batch");
+  }
+  {
+    Neighbour prompt{k_server};
+    prompt.unreliability = 2.0;
+    auto c = tos_api::tosNode_capabilities(3, 2, 0);
+    prompt.got_capabilities(c, 0.5);
+    require(prompt.version_known, "a prompt capabilities reply did not record the version");
+    require(prompt.unreliability == 1.0, "a prompt capabilities reply did not count as a successful ping");
+  }
+  std::printf("  ok: late capabilities reply\n");
+}
+
+// A peer that does not know the batch query: an unknown query is never answered,
+// so it answers the single-block query and leaves the batch unanswered. The
+// requester's neighbour policy, told how the peer replied to each real download,
+// asks for a batch while the version is unknown, compares with one block, and
+// then keeps to single blocks; a peer that knows both keeps getting batches.
+void next_blocks_from_old_peer(Harness &h, bool knows_batch) {
+  auto server = std::make_shared<Server>();
+  auto prev_data = block_bytes(0x60);
+  auto prev = block_with_data(masterchainId, 60, prev_data);
+  auto next_data = block_bytes(0x61);
+  auto next = block_with_data(masterchainId, 61, next_data);
+  auto full = [&] {
+    return create_tl_object<tos_api::tosNode_dataFull>(create_tl_block_id(next), td::BufferSlice("proof"),
+                                                       next_data.clone(), false);
+  };
+  server->answer(tos_api::tosNode_downloadNextBlockFull::ID, serialize_tl_object(full(), true));
+  if (knows_batch) {
+    std::vector<tos_api::object_ptr<tos_api::tosNode_DataFull>> blocks;
+    blocks.push_back(full());
+    server->answer(tos_api::tosNode_downloadNextBlocksFull::ID,
+                   create_serialize_tl_object<tos_api::tosNode_nextBlocksFull>(std::move(blocks)));
+  }
+  auto [overlays, client] = h.transport(server, Path::overlay);
+  std::string what = knows_batch ? "a peer that knows the batch query" : "a peer that does not know the batch query";
+
+  Neighbour peer{k_server};
+  std::vector<bool> asked_many;
+  std::vector<NextBlocksReply> replies;
+  std::vector<bool> downloaded;
+  for (int round = 0; round < 3; round++) {
+    // A fresh admission window each round, so capacity never refuses a query.
+    server->next_window();
+    bool many = peer.request_many();
+    auto outcome = std::make_shared<Outcome<BlockHandle>>();
+    auto reply = std::make_shared<Outcome<NextBlocksReply>>();
+    h.run([&] {
+      td::actor::create_actor<DownloadNextBlocks>("next", k_local, k_overlay, create_empty_block_handle(prev), k_server,
+                                                  1, many, h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{},
+                                                  overlays, client, outcome->promise(outcome), reply->promise(reply))
+          .release();
+    });
+    h.wait_until([&] { return outcome->done() && reply->done(); }, what + ": a download has no result");
+    require_ok(*reply->result, what + ": the reply was not reported");
+    peer.note_next_blocks_reply(many, reply->result->ok());
+    asked_many.push_back(many);
+    replies.push_back(reply->result->ok());
+    downloaded.push_back(outcome->result->is_ok() && outcome->result->ok()->id() == next);
+  }
+  auto ids = std::vector<td::int32>{};
+  for (const auto &s : server->sent()) {
+    ids.push_back(s.id);
+  }
+  require(asked_many[0], what + ": the first query to a neighbour of unknown version is not a batch");
+  if (knows_batch) {
+    require(asked_many[1] && asked_many[2], what + ": stopped asking for batches");
+    require(ids == std::vector<td::int32>(3, tos_api::tosNode_downloadNextBlocksFull::ID),
+            what + ": sent other queries than batches");
+    for (int i = 0; i < 3; i++) {
+      require(replies[i] == NextBlocksReply::answered, what + ": a batch reply was not reported as answered");
+      require(downloaded[i], what + ": a batch did not download the next block");
+    }
+  } else {
+    require(replies[0] == NextBlocksReply::none, what + ": an unanswered batch was not reported as unanswered");
+    require(!downloaded[0], what + ": an unanswered batch downloaded a block");
+    require(!asked_many[1] && !asked_many[2], what + ": kept asking for batches");
+    require(ids == std::vector<td::int32>{tos_api::tosNode_downloadNextBlocksFull::ID,
+                                          tos_api::tosNode_downloadNextBlockFull::ID,
+                                          tos_api::tosNode_downloadNextBlockFull::ID},
+            what + ": did not fall back to single blocks");
+    require(replies[1] == NextBlocksReply::answered && replies[2] == NextBlocksReply::answered,
+            what + ": a single-block reply was not reported as answered");
+    require(downloaded[1] && downloaded[2], what + ": the single-block fallback did not download the next block");
+    require(peer.next_blocks_batch == NextBlocksBatch::refused, what + ": the refusal was not recorded");
+  }
+  std::printf("  ok: next blocks from %s\n", what.c_str());
+}
+
 void download_proof(Harness &h, Path path, bool key_block) {
   auto server = std::make_shared<Server>();
   auto id = key_block ? block_with_data(masterchainId, 20, block_bytes(0x20))
@@ -1004,7 +1175,11 @@ void deadline_rule() {
 int main() {
   SET_VERBOSITY_LEVEL(VERBOSITY_NAME(ERROR));
   deadline_rule();
+  next_blocks_request_size();
+  late_capabilities_reply();
   Harness harness;
+  next_blocks_from_old_peer(harness, false);
+  next_blocks_from_old_peer(harness, true);
   for (auto path : {Path::overlay, Path::ext_client}) {
     download_block_full(harness, path);
     download_next_blocks(harness, path, false);
