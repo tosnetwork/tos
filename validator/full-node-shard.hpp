@@ -37,10 +37,11 @@ namespace fullnode {
 
 // What this node has seen of a neighbour of unknown version answering the batch
 // next-blocks query. A peer that does not know a query leaves it unanswered, the
-// same as a lost query, so a missing answer alone only raises a suspicion; the
-// single-block query then tells the two apart.
+// same as a lost query. Once a batch has been answered, a timeout backs off
+// batch requests temporarily while single-block downloads can still advance.
 enum class NextBlocksBatch : td::uint8 {
   assumed,    // not refuted: ask for a batch
+  confirmed,  // a batch was answered: retry it after a temporary failure
   suspected,  // the last batch query got no reply: ask for one block to compare
   refused,    // the single-block query was answered after the batch query was not
 };
@@ -52,6 +53,7 @@ struct Neighbour {
   // A capabilities reply is still awaited this long for the version it carries; a
   // reply later than kPingLivenessSeconds counts as a failed ping all the same.
   static constexpr double kPingVersionSeconds = 5.0;
+  static constexpr double kBatchRetrySeconds = 30.0;
 
   adnl::AdnlNodeIdShort adnl_id;
   td::uint32 version_major = 0;
@@ -60,6 +62,7 @@ struct Neighbour {
   // Whether a capabilities reply has set the version above.
   bool version_known = false;
   NextBlocksBatch next_blocks_batch = NextBlocksBatch::assumed;
+  td::Timestamp retry_batch_at;
   double roundtrip = 0;
   double roundtrip_relax_at = 0;
   double roundtrip_weight = 0;
@@ -76,10 +79,11 @@ struct Neighbour {
   void update_roundtrip(double t);
 
   // Whether the next-blocks query to this neighbour asks for a batch: by its known
-  // version, or, while the version is unknown, unless it has refused a batch.
-  bool request_many() const;
+  // version, or by its batch replies and retry deadline while the version is unknown.
+  bool request_many(td::Timestamp now = td::Timestamp::now_cached()) const;
   // How the neighbour replied to a next-blocks query, batch or single.
-  void note_next_blocks_reply(bool requested_many, NextBlocksReply reply);
+  void note_next_blocks_reply(bool requested_many, NextBlocksReply reply,
+                              td::Timestamp now = td::Timestamp::now_cached());
 
   std::pair<td::uint32, td::uint32> version() const {
     return {version_major, version_minor};
@@ -128,6 +132,7 @@ class FullNodeShardImpl : public FullNodeShard {
     opts_.config_ = config;
   }
 
+  void download_next_blocks(BlockHandle handle, td::Promise<BlockHandle> promise);
   td::actor::Task<> get_next_blocks_loop();
 
   template <class T>

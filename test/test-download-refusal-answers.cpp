@@ -692,12 +692,54 @@ void next_blocks_request_size() {
     require(!odd.request_many(), "a neighbour that answered the batch query with something else is asked again");
   }
   {
-    // A batch query answered: nothing changes.
     Neighbour good{k_server};
     good.note_next_blocks_reply(true, NextBlocksReply::answered);
     require(good.request_many(), "an answered batch query stopped the batch");
+    const auto lost = td::Timestamp::at(1000.0);
+    const auto retry = td::Timestamp::in(Neighbour::kBatchRetrySeconds, lost);
+    good.note_next_blocks_reply(true, NextBlocksReply::none, lost);
+    require(!good.request_many(lost), "a lost batch did not temporarily fall back to single blocks");
+    for (int i = 0; i < 100; ++i) {
+      good.note_next_blocks_reply(false, NextBlocksReply::answered, td::Timestamp::in(1.0, lost));
+    }
+    require(!good.request_many(td::Timestamp::in(-0.001, retry)), "retried a batch before the backoff expired");
+    require(good.request_many(retry), "single-block replies suppressed a previously successful batch indefinitely");
+    good.note_next_blocks_reply(true, NextBlocksReply::answered, retry);
+    require(good.request_many(retry), "a successful retry did not resume batching");
   }
   std::printf("  ok: next-blocks request size\n");
+}
+
+// Exercise the shard's choice of query against a master that only answers singles.
+void next_blocks_from_external_master(Harness &h) {
+  auto server = std::make_shared<Server>();
+  auto prev = block_with_data(masterchainId, 60, block_bytes(0x60));
+  auto data = block_bytes(0x61);
+  auto next = block_with_data(masterchainId, 61, data);
+  server->answer(tos_api::tosNode_downloadNextBlockFull::ID,
+                 create_serialize_tl_object<tos_api::tosNode_dataFull>(
+                     create_tl_block_id(next), td::BufferSlice("proof"), std::move(data), false));
+  auto client = h.transport(server, Path::ext_client).second;
+  auto overlays = h.transport(server, Path::overlay).first;
+  auto downloaded = std::make_shared<Outcome<BlockHandle>>();
+  td::actor::ActorOwn<FullNodeShard> shard;
+  h.run([&] {
+    shard = FullNodeShard::create(ShardIdFull{masterchainId, shardIdAll}, PublicKeyHash::zero(), k_local, fill(0),
+                                  FullNodeOptions{}, {}, {}, {}, {}, {}, {}, overlays, h.manager(), client, {}, true,
+                                  false);
+    auto impl = td::actor::actor_dynamic_cast<FullNodeShardImpl>(shard.get());
+    td::actor::send_closure(impl, &FullNodeShardImpl::download_next_blocks, create_empty_block_handle(prev),
+                            downloaded->promise(downloaded));
+  });
+  h.wait_until([&] { return downloaded->done(); }, "external master download did not finish");
+  auto sent = server->sent();
+  require(
+      sent.size() == 1 && sent[0].path == Path::ext_client && sent[0].id == tos_api::tosNode_downloadNextBlockFull::ID,
+      "the shard did not send a single-block request to the external master");
+  require_ok(*downloaded->result, "external master download failed");
+  require(downloaded->result->ok()->id() == next, "external master download returned the wrong next block");
+  h.run([&] { shard.reset(); });
+  std::printf("  ok: next blocks from a single-block external master\n");
 }
 
 // A capabilities reply later than the ping's liveness bound still records the
@@ -1178,6 +1220,7 @@ int main() {
   next_blocks_request_size();
   late_capabilities_reply();
   Harness harness;
+  next_blocks_from_external_master(harness);
   next_blocks_from_old_peer(harness, false);
   next_blocks_from_old_peer(harness, true);
   for (auto path : {Path::overlay, Path::ext_client}) {

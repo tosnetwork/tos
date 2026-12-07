@@ -84,25 +84,32 @@ void Neighbour::got_capabilities(tos_api::tosNode_capabilities &q, double t) {
   }
 }
 
-bool Neighbour::request_many() const {
+bool Neighbour::request_many(td::Timestamp now) const {
   if (version_known) {
     return version() >= std::make_pair<td::uint32, td::uint32>(3, 2);
+  }
+  if (next_blocks_batch == NextBlocksBatch::confirmed) {
+    return !retry_batch_at || retry_batch_at.is_in_past(now);
   }
   return next_blocks_batch == NextBlocksBatch::assumed;
 }
 
-void Neighbour::note_next_blocks_reply(bool requested_many, NextBlocksReply reply) {
+void Neighbour::note_next_blocks_reply(bool requested_many, NextBlocksReply reply, td::Timestamp now) {
   if (requested_many) {
     switch (reply) {
       case NextBlocksReply::answered:
-        next_blocks_batch = NextBlocksBatch::assumed;
+        next_blocks_batch = NextBlocksBatch::confirmed;
+        retry_batch_at = {};
         return;
       case NextBlocksReply::malformed:
         // A reply that is not a batch: the neighbour does not serve the batch query.
         next_blocks_batch = NextBlocksBatch::refused;
         return;
       case NextBlocksReply::none:
-        if (next_blocks_batch == NextBlocksBatch::assumed) {
+        if (next_blocks_batch == NextBlocksBatch::confirmed) {
+          // Keep downloading single blocks while giving the batch path time to recover.
+          retry_batch_at = td::Timestamp::in(kBatchRetrySeconds, now);
+        } else if (next_blocks_batch == NextBlocksBatch::assumed) {
           next_blocks_batch = NextBlocksBatch::suspected;
         }
         return;
@@ -263,26 +270,31 @@ void FullNodeShardImpl::set_params(bool active, bool enable_plumtree_broadcast) 
   create_overlay();
 }
 
+void FullNodeShardImpl::download_next_blocks(BlockHandle handle, td::Promise<BlockHandle> promise) {
+  auto &b = choose_neighbour();
+  // An external master has no neighbour entry for capability discovery or fallback.
+  bool allow_many = client_.empty() && b.request_many();
+  auto reply = [SelfId = actor_id(this), id = b.adnl_id, allow_many](td::Result<NextBlocksReply> R) {
+    // Unset when no query was sent: the block was local or no peer was available.
+    if (R.is_ok()) {
+      td::actor::send_closure(SelfId, &FullNodeShardImpl::got_next_blocks_reply, id, allow_many, R.move_as_ok());
+    }
+  };
+  td::actor::create_actor<DownloadNextBlocks>(
+      PSTRING() << "downloadnextblocks" << handle->id().id, adnl_id_, overlay_id_, handle, b.adnl_id,
+      download_next_priority(), allow_many, validator_manager_, rldp2_, overlays_, client_,
+      create_neighbour_promise<BlockHandle>(b, std::move(promise)), td::Promise<NextBlocksReply>(std::move(reply)))
+      .release();
+}
+
 td::actor::Task<> FullNodeShardImpl::get_next_blocks_loop() {
   CHECK(shard_.is_masterchain());
   CHECK(handle_);
   td::uint32 attempt = 0;
   while (true) {
     ++attempt;
-    auto &b = choose_neighbour();
-    bool allow_many = b.request_many();
-    auto reply = [SelfId = actor_id(this), id = b.adnl_id, allow_many](td::Result<NextBlocksReply> R) {
-      // Unset when no query was sent: the block was local or no peer was available.
-      if (R.is_ok()) {
-        td::actor::send_closure(SelfId, &FullNodeShardImpl::got_next_blocks_reply, id, allow_many, R.move_as_ok());
-      }
-    };
     auto [task, promise] = td::actor::StartedTask<BlockHandle>::make_bridge();
-    td::actor::create_actor<DownloadNextBlocks>(
-        PSTRING() << "downloadnextblocks" << handle_->id().id, adnl_id_, overlay_id_, handle_, b.adnl_id,
-        download_next_priority(), allow_many, validator_manager_, rldp2_, overlays_, client_,
-        create_neighbour_promise<BlockHandle>(b, std::move(promise)), td::Promise<NextBlocksReply>(std::move(reply)))
-        .release();
+    download_next_blocks(handle_, std::move(promise));
     auto R = co_await std::move(task).wrap();
     if (R.is_error()) {
       auto S = R.move_as_error();
