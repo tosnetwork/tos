@@ -16,7 +16,7 @@
 //! watermark until the whole height is published in one transaction.
 
 use contracts::MasterchainCheckpoint;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{BlockFullId, ExplorerBlockRecord, ExplorerTransactionRecord, IndexerStore};
 
@@ -180,11 +180,7 @@ fn work_row(
 }
 
 /// A settled row (frontier or indexed) no longer blocks its children.
-fn release_children(
-    tx: &Transaction<'_>,
-    batch_seqno: u32,
-    id: &BlockFullId,
-) -> anyhow::Result<()> {
+fn release_children(tx: &Connection, batch_seqno: u32, id: &BlockFullId) -> anyhow::Result<()> {
     tx.execute(
         "UPDATE indexer_shard_work SET pending_parents = pending_parents - 1
          WHERE batch_mc_seqno = ?1 AND pending_parents > 0
@@ -216,14 +212,14 @@ fn read_frontier(conn: &Connection, workchain: i32) -> anyhow::Result<Vec<BlockF
 
 /// Removes every row written by an unpublished batch. Only one batch can be
 /// pending, so everything above the published watermark belongs to it.
-fn delete_hidden_rows(tx: &Transaction<'_>) -> anyhow::Result<()> {
+fn delete_hidden_rows(tx: &Connection) -> anyhow::Result<()> {
     let published = super::read_canonical_state(tx)?.map_or(0, |state| state.seqno);
     tx.execute(super::DELETE_TRANSACTIONS_OBSERVED_ABOVE, params![published])?;
     tx.execute(super::DELETE_BLOCKS_OBSERVED_ABOVE, params![published])?;
     Ok(())
 }
 
-fn clear_batch_metadata(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+fn clear_batch_metadata(tx: &Connection) -> rusqlite::Result<()> {
     tx.execute_batch(
         "DELETE FROM indexer_shard_edge;
          DELETE FROM indexer_shard_work;
@@ -241,7 +237,7 @@ impl IndexerStore {
     /// Opens the batch for the next unpublished masterchain height.
     pub fn begin_batch(&self, anchor: &MasterchainCheckpoint) -> anyhow::Result<()> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         anyhow::ensure!(read_batch(&tx)?.is_none(), "a masterchain batch is already pending");
         let published = super::read_canonical_state(&tx)?.map_or(0, |state| state.seqno);
         anyhow::ensure!(
@@ -271,7 +267,7 @@ impl IndexerStore {
     /// anchor it was built for is no longer the chain's block at that height.
     pub fn discard_pending_batch(&self) -> anyhow::Result<()> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         delete_hidden_rows(&tx)?;
         clear_batch_metadata(&tx)?;
         tx.commit()?;
@@ -281,7 +277,7 @@ impl IndexerStore {
     /// Records the shard heads the batch's masterchain block references.
     pub fn seed_batch_heads(&self, batch_seqno: u32, heads: &[BlockFullId]) -> anyhow::Result<()> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         let batch = require_batch(&tx, batch_seqno)?;
         anyhow::ensure!(
             batch.phase == BatchPhase::SeedShards,
@@ -367,7 +363,7 @@ impl IndexerStore {
     /// ancestry disagrees with published history, and is refused.
     pub fn resolve_at_frontier(&self, batch_seqno: u32, id: &BlockFullId) -> anyhow::Result<bool> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         require_batch(&tx, batch_seqno)?;
         let (stored, state, _) = work_row(&tx, batch_seqno, id.workchain, id.shard, id.seqno)?
             .ok_or_else(|| anyhow::anyhow!("shard block {id:?} is not part of the batch"))?;
@@ -439,7 +435,7 @@ impl IndexerStore {
             parents.len()
         );
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         require_batch(&tx, batch_seqno)?;
         let (stored, state, _) =
             work_row(&tx, batch_seqno, child.workchain, child.shard, child.seqno)?
@@ -544,7 +540,7 @@ impl IndexerStore {
         touches: &[AddressTouch],
     ) -> anyhow::Result<()> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         let batch = require_batch(&tx, batch_seqno)?;
         anyhow::ensure!(
             block.observed_mc_seqno == batch_seqno,
@@ -621,7 +617,7 @@ impl IndexerStore {
         anchor: &MasterchainCheckpoint,
     ) -> anyhow::Result<()> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         let batch = require_batch(&tx, anchor.seqno)?;
         anyhow::ensure!(batch.anchor == *anchor, "pending batch anchor changed before publish");
         anyhow::ensure!(batch.phase == BatchPhase::Traverse, "pending batch is not assembled");
@@ -940,7 +936,7 @@ pub(super) fn read_remote_mc_tip(conn: &Connection) -> anyhow::Result<Option<u32
 /// row: the frontier check keeps traversal above published history, and this
 /// refuses outright if that ever fails.
 fn write_hidden_block(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     block: &ExplorerBlockRecord,
     transactions: &[ExplorerTransactionRecord],
 ) -> anyhow::Result<()> {

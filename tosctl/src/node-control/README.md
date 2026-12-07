@@ -1485,13 +1485,58 @@ The key is read when the service starts; restart the service after changing it. 
 
 #### `indexer_scan` (optional)
 
-How the indexer reads the chain. Masterchain heights are still applied strictly in order, one durable step at a time, with the same checks; these keys only decide how far ahead, how many at once and how fast the indexer may read what those steps need.
+The indexer applies masterchain heights in order. By default it reads them over chain RPC. A local block archive can supply history during catch-up.
 
-- `read_ahead_heights` — masterchain heights read ahead of the one being applied (default: `16`, at most `128`; `0` turns read-ahead off). For each height the indexer reads ahead its identity, its transaction pages, and the transaction pages and parents of the shard blocks it references. A step never waits for read-ahead: what is not ready yet, it reads itself. Two reads per height are always made live: the height's shard list (the node's answer does not name the masterchain block it came from) and the pre-publish identity re-check. Everything read ahead is dropped if a height is replaced before it is published.
+- `read_ahead_heights` — masterchain heights read ahead of the one being applied (default: `16`, at most `128`; `0` turns read-ahead off). For each height the indexer reads ahead its identity, its transaction pages, and the transaction pages and parents of the shard blocks it references. A step never waits for read-ahead: what is not ready yet, it reads itself. In the RPC scanner two reads per height are always made live: the height's shard list (the node's answer does not name the masterchain block it came from) and the pre-publish identity re-check. Everything read ahead is dropped if a height is replaced before it is published.
 - `read_concurrency` — read-ahead reads in flight at once (default: `8`, `1`–`64`).
 - `max_requests_per_second` — ceiling on all of the indexer's node requests, read-ahead included (default: `40`, `1`–`10000`). The default stays under a node's default per-source JSON-RPC budget of 600 requests per 10 s, with room for another local consumer. Raise it only together with that node's budget for the indexer's address (for example with the node option `--json-rpc-source-budget`); otherwise the node refuses the excess and the indexer repeats the interrupted pass. The ceiling counts the indexer's calls; a call that a multi-endpoint client retries on another endpoint is not counted again, so give the indexer one endpoint per node.
 
 When a pass makes progress and the index is still behind the chain, the next pass starts immediately rather than after `tick_interval`; any other pass, including one that failed or took longer than `tick_interval`, is followed by a full `tick_interval`. Shutdown stops a pass in progress at its next node read; the next start resumes from what was written. Unknown keys in this section are refused when the configuration is loaded. Read once at service start.
+
+#### Catching up from validator archives
+
+Set `indexer_scan.archive_db` to the absolute path of a readable block cache.
+Build it from validator packages before their retention expires. From the repository root, run
+
+```sh
+python3 tosctl/scripts/import-indexer-archive.py /srv/explorer/blocks.sqlite --watch /var/lib/tos/fullnode/archive/packages
+```
+
+The importer only reads the node's packages. It can also take an explicit list of closed
+`.pack` files in place of `--watch`. The cache retains imported bodies after the node
+prunes its packages and grows with the retained history. Keep a backup or rotate to a
+new cache after verifying a recoverable index snapshot at the cut. If the node and
+explorer are on separate hosts, use a consistent SQLite backup or transfer the closed
+database. The explorer opens the cache read-only. Keep the **index** database on the
+explorer's writable volume. WAL on that database allows API readers to continue during
+a staged write.
+
+For a backlog the scanner imports up to 32 consecutive masterchain heights in one
+transaction. It verifies both BOC hashes, follows masterchain parents backwards and
+derives the shard heads from each exact master block. It follows shard parents through
+the existing frontier checks and commits after checking the range end against the node.
+Dense ranges are retried at smaller sizes. A missing body or a single height beyond the local replay limits falls back to the RPC scanner. The replay and live paths
+share the canonical checkpoint. No database conversion or cursor adjustment is needed
+when enabling or disabling replay. Restart the service after changing its configuration.
+
+For recovery beyond the live node's historical lookups, create a checkpoint catalog
+**while you still have a trusted masterchain block ID**. Obtain its height, root hash
+and file hash independently from the canonical node or a verified backup. The command
+below walks the masterchain BOCs from that block down to the first block after
+`FLOOR`, the height of the snapshot to restore (zero for genesis). Run it once on the
+archive host with a new output path.
+
+```sh
+cargo run --release --locked --manifest-path tosctl/src/Cargo.toml -p service --bin indexer-archive-seal -- \
+    /srv/explorer/blocks.sqlite /srv/explorer/trusted-checkpoints.sqlite FLOOR HEIGHT ROOT_HEX FILE_HEX
+```
+
+Set `indexer_scan.archive_checkpoints` to this catalog only after verifying its source
+and protecting it from modification. It is a trust input and may authorize archived
+history when the node cannot answer. A conflicting live block aborts publication.
+Use a seal and snapshot from the connected chain and cover the gap through the oldest height the live node can still serve. Preserve historical account state and the proof verifier's checkpoint material alongside
+the index backup. Block bodies alone do not answer historical DNS getters or prove pool
+balances. The ledger retains unresolved pool observations until the verifier can serve them.
 
 ### Default Config Example
 

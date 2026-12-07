@@ -653,6 +653,24 @@ impl IndexerStore {
         Ok(Self { conn: Mutex::new(conn) })
     }
 
+    /// A separate writer keeps staged replay invisible to the query connection.
+    /// Dropping this connection rolls back the outer transaction, including
+    /// every per-block savepoint, on cancellation, errors or process exit.
+    pub(super) fn replay_writer(path: &Path) -> anyhow::Result<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    pub(super) fn database_path(&self) -> anyhow::Result<Option<std::path::PathBuf>> {
+        Ok(self.lock()?.path().filter(|path| !path.is_empty()).map(std::path::PathBuf::from))
+    }
+
+    pub(super) fn commit_replay(self) -> anyhow::Result<()> {
+        self.lock()?.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
     /// In-memory store, for tests.
     pub fn open_in_memory() -> anyhow::Result<Self> {
         let conn = Connection::open_in_memory()?;

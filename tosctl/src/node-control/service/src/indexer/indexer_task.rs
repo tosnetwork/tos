@@ -308,6 +308,8 @@ impl KnownCodeHashes {
 /// return rather than an error: the next tick continues from durable state.
 #[derive(Clone, Debug)]
 struct ScanLimits {
+    archive_db: Option<std::path::PathBuf>,
+    archive_checkpoints: Option<std::path::PathBuf>,
     /// Masterchain heights published per tick.
     max_batches: u32,
     /// Shard-ancestry work units per tick.
@@ -326,6 +328,7 @@ struct ScanLimits {
 /// Bounds of one drain of the address refresh queue.
 #[derive(Clone, Debug)]
 struct RefreshBudget {
+    replay_each_height: bool,
     /// Addresses selected from the queue.
     addresses: usize,
     /// Successive heights one selected address may be observed at.
@@ -337,6 +340,7 @@ struct RefreshBudget {
 impl RefreshBudget {
     fn production() -> Self {
         Self {
+            replay_each_height: false,
             addresses: MAX_ADDRESS_REFRESH_PER_DRAIN,
             per_address: ADDRESS_REFRESH_QUANTUM,
             work: MAX_ADDRESS_REFRESH_WORK_PER_DRAIN,
@@ -347,6 +351,8 @@ impl RefreshBudget {
 impl ScanLimits {
     fn production() -> Self {
         Self {
+            archive_db: None,
+            archive_checkpoints: None,
             max_batches: MAX_BLOCKS_PER_TICK,
             max_shard_work: MAX_SHARD_WORK_PER_TICK,
             refresh: RefreshBudget::production(),
@@ -359,6 +365,12 @@ impl ScanLimits {
 
     fn from_config(config: &IndexerScanConfig) -> Self {
         Self {
+            archive_db: config.archive_db.clone(),
+            archive_checkpoints: config.archive_checkpoints.clone(),
+            refresh: RefreshBudget {
+                replay_each_height: config.archive_db.is_some(),
+                ..RefreshBudget::production()
+            },
             read_ahead_heights: config.read_ahead_heights,
             read_concurrency: config.read_concurrency,
             ..Self::production()
@@ -444,6 +456,23 @@ fn prune_after_scan(
     Ok(())
 }
 
+fn prepare_ledger_replay(store: &IndexerStore) -> anyhow::Result<()> {
+    // Lifetime ledger totals without canonical provenance are rebuilt by a
+    // replay of the whole index from genesis; they stay unavailable until it
+    // completes.
+    if store.nominator_ledger_state()?.status == LedgerStatus::RebuildRequired {
+        if store.canonical_state()?.is_some() || store.pending_batch()?.is_some() {
+            tracing::warn!(
+                target: "indexer",
+                "nominator ledger lacks canonical provenance; replaying the index from genesis",
+            );
+            store.reset_canonical_index()?;
+        }
+        store.begin_nominator_ledger_rebuild()?;
+    }
+    Ok(())
+}
+
 async fn scan_new_blocks(
     chain_provider: &Arc<dyn ChainProvider>,
     pool_snapshots: &dyn PoolSnapshotSource,
@@ -457,6 +486,45 @@ async fn scan_new_blocks(
     let target = mc_info.last.seqno;
     store.set_remote_mc_tip(target)?;
 
+    if let Some(archive_db) = &limits.archive_db
+        && let Some(index_db) = store.database_path()?
+    {
+        prepare_ledger_replay(store)?;
+        let published = store.published_mc_seqno()?;
+        if let Some(end) = super::archive_replay::try_window(
+            chain_provider,
+            archive_db,
+            limits.archive_checkpoints.as_deref(),
+            index_db,
+            published,
+            &mc_info,
+            limits.max_batches,
+        )
+        .await?
+        {
+            for _ in published..end {
+                drain_address_refresh(
+                    chain_provider,
+                    pool_snapshots,
+                    store,
+                    known,
+                    probe_budget,
+                    &limits.refresh,
+                )
+                .await?;
+                // Match the RPC scanner's per-height allowance under load.
+                // A failed address must not hold up unrelated blocks.
+                if !store.address_refresh_queue(1)?.first().is_some_and(|row| row.attempts == 0) {
+                    break;
+                }
+            }
+            return Ok(ScanOutcome {
+                remote_tip: target,
+                published_mc_seqno: end,
+                published_now: end - published,
+            });
+        }
+    }
     // Published history is only trusted while the chain still reports the
     // exact published masterchain block; otherwise everything derived from
     // it is replayed.
@@ -471,19 +539,7 @@ async fn scan_new_blocks(
             store.reset_canonical_index()?;
         }
     }
-    // Lifetime ledger totals without canonical provenance are rebuilt by a
-    // replay of the whole index from genesis; they stay unavailable until it
-    // completes.
-    if store.nominator_ledger_state()?.status == LedgerStatus::RebuildRequired {
-        if store.canonical_state()?.is_some() || store.pending_batch()?.is_some() {
-            tracing::warn!(
-                target: "indexer",
-                "nominator ledger lacks canonical provenance; replaying the index from genesis",
-            );
-            store.reset_canonical_index()?;
-        }
-        store.begin_nominator_ledger_rebuild()?;
-    }
+    prepare_ledger_replay(store)?;
     // A batch left pending by an earlier tick or process is resumed only if
     // its anchor is still the chain's block at that height.
     if let Some(batch) = store.pending_batch()? {
@@ -596,7 +652,7 @@ pub(super) fn is_anchor(actual: &BlockFullId, anchor: &MasterchainCheckpoint) ->
         && actual.file_hash == anchor.file_hash
 }
 
-fn checkpoint_of(id: &BlockFullId) -> MasterchainCheckpoint {
+pub(super) fn checkpoint_of(id: &BlockFullId) -> MasterchainCheckpoint {
     MasterchainCheckpoint {
         seqno: id.seqno,
         root_hash: id.root_hash.clone(),
@@ -736,7 +792,14 @@ fn shard_children(shard: i64) -> Option<(i64, i64)> {
 /// Validates proof-derived parents before they become durable edges: one or
 /// two of them, full identities, same workchain, strictly lower seqno, and
 /// the shard shape of a continuation, split or merge.
-fn proof_parents(child: &BlockFullId, parents: &[BlockIdExt]) -> anyhow::Result<Vec<BlockFullId>> {
+fn proof_parents(child: &BlockFullId, raw: &[BlockIdExt]) -> anyhow::Result<Vec<BlockFullId>> {
+    anyhow::ensure!(raw.len() <= 2, "a shard block has at most two parents");
+    let parents = raw.iter().map(full_id).collect::<anyhow::Result<Vec<_>>>()?;
+    validate_parents(child, &parents)?;
+    Ok(parents)
+}
+
+pub(super) fn validate_parents(child: &BlockFullId, parents: &[BlockFullId]) -> anyhow::Result<()> {
     anyhow::ensure!(
         !parents.is_empty() && parents.len() <= 2,
         "shard block {}:{}:{} has {} parents",
@@ -746,8 +809,7 @@ fn proof_parents(child: &BlockFullId, parents: &[BlockIdExt]) -> anyhow::Result<
         parents.len()
     );
     anyhow::ensure!(child.workchain != -1, "masterchain blocks are not shard ancestry");
-    let parents = parents.iter().map(full_id).collect::<anyhow::Result<Vec<_>>>()?;
-    for parent in &parents {
+    for parent in parents {
         anyhow::ensure!(
             parent.workchain == child.workchain && parent.shard != 0 && parent.seqno < child.seqno,
             "shard block {}:{}:{} names an invalid parent {}:{}:{}",
@@ -759,7 +821,7 @@ fn proof_parents(child: &BlockFullId, parents: &[BlockIdExt]) -> anyhow::Result<
             parent.seqno
         );
     }
-    let shape_ok = match parents.as_slice() {
+    let shape_ok = match parents {
         [only] => only.shard == child.shard || shard_parent(child.shard) == Some(only.shard),
         [left, right] => shard_children(child.shard).is_some_and(|(low, high)| {
             (left.shard == low && right.shard == high) || (left.shard == high && right.shard == low)
@@ -773,7 +835,7 @@ fn proof_parents(child: &BlockFullId, parents: &[BlockIdExt]) -> anyhow::Result<
         child.shard,
         child.seqno
     );
-    Ok(parents)
+    Ok(())
 }
 
 /// One exact block's explorer rows and per-address touch counts.
@@ -999,6 +1061,7 @@ async fn drain_address_refresh(
                 known,
                 probe_budget,
                 refresh,
+                budget.replay_each_height,
             )
             .await?
                 == HeightOutcome::Observed
@@ -1031,17 +1094,22 @@ async fn refresh_one_height(
     known: &KnownCodeHashes,
     probe_budget: &ProbeBudget,
     refresh: AddressRefresh,
+    replay_each_height: bool,
 ) -> anyhow::Result<HeightOutcome> {
     let kind_before = store.kind_of(&refresh.address)?;
-    let ledger_relevant = match kind_before.as_deref() {
+    let needs_each_height = match kind_before.as_deref() {
         None | Some("unclassified") => true,
         Some(kind) => kind == NOMINATOR_POOL_KIND,
     };
     // Other contract kinds keep no per-height history: visit them once, at
     // their highest queued height (some read state at that height), and drop
     // the heights below it.
-    if !ledger_relevant {
-        let latest = store.latest_address_refresh(&refresh.address)?.unwrap_or(refresh);
+    if !needs_each_height {
+        let latest = if replay_each_height {
+            refresh
+        } else {
+            store.latest_address_refresh(&refresh.address)?.unwrap_or(refresh)
+        };
         if let Err(e) =
             visit_address(chain_provider, pool_snapshots, store, known, &latest, probe_budget).await
         {
@@ -1053,7 +1121,7 @@ async fn refresh_one_height(
             );
         }
         store.complete_address_refresh_through(&latest.address, latest.checkpoint.seqno)?;
-        return Ok(HeightOutcome::Stop);
+        return Ok(if replay_each_height { HeightOutcome::Observed } else { HeightOutcome::Stop });
     }
     // A pool is folded in strictly in height order: an unreadable height
     // keeps it (and the ledger) waiting rather than being skipped.
@@ -2131,6 +2199,9 @@ mod tests {
     //! compiles cleanly and fails only by silently dropping rows out of a
     //! list response at runtime (`filter_map` swallows the decode error).
     use super::*;
+    mod archive_tests {
+        include!("archive_tests.rs");
+    }
     use crate::http::agent_query_api::{
         AgentAccountDto, DisputeDto, RegistryDto, ServiceActorDto, TaskDto,
     };
@@ -2297,6 +2368,12 @@ mod tests {
                 contracts::chain_provider::BlockTransactionsPage,
             >,
         >,
+        archive_pages: std::sync::Mutex<
+            std::collections::HashMap<
+                (i32, i64, u32),
+                contracts::chain_provider::BlockTransactionsExtPage,
+            >,
+        >,
         extended_page:
             std::sync::Mutex<Option<contracts::chain_provider::BlockTransactionsExtPage>>,
         /// Total `get_block_transactions_page` calls made so far.
@@ -2341,6 +2418,7 @@ mod tests {
                 hang_masterchain_info: std::sync::Mutex::new(false),
                 endless_pages: std::sync::Mutex::new(std::collections::HashSet::new()),
                 by_seqno: std::sync::Mutex::new(std::collections::HashMap::new()),
+                archive_pages: Default::default(),
                 extended_page: std::sync::Mutex::new(None),
                 call_count: std::sync::Mutex::new(0),
                 masterchain_info: std::sync::Mutex::new(None),
@@ -2626,13 +2704,16 @@ mod tests {
         }
         async fn get_block_transactions_ext_page(
             &self,
-            _workchain: i32,
-            _shard: i64,
-            _seqno: u32,
+            workchain: i32,
+            shard: i64,
+            seqno: u32,
             _after_lt: Option<u64>,
             _after_account: Option<&str>,
             _count: u32,
         ) -> anyhow::Result<contracts::chain_provider::BlockTransactionsExtPage> {
+            if let Some(page) = self.archive_pages.lock().unwrap().get(&(workchain, shard, seqno)) {
+                return Ok(page.clone());
+            }
             self.extended_page
                 .lock()
                 .unwrap()
@@ -4299,7 +4380,7 @@ mod refresh_drain_tests {
     }
 
     fn budget(addresses: usize, per_address: usize, work: usize) -> RefreshBudget {
-        RefreshBudget { addresses, per_address, work }
+        RefreshBudget { replay_each_height: false, addresses, per_address, work }
     }
 
     fn queue(store: &IndexerStore, address: &str, heights: impl IntoIterator<Item = u32>) {

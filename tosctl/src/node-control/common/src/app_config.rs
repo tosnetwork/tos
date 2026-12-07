@@ -846,13 +846,19 @@ pub const MAX_INDEXER_MAX_REQUESTS_PER_SECOND: u32 = 10_000;
 /// How the explorer indexer reads the chain.
 ///
 /// Blocks are still applied strictly in order, one durable step at a time;
-/// these settings only decide how far ahead, how many at once, and how fast
-/// the indexer may fetch what those steps will need. Raise
+/// the RPC limits below control read-ahead and pacing. Archive replay uses
+/// bounded atomic ranges with the same store transitions. Raise
 /// `max_requests_per_second` only together with the node's per-source
 /// budget for this indexer's address.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct IndexerScanConfig {
+    /// Optional read-only block archive produced by import-indexer-archive.py.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_db: Option<PathBuf>,
+    /// Operator-sealed canonical checkpoints for recovery beyond node retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_checkpoints: Option<PathBuf>,
     /// Masterchain heights fetched ahead of the one being applied. 0 turns
     /// read-ahead off, so every read happens when its step needs it.
     #[serde(default = "default_indexer_read_ahead_heights")]
@@ -880,6 +886,8 @@ pub fn default_indexer_max_requests_per_second() -> u32 {
 impl Default for IndexerScanConfig {
     fn default() -> Self {
         Self {
+            archive_db: None,
+            archive_checkpoints: None,
             read_ahead_heights: DEFAULT_INDEXER_READ_AHEAD_HEIGHTS,
             read_concurrency: DEFAULT_INDEXER_READ_CONCURRENCY,
             max_requests_per_second: DEFAULT_INDEXER_MAX_REQUESTS_PER_SECOND,
@@ -889,6 +897,10 @@ impl Default for IndexerScanConfig {
 
 impl IndexerScanConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.archive_checkpoints.is_none() || self.archive_db.is_some(),
+            "indexer_scan.archive_checkpoints requires archive_db"
+        );
         anyhow::ensure!(
             self.read_ahead_heights <= MAX_INDEXER_READ_AHEAD_HEIGHTS,
             "indexer_scan.read_ahead_heights must be at most {MAX_INDEXER_READ_AHEAD_HEIGHTS}, got {}",
@@ -1389,9 +1401,13 @@ mod tests {
         assert_eq!(defaults.max_requests_per_second, DEFAULT_INDEXER_MAX_REQUESTS_PER_SECOND);
         assert!(defaults.validate().is_ok());
 
-        let config = |read_ahead_heights, read_concurrency, max_requests_per_second| {
-            IndexerScanConfig { read_ahead_heights, read_concurrency, max_requests_per_second }
-        };
+        let config =
+            |read_ahead_heights, read_concurrency, max_requests_per_second| IndexerScanConfig {
+                read_ahead_heights,
+                read_concurrency,
+                max_requests_per_second,
+                ..Default::default()
+            };
         assert!(config(0, 1, 1).validate().is_ok(), "read-ahead may be off");
         assert!(config(MAX_INDEXER_READ_AHEAD_HEIGHTS, 64, 10_000).validate().is_ok());
         assert!(config(MAX_INDEXER_READ_AHEAD_HEIGHTS + 1, 8, 40).validate().is_err());
