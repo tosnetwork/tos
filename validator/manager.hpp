@@ -499,6 +499,10 @@ class ValidatorManagerImpl : public ValidatorManager {
                              td::Promise<td::Unit> promise);
   void finish_prestart_sync();
   startup_catchup::LegacyArchiveLoop legacy_archive_loop_;
+  // After a stalled archive import, next-block sync starts immediately. The
+  // initial-sync timer alone cannot open LiteServer queries on the stale tip.
+  bool liteserver_waiting_after_archive_stall_ = false;
+  void update_liteserver_readiness_after_archive_stall();
   void completed_prestart_sync();
 
   // Startup archive catch-up of a stale validator (startup-catchup.h). The decision

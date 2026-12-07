@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "adnl/adnl.h"
+#include "auto/tl/lite_api.h"
 #include "block/validator-session-id.h"
 #include "common/checksum.h"
 #include "keyring/keyring.h"
@@ -39,6 +40,7 @@
 #include "td/utils/filesystem.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
+#include "tl-utils/lite-utils.hpp"
 #include "validator/consensus/db-path.h"
 #include "validator/fabric.h"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
@@ -662,6 +664,9 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
     }
     promise.set_value(std::move(built));
   }
+  void allow_unsynced_liteserver(bool allow) {
+    opts_.write().set_unsynced_liteserver(allow);
+  }
   void sync_done(td::Promise<td::Unit> promise) {
     sync_complete({});
     promise.set_value(td::Unit());
@@ -964,6 +969,18 @@ class Fixture {
   bool build_directly() {
     return ask<bool>([&](td::Promise<bool> p) {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::build_directly, std::move(p));
+    });
+  }
+  void allow_unsynced_liteserver(bool allow) {
+    scheduler_.step(
+        [&] { td::actor::send_closure(manager_, &StartupCatchupManagerProbe::allow_unsynced_liteserver, allow); });
+  }
+  td::BufferSlice masterchain_info() {
+    return ask<td::BufferSlice>([&](td::Promise<td::BufferSlice> p) {
+      auto query = create_serialize_tl_object<lite_api::liteServer_query>(
+          create_serialize_tl_object<lite_api::liteServer_getMasterchainInfo>());
+      td::actor::send_closure(manager_, &ValidatorManagerInterface::run_ext_query, adnl::AdnlNodeIdShort{},
+                              std::move(query), std::move(p));
     });
   }
   void sync_done() {
@@ -2200,6 +2217,38 @@ TEST(StartupCatchupManager, LegacyArchiveLoopStopsWithoutProgress) {
   f.run_for(600.0);
   ASSERT_EQ(expected, f.journal->count("archive import"));
   ASSERT_EQ(1u, f.journal->count("shard client start"));
+}
+
+// The full node's initial-sync timer can fire during an outage. Normal LiteServer
+// queries stay gated after archive fallback and open when the node catches up.
+TEST(StartupCatchupManager, LiteServerWaitsForFreshStateAfterArchiveStall) {
+  Fixture f;
+  auto snapshot = f.snapshot(f.current, 1);
+  f.set_tip(snapshot, 1000, kStale);
+  ASSERT_TRUE(!f.decide());  // keyless full node
+  f.begin_prestart();
+  ASSERT_TRUE(f.wait_event("shard client start", 300.0));
+  f.run_for(60.0);
+  f.sync_done();
+  auto rejected = fetch_tl_object<lite_api::liteServer_error>(f.masterchain_info(), true);
+  ASSERT_TRUE(rejected.is_ok());
+  ASSERT_EQ(ErrorCode::notready, rejected.ok()->code_);
+
+  f.allow_unsynced_liteserver(true);
+  auto opted_in = fetch_tl_object<lite_api::liteServer_masterchainInfo>(f.masterchain_info(), true);
+  ASSERT_TRUE(opted_in.is_ok());
+  ASSERT_EQ(1000, opted_in.ok()->last_->seqno_);
+  f.allow_unsynced_liteserver(false);
+
+  f.advance(snapshot, 1001, kStale);
+  rejected = fetch_tl_object<lite_api::liteServer_error>(f.masterchain_info(), true);
+  ASSERT_TRUE(rejected.is_ok());
+  ASSERT_EQ(ErrorCode::notready, rejected.ok()->code_);
+
+  f.advance(snapshot, 1002, kFresh);
+  auto ready = fetch_tl_object<lite_api::liteServer_masterchainInfo>(f.masterchain_info(), true);
+  ASSERT_TRUE(ready.is_ok());
+  ASSERT_EQ(1002, ready.ok()->last_->seqno_);
 }
 
 // A node far behind whose archive import works imports archives as before, past the

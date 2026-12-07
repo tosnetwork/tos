@@ -427,12 +427,13 @@ class Harness {
     });
   }
 
-  void start_legacy(std::function<void(td::Result<std::pair<BlockSeqno, BlockSeqno>>)> done) {
+  void start_legacy(std::function<void(td::Result<std::pair<BlockSeqno, BlockSeqno>>)> done,
+                    BlockSeqno mc_start = kLocal) {
     scheduler_.run_in_context([&] {
       auto opts = ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{});
       importer_ = td::actor::create_actor<TestImporter>(
           "legacy-import", world, world->tmp,
-          td::Ref<MasterchainState>{td::make_ref<FakeMcState>(kLocal, world->layout)}, kLocal, opts,
+          td::Ref<MasterchainState>{td::make_ref<FakeMcState>(mc_start, world->layout)}, kLocal, opts,
           td::actor::ActorId<ValidatorManager>{}, std::vector<std::string>{},
           td::Promise<std::pair<BlockSeqno, BlockSeqno>>(std::move(done)));
     });
@@ -550,9 +551,59 @@ TEST(StartupCatchupImporter, LegacyModeUnchanged) {
   ASSERT_EQ(kTop, result->second);
 }
 
-// T8. A shard archive download that never succeeds (the legacy importer retries it
-// forever) ends at the attempt deadline: the attempt settles within Da + 5 s with
-// every child reported, and the next attempt never overlaps it.
+// A missing shard archive returns control to the legacy loop after its sibling
+// settles. Report the applied masterchain frontier, or the actual download error
+// when replaying an already applied masterchain slice.
+TEST(StartupCatchupImporter, LegacyShardDownloadFailureSettles) {
+  for (BlockSeqno mc_start : {kLocal, kTop}) {
+    std::optional<td::Result<std::pair<BlockSeqno, BlockSeqno>>> result;
+    Harness t(two_shards(1));
+    t.world->on_archive = [w = t.world.get()](ShardIdFull prefix, td::Promise<std::string> p) {
+      WorldLock lock(w->mu);
+      if (prefix.is_masterchain()) {
+        p.set_value(w->make_package(prefix));
+      } else {
+        w->held_archives.push_back(std::move(p));
+      }
+    };
+    t.start_legacy(
+        [&](td::Result<std::pair<BlockSeqno, BlockSeqno>> r) {
+          WorldLock lock(t.world->mu);
+          ASSERT_EQ(0, t.world->inflight);
+          result.emplace(std::move(r));
+        },
+        mc_start);
+    ASSERT_TRUE(t.wait([&] { return t.count(t.world->held_archives) == 2; }, 5.0));
+    t.release(t.world->held_archives, 0,
+              td::Result<std::string>(td::Status::Error(ErrorCode::notready, "missing shard archive")));
+    t.run_for(0.1);
+    std::string late;
+    {
+      WorldLock lock(t.world->mu);
+      ASSERT_TRUE(!result.has_value());
+      late = t.world->make_package(ShardIdFull{basechainId, kRight});
+    }
+    t.release(t.world->held_archives, 1, td::Result<std::string>(std::move(late)));
+    ASSERT_TRUE(t.wait(
+        [&] {
+          WorldLock lock(t.world->mu);
+          return result.has_value();
+        },
+        5.0));
+    if (mc_start == kLocal) {
+      ASSERT_TRUE(result->is_ok());
+      ASSERT_EQ(kTop, result->ok().first);
+      ASSERT_EQ(kLocal, result->ok().second);
+    } else {
+      ASSERT_TRUE(result->is_error());
+      ASSERT_EQ(ErrorCode::notready, result->error().code());
+    }
+    ASSERT_TRUE(t.tmp_empty());
+  }
+}
+
+// T8. A missing shard archive is retried until the bounded attempt deadline. The
+// attempt settles within Da + 5 s, with all children settled before the next attempt.
 TEST(StartupCatchupImporter, T8_EndlessShardRetryEndsAtDeadline) {
   Harness t;
   t.world->on_archive = [w = t.world](ShardIdFull prefix, td::Promise<std::string> p) {

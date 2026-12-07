@@ -36,9 +36,9 @@ namespace validator {
 // needs) and applies its blocks.
 //
 // Two modes share the code:
-// - unbounded (the legacy archive loop and operator import files): the original
-//   behaviour, with 3600-second downloads, retries without end and a fail-fast
-//   join; it reports (masterchain top, shard-client seqno) or an error;
+// - legacy: each required shard archive is requested once per slice, with a
+//   3600-second download timeout. After downloads settle, the manager receives
+//   the applied frontiers or a download error and decides whether to retry;
 // - bounded (the startup catch-up mode): every network and compute child is
 //   bounded by the attempt deadline, the first error or the deadline makes the
 //   importer drain (no new work, no retries, late downloads unlinked), and the
@@ -82,6 +82,7 @@ class ArchiveImporter : public td::actor::Actor {
   void got_shard_archive(ShardIdFull shard_prefix, td::Result<std::string> R);
   void retry_shard_archive(ShardIdFull shard_prefix);
   void downloaded_shard_archive(std::string path);
+  void finished_shard_archive_download();
 
   void check_next_shard_client_seqno(BlockSeqno seqno);
   void got_masterchain_state_result(td::Result<td::Ref<ShardState>> R);
@@ -182,6 +183,7 @@ class ArchiveImporter : public td::actor::Actor {
 
   td::Ref<MasterchainState> start_state_;
   size_t pending_shard_archives_ = 0;
+  td::Status legacy_shard_download_error_;
 
   bool imported_any_ = false;
   bool have_shard_blocks_ = false;

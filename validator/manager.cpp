@@ -1379,7 +1379,7 @@ void ValidatorManagerImpl::run_ext_query(adnl::AdnlNodeIdShort source, td::Buffe
       reply.set_value(result.move_as_ok());
     }
   });
-  if (!started_ && !opts_->get_unsynced_liteserver()) {
+  if ((!started_ || liteserver_waiting_after_archive_stall_) && !opts_->get_unsynced_liteserver()) {
     promise.set_error(td::Status::Error(ErrorCode::notready, "node not synced"));
     return;
   }
@@ -3425,6 +3425,12 @@ bool ValidatorManagerImpl::out_of_sync() {
   return startup_catchup::out_of_sync_value(reason, startup_catchup_.active());
 }
 
+void ValidatorManagerImpl::update_liteserver_readiness_after_archive_stall() {
+  if (liteserver_waiting_after_archive_stall_ && classify_startup_sync() == startup_catchup::SyncReason::Fresh) {
+    liteserver_waiting_after_archive_stall_ = false;
+  }
+}
+
 void ValidatorManagerImpl::prestart_sync() {
   download_next_archive();
 }
@@ -3443,6 +3449,7 @@ void ValidatorManagerImpl::download_next_archive() {
                  << static_cast<td::int64>(legacy_archive_loop_.stalled_for(td::Time::now()))
                  << "s made no progress; masterchain " << last_masterchain_block_id_.to_str() << ", shard client "
                  << shard_client_seqno << ". Continuing on the next-block path";
+    liteserver_waiting_after_archive_stall_ = true;
     finish_prestart_sync();
     return;
   }
@@ -3565,6 +3572,7 @@ void ValidatorManagerImpl::new_masterchain_block() {
     }
   }
 
+  update_liteserver_readiness_after_archive_stall();
   update_shard_overlays();
   update_shards();
   update_shard_blocks();
@@ -4995,6 +5003,7 @@ void ValidatorManagerImpl::advance_gc(BlockHandle handle, td::Ref<MasterchainSta
 void ValidatorManagerImpl::update_shard_client_block_handle(BlockHandle handle, td::Ref<MasterchainState> state,
                                                             td::Promise<td::Unit> promise) {
   shard_client_handle_ = std::move(handle);
+  update_liteserver_readiness_after_archive_stall();
   auto seqno = shard_client_handle_->id().seqno();
   if (state.not_null()) {
     shard_client_state_ = state;
