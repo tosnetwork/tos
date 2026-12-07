@@ -2466,6 +2466,8 @@ add_dependencies(all-tests test-quic-sender)
 # and a widely separated port range so parallel ctest cannot make one process
 # delete another's fixtures or bind its sockets. The ranges also leave room for
 # QuicSender::NODE_PORT_OFFSET and every next_port() allocation in each case.
+# The binary also locks each block of ports it hands out (see TestPortAllocator),
+# so ranges that do meet are skipped by the later process instead of shared.
 add_test(NAME quic-inbound-stream-timeout COMMAND test-quic-sender
   -p 21000 -d tmp-dir-test-quic-inbound -f QuicInboundStreamTimeout)
 add_test(NAME quic-outbound-query-deadline COMMAND test-quic-sender

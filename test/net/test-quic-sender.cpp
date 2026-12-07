@@ -21,6 +21,8 @@
 #include <barrier>
 #include <cerrno>
 #include <chrono>
+#include <fcntl.h>
+#include <filesystem>
 #include <future>
 #include <iostream>
 #include <map>
@@ -29,10 +31,13 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -227,8 +232,141 @@ struct QuicSenderTest : QuicSender {
 
 namespace {
 
+// Hands out test ports so that concurrent test processes (parallel ctest jobs,
+// or several copies started by hand with different -p bases) never share one.
+//
+// Probing a port by binding it is not enough: every node socket sets
+// SO_REUSEADDR, and Linux then lets a second process bind the same UDP port
+// without an error and delivers unicast datagrams to the socket bound last.
+// One process's node would silently take another's traffic, and a responder
+// that is re-created on its old port would take it back from whoever bound it
+// in the meantime.
+//
+// Ports are therefore handed out from aligned blocks of kBlockSize ports, and
+// a process claims each block for its whole lifetime with an exclusive flock()
+// on a per-block file in a directory every test process shares. A block is
+// held by one process at a time, and the kernel drops the lock when the
+// process exits, however it exits; the small lock files stay and are reused. A
+// sender node also binds its QUIC port QuicSender::NODE_PORT_OFFSET above its
+// ADNL port, so a block is only handed out together with the block that offset
+// above it, and neither may already be held, by another process or by this
+// one. A busy block is skipped.
+//
+// The lock lives outside the port namespace, so it cannot keep any other
+// program from binding a port. Each claimed block holds two file descriptors
+// for the life of the process; a full run hands out about 150 ports, so it
+// claims two blocks.
+class TestPortAllocator {
+ public:
+  void set_base(int port) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    LOG_CHECK(held_blocks_.empty()) << "the base port must be set before any port is handed out";
+    next_ = port;
+    block_end_ = port;
+  }
+
+  int next() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    while (next_ >= block_end_) {
+      claim_block_at_or_after_next();
+    }
+    return next_++;
+  }
+
+ private:
+  static constexpr int kBlockSize = 100;
+  static constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
+  static_assert(kQuicPortOffset % kBlockSize == 0, "the QUIC block must be a whole block");
+  static constexpr int kQuicBlockOffset = kQuicPortOffset / kBlockSize;
+  static constexpr int kMaxPort = 65535;
+
+  // Claims the block holding next_, or the first free block after it, and
+  // moves next_ and block_end_ into the claimed block.
+  void claim_block_at_or_after_next() {
+    int block = next_ / kBlockSize;
+    LOG_CHECK(next_ >= kBlockSize && (block + kQuicBlockOffset + 1) * kBlockSize - 1 <= kMaxPort)
+        << "no test port block left at port " << next_ << " (a node also needs its QUIC port " << kQuicPortOffset
+        << " above)";
+    auto block_end = (block + 1) * kBlockSize;
+    if (held_blocks_.count(block) != 0 || held_blocks_.count(block + kQuicBlockOffset) != 0) {
+      next_ = block_end;
+      return;
+    }
+    auto adnl_lock = lock_block(block);
+    if (!adnl_lock) {
+      next_ = block_end;
+      return;
+    }
+    auto quic_lock = lock_block(block + kQuicBlockOffset);
+    if (!quic_lock) {
+      next_ = block_end;
+      return;
+    }
+    held_blocks_.insert(block);
+    held_blocks_.insert(block + kQuicBlockOffset);
+    locks_.push_back(std::move(*adnl_lock));
+    locks_.push_back(std::move(*quic_lock));
+    block_end_ = block_end;
+  }
+
+  // Owns the descriptor that holds a block's lock.
+  class BlockLock {
+   public:
+    explicit BlockLock(int fd) : fd_(fd) {
+    }
+    BlockLock(BlockLock&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {
+    }
+    BlockLock& operator=(BlockLock&&) = delete;
+    BlockLock(const BlockLock&) = delete;
+    BlockLock& operator=(const BlockLock&) = delete;
+    ~BlockLock() {
+      if (fd_ >= 0) {
+        ::close(fd_);
+      }
+    }
+
+   private:
+    int fd_;
+  };
+
+  static const std::string& lock_dir() {
+    static const std::string dir = [] {
+      auto path = (std::filesystem::temp_directory_path() / "tos-test-quic-sender-ports").string();
+      std::error_code error;
+      std::filesystem::create_directories(path, error);
+      LOG_CHECK(!error) << "test port lock directory " << path << ": " << error.message();
+      return path;
+    }();
+    return dir;
+  }
+
+  // Returns the lock for `block`, or nothing when another process holds that
+  // block. Any other failure ends the test with its cause.
+  static std::optional<BlockLock> lock_block(int block) {
+    auto first_port = block * kBlockSize;
+    auto path = PSTRING() << lock_dir() << "/" << first_port << ".lock";
+    int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    LOG_CHECK(fd >= 0) << "test port block lock " << path << ": " << OS_ERROR("open");
+    BlockLock lock(fd);
+    if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+      return lock;
+    }
+    auto error = OS_ERROR("flock");
+    LOG_CHECK(error.code() == EWOULDBLOCK) << "test port block lock " << path << ": " << error;
+    LOG(WARNING) << "test ports " << first_port << ".." << first_port + kBlockSize - 1
+                 << " are held by another process, skipping them";
+    return std::nullopt;
+  }
+
+  std::mutex mutex_;
+  int next_{21000};
+  int block_end_{21000};
+  std::set<int> held_blocks_;
+  std::vector<BlockLock> locks_;
+};
+
 struct Config {
-  std::atomic<int> port_counter{21000};
+  TestPortAllocator ports;
   std::string db_root{"tmp-dir-test-quic-sender"};
   int threads{4};
   double timeout{60.0};
@@ -240,7 +378,7 @@ struct Config {
 Config g_config;
 
 int next_port() {
-  return g_config.port_counter.fetch_add(1);
+  return g_config.ports.next();
 }
 
 tos::PrivateKey make_key(int seed) {
@@ -4390,6 +4528,33 @@ TEST(QuicSourceShare, DefaultSharesAreOneEighth) {
   ASSERT_EQ(0u, memory.tracked_sources());
 }
 
+// Two allocators stand for two test processes started with the same base port:
+// the per-block flock() conflicts between separate opens of the lock file, in
+// one process as across processes. The second allocator must not hand out a
+// port the first one holds, nor one whose ADNL or QUIC port meets either port
+// of the first one's nodes.
+TEST(QuicTestPorts, ConcurrentAllocatorsNeverShareAPort) {
+  constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
+  constexpr int kBase = 61000;
+  constexpr int kPortsEach = 150;  // more than one block, so a second claim is covered too
+  TestPortAllocator first;
+  TestPortAllocator second;
+  first.set_base(kBase);
+  second.set_base(kBase);
+
+  std::set<int> first_bound;
+  for (int i = 0; i < kPortsEach; i++) {
+    auto port = first.next();
+    first_bound.insert(port);
+    first_bound.insert(port + kQuicPortOffset);
+  }
+  for (int i = 0; i < kPortsEach; i++) {
+    auto port = second.next();
+    LOG_CHECK(first_bound.count(port) == 0 && first_bound.count(port + kQuicPortOffset) == 0)
+        << "second allocator handed out port " << port << ", which meets a port the first one handed out";
+  }
+}
+
 int main(int argc, char* argv[]) {
   SET_VERBOSITY_LEVEL(verbosity_INFO);
   td::set_default_failure_signal_handler().ensure();
@@ -4397,7 +4562,7 @@ int main(int argc, char* argv[]) {
   td::OptionParser p;
   p.add_checked_option('p', "port", "base port (default 21000)", [](td::Slice arg) {
     TRY_RESULT(v, td::to_integer_safe<int>(arg));
-    g_config.port_counter = v;
+    g_config.ports.set_base(v);
     return td::Status::OK();
   });
   p.add_option('d', "db-root", "per-process database root (default tmp-dir-test-quic-sender)",
