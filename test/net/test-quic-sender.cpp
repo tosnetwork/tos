@@ -4036,14 +4036,72 @@ struct PortSources {
   std::map<int, std::string> sources;
 };
 
-// A client that answers a Retry and then falls silent: its first two datagrams
-// (the Initial, and the Initial carrying the Retry token) go out, nothing after
-// them does, so the server holds a half-open connection from a proven address
-// until its handshake deadline.
+// Whether a datagram carries anything past Initial packets: a Handshake
+// packet (where the client's Finished goes), a 0-RTT or a 1-RTT packet.
+// Coalesced packets are walked by their Length fields; bytes that cannot be
+// parsed count as carrying more, so the caller errs towards silence.
+bool carries_more_than_initial(td::Slice datagram) {
+  auto byte_at = [&](size_t pos) { return static_cast<td::uint8>(datagram[pos]); };
+  auto read_varint = [&](size_t& pos, td::uint64& value) {
+    if (pos >= datagram.size()) {
+      return false;
+    }
+    size_t length = size_t{1} << (byte_at(pos) >> 6);
+    if (length > datagram.size() - pos) {
+      return false;
+    }
+    value = byte_at(pos) & 0x3f;
+    for (size_t i = 1; i < length; i++) {
+      value = (value << 8) | byte_at(pos + i);
+    }
+    pos += length;
+    return true;
+  };
+  auto skip = [&](size_t& pos, td::uint64 length) {
+    if (length > datagram.size() - pos) {
+      return false;
+    }
+    pos += static_cast<size_t>(length);
+    return true;
+  };
+  constexpr td::uint32 kQuicV2 = 0x6b3343cf;
+  size_t pos = 0;
+  while (pos < datagram.size()) {
+    auto flags = byte_at(pos);
+    if ((flags & 0x80) == 0) {
+      // A short-header (1-RTT) packet, or zero padding after the last packet.
+      return (flags & 0x40) != 0;
+    }
+    if (datagram.size() - pos < 7) {
+      return true;
+    }
+    td::uint32 version = (td::uint32{byte_at(pos + 1)} << 24) | (td::uint32{byte_at(pos + 2)} << 16) |
+                         (td::uint32{byte_at(pos + 3)} << 8) | td::uint32{byte_at(pos + 4)};
+    auto type = (flags >> 4) & 3;
+    if (type != (version == kQuicV2 ? 1 : 0)) {
+      return true;
+    }
+    size_t next = pos + 5;
+    td::uint64 length = 0;
+    if (!skip(next, byte_at(next) + 1u) || next >= datagram.size() || !skip(next, byte_at(next) + 1u) ||
+        !read_varint(next, length) || !skip(next, length) || !read_varint(next, length) || !skip(next, length)) {
+      return true;
+    }
+    pos = next;
+  }
+  return false;
+}
+
+// A client that answers a Retry and then falls silent: every Initial packet
+// goes out (the first Initial, however many datagrams its ClientHello takes,
+// and the Initial carrying the Retry token), but no datagram carrying a
+// Handshake packet, so its Finished never arrives and the server holds a
+// half-open connection from a proven address until its handshake deadline.
+// GSO is off so that the hook sees one datagram at a time.
 tos::quic::QuicServer::Options stalled_client_options() {
   auto options = quic_test_options();
-  auto sent = std::make_shared<std::atomic<int>>(0);
-  options.drop_outgoing_datagram = [sent](td::Slice) { return sent->fetch_add(1) >= 2; };
+  options.enable_gso = false;
+  options.drop_outgoing_datagram = [](td::Slice datagram) { return carries_more_than_initial(datagram); };
   return options;
 }
 
@@ -4398,6 +4456,9 @@ TEST(QuicHalfOpen, AnEvictedSourceIsRefusedForAWhile) {
     ASSERT_EQ(0u, counts.inbound_from_source);
     ASSERT_EQ(1u, counts.half_open_evicted);
     ASSERT_EQ(2u, counts.half_open);
+    // The refused client would keep resending its Initial and be admitted once
+    // the period ends; stop it, so that only the connection below is counted.
+    again.server.reset();
 
     // Another source is admitted meanwhile (evicting b in turn), and the
     // newcomer's source still connects.
@@ -4563,6 +4624,11 @@ TEST(QuicHalfOpen, RefusedAttemptsDoNotExtendTheRefusal) {
     co_await wait_admission_counts(
         server, "v4:10.0.10.1", [&](const auto& x) { return x.refused_after_eviction > refusals; },
         "second attempt, two seconds in, refused");
+    // The refused clients would keep resending their Initials and be admitted
+    // once the period ends; stop them, so that only the connection below is
+    // counted.
+    first.server.reset();
+    second.server.reset();
     // 3.5 s after the eviction, 1.5 s after the last refusal.
     jump_time_by(1.5);
     auto admitted = co_await hold_half_open(t, server, *sources, "v4:10.0.10.1");
