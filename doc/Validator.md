@@ -89,10 +89,13 @@ which is authoritative for that campaign.
 
 ### Hosting and network path
 
-On the 20-validator public testnet in December 2026, with no user load, the
-network path decided whether a validator's votes counted; CPU size did not.
-Over one 76-minute window, measured as the share of notarize and finalize
-certificates a validator appeared in:
+On the 20-validator public testnet in December 2026, with no user load,
+inclusion in certificates differed strongly by host and network-path class,
+and higher CPU thread counts did not guarantee high inclusion. This was an
+observation, not a controlled comparison: host class, NAT, loss, latency and
+contention varied together. Over one 76-minute window, measured as the share
+of the notarize and finalize certificates accepted by one observing validator
+that contained a validator's signature:
 
 - Eleven dedicated data-center hosts with a public IPv4 address on their own
   interface, 7 to 40 ms from one another, appeared in 96.6 to 100%, ten of
@@ -104,25 +107,36 @@ certificates a validator appeared in:
   from the same provider and gave 98.5%, 0% and 0%. One showed jitter from the
   provider's first hop, which nothing inside the guest can fix.
 
-A certificate lists only the first two-thirds of votes, so a low share means a
-validator's votes arrived late or not at all.
+A certificate needs signatures carrying at least two-thirds of the total
+weight. Once that quorum is available it can omit other valid votes, and it
+can also carry more than the minimum. A low share can therefore indicate that
+a validator's votes reached the certificate producers late or not at all, but
+it does not by itself prove that the validator was silent or show why its
+votes were missing.
 
-For a production validator:
+The requirements below are operating targets informed by these observations.
+The window does not prove any one of them necessary or sufficient. For a
+production validator:
 
 - Run on dedicated hardware in a data center, with the public IPv4 address
   configured on the host's own interface. Do not run behind NAT or port
   forwarding, and do not use a shared VPS or a residential connection.
-- Make sure nothing on the path filters, shapes or rate-limits UDP. On some
-  residential paths, QUIC was dropped in both directions, or after about a
-  dozen packets of each flow, while the node's other UDP port between the
-  same hosts kept working. Test the QUIC port to several current validators
-  from the host before it joins the validator set.
+- Make sure nothing on the path filters, shapes or rate-limits UDP. On two
+  observed residential paths, QUIC was dropped in both directions, or after
+  about a dozen packets of each flow, while the node's other UDP port between
+  the same hosts kept working. Test the QUIC port to several current
+  validators from the host before it joins the validator set. Such a probe
+  shows reachability of the first packets of a handshake; it does not prove a
+  complete session or sustained throughput.
 - Keep the round-trip time to most other validators at or below about 50 to
-  80 ms. A host about 156 ms from the others, with 20% packet loss, appeared
-  in about 20% of certificates.
-- Prefer high single-core performance over core count. One I/O thread in the
-  validator engine serves the ADNL socket, the QUIC socket and JSON-RPC, so a
-  slow or contended core delays all network input.
+  80 ms. This target is not derived from a measured threshold: the one
+  high-latency host observed, about 156 ms from the others, also had 20%
+  packet loss and appeared in about 20% of certificates, so latency alone was
+  not isolated.
+- Prefer high single-core performance. The engine has one shared I/O (poll)
+  thread: QUIC processing runs on it, alongside ADNL socket readiness and
+  HTTP connection I/O, while ADNL and RPC handler work runs on worker
+  threads. A slow or contended core on that thread delays network input.
 
 These observations come from an idle network. They do not show the CPU,
 memory or disk headroom needed under load, and they do not lower the
@@ -294,7 +308,7 @@ explicitly a lab or testnet. The production baseline is:
 Raise the kernel's UDP buffer limits on every host that runs a node:
 
 ```bash
-# /etc/sysctl.d/90-udp-buffers.conf
+# /etc/sysctl.d/90-udp-buffer.conf
 net.core.rmem_max = 33554432
 net.core.wmem_max = 33554432
 ```
