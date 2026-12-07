@@ -271,6 +271,8 @@ struct Gate {
   std::vector<td::Promise<BlockIdExt>> held_tips;
   // Errors for the next request of these blocks, then cleared.
   std::map<BlockIdExt, std::string> block_errors;
+  // Masterchain blocks the source does not have: every request fails, so a
+  // read-ahead that reaches one before a reset cannot use up its error.
   std::map<uint32_t, std::string> master_errors;
   std::map<BlockIdExt, int> block_requests;
   // Blocks the replay thread read on its own lane.
@@ -334,9 +336,7 @@ class FakeReader final : public IndexReader {
             std::lock_guard<std::mutex> lock(gate->mutex);
             auto error = gate->master_errors.find(seqno);
             if (error != gate->master_errors.end()) {
-              auto message = error->second;
-              gate->master_errors.erase(error);
-              promise.set_error(td::Status::Error(message));
+              promise.set_error(td::Status::Error(error->second));
               return;
             }
           }
