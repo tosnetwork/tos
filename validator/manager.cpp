@@ -3148,12 +3148,16 @@ td::actor::Task<> ValidatorManagerImpl::finish_start_up() {
   if (startup_catchup_.active()) {
     co_await run_startup_catchup_mode();
   }
+  begin_prestart_sync();
+  co_return td::Unit{};
+}
+
+void ValidatorManagerImpl::begin_prestart_sync() {
   if (!out_of_sync()) {
     completed_prestart_sync();
   } else {
     prestart_sync();
   }
-  co_return td::Unit{};
 }
 
 startup_catchup::SyncReason ValidatorManagerImpl::classify_startup_sync() {
@@ -3164,7 +3168,10 @@ startup_catchup::SyncReason ValidatorManagerImpl::classify_startup_sync() {
   in.block_unix_time = last_masterchain_block_handle_->unix_time();
   in.now = td::Clocks::system();
   in.known_key_block_seqno = last_known_key_block_handle_->id().seqno();
-  return startup_catchup::classify_sync(in, [&] {
+  // A shard-client lag the ended mode left is closed by the shard client, not by
+  // archive import; before the mode ends and outside it, the legacy classification.
+  const bool catchup_ended = startup_catchup_.entered() && startup_catchup_.done();
+  return startup_catchup::classify_sync_after_catchup(in, catchup_ended, [&] {
     if (!validator_groups_.empty()) {
       return true;
     }
@@ -3403,11 +3410,7 @@ td::actor::Task<> ValidatorManagerImpl::start_up_advance_mc() {
 }
 
 void ValidatorManagerImpl::applied_hardfork() {
-  if (!out_of_sync()) {
-    completed_prestart_sync();
-  } else {
-    prestart_sync();
-  }
+  begin_prestart_sync();
 }
 
 bool ValidatorManagerImpl::out_of_sync() {
@@ -3432,7 +3435,19 @@ void ValidatorManagerImpl::download_next_archive() {
     return;
   }
 
-  auto seqno = std::min(last_masterchain_seqno_, shard_client_handle_->id().seqno());
+  const auto shard_client_seqno = shard_client_handle_->id().seqno();
+  if (legacy_archive_loop_.should_stop(last_masterchain_seqno_, shard_client_seqno, td::Time::now())) {
+    // The normal path takes over: the full node fetches next masterchain blocks and
+    // the shard client follows, so a node that can reach peers keeps advancing.
+    LOG(WARNING) << "startup archive import stopped: " << legacy_archive_loop_.stalls() << " consecutive attempts in "
+                 << static_cast<td::int64>(legacy_archive_loop_.stalled_for(td::Time::now()))
+                 << "s made no progress; masterchain " << last_masterchain_block_id_.to_str() << ", shard client "
+                 << shard_client_seqno << ". Continuing on the next-block path";
+    finish_prestart_sync();
+    return;
+  }
+
+  auto seqno = std::min(last_masterchain_seqno_, shard_client_seqno);
   std::vector<std::string> to_import_files;
   auto it = to_import_.upper_bound(seqno + 1);
   if (it != to_import_.begin()) {
@@ -3440,15 +3455,29 @@ void ValidatorManagerImpl::download_next_archive() {
     to_import_files = std::move(it->second);
     it->second.clear();
   }
-  auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<std::pair<BlockSeqno, BlockSeqno>> R) {
+  auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Unit> R) {
     if (R.is_error()) {
       LOG(INFO) << "failed to download and import archive slice: " << R.error();
       delay_action([SelfId]() { td::actor::send_closure(SelfId, &ValidatorManagerImpl::download_next_archive); },
-                   td::Timestamp::in(2.0));
+                   td::Timestamp::in(startup_catchup::kRetryDelaySeconds));
     } else {
-      td::actor::send_closure(SelfId, &ValidatorManagerImpl::checked_archive_slice, R.ok().first, R.ok().second);
+      td::actor::send_closure(SelfId, &ValidatorManagerImpl::download_next_archive);
     }
   });
+  run_legacy_archive_attempt(seqno, std::move(to_import_files), std::move(P));
+}
+
+void ValidatorManagerImpl::run_legacy_archive_attempt(BlockSeqno seqno, std::vector<std::string> to_import_files,
+                                                      td::Promise<td::Unit> promise) {
+  auto P = td::PromiseCreator::lambda(
+      [SelfId = actor_id(this), promise = std::move(promise)](td::Result<std::pair<BlockSeqno, BlockSeqno>> R) mutable {
+        if (R.is_error()) {
+          promise.set_error(R.move_as_error());
+        } else {
+          td::actor::send_closure(SelfId, &ValidatorManagerImpl::checked_archive_slice, R.ok().first, R.ok().second,
+                                  std::move(promise));
+        }
+      });
   if (to_import_files.empty()) {
     td::actor::create_actor<ArchiveImporter>(PSTRING() << "archiveimport." << seqno, db_root_, last_masterchain_state_,
                                              seqno, opts_, actor_id(this), std::move(to_import_files), std::move(P))
@@ -3461,7 +3490,8 @@ void ValidatorManagerImpl::download_next_archive() {
   }
 }
 
-void ValidatorManagerImpl::checked_archive_slice(BlockSeqno new_last_mc_seqno, BlockSeqno new_shard_client_seqno) {
+void ValidatorManagerImpl::checked_archive_slice(BlockSeqno new_last_mc_seqno, BlockSeqno new_shard_client_seqno,
+                                                 td::Promise<td::Unit> promise) {
   LOG(INFO) << "checked downloaded archive slice: mc_top_seqno=" << new_last_mc_seqno
             << " shard_top_seqno_=" << new_shard_client_seqno;
   CHECK(new_last_mc_seqno <= last_masterchain_seqno_);
@@ -3471,13 +3501,14 @@ void ValidatorManagerImpl::checked_archive_slice(BlockSeqno new_last_mc_seqno, B
   CHECK(last_masterchain_state_->get_old_mc_block_id(new_shard_client_seqno, shard_client_block_id));
 
   auto P = td::PromiseCreator::lambda(
-      [SelfId = actor_id(this), db = db_.get(), client = shard_client_.get()](td::Result<BlockHandle> R) {
+      [db = db_.get(), client = shard_client_.get(), promise = std::move(promise)](td::Result<BlockHandle> R) mutable {
         R.ensure();
         auto handle = R.move_as_ok();
-        auto P = td::PromiseCreator::lambda([SelfId, client, handle](td::Result<td::Ref<ShardState>> R) mutable {
-          auto P = td::PromiseCreator::lambda([SelfId](td::Result<td::Unit> R) {
+        auto P = td::PromiseCreator::lambda([client, handle,
+                                             promise = std::move(promise)](td::Result<td::Ref<ShardState>> R) mutable {
+          auto P = td::PromiseCreator::lambda([promise = std::move(promise)](td::Result<td::Unit> R) mutable {
             R.ensure();
-            td::actor::send_closure(SelfId, &ValidatorManagerImpl::download_next_archive);
+            promise.set_value(td::Unit());
           });
           td::actor::send_closure(client, &ShardClient::force_update_shard_client_ex, std::move(handle),
                                   td::Ref<MasterchainState>{R.move_as_ok()}, std::move(P));
