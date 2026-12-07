@@ -863,6 +863,10 @@ bool QuicConnectionPImpl::is_expired() const {
   return expiry != NGTCP2_TSTAMP_INF && expiry <= now_ts();
 }
 
+bool QuicConnectionPImpl::is_handshake_completed() const {
+  return ngtcp2_conn_get_handshake_completed(conn()) != 0;
+}
+
 td::Result<QuicConnectionPImpl::ExpiryAction> QuicConnectionPImpl::handle_expiry() {
   int rv = ngtcp2_conn_handle_expiry(conn(), now_ts());
 
