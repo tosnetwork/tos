@@ -18,6 +18,7 @@
 #include "td/actor/core/Actor.h"
 #include "td/utils/HashMap.h"
 #include "td/utils/Heap.h"
+#include "td/utils/List.h"
 #include "td/utils/buffer.h"
 #include "td/utils/port/IPAddress.h"
 #include "td/utils/port/UdpSocketFd.h"
@@ -109,7 +110,9 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // has all of its own. Established connections and outbound connections are
     // never closed to make room, so a table full of established connections
     // still refuses. Evictions happen only once the new peer has proven its
-    // address (after a Retry token when stateless_retry is on).
+    // address with a Retry token and the transport has accepted its first
+    // packet. With stateless_retry off nothing proves the address, so this
+    // total and a full table refuse the new connection instead of evicting.
     std::optional<size_t> max_half_open_connections = std::nullopt;
     // Seconds for which a source whose half-open connection was evicted has
     // its new inbound connections refused, so the slot the eviction freed is
@@ -151,6 +154,10 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // of them stand for other sources. Unset in production, where a peer's
     // source is its network_source_key (IPv4 address or IPv6 /64).
     std::function<std::string(const td::IPAddress &peer)> source_key_for_test = nullptr;
+    // Test hook: told of each half-open eviction ("evicted", with the evicted
+    // connection's source) and each half-open admission refusal ("refused",
+    // with the refused source). Unset in production.
+    std::function<void(td::Slice event, const std::string &source)> half_open_event_for_test = nullptr;
   };
   class Callback {
    public:
@@ -297,7 +304,9 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   constexpr static size_t kEgressBatch = 16;
   constexpr static size_t kMaxDatagram = 64 * 1024;
 
-  struct ConnectionState : td::HeapNode {
+  // A connection's place in the send queue, active_connections_.
+  struct SendQueueNode : td::ListNode {};
+  struct ConnectionState : td::HeapNode, SendQueueNode {
     QuicConnectionPImpl &impl() {
       CHECK(impl_);
       return *impl_;
@@ -313,7 +322,6 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     std::optional<QuicConnectionId> bootstrap_routed_cid;
     std::set<QuicConnectionId> routed_cids;
     bool is_outbound;
-    bool in_active_queue = false;
     // Set while the connection is an inbound one whose handshake has not
     // completed: its place in half_open_order_.
     std::optional<std::list<QuicConnectionId>::iterator> half_open_pos;
@@ -358,7 +366,8 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   bool produce_next_egress(size_t batch_index);
 
   std::shared_ptr<ConnectionState> find_connection(const QuicConnectionId &cid);
-  td::Result<std::shared_ptr<ConnectionState>> get_or_create_connection(const UdpMessageBuffer &msg_in);
+  // `created` tells whether the connection was created for this datagram.
+  td::Result<std::shared_ptr<ConnectionState>> get_or_create_connection(const UdpMessageBuffer &msg_in, bool &created);
   td::Status ensure_flood_allowed(const std::string &flood_addr, const std::string &source);
   void flood_on_inbound_connection_created(const std::string &flood_addr, const std::string &source);
   void flood_on_inbound_connection_closed(const std::string &flood_addr, const std::string &source);
@@ -373,8 +382,13 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   // the connection table are back within their limits. `admitted` is the
   // connection just created, which is never chosen.
   void evict_half_open_over_limits(const QuicConnectionId &admitted);
-  // Reports evictions not yet logged, at most once per interval.
-  void log_half_open_evictions();
+  // Reports evictions and half-open admission refusals not yet logged, at
+  // most once per interval.
+  void log_half_open_summary();
+  // Counts a half-open admission refusal for the interval summary and returns
+  // it as an error the ingress path logs per packet at DEBUG only.
+  td::Status refuse_half_open(td::uint64 &unlogged, const std::string &source, td::Slice reason);
+  void notify_half_open_event_for_test(td::Slice event, const std::string &source);
   // Starts the post-eviction refusal of `source`.
   void refuse_evicted_source(const std::string &source);
   // Whether `source` is refused after an eviction; drops its entry if expired.
@@ -409,6 +423,9 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   // Evictions not yet reported, and when the next report is due. Evictions
   // are logged as one line per interval, so a flood cannot flood the log.
   td::uint64 half_open_evicted_unlogged_ = 0;
+  td::uint64 refused_half_open_share_unlogged_ = 0;
+  td::uint64 refused_recently_evicted_unlogged_ = 0;
+  td::uint64 refused_half_open_full_unlogged_ = 0;
   td::Timestamp half_open_eviction_log_at_;
   // Sources refused after an eviction, with the time each refusal ends, and
   // the same entries ordered by that time for expiry. Bounded by
@@ -428,7 +445,10 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   td::HashMap<QuicConnectionId, QuicConnectionId> cid_to_primary_cid_;
   std::map<BootstrapRouteKey, QuicConnectionId> bootstrap_routes_;
   td::HashMap<QuicConnectionId, std::shared_ptr<ConnectionState>> connections_;
-  std::deque<QuicConnectionId> active_connections_;
+  // Connections with something to send, in turn. Intrusive, so a connection
+  // leaves it when it closes and the queue never outgrows the table.
+  td::ListNode active_connections_;
+  size_t active_connections_count_ = 0;
   std::vector<QuicConnectionId> to_erase_connections_;
   td::KHeap<double> timeout_heap_;
 
