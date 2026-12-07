@@ -4479,6 +4479,214 @@ TEST(QuicHalfOpen, AFullRefusalTableDropsTheEntryNearestExpiry) {
   });
 }
 
+// The refusal after an eviction applies only to new connections: an
+// established connection of the evicted source keeps carrying data.
+TEST(QuicHalfOpen, EstablishedConnectionsOfAnEvictedSourceStayUsable) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    server_options.max_half_open_connections = 1;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto established = co_await connect_established(t, server, *sources, "v4:10.0.9.1");
+    auto stalled = co_await hold_half_open(t, server, *sources, "v4:10.0.9.1");
+    auto evictor = co_await hold_half_open(t, server, *sources, "v4:10.0.9.2");
+    auto counts = co_await admission_counts(server, "v4:10.0.9.1");
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    ASSERT_TRUE(counts.source_refused);
+    ASSERT_EQ(1u, counts.inbound_from_source);
+    ASSERT_EQ(0u, counts.half_open_from_source);
+
+    // A new connection from the source is refused...
+    auto refused = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.9.1");
+    co_await wait_admission_counts(
+        server, "v4:10.0.9.1", [](const auto& x) { return x.refused_after_eviction > 0; },
+        "new connection of the evicted source refused");
+    // ...while its established connection still carries a round trip.
+    auto cid = established.state->get_outbound_cid();
+    ASSERT_TRUE(cid.has_value());
+    auto sid = co_await t.send_and_fin_stream(established, *cid, 'e');
+    co_await t.wait_for_stream_close(established, sid);
+    counts = co_await admission_counts(server, "v4:10.0.9.1");
+    ASSERT_EQ(1u, counts.inbound_from_source);
+    ASSERT_EQ(1u, counts.half_open_evicted);
+    co_return td::Unit{};
+  });
+}
+
+// Attempts refused during the period do not extend it: the source is admitted
+// once the period that the eviction started has passed, however recently it
+// was last refused.
+TEST(QuicHalfOpen, RefusedAttemptsDoNotExtendTheRefusal) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    server_options.max_half_open_connections = 1;
+    server_options.half_open_evict_refusal = 3.0;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto a = co_await hold_half_open(t, server, *sources, "v4:10.0.10.1");
+    auto b = co_await hold_half_open(t, server, *sources, "v4:10.0.10.2");
+    ASSERT_TRUE((co_await admission_counts(server, "v4:10.0.10.1")).source_refused);
+
+    auto first = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.10.1");
+    auto counts = co_await wait_admission_counts(
+        server, "v4:10.0.10.1", [](const auto& x) { return x.refused_after_eviction > 0; }, "first attempt refused");
+    auto refusals = counts.refused_after_eviction;
+    jump_time_by(2.0);
+    auto second = co_await start_stalled_handshake(t, server, *sources, "v4:10.0.10.1");
+    co_await wait_admission_counts(
+        server, "v4:10.0.10.1", [&](const auto& x) { return x.refused_after_eviction > refusals; },
+        "second attempt, two seconds in, refused");
+    // 3.5 s after the eviction, 1.5 s after the last refusal.
+    jump_time_by(1.5);
+    auto admitted = co_await hold_half_open(t, server, *sources, "v4:10.0.10.1");
+    counts = co_await admission_counts(server, "v4:10.0.10.1");
+    ASSERT_EQ(1u, counts.half_open_from_source);
+    co_return td::Unit{};
+  });
+}
+
+// Under a churn of evicted sources the refusal table never holds more than its
+// bound, and it empties once their periods pass.
+TEST(QuicHalfOpen, RefusalTableStaysBoundedUnderSourceChurn) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr int kSources = 20;
+    constexpr size_t kHalfOpen = 4;
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    server_options.max_half_open_connections = kHalfOpen;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    std::vector<RawQuicEndpoint> held;
+    for (int i = 0; i < kSources; i++) {
+      std::string source = "v4:10.0.11." + std::to_string(i + 1);
+      held.push_back(co_await hold_half_open(t, server, *sources, source));
+      auto counts = co_await admission_counts(server, source);
+      ASSERT_TRUE(counts.refused_sources <= kHalfOpen);
+    }
+    auto counts = co_await admission_counts(server, "v4:10.0.11.1");
+    ASSERT_EQ(static_cast<td::uint64>(kSources - kHalfOpen), counts.half_open_evicted);
+    ASSERT_EQ(kHalfOpen, counts.refused_sources);
+    jump_time_by(3.5);
+    co_await wait_admission_counts(
+        server, "v4:10.0.11.1", [](const auto& x) { return x.refused_sources == 0; }, "refusal table emptied");
+    co_return td::Unit{};
+  });
+}
+
+// Legitimate peers handshake while half-open connections are still being
+// created and evicted, with the evicted sources being refused: every peer
+// connects, retrying a handshake that has not completed after a second.
+TEST(QuicHalfOpen, LegitimatePeersConnectWhileHalfOpenAreCreated) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr int kPeers = 4;
+    constexpr int kFloodSources = 6;
+    constexpr int kFloodBurst = 40;
+    // The flood alone fills the table: without eviction the peers would be
+    // refused for as long as it lasts.
+    constexpr size_t kTable = 10;
+    constexpr size_t kHalfOpen = 8;
+    auto sources = std::make_shared<PortSources>();
+    auto server_options = quic_test_options();
+    server_options.max_connections = kTable;
+    server_options.max_connections_per_source = kTable;
+    server_options.max_half_open_connections = kHalfOpen;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+
+    struct Peer {
+      RawQuicEndpoint endpoint;
+      std::string source;
+      std::string key;
+      td::Timestamp last_attempt;
+      int attempts = 0;
+    };
+    std::vector<Peer> peers;
+    for (int i = 0; i < kPeers; i++) {
+      auto endpoint = co_await t.create_endpoint(quic_test_options());
+      std::string source = "v4:10.0.12." + std::to_string(i + 1);
+      sources->assign(endpoint.port, source);
+      auto key = pubkey_bytes(endpoint.key);
+      peers.push_back(Peer{std::move(endpoint), std::move(source), std::move(key), td::Timestamp::now(), 0});
+    }
+    auto connected = [&](const Peer& peer) {
+      auto keys = server.state->get_inbound_peer_public_keys();
+      return std::find(keys.begin(), keys.end(), peer.key) != keys.end();
+    };
+    auto attempt = [&](Peer& peer) -> td::actor::Task<td::Unit> {
+      auto started =
+          co_await td::actor::ask(peer.endpoint.server, &tos::quic::QuicServer::connect, td::Slice("127.0.0.1"),
+                                  server.port, clone_quic_key(peer.endpoint.key), td::Slice("tos"), td::Slice(""))
+              .wrap();
+      LOG_CHECK(started.is_ok()) << "connect failed before handshake: " << started.error();
+      peer.last_attempt = td::Timestamp::now();
+      peer.attempts++;
+      co_return td::Unit{};
+    };
+
+    std::vector<RawQuicEndpoint> flood;
+    int flood_index = 0;
+    auto flood_one = [&]() -> td::actor::Task<td::Unit> {
+      std::string source = "v4:10.0.13." + std::to_string(flood_index++ % kFloodSources + 1);
+      flood.push_back(co_await start_stalled_handshake(t, server, *sources, source));
+      co_return td::Unit{};
+    };
+
+    // The flood starts first, and the peers start in the middle of it.
+    for (int i = 0; i < kFloodBurst; i++) {
+      co_await flood_one();
+      if (i == kFloodBurst / 4) {
+        // The peers start against a full set of half-open connections.
+        ASSERT_TRUE((co_await admission_counts(server, peers[0].source)).half_open >= kHalfOpen);
+        for (auto& peer : peers) {
+          co_await attempt(peer);
+        }
+      }
+    }
+    // The flood goes on while the peers retry until all have connected.
+    auto deadline = td::Timestamp::in(20.0);
+    while (true) {
+      bool all = true;
+      for (auto& peer : peers) {
+        if (connected(peer)) {
+          continue;
+        }
+        all = false;
+        if (td::Timestamp::now().at() - peer.last_attempt.at() >= 1.0) {
+          co_await attempt(peer);
+        }
+      }
+      if (all) {
+        break;
+      }
+      LOG_CHECK(!deadline.is_in_past()) << "legitimate peers did not all connect";
+      co_await flood_one();
+      co_await td::actor::coro_sleep(td::Timestamp::in(0.05));
+    }
+    auto counts = co_await admission_counts(server, peers[0].source);
+    for (auto& peer : peers) {
+      // A retry may complete beside an earlier attempt, so at least one.
+      ASSERT_TRUE((co_await admission_counts(server, peer.source)).inbound_from_source >= 1);
+      LOG(INFO) << "peer " << peer.source << " connected after " << peer.attempts << " attempt(s)";
+      // No peer needed a retry: its handshake was never refused, though
+      // flood sources were being refused after their evictions all along.
+      // (Evicting a peer's handshake would take more evictions after it
+      // started than the refused flood sources can cause here.)
+      ASSERT_EQ(1, peer.attempts);
+    }
+    LOG(INFO) << "flood handshakes " << flood.size() << ", evicted " << counts.half_open_evicted
+              << ", refused after eviction " << counts.refused_after_eviction;
+    // The flood was evicting and its sources were being refused throughout.
+    ASSERT_TRUE(counts.half_open_evicted > 0);
+    ASSERT_TRUE(counts.refused_after_eviction > 0);
+    co_return td::Unit{};
+  });
+}
+
 int main(int argc, char* argv[]) {
   SET_VERBOSITY_LEVEL(verbosity_INFO);
   td::set_default_failure_signal_handler().ensure();

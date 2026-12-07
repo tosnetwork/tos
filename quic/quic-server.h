@@ -208,6 +208,9 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // source is one of them.
     size_t refused_sources = 0;
     bool source_refused = false;
+    // Inbound connections refused because their source was recently
+    // evicted, since start.
+    td::uint64 refused_after_eviction = 0;
   };
   td::Result<AdmissionCounts> admission_counts(std::string source);
   void send_stream_end(QuicConnectionId cid, QuicStreamID sid);
@@ -413,6 +416,7 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   // record the new one.
   std::unordered_map<std::string, double> refused_source_until_;
   std::set<std::pair<double, std::string>> refused_source_expiry_;
+  td::uint64 refused_after_eviction_total_ = 0;
 
   std::unique_ptr<Callback> callback_;
   td::actor::ActorId<QuicServer> self_id_;

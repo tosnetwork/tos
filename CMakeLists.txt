@@ -2524,6 +2524,7 @@ set_tests_properties(
   quic-connection-waiter-limits
   quic-connection-id-keyed-hash
   quic-transport-error-names
+  quic-half-open
   quic-sender-basic
   quic-sender-wrong-public-key
   quic-sender-tls-key-mismatch

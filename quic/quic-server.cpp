@@ -246,6 +246,7 @@ td::Result<QuicServer::AdmissionCounts> QuicServer::admission_counts(std::string
   }
   counts.half_open_evicted = half_open_evicted_total_;
   counts.refused_sources = refused_source_until_.size();
+  counts.refused_after_eviction = refused_after_eviction_total_;
   if (auto it = refused_source_until_.find(source); it != refused_source_until_.end()) {
     counts.source_refused = it->second > td::Timestamp::now().at();
   }
@@ -399,6 +400,7 @@ td::Status QuicServer::ensure_flood_allowed(const std::string &flood_addr, const
   // A source whose half-open connection was just evicted waits out a short
   // refusal before it may open another.
   if (is_evicted_source_refused(source)) {
+    refused_after_eviction_total_++;
     return td::Status::Error("source recently evicted");
   }
   // Global connection count ceiling. The rate limiters below bound how fast new
