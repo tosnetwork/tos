@@ -2507,6 +2507,8 @@ add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
   -p 9000 -d tmp-dir-test-quic-response-timeouts -f ResponseTimeout)
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
+add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
+  -p 13000 -d tmp-dir-test-quic-dial-backoff -f DialBackoff)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
 set_tests_properties(
   quic-inbound-stream-timeout
@@ -2527,6 +2529,7 @@ set_tests_properties(
   quic-sender-tls-key-mismatch
   quic-sender-response-timeouts
   quic-sender-restart
+  quic-sender-dial-backoff
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
   test-overlay-broadcast-capacity

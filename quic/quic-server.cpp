@@ -809,6 +809,11 @@ void QuicServer::drain_ingress() {
         if (handle_status.is_error()) {
           if (ngtcp2_err_is_fatal(handle_status.code())) {
             LOG(WARNING) << "failed to handle ingress from " << *state << ": " << handle_status;
+          } else if (state->is_outbound) {
+            // Our own dials are rate-bounded by the sender's dial backoff, so
+            // the reason a connection we opened was closed is affordable at
+            // INFO; inbound closes stay at DEBUG since peers control their rate.
+            LOG(INFO) << "closing connection after ingress from " << *state << ": " << handle_status;
           } else {
             LOG(DEBUG) << "closing connection after ingress from " << *state << ": " << handle_status;
           }

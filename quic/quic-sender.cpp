@@ -480,7 +480,8 @@ QuicSender::QuicSender(td::actor::ActorId<adnl::AdnlPeerTable> adnl, td::actor::
     : AdnlSenderEx(adnl::Adnl::get_mtu())
     , adnl_(std::move(adnl))
     , keyring_(std::move(keyring))
-    , server_options_(options) {
+    , server_options_(options)
+    , dial_backoff_(options.dial_backoff_initial, options.dial_backoff_max) {
 }
 
 void QuicSender::send_message(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort dst, td::BufferSlice data) {
@@ -505,6 +506,7 @@ void QuicSender::get_conn_ip_str(adnl::AdnlNodeIdShort l_id, adnl::AdnlNodeIdSho
 
 void QuicSender::set_quic_options(QuicServer::Options options) {
   server_options_ = options;
+  dial_backoff_.configure(options.dial_backoff_initial, options.dial_backoff_max);
 }
 
 void QuicSender::add_id(adnl::AdnlNodeIdShort local_id) {
@@ -548,6 +550,7 @@ td::actor::Task<QuicSender::Stats> QuicSender::collect_stats() {
 
 td::actor::Task<QuicSender::Stats> QuicSender::collect_stats_mode(bool build_per_path) {
   Stats stats;
+  stats.dial_backoffs = dial_backoff_.size();
   for (auto &[_, server] : servers_by_port_) {
     auto serv_stats = co_await td::actor::ask(server, &QuicServer::collect_stats_mode, build_per_path);
     stats.summary = stats.summary + Stats::Entry{.server_stats = serv_stats.summary};
@@ -616,6 +619,7 @@ QuicSender::Connection::~Connection() {
 void QuicSender::start_up() {
   AdnlSenderInterface::start_up();
   next_memory_diagnostics_ = td::Timestamp::now();
+  next_dial_backoff_gc_ = td::Timestamp::in(kDialBackoffGcPeriod);
   update_alarm();
 }
 
@@ -629,6 +633,10 @@ void QuicSender::alarm() {
   if (log_memory) {
     next_memory_diagnostics_ = td::Timestamp::in(60.0);
   }
+  if (next_dial_backoff_gc_.is_in_past(now)) {
+    dial_backoff_.gc(now.at());
+    next_dial_backoff_gc_ = td::Timestamp::in(kDialBackoffGcPeriod);
+  }
   update_alarm();
   for (auto &promise : expired) {
     promise.set_error(connection_wait_timeout());
@@ -640,6 +648,7 @@ void QuicSender::alarm() {
 
 void QuicSender::update_alarm() {
   auto next = next_memory_diagnostics_;
+  next.relax(next_dial_backoff_gc_);
   if (!waiter_timeouts_.empty() && waiter_timeouts_.top_key() < next) {
     next = waiter_timeouts_.top_key();
   }
@@ -661,6 +670,7 @@ td::actor::Task<> QuicSender::log_memory_diagnostics() {
                << " connection_ids=" << by_cid_.size()
                << " pending_responses=" << responses
                << " waiting_ready=" << waiting_ready
+               << " dial_backoffs=" << stats.dial_backoffs
                << " open_sids=" << impl.open_sids
                << " unsent_bytes=" << impl.bytes_unsent
                << " unacked_bytes=" << impl.bytes_unacked
@@ -681,8 +691,10 @@ td::actor::Task<td::Unit> QuicSender::send_message_coro(adnl::AdnlNodeIdShort sr
     // handshaking.  Keep these at DEBUG so a burst cannot fill journald; real
     // protocol/serialization failures remain visible at WARNING.
     auto message = R.error().message().str();
+    // A message to a peer whose dials are backed off fails at once, once per
+    // message; the failed dial itself was logged when it armed the backoff.
     if (message == "connection closed" || message == "Connection not found" ||
-        message == "dropped waiting for a connection") {
+        message == "dropped waiting for a connection" || message.starts_with(kDialBackoffErrorPrefix)) {
       LOG(DEBUG) << "Failed to send message: " << src << " -> " << dst << " size=" << size
                  << " magic=" << td::format::as_hex(magic) << " " << R.error();
     } else {
@@ -826,6 +838,18 @@ td::actor::Task<std::shared_ptr<QuicSender::Connection>> QuicSender::wait_connec
   }
   if (connection->is_ready) {
     co_return connection;
+  }
+  if (!connection->init_started) {
+    // No dial is in flight for this path, so this caller would start one. While
+    // the path is backed off it fails at once instead, and the placeholder is
+    // removed so a caller after the window creates a fresh connection. An
+    // unstarted connection has no waiters: the first waiter starts it.
+    if (auto status = dial_backoff_.check(connection->path, td::Time::now()); status.is_error()) {
+      if (auto it = outbound_.find(connection->path); it != outbound_.end() && it->second == connection) {
+        outbound_.erase(it);
+      }
+      co_return std::move(status);
+    }
   }
   auto [future, promise] = td::actor::StartedTask<td::Unit>::make_bridge();
   auto &waiting = connection->waiting_ready;
@@ -986,6 +1010,8 @@ void QuicSender::on_connected(td::actor::ActorId<QuicServer> server, QuicConnect
 
   CHECK(connection);
   connection->is_ready = true;
+  // A completed handshake in either direction proves the peer reachable.
+  dial_backoff_.on_success(connection->path);
   finish_connection_init(connection, td::Unit{});
 }
 
@@ -1076,6 +1102,17 @@ void QuicSender::on_closed(QuicConnectionId cid) {
   }
 
   auto status = std::move(connection->init_error).value_or(td::Status::Error("connection closed"));
+  // An outbound connection that closes before it became ready is a failed dial
+  // (handshake timeout, peer close or identity mismatch mid-handshake). A ready
+  // connection closing later is not. A dial starts at most once per window, so
+  // this logs at most once per path and window.
+  if (connection->is_outbound && !connection->is_ready) {
+    auto delay = dial_backoff_.on_failure(path, status, td::Time::now());
+    if (delay > 0.0) {
+      LOG(INFO) << "Outbound dial " << path << " closed before its handshake completed: " << status << "; next dial in "
+                << delay << "s";
+    }
+  }
   finish_connection_init(connection, std::move(status));
 }
 
