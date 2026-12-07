@@ -308,6 +308,15 @@ fn unavailable_shard_rolls_back_all_hidden_heights() -> anyhow::Result<()> {
     let f = Fixture::new(4)?;
     let store = f.index("index")?;
     let path = store.database_path()?.unwrap();
+    let other_zerostate = BlockFullId { seqno: 0, ..f.end.clone() };
+    let wrong_chain = stage(&f.archive, &path, 0, &f.end, Some(&other_zerostate))
+        .err()
+        .expect("a seal for a different chain must be rejected");
+    assert!(wrong_chain.to_string().contains("different zerostate"), "{wrong_chain}");
+    let pending_anchor =
+        MasterchainCheckpoint { seqno: 1, root_hash: "aa".repeat(32), file_hash: "bb".repeat(32) };
+    store.begin_batch(&pending_anchor)?;
+    let previous = store.pending_batch()?;
     let staged = stage(&f.archive, &path, 0, &f.end, None)?;
     assert_eq!(store.published_mc_seqno()?, 0);
     drop(staged);
@@ -319,7 +328,7 @@ fn unavailable_shard_rolls_back_all_hidden_heights() -> anyhow::Result<()> {
         .expect("missing intermediate shard must fail");
     assert!(err.to_string().contains("missing or oversized archive block"), "{err}");
     assert_eq!(store.published_mc_seqno()?, 0);
-    assert!(store.pending_batch()?.is_none());
+    assert_eq!(store.pending_batch()?, previous);
     Ok(())
 }
 

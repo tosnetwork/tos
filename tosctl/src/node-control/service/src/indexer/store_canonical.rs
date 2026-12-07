@@ -180,11 +180,7 @@ fn work_row(
 }
 
 /// A settled row (frontier or indexed) no longer blocks its children.
-fn release_children(
-    tx: &Connection,
-    batch_seqno: u32,
-    id: &BlockFullId,
-) -> anyhow::Result<()> {
+fn release_children(tx: &Connection, batch_seqno: u32, id: &BlockFullId) -> anyhow::Result<()> {
     tx.execute(
         "UPDATE indexer_shard_work SET pending_parents = pending_parents - 1
          WHERE batch_mc_seqno = ?1 AND pending_parents > 0
