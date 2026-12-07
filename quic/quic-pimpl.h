@@ -234,6 +234,7 @@ struct QuicConnectionPImpl {
 
   [[nodiscard]] td::Timestamp get_expiry_timestamp() const;
   [[nodiscard]] bool is_expired() const;
+  [[nodiscard]] bool is_handshake_completed() const;
   [[nodiscard]] td::Result<ExpiryAction> handle_expiry();
 
   [[nodiscard]] td::Result<InitialCidState> take_initial_cid_state();

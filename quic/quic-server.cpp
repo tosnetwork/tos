@@ -1052,10 +1052,12 @@ void QuicServer::drain_ingress() {
         if (handle_status.is_error()) {
           if (ngtcp2_err_is_fatal(handle_status.code())) {
             LOG(WARNING) << "failed to handle ingress from " << *state << ": " << handle_status;
-          } else if (state->is_outbound) {
-            // Our own dials are rate-bounded by the sender's dial backoff, so
-            // the reason a connection we opened was closed is affordable at
-            // INFO; inbound closes stay at DEBUG since peers control their rate.
+          } else if (state->is_outbound && !state->impl().is_handshake_completed()) {
+            // A dial of ours that fails during its handshake arms the sender's
+            // dial backoff, so this happens at most once per peer and backoff
+            // window and its reason is affordable at INFO. Closes after the
+            // handshake, and inbound closes, whose rate peers control, stay at
+            // DEBUG.
             LOG(INFO) << "closing connection after ingress from " << *state << ": " << handle_status;
           } else {
             LOG(DEBUG) << "closing connection after ingress from " << *state << ": " << handle_status;
