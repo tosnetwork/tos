@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <map>
 #include <string>
 
@@ -20,6 +21,9 @@ inline constexpr double kDialBackoffMaxDelay = 60.0;
 // while the table is full of live entries, so a dial is never blocked because
 // of the cap, it only goes without a backoff.
 inline constexpr size_t kDialBackoffMaxEntries = 1 << 16;
+// A failure for a new path against a full table scans it for collectable
+// entries at most this often.
+inline constexpr double kDialBackoffFullTableScanInterval = 1.0;
 // Stored error messages are cut to this length, so the table's bytes are
 // bounded as well as its entry count.
 inline constexpr size_t kDialBackoffMaxErrorLength = 256;
@@ -50,6 +54,8 @@ class DialBackoff {
     }
     initial_delay_ = initial_delay;
     max_delay_ = std::isfinite(max_delay) ? std::max(max_delay, initial_delay) : initial_delay;
+    // Every entry's collection time moved with the maximum.
+    next_collectable_ = 0.0;
   }
 
   bool enabled() const {
@@ -76,7 +82,13 @@ class DialBackoff {
     }
     auto it = entries_.find(key);
     if (it == entries_.end()) {
-      if (entries_.size() >= max_entries_) {
+      // A full table is scanned only once an entry may have become
+      // collectable, and at most once per scan interval (the earliest time is
+      // a lower bound that re-armed entries can leave stale), so failures
+      // against a table full of live entries cost a comparison each, not a
+      // scan of the table.
+      if (entries_.size() >= max_entries_ && now >= next_collectable_ && now >= next_full_table_scan_) {
+        next_full_table_scan_ = now + kDialBackoffFullTableScanInterval;
         gc(now);
       }
       if (entries_.size() >= max_entries_) {
@@ -87,6 +99,8 @@ class DialBackoff {
     auto &entry = it->second;
     entry.delay = entry.delay <= 0.0 ? initial_delay_ : std::min(entry.delay * 2.0, max_delay_);
     entry.next_dial_after = now + entry.delay;
+    // A lower bound: re-arming an entry only moves its collection time later.
+    next_collectable_ = std::min(next_collectable_, entry.next_dial_after + max_delay_);
     entry.error_code = error.code();
     td::Slice message = error.message();
     entry.error_message = message.substr(0, std::min(message.size(), kDialBackoffMaxErrorLength)).str();
@@ -100,17 +114,27 @@ class DialBackoff {
   // Drops entries idle for the maximum delay past their window, so a peer that
   // keeps failing keeps its grown delay across collections.
   void gc(double now) {
+    double next_collectable = std::numeric_limits<double>::infinity();
     for (auto it = entries_.begin(); it != entries_.end();) {
-      if (now >= it->second.next_dial_after + max_delay_) {
+      scanned_entries_++;
+      auto collectable = it->second.next_dial_after + max_delay_;
+      if (now >= collectable) {
         it = entries_.erase(it);
       } else {
+        next_collectable = std::min(next_collectable, collectable);
         ++it;
       }
     }
+    next_collectable_ = next_collectable;
   }
 
   size_t size() const {
     return entries_.size();
+  }
+
+  // Entries visited by collections so far, to observe the cost of collection.
+  size_t scanned_entries() const {
+    return scanned_entries_;
   }
 
   // The window the last failure armed for `key`, or 0 when none is tracked.
@@ -130,6 +154,11 @@ class DialBackoff {
   double initial_delay_ = 0.0;
   double max_delay_ = 0.0;
   size_t max_entries_;
+  // No entry is collectable before this time; it may be earlier than the
+  // true earliest collection time, never later.
+  double next_collectable_ = std::numeric_limits<double>::infinity();
+  double next_full_table_scan_ = 0.0;
+  size_t scanned_entries_ = 0;
   std::map<Key, Entry> entries_;
 };
 

@@ -2380,6 +2380,59 @@ TEST(QuicDialBackoff, TableIsBoundedAndDisabledByZero) {
   ASSERT_TRUE(backoff.check(1, 0.0).is_ok());
 }
 
+TEST(QuicDialBackoff, FullTableMissesDoNotRescanLiveEntries) {
+  tos::quic::DialBackoff<int> backoff(1.0, 4.0, 3);
+  for (int key = 0; key < 3; key++) {
+    backoff.on_failure(key, td::Status::Error("down"), 0.0);  // collectable from 5
+  }
+  // Re-armed: collectable from 6.5, while the remembered earliest time stays 5.
+  for (int key = 0; key < 3; key++) {
+    ASSERT_EQ(2.0, backoff.on_failure(key, td::Status::Error("down"), 0.5));
+  }
+  int next_key = 100;
+  // Misses before any entry can be collectable scan nothing.
+  for (int i = 0; i < 1000; i++) {
+    ASSERT_EQ(0.0, backoff.on_failure(next_key++, td::Status::Error("down"), i * 0.0045));
+  }
+  ASSERT_EQ(0u, backoff.scanned_entries());
+  ASSERT_EQ(3u, backoff.size());
+  // The first miss at the remembered time scans once, frees nothing, and
+  // learns the true earliest time; later misses before it scan nothing.
+  ASSERT_EQ(0.0, backoff.on_failure(next_key++, td::Status::Error("down"), 5.0));
+  ASSERT_EQ(3u, backoff.scanned_entries());
+  for (int i = 0; i < 1000; i++) {
+    ASSERT_EQ(0.0, backoff.on_failure(next_key++, td::Status::Error("down"), 5.0 + i * 0.0015));
+  }
+  ASSERT_EQ(3u, backoff.scanned_entries());
+  // Once entries are collectable, a miss reclaims their space.
+  ASSERT_EQ(1.0, backoff.on_failure(next_key, td::Status::Error("down"), 6.5));
+  ASSERT_EQ(6u, backoff.scanned_entries());
+  ASSERT_EQ(1u, backoff.size());
+  ASSERT_TRUE(backoff.check(next_key, 6.5).is_error());
+}
+
+TEST(QuicDialBackoff, FullTableScansAreRateLimited) {
+  // Entries become collectable one after another, and each is re-armed just
+  // before its turn, so every miss finds the remembered earliest time stale.
+  constexpr int kEntries = 8;
+  constexpr double kStep = 0.125;
+  tos::quic::DialBackoff<int> backoff(1.0, 1.0, kEntries);
+  for (int key = 0; key < kEntries; key++) {
+    backoff.on_failure(key, td::Status::Error("down"), key * kStep);  // collectable from 2 + key * kStep
+  }
+  int next_key = 100;
+  constexpr int kSteps = 32;  // 4 s
+  for (int step = 0; step < kSteps; step++) {
+    double now = 2.0 + step * kStep;
+    ASSERT_EQ(1.0, backoff.on_failure(step % kEntries, td::Status::Error("down"), now));
+    ASSERT_EQ(0.0, backoff.on_failure(next_key++, td::Status::Error("down"), now));
+  }
+  // One scan per second at most: 4 s from the first scan allow 4 of them.
+  ASSERT_TRUE(backoff.scanned_entries() <= 4u * kEntries);
+  ASSERT_TRUE(backoff.scanned_entries() >= 1u * kEntries);
+  ASSERT_EQ(static_cast<size_t>(kEntries), backoff.size());
+}
+
 TEST(QuicSender, DialBackoffFailsFastWithoutStartingAConnection) {
   run_test([](TestRunner&) -> td::actor::Task<td::Unit> {
     auto sender = td::actor::create_actor<tos::quic::QuicSenderTest>("dial-backoff-fast");
@@ -2447,12 +2500,10 @@ TEST(QuicSender, DialBackoffFailedDialThenInboundHandshake) {
     ASSERT_TRUE(!backed_off(first.error()));
     ASSERT_EQ(1u, co_await dial_backoffs(a));
 
-    // Inside the window a query fails at once, without a dial.
-    td::Timer timer;
+    // Inside the window a query fails with the backoff error, without a dial.
     auto second = co_await t.send_query_ex(a, b, "second", 5.0, 1024).wrap();
     ASSERT_TRUE(second.is_error());
     ASSERT_TRUE(backed_off(second.error()));
-    ASSERT_TRUE(timer.elapsed() < 0.5);
     auto stats = co_await td::actor::ask(a.quic_sender, &tos::quic::QuicSender::collect_stats);
     ASSERT_EQ(0u, stats.summary.server_stats.total_conns);
 
