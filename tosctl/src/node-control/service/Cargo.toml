@@ -31,12 +31,12 @@ jsonwebtoken = "9"
 base64 = "0.22"
 rusqlite = { version = "0.31", features = ["bundled"] }
 tl_api = { path = "../../tl/api" }
+tempfile = "3"
 
 [dev-dependencies]
 argon2 = "0.5"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-tempfile = "3"
 tos_sandbox = { path = "../../sandbox" }
 tos_vm = { path = "../../vm" }
 tokio = { version = "1.40", features = ["test-util"] }

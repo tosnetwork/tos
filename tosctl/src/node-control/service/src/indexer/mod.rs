@@ -6,10 +6,13 @@
  *
  * This software is provided "AS IS", WITHOUT WARRANTY OF ANY KIND.
  */
+mod archive_replay;
 pub mod indexer_task;
 mod paced_provider;
 mod read_ahead;
 pub mod store;
+
+pub use archive_replay::seal_checkpoints;
 
 pub use store::{
     DnsDomainHistoryRecord, ExplorerBlockRecord, ExplorerIndexStats, ExplorerTransactionRecord,
