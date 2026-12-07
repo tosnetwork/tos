@@ -86,6 +86,16 @@
       "file": "tosctl/src/node-control/contracts/tests/fixtures/current_network.rs",
       "target": "crypto/smartcont/gen-zerostate.fif",
       "reason": "reached only from service's cfg(test) canonical-scan tests; its tests are not run by the package"
+    },
+    {
+      "file": "tosctl/src/node-control/service/src/indexer/archive_tests.rs",
+      "target": "test/pq-native/x02-config34-fixtures/z01-seq11-block.boc",
+      "reason": "The service archive replay tests load this retained native masterchain block under cfg(test). The Nix package tests tosctl and commands."
+    },
+    {
+      "file": "tosctl/src/node-control/service/src/indexer/archive_tests.rs",
+      "target": "test/pq-native/x02-config34-fixtures/z01-seq12-block.boc",
+      "reason": "The service archive replay tests load this retained native masterchain block under cfg(test). The Nix package tests tosctl and commands."
     }
   ]
 }
