@@ -4456,25 +4456,48 @@ TEST(QuicHalfOpen, AFullRefusalTableDropsTheEntryNearestExpiry) {
   run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
     auto sources = std::make_shared<PortSources>();
     auto server_options = quic_test_options();
-    server_options.max_half_open_connections = 1;
+    // Two half-open connections, so two refusals.
+    server_options.max_half_open_connections = 2;
     server_options.source_key_for_test = sources->source_key();
     auto server = co_await t.create_endpoint(server_options);
+    const std::string a = "v4:10.0.8.1";
+    const std::string b = "v4:10.0.8.2";
+    const std::string c = "v4:10.0.8.3";
 
-    auto a = co_await hold_half_open(t, server, *sources, "v4:10.0.8.1");
-    auto b = co_await hold_half_open(t, server, *sources, "v4:10.0.8.2");
-    ASSERT_TRUE((co_await admission_counts(server, "v4:10.0.8.1")).source_refused);
-    auto c = co_await hold_half_open(t, server, *sources, "v4:10.0.8.3");
-    auto counts = co_await admission_counts(server, "v4:10.0.8.2");
+    // Each newcomer evicts the oldest half-open connection: a, then b, then c,
+    // with time between the evictions so their refusals end in that order.
+    std::vector<RawQuicEndpoint> held;
+    held.push_back(co_await hold_half_open(t, server, *sources, a));
+    held.push_back(co_await hold_half_open(t, server, *sources, b));
+    held.push_back(co_await hold_half_open(t, server, *sources, c));
+    held.push_back(co_await hold_half_open(t, server, *sources, "v4:10.0.8.4"));
+    auto counts = co_await admission_counts(server, a);
     ASSERT_EQ(2u, counts.half_open_evicted);
-    ASSERT_EQ(1u, counts.refused_sources);
+    ASSERT_EQ(2u, counts.refused_sources);
     ASSERT_TRUE(counts.source_refused);
-    ASSERT_TRUE(!(co_await admission_counts(server, "v4:10.0.8.1")).source_refused);
-    // The source whose entry was dropped is admitted within its old period.
-    auto again = co_await hold_half_open(t, server, *sources, "v4:10.0.8.1");
-    counts = co_await admission_counts(server, "v4:10.0.8.3");
+    ASSERT_TRUE((co_await admission_counts(server, b)).source_refused);
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.05));
+    held.push_back(co_await hold_half_open(t, server, *sources, "v4:10.0.8.5"));
+
+    // The table is full when c is evicted: a, whose refusal ends first, gives
+    // up its entry; b and c stay refused.
+    counts = co_await admission_counts(server, a);
     ASSERT_EQ(3u, counts.half_open_evicted);
-    ASSERT_EQ(1u, counts.refused_sources);
-    ASSERT_TRUE(counts.source_refused);
+    ASSERT_EQ(2u, counts.refused_sources);
+    ASSERT_TRUE(!counts.source_refused);
+    ASSERT_TRUE((co_await admission_counts(server, b)).source_refused);
+    ASSERT_TRUE((co_await admission_counts(server, c)).source_refused);
+
+    // New connections from b and c are refused, and a is admitted within its
+    // old period.
+    auto refusals = counts.refused_after_eviction;
+    held.push_back(co_await start_stalled_handshake(t, server, *sources, b));
+    held.push_back(co_await start_stalled_handshake(t, server, *sources, c));
+    counts = co_await wait_admission_counts(
+        server, b, [&](const auto& x) { return x.refused_after_eviction >= refusals + 2; }, "b and c refused");
+    ASSERT_EQ(0u, counts.inbound_from_source);
+    ASSERT_EQ(0u, (co_await admission_counts(server, c)).inbound_from_source);
+    held.push_back(co_await hold_half_open(t, server, *sources, a));
     co_return td::Unit{};
   });
 }
