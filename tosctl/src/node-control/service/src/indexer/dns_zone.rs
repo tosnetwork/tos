@@ -141,6 +141,20 @@ impl DnsZoneStatus {
             && now.checked_sub(self.evaluated_at).is_some_and(|age| age < READ_RETRY_SECS)
     }
 
+    /// Whether this outcome differs from `previous` in what an operator acts
+    /// on: the state, its code, the root or the Collection. The checkpoint
+    /// and the wording of a reason are not a difference, so a network that
+    /// stays as it is (for instance one with no root resolver) is reported
+    /// once, not at every new block.
+    fn is_transition_from(&self, previous: Option<&DnsZoneStatus>) -> bool {
+        previous.is_none_or(|previous| {
+            self.state != previous.state
+                || self.code != previous.code
+                || self.root != previous.root
+                || self.collection != previous.collection
+        })
+    }
+
     /// `Err(ZoneReadFailed)` when the zone could not be read, so the caller
     /// keeps its observation for another attempt.
     pub fn require_read(&self) -> Result<(), ZoneReadFailed> {
@@ -205,7 +219,8 @@ async fn zone_at_time(
     checkpoint: &MasterchainCheckpoint,
     now: u64,
 ) -> anyhow::Result<DnsZoneStatus> {
-    if let Some(status) = stored_status(store)? {
+    let previous = stored_status(store)?;
+    if let Some(status) = previous.clone() {
         if status.is_at(checkpoint) && status.is_definitive() {
             return Ok(status);
         }
@@ -222,13 +237,31 @@ async fn zone_at_time(
         }
     }
     let status = evaluate(chain_provider.as_ref(), checkpoint, now).await;
-    if status.state != STATE_RESOLVED {
+    // The status object is rewritten at every evaluation; the log line is for
+    // changes only.
+    if !status.is_transition_from(previous.as_ref()) {
+        tracing::debug!(
+            target: "indexer",
+            mc_seqno = status.mc_seqno,
+            state = status.state.as_str(),
+            code = status.code.as_deref().unwrap_or(""),
+            "the .tos zone is unchanged",
+        );
+    } else if status.state == STATE_RESOLVED {
+        tracing::info!(
+            target: "indexer",
+            mc_seqno = status.mc_seqno,
+            root = status.root.as_deref().unwrap_or(""),
+            collection = status.collection.as_deref().unwrap_or(""),
+            "the .tos zone resolved; domains of this Collection are indexed",
+        );
+    } else {
         tracing::warn!(
             target: "indexer",
             mc_seqno = status.mc_seqno,
             code = status.code.as_deref().unwrap_or("unknown"),
             reason = status.reason.as_deref().unwrap_or(""),
-            "the .tos zone is unavailable; no domain is indexed at this checkpoint",
+            "the .tos zone is unavailable; no domain is indexed",
         );
     }
     store.set_dns_zone_status_json(&serde_json::to_string(&status)?)?;
@@ -741,5 +774,43 @@ mod tests {
         *scripted.answer.lock().unwrap() = RootAnswer::Unreadable;
         zone_at_time(&chain, &store, &checkpoint(10), T + 100).await.unwrap();
         assert!(held_back(&store, T + 99).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_zone_is_not_a_transition_and_a_changed_one_is() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let scripted = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a)));
+        let chain: Arc<dyn ChainProvider> = scripted.clone();
+        *scripted.param.lock().unwrap() = RootParam::Absent;
+        let first = zone_at(&chain, &store, &checkpoint(7)).await.unwrap();
+        assert!(first.is_transition_from(None), "the first evaluation is reported");
+        // the same absence at the next block is nothing new, yet the status moves on
+        let next = zone_at(&chain, &store, &checkpoint(8)).await.unwrap();
+        assert!(!next.is_transition_from(Some(&first)));
+        assert_eq!(stored_status(&store).unwrap().unwrap().mc_seqno, 8);
+
+        // another reason, the zone resolving, and the root or Collection moving are
+        *scripted.param.lock().unwrap() = RootParam::Value(root_param(&address(-1, 0x11)));
+        *scripted.root_state.lock().unwrap() = AccountState::Uninitialized;
+        let undeployed = zone_at(&chain, &store, &checkpoint(9)).await.unwrap();
+        assert!(undeployed.is_transition_from(Some(&next)));
+        // the same root, still unavailable, but for another reason
+        *scripted.root_state.lock().unwrap() = AccountState::Active;
+        *scripted.answer.lock().unwrap() =
+            RootAnswer::Stack(vec![number("0"), StackEntry::Tvm_StackEntryUnsupported]);
+        let unanswered = zone_at(&chain, &store, &checkpoint(10)).await.unwrap();
+        assert_eq!(unanswered.root, undeployed.root);
+        assert!(unanswered.is_transition_from(Some(&undeployed)));
+        *scripted.answer.lock().unwrap() = delegation(&address(0, 0x5a));
+        let resolved = zone_at(&chain, &store, &checkpoint(14)).await.unwrap();
+        assert!(resolved.is_transition_from(Some(&unanswered)));
+        let same = zone_at(&chain, &store, &checkpoint(15)).await.unwrap();
+        assert!(!same.is_transition_from(Some(&resolved)));
+        *scripted.answer.lock().unwrap() = delegation(&address(0, 0x6b));
+        let moved = zone_at(&chain, &store, &checkpoint(16)).await.unwrap();
+        assert!(moved.is_transition_from(Some(&same)));
+        *scripted.param.lock().unwrap() = RootParam::Value(root_param(&address(-1, 0x22)));
+        let other_root = zone_at(&chain, &store, &checkpoint(17)).await.unwrap();
+        assert!(other_root.is_transition_from(Some(&moved)));
     }
 }

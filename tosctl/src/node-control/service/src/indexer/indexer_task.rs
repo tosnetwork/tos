@@ -4913,4 +4913,64 @@ mod dns_item_tests {
         let queued = store.queued_heights_for_test(&item).unwrap();
         assert_eq!(queued.iter().map(|row| row.0).collect::<Vec<_>>(), vec![20]);
     }
+
+    #[tokio::test]
+    async fn an_indexed_domains_update_survives_an_unreadable_zone() {
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let item = script_item(&chain, &collection);
+        let store = IndexerStore::open_in_memory().unwrap();
+        let owner_of = |store: &IndexerStore| {
+            let record = store.get(&item).unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(&record.dto_json).unwrap()["owner"].clone()
+        };
+
+        // indexed at 7
+        queue_domain(&store, &item, 7);
+        drain(&chain, &store).await;
+        assert_eq!(owner_of(&store), address(0, 0x77).to_string());
+
+        // a transaction at 8 changes the owner; the Item itself reads fine, the
+        // root does not. An unrelated account is queued in the same pass.
+        chain.items.lock().unwrap().get_mut(&item).unwrap().get_mut("get_nft_data").unwrap()[3] =
+            address_slice(&address(0, 0x88));
+        store.queue_address_refresh_for_test(&item, 8, 0).unwrap();
+        let unrelated = address(0, 0x33).to_string();
+        store
+            .upsert(&IndexedRecord {
+                address: unrelated.clone(),
+                kind: "task_escrow".to_owned(),
+                creator: None,
+                counterparty: None,
+                status: None,
+                deadline: None,
+                last_seqno: 1,
+                updated_at: time_format::now(),
+                dto_json: "{}".to_owned(),
+            })
+            .unwrap();
+        store.queue_address_refresh_for_test(&unrelated, 8, 0).unwrap();
+        *chain.answer.lock().unwrap() = dns_zone::testing::RootAnswer::Unreadable;
+        drain(&chain, &store).await;
+        // the domain still shows its state at 7 and its update is still queued
+        assert_eq!(owner_of(&store), address(0, 0x77).to_string());
+        assert_eq!(store.dns_domain_history(0, "", 10).unwrap().len(), 1);
+        assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(8, 1)]);
+        // the pass went on: the unrelated account was visited and left the queue
+        assert!(store.queued_heights_for_test(&unrelated).unwrap().is_empty());
+
+        // the root reads again; no new transaction touches the Item
+        *chain.answer.lock().unwrap() = dns_zone::testing::delegation(&collection);
+        dns_zone::testing::end_read_wait(&store);
+        drain(&chain, &store).await;
+        assert_eq!(owner_of(&store), address(0, 0x88).to_string());
+        let heights: Vec<u32> = store
+            .dns_domain_history(0, "", 10)
+            .unwrap()
+            .iter()
+            .map(|row| row.observed_mc_seqno)
+            .collect();
+        assert_eq!(heights, vec![7, 8]);
+        assert!(store.queued_heights_for_test(&item).unwrap().is_empty());
+    }
 }
