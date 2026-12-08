@@ -5526,8 +5526,7 @@ int main(int argc, char* argv[]) {
 
   td::OptionParser p;
   bool hold_test_port = false;
-  p.add_option('\0', "hold-test-port", "print a reserved port and wait on stdin",
-               [&] { hold_test_port = true; });
+  p.add_option('\0', "hold-test-port", "print a reserved port and wait on stdin", [&] { hold_test_port = true; });
   p.add_checked_option('p', "port", "base port (default 21000)", [](td::Slice arg) {
     TRY_RESULT(v, td::to_integer_safe<int>(arg));
     g_config.ports.set_base(v);
