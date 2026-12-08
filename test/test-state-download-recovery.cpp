@@ -288,6 +288,7 @@ struct Evidence {
   std::atomic<int> stored{0};
   std::atomic<bool> cleaned{false};
   std::array<vm::StreamingBocImportStats, 2> reads;
+  std::shared_ptr<vm::CellDbReader> pre_import_reader;
   std::string tempfile_dir;
   std::string last_file;
   std::string archive_file;
@@ -356,6 +357,7 @@ class Manager final : public ValidatorManagerImpl {
             require(reader->load_cell(evidence->wrong_root.as_slice()).is_error(),
                     "rejected root visible before recovery");
             require(reader->load_cell(evidence->good_root.as_slice()).is_error(), "valid root stored before recovery");
+            evidence->pre_import_reader = std::move(reader);
             td::actor::send_closure(self, &Manager::download_selected_source, id, mc, type, priority, attempt,
                                     std::move(promise));
           }));
@@ -405,8 +407,10 @@ class Manager final : public ValidatorManagerImpl {
             require(result.error().to_string().find(evidence->expected_rejection) != std::string::npos,
                     "specific import rejection: " + result.error().to_string());
             evidence->rejected.fetch_add(1);
-          }
-          if (result.is_ok()) {
+          } else {
+            // A caller can still hold the pre-commit snapshot during publication.
+            require(evidence->pre_import_reader->load_cell(evidence->good_root.as_slice()).is_error(),
+                    "pre-import reader lost its original snapshot");
             auto root = must(result.ok().hash_only_root->load_cell(), "materialize just-committed state root");
             must(root.data_cell->get_ref(0)->load_cell(), "materialize just-committed child");
           }

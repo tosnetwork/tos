@@ -939,11 +939,11 @@ void download_state(Harness &h, Path path, bool zero_state) {
   td::actor::ActorId<DownloadState> active;
   auto start = [&](std::shared_ptr<Outcome<DownloadedPersistentState>> outcome) {
     h.run([&] {
-      active = td::actor::create_actor<DownloadState>("state", id, masterchain_id, UnsplitStateType{}, k_local, k_overlay,
-                                             peer_for(path), 1, td::Timestamp::in(timeout), h.manager(),
-                                             td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
-                                             td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
-          .release();
+      active = td::actor::create_actor<DownloadState>(
+                   "state", id, masterchain_id, UnsplitStateType{}, k_local, k_overlay, peer_for(path), 1,
+                   td::Timestamp::in(timeout), h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                   td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
+                   .release();
     });
   };
   start(refused);
@@ -978,8 +978,10 @@ void download_state(Harness &h, Path path, bool zero_state) {
     h.run([&] { server->release_held(); });
     h.settle(0.1);
     require(!cancelled->done(), "slice timeout ended the download before cancellation");
-    h.run([&] { td::actor::send_closure(active, &DownloadState::abort_query,
-                                        td::Status::Error(ErrorCode::cancelled, "cancel during backoff")); });
+    h.run([&] {
+      td::actor::send_closure(active, &DownloadState::abort_query,
+                              td::Status::Error(ErrorCode::cancelled, "cancel during backoff"));
+    });
     h.wait_until([&] { return cancelled->done(); }, "cancelled download remained active");
     require_error(*cancelled->result, ErrorCode::cancelled, "cancellation lost during backoff");
     h.settle(1.1);
