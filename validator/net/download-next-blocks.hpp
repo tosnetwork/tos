@@ -37,19 +37,34 @@ namespace fullnode {
 td::Status validate_next_blocks_full(const std::vector<tl_object_ptr<tos_api::tosNode_DataFull>>& blocks,
                                      td::uint32 max_blocks);
 
+// How the peer replied to the next-blocks query itself, before any block in the
+// reply was checked. A peer that does not know a query sends no reply at all, so
+// `none` is the only sign of an unsupported query and also the sign of a lost one.
+enum class NextBlocksReply {
+  none,       // no reply arrived: a timeout or a transport error
+  answered,   // a reply in the format of the query that was sent
+  malformed,  // a reply that does not parse as the format of the query
+};
+
 class DownloadNextBlocks : public td::actor::Actor {
  public:
+  // `reply`, when set, learns how the peer replied once a query has been sent; it
+  // is left unset when the next block was found locally or no peer was available.
   DownloadNextBlocks(adnl::AdnlNodeIdShort local_id, overlay::OverlayIdShort overlay_id, BlockHandle handle,
                      adnl::AdnlNodeIdShort download_from, td::uint32 priority, bool allow_many,
                      td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                      td::actor::ActorId<adnl::AdnlSenderInterface> rldp, td::actor::ActorId<overlay::Overlays> overlays,
-                     td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<BlockHandle> promise);
+                     td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<BlockHandle> promise,
+                     td::Promise<NextBlocksReply> reply = {});
 
   void start_up() override;
   td::actor::Task<> run();
   td::actor::Task<> process_block(tl_object_ptr<tos_api::tosNode_DataFull> obj);
 
  private:
+  // Settles `reply_` once; later calls do nothing.
+  void report_reply(NextBlocksReply reply);
+
   adnl::AdnlNodeIdShort local_id_;
   overlay::OverlayIdShort overlay_id_;
   BlockHandle handle_;
@@ -65,6 +80,7 @@ class DownloadNextBlocks : public td::actor::Actor {
   td::actor::ActorId<overlay::Overlays> overlays_;
   td::actor::ActorId<adnl::AdnlExtClient> client_;
   td::Promise<BlockHandle> promise_;
+  td::Promise<NextBlocksReply> reply_;
 
   bool success_ = false;
   bool success_local_ = false;

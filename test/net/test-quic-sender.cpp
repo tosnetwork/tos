@@ -637,7 +637,7 @@ class TestRunner : public td::actor::Actor {
     co_return std::move(node);
   }
 
-  void add_peer(TestNode& from, const TestNode& to) {
+  static void add_peer(TestNode& from, const TestNode& to) {
     auto addr_list = make_addr_list(to.ip, to.port);
     td::actor::send_closure(from.adnl, &tos::adnl::Adnl::add_peer, from.id,
                             tos::adnl::AdnlNodeIdFull{to.key.compute_public_key()}, addr_list);
@@ -670,7 +670,7 @@ class TestRunner : public td::actor::Actor {
   }
 
   template <class Issue>
-  td::actor::Task<td::BufferSlice> retry_while_local_id_pending(Issue issue) {
+  static td::actor::Task<td::BufferSlice> retry_while_local_id_pending(Issue issue) {
     auto deadline = td::Timestamp::in(5.0);
     while (true) {
       auto result = co_await issue().wrap();
@@ -708,8 +708,8 @@ class TestRunner : public td::actor::Actor {
     });
   }
 
-  td::actor::Task<td::BufferSlice> send_query_ex(TestNode& from, TestNode& to, td::Slice data, double timeout,
-                                                 td::uint64 max_answer_size) {
+  static td::actor::Task<td::BufferSlice> send_query_ex(TestNode& from, TestNode& to, td::Slice data, double timeout,
+                                                        td::uint64 max_answer_size) {
     co_return co_await retry_while_local_id_pending([&]() -> td::actor::Task<td::BufferSlice> {
       td::BufferSlice query(1 + data.size());
       query.as_slice()[0] = 'Q';
@@ -1014,7 +1014,7 @@ class RawQuicTestRunner final : public td::actor::Actor {
   // that socket did not set SO_REUSEADDR itself. Such a port is skipped for
   // the next one; any other failure ends the test with its cause.
   template <class Callback>
-  RawQuicEndpoint bind_raw_endpoint(tos::quic::QuicServer::Options options) {
+  RawQuicEndpoint bind_raw_endpoint(tos::quic::QuicServer::Options options, td::Slice bind_host = "127.0.0.1") {
     constexpr int kMaxAttempts = 16;
     for (int attempt = 1;; ++attempt) {
       auto port = next_port();
@@ -1028,7 +1028,7 @@ class RawQuicTestRunner final : public td::actor::Actor {
               .compute_short_id();
       auto identity = tos::quic::ServerIdentity{.local_id = local_id, .key = clone_quic_key(key)};
       auto server_result = tos::quic::QuicServer::create(port, std::move(callback), 4096, std::move(identity), "tos",
-                                                         "127.0.0.1", options);
+                                                         bind_host, options);
       if (server_result.is_error()) {
         auto error = server_result.move_as_error();
         LOG_IF(FATAL, error.code() != EADDRINUSE || attempt == kMaxAttempts)
@@ -1044,6 +1044,15 @@ class RawQuicTestRunner final : public td::actor::Actor {
 
   td::actor::Task<RawQuicEndpoint> create_endpoint(tos::quic::QuicServer::Options options) {
     auto endpoint = bind_raw_endpoint<RawQuicCallback>(options);
+    co_await td::actor::Yield{};
+    co_return endpoint;
+  }
+
+  // An endpoint whose datagrams leave from `bind_host`, a loopback address
+  // other than 127.0.0.1, so that a server sees it as a distinct IP address
+  // (Linux routes all of 127.0.0.0/8 to the loopback interface).
+  td::actor::Task<RawQuicEndpoint> create_endpoint_on(tos::quic::QuicServer::Options options, std::string bind_host) {
+    auto endpoint = bind_raw_endpoint<RawQuicCallback>(options, bind_host);
     co_await td::actor::Yield{};
     co_return endpoint;
   }
@@ -4058,12 +4067,12 @@ TEST(QuicConnectionLimit, MaxConnectionsRejectsBeyondCap) {
   });
 }
 
-// New-connection admission through the real inbound path. QuicServer binds
-// the wildcard address, so its clients all arrive from 127.0.0.1; to present
-// distinct sources, a real client's Initial is captured once and then sent by
-// plain UDP sockets bound to other loopback addresses. With stateless Retry on
-// (the default), an Initial without a token never creates a connection, so
-// every copy goes through admission.
+// New-connection admission through the real inbound path. Test endpoints bind
+// 127.0.0.1, so their datagrams all arrive from that address. A real client's
+// tokenless Initial is captured once and can then be sent by plain UDP sockets
+// bound to any loopback address, standing for a third party that forges that
+// source address: with stateless Retry on (the default) it draws a Retry, which
+// nobody answers.
 int bound_udp_socket(const std::string& ip, int port) {
   int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
   CHECK(fd >= 0);
@@ -4126,55 +4135,6 @@ td::actor::Task<size_t> tracked_sources(RawQuicEndpoint& server) {
   co_await td::actor::coro_sleep(td::Timestamp::in(0.3));
   auto tracked = co_await td::actor::ask(server.server, &tos::quic::QuicServer::tracked_new_connection_sources);
   co_return tracked;
-}
-
-TEST(QuicAdmission, SourcesRefusedByTheGlobalLimitAreNotTracked) {
-  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
-    auto initial = co_await capture_initial(t);
-    auto server_options = admission_test_options();
-    server_options.new_connection_rate_limit_capacity = 1;
-    server_options.new_connection_rate_limit_period = 3600;
-    server_options.global_new_connection_rate_limit_capacity = 2;
-    server_options.global_new_connection_rate_limit_period = 3600;
-    auto server = co_await t.create_endpoint(server_options);
-
-    // The first two sources reach admission and take the global tokens.
-    send_initial_from("127.0.0.2", server.port, initial);
-    send_initial_from("127.0.0.3", server.port, initial);
-    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(2));
-    // Every later source is refused by the global limit and leaves no entry.
-    for (int i = 4; i < 40; i++) {
-      send_initial_from(PSTRING() << "127.0.0." << i, server.port, initial);
-    }
-    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(2));
-    co_return td::Unit{};
-  });
-}
-
-TEST(QuicAdmission, AFullSourceTableAdmitsAgainOnceEntriesRefill) {
-  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
-    auto initial = co_await capture_initial(t);
-    auto server_options = admission_test_options();
-    server_options.new_connection_rate_limit_capacity = 4;
-    server_options.new_connection_rate_limit_period = 0.2;
-    server_options.max_tracked_new_connection_sources = 2;
-    auto server = co_await t.create_endpoint(server_options);
-
-    send_initial_from("127.0.0.2", server.port, initial);
-    send_initial_from("127.0.0.3", server.port, initial);
-    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(2));
-    // Full, and both entries still draining: more sources are refused.
-    for (int i = 4; i < 20; i++) {
-      send_initial_from(PSTRING() << "127.0.0." << i, server.port, initial);
-    }
-    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(2));
-    // Once the entries have refilled (and the scan budget has passed), the
-    // table makes room: they are dropped and the new source is the only one.
-    co_await td::actor::coro_sleep(td::Timestamp::in(2.0));
-    send_initial_from("127.0.0.30", server.port, initial);
-    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(1));
-    co_return td::Unit{};
-  });
 }
 
 // Per-source shares of the inbound budgets. Every test runs a saturating source
@@ -4554,6 +4514,17 @@ struct HalfOpenEvents : std::enable_shared_from_this<HalfOpenEvents> {
     std::lock_guard lock(mutex);
     auto it = counts.find({event, source});
     return it == counts.end() ? 0 : it->second;
+  }
+  // Events whose name starts with `prefix`, from every source.
+  size_t total_with_prefix(const std::string& prefix) {
+    std::lock_guard lock(mutex);
+    size_t sum = 0;
+    for (auto& [key, n] : counts) {
+      if (key.first.starts_with(prefix)) {
+        sum += n;
+      }
+    }
+    return sum;
   }
   std::mutex mutex;
   std::map<std::pair<std::string, std::string>, size_t> counts;
@@ -5516,6 +5487,784 @@ TEST(QuicHalfOpen, WithoutRetryCapacityRefusesAndEvictsNothing) {
       ASSERT_EQ(0u, (co_await admission_counts(server, "v4:10.0.15.5")).inbound_from_source);
       ASSERT_EQ(1u, (co_await admission_counts(server, "v4:10.0.15.3")).inbound_from_source);
     }
+    co_return td::Unit{};
+  });
+}
+
+// Admission proves a source address before it charges anything to it. An
+// Initial without a token draws a stateless Retry and one whose token does not
+// verify a stateless close; neither consults nor charges a per-address budget,
+// the rate-limiter table or the half-open state. Only an Initial with a valid
+// token (or any Initial, with stateless Retry off) goes through the
+// per-address checks, so a handshake through Retry is charged once.
+//
+// Tests that need distinct IP addresses send from other loopback addresses
+// (127.0.0.2 to 127.0.0.39), which Linux routes to the loopback interface and
+// macOS once they are aliased on lo0; the rate limiter keys on that address, so
+// they exercise the production key rather than a test-only source key.
+
+void send_datagram(int fd, int server_port, const std::string& datagram) {
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(static_cast<uint16_t>(server_port));
+  CHECK(::inet_pton(AF_INET, "127.0.0.1", &to.sin_addr) == 1);
+  auto sent = ::sendto(fd, datagram.data(), datagram.size(), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+  CHECK(sent == static_cast<ssize_t>(datagram.size()));
+}
+
+// Sends `datagram` from a fresh socket on 127.0.0.1 whose port the server is
+// told stands for `source`.
+void send_initial_as(PortSources& sources, const std::string& source, int server_port, const std::string& datagram) {
+  int fd = bound_udp_socket("127.0.0.1", 0);
+  sources.assign(local_port(fd), source);
+  send_datagram(fd, server_port, datagram);
+  ::close(fd);
+}
+
+// Every datagram that reaches `fd` within `seconds`.
+td::actor::Task<std::vector<std::string>> receive_for(int fd, double seconds) {
+  std::vector<std::string> received;
+  std::string buffer(65536, '\0');
+  auto until = td::Timestamp::in(seconds);
+  while (true) {
+    auto n = ::recv(fd, buffer.data(), buffer.size(), MSG_DONTWAIT);
+    if (n >= 0) {
+      received.emplace_back(buffer.data(), static_cast<size_t>(n));
+      continue;
+    }
+    if (until.is_in_past()) {
+      break;
+    }
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.01));
+  }
+  co_return received;
+}
+
+bool is_retry_packet(td::Slice datagram) {
+  if (datagram.size() < 5 || (static_cast<td::uint8>(datagram[0]) & 0x80) == 0) {
+    return false;
+  }
+  auto byte_at = [&](size_t pos) { return static_cast<td::uint8>(datagram[pos]); };
+  td::uint32 version = (td::uint32{byte_at(1)} << 24) | (td::uint32{byte_at(2)} << 16) | (td::uint32{byte_at(3)} << 8) |
+                       td::uint32{byte_at(4)};
+  constexpr td::uint32 kQuicV2 = 0x6b3343cf;
+  return ((byte_at(0) >> 4) & 3) == (version == kQuicV2 ? 0 : 3);
+}
+
+// Where the token sits in a datagram that starts with an Initial packet
+// carrying one: its offset and length.
+std::optional<std::pair<size_t, size_t>> initial_token_span(td::Slice datagram) {
+  auto length = initial_token_length(datagram);
+  if (!length.has_value() || *length == 0) {
+    return std::nullopt;
+  }
+  auto byte_at = [&](size_t pos) { return static_cast<td::uint8>(datagram[pos]); };
+  size_t pos = 5;
+  pos += 1 + byte_at(pos);
+  pos += 1 + byte_at(pos);
+  pos += size_t{1} << (byte_at(pos) >> 6);
+  if (*length > datagram.size() - pos) {
+    return std::nullopt;
+  }
+  return std::make_pair(pos, static_cast<size_t>(*length));
+}
+
+// Stands between one client and a server, on any loopback address. It forwards
+// datagrams both ways until the client sends an Initial carrying a Retry
+// token; that datagram is kept instead of forwarded, and from then on nothing
+// is forwarded either way. The test then sends the kept Initial itself, from
+// the relay's own address (the one the server issued the token for) or from
+// any other.
+class TokenCapturingRelay {
+ public:
+  TokenCapturingRelay(int server_port, std::string ip)
+      : server_port_(server_port), ip_(std::move(ip)), fd_(bound_udp_socket(ip_, 0)) {
+    port_ = local_port(fd_);
+    thread_ = std::thread([this] { run(); });
+  }
+  ~TokenCapturingRelay() {
+    stop_ = true;
+    thread_.join();
+    ::close(fd_);
+  }
+  TokenCapturingRelay(const TokenCapturingRelay&) = delete;
+  TokenCapturingRelay& operator=(const TokenCapturingRelay&) = delete;
+  int port() const {
+    return port_;
+  }
+  const std::string& ip() const {
+    return ip_;
+  }
+  std::optional<std::string> captured() const {
+    std::lock_guard lock(mutex_);
+    return captured_;
+  }
+  void send_to_server(const std::string& datagram) {
+    send_datagram(fd_, server_port_, datagram);
+  }
+
+ private:
+  void run() {
+    std::string buffer(65536, '\0');
+    sockaddr_in client{};
+    bool have_client = false;
+    sockaddr_in server{};
+    server.sin_family = AF_INET;
+    server.sin_port = htons(static_cast<uint16_t>(server_port_));
+    CHECK(::inet_pton(AF_INET, "127.0.0.1", &server.sin_addr) == 1);
+    while (!stop_) {
+      pollfd waiting{.fd = fd_, .events = POLLIN, .revents = 0};
+      if (::poll(&waiting, 1, 10) <= 0) {
+        continue;
+      }
+      sockaddr_in from{};
+      socklen_t from_len = sizeof(from);
+      auto n = ::recvfrom(fd_, buffer.data(), buffer.size(), 0, reinterpret_cast<sockaddr*>(&from), &from_len);
+      if (n <= 0) {
+        continue;
+      }
+      auto size = static_cast<size_t>(n);
+      bool done = captured().has_value();
+      if (ntohs(from.sin_port) == server_port_) {
+        if (have_client && !done) {
+          ::sendto(fd_, buffer.data(), size, 0, reinterpret_cast<sockaddr*>(&client), sizeof(client));
+        }
+        continue;
+      }
+      if (done) {
+        continue;
+      }
+      client = from;
+      have_client = true;
+      auto token = initial_token_length(td::Slice(buffer.data(), size));
+      if (token.has_value() && *token > 0) {
+        std::lock_guard lock(mutex_);
+        captured_ = buffer.substr(0, size);
+        continue;
+      }
+      ::sendto(fd_, buffer.data(), size, 0, reinterpret_cast<sockaddr*>(&server), sizeof(server));
+    }
+  }
+
+  int server_port_;
+  std::string ip_;
+  int fd_;
+  int port_ = 0;
+  std::atomic<bool> stop_{false};
+  mutable std::mutex mutex_;
+  std::optional<std::string> captured_;
+  std::thread thread_;
+};
+
+// Has a fresh client handshake through `relay` and returns the Initial with
+// the Retry token the server issued for the relay's address.
+td::actor::Task<std::string> capture_token_initial(RawQuicTestRunner& t, TokenCapturingRelay& relay) {
+  auto client = co_await t.create_endpoint(quic_test_options());
+  auto started = co_await td::actor::ask(client.server, &tos::quic::QuicServer::connect, td::Slice(relay.ip()),
+                                         relay.port(), clone_quic_key(client.key), td::Slice("tos"), td::Slice(""))
+                     .wrap();
+  LOG_CHECK(started.is_ok()) << "connect failed before handshake: " << started.error();
+  std::optional<std::string> captured;
+  co_await poll_until(
+      [&] {
+        captured = relay.captured();
+        return captured.has_value();
+      },
+      5.0, "the client answered the Retry with a token");
+  co_return *captured;
+}
+
+// Starts a handshake from `client` and reports whether the server completes it
+// within `timeout`.
+td::actor::Task<bool> handshake_completes(RawQuicEndpoint& client, RawQuicEndpoint& server, double timeout) {
+  auto started = co_await td::actor::ask(client.server, &tos::quic::QuicServer::connect, td::Slice("127.0.0.1"),
+                                         server.port, clone_quic_key(client.key), td::Slice("tos"), td::Slice(""))
+                     .wrap();
+  LOG_CHECK(started.is_ok()) << "connect failed before handshake: " << started.error();
+  auto peer = pubkey_bytes(client.key);
+  auto deadline = td::Timestamp::in(timeout);
+  while (true) {
+    auto peers = server.state->get_inbound_peer_public_keys();
+    if (std::find(peers.begin(), peers.end(), peer) != peers.end()) {
+      co_return true;
+    }
+    if (deadline.is_in_past()) {
+      co_return false;
+    }
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.005));
+  }
+}
+
+tos::quic::QuicServer::Options retry_first_options(HalfOpenEvents& events, td::uint32 capacity, double period) {
+  auto options = admission_test_options();
+  options.new_connection_rate_limit_capacity = capacity;
+  options.new_connection_rate_limit_period = period;
+  options.half_open_event_for_test = events.recorder();
+  return options;
+}
+
+constexpr const char* kRateLimited = "admission_refused:new connection rate limit exceeded";
+
+// The global limit refuses proven Initials once its tokens are spent, and a
+// source it refuses leaves no entry in the per-address table.
+TEST(QuicAdmission, SourcesRefusedByTheGlobalLimitAreNotTracked) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr int kSources = 10;
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = retry_first_options(*events, 1, 3600);
+    server_options.global_new_connection_rate_limit_capacity = 2;
+    server_options.global_new_connection_rate_limit_period = 3600;
+    auto server = co_await t.create_endpoint(server_options);
+
+    // Retry tokens for ten addresses, taken before any token is spent.
+    std::vector<std::unique_ptr<TokenCapturingRelay>> relays;
+    std::vector<std::string> initials;
+    for (int i = 0; i < kSources; i++) {
+      relays.push_back(std::make_unique<TokenCapturingRelay>(server.port, "127.0.0." + std::to_string(i + 2)));
+      initials.push_back(co_await capture_token_initial(t, *relays.back()));
+    }
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(0));
+
+    // The first two proven sources reach admission and take the global tokens.
+    relays[0]->send_to_server(initials[0]);
+    relays[1]->send_to_server(initials[1]);
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(2));
+    // Every later proven source is refused by the global limit and leaves no entry.
+    for (int i = 2; i < kSources; i++) {
+      relays[i]->send_to_server(initials[i]);
+    }
+    co_await poll_until(
+        [&] {
+          return events->total("admission_refused:global new connection rate limit exceeded") >=
+                 static_cast<size_t>(kSources - 2);
+        },
+        5.0, "later sources refused by the global limit");
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(2));
+    co_return td::Unit{};
+  });
+}
+
+// A full per-address table refuses new proven sources until its entries have
+// refilled, and then makes room.
+TEST(QuicAdmission, AFullSourceTableAdmitsAgainOnceEntriesRefill) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr int kSources = 12;
+    auto events = std::make_shared<HalfOpenEvents>();
+    // An entry charged once refills after a second: not before the refused
+    // sources below are sent, well before the wait for the refill ends.
+    auto server_options = retry_first_options(*events, 4, 1.0);
+    server_options.max_tracked_new_connection_sources = 2;
+    auto server = co_await t.create_endpoint(server_options);
+
+    // Retry tokens for every source, the last of which is used after the
+    // refill; tokens stay valid for ten seconds.
+    std::vector<std::unique_ptr<TokenCapturingRelay>> relays;
+    std::vector<std::string> initials;
+    for (int i = 0; i < kSources; i++) {
+      relays.push_back(std::make_unique<TokenCapturingRelay>(server.port, "127.0.0." + std::to_string(i + 2)));
+      initials.push_back(co_await capture_token_initial(t, *relays.back()));
+    }
+
+    relays[0]->send_to_server(initials[0]);
+    relays[1]->send_to_server(initials[1]);
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(2));
+    // Full, and both entries still draining: more sources are refused.
+    for (int i = 2; i < kSources - 1; i++) {
+      relays[i]->send_to_server(initials[i]);
+    }
+    co_await poll_until(
+        [&] {
+          return events->total("admission_refused:new connection rate limit table full") >=
+                 static_cast<size_t>(kSources - 3);
+        },
+        5.0, "sources refused by the full table");
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(2));
+    // Once the entries have refilled (and the scan budget has passed), the
+    // table makes room: they are dropped and the new source is the only one.
+    co_await td::actor::coro_sleep(td::Timestamp::in(2.0));
+    relays[kSources - 1]->send_to_server(initials[kSources - 1]);
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(1));
+    co_return td::Unit{};
+  });
+}
+
+// Tokenless Initials forged with a victim's address, far past its burst, spend
+// none of its budget and leave no entry; the victim's own handshake then
+// succeeds.
+TEST(QuicRetryFirst, ForgedInitialsDoNotSpendTheAddressBudget) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr size_t kForged = 20;
+    auto initial = co_await capture_initial(t);
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server = co_await t.create_endpoint(retry_first_options(*events, 2, 3600));
+
+    for (size_t i = 0; i < kForged; i++) {
+      send_initial_from("127.0.0.2", server.port, initial);
+    }
+    co_await poll_until([&] { return events->count("retry", "v4:127.0.0.2") >= kForged; }, 5.0,
+                        "every forged Initial drew a Retry");
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(0));
+    ASSERT_EQ(0u, events->total_with_prefix("admission_refused:"));
+
+    auto victim = co_await t.create_endpoint_on(quic_test_options(), "127.0.0.2");
+    ASSERT_TRUE(co_await handshake_completes(victim, server, 5.0));
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(1));
+    co_return td::Unit{};
+  });
+}
+
+// Tokenless Initials from more distinct addresses than the rate-limiter table
+// holds leave it empty, and a new peer still connects.
+TEST(QuicRetryFirst, ForgedSourcesBeyondTheTableSizeLeaveItEmpty) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr size_t kTable = 4;
+    constexpr size_t kForged = 3 * kTable + 1;
+    auto initial = co_await capture_initial(t);
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = retry_first_options(*events, 4, 3600);
+    server_options.max_tracked_new_connection_sources = kTable;
+    auto server = co_await t.create_endpoint(server_options);
+
+    for (size_t i = 0; i < kForged; i++) {
+      send_initial_from("127.0.0." + std::to_string(i + 2), server.port, initial);
+    }
+    co_await poll_until([&] { return events->total("retry") >= kForged; }, 5.0, "every forged Initial drew a Retry");
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(0));
+
+    auto peer = co_await t.create_endpoint_on(quic_test_options(), "127.0.0.30");
+    ASSERT_TRUE(co_await handshake_completes(peer, server, 5.0));
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(1));
+    ASSERT_EQ(0u, events->total_with_prefix("admission_refused:"));
+    co_return td::Unit{};
+  });
+}
+
+// With an address allowed one new connection, a real handshake through Retry
+// succeeds: its tokenless Initial is not charged, only the Initial carrying
+// the token. The address's next handshake is refused, so the limit is in force.
+TEST(QuicRetryFirst, AHandshakeThroughRetryCostsOneToken) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server = co_await t.create_endpoint(retry_first_options(*events, 1, 3600));
+
+    auto client = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(co_await handshake_completes(client, server, 5.0));
+    ASSERT_TRUE(events->count("retry", "v4:127.0.0.1") >= 1);
+    ASSERT_EQ(0u, events->total_with_prefix("admission_refused:"));
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(1));
+
+    auto second = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(!(co_await handshake_completes(second, server, 1.0)));
+    ASSERT_TRUE(events->count(kRateLimited, "v4:127.0.0.1") >= 1);
+    co_return td::Unit{};
+  });
+}
+
+// Initials whose Retry token does not verify (tampered, expired, or sent from
+// another port or address than the one it was issued for) draw a stateless
+// close of at most 1200 bytes, and change nothing: no rate-limiter entry, no
+// connection, no half-open eviction or refusal. The untampered Initial, from
+// the address its token was issued for, is admitted and evicts.
+TEST(QuicRetryFirst, InvalidTokensChargeNothing) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto sources = std::make_shared<PortSources>();
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = retry_first_options(*events, 4, 3600);
+    server_options.max_half_open_connections = 1;
+    server_options.source_key_for_test = sources->source_key();
+    auto server = co_await t.create_endpoint(server_options);
+    const std::string relay_source = "v4:127.0.0.1";
+
+    // A token that expires before it is used.
+    TokenCapturingRelay expiring(server.port, "127.0.0.1");
+    auto expired = co_await capture_token_initial(t, expiring);
+    co_await td::actor::coro_sleep(td::Timestamp::in(10.5));
+
+    // A half-open connection at the total, which an admitted newcomer would evict.
+    auto held = co_await hold_half_open(t, server, *sources, "v4:10.0.30.1");
+    TokenCapturingRelay relay(server.port, "127.0.0.1");
+    auto valid = co_await capture_token_initial(t, relay);
+    auto span = initial_token_span(valid);
+    ASSERT_TRUE(span.has_value());
+    auto tampered = valid;
+    tampered[span->first + span->second / 2] = static_cast<char>(tampered[span->first + span->second / 2] ^ 0x01);
+    auto tracked = co_await tracked_sources(server);
+    ASSERT_EQ(static_cast<size_t>(1), tracked);
+    auto before = co_await admission_counts(server, relay_source);
+    ASSERT_EQ(1u, before.half_open);
+    ASSERT_EQ(1u, before.connections);
+
+    expiring.send_to_server(expired);
+    relay.send_to_server(tampered);
+    int other_port = bound_udp_socket("127.0.0.1", 0);
+    send_datagram(other_port, server.port, valid);
+    int other_address = bound_udp_socket("127.0.0.2", relay.port());
+    send_datagram(other_address, server.port, valid);
+    co_await poll_until(
+        [&] {
+          return events->count("invalid_token", relay_source) >= 3 &&
+                 events->count("invalid_token", "v4:127.0.0.2") >= 1;
+        },
+        5.0, "every invalid token drew a stateless close");
+    for (int fd : {other_port, other_address}) {
+      auto replies = co_await receive_for(fd, 0.5);
+      ASSERT_EQ(1u, replies.size());
+      ASSERT_TRUE(!replies[0].empty());
+      ASSERT_TRUE(replies[0].size() <= 1200u);
+      ::close(fd);
+    }
+
+    ASSERT_EQ(tracked, co_await tracked_sources(server));
+    auto after = co_await admission_counts(server, relay_source);
+    ASSERT_EQ(before.connections, after.connections);
+    ASSERT_EQ(0u, after.inbound_from_source);
+    ASSERT_EQ(1u, after.half_open);
+    ASSERT_EQ(0u, after.half_open_evicted);
+    ASSERT_EQ(0u, after.refused_sources);
+    ASSERT_EQ(0u, after.refused_after_eviction);
+    ASSERT_EQ(0u, events->total_with_prefix("admission_refused:"));
+    ASSERT_EQ(0u, events->total("evicted"));
+
+    // The control: the same Initial, untampered, from its own address.
+    relay.send_to_server(valid);
+    co_await wait_admission_counts(
+        server, relay_source, [](const auto& c) { return c.half_open_evicted == 1 && c.inbound_from_source == 1; },
+        "the valid token was admitted and evicted the held handshake");
+    co_return td::Unit{};
+  });
+}
+
+// Traffic on existing connections is never admitted again: it keeps flowing
+// while both the per-address and the global admission budgets are spent.
+TEST(QuicRetryFirst, ExistingConnectionsKeepWorkingWhileAdmissionIsExhausted) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto initial = co_await capture_initial(t);
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = retry_first_options(*events, 1, 3600);
+    server_options.global_new_connection_rate_limit_capacity = 1;
+    server_options.global_new_connection_rate_limit_period = 3600;
+    auto server = co_await t.create_sender_node("server", next_port(), server_options);
+    auto established = co_await t.create_sender_node("established", next_port(), quic_test_options());
+    TestRunner::add_peer(established, server);
+    TestRunner::add_peer(server, established);
+    auto warm = co_await TestRunner::send_query_ex(established, server, "warm", 5.0, 1024);
+    ASSERT_EQ(warm.as_slice(), td::Slice("Qwarm"));
+
+    // Both budgets are spent: a new handshake gets no Retry, and neither do
+    // forged Initials.
+    auto late = co_await t.create_sender_node("late", next_port(), quic_test_options());
+    TestRunner::add_peer(late, server);
+    TestRunner::add_peer(server, late);
+    auto denied = co_await TestRunner::send_query_ex(late, server, "late", 1.0, 1024).wrap();
+    ASSERT_TRUE(denied.is_error());
+    late.quic_sender.reset();
+    auto withheld = events->total("retry_withheld");
+    ASSERT_TRUE(withheld >= 1);
+    constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
+    for (int i = 0; i < 5; i++) {
+      send_initial_from("127.0.0.1", server.port + kQuicPortOffset, initial);
+    }
+    co_await poll_until([&] { return events->total("retry_withheld") >= withheld + 5; }, 5.0,
+                        "forged Initials drew no Retry");
+
+    // Only the established connection can return these application-level echoes.
+    for (char byte : {'a', 'b', 'c'}) {
+      std::string payload(1, byte);
+      auto reply = co_await TestRunner::send_query_ex(established, server, payload, 5.0, 1024);
+      ASSERT_EQ("Q" + payload, reply.as_slice().str());
+    }
+    co_return td::Unit{};
+  });
+}
+
+// The half-open limits apply to proven Initials, each with its own reason,
+// while tokenless Initials under the same source only draw Retries: they are
+// not refused at the share, cannot evict, cannot arm the refusal after an
+// eviction, and are not refused by it. Refused attempts do not extend the
+// refusal.
+TEST(QuicRetryFirst, HalfOpenLimitsApplyToProvenInitialsOnly) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr size_t kForged = 5;
+    auto initial = co_await capture_initial(t);
+    auto sources = std::make_shared<PortSources>();
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = quic_test_options();
+    ASSERT_TRUE(server_options.stateless_retry);
+    server_options.max_half_open_connections = 1;
+    server_options.max_half_open_connections_per_source = 1;
+    server_options.half_open_evict_refusal = 3.0;
+    server_options.source_key_for_test = sources->source_key();
+    server_options.half_open_event_for_test = events->recorder();
+    auto server = co_await t.create_endpoint(server_options);
+    const std::string a = "v4:10.0.31.1";
+    const std::string b = "v4:10.0.31.2";
+    const std::string c = "v4:10.0.31.3";
+    const std::string share_exceeded = "admission_refused:source half-open connection share exceeded";
+    const std::string recently_evicted = "admission_refused:source recently evicted";
+
+    auto held_a = co_await hold_half_open(t, server, *sources, a);
+
+    // A is at its half-open share. Tokenless Initials under A draw Retries;
+    // a proven one is refused at the share.
+    auto retries = events->count("retry", a);
+    for (size_t i = 0; i < kForged; i++) {
+      send_initial_as(*sources, a, server.port, initial);
+    }
+    co_await poll_until([&] { return events->count("retry", a) >= retries + kForged; }, 5.0,
+                        "tokenless Initials at the share drew Retries");
+    ASSERT_EQ(0u, events->count(share_exceeded, a));
+    auto over_share = co_await start_stalled_handshake(t, server, *sources, a);
+    co_await poll_until([&] { return events->count(share_exceeded, a) >= 1; }, 5.0,
+                        "a proven Initial over the share was refused");
+    over_share.server.reset();
+
+    // At the half-open total, tokenless Initials from another source evict
+    // nothing and arm no refusal.
+    for (size_t i = 0; i < kForged; i++) {
+      send_initial_as(*sources, c, server.port, initial);
+    }
+    co_await poll_until([&] { return events->count("retry", c) >= kForged; }, 5.0,
+                        "tokenless Initials at the total drew Retries");
+    auto counts = co_await admission_counts(server, c);
+    ASSERT_EQ(0u, counts.half_open_evicted);
+    ASSERT_EQ(0u, counts.refused_sources);
+    ASSERT_TRUE(!counts.source_refused);
+    ASSERT_EQ(1u, counts.half_open);
+
+    // A proven newcomer evicts A, and A is refused for a while.
+    auto held_b = co_await hold_half_open(t, server, *sources, b);
+    counts = co_await wait_admission_counts(
+        server, a, [](const auto& x) { return x.half_open_evicted == 1 && x.inbound_from_source == 0; }, "A evicted");
+    ASSERT_TRUE(counts.source_refused);
+    held_a.server.reset();
+
+    // Tokenless Initials under A during the refusal draw Retries and are not
+    // counted as refused.
+    retries = events->count("retry", a);
+    for (size_t i = 0; i < kForged; i++) {
+      send_initial_as(*sources, a, server.port, initial);
+    }
+    co_await poll_until([&] { return events->count("retry", a) >= retries + kForged; }, 5.0,
+                        "tokenless Initials during the refusal drew Retries");
+    counts = co_await admission_counts(server, a);
+    ASSERT_EQ(0u, counts.refused_after_eviction);
+    ASSERT_EQ(0u, events->count(recently_evicted, a));
+
+    // A proven Initial from A is refused, with that reason.
+    auto refused = co_await start_stalled_handshake(t, server, *sources, a);
+    co_await poll_until([&] { return events->count(recently_evicted, a) >= 1; }, 5.0,
+                        "a proven Initial from the evicted source was refused");
+    refused.server.reset();
+    ASSERT_TRUE((co_await admission_counts(server, a)).refused_after_eviction >= 1);
+
+    // Once the period the eviction started has passed, A is admitted again.
+    jump_time_by(3.5);
+    auto back = co_await hold_half_open(t, server, *sources, a);
+    ASSERT_EQ(1u, (co_await admission_counts(server, a)).half_open_from_source);
+    co_return td::Unit{};
+  });
+}
+
+// An Initial admitted with a valid token whose connection cannot be built
+// leaves no connection, no half-open entry and no per-source count behind.
+// Its rate charge may stay.
+TEST(QuicRetryFirst, AConnectionThatFailsToBuildLeavesNothingBehind) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto events = std::make_shared<HalfOpenEvents>();
+    // One byte per source: no inbound connection can allocate its transport.
+    auto transport = std::make_shared<tos::quic::QuicTransportMemoryBudget>(64 << 20, 1);
+    auto server_options = retry_first_options(*events, 4, 3600);
+    server_options.transport_budget = transport;
+    auto server = co_await t.create_endpoint(server_options);
+
+    auto client = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(!(co_await handshake_completes(client, server, 1.0)));
+    client.server.reset();
+    // Proven and admitted: Retry sent, the address charged, nothing refused,
+    // and no connection was created to fail its first read.
+    ASSERT_TRUE(events->count("retry", "v4:127.0.0.1") >= 1);
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(1));
+    ASSERT_EQ(0u, events->total_with_prefix("admission_refused:"));
+    ASSERT_EQ(0u, events->total("first_read_failed"));
+    auto counts = co_await admission_counts(server, "v4:127.0.0.1");
+    ASSERT_EQ(0u, counts.connections);
+    ASSERT_EQ(0u, counts.half_open);
+    ASSERT_EQ(0u, counts.half_open_from_source);
+    ASSERT_EQ(0u, counts.inbound_from_source);
+    ASSERT_EQ(0u, transport->used());
+    ASSERT_EQ(0u, transport->tracked_sources());
+    co_return td::Unit{};
+  });
+}
+
+// A proven address is still refused over its rate, its flood-control count
+// and its source share, each with its own reason.
+TEST(QuicRetryFirst, ProvenAddressesAreStillLimited) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    struct Case {
+      const char* reason;
+      std::function<void(tos::quic::QuicServer::Options&)> configure;
+    };
+    std::vector<Case> cases;
+    cases.push_back(Case{kRateLimited, [](auto& o) {
+                           o.new_connection_rate_limit_capacity = 1;
+                           o.new_connection_rate_limit_period = 3600;
+                         }});
+    cases.push_back(Case{"admission_refused:flood control overflow", [](auto& o) { o.flood_control = 1; }});
+    cases.push_back(Case{"admission_refused:source connection share exceeded", [](auto& o) {
+                           o.flood_control.reset();
+                           o.max_connections_per_source = 1;
+                         }});
+    for (auto& limit : cases) {
+      auto events = std::make_shared<HalfOpenEvents>();
+      auto server_options = retry_first_options(*events, 0, 0.2);
+      limit.configure(server_options);
+      auto server = co_await t.create_endpoint(server_options);
+
+      auto first = co_await t.create_endpoint(quic_test_options());
+      ASSERT_TRUE(co_await handshake_completes(first, server, 5.0));
+      auto second = co_await t.create_endpoint(quic_test_options());
+      ASSERT_TRUE(!(co_await handshake_completes(second, server, 1.0)));
+      second.server.reset();
+      LOG_CHECK(events->count(limit.reason, "v4:127.0.0.1") >= 1) << "expected refusal: " << limit.reason;
+      ASSERT_TRUE(events->count("retry", "v4:127.0.0.1") >= 2);
+    }
+    co_return td::Unit{};
+  });
+}
+
+// With flood control off, addresses are still proven before admission: forged
+// Initials draw only Retries, the rate limiter is not used, and the source
+// share still refuses a proven address.
+TEST(QuicRetryFirst, WithoutFloodControlAddressesAreStillProven) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto initial = co_await capture_initial(t);
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = quic_test_options();
+    ASSERT_TRUE(!server_options.flood_control.has_value());
+    ASSERT_TRUE(server_options.stateless_retry);
+    server_options.max_connections_per_source = 1;
+    server_options.half_open_event_for_test = events->recorder();
+    auto server = co_await t.create_endpoint(server_options);
+
+    for (int i = 0; i < 5; i++) {
+      send_initial_from("127.0.0.1", server.port, initial);
+    }
+    co_await poll_until([&] { return events->total("retry") >= 5; }, 5.0, "forged Initials drew Retries");
+    auto counts = co_await admission_counts(server, "v4:127.0.0.1");
+    ASSERT_EQ(0u, counts.connections);
+
+    auto first = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(co_await handshake_completes(first, server, 5.0));
+    auto second = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(!(co_await handshake_completes(second, server, 1.0)));
+    ASSERT_TRUE(events->count("admission_refused:source connection share exceeded", "v4:127.0.0.1") >= 1);
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(0));
+    co_return td::Unit{};
+  });
+}
+
+// Without stateless Retry nothing proves an address, so the first Initial of a
+// handshake goes through admission and is charged: a forged Initial spends the
+// address's budget and opens a half-open connection, and the address's real
+// handshake is then refused. This mode keeps the limits but not the proof.
+TEST(QuicRetryFirst, WithoutRetryTheFirstInitialIsAdmittedAndCharged) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto initial = co_await capture_initial(t);
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = retry_first_options(*events, 1, 3600);
+    server_options.stateless_retry = false;
+    auto server = co_await t.create_endpoint(server_options);
+
+    send_initial_from("127.0.0.1", server.port, initial);
+    auto counts = co_await wait_admission_counts(
+        server, "v4:127.0.0.1", [](const auto& c) { return c.connections == 1; }, "forged Initial admitted");
+    ASSERT_EQ(1u, counts.half_open);
+    ASSERT_EQ(co_await tracked_sources(server), static_cast<size_t>(1));
+
+    auto client = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(!(co_await handshake_completes(client, server, 1.0)));
+    ASSERT_TRUE(events->count(kRateLimited, "v4:127.0.0.1") >= 1);
+    ASSERT_EQ(0u, events->total("retry"));
+    ASSERT_EQ(0u, events->total("retry_withheld"));
+    co_return td::Unit{};
+  });
+}
+
+// Short or malformed datagrams draw no reply at all. A well-formed tokenless
+// Initial, of at least 1200 bytes, draws a single Retry that is smaller.
+TEST(QuicRetryFirst, MalformedDatagramsDrawNoReplyAndRetriesAreSmall) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto initial = co_await capture_initial(t);
+    ASSERT_TRUE(initial.size() >= 1200u);
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server = co_await t.create_endpoint(retry_first_options(*events, 4, 3600));
+
+    int fd = bound_udp_socket("127.0.0.1", 0);
+    std::vector<std::string> malformed = {
+        initial.substr(0, 1),    initial.substr(0, 64),     initial.substr(0, 1199),
+        std::string(1200, '\0'), std::string(1200, '\xc0'),
+    };
+    auto unknown_version = initial;
+    unknown_version[1] = '\x0a';
+    unknown_version[2] = '\x1a';
+    unknown_version[3] = '\x2a';
+    unknown_version[4] = '\x3a';
+    malformed.push_back(unknown_version);
+    for (auto& datagram : malformed) {
+      send_datagram(fd, server.port, datagram);
+    }
+    auto replies = co_await receive_for(fd, 0.5);
+    ASSERT_EQ(0u, replies.size());
+    ASSERT_EQ(0u, events->total("retry"));
+    ASSERT_EQ(0u, events->total("invalid_token"));
+
+    send_datagram(fd, server.port, initial);
+    replies = co_await receive_for(fd, 0.5);
+    ASSERT_EQ(1u, replies.size());
+    ASSERT_TRUE(is_retry_packet(replies[0]));
+    ASSERT_TRUE(replies[0].size() <= 1200u);
+    ASSERT_TRUE(replies[0].size() < initial.size());
+    ASSERT_EQ(1u, events->total("retry"));
+    ::close(fd);
+    co_return td::Unit{};
+  });
+}
+
+// Before a Retry, the global new-connection limit is read without taking from
+// it. Tokenless Initials alone never spend it, so a proven handshake still
+// finds its token; once proven handshakes have spent it, tokenless Initials
+// get no Retry.
+TEST(QuicRetryFirst, TheGlobalGateWithholdsRetriesWithoutSpendingTokens) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr size_t kForged = 20;
+    auto initial = co_await capture_initial(t);
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto server_options = retry_first_options(*events, 0, 0.2);
+    server_options.global_new_connection_rate_limit_capacity = 1;
+    server_options.global_new_connection_rate_limit_period = 3600;
+    auto server = co_await t.create_endpoint(server_options);
+
+    for (size_t i = 0; i < kForged; i++) {
+      send_initial_from("127.0.0.1", server.port, initial);
+    }
+    co_await poll_until([&] { return events->total("retry") >= kForged; }, 5.0, "forged Initials drew Retries");
+    ASSERT_EQ(0u, events->total("retry_withheld"));
+
+    auto client = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(co_await handshake_completes(client, server, 5.0));
+    ASSERT_EQ(0u, events->total_with_prefix("admission_refused:"));
+
+    auto retries = events->total("retry");
+    int fd = bound_udp_socket("127.0.0.1", 0);
+    for (int i = 0; i < 5; i++) {
+      send_datagram(fd, server.port, initial);
+    }
+    co_await poll_until([&] { return events->total("retry_withheld") >= 5; }, 5.0, "Retries withheld");
+    auto replies = co_await receive_for(fd, 0.3);
+    ASSERT_EQ(0u, replies.size());
+    ASSERT_EQ(retries, events->total("retry"));
+    ::close(fd);
     co_return td::Unit{};
   });
 }

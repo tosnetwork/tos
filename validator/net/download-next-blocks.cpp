@@ -50,7 +50,8 @@ DownloadNextBlocks::DownloadNextBlocks(adnl::AdnlNodeIdShort local_id, overlay::
                                        bool allow_many, td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                                        td::actor::ActorId<adnl::AdnlSenderInterface> rldp,
                                        td::actor::ActorId<overlay::Overlays> overlays,
-                                       td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<BlockHandle> promise)
+                                       td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<BlockHandle> promise,
+                                       td::Promise<NextBlocksReply> reply)
     : local_id_(local_id)
     , overlay_id_(overlay_id)
     , handle_(handle)
@@ -62,7 +63,8 @@ DownloadNextBlocks::DownloadNextBlocks(adnl::AdnlNodeIdShort local_id, overlay::
     , rldp_(rldp)
     , overlays_(overlays)
     , client_(client)
-    , promise_(std::move(promise)) {
+    , promise_(std::move(promise))
+    , reply_(std::move(reply)) {
 }
 
 void DownloadNextBlocks::start_up() {
@@ -149,16 +151,33 @@ td::actor::Task<> DownloadNextBlocks::run() {
                             td::Timestamp::in(5.0), std::move(promise));
   }
 
-  td::BufferSlice response = co_await std::move(task);
+  auto r_response = co_await std::move(task).wrap();
+  if (r_response.is_error()) {
+    report_reply(NextBlocksReply::none);
+    co_return r_response.move_as_error();
+  }
+  td::BufferSlice response = r_response.move_as_ok();
   std::vector<tl_object_ptr<tos_api::tosNode_DataFull>> response_vec;
   if (allow_many_) {
-    auto f = CO_TRY(fetch_tl_object<tos_api::tosNode_nextBlocksFull>(std::move(response), true));
-    CO_TRY(validate_next_blocks_full(f->blocks_, MAX_BLOCKS));
-    response_vec = std::move(f->blocks_);
+    auto f = fetch_tl_object<tos_api::tosNode_nextBlocksFull>(std::move(response), true);
+    if (f.is_error()) {
+      report_reply(NextBlocksReply::malformed);
+      co_return f.move_as_error_prefix("malformed nextBlocksFull: ");
+    }
+    report_reply(NextBlocksReply::answered);
+    auto blocks = f.move_as_ok();
+    CO_TRY(validate_next_blocks_full(blocks->blocks_, MAX_BLOCKS));
+    response_vec = std::move(blocks->blocks_);
   } else {
-    auto f = CO_TRY(fetch_tl_object<tos_api::tosNode_DataFull>(std::move(response), true));
-    if (f->get_id() != tos_api::tosNode_dataFullEmpty::ID) {
-      response_vec.push_back(std::move(f));
+    auto f = fetch_tl_object<tos_api::tosNode_DataFull>(std::move(response), true);
+    if (f.is_error()) {
+      report_reply(NextBlocksReply::malformed);
+      co_return f.move_as_error_prefix("malformed dataFull: ");
+    }
+    report_reply(NextBlocksReply::answered);
+    auto block = f.move_as_ok();
+    if (block->get_id() != tos_api::tosNode_dataFullEmpty::ID) {
+      response_vec.push_back(std::move(block));
     }
   }
   if (response_vec.empty()) {
@@ -171,6 +190,12 @@ td::actor::Task<> DownloadNextBlocks::run() {
   }
   VLOG(FULL_NODE_DEBUG) << "Done";
   co_return td::Unit{};
+}
+
+void DownloadNextBlocks::report_reply(NextBlocksReply reply) {
+  if (reply_) {
+    reply_.set_value(std::move(reply));
+  }
 }
 
 td::actor::Task<> DownloadNextBlocks::process_block(tl_object_ptr<tos_api::tosNode_DataFull> obj) {
