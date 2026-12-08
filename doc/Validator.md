@@ -365,9 +365,9 @@ default is 1 GiB. If the state TTL is at least 30 days and Bloom filters are
 enabled, RocksDB's two-level index/filter is enabled and raises the default
 floor to 16 GiB.
 
-For a normal production validator, cap the CellDB block cache at 1 GiB by
-setting both byte-size options, and set the shared block cache of the other
-databases to 1 GiB explicitly as well:
+For a normal production validator, set the CellDB block-cache capacity to
+1 GiB with both byte-size options, and set the capacity of the shared block
+cache used by the other databases to 1 GiB explicitly as well:
 
 ```text
 # validator-engine arguments
@@ -379,11 +379,22 @@ TOS_ROCKSDB_BLOCK_CACHE_SIZE=1073741824
 
 Both CellDB options are needed, because the computed floor above would
 otherwise raise a 1 GiB `--celldb-cache-size` to about 4.66 GiB. The
-environment variable only restates the 1 GiB default, so that the cap does not
-depend on it. The cap bounds these block caches only, not the process RSS:
-MemTables, the V2 Cell-object cache and allocator retention come on top of it.
-Archive nodes (state TTL of 30 days or more) are excluded: size their cache to
-their retention, where the computed floor is 16 GiB.
+environment variable only restates the 1 GiB default, so that the setting does
+not depend on it. The two caches are separate, so their capacities add up to
+2 GiB.
+
+These capacities are eviction targets, not hard limits. The caches are LRU
+caches without a strict capacity limit: a block that a running read or
+iterator still holds cannot be evicted, so the usage of a cache can exceed its
+capacity while such blocks are pinned. Total process RSS is larger again:
+MemTables, the V2 Cell-object cache, allocator retention and other
+allocations come on top of the block caches.
+
+Nodes with long state retention (`--state-ttl` of 30 days or more) are outside
+this recommendation; size their cache separately. With Bloom filters enabled
+and no explicit minimum, their default CellDB floor is 16 GiB; an explicit
+`--celldb-cache-min-size` overrides it. `--archive-ttl` alone does not trigger
+this rule.
 
 For the constrained Stage A/B test profile, set both options. Setting only
 `--celldb-cache-size` is insufficient because CellDB V2 will raise it to the
