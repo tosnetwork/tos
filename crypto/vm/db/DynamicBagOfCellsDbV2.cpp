@@ -1167,7 +1167,9 @@ class DynamicBagOfCellsDbImplV2 : public DynamicBagOfCellsDb {
       bool force_drop_cache = cell_db_reader_->force_drop_cache();
       if (refresh == ReaderRefresh::AllowReuse && loader && cache_size < options_.cache_size_max &&
           cell_db_reader_ttl_ < options_.cache_ttl_max && !force_drop_cache) {
-        // keep cache
+        // The cache contains normal commits newer than the base snapshot.
+        // Keep their latest durable view for readers surviving an external write.
+        latest_committed_loader_ = std::move(loader);
         cell_db_reader_ttl_++;
         return td::Status::OK();
       }
@@ -1185,6 +1187,10 @@ class DynamicBagOfCellsDbImplV2 : public DynamicBagOfCellsDb {
                      << " drop_count=" << cache_drop_count_ << " rss_before=" << format_bytes_opt(rss_before_drop);
       }
       cache_stats_.apply_diff(cell_db_reader_->get_stats());
+      if (refresh == ReaderRefresh::RequireFresh && latest_committed_loader_) {
+        cell_db_reader_->publish_retirement_loader(std::move(latest_committed_loader_));
+      }
+      latest_committed_loader_.reset();
       cell_db_reader_->drop_cache();
       cell_db_reader_ = {};
       trim_allocator_after_cache_drop(rss_before_drop);
@@ -1265,6 +1271,12 @@ class DynamicBagOfCellsDbImplV2 : public DynamicBagOfCellsDb {
       }
       return false;
     }
+    void publish_retirement_loader(std::unique_ptr<CellLoader> loader) {
+      // Called once on the owning actor, before detaching the cache. Keep the
+      // loader alive for outstanding readers, including lazy child references.
+      retirement_loader_ = std::move(loader);
+      detached_loader_.store(retirement_loader_.get(), std::memory_order_release);
+    }
     void drop_cache() {
       // NOT thread safe
       internal_storage_.reset();
@@ -1334,7 +1346,7 @@ class DynamicBagOfCellsDbImplV2 : public DynamicBagOfCellsDb {
       stats_.load_cell_ext.inc();
       auto storage = weak_storage_.lock();
       if (!storage) {
-        TRY_RESULT(load_result, load_cell_no_cache(ext_cell->get_hash().as_slice()));
+        TRY_RESULT(load_result, load_cell_no_cache(ext_cell->get_hash().as_slice(), false));
         return load_result.cell_;
       }
       // we delayed registering ext cell till this moment
@@ -1428,6 +1440,8 @@ class DynamicBagOfCellsDbImplV2 : public DynamicBagOfCellsDb {
     std::shared_ptr<CellInfoStorage> internal_storage_{std::make_shared<CellInfoStorage>()};
     std::weak_ptr<CellInfoStorage> weak_storage_{internal_storage_};
     std::unique_ptr<CellLoader> cell_loader_;
+    std::unique_ptr<CellLoader> retirement_loader_;
+    std::atomic<CellLoader *> detached_loader_{nullptr};
     CacheStats stats_;
 
     Ref<DataCell> load_cell_fast_path(td::Slice hash, bool may_block, bool *loaded) {
@@ -1453,9 +1467,11 @@ class DynamicBagOfCellsDbImplV2 : public DynamicBagOfCellsDb {
       }
       return {};
     }
-    td::Result<CellLoader::LoadResult> load_cell_no_cache(td::Slice hash) {
+    td::Result<CellLoader::LoadResult> load_cell_no_cache(td::Slice hash, bool has_cache) {
       stats_.load_cell_no_cache.inc();
-      TRY_RESULT(load_result, cell_loader_->load(hash, true, *this));
+      // Live cache refcount deltas are relative to the original base snapshot.
+      auto *retired = has_cache ? nullptr : detached_loader_.load(std::memory_order_acquire);
+      TRY_RESULT(load_result, (retired ? retired : cell_loader_.get())->load(hash, true, *this));
       if (load_result.status == CellLoader::LoadResult::NotFound) {
         stats_.kv_read_not_found.inc();
         return td::Status::Error("Cell load failed: not in db");
@@ -1464,8 +1480,8 @@ class DynamicBagOfCellsDbImplV2 : public DynamicBagOfCellsDb {
       return load_result;
     }
     td::Result<Ref<DataCell>> load_cell_slow_path(td::Slice hash) {
-      TRY_RESULT(load_result, load_cell_no_cache(hash));
       auto storage = weak_storage_.lock();
+      TRY_RESULT(load_result, load_cell_no_cache(hash, storage != nullptr));
       if (!storage) {
         return load_result.cell_;
       }
@@ -1509,6 +1525,7 @@ class DynamicBagOfCellsDbImplV2 : public DynamicBagOfCellsDb {
   std::shared_ptr<CellDbReaderImpl> atomic_cell_db_reader_;
 
   std::shared_ptr<CellDbReaderImpl> cell_db_reader_;
+  std::unique_ptr<CellLoader> latest_committed_loader_;
   size_t cell_db_reader_ttl_{0};
   size_t cache_drop_count_{0};
   td::NamedStats cache_stats_;
