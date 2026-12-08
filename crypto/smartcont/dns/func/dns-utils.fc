@@ -1,6 +1,11 @@
 const int one_month = 2592000; ;; 1 month in seconds = 60 * 60 * 24 * 30
 const int one_year = 31622400; ;; 1 year in seconds = 60 * 60 * 24 * 366
-;; auction_start_time is defined in tos-config.fc (deployment decision, see that file)
+;; The auction start time is deployment data, not a compile-time constant: the
+;; Collection carries it in its storage and hands it to every Domain Item it
+;; deploys. The bounds below only reject values that cannot be a launch instant
+;; (zero, a truncated value, milliseconds instead of seconds).
+const int min_auction_start_time = 1577836800; ;; 2020-01-01 00:00:00 UTC
+const int max_auction_start_time = 4102444800; ;; 2100-01-01 00:00:00 UTC
 const int one_ton = 1000000000;
 const int dns_next_resolver_prefix = 0xba93; ;; dns_next_resolver prefix - https://github.com/ton-blockchain/ton/blob/7e3df93ca2ab336716a230fceb1726d81bac0a06/crypto/block/block.tlb#L819
 
@@ -94,7 +99,7 @@ int check_domain_string(slice domain) {
     return (10, 1);
 }
 
-int get_min_price(int domain_bits_length, int now_time) {
+int get_min_price(int domain_bits_length, int now_time, int auction_start_time) {
     (int start_min_price, int end_min_price) = get_min_price_config(domain_bits_length / 8);
     start_min_price *= one_ton;
     end_min_price *= one_ton;

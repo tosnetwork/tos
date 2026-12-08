@@ -14,6 +14,7 @@ funcer({'logVmOps': false, 'logFiftCode': false}, {
             "amount": 1000 * TOS,
             "body": [
                 'Address', '0:' + USER_ADDRESS,
+                'uint64', AUCTION_START_TIME, // start time of the minting Collection
                 'cell', [
                     'string', 'alice'
                 ],

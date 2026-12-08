@@ -5,19 +5,65 @@
 //   - StateInit BOCs for external deployment;
 //   - code hashes for the reproducible-build record.
 //
-// Usage:
-//   export FIFTPATH="<repo>/test/shim:<tos>/crypto/fift/lib"
-//   fift -s deploy/gen-deploy.fif [<collection-content-url>]
+// Usage (from crypto/smartcont/dns, FIFTPATH pointing at crypto/fift/lib):
+//   fift -s deploy/gen-deploy.fif <auction-start-unixtime> [allow-elapsed] [<collection-content-url>]
+//
+// The auction start time is deployment data. It has no default: the operator
+// states the launch instant, the tool prints the schedule that instant
+// produces, and a start time that has already passed is refused unless
+// `allow-elapsed` is given (a test network that wants a partially or fully
+// elapsed launch ramp). A mainnet deployment therefore cannot silently start
+// with part of the ramp already gone.
 //
 // The printed code hashes and addresses are what the governance activation
-// record and ConfigParam 4 proposal must reference. Rerunning after any
-// source or tos-config.fc change yields different values by construction.
+// record and a ConfigParam 4 proposal must reference. A different start time
+// or content URL yields a different Collection address and so a different
+// Root address; the code hashes depend on the sources only.
 
 "TosUtil.fif" include
 "Asm.fif" include
+"deploy/dns-deploy-lib.fif" include
 
-$# 1 >= { 1 $() } { "https://tos.network/dns/collection.json" } cond
-constant collection-content-url
+{ ."usage: fift -s deploy/gen-deploy.fif <auction-start-unixtime> [allow-elapsed] [<collection-content-url>]" cr
+  ."  <auction-start-unixtime>  launch instant in unix seconds (required, no default)" cr
+  ."  allow-elapsed             accept a start time that has already passed (test networks only)" cr
+  ."  <collection-content-url>  default https://tos.network/dns/collection.json" cr
+  1 halt
+} : usage
+
+$# 1 < ' usage if
+$# 3 > ' usage if
+
+variable allow-elapsed  false allow-elapsed !
+variable content-url    "https://tos.network/dns/collection.json" content-url !
+variable url-given      false url-given !
+
+// every argument after the start time is either the literal flag or the URL
+{ dup "allow-elapsed" $= {
+    drop allow-elapsed @ abort"allow-elapsed given twice" true allow-elapsed !
+  } {
+    url-given @ abort"more than one collection content url given"
+    dup $len 0= abort"collection content url is empty"
+    dup $len 120 > abort"collection content url is longer than 120 bytes"
+    content-url ! true url-given !
+  } cond
+} : take-option
+$# 2 >= { 2 $() take-option } if
+$# 3 >= { 3 $() take-option } if
+
+1 $() parse-unixtime check-auction-start-time constant auction-start-time
+now constant gen-time
+gen-time auction-start-time elapsed-months constant months-elapsed
+auction-start-time gen-time <= constant elapsed?
+
+elapsed? allow-elapsed @ not and {
+  ."REFUSED: auction start time " auction-start-time ._ ." (" auction-start-time .utc
+  .") is not in the future (now " gen-time ._ .", " gen-time .utc .")." cr
+  ."Registration would open as soon as the Collection is deployed, " months-elapsed ._
+  ." month(s) into the launch ramp." cr
+  ."Choose a future start time, or pass allow-elapsed for a test network." cr
+  2 halt
+} if
 
 // ---- load compiled code ----
 "func/build/root-dns-code.fif" include constant root-code
@@ -29,11 +75,39 @@ constant collection-content-url
 ."  collection: " collection-code hashu 64x. cr
 ."  item:       " item-code hashu 64x. cr cr
 
+// ---- deployment data ----
+."auction start time: " auction-start-time ._ ."  (" auction-start-time .utc .")" cr
+."collection content: " content-url @ type cr
+elapsed? {
+  ."WARNING: allow-elapsed: the start time is in the past; " months-elapsed ._
+  ." month(s) of the launch ramp have already elapsed." cr
+  ."         Do not use these artifacts for a mainnet deployment." cr
+} {
+  ."registration opens in " auction-start-time gen-time - ._ ." seconds (strictly after the start time)" cr
+} cond
+cr
+
+// ---- the schedule this start time produces ----
+// One row per 30-day month: the first-auction duration for a registration in
+// that month, and the minimum price of the most and least expensive tiers.
+."launch ramp (30-day months after the start time):" cr
+."  month  from                  first auction  min price 4 chars  min price 11+ chars" cr
+{ dup 10 < { ."  " } { ." " } cond ._ } : .month
+{ dup ."   " .month
+  ."     " dup one-month * auction-start-time + .utc
+  ."  " dup first-auction-duration ._ ." s"
+  ."       " dup 1000 100 rot min-price-after .tos-amount ." TOS"
+  ."   " dup 10 1 rot min-price-after .tos-amount ." TOS"
+  months-elapsed over = elapsed? and { ."   <- now" } if
+  drop cr
+} : .ramp-row
+0 { dup .ramp-row 1+ } 23 times drop
+."  (durations stay at " auction-end-duration ._ ." s from month 12; prices stay at the end tier from month 22;" cr
+."   a re-auction after release always lasts " auction-start-duration ._ ." s)" cr cr
+
 // ---- collection StateInit ----
-// storage: content:^Cell nft_item_code:^Cell  (offchain content tag 0x01 + url)
-<b 1 8 u, collection-content-url $, b> constant collection-content
-<b collection-content ref, item-code ref, b> constant collection-data
-<b b{00110} s, collection-code ref, collection-data ref, b> constant collection-state-init
+content-url @ item-code auction-start-time collection-data-cell constant collection-data
+collection-code collection-data state-init-cell constant collection-state-init
 Basechain collection-state-init hashu 2constant collection-addr
 
 ."collection address: " collection-addr .addr cr
@@ -42,7 +116,7 @@ Basechain collection-state-init hashu 2constant collection-addr
 // ---- root StateInit ----
 // storage: MsgAddressInt of the .tos Collection
 <b collection-addr Addr, b> constant root-data
-<b b{00110} s, root-code ref, root-data ref, b> constant root-state-init
+root-code root-data state-init-cell constant root-state-init
 Masterchain root-state-init hashu 2constant root-addr
 
 ."root address (ConfigParam 4 value): " root-addr .addr cr

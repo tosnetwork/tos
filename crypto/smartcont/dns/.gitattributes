@@ -1,0 +1,3 @@
+# The parity patches are compared byte for byte with a freshly generated diff,
+# whose context lines for blank source lines are a single space.
+parity/*.diff -text -whitespace

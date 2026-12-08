@@ -1,5 +1,5 @@
 "Asm.fif" include
-// automatically generated from `stdlib.fc` `tos-config.fc` `dns-utils.fc` `root-dns.fc`
+// automatically generated from `stdlib.fc` `dns-utils.fc` `root-dns.fc`
 PROGRAM{
   DECLPROC zero_address
   DECLPROC get_top_domain_bits
@@ -178,18 +178,17 @@ PROGRAM{
     1 PUSHINT	//  _29=10 _30=1
   }>
   get_min_price PROC:<{
-    //  domain_bits_length now_time
-    SWAP	//  now_time domain_bits_length
-    3 RSHIFT#	//  now_time _5
-    get_min_price_config CALLDICT	//  now_time start_min_price end_min_price
+    //  domain_bits_length now_time auction_start_time
+    s0 s2 XCHG	//  auction_start_time now_time domain_bits_length
+    3 RSHIFT#	//  auction_start_time now_time _6
+    get_min_price_config CALLDICT	//  auction_start_time now_time start_min_price end_min_price
     SWAP
-    1000000000 PUSHINT	//  now_time end_min_price start_min_price _7=1000000000
-    MUL	//  now_time end_min_price start_min_price
+    1000000000 PUSHINT	//  auction_start_time now_time end_min_price start_min_price _8=1000000000
+    MUL	//  auction_start_time now_time end_min_price start_min_price
     SWAP
-    1000000000 PUSHINT	//  now_time start_min_price end_min_price _9=1000000000
-    MUL	//  now_time start_min_price end_min_price
-    s0 s2 XCHG
-    1798761600 PUSHINT	//  end_min_price start_min_price now_time _12=1798761600
+    1000000000 PUSHINT	//  auction_start_time now_time start_min_price end_min_price _10=1000000000
+    MUL	//  auction_start_time now_time start_min_price end_min_price
+    s2 s3 XCHG2	//  end_min_price start_min_price now_time auction_start_time
     SUB	//  end_min_price start_min_price seconds
     2592000 PUSHINT	//  end_min_price start_min_price seconds _15=2592000
     DIV	//  end_min_price start_min_price months

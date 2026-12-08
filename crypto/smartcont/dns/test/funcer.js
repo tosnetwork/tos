@@ -169,7 +169,7 @@ contract_address     // myself
 global_config        // global_config
 10 tuple 1 tuple constant c7
 
-msg_value${i} in_msg${i} in_msg_body${i} <s 0 code storage c7 0x75 runvmx
+msg_value${i} in_msg${i} in_msg_body${i} <s 0 code ${inMsg.data ? makeCell(inMsg.data) : 'storage'} c7 0x75 runvmx
 // returns ...values exit_code new_c4 c5
 swap rot
 
@@ -248,7 +248,8 @@ msg.body hashu ${makeCell(outMsg.body)} hashu <>
   ."Expected " ${makeCell(outMsg.body)} <s csr.
   ."Got      " msg.body <s csr.
 0 halt } if
-"${outMsg.to}" parse-smc-addr drop msg.dest 2<> { ."Error: incorrect message destination" cr 0 halt } if
+${("to" in outMsg) ? `"${outMsg.to}" parse-smc-addr drop msg.dest 2<> { ."Error: incorrect message destination" cr 0 halt } if` : ''}
+msg.init null? ${outMsg.stateInit ? '' : 'not '}{ ."Error: ${outMsg.stateInit ? 'a StateInit is expected' : 'unexpected StateInit'}" cr 0 halt } if
 msg.value ${outMsg.amount} <> { ."Error: incorrect message value" cr 0 halt } if
 send-mode ${("sendMode" in outMsg)? outMsg.sendMode : 3} <> 
 { ."Error: incorrect message sendmode" cr 
@@ -369,10 +370,14 @@ const calculateOutputLength = (output) => {
 }
 
 const makeGetMethod = (getMethod) => {
+    // A message that ends in an exception leaves the exception argument on the
+    // stack; clear it so the output-length check below counts only this
+    // getter's results.
     return `
+{ depth 0> } { drop } while
 ${makeStackValues(getMethod.args)}
-"${getMethod.name}" method_id code storage c7 0x15 runvmx drop
-${makeCheckZeroExitCode()}
+"${getMethod.name}" method_id code ${getMethod.data ? makeCell(getMethod.data) : 'storage'} c7 0x15 runvmx drop
+${getMethod.exit_code ? makeCheckExitCode(getMethod.exit_code) : makeCheckZeroExitCode()}
 ${!getMethod.output ? '' : `
 depth ${calculateOutputLength(getMethod.output)} <>
 { ."Error: incorrect output length of ${getMethod.name}; output: " .s cr 0 halt } if
@@ -435,7 +440,8 @@ const makeTestFif = (data) => {
   1 i@+ swap { ref@+ swap } { null } cond =: msg.extra
   Tomi@+ nip Tomi@+ nip
   64 u@+ nip 32 u@+ nip
-  1 i@+ swap abort"StateInit is not supported"
+  // a StateInit is accepted only as a reference (how the Collection attaches it)
+  1 i@+ swap { 1 i@+ swap not abort"inline StateInit is not supported" ref@+ } { null } cond =: msg.init
   1 i@+ swap { ref@ } { s>c } cond =: msg.body
 } : parse-int-msg
 

@@ -15,9 +15,12 @@ cd "$SCRIPT_DIR"
 node test/root.js &&
 node test/collection.js &&
 node test/collection-config.js &&
+node test/collection-start-time.js &&
+node test/collection-start-time-invalid.js &&
 #node test/collection-get.js &&
 node test/item.js &&
 node test/item-already-init.js &&
+node test/item-start-time.js &&
 node test/item-bid.js &&
 node test/item-bid-prolong.js &&
 node test/item-config.js &&

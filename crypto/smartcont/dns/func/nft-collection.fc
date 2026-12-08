@@ -3,20 +3,28 @@
 ;; storage scheme
 ;; storage#_ collection_content:^Cell
 ;;           nft_item_code:^Cell
+;;           auction_start_time:uint64
 ;;           = Storage;
+;;
+;; auction_start_time is chosen when the Collection is deployed. It gates
+;; registration (error 199), anchors the minimum-price decay, and is handed to
+;; every Domain Item in the deployment message so the Item's first-auction
+;; duration and its later re-auction price use the same instant.
 
-(cell, cell) load_data() inline {
+(cell, cell, int) load_data() inline {
     var ds = get_data().begin_parse();
-    return (
-            ds~load_ref(), ;; content
-            ds~load_ref() ;; nft_item_code
-    );
+    cell content = ds~load_ref();
+    cell nft_item_code = ds~load_ref();
+    int auction_start_time = ds~load_uint(64);
+    ds.end_parse(); ;; nothing else may follow the three storage fields
+    return (content, nft_item_code, auction_start_time);
 }
 
-() save_data(cell content, cell nft_item_code) impure inline {
+() save_data(cell content, cell nft_item_code, int auction_start_time) impure inline {
     set_data(begin_cell()
             .store_ref(content)
             .store_ref(nft_item_code)
+            .store_uint(auction_start_time, 64)
             .end_cell());
 }
 
@@ -61,7 +69,10 @@ slice calculate_nft_item_address(int wc, cell state_init) {
 
     int op = in_msg_body~load_uint(32);
 
-    var (content, nft_item_code) = load_data();
+    var (content, nft_item_code, auction_start_time) = load_data();
+    ;; a Collection deployed with a start time that cannot be a launch instant
+    ;; accepts nothing, including the message that would deploy it
+    throw_unless(198, (auction_start_time >= min_auction_start_time) & (auction_start_time <= max_auction_start_time));
 
     if (op == 0) { ;; deploy new nft
         int now_time = now();
@@ -72,7 +83,7 @@ slice calculate_nft_item_address(int wc, cell state_init) {
         throw_unless(201, len <= 126 * 8); ;; maxmimum 126 characters
         throw_unless(202, mod(len, 8) == 0);
         throw_unless(203, check_domain_string(domain));
-        int min_price = get_min_price(len, now_time);
+        int min_price = get_min_price(len, now_time, auction_start_time);
         throw_unless(204, msg_value >= min_price);
 
         int item_index = slice_hash(domain);
@@ -87,6 +98,7 @@ slice calculate_nft_item_address(int wc, cell state_init) {
 
         cell nft_content = begin_cell()
                 .store_slice(sender_address)
+                .store_uint(auction_start_time, 64) ;; the Item keeps the start time of the Collection that minted it
                 .store_ref(begin_cell().store_slice(domain).end_cell())
                 .end_cell();
         deploy_nft_item(item_index, nft_item_code, nft_content);
@@ -102,12 +114,17 @@ slice calculate_nft_item_address(int wc, cell state_init) {
 ;; Get methods
 
 (int, cell, slice) get_collection_data() method_id {
-    var (content, nft_item_code) = load_data();
+    var (content, nft_item_code, auction_start_time) = load_data();
     return (-1, content, zero_address());
 }
 
+int get_auction_start_time() method_id {
+    var (content, nft_item_code, auction_start_time) = load_data();
+    return auction_start_time;
+}
+
 slice get_nft_address_by_index(int index) method_id {
-    var (content, nft_item_code) = load_data();
+    var (content, nft_item_code, auction_start_time) = load_data();
     cell state_init = calculate_nft_item_state_init(index, nft_item_code);
     return calculate_nft_item_address(workchain(), state_init);
 }

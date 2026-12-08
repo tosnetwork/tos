@@ -1,39 +1,62 @@
 #!/usr/bin/env -S fift -s
 // Generate cross-language ground-truth vectors for the .tos client libraries.
-// Output is JSON on stdout; redirect into the shared vector corpus.
+// Output is JSON on stdout (the VM trace of the depth helper goes to stderr);
+// redirect stdout into the shared vector corpus.
+//
+// Usage (from crypto/smartcont/dns, FIFTPATH pointing at crypto/fift/lib):
+//   fift -s deploy/gen-vectors.fif <auction-start-unixtime>
+//
+// The start time is the deployment the vectors describe; like gen-deploy.fif
+// there is no default. Vectors are pure address arithmetic, so a start time in
+// the past is accepted here.
 "TosUtil.fif" include
 "Asm.fif" include
+"deploy/dns-deploy-lib.fif" include
+
+$# 1 <> { ."usage: fift -s deploy/gen-vectors.fif <auction-start-unixtime>" cr 1 halt } if
+1 $() parse-unixtime check-auction-start-time constant auction-start-time
 
 "func/build/nft-item-code.fif" include constant item-code
 "func/build/nft-collection-code.fif" include constant collection-code
+"func/build/root-dns-code.fif" include constant root-code
 
-// collection StateInit exactly as deploy/gen-deploy.fif builds it
+// collection and root StateInit exactly as deploy/gen-deploy.fif builds them
 "https://tos.network/dns/collection.json" constant collection-content-url
-<b 1 8 u, collection-content-url $, b> constant collection-content
-<b collection-content ref, item-code ref, b> constant collection-data
-<b b{00110} s, collection-code ref, collection-data ref, b> constant collection-state-init
+collection-content-url item-code auction-start-time collection-data-cell constant collection-data
+collection-code collection-data state-init-cell constant collection-state-init
 Basechain collection-state-init hashu 2constant collection-addr
+<b collection-addr Addr, b> constant root-data
+root-code root-data state-init-cell constant root-state-init
+Masterchain root-state-init hashu 2constant root-addr
 
 // item_index = slice_hash("alice")  (repr hash of the cell holding the slice)
 <b "alice" $, b> hashu constant alice-index
 
-// item data + StateInit (upstream layout)
+// item data + StateInit. The initial item data is the index and the Collection
+// address only; the start time reaches the item in the Collection's deployment
+// message, so it is not part of the item address.
 <b alice-index 256 u, collection-addr Addr, b> constant item-data
-<b b{00110} s, item-code ref, item-data ref, b> constant item-state-init
+item-code item-data state-init-cell constant item-state-init
 0 item-state-init hashu 2constant item-addr
 
 { 34 emit } : q
+// ( x -- )  print a 256-bit value as 64 hex digits with no trailing space
+{ (x.) 64 over $len - { "0" swap $+ } swap times type } : .hash
 // ( c -- depth )  cell depth via TVM CDEPTH
 <{ CDEPTH }>s constant cdepth-code
 { cdepth-code runvmcode drop } : cdepth
 ."{" cr
+."  " q ."auction_start_time" q .": " auction-start-time ._ ."," cr
 ."  " q ."collection_content_url" q .": " q collection-content-url type q ."," cr
-."  " q ."item_code_hash" q .": " q item-code hashu 64x. q ."," cr
+."  " q ."root_code_hash" q .": " q root-code hashu .hash q ."," cr
+."  " q ."collection_code_hash" q .": " q collection-code hashu .hash q ."," cr
+."  " q ."item_code_hash" q .": " q item-code hashu .hash q ."," cr
 ."  " q ."item_code_depth" q .": " item-code cdepth ._ ."," cr
-."  " q ."collection_address" q .": " q ."0:" collection-addr nip 64x. q ."," cr
-."  " q ."alice_slice_hash" q .": " q alice-index 64x. q ."," cr
-."  " q ."alice_item_data_hash" q .": " q item-data hashu 64x. q ."," cr
+."  " q ."collection_address" q .": " q ."0:" collection-addr nip .hash q ."," cr
+."  " q ."root_address" q .": " q ."-1:" root-addr nip .hash q ."," cr
+."  " q ."alice_slice_hash" q .": " q alice-index .hash q ."," cr
+."  " q ."alice_item_data_hash" q .": " q item-data hashu .hash q ."," cr
 ."  " q ."alice_item_data_depth" q .": " item-data cdepth ._ ."," cr
-."  " q ."alice_item_state_init_hash" q .": " q item-state-init hashu 64x. q ."," cr
-."  " q ."alice_item_address" q .": " q ."0:" item-addr nip 64x. q cr
+."  " q ."alice_item_state_init_hash" q .": " q item-state-init hashu .hash q ."," cr
+."  " q ."alice_item_address" q .": " q ."0:" item-addr nip .hash q cr
 ."}" cr
