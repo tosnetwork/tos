@@ -365,13 +365,25 @@ default is 1 GiB. If the state TTL is at least 30 days and Bloom filters are
 enabled, RocksDB's two-level index/filter is enabled and raises the default
 floor to 16 GiB.
 
-For a normal production validator, omit both byte-size overrides and let that
-policy select the cache:
+For a normal production validator, cap the CellDB block cache at 1 GiB by
+setting both byte-size options, and set the shared block cache of the other
+databases to 1 GiB explicitly as well:
 
 ```text
-# no --celldb-cache-size override
-# no --celldb-cache-min-size override
+# validator-engine arguments
+--celldb-cache-size 1073741824 --celldb-cache-min-size 1073741824
+
+# process environment
+TOS_ROCKSDB_BLOCK_CACHE_SIZE=1073741824
 ```
+
+Both CellDB options are needed, because the computed floor above would
+otherwise raise a 1 GiB `--celldb-cache-size` to about 4.66 GiB. The
+environment variable only restates the 1 GiB default, so that the cap does not
+depend on it. The cap bounds these block caches only, not the process RSS:
+MemTables, the V2 Cell-object cache and allocator retention come on top of it.
+Archive nodes (state TTL of 30 days or more) are excluded: size their cache to
+their retention, where the computed floor is 16 GiB.
 
 For the constrained Stage A/B test profile, set both options. Setting only
 `--celldb-cache-size` is insufficient because CellDB V2 will raise it to the
