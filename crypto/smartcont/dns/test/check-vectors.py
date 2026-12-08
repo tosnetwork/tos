@@ -7,6 +7,7 @@ domains/packages/protocol/test/vectors.json and in the release block of
 test/testdata/tip-1-dns-v1.json. Needs `fift` on PATH and FIFTPATH set, as for
 gen-vectors.fif itself. Exit 0 = identical, 1 = a mismatch, 2 = could not run.
 """
+
 import json
 import os
 import subprocess
@@ -62,7 +63,9 @@ def main():
         if key not in committed:
             mismatches.append(f"vectors.json lacks {key} (generated {value!r})")
         elif committed[key] != value:
-            mismatches.append(f"vectors.json {key}: committed {committed[key]!r}, generated {value!r}")
+            mismatches.append(
+                f"vectors.json {key}: committed {committed[key]!r}, generated {value!r}"
+            )
     for key, release_key in TIP1_RELEASE_FIELDS.items():
         if key not in generated:
             mismatches.append(f"gen-vectors.fif no longer prints {key}")
@@ -75,7 +78,9 @@ def main():
         for line in mismatches:
             print("MISMATCH " + line, file=sys.stderr)
         return 1
-    print(f"OK   {len(generated)} generated fields equal the committed vectors (start time {start})")
+    print(
+        f"OK   {len(generated)} generated fields equal the committed vectors (start time {start})"
+    )
     return 0
 
 

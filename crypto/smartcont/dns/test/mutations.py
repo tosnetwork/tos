@@ -13,6 +13,7 @@ Exit codes: 0 = every mutation was caught; 1 = a mutation survived, or the
 unmodified sources fail; 2 = a mutation no longer applies to the sources (the
 mutation list must be updated with the contract).
 """
+
 import os
 import shutil
 import subprocess
@@ -26,46 +27,188 @@ ENV = dict(os.environ)
 ENV["PATH"] = os.path.join(TOS_BUILD, "crypto") + os.pathsep + ENV.get("PATH", "")
 ENV["FIFTPATH"] = os.path.join(TOS_SRC, "crypto", "fift", "lib")
 
-TESTS = ['collection', 'collection-start-time', 'collection-start-time-invalid', 'item', 'item-already-init',
-         'item-start-time', 'item-bid', 'item-bid-prolong', 'item-transfer', 'item-loss', 'item-fill-up',
-         'item-edit-record', 'item-delete-record', 'item-finish-auction-change-content', 'item-config', 'item-get']
-C, I, U = 'func/nft-collection.fc', 'func/nft-item.fc', 'func/dns-utils.fc'
+TESTS = [
+    "collection",
+    "collection-start-time",
+    "collection-start-time-invalid",
+    "item",
+    "item-already-init",
+    "item-start-time",
+    "item-bid",
+    "item-bid-prolong",
+    "item-transfer",
+    "item-loss",
+    "item-fill-up",
+    "item-edit-record",
+    "item-delete-record",
+    "item-finish-auction-change-content",
+    "item-config",
+    "item-get",
+]
+C, I, U = "func/nft-collection.fc", "func/nft-item.fc", "func/dns-utils.fc"
 MUTATIONS = [
- ('collection: no launch gate (199 removed)', C, 'throw_unless(199, now_time > auction_start_time);', ''),
- ('collection: launch gate off by one (>=)', C, 'throw_unless(199, now_time > auction_start_time);', 'throw_unless(199, now_time >= auction_start_time);'),
- ('collection: range check removed (198)', C, 'throw_unless(198, (auction_start_time >= min_auction_start_time) & (auction_start_time <= max_auction_start_time));', ''),
- ('collection: lower bound exclusive', C, '(auction_start_time >= min_auction_start_time)', '(auction_start_time > min_auction_start_time)'),
- ('collection: upper bound exclusive', C, '(auction_start_time <= max_auction_start_time)', '(auction_start_time < max_auction_start_time)'),
- ('collection: range check only on registration', C, None, None),
- ('collection: trailing storage accepted (end_parse removed)', C, 'ds.end_parse(); ;; nothing else may follow the three storage fields', ''),
- ('collection: price ignores stored start (fixed constant)', C, 'get_min_price(len, now_time, auction_start_time);', 'get_min_price(len, now_time, 1798761600);'),
- ('collection: tells the item a fixed start', C, '.store_uint(auction_start_time, 64) ;; the Item keeps', '.store_uint(1798761600, 64) ;; the Item keeps'),
- ('collection: tells the item now() as start', C, '.store_uint(auction_start_time, 64) ;; the Item keeps', '.store_uint(now_time, 64) ;; the Item keeps'),
- ('collection: start omitted from the deploy message', C, '                .store_uint(auction_start_time, 64) ;; the Item keeps the start time of the Collection that minted it\n', ''),
- ('collection: getter returns a constant', C, '    return auction_start_time;\n}', '    return 1798761600;\n}'),
- ('item: sender check removed (405)', I, 'throw_unless(405, equal_slices(collection_address, sender_address));', ''),
- ('item: first-auction duration from a fixed start', I, 'int seconds = now() - auction_start_time;', 'int seconds = now() - 1798761600;'),
- ('item: ignores the start in the message (stores 0)', I, 'pack_auction(from_address, msg_value, auction_end_time), now(), auction_start_time);', 'pack_auction(from_address, msg_value, auction_end_time), now(), 0);'),
- ('item: release price from a fixed start', I, 'get_min_price(domain.begin_parse().slice_bits(), now(), auction_start_time);', 'get_min_price(domain.begin_parse().slice_bits(), now(), 1798761600);'),
- ('item: release price from last_fill_up_time', I, 'get_min_price(domain.begin_parse().slice_bits(), now(), auction_start_time);', 'get_min_price(domain.begin_parse().slice_bits(), now(), last_fill_up_time);'),
- ('item: release drops the stored start', I, 'store_data(index, collection_address, owner_address, content, domain, auction, now(), auction_start_time);\n        return ();\n    }\n    if (op == op::get_static_data())', 'store_data(index, collection_address, owner_address, content, domain, auction, now(), 0);\n        return ();\n    }\n    if (op == op::get_static_data())'),
- ('item: duplicate registration overwrites the start', I, None, None),
- ('item: bid drops the stored start', I, 'pack_auction(max_bid_address, max_bid_amount, auction_end_time), now(), auction_start_time);\n        }', 'pack_auction(max_bid_address, max_bid_amount, auction_end_time), now(), 0);\n        }'),
- ('item: transfer drops the stored start', I, 'store_data(index, collection_address, new_owner_address, content, domain, auction, now(), auction_start_time);', 'store_data(index, collection_address, new_owner_address, content, domain, auction, now(), 0);'),
- ('item: auction finish drops the stored start', I, 'store_data(index, collection_address, owner_address, content, domain, auction, last_fill_up_time, auction_start_time);', 'store_data(index, collection_address, owner_address, content, domain, auction, last_fill_up_time, 0);'),
- ('item: record change drops the stored start', I, "content = begin_cell().store_uint(0, 8).store_dict(keyvalue_map).end_cell();\n\n        store_data(index, collection_address, owner_address, content, domain, auction, now(), auction_start_time);", "content = begin_cell().store_uint(0, 8).store_dict(keyvalue_map).end_cell();\n\n        store_data(index, collection_address, owner_address, content, domain, auction, now(), 0);"),
- ('item: owner fill-up drops the stored start', I, ";; if owner send bid right after auction he can restore it by transfer resonse message\n            store_data(index, collection_address, owner_address, content, domain, auction, now(), auction_start_time);", ";; if owner send bid right after auction he can restore it by transfer resonse message\n            store_data(index, collection_address, owner_address, content, domain, auction, now(), 0);"),
- ('item: edit_content drops the stored start', I, 'in_msg_body~load_ref(), domain, auction, now(), auction_start_time);', 'in_msg_body~load_ref(), domain, auction, now(), 0);'),
- ('item: getter returns last_fill_up_time', I, '    return auction_start_time;\n}', '    return last_fill_up_time;\n}'),
- ('utils: price ignores its start argument', U, 'int seconds = now_time - auction_start_time;', 'int seconds = now_time - 1798761600;'),
+    (
+        "collection: no launch gate (199 removed)",
+        C,
+        "throw_unless(199, now_time > auction_start_time);",
+        "",
+    ),
+    (
+        "collection: launch gate off by one (>=)",
+        C,
+        "throw_unless(199, now_time > auction_start_time);",
+        "throw_unless(199, now_time >= auction_start_time);",
+    ),
+    (
+        "collection: range check removed (198)",
+        C,
+        "throw_unless(198, (auction_start_time >= min_auction_start_time) & (auction_start_time <= max_auction_start_time));",
+        "",
+    ),
+    (
+        "collection: lower bound exclusive",
+        C,
+        "(auction_start_time >= min_auction_start_time)",
+        "(auction_start_time > min_auction_start_time)",
+    ),
+    (
+        "collection: upper bound exclusive",
+        C,
+        "(auction_start_time <= max_auction_start_time)",
+        "(auction_start_time < max_auction_start_time)",
+    ),
+    ("collection: range check only on registration", C, None, None),
+    (
+        "collection: trailing storage accepted (end_parse removed)",
+        C,
+        "ds.end_parse(); ;; nothing else may follow the three storage fields",
+        "",
+    ),
+    (
+        "collection: price ignores stored start (fixed constant)",
+        C,
+        "get_min_price(len, now_time, auction_start_time);",
+        "get_min_price(len, now_time, 1798761600);",
+    ),
+    (
+        "collection: tells the item a fixed start",
+        C,
+        ".store_uint(auction_start_time, 64) ;; the Item keeps",
+        ".store_uint(1798761600, 64) ;; the Item keeps",
+    ),
+    (
+        "collection: tells the item now() as start",
+        C,
+        ".store_uint(auction_start_time, 64) ;; the Item keeps",
+        ".store_uint(now_time, 64) ;; the Item keeps",
+    ),
+    (
+        "collection: start omitted from the deploy message",
+        C,
+        "                .store_uint(auction_start_time, 64) ;; the Item keeps the start time of the Collection that minted it\n",
+        "",
+    ),
+    (
+        "collection: getter returns a constant",
+        C,
+        "    return auction_start_time;\n}",
+        "    return 1798761600;\n}",
+    ),
+    (
+        "item: sender check removed (405)",
+        I,
+        "throw_unless(405, equal_slices(collection_address, sender_address));",
+        "",
+    ),
+    (
+        "item: first-auction duration from a fixed start",
+        I,
+        "int seconds = now() - auction_start_time;",
+        "int seconds = now() - 1798761600;",
+    ),
+    (
+        "item: ignores the start in the message (stores 0)",
+        I,
+        "pack_auction(from_address, msg_value, auction_end_time), now(), auction_start_time);",
+        "pack_auction(from_address, msg_value, auction_end_time), now(), 0);",
+    ),
+    (
+        "item: release price from a fixed start",
+        I,
+        "get_min_price(domain.begin_parse().slice_bits(), now(), auction_start_time);",
+        "get_min_price(domain.begin_parse().slice_bits(), now(), 1798761600);",
+    ),
+    (
+        "item: release price from last_fill_up_time",
+        I,
+        "get_min_price(domain.begin_parse().slice_bits(), now(), auction_start_time);",
+        "get_min_price(domain.begin_parse().slice_bits(), now(), last_fill_up_time);",
+    ),
+    (
+        "item: release drops the stored start",
+        I,
+        "store_data(index, collection_address, owner_address, content, domain, auction, now(), auction_start_time);\n        return ();\n    }\n    if (op == op::get_static_data())",
+        "store_data(index, collection_address, owner_address, content, domain, auction, now(), 0);\n        return ();\n    }\n    if (op == op::get_static_data())",
+    ),
+    ("item: duplicate registration overwrites the start", I, None, None),
+    (
+        "item: bid drops the stored start",
+        I,
+        "pack_auction(max_bid_address, max_bid_amount, auction_end_time), now(), auction_start_time);\n        }",
+        "pack_auction(max_bid_address, max_bid_amount, auction_end_time), now(), 0);\n        }",
+    ),
+    (
+        "item: transfer drops the stored start",
+        I,
+        "store_data(index, collection_address, new_owner_address, content, domain, auction, now(), auction_start_time);",
+        "store_data(index, collection_address, new_owner_address, content, domain, auction, now(), 0);",
+    ),
+    (
+        "item: auction finish drops the stored start",
+        I,
+        "store_data(index, collection_address, owner_address, content, domain, auction, last_fill_up_time, auction_start_time);",
+        "store_data(index, collection_address, owner_address, content, domain, auction, last_fill_up_time, 0);",
+    ),
+    (
+        "item: record change drops the stored start",
+        I,
+        "content = begin_cell().store_uint(0, 8).store_dict(keyvalue_map).end_cell();\n\n        store_data(index, collection_address, owner_address, content, domain, auction, now(), auction_start_time);",
+        "content = begin_cell().store_uint(0, 8).store_dict(keyvalue_map).end_cell();\n\n        store_data(index, collection_address, owner_address, content, domain, auction, now(), 0);",
+    ),
+    (
+        "item: owner fill-up drops the stored start",
+        I,
+        ";; if owner send bid right after auction he can restore it by transfer resonse message\n            store_data(index, collection_address, owner_address, content, domain, auction, now(), auction_start_time);",
+        ";; if owner send bid right after auction he can restore it by transfer resonse message\n            store_data(index, collection_address, owner_address, content, domain, auction, now(), 0);",
+    ),
+    (
+        "item: edit_content drops the stored start",
+        I,
+        "in_msg_body~load_ref(), domain, auction, now(), auction_start_time);",
+        "in_msg_body~load_ref(), domain, auction, now(), 0);",
+    ),
+    (
+        "item: getter returns last_fill_up_time",
+        I,
+        "    return auction_start_time;\n}",
+        "    return last_fill_up_time;\n}",
+    ),
+    (
+        "utils: price ignores its start argument",
+        U,
+        "int seconds = now_time - auction_start_time;",
+        "int seconds = now_time - 1798761600;",
+    ),
 ]
 SPECIAL = {
- 'collection: range check only on registration': lambda s: s.replace(
-   '    throw_unless(198, (auction_start_time >= min_auction_start_time) & (auction_start_time <= max_auction_start_time));\n\n    if (op == 0) { ;; deploy new nft\n        int now_time = now();\n',
-   '\n    if (op == 0) { ;; deploy new nft\n        throw_unless(198, (auction_start_time >= min_auction_start_time) & (auction_start_time <= max_auction_start_time));\n        int now_time = now();\n'),
- 'item: duplicate registration overwrites the start': lambda s: s.replace(
-   '        slice from_address = in_msg_body~load_msg_addr();\n        send_msg(from_address, 0, 0, cur_lt(), null(), 64);',
-   '        slice from_address = in_msg_body~load_msg_addr();\n        store_data(index, collection_address, owner_address, content, domain, auction, last_fill_up_time, in_msg_body~load_uint(64));\n        send_msg(from_address, 0, 0, cur_lt(), null(), 64);'),
+    "collection: range check only on registration": lambda s: s.replace(
+        "    throw_unless(198, (auction_start_time >= min_auction_start_time) & (auction_start_time <= max_auction_start_time));\n\n    if (op == 0) { ;; deploy new nft\n        int now_time = now();\n",
+        "\n    if (op == 0) { ;; deploy new nft\n        throw_unless(198, (auction_start_time >= min_auction_start_time) & (auction_start_time <= max_auction_start_time));\n        int now_time = now();\n",
+    ),
+    "item: duplicate registration overwrites the start": lambda s: s.replace(
+        "        slice from_address = in_msg_body~load_msg_addr();\n        send_msg(from_address, 0, 0, cur_lt(), null(), 64);",
+        "        slice from_address = in_msg_body~load_msg_addr();\n        store_data(index, collection_address, owner_address, content, domain, auction, last_fill_up_time, in_msg_body~load_uint(64));\n        send_msg(from_address, 0, 0, cur_lt(), null(), 64);",
+    ),
 }
 
 
