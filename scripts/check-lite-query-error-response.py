@@ -27,7 +27,10 @@ def main(root: Path) -> None:
     )
     if wrapper is None:
         fail("early liteServer-query errors do not pass through the reply wrapper")
-    first_refusal = body.find("if (!started_")
+    # The readiness refusal may combine `!started_` with further conditions,
+    # so match the first `if` whose condition opens with `!started_`.
+    refusal = re.search(r"if\s*\(\s*\(*\s*!started_", body)
+    first_refusal = refusal.start() if refusal is not None else -1
     if first_refusal < 0 or wrapper.start() > first_refusal:
         fail("liteServer-query reply wrapper is installed after the first refusal")
     wrapper_body = body[wrapper.start() : first_refusal]
