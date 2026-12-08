@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "adnl/adnl.h"
+#include "auto/tl/lite_api.h"
 #include "block/validator-session-id.h"
 #include "common/checksum.h"
 #include "keyring/keyring.h"
@@ -39,6 +40,7 @@
 #include "td/utils/filesystem.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
+#include "tl-utils/lite-utils.hpp"
 #include "validator/consensus/db-path.h"
 #include "validator/fabric.h"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
@@ -532,13 +534,16 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
   // Install a masterchain tip (and the same shard-client block) aged `age` seconds,
   // without running the group update.
   void set_tip(Snapshot snapshot, BlockSeqno height, double age) {
+    install_tip(std::move(snapshot), height, age, false);
+  }
+  void install_tip(Snapshot snapshot, BlockSeqno height, double age, bool key_block) {
     const auto gen_utime = snapshot.gen_utime.value_or(static_cast<UnixTime>(td::Clocks::system() - age));
     last_masterchain_seqno_ = height;
     last_masterchain_block_id_ = BlockIdExt{masterchainId, shardIdAll, height, hash(PSTRING() << "root-" << height),
                                             hash(PSTRING() << "file-" << height)};
     last_masterchain_state_ = td::make_ref<State>(last_masterchain_block_id_, std::move(snapshot));
     last_masterchain_block_handle_ = create_empty_block_handle(last_masterchain_block_id_);
-    last_masterchain_block_handle_->set_is_key_block(false);
+    last_masterchain_block_handle_->set_is_key_block(key_block);
     last_masterchain_block_handle_->set_unix_time(gen_utime);
     last_masterchain_block_handle_->flushed_upto(last_masterchain_block_handle_->version());
     shard_client_handle_ = last_masterchain_block_handle_;
@@ -616,6 +621,38 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
     completed_prestart_sync();
     promise.set_value(td::Unit());
   }
+  // The shard client at `seqno` of the current masterchain, behind its tip.
+  void set_shard_client(BlockSeqno seqno, td::Promise<td::Unit> promise) {
+    auto handle = create_empty_block_handle(BlockIdExt{
+        masterchainId, shardIdAll, seqno, hash(PSTRING() << "root-" << seqno), hash(PSTRING() << "file-" << seqno)});
+    handle->set_is_key_block(false);
+    handle->set_unix_time(last_masterchain_block_handle_->unix_time());
+    handle->flushed_upto(handle->version());
+    shard_client_handle_ = std::move(handle);
+    promise.set_value(td::Unit());
+  }
+  // The decision after startup advancement: complete prestart, or the legacy archive loop.
+  void begin_prestart(td::Promise<td::Unit> promise) {
+    begin_prestart_sync();
+    promise.set_value(td::Unit());
+  }
+  // How the stand-in legacy archive import behaves. Each attempt takes
+  // `kArchiveAttemptSeconds`. With `step` zero it fails as an unanswered archive-info
+  // query does; otherwise it applies `step` masterchain blocks and the shard client
+  // follows, the tip turning fresh at `fresh_at`, and it reports success unless
+  // `fail_after_progress`.
+  struct ArchiveScript {
+    BlockSeqno step = 0;
+    BlockSeqno fresh_at = 0;
+    bool fail_after_progress = false;
+    Snapshot snapshot;
+    double stale_age = 0;
+  };
+  static constexpr double kArchiveAttemptSeconds = 3.5;
+  void script_archive(ArchiveScript script, td::Promise<td::Unit> promise) {
+    archive_script_ = std::move(script);
+    promise.set_value(td::Unit());
+  }
   // Build a group for the current masterchain set directly, past every caller's gate.
   void build_directly(td::Promise<bool> promise) {
     auto set = last_masterchain_state_->get_validator_set(ShardIdFull{masterchainId});
@@ -629,6 +666,9 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
       group.release();
     }
     promise.set_value(std::move(built));
+  }
+  void allow_unsynced_liteserver(bool allow) {
+    opts_.write().set_unsynced_liteserver(allow);
   }
   void sync_done(td::Promise<td::Unit> promise) {
     sync_complete({});
@@ -695,6 +735,26 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
     last_known_key_block_handle_ = handle;
     promise.set_value(td::Unit());
   }
+  // A key block learned from peers, ahead of the applied masterchain: only the last
+  // known key block moves.
+  void known_key_block(BlockSeqno seqno, td::Promise<td::Unit> promise) {
+    auto handle = create_empty_block_handle(BlockIdExt{
+        masterchainId, shardIdAll, seqno, hash(PSTRING() << "root-" << seqno), hash(PSTRING() << "file-" << seqno)});
+    handle->set_is_key_block(true);
+    handle->flushed_upto(handle->version());
+    last_known_key_block_handle_ = handle;
+    promise.set_value(td::Unit());
+  }
+  // Applies a masterchain key block at `height`, as block application does.
+  void advance_key(Snapshot snapshot, BlockSeqno height, double age, td::Promise<td::Unit> promise) {
+    install_tip(std::move(snapshot), height, age, true);
+    new_masterchain_block();
+    promise.set_value(td::Unit());
+  }
+  // Whether the startup sync has completed, so a group built now starts its session.
+  void sessions_start(td::Promise<bool> promise) {
+    promise.set_value(bool{started_});
+  }
   void teardown(td::Promise<td::Unit> promise) {
     for (auto& [id, entry] : validator_groups_) {
       td::actor::send_closure(entry.actor, &IValidatorGroup::destroy);
@@ -715,6 +775,27 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
  protected:
   void start_shard_client() override {
     journal_->add("shard client start");
+  }
+  void run_legacy_archive_attempt(BlockSeqno seqno, std::vector<std::string>, td::Promise<td::Unit> promise) override {
+    journal_->add(PSTRING() << "archive import " << seqno);
+    [](StartupCatchupManagerProbe* self, td::Promise<td::Unit> promise) -> td::actor::Task<> {
+      co_await td::actor::coro_sleep(td::Timestamp::in(kArchiveAttemptSeconds));
+      const auto& script = self->archive_script_;
+      if (script.step == 0) {
+        promise.set_error(td::Status::Error(ErrorCode::timeout, "timeout for adnl query get_archive_info"));
+        co_return td::Unit{};
+      }
+      auto height = self->last_masterchain_seqno_ + script.step;
+      self->set_tip(script.snapshot, height, height >= script.fresh_at ? 5.0 : script.stale_age);
+      if (script.fail_after_progress) {
+        promise.set_error(td::Status::Error(ErrorCode::timeout, "archive slice download timed out"));
+      } else {
+        promise.set_value(td::Unit());
+      }
+      co_return td::Unit{};
+    }(this, std::move(promise))
+                                                                               .start()
+                                                                               .detach();
   }
   td::actor::ActorOwn<IValidatorGroup> construct_group(
       bool observer, ValidatorSessionId session, ShardIdFull,
@@ -741,6 +822,7 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
  private:
   std::shared_ptr<Journal> journal_;
   double custody_clock_offset_ = 0;
+  ArchiveScript archive_script_;
 };
 
 namespace {
@@ -892,9 +974,36 @@ class Fixture {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::complete_prestart, std::move(p));
     });
   }
+  void set_shard_client(BlockSeqno seqno) {
+    ask<td::Unit>([&](td::Promise<td::Unit> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::set_shard_client, seqno, std::move(p));
+    });
+  }
+  void begin_prestart() {
+    ask<td::Unit>([&](td::Promise<td::Unit> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::begin_prestart, std::move(p));
+    });
+  }
+  void script_archive(StartupCatchupManagerProbe::ArchiveScript script) {
+    ask<td::Unit>([&](td::Promise<td::Unit> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::script_archive, std::move(script), std::move(p));
+    });
+  }
   bool build_directly() {
     return ask<bool>([&](td::Promise<bool> p) {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::build_directly, std::move(p));
+    });
+  }
+  void allow_unsynced_liteserver(bool allow) {
+    scheduler_.step(
+        [&] { td::actor::send_closure(manager_, &StartupCatchupManagerProbe::allow_unsynced_liteserver, allow); });
+  }
+  td::BufferSlice masterchain_info() {
+    return ask<td::BufferSlice>([&](td::Promise<td::BufferSlice> p) {
+      auto query = create_serialize_tl_object<lite_api::liteServer_query>(
+          create_serialize_tl_object<lite_api::liteServer_getMasterchainInfo>());
+      td::actor::send_closure(manager_, &ValidatorManagerInterface::run_ext_query, adnl::AdnlNodeIdShort{},
+                              std::move(query), std::move(p));
     });
   }
   void sync_done() {
@@ -972,6 +1081,22 @@ class Fixture {
   void key_block(BlockSeqno seqno) {
     ask<td::Unit>([&](td::Promise<td::Unit> p) {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::key_block, seqno, std::move(p));
+    });
+  }
+  void known_key_block(BlockSeqno seqno) {
+    ask<td::Unit>([&](td::Promise<td::Unit> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::known_key_block, seqno, std::move(p));
+    });
+  }
+  void advance_key(Snapshot s, BlockSeqno height, double age) {
+    ask<td::Unit>([&](td::Promise<td::Unit> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::advance_key, std::move(s), height, age,
+                              std::move(p));
+    });
+  }
+  bool sessions_start() {
+    return ask<bool>([&](td::Promise<bool> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::sessions_start, std::move(p));
     });
   }
   // Whether the event happens within `timeout` seconds of virtual time. Every step has
@@ -2077,4 +2202,203 @@ TEST(StartupCatchupManager, SplitChildReadsTheParentCounter) {
       {masterchainId, shardIdAll, 1}, {basechainId, shardIdAll, state.get_shard_cc_seqno(kBase)}};
   ASSERT_TRUE(consensus::signing::fenced_by_history(fence, kLeft, 7));
   ASSERT_TRUE(!consensus::signing::fenced_by_history(fence, kLeft, 8));
+}
+
+// The mode ends with the shard client 17 up to kMaxShardClientGapAfterCatchup blocks behind
+// the masterchain, as a deadline between the masterchain and the shard client of a slice
+// leaves it: the startup sync completes without archive import and the shard client
+// starts, to close the gap on its normal path.
+TEST(StartupCatchupManager, SmallShardClientLagAfterTheModeSkipsArchiveImport) {
+  for (BlockSeqno lag : {BlockSeqno{17}, BlockSeqno{22}, startup_catchup::kMaxShardClientGapAfterCatchup}) {
+    Fixture f;
+    f.hold(f.current, 0);
+    f.set_tip(f.snapshot(f.current, 1), 1000, kStale);
+    ASSERT_TRUE(f.decide());
+    f.advance(f.snapshot(f.current, 1), 1000, kStale);
+    f.set_shard_client(1000 - lag);
+    // Inside the mode the lag still reads as out of sync, so the mode keeps importing.
+    ASSERT_TRUE(f.query()[3]);
+    f.end(ExitReason::NoVerifiedSuccessor);
+    ASSERT_TRUE(!f.query()[3]);
+    f.begin_prestart();
+    ASSERT_TRUE(f.wait_event("shard client start", 30.0));
+    f.run_for(30.0);
+    ASSERT_EQ(0u, f.journal->count("archive import"));
+  }
+}
+
+// After the mode ended with a lag beyond the bound, every archive-info query times out:
+// the legacy loop stops after kMaxLegacyArchiveStalls attempts without progress once
+// kLegacyArchiveStallSeconds have passed, completes the startup sync, and the node goes
+// on along the next-block path. Nothing imports afterwards.
+TEST(StartupCatchupManager, LegacyArchiveLoopStopsWithoutProgress) {
+  Fixture f;
+  f.hold(f.current, 0);
+  f.set_tip(f.snapshot(f.current, 1), 1000, kStale);
+  ASSERT_TRUE(f.decide());
+  f.advance(f.snapshot(f.current, 1), 1000, kStale);
+  f.set_shard_client(1000 - startup_catchup::kMaxShardClientGapAfterCatchup - 1);
+  f.end(ExitReason::NoVerifiedSuccessor);
+  ASSERT_TRUE(f.query()[3]);  // beyond the bound: archive import as before
+  f.script_archive({});
+  f.begin_prestart();
+  ASSERT_TRUE(f.wait_event("shard client start", 300.0));
+  // Attempts start every attempt-plus-retry seconds; the loop stops at the first start
+  // that is at least the stall time after the first, with enough attempts behind it.
+  const double period = StartupCatchupManagerProbe::kArchiveAttemptSeconds + startup_catchup::kRetryDelaySeconds;
+  size_t expected = 0;
+  while (static_cast<double>(expected) * period < startup_catchup::kLegacyArchiveStallSeconds ||
+         expected < startup_catchup::kMaxLegacyArchiveStalls) {
+    expected++;
+  }
+  ASSERT_EQ(expected, f.journal->count("archive import"));
+  ASSERT_TRUE(f.journal->index_of("archive import") < f.journal->index_of("shard client start"));
+  f.run_for(600.0);
+  ASSERT_EQ(expected, f.journal->count("archive import"));
+  ASSERT_EQ(1u, f.journal->count("shard client start"));
+}
+
+// The full node's initial-sync timer can fire during an outage. Normal LiteServer
+// queries stay gated after archive fallback and open when the node catches up.
+TEST(StartupCatchupManager, LiteServerWaitsForFreshStateAfterArchiveStall) {
+  Fixture f;
+  auto snapshot = f.snapshot(f.current, 1);
+  f.set_tip(snapshot, 1000, kStale);
+  ASSERT_TRUE(!f.decide());  // keyless full node
+  f.begin_prestart();
+  ASSERT_TRUE(f.wait_event("shard client start", 300.0));
+  f.run_for(60.0);
+  f.sync_done();
+  auto rejected = fetch_tl_object<lite_api::liteServer_error>(f.masterchain_info(), true);
+  ASSERT_TRUE(rejected.is_ok());
+  ASSERT_EQ(ErrorCode::notready, rejected.ok()->code_);
+
+  f.allow_unsynced_liteserver(true);
+  auto opted_in = fetch_tl_object<lite_api::liteServer_masterchainInfo>(f.masterchain_info(), true);
+  ASSERT_TRUE(opted_in.is_ok());
+  ASSERT_EQ(1000, opted_in.ok()->last_->seqno_);
+  f.allow_unsynced_liteserver(false);
+
+  f.advance(snapshot, 1001, kStale);
+  rejected = fetch_tl_object<lite_api::liteServer_error>(f.masterchain_info(), true);
+  ASSERT_TRUE(rejected.is_ok());
+  ASSERT_EQ(ErrorCode::notready, rejected.ok()->code_);
+
+  f.advance(snapshot, 1002, kFresh);
+  auto ready = fetch_tl_object<lite_api::liteServer_masterchainInfo>(f.masterchain_info(), true);
+  ASSERT_TRUE(ready.is_ok());
+  ASSERT_EQ(1002, ready.ok()->last_->seqno_);
+}
+
+// A node far behind whose archive import works imports archives as before, past the
+// stall bound in attempts and in time: each attempt makes progress. The same holds for
+// a slow import whose attempts each end in an error after applying blocks, for a node
+// that entered the mode and for a full node without validator keys.
+TEST(StartupCatchupManager, LegacyArchiveLoopKeepsImportingWhileItProgresses) {
+  for (bool fail_after_progress : {false, true}) {
+    for (bool validator : {true, false}) {
+      Fixture f;
+      if (validator) {
+        // A key of the next set: the mode is entered, and a stale tip stays out of sync
+        // through the non-validator branch while the shard client keeps up.
+        f.hold(f.next, 0);
+      }
+      f.set_tip(f.snapshot(f.current, 1), 1000, kStale);
+      ASSERT_TRUE(f.decide() == validator);
+      if (validator) {
+        f.advance(f.snapshot(f.current, 1), 1000, kStale);
+        f.set_shard_client(1000 - startup_catchup::kMaxShardClientGapAfterCatchup - 1);
+        f.end(ExitReason::NoVerifiedSuccessor);
+      }
+      ASSERT_TRUE(f.query()[3]);
+      StartupCatchupManagerProbe::ArchiveScript script;
+      script.step = 100;
+      script.fresh_at = 3000;
+      script.fail_after_progress = fail_after_progress;
+      script.snapshot = f.snapshot(f.current, 1);
+      script.stale_age = kStale;
+      f.script_archive(script);
+      f.begin_prestart();
+      ASSERT_TRUE(f.wait_event("shard client start", 600.0));
+      // From 1000 to the fresh tip at 3000 in steps of 100: twenty attempts, each one
+      // progressing, over far more than the stall time.
+      ASSERT_EQ(20u, f.journal->count("archive import"));
+      ASSERT_TRUE(20 * StartupCatchupManagerProbe::kArchiveAttemptSeconds >
+                  startup_catchup::kLegacyArchiveStallSeconds);
+      ASSERT_TRUE(!f.query()[3]);
+    }
+  }
+}
+
+// A validator whose archive import stalls while it knows a key block newer than its
+// masterchain: the validator set its state selects may be outdated. The group the
+// startup update built on that state is not activated by the sync completion and is
+// retired; no group is built until the masterchain reaches the known key block. The
+// block that reaches it builds the group, after the sync completed, so its session
+// starts.
+TEST(StartupCatchupManager, ArchiveStallBehindAKnownKeyBlockHoldsValidatorGroups) {
+  Fixture f;
+  f.hold(f.current, 0);
+  auto snapshot = f.snapshot(f.current, 1);
+  f.set_tip(snapshot, 1000, kStale);
+  f.known_key_block(1005);
+  ASSERT_TRUE(!f.decide());           // a newer key block is a mandatory import: the mode is not entered
+  f.advance(snapshot, 1000, kStale);  // the startup group update, on the outdated state
+  auto outdated = f.session_of(snapshot);
+  ASSERT_TRUE(f.wait_event("group " + outdated.to_hex(), 30.0));
+  ASSERT_TRUE(f.query()[3]);  // out of sync: archive import
+  f.script_archive({});
+  f.begin_prestart();
+  ASSERT_TRUE(f.wait_event("shard client start", 300.0));
+  ASSERT_TRUE(f.journal->count("archive import") > 0);  // the stall exit ended the import
+  ASSERT_TRUE(!f.query()[2]);                           // held
+  f.sync_done();
+  f.run_for(10.0);
+  ASSERT_EQ(0u, f.journal->count("create_session"));
+
+  f.advance(snapshot, 1001, kStale);  // still behind the known key block
+  ASSERT_TRUE(f.wait_event("close " + outdated.to_hex(), 10.0));
+  f.run_for(10.0);
+  ASSERT_TRUE(!f.query()[2]);
+  {
+    std::lock_guard<std::mutex> lock(f.journal->mu);
+    ASSERT_EQ(1u, f.journal->validator_groups.size());
+  }
+  ASSERT_EQ(0u, f.journal->count("create_session"));
+
+  f.advance_key(snapshot, 1005, kStale);  // the known key block is applied
+  ASSERT_TRUE(f.query()[2]);
+  auto current = f.session_of(snapshot);
+  ASSERT_TRUE(current != outdated);
+  ASSERT_TRUE(f.wait_event("group " + current.to_hex(), 30.0));
+  ASSERT_TRUE(f.wait_event("start " + current.to_hex(), 30.0));
+  ASSERT_TRUE(f.sessions_start());  // built after the sync completed: its session starts
+}
+
+// A stale validator without a newer key block whose archive import stalls is not held:
+// the group the ended mode built is activated by the sync completion and kept.
+TEST(StartupCatchupManager, ArchiveStallWithoutANewerKeyBlockKeepsValidatorGroups) {
+  Fixture f;
+  f.hold(f.current, 0);
+  auto snapshot = f.snapshot(f.current, 1);
+  f.set_tip(snapshot, 1000, kStale);
+  ASSERT_TRUE(f.decide());
+  f.advance(snapshot, 1000, kStale);
+  f.set_shard_client(1000 - startup_catchup::kMaxShardClientGapAfterCatchup - 1);
+  f.end(ExitReason::NoVerifiedSuccessor);
+  auto session = f.session_of(snapshot);
+  ASSERT_TRUE(f.wait_event("group " + session.to_hex(), 30.0));
+  ASSERT_TRUE(f.query()[3]);  // beyond the bound: archive import
+  f.script_archive({});
+  f.begin_prestart();
+  ASSERT_TRUE(f.wait_event("shard client start", 300.0));
+  ASSERT_TRUE(f.journal->count("archive import") > 0);  // the stall exit ended the import
+  ASSERT_TRUE(f.query()[2]);
+  f.sync_done();
+  ASSERT_TRUE(f.wait_event("create_session " + session.to_hex(), 10.0));
+  f.advance(snapshot, 1001, kStale);
+  f.run_for(10.0);
+  ASSERT_EQ(0u, f.journal->count("close "));
+  std::lock_guard<std::mutex> lock(f.journal->mu);
+  ASSERT_EQ(1u, f.journal->validator_groups.size());
 }

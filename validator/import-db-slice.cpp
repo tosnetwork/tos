@@ -676,11 +676,13 @@ void ArchiveImporter::got_shard_archive(ShardIdFull shard_prefix, td::Result<std
           td::Timestamp::in(2.0));
       return;
     }
-    delay_action(
-        [SelfId = actor_id(this), shard_prefix]() {
-          td::actor::send_closure(SelfId, &ArchiveImporter::download_shard_archive, shard_prefix);
-        },
-        td::Timestamp::in(2.0));
+    // The manager retries the slice from the durable frontier. Let every sibling
+    // return its temporary file before reporting this attempt's partial progress.
+    if (legacy_shard_download_error_.is_ok()) {
+      legacy_shard_download_error_ =
+          R.move_as_error_prefix(PSTRING() << "shard archive " << shard_prefix.to_str() << ": ");
+    }
+    finished_shard_archive_download();
     return;
   }
   LOG(DEBUG) << "Downloaded shard archive #" << start_import_seqno_ << " " << shard_prefix.to_str();
@@ -688,6 +690,11 @@ void ArchiveImporter::got_shard_archive(ShardIdFull shard_prefix, td::Result<std
     // The attempt is ending: this file is not imported, and nobody else owns it.
     td::unlink(R.ok()).ignore();
     maybe_publish();
+    return;
+  }
+  if (legacy_shard_download_error_.is_error()) {
+    td::unlink(R.ok()).ignore();
+    finished_shard_archive_download();
     return;
   }
   downloaded_shard_archive(R.move_as_ok());
@@ -710,10 +717,18 @@ void ArchiveImporter::downloaded_shard_archive(std::string path) {
       return;
     }
   }
-  --pending_shard_archives_;
-  if (pending_shard_archives_ == 0) {
-    check_next_shard_client_seqno(shard_client_seqno_ + 1);
+  finished_shard_archive_download();
+}
+
+void ArchiveImporter::finished_shard_archive_download() {
+  if (--pending_shard_archives_ != 0) {
+    return;
   }
+  if (legacy_shard_download_error_.is_error()) {
+    abort_query(std::move(legacy_shard_download_error_));
+    return;
+  }
+  check_next_shard_client_seqno(shard_client_seqno_ + 1);
 }
 
 void ArchiveImporter::check_next_shard_client_seqno(BlockSeqno seqno) {

@@ -313,3 +313,92 @@ TEST(StartupCatchupPolicy, T14_DecidedOnce) {
   ASSERT_TRUE(!refused.decide(EntryRefusal::None));
   ASSERT_TRUE(!refused.fence_closed());
 }
+
+// After the mode ended, a shard-client lag of 17 up to kMaxShardClientGapAfterCatchup
+// masterchain blocks no longer reads as out of sync: the stale validator it leaves is in
+// sync, and the shard client closes the gap after prestart. Before the mode ended, or
+// for a larger lag, the legacy classification holds, and a lag never hides another
+// reason to import.
+TEST(StartupCatchupPolicy, ShardClientLagAfterTheMode) {
+  const BlockSeqno mc = 307699;
+  for (BlockSeqno lag : {BlockSeqno{17}, BlockSeqno{22}, BlockSeqno{100}, kMaxShardClientGapAfterCatchup}) {
+    auto in = inputs(3000, mc, mc - lag);
+    ASSERT_TRUE(classify_sync(in, [] { return true; }) == SyncReason::ShardClientLag);
+    ASSERT_TRUE(classify_sync_after_catchup(in, false, [] { return true; }) == SyncReason::ShardClientLag);
+    auto reason = classify_sync_after_catchup(in, true, [] { return true; });
+    ASSERT_TRUE(reason == SyncReason::StaleValidator);
+    ASSERT_TRUE(!out_of_sync_value(reason, false));
+  }
+  // Beyond the bound: archive import as before.
+  auto far = inputs(3000, mc, mc - kMaxShardClientGapAfterCatchup - 1);
+  ASSERT_TRUE(classify_sync_after_catchup(far, true, [] { return true; }) == SyncReason::ShardClientLag);
+  // A small lag of a node that is not in the set, or one behind a newer key block, still
+  // imports through the reason behind the lag.
+  auto small = inputs(3000, mc, mc - 22);
+  ASSERT_TRUE(classify_sync_after_catchup(small, true, [] { return false; }) == SyncReason::StaleNonValidator);
+  auto behind_key = inputs(3000, mc, mc - 22, 0, mc + 10);
+  ASSERT_TRUE(classify_sync_after_catchup(behind_key, true, [] { return true; }) == SyncReason::NewerKeyBlock);
+  // A fresh masterchain with a small lag is in sync.
+  auto fresh = inputs(5, mc, mc - 22);
+  ASSERT_TRUE(classify_sync_after_catchup(fresh, true, [] { return true; }) == SyncReason::Fresh);
+  // No lag: unchanged.
+  auto none = inputs(3000, mc, mc);
+  ASSERT_TRUE(classify_sync_after_catchup(none, true, [] { return true; }) == SyncReason::StaleValidator);
+}
+
+// The legacy archive loop stops after kMaxLegacyArchiveStalls attempts without progress
+// once kLegacyArchiveStallSeconds have passed since the last progress; progress, however
+// slow, starts the count again.
+TEST(StartupCatchupPolicy, LegacyArchiveLoopBound) {
+  {
+    // Failing attempts 5.5 s apart: three stalls are not enough before 60 s.
+    LegacyArchiveLoop loop;
+    double now = 100.0;
+    ASSERT_TRUE(!loop.should_stop(500, 480, now));
+    std::uint32_t attempts = 1;
+    while (true) {
+      now += 5.5;
+      if (loop.should_stop(500, 480, now)) {
+        break;
+      }
+      attempts++;
+      ASSERT_TRUE(attempts < 100);
+    }
+    ASSERT_TRUE(loop.stalls() >= kMaxLegacyArchiveStalls);
+    ASSERT_TRUE(now - 100.0 >= kLegacyArchiveStallSeconds);
+    ASSERT_TRUE(now - 100.0 < kLegacyArchiveStallSeconds + 5.5);
+  }
+  {
+    // Slow attempts: the 60 s pass first, the count decides.
+    LegacyArchiveLoop loop;
+    ASSERT_TRUE(!loop.should_stop(500, 480, 0.0));
+    ASSERT_TRUE(!loop.should_stop(500, 480, 300.0));
+    ASSERT_TRUE(!loop.should_stop(500, 480, 600.0));
+    ASSERT_TRUE(loop.should_stop(500, 480, 900.0));
+    ASSERT_EQ(kMaxLegacyArchiveStalls, loop.stalls());
+  }
+  {
+    // A slow import that moves the masterchain or the shard client is never stopped.
+    LegacyArchiveLoop loop;
+    BlockSeqno mc = 500, shard = 480;
+    for (int i = 0; i < 1000; i++) {
+      double now = i * 300.0;
+      if (i % 2 == 0) {
+        mc++;
+      } else {
+        shard++;
+      }
+      ASSERT_TRUE(!loop.should_stop(mc, shard, now));
+      ASSERT_TRUE(!loop.should_stop(mc, shard, now + 100.0));
+      ASSERT_TRUE(!loop.should_stop(mc, shard, now + 200.0));
+    }
+  }
+  {
+    // A frontier that seems to move back is no progress.
+    LegacyArchiveLoop loop;
+    ASSERT_TRUE(!loop.should_stop(500, 480, 0.0));
+    ASSERT_TRUE(!loop.should_stop(499, 479, 100.0));
+    ASSERT_TRUE(!loop.should_stop(499, 479, 200.0));
+    ASSERT_TRUE(loop.should_stop(500, 480, 300.0));
+  }
+}

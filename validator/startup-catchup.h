@@ -51,6 +51,12 @@ inline constexpr double kStaleValidatorAgeSeconds = 300.0;
 inline constexpr double kFreshAgeSeconds = 80.0;
 // The legacy shard-client lag beyond which startup must import archives.
 inline constexpr BlockSeqno kMaxShardClientLag = 16;
+// Once the mode has ended, a shard-client lag up to this many masterchain blocks is
+// left to the shard client instead of archive import: two archive slices of the
+// default 100 masterchain blocks: an attempt stopped between the masterchain and
+// the shard client of a slice leaves about one slice at most, and twice that leaves
+// a margin. A larger lag is imported as before.
+inline constexpr BlockSeqno kMaxShardClientGapAfterCatchup = 200;
 
 // Discovery of verified progress: one monotonic window covering peer selection,
 // queries and proof verification.
@@ -77,6 +83,12 @@ inline constexpr double kImportAttemptSeconds = 300.0;
 inline constexpr std::uint32_t kMaxConsecutiveFailures = 3;
 // Delay between a failed attempt and the next one, as the legacy archive loop.
 inline constexpr double kRetryDelaySeconds = 2.0;
+// The legacy archive loop of startup stops after this many consecutive attempts
+// without progress, as the mode gives up after kMaxConsecutiveFailures...
+inline constexpr std::uint32_t kMaxLegacyArchiveStalls = kMaxConsecutiveFailures;
+// ...but not before this long without progress: its attempts are short, and fail at
+// once while the overlay has no peer yet.
+inline constexpr double kLegacyArchiveStallSeconds = 60.0;
 // An attempt whose bounded children have not all settled this long after its
 // deadline is reported as a defect; the attempt keeps waiting for them.
 inline constexpr double kSettlementWatchdogSeconds = 60.0;
@@ -192,6 +204,70 @@ inline bool out_of_sync_value(SyncReason reason, bool catchup_active) {
   }
   return true;
 }
+
+// Classify the startup state once the mode has ended. A bounded import attempt
+// applies the masterchain of a slice before the shard client follows, so its
+// deadline can leave the shard client behind the masterchain; the mode then ends
+// with a shard-client lag. A lag within kMaxShardClientGapAfterCatchup is closed by
+// the shard client after prestart, which walks every applied masterchain block and
+// fetches the shard blocks it lacks on the next-block path, so it does not send the
+// node to archive import: the state is classified as if the shard client stood at
+// the masterchain. Before the mode ended, or for a larger lag, the answer is the
+// legacy one. `is_validator` is evaluated at most once.
+template <class IsValidatorFn>
+SyncReason classify_sync_after_catchup(const SyncInputs& in, bool catchup_ended, IsValidatorFn&& is_validator) {
+  auto reason = classify_sync(in, is_validator);
+  if (!catchup_ended || reason != SyncReason::ShardClientLag) {
+    return reason;
+  }
+  if (saturating_add(in.shard_client_seqno, kMaxShardClientGapAfterCatchup) < in.masterchain_seqno) {
+    return reason;
+  }
+  SyncInputs closed = in;
+  closed.shard_client_seqno = in.masterchain_seqno;
+  return classify_sync(closed, is_validator);
+}
+
+// The legacy archive loop of startup retries without limit while the sync
+// predicate reports out of sync. This bounds it by progress: it stops after
+// kMaxLegacyArchiveStalls consecutive attempts that moved neither the masterchain
+// nor the shard client, once at least kLegacyArchiveStallSeconds have passed
+// since the last progress. An import that progresses, however slowly, is never
+// stopped. The time floor keeps a node that has just started, whose overlay may
+// not have found a peer yet and whose attempts then fail at once, from leaving
+// archive import within seconds.
+class LegacyArchiveLoop {
+ public:
+  // Called before each attempt with the frontier and a monotonic clock. Returns
+  // whether the loop is to stop instead of making the attempt.
+  bool should_stop(BlockSeqno masterchain_seqno, BlockSeqno shard_client_seqno, double now) {
+    if (!started_ || masterchain_seqno > masterchain_seqno_ || shard_client_seqno > shard_client_seqno_) {
+      started_ = true;
+      masterchain_seqno_ = masterchain_seqno > masterchain_seqno_ ? masterchain_seqno : masterchain_seqno_;
+      shard_client_seqno_ = shard_client_seqno > shard_client_seqno_ ? shard_client_seqno : shard_client_seqno_;
+      progress_at_ = now;
+      stalls_ = 0;
+      return false;
+    }
+    stalls_ = saturating_inc(stalls_);
+    return stalls_ >= kMaxLegacyArchiveStalls && now - progress_at_ >= kLegacyArchiveStallSeconds;
+  }
+  // Consecutive attempts without progress before the last call.
+  std::uint32_t stalls() const {
+    return stalls_;
+  }
+  // Seconds since the last progress at `now`.
+  double stalled_for(double now) const {
+    return now > progress_at_ ? now - progress_at_ : 0.0;
+  }
+
+ private:
+  bool started_ = false;
+  BlockSeqno masterchain_seqno_ = 0;
+  BlockSeqno shard_client_seqno_ = 0;
+  double progress_at_ = 0;
+  std::uint32_t stalls_ = 0;
+};
 
 // Age of the last masterchain block on the system clock. A block time in the
 // future is age zero.

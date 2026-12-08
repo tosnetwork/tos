@@ -487,10 +487,28 @@ class ValidatorManagerImpl : public ValidatorManager {
 
   bool out_of_sync();
   void applied_hardfork();
+  // After startup advancement: completes prestart when in sync, else starts the
+  // legacy archive loop.
+  void begin_prestart_sync();
   void prestart_sync();
+  // One step of the legacy archive loop: completes prestart once in sync or once
+  // the loop made no progress for its bound (startup_catchup::LegacyArchiveLoop),
+  // else makes one import attempt and comes back.
   void download_next_archive();
-  void checked_archive_slice(BlockSeqno new_last_mc_seqno, BlockSeqno new_shard_client_seqno);
+  void checked_archive_slice(BlockSeqno new_last_mc_seqno, BlockSeqno new_shard_client_seqno,
+                             td::Promise<td::Unit> promise);
   void finish_prestart_sync();
+  startup_catchup::LegacyArchiveLoop legacy_archive_loop_;
+  // After a stalled archive import, next-block sync starts immediately. The
+  // initial-sync timer alone cannot open LiteServer queries on the stale tip.
+  bool liteserver_waiting_after_archive_stall_ = false;
+  void update_liteserver_readiness_after_archive_stall();
+  // After a stalled archive import, validator groups are not built or activated
+  // while the masterchain is behind a key block this node already knows of: the
+  // validator set read from the older state may no longer be current. Cleared
+  // once, when the masterchain reaches that key block.
+  bool validator_groups_waiting_after_archive_stall_ = false;
+  void update_validator_groups_hold_after_archive_stall();
   void completed_prestart_sync();
 
   // Startup archive catch-up of a stale validator (startup-catchup.h). The decision
@@ -518,6 +536,11 @@ class ValidatorManagerImpl : public ValidatorManager {
  protected:
   // The shard client is started here once prestart completed.
   virtual void start_shard_client();
+  // One attempt of the legacy archive loop from masterchain `seqno`: import one slice
+  // from the network, or from `to_import_files` when the operator supplied them, and
+  // persist the shard client it reached. `promise` is set when the attempt is over.
+  virtual void run_legacy_archive_attempt(BlockSeqno seqno, std::vector<std::string> to_import_files,
+                                          td::Promise<td::Unit> promise);
   // The one point where a validator or observer group actor is constructed.
   virtual td::actor::ActorOwn<IValidatorGroup> construct_group(
       bool observer, ValidatorSessionId session, ShardIdFull shard,
