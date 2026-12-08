@@ -411,6 +411,7 @@ class Manager final : public ValidatorManagerImpl {
             // A caller can still hold the pre-commit snapshot during publication.
             require(evidence->pre_import_reader->load_cell(evidence->good_root.as_slice()).is_error(),
                     "pre-import reader lost its original snapshot");
+            evidence->pre_import_reader.reset();
             auto root = must(result.ok().hash_only_root->load_cell(), "materialize just-committed state root");
             must(root.data_cell->get_ref(0)->load_cell(), "materialize just-committed child");
           }
