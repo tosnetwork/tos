@@ -1120,6 +1120,23 @@ async fn refresh_one_height(
         if let Err(e) =
             visit_address(chain_provider, pool_snapshots, store, known, &latest, probe_budget).await
         {
+            // The zone every Domain Item depends on could not be read. That
+            // is no fact about this Item, so its newest queued height is kept
+            // and tried again; the heights below it are covered by that visit.
+            if e.downcast_ref::<super::dns_zone::ZoneReadFailed>().is_some() {
+                tracing::warn!(
+                    target: "indexer",
+                    address = %latest.address,
+                    mc_seqno = latest.checkpoint.seqno,
+                    error = %format!("{e:#}"),
+                    "DNS zone unreadable; keeping the domain for another attempt"
+                );
+                if let Some(below) = latest.checkpoint.seqno.checked_sub(1) {
+                    store.complete_address_refresh_through(&latest.address, below)?;
+                }
+                store.defer_address_refresh(&latest)?;
+                return Ok(HeightOutcome::Stop);
+            }
             tracing::warn!(
                 target: "indexer",
                 address = %latest.address,
@@ -1558,6 +1575,11 @@ async fn decode_dns_domain(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(mc_seqno > 0, "DNS observation lacks a masterchain checkpoint");
     anyhow::ensure!(checkpoint.seqno == mc_seqno, "DNS checkpoint seqno mismatch");
+    // While a failed zone read is being waited out the zone would not be read
+    // for this Item either, so nothing is read for it at all.
+    if let Some(waiting) = super::dns_zone::held_back(store, time_format::now())? {
+        return Err(waiting.into());
+    }
     let nft = chain_provider
         .run_get_method_at_unverified(address.to_owned(), "get_nft_data", vec![], checkpoint)
         .await?;
@@ -1569,6 +1591,9 @@ async fn decode_dns_domain(
     // the Item: only the one the network's root resolver delegates `.tos` to
     // at this checkpoint is indexed, and with no such Collection, nothing is.
     let zone = super::dns_zone::zone_at(chain_provider, store, checkpoint).await?;
+    // A zone that could not be read is not a verdict on this Item: the caller
+    // keeps the observation. An unavailable zone is one, and fails it below.
+    zone.require_read()?;
     anyhow::ensure!(
         collection.to_string() == zone.canonical_collection()?,
         "DNS Item belongs to a non-canonical Collection"
@@ -4772,5 +4797,120 @@ mod dns_item_tests {
         let status = dns_zone::stored_status(&store).unwrap().expect("status recorded");
         assert_eq!(status.mc_seqno, SEQNO);
         assert_eq!(status.code.as_deref(), Some(CODE_ROOT_NOT_CONFIGURED));
+    }
+
+    /// An Item already classified as a domain, queued for a refresh at `height`.
+    fn queue_domain(store: &IndexerStore, item: &str, height: u32) {
+        store
+            .upsert(&IndexedRecord {
+                address: item.to_owned(),
+                kind: "dns_domain".to_owned(),
+                creator: None,
+                counterparty: None,
+                status: None,
+                deadline: None,
+                last_seqno: 1,
+                updated_at: time_format::now(),
+                dto_json: "{}".to_owned(),
+            })
+            .unwrap();
+        store.queue_address_refresh_for_test(item, height, 0).unwrap();
+    }
+
+    async fn drain(chain: &Arc<ZoneChain>, store: &IndexerStore) {
+        let provider: Arc<dyn ChainProvider> = chain.clone();
+        drain_address_refresh(
+            &provider,
+            &no_pool_snapshots(),
+            store,
+            &KnownCodeHashes::compute().unwrap(),
+            &ProbeBudget::new(),
+            &RefreshBudget { addresses: 10, ..RefreshBudget::production() },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_domain_touched_while_the_zone_is_unreadable_is_refreshed_once_it_reads() {
+        const H: u32 = 7;
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let item = script_item(&chain, &collection);
+        let store = IndexerStore::open_in_memory().unwrap();
+        queue_domain(&store, &item, H);
+
+        *chain.param.lock().unwrap() = RootParam::Unreadable;
+        drain(&chain, &store).await;
+        assert_eq!(store.get(&item).unwrap().unwrap().dto_json, "{}", "nothing to index yet");
+        // the touch at H is still queued, marked as having failed once
+        assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(H, 1)]);
+
+        // the read works again and the interval has passed; no new touch
+        *chain.param.lock().unwrap() =
+            RootParam::Value(dns_zone::testing::root_param(&address(-1, 0x11)));
+        dns_zone::testing::end_read_wait(&store);
+        drain(&chain, &store).await;
+        let record = store.get(&item).unwrap().unwrap();
+        let dto: serde_json::Value = serde_json::from_str(&record.dto_json).unwrap();
+        assert_eq!(dto["name"], "alice.tos");
+        let history = store.dns_domain_history(0, "", 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].observed_mc_seqno, H, "observed at the height it was touched");
+        assert!(store.queued_heights_for_test(&item).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_zone_still_consumes_the_queued_refresh() {
+        // A fact about the chain is a verdict: the Item is not indexed and is
+        // not kept waiting for a zone that does not exist.
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let item = script_item(&chain, &collection);
+        let store = IndexerStore::open_in_memory().unwrap();
+        queue_domain(&store, &item, 7);
+        *chain.param.lock().unwrap() = RootParam::Absent;
+        drain(&chain, &store).await;
+        assert_eq!(store.get(&item).unwrap().unwrap().dto_json, "{}");
+        assert!(store.queued_heights_for_test(&item).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_root_is_asked_once_however_many_domains_wait() {
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        *chain.answer.lock().unwrap() = dns_zone::testing::RootAnswer::Unreadable;
+        let store = IndexerStore::open_in_memory().unwrap();
+        // five domains, each touched at its own height, plus a later touch of one
+        let item = script_item(&chain, &collection);
+        let mut items = vec![item.clone()];
+        for byte in 1..5u8 {
+            let other = address(0, byte).to_string();
+            let methods = chain.items.lock().unwrap().get(&item).unwrap().clone();
+            chain.items.lock().unwrap().insert(other.clone(), methods);
+            items.push(other);
+        }
+        for (height, address) in (7u32..).zip(&items) {
+            queue_domain(&store, address, height);
+        }
+        for _pass in 0..3 {
+            drain(&chain, &store).await;
+        }
+        // one evaluation in all: every later visit, in the same pass and in
+        // the passes after it, read neither the zone nor the Item
+        assert_eq!(chain.param_reads.lock().unwrap().len(), 1);
+        assert_eq!(*chain.item_reads.lock().unwrap(), 1);
+        // and none of the touches was lost
+        for (height, address) in (7u32..).zip(&items) {
+            let queued = store.queued_heights_for_test(address).unwrap();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].0, height);
+        }
+
+        // a later touch replaces the kept height instead of piling up
+        store.queue_address_refresh_for_test(&item, 20, 0).unwrap();
+        drain(&chain, &store).await;
+        let queued = store.queued_heights_for_test(&item).unwrap();
+        assert_eq!(queued.iter().map(|row| row.0).collect::<Vec<_>>(), vec![20]);
     }
 }

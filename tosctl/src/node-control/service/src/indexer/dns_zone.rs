@@ -37,8 +37,30 @@ pub const CODE_ROOT_CONFIG_INVALID: &str = "dns_root_config_invalid";
 pub const CODE_ROOT_NOT_DEPLOYED: &str = "dns_root_not_deployed";
 /// The root answered, but not with a delegation of the `.tos` zone.
 pub const CODE_ROOT_ANSWER_INVALID: &str = "dns_root_answer_invalid";
-/// A read needed to locate the zone failed; the next visit tries again.
+/// A read needed to locate the zone failed. It says nothing about the
+/// checkpoint, so it is read again, but not before [`READ_RETRY_SECS`] passed.
 pub const CODE_READ_FAILED: &str = "dns_zone_read_failed";
+
+/// How long after a failed zone read no further zone read is attempted, for
+/// any checkpoint. Every queued Domain Item waits on the same root, so without
+/// this a root that cannot be read (an unreachable endpoint, or a root whose
+/// resolver throws, which arrives as the same error) would be asked again for
+/// every Item on every pass. With it, a failing root costs one evaluation per
+/// interval however many Items are waiting.
+pub const READ_RETRY_SECS: u64 = 30;
+
+/// The zone could not be read. Unlike an unavailable zone this is not a fact
+/// about the chain: the observation that hit it must be kept and made again.
+#[derive(Debug)]
+pub struct ZoneReadFailed(pub String);
+
+impl std::fmt::Display for ZoneReadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the `.tos` zone could not be read ({CODE_READ_FAILED}): {}", self.0)
+    }
+}
+
+impl std::error::Error for ZoneReadFailed {}
 
 /// The outcome of locating the `.tos` zone at one masterchain checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -55,10 +77,18 @@ pub struct DnsZoneStatus {
     pub mc_seqno: u32,
     pub root_hash: String,
     pub file_hash: String,
+    /// Wall-clock unix time of the evaluation.
+    #[serde(default)]
+    pub evaluated_at: u64,
 }
 
 impl DnsZoneStatus {
-    fn resolved(checkpoint: &MasterchainCheckpoint, root: String, collection: String) -> Self {
+    fn resolved(
+        checkpoint: &MasterchainCheckpoint,
+        root: String,
+        collection: String,
+        evaluated_at: u64,
+    ) -> Self {
         Self {
             state: STATE_RESOLVED.to_owned(),
             code: None,
@@ -68,6 +98,7 @@ impl DnsZoneStatus {
             mc_seqno: checkpoint.seqno,
             root_hash: checkpoint.root_hash.clone(),
             file_hash: checkpoint.file_hash.clone(),
+            evaluated_at,
         }
     }
 
@@ -76,6 +107,7 @@ impl DnsZoneStatus {
         code: &str,
         reason: String,
         root: Option<String>,
+        evaluated_at: u64,
     ) -> Self {
         Self {
             state: STATE_UNAVAILABLE.to_owned(),
@@ -86,6 +118,7 @@ impl DnsZoneStatus {
             mc_seqno: checkpoint.seqno,
             root_hash: checkpoint.root_hash.clone(),
             file_hash: checkpoint.file_hash.clone(),
+            evaluated_at,
         }
     }
 
@@ -99,6 +132,23 @@ impl DnsZoneStatus {
     /// failed read. Only facts are reused for the same checkpoint.
     fn is_definitive(&self) -> bool {
         self.code.as_deref() != Some(CODE_READ_FAILED)
+    }
+
+    /// Whether this is a failed read recent enough that no zone read is made
+    /// yet. A clock that moved backwards ends the wait rather than extend it.
+    fn holds_back_reads(&self, now: u64) -> bool {
+        !self.is_definitive()
+            && now.checked_sub(self.evaluated_at).is_some_and(|age| age < READ_RETRY_SECS)
+    }
+
+    /// `Err(ZoneReadFailed)` when the zone could not be read, so the caller
+    /// keeps its observation for another attempt.
+    pub fn require_read(&self) -> Result<(), ZoneReadFailed> {
+        if self.is_definitive() {
+            Ok(())
+        } else {
+            Err(ZoneReadFailed(self.reason.clone().unwrap_or_default()))
+        }
     }
 
     /// The Collection every `.tos` Domain Item must belong to, or the reason
@@ -138,13 +188,40 @@ pub(super) async fn zone_at(
     store: &IndexerStore,
     checkpoint: &MasterchainCheckpoint,
 ) -> anyhow::Result<DnsZoneStatus> {
-    if let Some(status) = stored_status(store)?
-        && status.is_at(checkpoint)
-        && status.is_definitive()
-    {
-        return Ok(status);
+    zone_at_time(chain_provider, store, checkpoint, common::time_format::now()).await
+}
+
+/// The failed read that currently holds back zone reads, if there is one.
+/// Lets a caller skip its own reads when the zone would not be read anyway.
+pub(super) fn held_back(store: &IndexerStore, now: u64) -> anyhow::Result<Option<ZoneReadFailed>> {
+    Ok(stored_status(store)?
+        .filter(|status| status.holds_back_reads(now))
+        .map(|status| ZoneReadFailed(status.reason.unwrap_or_default())))
+}
+
+async fn zone_at_time(
+    chain_provider: &Arc<dyn ChainProvider>,
+    store: &IndexerStore,
+    checkpoint: &MasterchainCheckpoint,
+    now: u64,
+) -> anyhow::Result<DnsZoneStatus> {
+    if let Some(status) = stored_status(store)? {
+        if status.is_at(checkpoint) && status.is_definitive() {
+            return Ok(status);
+        }
+        if status.holds_back_reads(now) {
+            // The stored failure stands for this checkpoint too, and stays as
+            // it is: its time is what ends the wait.
+            return Ok(DnsZoneStatus::unavailable(
+                checkpoint,
+                CODE_READ_FAILED,
+                status.reason.unwrap_or_default(),
+                status.root,
+                status.evaluated_at,
+            ));
+        }
     }
-    let status = evaluate(chain_provider.as_ref(), checkpoint).await;
+    let status = evaluate(chain_provider.as_ref(), checkpoint, now).await;
     if status.state != STATE_RESOLVED {
         tracing::warn!(
             target: "indexer",
@@ -171,13 +248,18 @@ pub(super) async fn refresh_published(
     zone_at(chain_provider, store, &checkpoint).await.map(|_| ())
 }
 
-async fn evaluate(chain: &dyn ChainProvider, checkpoint: &MasterchainCheckpoint) -> DnsZoneStatus {
+async fn evaluate(
+    chain: &dyn ChainProvider,
+    checkpoint: &MasterchainCheckpoint,
+    now: u64,
+) -> DnsZoneStatus {
     if checkpoint.seqno == 0 {
         return DnsZoneStatus::unavailable(
             checkpoint,
             CODE_READ_FAILED,
             "the zone cannot be read without a masterchain checkpoint".to_owned(),
             None,
+            now,
         );
     }
     let cell = match chain
@@ -191,6 +273,7 @@ async fn evaluate(chain: &dyn ChainProvider, checkpoint: &MasterchainCheckpoint)
                 CODE_ROOT_NOT_CONFIGURED,
                 "ConfigParam 4 is not set on this network".to_owned(),
                 None,
+                now,
             );
         }
         Err(error) => {
@@ -199,6 +282,7 @@ async fn evaluate(chain: &dyn ChainProvider, checkpoint: &MasterchainCheckpoint)
                 CODE_READ_FAILED,
                 format!("reading ConfigParam 4 failed: {error:#}"),
                 None,
+                now,
             );
         }
     };
@@ -210,6 +294,7 @@ async fn evaluate(chain: &dyn ChainProvider, checkpoint: &MasterchainCheckpoint)
                 CODE_ROOT_CONFIG_INVALID,
                 format!("{error:#}"),
                 None,
+                now,
             );
         }
     };
@@ -223,6 +308,7 @@ async fn evaluate(chain: &dyn ChainProvider, checkpoint: &MasterchainCheckpoint)
                     CODE_ROOT_NOT_DEPLOYED,
                     format!("the root resolver account is {} and cannot answer", info.state),
                     Some(root_text),
+                    now,
                 );
             }
         }
@@ -232,6 +318,7 @@ async fn evaluate(chain: &dyn ChainProvider, checkpoint: &MasterchainCheckpoint)
                 CODE_READ_FAILED,
                 format!("reading the root resolver account failed: {error:#}"),
                 Some(root_text),
+                now,
             );
         }
     }
@@ -246,6 +333,7 @@ async fn evaluate(chain: &dyn ChainProvider, checkpoint: &MasterchainCheckpoint)
                 CODE_READ_FAILED,
                 format!("building the root query failed: {error:#}"),
                 Some(root_text),
+                now,
             );
         }
     };
@@ -262,18 +350,22 @@ async fn evaluate(chain: &dyn ChainProvider, checkpoint: &MasterchainCheckpoint)
                 CODE_READ_FAILED,
                 format!("asking the root resolver for the zone failed: {error:#}"),
                 Some(root_text),
+                now,
             );
         }
     };
     let collection = contracts::dns::decode_dnsresolve(&answer)
         .and_then(|hop| contracts::dns::zone_collection_from_root_answer(&hop));
     match collection {
-        Ok(collection) => DnsZoneStatus::resolved(checkpoint, root_text, collection.to_string()),
+        Ok(collection) => {
+            DnsZoneStatus::resolved(checkpoint, root_text, collection.to_string(), now)
+        }
         Err(error) => DnsZoneStatus::unavailable(
             checkpoint,
             CODE_ROOT_ANSWER_INVALID,
             format!("{error:#}"),
             Some(root_text),
+            now,
         ),
     }
 }
@@ -311,6 +403,16 @@ pub(super) mod testing {
         pub(crate) items: Mutex<HashMap<String, HashMap<String, Vec<StackEntry>>>>,
         /// Seqnos at which ConfigParam 4 was read.
         pub(crate) param_reads: Mutex<Vec<u32>>,
+        /// Get-method reads made of Domain Items.
+        pub(crate) item_reads: Mutex<usize>,
+    }
+
+    /// Ends the wait after a failed zone read, as the passing of
+    /// [`super::READ_RETRY_SECS`] would.
+    pub(crate) fn end_read_wait(store: &super::IndexerStore) {
+        let mut status = super::stored_status(store).unwrap().expect("a stored zone status");
+        status.evaluated_at = 0;
+        store.set_dns_zone_status_json(&serde_json::to_string(&status).unwrap()).unwrap();
     }
 
     pub(crate) fn address(workchain: i8, byte: u8) -> MsgAddressInt {
@@ -362,6 +464,7 @@ pub(super) mod testing {
                 answer: Mutex::new(delegation(collection)),
                 items: Mutex::new(HashMap::new()),
                 param_reads: Mutex::new(Vec::new()),
+                item_reads: Mutex::new(0),
             }
         }
     }
@@ -416,6 +519,7 @@ pub(super) mod testing {
                     RootAnswer::Unreadable => anyhow::bail!("endpoint unreachable"),
                 };
             }
+            *self.item_reads.lock().unwrap() += 1;
             let items = self.items.lock().unwrap();
             let stack = items
                 .get(&address)
@@ -573,13 +677,18 @@ mod tests {
         let scripted = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a)));
         let chain: Arc<dyn ChainProvider> = scripted.clone();
 
+        const T: u64 = 1_800_000_000;
         *scripted.param.lock().unwrap() = RootParam::Unreadable;
-        let failed = zone_at(&chain, &store, &checkpoint(7)).await.unwrap();
+        let failed = zone_at_time(&chain, &store, &checkpoint(7), T).await.unwrap();
         assert_unavailable(&failed, CODE_READ_FAILED);
-        // a failed read says nothing about the checkpoint: it is read again
+        assert!(failed.require_read().is_err());
+        // a failed read says nothing about the checkpoint: it is read again,
+        // once the retry interval has passed
         *scripted.param.lock().unwrap() = RootParam::Value(root_param(&address(-1, 0x11)));
-        let resolved = zone_at(&chain, &store, &checkpoint(7)).await.unwrap();
+        let resolved =
+            zone_at_time(&chain, &store, &checkpoint(7), T + READ_RETRY_SECS).await.unwrap();
         assert_eq!(resolved.state, STATE_RESOLVED);
+        assert!(resolved.require_read().is_ok());
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7]);
 
         // the same checkpoint is answered from the stored fact
@@ -598,5 +707,39 @@ mod tests {
         fork.root_hash = "ef".repeat(32);
         zone_at(&chain, &store, &fork).await.unwrap();
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7, 8, 8]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_holds_back_every_zone_read_for_the_retry_interval() {
+        const T: u64 = 1_800_000_000;
+        let store = IndexerStore::open_in_memory().unwrap();
+        let scripted = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a)));
+        let chain: Arc<dyn ChainProvider> = scripted.clone();
+        *scripted.answer.lock().unwrap() = RootAnswer::Unreadable;
+        zone_at_time(&chain, &store, &checkpoint(7), T).await.unwrap();
+        assert!(held_back(&store, T).unwrap().is_some());
+
+        // the root is working again, but within the interval nothing is read:
+        // not for the same checkpoint and not for any other
+        *scripted.answer.lock().unwrap() = delegation(&address(0, 0x5a));
+        for (seqno, now) in [(7, T), (8, T + 1), (9, T + READ_RETRY_SECS - 1)] {
+            let waiting = zone_at_time(&chain, &store, &checkpoint(seqno), now).await.unwrap();
+            assert_unavailable(&waiting, CODE_READ_FAILED);
+            assert_eq!(waiting.mc_seqno, seqno);
+        }
+        assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7]);
+        // the waiting answers did not restart the interval
+        assert_eq!(stored_status(&store).unwrap().unwrap().evaluated_at, T);
+
+        // at the end of the interval the zone is read again
+        assert!(held_back(&store, T + READ_RETRY_SECS).unwrap().is_none());
+        let read = zone_at_time(&chain, &store, &checkpoint(9), T + READ_RETRY_SECS).await.unwrap();
+        assert_eq!(read.state, STATE_RESOLVED);
+        assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 9]);
+        // a fact never holds reads back, and neither does a clock set back
+        assert!(held_back(&store, T + READ_RETRY_SECS).unwrap().is_none());
+        *scripted.answer.lock().unwrap() = RootAnswer::Unreadable;
+        zone_at_time(&chain, &store, &checkpoint(10), T + 100).await.unwrap();
+        assert!(held_back(&store, T + 99).unwrap().is_none());
     }
 }
