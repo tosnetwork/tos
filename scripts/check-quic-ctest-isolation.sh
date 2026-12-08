@@ -19,6 +19,7 @@ names = (
     "quic-inbound-budget",
     "quic-transport-budget",
     "quic-source-share",
+    "quic-retry-first",
 )
 ports = []
 roots = []

@@ -144,6 +144,12 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // non-positive dial_backoff_initial disables the backoff.
     double dial_backoff_initial = kDialBackoffInitialDelay;
     double dial_backoff_max = kDialBackoffMaxDelay;
+    // Answer an Initial without a token with a stateless Retry, and admit only
+    // Initials whose Retry token proves their source address. The per-address
+    // admission checks and the new-connection rate limiters run only on proven
+    // addresses, so forged sources cannot spend another address's budget. With
+    // this off, the first Initial of every handshake is admitted, and charged,
+    // under an address nothing has proven.
     bool stateless_retry = true;
     // Peer-initiated streams and their buffered bytes, shared by every server
     // given the same budget, consumed by the sender's inbound stream callback.
@@ -167,9 +173,13 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // Test hook: told, with the source concerned, of each half-open eviction
     // ("evicted"), half-open admission refusal ("refused"), refusal by the
     // connection table ceiling ("table_full"), Retry sent for a tokenless
-    // Initial ("retry"), and newly created connection closed because the
-    // transport rejected its first packet ("first_read_failed"). Unset in
-    // production.
+    // Initial ("retry"), Retry withheld while the global new-connection limit
+    // is reached ("retry_withheld"), stateless close sent for an Initial whose
+    // Retry token does not verify ("invalid_token"), and newly created
+    // connection closed because the transport rejected its first packet
+    // ("first_read_failed"). Every refusal of an Initial by the admission
+    // checks is also reported as "admission_refused:" followed by its reason.
+    // Unset in production.
     std::function<void(td::Slice event, const std::string &source)> half_open_event_for_test = nullptr;
   };
   class Callback {

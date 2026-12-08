@@ -915,14 +915,42 @@ td::Result<std::shared_ptr<QuicServer::ConnectionState>> QuicServer::get_or_crea
 
   auto flood_addr = msg_in.address.get_ip_host();
   auto source = source_of(msg_in.address);
-  TRY_STATUS(ensure_flood_allowed(flood_addr, source));
 
+  // Admission runs in two stages, because a UDP source address can be forged.
+  //
+  // First the address is proven. An Initial without a token draws only a
+  // stateless Retry, and one whose token does not verify only a stateless
+  // close. Neither consults nor charges any per-address budget or table: a
+  // third party sending under someone else's address would otherwise spend
+  // that address's admission budget, or fill the rate-limiter table, without
+  // ever receiving a reply. The one check before a Retry reads the global
+  // admission limiter without taking from it, so that while proven handshakes
+  // are using up the global budget no Retry is sent either; tokenless traffic
+  // never spends global tokens itself, so it cannot drain what proven
+  // handshakes need.
+  //
+  // Then, with the address proven by a valid token, the per-address checks
+  // run as before, and a handshake through Retry is charged once.
+  //
+  // With stateless Retry off nothing proves an address, so the first Initial
+  // goes straight to the per-address checks and is charged there. That mode
+  // keeps the limits but gives no protection against forged sources.
+  if (options_.stateless_retry && initial_packet.token.empty() && !global_conn_rate_limiter_.can_take()) {
+    LOG(DEBUG) << "not sending Retry to " << msg_in.address << ": global new connection rate limit reached";
+    notify_half_open_event_for_test("retry_withheld", source);
+    return std::shared_ptr<ConnectionState>{};
+  }
   TRY_RESULT(initial_info, prepare_server_initial_info(initial_packet, msg_in.address));
   if (!initial_info.has_value()) {
-    if (initial_packet.token.empty()) {
-      notify_half_open_event_for_test("retry", source);
-    }
+    notify_half_open_event_for_test(initial_packet.token.empty() ? td::Slice("retry") : td::Slice("invalid_token"),
+                                    source);
     return std::shared_ptr<ConnectionState>{};
+  }
+  if (auto admitted = ensure_flood_allowed(flood_addr, source); admitted.is_error()) {
+    if (options_.half_open_event_for_test) {
+      notify_half_open_event_for_test(PSLICE() << "admission_refused:" << admitted.message(), source);
+    }
+    return admitted;
   }
 
   // Create new connection to handle unknown inbound message

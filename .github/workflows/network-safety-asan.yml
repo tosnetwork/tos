@@ -125,6 +125,7 @@ jobs:
             "quic-inbound-budget",
             "quic-transport-budget",
             "quic-source-share",
+            "quic-retry-first",
             "test-adnl-peer-pair-cap",
             "test-adnl-peer-pair-hardening",
             "test-overlay-broadcast-capacity",
