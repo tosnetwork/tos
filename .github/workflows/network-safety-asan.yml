@@ -41,6 +41,7 @@ on:
       - 'test/test-adnl-peer-pair-hardening.cpp'
       - 'test/test-overlay-broadcast-capacity.cpp'
       - 'test/net/test-quic-sender.cpp'
+      - 'test/net/quic-test-ports.py'
       - 'test/test-http-server-limits.cpp'
       - 'test/test-rldp-http-tunnel.cpp'
       - 'test/pq-native/adnl-ext-output-backpressure-test.cpp'
@@ -117,6 +118,8 @@ jobs:
         import json
 
         expected = {
+            "quic-test-ports",
+            "quic-test-ports-processes",
             "quic-inbound-stream-timeout",
             "quic-outbound-query-deadline",
             "quic-connection-count-cap",

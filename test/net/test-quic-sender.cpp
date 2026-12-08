@@ -21,6 +21,7 @@
 #include <barrier>
 #include <cerrno>
 #include <chrono>
+#include <fcntl.h>
 #include <future>
 #include <iostream>
 #include <map>
@@ -34,6 +35,8 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -61,6 +64,7 @@
 #include "td/utils/format.h"
 #include "td/utils/port/IPAddress.h"
 #include "td/utils/port/UdpSocketFd.h"
+#include "td/utils/port/detail/NativeFd.h"
 #include "td/utils/port/path.h"
 #include "td/utils/port/signals.h"
 #include "td/utils/tests.h"
@@ -69,6 +73,8 @@
 namespace tos::quic {
 
 struct QuicSenderTest : QuicSender {
+  using QuicSender::NODE_PORT_OFFSET;
+
   QuicSenderTest() : QuicSender({}, {}) {
   }
 
@@ -228,8 +234,92 @@ struct QuicSenderTest : QuicSender {
 
 namespace {
 
+constexpr int kPortBlockSize = 100;
+constexpr int kQuicPortOffset = tos::quic::QuicSenderTest::NODE_PORT_OFFSET;
+constexpr int kLastAdnlPort = 65535 - kQuicPortOffset;
+static_assert(kQuicPortOffset % kPortBlockSize == 0);
+
+// An invalid starting port has an empty range. Validate it before the block arithmetic.
+constexpr int port_block_end(int port) {
+  if (port < 1 || port > kLastAdnlPort) {
+    return port;
+  }
+  return std::min((port / kPortBlockSize + 1) * kPortBlockSize, kLastAdnlPort + 1);
+}
+
+// UDP nodes use SO_REUSEADDR, so probing their ports cannot exclude another
+// test process. Reserve each ADNL block and its QUIC block with two bound TCP
+// sockets on loopback. Binds without address reuse are exclusive across users
+// in the network namespace. The kernel releases them when the descriptors close.
+class TestPortAllocator {
+ public:
+  void set_base(int port) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    LOG_CHECK(locks_.empty()) << "the base port must be set before any port is handed out";
+    next_ = block_end_ = port;
+  }
+
+  int next() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    while (next_ == block_end_) {
+      block_end_ = port_block_end(next_);
+      LOG_CHECK(next_ < block_end_) << "no test port pair left at port " << next_;
+      if (!claim_pair(next_ / kPortBlockSize)) {
+        next_ = block_end_;
+      }
+    }
+    return next_++;
+  }
+
+ private:
+  // Each UDP block maps to one unprivileged TCP port. An unrelated TCP bind
+  // there also makes us skip the block. These sockets never listen or connect.
+  static td::NativeFd lock_block(int block) {
+    constexpr int kFirstLockPort = 20000;
+#ifdef SOCK_CLOEXEC
+    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+#endif
+    LOG_CHECK(fd >= 0) << OS_ERROR("socket");
+    td::NativeFd lock(fd);
+#ifndef SOCK_CLOEXEC
+    LOG_CHECK(::fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) << OS_ERROR("fcntl");
+#endif
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(static_cast<uint16_t>(kFirstLockPort + block));
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) {
+      return lock;
+    }
+    auto error = OS_ERROR("bind port block");
+    LOG_CHECK(error.code() == EADDRINUSE) << error;
+    return {};
+  }
+
+  bool claim_pair(int block) {
+    auto adnl = lock_block(block);
+    if (!adnl) {
+      return false;
+    }
+    auto quic = lock_block(block + kQuicPortOffset / kPortBlockSize);
+    if (!quic) {
+      return false;
+    }
+    locks_.push_back(std::move(adnl));
+    locks_.push_back(std::move(quic));
+    return true;
+  }
+
+  std::mutex mutex_;
+  int next_{21000};
+  int block_end_{21000};
+  std::vector<td::NativeFd> locks_;
+};
+
 struct Config {
-  std::atomic<int> port_counter{21000};
+  TestPortAllocator ports;
   std::string db_root{"tmp-dir-test-quic-sender"};
   int threads{4};
   double timeout{60.0};
@@ -241,7 +331,7 @@ struct Config {
 Config g_config;
 
 int next_port() {
-  return g_config.port_counter.fetch_add(1);
+  return g_config.ports.next();
 }
 
 tos::PrivateKey make_key(int seed) {
@@ -4351,6 +4441,35 @@ TEST(QuicSourceShare, DefaultSharesAreOneEighth) {
   ASSERT_EQ(0u, memory.tracked_sources());
 }
 
+TEST(QuicTestPorts, ConcurrentAllocatorsNeverShareAPort) {
+  constexpr int kPortsEach = 150;
+  TestPortAllocator first;
+  first.set_base(15000);
+  std::set<int> bound;
+  for (int i = 0; i < kPortsEach; i++) {
+    int port = first.next();
+    ASSERT_TRUE(bound.insert(port).second);
+    ASSERT_TRUE(bound.insert(port + kQuicPortOffset).second);
+  }
+
+  // Start on an actual reservation, even if another job displaced the first
+  // allocator. Exercise both ADNL-on-ADNL and ADNL-on-QUIC collisions.
+  for (int base : {*bound.begin(), *bound.begin() + kQuicPortOffset}) {
+    TestPortAllocator second;
+    second.set_base(base);
+    for (int i = 0; i < kPortsEach; i++) {
+      int port = second.next();
+      ASSERT_TRUE(!bound.contains(port) && !bound.contains(port + kQuicPortOffset));
+    }
+  }
+}
+
+TEST(QuicTestPorts, LastBlockEndsAfterLastValidPair) {
+  ASSERT_EQ(kLastAdnlPort + 1, port_block_end(kLastAdnlPort / kPortBlockSize * kPortBlockSize));
+  ASSERT_EQ(kLastAdnlPort + 1, port_block_end(kLastAdnlPort));
+  ASSERT_EQ(kLastAdnlPort + 1, port_block_end(kLastAdnlPort + 1));
+}
+
 // Half-open inbound connections: counted from creation until the handshake
 // completes, times out or the connection closes; one source's share refuses,
 // the total evicts the oldest. Every client endpoint sends from 127.0.0.1, so
@@ -6155,9 +6274,11 @@ int main(int argc, char* argv[]) {
   td::set_default_failure_signal_handler().ensure();
 
   td::OptionParser p;
+  bool hold_test_port = false;
+  p.add_option('\0', "hold-test-port", "print a reserved port and wait on stdin", [&] { hold_test_port = true; });
   p.add_checked_option('p', "port", "base port (default 21000)", [](td::Slice arg) {
     TRY_RESULT(v, td::to_integer_safe<int>(arg));
-    g_config.port_counter = v;
+    g_config.ports.set_base(v);
     return td::Status::OK();
   });
   p.add_option('d', "db-root", "per-process database root (default tmp-dir-test-quic-sender)",
@@ -6190,6 +6311,12 @@ int main(int argc, char* argv[]) {
     return td::Status::OK();
   });
   p.run(argc, argv).ensure();
+
+  if (hold_test_port) {
+    std::cout << next_port() << std::endl;
+    std::cin.get();
+    return 0;
+  }
 
   auto& runner = td::TestsRunner::get_default();
   runner.run_all();

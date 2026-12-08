@@ -2462,10 +2462,16 @@ add_test(NAME regression-fixture-concurrency
 # only labelled here. All are tagged "network-safety" so the instrumented
 # network-safety workflow can select exactly this set.
 add_dependencies(all-tests test-quic-sender)
+add_test(NAME quic-test-ports COMMAND test-quic-sender -f QuicTestPorts)
+add_test(NAME quic-test-ports-processes
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/net/quic-test-ports.py $<TARGET_FILE:test-quic-sender>)
+set_tests_properties(quic-test-ports-processes PROPERTIES TIMEOUT 30)
 # Each filtered entry is a distinct process. Give it a disjoint database root
 # and a widely separated port range so parallel ctest cannot make one process
 # delete another's fixtures or bind its sockets. The ranges also leave room for
 # QuicSender::NODE_PORT_OFFSET and every next_port() allocation in each case.
+# The binary also locks each block of ports it hands out (see TestPortAllocator),
+# so ranges that do meet are skipped by the later process instead of shared.
 add_test(NAME quic-inbound-stream-timeout COMMAND test-quic-sender
   -p 21000 -d tmp-dir-test-quic-inbound -f QuicInboundStreamTimeout)
 add_test(NAME quic-outbound-query-deadline COMMAND test-quic-sender
@@ -2515,6 +2521,8 @@ add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
   -p 13000 -d tmp-dir-test-quic-dial-backoff -f DialBackoff)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
 set_tests_properties(
+  quic-test-ports
+  quic-test-ports-processes
   quic-inbound-stream-timeout
   quic-outbound-query-deadline
   quic-connection-count-cap
