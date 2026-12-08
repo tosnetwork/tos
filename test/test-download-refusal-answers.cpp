@@ -954,6 +954,21 @@ void download_state(Harness &h, Path path, bool zero_state) {
   start(retried);
   h.wait_until([&] { return retried->done(); }, what + ": retry has no result");
   require_ok(*retried->result, what + ": retry failed");
+  if (!zero_state) {
+    server->next_window();
+    server->hold(tos_api::tosNode_downloadPersistentStateSliceV2::ID);
+    auto silent = std::make_shared<Outcome<DownloadedPersistentState>>();
+    server->clear_sent();
+    start(silent);
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      h.wait_until([&] { return server->held() == 1 || silent->done(); }, "slice attempt missing");
+      require(server->held() == 1, "transient timeout discarded the slice");
+      server->release_held();
+    }
+    h.wait_until([&] { return silent->done(); }, "peer reselection blocked after repeated timeouts");
+    require_error(*silent->result, ErrorCode::timeout, "slice retry exhaustion lost the transport error");
+    require(server->sent().size() == 5, "expected prepare, size and three slice requests");
+  }
   std::printf("  ok: %s\n", what.c_str());
 }
 

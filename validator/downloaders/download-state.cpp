@@ -1070,12 +1070,14 @@ void DownloadShardState::on_streaming_import_done(td::Result<PersistentStateImpo
                "import_persistent_state_streaming for "
             << block_id_.to_str() << ", cells_persisted=" << result.cells_persisted;
 
-  auto S = create_shard_state(block_id_, std::move(result.hash_only_root));
+  auto S = create_shard_state(block_id_, result.hash_only_root);
   if (S.is_error()) {
     data_file_ = fullnode::BudgetedStateFile{};
     data_reservation_.reset();
     state_processing_reservation_.reset();
-    fail_handler(actor_id(this), S.move_as_error());
+    auto loaded = result.hash_only_root->load_cell();
+    fail_handler(actor_id(this), loaded.is_error() ? loaded.move_as_error_prefix("cannot load imported state root: ")
+                                                   : S.move_as_error());
     return;
   }
   auto state = S.move_as_ok();

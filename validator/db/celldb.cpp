@@ -690,7 +690,8 @@ td::Status CellDbIn::refresh_loader_after_celldb_mutation(td::Slice context) {
   if (opts_->get_celldb_in_memory()) {
     return td::Status::OK();
   }
-  auto status = boc_->set_loader(std::make_unique<vm::CellLoader>(cell_db_->snapshot(), on_load_callback_));
+  auto status = boc_->set_loader(std::make_unique<vm::CellLoader>(cell_db_->snapshot(), on_load_callback_),
+                                 vm::DynamicBagOfCellsDb::ReaderRefresh::RequireFresh);
   if (status.is_error()) {
     return status.move_as_error_prefix(PSLICE() << "CellDbIn::" << context
                                                 << ": failed to refresh CellDb loader after CellDb mutation: ");

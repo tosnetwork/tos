@@ -110,7 +110,11 @@ class DynamicBagOfCellsDb {
   virtual std::shared_ptr<CellDbReader> get_cell_db_reader() = 0;
 
   // restart with new loader will also reset stats_diff
-  virtual td::Status set_loader(std::unique_ptr<CellLoader> loader) = 0;
+  // External writes bypass the reader cache. Their commit and rollback must
+  // publish a reader of the supplied snapshot even when the cache is warm.
+  enum class ReaderRefresh { AllowReuse, RequireFresh };
+  virtual td::Status set_loader(std::unique_ptr<CellLoader> loader,
+                                ReaderRefresh refresh = ReaderRefresh::AllowReuse) = 0;
 
   virtual void set_celldb_compress_depth(td::uint32 value) = 0;
   virtual vm::ExtCellCreator &as_ext_cell_creator() = 0;

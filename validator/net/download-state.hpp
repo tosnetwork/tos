@@ -68,6 +68,10 @@ class DownloadState : public td::actor::Actor {
   // cheap path; File mode streams chunks into a tempfile via pwrite.
   enum class StorageMode { Heap, File };
 
+  void request_state_slice();
+  void slice_failed(td::Status error);
+  unsigned slice_retries_ = 0;
+
   td::Status prepare_download_buffer(td::uint64 size);
   td::Status open_tempfile(td::uint64 size);
   td::Status write_chunk_to_tempfile(td::Slice chunk);
