@@ -70,6 +70,7 @@ export class TosRpc {
     }
   }
 
+  /** Runs a get-method. The returned `stack` is in return order (see `returnOrder`). */
   async run(address: string, method: string, checkpoint?: RpcBlockId, stack: unknown[] = []): Promise<RunResult> {
     const params: Record<string, unknown> = { address, method, stack };
     if (checkpoint) params.seqno = checkpoint.seqno;
@@ -82,8 +83,20 @@ export class TosRpc {
     if (checkpoint && !sameCheckpoint(result.block_id, checkpoint)) {
       throw new Error(`${method} returned state from another masterchain checkpoint`);
     }
-    return result;
+    return { ...result, stack: returnOrder(result.stack) };
   }
+}
+
+/**
+ * A result stack in get-method return order. The node serializes the TVM stack
+ * top-first, so the last value a method returns arrives first; every decoder in
+ * this application indexes values in the order the method declares them
+ * (`(int, cell) dnsresolve` is `[int, cell]`). This is the one place the two
+ * orders meet: `TosRpc.run` applies it to every result, and nothing downstream
+ * reorders. Arguments are not affected; they are sent in the order given.
+ */
+export function returnOrder(wireStack: readonly unknown[]): unknown[] {
+  return [...wireStack].reverse();
 }
 
 export function sameCheckpoint(actual: RpcBlockId, expected: RpcBlockId): boolean {

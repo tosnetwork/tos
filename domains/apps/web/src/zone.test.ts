@@ -61,7 +61,8 @@ function endpoint(overrides: Record<string, unknown> = {}): Call[] {
   const calls: Call[] = [];
   const answers: Record<string, unknown> = {
     getConfigParam: { result: { config: { bytes: boc(bytesCell(0x11, 32)) }, block_id: CHECKPOINT } },
-    dnsresolve: { result: { exit_code: 0, block_id: CHECKPOINT, stack: [['num', '24'], ['cell', { bytes: boc(makeNextResolverRecord(COLLECTION)) }]] } },
+    // as the node sends it: top of the stack first, so the record precedes the bit count
+    dnsresolve: { result: { exit_code: 0, block_id: CHECKPOINT, stack: [['cell', { bytes: boc(makeNextResolverRecord(COLLECTION)) }], ['num', '24']] } },
     get_auction_start_time: { result: { exit_code: 0, block_id: CHECKPOINT, stack: [['num', String(START)]] } },
     ...overrides,
   };
@@ -98,12 +99,12 @@ describe('zone resolution against an endpoint', () => {
   });
 
   it('has no Collection when the root answer does not parse', async () => {
-    endpoint({ dnsresolve: { result: { exit_code: 0, block_id: CHECKPOINT, stack: [['num', '24'], ['cell', { bytes: boc(bytesCell(0xde, 2)) }]] } } });
+    endpoint({ dnsresolve: { result: { exit_code: 0, block_id: CHECKPOINT, stack: [['cell', { bytes: boc(bytesCell(0xde, 2)) }], ['num', '24']] } } });
     await expect(resolveZone('https://rpc.example')).rejects.toThrow(/unknown|tag|record/i);
   });
 
   it('refuses an answer read at another block', async () => {
-    endpoint({ dnsresolve: { result: { exit_code: 0, block_id: { ...CHECKPOINT, root_hash: 'root-b' }, stack: [['num', '24'], ['cell', { bytes: boc(makeNextResolverRecord(COLLECTION)) }]] } } });
+    endpoint({ dnsresolve: { result: { exit_code: 0, block_id: { ...CHECKPOINT, root_hash: 'root-b' }, stack: [['cell', { bytes: boc(makeNextResolverRecord(COLLECTION)) }], ['num', '24']] } } });
     await expect(resolveZone('https://rpc.example')).rejects.toThrow(/another masterchain checkpoint/);
   });
 
