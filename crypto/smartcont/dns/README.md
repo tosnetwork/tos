@@ -73,12 +73,14 @@ data:
   release that re-auctions the name.
 - **Cost.** 64 bits in the deployment message and 64 bits of Item storage.
 
-Contract-level validation: the Collection checks on every message, including
-the one that deploys it, that its stored start time lies in
-`[1577836800, 4102444800]` (2020-01-01 to 2100-01-01 UTC) and that nothing
-follows it in storage. A Collection deployed with zero, a truncated value, or
-milliseconds fails with 198 (malformed storage with 9) and never becomes
-active. The bounds reject values that cannot be a launch instant; whether a
+Contract-level validation: before dispatching any operation, including the one
+in the message that deploys it, the Collection checks that its stored start
+time lies in `[1577836800, 4102444800]` (2020-01-01 to 2100-01-01 UTC) and that
+nothing follows it in storage. Two paths return before that check, as they do
+in the reference contracts, and perform no operation: a bounced message is
+ignored, and a message with an empty body is refused. A Collection deployed
+with zero, a truncated value, or milliseconds fails with 198 (malformed storage
+with 9) and never becomes active. The bounds reject values that cannot be a launch instant; whether a
 valid instant is the *intended* one is checked by the deployment tool.
 
 ### Get-methods
@@ -139,7 +141,7 @@ The start-time behaviour has its own cases:
   differently; the deployment message carries the Collection's own start time;
   `get_auction_start_time`.
 - `test/collection-start-time-invalid.js` — start times outside the accepted
-  range, and malformed storage, fail every message.
+  range, and malformed storage, fail every message that carries an operation.
 - `test/item-start-time.js` — first-auction duration from the start time the
   Item was given; a deployment message from any address but the Collection sets
   nothing; an initialized Item's start time cannot be replaced; closing an
@@ -178,9 +180,24 @@ The start time is required and has no default. The tool
   date it begins, the first-auction duration, and the minimum price of the
   most and least expensive tiers;
 - refuses (exit code 2, no artifact written) a start time that is not in the
-  future, so a mainnet deployment cannot silently launch with part of the ramp
-  elapsed. `allow-elapsed` lifts the refusal for a test network and marks the
-  output with a warning and the current position in the ramp.
+  future on the generating machine's clock. `allow-elapsed` lifts the refusal
+  and marks the output with a warning and the current position in the ramp.
+
+The refusal is validation at generation time, not a guarantee about the
+deployment:
+
+- The StateInit does not expire and is not bound to a network. Artifacts
+  generated with a future start time remain deployable after it, and a delayed
+  broadcast or a delayed ConfigParam 4 activation opens registration part-way
+  through the ramp, or after it, without `allow-elapsed` ever being used.
+- Before a production broadcast, and again before a ConfigParam 4 activation,
+  verify the start time embedded in the artifacts (the tool prints it; a
+  deployed Collection reports it through `get_auction_start_time`) against the
+  time the deployment or activation will actually take effect, and regenerate
+  if the ramp would already have begun.
+- Nothing binds `allow-elapsed` to a test network. Using it only there is
+  operator policy; the tool supports that policy with a warning, not with a
+  technical restriction.
 
 It then prints the code hashes and the deterministic Collection (basechain) and
 Root (masterchain) addresses, and writes StateInit BOCs under `func/build/`.
@@ -189,6 +206,17 @@ code hashes are what the reproducible-build record must pin. The code hashes
 depend on the sources only. The Collection address depends on the start time
 and the content URL, and the Root address on the Collection address, so
 **every deployment with different data has its own Root address**.
+
+Because the Collection address is deployment data, nothing that talks to a
+network may compile it in. The explorer indexer and the domains web
+application take it from chain at the block they read: ConfigParam 4 names the
+Root, the Root's `dnsresolve` answer for the `.tos` zone (query `tos\0`,
+category 0) names the Collection, and the Collection reports its start time
+through `get_auction_start_time`. When ConfigParam 4 is absent, the Root is not
+deployed, or its answer is not a delegation, they index and prepare nothing and
+say why. The `nodectl domain` commands take the Collection as an explicit
+argument, or the Root from ConfigParam 4. Only the Item code hash and depth,
+which are the same for every deployment, are pinned in code.
 
 Deploy the Collection with a fill-up body (`0x370fec51`, query id): its
 `recv_internal` reads an operation from every message.

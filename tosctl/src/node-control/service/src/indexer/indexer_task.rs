@@ -50,15 +50,11 @@ use contracts::{
     ServiceActorContract, TaskEscrowContract,
 };
 
-// The Domain Item code is the same for every `.tos` deployment; the Collection
-// address is not, because the Collection's storage carries the auction start
-// time chosen at deployment. The address below is the one
-// `crypto/smartcont/dns/deploy/gen-vectors.fif 1798761600` derives (the mainnet
-// candidate start time with the default content URL). A network whose
-// Collection was deployed with other data needs its own address here.
+// The Domain Item code is the same for every `.tos` deployment, so its hash
+// and depth are pinned here. The Collection address is not: it depends on the
+// auction start time chosen at deployment, and is taken from chain state for
+// the checkpoint being indexed (see `dns_zone`).
 const DNS_ITEM_CODE_HASH: &str = "1192a0cbe8c81e4b60a9b1ef3b37f3a3cc0edd31e7b83da1ecaba9fad7a4ff16";
-const DNS_COLLECTION_ADDRESS: &str =
-    "0:3382270066246b690d537fb8f3ba097e8b48d1a8a246883ff83d1438f04c4122";
 const DNS_ITEM_CODE_DEPTH: u16 = 12;
 
 use crate::indexer::paced_provider::PacedChainProvider;
@@ -432,6 +428,11 @@ async fn tick(
         scan_new_blocks(chain_provider, pool_snapshots, store, known, probe_budget, limits).await?;
     if let Err(e) = prune_after_scan(store, retention_blocks, outcome.published_mc_seqno, prune) {
         tracing::error!(target: "indexer", "prune error: {:#}", e);
+    }
+    // Keeps the reported `.tos` zone status at the published checkpoint even
+    // when no Domain Item was touched in this pass.
+    if let Err(e) = super::dns_zone::refresh_published(chain_provider, store).await {
+        tracing::error!(target: "indexer", "DNS zone status error: {:#}", e);
     }
     Ok(outcome)
 }
@@ -1564,8 +1565,12 @@ async fn decode_dns_domain(
     let index = nft.decimal_string(1)?.to_owned();
     let mut collection_slice = nft.slice(2)?;
     let collection = MsgAddressInt::construct_from(&mut collection_slice)?;
+    // Sharing the Item code proves nothing about which Collection deployed
+    // the Item: only the one the network's root resolver delegates `.tos` to
+    // at this checkpoint is indexed, and with no such Collection, nothing is.
+    let zone = super::dns_zone::zone_at(chain_provider, store, checkpoint).await?;
     anyhow::ensure!(
-        collection.to_string() == DNS_COLLECTION_ADDRESS,
+        collection.to_string() == zone.canonical_collection()?,
         "DNS Item belongs to a non-canonical Collection"
     );
     anyhow::ensure!(
@@ -4610,5 +4615,162 @@ mod deposit_capacity_tests {
             "depth {depth} should have passed bound {}",
             deposit_depth_bound(keys.len() as u32 + 1)
         );
+    }
+}
+
+/// Which Domain Items the indexer accepts, given what the chain says about
+/// the `.tos` zone at the checkpoint.
+#[cfg(test)]
+mod dns_item_tests {
+    use std::collections::HashMap;
+
+    use chain_block::{BuilderData, Cell};
+
+    use super::*;
+    use crate::indexer::dns_zone::testing::{
+        RootParam, ZoneChain, address, address_slice, cell_entry, checkpoint, number,
+    };
+    use crate::indexer::dns_zone::{self, CODE_ROOT_ANSWER_INVALID, CODE_ROOT_NOT_CONFIGURED};
+
+    const LABEL: &str = "alice";
+    const SEQNO: u32 = 7;
+
+    fn bits(bytes: &[u8], bit_len: usize) -> Cell {
+        let mut b = BuilderData::new();
+        b.append_raw(bytes, bit_len).unwrap();
+        b.into_cell().unwrap()
+    }
+
+    /// The address the pinned Item code gives `LABEL` under `collection`.
+    fn item_address(collection: &MsgAddressInt) -> String {
+        let item_code_hash: [u8; 32] = hex::decode(DNS_ITEM_CODE_HASH).unwrap().try_into().unwrap();
+        contracts::dns::derive_item_address(
+            &contracts::dns::CollectionConfig {
+                collection: collection.clone(),
+                item_code_hash,
+                item_code_depth: DNS_ITEM_CODE_DEPTH,
+                item_workchain: 0,
+            },
+            LABEL,
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    /// Scripts an initialized, owned Item of `collection` holding `LABEL`.
+    /// Everything about it is consistent with `collection`: only the zone
+    /// decides whether it is indexed.
+    fn script_item(chain: &ZoneChain, collection: &MsgAddressInt) -> String {
+        let item = item_address(collection);
+        let index = contracts::dns::label_slice_hash(LABEL).unwrap();
+        let none = contracts::dns::slice_stack_entry(&bits(&[0], 2)).unwrap();
+        let label = contracts::dns::slice_stack_entry(&bits(LABEL.as_bytes(), LABEL.len() * 8));
+        let methods = HashMap::from([
+            (
+                "get_nft_data".to_owned(),
+                vec![
+                    number("-1"),
+                    number(format!("0x{}", hex::encode(index))),
+                    address_slice(collection),
+                    address_slice(&address(0, 0x77)),
+                    cell_entry(&Cell::default()),
+                ],
+            ),
+            ("get_domain".to_owned(), vec![label.unwrap()]),
+            ("get_auction_info".to_owned(), vec![none, number("0"), number("0")]),
+            ("get_last_fill_up_time".to_owned(), vec![number("1800000000")]),
+        ]);
+        chain.items.lock().unwrap().insert(item.clone(), methods);
+        item
+    }
+
+    async fn observe(chain: ZoneChain, item: &str) -> (anyhow::Result<()>, IndexerStore) {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain: Arc<dyn ChainProvider> = Arc::new(chain);
+        let outcome =
+            decode_dns_domain(&chain, &store, item, 1, SEQNO, 1_800_000_100, &checkpoint(SEQNO))
+                .await;
+        (outcome, store)
+    }
+
+    fn assert_nothing_indexed(store: &IndexerStore, item: &str) {
+        assert!(store.get(item).unwrap().is_none(), "the Item must not be indexed");
+        assert!(store.dns_domain_history(0, "", 10).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_item_of_the_delegated_collection_is_indexed_whatever_its_address() {
+        // Two deployments with different start times have different
+        // addresses; whichever one the root names is the one indexed.
+        for byte in [0x5a, 0x6b] {
+            let collection = address(0, byte);
+            let chain = ZoneChain::delegating(&address(-1, 0x11), &collection);
+            let item = script_item(&chain, &collection);
+            let (outcome, store) = observe(chain, &item).await;
+            outcome.unwrap();
+            let record = store.get(&item).unwrap().expect("indexed");
+            assert_eq!(record.kind, "dns_domain");
+            let dto: serde_json::Value = serde_json::from_str(&record.dto_json).unwrap();
+            assert_eq!(dto["collection"], collection.to_string());
+            assert_eq!(dto["name"], "alice.tos");
+            assert_eq!(store.dns_domain_history(0, "", 10).unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_item_of_another_collection_is_not_indexed() {
+        let (canonical, other) = (address(0, 0x5a), address(0, 0x6b));
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &canonical);
+        let item = script_item(&chain, &other);
+        let (outcome, store) = observe(chain, &item).await;
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains("non-canonical Collection"), "{error}");
+        assert_nothing_indexed(&store, &item);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_indexed_while_the_root_parameter_is_absent() {
+        let collection = address(0, 0x5a);
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &collection);
+        *chain.param.lock().unwrap() = RootParam::Absent;
+        let item = script_item(&chain, &collection);
+        let (outcome, store) = observe(chain, &item).await;
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains(CODE_ROOT_NOT_CONFIGURED), "{error}");
+        assert_nothing_indexed(&store, &item);
+        let status = dns_zone::stored_status(&store).unwrap().expect("status recorded");
+        assert_eq!(status.code.as_deref(), Some(CODE_ROOT_NOT_CONFIGURED));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_indexed_while_the_root_answer_does_not_parse() {
+        let collection = address(0, 0x5a);
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &collection);
+        // a cell that is not a DNS record where the delegation belongs
+        *chain.answer.lock().unwrap() = dns_zone::testing::RootAnswer::Stack(vec![
+            number("24"),
+            cell_entry(&bits(&[0xde, 0xad], 16)),
+        ]);
+        let item = script_item(&chain, &collection);
+        let (outcome, store) = observe(chain, &item).await;
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains(CODE_ROOT_ANSWER_INVALID), "{error}");
+        assert_nothing_indexed(&store, &item);
+    }
+
+    #[tokio::test]
+    async fn the_published_checkpoint_gets_a_zone_status_without_any_item() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a));
+        *chain.param.lock().unwrap() = RootParam::Absent;
+        let chain: Arc<dyn ChainProvider> = Arc::new(chain);
+        // nothing published: nothing to evaluate
+        dns_zone::refresh_published(&chain, &store).await.unwrap();
+        assert!(dns_zone::stored_status(&store).unwrap().is_none());
+        store.publish_through_for_tests(SEQNO).unwrap();
+        dns_zone::refresh_published(&chain, &store).await.unwrap();
+        let status = dns_zone::stored_status(&store).unwrap().expect("status recorded");
+        assert_eq!(status.mc_seqno, SEQNO);
+        assert_eq!(status.code.as_deref(), Some(CODE_ROOT_NOT_CONFIGURED));
     }
 }

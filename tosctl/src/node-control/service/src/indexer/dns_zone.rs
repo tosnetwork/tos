@@ -1,0 +1,602 @@
+/*
+ * Copyright (C) 2025-2026 TOS Blockchain Teams.
+ *
+ * Licensed under the GNU General Public License v3.0.
+ * See the LICENSE file in the root of this repository.
+ *
+ * This software is provided "AS IS", WITHOUT WARRANTY OF ANY KIND.
+ */
+//! Locates the `.tos` Collection from chain state.
+//!
+//! The Collection address is not a property of the code: its storage carries
+//! the auction start time chosen at deployment, so every deployment has its
+//! own address. The network names the one it uses through ConfigParam 4 (the
+//! root resolver) and the root's answer for the `.tos` zone. The indexer
+//! follows exactly that chain of authority at the checkpoint it is indexing
+//! and has no compiled-in or configured address to fall back to: when any
+//! link is missing, no domain is indexed and the reason is kept as status.
+
+use std::sync::Arc;
+
+use chain_rpc_client::v2::data_models::AccountState;
+use contracts::{ChainProvider, MasterchainCheckpoint};
+
+use crate::indexer::store::IndexerStore;
+
+/// The configuration parameter that names the root resolver.
+const DNS_ROOT_CONFIG_PARAM: u32 = 4;
+
+pub const STATE_RESOLVED: &str = "resolved";
+pub const STATE_UNAVAILABLE: &str = "unavailable";
+
+/// ConfigParam 4 is absent at the checkpoint.
+pub const CODE_ROOT_NOT_CONFIGURED: &str = "dns_root_not_configured";
+/// ConfigParam 4 is present but is not one account id.
+pub const CODE_ROOT_CONFIG_INVALID: &str = "dns_root_config_invalid";
+/// The account ConfigParam 4 names holds no code at the checkpoint.
+pub const CODE_ROOT_NOT_DEPLOYED: &str = "dns_root_not_deployed";
+/// The root answered, but not with a delegation of the `.tos` zone.
+pub const CODE_ROOT_ANSWER_INVALID: &str = "dns_root_answer_invalid";
+/// A read needed to locate the zone failed; the next visit tries again.
+pub const CODE_READ_FAILED: &str = "dns_zone_read_failed";
+
+/// The outcome of locating the `.tos` zone at one masterchain checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DnsZoneStatus {
+    /// [`STATE_RESOLVED`] or [`STATE_UNAVAILABLE`].
+    pub state: String,
+    /// Why the zone is unavailable; `None` when resolved.
+    pub code: Option<String>,
+    pub reason: Option<String>,
+    /// The root resolver ConfigParam 4 names, once that much is known.
+    pub root: Option<String>,
+    /// The Collection the root delegates `.tos` to; set only when resolved.
+    pub collection: Option<String>,
+    pub mc_seqno: u32,
+    pub root_hash: String,
+    pub file_hash: String,
+}
+
+impl DnsZoneStatus {
+    fn resolved(checkpoint: &MasterchainCheckpoint, root: String, collection: String) -> Self {
+        Self {
+            state: STATE_RESOLVED.to_owned(),
+            code: None,
+            reason: None,
+            root: Some(root),
+            collection: Some(collection),
+            mc_seqno: checkpoint.seqno,
+            root_hash: checkpoint.root_hash.clone(),
+            file_hash: checkpoint.file_hash.clone(),
+        }
+    }
+
+    fn unavailable(
+        checkpoint: &MasterchainCheckpoint,
+        code: &str,
+        reason: String,
+        root: Option<String>,
+    ) -> Self {
+        Self {
+            state: STATE_UNAVAILABLE.to_owned(),
+            code: Some(code.to_owned()),
+            reason: Some(reason),
+            root,
+            collection: None,
+            mc_seqno: checkpoint.seqno,
+            root_hash: checkpoint.root_hash.clone(),
+            file_hash: checkpoint.file_hash.clone(),
+        }
+    }
+
+    fn is_at(&self, checkpoint: &MasterchainCheckpoint) -> bool {
+        self.mc_seqno == checkpoint.seqno
+            && self.root_hash == checkpoint.root_hash
+            && self.file_hash == checkpoint.file_hash
+    }
+
+    /// Whether the outcome is a fact about the checkpoint rather than a
+    /// failed read. Only facts are reused for the same checkpoint.
+    fn is_definitive(&self) -> bool {
+        self.code.as_deref() != Some(CODE_READ_FAILED)
+    }
+
+    /// The Collection every `.tos` Domain Item must belong to, or the reason
+    /// there is none. A status never yields a Collection unless it resolved.
+    pub fn canonical_collection(&self) -> anyhow::Result<&str> {
+        match (self.state.as_str(), self.collection.as_deref()) {
+            (STATE_RESOLVED, Some(collection)) => Ok(collection),
+            _ => anyhow::bail!(
+                "the `.tos` zone is unavailable at masterchain seqno {} ({}): {}",
+                self.mc_seqno,
+                self.code.as_deref().unwrap_or("unknown"),
+                self.reason.as_deref().unwrap_or("no reason recorded"),
+            ),
+        }
+    }
+}
+
+/// The last evaluation kept in the store, if it is readable.
+pub fn stored_status(store: &IndexerStore) -> anyhow::Result<Option<DnsZoneStatus>> {
+    let Some(raw) = store.dns_zone_status_json()? else {
+        return Ok(None);
+    };
+    match serde_json::from_str(&raw) {
+        Ok(status) => Ok(Some(status)),
+        Err(error) => {
+            // An unreadable row is never trusted as a zone: it is evaluated again.
+            tracing::warn!(target: "indexer", %error, "stored .tos zone status is unreadable");
+            Ok(None)
+        }
+    }
+}
+
+/// The `.tos` zone at `checkpoint`: the stored outcome when it is a fact about
+/// this exact checkpoint, otherwise a fresh evaluation, which is then stored.
+pub(super) async fn zone_at(
+    chain_provider: &Arc<dyn ChainProvider>,
+    store: &IndexerStore,
+    checkpoint: &MasterchainCheckpoint,
+) -> anyhow::Result<DnsZoneStatus> {
+    if let Some(status) = stored_status(store)?
+        && status.is_at(checkpoint)
+        && status.is_definitive()
+    {
+        return Ok(status);
+    }
+    let status = evaluate(chain_provider.as_ref(), checkpoint).await;
+    if status.state != STATE_RESOLVED {
+        tracing::warn!(
+            target: "indexer",
+            mc_seqno = status.mc_seqno,
+            code = status.code.as_deref().unwrap_or("unknown"),
+            reason = status.reason.as_deref().unwrap_or(""),
+            "the .tos zone is unavailable; no domain is indexed at this checkpoint",
+        );
+    }
+    store.set_dns_zone_status_json(&serde_json::to_string(&status)?)?;
+    Ok(status)
+}
+
+/// Evaluates the zone at the published checkpoint so the status is current
+/// even when no Domain Item was touched. Nothing is published yet: nothing
+/// to evaluate.
+pub(super) async fn refresh_published(
+    chain_provider: &Arc<dyn ChainProvider>,
+    store: &IndexerStore,
+) -> anyhow::Result<()> {
+    let Some(checkpoint) = store.canonical_state()? else {
+        return Ok(());
+    };
+    zone_at(chain_provider, store, &checkpoint).await.map(|_| ())
+}
+
+async fn evaluate(chain: &dyn ChainProvider, checkpoint: &MasterchainCheckpoint) -> DnsZoneStatus {
+    if checkpoint.seqno == 0 {
+        return DnsZoneStatus::unavailable(
+            checkpoint,
+            CODE_READ_FAILED,
+            "the zone cannot be read without a masterchain checkpoint".to_owned(),
+            None,
+        );
+    }
+    let cell = match chain
+        .get_optional_config_param_cell_at_unverified(DNS_ROOT_CONFIG_PARAM, checkpoint)
+        .await
+    {
+        Ok(Some(cell)) => cell,
+        Ok(None) => {
+            return DnsZoneStatus::unavailable(
+                checkpoint,
+                CODE_ROOT_NOT_CONFIGURED,
+                "ConfigParam 4 is not set on this network".to_owned(),
+                None,
+            );
+        }
+        Err(error) => {
+            return DnsZoneStatus::unavailable(
+                checkpoint,
+                CODE_READ_FAILED,
+                format!("reading ConfigParam 4 failed: {error:#}"),
+                None,
+            );
+        }
+    };
+    let root = match contracts::dns::dns_root_from_config_cell(&cell) {
+        Ok(root) => root,
+        Err(error) => {
+            return DnsZoneStatus::unavailable(
+                checkpoint,
+                CODE_ROOT_CONFIG_INVALID,
+                format!("{error:#}"),
+                None,
+            );
+        }
+    };
+    let root_text = root.to_string();
+    match chain.get_address_info_at_unverified(&root, checkpoint).await {
+        Ok(info) => {
+            let has_code = info.code.as_ref().is_some_and(|code| !code.is_empty());
+            if info.state != AccountState::Active || !has_code {
+                return DnsZoneStatus::unavailable(
+                    checkpoint,
+                    CODE_ROOT_NOT_DEPLOYED,
+                    format!("the root resolver account is {} and cannot answer", info.state),
+                    Some(root_text),
+                );
+            }
+        }
+        Err(error) => {
+            return DnsZoneStatus::unavailable(
+                checkpoint,
+                CODE_READ_FAILED,
+                format!("reading the root resolver account failed: {error:#}"),
+                Some(root_text),
+            );
+        }
+    }
+    let stack = match contracts::dns::dnsresolve_stack(
+        contracts::dns::TOS_ZONE_QUERY,
+        &contracts::dns::CATEGORY_ALL,
+    ) {
+        Ok(stack) => stack,
+        Err(error) => {
+            return DnsZoneStatus::unavailable(
+                checkpoint,
+                CODE_READ_FAILED,
+                format!("building the root query failed: {error:#}"),
+                Some(root_text),
+            );
+        }
+    };
+    // A failed execution and a failed transport arrive as the same error, so
+    // neither is recorded as a fact about the checkpoint; both are retried.
+    let answer = match chain
+        .run_get_method_at_unverified(root_text.clone(), "dnsresolve", stack, checkpoint)
+        .await
+    {
+        Ok(answer) => answer,
+        Err(error) => {
+            return DnsZoneStatus::unavailable(
+                checkpoint,
+                CODE_READ_FAILED,
+                format!("asking the root resolver for the zone failed: {error:#}"),
+                Some(root_text),
+            );
+        }
+    };
+    let collection = contracts::dns::decode_dnsresolve(&answer)
+        .and_then(|hop| contracts::dns::zone_collection_from_root_answer(&hop));
+    match collection {
+        Ok(collection) => DnsZoneStatus::resolved(checkpoint, root_text, collection.to_string()),
+        Err(error) => DnsZoneStatus::unavailable(
+            checkpoint,
+            CODE_ROOT_ANSWER_INVALID,
+            format!("{error:#}"),
+            Some(root_text),
+        ),
+    }
+}
+
+/// A scripted chain for the `.tos` zone: ConfigParam 4, the root account, the
+/// root's answer and the get-methods of Domain Items, each settable per test.
+#[cfg(test)]
+pub(super) mod testing {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use chain_block::{BuilderData, Cell, MsgAddressInt, Serializable, write_boc};
+    use chain_rpc_client::v2::data_models::AccountState;
+    use common::tvm_stack_parser::TvmStackParser;
+    use contracts::chain_provider::AddressInfo;
+    use contracts::{ChainProvider, MasterchainCheckpoint};
+    use tl_api::tos::tvm::StackEntry;
+
+    pub(crate) enum RootParam {
+        Absent,
+        Value(Cell),
+        Unreadable,
+    }
+
+    pub(crate) enum RootAnswer {
+        Stack(Vec<StackEntry>),
+        Unreadable,
+    }
+
+    pub(crate) struct ZoneChain {
+        pub(crate) param: Mutex<RootParam>,
+        pub(crate) root_state: Mutex<AccountState>,
+        pub(crate) answer: Mutex<RootAnswer>,
+        /// address -> method -> stack, for Domain Items.
+        pub(crate) items: Mutex<HashMap<String, HashMap<String, Vec<StackEntry>>>>,
+        /// Seqnos at which ConfigParam 4 was read.
+        pub(crate) param_reads: Mutex<Vec<u32>>,
+    }
+
+    pub(crate) fn address(workchain: i8, byte: u8) -> MsgAddressInt {
+        MsgAddressInt::with_standart(None, workchain, [byte; 32].into()).unwrap()
+    }
+
+    pub(crate) fn checkpoint(seqno: u32) -> MasterchainCheckpoint {
+        MasterchainCheckpoint { seqno, root_hash: "ab".repeat(32), file_hash: "cd".repeat(32) }
+    }
+
+    pub(crate) fn root_param(root: &MsgAddressInt) -> Cell {
+        let mut b = BuilderData::new();
+        b.append_raw(root.address().get_bytestring(0).as_slice(), 256).unwrap();
+        b.into_cell().unwrap()
+    }
+
+    pub(crate) fn number(text: impl Into<String>) -> StackEntry {
+        StackEntry::Tvm_StackEntryNumber(tl_api::tos::tvm::stackentry::StackEntryNumber {
+            number: tl_api::tos::tvm::Number::Tvm_NumberDecimal(
+                tl_api::tos::tvm::numberdecimal::NumberDecimal { number: text.into() },
+            ),
+        })
+    }
+
+    pub(crate) fn cell_entry(cell: &Cell) -> StackEntry {
+        StackEntry::Tvm_StackEntryCell(tl_api::tos::tvm::stackentry::StackEntryCell {
+            cell: tl_api::tos::tvm::cell::Cell { bytes: write_boc(cell).unwrap() },
+        })
+    }
+
+    pub(crate) fn address_slice(address: &MsgAddressInt) -> StackEntry {
+        let mut b = BuilderData::new();
+        address.write_to(&mut b).unwrap();
+        contracts::dns::slice_stack_entry(&b.into_cell().unwrap()).unwrap()
+    }
+
+    /// `(24, dns_next_resolver collection)`: what the root answers for `.tos`.
+    pub(crate) fn delegation(collection: &MsgAddressInt) -> RootAnswer {
+        let record = contracts::dns::make_next_resolver_record(collection).unwrap();
+        RootAnswer::Stack(vec![number("24"), cell_entry(&record)])
+    }
+
+    impl ZoneChain {
+        /// A network whose root at `root` delegates `.tos` to `collection`.
+        pub(crate) fn delegating(root: &MsgAddressInt, collection: &MsgAddressInt) -> Self {
+            Self {
+                param: Mutex::new(RootParam::Value(root_param(root))),
+                root_state: Mutex::new(AccountState::Active),
+                answer: Mutex::new(delegation(collection)),
+                items: Mutex::new(HashMap::new()),
+                param_reads: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChainProvider for ZoneChain {
+        async fn get_optional_config_param_cell_at_unverified(
+            &self,
+            param_id: u32,
+            checkpoint: &MasterchainCheckpoint,
+        ) -> anyhow::Result<Option<Cell>> {
+            anyhow::ensure!(param_id == 4, "unexpected configuration parameter {param_id}");
+            self.param_reads.lock().unwrap().push(checkpoint.seqno);
+            match &*self.param.lock().unwrap() {
+                RootParam::Absent => Ok(None),
+                RootParam::Value(cell) => Ok(Some(cell.clone())),
+                RootParam::Unreadable => anyhow::bail!("endpoint unreachable"),
+            }
+        }
+        async fn get_address_info_at_unverified(
+            &self,
+            _address: &MsgAddressInt,
+            checkpoint: &MasterchainCheckpoint,
+        ) -> anyhow::Result<AddressInfo> {
+            let state = self.root_state.lock().unwrap().clone();
+            let code = (state == AccountState::Active).then(|| vec![1u8]);
+            Ok(serde_json::from_value(serde_json::json!({
+                "@type": "raw.fullAccountState",
+                "balance": "1",
+                "code": code.map(|c| base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD, c)),
+                "last_transaction_id": {"@type": "internal.transactionId", "lt": "0", "hash": ""},
+                "block_id": {
+                    "@type": "ton.blockIdExt", "workchain": -1,
+                    "shard": i64::MIN.to_string(), "seqno": checkpoint.seqno,
+                    "root_hash": "", "file_hash": ""
+                },
+                "sync_utime": 0,
+                "state": state,
+            }))?)
+        }
+        async fn run_get_method_at_unverified(
+            &self,
+            address: String,
+            method: &str,
+            _stack: Vec<StackEntry>,
+            _checkpoint: &MasterchainCheckpoint,
+        ) -> anyhow::Result<TvmStackParser> {
+            if method == "dnsresolve" {
+                return match &*self.answer.lock().unwrap() {
+                    RootAnswer::Stack(stack) => Ok(TvmStackParser::new(stack.clone())),
+                    RootAnswer::Unreadable => anyhow::bail!("endpoint unreachable"),
+                };
+            }
+            let items = self.items.lock().unwrap();
+            let stack = items
+                .get(&address)
+                .and_then(|methods| methods.get(method))
+                .ok_or_else(|| anyhow::anyhow!("no scripted {method} for {address}"))?;
+            Ok(TvmStackParser::new(stack.clone()))
+        }
+        async fn run_get_method(
+            &self,
+            _address: String,
+            _method: &str,
+            _stack: Vec<StackEntry>,
+        ) -> anyhow::Result<TvmStackParser> {
+            anyhow::bail!("not exercised")
+        }
+        async fn get_balance(&self, _address: &MsgAddressInt) -> anyhow::Result<u64> {
+            anyhow::bail!("not exercised")
+        }
+        async fn send_boc(&self, _boc: &[u8]) -> anyhow::Result<()> {
+            anyhow::bail!("not exercised")
+        }
+        async fn get_config_param(
+            &self,
+            _param_id: u32,
+        ) -> anyhow::Result<chain_block::ConfigParamEnum> {
+            anyhow::bail!("not exercised")
+        }
+        async fn get_address_info(&self, _address: &MsgAddressInt) -> anyhow::Result<AddressInfo> {
+            anyhow::bail!("not exercised")
+        }
+        async fn get_extended_address_info(
+            &self,
+            _address: &MsgAddressInt,
+        ) -> anyhow::Result<contracts::chain_provider::ExtendedAddressInfo> {
+            anyhow::bail!("not exercised")
+        }
+        async fn get_wallet_info(
+            &self,
+            _address: &MsgAddressInt,
+        ) -> anyhow::Result<contracts::chain_provider::WalletInfo> {
+            anyhow::bail!("not exercised")
+        }
+        async fn get_masterchain_info(
+            &self,
+        ) -> anyhow::Result<contracts::chain_provider::MasterchainInfo> {
+            anyhow::bail!("not exercised")
+        }
+        async fn get_shards(
+            &self,
+            _seqno: u32,
+        ) -> anyhow::Result<contracts::chain_provider::ShardsInfo> {
+            anyhow::bail!("not exercised")
+        }
+        async fn get_block_transactions_page(
+            &self,
+            _workchain: i32,
+            _shard: i64,
+            _seqno: u32,
+            _after_lt: Option<u64>,
+            _after_hash: Option<&str>,
+            _count: u32,
+        ) -> anyhow::Result<contracts::chain_provider::BlockTransactionsPage> {
+            anyhow::bail!("not exercised")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chain_block::BuilderData;
+    use tl_api::tos::tvm::StackEntry;
+
+    use super::testing::*;
+    use super::*;
+
+    async fn evaluated(chain: ZoneChain, seqno: u32) -> (DnsZoneStatus, IndexerStore) {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain: Arc<dyn ChainProvider> = Arc::new(chain);
+        let status = zone_at(&chain, &store, &checkpoint(seqno)).await.unwrap();
+        (status, store)
+    }
+
+    fn assert_unavailable(status: &DnsZoneStatus, code: &str) {
+        assert_eq!(status.state, STATE_UNAVAILABLE);
+        assert_eq!(status.code.as_deref(), Some(code));
+        assert_eq!(status.collection, None);
+        assert!(status.canonical_collection().is_err(), "an unavailable zone names no Collection");
+    }
+
+    #[tokio::test]
+    async fn the_collection_is_the_one_the_root_delegates_to() {
+        let (root, collection) = (address(-1, 0x11), address(0, 0x5a));
+        let (status, store) = evaluated(ZoneChain::delegating(&root, &collection), 7).await;
+        assert_eq!(status.state, STATE_RESOLVED);
+        assert_eq!(status.canonical_collection().unwrap(), collection.to_string());
+        assert_eq!(status.root.as_deref(), Some(root.to_string().as_str()));
+        assert_eq!(stored_status(&store).unwrap(), Some(status));
+    }
+
+    #[tokio::test]
+    async fn an_absent_root_parameter_leaves_the_zone_unavailable() {
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a));
+        *chain.param.lock().unwrap() = RootParam::Absent;
+        let (status, store) = evaluated(chain, 7).await;
+        assert_unavailable(&status, CODE_ROOT_NOT_CONFIGURED);
+        // the reason is visible to whoever reads the indexer status
+        assert_eq!(stored_status(&store).unwrap(), Some(status));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_root_parameter_leaves_the_zone_unavailable() {
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a));
+        let mut short = BuilderData::new();
+        short.append_raw(&[0x11; 31], 248).unwrap();
+        *chain.param.lock().unwrap() = RootParam::Value(short.into_cell().unwrap());
+        assert_unavailable(&evaluated(chain, 7).await.0, CODE_ROOT_CONFIG_INVALID);
+    }
+
+    #[tokio::test]
+    async fn an_undeployed_root_leaves_the_zone_unavailable() {
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a));
+        *chain.root_state.lock().unwrap() = AccountState::Uninitialized;
+        assert_unavailable(&evaluated(chain, 7).await.0, CODE_ROOT_NOT_DEPLOYED);
+    }
+
+    #[tokio::test]
+    async fn a_root_answer_that_is_not_a_delegation_leaves_the_zone_unavailable() {
+        let collection = address(0, 0x5a);
+        let record = contracts::dns::make_next_resolver_record(&collection).unwrap();
+        let wallet = contracts::dns::make_smc_address_record(&collection).unwrap();
+        let answers = [
+            // not resolved at all
+            vec![number("0"), StackEntry::Tvm_StackEntryUnsupported],
+            // the label resolved, but with no record
+            vec![number("24"), StackEntry::Tvm_StackEntryUnsupported],
+            // a record of another kind where the delegation belongs
+            vec![number("24"), cell_entry(&wallet)],
+            // the whole query consumed: an answer for the zone, not a delegation
+            vec![number("32"), cell_entry(&record)],
+            // a split inside the label
+            vec![number("16"), cell_entry(&record)],
+            // not the (int, cell) shape
+            vec![cell_entry(&record)],
+        ];
+        for answer in answers {
+            let chain = ZoneChain::delegating(&address(-1, 0x11), &collection);
+            *chain.answer.lock().unwrap() = RootAnswer::Stack(answer);
+            assert_unavailable(&evaluated(chain, 7).await.0, CODE_ROOT_ANSWER_INVALID);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fact_is_reused_for_its_checkpoint_and_a_failed_read_is_not() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let scripted = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a)));
+        let chain: Arc<dyn ChainProvider> = scripted.clone();
+
+        *scripted.param.lock().unwrap() = RootParam::Unreadable;
+        let failed = zone_at(&chain, &store, &checkpoint(7)).await.unwrap();
+        assert_unavailable(&failed, CODE_READ_FAILED);
+        // a failed read says nothing about the checkpoint: it is read again
+        *scripted.param.lock().unwrap() = RootParam::Value(root_param(&address(-1, 0x11)));
+        let resolved = zone_at(&chain, &store, &checkpoint(7)).await.unwrap();
+        assert_eq!(resolved.state, STATE_RESOLVED);
+        assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7]);
+
+        // the same checkpoint is answered from the stored fact
+        zone_at(&chain, &store, &checkpoint(7)).await.unwrap();
+        assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7]);
+
+        // another checkpoint is another question: the root may have moved
+        let moved = address(0, 0x6b);
+        *scripted.answer.lock().unwrap() = delegation(&moved);
+        let next = zone_at(&chain, &store, &checkpoint(8)).await.unwrap();
+        assert_eq!(next.canonical_collection().unwrap(), moved.to_string());
+        assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7, 8]);
+
+        // same height, another block: not the stored checkpoint
+        let mut fork = checkpoint(8);
+        fork.root_hash = "ef".repeat(32);
+        zone_at(&chain, &store, &fork).await.unwrap();
+        assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7, 8, 8]);
+    }
+}

@@ -1,6 +1,6 @@
 // A Collection whose storage carries a start time that cannot be a launch
-// instant accepts nothing: every message, including the one that would deploy
-// it, fails with 198. The accepted range is [2020-01-01, 2100-01-01] UTC.
+// instant performs no operation: every message that carries one, including the
+// message that would deploy it, fails with 198. The accepted range is [2020-01-01, 2100-01-01] UTC.
 const {funcer} = require("./funcer");
 const {
     makeStorageCollection, FC_COLLECTION, TOS, USER_ADDRESS, AUCTION_START_TIME

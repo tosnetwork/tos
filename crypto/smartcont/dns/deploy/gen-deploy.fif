@@ -10,10 +10,20 @@
 //
 // The auction start time is deployment data. It has no default: the operator
 // states the launch instant, the tool prints the schedule that instant
-// produces, and a start time that has already passed is refused unless
-// `allow-elapsed` is given (a test network that wants a partially or fully
-// elapsed launch ramp). A mainnet deployment therefore cannot silently start
-// with part of the ramp already gone.
+// produces, and a start time that has already passed on this machine's clock
+// is refused unless `allow-elapsed` is given.
+//
+// That refusal is a check at generation time only. The StateInit written here
+// does not expire and is not bound to any network: artifacts generated with a
+// future start time can still be deployed, or activated through ConfigParam 4,
+// after that time has passed, and the ramp is then partly or wholly gone
+// without `allow-elapsed` ever having been used. Before a production broadcast
+// or a ConfigParam 4 activation, compare the start time embedded in the
+// artifacts (printed below, and readable from the deployed Collection with
+// get_auction_start_time) with the time the deployment or activation will
+// actually take effect. Nothing ties `allow-elapsed` to a test network either:
+// using it only there is operator policy, which the tool supports with a
+// warning, not a technical restriction.
 //
 // The printed code hashes and addresses are what the governance activation
 // record and a ConfigParam 4 proposal must reference. A different start time
@@ -26,7 +36,7 @@
 
 { ."usage: fift -s deploy/gen-deploy.fif <auction-start-unixtime> [allow-elapsed] [<collection-content-url>]" cr
   ."  <auction-start-unixtime>  launch instant in unix seconds (required, no default)" cr
-  ."  allow-elapsed             accept a start time that has already passed (test networks only)" cr
+  ."  allow-elapsed             accept a start time that has already passed (by policy: test networks)" cr
   ."  <collection-content-url>  default https://tos.network/dns/collection.json" cr
   1 halt
 } : usage
@@ -61,7 +71,7 @@ elapsed? allow-elapsed @ not and {
   .") is not in the future (now " gen-time ._ .", " gen-time .utc .")." cr
   ."Registration would open as soon as the Collection is deployed, " months-elapsed ._
   ." month(s) into the launch ramp." cr
-  ."Choose a future start time, or pass allow-elapsed for a test network." cr
+  ."Choose a future start time, or pass allow-elapsed (by policy: test networks only)." cr
   2 halt
 } if
 

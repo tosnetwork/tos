@@ -1,8 +1,6 @@
 {
-  "comment": "Localnet deployment configuration (the Collection the committed vectors describe, deployed with auction_start_time 1798761600); replace with governance-published values for a public network. auction_start_time must equal get_auction_start_time of collection_address.",
-  "collection_address": "0:3382270066246b690d537fb8f3ba097e8b48d1a8a246883ff83d1438f04c4122",
+  "comment": "Deployment configuration. The Item code hash and depth are the same for every .tos deployment. The Collection address and its auction start time are deliberately absent: they are deployment data, read from chain at each inspection (ConfigParam 4, the root resolver's answer for the .tos zone, and get_auction_start_time of that Collection).",
   "item_code_hash": "1192a0cbe8c81e4b60a9b1ef3b37f3a3cc0edd31e7b83da1ecaba9fad7a4ff16",
   "item_code_depth": 12,
-  "auction_start_time": 1798761600,
   "rpc_endpoint": ""
 }

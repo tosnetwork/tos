@@ -56,11 +56,15 @@ a mismatch fails the test suite.
 
 ## Deployment gates
 
-Set `apps/web/src/config.json` only from the governance-published Collection
-address, immutable item code hash/depth, launch time, and public RPC endpoint.
-The launch time must be the value the deployed Collection reports from
-`get_auction_start_time`; a different Collection (another start time or content
-URL) has a different address.
+`apps/web/src/config.json` carries only the immutable item code hash/depth and
+the public RPC endpoint. The Collection address and the launch time are
+deployment data (another start time or content URL gives another address), so
+the application does not ship them: at each inspection it reads ConfigParam 4,
+asks that root resolver which Collection serves `.tos`, and reads
+`get_auction_start_time` from that Collection, all at one masterchain
+checkpoint. If any of the three is missing or malformed, the application
+reports it and prepares no transaction; there is no built-in address to fall
+back to.
 The checked-in `_headers` policy must be reproduced by the actual CDN (a meta
 CSP cannot enforce `frame-ancestors`). Before public deployment, run the
 localnet acceptance suite with a real injected wallet and commission an

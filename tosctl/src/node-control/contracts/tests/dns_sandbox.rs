@@ -116,6 +116,17 @@ fn root_delegates_the_tos_zone() {
 }
 
 #[test]
+fn root_names_the_collection_for_the_zone_query() {
+    // The query an indexer or client sends to learn which Collection serves
+    // `.tos` on this network: the deployed root must answer it with the
+    // Collection it was deployed with.
+    let fx = Fixture::new();
+    let hop = hop_result(&fx.dnsresolve(dns::TOS_ZONE_QUERY));
+    assert_eq!(hop.used_bits, 24);
+    assert_eq!(dns::zone_collection_from_root_answer(&hop).expect("zone"), fx.collection);
+}
+
+#[test]
 fn root_rejects_foreign_and_prefix_sharing_suffixes() {
     let fx = Fixture::new();
     for query in [&b"toz\0alice\0"[..], &b"tosx\0alice\0"[..], &b"me\0t\0"[..]] {

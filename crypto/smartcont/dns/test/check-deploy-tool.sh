@@ -21,6 +21,32 @@ FUTURE=$((NOW + 86400))
 PAST=$((NOW - 3 * 2592000 - 5))
 failures=0
 
+# Whether any artifact file is present. Each path is tested on its own: one
+# leftover file of either kind is an artifact, whatever the other kind shows.
+any_artifact() {
+  for path in func/build/*.boc func/build/*.addr; do
+    if [ -e "$path" ]; then return 0; fi
+  done
+  return 1
+}
+
+# The check above must see a partial artifact set: a lone file of either kind.
+for lone in func/build/control.boc func/build/control.addr; do
+  rm -f func/build/*.boc func/build/*.addr
+  if any_artifact; then
+    echo "FAIL artifact check reports artifacts in a clean directory" >&2
+    failures=$((failures + 1))
+  fi
+  : > "$lone"
+  if any_artifact; then
+    echo "OK   artifact check sees a lone ${lone##*.} file"
+  else
+    echo "FAIL artifact check misses a lone ${lone##*.} file" >&2
+    failures=$((failures + 1))
+  fi
+  rm -f "$lone"
+done
+
 # expect <exit code> <"artifacts"|"none"> <text the output must contain> <args...>
 expect() {
   want="$1"; artifacts="$2"; text="$3"; shift 3
@@ -35,7 +61,7 @@ expect() {
   if [ "$artifacts" = "artifacts" ]; then
     [ -s func/build/collection-state-init.boc ] && [ -s func/build/root-state-init.boc ] || ok=0
   else
-    if ls func/build/*.boc func/build/*.addr >/dev/null 2>&1; then ok=0; fi
+    if any_artifact; then ok=0; fi
   fi
   if [ "$ok" -eq 1 ]; then
     echo "OK   [$*] -> exit $got"

@@ -297,6 +297,34 @@ pub struct ExplorerStatusDto {
     pub masterchain_indexed: Option<u32>,
     pub masterchain_lag: Option<u32>,
     pub checkpoints: Vec<ExplorerCheckpointDto>,
+    /// Where `.tos` is anchored on this network, as last evaluated by the
+    /// indexer. `None` until the first evaluation.
+    pub dns_zone: Option<ExplorerDnsZoneDto>,
+}
+
+/// The `.tos` zone the indexer follows. Domains are indexed only while
+/// `state` is `resolved`; otherwise `code` and `reason` say why none are.
+#[derive(Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct ExplorerDnsZoneDto {
+    pub state: String,
+    pub code: Option<String>,
+    pub reason: Option<String>,
+    pub root: Option<String>,
+    pub collection: Option<String>,
+    pub mc_seqno: u32,
+}
+
+impl From<crate::indexer::dns_zone::DnsZoneStatus> for ExplorerDnsZoneDto {
+    fn from(value: crate::indexer::dns_zone::DnsZoneStatus) -> Self {
+        Self {
+            state: value.state,
+            code: value.code,
+            reason: value.reason,
+            root: value.root,
+            collection: value.collection,
+            mc_seqno: value.mc_seqno,
+        }
+    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
@@ -437,6 +465,9 @@ pub async fn status(
 ) -> Result<axum::Json<ExplorerStatusResponse>, AppError> {
     let stats = state.indexer()?.explorer_stats().map_err(index_error)?;
     let checkpoints = state.indexer()?.checkpoints().map_err(index_error)?;
+    let dns_zone = crate::indexer::dns_zone::stored_status(state.indexer()?)
+        .map_err(index_error)?
+        .map(ExplorerDnsZoneDto::from);
     let chain_head = state.runtime_cfg.chain_provider().get_masterchain_info().await.ok();
     let masterchain_head = chain_head.as_ref().map(|head| head.last.seqno);
     let masterchain_indexed = chain_head.as_ref().and_then(|head| {
@@ -460,6 +491,7 @@ pub async fn status(
                 .into_iter()
                 .map(|value| ExplorerCheckpointDto { shard: value.shard_key, seqno: value.seqno })
                 .collect(),
+            dns_zone,
         },
     }))
 }

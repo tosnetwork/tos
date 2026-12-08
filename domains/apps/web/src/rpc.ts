@@ -36,7 +36,7 @@ export type RpcBlockId = {
   file_hash: string;
 };
 
-type RunResult = { exit_code: number; stack: unknown[]; block_id?: RpcBlockId };
+export type RunResult = { exit_code: number; stack: unknown[]; block_id?: RpcBlockId };
 
 export class TosRpc {
   private id = 0;
@@ -70,8 +70,8 @@ export class TosRpc {
     }
   }
 
-  async run(address: string, method: string, checkpoint?: RpcBlockId): Promise<RunResult> {
-    const params: Record<string, unknown> = { address, method, stack: [] };
+  async run(address: string, method: string, checkpoint?: RpcBlockId, stack: unknown[] = []): Promise<RunResult> {
+    const params: Record<string, unknown> = { address, method, stack };
     if (checkpoint) params.seqno = checkpoint.seqno;
     const result = await this.call<RunResult>('runGetMethod', params);
     if (result.exit_code !== 0 && result.exit_code !== 1) {

@@ -7,6 +7,7 @@
  * This software is provided "AS IS", WITHOUT WARRANTY OF ANY KIND.
  */
 mod archive_replay;
+pub mod dns_zone;
 pub mod indexer_task;
 mod paced_provider;
 mod read_ahead;

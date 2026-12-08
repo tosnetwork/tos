@@ -830,6 +830,38 @@ pub fn validate_hop(query: &[u8], hop: &HopResult, hops_left: i64) -> anyhow::Re
     Ok(HopOutcome::Continue { next_resolver: resolver, remaining: query[pos..].to_vec() })
 }
 
+// ─── locating the `.tos` zone from chain ───────────────────────────────────
+
+/// The encoded query that asks a root resolver who serves the `.tos` zone.
+pub const TOS_ZONE_QUERY: &[u8] = b"tos\0";
+
+/// The root resolver named by a ConfigParam 4 value cell: exactly one
+/// 256-bit masterchain account id.
+pub fn dns_root_from_config_cell(cell: &Cell) -> anyhow::Result<MsgAddressInt> {
+    let mut s = SliceData::load_cell(cell.clone())?;
+    ensure!(
+        s.remaining_bits() == 256 && s.remaining_references() == 0,
+        "ConfigParam 4 is not one 256-bit account id"
+    );
+    let hash = next_hash(&mut s)?;
+    MsgAddressInt::with_standart(None, -1, hash.into())
+}
+
+/// The `.tos` Collection a root resolver delegates to, from its answer to
+/// [`TOS_ZONE_QUERY`]. The root consumes the `tos` label and leaves the
+/// terminating zero byte to the Collection. Hop validation only lets a partial
+/// answer stop at a component boundary, and the query has exactly one, so a
+/// delegation here always follows the whole label.
+pub fn zone_collection_from_root_answer(hop: &HopResult) -> anyhow::Result<MsgAddressInt> {
+    match validate_hop(TOS_ZONE_QUERY, hop, MAX_RESOLVER_HOPS)? {
+        HopOutcome::Continue { next_resolver, .. } => Ok(next_resolver),
+        HopOutcome::NotFound => bail!("root resolver does not serve the `.tos` zone"),
+        HopOutcome::Terminal(_) => {
+            bail!("root resolver answered the `.tos` zone itself instead of delegating it")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1240,6 +1272,44 @@ mod tests {
         // hop exhaustion is a DISTINCT error, never "not found"
         let err = validate_hop(&query, &hop(32, Some(next)), 1).expect_err("must be an error");
         assert!(err.to_string().contains("hop limit"), "distinct hop-limit error: {err}");
+    }
+
+    #[test]
+    fn root_parameter_is_exactly_one_masterchain_account_id() {
+        let mut b = BuilderData::new();
+        b.append_raw(&[0x42; 32], 256).expect("bits");
+        let root = dns_root_from_config_cell(&b.clone().into_cell().expect("cell")).expect("root");
+        assert_eq!(root, addr(-1, 0x42));
+        // shorter, longer, or carrying a reference: not an account id
+        let mut short = BuilderData::new();
+        short.append_raw(&[0x42; 31], 248).expect("bits");
+        assert!(dns_root_from_config_cell(&short.into_cell().expect("cell")).is_err());
+        let mut long = b.clone();
+        long.append_raw(&[0], 8).expect("bits");
+        assert!(dns_root_from_config_cell(&long.into_cell().expect("cell")).is_err());
+        let mut with_ref = b;
+        with_ref.checked_append_reference(Cell::default()).expect("ref");
+        assert!(dns_root_from_config_cell(&with_ref.into_cell().expect("cell")).is_err());
+    }
+
+    #[test]
+    fn zone_collection_is_taken_only_from_a_delegation_after_the_tos_label() {
+        let collection = addr(0, 0x10);
+        let next = make_next_resolver_record(&collection).expect("mk");
+        let answer =
+            |used_bits, value: Option<&Cell>| HopResult { used_bits, value: value.cloned() };
+        assert_eq!(
+            zone_collection_from_root_answer(&answer(24, Some(&next))).expect("delegation"),
+            collection
+        );
+        // unresolved, record-less, consumed past the label, split inside it
+        assert!(zone_collection_from_root_answer(&answer(0, None)).is_err());
+        assert!(zone_collection_from_root_answer(&answer(24, None)).is_err());
+        assert!(zone_collection_from_root_answer(&answer(32, Some(&next))).is_err());
+        assert!(zone_collection_from_root_answer(&answer(16, Some(&next))).is_err());
+        // a record of another kind is not a delegation
+        let wallet = make_smc_address_record(&collection).expect("mk");
+        assert!(zone_collection_from_root_answer(&answer(24, Some(&wallet))).is_err());
     }
 
     #[test]
