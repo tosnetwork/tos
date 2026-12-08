@@ -72,6 +72,70 @@ void Neighbour::update_proto_version(tos_api::tosNode_capabilities &q) {
   version_major = q.version_major_;
   version_minor = q.version_minor_;
   flags = q.flags_;
+  version_known = true;
+}
+
+void Neighbour::got_capabilities(tos_api::tosNode_capabilities &q, double t) {
+  update_proto_version(q);
+  if (t <= kPingLivenessSeconds) {
+    query_success(t);
+  } else {
+    query_failed();
+  }
+}
+
+bool Neighbour::request_many(td::Timestamp now) const {
+  if (adnl_id.is_zero()) {
+    // No neighbour was chosen: the download goes to a random overlay peer, and no
+    // entry remembers how it answered, so a batch it ignores would be asked of it
+    // again on every attempt. Ask for one block.
+    return false;
+  }
+  if (version_known) {
+    return version() >= std::make_pair<td::uint32, td::uint32>(3, 2);
+  }
+  if (next_blocks_batch == NextBlocksBatch::confirmed) {
+    return !retry_batch_at || retry_batch_at.is_in_past(now);
+  }
+  return next_blocks_batch == NextBlocksBatch::assumed;
+}
+
+void Neighbour::note_next_blocks_reply(bool requested_many, NextBlocksReply reply, td::Timestamp now) {
+  if (requested_many) {
+    switch (reply) {
+      case NextBlocksReply::answered:
+        next_blocks_batch = NextBlocksBatch::confirmed;
+        retry_batch_at = {};
+        return;
+      case NextBlocksReply::malformed:
+        // A reply that is not a batch: the neighbour does not serve the batch query.
+        next_blocks_batch = NextBlocksBatch::refused;
+        return;
+      case NextBlocksReply::none:
+        if (next_blocks_batch == NextBlocksBatch::confirmed) {
+          // Keep downloading single blocks while giving the batch path time to recover.
+          retry_batch_at = td::Timestamp::in(kBatchRetrySeconds, now);
+        } else if (next_blocks_batch == NextBlocksBatch::assumed) {
+          next_blocks_batch = NextBlocksBatch::suspected;
+        }
+        return;
+    }
+    return;
+  }
+  if (next_blocks_batch != NextBlocksBatch::suspected) {
+    return;
+  }
+  switch (reply) {
+    case NextBlocksReply::answered:
+    case NextBlocksReply::malformed:
+      // The neighbour replies, but left the batch query unanswered.
+      next_blocks_batch = NextBlocksBatch::refused;
+      return;
+    case NextBlocksReply::none:
+      // Neither query was answered: the path failed, not the query.
+      next_blocks_batch = NextBlocksBatch::assumed;
+      return;
+  }
 }
 
 void Neighbour::query_success(double t) {
@@ -212,20 +276,31 @@ void FullNodeShardImpl::set_params(bool active, bool enable_plumtree_broadcast) 
   create_overlay();
 }
 
+void FullNodeShardImpl::download_next_blocks(BlockHandle handle, td::Promise<BlockHandle> promise) {
+  auto &b = choose_neighbour();
+  // An external master has no neighbour entry for capability discovery or fallback.
+  bool allow_many = client_.empty() && b.request_many();
+  auto reply = [SelfId = actor_id(this), id = b.adnl_id, allow_many](td::Result<NextBlocksReply> R) {
+    // Unset when no query was sent: the block was local or no peer was available.
+    if (R.is_ok()) {
+      td::actor::send_closure(SelfId, &FullNodeShardImpl::got_next_blocks_reply, id, allow_many, R.move_as_ok());
+    }
+  };
+  td::actor::create_actor<DownloadNextBlocks>(
+      PSTRING() << "downloadnextblocks" << handle->id().id, adnl_id_, overlay_id_, handle, b.adnl_id,
+      download_next_priority(), allow_many, validator_manager_, rldp2_, overlays_, client_,
+      create_neighbour_promise<BlockHandle>(b, std::move(promise)), td::Promise<NextBlocksReply>(std::move(reply)))
+      .release();
+}
+
 td::actor::Task<> FullNodeShardImpl::get_next_blocks_loop() {
   CHECK(shard_.is_masterchain());
   CHECK(handle_);
   td::uint32 attempt = 0;
   while (true) {
     ++attempt;
-    auto &b = choose_neighbour();
-    bool allow_many = b.version() >= std::make_pair<td::uint32, td::uint32>(3, 2);
     auto [task, promise] = td::actor::StartedTask<BlockHandle>::make_bridge();
-    td::actor::create_actor<DownloadNextBlocks>(PSTRING() << "downloadnextblocks" << handle_->id().id, adnl_id_,
-                                                overlay_id_, handle_, b.adnl_id, download_next_priority(), allow_many,
-                                                validator_manager_, rldp2_, overlays_, client_,
-                                                create_neighbour_promise<BlockHandle>(b, std::move(promise)))
-        .release();
+    download_next_blocks(handle_, std::move(promise));
     auto R = co_await std::move(task).wrap();
     if (R.is_error()) {
       auto S = R.move_as_error();
@@ -1580,9 +1655,17 @@ void FullNodeShardImpl::got_neighbour_capabilities(adnl::AdnlNodeIdShort adnl_id
   if (F.is_error()) {
     it->second.query_failed();
   } else {
-    it->second.update_proto_version(*F.ok());
-    it->second.query_success(t);
+    it->second.got_capabilities(*F.ok(), t);
   }
+}
+
+void FullNodeShardImpl::got_next_blocks_reply(adnl::AdnlNodeIdShort adnl_id, bool requested_many,
+                                              NextBlocksReply reply) {
+  auto it = neighbours_.find(adnl_id);
+  if (it == neighbours_.end()) {
+    return;
+  }
+  it->second.note_next_blocks_reply(requested_many, reply);
 }
 
 void FullNodeShardImpl::ping_neighbours() {
@@ -1609,9 +1692,13 @@ void FullNodeShardImpl::ping_neighbours() {
                                     td::Time::now() - start_time, R.move_as_ok());
           }
         });
+    // The reply is awaited for its version longer than a ping may take to count as
+    // live: got_neighbour_capabilities still counts a reply after
+    // Neighbour::kPingLivenessSeconds as a failed ping.
     td::BufferSlice q = create_serialize_tl_object<tos_api::tosNode_getCapabilities>();
     td::actor::send_closure(overlays_, &overlay::Overlays::send_query, it->first, adnl_id_, overlay_id_,
-                            "get_prepare_block", std::move(P), td::Timestamp::in(1.0), std::move(q));
+                            "get_prepare_block", std::move(P), td::Timestamp::in(Neighbour::kPingVersionSeconds),
+                            std::move(q));
 
     last_pinged_neighbour_ = it->first;
     it++;
