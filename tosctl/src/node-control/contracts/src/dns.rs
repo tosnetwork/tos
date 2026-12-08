@@ -69,6 +69,13 @@ pub const ONE_TOS: u128 = 1_000_000_000;
 /// `min_tons_for_storage()` in nft-item.fc.
 pub const MIN_STORAGE_RESERVE: u128 = ONE_TOS;
 
+/// Bounds the Collection enforces on its stored auction start time (exit
+/// code 198): 2020-01-01T00:00:00Z to 2100-01-01T00:00:00Z inclusive. They
+/// only reject values that cannot be a launch instant (zero, a truncated
+/// value, milliseconds instead of seconds).
+pub const MIN_AUCTION_START_TIME: i64 = 1_577_836_800;
+pub const MAX_AUCTION_START_TIME: i64 = 4_102_444_800;
+
 /// Uniform resolver hop budget shared by every TOS client (DNS.md §8).
 pub const MAX_RESOLVER_HOPS: i64 = 8;
 
@@ -303,6 +310,65 @@ pub fn derive_item_address(
     Ok(MsgAddressInt::with_params(config.item_workchain, hash)?)
 }
 
+// ─── Auction start time (deployment data) ──────────────────────────────────
+
+/// The auction start time is chosen when a Collection is deployed and lives
+/// in its storage; it is not part of the contract code. The Collection hands
+/// it to every Domain Item in the deployment message and the Item keeps it,
+/// so the Item's first-auction duration and its re-auction price after a
+/// release use the instant of the Collection that minted it.
+///
+/// This is the range check the Collection applies to its own storage.
+pub fn validate_auction_start_time(auction_start_time: i64) -> anyhow::Result<()> {
+    ensure!(
+        auction_start_time >= MIN_AUCTION_START_TIME,
+        "auction start time {auction_start_time} is before 2020-01-01T00:00:00Z; \
+         the Collection rejects it (error 198)"
+    );
+    ensure!(
+        auction_start_time <= MAX_AUCTION_START_TIME,
+        "auction start time {auction_start_time} is after 2100-01-01T00:00:00Z; \
+         the Collection rejects it (error 198)"
+    );
+    Ok(())
+}
+
+/// Collection storage exactly as nft-collection.fc reads it:
+/// `^content ^nft_item_code auction_start_time:uint64`, nothing after.
+pub fn collection_data_cell(
+    content: &Cell,
+    item_code: &Cell,
+    auction_start_time: i64,
+) -> anyhow::Result<Cell> {
+    validate_auction_start_time(auction_start_time)?;
+    let start = u64::try_from(auction_start_time).context("auction start time is negative")?;
+    let mut data = BuilderData::new();
+    data.checked_append_reference(content.clone())?;
+    data.checked_append_reference(item_code.clone())?;
+    data.append_u64(start)?;
+    data.into_cell()
+}
+
+/// Decode `get_auction_start_time` of a Collection: one integer, which must
+/// be a start time the Collection itself would accept.
+pub fn decode_collection_auction_start_time(parser: &TvmStackParser) -> anyhow::Result<i64> {
+    let auction_start_time = parser.i64(0).context("get_auction_start_time: integer expected")?;
+    validate_auction_start_time(auction_start_time)?;
+    Ok(auction_start_time)
+}
+
+/// Decode `get_auction_start_time` of a Domain Item. `None` while the Item
+/// is not initialized (the getter returns 0 until the Collection's deployment
+/// message has been processed).
+pub fn decode_item_auction_start_time(parser: &TvmStackParser) -> anyhow::Result<Option<i64>> {
+    let auction_start_time = parser.i64(0).context("get_auction_start_time: integer expected")?;
+    if auction_start_time == 0 {
+        return Ok(None);
+    }
+    validate_auction_start_time(auction_start_time)?;
+    Ok(Some(auction_start_time))
+}
+
 // ─── Auction, renewal, and release arithmetic ──────────────────────────────
 
 /// `get_min_price_config`: (start, end) whole-token tiers by label byte length.
@@ -322,7 +388,8 @@ pub fn min_price_tiers(label_byte_length: usize) -> (u128, u128) {
 /// `get_min_price`: tier start decayed by 10% per elapsed 30-day month with
 /// floor division each step, flat at the end tier after 21 months. Nano
 /// units. Before launch the undecayed start tier applies (the Collection
-/// separately refuses registration until launch).
+/// separately refuses registration until launch). `auction_start_time` is the
+/// value stored in the Collection (and in every Item it minted).
 pub fn min_price(
     label_byte_length: usize,
     now_unix: i64,
@@ -346,8 +413,18 @@ pub fn min_price(
 /// re-auction is always seven days.
 pub fn initial_auction_duration(now_unix: i64, auction_start_time: i64) -> anyhow::Result<i64> {
     ensure!(now_unix > auction_start_time, "auction has not launched (Collection error 199)");
-    let months = ((now_unix - auction_start_time) / ONE_MONTH).min(12);
-    Ok(AUCTION_START_DURATION - (AUCTION_START_DURATION - AUCTION_END_DURATION) * months / 12)
+    let elapsed =
+        now_unix.checked_sub(auction_start_time).context("auction elapsed time overflow")?;
+    let months = elapsed.div_euclid(ONE_MONTH).min(12);
+    let span = AUCTION_START_DURATION
+        .checked_sub(AUCTION_END_DURATION)
+        .context("auction duration span overflow")?;
+    let shortened = span
+        .checked_mul(months)
+        .context("auction duration overflow")?
+        .checked_div(12)
+        .context("auction duration division")?;
+    AUCTION_START_DURATION.checked_sub(shortened).context("auction duration underflow")
 }
 
 /// `muldiv(max_bid, 105, 100)`: the inclusive minimum for a replacement bid.
@@ -765,21 +842,21 @@ mod tests {
         s.parse::<MsgAddressInt>().expect("address")
     }
 
-    // ── vectors.json ground truth (gen-vectors.fif, auction_start_time
-    //    1798761600, TIP-1) ───────────────────────────────────────────────
+    // ── vectors.json ground truth: `gen-vectors.fif 1798761600`, the mainnet
+    //    candidate start time passed as deployment data ────────────────────
     const VECTOR_COLLECTION: &str =
-        "0:cec242160fa821bc402586947649f25d4a0c1b02808d1dce93c893e98061bb8a";
+        "0:3382270066246b690d537fb8f3ba097e8b48d1a8a246883ff83d1438f04c4122";
     const VECTOR_ITEM_CODE_HASH: &str =
-        "e469483aa8a8e5018f46cdd9c374b60153025847a6d4997692cfdd9b15be1d78";
-    const VECTOR_ITEM_CODE_DEPTH: u16 = 11;
+        "1192a0cbe8c81e4b60a9b1ef3b37f3a3cc0edd31e7b83da1ecaba9fad7a4ff16";
+    const VECTOR_ITEM_CODE_DEPTH: u16 = 12;
     const VECTOR_ALICE_SLICE_HASH: &str =
         "56121e387810a23e51711d37fbb3241ee8ea09af40a72d0a1b37985af8af1d08";
     const VECTOR_ALICE_PLAIN_SHA256: &str =
         "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90";
     const VECTOR_ALICE_ITEM_DATA_HASH: &str =
-        "0890ab4aa0a01f85fc143cfd4749815e7e60d0c962e22e006db8938264bd469a";
+        "e89f471805da2fb84bd152326feb47b01af30f6070a3970230e70d5d4c79abe7";
     const VECTOR_ALICE_ITEM_ADDRESS: &str =
-        "0:d1a8a3d62880a1afb40186d7dc67e5072eb2740b094bd3d407e703bf3a26674d";
+        "0:b617020c1ef4d14f9eb7273fafcaee29e661da9c32c0a699eee2853bc3002821";
     const VECTOR_CATEGORY_NEXT_RESOLVER: &str =
         "19f02441ee588fdb26ee24b2568dd035c3c9206e11ab979be62e55558a1d17ff";
     const AUCTION_START: i64 = 1_798_761_600;
@@ -926,6 +1003,76 @@ mod tests {
         );
         assert_eq!(initial_auction_duration(start + 12 * ONE_MONTH, start).expect("d"), 3_600);
         assert_eq!(initial_auction_duration(start + 40 * ONE_MONTH, start).expect("d"), 3_600);
+    }
+
+    #[test]
+    fn auction_duration_follows_the_given_start() {
+        // the same instant against two deployments seven months apart
+        let late = AUCTION_START;
+        let early = AUCTION_START - 7 * ONE_MONTH;
+        let now = AUCTION_START + 1;
+        assert_eq!(initial_auction_duration(now, late).expect("d"), 604_800);
+        assert_eq!(initial_auction_duration(now, early).expect("d"), 254_100);
+        assert_eq!(min_price(4, now, late).expect("p"), 1000 * ONE_TOS);
+        assert_eq!(min_price(4, now, early).expect("p"), 478_296_900_000);
+        assert_eq!(min_price(5, now, early).expect("p"), 239_148_450_000);
+        // extreme inputs are reported, never wrapped
+        assert!(initial_auction_duration(i64::MAX, i64::MIN).is_err());
+        assert_eq!(min_price(4, i64::MAX, i64::MIN).expect("p"), 100 * ONE_TOS);
+        assert_eq!(min_price(4, i64::MIN, i64::MAX).expect("p"), 1000 * ONE_TOS);
+    }
+
+    #[test]
+    fn auction_start_time_bounds() {
+        assert!(validate_auction_start_time(0).is_err(), "unset");
+        assert!(validate_auction_start_time(-1).is_err());
+        assert!(validate_auction_start_time(MIN_AUCTION_START_TIME - 1).is_err());
+        assert!(validate_auction_start_time(MIN_AUCTION_START_TIME).is_ok());
+        assert!(validate_auction_start_time(AUCTION_START).is_ok());
+        assert!(validate_auction_start_time(MAX_AUCTION_START_TIME).is_ok());
+        assert!(validate_auction_start_time(MAX_AUCTION_START_TIME + 1).is_err());
+        assert!(validate_auction_start_time(AUCTION_START * 1000).is_err(), "milliseconds");
+    }
+
+    fn int_stack(value: i64) -> TvmStackParser {
+        TvmStackParser::new(vec![crate::stack_utils::i64_to_stack_entry(value)])
+    }
+
+    #[test]
+    fn auction_start_time_getter_decoding() {
+        assert_eq!(
+            decode_collection_auction_start_time(&int_stack(AUCTION_START)).expect("start"),
+            AUCTION_START
+        );
+        // a Collection never reports zero or an out-of-range value
+        assert!(decode_collection_auction_start_time(&int_stack(0)).is_err());
+        assert!(decode_collection_auction_start_time(&int_stack(AUCTION_START * 1000)).is_err());
+        assert!(decode_collection_auction_start_time(&TvmStackParser::new(vec![])).is_err());
+        // an Item reports zero until it is initialized
+        assert_eq!(decode_item_auction_start_time(&int_stack(0)).expect("uninit"), None);
+        assert_eq!(
+            decode_item_auction_start_time(&int_stack(AUCTION_START)).expect("start"),
+            Some(AUCTION_START)
+        );
+        assert!(decode_item_auction_start_time(&int_stack(5)).is_err());
+        assert!(decode_item_auction_start_time(&TvmStackParser::new(vec![])).is_err());
+    }
+
+    #[test]
+    fn collection_data_cell_layout() {
+        let content = BuilderData::with_raw(vec![1], 8).expect("b").into_cell().expect("c");
+        let code = BuilderData::with_raw(vec![2], 8).expect("b").into_cell().expect("c");
+        let data = collection_data_cell(&content, &code, AUCTION_START).expect("data");
+        assert_eq!(data.references_count(), 2);
+        assert_eq!(data.bit_length(), 64);
+        let mut slice = SliceData::load_cell(data).expect("slice");
+        assert_eq!(slice.checked_drain_reference().expect("ref"), content);
+        assert_eq!(slice.checked_drain_reference().expect("ref"), code);
+        assert_eq!(slice.get_next_u64().expect("start"), 1_798_761_600);
+        assert_eq!(slice.remaining_bits(), 0);
+        // a start time the Collection would reject is never encoded
+        assert!(collection_data_cell(&content, &code, 0).is_err());
+        assert!(collection_data_cell(&content, &code, MAX_AUCTION_START_TIME + 1).is_err());
     }
 
     #[test]

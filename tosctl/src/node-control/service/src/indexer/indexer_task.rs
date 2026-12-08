@@ -50,10 +50,16 @@ use contracts::{
     ServiceActorContract, TaskEscrowContract,
 };
 
-const DNS_ITEM_CODE_HASH: &str = "e469483aa8a8e5018f46cdd9c374b60153025847a6d4997692cfdd9b15be1d78";
+// The Domain Item code is the same for every `.tos` deployment; the Collection
+// address is not, because the Collection's storage carries the auction start
+// time chosen at deployment. The address below is the one
+// `crypto/smartcont/dns/deploy/gen-vectors.fif 1798761600` derives (the mainnet
+// candidate start time with the default content URL). A network whose
+// Collection was deployed with other data needs its own address here.
+const DNS_ITEM_CODE_HASH: &str = "1192a0cbe8c81e4b60a9b1ef3b37f3a3cc0edd31e7b83da1ecaba9fad7a4ff16";
 const DNS_COLLECTION_ADDRESS: &str =
-    "0:cec242160fa821bc402586947649f25d4a0c1b02808d1dce93c893e98061bb8a";
-const DNS_ITEM_CODE_DEPTH: u16 = 11;
+    "0:3382270066246b690d537fb8f3ba097e8b48d1a8a246883ff83d1438f04c4122";
+const DNS_ITEM_CODE_DEPTH: u16 = 12;
 
 use crate::indexer::paced_provider::PacedChainProvider;
 use crate::indexer::read_ahead::ReadAhead;
@@ -1588,8 +1594,9 @@ async fn decode_dns_domain(
         nft.number_bytes(1, 32)? == expected_index,
         "DNS Item index differs from label slice hash"
     );
-    let item_hash: [u8; 32] =
-        hex::decode(DNS_ITEM_CODE_HASH)?.try_into().expect("constant is 32 bytes");
+    let item_hash: [u8; 32] = hex::decode(DNS_ITEM_CODE_HASH)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("the pinned DNS item code hash is not 32 bytes"))?;
     let derived = contracts::dns::derive_item_address(
         &contracts::dns::CollectionConfig {
             collection: collection.clone(),
