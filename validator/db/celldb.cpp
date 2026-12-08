@@ -468,7 +468,9 @@ void CellDbIn::start_up() {
                  << recovered_manifests.move_as_error();
     }
     if (recovered_manifests.ok() > 0) {
-      boc_->set_loader(std::make_unique<vm::CellLoader>(cell_db_->snapshot(), on_load_callback_)).ensure();  // CELDB_LEGACY_FATAL_INVARIANT: startup rollback replay requires a fresh local snapshot.
+      boc_->set_loader(std::make_unique<vm::CellLoader>(cell_db_->snapshot(), on_load_callback_),
+                       vm::DynamicBagOfCellsDb::ReaderRefresh::RequireFresh)
+          .ensure();  // CELDB_LEGACY_FATAL_INVARIANT: startup rollback replay requires a fresh local snapshot.
     }
   }
 

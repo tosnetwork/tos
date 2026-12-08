@@ -93,7 +93,7 @@ std::string unique_tmp_root(td::Slice suffix) {
   return std::string("/tmp/tos-test-celldb-actor-restart-") + std::to_string(pid) + "-" + suffix.str();
 }
 
-td::Ref<tos::validator::ValidatorManagerOptions> make_options() {
+td::Ref<tos::validator::ValidatorManagerOptions> make_options(bool v2 = false) {
   auto opts = tos::validator::ValidatorManagerOptions::create(tos::BlockIdExt{}, tos::BlockIdExt{},
                                                               /*allow_blockchain_init=*/false,
                                                               /*sync_blocks_before=*/0.0,
@@ -106,7 +106,11 @@ td::Ref<tos::validator::ValidatorManagerOptions> make_options() {
   writable.set_disable_rocksdb_stats(true);
   writable.set_celldb_compress_depth(0);
   writable.set_celldb_in_memory(false);
-  writable.set_celldb_v2(false);
+  writable.set_celldb_v2(v2);
+  if (v2) {
+    writable.set_celldb_cache_size(16U << 20);
+    writable.set_celldb_cache_min_size(16U << 20);
+  }
   writable.set_celldb_disable_bloom_filter(true);
   writable.set_permanent_celldb(false);
   writable.set_catchain_broadcast_speed_multiplier(1.0);
@@ -351,10 +355,7 @@ void test_ordinary_store_during_v2_rollback() {
   std::string db_path, manifest_dir;
   auto root = unique_tmp_root("interleaved");
   prepare_temp_roots(root, db_path, manifest_dir);
-  auto opts = make_options();
-  opts.write().set_celldb_v2(true);
-  opts.write().set_celldb_cache_size(16U << 20);
-  opts.write().set_celldb_cache_min_size(16U << 20);
+  auto opts = make_options(true);
   auto external = make_test_cell();
   store_cell_through_actor_writer(db_path, opts, external);
   auto parent_path = root + "/parent/";
@@ -366,14 +367,14 @@ void test_ordinary_store_during_v2_rollback() {
   td::rmrf(root).ignore();
 }
 
-void test_restart_replays_unadopted_manifest() {
-  std::printf("=== test_restart_replays_unadopted_manifest ===\n");
+void test_restart_replays_unadopted_manifest(bool v2) {
+  std::printf("=== test_restart_replays_unadopted_manifest V%d ===\n", v2 ? 2 : 1);
   std::string db_path;
   std::string persistent_state_dir;
-  auto root = unique_tmp_root("unadopted");
+  auto root = unique_tmp_root(v2 ? "unadopted-v2" : "unadopted-v1");
   prepare_temp_roots(root, db_path, persistent_state_dir);
 
-  auto opts = make_options();
+  auto opts = make_options(v2);
   auto cell = make_test_cell();
   auto value = serialize_imported_cell_value(cell);
   store_cell_through_actor_writer(db_path, opts, cell);
@@ -591,7 +592,8 @@ void test_in_memory_start_logs_in_memory_options() {
 int main() {
   std::printf("test-celldb-actor-restart: CellDb rollback manifest actor/restart regressions\n");
   test_ordinary_store_during_v2_rollback();
-  test_restart_replays_unadopted_manifest();
+  test_restart_replays_unadopted_manifest(false);
+  test_restart_replays_unadopted_manifest(true);
   test_restart_tolerates_trailing_partial_manifest_record();
   test_restart_skips_adopted_manifest();
   test_restart_unlinks_orphaned_adopted_marker();
