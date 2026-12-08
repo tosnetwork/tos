@@ -47,7 +47,8 @@ is not also running unrelated workloads.
 | CPU instruction set | Hardware SHA-256 visible to the host or guest: x86-64 with SHA (SHA-NI), SSSE3, SSE4.1 and SSE4.2, or arm64 with AES, PMULL, SHA1 and SHA2; see [CPU instruction set](#cpu-instruction-set) | Same as testnet; a validator on the portable SHA-256 backend is not allowed |
 | Memory | 4 GB RAM | 128 GB RAM |
 | Storage | 100 GB SSD | 2 × 1.92 TB enterprise NVMe SSD; target at least 250k read IOPS and 83k write IOPS per device |
-| Network | 200 Mbps symmetric bandwidth and about 70 TB of monthly transfer in and out combined, unmetered preferred; a public IPv4 address is strongly preferred. See [Bandwidth](#bandwidth) | 1 Gbps symmetric bandwidth, unmetered, with a fixed public IP |
+| Network | 200 Mbps symmetric bandwidth and about 70 TB of monthly transfer in and out combined, unmetered preferred; a public IPv4 address is strongly preferred. See [Bandwidth](#bandwidth) | 1 Gbps symmetric bandwidth, unmetered, with at least 200 Mbps of sustained upload, and a fixed public IPv4 address on the host's own interface (no NAT or port forwarding) |
+| Hosting and path | Any host whose ADNL and QUIC UDP ports are reachable from the other validators | Dedicated bare metal in a data center; no shared VPS or residential connection. UDP for ADNL and QUIC must not be filtered, shaped or rate-limited on the path, and the round-trip time to most other validators should be at most about 50-80 ms. See [Hosting and network path](#hosting-and-network-path) |
 | Operating system | Ubuntu 24.04, 64-bit, or macOS on Apple silicon; see [macOS validators](#macos-validators) | Ubuntu 24.04, 64-bit, or macOS on Apple silicon, on a dedicated host |
 
 ### Bandwidth
@@ -85,6 +86,61 @@ NVMe disk, a public IPv4 address, and Ubuntu 24.04 or 26.04 LTS, with the
 hardware SHA-256 acceleration described below. They are set in the campaign's
 [invitation](https://github.com/tosnetwork/tos-ops/blob/main/testnet/ANNOUNCEMENT-20261205.md),
 which is authoritative for that campaign.
+
+### Hosting and network path
+
+On the 20-validator public testnet in December 2026, with no user load,
+inclusion in certificates differed strongly by host and network-path class,
+and higher CPU thread counts did not guarantee high inclusion. This was an
+observation, not a controlled comparison: host class, NAT, loss, latency and
+contention varied together. Over one 76-minute window, measured as the share
+of the notarize and finalize certificates accepted by one observing validator
+that contained a validator's signature:
+
+- Eleven dedicated data-center hosts with a public IPv4 address on their own
+  interface, 7 to 40 ms from one another, appeared in 96.6 to 100%, ten of
+  them in at least 98.9%. Three of them ran
+  12-thread desktop-class CPUs from 2019 and still reached at least 98.9%.
+- Five residential hosts behind NAT, with 24- to 32-thread CPUs, appeared in
+  0 to 94%; three of them in at most 20%.
+- Four shared VPSs appeared in 0 to 98.5%. Three of them were the same plan
+  from the same provider and gave 98.5%, 0% and 0%. One showed jitter from the
+  provider's first hop, which nothing inside the guest can fix.
+
+A certificate needs signatures carrying at least two-thirds of the total
+weight. Once that quorum is available it can omit other valid votes, and it
+can also carry more than the minimum. A low share can therefore indicate that
+a validator's votes reached the certificate producers late or not at all, but
+it does not by itself prove that the validator was silent or show why its
+votes were missing.
+
+The requirements below are operating targets informed by these observations.
+The window does not prove any one of them necessary or sufficient. For a
+production validator:
+
+- Run on dedicated hardware in a data center, with the public IPv4 address
+  configured on the host's own interface. Do not run behind NAT or port
+  forwarding, and do not use a shared VPS or a residential connection.
+- Make sure nothing on the path filters, shapes or rate-limits UDP. On two
+  observed residential paths, QUIC was dropped in both directions, or after
+  about a dozen packets of each flow, while the node's other UDP port between
+  the same hosts kept working. Test the QUIC port to several current
+  validators from the host before it joins the validator set. Such a probe
+  shows reachability of the first packets of a handshake; it does not prove a
+  complete session or sustained throughput.
+- Keep the round-trip time to most other validators at or below about 50 to
+  80 ms. This target is not derived from a measured threshold: the one
+  high-latency host observed, about 156 ms from the others, also had 20%
+  packet loss and appeared in about 20% of certificates, so latency alone was
+  not isolated.
+- Prefer high single-core performance. The engine has one shared I/O (poll)
+  thread: QUIC processing runs on it, alongside ADNL socket readiness and
+  HTTP connection I/O, while ADNL and RPC handler work runs on worker
+  threads. A slow or contended core on that thread delays network input.
+
+These observations come from an idle network. They do not show the CPU,
+memory or disk headroom needed under load, and they do not lower the
+production baseline above.
 
 ### CPU instruction set
 
@@ -244,15 +300,24 @@ explicitly a lab or testnet. The production baseline is:
 - 16 dedicated CPU cores (32 hardware threads preferred)
 - 128 GB ECC RAM
 - two enterprise NVMe devices, each 1.92 TB or larger
-- sustained 1 Gbps symmetric connectivity and a fixed public IP
+- sustained 1 Gbps symmetric connectivity and a fixed public IPv4 address on
+  the host's own interface, in a data center, on a path that does not filter
+  or shape UDP (see [Hosting and network path](#hosting-and-network-path))
 - redundant power, UPS, remote console, and hardware monitoring
 
-Raise the kernel's UDP receive buffer limit on every host that runs a node:
+Raise the kernel's UDP buffer limits on every host that runs a node:
 
 ```bash
-# /etc/sysctl.d/90-udp-receive-buffer.conf
+# /etc/sysctl.d/90-udp-buffer.conf
 net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
 ```
+
+The QUIC socket also asks for a 16 MiB send buffer, which the kernel caps at
+`net.core.wmem_max`. On the public testnet, one validator at the default limit
+counted about 5,700 `SndbufErrors` a minute and none after both limits were
+raised and the node restarted. The ADNL socket raises only its receive buffer,
+so its send buffer stays at `net.core.wmem_default`; that is expected.
 
 A node asks for a 16 MiB receive buffer on its UDP sockets, and the kernel
 grants at most `net.core.rmem_max`. The Linux default is 212,992 bytes, about
