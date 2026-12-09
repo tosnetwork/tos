@@ -12,12 +12,19 @@
 //! the auction start time chosen at deployment, so every deployment has its
 //! own address. The network names the one it uses through ConfigParam 4 (the
 //! root resolver) and the root's answer for the `.tos` zone. The indexer
-//! follows exactly that chain of authority at the checkpoint it is indexing
-//! and has no compiled-in or configured address to fall back to: when any
-//! link is missing, no domain is indexed and the reason is kept as status.
+//! follows exactly that chain of authority at the checkpoint it is indexing.
+//!
+//! An operator may instead name the root resolver in the indexer's
+//! configuration, for a network whose ConfigParam 4 does not name the root
+//! that is deployed. That root then replaces ConfigParam 4 and nothing else:
+//! it must be deployed and must delegate `.tos` at the checkpoint, and when it
+//! does not, the zone is unavailable. Neither source falls back to the other,
+//! and there is no compiled-in address: when any link is missing, no domain is
+//! indexed and the reason is kept as status, with the source of the root.
 
 use std::sync::Arc;
 
+use chain_block::MsgAddressInt;
 use chain_rpc_client::v2::data_models::AccountState;
 use contracts::{ChainProvider, MasterchainCheckpoint};
 
@@ -26,6 +33,56 @@ use crate::indexer::store::IndexerStore;
 /// The configuration parameter that names the root resolver.
 const DNS_ROOT_CONFIG_PARAM: u32 = 4;
 
+/// The root resolver was read from ConfigParam 4.
+pub const SOURCE_CONFIG_PARAM: &str = "config_param_4";
+/// The root resolver was named in the indexer's configuration.
+pub const SOURCE_CONFIGURED: &str = "configured";
+
+/// Where the indexer takes the root resolver from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RootSource {
+    /// ConfigParam 4 at each checkpoint: the network's own choice.
+    #[default]
+    ConfigParam,
+    /// One address the operator configured, used at every checkpoint in
+    /// place of ConfigParam 4.
+    Configured(Box<MsgAddressInt>),
+}
+
+impl RootSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ConfigParam => SOURCE_CONFIG_PARAM,
+            Self::Configured(_) => SOURCE_CONFIGURED,
+        }
+    }
+
+    /// Identifies the root a failed read was made through: the source, and
+    /// for a configured root its address. A failure is held only against the
+    /// same root, never against a root chosen since.
+    fn failure_key(&self) -> String {
+        match self {
+            Self::ConfigParam => SOURCE_CONFIG_PARAM.to_owned(),
+            Self::Configured(root) => format!("{SOURCE_CONFIGURED}:{root}"),
+        }
+    }
+
+    /// Whether `status` was evaluated from this source, so that it may be
+    /// reused. A status from another source, or from another configured
+    /// root, is evaluated again rather than trusted.
+    fn produced(&self, status: &DnsZoneStatus) -> bool {
+        status.root_source == self.label()
+            && match self {
+                Self::ConfigParam => true,
+                Self::Configured(root) => status.root.as_deref() == Some(root.to_string().as_str()),
+            }
+    }
+}
+
+fn default_root_source() -> String {
+    SOURCE_CONFIG_PARAM.to_owned()
+}
+
 pub const STATE_RESOLVED: &str = "resolved";
 pub const STATE_UNAVAILABLE: &str = "unavailable";
 
@@ -33,7 +90,7 @@ pub const STATE_UNAVAILABLE: &str = "unavailable";
 pub const CODE_ROOT_NOT_CONFIGURED: &str = "dns_root_not_configured";
 /// ConfigParam 4 is present but is not one account id.
 pub const CODE_ROOT_CONFIG_INVALID: &str = "dns_root_config_invalid";
-/// The account ConfigParam 4 names holds no code at the checkpoint.
+/// The root resolver account holds no code at the checkpoint.
 pub const CODE_ROOT_NOT_DEPLOYED: &str = "dns_root_not_deployed";
 /// The root answered, but not with a delegation of the `.tos` zone.
 pub const CODE_ROOT_ANSWER_INVALID: &str = "dns_root_answer_invalid";
@@ -74,15 +131,22 @@ struct UnreadCheckpoint {
     mc_seqno: u32,
     root_hash: String,
     file_hash: String,
+    /// The root the read went through ([`RootSource::failure_key`]). Rows
+    /// stored before roots could be configured were all read through
+    /// ConfigParam 4.
+    #[serde(default = "default_root_source")]
+    source: String,
     reason: String,
     failed_at: u64,
 }
 
 impl UnreadCheckpoint {
-    fn is_at(&self, checkpoint: &MasterchainCheckpoint) -> bool {
+    /// Whether this is a failure at `checkpoint` through the root `source`.
+    fn is_at(&self, checkpoint: &MasterchainCheckpoint, source: &str) -> bool {
         self.mc_seqno == checkpoint.seqno
             && self.root_hash == checkpoint.root_hash
             && self.file_hash == checkpoint.file_hash
+            && self.source == source
     }
 
     /// Whether the failure is recent enough that the checkpoint is not read
@@ -93,8 +157,8 @@ impl UnreadCheckpoint {
 }
 
 /// The remembered checkpoints, the one that failed longest ago first. Never
-/// more than [`MAX_UNREAD_CHECKPOINTS`], and never the same checkpoint twice,
-/// whatever the stored row held.
+/// more than [`MAX_UNREAD_CHECKPOINTS`], and never the same checkpoint twice
+/// for the same root, whatever the stored row held.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct UnreadCheckpoints(Vec<UnreadCheckpoint>);
 
@@ -113,8 +177,8 @@ impl UnreadCheckpoints {
         }
     }
 
-    /// `stored` as this type promises it: per checkpoint only its latest
-    /// failure, and of those only the latest [`MAX_UNREAD_CHECKPOINTS`].
+    /// `stored` as this type promises it: per checkpoint and root only its
+    /// latest failure, and of those only the latest [`MAX_UNREAD_CHECKPOINTS`].
     fn within_bounds(mut stored: Vec<UnreadCheckpoint>) -> Self {
         stored.sort_by_key(|entry| entry.failed_at);
         let mut kept: Vec<UnreadCheckpoint> = Vec::new();
@@ -126,6 +190,7 @@ impl UnreadCheckpoints {
                 newer.mc_seqno == entry.mc_seqno
                     && newer.root_hash == entry.root_hash
                     && newer.file_hash == entry.file_hash
+                    && newer.source == entry.source
             });
             if !duplicate {
                 kept.push(entry);
@@ -139,25 +204,33 @@ impl UnreadCheckpoints {
         store.set_dns_zone_unread_checkpoints_json(&serde_json::to_string(&self.0)?)
     }
 
-    fn find(&self, checkpoint: &MasterchainCheckpoint) -> Option<&UnreadCheckpoint> {
-        self.0.iter().find(|entry| entry.is_at(checkpoint))
+    fn find(&self, checkpoint: &MasterchainCheckpoint, source: &str) -> Option<&UnreadCheckpoint> {
+        self.0.iter().find(|entry| entry.is_at(checkpoint, source))
     }
 
-    /// Forgets `checkpoint`; whether it was remembered.
-    fn forget(&mut self, checkpoint: &MasterchainCheckpoint) -> bool {
+    /// Forgets `checkpoint` for the root `source`; whether it was remembered.
+    fn forget(&mut self, checkpoint: &MasterchainCheckpoint, source: &str) -> bool {
         let before = self.0.len();
-        self.0.retain(|entry| !entry.is_at(checkpoint));
+        self.0.retain(|entry| !entry.is_at(checkpoint, source));
         self.0.len() != before
     }
 
-    /// Remembers a failed read at `checkpoint`, forgetting the oldest failures
-    /// beyond the bound. Returns whether the checkpoint was remembered already.
-    fn record(&mut self, checkpoint: &MasterchainCheckpoint, reason: &str, now: u64) -> bool {
-        let known = self.forget(checkpoint);
+    /// Remembers a failed read at `checkpoint` through the root `source`,
+    /// forgetting the oldest failures beyond the bound. Returns whether it was
+    /// remembered already.
+    fn record(
+        &mut self,
+        checkpoint: &MasterchainCheckpoint,
+        source: &str,
+        reason: &str,
+        now: u64,
+    ) -> bool {
+        let known = self.forget(checkpoint, source);
         self.0.push(UnreadCheckpoint {
             mc_seqno: checkpoint.seqno,
             root_hash: checkpoint.root_hash.clone(),
             file_hash: checkpoint.file_hash.clone(),
+            source: source.to_owned(),
             reason: reason.chars().take(MAX_REASON_CHARS).collect(),
             failed_at: now,
         });
@@ -208,8 +281,13 @@ pub struct DnsZoneStatus {
     /// Why the zone is unavailable; `None` when resolved.
     pub code: Option<String>,
     pub reason: Option<String>,
-    /// The root resolver ConfigParam 4 names, once that much is known.
+    /// The root resolver, once that much is known.
     pub root: Option<String>,
+    /// Where the root came from: [`SOURCE_CONFIG_PARAM`] or
+    /// [`SOURCE_CONFIGURED`]. Statuses stored before the choice existed were
+    /// all read from ConfigParam 4.
+    #[serde(default = "default_root_source")]
+    pub root_source: String,
     /// The Collection the root delegates `.tos` to; set only when resolved.
     pub collection: Option<String>,
     pub mc_seqno: u32,
@@ -223,6 +301,7 @@ pub struct DnsZoneStatus {
 impl DnsZoneStatus {
     fn resolved(
         checkpoint: &MasterchainCheckpoint,
+        source: &RootSource,
         root: String,
         collection: String,
         evaluated_at: u64,
@@ -232,6 +311,7 @@ impl DnsZoneStatus {
             code: None,
             reason: None,
             root: Some(root),
+            root_source: source.label().to_owned(),
             collection: Some(collection),
             mc_seqno: checkpoint.seqno,
             root_hash: checkpoint.root_hash.clone(),
@@ -242,6 +322,7 @@ impl DnsZoneStatus {
 
     fn unavailable(
         checkpoint: &MasterchainCheckpoint,
+        source: &RootSource,
         code: &str,
         reason: String,
         root: Option<String>,
@@ -252,6 +333,7 @@ impl DnsZoneStatus {
             code: Some(code.to_owned()),
             reason: Some(reason),
             root,
+            root_source: source.label().to_owned(),
             collection: None,
             mc_seqno: checkpoint.seqno,
             root_hash: checkpoint.root_hash.clone(),
@@ -282,6 +364,7 @@ impl DnsZoneStatus {
             self.state != previous.state
                 || self.code != previous.code
                 || self.root != previous.root
+                || self.root_source != previous.root_source
                 || self.collection != previous.collection
         })
     }
@@ -343,6 +426,7 @@ fn log_evaluation(status: &DnsZoneStatus, previous: Option<&DnsZoneStatus>, scop
             scope,
             mc_seqno = status.mc_seqno,
             root = status.root.as_deref().unwrap_or(""),
+            root_source = status.root_source.as_str(),
             collection = status.collection.as_deref().unwrap_or(""),
             "the .tos zone resolved; domains of this Collection are indexed",
         );
@@ -353,6 +437,7 @@ fn log_evaluation(status: &DnsZoneStatus, previous: Option<&DnsZoneStatus>, scop
             mc_seqno = status.mc_seqno,
             code = status.code.as_deref().unwrap_or("unknown"),
             reason = status.reason.as_deref().unwrap_or(""),
+            root_source = status.root_source.as_str(),
             "the .tos zone is unavailable; no domain is indexed",
         );
     }
@@ -370,15 +455,19 @@ fn log_evaluation(status: &DnsZoneStatus, previous: Option<&DnsZoneStatus>, scop
 pub(super) async fn refresh_published(
     chain_provider: &Arc<dyn ChainProvider>,
     store: &IndexerStore,
+    source: &RootSource,
 ) -> anyhow::Result<()> {
     let Some(checkpoint) = store.canonical_state()? else {
         return Ok(());
     };
     let previous = stored_status(store)?;
-    if previous.as_ref().is_some_and(|status| status.is_at(&checkpoint) && status.is_definitive()) {
+    if previous.as_ref().is_some_and(|status| {
+        status.is_at(&checkpoint) && status.is_definitive() && source.produced(status)
+    }) {
         return Ok(());
     }
-    let status = evaluate(chain_provider.as_ref(), &checkpoint, common::time_format::now()).await;
+    let status =
+        evaluate(chain_provider.as_ref(), source, &checkpoint, common::time_format::now()).await;
     log_evaluation(&status, previous.as_ref(), "published");
     store.set_dns_zone_status_json(&serde_json::to_string(&status)?)
 }
@@ -389,15 +478,18 @@ pub(super) async fn refresh_published(
 /// already known for its checkpoint needs no read and is not held back.
 pub(super) fn held_back(
     store: &IndexerStore,
+    source: &RootSource,
     checkpoint: &MasterchainCheckpoint,
     now: u64,
 ) -> anyhow::Result<Option<ZoneReadFailed>> {
-    let known = |status: &DnsZoneStatus| status.is_at(checkpoint) && status.is_definitive();
+    let known = |status: &DnsZoneStatus| {
+        status.is_at(checkpoint) && status.is_definitive() && source.produced(status)
+    };
     if stored_status(store)?.is_some_and(|status| known(&status)) {
         return Ok(None);
     }
     Ok(UnreadCheckpoints::load(store)?
-        .find(checkpoint)
+        .find(checkpoint, &source.failure_key())
         .filter(|failed| failed.holds_back_reads(now))
         .map(|failed| ZoneReadFailed { reason: failed.reason.clone(), waited: true }))
 }
@@ -409,18 +501,23 @@ pub(super) fn held_back(
 pub(super) async fn zone_for_item(
     chain_provider: &Arc<dyn ChainProvider>,
     store: &IndexerStore,
+    source: &RootSource,
     checkpoint: &MasterchainCheckpoint,
 ) -> anyhow::Result<DnsZoneStatus> {
-    zone_for_item_at_time(chain_provider, store, checkpoint, common::time_format::now()).await
+    zone_for_item_at_time(chain_provider, store, source, checkpoint, common::time_format::now())
+        .await
 }
 
 async fn zone_for_item_at_time(
     chain_provider: &Arc<dyn ChainProvider>,
     store: &IndexerStore,
+    source: &RootSource,
     checkpoint: &MasterchainCheckpoint,
     now: u64,
 ) -> anyhow::Result<DnsZoneStatus> {
-    let reusable = |status: &DnsZoneStatus| status.is_at(checkpoint) && status.is_definitive();
+    let reusable = |status: &DnsZoneStatus| {
+        status.is_at(checkpoint) && status.is_definitive() && source.produced(status)
+    };
     if let Some(published) = stored_status(store)?.filter(reusable) {
         return Ok(published);
     }
@@ -428,14 +525,17 @@ async fn zone_for_item_at_time(
     if let Some(known) = previous.clone().filter(reusable) {
         return Ok(known);
     }
+    let failure_key = source.failure_key();
     let mut unread = UnreadCheckpoints::load(store)?;
-    if let Some(failed) = unread.find(checkpoint).filter(|failed| failed.holds_back_reads(now)) {
+    if let Some(failed) =
+        unread.find(checkpoint, &failure_key).filter(|failed| failed.holds_back_reads(now))
+    {
         // The remembered failure stays as it is: its time is what ends the wait.
         return Err(ZoneReadFailed { reason: failed.reason.clone(), waited: true }.into());
     }
-    let status = evaluate(chain_provider.as_ref(), checkpoint, now).await;
+    let status = evaluate(chain_provider.as_ref(), source, checkpoint, now).await;
     if status.is_definitive() {
-        if unread.forget(checkpoint) {
+        if unread.forget(checkpoint, &failure_key) {
             unread.save(store)?;
         }
         log_evaluation(&status, previous.as_ref(), "item");
@@ -444,7 +544,7 @@ async fn zone_for_item_at_time(
     }
     let reason = status.reason.unwrap_or_default();
     // Reported when the checkpoint first fails, not at every retry of it.
-    if unread.record(checkpoint, &reason, now) {
+    if unread.record(checkpoint, &failure_key, &reason, now) {
         tracing::debug!(target: "indexer", mc_seqno = checkpoint.seqno, %reason, "the .tos zone is still unreadable at this checkpoint");
     } else {
         tracing::warn!(target: "indexer", mc_seqno = checkpoint.seqno, %reason, "the .tos zone could not be read at this checkpoint; domains observed there wait");
@@ -455,52 +555,64 @@ async fn zone_for_item_at_time(
 
 async fn evaluate(
     chain: &dyn ChainProvider,
+    source: &RootSource,
     checkpoint: &MasterchainCheckpoint,
     now: u64,
 ) -> DnsZoneStatus {
     if checkpoint.seqno == 0 {
         return DnsZoneStatus::unavailable(
             checkpoint,
+            source,
             CODE_READ_FAILED,
             "the zone cannot be read without a masterchain checkpoint".to_owned(),
             None,
             now,
         );
     }
-    let cell = match chain
-        .get_optional_config_param_cell_at_unverified(DNS_ROOT_CONFIG_PARAM, checkpoint)
-        .await
-    {
-        Ok(Some(cell)) => cell,
-        Ok(None) => {
-            return DnsZoneStatus::unavailable(
-                checkpoint,
-                CODE_ROOT_NOT_CONFIGURED,
-                "ConfigParam 4 is not set on this network".to_owned(),
-                None,
-                now,
-            );
-        }
-        Err(error) => {
-            return DnsZoneStatus::unavailable(
-                checkpoint,
-                CODE_READ_FAILED,
-                format!("reading ConfigParam 4 failed: {error:#}"),
-                None,
-                now,
-            );
-        }
-    };
-    let root = match contracts::dns::dns_root_from_config_cell(&cell) {
-        Ok(root) => root,
-        Err(error) => {
-            return DnsZoneStatus::unavailable(
-                checkpoint,
-                CODE_ROOT_CONFIG_INVALID,
-                format!("{error:#}"),
-                None,
-                now,
-            );
+    // A configured root replaces ConfigParam 4 entirely: ConfigParam 4 is not
+    // read, so it can neither override the configured root nor stand in for it.
+    let root = match source {
+        RootSource::Configured(root) => root.as_ref().clone(),
+        RootSource::ConfigParam => {
+            let cell = match chain
+                .get_optional_config_param_cell_at_unverified(DNS_ROOT_CONFIG_PARAM, checkpoint)
+                .await
+            {
+                Ok(Some(cell)) => cell,
+                Ok(None) => {
+                    return DnsZoneStatus::unavailable(
+                        checkpoint,
+                        source,
+                        CODE_ROOT_NOT_CONFIGURED,
+                        "ConfigParam 4 is not set on this network".to_owned(),
+                        None,
+                        now,
+                    );
+                }
+                Err(error) => {
+                    return DnsZoneStatus::unavailable(
+                        checkpoint,
+                        source,
+                        CODE_READ_FAILED,
+                        format!("reading ConfigParam 4 failed: {error:#}"),
+                        None,
+                        now,
+                    );
+                }
+            };
+            match contracts::dns::dns_root_from_config_cell(&cell) {
+                Ok(root) => root,
+                Err(error) => {
+                    return DnsZoneStatus::unavailable(
+                        checkpoint,
+                        source,
+                        CODE_ROOT_CONFIG_INVALID,
+                        format!("{error:#}"),
+                        None,
+                        now,
+                    );
+                }
+            }
         }
     };
     let root_text = root.to_string();
@@ -510,6 +622,7 @@ async fn evaluate(
             if info.state != AccountState::Active || !has_code {
                 return DnsZoneStatus::unavailable(
                     checkpoint,
+                    source,
                     CODE_ROOT_NOT_DEPLOYED,
                     format!("the root resolver account is {} and cannot answer", info.state),
                     Some(root_text),
@@ -520,6 +633,7 @@ async fn evaluate(
         Err(error) => {
             return DnsZoneStatus::unavailable(
                 checkpoint,
+                source,
                 CODE_READ_FAILED,
                 format!("reading the root resolver account failed: {error:#}"),
                 Some(root_text),
@@ -535,6 +649,7 @@ async fn evaluate(
         Err(error) => {
             return DnsZoneStatus::unavailable(
                 checkpoint,
+                source,
                 CODE_READ_FAILED,
                 format!("building the root query failed: {error:#}"),
                 Some(root_text),
@@ -552,6 +667,7 @@ async fn evaluate(
         Err(error) => {
             return DnsZoneStatus::unavailable(
                 checkpoint,
+                source,
                 CODE_READ_FAILED,
                 format!("asking the root resolver for the zone failed: {error:#}"),
                 Some(root_text),
@@ -563,10 +679,11 @@ async fn evaluate(
         .and_then(|hop| contracts::dns::zone_collection_from_root_answer(&hop));
     match collection {
         Ok(collection) => {
-            DnsZoneStatus::resolved(checkpoint, root_text, collection.to_string(), now)
+            DnsZoneStatus::resolved(checkpoint, source, root_text, collection.to_string(), now)
         }
         Err(error) => DnsZoneStatus::unavailable(
             checkpoint,
+            source,
             CODE_ROOT_ANSWER_INVALID,
             format!("{error:#}"),
             Some(root_text),
@@ -618,6 +735,11 @@ pub(super) mod testing {
         pub(crate) unreadable_from: Mutex<u32>,
         /// address -> code BOC, for accounts whose kind is found from code.
         pub(crate) codes: Mutex<HashMap<String, Vec<u8>>>,
+        /// address -> account state, for root accounts that differ from
+        /// `root_state`; every other root has `root_state`.
+        pub(crate) account_states: Mutex<HashMap<String, AccountState>>,
+        /// The accounts asked to resolve the zone, in order.
+        pub(crate) resolve_reads: Mutex<Vec<String>>,
     }
 
     /// Ends the wait after every remembered failed zone read, as the passing
@@ -719,6 +841,8 @@ pub(super) mod testing {
                 unreadable_through: Mutex::new(0),
                 unreadable_from: Mutex::new(u32::MAX),
                 codes: Mutex::new(HashMap::new()),
+                account_states: Mutex::new(HashMap::new()),
+                resolve_reads: Mutex::new(Vec::new()),
             }
         }
     }
@@ -748,10 +872,11 @@ pub(super) mod testing {
         }
         async fn get_address_info_at_unverified(
             &self,
-            _address: &MsgAddressInt,
+            address: &MsgAddressInt,
             checkpoint: &MasterchainCheckpoint,
         ) -> anyhow::Result<AddressInfo> {
-            let state = self.root_state.lock().unwrap().clone();
+            let state = self.account_states.lock().unwrap().get(&address.to_string()).cloned();
+            let state = state.unwrap_or_else(|| self.root_state.lock().unwrap().clone());
             let code = (state == AccountState::Active).then(|| vec![1u8]);
             account(state, code, checkpoint.seqno)
         }
@@ -763,6 +888,7 @@ pub(super) mod testing {
             _checkpoint: &MasterchainCheckpoint,
         ) -> anyhow::Result<TvmStackParser> {
             if method == "dnsresolve" {
+                self.resolve_reads.lock().unwrap().push(address.clone());
                 return match &*self.answer.lock().unwrap() {
                     RootAnswer::Stack(stack) => Ok(TvmStackParser::new(stack.clone())),
                     RootAnswer::Unreadable => anyhow::bail!("endpoint unreachable"),
@@ -859,7 +985,7 @@ mod tests {
         let store = IndexerStore::open_in_memory().unwrap();
         let chain: Arc<dyn ChainProvider> = Arc::new(chain);
         store.publish_through_for_tests(seqno).unwrap();
-        refresh_published(&chain, &store).await.unwrap();
+        refresh_published(&chain, &store, &RootSource::ConfigParam).await.unwrap();
         (stored_status(&store).unwrap().expect("a status"), store)
     }
 
@@ -884,6 +1010,214 @@ mod tests {
         assert_eq!(status.mc_seqno, 7);
         assert_eq!(status.canonical_collection().unwrap(), collection.to_string());
         assert_eq!(status.root.as_deref(), Some(root.to_string().as_str()));
+    }
+
+    /// The zone at the published checkpoint `seqno` of `store`, with the root
+    /// taken from `source`.
+    async fn published_from(
+        chain: &Arc<dyn ChainProvider>,
+        store: &IndexerStore,
+        source: &RootSource,
+    ) -> DnsZoneStatus {
+        refresh_published(chain, store, source).await.unwrap();
+        stored_status(store).unwrap().expect("a status")
+    }
+
+    #[tokio::test]
+    async fn a_configured_root_replaces_config_param_4() {
+        // ConfigParam 4 names a root that was never deployed; the operator
+        // names the one that was.
+        let (stale, deployed, collection) =
+            (address(-1, 0x11), address(-1, 0x22), address(0, 0x5a));
+        let scripted = Arc::new(ZoneChain::delegating(&stale, &collection));
+        scripted
+            .account_states
+            .lock()
+            .unwrap()
+            .insert(stale.to_string(), AccountState::Uninitialized);
+        let chain: Arc<dyn ChainProvider> = scripted.clone();
+        let store = IndexerStore::open_in_memory().unwrap();
+        store.publish_through_for_tests(7).unwrap();
+
+        let from_param = published_from(&chain, &store, &RootSource::ConfigParam).await;
+        assert_unavailable(&from_param, CODE_ROOT_NOT_DEPLOYED);
+        assert_eq!(from_param.root_source, SOURCE_CONFIG_PARAM);
+        assert_eq!(from_param.root.as_deref(), Some(stale.to_string().as_str()));
+
+        let reads_before = scripted.param_reads.lock().unwrap().len();
+        let configured = RootSource::Configured(Box::new(deployed.clone()));
+        let status = published_from(&chain, &store, &configured).await;
+        assert_eq!(status.state, STATE_RESOLVED, "{status:?}");
+        assert_eq!(status.root_source, SOURCE_CONFIGURED);
+        assert_eq!(status.root.as_deref(), Some(deployed.to_string().as_str()));
+        assert_eq!(status.canonical_collection().unwrap(), collection.to_string());
+        assert_eq!(
+            scripted.param_reads.lock().unwrap().len(),
+            reads_before,
+            "ConfigParam 4 is not read"
+        );
+        assert_eq!(scripted.resolve_reads.lock().unwrap().last(), Some(&deployed.to_string()));
+
+        // An Item at the same checkpoint is judged by the configured root too.
+        let item =
+            zone_for_item_at_time(&chain, &store, &configured, &checkpoint(7), T).await.unwrap();
+        assert_eq!(item.state, STATE_RESOLVED);
+        assert_eq!(item.root_source, SOURCE_CONFIGURED);
+        assert_eq!(item.root, status.root);
+        assert_eq!(item.collection, status.collection);
+        assert_eq!(scripted.param_reads.lock().unwrap().len(), reads_before, "still not read");
+    }
+
+    #[tokio::test]
+    async fn an_undeployed_configured_root_does_not_fall_back_to_config_param_4() {
+        // ConfigParam 4 names a deployed root that delegates `.tos`; the
+        // configured root is not deployed. The configured root decides.
+        let (good, configured_root) = (address(-1, 0x11), address(-1, 0x33));
+        let scripted = Arc::new(ZoneChain::delegating(&good, &address(0, 0x5a)));
+        scripted
+            .account_states
+            .lock()
+            .unwrap()
+            .insert(configured_root.to_string(), AccountState::Uninitialized);
+        let chain: Arc<dyn ChainProvider> = scripted.clone();
+        let store = IndexerStore::open_in_memory().unwrap();
+        store.publish_through_for_tests(7).unwrap();
+
+        let status = published_from(
+            &chain,
+            &store,
+            &RootSource::Configured(Box::new(configured_root.clone())),
+        )
+        .await;
+        assert_unavailable(&status, CODE_ROOT_NOT_DEPLOYED);
+        assert_eq!(status.root_source, SOURCE_CONFIGURED);
+        assert_eq!(status.root.as_deref(), Some(configured_root.to_string().as_str()));
+        assert!(scripted.param_reads.lock().unwrap().is_empty(), "ConfigParam 4 is never read");
+        assert!(scripted.resolve_reads.lock().unwrap().is_empty(), "no root is asked");
+
+        // A configured root that answers without delegating `.tos` is
+        // unavailable as well, again without trying ConfigParam 4.
+        scripted.account_states.lock().unwrap().clear();
+        *scripted.answer.lock().unwrap() = RootAnswer::Stack(vec![number("0"), number("0")]);
+        let other = RootSource::Configured(Box::new(address(-1, 0x44)));
+        let status = published_from(&chain, &store, &other).await;
+        assert_eq!(status.state, STATE_UNAVAILABLE, "{status:?}");
+        assert_eq!(status.root_source, SOURCE_CONFIGURED);
+        assert!(scripted.param_reads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_status_from_another_root_source_is_evaluated_again() {
+        let (param_root, configured_root, collection) =
+            (address(-1, 0x11), address(-1, 0x22), address(0, 0x5a));
+        let scripted = Arc::new(ZoneChain::delegating(&param_root, &collection));
+        let chain: Arc<dyn ChainProvider> = scripted.clone();
+        let store = IndexerStore::open_in_memory().unwrap();
+        store.publish_through_for_tests(7).unwrap();
+        let configured = RootSource::Configured(Box::new(configured_root.clone()));
+
+        // A fact from ConfigParam 4 at this very checkpoint is not reused once
+        // a root is configured, for the published status and for Items.
+        let first = published_from(&chain, &store, &RootSource::ConfigParam).await;
+        assert_eq!(first.root_source, SOURCE_CONFIG_PARAM);
+        assert!(!configured.produced(&first));
+        let second = published_from(&chain, &store, &configured).await;
+        assert_eq!(second.root_source, SOURCE_CONFIGURED);
+        assert_eq!(second.root.as_deref(), Some(configured_root.to_string().as_str()));
+
+        // Nor is a status from another configured root.
+        let moved = RootSource::Configured(Box::new(address(-1, 0x66)));
+        assert!(!moved.produced(&second));
+        let item = zone_for_item_at_time(&chain, &store, &moved, &checkpoint(7), T).await.unwrap();
+        assert_eq!(item.root.as_deref(), Some(address(-1, 0x66).to_string().as_str()));
+        assert!(held_back(&store, &moved, &checkpoint(7), T).unwrap().is_none());
+
+        // The same source is reused: no further read.
+        let reads = scripted.resolve_reads.lock().unwrap().len();
+        published_from(&chain, &store, &configured).await;
+        assert_eq!(scripted.resolve_reads.lock().unwrap().len(), reads);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_through_config_param_4_does_not_hold_back_a_configured_root() {
+        // ConfigParam 4 cannot be read at checkpoint 7, and that is remembered.
+        let (store, scripted, chain) = scripted();
+        *scripted.param.lock().unwrap() = RootParam::Unreadable;
+        read_failure(
+            zone_for_item_at_time(&chain, &store, &RootSource::ConfigParam, &checkpoint(7), T)
+                .await,
+        );
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &checkpoint(7), T + 1).unwrap().is_some()
+        );
+
+        // A root configured since is read at once, not after the wait.
+        let configured = RootSource::Configured(Box::new(address(-1, 0x22)));
+        assert!(held_back(&store, &configured, &checkpoint(7), T + 1).unwrap().is_none());
+        let resolved = zone_for_item_at_time(&chain, &store, &configured, &checkpoint(7), T + 1)
+            .await
+            .unwrap();
+        assert_eq!(resolved.state, STATE_RESOLVED);
+        assert_eq!(resolved.root_source, SOURCE_CONFIGURED);
+        assert_eq!(
+            scripted.resolve_reads.lock().unwrap().as_slice(),
+            [address(-1, 0x22).to_string()]
+        );
+        // The ConfigParam 4 failure is still its own: unchanged by the success.
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &checkpoint(7), T + 1).unwrap().is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_through_one_configured_root_does_not_hold_back_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indexer.sqlite");
+        let scripted = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a)));
+        let chain: Arc<dyn ChainProvider> = scripted.clone();
+        let (a, b) = (
+            RootSource::Configured(Box::new(address(-1, 0x22))),
+            RootSource::Configured(Box::new(address(-1, 0x33))),
+        );
+        {
+            let store = IndexerStore::open(&path).unwrap();
+            *scripted.answer.lock().unwrap() = RootAnswer::Unreadable;
+            read_failure(zone_for_item_at_time(&chain, &store, &a, &checkpoint(7), T).await);
+        }
+        // After a restart with root B configured, B is read at once.
+        *scripted.answer.lock().unwrap() = delegation(&address(0, 0x5a));
+        let store = IndexerStore::open(&path).unwrap();
+        assert!(held_back(&store, &a, &checkpoint(7), T + 1).unwrap().is_some(), "A still waits");
+        assert!(held_back(&store, &b, &checkpoint(7), T + 1).unwrap().is_none());
+        let resolved =
+            zone_for_item_at_time(&chain, &store, &b, &checkpoint(7), T + 1).await.unwrap();
+        assert_eq!(resolved.state, STATE_RESOLVED);
+        assert_eq!(resolved.root.as_deref(), Some(address(-1, 0x33).to_string().as_str()));
+    }
+
+    #[test]
+    fn a_failure_stored_before_roots_could_be_configured_holds_back_only_config_param_4() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let cp = checkpoint(7);
+        let legacy = serde_json::json!([{
+            "mc_seqno": 7, "root_hash": cp.root_hash, "file_hash": cp.file_hash,
+            "reason": "stored", "failed_at": T,
+        }]);
+        store.set_dns_zone_unread_checkpoints_json(&legacy.to_string()).unwrap();
+        assert!(held_back(&store, &RootSource::ConfigParam, &cp, T + 1).unwrap().is_some());
+        let configured = RootSource::Configured(Box::new(address(-1, 0x22)));
+        assert!(held_back(&store, &configured, &cp, T + 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_status_stored_before_the_root_source_existed_reads_as_config_param_4() {
+        let stored = r#"{"state":"unavailable","code":"dns_root_not_deployed","reason":"r",
+            "root":"-1:1111111111111111111111111111111111111111111111111111111111111111",
+            "collection":null,"mc_seqno":7,"root_hash":"aa","file_hash":"bb","evaluated_at":1}"#;
+        let status: DnsZoneStatus = serde_json::from_str(stored).unwrap();
+        assert_eq!(status.root_source, SOURCE_CONFIG_PARAM);
+        assert!(RootSource::ConfigParam.produced(&status));
+        assert!(!RootSource::Configured(Box::new(address(-1, 0x11))).produced(&status));
     }
 
     #[tokio::test]
@@ -940,8 +1274,10 @@ mod tests {
         let (store, scripted, chain) = scripted();
 
         *scripted.param.lock().unwrap() = RootParam::Unreadable;
-        let (waited, reason) =
-            read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(7), T).await);
+        let (waited, reason) = read_failure(
+            zone_for_item_at_time(&chain, &store, &RootSource::ConfigParam, &checkpoint(7), T)
+                .await,
+        );
         assert!(!waited, "this observation made the read that failed");
         assert!(reason.contains("endpoint unreachable"), "{reason}");
         // a failed read is remembered for its checkpoint and is not a fact
@@ -950,22 +1286,29 @@ mod tests {
         // it says nothing about the checkpoint: it is read again, once the
         // retry interval has passed
         *scripted.param.lock().unwrap() = RootParam::Value(root_param(&address(-1, 0x11)));
-        let resolved = zone_for_item_at_time(&chain, &store, &checkpoint(7), T + READ_RETRY_SECS)
-            .await
-            .unwrap();
+        let resolved = zone_for_item_at_time(
+            &chain,
+            &store,
+            &RootSource::ConfigParam,
+            &checkpoint(7),
+            T + READ_RETRY_SECS,
+        )
+        .await
+        .unwrap();
         assert_eq!(resolved.state, STATE_RESOLVED);
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7]);
         // and once it is a fact the failure is forgotten
         assert!(unread_checkpoints(&store).is_empty());
 
         // the same checkpoint is answered from the stored fact
-        zone_for_item(&chain, &store, &checkpoint(7)).await.unwrap();
+        zone_for_item(&chain, &store, &RootSource::ConfigParam, &checkpoint(7)).await.unwrap();
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7]);
 
         // another checkpoint is another question: the root may have moved
         let moved = address(0, 0x6b);
         *scripted.answer.lock().unwrap() = delegation(&moved);
-        let next = zone_for_item(&chain, &store, &checkpoint(8)).await.unwrap();
+        let next =
+            zone_for_item(&chain, &store, &RootSource::ConfigParam, &checkpoint(8)).await.unwrap();
         assert_eq!(next.mc_seqno, 8);
         assert_eq!(next.canonical_collection().unwrap(), moved.to_string());
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7, 8]);
@@ -973,13 +1316,15 @@ mod tests {
         // same height, another block: not the stored checkpoint
         let mut fork = checkpoint(8);
         fork.root_hash = "ef".repeat(32);
-        zone_for_item(&chain, &store, &fork).await.unwrap();
+        zone_for_item(&chain, &store, &RootSource::ConfigParam, &fork).await.unwrap();
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7, 8, 8]);
 
         // an unavailable zone is a fact too: returned, stored and reused
         *scripted.param.lock().unwrap() = RootParam::Absent;
         for _ in 0..2 {
-            let absent = zone_for_item(&chain, &store, &checkpoint(9)).await.unwrap();
+            let absent = zone_for_item(&chain, &store, &RootSource::ConfigParam, &checkpoint(9))
+                .await
+                .unwrap();
             assert_unavailable(&absent, CODE_ROOT_NOT_CONFIGURED);
         }
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7, 8, 8, 9]);
@@ -993,13 +1338,28 @@ mod tests {
         // the zone reads at 8 and cannot be read at 7 or at 9
         *scripted.unreadable_through.lock().unwrap() = 7;
         *scripted.unreadable_from.lock().unwrap() = 9;
-        read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(7), T).await);
-        assert!(held_back(&store, &checkpoint(7), T).unwrap().is_some_and(|held| held.waited));
+        read_failure(
+            zone_for_item_at_time(&chain, &store, &RootSource::ConfigParam, &checkpoint(7), T)
+                .await,
+        );
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &checkpoint(7), T)
+                .unwrap()
+                .is_some_and(|held| held.waited)
+        );
 
         // within the interval the checkpoint is not read again
         for now in [T, T + 1, T + READ_RETRY_SECS - 1] {
-            let (waited, reason) =
-                read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(7), now).await);
+            let (waited, reason) = read_failure(
+                zone_for_item_at_time(
+                    &chain,
+                    &store,
+                    &RootSource::ConfigParam,
+                    &checkpoint(7),
+                    now,
+                )
+                .await,
+            );
             assert!(waited, "no read was made for this observation");
             assert!(reason.contains("not available"), "{reason}");
         }
@@ -1010,30 +1370,68 @@ mod tests {
         let mut fork = checkpoint(7);
         fork.file_hash = "ef".repeat(32);
         for other in [&fork, &checkpoint(8), &checkpoint(9)] {
-            assert!(held_back(&store, other, T).unwrap().is_none());
+            assert!(held_back(&store, &RootSource::ConfigParam, other, T).unwrap().is_none());
         }
-        let (waited, _) = read_failure(zone_for_item_at_time(&chain, &store, &fork, T + 1).await);
+        let (waited, _) = read_failure(
+            zone_for_item_at_time(&chain, &store, &RootSource::ConfigParam, &fork, T + 1).await,
+        );
         assert!(!waited);
-        let readable = zone_for_item_at_time(&chain, &store, &checkpoint(8), T + 2).await.unwrap();
+        let readable =
+            zone_for_item_at_time(&chain, &store, &RootSource::ConfigParam, &checkpoint(8), T + 2)
+                .await
+                .unwrap();
         assert_eq!((readable.state.as_str(), readable.mc_seqno), (STATE_RESOLVED, 8));
-        let (waited, _) =
-            read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(9), T + 3).await);
+        let (waited, _) = read_failure(
+            zone_for_item_at_time(&chain, &store, &RootSource::ConfigParam, &checkpoint(9), T + 3)
+                .await,
+        );
         assert!(!waited);
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7, 8, 9]);
         // each failure waits on its own clock, and waiting restarted none
-        assert!(held_back(&store, &checkpoint(7), T + READ_RETRY_SECS).unwrap().is_none());
-        assert!(held_back(&store, &fork, T + READ_RETRY_SECS).unwrap().is_some());
-        assert!(held_back(&store, &checkpoint(9), T + READ_RETRY_SECS + 2).unwrap().is_some());
-        assert!(held_back(&store, &checkpoint(9), T + READ_RETRY_SECS + 3).unwrap().is_none());
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &checkpoint(7), T + READ_RETRY_SECS)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &fork, T + READ_RETRY_SECS)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &checkpoint(9), T + READ_RETRY_SECS + 2)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &checkpoint(9), T + READ_RETRY_SECS + 3)
+                .unwrap()
+                .is_none()
+        );
 
         // at the end of its interval a checkpoint is read again
         read_failure(
-            zone_for_item_at_time(&chain, &store, &checkpoint(7), T + READ_RETRY_SECS).await,
+            zone_for_item_at_time(
+                &chain,
+                &store,
+                &RootSource::ConfigParam,
+                &checkpoint(7),
+                T + READ_RETRY_SECS,
+            )
+            .await,
         );
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7, 8, 9, 7]);
-        assert!(held_back(&store, &checkpoint(7), T + READ_RETRY_SECS).unwrap().is_some());
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &checkpoint(7), T + READ_RETRY_SECS)
+                .unwrap()
+                .is_some()
+        );
         // a clock set back ends the wait rather than extend it
-        assert!(held_back(&store, &checkpoint(7), T + READ_RETRY_SECS - 1).unwrap().is_none());
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &checkpoint(7), T + READ_RETRY_SECS - 1)
+                .unwrap()
+                .is_none()
+        );
         // one remembered failure per checkpoint, the latest
         assert_eq!(unread_checkpoints(&store), [7, 9, 7]);
     }
@@ -1048,7 +1446,16 @@ mod tests {
         // more checkpoints fail within one interval than are remembered
         for n in 0..total {
             let now = T + u64::from(n) / 100;
-            read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(first + n), now).await);
+            read_failure(
+                zone_for_item_at_time(
+                    &chain,
+                    &store,
+                    &RootSource::ConfigParam,
+                    &checkpoint(first + n),
+                    now,
+                )
+                .await,
+            );
         }
         let remembered = unread_checkpoints(&store);
         assert_eq!(remembered.len(), MAX_UNREAD_CHECKPOINTS);
@@ -1062,12 +1469,27 @@ mod tests {
         // fails again: an extra read, and no verdict either way
         let now = T + 5;
         let (waited, _) = read_failure(
-            zone_for_item_at_time(&chain, &store, &checkpoint(first + extra), now).await,
+            zone_for_item_at_time(
+                &chain,
+                &store,
+                &RootSource::ConfigParam,
+                &checkpoint(first + extra),
+                now,
+            )
+            .await,
         );
         assert!(waited);
         assert_eq!(scripted.param_reads.lock().unwrap().len(), reads);
-        let (waited, _) =
-            read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(first), now).await);
+        let (waited, _) = read_failure(
+            zone_for_item_at_time(
+                &chain,
+                &store,
+                &RootSource::ConfigParam,
+                &checkpoint(first),
+                now,
+            )
+            .await,
+        );
         assert!(!waited);
         assert_eq!(scripted.param_reads.lock().unwrap().len(), reads + 1);
         // still bounded, and the oldest remaining one made room
@@ -1099,18 +1521,30 @@ mod tests {
         assert_eq!(loaded.0.len(), MAX_UNREAD_CHECKPOINTS);
         assert_eq!(loaded.0.iter().filter(|entry| entry.mc_seqno == 5).count(), 1);
         // checkpoint 5 with its latest failure, and otherwise the latest ones
-        assert_eq!(loaded.find(&checkpoint(5)).unwrap().failed_at, T + 900);
+        // rows stored without a root were read through ConfigParam 4
+        assert_eq!(loaded.find(&checkpoint(5), SOURCE_CONFIG_PARAM).unwrap().failed_at, T + 900);
         assert_eq!(loaded.0[0].mc_seqno, 1_000 + 300 - (MAX_UNREAD_CHECKPOINTS as u32 - 1));
         assert!(loaded.0.windows(2).all(|pair| pair[0].failed_at <= pair[1].failed_at));
         // the next write stores it that way
-        read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(9), T + 1_000).await);
+        read_failure(
+            zone_for_item_at_time(
+                &chain,
+                &store,
+                &RootSource::ConfigParam,
+                &checkpoint(9),
+                T + 1_000,
+            )
+            .await,
+        );
         assert_eq!(unread_checkpoints(&store).len(), MAX_UNREAD_CHECKPOINTS);
         assert_eq!(unread_checkpoints(&store).last(), Some(&9));
 
         // a row that does not parse is no memory at all, and never a verdict
         store.set_dns_zone_unread_checkpoints_json("{\"not\": \"a list\"}").unwrap();
         assert!(UnreadCheckpoints::load(&store).unwrap().0.is_empty());
-        assert!(held_back(&store, &checkpoint(5), T + 900).unwrap().is_none());
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &checkpoint(5), T + 900).unwrap().is_none()
+        );
     }
 
     #[tokio::test]
@@ -1124,29 +1558,37 @@ mod tests {
         // an Item observed at 7 fails its read just before the published zone
         // is evaluated, as the queue is drained first in an indexer pass
         let now = common::time_format::now();
-        read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(7), now).await);
-        refresh_published(&chain, &store).await.unwrap();
+        read_failure(
+            zone_for_item_at_time(&chain, &store, &RootSource::ConfigParam, &checkpoint(7), now)
+                .await,
+        );
+        refresh_published(&chain, &store, &RootSource::ConfigParam).await.unwrap();
         let status = stored_status(&store).unwrap().expect("the published zone");
         assert_eq!((status.state.as_str(), status.mc_seqno), (STATE_RESOLVED, 8));
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 8]);
         // the failure at 7 is still what Items observed at 7 wait on
-        assert!(held_back(&store, &checkpoint(7), now).unwrap().is_some());
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &checkpoint(7), now).unwrap().is_some()
+        );
 
         // An Item observed at the published checkpoint needs no read: it is
         // judged by the fact already known, even if a read for an Item failed
         // there before the published zone was evaluated.
         let mut unread = UnreadCheckpoints::load(&store).unwrap();
-        unread.record(&published, "an earlier failure", now);
+        unread.record(&published, SOURCE_CONFIG_PARAM, "an earlier failure", now);
         unread.save(&store).unwrap();
-        assert!(held_back(&store, &published, now).unwrap().is_none());
-        let reused = zone_for_item_at_time(&chain, &store, &published, now).await.unwrap();
+        assert!(held_back(&store, &RootSource::ConfigParam, &published, now).unwrap().is_none());
+        let reused =
+            zone_for_item_at_time(&chain, &store, &RootSource::ConfigParam, &published, now)
+                .await
+                .unwrap();
         assert_eq!(reused, status);
         // a known fact is not evaluated again, pass after pass
-        refresh_published(&chain, &store).await.unwrap();
+        refresh_published(&chain, &store, &RootSource::ConfigParam).await.unwrap();
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 8]);
         // until the published checkpoint moves: a fact about 8 says nothing of 9
         store.publish_through_for_tests(9).unwrap();
-        refresh_published(&chain, &store).await.unwrap();
+        refresh_published(&chain, &store, &RootSource::ConfigParam).await.unwrap();
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 8, 9]);
         assert_eq!(stored_status(&store).unwrap().unwrap().mc_seqno, 9);
     }
@@ -1157,18 +1599,20 @@ mod tests {
         store.publish_through_for_tests(8).unwrap();
         let published = store.canonical_state().unwrap().unwrap();
         *scripted.param.lock().unwrap() = RootParam::Unreadable;
-        refresh_published(&chain, &store).await.unwrap();
+        refresh_published(&chain, &store, &RootSource::ConfigParam).await.unwrap();
         assert_unavailable(&stored_status(&store).unwrap().unwrap(), CODE_READ_FAILED);
         // no Item is made to wait by it, not even one at that checkpoint
         let now = common::time_format::now();
-        assert!(held_back(&store, &checkpoint(7), now).unwrap().is_none());
-        assert!(held_back(&store, &published, now).unwrap().is_none());
+        assert!(
+            held_back(&store, &RootSource::ConfigParam, &checkpoint(7), now).unwrap().is_none()
+        );
+        assert!(held_back(&store, &RootSource::ConfigParam, &published, now).unwrap().is_none());
         assert!(unread_checkpoints(&store).is_empty());
         // one evaluation per pass, until it is a fact
-        refresh_published(&chain, &store).await.unwrap();
+        refresh_published(&chain, &store, &RootSource::ConfigParam).await.unwrap();
         *scripted.param.lock().unwrap() = RootParam::Value(root_param(&address(-1, 0x11)));
-        refresh_published(&chain, &store).await.unwrap();
-        refresh_published(&chain, &store).await.unwrap();
+        refresh_published(&chain, &store, &RootSource::ConfigParam).await.unwrap();
+        refresh_published(&chain, &store, &RootSource::ConfigParam).await.unwrap();
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![8, 8, 8]);
         assert_eq!(stored_status(&store).unwrap().unwrap().state, STATE_RESOLVED);
     }
@@ -1178,7 +1622,11 @@ mod tests {
         let (store, scripted, chain) = scripted();
         let at = |seqno: u32| {
             let (store, chain) = (&store, &chain);
-            async move { zone_for_item(chain, store, &checkpoint(seqno)).await.unwrap() }
+            async move {
+                zone_for_item(chain, store, &RootSource::ConfigParam, &checkpoint(seqno))
+                    .await
+                    .unwrap()
+            }
         };
         *scripted.param.lock().unwrap() = RootParam::Absent;
         let first = at(7).await;
