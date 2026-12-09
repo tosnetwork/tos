@@ -242,13 +242,28 @@ impl DomainResolveCmd {
         let mut hops_left = MAX_RESOLVER_HOPS;
         let mut resolver_path: Vec<String> = Vec::new();
         let mut hop_blocks: Vec<Option<BlockIdExt>> = Vec::new();
+        let mut not_found_reason = None;
         let outcome = loop {
             resolver_path.push(resolver.to_string());
-            let (parser, block) = dnsresolve_with_block(&rpc_client, &resolver, &query, &category)
+            let hop_number = resolver_path.len();
+            let answer = dnsresolve_with_block(&rpc_client, &resolver, &query, &category)
                 .await
-                .with_context(|| {
-                    format!("dnsresolve on {resolver} (hop {})", resolver_path.len())
-                })?;
+                .with_context(|| format!("dnsresolve on {resolver} (hop {hop_number})"))?;
+            let (parser, block) = match answer {
+                HopAnswer::Stack(parser, block) => (parser, block),
+                HopAnswer::Unavailable(block) => {
+                    // The node does not say why the account is unavailable.
+                    let account = rpc_client
+                        .get_address_information(&resolver)
+                        .await
+                        .with_context(|| format!("state of {resolver} (hop {hop_number})"))?;
+                    let deployed = account.code.as_ref().is_some_and(|code| !code.is_empty());
+                    not_found_reason =
+                        Some(undeployed_resolver(&resolver, hop_number, account.state, deployed)?);
+                    hop_blocks.push(block);
+                    break HopOutcome::NotFound;
+                }
+            };
             hop_blocks.push(block);
             let hop = dns::decode_dnsresolve(&parser)?;
             match dns::validate_hop(&query, &hop, hops_left)? {
@@ -290,6 +305,7 @@ impl DomainResolveCmd {
             item_address,
             item,
             item_unavailable_reason,
+            not_found_reason,
             resolved_at_unix: unix_now()?,
         })?;
 
@@ -301,7 +317,12 @@ impl DomainResolveCmd {
         println!("canonical name: {}", report.canonical_name);
         println!("category:       {} ({})", report.category_hash_label(), report.category_hash);
         match report.result.as_str() {
-            "not_found" => println!("result:         {}", "not found".yellow()),
+            "not_found" => {
+                println!("result:         {}", "not found".yellow());
+                if let Some(reason) = &report.not_found_reason {
+                    println!("reason:         {reason}");
+                }
+            }
             "no_record" => println!("result:         {}", no_record_line(&report)),
             "record_rejected" => println!(
                 "result:         {} {}",
@@ -1308,6 +1329,8 @@ struct ResolveReport {
     record_type: Option<String>,
     record_value: Option<String>,
     reject_reason: Option<String>,
+    /// Why the name is "not_found", when a hop says more than "no such name".
+    not_found_reason: Option<String>,
     root_resolver_address: String,
     root_source: String,
     resolver_path: Vec<String>,
@@ -1369,7 +1392,28 @@ struct ResolveInputs<'a> {
     item_address: Option<String>,
     item: Option<ItemReport>,
     item_unavailable_reason: Option<String>,
+    not_found_reason: Option<String>,
     resolved_at_unix: i64,
+}
+
+/// A resolver that a name is delegated to and that was never deployed means
+/// the name is not registered: the zone delegates every well-formed label to
+/// the address its Domain Item would have. Returns the reason to report.
+/// Anything else that makes a resolver unavailable is a fault, not an answer:
+/// the root resolver itself, a frozen account, or an account with code.
+fn undeployed_resolver(
+    resolver: &MsgAddressInt,
+    hop_number: usize,
+    state: AccountState,
+    deployed: bool,
+) -> anyhow::Result<String> {
+    ensure!(hop_number > 1, "the root resolver {resolver} is not available (account is {state})");
+    ensure!(
+        state == AccountState::Uninitialized && !deployed,
+        "the resolver {resolver} (hop {hop_number}) is not available (account is {state}); \
+         failing closed"
+    );
+    Ok(format!("the name is delegated to {resolver}, where no contract is deployed"))
 }
 
 /// The result line for a name that was resolved to its last resolver and holds
@@ -1441,6 +1485,7 @@ fn build_resolve_report(inputs: ResolveInputs<'_>) -> anyhow::Result<ResolveRepo
         record_type,
         record_value,
         reject_reason,
+        not_found_reason: inputs.not_found_reason,
         root_resolver_address: inputs.root,
         root_source: inputs.root_source,
         hops_used: inputs.resolver_path.len(),
@@ -1515,12 +1560,23 @@ fn print_item_report(item: &ItemReport) {
 /// One dnsresolve get-method call surfacing the block it ran against.
 /// `ContractProvider::get_method` discards the response's `block_id`, so the
 /// resolve loop talks to the RPC layer directly with the same conversions.
+/// The exit code a node reports for a get-method on an account it could not
+/// run: absent, uninitialized or frozen.
+const ACCOUNT_UNAVAILABLE_EXIT_CODE: i32 = -256;
+
+/// What one resolver said, with the block it was asked at.
+enum HopAnswer {
+    Stack(TvmStackParser, Option<BlockIdExt>),
+    /// The account could not be run; its state says why.
+    Unavailable(Option<BlockIdExt>),
+}
+
 async fn dnsresolve_with_block(
     rpc_client: &ClientJsonRpc,
     resolver: &MsgAddressInt,
     query: &[u8],
     category: &[u8; 32],
-) -> anyhow::Result<(TvmStackParser, Option<BlockIdExt>)> {
+) -> anyhow::Result<HopAnswer> {
     let stack = dns::dnsresolve_stack(query, category)?;
     let result = rpc_client
         .run_get_method(&RunGetMethodParams {
@@ -1531,11 +1587,14 @@ async fn dnsresolve_with_block(
         })
         .await
         .map_err(|e| anyhow::anyhow!("dnsresolve error: {e}"))?;
-    ensure!(result.exit_code == 0, "dnsresolve error: exit_code={}", result.exit_code);
     let block = result.block_id;
+    if result.exit_code == ACCOUNT_UNAVAILABLE_EXIT_CODE {
+        return Ok(HopAnswer::Unavailable(block));
+    }
+    ensure!(result.exit_code == 0, "dnsresolve error: exit_code={}", result.exit_code);
     // the JSON-RPC server serializes the TVM stack top-first; decoders
     // expect bottom-first (same convention as ContractProviderImpl)
-    Ok((
+    Ok(HopAnswer::Stack(
         TvmStackParser::new(result.stack.into_iter().rev().map(Into::into).collect::<Vec<_>>()),
         block,
     ))
@@ -1794,6 +1853,7 @@ mod domain_cli_tests {
             item_address: None,
             item: None,
             item_unavailable_reason: None,
+            not_found_reason: None,
             resolved_at_unix: 1_700_000_000,
         })
         .expect("report")
@@ -1820,6 +1880,40 @@ mod domain_cli_tests {
         }
         assert!(no_record_line(&report_for(&outcome, "all")).contains("holds no records"));
         assert!(no_record_line(&report_for(&outcome, "wallet")).contains("in this category"));
+    }
+
+    #[test]
+    fn only_an_undeployed_delegated_resolver_means_the_name_is_not_registered() {
+        let item: MsgAddressInt =
+            "0:3333333333333333333333333333333333333333333333333333333333333333"
+                .parse()
+                .expect("address");
+        let reason = undeployed_resolver(&item, 3, AccountState::Uninitialized, false)
+            .expect("an undeployed Item is an answer");
+        assert!(reason.contains(&item.to_string()) && reason.contains("no contract"), "{reason}");
+
+        // The root resolver has to exist: without it nothing can be said.
+        let refused =
+            undeployed_resolver(&item, 1, AccountState::Uninitialized, false).expect_err("root");
+        assert!(refused.to_string().contains("root resolver"), "{refused}");
+        // A frozen account is a registered name that cannot be read.
+        let refused =
+            undeployed_resolver(&item, 3, AccountState::Frozen, false).expect_err("frozen");
+        assert!(refused.to_string().contains("frozen"), "{refused}");
+        // An account that holds code and still could not be run is a fault.
+        for state in [AccountState::Active, AccountState::Uninitialized] {
+            assert!(undeployed_resolver(&item, 3, state, true).is_err());
+        }
+        assert!(undeployed_resolver(&item, 3, AccountState::Active, false).is_err());
+
+        let mut report = report_for(&HopOutcome::NotFound, "all");
+        assert!(report.not_found_reason.is_none());
+        report.not_found_reason = Some(reason.clone());
+        let value = serde_json::to_value(&report).expect("serializable");
+        assert_eq!(
+            (value["result"].as_str(), value["not_found_reason"].as_str()),
+            (Some("not_found"), Some(reason.as_str()))
+        );
     }
 
     #[test]
@@ -1858,6 +1952,7 @@ mod domain_cli_tests {
             item_address: Some("0:aa".to_owned()),
             item: Some(item),
             item_unavailable_reason: None,
+            not_found_reason: None,
             resolved_at_unix: 1_700_000_000,
         })
         .expect("report");
