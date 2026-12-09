@@ -99,7 +99,7 @@ class CellStorer {
   td::Status store_cell_streaming(td::Slice hash, td::Slice serialized_cell_bytes);
   td::Status store_cell_streaming(const td::Ref<DataCell> &cell);
 
-  static bool same_streaming_cell(td::Slice existing, td::Slice incoming);
+  static td::Result<bool> same_streaming_cell(td::Slice existing, td::Slice incoming);
 
   static void merge_value_and_refcnt_diff(std::string &value, td::Slice right);
   static void merge_refcnt_diffs(std::string &left, td::Slice right);

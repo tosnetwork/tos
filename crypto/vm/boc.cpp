@@ -32,6 +32,7 @@
 #include "vm/boc-writers.h"
 #include "vm/boc.h"
 #include "vm/cells.h"
+#include "vm/cells/PrunnedCell.h"
 #include "vm/cellslice.h"
 
 namespace vm {
@@ -765,7 +766,7 @@ td::Result<td::Slice> BagOfCells::get_cell_slice(int idx, td::Slice data) {
 }
 
 td::Result<td::Ref<vm::DataCell>> BagOfCells::deserialize_cell(int idx, td::Slice cells_slice,
-                                                               td::Span<td::Ref<DataCell>> cells_span,
+                                                               td::Span<td::Ref<Cell>> cells_span,
                                                                std::vector<td::uint8>* cell_should_cache) {
   TRY_RESULT(cell_slice, get_cell_slice(idx, cells_slice));
   std::array<td::Ref<Cell>, 4> refs_buf;
@@ -800,7 +801,52 @@ td::Result<td::Ref<vm::DataCell>> BagOfCells::deserialize_cell(int idx, td::Slic
   return cell_info.create_data_cell(cell_slice, refs);
 }
 
+namespace {
+
+using CompactBocCell = PrunnedCell<td::Unit>;
+
+// Charges for each compact record, allocator overhead, and the index and
+// reference tables. Only one transient DataCell and the final root retain
+// payloads; the per-cell charge reserves space for every possible level.
+constexpr td::uint64 compact_boc_bytes_per_cell =
+    sizeof(CompactBocCell) + (Cell::max_level + 1) * (Cell::hash_bytes + Cell::depth_bytes) + sizeof(Ref<Cell>) +
+    sizeof(unsigned long long) + sizeof(td::uint8) + 32;
+
+td::Result<Ref<CompactBocCell>> compact_boc_cell(const DataCell& cell) {
+  const auto mask = cell.get_level_mask();
+  std::array<char, (Cell::max_level + 1) * Cell::hash_bytes> hashes{};
+  std::array<td::uint8, (Cell::max_level + 1) * Cell::depth_bytes> depths{};
+  unsigned index = 0;
+  for (unsigned level = 0; level <= mask.get_level(); ++level) {
+    if (mask.is_significant(level)) {
+      td::MutableSlice(hashes.data() + index * Cell::hash_bytes, Cell::hash_bytes)
+          .copy_from(cell.get_hash(level).as_slice());
+      DataCell::store_depth(depths.data() + index * Cell::depth_bytes, cell.get_depth(level));
+      ++index;
+    }
+  }
+  return CompactBocCell::create(
+      {mask, td::Slice(hashes.data(), index * Cell::hash_bytes), td::Slice(depths.data(), index * Cell::depth_bytes)},
+      td::Unit{});
+}
+
+}  // namespace
+
+td::Result<Ref<DataCell>> BagOfCells::deserialize_compact_root(td::Slice data, td::uint64 max_metadata_bytes) try {
+  BagOfCells boc;
+  TRY_RESULT(size, boc.deserialize_impl(data, 1, max_metadata_bytes));
+  DCHECK(static_cast<td::uint64>(size) == data.size());
+  return Ref<DataCell>(boc.get_root_cell());
+} catch (const std::bad_alloc&) {
+  return td::Status::Error("cannot allocate compact BoC comparison metadata");
+}
+
 td::Result<long long> BagOfCells::deserialize(const td::Slice& data, int max_roots) {
+  return deserialize_impl(data, max_roots, std::nullopt);
+}
+
+td::Result<long long> BagOfCells::deserialize_impl(td::Slice data, int max_roots,
+                                                   std::optional<td::uint64> compact_metadata_budget) {
   clear();
   long long size_est = info.parse_serialized_header(data);
   if (size_est == 0) {
@@ -817,6 +863,18 @@ td::Result<long long> BagOfCells::deserialize(const td::Slice& data, int max_roo
   }
   if (info.root_count > max_roots) {
     return td::Status::Error("Bag-of-cells has more root cells than expected");
+  }
+  if (compact_metadata_budget) {
+    if (static_cast<td::uint64>(size_est) != data.size()) {
+      return td::Status::Error("Bag-of-cells has trailing bytes");
+    }
+    if (static_cast<td::uint64>(info.cell_count) > *compact_metadata_budget / compact_boc_bytes_per_cell) {
+      return td::Status::Error("BoC comparison metadata budget exceeded");
+    }
+    // Match the persistent-state importer's existing serialized-byte ceiling.
+    if (info.total_size > kDefaultStreamingBocMaxTotalCellBytes) {
+      return td::Status::Error("BoC comparison serialized byte budget exceeded");
+    }
   }
   if (info.has_crc32c) {
     unsigned crc_computed = td::crc32c(td::Slice{data.ubegin(), data.uend() - 4});
@@ -911,9 +969,8 @@ td::Result<long long> BagOfCells::deserialize(const td::Slice& data, int max_roo
     }
   }
   auto cells_slice = data.substr(info.data_offset, info.data_size);
-  std::vector<Ref<DataCell>> cell_list;
+  std::vector<Ref<Cell>> cell_list;
   cell_list.reserve(cell_count);
-  std::array<td::Ref<Cell>, 4> refs_buf;
   for (int i = 0; i < cell_count; i++) {
     // reconstruct cell with index cell_count - 1 - i
     int idx = cell_count - 1 - i;
@@ -922,7 +979,13 @@ td::Result<long long> BagOfCells::deserialize(const td::Slice& data, int max_roo
       return td::Status::Error(PSLICE() << "invalid bag-of-cells failed to deserialize cell #" << idx << " "
                                         << r_cell.error());
     }
-    cell_list.push_back(r_cell.move_as_ok());
+    auto cell = r_cell.move_as_ok();
+    if (compact_metadata_budget && i != roots.front().idx) {
+      TRY_RESULT(metadata, compact_boc_cell(*cell));
+      cell_list.push_back(std::move(metadata));
+    } else {
+      cell_list.push_back(std::move(cell));
+    }
     DCHECK(cell_list.back().not_null());
   }
   if (info.has_cache_bits) {

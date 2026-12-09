@@ -380,9 +380,44 @@ void test_streaming_cell_content_check() {
   auto raw = vm::CellStorer::serialize_value(1, cell, false);
   auto wrapped = vm::CellStorer::serialize_value(3, cell, true);
   auto other = vm::CellBuilder().store_long(99, 8).finalize();
-  EXPECT_FALSE(vm::CellStorer::same_streaming_cell(wrapped, vm::CellStorer::serialize_value(1, other, false)));
-  EXPECT_FALSE(vm::CellStorer::same_streaming_cell(vm::CellStorer::serialize_value(3, other, false), raw));
-  EXPECT_FALSE(vm::CellStorer::same_streaming_cell(wrapped + "trailing", raw));
+  EXPECT_FALSE(
+      expect_result_ok(vm::CellStorer::same_streaming_cell(wrapped, vm::CellStorer::serialize_value(1, other, false)),
+                       "compare different mixed-format cells"));
+  EXPECT_FALSE(
+      expect_result_ok(vm::CellStorer::same_streaming_cell(vm::CellStorer::serialize_value(3, other, false), raw),
+                       "compare different raw cells"));
+  EXPECT_TRUE(vm::CellStorer::same_streaming_cell(wrapped + "trailing", raw).is_error());
+}
+
+void test_large_streaming_duplicate_decodes_only_root_payload() {
+  std::vector<td::Ref<vm::Cell>> level;
+  const std::string payload(120, 'a');
+  for (int i = 0; i < 65536; ++i) {
+    level.push_back(vm::CellBuilder().store_long(i, 16).store_bytes(payload).finalize());
+  }
+  while (level.size() > 1) {
+    std::vector<td::Ref<vm::Cell>> parents;
+    for (size_t i = 0; i < level.size(); i += 4) {
+      vm::CellBuilder parent;
+      for (size_t child = i; child < i + 4; ++child) {
+        parent.store_ref(level[child]);
+      }
+      parents.push_back(parent.finalize());
+    }
+    level = std::move(parents);
+  }
+  td::Ref<vm::DataCell> root{level.front()};
+  auto bytes = expect_result_ok(vm::std_boc_serialize(root, vm::BagOfCells::WithIndex | vm::BagOfCells::WithCRC32C),
+                                "serialize wide BoC");
+  EXPECT_TRUE(bytes.size() > (4 << 20));
+  auto compact =
+      expect_result_ok(vm::BagOfCells::deserialize_compact_root(bytes.as_slice(), 32 << 20), "verify wide BoC");
+  EXPECT_TRUE(compact->get_hash() == root->get_hash());
+  EXPECT_FALSE(compact->get_ref(0)->is_loaded());
+  EXPECT_TRUE(vm::BagOfCells::deserialize_compact_root(bytes.as_slice(), 64 << 10).is_error());
+  EXPECT_TRUE(expect_result_ok(vm::CellStorer::same_streaming_cell(vm::CellStorer::serialize_value(3, root, true),
+                                                                   vm::CellStorer::serialize_value(1, root, false)),
+                               "compare large legacy BoC to raw cell"));
 }
 
 void test_import_preserves_shared_cell(bool as_boc) {
@@ -654,6 +689,7 @@ void test_in_memory_start_logs_in_memory_options() {
 int main() {
   std::printf("test-celldb-actor-restart: CellDb rollback manifest actor/restart regressions\n");
   test_streaming_cell_content_check();
+  test_large_streaming_duplicate_decodes_only_root_payload();
   test_import_preserves_shared_cell(false);
   test_import_preserves_shared_cell(true);
   test_ordinary_store_during_v2_rollback();

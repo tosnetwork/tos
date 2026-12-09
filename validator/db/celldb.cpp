@@ -2950,7 +2950,12 @@ void CellDbIn::commit_streaming_import_spool_batch() {
       if (get_status == td::KeyValue::GetStatus::Ok) {
         // Charge the existing bytes too: a stored BoC may need decoding to compare its root.
         batch_bytes += existing.size();
-        if (!vm::CellStorer::same_streaming_cell(existing, value_slice)) {
+        auto same = vm::CellStorer::same_streaming_cell(existing, value_slice);
+        if (same.is_error()) {
+          abort_batch();
+          return same.move_as_error_prefix("CellDb streaming import cannot compare existing cell: ");
+        }
+        if (!same.ok()) {
           abort_batch();
           return td::Status::Error(PSLICE() << "cell hash collision during actor streaming import: "
                                             << td::base64_encode(hash_slice)
