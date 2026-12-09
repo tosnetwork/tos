@@ -1217,6 +1217,86 @@ mod tests {
         }
     }
 
+    /// A verdict that `address` is not in the zone, judged at `seqno` by
+    /// `collection` (`None`: no zone), recorded as the drain records it.
+    fn record_verdict(store: &IndexerStore, address: &str, seqno: u32, collection: Option<&str>) {
+        store.queue_address_refresh_for_test(address, seqno, 0).unwrap();
+        let refresh = crate::indexer::store::AddressRefresh {
+            address: address.to_owned(),
+            touch_count: 1,
+            last_block_seqno: seqno,
+            last_gen_utime: 1,
+            checkpoint: MasterchainCheckpoint {
+                seqno,
+                root_hash: format!("{seqno:064x}"),
+                file_hash: format!("{:064x}", u64::from(seqno) + 1_000),
+            },
+            attempts: 0,
+        };
+        store.consume_not_in_zone(&refresh, collection, 0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_older_verdict_is_settled_first_however_its_address_sorts() {
+        let (root, collection) = (address(-1, 0x11), address(0, 0x5a));
+        let (_, store) = published(ZoneChain::delegating(&root, &collection), 30).await;
+        store.record_published_block_for_tests(30, 1).unwrap();
+        let checkpoint = store.canonical_state().unwrap().unwrap();
+        let current = collection.to_string();
+        // Items of another Collection, judged by the current one, sort before
+        // the waiting Item and are touched again on every pass.
+        let low: Vec<String> = (1..=3u8).map(|n| address(0, n).to_string()).collect();
+        let waiting = address(0, 0xf0).to_string();
+        record_verdict(&store, &waiting, 20, None);
+        for item in &low {
+            record_verdict(&store, item, 20, Some(&current));
+        }
+        // Judged again while it waits, it keeps its place ahead of them: the
+        // first batch, which has room for only as many as there are busy
+        // Items, settles it.
+        record_verdict(&store, &waiting, 21, None);
+        store.recheck_rejected(&checkpoint, &current, low.len()).unwrap();
+        assert_eq!(store.queued_heights_for_test(&waiting).unwrap(), vec![(30, 0)]);
+        // A verdict recorded after it was settled waits behind those already
+        // recorded, however its address sorts.
+        store.complete_address_refresh_through(&waiting, 30).unwrap();
+        record_verdict(&store, &waiting, 25, None);
+        for pass in 0..2u32 {
+            store.recheck_rejected(&checkpoint, &current, low.len()).unwrap();
+            for item in &low {
+                record_verdict(&store, item, 26 + pass, Some(&current));
+            }
+        }
+        assert_eq!(store.queued_heights_for_test(&waiting).unwrap(), vec![(30, 0)]);
+        // the final verdicts of the busy Items were never queued
+        for item in &low {
+            assert!(store.queued_heights_for_test(item).unwrap().iter().all(|row| row.0 != 30));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_forgets_the_verdicts_of_the_replaced_history() {
+        let (root, collection) = (address(-1, 0x11), address(0, 0x5a));
+        let chain: Arc<dyn ChainProvider> = Arc::new(ZoneChain::delegating(&root, &collection));
+        let store = IndexerStore::open_in_memory().unwrap();
+        let retired = address(0, 0x33).to_string();
+        record_verdict(&store, &retired, 100, None);
+        store.set_dns_zone_catch_up_json(r#"{"collection":"x","after":null,"done":true}"#).unwrap();
+        assert_eq!(store.dns_rechecks_for_test().unwrap().len(), 1);
+
+        store.reset_canonical_index().unwrap();
+        assert!(store.dns_rechecks_for_test().unwrap().is_empty());
+        assert_eq!(store.dns_zone_catch_up_json().unwrap(), None);
+
+        // The replacement history resolves the zone and never touched it.
+        store.publish_through_for_tests(10).unwrap();
+        store.record_published_block_for_tests(10, 1).unwrap();
+        refresh_published(&chain, &store, &RootSource::ConfigParam).await.unwrap();
+        catch_up_with_zone(&store, CATCH_UP_BATCH).unwrap();
+        recheck_rejected_items(&store, RECHECK_BATCH).unwrap();
+        assert!(store.queued_heights_for_test(&retired).unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn nothing_is_queued_before_the_published_zone_resolves() {
         let waiting = vec![address(0, 0x01).to_string()];

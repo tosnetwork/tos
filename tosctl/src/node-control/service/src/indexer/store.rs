@@ -752,7 +752,8 @@ impl IndexerStore {
             CREATE INDEX IF NOT EXISTS idx_indexed_contracts_kind_address
                 ON indexed_contracts(kind, address);
             CREATE TABLE IF NOT EXISTS indexer_dns_recheck (
-                address TEXT PRIMARY KEY,
+                seq INTEGER PRIMARY KEY,
+                address TEXT NOT NULL UNIQUE,
                 judged_mc_seqno INTEGER NOT NULL,
                 judged_collection TEXT,
                 last_block_seqno INTEGER NOT NULL
@@ -1217,6 +1218,10 @@ impl IndexerStore {
         tx.execute("DELETE FROM indexed_contracts", [])?;
         tx.execute("DELETE FROM service_request_lifecycle", [])?;
         tx.execute("DELETE FROM dns_domain_history", [])?;
+        // Verdicts about Items of the replaced history, and how far the
+        // indexer had caught up with it, describe none of the new one.
+        tx.execute("DELETE FROM indexer_dns_recheck", [])?;
+        tx.execute("DELETE FROM indexer_meta WHERE key = 'dns_zone_catch_up'", [])?;
         for table in CANONICAL_PROGRESS_TABLES {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }

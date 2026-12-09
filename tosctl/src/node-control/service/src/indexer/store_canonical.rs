@@ -934,7 +934,8 @@ impl IndexerStore {
     /// zone, in one transaction with what makes the Item findable again: it
     /// is kept as unclassified when it has no kind, and the verdict is
     /// recorded with the Collection that judged it (`None`: no zone). One
-    /// verdict per address is kept, the latest.
+    /// verdict per address is kept, the latest; an address already waiting
+    /// keeps its place in the order verdicts are settled.
     pub fn consume_not_in_zone(
         &self,
         refresh: &AddressRefresh,
@@ -974,7 +975,7 @@ impl IndexerStore {
         Ok(())
     }
 
-    /// Settles up to `limit` recorded verdicts against the zone resolved to
+    /// Settles up to `limit` recorded verdicts, oldest first, against the zone resolved to
     /// `collection` at `checkpoint`, the published masterchain block: one by
     /// `collection` is final and dropped; any other is queued at
     /// `checkpoint` and dropped, in the same transaction. Returns
@@ -995,7 +996,7 @@ impl IndexerStore {
         let verdicts = {
             let mut statement = tx.prepare(
                 "SELECT address, judged_collection, last_block_seqno FROM indexer_dns_recheck
-                 ORDER BY address LIMIT ?1",
+                 ORDER BY seq LIMIT ?1",
             )?;
             let rows = statement.query_map(params![limit], |row| {
                 Ok((
@@ -1042,7 +1043,7 @@ impl IndexerStore {
     ) -> anyhow::Result<Vec<(String, u32, Option<String>)>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT address, judged_mc_seqno, judged_collection FROM indexer_dns_recheck ORDER BY address",
+            "SELECT address, judged_mc_seqno, judged_collection FROM indexer_dns_recheck ORDER BY seq",
         )?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
