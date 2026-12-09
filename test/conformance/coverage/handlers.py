@@ -107,6 +107,14 @@ def measure(build: Path, source: Path, out: Path) -> None:
         functions = run([cov_tool, "report", *objects, f"-instr-profile={merged}", "-show-functions", *ops],
                         cwd=source).stdout  # fmt: skip
         summary = run([cov_tool, "report", *objects, f"-instr-profile={merged}"], cwd=source).stdout
+        # The reference and replay binaries may not retain the compact-only
+        # mappings after section collection. Include the test binary for BoC
+        # without widening the report scope for the other files.
+        boc_path = "crypto/vm/boc.cpp"
+        boc_summary = run(
+            [cov_tool, "report", *objects, "-object", str(celldb),
+             f"-instr-profile={merged}", boc_path], cwd=source
+        ).stdout  # fmt: skip
     handlers: dict[str, bool] = {}
     current = ""
     for line in functions.splitlines():
@@ -124,6 +132,10 @@ def measure(build: Path, source: Path, out: Path) -> None:
     if not handlers:
         raise SystemExit("no instruction handler found in the coverage report")
     files = file_lines(summary)
+    boc_coverage = file_lines(boc_summary, source.resolve()).get(boc_path)
+    if boc_coverage is None:
+        raise SystemExit("no BoC line coverage found in the compact decoder report")
+    files[boc_path] = boc_coverage
     components = {f: percent(t, m) for f, (t, m) in sorted(files.items()) if t}
     totals = {
         c: percent(sum(t for f, (t, _) in files.items() if f.startswith(c)),
@@ -146,7 +158,7 @@ def percent(total: int, missed: int) -> float:
     return round(100.0 * (total - missed) / total, 2) if total else 0.0
 
 
-def file_lines(summary: str) -> dict[str, tuple[int, int]]:
+def file_lines(summary: str, source: Path | None = None) -> dict[str, tuple[int, int]]:
     """(lines, missed lines) per file under COMPONENTS from `llvm-cov report` file rows.
 
     A row is: file, regions, missed regions, cover, functions, missed functions, cover, lines, missed
@@ -155,12 +167,19 @@ def file_lines(summary: str) -> dict[str, tuple[int, int]]:
     files: dict[str, tuple[int, int]] = {}
     for line in summary.splitlines():
         parts = line.split()
-        if len(parts) < 10 or not any(parts[0].startswith(c) for c in COMPONENTS):
+        if len(parts) < 10:
+            continue
+        name = parts[0]
+        if source is not None:
+            file = Path(name)
+            if file.is_relative_to(source):
+                name = file.relative_to(source).as_posix()
+        if not any(name.startswith(c) for c in COMPONENTS):
             continue
         if not (parts[3].endswith("%") and parts[6].endswith("%") and parts[9].endswith("%")):
             continue
         try:
-            files[parts[0]] = (int(parts[7]), int(parts[8]))
+            files[name] = (int(parts[7]), int(parts[8]))
         except ValueError:
             continue
     return files

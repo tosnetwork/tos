@@ -1178,9 +1178,9 @@ void test_large_frontier_uses_durable_fallback() {
   const auto make_cell = [&](unsigned i) {
     return vm::CellBuilder().store_long(i, 32).store_bytes(payload).finalize();
   };
-  // This valid child-first import has a deliberately broad frontier:
-  // the declared root is the first cell and the others are unreferenced.
-  // They must be released on adoption even when the memory cap is reached.
+  // The root points to one leaf, and the other leaves are standalone.
+  // The root arrives after enough leaves to trigger the frontier limit.
+  // Without the fallback it would take the referenced leaf's pin.
   std::string boc;
   auto store_be = [&](unsigned value, unsigned size) {
     for (unsigned i = size; i > 0; --i) {
@@ -1194,24 +1194,30 @@ void test_large_frontier_uses_durable_fallback() {
   store_be(1, 3);  // roots
   store_be(0, 3);  // absent cells
   constexpr unsigned cell_bytes = 2 + 4 + 48;
-  store_be(cell_count * cell_bytes, 3);
+  store_be(cell_count * cell_bytes + 3, 3);
   store_be(0, 3);  // root index
   for (unsigned cell = 0; cell < cell_count; ++cell) {
-    store_be(0, 1);  // no refs
+    store_be(cell == 0 ? 1 : 0, 1);
     store_be(2 * (cell_bytes - 2), 1);
     store_be(cell, 4);
     boc += payload;
+    if (cell == 0) {
+      store_be(cell_count - 1, 3);  // the root references the last leaf
+    }
   }
   const auto filename = tempfile_dir + "/wide.boc";
   auto fd = expect_result_ok(td::FileFd::open(filename, td::FileFd::Create | td::FileFd::Write), "open wide BoC");
   expect_status_ok(fd.write_all(boc), "write wide BoC");
   fd.close();
-  const auto root_hash = make_cell(0)->get_hash();
+  auto child = make_cell(cell_count - 1);
+  const auto root_hash =
+      vm::CellBuilder().store_long(0, 32).store_bytes(payload).store_ref(child).finalize()->get_hash();
   {
     CellDbActorSession session(db_path, make_options(true));
     session.pause_automatic_gc();
     auto result = expect_result_ok(session.import_file(filename, boc.size(), root_hash), "stage wide BoC");
     EXPECT_TRUE(session.pin_count() == cell_count);
+    EXPECT_TRUE(session.refcount(child->get_hash()) == 2);
     auto block = make_test_block_id(1, root_hash);
     auto root = result.hash_only_root;
     expect_result_ok(root->load_cell(), "materialize the wide BoC root before canonical store");
@@ -1219,7 +1225,8 @@ void test_large_frontier_uses_durable_fallback() {
     expect_result_ok(session.store_cell(block, root), "wait for the wide pin journal to be cleaned");
     EXPECT_TRUE(session.pin_count() == 0);
     EXPECT_TRUE(session.refcount(root_hash) == 1);
-    EXPECT_TRUE(session.refcount(make_cell(cell_count - 1)->get_hash()) == 0);
+    EXPECT_TRUE(session.refcount(child->get_hash()) == 1);
+    EXPECT_TRUE(session.refcount(make_cell(1)->get_hash()) == 0);
   }
   td::rmrf(dir).ignore();
 }
