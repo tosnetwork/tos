@@ -686,6 +686,9 @@ impl IndexerStore {
     fn prepare_schema(conn: &Connection) -> anyhow::Result<()> {
         Self::init_schema(conn)?;
         Self::ensure_schema_version(conn)?;
+        // A row an earlier build kept for an ordering of Domain Item zone
+        // reads that no longer exists. Nothing reads it.
+        conn.execute("DELETE FROM indexer_meta WHERE key = 'dns_zone_item_turns'", [])?;
         conn.execute_batch(EXPLORER_OBSERVATION_INDEX_SCHEMA)?;
         Ok(())
     }
@@ -924,8 +927,8 @@ impl IndexerStore {
         Ok(())
     }
 
-    /// The last `.tos` zone evaluation made for a Domain Item, which may be at
-    /// an older checkpoint than the published one. Kept apart from the
+    /// The last fact a `.tos` zone evaluation for a Domain Item established,
+    /// which may be about an older checkpoint than the published one. Kept apart from the
     /// reported status so that neither overwrites the other.
     pub fn dns_zone_item_status_json(&self) -> anyhow::Result<Option<String>> {
         let conn = self.lock()?;
@@ -944,12 +947,30 @@ impl IndexerStore {
         Ok(())
     }
 
-    /// The order in which Domain Items get to read the `.tos` zone after a
-    /// failed read, as the DNS zone resolver serialized it.
-    pub fn dns_zone_item_turns_json(&self) -> anyhow::Result<Option<String>> {
+    /// Writes one `indexer_meta` row directly, as another build would have.
+    #[cfg(test)]
+    pub(crate) fn set_meta_for_test(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        upsert_meta(&conn, key, value)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn meta_for_test(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row("SELECT value FROM indexer_meta WHERE key = ?1", params![key], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// The checkpoints at which a `.tos` zone read for a Domain Item failed,
+    /// as the DNS zone resolver serialized them.
+    pub fn dns_zone_unread_checkpoints_json(&self) -> anyhow::Result<Option<String>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT value FROM indexer_meta WHERE key = 'dns_zone_item_turns'",
+            "SELECT value FROM indexer_meta WHERE key = 'dns_zone_unread_checkpoints'",
             [],
             |row| row.get(0),
         )
@@ -957,9 +978,9 @@ impl IndexerStore {
         .map_err(Into::into)
     }
 
-    pub fn set_dns_zone_item_turns_json(&self, turns_json: &str) -> anyhow::Result<()> {
+    pub fn set_dns_zone_unread_checkpoints_json(&self, json: &str) -> anyhow::Result<()> {
         let conn = self.lock()?;
-        upsert_meta(&conn, "dns_zone_item_turns", turns_json)?;
+        upsert_meta(&conn, "dns_zone_unread_checkpoints", json)?;
         Ok(())
     }
 

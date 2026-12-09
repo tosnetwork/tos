@@ -1042,10 +1042,6 @@ pub(super) async fn scan_exact_block(
 /// once it has made `work` observations. A pool touched every block thus
 /// works its backlog down whenever the pass has room, and no address can
 /// take the whole pass.
-///
-/// Before that, the pass visits the one Domain Item whose turn it is to read
-/// the `.tos` zone after a failed read (see `dns_zone`), so that turn does
-/// not depend on where the queue's order puts the Item.
 async fn drain_address_refresh(
     chain_provider: &Arc<dyn ChainProvider>,
     pool_snapshots: &dyn PoolSnapshotSource,
@@ -1055,35 +1051,7 @@ async fn drain_address_refresh(
     budget: &RefreshBudget,
 ) -> anyhow::Result<()> {
     let mut work_left = budget.work;
-    // The Domain Item whose turn it is to read the `.tos` zone is visited
-    // before anything else, wherever the queue's own order would put it.
-    let turn = super::dns_zone::begin_item_turn(store, |address| {
-        Ok(store.next_address_refresh(address)?.is_some())
-    })?;
-    let mut stopped_in_turn = None;
-    if let Some(address) = &turn
-        && let Some(refresh) = store.next_address_refresh(address)?
-        && let Some(remaining) = work_left.checked_sub(1)
-    {
-        work_left = remaining;
-        let outcome = refresh_one_height(
-            chain_provider,
-            pool_snapshots,
-            store,
-            known,
-            probe_budget,
-            refresh,
-            budget.replay_each_height,
-        )
-        .await?;
-        if outcome == HeightOutcome::Stop {
-            stopped_in_turn = Some(address);
-        }
-    }
-    super::dns_zone::end_item_turn(store)?;
     let mut rotation = store.address_refresh_queue(budget.addresses)?;
-    // An address stopped in its turn has had its visit for this pass.
-    rotation.retain(|refresh| Some(&refresh.address) != stopped_in_turn);
     let mut round = 0usize;
     'pass: while !rotation.is_empty() && round < budget.per_address {
         round = round.saturating_add(1);
@@ -1174,8 +1142,8 @@ fn settle_failed_domain_observation(
     if !each_height && let Some(below) = newest.checked_sub(1) {
         store.complete_address_refresh_through(&visited.address, below)?;
     }
-    let unread = error.downcast_ref::<super::dns_zone::ZoneReadFailed>();
-    let keep = unread.is_some() || !(indexed_before || error.is::<super::dns_zone::NotInZone>());
+    let keep = error.is::<super::dns_zone::ZoneReadFailed>()
+        || !(indexed_before || error.is::<super::dns_zone::NotInZone>());
     tracing::warn!(
         target: "indexer",
         address = %visited.address,
@@ -1189,11 +1157,6 @@ fn settle_failed_domain_observation(
             "failed to index domain"
         }
     );
-    // Its place in line for the next zone read belongs to the address, so it
-    // holds whichever of its queued heights is kept or replaced.
-    if let Some(unread) = unread {
-        super::dns_zone::item_did_not_read(store, &visited.address, unread)?;
-    }
     if newest != visited.checkpoint.seqno {
         return Ok(HeightOutcome::Stop);
     }
@@ -1691,9 +1654,7 @@ async fn decode_dns_domain(
     anyhow::ensure!(checkpoint.seqno == mc_seqno, "DNS checkpoint seqno mismatch");
     // While a failed zone read is being waited out the zone would not be read
     // for this Item either, so nothing is read for it at all.
-    if let Some(waiting) =
-        super::dns_zone::held_back(store, address, checkpoint, time_format::now())?
-    {
+    if let Some(waiting) = super::dns_zone::held_back(store, checkpoint, time_format::now())? {
         return Err(waiting.into());
     }
     let nft = chain_provider
@@ -1709,7 +1670,7 @@ async fn decode_dns_domain(
     // A zone that could not be read is not a verdict on this Item: that comes
     // back as an error the caller keeps the observation for. An unavailable
     // zone is a verdict, and fails the Item below.
-    let zone = super::dns_zone::zone_for_item(chain_provider, store, address, checkpoint).await?;
+    let zone = super::dns_zone::zone_for_item(chain_provider, store, checkpoint).await?;
     if collection.to_string() != zone.canonical_collection()? {
         return Err(super::dns_zone::NotInZone(
             "DNS Item belongs to a non-canonical Collection".to_owned(),
@@ -4923,10 +4884,16 @@ mod dns_item_tests {
 
     /// An Item already classified as a domain, queued for a refresh at `height`.
     fn queue_domain(store: &IndexerStore, item: &str, height: u32) {
+        record_kind(store, item, "dns_domain");
+        store.queue_address_refresh_for_test(item, height, 0).unwrap();
+    }
+
+    /// Records `address` as a contract of `kind` with nothing decoded yet.
+    fn record_kind(store: &IndexerStore, address: &str, kind: &str) {
         store
             .upsert(&IndexedRecord {
-                address: item.to_owned(),
-                kind: "dns_domain".to_owned(),
+                address: address.to_owned(),
+                kind: kind.to_owned(),
                 creator: None,
                 counterparty: None,
                 status: None,
@@ -4936,7 +4903,6 @@ mod dns_item_tests {
                 dto_json: "{}".to_owned(),
             })
             .unwrap();
-        store.queue_address_refresh_for_test(item, height, 0).unwrap();
     }
 
     /// Code standing in for the Item code, which no test here can assemble:
@@ -5072,12 +5038,12 @@ mod dns_item_tests {
     }
 
     #[tokio::test]
-    async fn an_unreadable_root_is_asked_once_however_many_domains_wait() {
+    async fn an_unreadable_checkpoint_is_asked_once_however_many_domains_wait_on_it() {
         let collection = address(0, 0x5a);
         let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
         *chain.answer.lock().unwrap() = dns_zone::testing::RootAnswer::Unreadable;
         let store = IndexerStore::open_in_memory().unwrap();
-        // five domains, each touched at its own height, plus a later touch of one
+        // five domains touched at three checkpoints
         let item = script_item(&chain, &collection);
         let mut items = vec![item.clone()];
         for byte in 1..5u8 {
@@ -5086,28 +5052,32 @@ mod dns_item_tests {
             chain.items.lock().unwrap().insert(other.clone(), methods);
             items.push(other);
         }
-        for (height, address) in (7u32..).zip(&items) {
-            queue_domain(&store, address, height);
+        let heights = [7u32, 7, 8, 9, 9];
+        for (height, address) in heights.iter().zip(&items) {
+            queue_domain(&store, address, *height);
         }
         for _pass in 0..3 {
             drain(&chain, &store).await;
         }
-        // one evaluation in all: every later visit, in the same pass and in
-        // the passes after it, read neither the zone nor the Item
-        assert_eq!(chain.param_reads.lock().unwrap().len(), 1);
-        assert_eq!(*chain.item_reads.lock().unwrap(), 1);
+        // one evaluation per checkpoint in all: a second domain at the same
+        // checkpoint, and every visit in the passes after, read neither the
+        // zone nor the Item
+        assert_eq!(*chain.param_reads.lock().unwrap(), vec![7, 8, 9]);
+        assert_eq!(*chain.item_reads.lock().unwrap(), 3);
         // and none of the touches was lost
-        for (height, address) in (7u32..).zip(&items) {
+        for (height, address) in heights.iter().zip(&items) {
             let queued = store.queued_heights_for_test(address).unwrap();
             assert_eq!(queued.len(), 1);
-            assert_eq!(queued[0].0, height);
+            assert_eq!(queued[0].0, *height);
         }
 
-        // a later touch replaces the kept height instead of piling up
+        // a later touch replaces the kept height instead of piling up, and is
+        // read at its own checkpoint without waiting for the others
         store.queue_address_refresh_for_test(&item, 20, 0).unwrap();
         drain(&chain, &store).await;
         let queued = store.queued_heights_for_test(&item).unwrap();
         assert_eq!(queued.iter().map(|row| row.0).collect::<Vec<_>>(), vec![20]);
+        assert_eq!(*chain.param_reads.lock().unwrap(), vec![7, 8, 9, 20]);
     }
 
     #[tokio::test]
@@ -5207,10 +5177,10 @@ mod dns_item_tests {
             let queued = store.queued_heights_for_test(&stuck).unwrap();
             assert_eq!(queued, vec![(7, pass as u32)], "pass {pass}");
         }
-        // The published zone cost one read in all. The failure at 7 costs one
-        // read per pass and no more. The domain at the readable checkpoint 8
-        // stood in line behind it and read in the third pass.
-        assert_eq!(reads_per_pass, vec![vec![7, 9], vec![7], vec![8, 7], vec![7], vec![7]]);
+        // The published zone cost one read in all, and the failure at 7 costs
+        // one read per pass and no more. The domain at the readable checkpoint
+        // 8 was read in the first pass: the failure at 7 is not its concern.
+        assert_eq!(reads_per_pass, vec![vec![7, 8, 9], vec![7], vec![7], vec![7], vec![7]]);
         let record = store.get(&healthy).unwrap().unwrap();
         let dto: serde_json::Value = serde_json::from_str(&record.dto_json).unwrap();
         assert_eq!(dto["name"], "carol.tos");
@@ -5271,16 +5241,18 @@ mod dns_item_tests {
 
             drain(&chain, &store).await;
             assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(20, 0)], "{unknown:?}");
-            // the newest height now waits on the failed read, and keeps waiting
+            // the newest height is another checkpoint: it is read, and fails too
             drain(&chain, &store).await;
             assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(20, 1)], "{unknown:?}");
-            // a later touch replaces it
+            // A later touch replaces it. With no stored kind the Item is
+            // visited at 20, which is still being waited out: no read, and
+            // the touch at 21 is left for the next pass.
             store.queue_address_refresh_for_test(&item, 21, 0).unwrap();
             drain(&chain, &store).await;
             let queued = store.queued_heights_for_test(&item).unwrap();
             assert_eq!(queued.iter().map(|row| row.0).collect::<Vec<_>>(), vec![21], "{unknown:?}");
             stored_kind(&store, &item, unknown);
-            assert_eq!(chain.param_reads.lock().unwrap().len(), 1, "one failed read in all");
+            assert_eq!(*chain.param_reads.lock().unwrap(), vec![7, 20], "one per checkpoint");
 
             // the root reads again: the Item is indexed at its newest height
             *chain.answer.lock().unwrap() = dns_zone::testing::delegation(&collection);
@@ -5334,175 +5306,6 @@ mod dns_item_tests {
         assert_eq!(store.queued_heights_for_test(&unknown).unwrap(), vec![(7, 1), (8, 0), (9, 0)]);
     }
 
-    /// Passes over the queue, each more than the retry interval after the one
-    /// before and each followed by `between`, until `done`. Returns the number
-    /// of passes made, at most `limit`.
-    async fn passes_until(
-        chain: &Arc<ZoneChain>,
-        store: &IndexerStore,
-        limit: usize,
-        between: impl Fn(usize),
-        done: impl Fn() -> bool,
-    ) -> usize {
-        for pass in 1..=limit {
-            if dns_zone::testing::item_status(store).is_some() {
-                dns_zone::testing::end_read_wait(store);
-            }
-            drain(chain, store).await;
-            if done() {
-                return pass;
-            }
-            between(pass);
-        }
-        panic!(
-            "not done after {limit} passes; zone reads at {:?}",
-            chain.param_reads.lock().unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_new_item_touched_every_pass_cannot_keep_a_readable_domain_from_its_read() {
-        for unknown in UNKNOWN {
-            let collection = address(0, 0x5a);
-            let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
-            let store = IndexerStore::open_in_memory().unwrap();
-            // the zone reads at 8 and fails from 9 on
-            *chain.unreadable_from.lock().unwrap() = 9;
-            // a domain with an update at 8 that already failed once
-            let readable = script_item_named(&chain, &collection, "carol");
-            queue_domain(&store, &readable, 8);
-            store
-                .defer_address_refresh(&store.next_address_refresh(&readable).unwrap().unwrap())
-                .unwrap();
-            // an Item never indexed, touched at 9 and 10 and then once per pass
-            let busy = queue_unknown_item(&chain, &store, &collection, unknown, 9..=10);
-
-            let passes = passes_until(
-                &chain,
-                &store,
-                3,
-                |pass| store.queue_address_refresh_for_test(&busy, 10 + pass as u32, 0).unwrap(),
-                || store.queued_heights_for_test(&readable).unwrap().is_empty(),
-            )
-            .await;
-            // the busy Item read first, twice; then it was the other's turn
-            assert_eq!(passes, 3, "{unknown:?}");
-            assert_eq!(chain.param_reads.lock().unwrap()[..3], [9, 10, 8], "{unknown:?}");
-            let record = store.get(&readable).unwrap().unwrap();
-            let dto: serde_json::Value = serde_json::from_str(&record.dto_json).unwrap();
-            assert_eq!(dto["name"], "carol.tos");
-            // the busy Item keeps its newest touch and nothing else
-            let queued = store.queued_heights_for_test(&busy).unwrap();
-            assert_eq!(queued.iter().map(|row| row.0).collect::<Vec<_>>(), vec![12]);
-        }
-    }
-
-    #[tokio::test]
-    async fn an_indexed_item_touched_every_pass_cannot_keep_a_readable_domain_from_its_read() {
-        let collection = address(0, 0x5a);
-        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
-        let store = IndexerStore::open_in_memory().unwrap();
-        // both domains are indexed while the zone reads
-        let busy = script_item(&chain, &collection);
-        let readable = script_item_named(&chain, &collection, "carol");
-        queue_domain(&store, &busy, 7);
-        queue_domain(&store, &readable, 7);
-        drain(&chain, &store).await;
-        assert!(store.queued_heights_for_test(&readable).unwrap().is_empty());
-        let reads_before = chain.param_reads.lock().unwrap().len();
-
-        // The zone reads at 8 and fails from 9 on. The busy domain's update
-        // at 9 has failed twice and the readable one's at 8 three times, so
-        // the queue's own order puts the busy domain first in every pass.
-        *chain.unreadable_from.lock().unwrap() = 9;
-        store.queue_address_refresh_for_test(&busy, 9, 2).unwrap();
-        store.queue_address_refresh_for_test(&readable, 8, 3).unwrap();
-        chain.items.lock().unwrap().get_mut(&readable).unwrap().get_mut("get_nft_data").unwrap()
-            [3] = address_slice(&address(0, 0x88));
-
-        let passes = passes_until(
-            &chain,
-            &store,
-            3,
-            |pass| store.queue_address_refresh_for_test(&busy, 9 + pass as u32, 0).unwrap(),
-            || store.queued_heights_for_test(&readable).unwrap().is_empty(),
-        )
-        .await;
-        assert_eq!(passes, 3);
-        assert_eq!(chain.param_reads.lock().unwrap()[reads_before..][..3], [9, 10, 8]);
-        let record = store.get(&readable).unwrap().unwrap();
-        let dto: serde_json::Value = serde_json::from_str(&record.dto_json).unwrap();
-        assert_eq!(dto["owner"], address(0, 0x88).to_string());
-        // the busy domain's wait survived every replacement of its queued height
-        let queued = store.queued_heights_for_test(&busy).unwrap();
-        assert_eq!(queued.iter().map(|row| row.0).collect::<Vec<_>>(), vec![11]);
-    }
-
-    #[tokio::test]
-    async fn a_readable_domain_reads_after_as_many_turns_as_addresses_stood_before_it() {
-        const STUCK: usize = 5;
-        let collection = address(0, 0x5a);
-        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
-        let store = IndexerStore::open_in_memory().unwrap();
-        *chain.unreadable_from.lock().unwrap() = 9;
-        // five domains at checkpoints that cannot be read, and one, last in
-        // the queue's order by far, at a checkpoint that can
-        let stuck: Vec<String> = (0..STUCK)
-            .map(|n| {
-                let item = script_item_named(&chain, &collection, &format!("stuck{n}"));
-                queue_domain(&store, &item, 9 + n as u32);
-                item
-            })
-            .collect();
-        let readable = script_item_named(&chain, &collection, "carol");
-        store
-            .upsert(&IndexedRecord {
-                address: readable.clone(),
-                kind: "dns_domain".to_owned(),
-                creator: None,
-                counterparty: None,
-                status: None,
-                deadline: None,
-                last_seqno: 1,
-                updated_at: time_format::now(),
-                dto_json: "{}".to_owned(),
-            })
-            .unwrap();
-        store.queue_address_refresh_for_test(&readable, 8, 50).unwrap();
-
-        // the first pass puts everyone in line, in the order they were visited
-        drain(&chain, &store).await;
-        let mut line = stuck.clone();
-        line.push(readable.clone());
-        assert_eq!(dns_zone::testing::waiting_line(&store), line);
-
-        // every stuck domain is touched again in every pass; each pass gives
-        // one turn, so the readable domain reads in the pass after theirs
-        let passes = passes_until(
-            &chain,
-            &store,
-            STUCK + 1,
-            |pass| {
-                for item in &stuck {
-                    store.queue_address_refresh_for_test(item, 100 + pass as u32, 0).unwrap();
-                }
-            },
-            || store.queued_heights_for_test(&readable).unwrap().is_empty(),
-        )
-        .await;
-        assert_eq!(passes, STUCK + 1);
-        // One zone read per pass up to the readable domain's. Its success
-        // ended the failure, so the next stuck domain read in the same pass.
-        let reads = chain.param_reads.lock().unwrap().clone();
-        assert_eq!(reads.len(), STUCK + 3, "{reads:?}");
-        assert_eq!(reads.iter().position(|seqno| *seqno == 8), Some(STUCK + 1), "{reads:?}");
-        // and no stuck domain lost its newest touch
-        for item in &stuck {
-            let queued = store.queued_heights_for_test(item).unwrap();
-            assert_eq!(queued.len(), 1, "{queued:?}");
-        }
-    }
-
     #[tokio::test]
     async fn a_replay_of_every_height_settles_a_domain_one_height_at_a_time() {
         let collection = address(0, 0x5a);
@@ -5528,7 +5331,7 @@ mod dns_item_tests {
                 vec![(7, 1), (8, 0), (9, 0)],
                 "{unknown:?}"
             );
-            assert_eq!(dns_zone::testing::waiting_line(&store), vec![item.clone()]);
+            assert_eq!(dns_zone::testing::unread_checkpoints(&store), [7]);
 
             // no zone at any of them: each height is a verdict of its own, and
             // the replay goes through all three in the one pass
@@ -5542,91 +5345,231 @@ mod dns_item_tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_turn_is_served_even_when_the_queue_window_leaves_the_address_out() {
-        let collection = address(0, 0x5a);
-        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
-        let store = IndexerStore::open_in_memory().unwrap();
-        *chain.unreadable_from.lock().unwrap() = 9;
-        let stuck = script_item(&chain, &collection);
-        queue_domain(&store, &stuck, 9);
-        // its update at 8 failed before, so the queue visits it after fresh rows
-        let readable = script_item_named(&chain, &collection, "carol");
-        queue_domain(&store, &readable, 8);
-        let row = store.next_address_refresh(&readable).unwrap().unwrap();
-        store.defer_address_refresh(&row).unwrap();
-        // the stuck domain fails, then fails again in its turn
-        drain(&chain, &store).await;
-        dns_zone::testing::end_read_wait(&store);
-        drain(&chain, &store).await;
-        assert_eq!(dns_zone::testing::waiting_line(&store), [readable.clone(), stuck.clone()]);
-
-        // From here on the window holds two addresses and fresh work fills it:
-        // the queue never selects the readable domain's failed row again.
-        let narrow = RefreshBudget { addresses: 2, ..RefreshBudget::production() };
-        for byte in [0x31u8, 0x32] {
-            let fresh = address(0, byte).to_string();
-            store
-                .upsert(&IndexedRecord {
-                    address: fresh.clone(),
-                    kind: "task_escrow".to_owned(),
-                    creator: None,
-                    counterparty: None,
-                    status: None,
-                    deadline: None,
-                    last_seqno: 1,
-                    updated_at: time_format::now(),
-                    dto_json: "{}".to_owned(),
-                })
-                .unwrap();
-            for height in 1..=4 {
-                store.queue_address_refresh_for_test(&fresh, height, 0).unwrap();
-            }
+    /// An indexed domain with an update queued at `height` that already
+    /// failed `attempts` times.
+    fn queue_retry(store: &IndexerStore, item: &str, height: u32, attempts: u32) {
+        queue_domain(store, item, height);
+        let conn_row = store.next_address_refresh(item).unwrap().unwrap();
+        for _ in 0..attempts {
+            store.defer_address_refresh(&conn_row).unwrap();
         }
-        let selected = store.address_refresh_queue(narrow.addresses).unwrap();
-        assert!(selected.iter().all(|row| row.address != readable), "left out by the window");
-        dns_zone::testing::end_read_wait(&store);
-        drain_within(&chain, &store, &narrow).await;
-        assert!(store.queued_heights_for_test(&readable).unwrap().is_empty());
-        assert_eq!(chain.param_reads.lock().unwrap().last(), Some(&8));
+    }
+
+    fn name_of(store: &IndexerStore, item: &str) -> serde_json::Value {
+        let record = store.get(item).unwrap().expect("a record");
+        serde_json::from_str::<serde_json::Value>(&record.dto_json).unwrap()["name"].clone()
     }
 
     #[tokio::test]
-    async fn an_item_that_does_not_get_to_the_zone_in_its_turn_gives_the_turn_up() {
+    async fn a_readable_domain_is_read_in_the_first_pass_behind_256_failing_ones() {
+        const FAILING: usize = 256;
         let collection = address(0, 0x5a);
         let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
         let store = IndexerStore::open_in_memory().unwrap();
-        *chain.unreadable_from.lock().unwrap() = 9;
-        // in the queue's order: a domain at a checkpoint that cannot be read,
-        // an Item never indexed, and a domain whose update at 8 failed before
-        let stuck = script_item(&chain, &collection);
-        queue_domain(&store, &stuck, 9);
-        let unread =
-            queue_unknown_item(&chain, &store, &address(0, 0x6b), Unknown::FirstSeen, 10..=10);
+        // the zone cannot be read at 7 and reads at 8
+        *chain.unreadable_through.lock().unwrap() = 7;
+        let failing: Vec<String> = (0..FAILING)
+            .map(|n| {
+                let item = script_item_named(&chain, &collection, &format!("stuck{n:03}"));
+                queue_domain(&store, &item, 7);
+                item
+            })
+            .collect();
         let readable = script_item_named(&chain, &collection, "carol");
         queue_domain(&store, &readable, 8);
-        let row = store.next_address_refresh(&readable).unwrap().unwrap();
-        store.defer_address_refresh(&row).unwrap();
-        drain(&chain, &store).await;
-        assert_eq!(
-            dns_zone::testing::waiting_line(&store),
-            [stuck.clone(), unread.clone(), readable.clone()]
-        );
 
-        // From now on the Item's own getters cannot be read. It stays queued,
-        // as an Item never indexed does, but its turn does not reach the zone:
-        // it leaves the line, and the turn after it is the readable domain's.
-        chain.items.lock().unwrap().remove(&unread);
-        let passes = passes_until(
-            &chain,
-            &store,
-            3,
-            |_| {},
-            || store.queued_heights_for_test(&readable).unwrap().is_empty(),
-        )
-        .await;
-        assert_eq!(passes, 3);
-        assert_eq!(chain.param_reads.lock().unwrap()[..3], [9, 9, 8]);
-        assert_eq!(store.queued_heights_for_test(&unread).unwrap().len(), 1);
+        // every address can be visited in the pass
+        let budget = RefreshBudget { addresses: 300, ..RefreshBudget::production() };
+        drain_within(&chain, &store, &budget).await;
+        assert_eq!(name_of(&store, &readable), "carol.tos");
+        assert!(store.queued_heights_for_test(&readable).unwrap().is_empty());
+        // one failed evaluation for all 256, and the readable domain's own
+        assert_eq!(*chain.param_reads.lock().unwrap(), vec![7, 8]);
+        for item in &failing {
+            assert_eq!(store.queued_heights_for_test(item).unwrap(), vec![(7, 1)]);
+        }
+        // and so it stays in the passes after: nothing but the retry at 7
+        for _ in 0..3 {
+            dns_zone::testing::end_read_wait(&store);
+            drain_within(&chain, &store, &budget).await;
+        }
+        assert_eq!(*chain.param_reads.lock().unwrap(), vec![7, 8, 7, 7, 7]);
+    }
+
+    #[tokio::test]
+    async fn a_new_failing_item_every_pass_does_not_delay_a_readable_retry() {
+        for unknown in UNKNOWN {
+            let collection = address(0, 0x5a);
+            let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+            let store = IndexerStore::open_in_memory().unwrap();
+            // the zone reads up to 8 and fails from 9 on
+            *chain.unreadable_from.lock().unwrap() = 9;
+            let readable = script_item_named(&chain, &collection, "carol");
+            for pass in 1..=4u32 {
+                // A first-seen Item appears at a checkpoint that cannot be
+                // read; as a fresh row it is visited before any retry. The
+                // readable domain has an update that failed three times.
+                let label = format!("fresh{pass}");
+                let fresh = script_item_named(&chain, &collection, &label);
+                script_item_code(&chain, &fresh);
+                if matches!(unknown, Unknown::Unclassified) {
+                    record_kind(&store, &fresh, "unclassified");
+                }
+                store.queue_address_refresh_for_test(&fresh, 8 + pass, 0).unwrap();
+                queue_retry(&store, &readable, 3 + pass, 3);
+
+                dns_zone::testing::end_read_wait(&store);
+                let before = chain.param_reads.lock().unwrap().len();
+                drain(&chain, &store).await;
+                // the readable update is observed in this very pass
+                assert!(store.queued_heights_for_test(&readable).unwrap().is_empty(), "{pass}");
+                let history = store.dns_domain_history(0, "", 10).unwrap();
+                assert!(
+                    history.iter().any(|row| row.observed_mc_seqno == 3 + pass),
+                    "{unknown:?} pass {pass}"
+                );
+                // every failing checkpoint is asked once, and the readable one
+                let mut reads = chain.param_reads.lock().unwrap()[before..].to_vec();
+                reads.sort_unstable();
+                let mut expected = vec![3 + pass];
+                expected.extend(9..=8 + pass);
+                assert_eq!(reads, expected, "{unknown:?} pass {pass}");
+                // the failing Items stay queued, and none became a domain
+                assert_eq!(store.queued_heights_for_test(&fresh).unwrap().len(), 1);
+                stored_kind(&store, &fresh, unknown);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_item_at_unreadable_checkpoints_does_not_delay_a_readable_retry() {
+        let collection = address(0, 0x5a);
+        // an Item never indexed, touched at 9 and 10 and again every pass,
+        // against a readable update at 8 that failed once
+        for unknown in UNKNOWN {
+            let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+            let store = IndexerStore::open_in_memory().unwrap();
+            *chain.unreadable_from.lock().unwrap() = 9;
+            let readable = script_item_named(&chain, &collection, "carol");
+            queue_retry(&store, &readable, 8, 1);
+            let busy = queue_unknown_item(&chain, &store, &collection, unknown, 9..=10);
+            drain(&chain, &store).await;
+            assert!(store.queued_heights_for_test(&readable).unwrap().is_empty(), "{unknown:?}");
+            assert_eq!(*chain.param_reads.lock().unwrap(), vec![9, 8], "{unknown:?}");
+            assert_eq!(name_of(&store, &readable), "carol.tos");
+            // the busy Item keeps its newest touch through every replacement
+            for pass in 1..=3u32 {
+                store.queue_address_refresh_for_test(&busy, 10 + pass, 0).unwrap();
+                dns_zone::testing::end_read_wait(&store);
+                drain(&chain, &store).await;
+            }
+            let queued = store.queued_heights_for_test(&busy).unwrap();
+            assert_eq!(queued.iter().map(|row| row.0).collect::<Vec<_>>(), vec![13]);
+        }
+
+        // an indexed domain whose queued update at 9 failed twice, touched
+        // again every pass, against a readable update at 8 that failed three
+        // times: the queue's own order puts the busy domain first every pass
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let store = IndexerStore::open_in_memory().unwrap();
+        *chain.unreadable_from.lock().unwrap() = 9;
+        let busy = script_item(&chain, &collection);
+        let readable = script_item_named(&chain, &collection, "carol");
+        queue_retry(&store, &busy, 9, 2);
+        queue_retry(&store, &readable, 8, 3);
+        drain(&chain, &store).await;
+        assert!(store.queued_heights_for_test(&readable).unwrap().is_empty());
+        assert_eq!(*chain.param_reads.lock().unwrap(), vec![9, 8]);
+        assert_eq!(name_of(&store, &readable), "carol.tos");
+        assert_eq!(store.queued_heights_for_test(&busy).unwrap(), vec![(9, 3)]);
+    }
+
+    #[tokio::test]
+    async fn failed_evaluations_are_bounded_by_checkpoints_and_by_the_work_budget() {
+        const STUCK: u32 = 20;
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let store = IndexerStore::open_in_memory().unwrap();
+        *chain.unreadable_from.lock().unwrap() = 10;
+        // twenty checkpoints that cannot be read, two domains at each, and
+        // one readable domain last in the queue's order by far
+        for n in 0..STUCK {
+            for twin in ["a", "b"] {
+                let item = script_item_named(&chain, &collection, &format!("stuck{n:02}{twin}"));
+                queue_domain(&store, &item, 10 + n);
+            }
+        }
+        let readable = script_item_named(&chain, &collection, "carol");
+        queue_retry(&store, &readable, 8, 50);
+        let reads = || chain.param_reads.lock().unwrap().clone();
+        let wide = RefreshBudget { addresses: 100, ..RefreshBudget::production() };
+
+        // a pass with room for everything: one evaluation per checkpoint
+        drain_within(&chain, &store, &wide).await;
+        let mut expected: Vec<u32> = (10..10 + STUCK).collect();
+        expected.push(8);
+        assert_eq!(reads(), expected);
+        assert!(store.queued_heights_for_test(&readable).unwrap().is_empty());
+        // within the interval: none at all, pass after pass
+        drain_within(&chain, &store, &wide).await;
+        drain_within(&chain, &store, &wide).await;
+        assert_eq!(reads().len(), STUCK as usize + 1);
+        // after it: one per checkpoint again
+        dns_zone::testing::end_read_wait(&store);
+        drain_within(&chain, &store, &wide).await;
+        assert_eq!(reads().len(), 2 * STUCK as usize + 1);
+
+        // A pass allowed five observations cannot evaluate more than five
+        // times. These five are at three checkpoints (both domains at 10 and
+        // at 11, one at 12), so it evaluates three times.
+        dns_zone::testing::end_read_wait(&store);
+        let narrow = RefreshBudget { addresses: 100, work: 5, ..RefreshBudget::production() };
+        drain_within(&chain, &store, &narrow).await;
+        assert_eq!(reads()[2 * STUCK as usize + 1..], [10, 11, 12]);
+
+        // With one domain per checkpoint the work budget is the bound itself.
+        let store = IndexerStore::open_in_memory().unwrap();
+        for n in 0..STUCK {
+            let item = script_item_named(&chain, &collection, &format!("stuck{n:02}a"));
+            queue_domain(&store, &item, 10 + n);
+        }
+        let before = reads().len();
+        drain_within(&chain, &store, &narrow).await;
+        assert_eq!(reads()[before..], [10, 11, 12, 13, 14]);
+    }
+
+    #[tokio::test]
+    async fn a_remembered_failure_survives_a_restart_and_an_old_turns_row_does_not() {
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        *chain.unreadable_through.lock().unwrap() = 7;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indexer.db");
+        let stuck = script_item(&chain, &collection);
+        let readable = script_item_named(&chain, &collection, "carol");
+        {
+            let store = IndexerStore::open(&path).unwrap();
+            queue_domain(&store, &stuck, 7);
+            drain(&chain, &store).await;
+            assert_eq!(*chain.param_reads.lock().unwrap(), vec![7]);
+            // what a build with the ordering of Item reads left behind: a line
+            // of addresses the readable domain is not in, and a turn under way
+            let turns = serde_json::json!({"turn": stuck, "waiting": [stuck, "0:00"]}).to_string();
+            store.set_meta_for_test("dns_zone_item_turns", &turns).unwrap();
+            queue_domain(&store, &readable, 8);
+        }
+
+        let store = IndexerStore::open(&path).unwrap();
+        assert_eq!(store.meta_for_test("dns_zone_item_turns").unwrap(), None);
+        // the failure at 7 is still being waited out, the queue is as it was,
+        // and the readable domain is read at once
+        drain(&chain, &store).await;
+        assert_eq!(*chain.param_reads.lock().unwrap(), vec![7, 8]);
+        assert_eq!(store.queued_heights_for_test(&stuck).unwrap(), vec![(7, 2)]);
+        assert_eq!(name_of(&store, &readable), "carol.tos");
+        // and once the interval is over the checkpoint is asked again
+        dns_zone::testing::end_read_wait(&store);
+        drain(&chain, &store).await;
+        assert_eq!(*chain.param_reads.lock().unwrap(), vec![7, 8, 7]);
     }
 }
