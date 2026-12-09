@@ -93,7 +93,7 @@ std::string unique_tmp_root(td::Slice suffix) {
   return std::string("/tmp/tos-test-celldb-actor-restart-") + std::to_string(pid) + "-" + suffix.str();
 }
 
-td::Ref<tos::validator::ValidatorManagerOptions> make_options() {
+td::Ref<tos::validator::ValidatorManagerOptions> make_options(bool v2 = false) {
   auto opts = tos::validator::ValidatorManagerOptions::create(tos::BlockIdExt{}, tos::BlockIdExt{},
                                                               /*allow_blockchain_init=*/false,
                                                               /*sync_blocks_before=*/0.0,
@@ -106,7 +106,11 @@ td::Ref<tos::validator::ValidatorManagerOptions> make_options() {
   writable.set_disable_rocksdb_stats(true);
   writable.set_celldb_compress_depth(0);
   writable.set_celldb_in_memory(false);
-  writable.set_celldb_v2(false);
+  writable.set_celldb_v2(v2);
+  if (v2) {
+    writable.set_celldb_cache_size(16U << 20);
+    writable.set_celldb_cache_min_size(16U << 20);
+  }
   writable.set_celldb_disable_bloom_filter(true);
   writable.set_permanent_celldb(false);
   writable.set_catchain_broadcast_speed_multiplier(1.0);
@@ -136,10 +140,8 @@ bool path_exists(const std::string& path) {
   return td::stat(path).is_ok();
 }
 
-std::string write_rollback_manifest(const std::string& persistent_state_dir,
-                                    const vm::Cell::Hash& hash,
-                                    td::Slice serialized_value,
-                                    td::Slice name) {
+std::string write_rollback_manifest(const std::string& persistent_state_dir, const vm::Cell::Hash& hash,
+                                    td::Slice serialized_value, td::Slice name, td::uint32 records = 1) {
   expect_status_ok(td::mkpath(persistent_state_dir + "/", 0700), "mk persistent-state dir");
   auto path = persistent_state_dir + "/" + name.str() + ".celldb-rollback.test.partial";
   auto fd = expect_result_ok(td::FileFd::open(path,
@@ -153,8 +155,10 @@ std::string write_rollback_manifest(const std::string& persistent_state_dir,
   std::memcpy(header.data(), hash.as_slice().data(), vm::Cell::hash_bytes);
   auto len = static_cast<td::uint32>(serialized_value.size());
   std::memcpy(header.data() + vm::Cell::hash_bytes, &len, sizeof(len));
-  expect_status_ok(fd.write_all(td::Slice(header.data(), header.size())), "write rollback manifest header");
-  expect_status_ok(fd.write_all(serialized_value), "write rollback manifest cell value");
+  for (td::uint32 i = 0; i < records; ++i) {
+    expect_status_ok(fd.write_all(td::Slice(header.data(), header.size())), "write rollback manifest header");
+    expect_status_ok(fd.write_all(serialized_value), "write rollback manifest cell value");
+  }
   expect_status_ok(fd.sync(), "sync rollback manifest");
   fd.close();
   return path;
@@ -225,6 +229,46 @@ class CellDbActorSession {
           td::actor::send_closure(cell_db_id_, &tos::validator::CellDb::store_cell, block_id, std::move(cell),
                                   vm::StoreCellHint{}, std::move(promise));
         });
+  }
+
+  void check_interleaved_rollback(const std::string& db_path, const std::string& manifest_dir,
+                                  td::Ref<vm::DataCell> external) {
+    using tos::validator::CellDbIn;
+    td::actor::ActorOwn<CellDbIn> inner;
+    scheduler_.run_in_context([&] {
+      inner = td::actor::create_actor<CellDbIn>("rollback-under-test", td::actor::ActorId<tos::validator::RootDb>{},
+                                                cell_db_id_, db_path, opts_);
+    });
+    auto reader = [&] {
+      return expect_result_ok(ask<std::shared_ptr<vm::CellDbReader>>([&](auto promise) {
+                                td::actor::send_closure(inner, &CellDbIn::get_cell_db_reader, std::move(promise));
+                              }),
+                              "get rollback reader");
+    };
+    auto old = reader();
+    auto hash = external->get_hash();
+    EXPECT_TRUE(old->load_cell(hash.as_slice()).is_ok());
+    auto value = serialize_imported_cell_value(external);
+    constexpr auto records = tos::validator::kMaxImportActorBatchCells + 1;
+    auto manifest = write_rollback_manifest(manifest_dir, hash, value, "multi", records);
+    auto bytes = records * (vm::Cell::hash_bytes + sizeof(td::uint32) + value.size());
+    auto ordinary = vm::CellBuilder().store_long(91, 8).finalize();
+    expect_result_ok(ask<td::Ref<vm::DataCell>>([&](auto promise) {
+                       // Queue the ordinary store behind batch one and ahead of its continuation.
+                       td::actor::send_closure_later(inner, &CellDbIn::rollback_streaming_import_manifest, manifest,
+                                                     records, bytes, "reader isolation test", false);
+                       td::actor::send_closure_later(
+                           inner, &CellDbIn::store_cell, make_test_block_id(1, ordinary->get_hash()),
+                           td::Ref<vm::Cell>{ordinary}, vm::StoreCellHint{}, std::move(promise));
+                     }),
+                     "store during rollback");
+    run_until([&] { return !path_exists(manifest); }, "completed rollback");
+    auto current = reader();
+    EXPECT_TRUE(old->load_cell(hash.as_slice()).is_ok());
+    EXPECT_TRUE(old->load_cell(ordinary->get_hash().as_slice()).is_error());
+    EXPECT_TRUE(current->load_cell(hash.as_slice()).is_error());
+    EXPECT_TRUE(current->load_cell(ordinary->get_hash().as_slice()).is_ok());
+    scheduler_.run_in_context([&] { inner.reset(); });
   }
 
   void stop() {
@@ -307,14 +351,30 @@ void prepare_temp_roots(const std::string& root, std::string& db_path, std::stri
   tos::validator::fullnode::set_persistent_state_tempfile_dir(tempfile_root);
 }
 
-void test_restart_replays_unadopted_manifest() {
-  std::printf("=== test_restart_replays_unadopted_manifest ===\n");
+void test_ordinary_store_during_v2_rollback() {
+  std::string db_path, manifest_dir;
+  auto root = unique_tmp_root("interleaved");
+  prepare_temp_roots(root, db_path, manifest_dir);
+  auto opts = make_options(true);
+  auto external = make_test_cell();
+  store_cell_through_actor_writer(db_path, opts, external);
+  auto parent_path = root + "/parent/";
+  expect_status_ok(td::mkpath(parent_path, 0700), "create parent DB path");
+  {
+    CellDbActorSession session(parent_path, opts);
+    session.check_interleaved_rollback(db_path, manifest_dir, external);
+  }
+  td::rmrf(root).ignore();
+}
+
+void test_restart_replays_unadopted_manifest(bool v2) {
+  std::printf("=== test_restart_replays_unadopted_manifest V%d ===\n", v2 ? 2 : 1);
   std::string db_path;
   std::string persistent_state_dir;
-  auto root = unique_tmp_root("unadopted");
+  auto root = unique_tmp_root(v2 ? "unadopted-v2" : "unadopted-v1");
   prepare_temp_roots(root, db_path, persistent_state_dir);
 
-  auto opts = make_options();
+  auto opts = make_options(v2);
   auto cell = make_test_cell();
   auto value = serialize_imported_cell_value(cell);
   store_cell_through_actor_writer(db_path, opts, cell);
@@ -531,7 +591,9 @@ void test_in_memory_start_logs_in_memory_options() {
 
 int main() {
   std::printf("test-celldb-actor-restart: CellDb rollback manifest actor/restart regressions\n");
-  test_restart_replays_unadopted_manifest();
+  test_ordinary_store_during_v2_rollback();
+  test_restart_replays_unadopted_manifest(false);
+  test_restart_replays_unadopted_manifest(true);
   test_restart_tolerates_trailing_partial_manifest_record();
   test_restart_skips_adopted_manifest();
   test_restart_unlinks_orphaned_adopted_marker();

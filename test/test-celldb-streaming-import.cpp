@@ -1395,11 +1395,56 @@ void test_streaming_import_cancels_before_sink_begin() {
   std::printf("  cancellation_checks=%d  PASSED\n", cancel_checks);
 }
 
+void test_reader_survives_external_refresh(bool rollback) {
+  td::MemoryKeyValue kv;
+  auto db = vm::DynamicBagOfCellsDb::create_v2({.extra_threads = 0});
+  auto snapshot = [&] { return std::make_unique<vm::CellLoader>(kv.snapshot()); };
+  auto external = vm::CellBuilder().store_long(17, 8).finalize();
+  auto external_hash = external->get_hash();
+  auto key = external_hash.as_slice();
+  auto value = vm::CellStorer::serialize_value(1, external, false);
+  if (rollback) {
+    kv.set(key, value).ensure();
+  }
+  db->set_loader(snapshot()).ensure();
+  auto old = db->get_cell_db_reader();
+  auto child = vm::CellBuilder().store_long(42, 8).finalize();
+  auto root = vm::CellBuilder().store_ref(child).finalize();
+  db->inc(root);
+  vm::CellStorer storer(kv);
+  db->commit(storer).ensure();
+  db->set_loader(snapshot()).ensure();
+  EXPECT_TRUE(old == db->get_cell_db_reader());
+  EXPECT_TRUE(old->load_cell(root->get_hash().as_slice()).is_ok());
+  EXPECT_TRUE(old->load_cell(key).is_ok() == rollback);
+
+  if (rollback) {
+    kv.erase(key).ensure();
+  } else {
+    kv.set(key, value).ensure();
+  }
+  db->set_loader(snapshot(), vm::DynamicBagOfCellsDb::ReaderRefresh::RequireFresh).ensure();
+  auto current = db->get_cell_db_reader();
+  EXPECT_TRUE(old != current);
+  EXPECT_TRUE(old->load_cell(key).is_ok() == rollback);
+  EXPECT_TRUE(current->load_cell(key).is_ok() != rollback);
+  auto previous_root = old->load_cell(root->get_hash().as_slice());
+  EXPECT_TRUE(previous_root.is_ok());
+  auto lazy_child = previous_root.move_as_ok()->get_ref(0)->load_cell();
+  EXPECT_TRUE(lazy_child.is_ok());
+  EXPECT_TRUE(lazy_child.ok().data_cell->get_hash() == child->get_hash());
+  EXPECT_TRUE(current->load_cell(root->get_hash().as_slice()).is_ok());
+  std::weak_ptr<vm::CellDbReader> released = old;
+  old.reset();
+  EXPECT_TRUE(released.expired());
+}
+
 }  // namespace
 
 int main() {
-  std::printf(
-      "test-celldb-streaming-import: Phase B Step 8 invariant regressions (11 tests)\n");
+  std::printf("test-celldb-streaming-import: Phase B Step 8 invariant regressions (13 tests)\n");
+  test_reader_survives_external_refresh(false);
+  test_reader_survives_external_refresh(true);
   test_replacement_hash_equality();
   test_no_full_dag_residency();
   test_crash_abort_no_partial_state();

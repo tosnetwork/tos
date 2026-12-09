@@ -23,6 +23,7 @@
 #include "auto/tl/tos_api.hpp"
 #include "block/block-auto.h"
 #include "block/block-parse.h"
+#include "common/delay.h"
 #include "keyring/keyring.h"
 #include "quic/quic-sender.h"
 #include "td/actor/actor.h"
@@ -210,6 +211,8 @@ struct Peer {
   bool interrupt{false};
   std::atomic<td::uint64> bytes_sent{0};
   std::atomic<td::uint64> slices{0};
+  bool timeout_one_slice{false};
+  std::atomic<bool> delayed{false};
 };
 class Serve final : public adnl::Adnl::Callback {
  public:
@@ -241,6 +244,14 @@ class Serve final : public adnl::Adnl::Callback {
           auto fd = must(td::FileFd::open(peer_->fixture.path, td::FileFd::Read), "peer source open");
           require(must(fd.pread(answer.as_slice(), static_cast<td::int64>(offset)), "peer source read") == count,
                   "peer full slice read");
+        }
+        if (peer_->timeout_one_slice && offset == (32U << 20) && !peer_->delayed.exchange(true)) {
+          // Deliver the original answer after its transport timeout. A retry must
+          // request this offset again without duplicating previously accepted bytes.
+          delay_action([promise = std::move(promise),
+                        answer = std::move(answer)]() mutable { promise.set_value(std::move(answer)); },
+                       td::Timestamp::in(21.5));
+          break;
         }
         peer_->bytes_sent.fetch_add(count);
         peer_->slices.fetch_add(1);
@@ -277,6 +288,7 @@ struct Evidence {
   std::atomic<int> stored{0};
   std::atomic<bool> cleaned{false};
   std::array<vm::StreamingBocImportStats, 2> reads;
+  std::shared_ptr<vm::CellDbReader> pre_import_reader;
   std::string tempfile_dir;
   std::string last_file;
   std::string archive_file;
@@ -345,6 +357,7 @@ class Manager final : public ValidatorManagerImpl {
             require(reader->load_cell(evidence->wrong_root.as_slice()).is_error(),
                     "rejected root visible before recovery");
             require(reader->load_cell(evidence->good_root.as_slice()).is_error(), "valid root stored before recovery");
+            evidence->pre_import_reader = std::move(reader);
             td::actor::send_closure(self, &Manager::download_selected_source, id, mc, type, priority, attempt,
                                     std::move(promise));
           }));
@@ -394,6 +407,13 @@ class Manager final : public ValidatorManagerImpl {
             require(result.error().to_string().find(evidence->expected_rejection) != std::string::npos,
                     "specific import rejection: " + result.error().to_string());
             evidence->rejected.fetch_add(1);
+          } else {
+            // A caller can still hold the pre-commit snapshot during publication.
+            require(evidence->pre_import_reader->load_cell(evidence->good_root.as_slice()).is_error(),
+                    "pre-import reader lost its original snapshot");
+            evidence->pre_import_reader.reset();
+            auto root = must(result.ok().hash_only_root->load_cell(), "materialize just-committed state root");
+            must(root.data_cell->get_ref(0)->load_cell(), "materialize just-committed child");
           }
           promise.set_result(std::move(result));
         });
@@ -467,16 +487,16 @@ class RootServices final : public RootDb {
   }
 };
 
-td::Ref<ValidatorManagerOptions> cell_options() {
+td::Ref<ValidatorManagerOptions> cell_options(bool v2 = false) {
   auto options = ValidatorManagerOptions::create({}, {}, false, 0, 0, 0, 0, 0, true);
   options.write().set_disable_rocksdb_stats(true);
   options.write().set_celldb_compress_depth(0);
-  options.write().set_celldb_v2(false);
+  options.write().set_celldb_v2(v2);
   options.write().set_celldb_disable_bloom_filter(true);
   return options;
 }
 
-void verify_reopened(const std::string& path, const std::array<Fixture, 2>& fixture) {
+void verify_reopened(const std::string& path, const std::array<Fixture, 2>& fixture, bool v2 = false) {
   td::actor::Scheduler scheduler({2});
   td::actor::ActorOwn<CellDb> cells;
   td::actor::ActorOwn<RetentionPolicy> policy;
@@ -484,8 +504,8 @@ void verify_reopened(const std::string& path, const std::array<Fixture, 2>& fixt
   std::atomic<bool> checked{false};
   scheduler.run_in_context([&] {
     policy = td::actor::create_actor<RetentionPolicy>("retention-policy");
-    roots = td::actor::create_actor<RootServices>("root-services", policy.get(), path, cell_options());
-    cells = td::actor::create_actor<CellDb>("reopened-cell-db", roots.get(), path, cell_options());
+    roots = td::actor::create_actor<RootServices>("root-services", policy.get(), path, cell_options(v2));
+    cells = td::actor::create_actor<CellDb>("reopened-cell-db", roots.get(), path, cell_options(v2));
     td::actor::send_closure(
         cells, &CellDb::get_cell_db_reader,
         td::PromiseCreator::lambda([&](td::Result<std::shared_ptr<vm::CellDbReader>> result) {
@@ -576,7 +596,7 @@ void run_case(const std::string& root, const std::array<Fixture, 2>& fixture, Ca
   std::array<td::actor::ActorOwn<adnl::AdnlExtClient>, 2> clients;
   std::array<std::shared_ptr<std::atomic<bool>>, 2> ready;
   std::array<std::shared_ptr<Peer>, 2> peers;
-  auto options = cell_options();
+  auto options = cell_options(kind == Case::RootRejected);
   scheduler.run_in_context([&] {
     keys = keyring::Keyring::create(case_root + "/keys");
     adnl_node = adnl::Adnl::create(case_root, keys.get());
@@ -587,6 +607,7 @@ void run_case(const std::string& root, const std::array<Fixture, 2>& fixture, Ca
   for (std::size_t i = 0; i < 2; ++i) {
     peers[i] = std::make_shared<Peer>();
     peers[i]->fixture = space_refused ? fixture[1] : fixture[i];
+    peers[i]->timeout_one_slice = interrupt && i == 1;
     peers[i]->interrupt = interrupt && i == 0;
     auto private_key = PrivateKey{privkeys::Ed25519::random()};
     auto public_id = adnl::AdnlNodeIdFull{private_key.compute_public_key()};
@@ -646,6 +667,7 @@ void run_case(const std::string& root, const std::array<Fixture, 2>& fixture, Ca
         .release();
   });
   wait([&] { return done.load(); }, "source recovery");
+  require(!interrupt || peers[1]->delayed.load(), "valid source delayed one slice");
   require(outcome.has_value() && outcome->is_ok(), "successful recovery outcome");
   require(outcome->ok()->root_hash() == fixture[1].root_hash, "recovered trusted state root");
   wait(
@@ -764,7 +786,7 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 || std::string(argv[2]) == "--root-recovery") {
     run_case(root, input, Case::RootRejected);
-    verify_reopened(root + "/root-rejected/cells/", input);
+    verify_reopened(root + "/root-rejected/cells/", input, true);
   }
   if (argc == 2 || std::string(argv[2]) == "--space-recovery") {
     run_case(root, input, Case::SpaceRefused);

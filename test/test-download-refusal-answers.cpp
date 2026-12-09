@@ -936,13 +936,14 @@ void download_state(Harness &h, Path path, bool zero_state) {
   server->exhaust(query);
   auto refused = std::make_shared<Outcome<DownloadedPersistentState>>();
   auto started = td::Timestamp::now();
+  td::actor::ActorId<DownloadState> active;
   auto start = [&](std::shared_ptr<Outcome<DownloadedPersistentState>> outcome) {
     h.run([&] {
-      td::actor::create_actor<DownloadState>("state", id, masterchain_id, UnsplitStateType{}, k_local, k_overlay,
-                                             peer_for(path), 1, td::Timestamp::in(timeout), h.manager(),
-                                             td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
-                                             td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
-          .release();
+      active = td::actor::create_actor<DownloadState>(
+                   "state", id, masterchain_id, UnsplitStateType{}, k_local, k_overlay, peer_for(path), 1,
+                   td::Timestamp::in(timeout), h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                   td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
+                   .release();
     });
   };
   start(refused);
@@ -954,6 +955,38 @@ void download_state(Harness &h, Path path, bool zero_state) {
   start(retried);
   h.wait_until([&] { return retried->done(); }, what + ": retry has no result");
   require_ok(*retried->result, what + ": retry failed");
+  if (!zero_state) {
+    server->next_window();
+    server->hold(tos_api::tosNode_downloadPersistentStateSliceV2::ID);
+    auto silent = std::make_shared<Outcome<DownloadedPersistentState>>();
+    server->clear_sent();
+    start(silent);
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      h.wait_until([&] { return server->held() == 1 || silent->done(); }, "slice attempt missing");
+      require(server->held() == 1, "transient timeout discarded the slice");
+      h.run([&] { server->release_held(); });
+    }
+    h.wait_until([&] { return silent->done(); }, "peer reselection blocked after repeated timeouts");
+    require_error(*silent->result, ErrorCode::timeout, "slice retry exhaustion lost the transport error");
+    require(server->sent().size() == 5, "expected prepare, size and three slice requests");
+
+    server->next_window();
+    server->clear_sent();
+    auto cancelled = std::make_shared<Outcome<DownloadedPersistentState>>();
+    start(cancelled);
+    h.wait_until([&] { return server->held() == 1; }, "no pending slice before cancellation");
+    h.run([&] { server->release_held(); });
+    h.settle(0.1);
+    require(!cancelled->done(), "slice timeout ended the download before cancellation");
+    h.run([&] {
+      td::actor::send_closure(active, &DownloadState::abort_query,
+                              td::Status::Error(ErrorCode::cancelled, "cancel during backoff"));
+    });
+    h.wait_until([&] { return cancelled->done(); }, "cancelled download remained active");
+    require_error(*cancelled->result, ErrorCode::cancelled, "cancellation lost during backoff");
+    h.settle(1.1);
+    require(server->sent().size() == 3, "cancelled download sent another slice request");
+  }
   std::printf("  ok: %s\n", what.c_str());
 }
 

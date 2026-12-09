@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "common/delay.h"
 #include "td/utils/overloaded.h"
 #include "td/utils/port/path.h"
 #include "tos/tos-io.hpp"
@@ -608,6 +609,29 @@ void DownloadState::got_block_state_part(td::BufferSlice data, td::uint32 reques
     return;
   }
 
+  slice_retries_ = 0;
+  request_state_slice();
+}
+
+void DownloadState::slice_failed(td::Status error) {
+  // RLDP2 may time out when the serving peer temporarily exhausts its heavy
+  // request window. Only a validated reply advances sum_ or writes the file.
+  if (error.code() != ErrorCode::timeout || slice_retries_ >= 2) {
+    abort_query(std::move(error));
+    return;
+  }
+  auto retry_at = td::Timestamp::in(static_cast<double>(++slice_retries_));
+  if (timeout_ && timeout_.at() <= retry_at.at()) {
+    abort_query(std::move(error));
+    return;
+  }
+  LOG(DEBUG) << "retrying persistent-state slice from " << download_from_ << " offset=" << sum_
+             << " retry=" << slice_retries_;
+  delay_action([self = actor_id(this)] { td::actor::send_closure(self, &DownloadState::request_state_slice); },
+               retry_at);
+}
+
+void DownloadState::request_state_slice() {
   auto deadline = download_query_deadline(timeout_, 20.0);
   if (deadline.is_error()) {
     abort_query(deadline.move_as_error());
@@ -617,7 +641,7 @@ void DownloadState::got_block_state_part(td::BufferSlice data, td::uint32 reques
       std::min<td::uint64>(kPersistentStatePartSize, total_size_ - sum_));
   auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), part_size](td::Result<td::BufferSlice> R) {
     if (R.is_error()) {
-      td::actor::send_closure(SelfId, &DownloadState::abort_query, R.move_as_error());
+      td::actor::send_closure(SelfId, &DownloadState::slice_failed, R.move_as_error());
     } else {
       td::actor::send_closure(SelfId, &DownloadState::got_block_state_part, R.move_as_ok(), part_size);
     }

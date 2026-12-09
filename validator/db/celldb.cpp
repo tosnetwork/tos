@@ -468,7 +468,9 @@ void CellDbIn::start_up() {
                  << recovered_manifests.move_as_error();
     }
     if (recovered_manifests.ok() > 0) {
-      boc_->set_loader(std::make_unique<vm::CellLoader>(cell_db_->snapshot(), on_load_callback_)).ensure();  // CELDB_LEGACY_FATAL_INVARIANT: startup rollback replay requires a fresh local snapshot.
+      boc_->set_loader(std::make_unique<vm::CellLoader>(cell_db_->snapshot(), on_load_callback_),
+                       vm::DynamicBagOfCellsDb::ReaderRefresh::RequireFresh)
+          .ensure();  // CELDB_LEGACY_FATAL_INVARIANT: startup rollback replay requires a fresh local snapshot.
     }
   }
 
@@ -573,7 +575,7 @@ void CellDbIn::try_catch_up_with_primary(td::Promise<td::Unit> promise) {
 }
 
 void CellDbIn::load_cell(RootHash hash, td::Promise<td::Ref<vm::DataCell>> promise) {
-  if (db_busy_) {
+  if (db_write_ == DbWrite::Ordinary) {
     ++action_queue_cnt_load_;
     action_queue_.push_back([self = this, hash, promise = std::move(promise)](td::Result<td::Unit> R) mutable {
       R.ensure();  // CELDB_LEGACY_FATAL_INVARIANT: queued load resumes only after actor-local DB mutation completion.
@@ -595,7 +597,7 @@ void CellDbIn::load_cell(RootHash hash, td::Promise<td::Ref<vm::DataCell>> promi
 
 void CellDbIn::store_cell(BlockIdExt block_id, td::Ref<vm::Cell> cell, vm::StoreCellHint hint,
                           td::Promise<td::Ref<vm::DataCell>> promise) {
-  if (db_busy_) {
+  if (db_write_ != DbWrite::None) {
     ++action_queue_cnt_store_;
     action_queue_.push_back([self = this, block_id, cell = std::move(cell), hint = std::move(hint),
                              promise = std::move(promise)](td::Result<td::Unit> R) mutable {
@@ -617,7 +619,7 @@ void CellDbIn::store_cell(BlockIdExt block_id, td::Ref<vm::Cell> cell, vm::Store
   }
 
   boc_->inc(cell);
-  db_busy_ = true;
+  db_write_ = DbWrite::Ordinary;
   boc_->prepare_commit_async(
       async_executor, std::move(hint),
       [=, this, SelfId = actor_id(this), timer = std::move(timer), timer_prepare = td::Timer{},
@@ -676,7 +678,7 @@ void CellDbIn::store_cell(BlockIdExt block_id, td::Ref<vm::Cell> cell, vm::Store
 }
 
 void CellDbIn::get_cell_db_reader(td::Promise<std::shared_ptr<vm::CellDbReader>> promise) {
-  if (db_busy_) {
+  if (db_write_ == DbWrite::Ordinary) {
     action_queue_.push_back([self = this, promise = std::move(promise)](td::Result<td::Unit> R) mutable {
       R.ensure();  // CELDB_LEGACY_FATAL_INVARIANT: queued reader request resumes only after actor-local DB mutation completion.
       self->get_cell_db_reader(std::move(promise));
@@ -690,7 +692,8 @@ td::Status CellDbIn::refresh_loader_after_celldb_mutation(td::Slice context) {
   if (opts_->get_celldb_in_memory()) {
     return td::Status::OK();
   }
-  auto status = boc_->set_loader(std::make_unique<vm::CellLoader>(cell_db_->snapshot(), on_load_callback_));
+  auto status = boc_->set_loader(std::make_unique<vm::CellLoader>(cell_db_->snapshot(), on_load_callback_),
+                                 vm::DynamicBagOfCellsDb::ReaderRefresh::RequireFresh);
   if (status.is_error()) {
     return status.move_as_error_prefix(PSLICE() << "CellDbIn::" << context
                                                 << ": failed to refresh CellDb loader after CellDb mutation: ");
@@ -704,7 +707,7 @@ void CellDbIn::store_block_state_permanent(td::Ref<BlockData> block, td::Promise
     promise.set_error(td::Status::Error("celldb is not in permanent mode"));
     return;
   }
-  if (db_busy_) {
+  if (db_write_ != DbWrite::None) {
     ++action_queue_cnt_store_;
     action_queue_.push_back(
         [self = this, block = std::move(block), promise = std::move(promise)](td::Result<td::Unit> R) mutable {
@@ -749,7 +752,7 @@ void CellDbIn::store_block_state_permanent_bulk(std::vector<td::Ref<BlockData>> 
     promise.set_error(td::Status::Error("celldb is not in permanent mode"));
     return;
   }
-  if (db_busy_) {
+  if (db_write_ != DbWrite::None) {
     ++action_queue_cnt_store_;
     action_queue_.push_back(
         [self = this, blocks = std::move(blocks), promise = std::move(promise)](td::Result<td::Unit> R) mutable {
@@ -789,7 +792,7 @@ void CellDbIn::store_block_state_permanent_bulk(std::vector<td::Ref<BlockData>> 
       }
     }
   }
-  db_busy_ = true;
+  db_write_ = DbWrite::Ordinary;
   calculate_permanent_celldb_update(
       new_blocks, async_executor,
       [this, SelfId = actor_id(this), timer = std::move(timer), timer_prepare = std::move(timer_prepare),
@@ -893,7 +896,7 @@ void CellDbIn::flush_db_stats() {
   if (opts_->get_disable_rocksdb_stats()) {
     return;
   }
-  if (db_busy_) {
+  if (db_write_ != DbWrite::None) {
     // push_front to prioritize flush_db_stats
     action_queue_.push_front([self = this](td::Result<td::Unit> R) mutable {
       R.ensure();  // CELDB_LEGACY_FATAL_INVARIANT: stats flush is actor-local maintenance after DB mutation completion.
@@ -1028,7 +1031,7 @@ void CellDbIn::gc_cont(BlockIdExt block_id, td::Result<BlockHandle> R) {
 }
 
 void CellDbIn::gc_cont2(BlockIdExt block_id) {
-  if (db_busy_) {
+  if (db_write_ != DbWrite::None) {
     action_queue_.push_back([self = this, block_id](td::Result<td::Unit> R) mutable {
       R.ensure();  // CELDB_LEGACY_FATAL_INVARIANT: queued GC resumes only after actor-local DB mutation completion.
       self->gc_cont2(block_id);
@@ -1069,7 +1072,7 @@ void CellDbIn::gc_cont2(BlockIdExt block_id) {
     boc_->dec(cell);
   }
 
-  db_busy_ = true;
+  db_write_ = DbWrite::Ordinary;
   boc_->prepare_commit_async(
       async_executor, {},
       [this, SelfId = actor_id(this), timer_boc = std::move(timer_boc), F = std::move(F), key_hash, P = std::move(P),
@@ -1214,7 +1217,7 @@ void CellDbIn::migrate_cell(td::Bits256 hash) {
 
 void CellDbIn::migrate_cells() {
   migrate_after_ = td::Timestamp::never();
-  if (db_busy_) {
+  if (db_write_ != DbWrite::None) {
     action_queue_.push_back([self = this](td::Result<td::Unit> R) mutable {
       R.ensure();  // CELDB_LEGACY_FATAL_INVARIANT: queued migration resumes only after actor-local DB mutation completion.
       self->migrate_cells();
@@ -2666,12 +2669,21 @@ td::Result<td::uint64> CellDbIn::recover_streaming_import_rollbacks_at_startup()
 // abort-or-lease handshake the in-actor version used.
 void CellDbIn::import_persistent_state_streaming(PersistentStateImportRequest request,
                                                  td::Promise<PersistentStateImportResult> promise) {
+  // tos27/tos29: kMaxConcurrentStreamingImports = 1 is structurally
+  // enforced by this actor-owned job slot. A second import never gets a
+  // worker thread and never receives a KeyValue handle.
+  if (streaming_job_ != nullptr) {
+    promise.set_error(td::Status::Error(
+        "CellDbIn::import_persistent_state_streaming: another streaming import is already in flight on this CellDbIn"));
+    return;
+  }
+
   // Defer to the action queue if a snapshot/store/gc operation is
   // currently using the DB; this preserves CellDbIn's existing
   // serialization contract for the validation prologue. The worker will
-  // not touch KeyValue, and the later actor-side spool drain checks
-  // db_busy_ before every bounded batch.
-  if (db_busy_) {
+  // not touch KeyValue, and the actor-side spool drain holds write ownership
+  // from its first batch through reader publication.
+  if (db_write_ != DbWrite::None) {
     action_queue_.push_back([self = this, request = std::move(request),
                              promise = std::move(promise)](td::Result<td::Unit> R) mutable {
       if (R.is_error()) {
@@ -2706,15 +2718,6 @@ void CellDbIn::import_persistent_state_streaming(PersistentStateImportRequest re
     promise.set_error(td::Status::Error("CellDbIn::import_persistent_state_streaming: cell_db not initialized"));
     return;
   }
-  // tos27/tos29: kMaxConcurrentStreamingImports = 1 is structurally
-  // enforced by this actor-owned job slot. A second import never gets a
-  // worker thread and never receives a KeyValue handle.
-  if (streaming_job_ != nullptr) {
-    promise.set_error(td::Status::Error(
-        "CellDbIn::import_persistent_state_streaming: another streaming import is already in flight on this CellDbIn"));
-    return;
-  }
-
   auto r_spool_reservation_bytes = streaming_import_spool_reservation_bytes(request.file_size);
   if (r_spool_reservation_bytes.is_error()) {
     promise.set_error(r_spool_reservation_bytes.move_as_error());
@@ -2872,7 +2875,7 @@ void CellDbIn::commit_streaming_import_spool_batch() {
     LOG(ERROR) << "CellDbIn::commit_streaming_import_spool_batch: no streaming job in flight";
     return;
   }
-  if (db_busy_) {
+  if (!acquire_streaming_write(DbWrite::Import)) {
     action_queue_.push_back([self = this](td::Result<td::Unit> R) mutable {
       if (R.is_error()) {
         self->fail_streaming_import(R.move_as_error_prefix(
@@ -3116,6 +3119,7 @@ void CellDbIn::finish_streaming_import_after_actor_commit() {
       td::Timestamp::in(300.0));
 
   job->promise.set_result(std::move(result));
+  release_db();
   // Job (incl. sink_keepalive + spool) torn down at scope exit. The
   // spool destructor unlinks the verified import spool after the actor
   // has committed every record.
@@ -3154,6 +3158,9 @@ void CellDbIn::fail_streaming_import(td::Status error) {
     rollback->promise_error = std::move(error);
     cell_db_statistics_.streaming_import_rollback_jobs_started_++;
     streaming_rollback_jobs_.push_back(std::move(rollback));
+    if (db_write_ == DbWrite::Import) {
+      db_write_ = DbWrite::Rollback;
+    }
     drain_streaming_import_rollback_batch();
     return;
   }
@@ -3166,6 +3173,9 @@ void CellDbIn::fail_streaming_import(td::Status error) {
   }
   resume_gc_for_import();
   job->promise.set_error(std::move(error));
+  if (db_write_ == DbWrite::Import) {
+    release_db();
+  }
 }
 
 void CellDbIn::rollback_streaming_import_manifest(std::string rollback_manifest_path, td::uint64 rollback_cells,
@@ -3278,7 +3288,7 @@ void CellDbIn::drain_streaming_import_rollback_batch() {
   if (streaming_rollback_jobs_.empty()) {
     return;
   }
-  if (db_busy_) {
+  if (!acquire_streaming_write(DbWrite::Rollback)) {
     action_queue_.push_front([self = this](td::Result<td::Unit> R) mutable {
       if (R.is_error()) {
         self->fail_streaming_import_rollback(R.move_as_error_prefix(

@@ -568,15 +568,27 @@ class CellDbIn : public CellDbBase {
   BlockSeqno last_deleted_mc_state_ = 0;
   bool permanent_mode_ = false;
 
-  bool db_busy_ = false;
+  enum class DbWrite { None, Ordinary, Import, Rollback };
+  DbWrite db_write_ = DbWrite::None;
+
+  // A bounded batch yields the mailbox, but ordinary writers must not take a
+  // snapshot of a partially applied import or rollback between batches.
+  bool acquire_streaming_write(DbWrite operation) {
+    if (db_write_ != DbWrite::None) {
+      return db_write_ == operation;
+    }
+    db_write_ = operation;
+    return true;
+  }
+
   std::deque<td::Promise<td::Unit>> action_queue_;
   size_t action_queue_cnt_store_ = 0, action_queue_cnt_load_ = 0;
 
   td::Status refresh_loader_after_celldb_mutation(td::Slice context);
 
   void release_db() {
-    db_busy_ = false;
-    while (!db_busy_ && !action_queue_.empty()) {
+    db_write_ = DbWrite::None;
+    while (db_write_ == DbWrite::None && !action_queue_.empty()) {
       auto action = std::move(action_queue_.front());
       action_queue_.pop_front();
       action.set_value(td::Unit());
