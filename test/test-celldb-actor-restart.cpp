@@ -44,10 +44,6 @@
 #include "vm/db/CellStorage.h"
 #include "vm/db/DynamicBagOfCellsDb.h"
 
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
-
 namespace tos::validator {
 
 class FailSecondPinBatchRead final : public td::PrefixedKeyValue {
@@ -202,12 +198,7 @@ T expect_result_ok(td::Result<T> result, const char* what) {
 }
 
 std::string unique_tmp_root(td::Slice suffix) {
-#if !defined(_WIN32)
-  auto pid = static_cast<long long>(::getpid());
-#else
-  auto pid = 0;
-#endif
-  return std::string("/tmp/tos-test-celldb-actor-restart-") + std::to_string(pid) + "-" + suffix.str();
+  return expect_result_ok(td::mkdtemp("", "tos-test-celldb-" + suffix.str() + "-"), "create unique test directory");
 }
 
 td::Ref<tos::validator::ValidatorManagerOptions> make_options(bool v2 = false) {
@@ -388,7 +379,8 @@ class CellDbActorSession {
     scheduler_.run_in_context([&] { inner.reset(); });
   }
 
-  tos::validator::PersistentStateImportResult import(const std::string& path, td::Ref<vm::DataCell> root) {
+  td::Result<tos::validator::PersistentStateImportResult> import_with_expected_root(
+      const std::string& path, td::Ref<vm::DataCell> root, const vm::Cell::Hash& expected_root) {
     auto boc = expect_result_ok(vm::std_boc_serialize(root), "serialize fixture");
     auto fd = expect_result_ok(td::FileFd::open(path, td::FileFd::Create | td::FileFd::Write), "open fixture");
     expect_status_ok(fd.write_all(boc.as_slice()), "write fixture");
@@ -396,13 +388,15 @@ class CellDbActorSession {
     tos::validator::PersistentStateImportRequest request;
     request.tempfile_path = path;
     request.file_size = boc.size();
-    request.expected_root_hash = root->get_hash().bits();
-    auto result = expect_result_ok(ask<tos::validator::PersistentStateImportResult>([&](auto promise) {
-                                     td::actor::send_closure(cell_db_id_,
-                                                             &tos::validator::CellDb::import_persistent_state_streaming,
-                                                             std::move(request), std::move(promise));
-                                   }),
-                                   "import with a shared cell");
+    request.expected_root_hash = expected_root.bits();
+    return ask<tos::validator::PersistentStateImportResult>([&](auto promise) {
+      td::actor::send_closure(cell_db_id_, &tos::validator::CellDb::import_persistent_state_streaming,
+                              std::move(request), std::move(promise));
+    });
+  }
+
+  tos::validator::PersistentStateImportResult import(const std::string& path, td::Ref<vm::DataCell> root) {
+    auto result = expect_result_ok(import_with_expected_root(path, root, root->get_hash()), "import snapshot");
     EXPECT_TRUE(expect_result_ok(get_reader(), "reader after import")->load_cell(root->get_hash().as_slice()).is_ok());
     return result;
   }
@@ -553,7 +547,6 @@ bool load_cell_after_actor_restart(const std::string& db_path,
 }
 
 void prepare_temp_roots(const std::string& root, std::string& db_path, std::string& persistent_state_dir) {
-  td::rmrf(root).ignore();
   db_path = root + "/celldb/";
   auto tempfile_root = root + "/tmp";
   persistent_state_dir = tempfile_root + "/persistent-state";
@@ -636,11 +629,11 @@ void test_compact_streaming_duplicate_preserves_sparse_merkle_levels() {
                                "compare sparse proof across stored formats"));
 }
 
-void test_import_preserves_shared_cell(bool as_boc) {
+void test_import_preserves_shared_cell(bool v2, bool as_boc) {
   std::string db_path, manifest_dir;
   auto dir = unique_tmp_root(as_boc ? "shared-boc" : "shared-raw");
   prepare_temp_roots(dir, db_path, manifest_dir);
-  auto opts = make_options(true);
+  auto opts = make_options(v2);
   auto child = make_test_cell();
   auto shared = vm::CellBuilder().store_ref(child).finalize();
   auto value = vm::CellStorer::serialize_value(3, shared, as_boc);
@@ -661,11 +654,11 @@ void test_import_preserves_shared_cell(bool as_boc) {
   td::rmrf(dir).ignore();
 }
 
-void test_ordinary_store_during_v2_rollback() {
+void test_ordinary_store_during_rollback(bool v2) {
   std::string db_path, manifest_dir;
   auto root = unique_tmp_root("interleaved");
   prepare_temp_roots(root, db_path, manifest_dir);
-  auto opts = make_options(true);
+  auto opts = make_options(v2);
   auto external = make_test_cell();
   store_cell_through_actor_writer(db_path, opts, external);
   auto parent_path = root + "/parent/";
@@ -677,11 +670,11 @@ void test_ordinary_store_during_v2_rollback() {
   td::rmrf(root).ignore();
 }
 
-void test_import_adopt_and_gc(bool shared_with_old_root) {
+void test_import_adopt_and_gc(bool v2, bool shared_with_old_root) {
   auto dir = unique_tmp_root(shared_with_old_root ? td::Slice("adopt-old-shared") : td::Slice("adopt-diamond"));
   std::string db_path, manifest_dir;
   prepare_temp_roots(dir, db_path, manifest_dir);
-  auto opts = make_options(true);
+  auto opts = make_options(v2);
   auto shared = make_test_cell();
   const std::string payload(48, 's');
   auto first = vm::CellBuilder().store_long(1, 8).store_bytes(payload).store_ref(shared).finalize();
@@ -700,18 +693,16 @@ void test_import_adopt_and_gc(bool shared_with_old_root) {
       expect_result_ok(session.store_cell(old, first), "store original owner");
     }
     session.adopt_import(make_test_block_id(2, root->get_hash()), session.import(manifest_dir + "/adopt.boc", root));
+    EXPECT_TRUE(session.refcount(shared->get_hash()) == 2);
     if (shared_with_old_root) {
       session.collect(old, first->get_hash());
-    } else {
-      auto count = session.refcount(shared->get_hash());
-      std::printf("imported diamond: child references=%d (expected 2)\n", count);
-      EXPECT_TRUE(count == 2);
     }
   }
-  if (shared_with_old_root) {
+  {
     CellDbActorSession reopened(db_path, opts);
     reopened.pause_automatic_gc();
     auto reader = expect_result_ok(reopened.get_reader(), "fresh reader after collection and restart");
+    EXPECT_TRUE(reopened.refcount(shared->get_hash()) == (shared_with_old_root ? 1 : 2));
     std::vector<td::Ref<vm::Cell>> pending{root};
     while (!pending.empty()) {
       auto expected = std::move(pending.back());
@@ -723,15 +714,43 @@ void test_import_adopt_and_gc(bool shared_with_old_root) {
         pending.push_back(loaded.data_cell->get_ref(i));
       }
     }
+    reopened.collect(make_test_block_id(2, root->get_hash()), root->get_hash());
+    EXPECT_TRUE(reopened.refcount(shared->get_hash()) == 0);
   }
   td::rmrf(dir).ignore();
 }
 
-void test_overlapping_import_pins() {
+void test_wrong_snapshot_root(bool v2) {
+  const auto dir = unique_tmp_root("wrong-snapshot-root");
+  std::string db_path, tempfile_dir;
+  prepare_temp_roots(dir, db_path, tempfile_dir);
+  auto child = make_test_cell();
+  auto root = vm::CellBuilder().store_ref(child).finalize();
+  const auto file = tempfile_dir + "/wrong-root.boc";
+  auto opts = make_options(v2);
+  {
+    CellDbActorSession session(db_path, opts);
+    session.pause_automatic_gc();
+    auto result = session.import_with_expected_root(file, root, child->get_hash());
+    EXPECT_TRUE(result.is_error());
+    EXPECT_TRUE(result.error().message().str().find("root hash mismatch") != std::string::npos);
+    EXPECT_TRUE(session.refcount(root->get_hash()) == 0);
+    EXPECT_TRUE(session.refcount(child->get_hash()) == 0);
+    const auto block = make_test_block_id(1, root->get_hash());
+    session.adopt_import(block, session.import(file, root));
+    EXPECT_TRUE(session.refcount(root->get_hash()) == 1);
+    EXPECT_TRUE(session.refcount(child->get_hash()) == 1);
+    session.collect(block, root->get_hash());
+    EXPECT_TRUE(session.refcount(child->get_hash()) == 0);
+  }
+  td::rmrf(dir).ignore();
+}
+
+void test_overlapping_import_pins(bool v2) {
   const auto dir = unique_tmp_root("overlapping-import-pins");
   std::string db_path, tempfile_dir;
   prepare_temp_roots(dir, db_path, tempfile_dir);
-  auto opts = make_options(true);
+  auto opts = make_options(v2);
   auto child = make_test_cell();
   auto root = vm::CellBuilder().store_ref(child).finalize();
   {
@@ -772,11 +791,11 @@ std::pair<td::Ref<vm::DataCell>, vm::Cell::Hash> make_multi_batch_tree() {
   return {std::move(loaded.data_cell), leaf};
 }
 
-void test_pinned_cells_defer_migration() {
+void test_pinned_cells_defer_migration(bool v2) {
   const auto dir = unique_tmp_root("pinned-cell-migration");
   std::string db_path, tempfile_dir;
   prepare_temp_roots(dir, db_path, tempfile_dir);
-  auto opts = make_options(true);
+  auto opts = make_options(v2);
   opts.write().set_celldb_compress_depth(1);
   auto root = vm::CellBuilder().store_ref(make_test_cell()).finalize();
   const auto block = make_test_block_id(1, root->get_hash());
@@ -795,11 +814,11 @@ void test_pinned_cells_defer_migration() {
   td::rmrf(dir).ignore();
 }
 
-void test_pin_cleanup_failure_refreshes_reader() {
+void test_pin_cleanup_failure_refreshes_reader(bool v2) {
   const auto dir = unique_tmp_root("pin-cleanup-read-failure");
   std::string db_path, tempfile_dir;
   prepare_temp_roots(dir, db_path, tempfile_dir);
-  auto opts = make_options(true);
+  auto opts = make_options(v2);
   auto [root, leaf] = make_multi_batch_tree();
   const auto block = make_test_block_id(1, root->get_hash());
   {
@@ -827,11 +846,11 @@ void test_pin_cleanup_failure_refreshes_reader() {
   td::rmrf(dir).ignore();
 }
 
-void test_restart_import_pin_recovery() {
+void test_restart_import_pin_recovery(bool v2) {
   const auto dir = unique_tmp_root("restart-import-pins");
   std::string db_path, tempfile_dir;
   prepare_temp_roots(dir, db_path, tempfile_dir);
-  auto opts = make_options(true);
+  auto opts = make_options(v2);
   auto shared = make_test_cell();
   auto old_root = vm::CellBuilder().store_long(1, 8).store_ref(shared).finalize();
   auto adopted = vm::CellBuilder().store_long(2, 8).store_ref(shared).store_ref(shared).finalize();
@@ -1086,46 +1105,23 @@ void test_in_memory_start_logs_in_memory_options() {
   td::rmrf(root).ignore();
 }
 
-}  // namespace
+const std::pair<std::string_view, void (*)(bool)> matrix_cases[] = {
+    {"shared-raw", [](bool v2) { test_import_preserves_shared_cell(v2, false); }},
+    {"shared-boc", [](bool v2) { test_import_preserves_shared_cell(v2, true); }},
+    {"adopt-old-shared", [](bool v2) { test_import_adopt_and_gc(v2, true); }},
+    {"adopt-diamond", [](bool v2) { test_import_adopt_and_gc(v2, false); }},
+    {"wrong-snapshot-root", test_wrong_snapshot_root},
+    {"restart-import-pins", test_restart_import_pin_recovery},
+    {"overlapping-import-pins", test_overlapping_import_pins},
+    {"pin-cleanup-read-failure", test_pin_cleanup_failure_refreshes_reader},
+    {"pinned-cell-migration", test_pinned_cells_defer_migration},
+    {"ordinary-store-during-rollback", test_ordinary_store_during_rollback},
+};
 
-int main(int argc, char** argv) {
-  if (argc == 2 && std::string_view(argv[1]) == "--adopt-old-shared") {
-    test_import_adopt_and_gc(true);
-    return 0;
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--adopt-diamond") {
-    test_import_adopt_and_gc(false);
-    return 0;
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--pinned-cell-migration") {
-    test_pinned_cells_defer_migration();
-    return 0;
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--pin-cleanup-read-failure") {
-    test_pin_cleanup_failure_refreshes_reader();
-    return 0;
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--overlapping-import-pins") {
-    test_overlapping_import_pins();
-    return 0;
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--restart-import-pins") {
-    test_restart_import_pin_recovery();
-    return 0;
-  }
-  std::printf("test-celldb-actor-restart: CellDb rollback manifest actor/restart regressions\n");
+void run_compatibility_tests() {
   test_streaming_cell_content_check();
   test_large_streaming_duplicate_decodes_only_root_payload();
   test_compact_streaming_duplicate_preserves_sparse_merkle_levels();
-  test_import_preserves_shared_cell(false);
-  test_import_preserves_shared_cell(true);
-  test_import_adopt_and_gc(true);
-  test_import_adopt_and_gc(false);
-  test_restart_import_pin_recovery();
-  test_overlapping_import_pins();
-  test_pin_cleanup_failure_refreshes_reader();
-  test_pinned_cells_defer_migration();
-  test_ordinary_store_during_v2_rollback();
   test_restart_replays_unadopted_manifest(false);
   test_restart_replays_unadopted_manifest(true);
   test_restart_tolerates_trailing_partial_manifest_record();
@@ -1134,6 +1130,32 @@ int main(int argc, char** argv) {
   test_restart_unlinks_committed_manifest_without_rollback();
   test_restart_preserves_unmarked_manifest_after_canonical_store();
   test_in_memory_start_logs_in_memory_options();
-  std::printf("All CellDb actor/restart rollback tests passed.\n");
-  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--compatibility")) {
+    run_compatibility_tests();
+    if (argc == 1) {
+      for (const auto& [name, run] : matrix_cases) {
+        std::printf("=== CellDb matrix %.*s V2 ===\n", static_cast<int>(name.size()), name.data());
+        run(true);
+      }
+    }
+    return 0;
+  }
+
+  const auto selector = std::string_view(argv[1]);
+  const auto backend = argc == 3 ? std::string_view(argv[2]) : "v2";
+  if (argc <= 3 && selector.starts_with("--") && (backend == "v1" || backend == "v2")) {
+    for (const auto& [name, run] : matrix_cases) {
+      if (selector.substr(2) == name) {
+        run(backend == "v2");
+        return 0;
+      }
+    }
+  }
+  std::fprintf(stderr, "usage: %s [--compatibility | --<case> [v1|v2]]\n", argv[0]);
+  return 2;
 }
