@@ -51,15 +51,148 @@ pub const CODE_READ_FAILED: &str = "dns_zone_read_failed";
 /// The wait is for Items only. The zone at the published checkpoint is
 /// evaluated on its own, once per indexer pass, and is neither held back by a
 /// failure at an older checkpoint nor able to hold Items back.
+///
+/// Which Item makes the next read once the wait is over is decided by
+/// [`ItemTurns`], not by the order Items happen to be visited in.
 pub const READ_RETRY_SECS: u64 = 30;
+
+/// How many addresses can stand in line for the next zone read. An Item that
+/// waits while the line is full is not added, and joins once there is room.
+const MAX_WAITING_ITEMS: usize = 256;
+
+/// The order in which Domain Items get to read the zone after a zone read
+/// failed for one of them.
+///
+/// A failed read holds every Item back, and the Item that reads next decides
+/// whether the wait starts again. If that were simply the first Item visited,
+/// an Item whose checkpoint cannot be read and which is visited first every
+/// pass would keep every other Item waiting for good, including one whose own
+/// checkpoint reads fine. So the next read is given out in turns:
+///
+/// - an Item that is made to wait joins the back of the line, once;
+/// - an Item whose own read failed goes to the back of the line;
+/// - every pass over the refresh queue starts with the address at the front
+///   of the line, which then leaves the line unless it was made to wait;
+/// - while the last Item read is a failure, only the address whose turn it is
+///   may read; with nobody in line there are no turns and anyone may.
+///
+/// An Item therefore reads after at most as many turns as there were
+/// addresses ahead of it when it first waited. What happens to other
+/// addresses meanwhile (new transactions, replaced queued heights, retry
+/// counts) cannot move it back.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ItemTurns {
+    /// The address visited first in the pass under way.
+    turn: Option<String>,
+    waiting: std::collections::VecDeque<String>,
+}
+
+impl ItemTurns {
+    fn load(store: &IndexerStore) -> anyhow::Result<Self> {
+        let Some(raw) = store.dns_zone_item_turns_json()? else {
+            return Ok(Self::default());
+        };
+        match serde_json::from_str(&raw) {
+            Ok(turns) => Ok(turns),
+            Err(error) => {
+                // Losing the line costs Items their place in it, nothing else.
+                tracing::warn!(target: "indexer", %error, "stored .tos zone turns are unreadable");
+                Ok(Self::default())
+            }
+        }
+    }
+
+    fn save(&self, store: &IndexerStore) -> anyhow::Result<()> {
+        store.set_dns_zone_item_turns_json(&serde_json::to_string(self)?)
+    }
+
+    /// Whether `address` may make the read that follows a failed one.
+    fn may_read(&self, address: &str) -> bool {
+        match &self.turn {
+            Some(turn) => turn == address,
+            None => self.waiting.is_empty(),
+        }
+    }
+
+    fn remove(&mut self, address: &str) {
+        self.waiting.retain(|waiting| waiting != address);
+        if self.turn.as_deref() == Some(address) {
+            self.turn = None;
+        }
+    }
+}
+
+/// Starts a pass over the refresh queue: gives the turn to the first address
+/// in line that `is_queued` and returns it, to be visited before any other.
+/// Addresses in front of it that are no longer queued leave the line.
+pub(super) fn begin_item_turn(
+    store: &IndexerStore,
+    is_queued: impl Fn(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<String>> {
+    let mut turns = ItemTurns::load(store)?;
+    let before = turns.clone();
+    // A pass that ended in an error left its turn open: it is taken again.
+    if let Some(interrupted) = turns.turn.take() {
+        turns.waiting.push_front(interrupted);
+    }
+    while let Some(front) = turns.waiting.pop_front() {
+        if is_queued(&front)? {
+            turns.turn = Some(front);
+            break;
+        }
+    }
+    if turns != before {
+        turns.save(store)?;
+    }
+    Ok(turns.turn)
+}
+
+/// Ends the turn [`begin_item_turn`] gave out. An address that was made to
+/// wait in its turn is back at the front of the line by now, and one whose
+/// read failed is at the back; any other outcome leaves it out of the line.
+pub(super) fn end_item_turn(store: &IndexerStore) -> anyhow::Result<()> {
+    let mut turns = ItemTurns::load(store)?;
+    if turns.turn.take().is_some() {
+        turns.save(store)?;
+    }
+    Ok(())
+}
+
+/// Records that the observation of the Item at `address` ended in `failure`.
+pub(super) fn item_did_not_read(
+    store: &IndexerStore,
+    address: &str,
+    failure: &ZoneReadFailed,
+) -> anyhow::Result<()> {
+    let mut turns = ItemTurns::load(store)?;
+    let before = turns.clone();
+    if !failure.waited {
+        // It had its read: every address already in line goes before it.
+        turns.remove(address);
+        turns.waiting.push_back(address.to_owned());
+    } else if turns.turn.as_deref() == Some(address) {
+        // Made to wait in its own turn: it keeps its place.
+        turns.turn = None;
+        turns.waiting.push_front(address.to_owned());
+    } else if !turns.waiting.iter().any(|waiting| waiting == address)
+        && turns.waiting.len() < MAX_WAITING_ITEMS
+    {
+        turns.waiting.push_back(address.to_owned());
+    }
+    if turns != before {
+        turns.save(store)?;
+    }
+    Ok(())
+}
 
 /// The zone could not be read. Unlike an unavailable zone this is not a fact
 /// about the chain: the observation that hit it must be kept and made again.
 #[derive(Debug)]
 pub struct ZoneReadFailed {
     pub reason: String,
-    /// The read was not attempted because an earlier failure is being waited
-    /// out. The observation did not fail itself; it only waited.
+    /// The read was not attempted: an earlier failure is being waited out, or
+    /// it is another Item's turn to read. The observation did not fail
+    /// itself; it only waited.
     pub waited: bool,
 }
 
@@ -276,12 +409,35 @@ pub(super) async fn refresh_published(
     store.set_dns_zone_status_json(&serde_json::to_string(&status)?)
 }
 
-/// The failed read that currently holds back the zone read an Item observed
-/// at `checkpoint` needs, if there is one. Lets an observation skip its own
-/// reads when the zone would not be read for it anyway. An Item whose zone is
-/// already known for its checkpoint needs no read and is not held back.
+/// Why the Item at `address` may not read the zone now, if it may not: the
+/// last Item read failed and is either still being waited out or followed by
+/// another address's turn.
+fn kept_from_reading(
+    store: &IndexerStore,
+    address: &str,
+    last: Option<&DnsZoneStatus>,
+    now: u64,
+) -> anyhow::Result<Option<ZoneReadFailed>> {
+    let Some(failed) = last.filter(|status| !status.is_definitive()) else {
+        return Ok(None);
+    };
+    if failed.holds_back_reads(now) || !ItemTurns::load(store)?.may_read(address) {
+        return Ok(Some(ZoneReadFailed {
+            reason: failed.reason.clone().unwrap_or_default(),
+            waited: true,
+        }));
+    }
+    Ok(None)
+}
+
+/// The failed read that currently keeps the Item at `address`, observed at
+/// `checkpoint`, from the zone read it needs, if there is one. Lets an
+/// observation skip its own reads when the zone would not be read for it
+/// anyway. An Item whose zone is already known for its checkpoint needs no
+/// read and is not held back.
 pub(super) fn held_back(
     store: &IndexerStore,
+    address: &str,
     checkpoint: &MasterchainCheckpoint,
     now: u64,
 ) -> anyhow::Result<Option<ZoneReadFailed>> {
@@ -289,25 +445,27 @@ pub(super) fn held_back(
     if stored_status(store)?.is_some_and(|status| known(&status)) {
         return Ok(None);
     }
-    Ok(stored_item_status(store)?
-        .filter(|status| status.holds_back_reads(now))
-        .map(|status| ZoneReadFailed { reason: status.reason.unwrap_or_default(), waited: true }))
+    kept_from_reading(store, address, stored_item_status(store)?.as_ref(), now)
 }
 
-/// The `.tos` zone a Domain Item observed at `checkpoint` is judged by: a fact
-/// about exactly that checkpoint. `Err` carries [`ZoneReadFailed`] when there
-/// is no such fact, because the read failed or is being waited out.
+/// The `.tos` zone the Domain Item at `address`, observed at `checkpoint`, is
+/// judged by: a fact about exactly that checkpoint. `Err` carries
+/// [`ZoneReadFailed`] when there is no such fact, because the read failed or
+/// the Item has to wait for it.
 pub(super) async fn zone_for_item(
     chain_provider: &Arc<dyn ChainProvider>,
     store: &IndexerStore,
+    address: &str,
     checkpoint: &MasterchainCheckpoint,
 ) -> anyhow::Result<DnsZoneStatus> {
-    zone_for_item_at_time(chain_provider, store, checkpoint, common::time_format::now()).await
+    let now = common::time_format::now();
+    zone_for_item_at_time(chain_provider, store, address, checkpoint, now).await
 }
 
 async fn zone_for_item_at_time(
     chain_provider: &Arc<dyn ChainProvider>,
     store: &IndexerStore,
+    address: &str,
     checkpoint: &MasterchainCheckpoint,
     now: u64,
 ) -> anyhow::Result<DnsZoneStatus> {
@@ -316,16 +474,12 @@ async fn zone_for_item_at_time(
         return Ok(published);
     }
     let previous = stored_item_status(store)?;
-    if let Some(status) = previous.clone() {
-        if reusable(&status) {
-            return Ok(status);
-        }
-        if status.holds_back_reads(now) {
-            // The stored failure stays as it is: its time is what ends the wait.
-            return Err(
-                ZoneReadFailed { reason: status.reason.unwrap_or_default(), waited: true }.into()
-            );
-        }
+    if let Some(known) = previous.clone().filter(reusable) {
+        return Ok(known);
+    }
+    // The stored failure stays as it is: its time is what ends the wait.
+    if let Some(waiting) = kept_from_reading(store, address, previous.as_ref(), now)? {
+        return Err(waiting.into());
     }
     let status = evaluate(chain_provider.as_ref(), checkpoint, now).await;
     log_evaluation(&status, previous.as_ref(), "item");
@@ -497,6 +651,9 @@ pub(super) mod testing {
         /// ConfigParam 4 cannot be read at checkpoints up to this seqno, as
         /// when the state of old blocks is no longer served.
         pub(crate) unreadable_through: Mutex<u32>,
+        /// ConfigParam 4 cannot be read at checkpoints from this seqno on,
+        /// as when a later root's resolver throws.
+        pub(crate) unreadable_from: Mutex<u32>,
         /// address -> code BOC, for accounts whose kind is found from code.
         pub(crate) codes: Mutex<HashMap<String, Vec<u8>>>,
     }
@@ -507,6 +664,11 @@ pub(super) mod testing {
         let mut status = super::stored_item_status(store).unwrap().expect("a stored zone status");
         status.evaluated_at = 0;
         store.set_dns_zone_item_status_json(&serde_json::to_string(&status).unwrap()).unwrap();
+    }
+
+    /// The addresses in line for the next zone read, front first.
+    pub(crate) fn waiting_line(store: &super::IndexerStore) -> Vec<String> {
+        super::ItemTurns::load(store).unwrap().waiting.into_iter().collect()
     }
 
     /// The last zone evaluation made for a Domain Item.
@@ -586,6 +748,7 @@ pub(super) mod testing {
                 param_reads: Mutex::new(Vec::new()),
                 item_reads: Mutex::new(0),
                 unreadable_through: Mutex::new(0),
+                unreadable_from: Mutex::new(u32::MAX),
                 codes: Mutex::new(HashMap::new()),
             }
         }
@@ -603,6 +766,10 @@ pub(super) mod testing {
             anyhow::ensure!(
                 checkpoint.seqno > *self.unreadable_through.lock().unwrap(),
                 "state of this block is not available"
+            );
+            anyhow::ensure!(
+                checkpoint.seqno < *self.unreadable_from.lock().unwrap(),
+                "the resolver throws at this block"
             );
             match &*self.param.lock().unwrap() {
                 RootParam::Absent => Ok(None),
@@ -711,6 +878,7 @@ mod tests {
     use super::*;
 
     const T: u64 = 1_800_000_000;
+    const ITEM: &str = "item";
 
     fn scripted() -> (IndexerStore, Arc<ZoneChain>, Arc<dyn ChainProvider>) {
         let scripted = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a)));
@@ -805,27 +973,28 @@ mod tests {
 
         *scripted.param.lock().unwrap() = RootParam::Unreadable;
         let (waited, reason) =
-            read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(7), T).await);
+            read_failure(zone_for_item_at_time(&chain, &store, ITEM, &checkpoint(7), T).await);
         assert!(!waited, "this observation made the read that failed");
         assert!(reason.contains("endpoint unreachable"), "{reason}");
         assert_unavailable(&item_status(&store).unwrap(), CODE_READ_FAILED);
         // a failed read says nothing about the checkpoint: it is read again,
         // once the retry interval has passed
         *scripted.param.lock().unwrap() = RootParam::Value(root_param(&address(-1, 0x11)));
-        let resolved = zone_for_item_at_time(&chain, &store, &checkpoint(7), T + READ_RETRY_SECS)
-            .await
-            .unwrap();
+        let resolved =
+            zone_for_item_at_time(&chain, &store, ITEM, &checkpoint(7), T + READ_RETRY_SECS)
+                .await
+                .unwrap();
         assert_eq!(resolved.state, STATE_RESOLVED);
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7]);
 
         // the same checkpoint is answered from the stored fact
-        zone_for_item(&chain, &store, &checkpoint(7)).await.unwrap();
+        zone_for_item(&chain, &store, ITEM, &checkpoint(7)).await.unwrap();
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7]);
 
         // another checkpoint is another question: the root may have moved
         let moved = address(0, 0x6b);
         *scripted.answer.lock().unwrap() = delegation(&moved);
-        let next = zone_for_item(&chain, &store, &checkpoint(8)).await.unwrap();
+        let next = zone_for_item(&chain, &store, ITEM, &checkpoint(8)).await.unwrap();
         assert_eq!(next.mc_seqno, 8);
         assert_eq!(next.canonical_collection().unwrap(), moved.to_string());
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7, 8]);
@@ -833,13 +1002,13 @@ mod tests {
         // same height, another block: not the stored checkpoint
         let mut fork = checkpoint(8);
         fork.root_hash = "ef".repeat(32);
-        zone_for_item(&chain, &store, &fork).await.unwrap();
+        zone_for_item(&chain, &store, ITEM, &fork).await.unwrap();
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7, 8, 8]);
 
         // an unavailable zone is a fact too: returned, stored and reused
         *scripted.param.lock().unwrap() = RootParam::Absent;
         for _ in 0..2 {
-            let absent = zone_for_item(&chain, &store, &checkpoint(9)).await.unwrap();
+            let absent = zone_for_item(&chain, &store, ITEM, &checkpoint(9)).await.unwrap();
             assert_unavailable(&absent, CODE_ROOT_NOT_CONFIGURED);
         }
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 7, 8, 8, 9]);
@@ -851,16 +1020,19 @@ mod tests {
     async fn a_failed_read_holds_back_item_reads_for_the_retry_interval() {
         let (store, scripted, chain) = scripted();
         *scripted.answer.lock().unwrap() = RootAnswer::Unreadable;
-        read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(7), T).await);
-        assert!(held_back(&store, &checkpoint(7), T).unwrap().is_some_and(|held| held.waited));
+        read_failure(zone_for_item_at_time(&chain, &store, ITEM, &checkpoint(7), T).await);
+        assert!(
+            held_back(&store, ITEM, &checkpoint(7), T).unwrap().is_some_and(|held| held.waited)
+        );
 
         // the root is working again, but within the interval nothing is read:
         // not for the same checkpoint and not for any other
         *scripted.answer.lock().unwrap() = delegation(&address(0, 0x5a));
         for (seqno, now) in [(7, T), (8, T + 1), (9, T + READ_RETRY_SECS - 1)] {
-            assert!(held_back(&store, &checkpoint(seqno), now).unwrap().is_some());
-            let (waited, reason) =
-                read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(seqno), now).await);
+            assert!(held_back(&store, ITEM, &checkpoint(seqno), now).unwrap().is_some());
+            let (waited, reason) = read_failure(
+                zone_for_item_at_time(&chain, &store, ITEM, &checkpoint(seqno), now).await,
+            );
             assert!(waited, "no read was made for this observation");
             assert!(reason.contains("endpoint unreachable"), "{reason}");
         }
@@ -869,17 +1041,17 @@ mod tests {
         assert_eq!(item_status(&store).unwrap().evaluated_at, T);
 
         // at the end of the interval the zone is read again
-        assert!(held_back(&store, &checkpoint(9), T + READ_RETRY_SECS).unwrap().is_none());
-        let read = zone_for_item_at_time(&chain, &store, &checkpoint(9), T + READ_RETRY_SECS)
+        assert!(held_back(&store, ITEM, &checkpoint(9), T + READ_RETRY_SECS).unwrap().is_none());
+        let read = zone_for_item_at_time(&chain, &store, ITEM, &checkpoint(9), T + READ_RETRY_SECS)
             .await
             .unwrap();
         assert_eq!(read.state, STATE_RESOLVED);
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 9]);
         // a fact never holds reads back, and neither does a clock set back
-        assert!(held_back(&store, &checkpoint(10), T + READ_RETRY_SECS).unwrap().is_none());
+        assert!(held_back(&store, ITEM, &checkpoint(10), T + READ_RETRY_SECS).unwrap().is_none());
         *scripted.answer.lock().unwrap() = RootAnswer::Unreadable;
-        read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(10), T + 100).await);
-        assert!(held_back(&store, &checkpoint(10), T + 99).unwrap().is_none());
+        read_failure(zone_for_item_at_time(&chain, &store, ITEM, &checkpoint(10), T + 100).await);
+        assert!(held_back(&store, ITEM, &checkpoint(10), T + 99).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -893,20 +1065,20 @@ mod tests {
         // an Item observed at 7 fails its read just before the published zone
         // is evaluated, as the queue is drained first in an indexer pass
         let now = common::time_format::now();
-        read_failure(zone_for_item_at_time(&chain, &store, &checkpoint(7), now).await);
-        assert!(held_back(&store, &checkpoint(8), now).unwrap().is_some());
+        read_failure(zone_for_item_at_time(&chain, &store, ITEM, &checkpoint(7), now).await);
+        assert!(held_back(&store, ITEM, &checkpoint(8), now).unwrap().is_some());
         refresh_published(&chain, &store).await.unwrap();
         let status = stored_status(&store).unwrap().expect("the published zone");
         assert_eq!((status.state.as_str(), status.mc_seqno), (STATE_RESOLVED, 8));
         assert_eq!(*scripted.param_reads.lock().unwrap(), vec![7, 8]);
         // the failure at 7 is still what Items at other checkpoints wait on
         assert_unavailable(&item_status(&store).unwrap(), CODE_READ_FAILED);
-        assert!(held_back(&store, &checkpoint(6), now).unwrap().is_some());
+        assert!(held_back(&store, ITEM, &checkpoint(6), now).unwrap().is_some());
 
         // an Item observed at the published checkpoint needs no read: it is
         // not held back, and is judged by the fact already known
-        assert!(held_back(&store, &published, now).unwrap().is_none());
-        let reused = zone_for_item_at_time(&chain, &store, &published, now).await.unwrap();
+        assert!(held_back(&store, ITEM, &published, now).unwrap().is_none());
+        let reused = zone_for_item_at_time(&chain, &store, ITEM, &published, now).await.unwrap();
         assert_eq!(reused, status);
         // a known fact is not evaluated again, pass after pass
         refresh_published(&chain, &store).await.unwrap();
@@ -927,7 +1099,7 @@ mod tests {
         assert_unavailable(&stored_status(&store).unwrap().unwrap(), CODE_READ_FAILED);
         // an Item at another checkpoint is not made to wait by it
         let now = common::time_format::now();
-        assert!(held_back(&store, &checkpoint(7), now).unwrap().is_none());
+        assert!(held_back(&store, ITEM, &checkpoint(7), now).unwrap().is_none());
         assert!(item_status(&store).is_none());
         // one evaluation per pass, until it is a fact
         refresh_published(&chain, &store).await.unwrap();
@@ -943,7 +1115,7 @@ mod tests {
         let (store, scripted, chain) = scripted();
         let at = |seqno: u32| {
             let (store, chain) = (&store, &chain);
-            async move { zone_for_item(chain, store, &checkpoint(seqno)).await.unwrap() }
+            async move { zone_for_item(chain, store, ITEM, &checkpoint(seqno)).await.unwrap() }
         };
         *scripted.param.lock().unwrap() = RootParam::Absent;
         let first = at(7).await;
@@ -975,5 +1147,136 @@ mod tests {
         *scripted.param.lock().unwrap() = RootParam::Value(root_param(&address(-1, 0x22)));
         let other_root = at(17).await;
         assert!(other_root.is_transition_from(Some(&moved)));
+    }
+
+    /// A failed read for `address` at `now`.
+    async fn fails(chain: &Arc<dyn ChainProvider>, store: &IndexerStore, address: &str, now: u64) {
+        let outcome = zone_for_item_at_time(chain, store, address, &checkpoint(7), now).await;
+        let (waited, _) = read_failure(outcome);
+        assert!(!waited, "{address} was expected to read");
+        let failure = ZoneReadFailed { reason: String::new(), waited: false };
+        item_did_not_read(store, address, &failure).unwrap();
+    }
+
+    /// `address` is kept from reading at `now`, and takes its place in line.
+    async fn waits(chain: &Arc<dyn ChainProvider>, store: &IndexerStore, address: &str, now: u64) {
+        assert!(held_back(store, address, &checkpoint(7), now).unwrap().is_some());
+        let outcome = zone_for_item_at_time(chain, store, address, &checkpoint(7), now).await;
+        let (waited, _) = read_failure(outcome);
+        assert!(waited, "{address} was expected to wait");
+        let failure = ZoneReadFailed { reason: String::new(), waited: true };
+        item_did_not_read(store, address, &failure).unwrap();
+    }
+
+    fn line(store: &IndexerStore) -> Vec<String> {
+        waiting_line(store)
+    }
+
+    #[tokio::test]
+    async fn the_read_after_a_failure_goes_to_whoever_has_waited_longest() {
+        let (store, scripted, chain) = scripted();
+        *scripted.unreadable_from.lock().unwrap() = 0;
+        let all_queued = |_: &str| Ok(true);
+
+        // "a" reads and fails; "b" and "c" are made to wait, in that order
+        fails(&chain, &store, "a", T).await;
+        waits(&chain, &store, "b", T + 1).await;
+        waits(&chain, &store, "c", T + 2).await;
+        waits(&chain, &store, "b", T + 3).await;
+        assert_eq!(line(&store), ["a", "b", "c"]);
+
+        // The wait is over, but with a line nobody reads outside a turn: an
+        // address visited earlier does not get in first, front or not.
+        let mut now = T + READ_RETRY_SECS;
+        waits(&chain, &store, "c", now).await;
+        waits(&chain, &store, "new", now).await;
+        waits(&chain, &store, "a", now).await;
+        assert_eq!(line(&store), ["a", "b", "c", "new"]);
+        assert_eq!(scripted.param_reads.lock().unwrap().len(), 1);
+
+        // Turn after turn the front reads, fails and goes to the back, while
+        // everyone else waits whatever order they are visited in.
+        for (turn, expected) in ["a", "b", "c", "new", "a"].into_iter().enumerate() {
+            assert_eq!(begin_item_turn(&store, all_queued).unwrap().as_deref(), Some(expected));
+            for other in ["new", "c", "b", "a"].into_iter().filter(|other| *other != expected) {
+                waits(&chain, &store, other, now).await;
+            }
+            fails(&chain, &store, expected, now).await;
+            end_item_turn(&store).unwrap();
+            assert_eq!(scripted.param_reads.lock().unwrap().len(), turn + 2);
+            assert_eq!(line(&store).last().map(String::as_str), Some(expected));
+            assert_eq!(line(&store).len(), 4);
+            now += READ_RETRY_SECS;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_is_kept_while_waiting_and_given_up_otherwise() {
+        let (store, scripted, chain) = scripted();
+        *scripted.unreadable_from.lock().unwrap() = 0;
+        fails(&chain, &store, "a", T).await;
+        waits(&chain, &store, "b", T).await;
+        waits(&chain, &store, "c", T).await;
+        waits(&chain, &store, "d", T).await;
+        waits(&chain, &store, "e", T).await;
+        assert_eq!(line(&store), ["a", "b", "c", "d", "e"]);
+
+        // "a" is no longer queued: it leaves the line and the turn is "b"'s
+        let without_a = |address: &str| Ok(address != "a");
+        assert_eq!(begin_item_turn(&store, without_a).unwrap().as_deref(), Some("b"));
+        // the failure is still being waited out: "b" waits and keeps its place
+        waits(&chain, &store, "b", T + 1).await;
+        end_item_turn(&store).unwrap();
+        assert_eq!(line(&store), ["b", "c", "d", "e"]);
+
+        // a pass that ended in an error left the turn open: "b" has it again
+        assert_eq!(begin_item_turn(&store, without_a).unwrap().as_deref(), Some("b"));
+        assert_eq!(begin_item_turn(&store, without_a).unwrap().as_deref(), Some("b"));
+        // during a turn nobody else reads, even after the wait
+        waits(&chain, &store, "c", T + READ_RETRY_SECS).await;
+        // "b" ends its turn without needing the zone at all: it leaves the line
+        end_item_turn(&store).unwrap();
+        assert_eq!(line(&store), ["c", "d", "e"]);
+
+        // "c" reads and succeeds: the failure is over and anyone may read
+        *scripted.unreadable_from.lock().unwrap() = 8;
+        assert_eq!(begin_item_turn(&store, without_a).unwrap().as_deref(), Some("c"));
+        zone_for_item_at_time(&chain, &store, "c", &checkpoint(7), T + READ_RETRY_SECS)
+            .await
+            .unwrap();
+        end_item_turn(&store).unwrap();
+        assert!(held_back(&store, "z", &checkpoint(9), T + READ_RETRY_SECS).unwrap().is_none());
+        // "d", still in line from before, reads at a checkpoint that fails:
+        // it moves to the back instead of standing in line twice
+        let outcome =
+            zone_for_item_at_time(&chain, &store, "d", &checkpoint(8), T + READ_RETRY_SECS).await;
+        item_did_not_read(
+            &store,
+            "d",
+            &ZoneReadFailed { reason: read_failure(outcome).1, waited: false },
+        )
+        .unwrap();
+        assert_eq!(line(&store), ["e", "d"]);
+        // nobody queued is left in line: no turn
+        assert_eq!(begin_item_turn(&store, |_| Ok(false)).unwrap(), None);
+        assert!(line(&store).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_line_is_bounded() {
+        let (store, scripted, chain) = scripted();
+        *scripted.unreadable_from.lock().unwrap() = 0;
+        fails(&chain, &store, "first", T).await;
+        for n in 1..MAX_WAITING_ITEMS + 10 {
+            waits(&chain, &store, &format!("item{n}"), T).await;
+        }
+        let waiting = line(&store);
+        assert_eq!(waiting.len(), MAX_WAITING_ITEMS);
+        assert_eq!(waiting[0], "first");
+        assert_eq!(waiting[MAX_WAITING_ITEMS - 1], format!("item{}", MAX_WAITING_ITEMS - 1));
+        // an address whose own read failed goes to the back even so
+        let failure = ZoneReadFailed { reason: String::new(), waited: false };
+        item_did_not_read(&store, "late", &failure).unwrap();
+        assert_eq!(line(&store).last().map(String::as_str), Some("late"));
     }
 }

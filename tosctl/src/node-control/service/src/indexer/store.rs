@@ -944,6 +944,25 @@ impl IndexerStore {
         Ok(())
     }
 
+    /// The order in which Domain Items get to read the `.tos` zone after a
+    /// failed read, as the DNS zone resolver serialized it.
+    pub fn dns_zone_item_turns_json(&self) -> anyhow::Result<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT value FROM indexer_meta WHERE key = 'dns_zone_item_turns'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_dns_zone_item_turns_json(&self, turns_json: &str) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        upsert_meta(&conn, "dns_zone_item_turns", turns_json)?;
+        Ok(())
+    }
+
     /// The block hash last recorded at this shard's checkpoint seqno, used
     /// to detect a reorg: if the chain later reports a *different* hash at
     /// that same seqno, the block the indexer already scanned was
