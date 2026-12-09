@@ -420,6 +420,35 @@ void test_large_streaming_duplicate_decodes_only_root_payload() {
                                "compare large legacy BoC to raw cell"));
 }
 
+void test_compact_streaming_duplicate_preserves_sparse_merkle_levels() {
+  auto first = make_test_cell();
+  auto second = vm::CellBuilder().store_long(99, 8).finalize();
+  auto sparse = vm::CellBuilder()
+                    .store_long(static_cast<int>(vm::Cell::SpecialType::PrunnedBranch), 8)
+                    .store_long(0b101, 8)
+                    .store_bytes(first->get_hash().as_slice())
+                    .store_bytes(second->get_hash().as_slice())
+                    .store_long(12, 16)
+                    .store_long(9, 16)
+                    .finalize(true);
+  auto proof = vm::CellBuilder::create_merkle_proof(sparse);
+  auto bytes = expect_result_ok(vm::std_boc_serialize(proof, vm::BagOfCells::WithIntHashes), "serialize sparse proof");
+  auto compact =
+      expect_result_ok(vm::BagOfCells::deserialize_compact_root(bytes.as_slice(), 1 << 20), "verify sparse proof");
+  auto child = compact->get_ref(0);
+  EXPECT_FALSE(child->is_loaded());
+  EXPECT_TRUE(child->get_level_mask() == sparse->get_level_mask());
+  for (unsigned level = 0; level <= vm::Cell::max_level; ++level) {
+    EXPECT_TRUE(child->get_hash(level) == sparse->get_hash(level));
+    EXPECT_TRUE(child->get_depth(level) == sparse->get_depth(level));
+    EXPECT_TRUE(compact->get_hash(level) == proof->get_hash(level));
+    EXPECT_TRUE(compact->get_depth(level) == proof->get_depth(level));
+  }
+  EXPECT_TRUE(expect_result_ok(vm::CellStorer::same_streaming_cell(vm::CellStorer::serialize_value(3, proof, true),
+                                                                   vm::CellStorer::serialize_value(1, proof, false)),
+                               "compare sparse proof across stored formats"));
+}
+
 void test_import_preserves_shared_cell(bool as_boc) {
   std::string db_path, manifest_dir;
   auto dir = unique_tmp_root(as_boc ? "shared-boc" : "shared-raw");
@@ -690,6 +719,7 @@ int main() {
   std::printf("test-celldb-actor-restart: CellDb rollback manifest actor/restart regressions\n");
   test_streaming_cell_content_check();
   test_large_streaming_duplicate_decodes_only_root_payload();
+  test_compact_streaming_duplicate_preserves_sparse_merkle_levels();
   test_import_preserves_shared_cell(false);
   test_import_preserves_shared_cell(true);
   test_ordinary_store_during_v2_rollback();
