@@ -861,6 +861,65 @@ fn address_refresh_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AddressRefre
 }
 
 impl IndexerStore {
+    /// Queues at most `limit` addresses stored as unclassified, in address
+    /// order after `after`, to be observed again at `checkpoint`: the
+    /// published masterchain block, whose `gen_utime` they are observed with.
+    /// An address already queued at that height keeps its row. Returns the
+    /// addresses it covered, so the caller can resume after the last one; an
+    /// empty list means none is left. `None` when the checkpoint's block is
+    /// not stored, so nothing can be queued at it.
+    pub fn requeue_unclassified(
+        &self,
+        checkpoint: &MasterchainCheckpoint,
+        after: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        let mut conn = self.lock()?;
+        let tx = conn.savepoint()?;
+        let gen_utime: Option<u32> = tx
+            .query_row(
+                "SELECT gen_utime FROM explorer_blocks
+                 WHERE workchain = -1 AND seqno = ?1 AND root_hash = ?2 AND file_hash = ?3",
+                params![checkpoint.seqno, checkpoint.root_hash, checkpoint.file_hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(gen_utime) = gen_utime else {
+            return Ok(None);
+        };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let addresses = {
+            let mut statement = tx.prepare(
+                "SELECT address, last_seqno FROM indexed_contracts
+                 WHERE kind = 'unclassified' AND address > ?1
+                 ORDER BY address LIMIT ?2",
+            )?;
+            let rows = statement.query_map(params![after.unwrap_or(""), limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (address, last_seqno) in &addresses {
+            tx.execute(
+                "INSERT INTO indexer_address_refresh
+                    (address, touch_count, last_block_seqno, last_gen_utime,
+                     mc_seqno, mc_root_hash, mc_file_hash, attempts)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, 0)
+                 ON CONFLICT(address, mc_seqno) DO NOTHING",
+                params![
+                    address,
+                    last_seqno,
+                    gen_utime,
+                    checkpoint.seqno,
+                    checkpoint.root_hash,
+                    checkpoint.file_hash
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(addresses.into_iter().map(|(address, _)| address).collect()))
+    }
+
     /// Queues one refresh row directly, for tests of the queue and its drain.
     #[cfg(test)]
     pub(crate) fn queue_address_refresh_for_test(

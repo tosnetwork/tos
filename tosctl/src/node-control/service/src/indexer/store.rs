@@ -947,6 +947,25 @@ impl IndexerStore {
         Ok(())
     }
 
+    /// How far unclassified addresses have been queued again for the `.tos`
+    /// zone that last resolved, as the DNS zone resolver serialized it.
+    pub fn dns_zone_catch_up_json(&self) -> anyhow::Result<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT value FROM indexer_meta WHERE key = 'dns_zone_catch_up'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_dns_zone_catch_up_json(&self, json: &str) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        upsert_meta(&conn, "dns_zone_catch_up", json)?;
+        Ok(())
+    }
+
     /// Writes one `indexer_meta` row directly, as another build would have.
     #[cfg(test)]
     pub(crate) fn set_meta_for_test(&self, key: &str, value: &str) -> anyhow::Result<()> {
@@ -1251,6 +1270,24 @@ impl IndexerStore {
                 published_mc_root_hash = excluded.published_mc_root_hash,
                 published_mc_file_hash = excluded.published_mc_file_hash",
             params![seqno, "00".repeat(32), "00".repeat(32)],
+        )?;
+        Ok(())
+    }
+
+    /// Stores the masterchain block of a checkpoint that
+    /// [`Self::publish_through_for_tests`] declared published.
+    #[cfg(test)]
+    pub(crate) fn record_published_block_for_tests(
+        &self,
+        seqno: u32,
+        gen_utime: u32,
+    ) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO explorer_blocks
+                (workchain, shard, seqno, root_hash, file_hash, gen_utime, indexed_at, observed_mc_seqno)
+             VALUES (-1, ?1, ?2, ?3, ?3, ?4, 0, ?2)",
+            params![i64::MIN, seqno, "00".repeat(32), gen_utime],
         )?;
         Ok(())
     }

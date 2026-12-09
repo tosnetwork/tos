@@ -451,6 +451,11 @@ async fn tick(
     {
         tracing::error!(target: "indexer", "DNS zone status error: {:#}", e);
     }
+    // Items judged while the zone was unavailable are observed again once it
+    // resolves, without waiting for their next transaction.
+    if let Err(e) = super::dns_zone::catch_up_with_zone(store, super::dns_zone::CATCH_UP_BATCH) {
+        tracing::error!(target: "indexer", "DNS zone catch-up error: {:#}", e);
+    }
     Ok(outcome)
 }
 
@@ -1133,7 +1138,9 @@ impl std::fmt::Display for DomainObservationFailed {
 /// - the zone could not be read: no fact about the Item, so the height is
 ///   kept and tried again;
 /// - the Item is not in the zone at that checkpoint (no zone there, or
-///   another Collection's Item): a verdict, which consumes the height;
+///   another Collection's Item): a verdict, which consumes the height. One
+///   with no stored kind is kept as unclassified, so it is queued again when
+///   the zone resolves to a Collection the indexer has not caught up with;
 /// - anything else (a failed read of the Item, an Item that does not decode):
 ///   as before for either kind of address. One already indexed as a domain
 ///   has the height consumed and is observed again at its next transaction.
@@ -1158,8 +1165,23 @@ fn settle_failed_domain_observation(
     if !each_height && let Some(below) = newest.checked_sub(1) {
         store.complete_address_refresh_through(&visited.address, below)?;
     }
-    let keep = error.is::<super::dns_zone::ZoneReadFailed>()
-        || !(indexed_before || error.is::<super::dns_zone::NotInZone>());
+    let not_in_zone = error.is::<super::dns_zone::NotInZone>();
+    // An Item first seen and judged not in the zone is kept as unclassified,
+    // so a later resolution of the zone can find it and observe it again.
+    if not_in_zone && store.kind_of(&visited.address)?.is_none() {
+        store.upsert(&IndexedRecord {
+            address: visited.address.clone(),
+            kind: "unclassified".to_owned(),
+            creator: None,
+            counterparty: None,
+            status: None,
+            deadline: None,
+            last_seqno: visited.last_block_seqno,
+            updated_at: time_format::now(),
+            dto_json: "{}".to_owned(),
+        })?;
+    }
+    let keep = error.is::<super::dns_zone::ZoneReadFailed>() || !(indexed_before || not_in_zone);
     tracing::warn!(
         target: "indexer",
         address = %visited.address,
@@ -5245,9 +5267,49 @@ mod dns_item_tests {
             store.queue_address_refresh_for_test(&item, 21, 0).unwrap();
             drain(&chain, &store).await;
             assert!(store.queued_heights_for_test(&item).unwrap().is_empty(), "{unknown:?}");
-            // and none of it published a domain
-            stored_kind(&store, &item, unknown);
+            // none of it published a domain, and the Item is kept as
+            // unclassified so a later resolution can find it
+            assert_eq!(
+                store.kind_of(&item).unwrap().as_deref(),
+                Some("unclassified"),
+                "{unknown:?}"
+            );
             assert!(store.dns_domain_history(0, "", 10).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_item_refused_by_an_unavailable_zone_is_indexed_once_the_zone_resolves() {
+        for unknown in UNKNOWN {
+            let (root, collection) = (address(-1, 0x11), address(0, 0x5a));
+            let chain = Arc::new(ZoneChain::delegating(&root, &collection));
+            let store = IndexerStore::open_in_memory().unwrap();
+            let item = queue_unknown_item(&chain, &store, &collection, unknown, 7..=20);
+            *chain.param.lock().unwrap() = RootParam::Absent;
+            drain(&chain, &store).await;
+            drain(&chain, &store).await;
+            assert!(store.queued_heights_for_test(&item).unwrap().is_empty(), "{unknown:?}");
+            assert_eq!(
+                store.kind_of(&item).unwrap().as_deref(),
+                Some("unclassified"),
+                "{unknown:?}"
+            );
+
+            // The root is deployed and the Item has no further transaction.
+            *chain.param.lock().unwrap() = RootParam::Value(dns_zone::testing::root_param(&root));
+            store.publish_through_for_tests(30).unwrap();
+            store.record_published_block_for_tests(30, 1_800_000_000).unwrap();
+            let provider: Arc<dyn ChainProvider> = chain.clone();
+            dns_zone::refresh_published(&provider, &store, &dns_zone::RootSource::ConfigParam)
+                .await
+                .unwrap();
+            dns_zone::catch_up_with_zone(&store, dns_zone::CATCH_UP_BATCH).unwrap();
+            assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(30, 0)], "{unknown:?}");
+            drain(&chain, &store).await;
+            assert_eq!(store.kind_of(&item).unwrap().as_deref(), Some("dns_domain"), "{unknown:?}");
+            let history = store.dns_domain_history(0, "", 10).unwrap();
+            assert_eq!(history.iter().map(|row| row.observed_mc_seqno).collect::<Vec<_>>(), [30]);
+            assert!(store.queued_heights_for_test(&item).unwrap().is_empty(), "{unknown:?}");
         }
     }
 
@@ -5260,7 +5322,11 @@ mod dns_item_tests {
             let item = queue_unknown_item(&chain, &store, &other, unknown, 7..=7);
             drain(&chain, &store).await;
             assert!(store.queued_heights_for_test(&item).unwrap().is_empty(), "{unknown:?}");
-            stored_kind(&store, &item, unknown);
+            assert_eq!(
+                store.kind_of(&item).unwrap().as_deref(),
+                Some("unclassified"),
+                "{unknown:?}"
+            );
             assert!(store.dns_domain_history(0, "", 10).unwrap().is_empty());
         }
     }
