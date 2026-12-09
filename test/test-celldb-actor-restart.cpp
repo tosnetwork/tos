@@ -129,6 +129,23 @@ struct CellDbActorTestAccess {
     });
   }
 
+  static void read_stored_cell(td::actor::ActorId<CellDb> db, vm::Cell::Hash hash, td::Promise<std::string> promise) {
+    td::actor::send_lambda(db, [db, hash, promise = std::move(promise)]() mutable {
+      auto inner = db.get_actor_unsafe().cell_db_.get();
+      td::actor::send_lambda(inner, [inner, hash, promise = std::move(promise)]() mutable {
+        std::string value;
+        auto result = inner.get_actor_unsafe().cell_db_->get(hash.as_slice(), value);
+        if (result.is_error()) {
+          promise.set_error(result.move_as_error());
+        } else if (result.ok() == td::KeyValue::GetStatus::NotFound) {
+          promise.set_error(td::Status::Error("missing serialized CellDb cell"));
+        } else {
+          promise.set_value(std::move(value));
+        }
+      });
+    });
+  }
+
   static void refcount(td::actor::ActorId<CellDb> db, vm::Cell::Hash hash, td::Promise<td::int32> promise) {
     td::actor::send_lambda(db, [db, hash, promise = std::move(promise)]() mutable {
       auto inner = db.get_actor_unsafe().cell_db_.get();
@@ -450,6 +467,14 @@ class CellDbActorSession {
     run_until([&] { return refcount(root_hash) == 0; }, "garbage collection of old root");
   }
 
+  std::string read_stored_cell(const vm::Cell::Hash& hash) {
+    return expect_result_ok(ask<std::string>([&](auto promise) {
+                              tos::validator::CellDbActorTestAccess::read_stored_cell(cell_db_id_, hash,
+                                                                                      std::move(promise));
+                            }),
+                            "read stored CellDb value with the standard merge operator");
+  }
+
   td::int32 refcount(const vm::Cell::Hash& hash) {
     return expect_result_ok(ask<td::int32>([&](auto promise) {
                               tos::validator::CellDbActorTestAccess::refcount(cell_db_id_, hash, std::move(promise));
@@ -630,11 +655,8 @@ void test_import_preserves_shared_cell(bool as_boc) {
     session.import_then_rollback(manifest_dir + "/shared.boc", vm::CellBuilder().store_ref(shared).finalize());
   }
   {
-    auto db = expect_result_ok(td::RocksDb::open(db_path), "reopen fixture");
-    std::string stored;
-    EXPECT_TRUE(expect_result_ok(db.get(shared->get_hash().as_slice(), stored), "read shared cell") ==
-                td::KeyValue::GetStatus::Ok);
-    EXPECT_TRUE(stored == value);
+    CellDbActorSession session(db_path, opts);
+    EXPECT_TRUE(session.read_stored_cell(shared->get_hash()) == value);
   }
   td::rmrf(dir).ignore();
 }
