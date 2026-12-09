@@ -482,8 +482,17 @@ impl SendPartV2 {
         peer.stats.on_drop(self.in_flight_symbols)
     }
 
-    pub(crate) fn on_send(&mut self, info: SendInfoV2, peer: &Arc<RldpPeer>) -> Result<()> {
-        let timestamp_micros = peer.stats.timestamp_micros();
+    /// Records a chunk as sent. `timestamp_micros` is the peer statistics
+    /// clock read before the chunk was handed to the network, so that the
+    /// round trip measured on its acknowledgement covers the whole exchange
+    /// even when the acknowledgement is already queued by the time the send
+    /// call returns.
+    pub(crate) fn on_send(
+        &mut self,
+        info: SendInfoV2,
+        peer: &Arc<RldpPeer>,
+        timestamp_micros: u64,
+    ) -> Result<()> {
         let first_sent_at_micros = self
             .seqno_min_sent
             .as_ref()

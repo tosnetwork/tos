@@ -1550,8 +1550,11 @@ impl RldpNode {
                 #[cfg(feature = "telemetry")]
                 tag: context.tag,
             };
+            // The send time is read before the send: the task can be suspended
+            // inside it for longer than the peer needs to acknowledge the chunk.
+            let sent_at_micros = context.peer.stats.timestamp_micros();
             context.adnl.send_custom(&chunk, &context.peers).await?;
-            transfer.on_send(is_probe, &context.peer)?;
+            transfer.on_send(is_probe, &context.peer, sent_at_micros)?;
             if let Ok(Some(ack)) = transfer.ack_pong.try_recv() {
                 new_received = on_ack(transfer, ack)?
             }

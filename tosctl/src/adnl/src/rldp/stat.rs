@@ -135,21 +135,25 @@ impl BandwidthStats {
                 self.paused_at_micros.store(0, Ordering::Relaxed);
             }
             let passed_micros = max(
-                max_packet.sent_at_micros - max_packet.bandwidth_info.first_sent_at_micros, // sent
-                timestamp_micros - max_delivered_at_micros,                                 // ack
+                max_packet
+                    .sent_at_micros
+                    .saturating_sub(max_packet.bandwidth_info.first_sent_at_micros), // sent
+                timestamp_micros.saturating_sub(max_delivered_at_micros), // ack
             ) as u32;
-            if passed_micros == 0 {
-                fail!("Zero delivery time")
-            }
-            let delivered =
-                delivered_count + new_received - max_packet.bandwidth_info.delivered_count;
-            let rate = delivered * 1000000 / passed_micros;
-            if !max_packet.bandwidth_info.is_paused
-                || (rate >= self.windowed_max.load(Ordering::Relaxed))
-            {
-                let windowed_max = self.windowed_max_stat.on_value(rate, timestamp_micros);
-                if windowed_max > 0 {
-                    self.windowed_max.store(windowed_max, Ordering::Relaxed)
+            // An interval below the clock's resolution gives no rate. The ack
+            // is still counted; only the rate sample is left out, so the
+            // transfer goes on and the lock taken above is always released.
+            if passed_micros > 0 {
+                let delivered =
+                    delivered_count + new_received - max_packet.bandwidth_info.delivered_count;
+                let rate = delivered * 1000000 / passed_micros;
+                if !max_packet.bandwidth_info.is_paused
+                    || (rate >= self.windowed_max.load(Ordering::Relaxed))
+                {
+                    let windowed_max = self.windowed_max_stat.on_value(rate, timestamp_micros);
+                    if windowed_max > 0 {
+                        self.windowed_max.store(windowed_max, Ordering::Relaxed)
+                    }
                 }
             }
             self.delivered_count
@@ -657,9 +661,12 @@ impl RoundtripStats {
     }
 
     fn update(&self, mut roundtrip_micros: u32, timestamp_micros: u64) -> Result<()> {
-        if (roundtrip_micros == 0) || (roundtrip_micros > Self::MAX_ROUNDTRIP_MICROS) {
+        if roundtrip_micros > Self::MAX_ROUNDTRIP_MICROS {
             fail!("Suspicious roundtrip sample {}", roundtrip_micros)
         }
+        // A sample below the clock's resolution, zero included, is a fast
+        // round trip and not an error: like every other short sample it counts
+        // as the minimum.
         roundtrip_micros = roundtrip_micros.max(Self::MIN_ROUNDTRIP_MICROS);
         let windowed_min_micros =
             self.windowed_min_micros_stat.on_value(roundtrip_micros, timestamp_micros);
@@ -938,8 +945,10 @@ impl StatsV2 {
         min_timeout_ms: u64,
     ) -> Result<()> {
         let timestamp_micros = self.timestamp_micros();
-        self.roundtrip
-            .update((timestamp_micros - max_packet.sent_at_micros) as u32, timestamp_micros)?;
+        self.roundtrip.update(
+            timestamp_micros.saturating_sub(max_packet.sent_at_micros) as u32,
+            timestamp_micros,
+        )?;
         self.bandwidth.update(max_packet, new_received, timestamp_micros)?;
         self.v1.update(min_timeout_ms);
         Ok(())
@@ -1028,4 +1037,75 @@ impl StatsConfigV2 {
     const INITIAL_BANDWIDTH: u32 = 100;
     const INITIAL_ROUNDTRIP_MICROS: u32 = 500000;
     const PACKET_TRESHOLD: u32 = 3;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BandwidthStats, PacketBandwidthInfo, RoundtripStats, StatsConfigV2, StatsV2};
+    use crate::rldp::send::SendPacketV2;
+    use std::sync::atomic::Ordering;
+
+    // The clock the statistics read has microsecond resolution, so an
+    // acknowledgement handled in the same microsecond as its send time gives
+    // a zero sample. No test here depends on what a clock reads to produce
+    // one: the timestamps are given.
+
+    #[test]
+    fn a_zero_roundtrip_sample_counts_as_the_minimum() {
+        let stats = RoundtripStats::new(StatsConfigV2::INITIAL_ROUNDTRIP_MICROS)
+            .expect("roundtrip statistics");
+        stats.update(0, 1).expect("a zero sample is accepted");
+        assert_eq!(stats.last_micros.load(Ordering::Relaxed), RoundtripStats::MIN_ROUNDTRIP_MICROS);
+        let (smoothed_micros, _) = stats.smoothed_micros.load();
+        assert_eq!(smoothed_micros, f64::from(RoundtripStats::MIN_ROUNDTRIP_MICROS));
+    }
+
+    #[test]
+    fn an_overlong_roundtrip_sample_is_still_refused() {
+        let stats = RoundtripStats::new(StatsConfigV2::INITIAL_ROUNDTRIP_MICROS)
+            .expect("roundtrip statistics");
+        assert!(stats.update(RoundtripStats::MAX_ROUNDTRIP_MICROS + 1, 1).is_err());
+        assert!(stats.update(RoundtripStats::MAX_ROUNDTRIP_MICROS, 1).is_ok());
+    }
+
+    #[test]
+    fn a_zero_delivery_interval_counts_the_ack_and_releases_the_lock() {
+        const NOW_MICROS: u64 = 1_000;
+        let stats = BandwidthStats::new(StatsConfigV2::INITIAL_BANDWIDTH);
+        // The only packet in flight, sent and acknowledged at the instant of
+        // the previous delivery: both intervals the rate is taken over are 0.
+        let packet = SendPacketV2 {
+            bandwidth_info: PacketBandwidthInfo {
+                delivered_count: 0,
+                delivered_at_micros: NOW_MICROS,
+                first_sent_at_micros: NOW_MICROS,
+                is_paused: false,
+            },
+            sent_at_micros: NOW_MICROS,
+        };
+        stats.update(packet, 1, NOW_MICROS).expect("an ack without a rate sample is accepted");
+        // No rate sample was taken.
+        assert_eq!(stats.windowed_max.load(Ordering::Relaxed), StatsConfigV2::INITIAL_BANDWIDTH);
+        // The ack is counted and the lock bit is clear, so the next user of
+        // the statistics does not wait on it.
+        assert_eq!(stats.delivered_count.load(Ordering::Relaxed), 1);
+        let info = stats.on_send(NOW_MICROS);
+        assert_eq!(info.delivered_count, 1);
+        assert_eq!(info.delivered_at_micros, NOW_MICROS);
+    }
+
+    #[test]
+    fn an_ack_at_its_send_time_does_not_fail_the_transfer() {
+        let stats = StatsV2::new(StatsConfigV2::default(), 500).expect("peer statistics");
+        // A send time no earlier than any later reading of the statistics
+        // clock: the measured round trip is exactly zero.
+        let sent_at_micros = u64::MAX;
+        let bandwidth_info = stats.on_send(false, sent_at_micros).expect("send is recorded");
+        let packet = SendPacketV2 { bandwidth_info, sent_at_micros };
+        stats.on_ack(packet, 1, 500).expect("the ack is accepted");
+        assert_eq!(
+            stats.roundtrip.last_micros.load(Ordering::Relaxed),
+            RoundtripStats::MIN_ROUNDTRIP_MICROS
+        );
+    }
 }
