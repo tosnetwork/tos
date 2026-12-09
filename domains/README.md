@@ -65,6 +65,13 @@ asks that root resolver which Collection serves `.tos`, and reads
 checkpoint. If any of the three is missing or malformed, the application
 reports it and prepares no transaction; there is no built-in address to fall
 back to.
+
+Before preparing a payment and again after the user confirms it, the registrar
+reads the current delegation and launch time. At each check it also reads the
+signed network ID from ConfigParam 19 at the same block and matches it to the
+connected wallet. A change of Root, Collection or launch time requires a
+fresh inspection and confirmation.
+
 The checked-in `_headers` policy must be reproduced by the actual CDN (a meta
 CSP cannot enforce `frame-ancestors`). Before public deployment, run the
 localnet acceptance suite with a real injected wallet and commission an

@@ -13,7 +13,7 @@ import {
   formatRawAddress, parseBoc, serializeBoc, validateHop,
   type Cell, type RawAddress,
 } from '@tos-domains/protocol';
-import { TosRpc, stackBigInt, stackNumber, type RpcBlockId } from './rpc.js';
+import { TosRpc, sameCheckpoint, stackBigInt, stackNumber, type RpcBlockId } from './rpc.js';
 
 /** The encoded query that asks a root resolver who serves `.tos`. */
 export const TOS_ZONE_QUERY = new Uint8Array([0x74, 0x6f, 0x73, 0x00]);
@@ -72,8 +72,26 @@ function stackCell(entry: unknown): Cell | null {
 
 type ConfigAnswer = { config?: { bytes?: string }; block_id?: RpcBlockId };
 
-/** Reads the zone at the checkpoint the endpoint answers ConfigParam 4 from. */
-export async function resolveZone(endpoint: string): Promise<Zone> {
+async function checkWalletNetwork(rpc: TosRpc, checkpoint: RpcBlockId, walletNetwork: string): Promise<void> {
+  const identity = await rpc.call<ConfigAnswer>('getConfigParam', {
+    config_id: 19, seqno: checkpoint.seqno, with_proof: true,
+  });
+  if (!identity.block_id || !sameCheckpoint(identity.block_id, checkpoint)) {
+    throw new Error('ConfigParam 19 did not match the .tos masterchain checkpoint');
+  }
+  if (!identity.config?.bytes) throw new Error('The RPC omitted ConfigParam 19 (network ID)');
+  const cell = parseBoc(base64ToBytes(identity.config.bytes)).beginParse();
+  if (cell.remainingBits !== 32 || cell.remainingRefs !== 0) {
+    throw new Error('ConfigParam 19 must contain one signed 32-bit network ID');
+  }
+  const network = BigInt.asIntN(32, cell.loadUint(32)).toString();
+  if (network !== walletNetwork) {
+    throw new Error(`RPC network ${network} differs from wallet network ${walletNetwork}. Check the RPC endpoint.`);
+  }
+}
+
+/** Reads the current zone. For a payment, also binds that checkpoint to the wallet network. */
+export async function resolveZone(endpoint: string, walletNetwork?: string): Promise<Zone> {
   const rpc = new TosRpc(endpoint);
   let answer: ConfigAnswer;
   try {
@@ -89,6 +107,7 @@ export async function resolveZone(endpoint: string): Promise<Zone> {
   }
   if (!answer.config?.bytes) throw new Error('ConfigParam 4 was returned without a value');
   const root = rootFromConfigCell(parseBoc(base64ToBytes(answer.config.bytes)));
+  if (walletNetwork !== undefined) await checkWalletNetwork(rpc, checkpoint, walletNetwork);
 
   const query = new Builder();
   for (const byte of TOS_ZONE_QUERY) query.storeUint(byte, 8);
