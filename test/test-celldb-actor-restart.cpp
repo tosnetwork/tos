@@ -650,8 +650,9 @@ void test_restart_import_pin_recovery() {
   std::vector<td::Ref<vm::Cell>> level;
   constexpr unsigned leaf_count = 2048;
   static_assert(leaf_count > tos::validator::kMaxImportActorBatchCells);
+  const std::string leaf_payload(48, 's');
   for (unsigned i = 0; i < leaf_count; ++i) {
-    level.push_back(vm::CellBuilder().store_long(i, 32).finalize());
+    level.push_back(vm::CellBuilder().store_long(i, 32).store_bytes(leaf_payload).finalize());
   }
   const auto orphan_leaf = level[0]->get_hash();
   while (level.size() > 1) {
