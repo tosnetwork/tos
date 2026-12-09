@@ -50,7 +50,7 @@ class GetNextKeyBlocks : public td::actor::Actor {
   void got_result(td::BufferSlice res);
 
   void download_next_proof();
-  void got_next_proof(td::BufferSlice proof);
+  void got_next_proof(td::Result<td::BufferSlice> result);
   void checked_next_proof();
   void got_next_block_handle(BlockHandle handle);
 
@@ -72,6 +72,7 @@ class GetNextKeyBlocks : public td::actor::Actor {
   td::actor::ActorId<adnl::AdnlExtClient> client_;
   td::Promise<std::vector<BlockIdExt>> promise_;
 
+  bool retried_current_proof_ = false;
   std::vector<BlockIdExt> pending_;
   std::vector<BlockIdExt> res_;
 

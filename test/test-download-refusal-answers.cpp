@@ -1144,19 +1144,23 @@ void query_deadlines(Harness &h, Path path) {
     server->answer(tos_api::tosNode_prepareKeyBlockProof::ID,
                    create_serialize_tl_object<tos_api::tosNode_preparedProof>());
     server->hold(tos_api::tosNode_downloadKeyBlockProof::ID);
+    server->exhaust(
+        create_serialize_tl_object<tos_api::tosNode_prepareKeyBlockProof>(create_tl_block_id(key_block), false));
     auto [overlays, client] = h.transport(server, path);
     auto outcome = std::make_shared<Outcome<std::vector<BlockIdExt>>>();
     td::Timestamp deadline;
     h.run([&] {
-      deadline = td::Timestamp::in(download_timeout);
+      deadline = td::Timestamp::in(2.5);
       td::actor::create_actor<GetNextKeyBlocks>("key blocks", from, 8, k_local, k_overlay, peer_for(path), 1, deadline,
                                                 h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
                                                 td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
           .release();
     });
+    h.wait_until([&] { return server->sent().size() >= 2; }, "listed key did not request its proof");
+    server->next_window();
     require_phase_held(h, *server, outcome, deadline,
                        {tos_api::tosNode_getNextKeyBlockIds::ID, tos_api::tosNode_prepareKeyBlockProof::ID,
-                        tos_api::tosNode_downloadKeyBlockProof::ID},
+                        tos_api::tosNode_prepareKeyBlockProof::ID, tos_api::tosNode_downloadKeyBlockProof::ID},
                        path, "key-block proof download" + where);
   }
 
