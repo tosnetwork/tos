@@ -2328,7 +2328,18 @@ tos_test(test-validate-query-rules)
 set_tests_properties(test-validate-query-rules PROPERTIES FAIL_REGULAR_EXPRESSION "(^|[^0-9])0 test\\(s\\) passed")
 set_property(TEST test-validate-query-rules APPEND PROPERTY LABELS queue-codec)
 tos_test(test-celldb-streaming-import)
-tos_test(test-celldb-actor-restart)
+tos_test(test-celldb-actor-restart --compatibility)
+# Run each streaming lifecycle independently on both disk-backed CellDb implementations.
+foreach(backend IN ITEMS v1 v2)
+  foreach(scenario IN ITEMS
+      shared-raw shared-boc adopt-old-shared adopt-diamond wrong-snapshot-root
+      restart-import-pins overlapping-import-pins pin-cleanup-read-failure
+      pinned-cell-migration ordinary-store-during-rollback)
+    set(case_name "test-celldb-${backend}-${scenario}")
+    add_test(NAME "${case_name}" COMMAND test-celldb-actor-restart "--${scenario}" "${backend}")
+    set_tests_properties("${case_name}" PROPERTIES LABELS celldb-matrix)
+  endforeach()
+endforeach()
 tos_test(test-inmemory-celldb-dec)
 tos_test(test-validator-options)
 tos_test(test-block-handle-flags)

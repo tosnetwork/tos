@@ -372,7 +372,16 @@ class Manager : public ValidatorManagerImpl {
   }
 
   void get_block_handle(BlockIdExt id, bool force, td::Promise<BlockHandle> promise) override {
-    promise.set_value(create_empty_block_handle(id));
+    auto handle = create_empty_block_handle(id);
+    if (verified_key_ == id) {
+      handle->set_is_key_block(true);
+      handle->flushed_upto(handle->version());
+    }
+    promise.set_value(std::move(handle));
+  }
+  void validate_block_proof_rel(BlockIdExt id, BlockIdExt, td::BufferSlice, td::Promise<td::Unit> promise) override {
+    verified_key_ = id;
+    promise.set_value(td::Unit());
   }
   void get_download_token(size_t download_size, td::uint32 priority, td::Timestamp timeout,
                           td::Promise<std::unique_ptr<ActionToken>> promise) override {
@@ -425,6 +434,7 @@ class Manager : public ValidatorManagerImpl {
   };
 
   std::shared_ptr<std::atomic<int>> live_tokens_;
+  std::optional<BlockIdExt> verified_key_;
 };
 
 template <class T>
@@ -1027,6 +1037,52 @@ void require_phase_held(Harness &h, Server &server, const std::shared_ptr<Outcom
   server.release_held();
 }
 
+void refused_listed_key(Harness &h, Path path, bool has_verified_prefix) {
+  auto server = std::make_shared<Server>();
+  const BlockSeqno start = path == Path::overlay ? 90 : 93;
+  auto from = block_with_data(masterchainId, start, block_bytes(0x60));
+  auto first_key = block_with_data(masterchainId, start + 1, block_bytes(0x61));
+  auto refused_key = block_with_data(masterchainId, start + 2, block_bytes(0x62));
+  std::vector<tos_api::object_ptr<tos_api::tosNode_blockIdExt>> listed;
+  if (has_verified_prefix) {
+    // Preparing and downloading the first proof spends the two medium
+    // requests this source gets in the fixture's admission window.
+    listed.push_back(create_tl_block_id(first_key));
+  } else {
+    server->exhaust(
+        create_serialize_tl_object<tos_api::tosNode_prepareKeyBlockProof>(create_tl_block_id(refused_key), false));
+  }
+  listed.push_back(create_tl_block_id(refused_key));
+  server->answer(tos_api::tosNode_getNextKeyBlockIds::ID,
+                 create_serialize_tl_object<tos_api::tosNode_keyBlocks>(std::move(listed), false, false));
+  server->answer(tos_api::tosNode_prepareKeyBlockProof::ID,
+                 create_serialize_tl_object<tos_api::tosNode_preparedProof>());
+  server->answer(tos_api::tosNode_downloadKeyBlockProof::ID, td::BufferSlice("the first key proof"));
+
+  auto [overlays, client] = h.transport(server, path);
+  auto outcome = std::make_shared<Outcome<std::vector<BlockIdExt>>>();
+  h.run([&] {
+    td::actor::create_actor<GetNextKeyBlocks>("key blocks", from, 8, k_local, k_overlay, peer_for(path), 1,
+                                              td::Timestamp::in(2.5), h.manager(),
+                                              td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                                              td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
+        .release();
+  });
+  h.wait_until([&] { return outcome->done(); }, "listed key proof refusal did not finish");
+  require(server->answered_refusals() > 0, "the peer did not refuse a key proof for capacity");
+  std::vector<td::int32> expected{tos_api::tosNode_getNextKeyBlockIds::ID};
+  if (has_verified_prefix) {
+    expected.push_back(tos_api::tosNode_prepareKeyBlockProof::ID);
+    expected.push_back(tos_api::tosNode_downloadKeyBlockProof::ID);
+    require(outcome->result->is_ok() && outcome->result->ok() == std::vector<BlockIdExt>{first_key},
+            "listed key proof refusal did not return the verified prefix");
+  } else {
+    require_error(*outcome->result, ErrorCode::notready, "listed key proof lost the refusal");
+  }
+  expected.push_back(tos_api::tosNode_prepareKeyBlockProof::ID);
+  require(sent_ids(server->sent()) == expected, "refused listed key proof was retried on the same peer");
+}
+
 // Each query a download sends is bounded by the download's own deadline, not
 // only by the query's: on both paths, for the first query and every later
 // phase. The token is given back when the download gives up, while the held
@@ -1268,6 +1324,8 @@ int main() {
     download_proof(harness, path, true);
     download_state(harness, path, true);
     download_state(harness, path, false);
+    refused_listed_key(harness, path, false);
+    refused_listed_key(harness, path, true);
     query_deadlines(harness, path);
   }
   std::printf("DOWNLOAD_REFUSAL_ANSWERS_OK\n");

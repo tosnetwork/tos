@@ -31,7 +31,9 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 #include "block/block-auto.h"
@@ -49,6 +51,7 @@
 #include "tos/tos-tl.hpp"
 #include "vm/boc.h"
 #include "vm/cells/DataCell.h"
+#include "vm/cells/PrunnedCell.h"
 #include "vm/db/CellDbExtCell.h"
 #include "vm/db/CellStorage.h"
 
@@ -121,10 +124,7 @@ CellDbGcPauseLease::~CellDbGcPauseLease() {
 
 void CellDbGcPauseLease::drop_uncommitted() noexcept {
   if (!db_.empty()) {
-    // Best-effort release. If a rollback manifest exists, CellDbIn will
-    // erase only cells whose current serialized bytes still match the
-    // imported refcnt=1 value, then resume GC. Without a manifest this
-    // degenerates to the original resume-only lease.
+    // Drop the import's temporary ownership before resuming GC.
     if (!rollback_manifest_path_.empty() && rollback_cells_ > 0) {
       td::actor::send_closure(db_, &CellDbIn::rollback_streaming_import_manifest,
                               std::move(rollback_manifest_path_), rollback_cells_, rollback_bytes_,
@@ -1157,6 +1157,9 @@ void CellDbIn::resume_gc_for_import() {
   if (gc_pause_count_ == 0) {
     // Re-arm the alarm immediately so a long-deferred GC pass can
     // catch up promptly after the import window closes.
+    if (migration_active_ && !streaming_pin_cleanup_failed_) {
+      migrate_after_ = td::Timestamp::now();
+    }
     alarm_timestamp() = td::Timestamp::now();
   }
 }
@@ -1205,7 +1208,7 @@ void CellDbIn::set_block(KeyHash key_hash, DbEntry e) {
 }
 
 void CellDbIn::migrate_cell(td::Bits256 hash) {
-  if (permanent_mode_) {
+  if (permanent_mode_ || gc_pause_count_ != 0 || streaming_pin_cleanup_failed_) {
     return;
   }
   cells_to_migrate_.insert(hash);
@@ -1217,6 +1220,11 @@ void CellDbIn::migrate_cell(td::Bits256 hash) {
 
 void CellDbIn::migrate_cells() {
   migrate_after_ = td::Timestamp::never();
+  // A staged cell may still need to be erased by bounded journal replay.
+  // Defer rewriting its representation until the final import lease ends.
+  if (gc_pause_count_ != 0 || streaming_pin_cleanup_failed_) {
+    return;
+  }
   if (db_write_ != DbWrite::None) {
     action_queue_.push_back([self = this](td::Result<td::Unit> R) mutable {
       R.ensure();  // CELDB_LEGACY_FATAL_INVARIANT: queued migration resumes only after actor-local DB mutation completion.
@@ -1699,18 +1707,26 @@ struct StreamingImportSpool {
   }
 };
 
+// Positions correspond to the dense stack in the durable pin journal.
+struct StreamingImportFrontier {
+  std::vector<vm::Cell::Hash> hashes;
+  std::unordered_map<vm::Cell::Hash, size_t, vm::CellHashF> positions;
+  size_t peak = 0;
+  bool frozen = false;
+};
+
 struct StreamingImportJob {
   // Inputs captured at spawn time (immutable while the worker runs).
   PersistentStateImportRequest request;
   td::Promise<PersistentStateImportResult> promise;
   std::shared_ptr<LiveCellDbReaderProvider> provider;
   std::shared_ptr<StreamingImportSpool> spool;
-  std::shared_ptr<StreamingImportSpool> rollback_spool;
+  std::string pin_journal;
+  StreamingImportFrontier frontier;
   std::shared_ptr<std::atomic<bool>> cancel_requested = std::make_shared<std::atomic<bool>>(false);
   std::shared_ptr<std::atomic<bool>> worker_done = std::make_shared<std::atomic<bool>>(false);
   td::actor::ActorOwn<td::actor::Actor> completion_actor;
   std::shared_ptr<fullnode::PersistentStateSpoolReservation> spool_reservation;
-  td::uint64 spool_budget_bytes = 0;
   vm::Cell::Hash expected_hash{};
 
   // The worker publishes these fields with a release store to worker_done.
@@ -1734,7 +1750,6 @@ struct StreamingImportJob {
   // before posting the continuation; CellDbIn opens this read handle and
   // advances the counters only from its serialized actor loop.
   td::FileFd spool_reader;
-  td::FileFd rollback_writer;
   td::uint64 spool_cells_committed = 0;
   td::uint64 spool_bytes_committed = 0;
   td::uint64 rollback_cells_recorded = 0;
@@ -1814,24 +1829,6 @@ CellDbIn::~CellDbIn() {
     if (!job->spool_reader.empty()) {
       job->spool_reader.close();
     }
-    if (!job->rollback_writer.empty()) {
-      auto sync_status = job->rollback_writer.sync();
-      LOG_IF(WARNING, sync_status.is_error())
-          << "CellDbIn shutdown: failed to sync streaming-import rollback manifest before preserving it: "
-          << sync_status;
-      job->rollback_writer.close();
-    }
-    if (job->rollback_spool != nullptr && !job->rollback_spool->path.empty() &&
-        job->rollback_spool->cells > 0) {
-      auto preserved_path = std::move(job->rollback_spool->path);
-      job->rollback_spool->path.clear();
-      LOG(ERROR) << "CellDbIn shutdown preserved streaming-import rollback manifest "
-                 << preserved_path << " cells=" << job->rollback_spool->cells
-                 << " bytes=" << job->rollback_spool->bytes
-                 << "; startup recovery will replay it before metadata validation";
-    }
-    job->promise.set_error(
-        td::Status::Error("CellDbIn::import_persistent_state_streaming cancelled by CellDbIn shutdown"));
   }
 
   for (auto& rollback : streaming_rollback_jobs_) {
@@ -1860,6 +1857,317 @@ constexpr const char* kStreamingImportRollbackManifestMarker = ".celldb-rollback
 constexpr const char* kStreamingImportPartialSuffix = ".partial";
 constexpr const char* kStreamingImportAdoptedSuffix = ".adopted";
 constexpr const char* kStreamingImportCommittedSuffix = ".committed";
+
+constexpr td::Slice kStreamingPinHeadPrefix{"tos-celldb-streaming-import-pin-journal/head/"};
+constexpr td::Slice kStreamingPinHeadEnd{"tos-celldb-streaming-import-pin-journal/head0"};
+
+bool is_streaming_pin_head(td::Slice key) {
+  return td::begins_with(key, kStreamingPinHeadPrefix);
+}
+
+// RocksDB's ordinary WriteBatch cannot read its pending writes. Keep the
+// changes from this bounded actor batch visible to subsequent cell updates.
+class StreamingCellBatch {
+ public:
+  explicit StreamingCellBatch(td::KeyValue& db) : db_(db) {
+  }
+
+  td::Result<td::KeyValue::GetStatus> get(td::Slice key, std::string& value) {
+    auto key_string = key.str();
+    auto it = changes_.find(key_string);
+    if (it != changes_.end()) {
+      if (it->second.empty()) {
+        return td::KeyValue::GetStatus::NotFound;
+      }
+      value = it->second;
+      return td::KeyValue::GetStatus::Ok;
+    }
+    TRY_RESULT(found, db_.get(key, value));
+    auto delta = refcnt_deltas_.find(key_string);
+    if (found == td::KeyValue::GetStatus::Ok && delta != refcnt_deltas_.end()) {
+      vm::CellStorer::merge_value_and_refcnt_diff(value, vm::CellStorer::serialize_refcnt_diffs(delta->second));
+    }
+    return found;
+  }
+
+  void set(td::Slice key, std::string value) {
+    auto key_string = key.str();
+    refcnt_deltas_.erase(key_string);
+    changes_[std::move(key_string)] = std::move(value);
+  }
+
+  void erase(td::Slice key) {
+    auto key_string = key.str();
+    refcnt_deltas_.erase(key_string);
+    changes_[std::move(key_string)].clear();
+  }
+
+  // Existing values, particularly compressed cells, can be large. Keep
+  // only a fixed-size delta unless this batch is already writing the cell.
+  void change_refcnt(td::Slice key, td::int32 delta) {
+    auto key_string = key.str();
+    auto it = changes_.find(key_string);
+    if (it != changes_.end()) {
+      vm::CellStorer::merge_value_and_refcnt_diff(it->second, vm::CellStorer::serialize_refcnt_diffs(delta));
+    } else {
+      refcnt_deltas_[std::move(key_string)] += delta;
+    }
+  }
+
+  td::Status flush() {
+    for (const auto& [key, value] : changes_) {
+      if (value.empty()) {
+        TRY_STATUS(db_.erase(key));
+      } else {
+        TRY_STATUS(db_.set(key, value));
+      }
+    }
+    for (const auto& [key, delta] : refcnt_deltas_) {
+      TRY_STATUS(db_.merge(key, vm::CellStorer::serialize_refcnt_diffs(delta)));
+    }
+    return td::Status::OK();
+  }
+
+ private:
+  td::KeyValue& db_;
+  std::map<std::string, std::string> changes_;
+  std::map<std::string, td::int32> refcnt_deltas_;
+};
+
+class StreamingCellRefCreator final : public vm::ExtCellCreator {
+ public:
+  td::Result<td::Ref<vm::Cell>> ext_cell(vm::Cell::LevelMask mask, td::Slice hashes, td::Slice depths) override {
+    TRY_RESULT(cell, vm::PrunnedCell<td::Unit>::create(vm::PrunnedCellInfo{mask, hashes, depths}, td::Unit{}));
+    return td::Ref<vm::Cell>(std::move(cell));
+  }
+};
+
+std::string streaming_pin_entry_key(td::Slice head, td::uint64 index) {
+  // Use a different prefix so startup can enumerate heads without scanning
+  // the individual decrements.
+  return PSTRING() << "tos-celldb-streaming-import-pin-journal/entry/" << head.substr(kStreamingPinHeadPrefix.size())
+                   << "/" << index;
+}
+
+void set_streaming_pin_head(StreamingCellBatch& batch, td::Slice head, td::uint64 size) {
+  if (size == 0) {
+    batch.erase(head);
+  } else {
+    batch.set(head, std::string(reinterpret_cast<const char*>(&size), sizeof(size)));
+  }
+}
+
+// BoCs are processed child-first, but they need not be in depth-first
+// order. At the memory bound, keep the current frontier and fall back to
+// durable per-cell pins for the rest of that import.
+class StreamingFrontierBatch {
+ public:
+  StreamingFrontierBatch(StreamingImportFrontier& frontier, StreamingCellBatch& batch, td::Slice head,
+                         td::uint64 durable_pins)
+      : frontier_(frontier), batch_(batch), head_(head), pins_(durable_pins) {
+  }
+
+  bool take(const vm::Cell::Hash& hash) {
+    if (frontier_.frozen) {
+      return false;
+    }
+    auto it = frontier_.positions.find(hash);
+    if (it == frontier_.positions.end()) {
+      return false;
+    }
+    const auto position = it->second;
+    const auto last = frontier_.hashes.size() - 1;
+    remember(position);
+    if (position != last) {
+      remember(last);
+      auto moved = frontier_.hashes.back();
+      frontier_.hashes[position] = moved;
+      frontier_.positions.at(moved) = position;
+    }
+    frontier_.hashes.pop_back();
+    frontier_.positions.erase(it);
+    --pins_;
+    return true;
+  }
+
+  void add(const vm::Cell::Hash& hash) {
+    if (!frontier_.frozen && frontier_.hashes.size() < kMaxFrontierCells) {
+      auto position = frontier_.hashes.size();
+      remember(position);
+      frontier_.positions.emplace(hash, position);
+      frontier_.hashes.push_back(hash);
+      frontier_.peak = std::max(frontier_.peak, frontier_.hashes.size());
+      ++pins_;
+      return;
+    }
+    frontier_.frozen = true;
+    batch_.set(streaming_pin_entry_key(head_, ++pins_), hash.as_slice().str());
+  }
+
+  bool contains(const vm::Cell::Hash& hash) const {
+    return frontier_.positions.count(hash) != 0;
+  }
+
+  td::uint64 finish(td::uint64 durable_pins) {
+    // A pin taken by a parent in the same batch need never be written
+    // to RocksDB. Only publish differences from the previous boundary.
+    for (const auto& [position, old] : original_) {
+      if (position >= frontier_.hashes.size()) {
+        if (old && position >= pins_) {
+          batch_.erase(streaming_pin_entry_key(head_, position + 1));
+        }
+      } else if (!old || *old != frontier_.hashes[position]) {
+        batch_.set(streaming_pin_entry_key(head_, position + 1), frontier_.hashes[position].as_slice().str());
+      }
+    }
+    if (pins_ != durable_pins) {
+      set_streaming_pin_head(batch_, head_, pins_);
+    }
+    return pins_;
+  }
+
+ private:
+  void remember(size_t position) {
+    if (original_.count(position) == 0) {
+      original_.emplace(position,
+                        position < frontier_.hashes.size() ? std::optional{frontier_.hashes[position]} : std::nullopt);
+    }
+  }
+
+  static constexpr size_t kMaxFrontierCells = 65536;
+  StreamingImportFrontier& frontier_;
+  StreamingCellBatch& batch_;
+  td::Slice head_;
+  td::uint64 pins_;
+  std::unordered_map<size_t, std::optional<vm::Cell::Hash>> original_;
+};
+
+td::Result<td::int32> streaming_cell_refcnt(td::Slice value) {
+  td::int32 refcnt = 0;
+  if (value.size() > sizeof(refcnt)) {
+    std::memcpy(&refcnt, value.data(), sizeof(refcnt));
+    if (refcnt == -1 && value.size() > 2 * sizeof(refcnt)) {
+      std::memcpy(&refcnt, value.data() + sizeof(refcnt), sizeof(refcnt));
+    }
+  }
+  if (refcnt <= 0) {
+    return td::Status::Error("invalid streaming CellDb reference count");
+  }
+  return refcnt;
+}
+
+td::Status increment_streaming_cell(StreamingCellBatch& batch, td::Slice hash, td::Slice value) {
+  TRY_RESULT(refcnt, streaming_cell_refcnt(value));
+  if (refcnt == std::numeric_limits<td::int32>::max()) {
+    return td::Status::Error("streaming CellDb reference count overflow");
+  }
+  batch.change_refcnt(hash, 1);
+  return td::Status::OK();
+}
+
+td::Status add_streaming_cell_edges(StreamingCellBatch& batch, StreamingFrontierBatch& frontier, td::Slice hash,
+                                    td::Slice value, td::uint64& batch_bytes) {
+  StreamingCellRefCreator creator;
+  TRY_RESULT(parent, vm::CellLoader::load(hash, value, true, creator));
+  for (unsigned i = 0; i < parent.cell()->size_refs(); ++i) {
+    const auto child_hash = parent.cell()->get_ref(i)->get_hash();
+    // The first parent takes the pin as its edge. Later parents and a
+    // repeated reference slot still contribute an additional count.
+    if (frontier.take(child_hash)) {
+      continue;
+    }
+    const auto key = child_hash.as_slice();
+    std::string child;
+    TRY_RESULT(found, batch.get(key, child));
+    if (found != td::KeyValue::GetStatus::Ok) {
+      return td::Status::Error("streaming CellDb parent references an unavailable child");
+    }
+    batch_bytes += child.size();
+    TRY_STATUS(increment_streaming_cell(batch, key, child));
+  }
+  return td::Status::OK();
+}
+
+struct StreamingPinCleanupBatch {
+  td::uint64 remaining = 0;
+  td::uint64 processed = 0;
+  td::uint64 erased = 0;
+  td::uint64 bytes = 0;
+};
+
+td::Result<StreamingPinCleanupBatch> release_streaming_pins(td::KeyValue& db, td::Slice head, td::uint32 max_cells,
+                                                            td::uint64 max_bytes) {
+  StreamingPinCleanupBatch result;
+  std::string size;
+  TRY_RESULT(found, db.get(head, size));
+  if (found == td::KeyValue::GetStatus::NotFound) {
+    return result;
+  }
+  if (size.size() != sizeof(result.remaining)) {
+    return td::Status::Error("invalid streaming CellDb pin journal head");
+  }
+  std::memcpy(&result.remaining, size.data(), sizeof(result.remaining));
+  TRY_STATUS(db.begin_write_batch());
+  bool committed = false;
+  SCOPE_EXIT {
+    if (!committed) {
+      auto status = db.abort_write_batch();
+      LOG_IF(ERROR, status.is_error()) << "Unable to abort streaming CellDb pin cleanup: " << status;
+    }
+  };
+  StreamingCellBatch batch(db);
+  while (result.remaining != 0 && result.processed < max_cells && result.bytes < max_bytes) {
+    auto entry = streaming_pin_entry_key(head, result.remaining--);
+    std::string hash;
+    TRY_RESULT(has_entry, batch.get(entry, hash));
+    if (has_entry != td::KeyValue::GetStatus::Ok || hash.size() != vm::Cell::hash_bytes) {
+      return td::Status::Error("missing or invalid streaming CellDb pin journal entry");
+    }
+    batch.erase(entry);
+    std::string value;
+    TRY_RESULT(has_cell, batch.get(hash, value));
+    if (has_cell != td::KeyValue::GetStatus::Ok) {
+      return td::Status::Error("streaming CellDb pin journal references an unavailable cell");
+    }
+    ++result.processed;
+    result.bytes += hash.size() + value.size();
+    TRY_RESULT(refcnt, streaming_cell_refcnt(value));
+    if (refcnt > 1) {
+      batch.change_refcnt(hash, -1);
+      continue;
+    }
+    // Removing the last owner removes one edge per outgoing reference slot.
+    // Queue these decrements in the same transaction as the erase. A cascade
+    // therefore remains bounded and survives interruption between batches.
+    td::Ref<vm::DataCell> parent;
+    td::int32 tag;
+    std::memcpy(&tag, value.data(), sizeof(tag));
+    if (tag == -1) {
+      TRY_RESULT(root, vm::BagOfCells::deserialize_compact_root(td::Slice(value).substr(2 * sizeof(tag)),
+                                                                vm::kDefaultStreamingBocMaxScaffoldingBytes));
+      if (root->get_hash().as_slice() != td::Slice(hash)) {
+        return td::Status::Error("streaming CellDb pin journal cell hash mismatch");
+      }
+      parent = std::move(root);
+    } else {
+      StreamingCellRefCreator creator;
+      TRY_RESULT(loaded, vm::CellLoader::load(hash, value, true, creator));
+      parent = std::move(loaded.cell());
+    }
+    for (unsigned i = 0; i < parent->size_refs(); ++i) {
+      auto key = streaming_pin_entry_key(head, ++result.remaining);
+      batch.set(key, parent->get_ref(i)->get_hash().as_slice().str());
+    }
+    batch.erase(hash);
+    ++result.erased;
+  }
+  set_streaming_pin_head(batch, head, result.remaining);
+  TRY_STATUS(batch.flush());
+  auto status = db.commit_write_batch();
+  committed = true;
+  TRY_STATUS(std::move(status));
+  return result;
+}
 
 bool has_suffix(const std::string& value, td::Slice suffix) {
   return value.size() >= suffix.size() &&
@@ -1961,11 +2269,6 @@ td::Result<std::pair<td::FileFd, std::string>> create_streaming_import_sidecar_f
 td::Result<std::pair<td::FileFd, std::string>> create_streaming_import_spool_file(
     const std::string& source_path) {
   return create_streaming_import_sidecar_file(source_path, "spool");
-}
-
-td::Result<std::pair<td::FileFd, std::string>> create_streaming_import_rollback_file(
-    const std::string& source_path) {
-  return create_streaming_import_sidecar_file(source_path, "rollback");
 }
 
 td::Status write_spooled_cell_record(td::FileFd& fd, td::Slice hash, td::Slice serialized_cell_bytes) {
@@ -2552,14 +2855,39 @@ td::Result<td::uint64> CellDbIn::recover_streaming_import_rollbacks_at_startup()
     return td::Status::Error("CellDbIn::recover_streaming_import_rollbacks_at_startup: cell_db not initialized");
   }
 
+  std::vector<std::string> pin_heads;
+  TRY_STATUS(cell_db_->for_each_in_range(kStreamingPinHeadPrefix, kStreamingPinHeadEnd,
+                                         [&pin_heads](td::Slice key, td::Slice) {
+                                           pin_heads.push_back(key.str());
+                                           return td::Status::OK();
+                                         }));
+  for (const auto& head : pin_heads) {
+    StreamingPinCleanupBatch batch;
+    td::uint64 batches = 0;
+    td::uint64 erased = 0;
+    do {
+      TRY_RESULT(cleanup,
+                 release_streaming_pins(*cell_db_, head, kMaxImportActorBatchCells, kMaxImportActorBatchBytes));
+      batch = cleanup;
+      ++batches;
+      erased += batch.erased;
+      cell_db_statistics_.streaming_import_rollback_cells_processed_ += batch.processed;
+      cell_db_statistics_.streaming_import_rollback_cells_erased_ += batch.erased;
+      cell_db_statistics_.streaming_import_startup_rollback_cells_erased_ += batch.erased;
+    } while (batch.remaining != 0);
+    LOG(INFO) << "CellDbIn recovered streaming import pins " << head << " batches=" << batches << " erased=" << erased;
+    ++cell_db_statistics_.streaming_import_startup_rollback_manifests_;
+  }
+  td::uint64 recovered = pin_heads.size();
+
   auto tempfile_dir = fullnode::get_persistent_state_tempfile_dir();
   if (tempfile_dir.empty()) {
-    return 0;
+    return recovered;
   }
   auto root = PSTRING() << tempfile_dir << "/persistent-state";
   auto stat = td::stat(root);
   if (stat.is_error()) {
-    return 0;
+    return recovered;
   }
 
   std::vector<std::string> manifests;
@@ -2582,7 +2910,7 @@ td::Result<td::uint64> CellDbIn::recover_streaming_import_rollbacks_at_startup()
   }));
 
   if (manifests.empty() && adopted_markers.empty() && committed_manifests.empty()) {
-    return 0;
+    return recovered;
   }
   std::sort(manifests.begin(), manifests.end());
   std::sort(adopted_markers.begin(), adopted_markers.end());
@@ -2591,12 +2919,9 @@ td::Result<td::uint64> CellDbIn::recover_streaming_import_rollbacks_at_startup()
   for (const auto& marker : adopted_markers) {
     adopted_manifests.insert(streaming_import_manifest_path_from_adopted_marker(marker));
   }
-  LOG(WARNING) << "CellDbIn found " << manifests.size()
-               << " residual streaming-import rollback manifest(s) and "
-               << adopted_markers.size()
-               << " adopted marker(s), plus " << committed_manifests.size()
+  LOG(WARNING) << "CellDbIn found " << manifests.size() << " residual streaming-import rollback manifest(s) and "
+               << adopted_markers.size() << " adopted marker(s), plus " << committed_manifests.size()
                << " committed manifest(s); replaying only unadopted manifests before metadata validation";
-  td::uint64 recovered = 0;
   for (auto& path : manifests) {
     if (adopted_manifests.count(path) != 0) {
       auto unlink_manifest = td::unlink(path);
@@ -2669,6 +2994,11 @@ td::Result<td::uint64> CellDbIn::recover_streaming_import_rollbacks_at_startup()
 // abort-or-lease handshake the in-actor version used.
 void CellDbIn::import_persistent_state_streaming(PersistentStateImportRequest request,
                                                  td::Promise<PersistentStateImportResult> promise) {
+  if (streaming_pin_cleanup_failed_) {
+    promise.set_error(td::Status::Error("CellDb pin cleanup failed; restart to replay the journal before importing"));
+    return;
+  }
+
   // tos27/tos29: kMaxConcurrentStreamingImports = 1 is structurally
   // enforced by this actor-owned job slot. A second import never gets a
   // worker thread and never receives a KeyValue handle.
@@ -2758,15 +3088,6 @@ void CellDbIn::import_persistent_state_streaming(PersistentStateImportRequest re
   auto spool = std::make_shared<StreamingImportSpool>();
   spool->path = std::move(spool_pair.second);
 
-  auto r_rollback = create_streaming_import_rollback_file(request.tempfile_path);
-  if (r_rollback.is_error()) {
-    promise.set_error(r_rollback.move_as_error());
-    return;
-  }
-  auto rollback_pair = r_rollback.move_as_ok();
-  auto rollback_spool = std::make_shared<StreamingImportSpool>();
-  rollback_spool->path = std::move(rollback_pair.second);
-
   // tos26 P1-5: pause GC for the duration of this import. The matching
   // resume runs on every exit path: success delays the resume long
   // enough for the downloader's follow-up set_block_state to commit a
@@ -2799,10 +3120,8 @@ void CellDbIn::import_persistent_state_streaming(PersistentStateImportRequest re
   streaming_job_->promise = std::move(promise);
   streaming_job_->provider = std::move(provider);
   streaming_job_->spool = std::move(spool);
-  streaming_job_->rollback_spool = std::move(rollback_spool);
+  streaming_job_->pin_journal = PSTRING() << kStreamingPinHeadPrefix << ++streaming_pin_journal_id_;
   streaming_job_->spool_reservation = std::move(spool_reservation);
-  streaming_job_->spool_budget_bytes = spool_reservation_bytes;
-  streaming_job_->rollback_writer = std::move(rollback_pair.first);
   streaming_job_->expected_hash = vm::Cell::Hash{};  // populated post-parse
 
   // Park the sink in a shared_ptr held by both the job and the worker
@@ -2875,6 +3194,10 @@ void CellDbIn::commit_streaming_import_spool_batch() {
     LOG(ERROR) << "CellDbIn::commit_streaming_import_spool_batch: no streaming job in flight";
     return;
   }
+  if (streaming_pin_cleanup_failed_) {
+    fail_streaming_import(td::Status::Error("CellDb pin cleanup failed before the import write stage"));
+    return;
+  }
   if (!acquire_streaming_write(DbWrite::Import)) {
     action_queue_.push_back([self = this](td::Result<td::Unit> R) mutable {
       if (R.is_error()) {
@@ -2931,7 +3254,8 @@ void CellDbIn::commit_streaming_import_spool_batch() {
 
     td::uint32 batch_cells = 0;
     td::uint64 batch_bytes = 0;
-    td::uint32 batch_new_cells = 0;
+    StreamingCellBatch batch(*cell_db_);
+    StreamingFrontierBatch frontier(job->frontier, batch, job->pin_journal, job->rollback_cells_recorded);
     while (job->spool_cells_committed < job->spool->cells &&
            batch_cells < kMaxImportActorBatchCells &&
            batch_bytes < kMaxImportActorBatchBytes) {
@@ -2941,47 +3265,34 @@ void CellDbIn::commit_streaming_import_spool_batch() {
       td::Slice hash_slice(hash.data(), hash.size());
       td::Slice value_slice(value.data(), value.size());
 
-      // tos30 fail-closed rollback: discover whether this import is
-      // creating a new cell before appending the write. Only newly
-      // created cells are recorded in the rollback manifest; pre-existing
-      // idempotent cells must not be erased if the import later fails.
       std::string existing;
-      TRY_RESULT(get_status, cell_db_->get(hash_slice, existing));
+      TRY_RESULT(get_status, batch.get(hash_slice, existing));
       if (get_status == td::KeyValue::GetStatus::Ok) {
-        if (td::Slice(existing) != value_slice) {
+        // Charge the existing bytes too: a stored BoC may need decoding to compare its root.
+        batch_bytes += existing.size();
+        auto same = vm::CellStorer::same_streaming_cell(existing, value_slice);
+        if (same.is_error()) {
+          abort_batch();
+          return same.move_as_error_prefix("CellDb streaming import cannot compare existing cell: ");
+        }
+        if (!same.ok()) {
           abort_batch();
           return td::Status::Error(PSLICE() << "cell hash collision during actor streaming import: "
                                             << td::base64_encode(hash_slice)
                                             << " already stored with different bytes (existing="
                                             << existing.size() << "B, new=" << value.size() << "B)");
         }
+        if (hash_slice == job->parsed_hash.as_slice() && !frontier.contains(job->parsed_hash)) {
+          // Another outstanding import may own this root only temporarily.
+          TRY_STATUS(increment_streaming_cell(batch, hash_slice, existing));
+          frontier.add(job->parsed_hash);
+        }
       } else {
-        if (job->rollback_writer.empty() || job->rollback_spool == nullptr ||
-            job->rollback_spool->path.empty()) {
-          abort_batch();
-          return td::Status::Error(
-              "CellDb streaming import actor batch: missing rollback manifest writer for new cell");
-        }
-        const auto record_bytes = kStreamingImportSpoolRecordHeaderBytes + value.size();
-        const auto import_spool_bytes = job->spool != nullptr ? job->spool->bytes : 0;
-        if (job->spool_budget_bytes != 0 &&
-            (import_spool_bytes > job->spool_budget_bytes ||
-             job->rollback_spool->bytes > job->spool_budget_bytes - import_spool_bytes ||
-             record_bytes > job->spool_budget_bytes - import_spool_bytes - job->rollback_spool->bytes)) {
-          abort_batch();
-          return td::Status::Error(PSTRING() << "CellDb streaming import actor batch: rollback spool budget exceeded: "
-                                             << "import_spool=" << import_spool_bytes
-                                             << " rollback_spool=" << job->rollback_spool->bytes
-                                             << " next_record=" << record_bytes
-                                             << " budget=" << job->spool_budget_bytes);
-        }
-        TRY_STATUS(write_spooled_cell_record(job->rollback_writer, hash_slice, value_slice));
-        ++job->rollback_spool->cells;
-        job->rollback_spool->bytes += record_bytes;
-        ++job->rollback_cells_recorded;
-        job->rollback_bytes_recorded += record_bytes;
-        ++batch_new_cells;
-        TRY_STATUS(cell_db_->set(hash_slice, value_slice));
+        // Account for each outgoing edge once, at the same time as the
+        // new parent and its temporary pin become visible.
+        TRY_STATUS(add_streaming_cell_edges(batch, frontier, hash_slice, value_slice, batch_bytes));
+        batch.set(hash_slice, value);
+        frontier.add(vm::Cell::Hash::from_slice(hash_slice));
       }
       ++job->spool_cells_committed;
       ++batch_cells;
@@ -2989,18 +3300,16 @@ void CellDbIn::commit_streaming_import_spool_batch() {
       job->spool_bytes_committed += kStreamingImportSpoolRecordHeaderBytes + value.size();
     }
 
-    // Make the rollback manifest durable before the corresponding cell
-    // batch becomes durable. This is primarily a fail-closed runtime
-    // guarantee; crash recovery can later reuse the same manifest shape.
-    if (batch_new_cells > 0) {
-      TRY_STATUS(job->rollback_writer.sync());
-    }
+    auto pins = frontier.finish(job->rollback_cells_recorded);
+    TRY_STATUS(batch.flush());
 
     auto commit_status = cell_db_->commit_write_batch();
     batch_open = false;
     if (commit_status.is_error()) {
       return commit_status;
     }
+    job->rollback_cells_recorded = pins;
+    job->rollback_bytes_recorded = pins * vm::Cell::hash_bytes;
     ++job->actor_write_batches;
     return td::Status::OK();
   }();
@@ -3048,14 +3357,6 @@ void CellDbIn::finish_streaming_import_after_actor_commit() {
   if (post_commit_reader != nullptr) {
     job->provider->publish(post_commit_reader);
   }
-  if (!job->rollback_writer.empty()) {
-    auto sync_status = job->rollback_writer.sync();
-    LOG_IF(ERROR, sync_status.is_error())
-        << "CellDbIn::finish_streaming_import_after_actor_commit: rollback manifest sync failed after commit: "
-        << sync_status;
-    job->rollback_writer.close();
-  }
-
   PersistentStateImportResult result;
   result.hash_only_root = std::move(job->hash_only_root);
   result.cells_persisted = job->cells_persisted;
@@ -3066,40 +3367,16 @@ void CellDbIn::finish_streaming_import_after_actor_commit() {
   LOG(INFO) << "CellDbIn::import_persistent_state_streaming: committed " << result.cells_persisted
             << " cell(s); root=" << job->request.expected_root_hash.to_hex()
             << " (lazy ExtCell-backed; child DAG durable in CellDb"
-            << "; actor_batches=" << job->actor_write_batches
+            << "; actor_batches=" << job->actor_write_batches << "; peak_frontier=" << job->frontier.peak
+            << "; remaining_pins=" << job->rollback_cells_recorded << "; frontier_fallback=" << job->frontier.frozen
             << "; slowest_slice=" << job->slowest_slice_wall_ms << "ms"
             << " at cell #" << job->slowest_slice_cell_index << ")";
 
-  // tos27 P0-1: success path. The imported cells are now durable in
-  // CellDb with refcnt=1, but they are not yet referenced by any
-  // canonical block-state desc-list entry — the downloader actor will
-  // drive set_block_state -> CellDb::store_cell next, which triggers
-  // boc_->inc(root) + prepare_commit's DAG walk
-  // (DynamicBagOfCellsDb::dfs_new_cells_in_db) and reconciles the
-  // descendant refcounts under the canonical desc list.
-  //
-  // We issue a CellDbGcPauseLease into the result: the downloader
-  // holds the lease across the create_shard_state -> set_block_state
-  // pipeline and releases it on the set_block_state callback. A
-  // canceled / dropped completion promise still releases GC via the
-  // lease destructor.
-  std::string rollback_manifest_path;
-  td::uint64 rollback_cells = job->rollback_cells_recorded;
-  td::uint64 rollback_bytes = job->rollback_bytes_recorded;
-  if (job->rollback_spool != nullptr && !job->rollback_spool->path.empty()) {
-    if (rollback_cells > 0) {
-      rollback_manifest_path = std::move(job->rollback_spool->path);
-      job->rollback_spool->path.clear();
-    } else {
-      auto status = td::unlink(job->rollback_spool->path);
-      LOG_IF(WARNING, status.is_error())
-          << "failed to unlink empty streaming-import rollback manifest " << job->rollback_spool->path
-          << ": " << status;
-      job->rollback_spool->path.clear();
-    }
-  }
-  result.gc_lease = std::make_unique<CellDbGcPauseLease>(actor_id(this), std::move(rollback_manifest_path),
-                                                         rollback_cells, rollback_bytes);
+  // The normal state store adds its own root reference. Whether it succeeds
+  // or fails, the lease drops only the temporary pins owned by this import.
+  result.gc_lease = std::make_unique<CellDbGcPauseLease>(
+      actor_id(this), job->rollback_cells_recorded == 0 ? std::string{} : std::move(job->pin_journal),
+      job->rollback_cells_recorded, job->rollback_bytes_recorded);
 
   // Watchdog: log-only; never resumes GC. If the lease has not been
   // released after 5 minutes the lease is likely stuck (downloader
@@ -3137,45 +3414,26 @@ void CellDbIn::fail_streaming_import(td::Status error) {
   if (job->provider != nullptr) {
     job->provider->invalidate();
   }
-  if (!job->rollback_writer.empty()) {
-    auto sync_status = job->rollback_writer.sync();
-    LOG_IF(ERROR, sync_status.is_error())
-        << "CellDbIn::fail_streaming_import: rollback manifest sync failed before failure rollback: "
-        << sync_status;
-    job->rollback_writer.close();
-  }
-  if (job->rollback_spool != nullptr && !job->rollback_spool->path.empty() &&
-      job->rollback_spool->cells > 0) {
+  // A RocksDB write can fail after the caller entered the commit path.
+  // Re-read the durable head even if no batch reported success.
+  if (db_write_ == DbWrite::Import) {
     auto rollback = std::make_unique<StreamingImportRollbackJob>();
-    rollback->path = std::move(job->rollback_spool->path);
-    job->rollback_spool->path.clear();
+    rollback->path = std::move(job->pin_journal);
     rollback->reason = "streaming import failed after actor-side CellDb writes";
-    rollback->cells = job->rollback_spool->cells;
-    rollback->bytes = job->rollback_spool->bytes;
+    rollback->cells = job->rollback_cells_recorded;
+    rollback->bytes = job->rollback_bytes_recorded;
     rollback->resume_gc_after = true;
     rollback->resolve_import_promise = true;
     rollback->promise = std::move(job->promise);
     rollback->promise_error = std::move(error);
     cell_db_statistics_.streaming_import_rollback_jobs_started_++;
     streaming_rollback_jobs_.push_back(std::move(rollback));
-    if (db_write_ == DbWrite::Import) {
-      db_write_ = DbWrite::Rollback;
-    }
+    db_write_ = DbWrite::Rollback;
     drain_streaming_import_rollback_batch();
     return;
   }
-  if (job->rollback_spool != nullptr && !job->rollback_spool->path.empty()) {
-    auto status = td::unlink(job->rollback_spool->path);
-    LOG_IF(WARNING, status.is_error())
-        << "failed to unlink empty streaming-import rollback manifest " << job->rollback_spool->path
-        << ": " << status;
-    job->rollback_spool->path.clear();
-  }
   resume_gc_for_import();
   job->promise.set_error(std::move(error));
-  if (db_write_ == DbWrite::Import) {
-    release_db();
-  }
 }
 
 void CellDbIn::rollback_streaming_import_manifest(std::string rollback_manifest_path, td::uint64 rollback_cells,
@@ -3208,6 +3466,11 @@ void CellDbIn::rollback_streaming_import_manifest(std::string rollback_manifest_
 void CellDbIn::release_streaming_import_after_root_store_committed(std::string rollback_manifest_path,
                                                                    td::uint64 rollback_cells,
                                                                    td::uint64 rollback_bytes) {
+  if (is_streaming_pin_head(rollback_manifest_path)) {
+    rollback_streaming_import_manifest(std::move(rollback_manifest_path), rollback_cells, rollback_bytes,
+                                       "release pins after state root commit", true);
+    return;
+  }
   if (rollback_manifest_path.empty() || rollback_cells == 0) {
     if (!rollback_manifest_path.empty()) {
       auto status = td::unlink(rollback_manifest_path);
@@ -3269,6 +3532,12 @@ void CellDbIn::fail_streaming_import_rollback(td::Status error) {
   }
   LOG(ERROR) << "CellDbIn rollback failed for manifest " << finished->path
              << " reason=\"" << finished->reason << "\": " << error;
+  if (db_write_ == DbWrite::Rollback) {
+    // Completed batches remain durable if a later batch failed. Publish
+    // their effects before allowing the next writer or GC to read CellDb.
+    auto refresh = refresh_loader_after_celldb_mutation("fail_streaming_import_rollback");
+    LOG_IF(FATAL, refresh.is_error()) << refresh << "; CellDb cannot safely resume after failed pin cleanup";
+  }
   if (finished->resume_gc_after) {
     resume_gc_for_import();
   }
@@ -3322,138 +3591,125 @@ void CellDbIn::drain_streaming_import_rollback_batch() {
   }
 
   auto* job = streaming_rollback_jobs_.front().get();
-  if (job->reader.empty()) {
-    auto r_fd = td::FileFd::open(job->path, td::FileFd::Flags::Read);
-    if (r_fd.is_error()) {
-      auto error = r_fd.move_as_error_prefix("open streaming-import rollback manifest: ");
-      LOG(ERROR) << "CellDbIn rollback failed before reading manifest " << job->path << ": " << error;
-      auto finished = std::move(streaming_rollback_jobs_.front());
-      streaming_rollback_jobs_.pop_front();
-      if (finished->resume_gc_after) {
-        resume_gc_for_import();
-      }
-      if (finished->resolve_import_promise) {
-        finished->promise.set_error(
-            td::Status::Error(PSTRING() << "streaming import failed and rollback manifest could not be opened: "
-                                        << "import error=" << finished->promise_error
-                                        << "; rollback error=" << error));
-      }
-      if (!streaming_rollback_jobs_.empty()) {
-        td::actor::send_closure(actor_id(this), &CellDbIn::drain_streaming_import_rollback_batch);
-      } else {
-        release_db();
-      }
+  const bool pin_journal = is_streaming_pin_head(job->path);
+  bool pending = false;
+  if (pin_journal) {
+    auto cleanup = release_streaming_pins(*cell_db_, job->path, kMaxImportActorBatchCells, kMaxImportActorBatchBytes);
+    if (cleanup.is_error()) {
+      streaming_pin_cleanup_failed_ = true;
+      fail_streaming_import_rollback(cleanup.move_as_error());
       return;
     }
-    job->reader = r_fd.move_as_ok();
-  }
-
-  auto status = [&]() -> td::Status {
-    auto begin_status = cell_db_->begin_write_batch();
-    if (begin_status.is_error()) {
-      return begin_status;
-    }
-    bool batch_open = true;
-    auto abort_batch = [&]() {
-      if (batch_open) {
-        auto abort_status = cell_db_->abort_write_batch();
-        LOG_IF(ERROR, abort_status.is_error())
-            << "CellDbIn::drain_streaming_import_rollback_batch: abort_write_batch failed: "
-            << abort_status;
-        batch_open = false;
-      }
-    };
-    SCOPE_EXIT {
-      abort_batch();
-    };
-
-    td::uint32 batch_cells = 0;
-    td::uint64 batch_bytes = 0;
-    while (job->cells_processed < job->cells &&
-           batch_cells < kMaxImportActorBatchCells &&
-           batch_bytes < kMaxImportActorBatchBytes) {
-      TRY_RESULT(record, read_spooled_cell_record(job->reader));
-      auto& hash = record.first;
-      auto& value = record.second;
-      td::Slice hash_slice(hash.data(), hash.size());
-      td::Slice value_slice(value.data(), value.size());
-
-      std::string current;
-      TRY_RESULT(get_status, cell_db_->get(hash_slice, current));
-      if (get_status == td::KeyValue::GetStatus::Ok && td::Slice(current) == value_slice) {
-        TRY_STATUS(cell_db_->erase(hash_slice));
-        ++job->cells_erased;
-      }
-      ++job->cells_processed;
-      ++batch_cells;
-      batch_bytes += kStreamingImportSpoolRecordHeaderBytes + value.size();
-      job->bytes_processed += kStreamingImportSpoolRecordHeaderBytes + value.size();
-    }
-
-    auto commit_status = cell_db_->commit_write_batch();
-    batch_open = false;
-    if (commit_status.is_error()) {
-      return commit_status;
-    }
+    job->cells_processed += cleanup.ok().processed;
+    job->cells_erased += cleanup.ok().erased;
+    job->bytes_processed += cleanup.ok().bytes;
     ++job->batches;
-    return td::Status::OK();
-  }();
+    pending = cleanup.ok().remaining != 0;
+  } else {
+    if (job->reader.empty()) {
+      auto r_fd = td::FileFd::open(job->path, td::FileFd::Flags::Read);
+      if (r_fd.is_error()) {
+        auto error = r_fd.move_as_error_prefix("open streaming-import rollback manifest: ");
+        LOG(ERROR) << "CellDbIn rollback failed before reading manifest " << job->path << ": " << error;
+        auto finished = std::move(streaming_rollback_jobs_.front());
+        streaming_rollback_jobs_.pop_front();
+        if (finished->resume_gc_after) {
+          resume_gc_for_import();
+        }
+        if (finished->resolve_import_promise) {
+          finished->promise.set_error(td::Status::Error(
+              PSTRING() << "streaming import failed and rollback manifest could not be opened: "
+                        << "import error=" << finished->promise_error << "; rollback error=" << error));
+        }
+        if (!streaming_rollback_jobs_.empty()) {
+          td::actor::send_closure(actor_id(this), &CellDbIn::drain_streaming_import_rollback_batch);
+        } else {
+          release_db();
+        }
+        return;
+      }
+      job->reader = r_fd.move_as_ok();
+    }
 
-  if (status.is_error()) {
-    auto rollback_error = status.move_as_error_prefix("streaming-import rollback batch: ");
-    LOG(ERROR) << "CellDbIn rollback failed for manifest " << job->path
-               << " after processed=" << job->cells_processed << "/" << job->cells
-               << " erased=" << job->cells_erased << ": " << rollback_error;
-    auto finished = std::move(streaming_rollback_jobs_.front());
-    streaming_rollback_jobs_.pop_front();
-    if (finished->resume_gc_after) {
-      resume_gc_for_import();
+    auto status = [&]() -> td::Status {
+      auto begin_status = cell_db_->begin_write_batch();
+      if (begin_status.is_error()) {
+        return begin_status;
+      }
+      bool batch_open = true;
+      auto abort_batch = [&]() {
+        if (batch_open) {
+          auto abort_status = cell_db_->abort_write_batch();
+          LOG_IF(ERROR, abort_status.is_error())
+              << "CellDbIn::drain_streaming_import_rollback_batch: abort_write_batch failed: " << abort_status;
+          batch_open = false;
+        }
+      };
+      SCOPE_EXIT {
+        abort_batch();
+      };
+
+      td::uint32 batch_cells = 0;
+      td::uint64 batch_bytes = 0;
+      while (job->cells_processed < job->cells && batch_cells < kMaxImportActorBatchCells &&
+             batch_bytes < kMaxImportActorBatchBytes) {
+        TRY_RESULT(record, read_spooled_cell_record(job->reader));
+        auto& hash = record.first;
+        auto& value = record.second;
+        td::Slice hash_slice(hash.data(), hash.size());
+        td::Slice value_slice(value.data(), value.size());
+
+        std::string current;
+        TRY_RESULT(get_status, cell_db_->get(hash_slice, current));
+        if (get_status == td::KeyValue::GetStatus::Ok && td::Slice(current) == value_slice) {
+          TRY_STATUS(cell_db_->erase(hash_slice));
+          ++job->cells_erased;
+        }
+        ++job->cells_processed;
+        ++batch_cells;
+        batch_bytes += kStreamingImportSpoolRecordHeaderBytes + value.size();
+        job->bytes_processed += kStreamingImportSpoolRecordHeaderBytes + value.size();
+      }
+
+      auto commit_status = cell_db_->commit_write_batch();
+      batch_open = false;
+      if (commit_status.is_error()) {
+        return commit_status;
+      }
+      ++job->batches;
+      return td::Status::OK();
+    }();
+
+    if (status.is_error()) {
+      fail_streaming_import_rollback(status.move_as_error_prefix("streaming-import rollback batch: "));
+      return;
     }
-    if (finished->resolve_import_promise) {
-      finished->promise.set_error(
-          td::Status::Error(PSTRING() << "streaming import failed and rollback failed: import error="
-                                      << finished->promise_error << "; rollback error=" << rollback_error));
-    }
-    if (!streaming_rollback_jobs_.empty()) {
-      td::actor::send_closure(actor_id(this), &CellDbIn::drain_streaming_import_rollback_batch);
-    } else {
-      release_db();
-    }
-    return;
+
+    pending = job->cells_processed < job->cells;
   }
 
-  if (job->cells_processed < job->cells) {
+  if (pending) {
     td::actor::send_closure(actor_id(this), &CellDbIn::drain_streaming_import_rollback_batch);
     return;
   }
 
   auto finished = std::move(streaming_rollback_jobs_.front());
   streaming_rollback_jobs_.pop_front();
-  finished->reader.close();
-  auto unlink_status = td::unlink(finished->path);
-  LOG_IF(WARNING, unlink_status.is_error())
-      << "failed to unlink streaming-import rollback manifest " << finished->path << ": " << unlink_status;
+  if (!pin_journal) {
+    finished->reader.close();
+    auto unlink_status = td::unlink(finished->path);
+    LOG_IF(WARNING, unlink_status.is_error())
+        << "failed to unlink streaming-import rollback manifest " << finished->path << ": " << unlink_status;
+  }
   cell_db_statistics_.streaming_import_rollback_jobs_finished_++;
   cell_db_statistics_.streaming_import_rollback_cells_processed_ += finished->cells_processed;
   cell_db_statistics_.streaming_import_rollback_cells_erased_ += finished->cells_erased;
-  LOG(WARNING) << "CellDbIn rolled back streaming import manifest " << finished->path
-               << " reason=\"" << finished->reason << "\""
-               << " processed=" << finished->cells_processed << "/" << finished->cells
-               << " erased=" << finished->cells_erased
-               << " batches=" << finished->batches
-               << " bytes=" << finished->bytes_processed << "/" << finished->bytes;
+  LOG(INFO) << "CellDbIn completed streaming import cleanup " << finished->path << " reason=\"" << finished->reason
+            << "\"" << " processed=" << finished->cells_processed << " erased=" << finished->cells_erased
+            << " batches=" << finished->batches << " bytes=" << finished->bytes_processed;
   if (!opts_->get_celldb_in_memory()) {
     auto refresh_status = refresh_loader_after_celldb_mutation("drain_streaming_import_rollback_batch");
-    if (refresh_status.is_error()) {
-      auto refresh_error = refresh_status.move_as_error().to_string();
-      LOG(ERROR) << "CellDbIn::drain_streaming_import_rollback_batch: " << refresh_error;
-      if (finished->resolve_import_promise) {
-        finished->promise_error = td::Status::Error(PSTRING()
-                                                    << finished->promise_error
-                                                    << "; rollback completed but CellDb loader refresh failed: "
-                                                    << refresh_error);
-      }
-    }
+    LOG_IF(FATAL, refresh_status.is_error()) << refresh_status << "; CellDb cannot safely resume after pin cleanup";
   }
   if (finished->resume_gc_after) {
     resume_gc_for_import();

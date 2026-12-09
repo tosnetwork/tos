@@ -96,19 +96,10 @@ constexpr td::uint32 kMaxConcurrentStreamingImports = 1;   // serialized by stre
 struct StreamingImportJob;
 struct StreamingImportRollbackJob;
 
-// tos27 P0-1 / tos30: GC pause + rollback lease bound to root-store
-// completion.
-//
-// Issued by `CellDbIn::import_persistent_state_streaming` on the
-// success path; held by the downloader actor through the
-// `set_block_state` callback. The lease's destructor releases the
-// pause exactly once via send_closure to CellDbIn. If the importer
-// attached a rollback manifest, dropping the lease before explicit
-// root-store release also asks CellDbIn to conditionally erase every
-// newly-created imported cell whose current serialized value still
-// matches the imported refcnt=1 value. Cells that already existed, or
-// cells whose refcount was later changed by `store_cell` /
-// `store_block_state_part`, are skipped by rollback.
+// Keeps GC paused while the downloader holds a staged snapshot, including
+// across the final set_block_state callback. Releasing the lease removes
+// the import's temporary pins. A canonical state root has an independent
+// reference, so cleanup is the same on success, failure and restart.
 //
 // The watchdog timer remains in place but is downgraded to a
 // LOG(WARNING) only — it must NOT call `resume_gc_for_import()`.
@@ -379,50 +370,17 @@ class CellDbIn : public CellDbBase {
   void fail_streaming_import_rollback(td::Status error);
   void drain_streaming_import_rollback_batch();
 
-  // tos26 P1-5: re-entrant GC interlock for streaming-import refcount
-  // reconciliation.
-  //
-  // The streaming importer writes each cell with refcnt=1. By itself
-  // that refcount is enough to keep the cells alive against GC, but
-  // the canonical block-state root that USES those cells is recorded
-  // by a SUBSEQUENT `set_block_state -> CellDb::store_cell` call (the
-  // downloader runs this after `import_persistent_state_streaming`
-  // resolves). Between commit-of-import and store-cell-of-root there
-  // is a small window where the cells exist with refcnt=1 but no
-  // canonical block-state desc-list entry references them; if the
-  // periodic GC alarm fires inside that window it could begin tearing
-  // down a state root and inadvertently mark the freshly imported
-  // cells dead.
-  //
-  // We close the window by pausing the GC trigger for the duration
-  // of the streaming import + until the downloader actor has had a
-  // chance to drive set_block_state. The counter is re-entrant so
-  // overlapping (or nested) imports compose correctly: GC is paused
-  // while ANY import holds a pause, and resumes only after every
-  // pause is released.
-  //
-  // The store_cell path that set_block_state ultimately drives runs
-  // through `boc_->inc(cell)` + `prepare_commit` which walks the DAG
-  // and updates descendant refcounts via the existing CellDb logic;
-  // see DynamicBagOfCellsDb::prepare_commit / dfs_new_cells_in_db.
-  // Once that store_cell completes, the imported cells are accounted
-  // for under the canonical block-state desc list and the standard
-  // GC walk will not mis-delete them, so we can safely release the
-  // pause.
-  //
-  // Both functions are intended to be called from this actor's own
-  // message loop (or via send_closure into it); they mutate
-  // gc_pause_count_ without any external synchronization.
+  // Hold normal GC until the downloader has finished using the staged
+  // state. A newly staged cell has a temporary pin until its first
+  // persisted parent takes ownership. The normal state store adds an
+  // independent root reference, and pin cleanup releases the remaining
+  // temporary ownership. All leases must end before GC resumes.
+  // Both methods run on the CellDbIn message loop.
   void pause_gc_for_import();
   void resume_gc_for_import();
 
-  // tos30: conditional rollback for actor-local streaming imports. The
-  // manifest contains only cells that were absent before the import and
-  // were written with the import's refcnt=1 serialized value. Rollback
-  // runs on CellDbIn in bounded batches; each cell is erased only if the
-  // current DB value still equals that manifest value. This makes lease
-  // destruction / cancel / retry fail-closed without deleting cells that
-  // a later canonical store has already adopted by changing refcounts.
+  // Releases a new import's durable pins or replays a legacy rollback
+  // manifest in bounded batches before resuming GC.
   void rollback_streaming_import_manifest(std::string rollback_manifest_path, td::uint64 rollback_cells,
                                           td::uint64 rollback_bytes, std::string reason,
                                           bool resume_gc_after);
@@ -442,6 +400,7 @@ class CellDbIn : public CellDbBase {
   void alarm() override;
 
  private:
+  friend struct CellDbActorTestAccess;
   td::Result<td::uint64> recover_streaming_import_rollbacks_at_startup();
   td::Status rollback_streaming_import_manifest_sync(std::string rollback_manifest_path,
                                                      std::string reason,
@@ -512,6 +471,8 @@ class CellDbIn : public CellDbBase {
   // one production import is in flight at a time. A nullptr
   // `streaming_job_` means no import is in flight.
   std::unique_ptr<StreamingImportJob> streaming_job_;
+  td::uint64 streaming_pin_journal_id_ = 0;
+  bool streaming_pin_cleanup_failed_ = false;
   std::deque<std::unique_ptr<StreamingImportRollbackJob>> streaming_rollback_jobs_;
 
   std::function<void(const vm::CellLoader::LoadResult&)> on_load_callback_;
@@ -663,6 +624,7 @@ class CellDb : public CellDbBase {
   void start_up() override;
 
  private:
+  friend struct CellDbActorTestAccess;
   td::actor::ActorId<RootDb> root_db_;
   std::string path_;
   td::Ref<ValidatorManagerOptions> opts_;

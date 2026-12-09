@@ -78,9 +78,9 @@ class CellStorer {
   // parser.
   //
   // Idempotency / collision semantics:
-  //   - If the same hash is already present with the same serialized
-  //     bytes, the call returns OK and performs no write.
-  //   - If the same hash is already present with DIFFERENT bytes, the
+  //   - If the same hash is already present with the same cell
+  //     contents, the call returns OK and performs no write.
+  //   - If the same hash is already present with different cell contents, the
   //     call returns an Error. This is the fail-closed behavior the
   //     streaming importer relies on to detect a corrupt source.
   //   - Otherwise the (hash -> bytes) mapping is appended to the
@@ -98,6 +98,8 @@ class CellStorer {
   //   - abort_batch leaves no partial state visible to a fresh CellDbReader
   td::Status store_cell_streaming(td::Slice hash, td::Slice serialized_cell_bytes);
   td::Status store_cell_streaming(const td::Ref<DataCell> &cell);
+
+  static td::Result<bool> same_streaming_cell(td::Slice existing, td::Slice incoming);
 
   static void merge_value_and_refcnt_diff(std::string &value, td::Slice right);
   static void merge_refcnt_diffs(std::string &left, td::Slice right);
