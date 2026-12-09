@@ -1,0 +1,83 @@
+// Shared words for the .tos deployment and vector generators: the start-time
+// bounds the Collection enforces, the two formulas the start time anchors, and
+// the Collection StateInit layout. Included by gen-deploy.fif and
+// gen-vectors.fif so both build byte-identical state.
+
+// ---- bounds and schedule constants (mirror func/dns-utils.fc, nft-item.fc) ----
+1577836800 constant min-auction-start-time   // 2020-01-01 00:00:00 UTC
+4102444800 constant max-auction-start-time   // 2100-01-01 00:00:00 UTC
+2592000 constant one-month                   // 30 days
+604800 constant auction-start-duration       // 7 days
+3600 constant auction-end-duration           // 1 hour
+1000000000 constant one-tos
+
+// ( $ -- ? )  true when every character is a decimal digit
+{ true swap
+  { dup $len 0> } {
+    1 $| swap                     // flag rest head
+    dup "0" $cmp 0< swap "9" $cmp 0> or   // flag rest bad?
+    { nip false swap } if
+  } while drop
+} : all-digits?
+
+// ( $ -- x )  parse a decimal unixtime. Only digits are accepted, so a sign, a
+// hex literal or a fraction cannot be read as a start time.
+{ dup $len 0= abort"auction start time is empty"
+  dup $len 20 > abort"auction start time has too many digits"
+  dup all-digits? not abort"auction start time must be a decimal unix time in seconds"
+  parse-int
+} : parse-unixtime
+
+// ( x -- x )  the same range check the Collection applies (exit code 198)
+{ dup min-auction-start-time < abort"auction start time is before 2020-01-01T00:00:00Z: not a launch instant"
+  dup max-auction-start-time > abort"auction start time is after 2100-01-01T00:00:00Z: not a launch instant (milliseconds instead of seconds?)"
+} : check-auction-start-time
+
+// ( now start -- months )  whole 30-day months elapsed, 0 before the start
+{ - dup 0< { drop 0 } { one-month / } cond } : elapsed-months
+
+// ( months -- seconds )  first-auction duration after that many elapsed months
+{ 12 min auction-start-duration auction-end-duration - * 12 /
+  auction-start-duration swap -
+} : first-auction-duration
+
+// ( start-tos end-tos months -- nano )  minimum price after that many elapsed
+// months: 10% off per month with floor division at each step, end tier after
+// month 21
+{ dup 21 > { drop nip one-tos * } {
+    rot one-tos * swap { 90 * 100 / } swap times nip
+  } cond
+} : min-price-after
+
+// ( nano -- )  print an amount in whole TOS with all nine decimals
+{ one-tos /mod swap ._ ."."
+  100000000 { 2dup < { ."0" } if 10 / dup 1 <= } until drop ._
+} : .tos-amount
+
+// ( unixtime -- )  print as YYYY-MM-DDTHH:MM:SSZ (proleptic Gregorian, UTC)
+variable utc-secs variable utc-doe variable utc-yoe variable utc-y
+variable utc-doy variable utc-mp variable utc-m
+{ dup 10 < { ."0" } if ._ } : .2d
+{ 86400 /mod utc-secs !                  // days since 1970-01-01
+  719468 + 146097 /mod utc-doe !         // era; day of era
+  400 * utc-y !
+  utc-doe @ dup 1460 / - utc-doe @ 36524 / + utc-doe @ 146096 / - 365 / utc-yoe !
+  utc-y @ utc-yoe @ + utc-y !
+  utc-doe @ utc-yoe @ 365 * utc-yoe @ 4 / + utc-yoe @ 100 / - - utc-doy !
+  utc-doy @ 5 * 2 + 153 / utc-mp !
+  utc-mp @ dup 10 < { 3 + } { 9 - } cond utc-m !
+  utc-m @ 2 <= { utc-y @ 1+ utc-y ! } if
+  utc-y @ ._ ."-" utc-m @ .2d ."-"
+  utc-doy @ utc-mp @ 153 * 2 + 5 / - 1+ .2d ."T"
+  utc-secs @ 3600 /mod swap .2d .":" 60 /mod swap .2d .":" .2d ."Z"
+} : .utc
+
+// ( content-url item-code start -- data-cell )
+// storage: content:^Cell nft_item_code:^Cell auction_start_time:uint64
+// (offchain content tag 0x01 + url)
+{ -rot swap <b 1 8 u, swap $, b>      // start item-code content
+  <b swap ref, swap ref, swap 64 u, b>
+} : collection-data-cell
+
+// ( code data -- state-init-cell )
+{ <b b{00110} s, rot ref, swap ref, b> } : state-init-cell

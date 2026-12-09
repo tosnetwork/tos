@@ -1,20 +1,22 @@
 import {
   CATEGORY_WALLET, bidBody, bytesToBase64, canonicalizeName, changeRecordBody,
-  finishAuctionBody, hexToBytes, labelContractError, labelUiWarnings,
+  finishAuctionBody, formatRawAddress, hexToBytes, labelContractError, labelUiWarnings,
   makeSmcAddressRecord, minPrice, minimumNextBid, parseRawAddress, registerBody,
   releaseBody, secondLevelLabel, serializeBoc, transferBody, type Cell,
 } from '@tos-domains/protocol';
 import config from './config.json';
 import { inspectDomain, type DomainSnapshot, type RpcConfig } from './rpc.js';
-import { InjectedWallet } from './wallet.js';
+import { resolveZone, type Zone } from './zone.js';
+import { InjectedWallet, type WalletAccount } from './wallet.js';
 import { loadIntents, newIntent, saveIntents, type DomainAction } from './pending.js';
 import './styles.css';
 
 const NETWORK = '-239';
 const wallet = new InjectedWallet();
-let snapshot: DomainSnapshot | null = null;
+interface Inspection { endpoint: string; input: string; domain: DomainSnapshot; zone: Zone }
+let inspection: Inspection | null = null;
+let signing = false;
 let intents = loadIntents();
-let canonicalRegistrationInput = false;
 
 const elements = {
   name: byId<HTMLInputElement>('name'), rpc: byId<HTMLInputElement>('rpc'), inspect: byId<HTMLButtonElement>('inspect'),
@@ -35,19 +37,24 @@ void wallet.restore(NETWORK).then(renderWallet);
 renderPending();
 
 async function refresh(): Promise<void> {
+  if (elements.inspect.disabled) return;
   clearError();
   elements.inspect.disabled = true;
+  inspection = null;
+  elements.actions.innerHTML = '';
   try {
     const endpoint = elements.rpc.value.trim();
-    const canonical = canonicalizeName(elements.name.value);
-    canonicalRegistrationInput = elements.name.value.trim() === canonical.name;
+    const input = elements.name.value.trim();
+    const canonical = canonicalizeName(input);
     const label = secondLevelLabel(canonical.name);
     const contractError = labelContractError(label);
     if (contractError) throw new Error(contractError);
     localStorage.setItem('tos-domains.rpc', endpoint);
-    snapshot = await inspectDomain(rpcConfig(endpoint), label);
-    renderSnapshot(snapshot, canonical.caseFolded);
-    reconcile(snapshot);
+    const zone = await resolveZone(endpoint);
+    const domain = await inspectDomain(rpcConfig(endpoint, zone), label);
+    inspection = { endpoint, input, domain, zone };
+    renderSnapshot(domain, canonical.caseFolded);
+    reconcile(domain);
   } catch (error) { showError(error); }
   finally { elements.inspect.disabled = false; }
 }
@@ -57,28 +64,51 @@ async function toggleWallet(): Promise<void> {
   try {
     if (wallet.account) await wallet.disconnect(); else await wallet.connect(NETWORK);
     renderWallet(wallet.account);
-    if (snapshot) renderActions(snapshot);
+    if (inspection) renderActions(inspection.domain);
   } catch (error) { showError(error); }
 }
 
+async function checkSigningContext(reviewed: Inspection, account: WalletAccount): Promise<void> {
+  const current = await resolveZone(reviewed.endpoint, account.network);
+  if (inspection !== reviewed || wallet.account !== account ||
+      elements.rpc.value.trim() !== reviewed.endpoint || elements.name.value.trim() !== reviewed.input) {
+    throw new Error('The wallet, name or endpoint changed. Inspect the name again.');
+  }
+  if (current.root !== reviewed.zone.root ||
+      formatRawAddress(current.collection) !== formatRawAddress(reviewed.zone.collection) ||
+      current.auctionStartTime !== reviewed.zone.auctionStartTime) {
+    inspection = null;
+    elements.actions.innerHTML = '';
+    throw new Error('The .tos root, Collection or launch time changed. Inspect the name again to review the new destination and amount.');
+  }
+}
+
 async function transact(action: DomainAction): Promise<void> {
+  if (signing) return;
   clearError();
-  if (!snapshot || !wallet.account) return showError(new Error('Inspect a name and connect a wallet first'));
+  const reviewed = inspection;
+  const account = wallet.account;
+  if (!reviewed || !account) return showError(new Error('Inspect a name and connect a wallet first'));
+  signing = true;
   try {
-    const tx = prepare(action, snapshot, wallet.account.address);
-    const warning = `Wallet confirmation must show\n\nAction: ${action}\nName: ${snapshot.name}\nRaw destination: ${tx.address}\nAmount: ${formatTos(BigInt(tx.amount))} TOS\nNetwork: mainnet (${NETWORK})\n\nThe name is only an alias. Verify every raw value in your wallet.`;
+    await checkSigningContext(reviewed, account);
+    const tx = prepare(action, reviewed, account.address);
+    const warning = `Wallet confirmation must show\n\nAction: ${action}\nName: ${reviewed.domain.name}\nRaw destination: ${tx.address}\nAmount: ${formatTos(BigInt(tx.amount))} TOS\nNetwork: mainnet (${NETWORK})\n\nThe name is only an alias. Verify every raw value in your wallet.`;
     if (!confirm(warning)) return;
-    const intent = newIntent(action, snapshot.name, snapshot.itemAddress, wallet.account.address);
+    // The amount prompt and confirmation can stay open across a governance change.
+    await checkSigningContext(reviewed, account);
+    const intent = newIntent(action, reviewed.domain.name, reviewed.domain.itemAddress, account.address);
     intents.push(intent); saveIntents(intents); renderPending();
-    const response = await wallet.send({ validUntil: intent.validUntil, network: NETWORK, from: wallet.account.address, messages: [tx] });
+    const response = await wallet.send({ validUntil: intent.validUntil, network: account.network, from: account.address, messages: [tx] });
     if (!response.boc) throw new Error('Wallet returned no signed transaction BOC');
     intent.status = 'submitted'; intent.submittedAt = Math.floor(Date.now() / 1_000);
     saveIntents(intents); renderPending();
     setTimeout(() => void refresh(), 4_000);
   } catch (error) { showError(error); }
+  finally { signing = false; }
 }
 
-function prepare(action: DomainAction, domain: DomainSnapshot, account: string): { address: string; amount: string; payload: string } {
+function prepare(action: DomainAction, { domain, zone, input }: Inspection, account: string): { address: string; amount: string; payload: string } {
   const now = Math.floor(Date.now() / 1_000);
   let body: Cell;
   let destination = domain.itemAddress;
@@ -86,10 +116,10 @@ function prepare(action: DomainAction, domain: DomainSnapshot, account: string):
   switch (action) {
     case 'register':
       if (domain.exists) throw new Error('This name is already registered');
-      if (!canonicalRegistrationInput) throw new Error('Registration requires the exact lowercase canonical name');
-      if (now <= config.auction_start_time) throw new Error(`Registration opens at ${formatTime(config.auction_start_time)}`);
-      destination = config.collection_address; body = registerBody(domain.label);
-      amount = requestedAmount(minPrice(new TextEncoder().encode(domain.label).length, now, config.auction_start_time)); break;
+      if (input !== domain.name) throw new Error('Registration requires the exact lowercase canonical name');
+      if (now <= zone.auctionStartTime) throw new Error(`Registration opens at ${formatTime(zone.auctionStartTime)}`);
+      destination = formatRawAddress(zone.collection); body = registerBody(domain.label);
+      amount = requestedAmount(minPrice(new TextEncoder().encode(domain.label).length, now, zone.auctionStartTime)); break;
     case 'bid':
       if (domain.lifecycle?.state !== 'auction' || !domain.auction) throw new Error('No active auction');
       body = bidBody(); amount = requestedAmount(minimumNextBid(domain.auction.maxBidAmount)); break;
@@ -99,7 +129,7 @@ function prepare(action: DomainAction, domain: DomainSnapshot, account: string):
     case 'renew': requireOwner(domain, account); body = bidBody(); amount = requestedAmount(1_000_000_000n); break;
     case 'release':
       if (domain.lifecycle?.state !== 'releasable') throw new Error('Lease is not releasable');
-      body = releaseBody(); amount = requestedAmount(minPrice(new TextEncoder().encode(domain.label).length, now, config.auction_start_time)); break;
+      body = releaseBody(); amount = requestedAmount(minPrice(new TextEncoder().encode(domain.label).length, now, zone.auctionStartTime)); break;
     case 'set-wallet':
       requireOwner(domain, account); body = changeRecordBody(CATEGORY_WALLET, makeSmcAddressRecord(parseRawAddress(account))); amount = 100_000_000n; break;
     case 'transfer': {
@@ -138,7 +168,7 @@ function renderSnapshot(domain: DomainSnapshot, caseFolded: boolean): void {
 
 function renderActions(domain: DomainSnapshot): void {
   const actions: Array<[DomainAction, string]> = [];
-  if (!domain.exists && canonicalRegistrationInput && Math.floor(Date.now() / 1_000) > config.auction_start_time) actions.push(['register', 'Register / open auction']);
+  if (!domain.exists && inspection?.input === domain.name && Math.floor(Date.now() / 1_000) > inspection.zone.auctionStartTime) actions.push(['register', 'Register / open auction']);
   if (domain.lifecycle?.state === 'auction') actions.push(['bid', 'Place bid']);
   if (domain.lifecycle?.state === 'auction-ended-unfinalized') actions.push(['finalize', 'Finalize auction']);
   if (domain.lifecycle?.state === 'releasable') actions.push(['release', 'Release and re-auction']);
@@ -173,7 +203,7 @@ function renderWallet(account: { address: string } | null): void {
   elements.connect.textContent = account ? 'Disconnect wallet' : 'Connect wallet';
   elements.account.textContent = account ? account.address : wallet.available() ? 'Injected wallet detected' : 'No injected wallet detected';
 }
-function rpcConfig(endpoint: string): RpcConfig { return { endpoint, collection: parseRawAddress(config.collection_address), itemCodeHash: hexToBytes(config.item_code_hash), itemCodeDepth: config.item_code_depth }; }
+function rpcConfig(endpoint: string, zone: Zone): RpcConfig { return { endpoint, collection: zone.collection, itemCodeHash: hexToBytes(config.item_code_hash), itemCodeDepth: config.item_code_depth }; }
 function requireOwner(domain: DomainSnapshot, account: string): void {
   if (domain.owner?.toLowerCase() !== account.toLowerCase()) throw new Error('The connected wallet is not the current on-chain owner');
   if (domain.lifecycle?.state !== 'leased') throw new Error('Owner actions are disabled outside an active lease');

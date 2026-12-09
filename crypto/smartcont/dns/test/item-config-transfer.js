@@ -12,7 +12,8 @@ const {
     YEAR,
     FC_ITEM,
     makeStorageItemComplete,
-    makeStorageItem
+    makeStorageItem,
+    AUCTION_START_TIME
 } = require("./utils");
 
 const makeStorageItem2 = ({auctionEndTime}) => {
@@ -47,7 +48,8 @@ const makeStorageItem2 = ({auctionEndTime}) => {
             'string', 'alice',
         ],
         'uint1', 0, // auction maybe
-        'uint64', 1658151331 // last_fill_up_time
+        'uint64', 1658151331, // last_fill_up_time
+        'uint64', AUCTION_START_TIME // auction_start_time
     ];
 }
 

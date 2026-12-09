@@ -547,7 +547,17 @@ def gen_artifacts() -> dict:
     env["PATH"] = f"{BUILD_DIR}/crypto:{env['PATH']}"
     env["FIFTPATH"] = str(REPO / "crypto/fift/lib")
     out = subprocess.run(
-        ["fift", "-s", "deploy/gen-deploy.fif"],
+        # The start time is deployment data. This localnet deploys the same
+        # data the committed vectors describe, so the derived addresses can be
+        # compared with them. `allow-elapsed` keeps the run working once that
+        # instant has passed; it changes no artifact.
+        [
+            "fift",
+            "-s",
+            "deploy/gen-deploy.fif",
+            str(VECTORS["auction_start_time"]),
+            "allow-elapsed",
+        ],
         cwd=DNS_DIR,
         env=env,
         capture_output=True,
@@ -1028,9 +1038,9 @@ async def run_checks(faucet, artifacts: dict, global_config: Path) -> None:
     )
 
     if prelaunch:
-        # TIP-1 intentionally freezes a future mainnet activation time.  A
-        # localnet run before that date must prove the launch gate remains
-        # closed instead of waiting for an item that cannot legally deploy.
+        # The vectors deploy the Collection with the mainnet candidate start
+        # time. A localnet run before that instant must prove the launch gate
+        # remains closed instead of waiting for an item that cannot deploy.
         check(
             "pre-launch registration is rejected and deploys no Domain Item",
             account_state(item_addr) in ("uninitialized", "nonexist", ""),

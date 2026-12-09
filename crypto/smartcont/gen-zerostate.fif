@@ -64,12 +64,17 @@ first_election_at bootstrap_until > abort"first election would extend the bootst
 first_election_close first_election_open <= abort"first election must have a positive bidding window"
 first_election_close first_election_at >= abort"first election must close before validator rotation"
 
-// TIP-1 immutable .tos Root StateInit address. This must equal the reproducible
-// root_address in domains/packages/protocol/test/vectors.json. ConfigParam 4
-// stores only these 256 account-id bits; clients supply masterchain wc=-1.
-// Pinning the counterfactual address does not deploy the Root or open auctions:
-// the audited Root/Collection StateInit must still be deployed after genesis,
-// and the Collection independently enforces the TIP-1 activation timestamp.
+// TIP-1 .tos Root address of the legacy namespace: the Root of the Collection
+// whose auction start time was a compile-time constant. ConfigParam 4 stores
+// only these 256 account-id bits; clients supply masterchain wc=-1. The value
+// is kept as it was pinned and is NOT the root_address in
+// domains/packages/protocol/test/vectors.json: the current contracts take the
+// start time as deployment data, so their Collection, and with it their Root,
+// has a different address for every chosen start time, and none of them is
+// this one. Pinning an address neither deploys a Root nor opens auctions.
+// Serving .tos from the current contracts needs their Root address here, by a
+// separately approved update of this pin before a genesis is generated, or by
+// a ConfigParam 4 governance change on a running network.
 0x280e2d46c2bea67664609ad2df6db55ef92dd257ff5b16c3317eed59fa649a32
 constant dns_root_addr
 

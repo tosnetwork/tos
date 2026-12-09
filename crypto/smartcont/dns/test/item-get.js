@@ -15,7 +15,8 @@ const makeStorageItemComplete2 = ({auctionEndTime, lastFillUpTime}) => {
             'string', 'alice',
         ],
         'uint1', 0, // auction maybe
-        'uint64', lastFillUpTime || AUCTION_START_TIME // last_fill_up_time
+        'uint64', lastFillUpTime || AUCTION_START_TIME, // last_fill_up_time
+        'uint64', AUCTION_START_TIME // auction_start_time
     ];
 }
 

@@ -1,5 +1,5 @@
 "Asm.fif" include
-// automatically generated from `stdlib.fc` `params.fc` `op-codes.fc` `tos-config.fc` `dns-utils.fc` `nft-item.fc`
+// automatically generated from `stdlib.fc` `params.fc` `op-codes.fc` `dns-utils.fc` `nft-item.fc`
 PROGRAM{
   DECLPROC force_chain
   DECLPROC zero_address
@@ -19,6 +19,7 @@ PROGRAM{
   90228 DECLMETHOD get_editor
   119378 DECLMETHOD get_domain
   80697 DECLMETHOD get_auction_info
+  69913 DECLMETHOD get_auction_start_time
   91481 DECLMETHOD get_last_fill_up_time
   123660 DECLMETHOD dnsresolve
   force_chain PROC:<{
@@ -197,18 +198,17 @@ PROGRAM{
     1 PUSHINT	//  _29=10 _30=1
   }>
   get_min_price PROC:<{
-    //  domain_bits_length now_time
-    SWAP	//  now_time domain_bits_length
-    3 RSHIFT#	//  now_time _5
-    get_min_price_config CALLDICT	//  now_time start_min_price end_min_price
+    //  domain_bits_length now_time auction_start_time
+    s0 s2 XCHG	//  auction_start_time now_time domain_bits_length
+    3 RSHIFT#	//  auction_start_time now_time _6
+    get_min_price_config CALLDICT	//  auction_start_time now_time start_min_price end_min_price
     SWAP
-    1000000000 PUSHINT	//  now_time end_min_price start_min_price _7=1000000000
-    MUL	//  now_time end_min_price start_min_price
+    1000000000 PUSHINT	//  auction_start_time now_time end_min_price start_min_price _8=1000000000
+    MUL	//  auction_start_time now_time end_min_price start_min_price
     SWAP
-    1000000000 PUSHINT	//  now_time start_min_price end_min_price _9=1000000000
-    MUL	//  now_time start_min_price end_min_price
-    s0 s2 XCHG
-    1798761600 PUSHINT	//  end_min_price start_min_price now_time _12=1798761600
+    1000000000 PUSHINT	//  auction_start_time now_time start_min_price end_min_price _10=1000000000
+    MUL	//  auction_start_time now_time start_min_price end_min_price
+    s2 s3 XCHG2	//  end_min_price start_min_price now_time auction_start_time
     SUB	//  end_min_price start_min_price seconds
     2592000 PUSHINT	//  end_min_price start_min_price seconds _15=2592000
     DIV	//  end_min_price start_min_price months
@@ -266,35 +266,38 @@ PROGRAM{
       LDREF	//  index collection_address _13=-1 _14 _16 ds
       LDREF	//  index collection_address _13=-1 _14 _16 _18 ds
       LDDICT	//  index collection_address _13=-1 _14 _16 _18 _20 ds
-      64 LDU	//  index collection_address _13=-1 _14 _16 _18 _20 _44 _43
-      DROP	//  index collection_address _13=-1 _14 _16 _18 _20 _22
-      s5 s7 XCHG
-      s5 s6 XCHG	//  _13=-1 index collection_address _14 _16 _18 _20 _22
+      64 LDU	//  index collection_address _13=-1 _14 _16 _18 _20 _22 ds
+      64 LDU	//  index collection_address _13=-1 _14 _16 _18 _20 _22 _50 _49
+      DROP	//  index collection_address _13=-1 _14 _16 _18 _20 _22 _25
+      s6 s8 XCHG
+      s6 s7 XCHG	//  _13=-1 index collection_address _14 _16 _18 _20 _22 _25
     }>	//  index collection_address ds
     DROP	//  index collection_address
-    0 PUSHINT	//  index collection_address _25=0
-    PUSHNULL	//  index collection_address _25=0 _26
-    PUSHNULL	//  index collection_address _25=0 _26 _27
-    PUSHNULL	//  index collection_address _25=0 _26 _27 _28
-    PUSHNULL	//  index collection_address _25=0 _26 _27 _28 _29
-    s4 PUSH	//  index collection_address _25=0 _26 _27 _28 _29 _30=0
-    s5 s7 XCHG
-    s5 s6 XCHG	//  _25=0 index collection_address _26 _27 _28 _29 _30=0
+    0 PUSHINT	//  index collection_address _28=0
+    PUSHNULL	//  index collection_address _28=0 _29
+    PUSHNULL	//  index collection_address _28=0 _29 _30
+    PUSHNULL	//  index collection_address _28=0 _29 _30 _31
+    PUSHNULL	//  index collection_address _28=0 _29 _30 _31 _32
+    s4 s4 PUSH2	//  index collection_address _28=0 _29 _30 _31 _32 _33=0 _34=0
+    s6 s8 XCHG
+    s6 s7 XCHG	//  _28=0 index collection_address _29 _30 _31 _32 _33=0 _34=0
   }>
   store_data PROC:<{
-    //  index collection_address owner_address content domain auction last_fill_up_time
-    s0 s6 XCHG
-    NEWC	//  last_fill_up_time collection_address owner_address content domain auction index _7
-    256 STU	//  last_fill_up_time collection_address owner_address content domain auction _9
-    s0 s5 XCHG2	//  last_fill_up_time auction owner_address content domain _9 collection_address
-    STSLICER	//  last_fill_up_time auction owner_address content domain _10
-    s0 s3 XCHG2	//  last_fill_up_time auction domain content _10 owner_address
-    STSLICER	//  last_fill_up_time auction domain content _11
-    STREF	//  last_fill_up_time auction domain _12
-    STREF	//  last_fill_up_time auction _13
-    STDICT	//  last_fill_up_time _14
-    64 STU	//  _16
-    ENDC	//  _17
+    //  index collection_address owner_address content domain auction last_fill_up_time auction_start_time
+    s0 s7 XCHG
+    NEWC	//  auction_start_time collection_address owner_address content domain auction last_fill_up_time index _8
+    256 STU	//  auction_start_time collection_address owner_address content domain auction last_fill_up_time _10
+    s0 s6 XCHG2	//  auction_start_time last_fill_up_time owner_address content domain auction _10 collection_address
+    STSLICER	//  auction_start_time last_fill_up_time owner_address content domain auction _11
+    s0 s4 XCHG2	//  auction_start_time last_fill_up_time auction content domain _11 owner_address
+    STSLICER	//  auction_start_time last_fill_up_time auction content domain _12
+    s1 s2 XCHG	//  auction_start_time last_fill_up_time auction domain content _12
+    STREF	//  auction_start_time last_fill_up_time auction domain _13
+    STREF	//  auction_start_time last_fill_up_time auction _14
+    STDICT	//  auction_start_time last_fill_up_time _15
+    64 STU	//  auction_start_time _17
+    64 STU	//  _19
+    ENDC	//  _20
     c4 POP
   }>
   send_msg PROCINLINE:<{
@@ -328,76 +331,79 @@ PROGRAM{
     SENDRAWMSG
   }>
   transfer_ownership PROCINLINE:<{
-    //  my_balance index collection_address owner_address content sender_address query_id in_msg_body fwd_fees domain auction
-    s5 POP	//  my_balance index collection_address owner_address content auction query_id in_msg_body fwd_fees domain
-    s0 s2 XCHG	//  my_balance index collection_address owner_address content auction query_id domain fwd_fees in_msg_body
-    LDMSGADDR	//  my_balance index collection_address owner_address content auction query_id domain fwd_fees new_owner_address in_msg_body
-    OVER	//  my_balance index collection_address owner_address content auction query_id domain fwd_fees new_owner_address in_msg_body new_owner_address
+    //  my_balance index collection_address owner_address content sender_address query_id in_msg_body fwd_fees domain auction auction_start_time
+    s6 POP	//  my_balance index collection_address owner_address content auction_start_time query_id in_msg_body fwd_fees domain auction
+    s0 s3 XCHG	//  my_balance index collection_address owner_address content auction_start_time query_id auction fwd_fees domain in_msg_body
+    LDMSGADDR	//  my_balance index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address in_msg_body
+    OVER	//  my_balance index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address in_msg_body new_owner_address
     force_chain CALLDICT
-    LDMSGADDR	//  my_balance index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination in_msg_body
-    1 LDI	//  my_balance index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination _57 _56
-    NIP	//  my_balance index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination in_msg_body
-    LDVARUINT16	//  my_balance index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount in_msg_body
-    1000000000 PUSHINT	//  my_balance index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount in_msg_body _25
-    s1 s13 XCHG	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount my_balance _25
-    SUB	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount
-    OVER	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount forward_amount
-    IF:<{	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount
-      s1 s4 PUSH2	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount forward_amount fwd_fees
-      ADD	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount _27
-      SUB	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount
-    }>	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount
-    s2 PUSH	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount response_destination
-    2 PLDU	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount _31
-    0 NEQINT	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount need_response
-    DUP	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount need_response need_response
-    IF:<{	//  in_msg_body index collection_address owner_address content auction query_id domain fwd_fees new_owner_address response_destination forward_amount rest_amount need_response
-      s0 s5 XCHG	//  in_msg_body index collection_address owner_address content auction query_id domain need_response new_owner_address response_destination forward_amount rest_amount fwd_fees
-      SUB	//  in_msg_body index collection_address owner_address content auction query_id domain need_response new_owner_address response_destination forward_amount rest_amount
+    LDMSGADDR	//  my_balance index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination in_msg_body
+    1 LDI	//  my_balance index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination _58 _57
+    NIP	//  my_balance index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination in_msg_body
+    LDVARUINT16	//  my_balance index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount in_msg_body
+    1000000000 PUSHINT	//  my_balance index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount in_msg_body _26
+    s1 s14 XCHG	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount my_balance _26
+    SUB	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount
+    OVER	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount forward_amount
+    IF:<{	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount
+      s1 s5 PUSH2	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount forward_amount fwd_fees
+      ADD	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount _28
+      SUB	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount
+    }>	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount
+    s2 PUSH	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount response_destination
+    2 PLDU	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount _32
+    0 NEQINT	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount need_response
+    DUP	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount need_response need_response
+    IF:<{	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction fwd_fees domain new_owner_address response_destination forward_amount rest_amount need_response
+      s0 s6 XCHG	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount rest_amount fwd_fees
+      SUB	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount rest_amount
     }>ELSE<{
-      s5 POP	//  in_msg_body index collection_address owner_address content auction query_id domain need_response new_owner_address response_destination forward_amount rest_amount
+      s6 POP	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount rest_amount
     }>
-    DUP	//  in_msg_body index collection_address owner_address content auction query_id domain need_response new_owner_address response_destination forward_amount rest_amount rest_amount
-    -1 GTINT	//  in_msg_body index collection_address owner_address content auction query_id domain need_response new_owner_address response_destination forward_amount rest_amount _37
+    DUP	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount rest_amount rest_amount
+    -1 GTINT	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount rest_amount _38
     402 THROWIFNOT
-    OVER	//  in_msg_body index collection_address owner_address content auction query_id domain need_response new_owner_address response_destination forward_amount rest_amount forward_amount
-    IF:<{	//  in_msg_body index collection_address owner_address content auction query_id domain need_response new_owner_address response_destination forward_amount rest_amount
-      0x05138d91 PUSHINT	//  in_msg_body index collection_address owner_address content auction query_id domain need_response new_owner_address response_destination forward_amount rest_amount _39
-      NEWC	//  in_msg_body index collection_address owner_address content auction query_id domain need_response new_owner_address response_destination forward_amount rest_amount _39 _40
-      s0 s11 XCHG2	//  in_msg_body index collection_address _39 content auction query_id domain need_response new_owner_address response_destination forward_amount rest_amount _40 owner_address
-      STSLICER	//  in_msg_body index collection_address _39 content auction query_id domain need_response new_owner_address response_destination forward_amount rest_amount _41
-      s0 s13 XCHG2	//  rest_amount index collection_address _39 content auction query_id domain need_response new_owner_address response_destination forward_amount _41 in_msg_body
-      STSLICER	//  rest_amount index collection_address _39 content auction query_id domain need_response new_owner_address response_destination forward_amount _42
-      1 PUSHINT	//  rest_amount index collection_address _39 content auction query_id domain need_response new_owner_address response_destination forward_amount _42 _43=1
+    OVER	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount rest_amount forward_amount
+    IF:<{	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount rest_amount
+      0x05138d91 PUSHINT	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount rest_amount _40
+      NEWC	//  in_msg_body index collection_address owner_address content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount rest_amount _40 _41
+      s0 s12 XCHG2	//  in_msg_body index collection_address _40 content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount rest_amount _41 owner_address
+      STSLICER	//  in_msg_body index collection_address _40 content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount rest_amount _42
+      s0 s14 XCHG2	//  rest_amount index collection_address _40 content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount _42 in_msg_body
+      STSLICER	//  rest_amount index collection_address _40 content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount _43
+      1 PUSHINT	//  rest_amount index collection_address _40 content auction_start_time query_id auction need_response domain new_owner_address response_destination forward_amount _43 _44=1
       s4 PUSH
-      s11 s1 s4 XCHG3
-      s8 s11 s(-1) PUXC2	//  rest_amount index collection_address response_destination content auction query_id domain need_response new_owner_address new_owner_address forward_amount _39 query_id _42 _43=1
+      s12 s1 s4 XCHG3
+      s9 s12 s(-1) PUXC2	//  rest_amount index collection_address response_destination content auction_start_time query_id auction need_response domain new_owner_address new_owner_address forward_amount _40 query_id _43 _44=1
       send_msg INLINECALLDICT
-      s6 s9 XCHG	//  response_destination index collection_address rest_amount content auction query_id domain need_response new_owner_address
+      s7 s10 XCHG	//  response_destination index collection_address rest_amount content auction_start_time query_id auction need_response domain new_owner_address
     }>ELSE<{
-      s2 s12 XCHG
-      s9 POP
-      2DROP	//  response_destination index collection_address rest_amount content auction query_id domain need_response new_owner_address
+      s2 s13 XCHG
+      s10 POP
+      2DROP	//  response_destination index collection_address rest_amount content auction_start_time query_id auction need_response domain new_owner_address
     }>
-    SWAP	//  response_destination index collection_address rest_amount content auction query_id domain new_owner_address need_response
-    IF:<{	//  response_destination index collection_address rest_amount content auction query_id domain new_owner_address
-      s8 PUSH	//  response_destination index collection_address rest_amount content auction query_id domain new_owner_address response_destination
+    s0 s2 XCHG	//  response_destination index collection_address rest_amount content auction_start_time query_id auction new_owner_address domain need_response
+    IF:<{	//  response_destination index collection_address rest_amount content auction_start_time query_id auction new_owner_address domain
+      s9 PUSH	//  response_destination index collection_address rest_amount content auction_start_time query_id auction new_owner_address domain response_destination
       force_chain CALLDICT
-      0xd53276db PUSHINT	//  response_destination index collection_address rest_amount content auction query_id domain new_owner_address _46
-      s3 s9 XCHG
-      s6 s0 s9 XCHG3
+      0xd53276db PUSHINT	//  response_destination index collection_address rest_amount content auction_start_time query_id auction new_owner_address domain _47
+      s3 s10 XCHG
+      s7 s0 s4 XCHG3
       PUSHNULL
-      1 PUSHINT	//  new_owner_address index collection_address domain content auction response_destination rest_amount _46 query_id _47 _48=1
+      1 PUSHINT	//  auction index collection_address new_owner_address content auction_start_time domain response_destination rest_amount _47 query_id _48 _49=1
       send_msg INLINECALLDICT
     }>ELSE<{
-      s8 POP
-      s4 POP
-      DROP	//  new_owner_address index collection_address domain content auction
+      s2 s9 XCHG
+      s3 POP
+      s5 POP
+      DROP	//  auction index collection_address new_owner_address content auction_start_time domain
     }>
+    s5 s6 XCHG
     s4 s5 XCHG
     s3 s4 XCHG
-    s1 s2 XCHG
-    NOW	//  index collection_address new_owner_address content domain auction _50
+    s0 s3 s3 XCHG3
+    NOW
+    SWAP	//  index collection_address new_owner_address content domain auction _51 auction_start_time
     store_data CALLDICT
   }>
   recv_internal PROC:<{
@@ -414,481 +420,496 @@ PROGRAM{
       4 BLKDROP	//
     }>	//  msg_value my_balance in_msg_body cs
     LDMSGADDR	//  msg_value my_balance in_msg_body sender_address cs
-    LDMSGADDR	//  msg_value my_balance in_msg_body sender_address _321 _320
+    LDMSGADDR	//  msg_value my_balance in_msg_body sender_address _325 _324
     NIP	//  msg_value my_balance in_msg_body sender_address cs
-    LDVARUINT16	//  msg_value my_balance in_msg_body sender_address _323 _322
+    LDVARUINT16	//  msg_value my_balance in_msg_body sender_address _327 _326
     NIP	//  msg_value my_balance in_msg_body sender_address cs
     1 PUSHINT	//  msg_value my_balance in_msg_body sender_address cs _22=1
     SDSKIPFIRST	//  msg_value my_balance in_msg_body sender_address cs
-    LDVARUINT16	//  msg_value my_balance in_msg_body sender_address _325 _324
+    LDVARUINT16	//  msg_value my_balance in_msg_body sender_address _329 _328
     NIP	//  msg_value my_balance in_msg_body sender_address cs
-    LDVARUINT16	//  msg_value my_balance in_msg_body sender_address _327 _326
+    LDVARUINT16	//  msg_value my_balance in_msg_body sender_address _331 _330
     DROP	//  msg_value my_balance in_msg_body sender_address fwd_fee
-    load_data CALLDICT	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time
-    s7 PUSH	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time init?
-    NOT	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time _38
-    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time
-      5 BLKDROP
+    load_data CALLDICT	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time auction_start_time
+    s8 PUSH	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time auction_start_time init?
+    NOT	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time auction_start_time _39
+    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time auction_start_time
+      6 BLKDROP
       2 2 BLKDROP2
       s4 POP	//  msg_value collection_address in_msg_body sender_address index
       s3 s1 PUXC	//  msg_value collection_address in_msg_body index collection_address sender_address
-      SDEQ	//  msg_value collection_address in_msg_body index _40
+      SDEQ	//  msg_value collection_address in_msg_body index _41
       405 THROWIFNOT
       SWAP	//  msg_value collection_address index in_msg_body
       LDMSGADDR	//  msg_value collection_address index from_address in_msg_body
-      LDREF	//  msg_value collection_address index from_address _339 _338
-      DROP	//  msg_value collection_address index from_address domain
-      NEWDICT	//  msg_value collection_address index from_address domain _49
-      0 PUSHINT	//  msg_value collection_address index from_address domain _49 _50=0
-      NEWC	//  msg_value collection_address index from_address domain _49 _50=0 _51
-      8 STU	//  msg_value collection_address index from_address domain _49 _53
-      STDICT	//  msg_value collection_address index from_address domain _54
-      ENDC	//  msg_value collection_address index from_address domain content
-      NOW	//  msg_value collection_address index from_address domain content _57
-      1798761600 PUSHINT	//  msg_value collection_address index from_address domain content _57 _58=1798761600
-      SUB	//  msg_value collection_address index from_address domain content seconds
-      2592000 PUSHINT	//  msg_value collection_address index from_address domain content seconds _61=2592000
-      DIV	//  msg_value collection_address index from_address domain content months
-      DUP	//  msg_value collection_address index from_address domain content months months
-      12 GTINT	//  msg_value collection_address index from_address domain content months _64
-      IF:<{	//  msg_value collection_address index from_address domain content months
-        DROP	//  msg_value collection_address index from_address domain content
-        12 PUSHINT	//  msg_value collection_address index from_address domain content months=12
-      }>	//  msg_value collection_address index from_address domain content months
-      604800 PUSHINT	//  msg_value collection_address index from_address domain content months _67=604800
+      64 LDU	//  msg_value collection_address index from_address auction_start_time in_msg_body
+      LDREF	//  msg_value collection_address index from_address auction_start_time _346 _345
+      DROP	//  msg_value collection_address index from_address auction_start_time domain
+      NEWDICT	//  msg_value collection_address index from_address auction_start_time domain _54
+      0 PUSHINT	//  msg_value collection_address index from_address auction_start_time domain _54 _55=0
+      NEWC	//  msg_value collection_address index from_address auction_start_time domain _54 _55=0 _56
+      8 STU	//  msg_value collection_address index from_address auction_start_time domain _54 _58
+      STDICT	//  msg_value collection_address index from_address auction_start_time domain _59
+      ENDC	//  msg_value collection_address index from_address auction_start_time domain content
+      NOW	//  msg_value collection_address index from_address auction_start_time domain content _62
+      s3 PUSH	//  msg_value collection_address index from_address auction_start_time domain content _62 auction_start_time
+      SUB	//  msg_value collection_address index from_address auction_start_time domain content seconds
+      2592000 PUSHINT	//  msg_value collection_address index from_address auction_start_time domain content seconds _65=2592000
+      DIV	//  msg_value collection_address index from_address auction_start_time domain content months
+      DUP	//  msg_value collection_address index from_address auction_start_time domain content months months
+      12 GTINT	//  msg_value collection_address index from_address auction_start_time domain content months _68
+      IF:<{	//  msg_value collection_address index from_address auction_start_time domain content months
+        DROP	//  msg_value collection_address index from_address auction_start_time domain content
+        12 PUSHINT	//  msg_value collection_address index from_address auction_start_time domain content months=12
+      }>	//  msg_value collection_address index from_address auction_start_time domain content months
+      604800 PUSHINT	//  msg_value collection_address index from_address auction_start_time domain content months _71=604800
       601200 PUSHINT
-      ROT	//  msg_value collection_address index from_address domain content _67=604800 _70 months
-      MUL	//  msg_value collection_address index from_address domain content _67=604800 _71
-      12 PUSHINT	//  msg_value collection_address index from_address domain content _67=604800 _71 _72=12
-      DIV	//  msg_value collection_address index from_address domain content _67=604800 _73
-      SUB	//  msg_value collection_address index from_address domain content duration
-      NOW	//  msg_value collection_address index from_address domain content duration _76
-      SWAP	//  msg_value collection_address index from_address domain content _76 duration
-      ADD	//  msg_value collection_address index from_address domain content auction_end_time
-      zero_address CALLDICT	//  msg_value collection_address index from_address domain content auction_end_time _78
-      s4 s7 s7 XCHG3	//  _78 collection_address index content domain from_address msg_value auction_end_time
-      pack_auction CALLDICT	//  _78 collection_address index content domain _79
-      s3 s5 XCHG
-      NOW	//  index collection_address _78 content domain _79 _80
+      ROT	//  msg_value collection_address index from_address auction_start_time domain content _71=604800 _74 months
+      MUL	//  msg_value collection_address index from_address auction_start_time domain content _71=604800 _75
+      12 PUSHINT	//  msg_value collection_address index from_address auction_start_time domain content _71=604800 _75 _76=12
+      DIV	//  msg_value collection_address index from_address auction_start_time domain content _71=604800 _77
+      SUB	//  msg_value collection_address index from_address auction_start_time domain content duration
+      NOW	//  msg_value collection_address index from_address auction_start_time domain content duration _80
+      SWAP	//  msg_value collection_address index from_address auction_start_time domain content _80 duration
+      ADD	//  msg_value collection_address index from_address auction_start_time domain content auction_end_time
+      zero_address CALLDICT	//  msg_value collection_address index from_address auction_start_time domain content auction_end_time _82
+      s5 s8 s8 XCHG3	//  _82 collection_address index content auction_start_time domain from_address msg_value auction_end_time
+      pack_auction CALLDICT	//  _82 collection_address index content auction_start_time domain _83
+      s4 s6 XCHG
+      ROT
+      NOW
+      SWAP	//  index collection_address _82 content domain _83 _84 auction_start_time
       store_data CALLDICT
-    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time
-    s5 s9 PUSH2	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time collection_address sender_address
-    SDEQ	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time _82
-    s1 s8 XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction init? _82
-    AND	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction _83
-    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction
-      s9 s11 XCHG
-      11 BLKDROP	//  in_msg_body
-      LDMSGADDR	//  _341 _340
+    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time auction_start_time
+    s6 s10 PUSH2	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time auction_start_time collection_address sender_address
+    SDEQ	//  msg_value my_balance in_msg_body sender_address fwd_fee init? index collection_address owner_address content domain auction last_fill_up_time auction_start_time _86
+    s1 s9 XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time init? _86
+    AND	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time _87
+    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time
+      s10 s12 XCHG
+      12 BLKDROP	//  in_msg_body
+      LDMSGADDR	//  _348 _347
       DROP	//  from_address
-      0 PUSHINT	//  from_address _87=0
-      DUP	//  from_address _87=0 _88=0
-      LTIME	//  from_address _87=0 _88=0 _89
-      PUSHNULL	//  from_address _87=0 _88=0 _89 _90
-      64 PUSHINT	//  from_address _87=0 _88=0 _89 _90 _91=64
+      0 PUSHINT	//  from_address _91=0
+      DUP	//  from_address _91=0 _92=0
+      LTIME	//  from_address _91=0 _92=0 _93
+      PUSHNULL	//  from_address _91=0 _92=0 _93 _94
+      64 PUSHINT	//  from_address _91=0 _92=0 _93 _94 _95=64
       send_msg INLINECALLDICT
-    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction
-    s9 PUSH	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction in_msg_body
-    SEMPTY	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction _94
-    IF:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction
-      0 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction _95=0
-    }>ELSE<{	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction
-      s0 s9 XCHG	//  msg_value my_balance auction sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain in_msg_body
-      32 LDU	//  msg_value my_balance auction sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain _95 in_msg_body
-      s10 s10 XCHG2	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction _95
-    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op
-    OVER	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op auction
-    unpack_auction CALLDICT	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount auction_end_time
-    NOW	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount auction_end_time _105
-    OVER	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount auction_end_time _105 auction_end_time
-    GREATER	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount auction_end_time auction_complete
-    s4 PUSH	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount auction_end_time auction_complete op
-    0 EQINT	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount auction_end_time auction_complete _108
-    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount auction_end_time auction_complete
+    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time
+    s10 PUSH	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time in_msg_body
+    SEMPTY	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time _98
+    IF:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time
+      0 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time _99=0
+    }>ELSE<{	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time
+      s0 s10 XCHG	//  msg_value my_balance last_fill_up_time sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction in_msg_body
+      32 LDU	//  msg_value my_balance last_fill_up_time sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction _99 in_msg_body
+      s11 s11 XCHG2	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time _99
+    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op
+    s2 PUSH	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op auction
+    unpack_auction CALLDICT	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount auction_end_time
+    NOW	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount auction_end_time _109
+    OVER	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount auction_end_time _109 auction_end_time
+    GREATER	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount auction_end_time auction_complete
+    s4 PUSH	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount auction_end_time auction_complete op
+    0 EQINT	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount auction_end_time auction_complete _112
+    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount auction_end_time auction_complete
       s4 POP
-      s10 POP
-      s10 POP
-      s11 POP	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain auction auction_complete
-      IF:<{	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain auction
-        s6 POP
-        s6 POP
+      s4 POP
+      s11 POP
+      s12 POP	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction auction_end_time auction_complete
+      IF:<{	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction auction_end_time
+        DROP
         s7 POP
-        s7 POP
-        s7 POP	//  collection_address owner_address content sender_address domain auction index
-        s3 s5 XCPU	//  collection_address owner_address content index domain auction sender_address owner_address
-        SDEQ	//  collection_address owner_address content index domain auction _110
+        s8 POP
+        s8 POP
+        s8 POP	//  owner_address content domain sender_address auction auction_start_time index collection_address
+        s4 s7 XCPU	//  owner_address content domain collection_address auction auction_start_time index sender_address owner_address
+        SDEQ	//  owner_address content domain collection_address auction auction_start_time index _114
         406 THROWIFNOT
-        s2 s5 XCHG
-        s2 s4 XCHG
-        s2 s3 XCHG
-        NOW	//  index collection_address owner_address content domain auction _112
+        s0 s6 XCHG
+        s3 s5 XCHG
+        s4 s4 s4 XCHG3
+        NOW
+        SWAP	//  index collection_address owner_address content domain auction _116 auction_start_time
         store_data CALLDICT
-      }>ELSE<{	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain auction
-        DROP	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain
-        s6 PUSH
+      }>ELSE<{	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction auction_end_time
+        NIP	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time
+        s7 PUSH
         105 PUSHINT
-        100 PUSHINT	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain max_bid_amount _115=105 _116=100
-        MULDIV	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain _117
-        s11 s(-1) PUXC	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain msg_value _117
-        GEQ	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain _118
+        100 PUSHINT	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time max_bid_amount _119=105 _120=100
+        MULDIV	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time _121
+        s12 s(-1) PUXC	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time msg_value _121
+        GEQ	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time _122
         407 THROWIFNOT
-        1000000000 PUSHINT	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain _121
-        s10 s(-1) PUXC	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain my_balance _121
-        SUB	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain _122
-        s7 s(-1) PUXC	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain max_bid_amount _122
-        GREATER	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain _123
-        IF:<{	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain
-          s6 POP	//  msg_value my_balance max_bid_address sender_address domain auction_end_time index collection_address owner_address content
-          1000000000 PUSHINT	//  msg_value my_balance max_bid_address sender_address domain auction_end_time index collection_address owner_address content _125
-          s1 s9 XCHG	//  msg_value content max_bid_address sender_address domain auction_end_time index collection_address owner_address my_balance _125
-          SUB	//  msg_value content max_bid_address sender_address domain auction_end_time index collection_address owner_address _124
-        }>ELSE<{	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_end_time index collection_address owner_address content domain
-          s9 POP	//  msg_value domain max_bid_address sender_address _124 auction_end_time index collection_address owner_address content
-          s0 s8 XCHG
-          s0 s5 XCHG	//  msg_value content max_bid_address sender_address domain auction_end_time index collection_address owner_address _124
-        }>	//  msg_value content max_bid_address sender_address domain auction_end_time index collection_address owner_address amount_to_send
-        DUP	//  msg_value content max_bid_address sender_address domain auction_end_time index collection_address owner_address amount_to_send amount_to_send
-        0 GTINT	//  msg_value content max_bid_address sender_address domain auction_end_time index collection_address owner_address amount_to_send _128
-        IF:<{	//  msg_value content max_bid_address sender_address domain auction_end_time index collection_address owner_address amount_to_send
-          1434249760 PUSHINT	//  msg_value content max_bid_address sender_address domain auction_end_time index collection_address owner_address amount_to_send _129=1434249760
-          LTIME	//  msg_value content max_bid_address sender_address domain auction_end_time index collection_address owner_address amount_to_send _129=1434249760 _130
-          s3 s9 XCHG
+        1000000000 PUSHINT	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time _125
+        s11 s(-1) PUXC	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time my_balance _125
+        SUB	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time _126
+        s8 s(-1) PUXC	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time max_bid_amount _126
+        GREATER	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time _127
+        IF:<{	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time
+          s7 POP	//  msg_value my_balance max_bid_address sender_address auction_end_time auction_start_time index collection_address owner_address content domain
+          1000000000 PUSHINT	//  msg_value my_balance max_bid_address sender_address auction_end_time auction_start_time index collection_address owner_address content domain _129
+          s1 s10 XCHG	//  msg_value domain max_bid_address sender_address auction_end_time auction_start_time index collection_address owner_address content my_balance _129
+          SUB	//  msg_value domain max_bid_address sender_address auction_end_time auction_start_time index collection_address owner_address content _128
+        }>ELSE<{	//  msg_value my_balance max_bid_address sender_address max_bid_amount auction_start_time index collection_address owner_address content domain auction_end_time
+          s10 POP	//  msg_value auction_end_time max_bid_address sender_address _128 auction_start_time index collection_address owner_address content domain
+          s0 s9 XCHG
+          s0 s6 XCHG	//  msg_value domain max_bid_address sender_address auction_end_time auction_start_time index collection_address owner_address content _128
+        }>	//  msg_value domain max_bid_address sender_address auction_end_time auction_start_time index collection_address owner_address content amount_to_send
+        DUP	//  msg_value domain max_bid_address sender_address auction_end_time auction_start_time index collection_address owner_address content amount_to_send amount_to_send
+        0 GTINT	//  msg_value domain max_bid_address sender_address auction_end_time auction_start_time index collection_address owner_address content amount_to_send _132
+        IF:<{	//  msg_value domain max_bid_address sender_address auction_end_time auction_start_time index collection_address owner_address content amount_to_send
+          1434249760 PUSHINT	//  msg_value domain max_bid_address sender_address auction_end_time auction_start_time index collection_address owner_address content amount_to_send _133=1434249760
+          LTIME	//  msg_value domain max_bid_address sender_address auction_end_time auction_start_time index collection_address owner_address content amount_to_send _133=1434249760 _134
+          s3 s10 XCHG
           PUSHNULL
-          1 PUSHINT	//  msg_value content owner_address sender_address domain auction_end_time index collection_address max_bid_address amount_to_send _129=1434249760 _130 _131 _132=1
+          1 PUSHINT	//  msg_value domain content sender_address auction_end_time auction_start_time index collection_address owner_address max_bid_address amount_to_send _133=1434249760 _134 _135 _136=1
           send_msg INLINECALLDICT
         }>ELSE<{
           DROP
-          s6 POP	//  msg_value content owner_address sender_address domain auction_end_time index collection_address
-        }>	//  max_bid_amount content owner_address max_bid_address domain auction_end_time index collection_address
-        3600 PUSHINT	//  max_bid_amount content owner_address max_bid_address domain auction_end_time index collection_address _135=3600
-        s3 PUSH
-        NOW	//  max_bid_amount content owner_address max_bid_address domain auction_end_time index collection_address _135=3600 auction_end_time _136
-        SUB	//  max_bid_amount content owner_address max_bid_address domain auction_end_time index collection_address _135=3600 _137
-        SUB	//  max_bid_amount content owner_address max_bid_address domain auction_end_time index collection_address delta_time
-        DUP	//  max_bid_amount content owner_address max_bid_address domain auction_end_time index collection_address delta_time delta_time
-        0 GTINT	//  max_bid_amount content owner_address max_bid_address domain auction_end_time index collection_address delta_time _140
-        IF:<{	//  max_bid_amount content owner_address max_bid_address domain auction_end_time index collection_address delta_time
-          s1 s3 XCHG	//  max_bid_amount content owner_address max_bid_address domain collection_address index auction_end_time delta_time
-          ADD	//  max_bid_amount content owner_address max_bid_address domain collection_address index auction_end_time
-          s0 s2 XCHG	//  max_bid_amount content owner_address max_bid_address domain auction_end_time index collection_address
+          s7 POP	//  msg_value domain content sender_address auction_end_time auction_start_time index collection_address owner_address
+        }>	//  max_bid_amount domain content max_bid_address auction_end_time auction_start_time index collection_address owner_address
+        3600 PUSHINT	//  max_bid_amount domain content max_bid_address auction_end_time auction_start_time index collection_address owner_address _139=3600
+        s5 PUSH
+        NOW	//  max_bid_amount domain content max_bid_address auction_end_time auction_start_time index collection_address owner_address _139=3600 auction_end_time _140
+        SUB	//  max_bid_amount domain content max_bid_address auction_end_time auction_start_time index collection_address owner_address _139=3600 _141
+        SUB	//  max_bid_amount domain content max_bid_address auction_end_time auction_start_time index collection_address owner_address delta_time
+        DUP	//  max_bid_amount domain content max_bid_address auction_end_time auction_start_time index collection_address owner_address delta_time delta_time
+        0 GTINT	//  max_bid_amount domain content max_bid_address auction_end_time auction_start_time index collection_address owner_address delta_time _144
+        IF:<{	//  max_bid_amount domain content max_bid_address auction_end_time auction_start_time index collection_address owner_address delta_time
+          s1 s5 XCHG	//  max_bid_amount domain content max_bid_address owner_address auction_start_time index collection_address auction_end_time delta_time
+          ADD	//  max_bid_amount domain content max_bid_address owner_address auction_start_time index collection_address auction_end_time
+          s0 s4 XCHG	//  max_bid_amount domain content max_bid_address auction_end_time auction_start_time index collection_address owner_address
         }>ELSE<{
-          DROP	//  max_bid_amount content owner_address max_bid_address domain auction_end_time index collection_address
+          DROP	//  max_bid_amount domain content max_bid_address auction_end_time auction_start_time index collection_address owner_address
         }>
-        s4 s7 s4 XCHG3	//  index content owner_address collection_address domain max_bid_address max_bid_amount auction_end_time
-        pack_auction CALLDICT	//  index content owner_address collection_address domain _142
+        s5 s8 s4 XCHG3	//  collection_address domain content index owner_address auction_start_time max_bid_address max_bid_amount auction_end_time
+        pack_auction CALLDICT	//  collection_address domain content index owner_address auction_start_time _146
+        s3 s6 XCHG
+        s3 s5 XCHG
         s2 s4 XCHG
-        NOW	//  index collection_address owner_address content domain _142 _143
+        s3 s0 s0 XCHG3
+        NOW
+        SWAP	//  index collection_address owner_address content domain _146 _147 auction_start_time
         store_data CALLDICT
       }>
-    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount auction_end_time auction_complete
-    NIP	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount auction_complete
-    s0 s13 XCHG	//  msg_value my_balance auction_complete sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount in_msg_body
-    64 LDU	//  msg_value my_balance auction_complete sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount query_id in_msg_body
-    s5 PUSH	//  msg_value my_balance auction_complete sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount query_id in_msg_body auction
-    ISNULL	//  msg_value my_balance auction_complete sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount query_id in_msg_body _149
-    NOT	//  msg_value my_balance auction_complete sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount query_id in_msg_body _150
-    s1 s15 XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount query_id auction_complete _150
-    AND	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount query_id _151
-    IF:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op max_bid_address max_bid_amount query_id
-      s4 POP
-      s6 POP	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_amount content domain query_id op max_bid_address
-      s12 s13 PUSH2	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_amount content domain query_id op max_bid_address my_balance msg_value
-      SUB	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_amount content domain query_id op max_bid_address balance_without_msg
-      1000000000 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_amount content domain query_id op max_bid_address balance_without_msg _155
-      s1 s(-1) PUXC	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_amount content domain query_id op max_bid_address balance_without_msg balance_without_msg _155
-      SUB	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_amount content domain query_id op max_bid_address balance_without_msg _156
-      s7 s(-1) PUXC	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_amount content domain query_id op max_bid_address balance_without_msg max_bid_amount _156
-      GREATER	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_amount content domain query_id op max_bid_address balance_without_msg _157
-      IF:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_amount content domain query_id op max_bid_address balance_without_msg
-        s6 POP	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address balance_without_msg content domain query_id op max_bid_address
-        1000000000 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address balance_without_msg content domain query_id op max_bid_address _159
-        s1 s6 XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op balance_without_msg _159
-        SUB	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op _158
-      }>ELSE<{	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_amount content domain query_id op max_bid_address balance_without_msg
-        DROP	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address _158 content domain query_id op max_bid_address
-        s0 s5 XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op _158
-      }>	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op amount_to_send
-      DUP	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op amount_to_send amount_to_send
-      0 GTINT	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op amount_to_send _162
-      IF:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op amount_to_send
-        923790417 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op amount_to_send _163=923790417
-        PUSHNULL	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op amount_to_send _163=923790417 _164
-        2 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op amount_to_send _163=923790417 _164 _165=2
-        s9 PUSH
+    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount auction_end_time auction_complete
+    NIP	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount auction_complete
+    s0 s14 XCHG	//  msg_value my_balance auction_complete sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount in_msg_body
+    64 LDU	//  msg_value my_balance auction_complete sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount query_id in_msg_body
+    s6 PUSH	//  msg_value my_balance auction_complete sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount query_id in_msg_body auction
+    ISNULL	//  msg_value my_balance auction_complete sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount query_id in_msg_body _153
+    NOT	//  msg_value my_balance auction_complete sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount query_id in_msg_body _154
+    s1 16 s() XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount query_id auction_complete _154
+    AND	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount query_id _155
+    IF:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op max_bid_address max_bid_amount query_id
+      s5 POP
+      s7 POP	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_amount content domain query_id last_fill_up_time op max_bid_address
+      s13 s14 PUSH2	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_amount content domain query_id last_fill_up_time op max_bid_address my_balance msg_value
+      SUB	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_amount content domain query_id last_fill_up_time op max_bid_address balance_without_msg
+      1000000000 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_amount content domain query_id last_fill_up_time op max_bid_address balance_without_msg _159
+      s1 s(-1) PUXC	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_amount content domain query_id last_fill_up_time op max_bid_address balance_without_msg balance_without_msg _159
+      SUB	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_amount content domain query_id last_fill_up_time op max_bid_address balance_without_msg _160
+      s8 s(-1) PUXC	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_amount content domain query_id last_fill_up_time op max_bid_address balance_without_msg max_bid_amount _160
+      GREATER	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_amount content domain query_id last_fill_up_time op max_bid_address balance_without_msg _161
+      IF:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_amount content domain query_id last_fill_up_time op max_bid_address balance_without_msg
+        s7 POP	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address balance_without_msg content domain query_id last_fill_up_time op max_bid_address
+        1000000000 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address balance_without_msg content domain query_id last_fill_up_time op max_bid_address _163
+        s1 s7 XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op balance_without_msg _163
+        SUB	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op _162
+      }>ELSE<{	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_amount content domain query_id last_fill_up_time op max_bid_address balance_without_msg
+        DROP	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address _162 content domain query_id last_fill_up_time op max_bid_address
+        s0 s6 XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op _162
+      }>	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op amount_to_send
+      DUP	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op amount_to_send amount_to_send
+      0 GTINT	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op amount_to_send _166
+      IF:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op amount_to_send
+        923790417 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op amount_to_send _167=923790417
+        PUSHNULL	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op amount_to_send _167=923790417 _168
+        2 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op amount_to_send _167=923790417 _168 _169=2
+        s10 PUSH
         s3 s4 XCPU
-        s7 s3 s2 PUXC2	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op amount_to_send collection_address amount_to_send _163=923790417 query_id _164 _165=2
+        s8 s3 s2 PUXC2	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op amount_to_send collection_address amount_to_send _167=923790417 query_id _168 _169=2
         send_msg INLINECALLDICT
-        s1 s12 XCHG	//  msg_value op in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id my_balance amount_to_send
-        SUB	//  msg_value op in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id my_balance
-        s0 s11 XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op
+        s1 s13 XCHG	//  msg_value op in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time my_balance amount_to_send
+        SUB	//  msg_value op in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time my_balance
+        s0 s12 XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op
       }>ELSE<{
-        DROP	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address max_bid_address content domain query_id op
-      }>	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain query_id op
-      PUSHNULL	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain query_id op auction
-      s7 s6 s5 PUSH3
-      s7 s6 s3 PUSH3
-      s14 PUSH	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain query_id op auction index collection_address owner_address content domain auction last_fill_up_time
+        DROP	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address max_bid_address content domain query_id last_fill_up_time op
+      }>	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain query_id last_fill_up_time op
+      PUSHNULL	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain query_id last_fill_up_time op auction
+      s8 s7 s6 PUSH3
+      s8 s7 s3 PUSH3
+      s8 s15 PUSH2	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain query_id last_fill_up_time op auction index collection_address owner_address content domain auction last_fill_up_time auction_start_time
       store_data CALLDICT
-      s0 s2 XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id
+      s0 s3 XCHG	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id
     }>ELSE<{
-      2 1 BLKDROP2	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id
+      2 1 BLKDROP2	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id
     }>
-    0x5fcc3d14 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id _170
-    s2 s(-1) PUXC	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id op _170
-    EQUAL	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id _171
-    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id
-      NIP
-      s7 POP
-      s11 POP	//  auction my_balance in_msg_body sender_address fwd_fee query_id index collection_address owner_address content domain
-      s7 s2 PUSH2	//  auction my_balance in_msg_body sender_address fwd_fee query_id index collection_address owner_address content domain sender_address owner_address
-      SDEQ	//  auction my_balance in_msg_body sender_address fwd_fee query_id index collection_address owner_address content domain _173
+    0x5fcc3d14 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id _174
+    s2 s(-1) PUXC	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id op _174
+    EQUAL	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id _175
+    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id
+      s14 POP
+      2DROP	//  query_id my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction
+      s8 s3 PUSH2	//  query_id my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction sender_address owner_address
+      SDEQ	//  query_id my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction _177
       401 THROWIFNOT
-      s9 s10 XCHG
+      s10 s11 XCHG
+      s5 s10 XCHG
       s4 s9 XCHG
       s3 s8 XCHG
-      s7 s0 s6 XCHG3
-      s0 s1 s5 XCHG3
-      s0 s4 XCHG	//  my_balance index collection_address owner_address content sender_address query_id in_msg_body fwd_fee domain auction
+      s2 s7 XCHG
+      s3 s6 XCHG
+      3 ROLL	//  my_balance index collection_address owner_address content sender_address query_id in_msg_body fwd_fee domain auction auction_start_time
       transfer_ownership INLINECALLDICT
-    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id
-    0x1a0b9d51 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id _176
-    s2 s(-1) PUXC	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id op _176
-    EQUAL	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id _177
-    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id
-      2DROP
+    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id
+    0x1a0b9d51 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id _180
+    s2 s(-1) PUXC	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id op _180
+    EQUAL	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id _181
+    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id
+      3 BLKDROP
       s2 POP
-      s5 POP
-      s5 POP
-      s7 POP
-      s7 POP	//  collection_address owner_address in_msg_body sender_address auction domain index
-      s3 s5 XCPU	//  collection_address owner_address in_msg_body index auction domain sender_address owner_address
-      SDEQ	//  collection_address owner_address in_msg_body index auction domain _179
-      410 THROWIFNOT
-      s0 s3 XCHG	//  collection_address owner_address domain index auction in_msg_body
-      LDREF	//  collection_address owner_address domain index auction _350 _349
-      DROP	//  collection_address owner_address domain index auction _181
-      s0 s1 s5 XCHG3
-      s0 s4 XCHG
-      s3 s3 XCHG2
-      NOW	//  index collection_address owner_address _181 domain auction _183
-      store_data CALLDICT
-    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id
-    OVER
-    1320284409 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id op _185=1320284409
-    EQUAL	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id _186
-    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id
-      2DROP
-      s6 POP
       s6 POP
       s8 POP
-      s8 POP	//  owner_address content in_msg_body sender_address domain auction index collection_address
-      s4 s7 XCPU	//  owner_address content in_msg_body collection_address domain auction index sender_address owner_address
-      SDEQ	//  owner_address content in_msg_body collection_address domain auction index _188
-      411 THROWIFNOT
-      s0 s4 XCHG	//  owner_address content index collection_address domain auction in_msg_body
-      256 LDU	//  owner_address content index collection_address domain auction key in_msg_body
-      DUP	//  owner_address content index collection_address domain auction key in_msg_body in_msg_body
-      SREFS	//  owner_address content index collection_address domain auction key in_msg_body _195
-      0 GTINT	//  owner_address content index collection_address domain auction key in_msg_body has_value
-      s0 s7 XCHG	//  owner_address has_value index collection_address domain auction key in_msg_body content
-      CTOS	//  owner_address has_value index collection_address domain auction key in_msg_body cs
-      8 LDU	//  owner_address has_value index collection_address domain auction key in_msg_body _201 cs
-      SWAP	//  owner_address has_value index collection_address domain auction key in_msg_body cs _201
-      0 EQINT	//  owner_address has_value index collection_address domain auction key in_msg_body cs _205
-      412 THROWIFNOT
-      LDDICT	//  owner_address has_value index collection_address domain auction key in_msg_body _356 _355
-      DROP	//  owner_address has_value index collection_address domain auction key in_msg_body keyvalue_map
-      s0 s7 XCHG	//  owner_address keyvalue_map index collection_address domain auction key in_msg_body has_value
-      IF:<{	//  owner_address keyvalue_map index collection_address domain auction key in_msg_body
-        LDREF	//  owner_address keyvalue_map index collection_address domain auction key _358 _357
-        DROP	//  owner_address keyvalue_map index collection_address domain auction key value
-        s0 s1 s6 XCHG3
-        8 PUSHPOW2	//  owner_address auction index collection_address domain value key keyvalue_map _214=256
-        DICTUSETREF	//  owner_address auction index collection_address domain keyvalue_map
-      }>ELSE<{	//  owner_address keyvalue_map index collection_address domain auction key in_msg_body
-        DROP	//  owner_address keyvalue_map index collection_address domain auction key
-        s0 s5 XCHG2
-        8 PUSHPOW2	//  owner_address auction index collection_address domain key keyvalue_map _217=256
-        DICTUDEL	//  owner_address auction index collection_address domain _359 _360
-        DROP	//  owner_address auction index collection_address domain keyvalue_map
-      }>
-      0 PUSHINT	//  owner_address auction index collection_address domain keyvalue_map _219=0
-      NEWC	//  owner_address auction index collection_address domain keyvalue_map _219=0 _220
-      8 STU	//  owner_address auction index collection_address domain keyvalue_map _222
-      STDICT	//  owner_address auction index collection_address domain _223
-      ENDC	//  owner_address auction index collection_address domain content
-      s3 s5 XCHG
-      s0 s1 s4 XCHG3
-      NOW	//  index collection_address owner_address content domain auction _225
+      s8 POP	//  owner_address auction in_msg_body sender_address domain auction_start_time index collection_address
+      s4 s7 XCPU	//  owner_address auction in_msg_body collection_address domain auction_start_time index sender_address owner_address
+      SDEQ	//  owner_address auction in_msg_body collection_address domain auction_start_time index _183
+      410 THROWIFNOT
+      s0 s4 XCHG	//  owner_address auction index collection_address domain auction_start_time in_msg_body
+      LDREF	//  owner_address auction index collection_address domain auction_start_time _357 _356
+      DROP	//  owner_address auction index collection_address domain auction_start_time _185
+      s4 s6 XCHG
+      s0 s3 XCHG
+      s5 s5 XCHG2
+      NOW
+      SWAP	//  index collection_address owner_address _185 domain auction _187 auction_start_time
       store_data CALLDICT
-    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op query_id
-    s11 POP	//  msg_value my_balance query_id sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op
+    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id
+    OVER
+    1320284409 PUSHINT	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id op _189=1320284409
+    EQUAL	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id _190
+    IFJMP:<{	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id
+      3 BLKDROP
+      s7 POP
+      s9 POP
+      s9 POP	//  content domain in_msg_body sender_address auction auction_start_time index collection_address owner_address
+      s5 s5 XCPU	//  content domain in_msg_body owner_address auction auction_start_time index collection_address sender_address owner_address
+      SDEQ	//  content domain in_msg_body owner_address auction auction_start_time index collection_address _192
+      411 THROWIFNOT
+      s0 s5 XCHG	//  content domain collection_address owner_address auction auction_start_time index in_msg_body
+      256 LDU	//  content domain collection_address owner_address auction auction_start_time index key in_msg_body
+      DUP	//  content domain collection_address owner_address auction auction_start_time index key in_msg_body in_msg_body
+      SREFS	//  content domain collection_address owner_address auction auction_start_time index key in_msg_body _199
+      0 GTINT	//  content domain collection_address owner_address auction auction_start_time index key in_msg_body has_value
+      s0 s9 XCHG	//  has_value domain collection_address owner_address auction auction_start_time index key in_msg_body content
+      CTOS	//  has_value domain collection_address owner_address auction auction_start_time index key in_msg_body cs
+      8 LDU	//  has_value domain collection_address owner_address auction auction_start_time index key in_msg_body _205 cs
+      SWAP	//  has_value domain collection_address owner_address auction auction_start_time index key in_msg_body cs _205
+      0 EQINT	//  has_value domain collection_address owner_address auction auction_start_time index key in_msg_body cs _209
+      412 THROWIFNOT
+      LDDICT	//  has_value domain collection_address owner_address auction auction_start_time index key in_msg_body _363 _362
+      DROP	//  has_value domain collection_address owner_address auction auction_start_time index key in_msg_body keyvalue_map
+      s0 s9 XCHG	//  keyvalue_map domain collection_address owner_address auction auction_start_time index key in_msg_body has_value
+      IF:<{	//  keyvalue_map domain collection_address owner_address auction auction_start_time index key in_msg_body
+        LDREF	//  keyvalue_map domain collection_address owner_address auction auction_start_time index key _365 _364
+        DROP	//  keyvalue_map domain collection_address owner_address auction auction_start_time index key value
+        s0 s1 s8 XCHG3
+        8 PUSHPOW2	//  index domain collection_address owner_address auction auction_start_time value key keyvalue_map _218=256
+        DICTUSETREF	//  index domain collection_address owner_address auction auction_start_time keyvalue_map
+      }>ELSE<{	//  keyvalue_map domain collection_address owner_address auction auction_start_time index key in_msg_body
+        DROP	//  keyvalue_map domain collection_address owner_address auction auction_start_time index key
+        s0 s7 XCHG2
+        8 PUSHPOW2	//  index domain collection_address owner_address auction auction_start_time key keyvalue_map _221=256
+        DICTUDEL	//  index domain collection_address owner_address auction auction_start_time _366 _367
+        DROP	//  index domain collection_address owner_address auction auction_start_time keyvalue_map
+      }>
+      0 PUSHINT	//  index domain collection_address owner_address auction auction_start_time keyvalue_map _223=0
+      NEWC	//  index domain collection_address owner_address auction auction_start_time keyvalue_map _223=0 _224
+      8 STU	//  index domain collection_address owner_address auction auction_start_time keyvalue_map _226
+      STDICT	//  index domain collection_address owner_address auction auction_start_time _227
+      ENDC	//  index domain collection_address owner_address auction auction_start_time content
+      s4 s5 XCHG
+      s0 s3 XCHG
+      s4 s4 s4 XCHG3
+      NOW
+      SWAP	//  index collection_address owner_address content domain auction _229 auction_start_time
+      store_data CALLDICT
+    }>	//  msg_value my_balance in_msg_body sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op query_id
+    s12 POP	//  msg_value my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op
     DUP
-    1153347137 PUSHINT	//  msg_value my_balance query_id sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op op _227=1153347137
-    EQUAL	//  msg_value my_balance query_id sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op _228
-    IFJMP:<{	//  msg_value my_balance query_id sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op
-      DROP
-      s6 POP
-      s10 POP	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content
-      s4 PUSH	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content auction
-      ISNULL	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content _230
+    1153347137 PUSHINT	//  msg_value my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op op _231=1153347137
+    EQUAL	//  msg_value my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op _232
+    IFJMP:<{	//  msg_value my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op
+      2DROP
+      s11 POP	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain
+      s10 PUSH	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction
+      ISNULL	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain _234
       413 THROWIFNOT
-      80 PUSHINT	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content _233=80
-      CONFIGOPTPARAM	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content _234
-      CTOS	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content cs
-      LDDICT	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content _362 _361
-      DROP	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content config
-      s4 s(-1) PUXC
-      8 PUSHPOW2	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content index config _241=256
+      80 PUSHINT	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain _237=80
+      CONFIGOPTPARAM	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain _238
+      CTOS	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain cs
+      LDDICT	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain _369 _368
+      DROP	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain config
+      s5 s(-1) PUXC
+      8 PUSHPOW2	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain index config _245=256
       DICTUGET
-      NULLSWAPIFNOT	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content config_value found
+      NULLSWAPIFNOT	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain config_value found
       415 THROWIFNOT
-      8 LDU	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content config_op config_value
-      OVER	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content config_op config_value config_op
-      0 EQINT	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content config_op config_value _251
-      s2 PUSH	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content config_op config_value _251 config_op
-      1 EQINT	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content config_op config_value _251 _253
-      OR	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content config_op config_value _254
+      8 LDU	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain config_op config_value
+      OVER	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain config_op config_value config_op
+      0 EQINT	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain config_op config_value _255
+      s2 PUSH	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain config_op config_value _255 config_op
+      1 EQINT	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain config_op config_value _255 _257
+      OR	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain config_op config_value _258
       416 THROWIFNOT
-      OVER	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content config_op config_value config_op
-      0 EQINT	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content config_op config_value _257
-      IF:<{	//  domain my_balance query_id sender_address fwd_fee auction index collection_address owner_address content config_op config_value
-        s4 PUSH
-        s9 s11 XCHG
+      OVER	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain config_op config_value config_op
+      0 EQINT	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain config_op config_value _261
+      IF:<{	//  auction my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain config_op config_value
+        s5 PUSH
+        s10 s12 XCHG
+        s7 s9 XCHG
+        s8 s11 XCPU
         s6 s8 XCHG
-        s7 s10 XCPU
         s5 s7 XCHG
-        s4 s6 XCHG
-        s5 s12 XCHG
-        s3 s1 s4 XCHG3
-        s12 s13 s13 XCHG3	//  collection_address config_op query_id my_balance index collection_address owner_address content sender_address query_id config_value fwd_fee domain auction
+        s6 s13 XCHG
+        s4 s1 s5 XCHG3
+        s3 s13 XCHG
+        s14 s14 XCHG2	//  collection_address config_op query_id my_balance index collection_address owner_address content sender_address query_id config_value fwd_fee domain auction auction_start_time
         transfer_ownership INLINECALLDICT
       }>ELSE<{
         DROP
-        s3 s10 XCHG
-        s9 POP
-        7 BLKDROP	//  collection_address config_op query_id
+        s4 s11 XCHG
+        s10 POP
+        8 BLKDROP	//  collection_address config_op query_id
       }>
       SWAP	//  collection_address query_id config_op
-      1 EQINT	//  collection_address query_id _260
+      1 EQINT	//  collection_address query_id _264
       IF:<{	//  collection_address query_id
-        0 PUSHINT	//  collection_address query_id _261=0
+        0 PUSHINT	//  collection_address query_id _265=0
         923790417 PUSHINT
         ROT
         PUSHNULL
-        160 PUSHINT	//  collection_address _261=0 _262=923790417 query_id _263 _266
+        160 PUSHINT	//  collection_address _265=0 _266=923790417 query_id _267 _270
         send_msg INLINECALLDICT
       }>ELSE<{
         2DROP	//
       }>
-    }>	//  msg_value my_balance query_id sender_address fwd_fee last_fill_up_time index collection_address owner_address content domain auction op
-    s8 POP	//  msg_value my_balance query_id sender_address op last_fill_up_time index collection_address owner_address content domain auction
-    s7 PUSH
-    1322339173 PUSHINT	//  msg_value my_balance query_id sender_address op last_fill_up_time index collection_address owner_address content domain auction op _268=1322339173
-    EQUAL	//  msg_value my_balance query_id sender_address op last_fill_up_time index collection_address owner_address content domain auction _269
-    IFJMP:<{	//  msg_value my_balance query_id sender_address op last_fill_up_time index collection_address owner_address content domain auction
-      s7 POP	//  msg_value my_balance query_id sender_address auction last_fill_up_time index collection_address owner_address content domain
-      NOW	//  msg_value my_balance query_id sender_address auction last_fill_up_time index collection_address owner_address content domain _271
-      s0 s6 XCHG2	//  msg_value my_balance query_id sender_address auction domain index collection_address owner_address content _271 last_fill_up_time
-      SUB	//  msg_value my_balance query_id sender_address auction domain index collection_address owner_address content _272
-      31622400 PUSHINT	//  msg_value my_balance query_id sender_address auction domain index collection_address owner_address content _272 _273=31622400
-      GREATER	//  msg_value my_balance query_id sender_address auction domain index collection_address owner_address content _274
-      s0 s6 XCHG	//  msg_value my_balance query_id sender_address _274 domain index collection_address owner_address content auction
-      ISNULL	//  msg_value my_balance query_id sender_address _274 domain index collection_address owner_address content _275
-      s1 s6 XCHG	//  msg_value my_balance query_id sender_address content domain index collection_address owner_address _274 _275
-      AND	//  msg_value my_balance query_id sender_address content domain index collection_address owner_address _276
+    }>	//  msg_value my_balance query_id sender_address fwd_fee auction_start_time index collection_address owner_address content domain auction last_fill_up_time op
+    s9 POP	//  msg_value my_balance query_id sender_address op auction_start_time index collection_address owner_address content domain auction last_fill_up_time
+    s8 PUSH
+    1322339173 PUSHINT	//  msg_value my_balance query_id sender_address op auction_start_time index collection_address owner_address content domain auction last_fill_up_time op _272=1322339173
+    EQUAL	//  msg_value my_balance query_id sender_address op auction_start_time index collection_address owner_address content domain auction last_fill_up_time _273
+    IFJMP:<{	//  msg_value my_balance query_id sender_address op auction_start_time index collection_address owner_address content domain auction last_fill_up_time
+      s8 POP	//  msg_value my_balance query_id sender_address last_fill_up_time auction_start_time index collection_address owner_address content domain auction
+      NOW	//  msg_value my_balance query_id sender_address last_fill_up_time auction_start_time index collection_address owner_address content domain auction _275
+      s0 s8 XCHG2	//  msg_value my_balance query_id sender_address auction auction_start_time index collection_address owner_address content domain _275 last_fill_up_time
+      SUB	//  msg_value my_balance query_id sender_address auction auction_start_time index collection_address owner_address content domain _276
+      31622400 PUSHINT	//  msg_value my_balance query_id sender_address auction auction_start_time index collection_address owner_address content domain _276 _277=31622400
+      GREATER	//  msg_value my_balance query_id sender_address auction auction_start_time index collection_address owner_address content domain _278
+      s0 s7 XCHG	//  msg_value my_balance query_id sender_address _278 auction_start_time index collection_address owner_address content domain auction
+      ISNULL	//  msg_value my_balance query_id sender_address _278 auction_start_time index collection_address owner_address content domain _279
+      s1 s7 XCHG	//  msg_value my_balance query_id sender_address domain auction_start_time index collection_address owner_address content _278 _279
+      AND	//  msg_value my_balance query_id sender_address domain auction_start_time index collection_address owner_address content _280
       414 THROWIFNOT
-      s3 PUSH	//  msg_value my_balance query_id sender_address content domain index collection_address owner_address domain
-      CTOS	//  msg_value my_balance query_id sender_address content domain index collection_address owner_address _279
-      SBITS	//  msg_value my_balance query_id sender_address content domain index collection_address owner_address _280
-      NOW	//  msg_value my_balance query_id sender_address content domain index collection_address owner_address _280 _281
-      get_min_price CALLDICT	//  msg_value my_balance query_id sender_address content domain index collection_address owner_address min_price
-      s9 s(-1) PUXC	//  msg_value my_balance query_id sender_address content domain index collection_address owner_address msg_value min_price
-      GEQ	//  msg_value my_balance query_id sender_address content domain index collection_address owner_address _284
+      s5 PUSH	//  msg_value my_balance query_id sender_address domain auction_start_time index collection_address owner_address content domain
+      CTOS	//  msg_value my_balance query_id sender_address domain auction_start_time index collection_address owner_address content _283
+      SBITS	//  msg_value my_balance query_id sender_address domain auction_start_time index collection_address owner_address content _284
+      NOW	//  msg_value my_balance query_id sender_address domain auction_start_time index collection_address owner_address content _284 _285
+      s6 PUSH	//  msg_value my_balance query_id sender_address domain auction_start_time index collection_address owner_address content _284 _285 auction_start_time
+      get_min_price CALLDICT	//  msg_value my_balance query_id sender_address domain auction_start_time index collection_address owner_address content min_price
+      s10 s(-1) PUXC	//  msg_value my_balance query_id sender_address domain auction_start_time index collection_address owner_address content msg_value min_price
+      GEQ	//  msg_value my_balance query_id sender_address domain auction_start_time index collection_address owner_address content _288
       407 THROWIFNOT
-      s7 s8 XCPU	//  msg_value owner_address query_id sender_address content domain index collection_address my_balance msg_value
-      SUB	//  msg_value owner_address query_id sender_address content domain index collection_address balance_without_msg
-      1000000000 PUSHINT	//  msg_value owner_address query_id sender_address content domain index collection_address balance_without_msg _289
-      SUB	//  msg_value owner_address query_id sender_address content domain index collection_address amount_to_send
-      DUP	//  msg_value owner_address query_id sender_address content domain index collection_address amount_to_send amount_to_send
-      0 GTINT	//  msg_value owner_address query_id sender_address content domain index collection_address amount_to_send _292
-      IF:<{	//  msg_value owner_address query_id sender_address content domain index collection_address amount_to_send
-        s2 s7 XCHG
+      s8 s9 XCPU	//  msg_value content query_id sender_address domain auction_start_time index collection_address owner_address my_balance msg_value
+      SUB	//  msg_value content query_id sender_address domain auction_start_time index collection_address owner_address balance_without_msg
+      1000000000 PUSHINT	//  msg_value content query_id sender_address domain auction_start_time index collection_address owner_address balance_without_msg _293
+      SUB	//  msg_value content query_id sender_address domain auction_start_time index collection_address owner_address amount_to_send
+      DUP	//  msg_value content query_id sender_address domain auction_start_time index collection_address owner_address amount_to_send amount_to_send
+      0 GTINT	//  msg_value content query_id sender_address domain auction_start_time index collection_address owner_address amount_to_send _296
+      IF:<{	//  msg_value content query_id sender_address domain auction_start_time index collection_address owner_address amount_to_send
+        s1 s2 XCHG
         1322339173 PUSHINT
         ROT
-        s0 s7 XCHG
+        s0 s8 XCHG
         PUSHNULL
-        2 PUSHINT	//  msg_value index collection_address sender_address content domain owner_address amount_to_send _293=1322339173 query_id _294 _295=2
+        2 PUSHINT	//  msg_value content collection_address sender_address domain auction_start_time index owner_address amount_to_send _297=1322339173 query_id _298 _299=2
         send_msg INLINECALLDICT
       }>ELSE<{
-        DROP
-        s5 POP
-        s5 POP	//  msg_value index collection_address sender_address content domain
-      }>	//  max_bid_amount index collection_address max_bid_address content domain
-      NOW	//  max_bid_amount index collection_address max_bid_address content domain _297
-      604800 PUSHINT	//  max_bid_amount index collection_address max_bid_address content domain _297 _298=604800
-      ADD	//  max_bid_amount index collection_address max_bid_address content domain auction_end_time
-      zero_address CALLDICT	//  max_bid_amount index collection_address max_bid_address content domain auction_end_time owner_address
-      s4 s7 s7 XCHG3	//  owner_address index collection_address domain content max_bid_address max_bid_amount auction_end_time
-      pack_auction CALLDICT	//  owner_address index collection_address domain content auction
-      s4 s5 XCHG
+        2DROP
+        s5 POP	//  msg_value content collection_address sender_address domain auction_start_time index
+      }>	//  max_bid_amount content collection_address max_bid_address domain auction_start_time index
+      NOW	//  max_bid_amount content collection_address max_bid_address domain auction_start_time index _301
+      604800 PUSHINT	//  max_bid_amount content collection_address max_bid_address domain auction_start_time index _301 _302=604800
+      ADD	//  max_bid_amount content collection_address max_bid_address domain auction_start_time index auction_end_time
+      zero_address CALLDICT	//  max_bid_amount content collection_address max_bid_address domain auction_start_time index auction_end_time owner_address
+      s5 s8 s8 XCHG3	//  owner_address content collection_address index domain auction_start_time max_bid_address max_bid_amount auction_end_time
+      pack_auction CALLDICT	//  owner_address content collection_address index domain auction_start_time auction
+      4 3 REVERSE
       s3 s4 XCHG
-      s1 s2 XCHG
-      NOW	//  index collection_address owner_address content domain auction _302
+      NOW
+      ROT	//  index collection_address owner_address content domain auction _306 auction_start_time
       store_data CALLDICT
-    }>	//  msg_value my_balance query_id sender_address op last_fill_up_time index collection_address owner_address content domain auction
-    4 BLKDROP
+    }>	//  msg_value my_balance query_id sender_address op auction_start_time index collection_address owner_address content domain auction last_fill_up_time
+    5 BLKDROP
     s2 POP
     s5 POP
     s5 POP	//  collection_address index query_id sender_address op
-    0x2fcb26a2 PUSHINT	//  collection_address index query_id sender_address op _304
-    EQUAL	//  collection_address index query_id sender_address _305
+    0x2fcb26a2 PUSHINT	//  collection_address index query_id sender_address op _308
+    EQUAL	//  collection_address index query_id sender_address _309
     IFJMP:<{	//  collection_address index query_id sender_address
-      0 PUSHINT	//  collection_address index query_id sender_address _306=0
-      0x8b771735 PUSHINT	//  collection_address index query_id sender_address _306=0 _307
+      0 PUSHINT	//  collection_address index query_id sender_address _310=0
+      0x8b771735 PUSHINT	//  collection_address index query_id sender_address _310=0 _311
       s0 s4 XCHG
-      NEWC	//  collection_address _307 query_id sender_address _306=0 index _308
-      256 STU	//  collection_address _307 query_id sender_address _306=0 _310
-      s0 s5 XCHG2	//  _306=0 _307 query_id sender_address _310 collection_address
-      STSLICER	//  _306=0 _307 query_id sender_address _311
+      NEWC	//  collection_address _311 query_id sender_address _310=0 index _312
+      256 STU	//  collection_address _311 query_id sender_address _310=0 _314
+      s0 s5 XCHG2	//  _310=0 _311 query_id sender_address _314 collection_address
+      STSLICER	//  _310=0 _311 query_id sender_address _315
       s1 s4 XCHG
       s3 s3 s0 XCHG3
-      64 PUSHINT	//  sender_address _306=0 _307 query_id _311 _312=64
+      64 PUSHINT	//  sender_address _310=0 _311 query_id _315 _316=64
       send_msg INLINECALLDICT
     }>	//  collection_address index query_id sender_address
     4 BLKDROP	//
-    16 PUSHPOW2DEC	//  _314=65535
+    16 PUSHPOW2DEC	//  _318=65535
     THROWANY
   }>
   get_nft_data PROC:<{
     //
-    load_data CALLDICT	//  _9 _10 _11 _12 _13 _14 _15 _16
-    3 BLKDROP	//  init? index collection_address owner_address content
+    load_data CALLDICT	//  _10 _11 _12 _13 _14 _15 _16 _17 _18
+    4 BLKDROP	//  init? index collection_address owner_address content
   }>
   get_editor PROC:<{
     //
-    load_data CALLDICT	//  _9 _10 _11 _12 _13 _14 _15 _16
-    s4 s7 XCHG
-    7 BLKDROP	//  owner_address
+    load_data CALLDICT	//  _10 _11 _12 _13 _14 _15 _16 _17 _18
+    s5 s8 XCHG
+    8 BLKDROP	//  owner_address
   }>
   get_domain PROC:<{
     //
-    load_data CALLDICT	//  _10 _11 _12 _13 _14 _15 _16 _17
-    s2 s7 XCHG
-    7 BLKDROP	//  domain
-    CTOS	//  _9
+    load_data CALLDICT	//  _11 _12 _13 _14 _15 _16 _17 _18 _19
+    s3 s8 XCHG
+    8 BLKDROP	//  domain
+    CTOS	//  _10
   }>
   get_auction_info PROC:<{
     //
-    load_data CALLDICT	//  _10 _11 _12 _13 _14 _15 _16 _17
-    s1 s7 XCHG
-    7 BLKDROP	//  auction
-    unpack_auction CALLDICT	//  _18 _19 _20
+    load_data CALLDICT	//  _11 _12 _13 _14 _15 _16 _17 _18 _19
+    s2 s8 XCHG
+    8 BLKDROP	//  auction
+    unpack_auction CALLDICT	//  _20 _21 _22
+  }>
+  get_auction_start_time PROC:<{
+    //
+    load_data CALLDICT	//  _10 _11 _12 _13 _14 _15 _16 _17 _18
+    8 1 BLKDROP2	//  auction_start_time
   }>
   get_last_fill_up_time PROC:<{
     //
-    load_data CALLDICT	//  _9 _10 _11 _12 _13 _14 _15 _16
-    7 1 BLKDROP2	//  last_fill_up_time
+    load_data CALLDICT	//  _10 _11 _12 _13 _14 _15 _16 _17 _18
+    s1 s8 XCHG
+    8 BLKDROP	//  last_fill_up_time
   }>
   dnsresolve PROC:<{
     //  subdomain category
@@ -899,38 +920,38 @@ PROGRAM{
     MOD	//  subdomain category subdomain_bits _6
     0 EQINT	//  subdomain category subdomain_bits _8
     70 THROWIFNOT
-    load_data CALLDICT	//  subdomain category subdomain_bits _49 _50 _51 _52 _53 _54 _55 _56
-    s3 s7 XCHG
-    7 BLKDROP	//  subdomain category subdomain_bits content
+    load_data CALLDICT	//  subdomain category subdomain_bits _50 _51 _52 _53 _54 _55 _56 _57 _58
+    s4 s8 XCHG
+    8 BLKDROP	//  subdomain category subdomain_bits content
     CTOS	//  subdomain category subdomain_bits cs
-    8 LDU	//  subdomain category subdomain_bits _22 cs
-    SWAP	//  subdomain category subdomain_bits cs _22
-    0 EQINT	//  subdomain category subdomain_bits cs _26
+    8 LDU	//  subdomain category subdomain_bits _23 cs
+    SWAP	//  subdomain category subdomain_bits cs _23
+    0 EQINT	//  subdomain category subdomain_bits cs _27
     412 THROWIFNOT
-    LDDICT	//  subdomain category subdomain_bits _60 _59
+    LDDICT	//  subdomain category subdomain_bits _62 _61
     DROP	//  subdomain category subdomain_bits keyvalue_map
     s0 s3 XCHG	//  keyvalue_map category subdomain_bits subdomain
-    8 PLDI	//  keyvalue_map category subdomain_bits _33
+    8 PLDI	//  keyvalue_map category subdomain_bits _34
     0 EQINT	//  keyvalue_map category subdomain_bits starts_with_zero_byte
     413 THROWIFNOT
-    8 GTINT	//  keyvalue_map category _39
+    8 GTINT	//  keyvalue_map category _40
     IF:<{	//  keyvalue_map category
       DROP	//  keyvalue_map
       11732114750494247458678882651681748623800183221773167493832867265755123357695 PUSHINT	//  keyvalue_map category=11732114750494247458678882651681748623800183221773167493832867265755123357695
     }>	//  keyvalue_map category
     DUP	//  keyvalue_map category category
-    0 EQINT	//  keyvalue_map category _42
+    0 EQINT	//  keyvalue_map category _43
     IFJMP:<{	//  keyvalue_map category
       DROP	//  keyvalue_map
-      8 PUSHINT	//  keyvalue_map _43=8
-      SWAP	//  _43=8 keyvalue_map
+      8 PUSHINT	//  keyvalue_map _44=8
+      SWAP	//  _44=8 keyvalue_map
     }>	//  keyvalue_map category
     SWAP
-    8 PUSHPOW2	//  category keyvalue_map _46=256
+    8 PUSHPOW2	//  category keyvalue_map _47=256
     DICTUGETREF
-    NULLSWAPIFNOT	//  _61 _62
+    NULLSWAPIFNOT	//  _63 _64
     DROP	//  value
-    8 PUSHINT	//  value _48=8
-    SWAP	//  _48=8 value
+    8 PUSHINT	//  value _49=8
+    SWAP	//  _49=8 value
   }>
 }END>c

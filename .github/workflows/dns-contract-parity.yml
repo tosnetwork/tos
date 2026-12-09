@@ -7,9 +7,13 @@ on:
     branches: [main, master, testnet]
     paths:
       - "crypto/smartcont/dns/**"
+      - "domains/packages/protocol/test/vectors.json"
+      - ".github/workflows/dns-contract-parity.yml"
   pull_request:
     paths:
       - "crypto/smartcont/dns/**"
+      - "domains/packages/protocol/test/vectors.json"
+      - ".github/workflows/dns-contract-parity.yml"
   schedule:
     # weekly: surface new upstream commits even when this tree is idle
     - cron: "17 6 * * 1"
@@ -29,3 +33,41 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Compare the .tos contracts against the pinned upstream commit
         run: ./crypto/smartcont/dns/check-upstream-parity.sh
+
+  # The contract suite, the committed artifacts and the deployment tool. The
+  # parity job above only compares sources; nothing else in CI ran these
+  # contracts' own tests.
+  contracts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Configure compiler toolchain
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build FunC and Fift
+        run: cmake --build build --target func fift -j"$(nproc)"
+      - name: Run the contract suite
+        run: ./crypto/smartcont/dns/run-tests.sh
+      - name: Committed compiled contracts match the sources
+        working-directory: crypto/smartcont/dns/func
+        env:
+          FIFTPATH: ${{ github.workspace }}/crypto/fift/lib
+        run: |
+          export PATH="$GITHUB_WORKSPACE/build/crypto:$PATH"
+          sh compile.sh > /dev/null
+          git diff --exit-code -- build
+      - name: Committed vectors match the compiled contracts
+        working-directory: crypto/smartcont/dns
+        env:
+          FIFTPATH: ${{ github.workspace }}/crypto/fift/lib
+        run: |
+          export PATH="$GITHUB_WORKSPACE/build/crypto:$PATH"
+          python3 test/check-vectors.py
+      - name: The deployment tool demands an explicit, unelapsed start time
+        working-directory: crypto/smartcont/dns
+        env:
+          FIFTPATH: ${{ github.workspace }}/crypto/fift/lib
+        run: |
+          export PATH="$GITHUB_WORKSPACE/build/crypto:$PATH"
+          sh test/check-deploy-tool.sh
+      - name: Every start-time behaviour is covered by a failing test when removed
+        run: python3 crypto/smartcont/dns/test/mutations.py

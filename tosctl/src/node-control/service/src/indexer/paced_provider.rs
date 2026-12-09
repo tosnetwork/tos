@@ -159,6 +159,15 @@ impl ChainProvider for PacedChainProvider {
         self.inner.get_config_param_at_unverified(param_id, checkpoint).await
     }
 
+    async fn get_optional_config_param_cell_at_unverified(
+        &self,
+        param_id: u32,
+        checkpoint: &MasterchainCheckpoint,
+    ) -> anyhow::Result<Option<Cell>> {
+        self.pacer.acquire().await;
+        self.inner.get_optional_config_param_cell_at_unverified(param_id, checkpoint).await
+    }
+
     async fn send_boc(&self, boc: &[u8]) -> anyhow::Result<()> {
         self.pacer.acquire().await;
         self.inner.send_boc(boc).await

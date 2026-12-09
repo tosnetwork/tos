@@ -60,8 +60,15 @@ EXPECTED_VALIDATOR_COUNT = 4
 EXPECTED_SIMPLEX_PARAMS = (400, 4, 1000, 250)
 EXPECTED_SIMPLEX_PROTOCOL_VERSION = 2
 EXPECTED_MAINNET_GENESIS_UTIME = 1_789_434_000
+# The canonical genesis script pins the Root address of the .tos contracts as
+# they were when the auction start time was compiled into the code. The start
+# time is now deployment data, so a Root address exists only once a start time
+# is chosen, and the vector corpus Root (start time 1798761600) is a different
+# address. Genesis is not changed together with the contracts: this value is
+# what the script carries today, and it is re-derived with
+# crypto/smartcont/dns/deploy/gen-deploy.fif when the launch instant is decided.
+EXPECTED_DNS_ROOT_ID = "280e2d46c2bea67664609ad2df6db55ef92dd257ff5b16c3317eed59fa649a32"
 DNS_VECTORS = json.loads((REPO / "domains/packages/protocol/test/vectors.json").read_text())
-EXPECTED_DNS_ROOT_ID = DNS_VECTORS["root_address"].removeprefix("-1:")
 
 
 @pytest.fixture(autouse=True)
@@ -856,6 +863,8 @@ def test_canonical_genesis_script_accepts_only_four_validator_keys(tmp_path):
         _config(state, 2, ConfigParam2).minter_addr == _config(state, 0, ConfigParam0).config_addr
     )
     assert _config(state, 4, ConfigParam4).dns_root_addr_hex == EXPECTED_DNS_ROOT_ID
+    # the pin predates the current contracts; see EXPECTED_DNS_ROOT_ID
+    assert DNS_VECTORS["root_address"].removeprefix("-1:") != EXPECTED_DNS_ROOT_ID
     assert 3 not in _config_cells(state)
     canonical_rewards = _config(state, 14, ConfigParam14)
     assert canonical_rewards.masterchain_block_fee == 39_496_630

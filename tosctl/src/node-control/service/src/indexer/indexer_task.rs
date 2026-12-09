@@ -50,10 +50,12 @@ use contracts::{
     ServiceActorContract, TaskEscrowContract,
 };
 
-const DNS_ITEM_CODE_HASH: &str = "e469483aa8a8e5018f46cdd9c374b60153025847a6d4997692cfdd9b15be1d78";
-const DNS_COLLECTION_ADDRESS: &str =
-    "0:cec242160fa821bc402586947649f25d4a0c1b02808d1dce93c893e98061bb8a";
-const DNS_ITEM_CODE_DEPTH: u16 = 11;
+// The Domain Item code is the same for every `.tos` deployment, so its hash
+// and depth are pinned here. The Collection address is not: it depends on the
+// auction start time chosen at deployment, and is taken from chain state for
+// the checkpoint being indexed (see `dns_zone`).
+const DNS_ITEM_CODE_HASH: &str = "1192a0cbe8c81e4b60a9b1ef3b37f3a3cc0edd31e7b83da1ecaba9fad7a4ff16";
+const DNS_ITEM_CODE_DEPTH: u16 = 12;
 
 use crate::indexer::paced_provider::PacedChainProvider;
 use crate::indexer::read_ahead::ReadAhead;
@@ -426,6 +428,12 @@ async fn tick(
         scan_new_blocks(chain_provider, pool_snapshots, store, known, probe_budget, limits).await?;
     if let Err(e) = prune_after_scan(store, retention_blocks, outcome.published_mc_seqno, prune) {
         tracing::error!(target: "indexer", "prune error: {:#}", e);
+    }
+    // Keeps the reported `.tos` zone status at the published checkpoint,
+    // whether or not a Domain Item was touched in this pass and whatever the
+    // queued Items above ran into at older checkpoints.
+    if let Err(e) = super::dns_zone::refresh_published(chain_provider, store).await {
+        tracing::error!(target: "indexer", "DNS zone status error: {:#}", e);
     }
     Ok(outcome)
 }
@@ -1034,6 +1042,10 @@ pub(super) async fn scan_exact_block(
 /// once it has made `work` observations. A pool touched every block thus
 /// works its backlog down whenever the pass has room, and no address can
 /// take the whole pass.
+///
+/// Before that, the pass visits the one Domain Item whose turn it is to read
+/// the `.tos` zone after a failed read (see `dns_zone`), so that turn does
+/// not depend on where the queue's order puts the Item.
 async fn drain_address_refresh(
     chain_provider: &Arc<dyn ChainProvider>,
     pool_snapshots: &dyn PoolSnapshotSource,
@@ -1042,8 +1054,36 @@ async fn drain_address_refresh(
     probe_budget: &ProbeBudget,
     budget: &RefreshBudget,
 ) -> anyhow::Result<()> {
-    let mut rotation = store.address_refresh_queue(budget.addresses)?;
     let mut work_left = budget.work;
+    // The Domain Item whose turn it is to read the `.tos` zone is visited
+    // before anything else, wherever the queue's own order would put it.
+    let turn = super::dns_zone::begin_item_turn(store, |address| {
+        Ok(store.next_address_refresh(address)?.is_some())
+    })?;
+    let mut stopped_in_turn = None;
+    if let Some(address) = &turn
+        && let Some(refresh) = store.next_address_refresh(address)?
+        && let Some(remaining) = work_left.checked_sub(1)
+    {
+        work_left = remaining;
+        let outcome = refresh_one_height(
+            chain_provider,
+            pool_snapshots,
+            store,
+            known,
+            probe_budget,
+            refresh,
+            budget.replay_each_height,
+        )
+        .await?;
+        if outcome == HeightOutcome::Stop {
+            stopped_in_turn = Some(address);
+        }
+    }
+    super::dns_zone::end_item_turn(store)?;
+    let mut rotation = store.address_refresh_queue(budget.addresses)?;
+    // An address stopped in its turn has had its visit for this pass.
+    rotation.retain(|refresh| Some(&refresh.address) != stopped_in_turn);
     let mut round = 0usize;
     'pass: while !rotation.is_empty() && round < budget.per_address {
         round = round.saturating_add(1);
@@ -1086,6 +1126,85 @@ enum HeightOutcome {
     Stop,
 }
 
+/// Marks a failed observation of an address recognized as a Domain Item,
+/// whether its kind was stored before or it was classified in this visit.
+#[derive(Debug)]
+struct DomainObservationFailed;
+
+impl std::fmt::Display for DomainObservationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DNS Domain Item observation failed")
+    }
+}
+
+/// Settles the queue after a failed observation of a Domain Item at the
+/// queued height `visited`. A domain keeps no per-height history, so only its
+/// newest queued height matters and everything below it is dropped.
+///
+/// When a newer height than `visited` is queued (an Item with no stored kind
+/// is visited at its oldest height), the outcome says nothing about that
+/// newer height: it stays queued, untouched, and is the next one visited.
+/// Otherwise `visited` is the newest height and the error decides:
+///
+/// - the zone could not be read: no fact about the Item, so the height is
+///   kept and tried again;
+/// - the Item is not in the zone at that checkpoint (no zone there, or
+///   another Collection's Item): a verdict, which consumes the height;
+/// - anything else (a failed read of the Item, an Item that does not decode):
+///   as before for either kind of address. One already indexed as a domain
+///   has the height consumed and is observed again at its next transaction.
+///   One never indexed keeps the height, so its discovery is not lost.
+///
+/// With `each_height` (a replay that visits every height in order) nothing is
+/// coalesced: the outcome applies to `visited` alone.
+fn settle_failed_domain_observation(
+    store: &IndexerStore,
+    visited: &AddressRefresh,
+    error: &anyhow::Error,
+    each_height: bool,
+    indexed_before: bool,
+) -> anyhow::Result<HeightOutcome> {
+    let newest = if each_height {
+        visited.checkpoint.seqno
+    } else {
+        store
+            .latest_address_refresh(&visited.address)?
+            .map_or(visited.checkpoint.seqno, |latest| latest.checkpoint.seqno)
+    };
+    if !each_height && let Some(below) = newest.checked_sub(1) {
+        store.complete_address_refresh_through(&visited.address, below)?;
+    }
+    let unread = error.downcast_ref::<super::dns_zone::ZoneReadFailed>();
+    let keep = unread.is_some() || !(indexed_before || error.is::<super::dns_zone::NotInZone>());
+    tracing::warn!(
+        target: "indexer",
+        address = %visited.address,
+        mc_seqno = visited.checkpoint.seqno,
+        newest_queued = newest,
+        error = %format!("{error:#}"),
+        "{}",
+        if keep {
+            "failed to index domain; keeping it for another attempt"
+        } else {
+            "failed to index domain"
+        }
+    );
+    // Its place in line for the next zone read belongs to the address, so it
+    // holds whichever of its queued heights is kept or replaced.
+    if let Some(unread) = unread {
+        super::dns_zone::item_did_not_read(store, &visited.address, unread)?;
+    }
+    if newest != visited.checkpoint.seqno {
+        return Ok(HeightOutcome::Stop);
+    }
+    if !keep {
+        store.complete_address_refresh(visited)?;
+        return Ok(if each_height { HeightOutcome::Observed } else { HeightOutcome::Stop });
+    }
+    store.defer_address_refresh(visited)?;
+    Ok(HeightOutcome::Stop)
+}
+
 /// Observes one address at one queued height.
 async fn refresh_one_height(
     chain_provider: &Arc<dyn ChainProvider>,
@@ -1113,6 +1232,15 @@ async fn refresh_one_height(
         if let Err(e) =
             visit_address(chain_provider, pool_snapshots, store, known, &latest, probe_budget).await
         {
+            if e.downcast_ref::<DomainObservationFailed>().is_some() {
+                return settle_failed_domain_observation(
+                    store,
+                    &latest,
+                    &e,
+                    replay_each_height,
+                    true,
+                );
+            }
             tracing::warn!(
                 target: "indexer",
                 address = %latest.address,
@@ -1124,12 +1252,19 @@ async fn refresh_one_height(
         return Ok(if replay_each_height { HeightOutcome::Observed } else { HeightOutcome::Stop });
     }
     // A pool is folded in strictly in height order: an unreadable height
-    // keeps it (and the ledger) waiting rather than being skipped.
+    // keeps it (and the ledger) waiting rather than being skipped. An address
+    // with no kind yet is visited at its oldest height for the same reason,
+    // as it may turn out to be a pool.
     match visit_address(chain_provider, pool_snapshots, store, known, &refresh, probe_budget).await
     {
         Ok(()) => {
             store.complete_address_refresh(&refresh)?;
             Ok(HeightOutcome::Observed)
+        }
+        // It turned out to be a Domain Item, which keeps no per-height
+        // history: its failure is settled as a domain's, not as a pool's.
+        Err(e) if e.downcast_ref::<DomainObservationFailed>().is_some() => {
+            settle_failed_domain_observation(store, &refresh, &e, replay_each_height, false)
         }
         Err(e) => {
             tracing::warn!(
@@ -1191,6 +1326,8 @@ async fn visit_address(
         return refresh_nominator_pool(pool_snapshots, store, address, refresh).await;
     }
     if kind == "dns_domain" {
+        // Marked so the caller applies the domain refresh policy to a failure
+        // even when the Item was recognized only now and has no stored kind.
         return decode_dns_domain(
             chain_provider,
             store,
@@ -1200,7 +1337,8 @@ async fn visit_address(
             u64::from(refresh.last_gen_utime),
             &refresh.checkpoint,
         )
-        .await;
+        .await
+        .map_err(|e| e.context(DomainObservationFailed));
     }
     decode_and_store(chain_provider, store, address, &kind, seqno, time_format::now(), probe_budget)
         .await
@@ -1551,6 +1689,13 @@ async fn decode_dns_domain(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(mc_seqno > 0, "DNS observation lacks a masterchain checkpoint");
     anyhow::ensure!(checkpoint.seqno == mc_seqno, "DNS checkpoint seqno mismatch");
+    // While a failed zone read is being waited out the zone would not be read
+    // for this Item either, so nothing is read for it at all.
+    if let Some(waiting) =
+        super::dns_zone::held_back(store, address, checkpoint, time_format::now())?
+    {
+        return Err(waiting.into());
+    }
     let nft = chain_provider
         .run_get_method_at_unverified(address.to_owned(), "get_nft_data", vec![], checkpoint)
         .await?;
@@ -1558,10 +1703,19 @@ async fn decode_dns_domain(
     let index = nft.decimal_string(1)?.to_owned();
     let mut collection_slice = nft.slice(2)?;
     let collection = MsgAddressInt::construct_from(&mut collection_slice)?;
-    anyhow::ensure!(
-        collection.to_string() == DNS_COLLECTION_ADDRESS,
-        "DNS Item belongs to a non-canonical Collection"
-    );
+    // Sharing the Item code proves nothing about which Collection deployed
+    // the Item: only the one the network's root resolver delegates `.tos` to
+    // at this checkpoint is indexed, and with no such Collection, nothing is.
+    // A zone that could not be read is not a verdict on this Item: that comes
+    // back as an error the caller keeps the observation for. An unavailable
+    // zone is a verdict, and fails the Item below.
+    let zone = super::dns_zone::zone_for_item(chain_provider, store, address, checkpoint).await?;
+    if collection.to_string() != zone.canonical_collection()? {
+        return Err(super::dns_zone::NotInZone(
+            "DNS Item belongs to a non-canonical Collection".to_owned(),
+        )
+        .into());
+    }
     anyhow::ensure!(
         collection_slice.remaining_bits() == 0 && collection_slice.remaining_references() == 0,
         "trailing Collection address data"
@@ -1588,8 +1742,9 @@ async fn decode_dns_domain(
         nft.number_bytes(1, 32)? == expected_index,
         "DNS Item index differs from label slice hash"
     );
-    let item_hash: [u8; 32] =
-        hex::decode(DNS_ITEM_CODE_HASH)?.try_into().expect("constant is 32 bytes");
+    let item_hash: [u8; 32] = hex::decode(DNS_ITEM_CODE_HASH)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("the pinned DNS item code hash is not 32 bytes"))?;
     let derived = contracts::dns::derive_item_address(
         &contracts::dns::CollectionConfig {
             collection: collection.clone(),
@@ -4603,5 +4758,875 @@ mod deposit_capacity_tests {
             "depth {depth} should have passed bound {}",
             deposit_depth_bound(keys.len() as u32 + 1)
         );
+    }
+}
+
+/// Which Domain Items the indexer accepts, given what the chain says about
+/// the `.tos` zone at the checkpoint.
+#[cfg(test)]
+mod dns_item_tests {
+    use std::collections::HashMap;
+
+    use chain_block::{BuilderData, Cell};
+
+    use super::*;
+    use crate::indexer::dns_zone::testing::{
+        RootParam, ZoneChain, address, address_slice, cell_entry, checkpoint, number,
+    };
+    use crate::indexer::dns_zone::{self, CODE_ROOT_ANSWER_INVALID, CODE_ROOT_NOT_CONFIGURED};
+
+    const LABEL: &str = "alice";
+    const SEQNO: u32 = 7;
+
+    fn bits(bytes: &[u8], bit_len: usize) -> Cell {
+        let mut b = BuilderData::new();
+        b.append_raw(bytes, bit_len).unwrap();
+        b.into_cell().unwrap()
+    }
+
+    /// The address the pinned Item code gives `label` under `collection`.
+    fn item_address_of(collection: &MsgAddressInt, label: &str) -> String {
+        let item_code_hash: [u8; 32] = hex::decode(DNS_ITEM_CODE_HASH).unwrap().try_into().unwrap();
+        contracts::dns::derive_item_address(
+            &contracts::dns::CollectionConfig {
+                collection: collection.clone(),
+                item_code_hash,
+                item_code_depth: DNS_ITEM_CODE_DEPTH,
+                item_workchain: 0,
+            },
+            label,
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    /// Scripts an initialized, owned Item of `collection` holding `LABEL`.
+    /// Everything about it is consistent with `collection`: only the zone
+    /// decides whether it is indexed.
+    fn script_item(chain: &ZoneChain, collection: &MsgAddressInt) -> String {
+        script_item_named(chain, collection, LABEL)
+    }
+
+    fn script_item_named(chain: &ZoneChain, collection: &MsgAddressInt, name: &str) -> String {
+        let item = item_address_of(collection, name);
+        let index = contracts::dns::label_slice_hash(name).unwrap();
+        let none = contracts::dns::slice_stack_entry(&bits(&[0], 2)).unwrap();
+        let label = contracts::dns::slice_stack_entry(&bits(name.as_bytes(), name.len() * 8));
+        let methods = HashMap::from([
+            (
+                "get_nft_data".to_owned(),
+                vec![
+                    number("-1"),
+                    number(format!("0x{}", hex::encode(index))),
+                    address_slice(collection),
+                    address_slice(&address(0, 0x77)),
+                    cell_entry(&Cell::default()),
+                ],
+            ),
+            ("get_domain".to_owned(), vec![label.unwrap()]),
+            ("get_auction_info".to_owned(), vec![none, number("0"), number("0")]),
+            ("get_last_fill_up_time".to_owned(), vec![number("1800000000")]),
+        ]);
+        chain.items.lock().unwrap().insert(item.clone(), methods);
+        item
+    }
+
+    async fn observe(chain: ZoneChain, item: &str) -> (anyhow::Result<()>, IndexerStore) {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain: Arc<dyn ChainProvider> = Arc::new(chain);
+        let outcome =
+            decode_dns_domain(&chain, &store, item, 1, SEQNO, 1_800_000_100, &checkpoint(SEQNO))
+                .await;
+        (outcome, store)
+    }
+
+    fn assert_nothing_indexed(store: &IndexerStore, item: &str) {
+        assert!(store.get(item).unwrap().is_none(), "the Item must not be indexed");
+        assert!(store.dns_domain_history(0, "", 10).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_item_of_the_delegated_collection_is_indexed_whatever_its_address() {
+        // Two deployments with different start times have different
+        // addresses; whichever one the root names is the one indexed.
+        for byte in [0x5a, 0x6b] {
+            let collection = address(0, byte);
+            let chain = ZoneChain::delegating(&address(-1, 0x11), &collection);
+            let item = script_item(&chain, &collection);
+            let (outcome, store) = observe(chain, &item).await;
+            outcome.unwrap();
+            let record = store.get(&item).unwrap().expect("indexed");
+            assert_eq!(record.kind, "dns_domain");
+            let dto: serde_json::Value = serde_json::from_str(&record.dto_json).unwrap();
+            assert_eq!(dto["collection"], collection.to_string());
+            assert_eq!(dto["name"], "alice.tos");
+            assert_eq!(store.dns_domain_history(0, "", 10).unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_item_of_another_collection_is_not_indexed() {
+        let (canonical, other) = (address(0, 0x5a), address(0, 0x6b));
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &canonical);
+        let item = script_item(&chain, &other);
+        let (outcome, store) = observe(chain, &item).await;
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains("non-canonical Collection"), "{error}");
+        assert_nothing_indexed(&store, &item);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_indexed_while_the_root_parameter_is_absent() {
+        let collection = address(0, 0x5a);
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &collection);
+        *chain.param.lock().unwrap() = RootParam::Absent;
+        let item = script_item(&chain, &collection);
+        let (outcome, store) = observe(chain, &item).await;
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains(CODE_ROOT_NOT_CONFIGURED), "{error}");
+        assert_nothing_indexed(&store, &item);
+        let status = dns_zone::testing::item_status(&store).expect("evaluation recorded");
+        assert_eq!(status.code.as_deref(), Some(CODE_ROOT_NOT_CONFIGURED));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_indexed_while_the_root_answer_does_not_parse() {
+        let collection = address(0, 0x5a);
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &collection);
+        // a cell that is not a DNS record where the delegation belongs
+        *chain.answer.lock().unwrap() = dns_zone::testing::RootAnswer::Stack(vec![
+            number("24"),
+            cell_entry(&bits(&[0xde, 0xad], 16)),
+        ]);
+        let item = script_item(&chain, &collection);
+        let (outcome, store) = observe(chain, &item).await;
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains(CODE_ROOT_ANSWER_INVALID), "{error}");
+        assert_nothing_indexed(&store, &item);
+    }
+
+    #[tokio::test]
+    async fn the_published_checkpoint_gets_a_zone_status_without_any_item() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a));
+        *chain.param.lock().unwrap() = RootParam::Absent;
+        let chain: Arc<dyn ChainProvider> = Arc::new(chain);
+        // nothing published: nothing to evaluate
+        dns_zone::refresh_published(&chain, &store).await.unwrap();
+        assert!(dns_zone::stored_status(&store).unwrap().is_none());
+        store.publish_through_for_tests(SEQNO).unwrap();
+        dns_zone::refresh_published(&chain, &store).await.unwrap();
+        let status = dns_zone::stored_status(&store).unwrap().expect("status recorded");
+        assert_eq!(status.mc_seqno, SEQNO);
+        assert_eq!(status.code.as_deref(), Some(CODE_ROOT_NOT_CONFIGURED));
+    }
+
+    /// An Item already classified as a domain, queued for a refresh at `height`.
+    fn queue_domain(store: &IndexerStore, item: &str, height: u32) {
+        store
+            .upsert(&IndexedRecord {
+                address: item.to_owned(),
+                kind: "dns_domain".to_owned(),
+                creator: None,
+                counterparty: None,
+                status: None,
+                deadline: None,
+                last_seqno: 1,
+                updated_at: time_format::now(),
+                dto_json: "{}".to_owned(),
+            })
+            .unwrap();
+        store.queue_address_refresh_for_test(item, height, 0).unwrap();
+    }
+
+    /// Code standing in for the Item code, which no test here can assemble:
+    /// `drain` registers its hash as a Domain Item's, so an address carrying
+    /// it is recognized through the same classification as a real Item.
+    fn stand_in_item_code() -> Cell {
+        bits(&[0xd0, 0x5e], 16)
+    }
+
+    /// Gives `item` the code the indexer recognizes a Domain Item by, as the
+    /// chain would report it for an address with no stored kind.
+    fn script_item_code(chain: &ZoneChain, item: &str) {
+        let code = chain_block::write_boc(&stand_in_item_code()).unwrap();
+        chain.codes.lock().unwrap().insert(item.to_owned(), code);
+    }
+
+    /// How an Item that was never indexed as a domain is known beforehand.
+    #[derive(Clone, Copy, Debug)]
+    enum Unknown {
+        /// Never seen: no stored record at all.
+        FirstSeen,
+        /// Seen before it carried code, and recorded as unclassified.
+        Unclassified,
+    }
+
+    const UNKNOWN: [Unknown; 2] = [Unknown::FirstSeen, Unknown::Unclassified];
+
+    /// A scripted Item of `collection` the store knows only as `unknown`,
+    /// touched at each of `heights`.
+    fn queue_unknown_item(
+        chain: &ZoneChain,
+        store: &IndexerStore,
+        collection: &MsgAddressInt,
+        unknown: Unknown,
+        heights: std::ops::RangeInclusive<u32>,
+    ) -> String {
+        let item = script_item(chain, collection);
+        script_item_code(chain, &item);
+        if matches!(unknown, Unknown::Unclassified) {
+            store
+                .upsert(&IndexedRecord {
+                    address: item.clone(),
+                    kind: "unclassified".to_owned(),
+                    creator: None,
+                    counterparty: None,
+                    status: None,
+                    deadline: None,
+                    last_seqno: 1,
+                    updated_at: time_format::now(),
+                    dto_json: "{}".to_owned(),
+                })
+                .unwrap();
+        }
+        for height in heights {
+            store.queue_address_refresh_for_test(&item, height, 0).unwrap();
+        }
+        item
+    }
+
+    fn stored_kind(store: &IndexerStore, item: &str, unknown: Unknown) {
+        let expected = matches!(unknown, Unknown::Unclassified).then(|| "unclassified".to_owned());
+        assert_eq!(store.kind_of(item).unwrap(), expected, "no domain record without a zone");
+    }
+
+    async fn drain(chain: &Arc<ZoneChain>, store: &IndexerStore) {
+        drain_with(chain, store, false).await;
+    }
+
+    async fn drain_with(chain: &Arc<ZoneChain>, store: &IndexerStore, replay_each_height: bool) {
+        let budget =
+            RefreshBudget { addresses: 10, replay_each_height, ..RefreshBudget::production() };
+        drain_within(chain, store, &budget).await;
+    }
+
+    async fn drain_within(chain: &Arc<ZoneChain>, store: &IndexerStore, budget: &RefreshBudget) {
+        let provider: Arc<dyn ChainProvider> = chain.clone();
+        let mut known = KnownCodeHashes::compute().unwrap();
+        known.by_hash.insert(stand_in_item_code().repr_hash(), "dns_domain");
+        drain_address_refresh(
+            &provider,
+            &no_pool_snapshots(),
+            store,
+            &known,
+            &ProbeBudget::new(),
+            budget,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_domain_touched_while_the_zone_is_unreadable_is_refreshed_once_it_reads() {
+        const H: u32 = 7;
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let item = script_item(&chain, &collection);
+        let store = IndexerStore::open_in_memory().unwrap();
+        queue_domain(&store, &item, H);
+
+        *chain.param.lock().unwrap() = RootParam::Unreadable;
+        drain(&chain, &store).await;
+        assert_eq!(store.get(&item).unwrap().unwrap().dto_json, "{}", "nothing to index yet");
+        // the touch at H is still queued, marked as having failed once
+        assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(H, 1)]);
+
+        // the read works again and the interval has passed; no new touch
+        *chain.param.lock().unwrap() =
+            RootParam::Value(dns_zone::testing::root_param(&address(-1, 0x11)));
+        dns_zone::testing::end_read_wait(&store);
+        drain(&chain, &store).await;
+        let record = store.get(&item).unwrap().unwrap();
+        let dto: serde_json::Value = serde_json::from_str(&record.dto_json).unwrap();
+        assert_eq!(dto["name"], "alice.tos");
+        let history = store.dns_domain_history(0, "", 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].observed_mc_seqno, H, "observed at the height it was touched");
+        assert!(store.queued_heights_for_test(&item).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_zone_still_consumes_the_queued_refresh() {
+        // A fact about the chain is a verdict: the Item is not indexed and is
+        // not kept waiting for a zone that does not exist.
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let item = script_item(&chain, &collection);
+        let store = IndexerStore::open_in_memory().unwrap();
+        queue_domain(&store, &item, 7);
+        *chain.param.lock().unwrap() = RootParam::Absent;
+        drain(&chain, &store).await;
+        assert_eq!(store.get(&item).unwrap().unwrap().dto_json, "{}");
+        assert!(store.queued_heights_for_test(&item).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_root_is_asked_once_however_many_domains_wait() {
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        *chain.answer.lock().unwrap() = dns_zone::testing::RootAnswer::Unreadable;
+        let store = IndexerStore::open_in_memory().unwrap();
+        // five domains, each touched at its own height, plus a later touch of one
+        let item = script_item(&chain, &collection);
+        let mut items = vec![item.clone()];
+        for byte in 1..5u8 {
+            let other = address(0, byte).to_string();
+            let methods = chain.items.lock().unwrap().get(&item).unwrap().clone();
+            chain.items.lock().unwrap().insert(other.clone(), methods);
+            items.push(other);
+        }
+        for (height, address) in (7u32..).zip(&items) {
+            queue_domain(&store, address, height);
+        }
+        for _pass in 0..3 {
+            drain(&chain, &store).await;
+        }
+        // one evaluation in all: every later visit, in the same pass and in
+        // the passes after it, read neither the zone nor the Item
+        assert_eq!(chain.param_reads.lock().unwrap().len(), 1);
+        assert_eq!(*chain.item_reads.lock().unwrap(), 1);
+        // and none of the touches was lost
+        for (height, address) in (7u32..).zip(&items) {
+            let queued = store.queued_heights_for_test(address).unwrap();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].0, height);
+        }
+
+        // a later touch replaces the kept height instead of piling up
+        store.queue_address_refresh_for_test(&item, 20, 0).unwrap();
+        drain(&chain, &store).await;
+        let queued = store.queued_heights_for_test(&item).unwrap();
+        assert_eq!(queued.iter().map(|row| row.0).collect::<Vec<_>>(), vec![20]);
+    }
+
+    #[tokio::test]
+    async fn an_indexed_domains_update_survives_an_unreadable_zone() {
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let item = script_item(&chain, &collection);
+        let store = IndexerStore::open_in_memory().unwrap();
+        let owner_of = |store: &IndexerStore| {
+            let record = store.get(&item).unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(&record.dto_json).unwrap()["owner"].clone()
+        };
+
+        // indexed at 7
+        queue_domain(&store, &item, 7);
+        drain(&chain, &store).await;
+        assert_eq!(owner_of(&store), address(0, 0x77).to_string());
+
+        // a transaction at 8 changes the owner; the Item itself reads fine, the
+        // root does not. An unrelated account is queued in the same pass.
+        chain.items.lock().unwrap().get_mut(&item).unwrap().get_mut("get_nft_data").unwrap()[3] =
+            address_slice(&address(0, 0x88));
+        store.queue_address_refresh_for_test(&item, 8, 0).unwrap();
+        let unrelated = address(0, 0x33).to_string();
+        store
+            .upsert(&IndexedRecord {
+                address: unrelated.clone(),
+                kind: "task_escrow".to_owned(),
+                creator: None,
+                counterparty: None,
+                status: None,
+                deadline: None,
+                last_seqno: 1,
+                updated_at: time_format::now(),
+                dto_json: "{}".to_owned(),
+            })
+            .unwrap();
+        store.queue_address_refresh_for_test(&unrelated, 8, 0).unwrap();
+        *chain.answer.lock().unwrap() = dns_zone::testing::RootAnswer::Unreadable;
+        drain(&chain, &store).await;
+        // the domain still shows its state at 7 and its update is still queued
+        assert_eq!(owner_of(&store), address(0, 0x77).to_string());
+        assert_eq!(store.dns_domain_history(0, "", 10).unwrap().len(), 1);
+        assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(8, 1)]);
+        // the pass went on: the unrelated account was visited and left the queue
+        assert!(store.queued_heights_for_test(&unrelated).unwrap().is_empty());
+
+        // the root reads again; no new transaction touches the Item
+        *chain.answer.lock().unwrap() = dns_zone::testing::delegation(&collection);
+        dns_zone::testing::end_read_wait(&store);
+        drain(&chain, &store).await;
+        assert_eq!(owner_of(&store), address(0, 0x88).to_string());
+        let heights: Vec<u32> = store
+            .dns_domain_history(0, "", 10)
+            .unwrap()
+            .iter()
+            .map(|row| row.observed_mc_seqno)
+            .collect();
+        assert_eq!(heights, vec![7, 8]);
+        assert!(store.queued_heights_for_test(&item).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_history_does_not_keep_the_current_zone_from_being_published() {
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let provider: Arc<dyn ChainProvider> = chain.clone();
+        let store = IndexerStore::open_in_memory().unwrap();
+        // The state of blocks up to 7 is no longer served, and never will be.
+        // One domain has a touch queued there; another was touched at 8. The
+        // published checkpoint is 9, where the zone reads fine.
+        *chain.unreadable_through.lock().unwrap() = 7;
+        let stuck = script_item(&chain, &collection);
+        queue_domain(&store, &stuck, 7);
+        let healthy = script_item_named(&chain, &collection, "carol");
+        queue_domain(&store, &healthy, 8);
+        store.publish_through_for_tests(9).unwrap();
+
+        let mut reads_per_pass = Vec::new();
+        for pass in 1..=5usize {
+            // a pass starts more than the retry interval after the one before
+            if pass > 1 {
+                dns_zone::testing::end_read_wait(&store);
+            }
+            let before = chain.param_reads.lock().unwrap().len();
+            // the order of an indexer pass: queued work, then the published zone
+            drain(&chain, &store).await;
+            dns_zone::refresh_published(&provider, &store).await.unwrap();
+            reads_per_pass.push(chain.param_reads.lock().unwrap()[before..].to_vec());
+
+            // from the first pass on, the status is the zone at the published
+            // checkpoint, not the failure at 7
+            let status = dns_zone::stored_status(&store).unwrap().expect("a status");
+            assert_eq!((status.state.as_str(), status.mc_seqno), ("resolved", 9), "pass {pass}");
+            assert_eq!(status.collection.as_deref(), Some(collection.to_string().as_str()));
+            // the touch at 7 is kept, however often it fails
+            let queued = store.queued_heights_for_test(&stuck).unwrap();
+            assert_eq!(queued, vec![(7, pass as u32)], "pass {pass}");
+        }
+        // The published zone cost one read in all. The failure at 7 costs one
+        // read per pass and no more. The domain at the readable checkpoint 8
+        // stood in line behind it and read in the third pass.
+        assert_eq!(reads_per_pass, vec![vec![7, 9], vec![7], vec![8, 7], vec![7], vec![7]]);
+        let record = store.get(&healthy).unwrap().unwrap();
+        let dto: serde_json::Value = serde_json::from_str(&record.dto_json).unwrap();
+        assert_eq!(dto["name"], "carol.tos");
+        assert!(store.queued_heights_for_test(&healthy).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_item_refused_by_the_zone_leaves_nothing_queued() {
+        for unknown in UNKNOWN {
+            let collection = address(0, 0x5a);
+            let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+            let store = IndexerStore::open_in_memory().unwrap();
+            let item = queue_unknown_item(&chain, &store, &collection, unknown, 7..=20);
+            *chain.param.lock().unwrap() = RootParam::Absent;
+
+            // Visited at its oldest height, it turns out to be a Domain Item:
+            // the heights below its newest are dropped, and the newest is left
+            // untouched for the next pass, which gets the verdict about it.
+            drain(&chain, &store).await;
+            assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(20, 0)], "{unknown:?}");
+            let status = dns_zone::testing::item_status(&store).expect("the zone was evaluated");
+            assert_eq!(status.code.as_deref(), Some(CODE_ROOT_NOT_CONFIGURED));
+            drain(&chain, &store).await;
+            assert!(store.queued_heights_for_test(&item).unwrap().is_empty(), "{unknown:?}");
+
+            // a later touch is consumed the same way instead of piling up
+            store.queue_address_refresh_for_test(&item, 21, 0).unwrap();
+            drain(&chain, &store).await;
+            assert!(store.queued_heights_for_test(&item).unwrap().is_empty(), "{unknown:?}");
+            // and none of it published a domain
+            stored_kind(&store, &item, unknown);
+            assert!(store.dns_domain_history(0, "", 10).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_item_of_another_collection_leaves_nothing_queued() {
+        for unknown in UNKNOWN {
+            let (canonical, other) = (address(0, 0x5a), address(0, 0x6b));
+            let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &canonical));
+            let store = IndexerStore::open_in_memory().unwrap();
+            let item = queue_unknown_item(&chain, &store, &other, unknown, 7..=7);
+            drain(&chain, &store).await;
+            assert!(store.queued_heights_for_test(&item).unwrap().is_empty(), "{unknown:?}");
+            stored_kind(&store, &item, unknown);
+            assert!(store.dns_domain_history(0, "", 10).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_item_keeps_only_its_newest_height_while_the_zone_is_unreadable() {
+        for unknown in UNKNOWN {
+            let collection = address(0, 0x5a);
+            let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+            let store = IndexerStore::open_in_memory().unwrap();
+            let item = queue_unknown_item(&chain, &store, &collection, unknown, 7..=20);
+            *chain.answer.lock().unwrap() = dns_zone::testing::RootAnswer::Unreadable;
+
+            drain(&chain, &store).await;
+            assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(20, 0)], "{unknown:?}");
+            // the newest height now waits on the failed read, and keeps waiting
+            drain(&chain, &store).await;
+            assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(20, 1)], "{unknown:?}");
+            // a later touch replaces it
+            store.queue_address_refresh_for_test(&item, 21, 0).unwrap();
+            drain(&chain, &store).await;
+            let queued = store.queued_heights_for_test(&item).unwrap();
+            assert_eq!(queued.iter().map(|row| row.0).collect::<Vec<_>>(), vec![21], "{unknown:?}");
+            stored_kind(&store, &item, unknown);
+            assert_eq!(chain.param_reads.lock().unwrap().len(), 1, "one failed read in all");
+
+            // the root reads again: the Item is indexed at its newest height
+            *chain.answer.lock().unwrap() = dns_zone::testing::delegation(&collection);
+            dns_zone::testing::end_read_wait(&store);
+            drain(&chain, &store).await;
+            assert_eq!(store.kind_of(&item).unwrap().as_deref(), Some("dns_domain"));
+            let history = store.dns_domain_history(0, "", 10).unwrap();
+            assert_eq!(history.iter().map(|row| row.observed_mc_seqno).collect::<Vec<_>>(), [21]);
+            assert!(store.queued_heights_for_test(&item).unwrap().is_empty(), "{unknown:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_item_that_cannot_be_read_is_kept_only_if_it_was_never_indexed() {
+        let collection = address(0, 0x5a);
+        // Never indexed: the newest touch is kept, so the discovery is not lost.
+        for unknown in UNKNOWN {
+            let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+            let store = IndexerStore::open_in_memory().unwrap();
+            let item = queue_unknown_item(&chain, &store, &collection, unknown, 7..=9);
+            chain.items.lock().unwrap().remove(&item);
+            drain(&chain, &store).await;
+            assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(9, 0)], "{unknown:?}");
+            drain(&chain, &store).await;
+            assert_eq!(store.queued_heights_for_test(&item).unwrap(), vec![(9, 1)], "{unknown:?}");
+            // the Item's own failure is not a failed zone read: nothing waits on it
+            assert!(dns_zone::testing::item_status(&store).is_none());
+        }
+        // Indexed before: consumed, and observed again at its next transaction.
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let store = IndexerStore::open_in_memory().unwrap();
+        let item = script_item(&chain, &collection);
+        chain.items.lock().unwrap().remove(&item);
+        queue_domain(&store, &item, 7);
+        store.queue_address_refresh_for_test(&item, 8, 0).unwrap();
+        drain(&chain, &store).await;
+        assert!(store.queued_heights_for_test(&item).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_address_not_recognized_as_an_item_keeps_every_queued_height() {
+        // Its code cannot be read, so it may yet be a pool, whose heights are
+        // folded in one by one: nothing is coalesced and the oldest is retried.
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &address(0, 0x5a)));
+        let store = IndexerStore::open_in_memory().unwrap();
+        let unknown = address(0, 0x33).to_string();
+        for height in 7..=9 {
+            store.queue_address_refresh_for_test(&unknown, height, 0).unwrap();
+        }
+        drain(&chain, &store).await;
+        assert_eq!(store.queued_heights_for_test(&unknown).unwrap(), vec![(7, 1), (8, 0), (9, 0)]);
+    }
+
+    /// Passes over the queue, each more than the retry interval after the one
+    /// before and each followed by `between`, until `done`. Returns the number
+    /// of passes made, at most `limit`.
+    async fn passes_until(
+        chain: &Arc<ZoneChain>,
+        store: &IndexerStore,
+        limit: usize,
+        between: impl Fn(usize),
+        done: impl Fn() -> bool,
+    ) -> usize {
+        for pass in 1..=limit {
+            if dns_zone::testing::item_status(store).is_some() {
+                dns_zone::testing::end_read_wait(store);
+            }
+            drain(chain, store).await;
+            if done() {
+                return pass;
+            }
+            between(pass);
+        }
+        panic!(
+            "not done after {limit} passes; zone reads at {:?}",
+            chain.param_reads.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_item_touched_every_pass_cannot_keep_a_readable_domain_from_its_read() {
+        for unknown in UNKNOWN {
+            let collection = address(0, 0x5a);
+            let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+            let store = IndexerStore::open_in_memory().unwrap();
+            // the zone reads at 8 and fails from 9 on
+            *chain.unreadable_from.lock().unwrap() = 9;
+            // a domain with an update at 8 that already failed once
+            let readable = script_item_named(&chain, &collection, "carol");
+            queue_domain(&store, &readable, 8);
+            store
+                .defer_address_refresh(&store.next_address_refresh(&readable).unwrap().unwrap())
+                .unwrap();
+            // an Item never indexed, touched at 9 and 10 and then once per pass
+            let busy = queue_unknown_item(&chain, &store, &collection, unknown, 9..=10);
+
+            let passes = passes_until(
+                &chain,
+                &store,
+                3,
+                |pass| store.queue_address_refresh_for_test(&busy, 10 + pass as u32, 0).unwrap(),
+                || store.queued_heights_for_test(&readable).unwrap().is_empty(),
+            )
+            .await;
+            // the busy Item read first, twice; then it was the other's turn
+            assert_eq!(passes, 3, "{unknown:?}");
+            assert_eq!(chain.param_reads.lock().unwrap()[..3], [9, 10, 8], "{unknown:?}");
+            let record = store.get(&readable).unwrap().unwrap();
+            let dto: serde_json::Value = serde_json::from_str(&record.dto_json).unwrap();
+            assert_eq!(dto["name"], "carol.tos");
+            // the busy Item keeps its newest touch and nothing else
+            let queued = store.queued_heights_for_test(&busy).unwrap();
+            assert_eq!(queued.iter().map(|row| row.0).collect::<Vec<_>>(), vec![12]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_indexed_item_touched_every_pass_cannot_keep_a_readable_domain_from_its_read() {
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let store = IndexerStore::open_in_memory().unwrap();
+        // both domains are indexed while the zone reads
+        let busy = script_item(&chain, &collection);
+        let readable = script_item_named(&chain, &collection, "carol");
+        queue_domain(&store, &busy, 7);
+        queue_domain(&store, &readable, 7);
+        drain(&chain, &store).await;
+        assert!(store.queued_heights_for_test(&readable).unwrap().is_empty());
+        let reads_before = chain.param_reads.lock().unwrap().len();
+
+        // The zone reads at 8 and fails from 9 on. The busy domain's update
+        // at 9 has failed twice and the readable one's at 8 three times, so
+        // the queue's own order puts the busy domain first in every pass.
+        *chain.unreadable_from.lock().unwrap() = 9;
+        store.queue_address_refresh_for_test(&busy, 9, 2).unwrap();
+        store.queue_address_refresh_for_test(&readable, 8, 3).unwrap();
+        chain.items.lock().unwrap().get_mut(&readable).unwrap().get_mut("get_nft_data").unwrap()
+            [3] = address_slice(&address(0, 0x88));
+
+        let passes = passes_until(
+            &chain,
+            &store,
+            3,
+            |pass| store.queue_address_refresh_for_test(&busy, 9 + pass as u32, 0).unwrap(),
+            || store.queued_heights_for_test(&readable).unwrap().is_empty(),
+        )
+        .await;
+        assert_eq!(passes, 3);
+        assert_eq!(chain.param_reads.lock().unwrap()[reads_before..][..3], [9, 10, 8]);
+        let record = store.get(&readable).unwrap().unwrap();
+        let dto: serde_json::Value = serde_json::from_str(&record.dto_json).unwrap();
+        assert_eq!(dto["owner"], address(0, 0x88).to_string());
+        // the busy domain's wait survived every replacement of its queued height
+        let queued = store.queued_heights_for_test(&busy).unwrap();
+        assert_eq!(queued.iter().map(|row| row.0).collect::<Vec<_>>(), vec![11]);
+    }
+
+    #[tokio::test]
+    async fn a_readable_domain_reads_after_as_many_turns_as_addresses_stood_before_it() {
+        const STUCK: usize = 5;
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let store = IndexerStore::open_in_memory().unwrap();
+        *chain.unreadable_from.lock().unwrap() = 9;
+        // five domains at checkpoints that cannot be read, and one, last in
+        // the queue's order by far, at a checkpoint that can
+        let stuck: Vec<String> = (0..STUCK)
+            .map(|n| {
+                let item = script_item_named(&chain, &collection, &format!("stuck{n}"));
+                queue_domain(&store, &item, 9 + n as u32);
+                item
+            })
+            .collect();
+        let readable = script_item_named(&chain, &collection, "carol");
+        store
+            .upsert(&IndexedRecord {
+                address: readable.clone(),
+                kind: "dns_domain".to_owned(),
+                creator: None,
+                counterparty: None,
+                status: None,
+                deadline: None,
+                last_seqno: 1,
+                updated_at: time_format::now(),
+                dto_json: "{}".to_owned(),
+            })
+            .unwrap();
+        store.queue_address_refresh_for_test(&readable, 8, 50).unwrap();
+
+        // the first pass puts everyone in line, in the order they were visited
+        drain(&chain, &store).await;
+        let mut line = stuck.clone();
+        line.push(readable.clone());
+        assert_eq!(dns_zone::testing::waiting_line(&store), line);
+
+        // every stuck domain is touched again in every pass; each pass gives
+        // one turn, so the readable domain reads in the pass after theirs
+        let passes = passes_until(
+            &chain,
+            &store,
+            STUCK + 1,
+            |pass| {
+                for item in &stuck {
+                    store.queue_address_refresh_for_test(item, 100 + pass as u32, 0).unwrap();
+                }
+            },
+            || store.queued_heights_for_test(&readable).unwrap().is_empty(),
+        )
+        .await;
+        assert_eq!(passes, STUCK + 1);
+        // One zone read per pass up to the readable domain's. Its success
+        // ended the failure, so the next stuck domain read in the same pass.
+        let reads = chain.param_reads.lock().unwrap().clone();
+        assert_eq!(reads.len(), STUCK + 3, "{reads:?}");
+        assert_eq!(reads.iter().position(|seqno| *seqno == 8), Some(STUCK + 1), "{reads:?}");
+        // and no stuck domain lost its newest touch
+        for item in &stuck {
+            let queued = store.queued_heights_for_test(item).unwrap();
+            assert_eq!(queued.len(), 1, "{queued:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replay_of_every_height_settles_a_domain_one_height_at_a_time() {
+        let collection = address(0, 0x5a);
+        for unknown in [None, Some(Unknown::FirstSeen), Some(Unknown::Unclassified)] {
+            // the zone cannot be read: the height visited is kept, and so are
+            // the heights above it, which a replay still has to observe
+            let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+            let store = IndexerStore::open_in_memory().unwrap();
+            let item = match unknown {
+                Some(unknown) => queue_unknown_item(&chain, &store, &collection, unknown, 7..=9),
+                None => {
+                    let item = script_item(&chain, &collection);
+                    for height in 7..=9 {
+                        queue_domain(&store, &item, height);
+                    }
+                    item
+                }
+            };
+            *chain.answer.lock().unwrap() = dns_zone::testing::RootAnswer::Unreadable;
+            drain_with(&chain, &store, true).await;
+            assert_eq!(
+                store.queued_heights_for_test(&item).unwrap(),
+                vec![(7, 1), (8, 0), (9, 0)],
+                "{unknown:?}"
+            );
+            assert_eq!(dns_zone::testing::waiting_line(&store), vec![item.clone()]);
+
+            // no zone at any of them: each height is a verdict of its own, and
+            // the replay goes through all three in the one pass
+            *chain.param.lock().unwrap() = RootParam::Absent;
+            *chain.answer.lock().unwrap() = dns_zone::testing::delegation(&collection);
+            dns_zone::testing::end_read_wait(&store);
+            drain_with(&chain, &store, true).await;
+            assert!(store.queued_heights_for_test(&item).unwrap().is_empty(), "{unknown:?}");
+            assert_eq!(chain.param_reads.lock().unwrap()[1..], [7, 8, 9], "{unknown:?}");
+            assert!(store.dns_domain_history(0, "", 10).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_turn_is_served_even_when_the_queue_window_leaves_the_address_out() {
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let store = IndexerStore::open_in_memory().unwrap();
+        *chain.unreadable_from.lock().unwrap() = 9;
+        let stuck = script_item(&chain, &collection);
+        queue_domain(&store, &stuck, 9);
+        // its update at 8 failed before, so the queue visits it after fresh rows
+        let readable = script_item_named(&chain, &collection, "carol");
+        queue_domain(&store, &readable, 8);
+        let row = store.next_address_refresh(&readable).unwrap().unwrap();
+        store.defer_address_refresh(&row).unwrap();
+        // the stuck domain fails, then fails again in its turn
+        drain(&chain, &store).await;
+        dns_zone::testing::end_read_wait(&store);
+        drain(&chain, &store).await;
+        assert_eq!(dns_zone::testing::waiting_line(&store), [readable.clone(), stuck.clone()]);
+
+        // From here on the window holds two addresses and fresh work fills it:
+        // the queue never selects the readable domain's failed row again.
+        let narrow = RefreshBudget { addresses: 2, ..RefreshBudget::production() };
+        for byte in [0x31u8, 0x32] {
+            let fresh = address(0, byte).to_string();
+            store
+                .upsert(&IndexedRecord {
+                    address: fresh.clone(),
+                    kind: "task_escrow".to_owned(),
+                    creator: None,
+                    counterparty: None,
+                    status: None,
+                    deadline: None,
+                    last_seqno: 1,
+                    updated_at: time_format::now(),
+                    dto_json: "{}".to_owned(),
+                })
+                .unwrap();
+            for height in 1..=4 {
+                store.queue_address_refresh_for_test(&fresh, height, 0).unwrap();
+            }
+        }
+        let selected = store.address_refresh_queue(narrow.addresses).unwrap();
+        assert!(selected.iter().all(|row| row.address != readable), "left out by the window");
+        dns_zone::testing::end_read_wait(&store);
+        drain_within(&chain, &store, &narrow).await;
+        assert!(store.queued_heights_for_test(&readable).unwrap().is_empty());
+        assert_eq!(chain.param_reads.lock().unwrap().last(), Some(&8));
+    }
+
+    #[tokio::test]
+    async fn an_item_that_does_not_get_to_the_zone_in_its_turn_gives_the_turn_up() {
+        let collection = address(0, 0x5a);
+        let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &collection));
+        let store = IndexerStore::open_in_memory().unwrap();
+        *chain.unreadable_from.lock().unwrap() = 9;
+        // in the queue's order: a domain at a checkpoint that cannot be read,
+        // an Item never indexed, and a domain whose update at 8 failed before
+        let stuck = script_item(&chain, &collection);
+        queue_domain(&store, &stuck, 9);
+        let unread =
+            queue_unknown_item(&chain, &store, &address(0, 0x6b), Unknown::FirstSeen, 10..=10);
+        let readable = script_item_named(&chain, &collection, "carol");
+        queue_domain(&store, &readable, 8);
+        let row = store.next_address_refresh(&readable).unwrap().unwrap();
+        store.defer_address_refresh(&row).unwrap();
+        drain(&chain, &store).await;
+        assert_eq!(
+            dns_zone::testing::waiting_line(&store),
+            [stuck.clone(), unread.clone(), readable.clone()]
+        );
+
+        // From now on the Item's own getters cannot be read. It stays queued,
+        // as an Item never indexed does, but its turn does not reach the zone:
+        // it leaves the line, and the turn after it is the readable domain's.
+        chain.items.lock().unwrap().remove(&unread);
+        let passes = passes_until(
+            &chain,
+            &store,
+            3,
+            |_| {},
+            || store.queued_heights_for_test(&readable).unwrap().is_empty(),
+        )
+        .await;
+        assert_eq!(passes, 3);
+        assert_eq!(chain.param_reads.lock().unwrap()[..3], [9, 9, 8]);
+        assert_eq!(store.queued_heights_for_test(&unread).unwrap().len(), 1);
     }
 }

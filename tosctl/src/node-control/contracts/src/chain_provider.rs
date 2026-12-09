@@ -221,6 +221,18 @@ pub trait ChainProvider: Send + Sync {
         anyhow::bail!("checkpoint-pinned configuration reads are unsupported")
     }
 
+    /// The exact value cell of an optional configuration parameter as of one
+    /// masterchain checkpoint, or `None` when the parameter is absent there.
+    /// Absence is distinct from a transport or protocol error. The block
+    /// identity comes from the endpoint: informational reads only.
+    async fn get_optional_config_param_cell_at_unverified(
+        &self,
+        _param_id: u32,
+        _checkpoint: &MasterchainCheckpoint,
+    ) -> anyhow::Result<Option<Cell>> {
+        anyhow::bail!("checkpoint-pinned optional configuration reads are unsupported")
+    }
+
     /// Broadcast a serialized BOC (bag-of-cells) message to the network.
     async fn send_boc(&self, boc: &[u8]) -> anyhow::Result<()>;
 
@@ -440,6 +452,21 @@ impl ChainProvider for DefaultChainProvider {
     ) -> anyhow::Result<ConfigParamEnum> {
         let (param, block) = self.client.get_config_param_at(param_id, checkpoint.seqno).await?;
         config_param_at_checkpoint(param, &block, checkpoint)
+    }
+
+    async fn get_optional_config_param_cell_at_unverified(
+        &self,
+        param_id: u32,
+        checkpoint: &MasterchainCheckpoint,
+    ) -> anyhow::Result<Option<Cell>> {
+        let Some((cell, block)) =
+            self.client.get_optional_config_param_cell_at(param_id, checkpoint.seqno).await?
+        else {
+            return Ok(None);
+        };
+        validate_masterchain_checkpoint(&block, checkpoint)
+            .context("pinned configuration read returned another block")?;
+        Ok(Some(cell))
     }
 
     async fn get_address_info_at_unverified(

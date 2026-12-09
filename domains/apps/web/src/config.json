@@ -1,8 +1,6 @@
 {
-  "comment": "Localnet deployment configuration; replace with governance-published values for a public network.",
-  "collection_address": "0:cec242160fa821bc402586947649f25d4a0c1b02808d1dce93c893e98061bb8a",
-  "item_code_hash": "e469483aa8a8e5018f46cdd9c374b60153025847a6d4997692cfdd9b15be1d78",
-  "item_code_depth": 11,
-  "auction_start_time": 1798761600,
+  "comment": "Deployment configuration. The Item code hash and depth are the same for every .tos deployment. The Collection address and its auction start time are deliberately absent: they are deployment data, read from chain at each inspection (ConfigParam 4, the root resolver's answer for the .tos zone, and get_auction_start_time of that Collection).",
+  "item_code_hash": "1192a0cbe8c81e4b60a9b1ef3b37f3a3cc0edd31e7b83da1ecaba9fad7a4ff16",
+  "item_code_depth": 12,
   "rpc_endpoint": ""
 }

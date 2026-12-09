@@ -417,8 +417,9 @@ pub struct DomainRegisterCmd {
     amount: f64,
     #[arg(
         long,
-        help = "Deployed auction_start_time; when set, the bid is checked against the \
-                current minimum price locally before sending"
+        help = "Expected auction start time of the Collection (unix seconds). The value is \
+                always read from the Collection; when this is set, a Collection that reports \
+                a different start time is refused"
     )]
     auction_start_time: Option<i64>,
     #[arg(long, default_value_t = 0)]
@@ -439,25 +440,23 @@ impl DomainRegisterCmd {
             println!("{} {warning}", "WARN".yellow().bold());
         }
         let amount = tos_to_nanotos(self.amount);
-        if let Some(start) = self.auction_start_time {
-            let now = unix_now()?;
-            ensure!(now > start, "the .tos auction has not launched yet (starts at {start})");
-            let min = dns::min_price(self.label.len(), now, start)?;
-            ensure!(
-                u128::from(amount) >= min,
-                "bid of {} is below the current minimum price {} TOS",
-                display_tos(amount),
-                min as f64 / dns::ONE_TOS as f64
-            );
-        } else {
-            println!(
-                "{} no --auction-start-time given; the minimum-price check is skipped and \
-                 an underpriced registration will bounce on-chain",
-                "WARN".yellow().bold()
-            );
+        if let Some(expected) = self.auction_start_time {
+            dns::validate_auction_start_time(expected).context("invalid --auction-start-time")?;
         }
         let collection =
             self.collection.parse::<MsgAddressInt>().context("invalid --collection address")?;
+        // The start time is deployment data of this Collection, so it is read
+        // from the Collection rather than assumed.
+        let rpc_client = connect_rpc(config_path)?;
+        let provider = contract_provider!(rpc_client);
+        let start = read_collection_auction_start_time(provider.as_ref(), &collection).await?;
+        check_registration_terms(
+            self.label.len(),
+            amount,
+            unix_now()?,
+            start,
+            self.auction_start_time,
+        )?;
         let body = dns::register_body(&self.label)?;
         send_domain_message(
             config_path,
@@ -1186,6 +1185,54 @@ async fn read_auction_info(
     Ok(Some(AuctionInfo { max_bid_address, max_bid_amount, auction_end_time }))
 }
 
+/// `get_auction_start_time` of the Collection: the launch instant it was
+/// deployed with.
+async fn read_collection_auction_start_time(
+    provider: &dyn ContractProvider,
+    collection: &MsgAddressInt,
+) -> anyhow::Result<i64> {
+    let parser = provider
+        .get_method(collection.to_string(), "get_auction_start_time", vec![])
+        .await
+        .context(
+            "the Collection does not answer get_auction_start_time; it is not deployed, or it \
+             is not a .tos Collection with a deployment-time start",
+        )?;
+    dns::decode_collection_auction_start_time(&parser)
+}
+
+/// Local pre-flight for a registration: the Collection's start time matches
+/// the operator's expectation (when one was given), registration is open, and
+/// the first bid covers the current minimum price. Each failure here would
+/// otherwise bounce on-chain.
+fn check_registration_terms(
+    label_byte_length: usize,
+    amount_nano: u64,
+    now_unix: i64,
+    collection_start: i64,
+    expected_start: Option<i64>,
+) -> anyhow::Result<()> {
+    ensure!(amount_nano > 0, "the first bid must be greater than zero");
+    if let Some(expected) = expected_start {
+        ensure!(
+            expected == collection_start,
+            "the Collection reports auction start time {collection_start}, not the expected \
+             {expected}; this is a different deployment"
+        );
+    }
+    ensure!(
+        now_unix > collection_start,
+        "the .tos auction has not launched yet (starts at {collection_start})"
+    );
+    let min = dns::min_price(label_byte_length, now_unix, collection_start)?;
+    ensure!(
+        u128::from(amount_nano) >= min,
+        "bid of {} is below the current minimum price of {min} nanoTOS",
+        display_tos(amount_nano)
+    );
+    Ok(())
+}
+
 async fn read_last_fill_up_time(
     provider: &dyn ContractProvider,
     item: &MsgAddressInt,
@@ -1525,13 +1572,37 @@ mod domain_cli_tests {
                 "--category",
                 "wallet",
                 "--root",
-                "-1:280e2d46c2bea67664609ad2df6db55ef92dd257ff5b16c3317eed59fa649a32",
+                "-1:8fbd4d66e3b204f1d6e24d977547760b684cb6dec9c372ec0a330649f0be5c22",
             ])
             .expect("resolve flags must parse");
         let parsed = DomainResolveCmd::from_arg_matches(&matches).expect("parsed resolve args");
         assert_eq!(parsed.name, "alice.tos");
         assert_eq!(parsed.category.as_deref(), Some("wallet"));
         assert!(parsed.root.is_some());
+    }
+
+    #[test]
+    fn registration_terms_follow_the_collection_start() {
+        const START: i64 = 1_798_761_600;
+        const TOS: u64 = 1_000_000_000;
+        // open one second after the start, at the full tier price
+        assert!(check_registration_terms(5, 500 * TOS, START + 1, START, None).is_ok());
+        assert!(check_registration_terms(5, 500 * TOS - 1, START + 1, START, None).is_err());
+        // closed up to and including the start instant
+        let closed =
+            check_registration_terms(5, 500 * TOS, START, START, None).expect_err("not launched");
+        assert!(closed.to_string().contains("has not launched"), "{closed}");
+        // a Collection deployed one month earlier asks 10% less at the same instant
+        let earlier = START - dns::ONE_MONTH;
+        assert!(check_registration_terms(5, 450 * TOS, START + 1, earlier, None).is_ok());
+        assert!(check_registration_terms(5, 450 * TOS, START + 1, START, None).is_err());
+        // the operator's expectation must match what the Collection reports
+        assert!(check_registration_terms(5, 500 * TOS, START + 1, START, Some(START)).is_ok());
+        let mismatch = check_registration_terms(5, 500 * TOS, START + 1, earlier, Some(START))
+            .expect_err("different deployment");
+        assert!(mismatch.to_string().contains("different deployment"), "{mismatch}");
+        // a zero bid never reaches the chain
+        assert!(check_registration_terms(11, 0, START + 23 * dns::ONE_MONTH, START, None).is_err());
     }
 
     #[test]

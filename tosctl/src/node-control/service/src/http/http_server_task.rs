@@ -1215,6 +1215,7 @@ impl utoipa::Modify for BearerAuthAddon {
         explorer_query_api::DnsDomainHistoryResponse,
         explorer_query_api::ExplorerCheckpointDto,
         explorer_query_api::ExplorerStatusDto,
+        explorer_query_api::ExplorerDnsZoneDto,
         explorer_query_api::ExplorerStatusResponse,
         explorer_query_api::ExplorerEffectiveStakeDto,
         explorer_query_api::ExplorerNominatorPositionDto,
