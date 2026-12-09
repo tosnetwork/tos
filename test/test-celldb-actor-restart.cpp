@@ -19,22 +19,6 @@
 // and RocksDB-backed storage, then restart the actor against the same DB
 // path so startup recovery runs through CellDbIn::start_up().
 
-#include "validator/db/celldb.hpp"
-#include "validator/state-download-buffer.h"
-#include "validator/validator.h"
-
-#include "td/actor/actor.h"
-#include "td/utils/Status.h"
-#include "td/utils/Time.h"
-#include "td/utils/port/FileFd.h"
-#include "td/utils/port/Stat.h"
-#include "td/utils/port/path.h"
-
-#include "vm/cells/CellBuilder.h"
-#include "vm/cells/DataCell.h"
-#include "vm/db/CellStorage.h"
-#include "vm/db/DynamicBagOfCellsDb.h"
-
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -44,6 +28,21 @@
 #include <optional>
 #include <string>
 #include <utility>
+
+#include "td/actor/actor.h"
+#include "td/db/RocksDb.h"
+#include "td/utils/Status.h"
+#include "td/utils/Time.h"
+#include "td/utils/port/FileFd.h"
+#include "td/utils/port/Stat.h"
+#include "td/utils/port/path.h"
+#include "validator/db/celldb.hpp"
+#include "validator/state-download-buffer.h"
+#include "validator/validator.h"
+#include "vm/cells/CellBuilder.h"
+#include "vm/cells/DataCell.h"
+#include "vm/db/CellStorage.h"
+#include "vm/db/DynamicBagOfCellsDb.h"
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -271,6 +270,31 @@ class CellDbActorSession {
     scheduler_.run_in_context([&] { inner.reset(); });
   }
 
+  void import_then_rollback(const std::string& path, td::Ref<vm::DataCell> root) {
+    auto boc = expect_result_ok(vm::std_boc_serialize(root), "serialize fixture");
+    auto fd = expect_result_ok(td::FileFd::open(path, td::FileFd::Create | td::FileFd::Write), "open fixture");
+    expect_status_ok(fd.write_all(boc.as_slice()), "write fixture");
+    fd.close();
+    tos::validator::PersistentStateImportRequest request;
+    request.tempfile_path = path;
+    request.file_size = boc.size();
+    request.expected_root_hash = root->get_hash().bits();
+    auto result = expect_result_ok(ask<tos::validator::PersistentStateImportResult>([&](auto promise) {
+                                     td::actor::send_closure(cell_db_id_,
+                                                             &tos::validator::CellDb::import_persistent_state_streaming,
+                                                             std::move(request), std::move(promise));
+                                   }),
+                                   "import with a shared cell");
+    EXPECT_TRUE(expect_result_ok(get_reader(), "reader after import")->load_cell(root->get_hash().as_slice()).is_ok());
+    scheduler_.run_in_context([&] { result.gc_lease.reset(); });
+    run_until(
+        [&] {
+          auto reader = expect_result_ok(get_reader(), "reader after rollback");
+          return reader->load_cell(root->get_hash().as_slice()).is_error();
+        },
+        "rollback of new root");
+  }
+
   void stop() {
     if (stopped_) {
       return;
@@ -349,6 +373,44 @@ void prepare_temp_roots(const std::string& root, std::string& db_path, std::stri
   expect_status_ok(td::mkpath(db_path, 0700), "mk CellDb path");
   expect_status_ok(td::mkpath(persistent_state_dir + "/", 0700), "mk persistent-state path");
   tos::validator::fullnode::set_persistent_state_tempfile_dir(tempfile_root);
+}
+
+void test_streaming_cell_content_check() {
+  auto cell = make_test_cell();
+  auto raw = vm::CellStorer::serialize_value(1, cell, false);
+  auto wrapped = vm::CellStorer::serialize_value(3, cell, true);
+  auto other = vm::CellBuilder().store_long(99, 8).finalize();
+  EXPECT_FALSE(vm::CellStorer::same_streaming_cell(wrapped, vm::CellStorer::serialize_value(1, other, false)));
+  EXPECT_FALSE(vm::CellStorer::same_streaming_cell(vm::CellStorer::serialize_value(3, other, false), raw));
+  EXPECT_FALSE(vm::CellStorer::same_streaming_cell(wrapped + "trailing", raw));
+}
+
+void test_import_preserves_shared_cell(bool as_boc) {
+  std::string db_path, manifest_dir;
+  auto dir = unique_tmp_root(as_boc ? "shared-boc" : "shared-raw");
+  prepare_temp_roots(dir, db_path, manifest_dir);
+  auto opts = make_options(true);
+  auto child = make_test_cell();
+  auto shared = vm::CellBuilder().store_ref(child).finalize();
+  auto value = vm::CellStorer::serialize_value(3, shared, as_boc);
+  {
+    CellDbActorSession session(db_path, opts);
+    auto writer = expect_result_ok(session.create_writer(), "create fixture writer");
+    expect_status_ok(writer->begin_batch(), "begin fixture");
+    expect_status_ok(writer->store_cell(child), "seed child");
+    expect_status_ok(writer->store_cell(shared->get_hash().as_slice(), value), "seed shared cell");
+    expect_status_ok(writer->commit_batch(), "commit fixture");
+    writer.reset();
+    session.import_then_rollback(manifest_dir + "/shared.boc", vm::CellBuilder().store_ref(shared).finalize());
+  }
+  {
+    auto db = expect_result_ok(td::RocksDb::open(db_path), "reopen fixture");
+    std::string stored;
+    EXPECT_TRUE(expect_result_ok(db.get(shared->get_hash().as_slice(), stored), "read shared cell") ==
+                td::KeyValue::GetStatus::Ok);
+    EXPECT_TRUE(stored == value);
+  }
+  td::rmrf(dir).ignore();
 }
 
 void test_ordinary_store_during_v2_rollback() {
@@ -591,6 +653,9 @@ void test_in_memory_start_logs_in_memory_options() {
 
 int main() {
   std::printf("test-celldb-actor-restart: CellDb rollback manifest actor/restart regressions\n");
+  test_streaming_cell_content_check();
+  test_import_preserves_shared_cell(false);
+  test_import_preserves_shared_cell(true);
   test_ordinary_store_during_v2_rollback();
   test_restart_replays_unadopted_manifest(false);
   test_restart_replays_unadopted_manifest(true);

@@ -290,6 +290,47 @@ td::Status CellStorer::set(td::int32 refcnt, const td::Ref<DataCell> &cell, bool
   return kv_.set(cell->get_hash().as_slice(), serialize_value(refcnt, cell, as_boc));
 }
 
+bool CellStorer::same_streaming_cell(td::Slice existing, td::Slice incoming) {
+  // The stored refcount belongs to this database. The importer's initial
+  // count applies only to newly inserted cells.
+  auto unpack = [](td::Slice &value, bool &as_boc) {
+    constexpr size_t word = sizeof(td::int32);
+    if (value.size() <= word) {
+      return false;
+    }
+    as_boc = td::as<td::int32>(value.data()) == -1;
+    if (as_boc) {
+      value.remove_prefix(word);
+    }
+    if (value.size() <= word || td::as<td::int32>(value.data()) <= 0) {
+      return false;
+    }
+    value.remove_prefix(word);
+    return true;
+  };
+  bool existing_boc, incoming_boc;
+  if (!unpack(existing, existing_boc) || !unpack(incoming, incoming_boc)) {
+    return false;
+  }
+  if (existing_boc == incoming_boc) {
+    return existing == incoming;
+  }
+  // Compression-depth policy may have stored the existing cell as a BoC.
+  // Compare its canonical cell and child descriptors to the raw record.
+  auto encoded = existing_boc ? existing : incoming;
+  BagOfCells boc;
+  auto consumed = boc.deserialize(encoded, 1);
+  if (consumed.is_error() || static_cast<size_t>(consumed.ok()) != encoded.size() || boc.get_root_count() != 1) {
+    return false;
+  }
+  auto loaded = boc.get_root_cell()->load_cell();
+  if (loaded.is_error()) {
+    return false;
+  }
+  auto raw = serialize_value(1, loaded.ok().data_cell, false);
+  return td::Slice(raw).substr(sizeof(td::int32)) == (existing_boc ? incoming : existing);
+}
+
 td::Status CellStorer::store_cell_streaming(td::Slice hash, td::Slice serialized_cell_bytes) {
   // Per-cell streaming write used by the state-sync importer. We do
   // not walk children and we do not delegate to DynamicBagOfCellsDb;
@@ -309,7 +350,7 @@ td::Status CellStorer::store_cell_streaming(td::Slice hash, td::Slice serialized
   std::string existing;
   TRY_RESULT(get_status, kv_.get(hash, existing));
   if (get_status == KeyValue::GetStatus::Ok) {
-    if (td::Slice(existing) == serialized_cell_bytes) {
+    if (same_streaming_cell(existing, serialized_cell_bytes)) {
       return td::Status::OK();
     }
     return td::Status::Error(PSLICE() << "cell hash collision: " << td::base64_encode(hash)

@@ -2948,7 +2948,9 @@ void CellDbIn::commit_streaming_import_spool_batch() {
       std::string existing;
       TRY_RESULT(get_status, cell_db_->get(hash_slice, existing));
       if (get_status == td::KeyValue::GetStatus::Ok) {
-        if (td::Slice(existing) != value_slice) {
+        // Charge the existing bytes too: a stored BoC may need decoding to compare its root.
+        batch_bytes += existing.size();
+        if (!vm::CellStorer::same_streaming_cell(existing, value_slice)) {
           abort_batch();
           return td::Status::Error(PSLICE() << "cell hash collision during actor streaming import: "
                                             << td::base64_encode(hash_slice)
