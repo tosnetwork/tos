@@ -147,6 +147,7 @@ class Server {
     td::int32 id;
     td::Timestamp deadline;
     Path path;
+    td::Timestamp issued_at;
   };
 
   Server()
@@ -191,7 +192,7 @@ class Server {
 
   void serve(td::BufferSlice query, td::Timestamp deadline, Path path, td::Promise<td::BufferSlice> plain) {
     std::unique_lock lock(mutex_);
-    sent_.push_back(Sent{query_id(query), deadline, path});
+    sent_.push_back(Sent{query_id(query), deadline, path, td::Timestamp::now()});
     // These stand-in transports send plain data, as the external client does.
     auto answer = adnl::ignore_answer_metadata(std::move(plain));
     auto function = admission_.admit_or_answer(k_requester, std::move(query), answer, td::Timestamp::at(clock_));
@@ -1027,6 +1028,51 @@ void require_phase_held(Harness &h, Server &server, const std::shared_ptr<Outcom
   server.release_held();
 }
 
+void refused_listed_key(Harness &h, Path path, double timeout, bool open_window) {
+  auto server = std::make_shared<Server>();
+  auto from = block_with_data(masterchainId, 60, block_bytes(0x60));
+  auto key_block = block_with_data(masterchainId, 61, block_bytes(0x61));
+  std::vector<tos_api::object_ptr<tos_api::tosNode_blockIdExt>> listed;
+  listed.push_back(create_tl_block_id(key_block));
+  server->answer(tos_api::tosNode_getNextKeyBlockIds::ID,
+                 create_serialize_tl_object<tos_api::tosNode_keyBlocks>(std::move(listed), false, false));
+  server->answer(tos_api::tosNode_prepareKeyBlockProof::ID,
+                 create_serialize_tl_object<tos_api::tosNode_preparedProof>());
+  server->hold(tos_api::tosNode_downloadKeyBlockProof::ID);
+  server->exhaust(
+      create_serialize_tl_object<tos_api::tosNode_prepareKeyBlockProof>(create_tl_block_id(key_block), false));
+  auto [overlays, client] = h.transport(server, path);
+  auto outcome = std::make_shared<Outcome<std::vector<BlockIdExt>>>();
+  td::Timestamp deadline;
+  h.run([&] {
+    deadline = td::Timestamp::in(timeout);
+    td::actor::create_actor<GetNextKeyBlocks>("key blocks", from, 8, k_local, k_overlay, peer_for(path), 1, deadline,
+                                              h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                                              td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
+        .release();
+  });
+  h.wait_until([&] { return server->sent().size() >= 2; }, "listed key did not request its proof");
+  if (open_window) {
+    server->next_window();
+    require_phase_held(h, *server, outcome, deadline,
+                       {tos_api::tosNode_getNextKeyBlockIds::ID, tos_api::tosNode_prepareKeyBlockProof::ID,
+                        tos_api::tosNode_prepareKeyBlockProof::ID, tos_api::tosNode_downloadKeyBlockProof::ID},
+                       path, "listed key proof after transient refusal");
+  } else {
+    h.wait_until([&] { return outcome->done(); }, "listed key proof refusal did not finish");
+    require_error(*outcome->result, ErrorCode::notready, "listed key proof lost the refusal");
+    std::vector<td::int32> expected{tos_api::tosNode_getNextKeyBlockIds::ID, tos_api::tosNode_prepareKeyBlockProof::ID};
+    if (timeout > 1.0) {
+      expected.push_back(tos_api::tosNode_prepareKeyBlockProof::ID);
+    }
+    require(sent_ids(server->sent()) == expected, "unexpected retry count for refused key proof");
+  }
+  auto sent = server->sent();
+  if (sent.size() >= 3) {
+    require(sent[2].issued_at.at() - sent[1].issued_at.at() >= 0.95, "listed key proof retried without backoff");
+  }
+}
+
 // Each query a download sends is bounded by the download's own deadline, not
 // only by the query's: on both paths, for the first query and every later
 // phase. The token is given back when the download gives up, while the held
@@ -1144,23 +1190,19 @@ void query_deadlines(Harness &h, Path path) {
     server->answer(tos_api::tosNode_prepareKeyBlockProof::ID,
                    create_serialize_tl_object<tos_api::tosNode_preparedProof>());
     server->hold(tos_api::tosNode_downloadKeyBlockProof::ID);
-    server->exhaust(
-        create_serialize_tl_object<tos_api::tosNode_prepareKeyBlockProof>(create_tl_block_id(key_block), false));
     auto [overlays, client] = h.transport(server, path);
     auto outcome = std::make_shared<Outcome<std::vector<BlockIdExt>>>();
     td::Timestamp deadline;
     h.run([&] {
-      deadline = td::Timestamp::in(2.5);
+      deadline = td::Timestamp::in(download_timeout);
       td::actor::create_actor<GetNextKeyBlocks>("key blocks", from, 8, k_local, k_overlay, peer_for(path), 1, deadline,
                                                 h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
                                                 td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
           .release();
     });
-    h.wait_until([&] { return server->sent().size() >= 2; }, "listed key did not request its proof");
-    server->next_window();
     require_phase_held(h, *server, outcome, deadline,
                        {tos_api::tosNode_getNextKeyBlockIds::ID, tos_api::tosNode_prepareKeyBlockProof::ID,
-                        tos_api::tosNode_prepareKeyBlockProof::ID, tos_api::tosNode_downloadKeyBlockProof::ID},
+                        tos_api::tosNode_downloadKeyBlockProof::ID},
                        path, "key-block proof download" + where);
   }
 
@@ -1272,6 +1314,9 @@ int main() {
     download_proof(harness, path, true);
     download_state(harness, path, true);
     download_state(harness, path, false);
+    refused_listed_key(harness, path, 2.5, true);
+    refused_listed_key(harness, path, 2.5, false);
+    refused_listed_key(harness, path, 0.8, false);
     query_deadlines(harness, path);
   }
   std::printf("DOWNLOAD_REFUSAL_ANSWERS_OK\n");
