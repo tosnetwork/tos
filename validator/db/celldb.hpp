@@ -96,19 +96,10 @@ constexpr td::uint32 kMaxConcurrentStreamingImports = 1;   // serialized by stre
 struct StreamingImportJob;
 struct StreamingImportRollbackJob;
 
-// tos27 P0-1 / tos30: GC pause + rollback lease bound to root-store
-// completion.
-//
-// Issued by `CellDbIn::import_persistent_state_streaming` on the
-// success path; held by the downloader actor through the
-// `set_block_state` callback. The lease's destructor releases the
-// pause exactly once via send_closure to CellDbIn. If the importer
-// attached a rollback manifest, dropping the lease before explicit
-// root-store release also asks CellDbIn to conditionally erase every
-// newly-created imported cell whose current serialized value still
-// matches the imported refcnt=1 value. Cells that already existed, or
-// cells whose refcount was later changed by `store_cell` /
-// `store_block_state_part`, are skipped by rollback.
+// Keeps GC paused while the downloader holds a staged snapshot, including
+// across the final set_block_state callback. Releasing the lease removes
+// the import's temporary pins. A canonical state root has an independent
+// reference, so cleanup is the same on success, failure and restart.
 //
 // The watchdog timer remains in place but is downgraded to a
 // LOG(WARNING) only — it must NOT call `resume_gc_for_import()`.
@@ -416,13 +407,8 @@ class CellDbIn : public CellDbBase {
   void pause_gc_for_import();
   void resume_gc_for_import();
 
-  // tos30: conditional rollback for actor-local streaming imports. The
-  // manifest contains only cells that were absent before the import and
-  // were written with the import's refcnt=1 serialized value. Rollback
-  // runs on CellDbIn in bounded batches; each cell is erased only if the
-  // current DB value still equals that manifest value. This makes lease
-  // destruction / cancel / retry fail-closed without deleting cells that
-  // a later canonical store has already adopted by changing refcounts.
+  // Releases a new import's durable pins or replays a legacy rollback
+  // manifest in bounded batches before resuming GC.
   void rollback_streaming_import_manifest(std::string rollback_manifest_path, td::uint64 rollback_cells,
                                           td::uint64 rollback_bytes, std::string reason,
                                           bool resume_gc_after);
@@ -442,6 +428,7 @@ class CellDbIn : public CellDbBase {
   void alarm() override;
 
  private:
+  friend struct CellDbActorTestAccess;
   td::Result<td::uint64> recover_streaming_import_rollbacks_at_startup();
   td::Status rollback_streaming_import_manifest_sync(std::string rollback_manifest_path,
                                                      std::string reason,
@@ -512,6 +499,8 @@ class CellDbIn : public CellDbBase {
   // one production import is in flight at a time. A nullptr
   // `streaming_job_` means no import is in flight.
   std::unique_ptr<StreamingImportJob> streaming_job_;
+  td::uint64 streaming_pin_journal_id_ = 0;
+  bool streaming_pin_cleanup_failed_ = false;
   std::deque<std::unique_ptr<StreamingImportRollbackJob>> streaming_rollback_jobs_;
 
   std::function<void(const vm::CellLoader::LoadResult&)> on_load_callback_;
@@ -663,6 +652,7 @@ class CellDb : public CellDbBase {
   void start_up() override;
 
  private:
+  friend struct CellDbActorTestAccess;
   td::actor::ActorId<RootDb> root_db_;
   std::string path_;
   td::Ref<ValidatorManagerOptions> opts_;

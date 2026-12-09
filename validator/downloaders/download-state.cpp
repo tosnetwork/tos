@@ -539,12 +539,8 @@ void DownloadShardState::retry() {
   deserializer_ = {};
   parts_.clear();
   stored_parts_.clear();
-  // Dropping these leases before final set_block_state completion asks
-  // CellDbIn to rollback any newly-created import cells still at the
-  // imported refcnt=1 value, then resume the matching GC pauses.
-  // CellDbIn queues a follow-on import until pending rollback jobs have
-  // drained, so retry cannot race an old manifest against an identical
-  // new import.
+  // Dropping the leases releases the staged cells' temporary references.
+  // CellDbIn drains pin cleanup before starting a follow-on import.
   gc_leases_.clear();
   download_state();
 }
@@ -1416,15 +1412,8 @@ void DownloadShardState::download_next_part_or_finish() {
     auto state_root = r_state_root.move_as_ok();
     auto maybe_state = create_shard_state(block_id_, state_root);
 
-    // tos27 P1-4: state_root is derived from peer-supplied parts; a
-    // create_shard_state failure or root-hash mismatch is a structurally
-    // bad payload, not an internal invariant. If we fail before the
-    // final set_block_state completion, clearing `gc_leases_` during the
-    // retry path triggers CellDbIn rollback manifests for cells that
-    // have not been adopted by any later `store_cell` /
-    // `store_block_state_part` refcount update. Cells already adopted by
-    // part-state stores are skipped by value-checked rollback and remain
-    // under normal CellDb accounting.
+    // Invalid peer-supplied state goes through retry cleanup. Canonical
+    // part roots already stored have their own references.
     if (maybe_state.is_error()) {
       fail_handler(actor_id(this), maybe_state.move_as_error_prefix("split state create_shard_state: "));
       return;
@@ -1710,13 +1699,8 @@ void DownloadShardState::written_shard_state_file() {
 
 void DownloadShardState::written_shard_state(td::Ref<ShardState> state) {
   status_.set_status(PSTRING() << block_id_.id.to_str() << " : finishing");
-  // tos27 P0-1: `set_block_state` has now stored the canonical
-  // block-state root (and walked + ref-incremented the imported cells
-  // through `DynamicBagOfCellsDb::dfs_new_cells_in_db`), so the
-  // imported cells are referenced by a desc-list entry and GC can no
-  // longer mis-collect them. Release every GC-pause lease parked on the
-  // actor. If the import path was the legacy InMemory branch (no lease
-  // was ever issued) the vector is empty and this is a no-op.
+  // The canonical state now owns its root independently of the staged
+  // snapshot. Release the temporary pins and the associated GC pauses.
   for (auto& lease : gc_leases_) {
     if (lease) {
       lease->release_after_root_store_committed();
