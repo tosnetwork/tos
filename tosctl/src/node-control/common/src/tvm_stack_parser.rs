@@ -66,10 +66,16 @@ impl TvmStackParser {
         Ok(cell)
     }
 
+    /// A cell, or `None` for a null entry. The node writes a null as a list
+    /// with no elements, since a null is the empty list.
     pub fn cell_opt(&self, index: usize) -> anyhow::Result<Option<Cell>> {
         let entry = self.entry(index)?;
-        if let StackEntry::Tvm_StackEntryUnsupported = entry {
-            return Ok(None);
+        match entry {
+            StackEntry::Tvm_StackEntryUnsupported => return Ok(None),
+            StackEntry::Tvm_StackEntryList(list) if list.list.elements().is_empty() => {
+                return Ok(None);
+            }
+            _ => {}
         }
         let boc = entry
             .cell()
@@ -785,6 +791,28 @@ mod tests {
         let result2 = parser.cell(1).unwrap();
         assert_eq!(result1.repr_hash(), cell1.repr_hash());
         assert_eq!(result2.repr_hash(), cell2.repr_hash());
+    }
+
+    #[test]
+    fn test_cell_opt_reads_a_null_in_either_form_and_nothing_else_as_none() {
+        let cell = BuilderData::new().into_cell().expect("cell");
+        let parser = TvmStackParser::new(vec![
+            create_cell_entry(&cell),
+            create_list_entry(vec![]),
+            StackEntry::Tvm_StackEntryUnsupported,
+            create_list_entry(vec![create_number_entry("1")]),
+            create_number_entry("0"),
+        ]);
+        assert_eq!(parser.cell_opt(0).expect("cell"), Some(cell));
+        assert_eq!(parser.cell_opt(1).expect("empty list"), None);
+        assert_eq!(parser.cell_opt(2).expect("unsupported"), None);
+        // A list with elements and a number are neither a cell nor a null.
+        for index in [3, 4] {
+            let refused = parser.cell_opt(index).expect_err("not a cell");
+            assert!(refused.to_string().contains("stack entry is not a cell"), "{refused}");
+        }
+        // A required cell is still required.
+        assert!(parser.cell(1).is_err());
     }
 
     #[test]

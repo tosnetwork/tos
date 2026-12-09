@@ -302,6 +302,7 @@ impl DomainResolveCmd {
         println!("category:       {} ({})", report.category_hash_label(), report.category_hash);
         match report.result.as_str() {
             "not_found" => println!("result:         {}", "not found".yellow()),
+            "no_record" => println!("result:         {}", no_record_line(&report)),
             "record_rejected" => println!(
                 "result:         {} {}",
                 "FAIL-CLOSED:".red().bold(),
@@ -1373,7 +1374,10 @@ struct ResolveReport {
     canonical_name: String,
     category_name: Option<String>,
     category_hash: String,
-    /// "found" | "not_found" | "record_dictionary" | "record_rejected"
+    /// "found" | "no_record" | "not_found" | "record_dictionary" |
+    /// "record_rejected". "no_record": the whole name was resolved and holds
+    /// no record in the category asked for; "not_found": no resolver serves
+    /// the name.
     result: String,
     record_type: Option<String>,
     record_value: Option<String>,
@@ -1442,9 +1446,20 @@ struct ResolveInputs<'a> {
     resolved_at_unix: i64,
 }
 
+/// The result line for a name that was resolved to its last resolver and holds
+/// no record in the category asked for.
+fn no_record_line(report: &ResolveReport) -> String {
+    let resolver = report.resolver_path.last().map(String::as_str).unwrap_or("the root resolver");
+    match report.category_name.as_deref() {
+        Some("all") => format!("resolved by {resolver}; it holds no records"),
+        _ => format!("resolved by {resolver}; no record in this category"),
+    }
+}
+
 fn build_resolve_report(inputs: ResolveInputs<'_>) -> anyhow::Result<ResolveReport> {
     let (result, record_type, record_value, reject_reason) = match inputs.outcome {
-        HopOutcome::NotFound | HopOutcome::Terminal(None) => ("not_found", None, None, None),
+        HopOutcome::NotFound => ("not_found", None, None, None),
+        HopOutcome::Terminal(None) => ("no_record", None, None, None),
         HopOutcome::Terminal(Some(value)) => {
             if inputs.category == dns::CATEGORY_ALL {
                 (
@@ -1877,6 +1892,61 @@ mod domain_cli_tests {
             base64::engine::general_purpose::STANDARD.decode(boc).expect("base64"),
             vec![1, 2, 3]
         );
+    }
+
+    /// The stack a node returned for `dnsresolve` of the zone itself: eight
+    /// bits used and a null, which the node writes as a list with no elements.
+    fn zone_answer(json: &str) -> dns::HopResult {
+        let stack: Vec<RPCStackEntry> = serde_json::from_str(json).expect("stack");
+        let parser = TvmStackParser::new(stack.into_iter().rev().map(Into::into).collect());
+        dns::decode_dnsresolve(&parser).expect("a null value is an answer, not a failure")
+    }
+
+    fn report_for(outcome: &HopOutcome, category: &str) -> ResolveReport {
+        build_resolve_report(ResolveInputs {
+            canonical_name: "tos".to_owned(),
+            category_label: category.to_owned(),
+            category: parse_category(Some(category)).expect("category").1,
+            outcome,
+            root: "-1:00".to_owned(),
+            root_source: "--root flag".to_owned(),
+            resolver_path: vec!["-1:00".to_owned(), "0:aa".to_owned()],
+            hop_blocks: vec![None, None],
+            item_address: None,
+            item: None,
+            item_unavailable_reason: None,
+            resolved_at_unix: 1_700_000_000,
+        })
+        .expect("report")
+    }
+
+    #[test]
+    fn a_null_answer_is_resolved_with_no_record() {
+        // As a node answered the request this client sends, for the zone alone.
+        let hop = zone_answer(
+            r#"[{"@type":"tvm.stackEntryList","list":{"@type":"tvm.list","elements":[]}},
+                {"@type":"tvm.stackEntryNumber",
+                 "number":{"@type":"tvm.numberDecimal","number":"8"}}]"#,
+        );
+        assert_eq!(hop.used_bits, 8);
+        assert!(hop.value.is_none());
+        // The zone's own resolver is asked for the name's last byte.
+        let outcome = dns::validate_hop(b"\0", &hop, MAX_RESOLVER_HOPS).expect("valid hop");
+        assert!(matches!(outcome, HopOutcome::Terminal(None)), "{outcome:?}");
+        for category in ["all", "dns_next_resolver", "wallet"] {
+            let report = report_for(&outcome, category);
+            assert_eq!(report.result, "no_record");
+            assert!(report.record_value.is_none() && report.reject_reason.is_none());
+            assert!(no_record_line(&report).contains("resolved by 0:aa"));
+        }
+        assert!(no_record_line(&report_for(&outcome, "all")).contains("holds no records"));
+        assert!(no_record_line(&report_for(&outcome, "wallet")).contains("in this category"));
+    }
+
+    #[test]
+    fn a_name_no_resolver_serves_is_still_not_found() {
+        let report = report_for(&HopOutcome::NotFound, "all");
+        assert_eq!(report.result, "not_found");
     }
 
     #[test]
