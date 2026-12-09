@@ -869,6 +869,14 @@ pub struct IndexerScanConfig {
     /// Ceiling on all of the indexer's node requests per second.
     #[serde(default = "default_indexer_max_requests_per_second")]
     pub max_requests_per_second: u32,
+    /// The `.tos` root resolver, as a raw masterchain address (`-1:<64 hex>`),
+    /// for a network whose ConfigParam 4 does not name the deployed root.
+    /// When set it is the only root the indexer follows: ConfigParam 4 is not
+    /// read, and a root that is not deployed or does not delegate `.tos`
+    /// leaves the zone unavailable rather than falling back to it. Unset, the
+    /// root comes from ConfigParam 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_root: Option<String>,
 }
 
 pub fn default_indexer_read_ahead_heights() -> u32 {
@@ -891,6 +899,7 @@ impl Default for IndexerScanConfig {
             read_ahead_heights: DEFAULT_INDEXER_READ_AHEAD_HEIGHTS,
             read_concurrency: DEFAULT_INDEXER_READ_CONCURRENCY,
             max_requests_per_second: DEFAULT_INDEXER_MAX_REQUESTS_PER_SECOND,
+            dns_root: None,
         }
     }
 }
@@ -917,8 +926,31 @@ impl IndexerScanConfig {
              {MAX_INDEXER_MAX_REQUESTS_PER_SECOND}, got {}",
             self.max_requests_per_second
         );
+        if let Some(root) = &self.dns_root {
+            indexer_dns_root(root)?;
+        }
         Ok(())
     }
+
+    /// The configured `.tos` root resolver, if one is set.
+    pub fn dns_root_address(&self) -> anyhow::Result<Option<chain_block::MsgAddressInt>> {
+        self.dns_root.as_deref().map(indexer_dns_root).transpose()
+    }
+}
+
+/// A configured root resolver: exactly a raw masterchain address, the form
+/// ConfigParam 4 itself can name. Anything else is refused at load.
+fn indexer_dns_root(text: &str) -> anyhow::Result<chain_block::MsgAddressInt> {
+    let raw = text
+        .strip_prefix("-1:")
+        .filter(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    anyhow::ensure!(
+        raw.is_some(),
+        "indexer_scan.dns_root must be a raw masterchain address (-1:<64 hex digits>), got {text:?}"
+    );
+    <chain_block::MsgAddressInt as std::str::FromStr>::from_str(text).map_err(|error| {
+        anyhow::anyhow!("indexer_scan.dns_root {text:?} is not an address: {error}")
+    })
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct ElectionsConfig {
@@ -1419,6 +1451,37 @@ mod tests {
         let typo: Result<IndexerScanConfig, _> =
             serde_json::from_str(r#"{"read_ahead_height": 4}"#);
         assert!(typo.is_err(), "an unknown key is refused, not silently ignored");
+    }
+
+    #[test]
+    fn indexer_dns_root_is_optional_and_only_a_raw_masterchain_address() {
+        let unset: IndexerScanConfig = serde_json::from_str("{}").unwrap();
+        assert!(unset.dns_root.is_none());
+        assert!(unset.dns_root_address().unwrap().is_none(), "unset means ConfigParam 4");
+
+        let root = format!("-1:{}", "029e36a1".repeat(8));
+        let set: IndexerScanConfig =
+            serde_json::from_str(&format!(r#"{{"dns_root": "{root}"}}"#)).unwrap();
+        assert!(set.validate().is_ok());
+        assert_eq!(set.dns_root_address().unwrap().unwrap().to_string(), root);
+        let upper = IndexerScanConfig { dns_root: Some(root.to_uppercase()), ..Default::default() };
+        assert!(upper.validate().is_ok(), "hex digits of either case");
+
+        let hex = "ab".repeat(32);
+        for refused in [
+            String::new(),
+            format!("0:{hex}"),
+            format!("-1:{}", &hex[..62]),
+            format!("-1:{hex}00"),
+            format!("-1:{}zz", &hex[..62]),
+            format!(" -1:{hex}"),
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+        ] {
+            let config =
+                IndexerScanConfig { dns_root: Some(refused.clone()), ..Default::default() };
+            assert!(config.validate().is_err(), "{refused:?} is refused");
+            assert!(config.dns_root_address().is_err(), "{refused:?} yields no root");
+        }
     }
 
     #[test]

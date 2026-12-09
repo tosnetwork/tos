@@ -310,6 +310,9 @@ pub struct ExplorerDnsZoneDto {
     pub code: Option<String>,
     pub reason: Option<String>,
     pub root: Option<String>,
+    /// Where the root came from: `config_param_4` or `configured` (named in
+    /// the indexer's configuration in place of ConfigParam 4).
+    pub root_source: String,
     pub collection: Option<String>,
     pub mc_seqno: u32,
 }
@@ -321,6 +324,7 @@ impl From<crate::indexer::dns_zone::DnsZoneStatus> for ExplorerDnsZoneDto {
             code: value.code,
             reason: value.reason,
             root: value.root,
+            root_source: value.root_source,
             collection: value.collection,
             mc_seqno: value.mc_seqno,
         }
