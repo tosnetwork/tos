@@ -288,6 +288,12 @@ impl Zone {
         res.int_at(0)
     }
 
+    fn last_fill_up_time(&self, item: &MsgAddressInt) -> i128 {
+        let res = self.bc.run_get_method(item, "get_last_fill_up_time", vec![]).expect("getter");
+        res.expect_success();
+        res.int_at(0)
+    }
+
     /// `(max_bid_amount, auction_end_time)` of an Item.
     fn auction(&self, item: &MsgAddressInt) -> (i128, i128) {
         let res = self.bc.run_get_method(item, "get_auction_info", vec![]).expect("getter");
@@ -460,6 +466,58 @@ fn a_released_item_is_reauctioned_at_its_collection_start() {
         // a re-auction always lasts seven days, whatever the ramp says
         assert_eq!(end - i128::from(release_at), i128::from(dns::AUCTION_START_DURATION));
     }
+}
+
+#[test]
+fn only_an_empty_message_from_the_owner_renews_a_lease() {
+    let mut zone = Zone::new();
+    zone.bc.set_now(START - 10);
+    let collection = zone.deploy_collection(START);
+    let item = zone.item_address(&collection);
+    let stranger = zone.bc.treasury("dns-stranger", 1_000 * TOS).expect("stranger");
+
+    let registered = START + 1;
+    zone.bc.set_now(registered);
+    let res = zone.register(&collection, 500 * u128::from(TOS));
+    let (aborted, exit) = outcome(only_tx(&res, &collection, "registration"));
+    assert!(!aborted, "registration failed with exit code {exit:?}");
+
+    // Close the auction: the bidder becomes the owner, and the clock still
+    // shows the bid.
+    zone.bc.set_now(registered + u32::try_from(dns::AUCTION_START_DURATION).expect("week") + 1);
+    let msg = MessageBuilder::internal(zone.user.address(), &item, TOS)
+        .bounce(true)
+        .body(dns::finish_auction_body(3).expect("finish body"))
+        .build();
+    let res = zone.bc.send_message(msg).expect("finish cascade");
+    let (aborted, exit) = outcome(only_tx(&res, &item, "auction close"));
+    assert!(!aborted, "auction close failed with exit code {exit:?}");
+    assert_eq!(zone.last_fill_up_time(&item), i128::from(registered));
+
+    let later = registered + 30 * 86_400;
+    zone.bc.set_now(later);
+    let send = |zone: &mut Zone, from: &MsgAddressInt, body: Cell| {
+        let msg = MessageBuilder::internal(from, &item, TOS / 20).bounce(true).body(body).build();
+        let res = zone.bc.send_message(msg).expect("renewal cascade");
+        outcome(only_tx(&res, &item, "renewal"))
+    };
+    let owner = zone.user.address().clone();
+
+    // The top-up operation is not a renewal: the Item does not know it.
+    let (aborted, exit) = send(&mut zone, &owner, dns::fill_up_body(1).expect("fill-up body"));
+    assert!(aborted && exit == Some(0xffff), "expected 0xffff, got {exit:?}");
+    assert_eq!(zone.last_fill_up_time(&item), i128::from(registered));
+
+    // An empty message from anyone but the owner is refused.
+    let (aborted, exit) =
+        send(&mut zone, stranger.address(), dns::renew_body().expect("renew body"));
+    assert!(aborted && exit == Some(406), "expected 406, got {exit:?}");
+    assert_eq!(zone.last_fill_up_time(&item), i128::from(registered));
+
+    // The body the client sends for a renewal, from the owner, restarts the clock.
+    let (aborted, exit) = send(&mut zone, &owner, dns::renew_body().expect("renew body"));
+    assert!(!aborted, "renewal failed with exit code {exit:?}");
+    assert_eq!(zone.last_fill_up_time(&item), i128::from(later));
 }
 
 #[test]

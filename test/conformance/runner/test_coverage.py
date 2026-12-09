@@ -103,6 +103,10 @@ class GateTests(unittest.TestCase):
             h.file_lines(summary), {"crypto/vm/vm.cpp": (2000, 900), "crypto/vm/tiny.cpp": (10, 3)}
         )
 
+    def test_absolute_source_paths_in_single_file_report(self) -> None:
+        summary = "/src/crypto/vm/boc.cpp 10 4 60.00% 1 0 100.00% 10 4 60.00% 0 0 -"
+        self.assertEqual(h.file_lines(summary, Path("/src")), {"crypto/vm/boc.cpp": (10, 4)})
+
     def test_runtime_dispatched_files_are_never_floored(self) -> None:
         name = sorted(h.RUNTIME_DISPATCHED)[0]
         extra = {name: 0.0}

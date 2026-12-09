@@ -2643,11 +2643,20 @@ TEST(QuicSender, DialBackoffClearedByOutboundHandshake) {
   });
 }
 
+// A port for a node of the waiter tests. TestRunner::create_node binds the port it is given and,
+// QuicSender::NODE_PORT_OFFSET above it, the node's QUIC port, and reports neither bind: with the
+// QUIC port held by another socket the node never registers its local id, and no query to or from
+// it completes. The pair is therefore probed first, as RawQuicTestRunner::create_sender_node does,
+// and replaced by a fresh pair when either port is in use.
+int next_free_port() {
+  return RawQuicTestRunner::free_sender_port_pair(next_port());
+}
+
 // The sender registers a local id asynchronously after create_node returns. A query sent before
 // that fails at once with "no local key" instead of waiting for the connection, so the waiter tests
 // first complete one real query from `node` to a throwaway peer, retrying while the id is unknown.
 td::actor::Task<td::Unit> wait_local_id_registered(TestRunner& t, TestNode& node, std::string name) {
-  auto ready = co_await t.create_node(name, next_port());
+  auto ready = co_await t.create_node(name, next_free_port());
   t.add_peer(node, ready);
   t.add_peer(ready, node);
   for (int attempt = 0;; attempt++) {
@@ -2656,17 +2665,18 @@ td::actor::Task<td::Unit> wait_local_id_registered(TestRunner& t, TestNode& node
       ASSERT_EQ(resp.ok().as_slice(), td::Slice("Qready"));
       co_return td::Unit{};
     }
-    ASSERT_TRUE(attempt < 50);
+    LOG_CHECK(attempt < 50) << "no query from port " << node.port << " to port " << ready.port
+                            << " completed: " << resp.error();
     co_await td::actor::coro_sleep(td::Timestamp::in(0.05));
   }
 }
 
 TEST(QuicSender, ConnectionWaiterDeadlines) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
-    auto a = co_await t.create_node("qwd-a", next_port());
+    auto a = co_await t.create_node("qwd-a", next_free_port());
     co_await wait_local_id_registered(t, a, "qwd-ready");
     TestNode peer;
-    peer.port = next_port();
+    peer.port = next_free_port();
     peer.key = make_key(peer.port);
     peer.id = tos::adnl::AdnlNodeIdShort{peer.key.compute_public_key().compute_short_id()};
     t.add_peer(a, peer);
@@ -2695,10 +2705,10 @@ TEST(QuicSender, ConnectionWaiterDeadlines) {
 
 TEST(QuicSender, ConnectionWaiterHandshakeTimeout) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
-    auto a = co_await t.create_node("qht-a", next_port());
+    auto a = co_await t.create_node("qht-a", next_free_port());
     co_await wait_local_id_registered(t, a, "qht-ready");
     TestNode peer;
-    peer.port = next_port();
+    peer.port = next_free_port();
     peer.key = make_key(peer.port);
     peer.id = tos::adnl::AdnlNodeIdShort{peer.key.compute_public_key().compute_short_id()};
     t.add_peer(a, peer);
@@ -2718,10 +2728,10 @@ TEST(QuicSender, ConnectionWaiterHandshakeTimeout) {
 
 TEST(QuicSender, ConnectionWaiterLimitCountsLiveCallers) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
-    auto a = co_await t.create_node("qwl-a", next_port());
+    auto a = co_await t.create_node("qwl-a", next_free_port());
     co_await wait_local_id_registered(t, a, "qwl-ready");
     TestNode peer;
-    peer.port = next_port();
+    peer.port = next_free_port();
     peer.key = make_key(peer.port);
     peer.id = tos::adnl::AdnlNodeIdShort{peer.key.compute_public_key().compute_short_id()};
     t.add_peer(a, peer);

@@ -20,6 +20,7 @@
 #pragma once
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 
 #include "td/utils/CancellationToken.h"
@@ -365,6 +366,9 @@ class BagOfCells {
   std::string extract_string() const;
 
   td::Result<long long> deserialize(const td::Slice& data, int max_roots = default_max_roots);
+  // Validate a single complete BoC while retaining only its root payload
+  // and the hashes/depths of its immediate references.
+  static td::Result<Ref<DataCell>> deserialize_compact_root(td::Slice data, td::uint64 max_metadata_bytes);
   td::Result<long long> deserialize(const unsigned char* buffer, std::size_t buff_size,
                                     int max_roots = default_max_roots) {
     return deserialize(td::Slice{buffer, buff_size}, max_roots);
@@ -396,7 +400,9 @@ class BagOfCells {
   unsigned long long get_idx_entry(int index);
   bool get_cache_entry(int index);
   td::Result<td::Slice> get_cell_slice(int index, td::Slice data);
-  td::Result<td::Ref<vm::DataCell>> deserialize_cell(int index, td::Slice data, td::Span<td::Ref<DataCell>> cells,
+  td::Result<long long> deserialize_impl(td::Slice data, int max_roots,
+                                         std::optional<td::uint64> compact_metadata_budget);
+  td::Result<td::Ref<vm::DataCell>> deserialize_cell(int index, td::Slice data, td::Span<td::Ref<Cell>> cells,
                                                      std::vector<td::uint8>* cell_should_cache);
 };
 

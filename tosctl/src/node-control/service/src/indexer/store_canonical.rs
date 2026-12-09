@@ -845,6 +845,28 @@ fn read_address_refresh_heads_after(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// One catch-up batch: unclassified addresses after a cursor, in address
+/// order. Served by `idx_indexed_contracts_kind_address` as a range scan, so a
+/// batch reads about `limit` rows however many addresses are unclassified.
+const UNCLASSIFIED_BATCH_SQL: &str = "SELECT address, last_seqno FROM indexed_contracts
+     WHERE kind = 'unclassified' AND address > ?1
+     ORDER BY address LIMIT ?2";
+
+/// `gen_utime` of the stored masterchain block of `checkpoint`, matched by
+/// height and both hashes; `None` when that block is not stored.
+fn published_gen_utime(
+    conn: &Connection,
+    checkpoint: &MasterchainCheckpoint,
+) -> rusqlite::Result<Option<u32>> {
+    conn.query_row(
+        "SELECT gen_utime FROM explorer_blocks
+         WHERE workchain = -1 AND seqno = ?1 AND root_hash = ?2 AND file_hash = ?3",
+        params![checkpoint.seqno, checkpoint.root_hash, checkpoint.file_hash],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 fn address_refresh_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AddressRefresh> {
     Ok(AddressRefresh {
         address: row.get(0)?,
@@ -861,6 +883,194 @@ fn address_refresh_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AddressRefre
 }
 
 impl IndexerStore {
+    /// Queues at most `limit` addresses stored as unclassified, in address
+    /// order after `after`, to be observed again at `checkpoint`: the
+    /// published masterchain block, whose `gen_utime` they are observed with.
+    /// An address already queued at that height keeps its row. Returns the
+    /// addresses it covered, so the caller can resume after the last one; an
+    /// empty list means none is left. `None` when the checkpoint's block is
+    /// not stored, so nothing can be queued at it.
+    pub fn requeue_unclassified(
+        &self,
+        checkpoint: &MasterchainCheckpoint,
+        after: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        let mut conn = self.lock()?;
+        let tx = conn.savepoint()?;
+        let Some(gen_utime) = published_gen_utime(&tx, checkpoint)? else {
+            return Ok(None);
+        };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let addresses = {
+            let mut statement = tx.prepare(UNCLASSIFIED_BATCH_SQL)?;
+            let rows = statement.query_map(params![after.unwrap_or(""), limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (address, last_seqno) in &addresses {
+            tx.execute(
+                "INSERT INTO indexer_address_refresh
+                    (address, touch_count, last_block_seqno, last_gen_utime,
+                     mc_seqno, mc_root_hash, mc_file_hash, attempts)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, 0)
+                 ON CONFLICT(address, mc_seqno) DO NOTHING",
+                params![
+                    address,
+                    last_seqno,
+                    gen_utime,
+                    checkpoint.seqno,
+                    checkpoint.root_hash,
+                    checkpoint.file_hash
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(addresses.into_iter().map(|(address, _)| address).collect()))
+    }
+
+    /// Consumes `refresh` on a verdict that its Domain Item is not in the
+    /// zone, in one transaction with what makes the Item findable again: it
+    /// is kept as unclassified when it has no kind, and the verdict is
+    /// recorded with the Collection that judged it (`None`: no zone). One
+    /// verdict per address is kept, the latest; an address already waiting
+    /// keeps its place in the order verdicts are settled.
+    pub fn consume_not_in_zone(
+        &self,
+        refresh: &AddressRefresh,
+        judged_collection: Option<&str>,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.savepoint()?;
+        tx.execute(
+            "DELETE FROM indexer_address_refresh WHERE address = ?1 AND mc_seqno = ?2",
+            params![refresh.address, refresh.checkpoint.seqno],
+        )?;
+        tx.execute(
+            "INSERT INTO indexed_contracts
+                (address, kind, creator, counterparty, status, deadline, last_seqno, updated_at, dto_json)
+             VALUES (?1, 'unclassified', NULL, NULL, NULL, NULL, ?2, ?3, '{}')
+             ON CONFLICT(address) DO NOTHING",
+            params![refresh.address, refresh.last_block_seqno, now],
+        )?;
+        tx.execute(
+            "INSERT INTO indexer_dns_recheck
+                (address, judged_mc_seqno, judged_collection, last_block_seqno)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(address) DO UPDATE SET
+                judged_mc_seqno = excluded.judged_mc_seqno,
+                judged_collection = excluded.judged_collection,
+                last_block_seqno = excluded.last_block_seqno
+             WHERE excluded.judged_mc_seqno >= indexer_dns_recheck.judged_mc_seqno",
+            params![
+                refresh.address,
+                refresh.checkpoint.seqno,
+                judged_collection,
+                refresh.last_block_seqno
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Settles up to `limit` recorded verdicts, oldest first, against the zone resolved to
+    /// `collection` at `checkpoint`, the published masterchain block: one by
+    /// `collection` is final and dropped; any other is queued at
+    /// `checkpoint` and dropped, in the same transaction. Returns
+    /// `(queued, final)`, or `None` when the checkpoint's block is not stored
+    /// and nothing changed.
+    pub fn recheck_rejected(
+        &self,
+        checkpoint: &MasterchainCheckpoint,
+        collection: &str,
+        limit: usize,
+    ) -> anyhow::Result<Option<(usize, usize)>> {
+        let mut conn = self.lock()?;
+        let tx = conn.savepoint()?;
+        let Some(gen_utime) = published_gen_utime(&tx, checkpoint)? else {
+            return Ok(None);
+        };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let verdicts = {
+            let mut statement = tx.prepare(
+                "SELECT address, judged_collection, last_block_seqno FROM indexer_dns_recheck
+                 ORDER BY seq LIMIT ?1",
+            )?;
+            let rows = statement.query_map(params![limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, u32>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let (mut queued, mut settled) = (0usize, 0usize);
+        for (address, judged, last_block_seqno) in &verdicts {
+            if judged.as_deref() == Some(collection) {
+                settled = settled.saturating_add(1);
+            } else {
+                tx.execute(
+                    "INSERT INTO indexer_address_refresh
+                        (address, touch_count, last_block_seqno, last_gen_utime,
+                         mc_seqno, mc_root_hash, mc_file_hash, attempts)
+                     VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, 0)
+                     ON CONFLICT(address, mc_seqno) DO NOTHING",
+                    params![
+                        address,
+                        last_block_seqno,
+                        gen_utime,
+                        checkpoint.seqno,
+                        checkpoint.root_hash,
+                        checkpoint.file_hash
+                    ],
+                )?;
+                queued = queued.saturating_add(1);
+            }
+            tx.execute("DELETE FROM indexer_dns_recheck WHERE address = ?1", params![address])?;
+        }
+        tx.commit()?;
+        Ok(Some((queued, settled)))
+    }
+
+    /// Recorded verdicts as `(address, judged_mc_seqno, judged_collection)`,
+    /// for tests.
+    #[cfg(test)]
+    pub(crate) fn dns_rechecks_for_test(
+        &self,
+    ) -> anyhow::Result<Vec<(String, u32, Option<String>)>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT address, judged_mc_seqno, judged_collection FROM indexer_dns_recheck ORDER BY seq",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Runs raw SQL against the store, for tests that inject a failure.
+    #[cfg(test)]
+    pub(crate) fn execute_batch_for_test(&self, sql: &str) -> anyhow::Result<()> {
+        self.lock()?.execute_batch(sql)?;
+        Ok(())
+    }
+
+    /// How SQLite runs one catch-up batch, for the test that it stays an
+    /// index range scan.
+    #[cfg(test)]
+    pub(crate) fn unclassified_batch_plan_for_test(
+        &self,
+        after: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock()?;
+        conn.execute_batch("ANALYZE")?;
+        let mut statement =
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {UNCLASSIFIED_BATCH_SQL}"))?;
+        let rows = statement.query_map(params![after, 256], |row| row.get::<_, String>(3))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Queues one refresh row directly, for tests of the queue and its drain.
     #[cfg(test)]
     pub(crate) fn queue_address_refresh_for_test(

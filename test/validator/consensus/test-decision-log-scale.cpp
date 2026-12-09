@@ -10,10 +10,10 @@
 //                     of the decisions, for 100,000 decisions in four profiles (notarize and
 //                     finalize per slot, skips only, leader windows only, and the mix a
 //                     running chain records). Reported, and bounded.
-//   reconcile-scaling the startup check between a session's journal and its log, timed at
-//                     2^15 and 2^17 decisions against a hashed reference check of the same
-//                     input: its cost relative to the reference must stay flat (a growth
-//                     below 2 for 4 times the input, where a quadratic check gives about 4).
+//   reconcile-scaling the startup check between a session's journal and its log, at 2^15 and
+//                     2^17 decisions, with the calls of its hash and of its equality counted:
+//                     the count per lookup must stay flat (a growth below 2 for 4 times the
+//                     input, where a quadratic check gives about 4).
 //   full-restart      a log of exactly 2^20 records (the ceiling) is reloaded through a real
 //                     signing ledger and checked against a journal holding every one of its
 //                     votes. The wall time of each step and the peak resident memory are
@@ -239,12 +239,48 @@ int run_memory() {
 
 // ===== reconcile-scaling =====
 
-// The startup check as Simplex's database runs it: every journal vote must be logged, then
-// every logged vote decision gets the bytes of its first signed journal entry.
-void reconcile_once(const std::vector<Decision>& journal, const std::vector<std::pair<std::int64_t, Decision>>& logged,
-                    const std::vector<bool>& signed_entry) {
-  require(!simplex::first_unlogged(journal, logged).has_value(), "every journal vote is logged");
-  const auto first = simplex::first_signed_index(journal, signed_entry);
+// The work of the startup check's lookups: calls of the decision hash and of the decision
+// equality. A hashed check makes a bounded number of each per lookup, whatever the machine
+// and its load; a scan in place of a lookup, or a hash that crowds decisions into few
+// buckets, makes a number that grows with the input.
+struct LookupWork {
+  std::uint64_t hashes = 0;
+  std::uint64_t comparisons = 0;
+};
+
+LookupWork g_lookup_work;
+
+// The production hash and equality, counted. Like DecisionHash, the hash is not noexcept, so
+// a container treats both alike when it decides whether to store hash codes.
+struct CountingHash {
+  std::size_t operator()(const Decision& decision) const {
+    ++g_lookup_work.hashes;
+    return DecisionHash{}(decision);
+  }
+};
+
+struct CountingEqual {
+  bool operator()(const Decision& left, const Decision& right) const {
+    ++g_lookup_work.comparisons;
+    return left == right;
+  }
+};
+
+// The startup check as Simplex's database runs it, over `count` decisions: every journal vote
+// must be logged, then every logged vote decision gets the bytes of its first signed journal
+// entry. Four lookups per decision; returns the work of all of them.
+LookupWork reconcile_work(std::size_t count) {
+  const auto journal = decisions_of(Profile::NotarizeFinalize, count);
+  std::vector<std::pair<std::int64_t, Decision>> logged;
+  logged.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    logged.emplace_back(static_cast<std::int64_t>(i), journal[i]);
+  }
+  const std::vector<bool> signed_entry(count, true);
+  g_lookup_work = {};
+  require(!simplex::first_unlogged<CountingHash, CountingEqual>(journal, logged).has_value(),
+          "every journal vote is logged");
+  const auto first = simplex::first_signed_index<CountingHash, CountingEqual>(journal, signed_entry);
   std::size_t restored = 0;
   for (const auto& [seq, decision] : logged) {
     if (auto found = first.find(decision); found != first.end()) {
@@ -252,61 +288,7 @@ void reconcile_once(const std::vector<Decision>& journal, const std::vector<std:
     }
   }
   require(restored == logged.size(), "every logged vote finds its own journal entry");
-}
-
-// The same work done by a hashed check written here, linear by construction: one set of the
-// logged decisions, one lookup per journal vote, one map of first entries, one lookup per
-// logged vote. It allocates and touches memory as the check under test does, so a machine
-// whose memory costs grow faster than the input slows both alike.
-void reference_once(const std::vector<Decision>& journal, const std::vector<std::pair<std::int64_t, Decision>>& logged,
-                    const std::vector<bool>& signed_entry) {
-  std::unordered_set<Decision, DecisionHash> recorded;
-  recorded.reserve(logged.size());
-  for (const auto& entry : logged) {
-    recorded.insert(entry.second);
-  }
-  for (const auto& decision : journal) {
-    require(recorded.contains(decision), "every journal vote is in the reference set");
-  }
-  std::unordered_map<Decision, std::size_t, DecisionHash> first;
-  for (std::size_t i = 0; i < journal.size() && i < signed_entry.size(); ++i) {
-    if (signed_entry[i]) {
-      first.try_emplace(journal[i], i);
-    }
-  }
-  std::size_t restored = 0;
-  for (const auto& [seq, decision] : logged) {
-    if (auto found = first.find(decision); found != first.end()) {
-      restored += found->second == static_cast<std::size_t>(seq) ? 1 : 0;
-    }
-  }
-  require(restored == logged.size(), "every logged vote finds its reference entry");
-}
-
-struct ReconcileTiming {
-  double check = 0;
-  double reference = 0;
-};
-
-// The best of several rounds of each, interleaved so both see the same machine state.
-ReconcileTiming time_reconcile(std::size_t count) {
-  const auto decisions = decisions_of(Profile::NotarizeFinalize, count);
-  std::vector<std::pair<std::int64_t, Decision>> logged;
-  logged.reserve(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    logged.emplace_back(static_cast<std::int64_t>(i), decisions[i]);
-  }
-  const std::vector<bool> signed_entry(count, true);
-  ReconcileTiming best{1e9, 1e9};
-  for (int round = 0; round < 5; ++round) {
-    const auto check_start = std::chrono::steady_clock::now();
-    reconcile_once(decisions, logged, signed_entry);
-    best.check = std::min(best.check, seconds_since(check_start));
-    const auto reference_start = std::chrono::steady_clock::now();
-    reference_once(decisions, logged, signed_entry);
-    best.reference = std::min(best.reference, seconds_since(reference_start));
-  }
-  return best;
+  return g_lookup_work;
 }
 
 int run_reconcile_scaling() {
@@ -333,21 +315,33 @@ int run_reconcile_scaling() {
     const auto first = simplex::first_signed_index(entries, {false, true, true, false});
     require(first.size() == 1 && first.at(decisions[0]) == 1, "the first signed entry is chosen");
   }
-  // Wall time alone grows faster than the input on a machine whose cache, page faults or
-  // allocator cost more per element at the larger size, so the check is timed against the
-  // reference at each size and only the growth of that quotient is bounded.
-  const auto small = time_reconcile(std::size_t{1} << 15);
-  const auto large = time_reconcile(std::size_t{1} << 17);
-  const double small_quotient = small.check / std::max(small.reference, 1e-9);
-  const double large_quotient = large.check / std::max(large.reference, 1e-9);
-  const double growth = large_quotient / std::max(small_quotient, 1e-9);
+  // Counts, not durations: they are the same on every run of one build, so a busy machine
+  // cannot move them. A duration at these sizes is a few milliseconds and its growth on a
+  // loaded machine says more about the machine than about the check.
+  constexpr std::size_t kSmall = std::size_t{1} << 15;
+  constexpr std::size_t kLarge = std::size_t{1} << 17;
+  constexpr std::size_t kLookupsPerDecision = 4;
+  const auto small = reconcile_work(kSmall);
+  const auto large = reconcile_work(kLarge);
+  const auto per_lookup = [](const LookupWork& work, std::size_t count) {
+    return static_cast<double>(work.hashes + work.comparisons) / static_cast<double>(kLookupsPerDecision * count);
+  };
+  const double small_per = per_lookup(small, kSmall);
+  const double large_per = per_lookup(large, kLarge);
+  const double growth = large_per / std::max(small_per, 1e-9);
   // stderr: a failure exits without flushing stdout, and the numbers are the evidence.
   std::fprintf(stderr,
-               "reconcile 2^15: %.4f s (reference %.4f s), 2^17: %.4f s (reference %.4f s), growth against the "
-               "reference %.2f (linear 1, quadratic 4)\n",
-               small.check, small.reference, large.check, large.reference, growth);
-  require(growth < 2.0,
-          PSTRING() << "the startup check grows faster than linearly: growth against the reference " << growth);
+               "reconcile 2^15: %llu hashes, %llu comparisons (%.3f per lookup), 2^17: %llu hashes, %llu comparisons "
+               "(%.3f per lookup), growth %.3f (linear 1, quadratic 4)\n",
+               static_cast<unsigned long long>(small.hashes), static_cast<unsigned long long>(small.comparisons),
+               small_per, static_cast<unsigned long long>(large.hashes),
+               static_cast<unsigned long long>(large.comparisons), large_per, growth);
+  // The counts describe the check only while it goes through the counted hash: every lookup
+  // of a hashed check hashes its decision at least once.
+  require(small.hashes >= kLookupsPerDecision * kSmall && large.hashes >= kLookupsPerDecision * kLarge,
+          "the startup check does not hash every lookup, so its work is not counted");
+  require(growth < 2.0, PSTRING() << "the startup check grows faster than linearly: the work per lookup grew by "
+                                  << growth << " for 4 times the input");
   std::printf("DECISION_LOG_SCALE_OK reconcile-scaling\n");
   return 0;
 }

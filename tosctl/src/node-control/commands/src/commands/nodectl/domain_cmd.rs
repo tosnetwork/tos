@@ -579,8 +579,6 @@ pub struct DomainRenewCmd {
     from: String,
     #[arg(long, default_value_t = 0.05, help = "Top-up value, in TOS")]
     amount: f64,
-    #[arg(long, default_value_t = 0)]
-    query_id: u64,
     #[arg(long)]
     yes: bool,
     #[arg(long, help = "Build and sign only; print prepared-send JSON instead of broadcasting")]
@@ -594,11 +592,17 @@ impl DomainRenewCmd {
         let provider = contract_provider!(rpc_client);
         let label = dns::second_level_label(&self.name)?;
         let item = self.locator.item_address(provider.as_ref(), &label).await?;
-        if let Ok(Some(_)) = read_auction_info(provider.as_ref(), &item).await {
-            bail!("an auction is running on {}; there is nothing to renew", self.name);
+        let auction = read_auction_info(provider.as_ref(), &item)
+            .await
+            .context("cannot read the auction state; is the name registered?")?;
+        if let Some(auction) = auction {
+            bail!("{}", renew_refused_by_auction(&self.name, &auction, unix_now()?));
         }
-        let body = dns::fill_up_body(self.query_id)?;
-        send_domain_message(
+        let owner = read_item_owner(provider.as_ref(), &item).await?;
+        let name = self.name.clone();
+        // The Item renews on an empty body from its owner and on nothing else.
+        let body = dns::renew_body()?;
+        send_domain_message_from(
             config_path,
             &self.from,
             item,
@@ -611,6 +615,7 @@ impl DomainRenewCmd {
                 self.name,
                 display_tos(tos_to_nanotos(self.amount))
             ),
+            move |signer| ensure_signer_owns(&name, owner.as_ref(), signer),
         )
         .await
     }
@@ -1063,6 +1068,35 @@ async fn load_signer(config_path: &str, from: &str, build_only: bool) -> anyhow:
     Ok((wallet, owner_address, owner_info.seqno, rpc_client))
 }
 
+/// Why a name with an auction on it cannot be renewed, and what to do instead.
+fn renew_refused_by_auction(name: &str, auction: &AuctionInfo, now: i64) -> String {
+    if now > auction.auction_end_time {
+        format!(
+            "the auction on {name} ended at {} and is not finalized; run `domain finish` first, \
+             then renew",
+            auction.auction_end_time
+        )
+    } else {
+        format!("an auction is running on {name}; there is nothing to renew")
+    }
+}
+
+/// A renewal from any other address is rejected by the Item and bounces.
+fn ensure_signer_owns(
+    name: &str,
+    owner: Option<&MsgAddressInt>,
+    signer: &MsgAddressInt,
+) -> anyhow::Result<()> {
+    match owner {
+        Some(owner) if owner == signer => Ok(()),
+        Some(owner) => bail!(
+            "only the owner can renew {name}: it is owned by {owner}, and the signing wallet is \
+             {signer}"
+        ),
+        None => bail!("{name} has no owner; there is nothing to renew"),
+    }
+}
+
 async fn send_domain_message(
     config_path: &str,
     from: &str,
@@ -1073,12 +1107,41 @@ async fn send_domain_message(
     build_only: bool,
     prompt: &str,
 ) -> anyhow::Result<()> {
+    send_domain_message_from(
+        config_path,
+        from,
+        destination,
+        amount,
+        body,
+        yes,
+        build_only,
+        prompt,
+        |_signer| Ok(()),
+    )
+    .await
+}
+
+/// `send_domain_message` with a check of the signing wallet's address, run
+/// before anything is shown, signed or sent.
+#[allow(clippy::too_many_arguments)]
+async fn send_domain_message_from(
+    config_path: &str,
+    from: &str,
+    destination: MsgAddressInt,
+    amount: u64,
+    body: Cell,
+    yes: bool,
+    build_only: bool,
+    prompt: &str,
+    check_signer: impl FnOnce(&MsgAddressInt) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let path = Path::new(config_path);
     let (config, vault, rpc_client) = load_config_vault_rpc_client(path).await?;
     let wallet_config = get_wallet_config(from, &config.wallets, config.master_wallet.as_ref())?;
     refuse_v1r3_build_only(from, wallet_config.version, build_only)?;
     let (owner_address, owner_info, owner_secret) =
         wallet_info(rpc_client.clone(), wallet_config, vault).await?;
+    check_signer(&owner_address)?;
     if owner_info.account_state != AccountState::Active {
         bail!("signing wallet is not active");
     }
@@ -1254,6 +1317,17 @@ fn check_registration_terms(
         display_tos(amount_nano)
     );
     Ok(())
+}
+
+/// The owner from `get_nft_data`; `None` while the Item has no owner yet.
+async fn read_item_owner(
+    provider: &dyn ContractProvider,
+    item: &MsgAddressInt,
+) -> anyhow::Result<Option<MsgAddressInt>> {
+    let parser = provider.get_method(item.to_string(), "get_nft_data", vec![]).await?;
+    ensure!(parser.bool(0)?, "the Domain Item is not initialized");
+    let mut slice = parser.slice(3)?;
+    Ok(chain_block::Deserializable::construct_from(&mut slice).ok())
 }
 
 async fn read_last_fill_up_time(
@@ -1776,6 +1850,53 @@ mod domain_cli_tests {
         let parsed = DomainRecordSetCmd::from_arg_matches(&matches).expect("parsed record set");
         assert_eq!(parsed.category, "wallet");
         assert_eq!(parsed.query_id, 0);
+    }
+
+    #[test]
+    fn renew_takes_no_query_id() {
+        let command = DomainRenewCmd::augment_args(Command::new("renew"));
+        let base = [
+            "renew",
+            "alice.tos",
+            "--collection",
+            "0:cec242160fa821bc402586947649f25d4a0c1b02808d1dce93c893e98061bb8a",
+            "--from",
+            "master_wallet",
+        ];
+        let matches = command.clone().try_get_matches_from(base).expect("renew flags must parse");
+        let parsed = DomainRenewCmd::from_arg_matches(&matches).expect("parsed renew");
+        assert_eq!(parsed.amount, 0.05);
+        // An empty body has no query id to carry, so the option does not exist.
+        let with_query_id = base.into_iter().chain(["--query-id", "1"]);
+        assert!(command.try_get_matches_from(with_query_id).is_err());
+    }
+
+    #[test]
+    fn renew_is_refused_unless_the_signer_owns_the_name() {
+        let owner: MsgAddressInt =
+            "0:1111111111111111111111111111111111111111111111111111111111111111"
+                .parse()
+                .expect("address");
+        let other: MsgAddressInt =
+            "0:2222222222222222222222222222222222222222222222222222222222222222"
+                .parse()
+                .expect("address");
+        assert!(ensure_signer_owns("alice.tos", Some(&owner), &owner).is_ok());
+        let refused = ensure_signer_owns("alice.tos", Some(&owner), &other).expect_err("not owner");
+        let text = refused.to_string();
+        assert!(text.contains(&owner.to_string()) && text.contains(&other.to_string()), "{text}");
+        let refused = ensure_signer_owns("alice.tos", None, &owner).expect_err("no owner");
+        assert!(refused.to_string().contains("no owner"), "{refused}");
+    }
+
+    #[test]
+    fn renew_names_the_step_an_unfinished_auction_needs() {
+        let auction =
+            AuctionInfo { max_bid_address: None, max_bid_amount: 1, auction_end_time: 1_000 };
+        let running = renew_refused_by_auction("alice.tos", &auction, 1_000);
+        assert!(running.contains("an auction is running"), "{running}");
+        let ended = renew_refused_by_auction("alice.tos", &auction, 1_001);
+        assert!(ended.contains("domain finish") && ended.contains("1000"), "{ended}");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 """How much of the C++ reference the conformance vectors execute, as a gate that may only go up.
 
 handlers.py measure --build-dir B --source-dir S --out report.json
-    Run every fixture and the REL-02 chain replay through the instrumented reference of build directory B
+    Run the fixtures, REL-02 replay and BoC decoder checks in instrumented build directory B
     (configured with -fprofile-instr-generate -fcoverage-mapping), merge the profiles and write, per VM
     instruction handler (crypto/vm/*ops.cpp exec_* functions), whether it executed, and the line coverage
     of every source file under the prefixes listed in COMPONENTS (with per-prefix totals for information).
@@ -78,7 +78,8 @@ def measure(build: Path, source: Path, out: Path) -> None:
     ref = build / "test/conformance/conformance-ref-cli"
     replay = build / "emulator/test-epoch-replay"
     lib = build / "test/conformance/libconformance-ref.so"
-    for p in (ref, replay, lib):
+    celldb = build / "test-celldb-actor-restart"
+    for p in (ref, replay, lib, celldb):
         if not p.exists():
             raise SystemExit(f"{p} not built")
     profdata_tool, cov_tool = (
@@ -95,6 +96,7 @@ def measure(build: Path, source: Path, out: Path) -> None:
         chain = run(
             [sys.executable, "-B", str(conformance / "migrate/rel02.py"), "chain", str(replay), str(ref),
              str(source / "test/rel02/corpus")], env=env)  # fmt: skip
+        run([str(celldb), "--compact-decoder"], env=env)
         profiles = sorted(str(p) for p in (work / "prof").glob("*.profraw"))
         if not profiles:
             raise SystemExit("no profile was written: is the build instrumented?")
@@ -105,6 +107,14 @@ def measure(build: Path, source: Path, out: Path) -> None:
         functions = run([cov_tool, "report", *objects, f"-instr-profile={merged}", "-show-functions", *ops],
                         cwd=source).stdout  # fmt: skip
         summary = run([cov_tool, "report", *objects, f"-instr-profile={merged}"], cwd=source).stdout
+        # The reference and replay binaries may not retain the compact-only
+        # mappings after section collection. Include the test binary for BoC
+        # without widening the report scope for the other files.
+        boc_path = "crypto/vm/boc.cpp"
+        boc_summary = run(
+            [cov_tool, "report", *objects, "-object", str(celldb),
+             f"-instr-profile={merged}", boc_path], cwd=source
+        ).stdout  # fmt: skip
     handlers: dict[str, bool] = {}
     current = ""
     for line in functions.splitlines():
@@ -122,6 +132,10 @@ def measure(build: Path, source: Path, out: Path) -> None:
     if not handlers:
         raise SystemExit("no instruction handler found in the coverage report")
     files = file_lines(summary)
+    boc_coverage = file_lines(boc_summary, source.resolve()).get(boc_path)
+    if boc_coverage is None:
+        raise SystemExit("no BoC line coverage found in the compact decoder report")
+    files[boc_path] = boc_coverage
     components = {f: percent(t, m) for f, (t, m) in sorted(files.items()) if t}
     totals = {
         c: percent(sum(t for f, (t, _) in files.items() if f.startswith(c)),
@@ -144,7 +158,7 @@ def percent(total: int, missed: int) -> float:
     return round(100.0 * (total - missed) / total, 2) if total else 0.0
 
 
-def file_lines(summary: str) -> dict[str, tuple[int, int]]:
+def file_lines(summary: str, source: Path | None = None) -> dict[str, tuple[int, int]]:
     """(lines, missed lines) per file under COMPONENTS from `llvm-cov report` file rows.
 
     A row is: file, regions, missed regions, cover, functions, missed functions, cover, lines, missed
@@ -153,12 +167,19 @@ def file_lines(summary: str) -> dict[str, tuple[int, int]]:
     files: dict[str, tuple[int, int]] = {}
     for line in summary.splitlines():
         parts = line.split()
-        if len(parts) < 10 or not any(parts[0].startswith(c) for c in COMPONENTS):
+        if len(parts) < 10:
+            continue
+        name = parts[0]
+        if source is not None:
+            file = Path(name)
+            if file.is_relative_to(source):
+                name = file.relative_to(source).as_posix()
+        if not any(name.startswith(c) for c in COMPONENTS):
             continue
         if not (parts[3].endswith("%") and parts[6].endswith("%") and parts[9].endswith("%")):
             continue
         try:
-            files[parts[0]] = (int(parts[7]), int(parts[8]))
+            files[name] = (int(parts[7]), int(parts[8]))
         except ValueError:
             continue
     return files

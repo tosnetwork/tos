@@ -18,6 +18,7 @@ on:
       - "fec/**"
       - "tdfec/**"
       - "test/conformance/**"
+      - "test/test-celldb-actor-restart.cpp"
       - "test/rel02/**"
       - ".github/actions/native-cache/**"
       - ".github/workflows/conformance-coverage.yml"
@@ -63,7 +64,7 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS=-fprofile-instr-generate -DCMAKE_SHARED_LINKER_FLAGS=-fprofile-instr-generate \
             -DCONFORMANCE_COVERAGE=ON
       - name: Build the instrumented reference and replay tool
-        run: cmake --build build-cov --parallel "$(nproc)" --target conformance-ref-cli test-epoch-replay
+        run: cmake --build build-cov --parallel "$(nproc)" --target conformance-ref-cli test-epoch-replay test-celldb-actor-restart
       - name: Run the coverage gate
         env:
           LLVM_PROFILE_FILE: /dev/null
