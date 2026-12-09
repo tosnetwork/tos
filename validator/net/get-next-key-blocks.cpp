@@ -18,7 +18,6 @@
     Copyright 2025-2026 TOS Blockchain Teams
 */
 #include "adnl/utils.hpp"
-#include "common/delay.h"
 #include "td/utils/overloaded.h"
 #include "tos/tos-io.hpp"
 #include "tos/tos-shard.h"
@@ -180,8 +179,12 @@ void GetNextKeyBlocks::download_next_proof() {
   }
   auto block_id = pending_[0];
 
-  auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::BufferSlice> R) mutable {
-    td::actor::send_closure(SelfId, &GetNextKeyBlocks::got_next_proof, std::move(R));
+  auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::BufferSlice> R) {
+    if (R.is_error()) {
+      td::actor::send_closure(SelfId, &GetNextKeyBlocks::abort_query, R.move_as_error());
+    } else {
+      td::actor::send_closure(SelfId, &GetNextKeyBlocks::got_next_proof, R.move_as_ok());
+    }
   });
 
   td::actor::create_actor<DownloadProof>("downloadproofreq", block_id, false, true, local_id_, overlay_id_,
@@ -190,24 +193,7 @@ void GetNextKeyBlocks::download_next_proof() {
       .release();
 }
 
-void GetNextKeyBlocks::got_next_proof(td::Result<td::BufferSlice> result) {
-  if (result.is_error()) {
-    auto error = result.move_as_error();
-    // A peer that just listed this key can return preparedProofEmpty when
-    // its per-source admission window is full. Retry the same advertised
-    // key once before returning our verified prefix to the caller.
-    auto retry_at = td::Timestamp::in(1.0);
-    if (error.code() == ErrorCode::notready && !retried_current_proof_ &&
-        (!timeout_ || retry_at.at() < timeout_.at())) {
-      retried_current_proof_ = true;
-      delay_action([self = actor_id(this)] { td::actor::send_closure(self, &GetNextKeyBlocks::download_next_proof); },
-                   retry_at);
-      return;
-    }
-    abort_query(std::move(error));
-    return;
-  }
-  auto proof = result.move_as_ok();
+void GetNextKeyBlocks::got_next_proof(td::BufferSlice proof) {
   auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Unit> R) {
     if (R.is_error()) {
       td::actor::send_closure(SelfId, &GetNextKeyBlocks::abort_query, R.move_as_error());
@@ -238,7 +224,6 @@ void GetNextKeyBlocks::got_next_block_handle(BlockHandle handle) {
     return;
   }
   auto block_id = pending_[0];
-  retried_current_proof_ = false;
   res_.push_back(block_id);
   pending_.erase(pending_.begin());
   download_next_proof();
