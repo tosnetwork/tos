@@ -1156,6 +1156,9 @@ void CellDbIn::resume_gc_for_import() {
   if (gc_pause_count_ == 0) {
     // Re-arm the alarm immediately so a long-deferred GC pass can
     // catch up promptly after the import window closes.
+    if (migration_active_ && !streaming_pin_cleanup_failed_) {
+      migrate_after_ = td::Timestamp::now();
+    }
     alarm_timestamp() = td::Timestamp::now();
   }
 }
@@ -1204,7 +1207,7 @@ void CellDbIn::set_block(KeyHash key_hash, DbEntry e) {
 }
 
 void CellDbIn::migrate_cell(td::Bits256 hash) {
-  if (permanent_mode_) {
+  if (permanent_mode_ || gc_pause_count_ != 0 || streaming_pin_cleanup_failed_) {
     return;
   }
   cells_to_migrate_.insert(hash);
@@ -1216,6 +1219,11 @@ void CellDbIn::migrate_cell(td::Bits256 hash) {
 
 void CellDbIn::migrate_cells() {
   migrate_after_ = td::Timestamp::never();
+  // A staged cell may still need to be erased by bounded journal replay.
+  // Defer rewriting its representation until the final import lease ends.
+  if (gc_pause_count_ != 0 || streaming_pin_cleanup_failed_) {
+    return;
+  }
   if (db_write_ != DbWrite::None) {
     action_queue_.push_back([self = this](td::Result<td::Unit> R) mutable {
       R.ensure();  // CELDB_LEGACY_FATAL_INVARIANT: queued migration resumes only after actor-local DB mutation completion.
@@ -1855,23 +1863,45 @@ class StreamingCellBatch {
   }
 
   td::Result<td::KeyValue::GetStatus> get(td::Slice key, std::string& value) {
-    auto it = changes_.find(key.str());
-    if (it == changes_.end()) {
-      return db_.get(key, value);
+    auto key_string = key.str();
+    auto it = changes_.find(key_string);
+    if (it != changes_.end()) {
+      if (it->second.empty()) {
+        return td::KeyValue::GetStatus::NotFound;
+      }
+      value = it->second;
+      return td::KeyValue::GetStatus::Ok;
     }
-    if (it->second.empty()) {
-      return td::KeyValue::GetStatus::NotFound;
+    TRY_RESULT(found, db_.get(key, value));
+    auto delta = refcnt_deltas_.find(key_string);
+    if (found == td::KeyValue::GetStatus::Ok && delta != refcnt_deltas_.end()) {
+      vm::CellStorer::merge_value_and_refcnt_diff(value, vm::CellStorer::serialize_refcnt_diffs(delta->second));
     }
-    value = it->second;
-    return td::KeyValue::GetStatus::Ok;
+    return found;
   }
 
   void set(td::Slice key, std::string value) {
-    changes_[key.str()] = std::move(value);
+    auto key_string = key.str();
+    refcnt_deltas_.erase(key_string);
+    changes_[std::move(key_string)] = std::move(value);
   }
 
   void erase(td::Slice key) {
-    changes_[key.str()].clear();
+    auto key_string = key.str();
+    refcnt_deltas_.erase(key_string);
+    changes_[std::move(key_string)].clear();
+  }
+
+  // Existing values, particularly compressed cells, can be large. Keep
+  // only a fixed-size delta unless this batch is already writing the cell.
+  void change_refcnt(td::Slice key, td::int32 delta) {
+    auto key_string = key.str();
+    auto it = changes_.find(key_string);
+    if (it != changes_.end()) {
+      vm::CellStorer::merge_value_and_refcnt_diff(it->second, vm::CellStorer::serialize_refcnt_diffs(delta));
+    } else {
+      refcnt_deltas_[std::move(key_string)] += delta;
+    }
   }
 
   td::Status flush() {
@@ -1882,12 +1912,16 @@ class StreamingCellBatch {
         TRY_STATUS(db_.set(key, value));
       }
     }
+    for (const auto& [key, delta] : refcnt_deltas_) {
+      TRY_STATUS(db_.merge(key, vm::CellStorer::serialize_refcnt_diffs(delta)));
+    }
     return td::Status::OK();
   }
 
  private:
   td::KeyValue& db_;
   std::map<std::string, std::string> changes_;
+  std::map<std::string, td::int32> refcnt_deltas_;
 };
 
 class StreamingCellRefCreator final : public vm::ExtCellCreator {
@@ -1927,13 +1961,12 @@ td::Result<td::int32> streaming_cell_refcnt(td::Slice value) {
   return refcnt;
 }
 
-td::Status increment_streaming_cell(StreamingCellBatch& batch, td::Slice hash, std::string value) {
+td::Status increment_streaming_cell(StreamingCellBatch& batch, td::Slice hash, td::Slice value) {
   TRY_RESULT(refcnt, streaming_cell_refcnt(value));
   if (refcnt == std::numeric_limits<td::int32>::max()) {
     return td::Status::Error("streaming CellDb reference count overflow");
   }
-  vm::CellStorer::merge_value_and_refcnt_diff(value, vm::CellStorer::serialize_refcnt_diffs(1));
-  batch.set(hash, std::move(value));
+  batch.change_refcnt(hash, 1);
   return td::Status::OK();
 }
 
@@ -1950,7 +1983,7 @@ td::Status add_streaming_cell_edges(StreamingCellBatch& batch, td::Slice hash, t
       return td::Status::Error("streaming CellDb parent references an unavailable child");
     }
     batch_bytes += child.size();
-    TRY_STATUS(increment_streaming_cell(batch, key, std::move(child)));
+    TRY_STATUS(increment_streaming_cell(batch, key, child));
   }
   return td::Status::OK();
 }
@@ -2000,8 +2033,7 @@ td::Result<StreamingPinCleanupBatch> release_streaming_pins(td::KeyValue& db, td
     result.bytes += hash.size() + value.size();
     TRY_RESULT(refcnt, streaming_cell_refcnt(value));
     if (refcnt > 1) {
-      vm::CellStorer::merge_value_and_refcnt_diff(value, vm::CellStorer::serialize_refcnt_diffs(-1));
-      batch.set(hash, std::move(value));
+      batch.change_refcnt(hash, -1);
       continue;
     }
     // Removing the last owner removes one edge per outgoing reference slot.
@@ -3152,7 +3184,7 @@ void CellDbIn::commit_streaming_import_spool_batch() {
         }
         if (hash_slice == job->parsed_hash.as_slice()) {
           // Another outstanding import may own this root only temporarily.
-          TRY_STATUS(increment_streaming_cell(batch, hash_slice, std::move(existing)));
+          TRY_STATUS(increment_streaming_cell(batch, hash_slice, existing));
           batch.set(streaming_pin_entry_key(job->pin_journal, ++pins), hash_slice.str());
         }
       } else {
@@ -3401,6 +3433,19 @@ void CellDbIn::fail_streaming_import_rollback(td::Status error) {
   }
   LOG(ERROR) << "CellDbIn rollback failed for manifest " << finished->path
              << " reason=\"" << finished->reason << "\": " << error;
+  if (db_write_ == DbWrite::Rollback) {
+    // Completed batches remain durable if a later batch failed. Publish
+    // their effects before allowing the next writer or GC to read CellDb.
+    auto refresh = refresh_loader_after_celldb_mutation("fail_streaming_import_rollback");
+    if (refresh.is_error()) {
+      LOG(ERROR) << refresh << "; stopping CellDb before using a stale reader";
+      if (finished->resolve_import_promise) {
+        finished->promise.set_error(std::move(refresh));
+      }
+      stop();
+      return;
+    }
+  }
   if (finished->resume_gc_after) {
     resume_gc_for_import();
   }
@@ -3544,24 +3589,7 @@ void CellDbIn::drain_streaming_import_rollback_batch() {
     }();
 
     if (status.is_error()) {
-      auto rollback_error = status.move_as_error_prefix("streaming-import rollback batch: ");
-      LOG(ERROR) << "CellDbIn rollback failed for manifest " << job->path << " after processed=" << job->cells_processed
-                 << "/" << job->cells << " erased=" << job->cells_erased << ": " << rollback_error;
-      auto finished = std::move(streaming_rollback_jobs_.front());
-      streaming_rollback_jobs_.pop_front();
-      if (finished->resume_gc_after) {
-        resume_gc_for_import();
-      }
-      if (finished->resolve_import_promise) {
-        finished->promise.set_error(td::Status::Error(
-            PSTRING() << "streaming import failed and rollback failed: import error=" << finished->promise_error
-                      << "; rollback error=" << rollback_error));
-      }
-      if (!streaming_rollback_jobs_.empty()) {
-        td::actor::send_closure(actor_id(this), &CellDbIn::drain_streaming_import_rollback_batch);
-      } else {
-        release_db();
-      }
+      fail_streaming_import_rollback(status.move_as_error_prefix("streaming-import rollback batch: "));
       return;
     }
 
@@ -3598,6 +3626,11 @@ void CellDbIn::drain_streaming_import_rollback_batch() {
                                                     << "; rollback completed but CellDb loader refresh failed: "
                                                     << refresh_error);
       }
+      if (finished->resolve_import_promise) {
+        finished->promise.set_error(std::move(finished->promise_error));
+      }
+      stop();
+      return;
     }
   }
   if (finished->resume_gc_after) {

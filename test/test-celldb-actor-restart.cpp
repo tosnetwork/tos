@@ -50,6 +50,27 @@
 
 namespace tos::validator {
 
+class FailSecondPinBatchRead final : public td::PrefixedKeyValue {
+ public:
+  explicit FailSecondPinBatchRead(std::shared_ptr<td::KeyValue> db) : td::PrefixedKeyValue(db, ""), db_(std::move(db)) {
+  }
+
+  td::Result<GetStatus> get(td::Slice key, std::string& value) override {
+    if (td::begins_with(key, "tos-celldb-streaming-import-pin-journal/head/") && ++head_reads_ == 2) {
+      return td::Status::Error("injected second pin batch read failure");
+    }
+    return td::PrefixedKeyValue::get(key, value);
+  }
+
+  td::Status merge(td::Slice key, td::Slice value) override {
+    return db_->merge(key, value);
+  }
+
+ private:
+  std::shared_ptr<td::KeyValue> db_;
+  unsigned head_reads_ = 0;
+};
+
 struct CellDbActorTestAccess {
   static void pause_automatic_gc(td::actor::ActorId<CellDb> db, td::Promise<td::Unit> promise) {
     td::actor::send_lambda(db, [db, promise = std::move(promise)]() mutable {
@@ -64,6 +85,48 @@ struct CellDbActorTestAccess {
   static void gc(td::actor::ActorId<CellDb> db, BlockIdExt block) {
     td::actor::send_lambda(
         db, [db, block] { td::actor::send_closure(db.get_actor_unsafe().cell_db_, &CellDbIn::gc_cont2, block); });
+  }
+
+  static void inject_pin_cleanup_failure(td::actor::ActorId<CellDb> db, td::Promise<td::Unit> promise) {
+    td::actor::send_lambda(db, [db, promise = std::move(promise)]() mutable {
+      auto inner = db.get_actor_unsafe().cell_db_.get();
+      td::actor::send_lambda(inner, [inner, promise = std::move(promise)]() mutable {
+        auto& actor = inner.get_actor_unsafe();
+        actor.cell_db_ = std::make_shared<FailSecondPinBatchRead>(actor.cell_db_);
+        promise.set_value(td::Unit{});
+      });
+    });
+  }
+
+  static void pin_cleanup_failed(td::actor::ActorId<CellDb> db, td::Promise<bool> promise) {
+    td::actor::send_lambda(db, [db, promise = std::move(promise)]() mutable {
+      auto inner = db.get_actor_unsafe().cell_db_.get();
+      td::actor::send_lambda(inner, [inner, promise = std::move(promise)]() mutable {
+        promise.set_value(bool{inner.get_actor_unsafe().streaming_pin_cleanup_failed_});
+      });
+    });
+  }
+
+  static void try_migration(td::actor::ActorId<CellDb> db, vm::Cell::Hash hash, td::Promise<bool> promise) {
+    td::actor::send_lambda(db, [db, hash, promise = std::move(promise)]() mutable {
+      auto inner = db.get_actor_unsafe().cell_db_.get();
+      td::actor::send_lambda(inner, [inner, hash, promise = std::move(promise)]() mutable {
+        auto& actor = inner.get_actor_unsafe();
+        actor.migrate_cell(td::Bits256{hash.bits()});
+        actor.migrate_cells();
+        std::string value;
+        auto result = actor.cell_db_->get(hash.as_slice(), value);
+        if (result.is_error()) {
+          promise.set_error(result.move_as_error());
+        } else if (result.ok() != td::KeyValue::GetStatus::Ok || value.size() < sizeof(td::int32)) {
+          promise.set_error(td::Status::Error("missing CellDb migration fixture"));
+        } else {
+          td::int32 tag;
+          std::memcpy(&tag, value.data(), sizeof(tag));
+          promise.set_value(tag == -1);
+        }
+      });
+    });
   }
 
   static void refcount(td::actor::ActorId<CellDb> db, vm::Cell::Hash hash, td::Promise<td::int32> promise) {
@@ -345,6 +408,34 @@ class CellDbActorSession {
   void adopt_import(tos::BlockIdExt block, tos::validator::PersistentStateImportResult result) {
     expect_result_ok(store_cell(block, result.hash_only_root), "store imported root");
     scheduler_.run_in_context([&] { result.gc_lease->release_after_root_store_committed(); });
+  }
+
+  bool try_migration(const vm::Cell::Hash& hash) {
+    return expect_result_ok(ask<bool>([&](auto promise) {
+                              tos::validator::CellDbActorTestAccess::try_migration(cell_db_id_, hash,
+                                                                                   std::move(promise));
+                            }),
+                            "try CellDb migration at an import boundary");
+  }
+
+  void inject_pin_cleanup_failure() {
+    expect_result_ok(ask<td::Unit>([&](auto promise) {
+                       tos::validator::CellDbActorTestAccess::inject_pin_cleanup_failure(cell_db_id_,
+                                                                                         std::move(promise));
+                     }),
+                     "install second-batch failure");
+  }
+
+  void wait_for_pin_cleanup_failure() {
+    run_until(
+        [&] {
+          return expect_result_ok(ask<bool>([&](auto promise) {
+                                    tos::validator::CellDbActorTestAccess::pin_cleanup_failed(cell_db_id_,
+                                                                                              std::move(promise));
+                                  }),
+                                  "read pin cleanup outcome");
+        },
+        "pin cleanup failure after first batch");
   }
 
   void pause_automatic_gc() {
@@ -637,14 +728,7 @@ void test_overlapping_import_pins() {
   td::rmrf(dir).ignore();
 }
 
-void test_restart_import_pin_recovery() {
-  const auto dir = unique_tmp_root("restart-import-pins");
-  std::string db_path, tempfile_dir;
-  prepare_temp_roots(dir, db_path, tempfile_dir);
-  auto opts = make_options(true);
-  auto shared = make_test_cell();
-  auto old_root = vm::CellBuilder().store_long(1, 8).store_ref(shared).finalize();
-  auto adopted = vm::CellBuilder().store_long(2, 8).store_ref(shared).store_ref(shared).finalize();
+std::pair<td::Ref<vm::DataCell>, vm::Cell::Hash> make_multi_batch_tree() {
   // A balanced DAG large enough to cross the actor batch limit while
   // staging and when replaying the journal. Each leaf has a unique hash.
   std::vector<td::Ref<vm::Cell>> level;
@@ -654,7 +738,7 @@ void test_restart_import_pin_recovery() {
   for (unsigned i = 0; i < leaf_count; ++i) {
     level.push_back(vm::CellBuilder().store_long(i, 32).store_bytes(leaf_payload).finalize());
   }
-  const auto orphan_leaf = level[0]->get_hash();
+  const auto leaf = level[0]->get_hash();
   while (level.size() > 1) {
     std::vector<td::Ref<vm::Cell>> parents;
     for (size_t i = 0; i < level.size(); i += 2) {
@@ -662,7 +746,75 @@ void test_restart_import_pin_recovery() {
     }
     level = std::move(parents);
   }
-  auto abandoned = vm::CellBuilder().store_long(3, 8).store_ref(shared).store_ref(level[0]).finalize();
+  auto loaded = expect_result_ok(level[0]->load_cell(), "load multi-batch fixture root");
+  return {std::move(loaded.data_cell), leaf};
+}
+
+void test_pinned_cells_defer_migration() {
+  const auto dir = unique_tmp_root("pinned-cell-migration");
+  std::string db_path, tempfile_dir;
+  prepare_temp_roots(dir, db_path, tempfile_dir);
+  auto opts = make_options(true);
+  opts.write().set_celldb_compress_depth(1);
+  auto root = vm::CellBuilder().store_ref(make_test_cell()).finalize();
+  const auto block = make_test_block_id(1, root->get_hash());
+  {
+    CellDbActorSession session(db_path, opts);
+    session.pause_automatic_gc();
+    auto state = session.import(tempfile_dir + "/staged.boc", root);
+    EXPECT_FALSE(session.try_migration(root->get_hash()));
+    session.adopt_import(block, std::move(state));
+    EXPECT_TRUE(session.refcount(root->get_hash()) == 1);
+  }
+  {
+    CellDbActorSession session(db_path, opts);
+    EXPECT_TRUE(session.try_migration(root->get_hash()));
+  }
+  td::rmrf(dir).ignore();
+}
+
+void test_pin_cleanup_failure_refreshes_reader() {
+  const auto dir = unique_tmp_root("pin-cleanup-read-failure");
+  std::string db_path, tempfile_dir;
+  prepare_temp_roots(dir, db_path, tempfile_dir);
+  auto opts = make_options(true);
+  auto [root, leaf] = make_multi_batch_tree();
+  const auto block = make_test_block_id(1, root->get_hash());
+  {
+    CellDbActorSession session(db_path, opts);
+    session.pause_automatic_gc();
+    auto state = session.import(tempfile_dir + "/failed-cleanup.boc", root);
+    session.inject_pin_cleanup_failure();
+    session.abandon_import(std::move(state));
+    session.wait_for_pin_cleanup_failure();
+    EXPECT_TRUE(session.refcount(root->get_hash()) == 0);
+    auto reader = expect_result_ok(session.get_reader(), "reader after partial pin cleanup");
+    EXPECT_TRUE(reader->load_cell(root->get_hash().as_slice()).is_error());
+
+    expect_result_ok(session.store_cell(block, root), "store root after failed cleanup");
+    EXPECT_TRUE(session.refcount(root->get_hash()) == 1);
+  }
+  {
+    CellDbActorSession session(db_path, opts);
+    session.pause_automatic_gc();
+    EXPECT_TRUE(session.refcount(root->get_hash()) == 1);
+    EXPECT_TRUE(session.refcount(leaf) == 1);
+    session.collect(block, root->get_hash());
+    EXPECT_TRUE(session.refcount(leaf) == 0);
+  }
+  td::rmrf(dir).ignore();
+}
+
+void test_restart_import_pin_recovery() {
+  const auto dir = unique_tmp_root("restart-import-pins");
+  std::string db_path, tempfile_dir;
+  prepare_temp_roots(dir, db_path, tempfile_dir);
+  auto opts = make_options(true);
+  auto shared = make_test_cell();
+  auto old_root = vm::CellBuilder().store_long(1, 8).store_ref(shared).finalize();
+  auto adopted = vm::CellBuilder().store_long(2, 8).store_ref(shared).store_ref(shared).finalize();
+  auto [tree, orphan_leaf] = make_multi_batch_tree();
+  auto abandoned = vm::CellBuilder().store_long(3, 8).store_ref(shared).store_ref(tree).finalize();
   const auto old_block = make_test_block_id(1, old_root->get_hash());
   const auto adopted_block = make_test_block_id(2, adopted->get_hash());
   {
@@ -923,6 +1075,14 @@ int main(int argc, char** argv) {
     test_import_adopt_and_gc(false);
     return 0;
   }
+  if (argc == 2 && std::string_view(argv[1]) == "--pinned-cell-migration") {
+    test_pinned_cells_defer_migration();
+    return 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--pin-cleanup-read-failure") {
+    test_pin_cleanup_failure_refreshes_reader();
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "--overlapping-import-pins") {
     test_overlapping_import_pins();
     return 0;
@@ -941,6 +1101,8 @@ int main(int argc, char** argv) {
   test_import_adopt_and_gc(false);
   test_restart_import_pin_recovery();
   test_overlapping_import_pins();
+  test_pin_cleanup_failure_refreshes_reader();
+  test_pinned_cells_defer_migration();
   test_ordinary_store_during_v2_rollback();
   test_restart_replays_unadopted_manifest(false);
   test_restart_replays_unadopted_manifest(true);
