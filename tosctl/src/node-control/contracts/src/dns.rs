@@ -552,12 +552,21 @@ pub fn register_body(label: &str) -> anyhow::Result<Cell> {
     Ok(head.into_cell()?)
 }
 
-/// A bid, or an owner renewal top-up: an empty body sent to the DOMAIN ITEM.
+/// A bid: an empty body sent to the DOMAIN ITEM while its auction runs.
 pub fn bid_body() -> anyhow::Result<Cell> {
     Ok(BuilderData::new().into_cell()?)
 }
 
-/// Explicit renewal top-up (`op::fill_up`): refreshes `last_fill_up_time`.
+/// A renewal: an empty body sent to the DOMAIN ITEM by its owner once the
+/// auction is closed. It is the only message that refreshes
+/// `last_fill_up_time`; the Item rejects `op::fill_up`.
+pub fn renew_body() -> anyhow::Result<Cell> {
+    Ok(BuilderData::new().into_cell()?)
+}
+
+/// A plain top-up (`op::fill_up`), accepted by the ROOT and the COLLECTION.
+/// It adds balance and changes nothing else. It is not a renewal: a DOMAIN
+/// ITEM rejects it.
 pub fn fill_up_body(query_id: u64) -> anyhow::Result<Cell> {
     message(OP_FILL_UP, query_id, |_| Ok(()))
 }
@@ -1168,6 +1177,9 @@ mod tests {
         let mut s = SliceData::load_cell(release_body(0).expect("body")).expect("s");
         assert_eq!(s.get_next_u32().expect("op"), OP_DNS_BALANCE_RELEASE);
         assert_eq!(bid_body().expect("body").bit_length(), 0);
+        // A renewal carries no operation code: the Item renews on an empty body only.
+        let renew = renew_body().expect("body");
+        assert_eq!((renew.bit_length(), renew.references_count()), (0, 0));
 
         let cat = category_hash("wallet");
         let value = make_smc_address_record(&addr(0, 0x11)).expect("record");
