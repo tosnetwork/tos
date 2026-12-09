@@ -46,7 +46,7 @@ is not also running unrelated workloads.
 | CPU | 2 physical or virtual cores | 16 dedicated cores (32 threads preferred); 8 cores / 16 threads is the lower baseline of the reference implementation |
 | CPU instruction set | Hardware SHA-256 visible to the host or guest: x86-64 with SHA (SHA-NI), SSSE3, SSE4.1 and SSE4.2, or arm64 with AES, PMULL, SHA1 and SHA2; see [CPU instruction set](#cpu-instruction-set) | Same as testnet; a validator on the portable SHA-256 backend is not allowed |
 | Memory | 4 GB RAM | 128 GB RAM |
-| Storage | 100 GB SSD | 2 × 1.92 TB enterprise NVMe SSD; target at least 250k read IOPS and 83k write IOPS per device |
+| Storage | 100 GB NVMe SSD; a SATA SSD is not enough, see [Storage](#storage) | 2 × 1.92 TB enterprise NVMe SSD; target at least 250k read IOPS and 83k write IOPS per device |
 | Network | 200 Mbps symmetric bandwidth and about 70 TB of monthly transfer in and out combined, unmetered preferred; a public IPv4 address is strongly preferred. See [Bandwidth](#bandwidth) | 1 Gbps symmetric bandwidth, unmetered, with at least 200 Mbps of sustained upload, and a fixed public IPv4 address on the host's own interface (no NAT or port forwarding) |
 | Hosting and path | Any host whose ADNL and QUIC UDP ports are reachable from the other validators | Dedicated bare metal in a data center; no shared VPS or residential connection. UDP for ADNL and QUIC must not be filtered, shaped or rate-limited on the path, and the round-trip time to most other validators should be at most about 50-80 ms. See [Hosting and network path](#hosting-and-network-path) |
 | Operating system | Ubuntu 24.04, 64-bit, or macOS on Apple silicon; see [macOS validators](#macos-validators) | Ubuntu 24.04, 64-bit, or macOS on Apple silicon, on a dedicated host |
@@ -85,7 +85,22 @@ the campaign's own requirements take precedence over it: 8 vCPUs, 12 GB RAM
 NVMe disk, a public IPv4 address, and Ubuntu 24.04 or 26.04 LTS, with the
 hardware SHA-256 acceleration described below. They are set in the campaign's
 [invitation](https://github.com/tosnetwork/tos-ops/blob/main/testnet/ANNOUNCEMENT-20261205.md),
-which is authoritative for that campaign.
+which is authoritative for that campaign. It was written before the
+measurement in [Storage](#storage); a host prepared for that campaign from
+2026-12-10 on must use NVMe.
+
+### Storage
+
+The database must be on NVMe, on a testnet as well as in production. A
+masterchain leader creates a new block in a slot only when its previous block
+is final on its own disk; otherwise the slot carries an empty candidate.
+Accepting a block is about eight synchronous writes, one after another, and a
+slot lasts 400 ms. On a public-testnet validator with two SATA SSDs in
+software RAID 1, one synchronous write took 25 to 35 ms and accepting a block
+took 426 ms at the median: the validator created a block in about half of its
+leader slots, while the validators with the highest block counts created one
+in about 95% of theirs. Check the disk with `lsblk -d -o NAME,ROTA,TRAN,MODEL`:
+`TRAN` must read `nvme`.
 
 ### Hosting and network path
 
