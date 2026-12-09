@@ -558,8 +558,8 @@ pub fn bid_body() -> anyhow::Result<Cell> {
 }
 
 /// A renewal: an empty body sent to the DOMAIN ITEM by its owner once the
-/// auction is closed. It is the only message that refreshes
-/// `last_fill_up_time`; the Item rejects `op::fill_up`.
+/// auction is closed. It restarts the lease clock (`last_fill_up_time`) and
+/// changes nothing else. `op::fill_up` is not a renewal: the Item rejects it.
 pub fn renew_body() -> anyhow::Result<Cell> {
     Ok(BuilderData::new().into_cell()?)
 }
