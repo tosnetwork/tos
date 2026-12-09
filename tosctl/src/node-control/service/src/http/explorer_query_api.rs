@@ -297,8 +297,8 @@ pub struct ExplorerStatusDto {
     pub masterchain_indexed: Option<u32>,
     pub masterchain_lag: Option<u32>,
     pub checkpoints: Vec<ExplorerCheckpointDto>,
-    /// Where `.tos` is anchored on this network, as last evaluated by the
-    /// indexer. `None` until the first evaluation.
+    /// Where `.tos` is anchored on this network at the published checkpoint,
+    /// as last evaluated by the indexer. `None` until the first evaluation.
     pub dns_zone: Option<ExplorerDnsZoneDto>,
 }
 
