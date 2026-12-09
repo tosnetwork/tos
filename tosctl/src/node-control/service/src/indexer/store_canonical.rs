@@ -930,35 +930,129 @@ impl IndexerStore {
         Ok(Some(addresses.into_iter().map(|(address, _)| address).collect()))
     }
 
-    /// Queues one address to be observed again at `checkpoint`, the published
-    /// masterchain block, unless that height is already queued for it.
-    /// `false` when the checkpoint's block is not stored.
-    pub fn requeue_address(
+    /// Consumes `refresh` on a verdict that its Domain Item is not in the
+    /// zone, in one transaction with what makes the Item findable again: it
+    /// is kept as unclassified when it has no kind, and the verdict is
+    /// recorded with the Collection that judged it (`None`: no zone). One
+    /// verdict per address is kept, the latest.
+    pub fn consume_not_in_zone(
         &self,
-        checkpoint: &MasterchainCheckpoint,
-        address: &str,
-        last_block_seqno: u32,
-    ) -> anyhow::Result<bool> {
-        let conn = self.lock()?;
-        let Some(gen_utime) = published_gen_utime(&conn, checkpoint)? else {
-            return Ok(false);
-        };
-        conn.execute(
-            "INSERT INTO indexer_address_refresh
-                (address, touch_count, last_block_seqno, last_gen_utime,
-                 mc_seqno, mc_root_hash, mc_file_hash, attempts)
-             VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, 0)
-             ON CONFLICT(address, mc_seqno) DO NOTHING",
+        refresh: &AddressRefresh,
+        judged_collection: Option<&str>,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.savepoint()?;
+        tx.execute(
+            "DELETE FROM indexer_address_refresh WHERE address = ?1 AND mc_seqno = ?2",
+            params![refresh.address, refresh.checkpoint.seqno],
+        )?;
+        tx.execute(
+            "INSERT INTO indexed_contracts
+                (address, kind, creator, counterparty, status, deadline, last_seqno, updated_at, dto_json)
+             VALUES (?1, 'unclassified', NULL, NULL, NULL, NULL, ?2, ?3, '{}')
+             ON CONFLICT(address) DO NOTHING",
+            params![refresh.address, refresh.last_block_seqno, now],
+        )?;
+        tx.execute(
+            "INSERT INTO indexer_dns_recheck
+                (address, judged_mc_seqno, judged_collection, last_block_seqno)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(address) DO UPDATE SET
+                judged_mc_seqno = excluded.judged_mc_seqno,
+                judged_collection = excluded.judged_collection,
+                last_block_seqno = excluded.last_block_seqno
+             WHERE excluded.judged_mc_seqno >= indexer_dns_recheck.judged_mc_seqno",
             params![
-                address,
-                last_block_seqno,
-                gen_utime,
-                checkpoint.seqno,
-                checkpoint.root_hash,
-                checkpoint.file_hash
+                refresh.address,
+                refresh.checkpoint.seqno,
+                judged_collection,
+                refresh.last_block_seqno
             ],
         )?;
-        Ok(true)
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Settles up to `limit` recorded verdicts against the zone resolved to
+    /// `collection` at `checkpoint`, the published masterchain block: one by
+    /// `collection` is final and dropped; any other is queued at
+    /// `checkpoint` and dropped, in the same transaction. Returns
+    /// `(queued, final)`, or `None` when the checkpoint's block is not stored
+    /// and nothing changed.
+    pub fn recheck_rejected(
+        &self,
+        checkpoint: &MasterchainCheckpoint,
+        collection: &str,
+        limit: usize,
+    ) -> anyhow::Result<Option<(usize, usize)>> {
+        let mut conn = self.lock()?;
+        let tx = conn.savepoint()?;
+        let Some(gen_utime) = published_gen_utime(&tx, checkpoint)? else {
+            return Ok(None);
+        };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let verdicts = {
+            let mut statement = tx.prepare(
+                "SELECT address, judged_collection, last_block_seqno FROM indexer_dns_recheck
+                 ORDER BY address LIMIT ?1",
+            )?;
+            let rows = statement.query_map(params![limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, u32>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let (mut queued, mut settled) = (0usize, 0usize);
+        for (address, judged, last_block_seqno) in &verdicts {
+            if judged.as_deref() == Some(collection) {
+                settled = settled.saturating_add(1);
+            } else {
+                tx.execute(
+                    "INSERT INTO indexer_address_refresh
+                        (address, touch_count, last_block_seqno, last_gen_utime,
+                         mc_seqno, mc_root_hash, mc_file_hash, attempts)
+                     VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, 0)
+                     ON CONFLICT(address, mc_seqno) DO NOTHING",
+                    params![
+                        address,
+                        last_block_seqno,
+                        gen_utime,
+                        checkpoint.seqno,
+                        checkpoint.root_hash,
+                        checkpoint.file_hash
+                    ],
+                )?;
+                queued = queued.saturating_add(1);
+            }
+            tx.execute("DELETE FROM indexer_dns_recheck WHERE address = ?1", params![address])?;
+        }
+        tx.commit()?;
+        Ok(Some((queued, settled)))
+    }
+
+    /// Recorded verdicts as `(address, judged_mc_seqno, judged_collection)`,
+    /// for tests.
+    #[cfg(test)]
+    pub(crate) fn dns_rechecks_for_test(
+        &self,
+    ) -> anyhow::Result<Vec<(String, u32, Option<String>)>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT address, judged_mc_seqno, judged_collection FROM indexer_dns_recheck ORDER BY address",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Runs raw SQL against the store, for tests that inject a failure.
+    #[cfg(test)]
+    pub(crate) fn execute_batch_for_test(&self, sql: &str) -> anyhow::Result<()> {
+        self.lock()?.execute_batch(sql)?;
+        Ok(())
     }
 
     /// How SQLite runs one catch-up batch, for the test that it stays an

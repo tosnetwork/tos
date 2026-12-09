@@ -751,6 +751,12 @@ impl IndexerStore {
                 ON indexed_contracts(kind);
             CREATE INDEX IF NOT EXISTS idx_indexed_contracts_kind_address
                 ON indexed_contracts(kind, address);
+            CREATE TABLE IF NOT EXISTS indexer_dns_recheck (
+                address TEXT PRIMARY KEY,
+                judged_mc_seqno INTEGER NOT NULL,
+                judged_collection TEXT,
+                last_block_seqno INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS service_request_lifecycle (
                 service_address TEXT NOT NULL,
                 request_id TEXT NOT NULL,

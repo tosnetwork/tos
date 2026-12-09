@@ -263,11 +263,17 @@ impl std::error::Error for ZoneReadFailed {}
 /// its checkpoint: there is no zone there, or the Item belongs to another
 /// Collection. A fact about that observation, which no retry changes.
 #[derive(Debug)]
-pub struct NotInZone(pub String);
+pub struct NotInZone {
+    pub reason: String,
+    /// The Collection the zone resolved to when the Item was judged; `None`
+    /// when there was no zone. A later zone that resolves to another
+    /// Collection judges the Item again.
+    pub judged_collection: Option<String>,
+}
 
 impl std::fmt::Display for NotInZone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.reason)
     }
 }
 
@@ -374,12 +380,15 @@ impl DnsZoneStatus {
     pub fn canonical_collection(&self) -> Result<&str, NotInZone> {
         match (self.state.as_str(), self.collection.as_deref()) {
             (STATE_RESOLVED, Some(collection)) => Ok(collection),
-            _ => Err(NotInZone(format!(
-                "the `.tos` zone is unavailable at masterchain seqno {} ({}): {}",
-                self.mc_seqno,
-                self.code.as_deref().unwrap_or("unknown"),
-                self.reason.as_deref().unwrap_or("no reason recorded"),
-            ))),
+            _ => Err(NotInZone {
+                reason: format!(
+                    "the `.tos` zone is unavailable at masterchain seqno {} ({}): {}",
+                    self.mc_seqno,
+                    self.code.as_deref().unwrap_or("unknown"),
+                    self.reason.as_deref().unwrap_or("no reason recorded"),
+                ),
+                judged_collection: None,
+            }),
         }
     }
 }
@@ -548,32 +557,43 @@ pub(super) fn catch_up_with_zone(store: &IndexerStore, limit: usize) -> anyhow::
     store.set_dns_zone_catch_up_json(&serde_json::to_string(&progress)?)
 }
 
-/// After `address` was judged not in the zone at `judged`, queues it at the
-/// published checkpoint when the zone there is a resolved fact about a later
-/// checkpoint. The catch-up covers the addresses that were unclassified when
-/// it scanned; an Item whose old heights are visited after that, or behind its
-/// cursor, is covered here instead. A verdict at the published checkpoint is
-/// final, so each such Item is visited there at most once more.
-pub(super) fn requeue_if_resolved_since(
-    store: &IndexerStore,
-    address: &str,
-    last_block_seqno: u32,
-    judged: &MasterchainCheckpoint,
-) -> anyhow::Result<bool> {
+/// Recorded verdicts judged again per indexer pass. Each is one queued row.
+pub(super) const RECHECK_BATCH: usize = 256;
+
+/// Settles, a bounded batch per call, the verdicts recorded when a Domain
+/// Item was judged not in the zone, once the published zone is a resolved
+/// fact. A verdict by the Collection the zone now resolves to is final and is
+/// dropped. Any other (no zone then, or another Collection) is queued again
+/// at the published checkpoint, in the same transaction that drops it.
+///
+/// Runs after the published status is refreshed, so a verdict recorded while
+/// the drain ran ahead of that refresh is settled against the new status.
+pub(super) fn recheck_rejected_items(store: &IndexerStore, limit: usize) -> anyhow::Result<()> {
     let Some(status) = stored_status(store)? else {
-        return Ok(false);
+        return Ok(());
     };
     let Some(checkpoint) = store.canonical_state()? else {
-        return Ok(false);
+        return Ok(());
     };
-    if status.state != STATE_RESOLVED
-        || !status.is_definitive()
-        || !status.is_at(&checkpoint)
-        || checkpoint.seqno <= judged.seqno
-    {
-        return Ok(false);
+    if !status.is_at(&checkpoint) || !status.is_definitive() {
+        return Ok(());
     }
-    store.requeue_address(&checkpoint, address, last_block_seqno)
+    let Some(collection) = status.collection.filter(|_| status.state == STATE_RESOLVED) else {
+        return Ok(());
+    };
+    if let Some((queued, settled)) = store.recheck_rejected(&checkpoint, &collection, limit)?
+        && queued.saturating_add(settled) > 0
+    {
+        tracing::info!(
+            target: "indexer",
+            collection = %collection,
+            mc_seqno = checkpoint.seqno,
+            queued,
+            settled,
+            "settled recorded .tos zone verdicts",
+        );
+    }
+    Ok(())
 }
 
 /// The failed read that currently keeps an Item observed at `checkpoint` from
