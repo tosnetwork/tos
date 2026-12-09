@@ -548,6 +548,34 @@ pub(super) fn catch_up_with_zone(store: &IndexerStore, limit: usize) -> anyhow::
     store.set_dns_zone_catch_up_json(&serde_json::to_string(&progress)?)
 }
 
+/// After `address` was judged not in the zone at `judged`, queues it at the
+/// published checkpoint when the zone there is a resolved fact about a later
+/// checkpoint. The catch-up covers the addresses that were unclassified when
+/// it scanned; an Item whose old heights are visited after that, or behind its
+/// cursor, is covered here instead. A verdict at the published checkpoint is
+/// final, so each such Item is visited there at most once more.
+pub(super) fn requeue_if_resolved_since(
+    store: &IndexerStore,
+    address: &str,
+    last_block_seqno: u32,
+    judged: &MasterchainCheckpoint,
+) -> anyhow::Result<bool> {
+    let Some(status) = stored_status(store)? else {
+        return Ok(false);
+    };
+    let Some(checkpoint) = store.canonical_state()? else {
+        return Ok(false);
+    };
+    if status.state != STATE_RESOLVED
+        || !status.is_definitive()
+        || !status.is_at(&checkpoint)
+        || checkpoint.seqno <= judged.seqno
+    {
+        return Ok(false);
+    }
+    store.requeue_address(&checkpoint, address, last_block_seqno)
+}
+
 /// The failed read that currently keeps an Item observed at `checkpoint` from
 /// the zone read it needs, if there is one. Lets an observation skip its own
 /// reads when the zone would not be read for it anyway. An Item whose zone is
@@ -1148,6 +1176,25 @@ mod tests {
         unclassified(&store, &later);
         catch_up_with_zone(&store, 2).unwrap();
         assert_eq!(queued_at(&store, &waiting, 9) + queued_at(&store, &later, 9), 0);
+    }
+
+    #[test]
+    fn a_catch_up_batch_is_an_index_range_scan_however_far_the_cursor_is() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let many: Vec<String> = (0..4_000u32).map(|n| format!("0:{n:064x}")).collect();
+        unclassified(&store, &many);
+        for (n, address) in many.iter().enumerate().take(500) {
+            record_kind(&store, &format!("{address}{n}"), "task_escrow");
+        }
+        for after in ["", many[3_900].as_str()] {
+            let plan = store.unclassified_batch_plan_for_test(after).unwrap();
+            assert!(
+                plan.iter().any(|step| step.contains("idx_indexed_contracts_kind_address")
+                    && step.contains("address>?")),
+                "{plan:?}"
+            );
+            assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
+        }
     }
 
     #[tokio::test]

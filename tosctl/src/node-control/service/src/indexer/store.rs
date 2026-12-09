@@ -749,6 +749,8 @@ impl IndexerStore {
             );
             CREATE INDEX IF NOT EXISTS idx_indexed_contracts_kind
                 ON indexed_contracts(kind);
+            CREATE INDEX IF NOT EXISTS idx_indexed_contracts_kind_address
+                ON indexed_contracts(kind, address);
             CREATE TABLE IF NOT EXISTS service_request_lifecycle (
                 service_address TEXT NOT NULL,
                 request_id TEXT NOT NULL,

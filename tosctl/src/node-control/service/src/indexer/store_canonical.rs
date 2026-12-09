@@ -845,6 +845,28 @@ fn read_address_refresh_heads_after(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// One catch-up batch: unclassified addresses after a cursor, in address
+/// order. Served by `idx_indexed_contracts_kind_address` as a range scan, so a
+/// batch reads about `limit` rows however many addresses are unclassified.
+const UNCLASSIFIED_BATCH_SQL: &str = "SELECT address, last_seqno FROM indexed_contracts
+     WHERE kind = 'unclassified' AND address > ?1
+     ORDER BY address LIMIT ?2";
+
+/// `gen_utime` of the stored masterchain block of `checkpoint`, matched by
+/// height and both hashes; `None` when that block is not stored.
+fn published_gen_utime(
+    conn: &Connection,
+    checkpoint: &MasterchainCheckpoint,
+) -> rusqlite::Result<Option<u32>> {
+    conn.query_row(
+        "SELECT gen_utime FROM explorer_blocks
+         WHERE workchain = -1 AND seqno = ?1 AND root_hash = ?2 AND file_hash = ?3",
+        params![checkpoint.seqno, checkpoint.root_hash, checkpoint.file_hash],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 fn address_refresh_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AddressRefresh> {
     Ok(AddressRefresh {
         address: row.get(0)?,
@@ -876,24 +898,12 @@ impl IndexerStore {
     ) -> anyhow::Result<Option<Vec<String>>> {
         let mut conn = self.lock()?;
         let tx = conn.savepoint()?;
-        let gen_utime: Option<u32> = tx
-            .query_row(
-                "SELECT gen_utime FROM explorer_blocks
-                 WHERE workchain = -1 AND seqno = ?1 AND root_hash = ?2 AND file_hash = ?3",
-                params![checkpoint.seqno, checkpoint.root_hash, checkpoint.file_hash],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(gen_utime) = gen_utime else {
+        let Some(gen_utime) = published_gen_utime(&tx, checkpoint)? else {
             return Ok(None);
         };
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let addresses = {
-            let mut statement = tx.prepare(
-                "SELECT address, last_seqno FROM indexed_contracts
-                 WHERE kind = 'unclassified' AND address > ?1
-                 ORDER BY address LIMIT ?2",
-            )?;
+            let mut statement = tx.prepare(UNCLASSIFIED_BATCH_SQL)?;
             let rows = statement.query_map(params![after.unwrap_or(""), limit], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
             })?;
@@ -918,6 +928,52 @@ impl IndexerStore {
         }
         tx.commit()?;
         Ok(Some(addresses.into_iter().map(|(address, _)| address).collect()))
+    }
+
+    /// Queues one address to be observed again at `checkpoint`, the published
+    /// masterchain block, unless that height is already queued for it.
+    /// `false` when the checkpoint's block is not stored.
+    pub fn requeue_address(
+        &self,
+        checkpoint: &MasterchainCheckpoint,
+        address: &str,
+        last_block_seqno: u32,
+    ) -> anyhow::Result<bool> {
+        let conn = self.lock()?;
+        let Some(gen_utime) = published_gen_utime(&conn, checkpoint)? else {
+            return Ok(false);
+        };
+        conn.execute(
+            "INSERT INTO indexer_address_refresh
+                (address, touch_count, last_block_seqno, last_gen_utime,
+                 mc_seqno, mc_root_hash, mc_file_hash, attempts)
+             VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, 0)
+             ON CONFLICT(address, mc_seqno) DO NOTHING",
+            params![
+                address,
+                last_block_seqno,
+                gen_utime,
+                checkpoint.seqno,
+                checkpoint.root_hash,
+                checkpoint.file_hash
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// How SQLite runs one catch-up batch, for the test that it stays an
+    /// index range scan.
+    #[cfg(test)]
+    pub(crate) fn unclassified_batch_plan_for_test(
+        &self,
+        after: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock()?;
+        conn.execute_batch("ANALYZE")?;
+        let mut statement =
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {UNCLASSIFIED_BATCH_SQL}"))?;
+        let rows = statement.query_map(params![after, 256], |row| row.get::<_, String>(3))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Queues one refresh row directly, for tests of the queue and its drain.

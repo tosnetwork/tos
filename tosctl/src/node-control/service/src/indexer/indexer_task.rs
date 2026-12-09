@@ -1200,6 +1200,14 @@ fn settle_failed_domain_observation(
     }
     if !keep {
         store.complete_address_refresh(visited)?;
+        if not_in_zone {
+            super::dns_zone::requeue_if_resolved_since(
+                store,
+                &visited.address,
+                visited.last_block_seqno,
+                &visited.checkpoint,
+            )?;
+        }
         return Ok(if each_height { HeightOutcome::Observed } else { HeightOutcome::Stop });
     }
     store.defer_address_refresh(visited)?;
@@ -5310,6 +5318,80 @@ mod dns_item_tests {
             let history = store.dns_domain_history(0, "", 10).unwrap();
             assert_eq!(history.iter().map(|row| row.observed_mc_seqno).collect::<Vec<_>>(), [30]);
             assert!(store.queued_heights_for_test(&item).unwrap().is_empty(), "{unknown:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_item_refused_after_the_catch_up_passed_it_is_still_indexed() {
+        // The catch-up has finished, or its cursor is already past the Item.
+        let past = format!("0:{}", "f".repeat(64));
+        let states = [
+            serde_json::json!({ "collection": "", "after": null, "done": true }),
+            serde_json::json!({ "collection": "", "after": past, "done": false }),
+        ];
+        for state in states {
+            for unknown in UNKNOWN {
+                let (root, collection) = (address(-1, 0x11), address(0, 0x5a));
+                let chain = Arc::new(ZoneChain::delegating(&root, &collection));
+                let store = IndexerStore::open_in_memory().unwrap();
+                let item = queue_unknown_item(&chain, &store, &collection, unknown, 7..=20);
+                store.publish_through_for_tests(30).unwrap();
+                store.record_published_block_for_tests(30, 1_800_000_000).unwrap();
+                let provider: Arc<dyn ChainProvider> = chain.clone();
+                dns_zone::refresh_published(&provider, &store, &dns_zone::RootSource::ConfigParam)
+                    .await
+                    .unwrap();
+                let mut state = state.clone();
+                state["collection"] = serde_json::json!(collection.to_string());
+                store.set_dns_zone_catch_up_json(&state.to_string()).unwrap();
+                dns_zone::catch_up_with_zone(&store, dns_zone::CATCH_UP_BATCH).unwrap();
+
+                // Its old heights are visited only now, where the root was absent.
+                *chain.param.lock().unwrap() = RootParam::Absent;
+                drain(&chain, &store).await;
+                drain(&chain, &store).await;
+                drain(&chain, &store).await;
+                assert_eq!(
+                    store.kind_of(&item).unwrap().as_deref(),
+                    Some("dns_domain"),
+                    "{unknown:?} {state}"
+                );
+                let history = store.dns_domain_history(0, "", 10).unwrap();
+                assert_eq!(
+                    history.iter().map(|row| row.observed_mc_seqno).collect::<Vec<_>>(),
+                    [30]
+                );
+                assert!(store.queued_heights_for_test(&item).unwrap().is_empty(), "{unknown:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_verdict_at_the_published_checkpoint_is_not_queued_again() {
+        for unknown in UNKNOWN {
+            let (canonical, other) = (address(0, 0x5a), address(0, 0x6b));
+            let chain = Arc::new(ZoneChain::delegating(&address(-1, 0x11), &canonical));
+            let store = IndexerStore::open_in_memory().unwrap();
+            // Another Collection's Item, touched at old heights.
+            let item = queue_unknown_item(&chain, &store, &other, unknown, 7..=9);
+            store.publish_through_for_tests(30).unwrap();
+            store.record_published_block_for_tests(30, 1).unwrap();
+            let provider: Arc<dyn ChainProvider> = chain.clone();
+            dns_zone::refresh_published(&provider, &store, &dns_zone::RootSource::ConfigParam)
+                .await
+                .unwrap();
+            // Judged at its old heights, it is queued once at the published
+            // checkpoint; judged there, the verdict is final.
+            let mut seen = Vec::new();
+            for _ in 0..6 {
+                drain(&chain, &store).await;
+                seen.push(store.queued_heights_for_test(&item).unwrap());
+            }
+            assert!(seen.contains(&vec![(30, 0)]), "{unknown:?} {seen:?}");
+            let settled = seen.iter().position(Vec::is_empty).expect("the queue empties");
+            assert!(seen[settled..].iter().all(Vec::is_empty), "{unknown:?} {seen:?}");
+            assert_eq!(store.kind_of(&item).unwrap().as_deref(), Some("unclassified"));
+            assert!(store.dns_domain_history(0, "", 10).unwrap().is_empty());
         }
     }
 
