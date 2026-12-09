@@ -142,6 +142,31 @@ struct CellDbActorTestAccess {
     });
   }
 
+  static void pin_count(td::actor::ActorId<CellDb> db, td::Promise<td::uint64> promise) {
+    td::actor::send_lambda(db, [db, promise = std::move(promise)]() mutable {
+      auto inner = db.get_actor_unsafe().cell_db_.get();
+      td::actor::send_lambda(inner, [inner, promise = std::move(promise)]() mutable {
+        td::uint64 total = 0;
+        auto result = inner.get_actor_unsafe().cell_db_->for_each_in_range(
+            "tos-celldb-streaming-import-pin-journal/head/", "tos-celldb-streaming-import-pin-journal/head0",
+            [&total](td::Slice, td::Slice value) {
+              td::uint64 pins = 0;
+              if (value.size() != sizeof(pins)) {
+                return td::Status::Error("invalid test pin journal count");
+              }
+              std::memcpy(&pins, value.data(), sizeof(pins));
+              total += pins;
+              return td::Status::OK();
+            });
+        if (result.is_error()) {
+          promise.set_error(std::move(result));
+        } else {
+          promise.set_value(std::move(total));
+        }
+      });
+    });
+  }
+
   static void refcount(td::actor::ActorId<CellDb> db, vm::Cell::Hash hash, td::Promise<td::int32> promise) {
     td::actor::send_lambda(db, [db, hash, promise = std::move(promise)]() mutable {
       auto inner = db.get_actor_unsafe().cell_db_.get();
@@ -385,9 +410,14 @@ class CellDbActorSession {
     auto fd = expect_result_ok(td::FileFd::open(path, td::FileFd::Create | td::FileFd::Write), "open fixture");
     expect_status_ok(fd.write_all(boc.as_slice()), "write fixture");
     fd.close();
+    return import_file(path, boc.size(), expected_root);
+  }
+
+  td::Result<tos::validator::PersistentStateImportResult> import_file(const std::string& path, td::uint64 size,
+                                                                      const vm::Cell::Hash& expected_root) {
     tos::validator::PersistentStateImportRequest request;
     request.tempfile_path = path;
-    request.file_size = boc.size();
+    request.file_size = size;
     request.expected_root_hash = expected_root.bits();
     return ask<tos::validator::PersistentStateImportResult>([&](auto promise) {
       td::actor::send_closure(cell_db_id_, &tos::validator::CellDb::import_persistent_state_streaming,
@@ -467,6 +497,13 @@ class CellDbActorSession {
                                                                                       std::move(promise));
                             }),
                             "read stored CellDb value with the standard merge operator");
+  }
+
+  td::uint64 pin_count() {
+    return expect_result_ok(ask<td::uint64>([&](auto promise) {
+                              tos::validator::CellDbActorTestAccess::pin_count(cell_db_id_, std::move(promise));
+                            }),
+                            "read durable import pin count");
   }
 
   td::int32 refcount(const vm::Cell::Hash& hash) {
@@ -629,6 +666,28 @@ void test_compact_streaming_duplicate_preserves_sparse_merkle_levels() {
                                "compare sparse proof across stored formats"));
 }
 
+void test_compact_decoder_refuses_invalid_input() {
+  auto root = vm::CellBuilder().store_ref(make_test_cell()).finalize();
+  auto valid = expect_result_ok(vm::std_boc_serialize(root, vm::BagOfCells::WithCRC32C), "serialize compact fixture");
+  const auto expect_error = [](td::Slice data, td::uint64 budget, std::string_view expected) {
+    auto result = vm::BagOfCells::deserialize_compact_root(data, budget);
+    EXPECT_TRUE(result.is_error());
+    EXPECT_TRUE(result.error().message().str().find(expected) != std::string::npos);
+  };
+  expect_error(valid.as_slice(), 0, "metadata budget exceeded");
+  expect_error(valid.as_slice().str() + "x", 4096, "trailing bytes");
+  auto corrupted = valid.as_slice().str();
+  corrupted.back() ^= 1;
+  expect_error(corrupted, 4096, "CRC32C mismatch");
+  expect_error(valid.as_slice().substr(0, valid.size() - 1), 4096, "not enough bytes");
+  vm::BagOfCells multiple;
+  multiple.add_root(root);
+  multiple.add_root(make_test_cell());
+  expect_status_ok(multiple.import_cells(), "build compact fixture with two roots");
+  auto encoded = expect_result_ok(multiple.serialize_to_slice(), "serialize compact fixture with two roots");
+  expect_error(encoded, 4096, "more root cells");
+}
+
 void test_import_preserves_shared_cell(bool v2, bool as_boc) {
   std::string db_path, manifest_dir;
   auto dir = unique_tmp_root(as_boc ? "shared-boc" : "shared-raw");
@@ -758,6 +817,7 @@ void test_overlapping_import_pins(bool v2) {
     session.pause_automatic_gc();
     auto first = session.import(tempfile_dir + "/first.boc", root);
     auto second = session.import(tempfile_dir + "/second.boc", root);
+    EXPECT_TRUE(session.pin_count() == 2);
     session.abandon_import(std::move(first));
     auto block = make_test_block_id(1, root->get_hash());
     session.adopt_import(block, std::move(second));
@@ -825,6 +885,10 @@ void test_pin_cleanup_failure_refreshes_reader(bool v2) {
     CellDbActorSession session(db_path, opts);
     session.pause_automatic_gc();
     auto state = session.import(tempfile_dir + "/failed-cleanup.boc", root);
+    // The balanced graph crosses several staging batches. Every prior
+    // frontier pin must have been transferred to a durable parent edge.
+    EXPECT_TRUE(session.pin_count() == 1);
+    EXPECT_TRUE(session.refcount(leaf) == 1);
     session.inject_pin_cleanup_failure();
     session.abandon_import(std::move(state));
     session.wait_for_pin_cleanup_failure();
@@ -1105,6 +1169,61 @@ void test_in_memory_start_logs_in_memory_options() {
   td::rmrf(root).ignore();
 }
 
+void test_large_frontier_uses_durable_fallback() {
+  const auto dir = unique_tmp_root("wide-import-frontier");
+  std::string db_path, tempfile_dir;
+  prepare_temp_roots(dir, db_path, tempfile_dir);
+  constexpr unsigned cell_count = 65538;
+  const std::string payload(48, 'f');
+  const auto make_cell = [&](unsigned i) {
+    return vm::CellBuilder().store_long(i, 32).store_bytes(payload).finalize();
+  };
+  // This valid child-first import has a deliberately broad frontier:
+  // the declared root is the first cell and the others are unreferenced.
+  // They must be released on adoption even when the memory cap is reached.
+  std::string boc;
+  auto store_be = [&](unsigned value, unsigned size) {
+    for (unsigned i = size; i > 0; --i) {
+      boc.push_back(static_cast<char>((value >> (8 * (i - 1))) & 255));
+    }
+  };
+  store_be(0xb5ee9c72, 4);
+  store_be(3, 1);  // cell-index bytes, no index table
+  store_be(3, 1);  // offset bytes
+  store_be(cell_count, 3);
+  store_be(1, 3);  // roots
+  store_be(0, 3);  // absent cells
+  constexpr unsigned cell_bytes = 2 + 4 + 48;
+  store_be(cell_count * cell_bytes, 3);
+  store_be(0, 3);  // root index
+  for (unsigned cell = 0; cell < cell_count; ++cell) {
+    store_be(0, 1);  // no refs
+    store_be(2 * (cell_bytes - 2), 1);
+    store_be(cell, 4);
+    boc += payload;
+  }
+  const auto filename = tempfile_dir + "/wide.boc";
+  auto fd = expect_result_ok(td::FileFd::open(filename, td::FileFd::Create | td::FileFd::Write), "open wide BoC");
+  expect_status_ok(fd.write_all(boc), "write wide BoC");
+  fd.close();
+  const auto root_hash = make_cell(0)->get_hash();
+  {
+    CellDbActorSession session(db_path, make_options(true));
+    session.pause_automatic_gc();
+    auto result = expect_result_ok(session.import_file(filename, boc.size(), root_hash), "stage wide BoC");
+    EXPECT_TRUE(session.pin_count() == cell_count);
+    auto block = make_test_block_id(1, root_hash);
+    auto root = result.hash_only_root;
+    expect_result_ok(root->load_cell(), "materialize the wide BoC root before canonical store");
+    session.adopt_import(block, std::move(result));
+    expect_result_ok(session.store_cell(block, root), "wait for the wide pin journal to be cleaned");
+    EXPECT_TRUE(session.pin_count() == 0);
+    EXPECT_TRUE(session.refcount(root_hash) == 1);
+    EXPECT_TRUE(session.refcount(make_cell(cell_count - 1)->get_hash()) == 0);
+  }
+  td::rmrf(dir).ignore();
+}
+
 const std::pair<std::string_view, void (*)(bool)> matrix_cases[] = {
     {"shared-raw", [](bool v2) { test_import_preserves_shared_cell(v2, false); }},
     {"shared-boc", [](bool v2) { test_import_preserves_shared_cell(v2, true); }},
@@ -1118,10 +1237,16 @@ const std::pair<std::string_view, void (*)(bool)> matrix_cases[] = {
     {"ordinary-store-during-rollback", test_ordinary_store_during_rollback},
 };
 
-void run_compatibility_tests() {
+void run_compact_decoder_tests() {
   test_streaming_cell_content_check();
   test_large_streaming_duplicate_decodes_only_root_payload();
   test_compact_streaming_duplicate_preserves_sparse_merkle_levels();
+  test_compact_decoder_refuses_invalid_input();
+}
+
+void run_compatibility_tests() {
+  run_compact_decoder_tests();
+  test_large_frontier_uses_durable_fallback();
   test_restart_replays_unadopted_manifest(false);
   test_restart_replays_unadopted_manifest(true);
   test_restart_tolerates_trailing_partial_manifest_record();
@@ -1135,6 +1260,10 @@ void run_compatibility_tests() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--compact-decoder") {
+    run_compact_decoder_tests();
+    return 0;
+  }
   if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--compatibility")) {
     run_compatibility_tests();
     if (argc == 1) {
@@ -1156,6 +1285,6 @@ int main(int argc, char** argv) {
       }
     }
   }
-  std::fprintf(stderr, "usage: %s [--compatibility | --<case> [v1|v2]]\n", argv[0]);
+  std::fprintf(stderr, "usage: %s [--compatibility | --compact-decoder | --<case> [v1|v2]]\n", argv[0]);
   return 2;
 }

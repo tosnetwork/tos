@@ -33,6 +33,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 #include "block/block-auto.h"
@@ -1706,6 +1707,14 @@ struct StreamingImportSpool {
   }
 };
 
+// Positions correspond to the dense stack in the durable pin journal.
+struct StreamingImportFrontier {
+  std::vector<vm::Cell::Hash> hashes;
+  std::unordered_map<vm::Cell::Hash, size_t, vm::CellHashF> positions;
+  size_t peak = 0;
+  bool frozen = false;
+};
+
 struct StreamingImportJob {
   // Inputs captured at spawn time (immutable while the worker runs).
   PersistentStateImportRequest request;
@@ -1713,6 +1722,7 @@ struct StreamingImportJob {
   std::shared_ptr<LiveCellDbReaderProvider> provider;
   std::shared_ptr<StreamingImportSpool> spool;
   std::string pin_journal;
+  StreamingImportFrontier frontier;
   std::shared_ptr<std::atomic<bool>> cancel_requested = std::make_shared<std::atomic<bool>>(false);
   std::shared_ptr<std::atomic<bool>> worker_done = std::make_shared<std::atomic<bool>>(false);
   td::actor::ActorOwn<td::actor::Actor> completion_actor;
@@ -1947,6 +1957,91 @@ void set_streaming_pin_head(StreamingCellBatch& batch, td::Slice head, td::uint6
   }
 }
 
+// BoCs are processed child-first, but they need not be in depth-first
+// order. At the memory bound, keep the current frontier and fall back to
+// durable per-cell pins for the rest of that import.
+class StreamingFrontierBatch {
+ public:
+  StreamingFrontierBatch(StreamingImportFrontier& frontier, StreamingCellBatch& batch, td::Slice head,
+                         td::uint64 durable_pins)
+      : frontier_(frontier), batch_(batch), head_(head), pins_(durable_pins) {
+  }
+
+  bool take(const vm::Cell::Hash& hash) {
+    if (frontier_.frozen) {
+      return false;
+    }
+    auto it = frontier_.positions.find(hash);
+    if (it == frontier_.positions.end()) {
+      return false;
+    }
+    const auto position = it->second;
+    const auto last = frontier_.hashes.size() - 1;
+    remember(position);
+    if (position != last) {
+      remember(last);
+      auto moved = frontier_.hashes.back();
+      frontier_.hashes[position] = moved;
+      frontier_.positions.at(moved) = position;
+    }
+    frontier_.hashes.pop_back();
+    frontier_.positions.erase(it);
+    --pins_;
+    return true;
+  }
+
+  void add(const vm::Cell::Hash& hash) {
+    if (!frontier_.frozen && frontier_.hashes.size() < kMaxFrontierCells) {
+      auto position = frontier_.hashes.size();
+      remember(position);
+      frontier_.positions.emplace(hash, position);
+      frontier_.hashes.push_back(hash);
+      frontier_.peak = std::max(frontier_.peak, frontier_.hashes.size());
+      ++pins_;
+      return;
+    }
+    frontier_.frozen = true;
+    batch_.set(streaming_pin_entry_key(head_, ++pins_), hash.as_slice().str());
+  }
+
+  bool contains(const vm::Cell::Hash& hash) const {
+    return frontier_.positions.count(hash) != 0;
+  }
+
+  td::uint64 finish(td::uint64 durable_pins) {
+    // A pin taken by a parent in the same batch need never be written
+    // to RocksDB. Only publish differences from the previous boundary.
+    for (const auto& [position, old] : original_) {
+      if (position >= frontier_.hashes.size()) {
+        if (old && position >= pins_) {
+          batch_.erase(streaming_pin_entry_key(head_, position + 1));
+        }
+      } else if (!old || *old != frontier_.hashes[position]) {
+        batch_.set(streaming_pin_entry_key(head_, position + 1), frontier_.hashes[position].as_slice().str());
+      }
+    }
+    if (pins_ != durable_pins) {
+      set_streaming_pin_head(batch_, head_, pins_);
+    }
+    return pins_;
+  }
+
+ private:
+  void remember(size_t position) {
+    if (original_.count(position) == 0) {
+      original_.emplace(position,
+                        position < frontier_.hashes.size() ? std::optional{frontier_.hashes[position]} : std::nullopt);
+    }
+  }
+
+  static constexpr size_t kMaxFrontierCells = 65536;
+  StreamingImportFrontier& frontier_;
+  StreamingCellBatch& batch_;
+  td::Slice head_;
+  td::uint64 pins_;
+  std::unordered_map<size_t, std::optional<vm::Cell::Hash>> original_;
+};
+
 td::Result<td::int32> streaming_cell_refcnt(td::Slice value) {
   td::int32 refcnt = 0;
   if (value.size() > sizeof(refcnt)) {
@@ -1970,12 +2065,17 @@ td::Status increment_streaming_cell(StreamingCellBatch& batch, td::Slice hash, t
   return td::Status::OK();
 }
 
-td::Status add_streaming_cell_edges(StreamingCellBatch& batch, td::Slice hash, td::Slice value,
-                                    td::uint64& batch_bytes) {
+td::Status add_streaming_cell_edges(StreamingCellBatch& batch, StreamingFrontierBatch& frontier, td::Slice hash,
+                                    td::Slice value, td::uint64& batch_bytes) {
   StreamingCellRefCreator creator;
   TRY_RESULT(parent, vm::CellLoader::load(hash, value, true, creator));
   for (unsigned i = 0; i < parent.cell()->size_refs(); ++i) {
     const auto child_hash = parent.cell()->get_ref(i)->get_hash();
+    // The first parent takes the pin as its edge. Later parents and a
+    // repeated reference slot still contribute an additional count.
+    if (frontier.take(child_hash)) {
+      continue;
+    }
     const auto key = child_hash.as_slice();
     std::string child;
     TRY_RESULT(found, batch.get(key, child));
@@ -3155,7 +3255,7 @@ void CellDbIn::commit_streaming_import_spool_batch() {
     td::uint32 batch_cells = 0;
     td::uint64 batch_bytes = 0;
     StreamingCellBatch batch(*cell_db_);
-    auto pins = job->rollback_cells_recorded;
+    StreamingFrontierBatch frontier(job->frontier, batch, job->pin_journal, job->rollback_cells_recorded);
     while (job->spool_cells_committed < job->spool->cells &&
            batch_cells < kMaxImportActorBatchCells &&
            batch_bytes < kMaxImportActorBatchBytes) {
@@ -3182,17 +3282,17 @@ void CellDbIn::commit_streaming_import_spool_batch() {
                                             << " already stored with different bytes (existing="
                                             << existing.size() << "B, new=" << value.size() << "B)");
         }
-        if (hash_slice == job->parsed_hash.as_slice()) {
+        if (hash_slice == job->parsed_hash.as_slice() && !frontier.contains(job->parsed_hash)) {
           // Another outstanding import may own this root only temporarily.
           TRY_STATUS(increment_streaming_cell(batch, hash_slice, existing));
-          batch.set(streaming_pin_entry_key(job->pin_journal, ++pins), hash_slice.str());
+          frontier.add(job->parsed_hash);
         }
       } else {
         // Account for each outgoing edge once, at the same time as the
         // new parent and its temporary pin become visible.
-        TRY_STATUS(add_streaming_cell_edges(batch, hash_slice, value_slice, batch_bytes));
+        TRY_STATUS(add_streaming_cell_edges(batch, frontier, hash_slice, value_slice, batch_bytes));
         batch.set(hash_slice, value);
-        batch.set(streaming_pin_entry_key(job->pin_journal, ++pins), hash_slice.str());
+        frontier.add(vm::Cell::Hash::from_slice(hash_slice));
       }
       ++job->spool_cells_committed;
       ++batch_cells;
@@ -3200,9 +3300,7 @@ void CellDbIn::commit_streaming_import_spool_batch() {
       job->spool_bytes_committed += kStreamingImportSpoolRecordHeaderBytes + value.size();
     }
 
-    if (pins != job->rollback_cells_recorded) {
-      set_streaming_pin_head(batch, job->pin_journal, pins);
-    }
+    auto pins = frontier.finish(job->rollback_cells_recorded);
     TRY_STATUS(batch.flush());
 
     auto commit_status = cell_db_->commit_write_batch();
@@ -3269,7 +3367,8 @@ void CellDbIn::finish_streaming_import_after_actor_commit() {
   LOG(INFO) << "CellDbIn::import_persistent_state_streaming: committed " << result.cells_persisted
             << " cell(s); root=" << job->request.expected_root_hash.to_hex()
             << " (lazy ExtCell-backed; child DAG durable in CellDb"
-            << "; actor_batches=" << job->actor_write_batches
+            << "; actor_batches=" << job->actor_write_batches << "; peak_frontier=" << job->frontier.peak
+            << "; remaining_pins=" << job->rollback_cells_recorded << "; frontier_fallback=" << job->frontier.frozen
             << "; slowest_slice=" << job->slowest_slice_wall_ms << "ms"
             << " at cell #" << job->slowest_slice_cell_index << ")";
 
@@ -3437,14 +3536,7 @@ void CellDbIn::fail_streaming_import_rollback(td::Status error) {
     // Completed batches remain durable if a later batch failed. Publish
     // their effects before allowing the next writer or GC to read CellDb.
     auto refresh = refresh_loader_after_celldb_mutation("fail_streaming_import_rollback");
-    if (refresh.is_error()) {
-      LOG(ERROR) << refresh << "; stopping CellDb before using a stale reader";
-      if (finished->resolve_import_promise) {
-        finished->promise.set_error(std::move(refresh));
-      }
-      stop();
-      return;
-    }
+    LOG_IF(FATAL, refresh.is_error()) << refresh << "; CellDb cannot safely resume after failed pin cleanup";
   }
   if (finished->resume_gc_after) {
     resume_gc_for_import();
@@ -3617,21 +3709,7 @@ void CellDbIn::drain_streaming_import_rollback_batch() {
             << " batches=" << finished->batches << " bytes=" << finished->bytes_processed;
   if (!opts_->get_celldb_in_memory()) {
     auto refresh_status = refresh_loader_after_celldb_mutation("drain_streaming_import_rollback_batch");
-    if (refresh_status.is_error()) {
-      auto refresh_error = refresh_status.move_as_error().to_string();
-      LOG(ERROR) << "CellDbIn::drain_streaming_import_rollback_batch: " << refresh_error;
-      if (finished->resolve_import_promise) {
-        finished->promise_error = td::Status::Error(PSTRING()
-                                                    << finished->promise_error
-                                                    << "; rollback completed but CellDb loader refresh failed: "
-                                                    << refresh_error);
-      }
-      if (finished->resolve_import_promise) {
-        finished->promise.set_error(std::move(finished->promise_error));
-      }
-      stop();
-      return;
-    }
+    LOG_IF(FATAL, refresh_status.is_error()) << refresh_status << "; CellDb cannot safely resume after pin cleanup";
   }
   if (finished->resume_gc_after) {
     resume_gc_for_import();

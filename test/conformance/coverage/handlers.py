@@ -3,7 +3,7 @@
 """How much of the C++ reference the conformance vectors execute, as a gate that may only go up.
 
 handlers.py measure --build-dir B --source-dir S --out report.json
-    Run every fixture and the REL-02 chain replay through the instrumented reference of build directory B
+    Run the fixtures, REL-02 replay and BoC decoder checks in instrumented build directory B
     (configured with -fprofile-instr-generate -fcoverage-mapping), merge the profiles and write, per VM
     instruction handler (crypto/vm/*ops.cpp exec_* functions), whether it executed, and the line coverage
     of every source file under the prefixes listed in COMPONENTS (with per-prefix totals for information).
@@ -78,7 +78,8 @@ def measure(build: Path, source: Path, out: Path) -> None:
     ref = build / "test/conformance/conformance-ref-cli"
     replay = build / "emulator/test-epoch-replay"
     lib = build / "test/conformance/libconformance-ref.so"
-    for p in (ref, replay, lib):
+    celldb = build / "test-celldb-actor-restart"
+    for p in (ref, replay, lib, celldb):
         if not p.exists():
             raise SystemExit(f"{p} not built")
     profdata_tool, cov_tool = (
@@ -95,6 +96,7 @@ def measure(build: Path, source: Path, out: Path) -> None:
         chain = run(
             [sys.executable, "-B", str(conformance / "migrate/rel02.py"), "chain", str(replay), str(ref),
              str(source / "test/rel02/corpus")], env=env)  # fmt: skip
+        run([str(celldb), "--compact-decoder"], env=env)
         profiles = sorted(str(p) for p in (work / "prof").glob("*.profraw"))
         if not profiles:
             raise SystemExit("no profile was written: is the build instrumented?")
