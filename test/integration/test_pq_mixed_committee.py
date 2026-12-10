@@ -66,10 +66,12 @@ def test_complaint_ballot_uses_native_console(tmp_path, result):
         f"print('success: validator={reported_validator.hex().upper()}')\n"
         + (f"Path(output).write_bytes({bytes(boc)!r})\n" if result != "missing-ballot" else "")
     )
-    node = SimpleNamespace(engine_console_cmd=shlex.join([sys.executable, str(console)]))
+    console_command = shlex.join([sys.executable, str(console)])
 
     async def create():
-        return await rehearsal.create_complaint_ballot(node, tmp_path, 17, complaint, validator)
+        return await rehearsal.create_complaint_ballot(
+            console_command, tmp_path, 17, complaint, validator
+        )
 
     if result == "valid":
         assert asyncio.run(create()) == boc

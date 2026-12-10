@@ -249,7 +249,7 @@ def committee_members(committee):
 
 
 async def create_complaint_ballot(
-    node: FullNode, out: Path, election: int, complaint_hash: bytes, validator_id: bytes
+    console_command: str, out: Path, election: int, complaint_hash: bytes, validator_id: bytes
 ) -> bytes:
     # The Python console client does not admit createComplaintVote.
     with tempfile.TemporaryDirectory(prefix="complaint-vote-", dir=out) as directory:
@@ -257,7 +257,7 @@ async def create_complaint_ballot(
         command = f"create-complaint-vote {election} 0x{complaint_hash.hex()} {filename}"
         result = await asyncio.to_thread(
             subprocess.run,
-            [*shlex.split(node.engine_console_cmd), "-c", command, "-t", "20"],
+            [*shlex.split(console_command), "-c", command, "-t", "20"],
             cwd=directory,
             capture_output=True,
             text=True,
@@ -1405,7 +1405,7 @@ class Rehearsal:
         complaint_hash = complaint_id.to_bytes(32, "big")
 
         signed_ballot = await create_complaint_ballot(
-            node, self.out, election, complaint_hash, wallet.address.hash_part
+            node.engine_console_cmd, self.out, election, complaint_hash, wallet.address.hash_part
         )
         body = Cell.one_from_boc(signed_ballot)
         ballot = body.begin_parse()
