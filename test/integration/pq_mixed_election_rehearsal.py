@@ -1474,8 +1474,8 @@ class Rehearsal:
         await self.vote(faucet, "retire-65", 49, admission(admitted), admitted)
         await self.vote(faucet, "clear-65-freeze", 50, retirement(2, 0), (2, 0, 0))
 
-        # Reopen a former 65 validator's database after 65 has been retired.
-        seat, _ = rotations[0]
+        # Reopen a former 65 validator while keeping the seat-zero reference online.
+        seat = next(index for index, _ in rotations if index != 0)
         restarted = self.nodes[seat]
         await restarted.stop()
         before = await current_head(self.client)
