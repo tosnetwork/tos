@@ -1,10 +1,10 @@
 {
-  "base_manifest_sha256": "cf089b6e52acaefe299fa40d3aebdf4d5b410ce6e6496850be82fac5daaa99c3",
-  "c04_manifest_sha256": "7b07bc5ccd1832d7f3056a95e117185249bd6871c4613541ff4029917d847924",
-  "base_series": 171,
+  "base_manifest_sha256": "3c014bafb437cd4b5d23f7b8a1341c79747d314aa360b016a94f6a347813e395",
+  "c04_manifest_sha256": "662dee776d77381f1754d6dcc5d77cfb702f8dcf08cbed5a7d99f92f8c8af363",
+  "base_series": 107,
   "new_series": 142,
-  "union_series": 313,
-  "profile_ceiling": 384,
+  "union_series": 249,
+  "profile_ceiling": 256,
   "global_ceiling": 2048,
   "expanded_union": [
     {
@@ -1502,53 +1502,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "+Inf"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "+Inf"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -1586,53 +1544,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "+Inf"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "+Inf"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -1670,53 +1586,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.001"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.001"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -1754,53 +1628,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.001"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.001"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -1838,53 +1670,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.002"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.002"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -1922,53 +1712,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.002"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.002"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2006,53 +1754,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.005"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.005"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2090,53 +1796,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.005"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.005"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2174,53 +1838,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.01"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.01"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2258,53 +1880,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.01"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.01"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2342,53 +1922,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.02"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.02"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2426,53 +1964,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.02"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.02"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2510,53 +2006,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.05"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.05"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2594,53 +2048,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.05"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.05"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2678,53 +2090,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.1"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.1"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2762,53 +2132,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.1"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.1"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2846,53 +2174,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.2"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.2"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -2930,53 +2216,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.2"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.2"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -3014,53 +2258,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.5"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.5"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -3098,53 +2300,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.5"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "0.5"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -3250,53 +2410,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "1"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "1"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -3334,53 +2452,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "1"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "1"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -3418,53 +2494,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "2"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "2"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -3502,53 +2536,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "2"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "2"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -3586,53 +2578,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "5"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "5"
-        ],
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -3670,53 +2620,11 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "5"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_bucket",
-      "labels": [
-        [
-          "le",
-          "5"
-        ],
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -4027,57 +2935,6 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_sum",
-      "labels": [
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operations_total",
-      "labels": [
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_count",
-      "labels": [
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
           "success"
         ],
         [
@@ -4117,57 +2974,6 @@
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_count",
-      "labels": [
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_sum",
-      "labels": [
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operations_total",
-      "labels": [
-        [
-          "operation",
-          "sign"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
@@ -4279,57 +3085,6 @@
         ],
         [
           "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_sum",
-      "labels": [
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operations_total",
-      "labels": [
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "failure"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_count",
-      "labels": [
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
           "success"
         ],
         [
@@ -4369,57 +3124,6 @@
         [
           "suite",
           "mldsa44"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_count",
-      "labels": [
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operation_duration_seconds_sum",
-      "labels": [
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
-        ]
-      ]
-    },
-    {
-      "name": "tos_pq_operations_total",
-      "labels": [
-        [
-          "operation",
-          "verify"
-        ],
-        [
-          "result",
-          "success"
-        ],
-        [
-          "suite",
-          "mldsa87"
         ]
       ]
     },
