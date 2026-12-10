@@ -303,13 +303,15 @@ def main(schema=SCHEMA):
     malformed_signature["signatures"][0]["signature"] = encoded(2419)
     cases.append(("PqSignaturesResult", malformed_signature, False))
     longer = {**carrier["signatures"][0], "algorithm_id": 5, "signature": encoded(4627)}
-    cases.extend([
-        ("PqSignature", longer, True),
-        ("PqSignature", {**longer, "signature": encoded(4626)}, False),
-        ("PqSignature", {**longer, "signature": encoded(4628)}, False),
-        ("PqSignature", {**longer, "algorithm_id": 1}, False),
-        ("PqSignature", {**longer, "algorithm_id": 255}, False),
-    ])
+    cases.extend(
+        [
+            ("PqSignature", longer, True),
+            ("PqSignature", {**longer, "signature": encoded(4626)}, False),
+            ("PqSignature", {**longer, "signature": encoded(4628)}, False),
+            ("PqSignature", {**longer, "algorithm_id": 1}, False),
+            ("PqSignature", {**longer, "algorithm_id": 255}, False),
+        ]
+    )
     primary = dict(algorithm_id=1, public_key=encoded(1312))
     rescue = dict(algorithm_id=3, public_key=encoded(32), policy="ready")
     module = dict(
