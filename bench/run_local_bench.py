@@ -311,6 +311,7 @@ class Bench:
         self.deploy_seconds = 0.0
         self.deployed_accounts = 0
         self.configs: list[str] = []
+        self.scanner_node: str | None = None
         self.soft_limits: tuple[int, int, int] = (1, 1, 1)
 
     def check_funding(self) -> None:
@@ -511,7 +512,9 @@ class Bench:
                     f"{chain.SOURCE_SEND_RATE:g} externals/s per connection)"
                 )
             senders = cap
-        scanner = chain.Scanner(self.scan, self.classes)
+        scanner = chain.Scanner(
+            self.scan, self.classes, capture_head_evidence=self.scanner_node is not None
+        )
         scanner.track = {address.hash_part for address in used}
         await scanner.start_position()
         scan_task = asyncio.create_task(scanner.run())
@@ -565,6 +568,11 @@ class Bench:
         result["sink_value_gained_nanotos"] = gained
         result["sender_connections"] = senders
         result["scanner_head_source"] = scanner.head_source
+        if self.scanner_node is not None:
+            result["workload_head_evidence"] = {
+                "observer_node": self.scanner_node,
+                **scanner.workload_head_evidence(t0 + a.warmup, t_sent),
+            }
         if node_metrics is not None:
             samples, metrics_after = node_metrics
             result["node_metrics_delta"] = metrics_delta(metrics_before, metrics_after)
@@ -1285,6 +1293,8 @@ async def main(a: argparse.Namespace) -> int:
             )
             async with preparation.wallet_preparer(signer, config) as preparer:
                 bench = Bench(a, network, client, pool, scan, preparer)
+                if a.consensus_algorithm is not None:
+                    bench.scanner_node = nodes[-1].name
                 targets = {"all": [*nodes, *ingress], "validators": nodes, "ingress": ingress}[
                     a.send_via
                 ]

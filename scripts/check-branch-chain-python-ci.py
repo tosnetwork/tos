@@ -169,6 +169,7 @@ def validate_unconditional_steps(text: str) -> None:
     # retain the unconditional coverage rule, including any other upload step.
     for archive_name in (
         "Retain Quantum candidate configuration and boot evidence",
+        "Retain v17 mixed workload head evidence",
         "Retain public explorer RPC response receipts",
         "Retain public self-pay proofs",
         "Retain native init-block publisher evidence",

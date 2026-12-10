@@ -10,13 +10,14 @@ transfer, and one on a relayer is one relay batch.
 import asyncio
 import base64
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from contract import WalletV5State
 from pytosiq_core import Address, Cell, MessageAny
 from tosapi import toslib_api
+from tostester.n6_cluster import block_id_text
 
 from toslib import ToslibClient, ToslibError
 
@@ -141,6 +142,17 @@ class BlockRow:
     lag_started_at: float | None = None
 
 
+@dataclass(frozen=True)
+class WorkloadHeadObservation:
+    masterchain_block: str
+    shard_block: str
+    head_source: Literal["shard_client", "advertised"]
+    started_unix_ns: int
+    observed_unix_ns: int
+    started_monotonic_ns: int
+    observed_monotonic_ns: int
+
+
 @dataclass
 class Scanner:
     client: PacedClient
@@ -153,24 +165,62 @@ class Scanner:
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
     _stopped_at: float | None = None
     head_source: Literal["shard_client", "advertised"] | None = field(default=None, init=False)
+    capture_head_evidence: bool = False
+    head_observations: list[WorkloadHeadObservation] = field(default_factory=list, init=False)
 
     async def _shard_head(self) -> toslib_api.Tos_blockIdExt:
         # Mode 0 also advertises capabilities. Older nodes keep their default
         # head and bounded block-read retries. On supporting nodes, use the
         # shard client's applied head for every scan boundary on this connection.
         mode = 1 if self.head_source == "shard_client" else 0
+        started_unix_ns = time.time_ns() if self.capture_head_evidence else 0
+        started_monotonic_ns = time.monotonic_ns() if self.capture_head_evidence else 0
         info = await self.client.call("get_masterchain_info_ext", mode)
         if mode == 0 and info.capabilities & SHARD_CLIENT_STATE_CAPABILITY:
             mode = 1
             info = await self.client.call("get_masterchain_info_ext", mode)
         if info.mode != mode:
             raise RuntimeError(f"liteserver returned head mode {info.mode}, requested {mode}")
-        self.head_source = "shard_client" if mode == 1 else "advertised"
+        head_source: Literal["shard_client", "advertised"] = (
+            "shard_client" if mode == 1 else "advertised"
+        )
+        self.head_source = head_source
         shards = await self.client.call("get_shards", info.last)
         heads = [s for s in shards.shards if s.workchain == 0]
         if len(heads) != 1 or heads[0].shard != BASECHAIN_SHARD:
             raise RuntimeError("the bench expects one unsplit basechain shard")
+        if self.capture_head_evidence:
+            self.head_observations.append(
+                WorkloadHeadObservation(
+                    masterchain_block=block_id_text(info.last),
+                    shard_block=block_id_text(heads[0]),
+                    head_source=head_source,
+                    started_unix_ns=started_unix_ns,
+                    observed_unix_ns=time.time_ns(),
+                    started_monotonic_ns=started_monotonic_ns,
+                    observed_monotonic_ns=time.monotonic_ns(),
+                )
+            )
         return heads[0]
+
+    def workload_head_evidence(self, steady_start: float, send_end: float) -> dict[str, Any]:
+        lower, upper = round(steady_start * 1_000_000_000), round(send_end * 1_000_000_000)
+        return {
+            "scope": "masterchain and shard heads reported by the workload scanner",
+            "release_evidence_eligible": False,
+            "steady_start_unix_ns": lower,
+            "send_end_unix_ns": upper,
+            "observations": [
+                {
+                    **asdict(row),
+                    "within_steady_window": lower
+                    <= row.started_unix_ns
+                    <= row.observed_unix_ns
+                    <= upper,
+                }
+                for row in sorted(self.head_observations, key=lambda row: row.started_monotonic_ns)
+            ],
+        }
 
     async def _scan_block(self, seqno: int, lag_started_at: float | None) -> None:
         block = await self.client.call("lookup_block", 0, BASECHAIN_SHARD, seqno, cost=3)
