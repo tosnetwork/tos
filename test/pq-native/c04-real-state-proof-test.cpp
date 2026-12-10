@@ -20,6 +20,8 @@
 #include "common/delay.h"
 #include "quic/quic-sender.h"
 #include "td/actor/actor.h"
+#include "td/utils/ScopeGuard.h"
+#include "td/utils/misc.h"
 #include "td/utils/port/path.h"
 #include "validator/consensus/chain-state.h"
 #include "validator/consensus/db-path.h"
@@ -33,6 +35,7 @@
 #include "validator/impl/ext-message-pool.hpp"
 #include "validator/impl/shard.hpp"
 #include "validator/manager.hpp"
+#include "validator/measurement/measurement-contract.h"
 #include "validator/pq-finality-verification.h"
 #include "vm/boc.h"
 #include "vm/cells/MerkleUpdate.h"
@@ -2773,6 +2776,12 @@ int main(int argc, char **argv) {
   }
   if (n5_joined || n5_cut1 || n5_cut2 || n5_cut3 || n5_cut4 || n5_cut5 || n5_cut6 || n5_continue) {
     auto db_root = require_ok(td::mkdtemp("", "n5-joined-finalcert-"), "N5 joined DB root");
+    const auto trace_path = db_root + "/n6-finality.jsonl";
+    measurement::install_sink(
+        require_ok(measurement::create_jsonl_file_sink(trace_path, "n5-fixture"), "open N6 finality measurement"));
+    SCOPE_EXIT {
+      measurement::install_sink(nullptr);
+    };
     std::cout << "N5_JOINED_DB_ROOT=" << db_root << '\n';
     std::filesystem::create_directories(db_root + "/static");
     {
@@ -2921,7 +2930,23 @@ int main(int argc, char **argv) {
       }
       return 1;
     }
+    const auto trace_contains = [&](std::string_view stage) {
+      const auto trace_id = "\"trace_id\":\"" + td::to_lower(candidate_id.hash.to_hex()) + "\"";
+      const auto stage_key = "\"stage\":\"" + std::string(stage) + "\"";
+      std::ifstream file(trace_path);
+      for (std::string line; std::getline(file, line);) {
+        if (line.find(trace_id) != std::string::npos && line.find(stage_key) != std::string::npos) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!trace_contains("finalization_certificate_observed")) {
+      std::cerr << "N6_FINALITY_TRACE_FAILED: missing the fixture FinalCert event\n";
+      return 1;
+    }
     if (n5_cut1 || n5_cut2 || n5_cut3) {
+      const bool marker_emitted_at_cut = trace_contains("finalized_marker_written");
       // Cut1 has no StateResolver/BlockAccepter, so only the FinalCert journal
       // can complete. Cut2 has both actors, but holds the proof promise after
       // production #13 storage and before BlockProof storage. Cut3 holds the
@@ -2970,6 +2995,10 @@ int main(int argc, char **argv) {
         manager.reset();
       });
       scheduler.stop();
+      if (marker_emitted_at_cut) {
+        std::cerr << "N6_FINALITY_TRACE_FAILED: early marker event before the write gate\n";
+        return 1;
+      }
       std::string mode = n5_cut3 ? "--n5-cut3-reopen" : n5_cut2 ? "--n5-cut2-reopen" : "--n5-cut1-reopen";
       std::string proof = n5_cut3 ? cut3_proof_hash->ok() : std::string{};
       char *child_argv[] = {argv[0],
@@ -3015,6 +3044,10 @@ int main(int argc, char **argv) {
     }
     if (!proof_hash.has_value() || proof_hash->is_error()) {
       std::cerr << "N5_JOINED_FAILED: production BlockProof absent after marker\n";
+      return 1;
+    }
+    if (!trace_contains("finalized_marker_written")) {
+      std::cerr << "N6_FINALITY_TRACE_FAILED: missing the committed fixture marker event\n";
       return 1;
     }
     std::cout << "N5_JOINED_SAME_CERT_WRITTEN slot=" << candidate_id.slot
