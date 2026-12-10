@@ -186,7 +186,12 @@ const ADDRESS_REFRESH_COLUMNS: &[&str] = &[
 /// refused rather than guessed at. Runs inside the caller's per-step
 /// transaction, so a failure leaves the original table and its rows intact.
 fn migrate_address_refresh_key(conn: &Connection) -> rusqlite::Result<()> {
-    let (columns, key) = address_refresh_layout(conn)?;
+    let (mut columns, key) = address_refresh_layout(conn)?;
+    // A table a newer binary opened also carries the retry time, which every
+    // open adds; it is kept, not refused.
+    if columns.last().is_some_and(|name| name == "retry_after") {
+        columns.pop();
+    }
     if columns != ADDRESS_REFRESH_COLUMNS {
         return Err(migration_error(format!(
             "indexer_address_refresh has unexpected columns {columns:?}"
@@ -263,6 +268,23 @@ fn migrate_to_canonical_publication(conn: &Connection) -> rusqlite::Result<()> {
          DELETE FROM indexer_meta
            WHERE key LIKE 'checkpoint:%' OR key LIKE 'blockhash:%' OR key LIKE 'filehash:%';",
     )
+}
+
+/// When a failed refresh row may be tried again, as unix seconds; 0 for a
+/// row that has not failed. Added on open, with a default, so the schema
+/// version is unchanged and a build that does not know the column still
+/// reads and writes the table.
+fn add_address_refresh_retry_column(conn: &Connection) -> rusqlite::Result<()> {
+    let mut columns = conn.prepare("PRAGMA table_info(indexer_address_refresh)")?;
+    let names =
+        columns.query_map([], |row| row.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
+    if !names.iter().any(|name| name == "retry_after") {
+        conn.execute(
+            "ALTER TABLE indexer_address_refresh ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn migrate_dns_checkpoint_hashes(conn: &Connection) -> rusqlite::Result<()> {
@@ -690,6 +712,7 @@ impl IndexerStore {
         // reads that no longer exists. Nothing reads it.
         conn.execute("DELETE FROM indexer_meta WHERE key = 'dns_zone_item_turns'", [])?;
         conn.execute_batch(EXPLORER_OBSERVATION_INDEX_SCHEMA)?;
+        add_address_refresh_retry_column(conn)?;
         Ok(())
     }
 
@@ -3555,7 +3578,9 @@ mod refresh_key_migration_tests {
             let conn = store.lock().unwrap();
             assert_eq!(stored_version(&conn), CURRENT_SCHEMA_VERSION.to_string(), "{layout:?}");
             let (columns, key) = address_refresh_layout(&conn).unwrap();
-            assert_eq!(columns, ADDRESS_REFRESH_COLUMNS, "{layout:?}");
+            let mut expected = ADDRESS_REFRESH_COLUMNS.to_vec();
+            expected.push("retry_after");
+            assert_eq!(columns, expected, "{layout:?}");
             assert_eq!(key, ["address", "mc_seqno"], "{layout:?}");
             assert_eq!(schedule_index_count(&conn), 1, "{layout:?}");
             assert_eq!(raw_queue(&conn), sorted(queued.clone()), "queued work kept: {layout:?}");

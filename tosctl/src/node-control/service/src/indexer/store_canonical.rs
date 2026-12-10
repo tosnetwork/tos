@@ -15,6 +15,7 @@
 //! ancestors. Rows written by a batch are hidden behind the published
 //! watermark until the whole height is published in one transaction.
 
+use common::time_format;
 use contracts::MasterchainCheckpoint;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -724,9 +725,20 @@ impl IndexerStore {
     /// Rows that have never failed come first, oldest checkpoint first. Rows
     /// that have failed get a fixed share of `limit`, fewest attempts first,
     /// and any room the fresh rows leave. Rows that keep failing therefore
-    /// cannot fill the window and stop fresh work behind them, and they are
-    /// still retried every pass.
+    /// cannot fill the window and stop fresh work behind them. A failed row is
+    /// offered again only once its backoff has passed (see
+    /// [`refresh_retry_delay`]), so a failure that repeats costs at most one
+    /// read per row per backoff, not one per pass.
     pub fn address_refresh_queue(&self, limit: usize) -> anyhow::Result<Vec<AddressRefresh>> {
+        self.address_refresh_queue_at(limit, refresh_clock())
+    }
+
+    /// [`Self::address_refresh_queue`] as of `now`, unix seconds.
+    pub fn address_refresh_queue_at(
+        &self,
+        limit: usize,
+        now: u64,
+    ) -> anyhow::Result<Vec<AddressRefresh>> {
         // A window too small to split leaves failed rows to whatever room
         // fresh rows do not take.
         let retry_share = limit / ADDRESS_REFRESH_RETRY_SHARE_DIVISOR;
@@ -735,9 +747,10 @@ impl IndexerStore {
         let mut queue =
             read_address_refresh_heads(&conn, "attempts = 0", "mc_seqno, address", fresh_limit)?;
         let fresh_read = queue.len();
+        let due = format!("attempts > 0 AND retry_after <= {}", i64::try_from(now)?);
         queue.extend(read_address_refresh_heads(
             &conn,
-            "attempts > 0",
+            &due,
             "attempts, mc_seqno, address",
             limit.saturating_sub(fresh_read),
         )?);
@@ -800,6 +813,34 @@ impl IndexerStore {
         )?;
         Ok(())
     }
+}
+
+/// The time the refresh queue schedules by, unix seconds.
+#[cfg(not(test))]
+fn refresh_clock() -> u64 {
+    time_format::now()
+}
+
+/// In tests, a clock that advances an hour on every reading: a deferred row
+/// is always due by the next read, so a test of what happens on the next
+/// pass is not a test of the backoff. The backoff itself is tested through
+/// the `_at` methods with explicit times.
+#[cfg(test)]
+fn refresh_clock() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOW: AtomicU64 = AtomicU64::new(1_800_000_000);
+    NOW.fetch_add(3_600, Ordering::Relaxed)
+}
+
+/// Seconds before a row that has failed `failures` times (at least once) is
+/// tried again: 10 s after the first failure, doubling, at most an hour. A
+/// passing failure (an unreachable node, a busy RPC) is retried soon; one
+/// that repeats on every read costs at most one read an hour.
+pub(crate) fn refresh_retry_delay(failures: u32) -> u64 {
+    const FIRST: u64 = 10;
+    const LONGEST: u64 = 3_600;
+    let doublings = failures.saturating_sub(1).min(16);
+    FIRST.checked_shl(doublings).map_or(LONGEST, |delay| delay.min(LONGEST))
 }
 
 /// One in this many places of a refresh pass is held for rows that failed before.
@@ -1109,13 +1150,24 @@ impl IndexerStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Keeps a refresh row for another attempt.
+    /// Keeps a refresh row for another attempt, not before its backoff.
     pub fn defer_address_refresh(&self, refresh: &AddressRefresh) -> anyhow::Result<()> {
+        self.defer_address_refresh_at(refresh, refresh_clock())
+    }
+
+    /// [`Self::defer_address_refresh`] as of `now`, unix seconds.
+    pub fn defer_address_refresh_at(
+        &self,
+        refresh: &AddressRefresh,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        let failures = refresh.attempts.saturating_add(1);
+        let retry_after = i64::try_from(now.saturating_add(refresh_retry_delay(failures)))?;
         let conn = self.lock()?;
         conn.execute(
-            "UPDATE indexer_address_refresh SET attempts = attempts + 1
+            "UPDATE indexer_address_refresh SET attempts = attempts + 1, retry_after = ?3
              WHERE address = ?1 AND mc_seqno = ?2",
-            params![refresh.address, refresh.checkpoint.seqno],
+            params![refresh.address, refresh.checkpoint.seqno, retry_after],
         )?;
         Ok(())
     }
@@ -1504,6 +1556,66 @@ mod tests {
             .into_iter()
             .map(|refresh| (refresh.address, refresh.checkpoint.seqno))
             .collect()
+    }
+
+    #[test]
+    fn the_retry_delay_doubles_from_ten_seconds_up_to_an_hour() {
+        let delays = [1, 2, 3, 9, 10, 17, u32::MAX].map(refresh_retry_delay);
+        assert_eq!(delays, [10, 20, 40, 2_560, 3_600, 3_600, 3_600]);
+        // A row is only deferred after a failure, but zero must not underflow.
+        assert_eq!(refresh_retry_delay(0), 10);
+    }
+
+    #[test]
+    fn a_failed_row_waits_out_its_backoff_while_fresh_work_goes_on() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        queue_refresh(&store, "0:failing", 10, 0);
+        let now = 1_800_000_000;
+        let head = store.address_refresh_queue_at(8, now).unwrap().remove(0);
+        store.defer_address_refresh_at(&head, now).unwrap();
+        queue_refresh(&store, "0:fresh", 11, 0);
+        let addresses = |at: u64| {
+            store
+                .address_refresh_queue_at(8, at)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.address)
+                .collect::<Vec<_>>()
+        };
+        // Within the first 10 s only the fresh row is offered.
+        assert_eq!(addresses(now + 9), ["0:fresh"]);
+        assert_eq!(addresses(now + 10), ["0:fresh", "0:failing"]);
+        // A second failure waits twice as long.
+        let again = store.address_refresh_queue_at(8, now + 10).unwrap().remove(1);
+        assert_eq!(again.attempts, 1);
+        store.defer_address_refresh_at(&again, now + 10).unwrap();
+        assert_eq!(addresses(now + 29), ["0:fresh"]);
+        assert_eq!(addresses(now + 30), ["0:fresh", "0:failing"]);
+        assert_eq!(store.queued_heights_for_test("0:failing").unwrap(), vec![(10, 2)]);
+    }
+
+    #[test]
+    fn a_table_without_the_retry_column_gains_it_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indexer.db");
+        {
+            let store = IndexerStore::open_for_tests(&path).unwrap();
+            queue_refresh(&store, "0:failed-before", 10, 3);
+        }
+        {
+            // As a build that predates the column leaves the table.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("ALTER TABLE indexer_address_refresh DROP COLUMN retry_after;")
+                .unwrap();
+        }
+        let store = IndexerStore::open_for_tests(&path).unwrap();
+        // Due at once: the column defaults to 0.
+        assert_eq!(queued(&store, 8), [("0:failed-before".to_owned(), 10)]);
+        let head = store.address_refresh_queue_at(8, 1_800_000_000).unwrap().remove(0);
+        store.defer_address_refresh_at(&head, 1_800_000_000).unwrap();
+        // attempts 3 -> 4: 10 s doubled three times.
+        assert!(store.address_refresh_queue_at(8, 1_800_000_079).unwrap().is_empty());
+        assert_eq!(store.address_refresh_queue_at(8, 1_800_000_080).unwrap().len(), 1);
     }
 
     #[test]
