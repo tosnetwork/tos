@@ -22,6 +22,7 @@ on:
       - '.github/workflows/build-tos-macos-15-arm64-release.yml'
       - 'assembly/native/build-macos-release.sh'
       - 'scripts/release-artifacts.json'
+      - 'test/pq-mldsa44/consensus_key_tool_test.py'
       - 'rust-toolchain.toml'
       - 'scripts/install-rust-toolchain.sh'
       - 'tosctl/src/Cargo.lock'
@@ -57,6 +58,11 @@ jobs:
 
     - name: Build the macOS release binaries
       run: assembly/native/build-macos-release.sh macos-binaries
+
+    - name: Verify the packaged consensus key tool
+      run: >-
+        python3 test/pq-mldsa44/consensus_key_tool_test.py
+        --tool macos-binaries/tos-pq-consensus-key
 
     - name: Upload artifacts
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
