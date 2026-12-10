@@ -6,6 +6,7 @@ Run: uv run python bench/tests/test_summarize.py
 import argparse
 import asyncio
 import csv
+import json
 import socket
 import sys
 import tempfile
@@ -383,16 +384,16 @@ class NodeMetricsTests(unittest.TestCase):
 
     def test_node_args_append_every_node_arg_after_the_exporter(self):
         extra = ["--celldb-cell-cache-max-size=100000", "--celldb-cache-min-size=0"]
-        bench.METRIC_PORTS.pop("node-test", None)
+        bench.METRIC_ENDPOINTS.pop("node-test", None)
         off = argparse.Namespace(node_arg=extra, metrics_base_port=0)
         self.assertEqual(bench.node_args(off, "node-test"), extra)
         on = argparse.Namespace(node_arg=extra, metrics_base_port=39100)
-        with patch.dict(bench.METRIC_PORTS, {"node-test": 39100}):
+        with patch.dict(bench.METRIC_ENDPOINTS, {"node-test": "127.0.0.1:39100"}):
             args = bench.node_args(on, "node-test")
         self.assertEqual(args[0], "--exporter-address")
         self.assertEqual(args[1], "127.0.0.1:39100")
         self.assertEqual(args[2:], extra)
-        bench.METRIC_PORTS.pop("node-test", None)
+        bench.METRIC_ENDPOINTS.pop("node-test", None)
         none = argparse.Namespace(node_arg=[], metrics_base_port=0)
         self.assertEqual(bench.node_args(none, "node-test"), [])
 
@@ -432,19 +433,42 @@ class ScrapeTests(unittest.TestCase):
         cut_port = self.serve(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
         )
-        saved = dict(bench.METRIC_PORTS)
-        bench.METRIC_PORTS.clear()
-        bench.METRIC_PORTS.update({"node-ok": ok_port, "node-cut": cut_port})
+        saved = dict(bench.METRIC_ENDPOINTS)
+        bench.METRIC_ENDPOINTS.clear()
+        bench.METRIC_ENDPOINTS.update(
+            {"node-ok": f"127.0.0.1:{ok_port}", "node-cut": f"127.0.0.1:{cut_port}"}
+        )
         try:
             out = bench.scrape_metrics()
         finally:
-            bench.METRIC_PORTS.clear()
-            bench.METRIC_PORTS.update(saved)
+            bench.METRIC_ENDPOINTS.clear()
+            bench.METRIC_ENDPOINTS.update(saved)
         self.assertEqual(out["node-ok"], {"tos_ext_message_admission_total": 3.0})
         self.assertIsNone(out["node-cut"])
 
 
 class NodeArgTests(unittest.TestCase):
+    def test_same_workload_can_select_each_v17_committee(self):
+        for option, expected, bitset in (
+            ("mldsa44", (1, 1, 1, 1), 1),
+            ("mldsa65", (6, 6, 6, 6), 4),
+            ("mldsa87", (5, 5, 5, 5), 2),
+            ("mixed", (1, 6, 5, 1), 7),
+        ):
+            with self.subTest(option=option):
+                config = bench.NetworkConfig()
+                self.assertEqual(bench.configure_consensus(config, 4, option), expected)
+                self.assertEqual(config.global_version, 17)
+                self.assertEqual(config.pq_consensus_suites, bitset)
+                self.assertLess(config.global_id, 0)
+
+    def test_unspecified_committee_preserves_bench_genesis(self):
+        config = bench.NetworkConfig()
+        self.assertEqual(bench.configure_consensus(config, 4, None), (1, 1, 1, 1))
+        self.assertEqual(
+            (config.global_id, config.global_version, config.pq_consensus_suites), (3, 16, None)
+        )
+
     def test_default_metrics_cover_all_nodes_and_allow_an_explicit_opt_out(self):
         for options, expected in (
             ([], None),
@@ -473,6 +497,56 @@ class NodeArgTests(unittest.TestCase):
         with socket.create_server(("127.0.0.1", 0)) as other:
             with self.assertRaisesRegex(SystemExit, "cannot bind local metrics port"):
                 bench.metrics_ports(nodes, other.getsockname()[1])
+
+    def test_remote_workload_preflight_covers_each_planned_role(self):
+        commands = {role: ["/bin/false"] for role in ("dht-0", "node-1", "node-2")}
+        addresses = {"dht-0": "10.47.0.3", "node-1": "10.47.0.2", "node-2": "10.47.0.4"}
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "inventory.json"
+            args = argparse.Namespace(
+                remote_command_inventory=path,
+                validators=1,
+                ingress_nodes=1,
+                metrics_base_port=40000,
+            )
+            path.write_text("[]")
+            with self.assertRaisesRegex(ValueError, "inventory must be a JSON object"):
+                bench.bench_process_backend(args)
+            path.write_text(json.dumps({"commands": commands}))
+            with self.assertRaisesRegex(ValueError, "requires node_ipv4"):
+                bench.bench_process_backend(args)
+            path.write_text(json.dumps({"commands": commands, "node_ipv4": addresses}))
+            args.ingress_nodes = 2
+            with self.assertRaisesRegex(ValueError, "no IPv4 address for node-3"):
+                bench.bench_process_backend(args)
+            args.ingress_nodes = 1
+            args.metrics_base_port = None
+            with self.assertRaisesRegex(ValueError, "explicit --metrics-base-port"):
+                bench.bench_process_backend(args)
+            args.metrics_base_port = 40000
+            backend = bench.bench_process_backend(args)
+            self.assertEqual(backend.manifest()["node_ipv4"], addresses)
+
+    def test_remote_metrics_use_each_routed_ip_and_refuse_transport_overlap(self):
+        backend = bench.RemoteCommandBackend.from_inventory(
+            {
+                "commands": {"node-1": ["/bin/false"], "node-2": ["/bin/false"]},
+                "node_ipv4": {"node-1": "10.47.0.2", "node-2": "10.47.0.4"},
+            }
+        )
+        nodes = []
+        for index in range(1, 3):
+            node = Mock(spec=bench.FullNode)
+            node.name = f"node-{index}"
+            node.transport_ports = (2000 + index,)
+            nodes.append(node)
+        self.assertEqual(
+            bench.metrics_endpoints(nodes, 40000, backend),
+            {"node-1": "10.47.0.2:40000", "node-2": "10.47.0.4:40001"},
+        )
+        self.assertEqual(bench.metrics_endpoints(nodes, 0, backend), {})
+        with self.assertRaisesRegex(ValueError, "overlapping remote metrics port"):
+            bench.metrics_endpoints(nodes, 2001, backend)
 
     def test_harness_options_cannot_be_forwarded(self):
         self.assertIsNone(bench.node_arg_conflict(["--celldb-cache-min-size=0"], 39100))

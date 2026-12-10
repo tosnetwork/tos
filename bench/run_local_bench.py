@@ -53,6 +53,18 @@ from pqbench.workload import (  # noqa: E402
 from pytosiq_core import Address  # noqa: E402
 from tostester.install import Install  # noqa: E402
 from tostester.network import FullNode, Network, StartOptions  # noqa: E402
+from tostester.pq_initial_validator import (  # noqa: E402
+    CONSENSUS_SUITE_BITS,
+    MLDSA44,
+    MLDSA65,
+    MLDSA87,
+)
+from tostester.process_backend import (  # noqa: E402
+    LocalProcessBackend,
+    ProcessBackend,
+    RemoteCommandBackend,
+)
+from tostester.zerostate import NetworkConfig  # noqa: E402
 
 from toslib import ToslibClient  # noqa: E402
 
@@ -60,6 +72,12 @@ NANO = 1_000_000_000
 # The node refuses external messages above 64 KiB; keep headroom.
 EXT_MESSAGE_BUDGET = 60_000
 LOAD_CLASS = "quantum-wallet"
+CONSENSUS_PROFILES = {
+    "mldsa44": (MLDSA44,),
+    "mldsa65": (MLDSA65,),
+    "mldsa87": (MLDSA87,),
+    "mixed": (MLDSA44, MLDSA65, MLDSA87),
+}
 # Wallets are derived, deployed and signed this many at a time.
 DEPLOY_CHUNK = 2000
 # Sender workers open their connections before the first scheduled send.
@@ -75,6 +93,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--signer", type=Path, default=ROOT / "build/bench-pq-signer/bench-pq-signer")
     p.add_argument("--out", type=Path, required=True, help="new directory for all outputs")
     p.add_argument("--validators", type=int, default=4)
+    p.add_argument(
+        "--consensus-algorithm",
+        choices=tuple(CONSENSUS_PROFILES),
+        help="fixed v17 validator committee for comparison, with the same ML-DSA-44 wallet workload",
+    )
+    p.add_argument(
+        "--remote-command-inventory",
+        type=Path,
+        help="run an isolated diagnostic with externally staged validator nodes and node_ipv4 addresses",
+    )
     p.add_argument("--wallets", type=int, default=2000, help="Quantum load wallets")
     p.add_argument("--rates", default="10,50,100,250", help="offered transfers/s per stage")
     p.add_argument("--duration", type=int, default=300, help="seconds of sending per stage")
@@ -216,6 +244,41 @@ def parse_args() -> argparse.Namespace:
     if a.block_limits == "production" and a.block_limit_mul != 1:
         p.error("--block-limit-mul applies only to --block-limits dev")
     return a
+
+
+def configure_consensus(config: NetworkConfig, seats: int, profile: str | None) -> tuple[int, ...]:
+    if profile is None:
+        return (MLDSA44,) * seats
+    suites = CONSENSUS_PROFILES[profile]
+    config.global_version = 17
+    config.pq_consensus_suites = sum(CONSENSUS_SUITE_BITS[suite] for suite in suites)
+    # Use a separate test signing domain for each committee profile.
+    config.global_id = -87200 - config.pq_consensus_suites
+    return tuple(suites[seat % len(suites)] for seat in range(seats))
+
+
+def bench_process_backend(args: argparse.Namespace) -> ProcessBackend:
+    if args.remote_command_inventory is None:
+        return LocalProcessBackend()
+    inventory = json.loads(args.remote_command_inventory.read_text(encoding="utf-8"))
+    if not isinstance(inventory, dict):
+        raise ValueError("remote bench inventory must be a JSON object")
+    backend = RemoteCommandBackend.from_inventory(inventory)
+    node_names = [
+        "dht-0",
+        *(f"node-{seat}" for seat in range(1, args.validators + args.ingress_nodes + 1)),
+    ]
+    if "node_ipv4" not in backend.manifest():
+        raise ValueError(
+            "remote bench requires node_ipv4 entries for its DHT, validators and ingress"
+        )
+    for node_name in node_names:
+        backend.ipv4_address(node_name)
+    if args.metrics_base_port is None:
+        raise ValueError(
+            "remote bench needs an explicit --metrics-base-port (0 disables exporters)"
+        )
+    return backend
 
 
 def nano(value: float) -> int:
@@ -417,7 +480,7 @@ class Bench:
         n = len(self.load_addresses)
         used = self.load_addresses[: min(count, n)]
         start = await self.counters(used)
-        metrics_before = await asyncio.to_thread(scrape_metrics) if METRIC_PORTS else {}
+        metrics_before = await asyncio.to_thread(scrape_metrics) if METRIC_ENDPOINTS else {}
         sinks_before = await chain.read_balances(self.pool, self.sinks)
         deadline = await self._now() + a.duration + a.drain + 600
         transfer = nano(a.transfer_value)
@@ -449,7 +512,9 @@ class Bench:
         await scanner.start_position()
         scan_task = asyncio.create_task(scanner.run())
         drained = asyncio.Event()
-        progress_task = asyncio.create_task(sample_node_progress(drained)) if METRIC_PORTS else None
+        progress_task = (
+            asyncio.create_task(sample_node_progress(drained)) if METRIC_ENDPOINTS else None
+        )
         try:
             t0, records = await asyncio.to_thread(
                 sender.distributed_send,
@@ -831,7 +896,7 @@ async def wait_synced(
             await c.aclose()
 
 
-METRIC_PORTS: dict[str, int] = {}
+METRIC_ENDPOINTS: dict[str, str] = {}
 
 
 def set_ingress_ls_priority(ingress: list[FullNode], priority: int, out: Path) -> None:
@@ -901,13 +966,34 @@ def metrics_ports(nodes: list[FullNode], base: int | None) -> dict[str, int]:
     return ports
 
 
+def metrics_endpoints(
+    nodes: list[FullNode], base: int | None, backend: ProcessBackend
+) -> dict[str, str]:
+    if isinstance(backend, LocalProcessBackend):
+        return {
+            name: f"{backend.ipv4_address(name)}:{port}"
+            for name, port in metrics_ports(nodes, base).items()
+        }
+    if base is None:
+        raise ValueError("remote bench requires an explicit metrics port range")
+    if base == 0:
+        return {}
+    transport_ports = {port for node in nodes for port in node.transport_ports}
+    endpoints = {}
+    for index, node in enumerate(nodes):
+        port = base + index
+        if not 1 <= port <= 65535 or port in transport_ports:
+            raise ValueError(f"{node.name}: invalid or overlapping remote metrics port {port}")
+        endpoints[node.name] = f"{backend.ipv4_address(node.name)}:{port}"
+    return endpoints
+
+
 def node_args(a: argparse.Namespace, node_name: str) -> list[str]:
     """The extra validator-engine arguments of one node: its metrics exporter, then --node-arg."""
     extra = list(a.node_arg)
-    if node_name not in METRIC_PORTS:
+    if node_name not in METRIC_ENDPOINTS:
         return extra
-    port = METRIC_PORTS[node_name]
-    return ["--exporter-address", f"127.0.0.1:{port}", *extra]
+    return ["--exporter-address", METRIC_ENDPOINTS[node_name], *extra]
 
 
 METRIC_WORDS = ("ext_message", "external", "broadcast", "mempool", "stderr_log_")
@@ -938,9 +1024,9 @@ def parse_metrics(text: str) -> dict[str, float]:
 def scrape_metrics() -> dict[str, dict[str, float] | None]:
     """Every node's series keyed by node name; None for a node whose scrape failed."""
     out: dict[str, dict[str, float] | None] = {}
-    for name, port in METRIC_PORTS.items():
+    for name, endpoint in METRIC_ENDPOINTS.items():
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10) as reply:
+            with urllib.request.urlopen(f"http://{endpoint}/metrics", timeout=10) as reply:
                 text = reply.read().decode()
         except (OSError, http.client.HTTPException, UnicodeDecodeError) as error:
             # A refused, timed-out or truncated response fails this node only.
@@ -1033,6 +1119,10 @@ async def main(a: argparse.Namespace) -> int:
     # The engine console splits its command on whitespace, so the options file path must have none.
     if a.ingress_ls_priority >= 0 and any(c.isspace() for c in str(a.out.resolve())):
         raise SystemExit("--ingress-ls-priority needs an --out path without whitespace")
+    try:
+        backend = bench_process_backend(a)
+    except (OSError, ValueError) as error:
+        raise SystemExit(str(error)) from error
     a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=False)
     commit = source_commit()
@@ -1055,7 +1145,12 @@ async def main(a: argparse.Namespace) -> int:
     working_dir.mkdir()
     results: list[dict[str, Any]] = []
     started = time.time()
-    async with Network(install, working_dir, direct_node_logs=True) as network:
+    async with Network(
+        install,
+        working_dir,
+        process_backend=backend,
+        direct_node_logs=isinstance(backend, LocalProcessBackend),
+    ) as network:
         if network.config.auth_network_tag is None:
             network.config.auth_network_tag = hashlib.sha256(b"tos-local-pq-bench").digest()
         auth_tag = network.config.auth_network_tag
@@ -1078,14 +1173,17 @@ async def main(a: argparse.Namespace) -> int:
                 )
             underload, soft, hard = (int(part) for part in parts)
             network.config.production_basechain_bytes = (underload, soft, hard)
+        consensus_roster = configure_consensus(network.config, a.validators, a.consensus_algorithm)
+        global_version = network.config.global_version
         net_id = network.config.global_id
         dht = network.create_dht_node()
         nodes: list[FullNode] = []
-        for index in range(a.validators):
+        for index, algorithm in enumerate(consensus_roster):
             node = network.create_full_node()
             node.make_initial_pq_validator(
                 hashlib.sha256(f"bench-validator-id-{index}".encode()).digest(),
                 hashlib.sha256(f"bench-validator-seed-{index}".encode()).digest(),
+                algorithm_id=algorithm,
             )
             node.announce_to(dht)
             nodes.append(node)
@@ -1097,8 +1195,8 @@ async def main(a: argparse.Namespace) -> int:
             node = network.create_full_node()
             node.announce_to(dht)
             ingress.append(node)
-        METRIC_PORTS.clear()
-        METRIC_PORTS.update(metrics_ports([*nodes, *ingress], a.metrics_base_port))
+        METRIC_ENDPOINTS.clear()
+        METRIC_ENDPOINTS.update(metrics_endpoints([*nodes, *ingress], a.metrics_base_port, backend))
         async with asyncio.TaskGroup() as group:
             group.create_task(dht.run())
             for node in nodes:
@@ -1171,6 +1269,8 @@ async def main(a: argparse.Namespace) -> int:
                 bench.check_reuse()
                 bench.check_funding()
                 chain_config = await chain.config_snapshot(pool)
+                if a.consensus_algorithm is not None:
+                    chain_config.update(await chain.config_snapshot(pool, (8, 34, 49)))
                 bench.soft_limits = chain.basechain_soft_limits(chain_config)
                 await bench.deploy()
                 for rate in a.rates:
@@ -1180,7 +1280,16 @@ async def main(a: argparse.Namespace) -> int:
                         log.info("saturated at %g/s; skipping higher rates", rate)
                         break
             report = {
-                "scope": "LOCAL_ENGINEERING_EVIDENCE_ONLY: one host, co-located validators; not public capacity",
+                "scope": (
+                    "LOCAL_ENGINEERING_EVIDENCE_ONLY: one host, co-located validators; not public capacity"
+                    if isinstance(backend, LocalProcessBackend)
+                    else "ROUTED_ENGINEERING_EVIDENCE_ONLY: diagnostic; not public capacity"
+                ),
+                "release_evidence_eligible": False,
+                "backend": backend.manifest(),
+                "consensus_profile": a.consensus_algorithm,
+                "consensus_algorithm_ids_by_seat": consensus_roster,
+                "global_version": global_version,
                 "workload": "self-pay Quantum wallet, ML-DSA-44 PRIMARY, one external per transfer",
                 "source_commit": commit,
                 "node_build": build_info,
