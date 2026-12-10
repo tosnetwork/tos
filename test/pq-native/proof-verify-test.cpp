@@ -762,13 +762,16 @@ struct Authority {
   std::vector<pq::ValidatorPQKeyStore> stores;
   std::vector<ValidatorDescr> descriptors;
 
-  Authority(std::size_t count, unsigned discriminator) {
+  Authority(std::size_t count, unsigned discriminator, bool mixed = false) {
+    using pq::PQAlgorithmId;
+    constexpr std::array successors{PQAlgorithmId::mldsa44, PQAlgorithmId::mldsa65, PQAlgorithmId::mldsa87};
     for (std::size_t i = 0; i < count; ++i) {
       std::array<char, 32> seed{};
       for (std::size_t j = 0; j < seed.size(); ++j) {
         seed[j] = static_cast<char>((i * 31 + j * 13 + discriminator * 59) & 0xff);
       }
-      auto store = pq::ValidatorPQKeyStore::from_seed(std::string_view(seed.data(), seed.size()));
+      const auto algorithm = mixed ? successors[i % successors.size()] : PQAlgorithmId::mldsa44;
+      auto store = pq::ValidatorPQKeyStore::from_seed(std::string_view(seed.data(), seed.size()), algorithm);
       if (!store.has_value()) {
         die("key derivation");
       }
@@ -846,7 +849,7 @@ td::BufferSlice chain_wire(const BlockIdExt& from, const BlockIdExt& to, bool co
 struct Synthetic {
   td::int32 global_id{-217};
   Authority a{4, 1};
-  Authority b{4, 2};
+  Authority b;
   Authority x{4, 3};
   td::Ref<vm::Cell> config_a, config_b, config_x;
   td::Ref<block::ValidatorSet> set_a, set_b, set_x;
@@ -856,7 +859,7 @@ struct Synthetic {
   pv::Request request;
   std::string request_text;
 
-  Synthetic() {
+  explicit Synthetic(bool mixed = false) : b(4, 2, mixed) {
     config_a = config_dictionary(a.descriptors, 1, global_id);
     config_b = config_dictionary(b.descriptors, 2, global_id);
     config_x = config_dictionary(x.descriptors, 3, global_id);
@@ -906,6 +909,40 @@ std::vector<td::BufferSlice> one(td::BufferSlice response) {
   std::vector<td::BufferSlice> result;
   result.push_back(std::move(response));
   return result;
+}
+
+void synthetic_mixed_cases() {
+  if (!selected("synthetic-three-suite-rotation") && !selected("synthetic-three-suite-label-mismatch")) {
+    return;
+  }
+  const Synthetic mixed{true};
+  if (selected("synthetic-three-suite-rotation")) {
+    expect_verified("synthetic-three-suite-rotation", mixed.run(one(mixed.chain(mixed.good_k1(), mixed.good_t()))),
+                    [&](const pv::Verified& verified) -> std::string {
+                      if (verified.links != 2 || verified.key_blocks.size() != 1 ||
+                          verified.key_blocks[0] != mixed.k1.id || verified.target != mixed.t.id) {
+                        return "mixed authority was not verified at its expected height";
+                      }
+                      return {};
+                    });
+  }
+  if (selected("synthetic-three-suite-label-mismatch")) {
+    auto bad = mixed.good_t();
+    auto& signatures = dynamic_cast<lite_api::liteServer_signatureSet_simplexPq&>(*bad).signatures_;
+    const auto signer = std::find_if(signatures.begin(), signatures.end(), [](const auto& signature) {
+      return signature->algorithm_id_ == static_cast<td::uint16>(pq::PQAlgorithmId::mldsa65);
+    });
+    const auto wrong = std::find_if(signatures.begin(), signatures.end(), [](const auto& signature) {
+      return signature->algorithm_id_ == static_cast<td::uint16>(pq::PQAlgorithmId::mldsa87);
+    });
+    if (signer == signatures.end() || wrong == signatures.end()) {
+      die("missing successor signatures");
+    }
+    (*signer)->algorithm_id_ = (*wrong)->algorithm_id_;
+    (*signer)->signature_ = (*wrong)->signature_.clone();
+    expect_refused("synthetic-three-suite-label-mismatch", mixed.run(one(mixed.chain(mixed.good_k1(), std::move(bad)))),
+                   "validator algorithm mismatch");
+  }
 }
 
 void synthetic_cases(const Synthetic& s, const pv::Anchor& real_anchor) {
@@ -1101,10 +1138,22 @@ int write_live_fixture(const std::string& directory) {
   return 0;
 }
 
+int write_mixed_fixture(const std::string& directory) {
+  const Synthetic mixed{true};
+  must(td::mkdir(directory + "/material"), "mkdir");
+  write_file(directory + "/anchor.json", pv::render_anchor(mixed.anchor));
+  write_file(directory + "/request.json", mixed.request_text);
+  write_file(directory + "/material/chain-0000.tl", mixed.chain(mixed.good_k1(), mixed.good_t()));
+  return 0;
+}
+
 int main(int argc, char** argv) {
   SET_VERBOSITY_LEVEL(VERBOSITY_NAME(FATAL));
   if (argc == 3 && std::string(argv[1]) == "--write-live-fixture") {
     return write_live_fixture(argv[2]);
+  }
+  if (argc == 3 && std::string(argv[1]) == "--write-mixed-fixture") {
+    return write_mixed_fixture(argv[2]);
   }
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -1120,6 +1169,7 @@ int main(int argc, char** argv) {
   auto real = load_real();
   Synthetic synthetic;
   synthetic_cases(synthetic, real.anchor);
+  synthetic_mixed_cases();
   real_cases(real, synthetic.anchor, synthetic.chain(synthetic.good_k1(), synthetic.good_t()));
   std::printf("PROOF_VERIFY_SUMMARY passed=%d failed=%d\n", passes, failures);
   if (passes == 0 && failures == 0) {
