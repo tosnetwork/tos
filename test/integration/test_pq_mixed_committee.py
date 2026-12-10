@@ -12,8 +12,34 @@ from pq_mixed_election_rehearsal import (
     read_block_certificate,
     target_committee,
     three_suite_witness_seats,
+    verify_single_complaint_vote,
 )
 from pytosiq_core import HashMap, begin_cell
+
+
+@pytest.mark.parametrize("stored_weight", [70, 69])
+def test_complaint_vote_counts_only_the_proven_current_seat(stored_weight):
+    set_hash = bytes([2]) * 32
+    complaint = begin_cell().store_uint(0xBC, 8).end_cell()
+    voters = HashMap(16)
+    voters.set_int_key(3, begin_cell().store_uint(200, 32).end_cell())
+    record = (
+        begin_cell()
+        .store_uint(0x2D, 8)
+        .store_ref(complaint)
+        .store_dict(voters.serialize())
+        .store_bytes(set_hash)
+        .store_int(stored_weight, 64)
+        .end_cell()
+    )
+    if stored_weight == 70:
+        assert (
+            verify_single_complaint_vote(record.begin_parse(), complaint.hash, set_hash, 3, 120, 10)
+            == 70
+        )
+    else:
+        with pytest.raises(AssertionError, match="complaint weight"):
+            verify_single_complaint_vote(record.begin_parse(), complaint.hash, set_hash, 3, 120, 10)
 
 
 @pytest.mark.parametrize("suite, identifier", [("mldsa44", 1), ("mldsa65", 6), ("mldsa87", 5)])

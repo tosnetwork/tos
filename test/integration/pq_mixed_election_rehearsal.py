@@ -61,6 +61,10 @@ STAKE = 11_000 * TOS
 FUNDING = 80_000 * TOS
 SUITE_NAMES = {MLDSA44: "mldsa44", MLDSA65: "mldsa65", MLDSA87: "mldsa87"}
 SUITE_LENGTH = {suite: lengths[1] for suite, lengths in CONSENSUS_SUITE_LENGTHS.items()}
+REGISTER_COMPLAINT = 0x52674370
+COMPLAINT_REGISTERED = 0xF2676350
+PQ_COMPLAINT_VOTE = 0x5051636F
+COMPLAINT_VOTE_COUNTED = 0xD6745241
 
 
 def target_committee(value):
@@ -238,6 +242,18 @@ def committee_members(committee):
         )
         for row in committee["validators"]
     }
+
+
+def verify_single_complaint_vote(record, complaint_hash, set_hash, seat, total_weight, seat_weight):
+    assert record.load_uint(8) == 0x2D
+    assert record.load_ref().hash == complaint_hash
+    voters = record.load_dict(16)
+    assert voters is not None and set(voters) == {seat}, "unexpected Elector complaint voters"
+    assert record.load_bytes(32) == set_hash, "complaint vote belongs to another validator set"
+    weight = record.load_int(64)
+    assert weight >= 0 and weight == total_weight * 2 // 3 - seat_weight, "wrong complaint weight"
+    assert not record.remaining_bits and not record.remaining_refs
+    return weight
 
 
 def require_mixed_quorum(committee):
@@ -866,6 +882,15 @@ class Rehearsal:
         dictionary = state.data.begin_parse().load_ref().begin_parse().load_hashmap(32)
         assert dictionary is not None and 49 not in dictionary
 
+    async def elector_receipt(self, wallet, query):
+        account = await self.client.raw_get_account_state(wallet.address)
+        if account.last_transaction_id is None:
+            return None
+        history = await self.client.raw_get_transactions(
+            wallet.address, account.last_transaction_id
+        )
+        return elector_reply(history.transactions, query)
+
     async def stake(self, seat, election, round_number, *, compare_explicit_key=False):
         node, wallet = self.nodes[seat], self.wallets[seat]
         expected_suite, expected_key, adnl = self.members[seat]
@@ -907,16 +932,11 @@ class Rehearsal:
         body = elector_body_from_pool_order(order)
         await wallet.send(transfer(wallet, ELECTOR, body, STAKE))
 
-        async def receipt():
-            state = await self.client.raw_get_account_state(wallet.address)
-            if state.last_transaction_id is None:
-                return None
-            history = await self.client.raw_get_transactions(
-                wallet.address, state.last_transaction_id
-            )
-            return elector_reply(history.transactions, query)
-
-        result = await eventually(f"seat {seat + 1} stake in election {election}", receipt, 100)
+        result = await eventually(
+            f"seat {seat + 1} stake in election {election}",
+            lambda: self.elector_receipt(wallet, query),
+            100,
+        )
         assert result == (0xF374484C, 0), (seat, result)
         print(f"election {election}: seat {seat + 1} accepted suite {expected_suite}", flush=True)
 
@@ -1200,6 +1220,103 @@ class Rehearsal:
         )
         return witness
 
+    async def witness_mldsa65_complaint_vote(self, committee):
+        election = committee["utime_since"]
+        seat = next(index for index, member in enumerate(self.members) if member[0] == MLDSA65)
+        wallet, node = self.wallets[seat], self.nodes[seat]
+        voter = next(
+            row
+            for row in committee["validators"]
+            if row["controller_id_hex"] == wallet.address.hash_part.hex()
+        )
+        assert voter["algorithm_id"] == MLDSA65
+        target = next(row for row in committee["validators"] if row["algorithm_id"] == MLDSA44)
+        total_weight = sum(row["weight"] for row in committee["validators"])
+        assert voter["weight"] <= total_weight * 2 // 3, "the test ballot must remain below quorum"
+        set_hash = bytes.fromhex(committee["cell_hash"])
+
+        async def complaints():
+            account = await self.client.raw_get_account_state(ELECTOR)
+            data = Cell.one_from_boc(account.data).begin_parse()
+            data.load_maybe_ref()  # Current election.
+            data.load_maybe_ref()  # Credits.
+            past = data.load_dict(32)
+            assert past is not None and election in past
+            entry = past[election]
+            entry.skip_bits(32 + 32)
+            assert entry.load_bytes(32) == set_hash
+            entry.load_maybe_ref()  # Frozen participants.
+            entry.load_coins()  # Total stake.
+            entry.load_coins()  # Bonuses.
+            return entry.load_dict(256) or {}
+
+        assert not await complaints(), "the disposable election already contains complaints"
+        register_query = 0x4D4C434F
+        description = begin_cell().store_bytes(b"Disposable mixed-election vote witness").end_cell()
+        request = (
+            begin_cell()
+            .store_uint(REGISTER_COMPLAINT, 32)
+            .store_uint(register_query, 64)
+            .store_uint(election, 32)
+            .store_uint(0xBC, 8)
+            .store_bytes(bytes.fromhex(target["controller_id_hex"]))
+            .store_ref(description)
+            .store_uint(0, 32 + 8 + 256)
+            .store_coins(0)
+            .store_coins(1_000 * TOS)
+            .store_uint(0, 32)
+            .end_cell()
+        )
+        await wallet.send(transfer(wallet, ELECTOR, request, 500 * TOS))
+        registered = await eventually(
+            "Elector registers the disposable complaint",
+            lambda: self.elector_receipt(wallet, register_query),
+        )
+        assert registered == (COMPLAINT_REGISTERED, REGISTER_COMPLAINT), registered
+        (complaint_id,) = await complaints()
+        complaint_hash = complaint_id.to_bytes(32, "big")
+
+        control = tos_api.Engine_validator_createComplaintVoteRequest(
+            election, ("0x" + complaint_hash.hex()).encode()
+        )
+        signed = control.parse_result(await node.engine_console.request(control))
+        assert signed.perm_key == wallet.address.hash_part
+        body = Cell.one_from_boc(signed.to_send)
+        ballot = body.begin_parse()
+        assert ballot.load_uint(32) == PQ_COMPLAINT_VOTE
+        vote_query = ballot.load_uint(64)
+        assert ballot.load_uint(16) == voter["index"]
+        assert ballot.load_uint(32) == election and ballot.load_bytes(32) == complaint_hash
+        assert len(unpack_pq_bytes(ballot.load_ref())) == SUITE_LENGTH[MLDSA65]
+        assert not ballot.remaining_bits and not ballot.remaining_refs
+        await wallet.send(transfer(wallet, ELECTOR, body, TOS))
+        counted = await eventually(
+            "Elector counts the ML-DSA-65 ballot", lambda: self.elector_receipt(wallet, vote_query)
+        )
+        assert counted == (COMPLAINT_VOTE_COUNTED, PQ_COMPLAINT_VOTE), counted
+        record = (await complaints())[complaint_id]
+        record_boc = record.to_cell().to_boc()
+        remaining = verify_single_complaint_vote(
+            record, complaint_hash, set_hash, voter["index"], total_weight, voter["weight"]
+        )
+        (self.out / "mldsa65-complaint-vote.json").write_text(
+            json.dumps(
+                {
+                    "election_id": election,
+                    "complaint_hash": complaint_hash.hex(),
+                    "validator_set": set_hash.hex(),
+                    "voter": voter,
+                    "total_weight": total_weight,
+                    "weight_remaining": remaining,
+                    "receipt": {"query_id": vote_query, "op": counted[0], "detail": counted[1]},
+                    "ballot_boc": base64.b64encode(signed.to_send).decode(),
+                    "complaint_status_boc": base64.b64encode(record_boc).decode(),
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+
     async def retire_mldsa65(self, net, faucet, committee, historical):
         freeze = CONSENSUS_SUITE_BITS[MLDSA65]
         await self.submit_votes(faucet, 50, retirement(1, freeze), "freeze-65")
@@ -1465,6 +1582,7 @@ class Rehearsal:
                 assert actual == expected
                 print("V17_TARGET_COMMITTEE_INSTALLED", json.dumps(actual), flush=True)
                 if set(target) == set(SUITE_NAMES):
+                    await self.witness_mldsa65_complaint_vote(committee)
                     await self.witness_three_suites(net, options, committee)
                     assert existing is not None
                     await self.verify_checkpoint_upgrade(net, existing, committee)
