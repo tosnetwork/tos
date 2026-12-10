@@ -312,6 +312,10 @@ def main(schema=SCHEMA):
             ("PqSignature", {**longer, "algorithm_id": 255}, False),
         ]
     )
+    for signature in (carrier["signatures"][0], longer):
+        cases.append(
+            ("PqSignature", {**signature, "signature": signature["signature"] + "\n"}, False)
+        )
     primary = dict(algorithm_id=1, public_key=encoded(1312))
     rescue = dict(algorithm_id=3, public_key=encoded(32), policy="ready")
     module = dict(
