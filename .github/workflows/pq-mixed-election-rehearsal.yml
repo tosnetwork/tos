@@ -61,7 +61,7 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
             -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 4 --target create-state toslibjson \
-            tos-pq-consensus-key generate-random-id dht-server validator-engine tos-proof-verify
+            tos-pq-consensus-key generate-random-id dht-server validator-engine tos-proof-verify tos-proof-embedded
           cargo build --manifest-path tosctl/src/Cargo.toml --locked \
             -p contracts --example pq_pool_stake_order
           cargo test --manifest-path tosctl/src/Cargo.toml --locked --no-run \
@@ -83,9 +83,9 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE/legacy-src"
           cmake -S legacy-src -B legacy-build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
             -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
-          targets=(create-state gen_fif_smartcont_auto_config_code gen_fif_smartcont_auto_elector_code)
+          targets=(create-state gen_fif_smartcont_auto_config_code gen_fif_smartcont_auto_elector_code tos-proof-verify tos-proof-embedded)
           if [[ "$LEGACY_REPAIR" == true ]]; then
-            targets+=(validator-engine tos-proof-verify)
+            targets+=(validator-engine)
           fi
           cmake --build legacy-build --parallel 4 --target "${targets[@]}"
       - name: Activate v17 and rotate each seat on a four-validator loopback chain

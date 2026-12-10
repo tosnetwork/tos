@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -262,6 +263,14 @@ def three_suite_witness_seats(wallets, committee):
     return live
 
 
+def historical_identity(block):
+    return {key: block[key] for key in ("workchain", "shard", "seqno", "root_hash", "file_hash")}
+
+
+def block_identity(block):
+    return (block.workchain, block.shard, block.seqno, block.root_hash.hex(), block.file_hash.hex())
+
+
 async def current_head(client: ToslibClient):
     head = (await client.get_masterchain_info()).last
     assert head is not None
@@ -338,6 +347,105 @@ class Rehearsal:
         assert decode_governed_parameter(8, proven_config(result, 8)) == expected_version
         print(f"{label} verified at height {block.seqno}", flush=True)
         return result
+
+    async def prove_live_checkpoint(self, verifier, state, label, *, invalid_material=None):
+        request = self.out / "upgrade-live-request.json"
+        if not request.exists():
+            request.write_text('{"mode":"live","max_age_seconds":300,"config_params":[8,34]}\n')
+        args = [
+            verifier,
+            "verify",
+            "--anchor",
+            self.anchor,
+            "--request",
+            request,
+            "--state",
+            state,
+        ]
+        if invalid_material is None:
+            args.extend(
+                [
+                    "--liteserver",
+                    self.lite,
+                    "--save-material",
+                    self.out / f"{label}-material",
+                    "--timeout-seconds",
+                    "60",
+                ]
+            )
+        else:
+            args.extend(["--material", invalid_material])
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        (self.out / f"{label}.json").write_bytes(stdout)
+        (self.out / f"{label}.stderr").write_bytes(stderr)
+        result = json.loads(stdout)
+        if invalid_material is None:
+            assert process.returncode == 0 and result["status"] == "verified", (label, result)
+        else:
+            assert process.returncode != 0 and result["status"] == "refused", (label, result)
+        return result
+
+    async def prove_persisted_abi(self, install, label, *, initialize=False, reject=False):
+        state = self.out / "upgrade-abi-state"
+        if initialize:
+            state.mkdir(mode=0o700)
+        result = await asyncio.create_subprocess_exec(
+            sys.executable,
+            ROOT / "test/integration/pq_checkpoint_abi.py",
+            "--library",
+            install.build_dir / "lite-client/proof-verify/libtosproofverify.so",
+            "--evidence",
+            self.out,
+            "--label",
+            label,
+            *(["--initialize"] if initialize else []),
+            *(["--reject"] if reject else []),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await result.communicate()
+        (self.out / f"{label}-abi.json").write_bytes(stdout)
+        (self.out / f"{label}-abi.stderr").write_bytes(stderr)
+        assert result.returncode == 0, stderr.decode(errors="replace")
+
+    async def verify_checkpoint_upgrade(self, net, upgraded, committee):
+        state = self.out / "upgrade-live-state.json"
+        first = await self.prove_live_checkpoint(self.verifier, state, "new-client-mixed")
+        assert first["live"]["descends_from"] == historical_identity(upgraded["target"])
+        assert first["target"]["seqno"] > upgraded["target"]["seqno"]
+        actual = decode_validator_set(proven_config(first, 34))
+        assert committee_members(actual) == committee_members(committee)
+        assert decode_governed_parameter(8, proven_config(first, 8)) == 17
+        await self.prove_persisted_abi(self.install, "new-client-mixed")
+        saved_bytes = state.read_bytes()
+        assert historical_identity(json.loads(saved_bytes)["head"]) == historical_identity(
+            first["target"]
+        )
+
+        bad = self.out / "bad-checkpoint-material"
+        shutil.copytree(self.out / "new-client-mixed-material", bad)
+        fragment = bad / "chain-0000.tl"
+        payload = fragment.read_bytes()
+        fragment.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
+        await self.prove_live_checkpoint(
+            self.verifier, state, "bad-checkpoint", invalid_material=bad
+        )
+        assert state.read_bytes() == saved_bytes, "a refused proof replaced the checkpoint"
+        await self.prove_persisted_abi(self.install, "bad-checkpoint", reject=True)
+
+        await asyncio.wait_for(net.wait_mc_block(first["target"]["seqno"] + 4), 120)
+        reopened = await self.prove_live_checkpoint(self.verifier, state, "reopened-client-mixed")
+        assert reopened["live"]["descends_from"] == historical_identity(first["target"])
+        assert reopened["target"]["seqno"] > first["target"]["seqno"]
+        assert historical_identity(json.loads(state.read_bytes())["head"]) == historical_identity(
+            reopened["target"]
+        )
+        await self.prove_persisted_abi(self.install, "reopened-client-mixed")
 
     async def submit_votes(
         self, faucet: WalletV1, index, value, label, *, critical=True, expected_current=None
@@ -711,32 +819,47 @@ class Rehearsal:
             print(f"finalized with both suites required, installed weights {weights}", flush=True)
         return active
 
-    async def witness_three_suites(self, net, options, committee):
+    async def witness_three_suites(self, net, options, committee, *, label="three-suite-witness"):
         live = three_suite_witness_seats(self.wallets, committee)
         stopped = [seat for seat in range(len(self.nodes)) if seat not in live]
         # Keep the proof reader online even when the first seat is not in the witness.
         proof_seat = min(live)
         reader = await self.nodes[proof_seat].toslib_client()
-        lite = self.out / "lite-three-suite-witness.json"
+        lite = self.out / f"lite-{label}.json"
         lite.write_text(self.nodes[proof_seat].liteserver_config.to_json())
         offline = []
         try:
             for seat in stopped:
                 await self.nodes[seat].stop()
                 offline.append(seat)
-            before = (await current_head(reader)).seqno
+            start = await current_head(reader)
+            before = start.seqno
             target_height = before + 8
+            initial_shards = {
+                (shard.workchain, shard.shard): shard.seqno
+                for shard in (await reader.get_shards(start)).shards
+            }
+            assert initial_shards, "expected workchain shards before the quorum witness"
 
             async def at_witness_height():
                 head = await current_head(reader)
-                return head if head.seqno >= target_height else None
+                if head.seqno < target_height:
+                    return None
+                advanced = [
+                    shard
+                    for shard in (await reader.get_shards(head)).shards
+                    if shard.seqno > initial_shards.get((shard.workchain, shard.shard), head.seqno)
+                ]
+                return (head, advanced) if advanced else None
 
-            block = await eventually("three-suite quorum chain head", at_witness_height, 120)
-            proof = await self.prove(reader, lite, "three-suite-witness", [8, 34, 49], block)
+            block, advanced = await eventually(
+                "three-suite quorum masterchain and workchain advance", at_witness_height, 120
+            )
+            proof = await self.prove(reader, lite, label, [8, 34, 49], block)
             proven = decode_validator_set(proven_config(proof, 34))
             assert committee_members(proven) == committee_members(committee)
             assert three_suite_witness_seats(self.wallets, proven) == live
-            (self.out / "three-suite-online-seats.json").write_text(
+            (self.out / f"{label}-online-seats.json").write_text(
                 json.dumps(
                     {
                         "online": sorted(live),
@@ -744,6 +867,7 @@ class Rehearsal:
                         "start": before,
                         "target": proof["target"],
                         "committee": proven,
+                        "advanced_workchain_heads": [block_identity(shard) for shard in advanced],
                     },
                     indent=2,
                 )
@@ -753,6 +877,120 @@ class Rehearsal:
             for seat in offline:
                 await self.nodes[seat].run(options)
         await asyncio.wait_for(net.wait_mc_block(block.seqno + 5), 120)
+        return block
+
+    async def matching_observation(self, reader, reference, target, label):
+        async def ready():
+            try:
+                last = await current_head(reader)
+            except ToslibError as error:
+                if not _retryable_startup_lite_error(error):
+                    raise
+                return None
+            return last if last.seqno >= target.seqno else None
+
+        await eventually(label, ready, 180)
+        adopted = await reader.lookup_block(
+            workchain=target.workchain, shard=target.shard, seqno=target.seqno
+        )
+        assert adopted == target, f"{label}: different masterchain block identity"
+        expected = (await reference.get_shards(target)).shards
+        actual = (await reader.get_shards(adopted)).shards
+        assert expected and all(shard.seqno > 0 for shard in expected)
+        assert sorted(block_identity(shard) for shard in actual) == sorted(
+            block_identity(shard) for shard in expected
+        ), f"{label}: different workchain frontier"
+        return actual
+
+    async def recover_mixed_committee(self, net, dht, options, committee):
+        # Keep the wallet and governance provider on seat zero alive.
+        seat = next(i for i, member in enumerate(self.members) if i and member[0] == MLDSA65)
+        restarted = self.nodes[seat]
+        reference = self.client
+        await restarted.stop()
+        before = await current_head(reference)
+
+        async def advanced():
+            head = await current_head(reference)
+            return head if head.seqno >= before.seqno + 6 else None
+
+        target = await eventually("committee advances during ML-DSA-65 restart", advanced, 120)
+        await restarted.run(options)
+        reader = await restarted.toslib_client()
+        await self.matching_observation(reader, reference, target, "restarted ML-DSA-65 validator")
+        # The exact restarted 65 seat participates in this required-signers quorum.
+        witness = await self.witness_three_suites(net, options, committee, label="after-65-restart")
+
+        observer = net.create_full_node()
+        observer._local_config.validators = []
+        observer.announce_to(dht)
+        assert not any(
+            (observer.directory / name).exists()
+            for name in ("state", "celldb", "archive", "static")
+        ), "observer must begin from an empty block and state database"
+        await observer._run(
+            self.install.validator_engine_exe,
+            observer._local_config,
+            net.zerostate.as_validator_config(),
+            options,
+        )
+        observer_reader = await observer.toslib_client()
+        shards = await self.matching_observation(
+            observer_reader, reference, witness, "empty observer catches the mixed chain"
+        )
+        lite = self.out / "lite-empty-observer.json"
+        lite.write_text(observer.liteserver_config.to_json())
+        proof = await self.prove(observer_reader, lite, "empty-observer", [8, 34, 49], witness)
+        assert committee_members(
+            decode_validator_set(proven_config(proof, 34))
+        ) == committee_members(committee)
+        (self.out / "recovery-evidence.json").write_text(
+            json.dumps(
+                {
+                    "restarted_seat": seat,
+                    "empty_observer": observer.name,
+                    "target": proof["target"],
+                    "shards": [block_identity(shard) for shard in shards],
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        return witness
+
+    async def retire_mldsa65(self, net, faucet, committee, historical):
+        freeze = CONSENSUS_SUITE_BITS[MLDSA65]
+        await self.submit_votes(faucet, 50, retirement(1, freeze), "freeze-65")
+
+        async def freeze_at_head():
+            value = decode_governed_parameter(50, await read_parameter(self.client, 50))
+            return value if value and value[:2] == (1, freeze) else None
+
+        await eventually("ML-DSA-65 freeze committed", freeze_at_head)
+        proof = await self.prove(self.client, self.lite, "freeze-65", [8, 34, 49, 50])
+        assert decode_governed_parameter(50, proven_config(proof, 50))[:2] == (1, freeze)
+        rotations = [
+            (seat, MLDSA87) for seat, member in enumerate(self.members) if member[0] == MLDSA65
+        ]
+        current = decode_validator_set(proven_config(proof, 34))
+        assert committee_members(current) == committee_members(committee)
+        successor = await self.rotate(net, current, 2, rotations)
+        assert all(member["algorithm_id"] != MLDSA65 for member in successor["validators"])
+
+        async def acknowledged():
+            value = await freeze_at_head()
+            return value if value == (1, freeze, 1) else None
+
+        await eventually("Elector acknowledges the ML-DSA-65 freeze", acknowledged)
+        admitted = CONSENSUS_SUITE_BITS[MLDSA44] | CONSENSUS_SUITE_BITS[MLDSA87]
+        await self.vote(faucet, "retire-65", 49, admission(admitted), admitted)
+        await self.vote(faucet, "clear-65-freeze", 50, retirement(2, 0), (2, 0, 0))
+
+        replay = await self.prove(
+            self.client, self.lite, "retired-65-history", [8, 34, 49], historical
+        )
+        historical_set = decode_validator_set(proven_config(replay, 34))
+        assert committee_members(historical_set) == committee_members(committee)
 
     async def repair_legacy_node(
         self, net: Network, reader: ToslibClient, lite: Path, options: StartOptions
@@ -945,6 +1183,22 @@ class Rehearsal:
             assert decode_governed_parameter(8, current_version) == 16
             if self.genesis_install is not None:
                 await self.upgrade_governance(faucet, initial_block)
+            if target is not None and set(target) == set(SUITE_NAMES):
+                assert self.genesis_install is not None
+                legacy_proof = (
+                    self.genesis_install.build_dir / "lite-client/proof-verify/tos-proof-verify"
+                )
+                existing = await self.prove_live_checkpoint(
+                    legacy_proof, self.out / "upgrade-live-state.json", "old-client-v16"
+                )
+                assert decode_governed_parameter(8, proven_config(existing, 8)) == 16
+                state = json.loads((self.out / "upgrade-live-state.json").read_text())
+                assert historical_identity(state["head"]) == historical_identity(existing["target"])
+                held = decode_validator_set(proven_config(existing, 34))
+                assert committee_members(held) == committee_members(committee)
+                await self.prove_persisted_abi(
+                    self.genesis_install, "old-client-v16", initialize=True
+                )
             await self.vote(faucet, "activate-v17", 8, activated_version(current_version, 17), 17)
             if wallet_governance:
                 await self.wallet_governance(
@@ -968,6 +1222,9 @@ class Rehearsal:
                 print("V17_TARGET_COMMITTEE_INSTALLED", json.dumps(actual), flush=True)
                 if set(target) == set(SUITE_NAMES):
                     await self.witness_three_suites(net, options, committee)
+                    await self.verify_checkpoint_upgrade(net, existing, committee)
+                    historical = await self.recover_mixed_committee(net, dht, options, committee)
+                    await self.retire_mldsa65(net, faucet, committee, historical)
                 return
             await self.vote(faucet, "admit-both", 49, admission(3), 3)
             for seat in range(4):
@@ -1036,6 +1293,8 @@ def main():
     args = parser.parse_args()
     if args.target_committee and (args.wallet_governance or args.legacy_build):
         parser.error("--target-committee is incompatible with the legacy-node and wallet drills")
+    if args.target_committee and not args.legacy_genesis:
+        parser.error("--target-committee requires the original v16 genesis and proof build")
     out = args.out.resolve()
     out.mkdir(parents=True)
     genesis_install = Install(*args.legacy_genesis) if args.legacy_genesis else None
