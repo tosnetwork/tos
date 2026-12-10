@@ -78,6 +78,32 @@ class DnsGovernanceEvidenceTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         DNS["param4_root_id"]()
 
+    def test_dns_terminal_result_requires_live_item_and_exact_path(self):
+        check = DNS["terminal_dns_resolution"]
+        path = ("-1:" + "11" * 32, "0:" + "22" * 32, "0:" + "33" * 32)
+        complete = (
+            "Result for domain 'alice.tos' (all categories)\n"
+            "resolved at block (-1,8000000000000000,10) in 3 hop(s)\n"
+            f"resolver path: {' '.join(address.upper() for address in path)}\n"
+        )
+        self.assertTrue(check(0, complete, "alice.tos", path))
+        for status, transcript in (
+            (0, f"next resolver is {path[-1]}\n{path[-1]} is empty (cannot run method)\n"),
+            (1, complete),
+            (0, complete.replace(path[1].upper(), path[-1].upper())),
+            (0, complete.replace("alice.tos", "bob.tos")),
+        ):
+            self.assertFalse(check(status, transcript, "alice.tos", path))
+
+    def test_engine_provenance_checks_embedded_commit(self):
+        check = DNS["validate_engine_version"]
+        current = "ab" * 20
+        version = f"validator-engine build information: [ Commit: {current}, Date: 2026-12-10]"
+        self.assertEqual(check(version, current), current)
+        for line in (version.replace(current, "cd" * 20), "version without identity"):
+            with self.assertRaisesRegex(RuntimeError, "validator-engine build commit"):
+                check(line, current)
+
 
 if __name__ == "__main__":
     unittest.main()

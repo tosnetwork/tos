@@ -55,6 +55,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -361,7 +362,7 @@ async def registration_receipt(
     before_head: dict,
     auction_start: int,
 ) -> bool:
-    """Return whether the exact registration succeeded; require VM 199 before launch."""
+    """Verify the exact registration receipt and return whether it was prelaunch."""
     deadline = time.monotonic() + 45
     wallet_tx = collection_tx = None
     while time.monotonic() < deadline:
@@ -565,21 +566,19 @@ async def async_poll(fn, timeout: float = 90.0, interval: float = 2.0) -> bool:
     return False
 
 
-def gen_artifacts() -> dict:
+def gen_artifacts(auction_start: int = VECTORS["auction_start_time"]) -> dict:
     """Run gen-deploy.fif; return addresses and StateInit cells."""
     env = dict(os.environ)
     env["PATH"] = f"{BUILD_DIR}/crypto:{env['PATH']}"
     env["FIFTPATH"] = str(REPO / "crypto/fift/lib")
     out = subprocess.run(
-        # The start time is deployment data. This localnet deploys the same
-        # data the committed vectors describe, so the derived addresses can be
-        # compared with them. `allow-elapsed` keeps the run working once that
-        # instant has passed; it changes no artifact.
+        # The default start reproduces the vectors. The governance fixture supplies
+        # its own elapsed start so it can register a live item before resolving it.
         [
             "fift",
             "-s",
             "deploy/gen-deploy.fif",
-            str(VECTORS["auction_start_time"]),
+            str(auction_start),
             "allow-elapsed",
         ],
         cwd=DNS_DIR,
@@ -588,7 +587,7 @@ def gen_artifacts() -> dict:
         text=True,
         check=True,
     ).stdout
-    addrs = {}
+    addrs: dict = {"auction_start_time": auction_start}
     for line in out.splitlines():
         if line.startswith("collection address: "):
             addrs["collection"] = line.split(": ")[1].strip()
@@ -603,7 +602,16 @@ def gen_artifacts() -> dict:
     return addrs
 
 
-def record_provenance(artifacts: dict) -> None:
+def validate_engine_version(output: str, expected_commit: str) -> str:
+    matches = re.findall(r"\bCommit: ([0-9a-f]{40})(?=,|\s|$)", output)
+    if matches != [expected_commit]:
+        raise RuntimeError(
+            f"validator-engine build commit {matches!r} differs from {expected_commit}"
+        )
+    return matches[0]
+
+
+def record_provenance(artifacts: dict, *, phase: str = "genesis") -> None:
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
     tracked = subprocess.check_output(
         ["git", "status", "--porcelain", "--untracked-files=no"], cwd=REPO, text=True
@@ -631,10 +639,19 @@ def record_provenance(artifacts: dict) -> None:
         name: {"path": str(path.resolve()), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
         for name, path in paths.items()
     }
-    (WORKDIR / "provenance.json").write_text(
+    engine_version = subprocess.run(
+        [str(paths["validator_engine"]), "-V"], capture_output=True, text=True, check=True
+    )
+    version_output = engine_version.stdout + engine_version.stderr
+    engine_commit = validate_engine_version(version_output, head)
+    (WORKDIR / f"{phase}-engine-version.txt").write_text(version_output, encoding="utf-8")
+    provenance = "provenance.json" if phase == "genesis" else f"{phase}-provenance.json"
+    (WORKDIR / provenance).write_text(
         json.dumps(
             {
                 "source_commit": head,
+                "engine_build_commit": engine_commit,
+                "auction_start_time": artifacts["auction_start_time"],
                 "root": artifacts["root"],
                 "collection": artifacts["collection"],
                 "artifacts": hashes,
@@ -698,15 +715,37 @@ def transfer_message(faucet, dest: str, amount: int, body: Cell) -> WalletMessag
     )
 
 
-def lite_client_dnsresolve(global_config: Path, name: str) -> str:
+def run_lite_client_dnsresolve(global_config: Path, name: str) -> subprocess.CompletedProcess[str]:
     lite = BUILD_DIR / "lite-client/lite-client"
-    proc = subprocess.run(
+    return subprocess.run(
         [str(lite), "-C", str(global_config), "-t", "30", "-c", f"dnsresolve {name}"],
         capture_output=True,
         text=True,
         timeout=90,
     )
+
+
+def lite_client_dnsresolve(global_config: Path, name: str) -> str:
+    proc = run_lite_client_dnsresolve(global_config, name)
     return proc.stdout + proc.stderr
+
+
+def terminal_dns_resolution(
+    returncode: int, stdout: str, name: str, expected_path: tuple[str, str, str]
+) -> bool:
+    lines = [line.strip() for line in stdout.splitlines()]
+    terminal = f"Result for domain '{name}' (all categories)"
+    path = "resolver path: " + " ".join(expected_path)
+    results = [index for index, line in enumerate(lines) if line == terminal]
+    if returncode != 0 or len(results) != 1:
+        return False
+    provenance = lines[results[0] + 1 : results[0] + 3]
+    return (
+        len(provenance) == 2
+        and provenance[0].startswith("resolved at block ")
+        and provenance[0].endswith(" in 3 hop(s)")
+        and provenance[1].lower() == path.lower()
+    )
 
 
 def param4_root_id() -> str | None:
@@ -748,6 +787,22 @@ def config_contract_address() -> str:
     cfg = rpc_call("getConfigParam", config_id=0)["result"]
     cell = Cell.one_from_boc(base64.b64decode(cfg["config"]["bytes"]))
     return "-1:" + cell.begin_parse().load_bytes(32).hex()
+
+
+async def register_label(faucet, collection_addr: str, auction_start: int) -> tuple[bool, int, int]:
+    now = int(time.time())
+    price = min_price(len(LABEL), now, auction_start)
+    bid = price + 1 * NANO
+    print(f"  minimum price now: {price / NANO} TOS; sending {bid / NANO} TOS")
+    body = begin_cell().store_uint(0, 32).store_bytes(LABEL.encode()).end_cell()
+    faucet_addr = faucet.address.to_str(is_user_friendly=False)
+    faucet_lt, collection_lt = last_lt(faucet_addr), last_lt(collection_addr)
+    before_head = finalized_mc_header()
+    await faucet.send(transfer_message(faucet, collection_addr, bid, body))
+    prelaunch = await registration_receipt(
+        faucet_addr, collection_addr, faucet_lt, collection_lt, before_head, auction_start
+    )
+    return prelaunch, now, bid
 
 
 async def run_governance_checks(
@@ -972,12 +1027,23 @@ async def run_governance_checks(
             print(f"  post-vote transaction dump failed: {exc}")
     check("ConfigParam 4 appears after the validator vote", activated)
 
-    out = lite_client_dnsresolve(global_config, f"{LABEL}.tos")
-    (WORKDIR / "governance-resolution.txt").write_text(out, encoding="utf-8")
+    used, delegate = dnsresolve(collection_addr, b"\0" + LABEL.encode() + b"\0")
+    if used <= 0 or delegate is None:
+        raise RuntimeError("the active Collection did not delegate to a Domain Item")
+    item_addr = next_resolver_target(delegate)
+    prelaunch, _, _ = await register_label(faucet, collection_addr, artifacts["auction_start_time"])
+    if prelaunch or not await async_poll(lambda: account_state(item_addr) == "active", timeout=120):
+        raise RuntimeError("governance rehearsal did not register and activate its Domain Item")
+
+    domain = f"{LABEL}.tos"
+    expected_path = (root_addr, collection_addr, item_addr)
+    resolution = run_lite_client_dnsresolve(global_config, domain)
+    (WORKDIR / "governance-resolution.stdout").write_text(resolution.stdout, encoding="utf-8")
+    (WORKDIR / "governance-resolution.stderr").write_text(resolution.stderr, encoding="utf-8")
     resolution_ok = check(
         "resolution works on the running chain after activation",
-        VECTORS["alice_item_address"].split(":")[1].upper() in out,
-        out[-400:],
+        terminal_dns_resolution(resolution.returncode, resolution.stdout, domain, expected_path),
+        (resolution.stdout + resolution.stderr)[-400:],
     )
     (WORKDIR / "governance-outcome.json").write_text(
         json.dumps(
@@ -992,7 +1058,9 @@ async def run_governance_checks(
                 "initial_cp4": initial_cp4,
                 "activated_cp4": param4_root_id(),
                 "root_account_id": root_id.hex(),
-                "expected_item": VECTORS["alice_item_address"],
+                "resolution_domain": domain,
+                "resolver_path": expected_path,
+                "resolution_exit_code": resolution.returncode,
                 "resolution_ok": resolution_ok,
                 **vote_fields,
             },
@@ -1105,22 +1173,8 @@ async def run_checks(faucet, artifacts: dict, global_config: Path) -> None:
     )
 
     print("\n=== REGISTER: op-0 comment opens the auction and deploys the item ===")
-    now = int(time.time())
-    price = min_price(len(LABEL), now, VECTORS["auction_start_time"])
-    bid = price + 1 * NANO
-    print(f"  minimum price now: {price / NANO} TOS; sending {bid / NANO} TOS")
-    body = begin_cell().store_uint(0, 32).store_bytes(LABEL.encode()).end_cell()
-    faucet_addr = faucet.address.to_str(is_user_friendly=False)
-    faucet_lt, collection_lt = last_lt(faucet_addr), last_lt(collection_addr)
-    before_head = finalized_mc_header()
-    await faucet.send(transfer_message(faucet, collection_addr, bid, body))
-    prelaunch = await registration_receipt(
-        faucet_addr,
-        collection_addr,
-        faucet_lt,
-        collection_lt,
-        before_head,
-        VECTORS["auction_start_time"],
+    prelaunch, now, bid = await register_label(
+        faucet, collection_addr, VECTORS["auction_start_time"]
     )
 
     if prelaunch:
@@ -1233,6 +1287,10 @@ async def main() -> int:
     # Phase B: governance activation on a chain born without ConfigParam 4
     if "governance" in phases:
         profile = governance_profile(os.environ.get("DNS_E2E_GOVERNANCE_SUITE", "mldsa44"))
+        # Use an already-open auction on this disposable chain. The genesis phase
+        # above still validates the committed production-candidate deployment vectors.
+        governance_artifacts = gen_artifacts(int(time.time()) - 3600)
+        record_provenance(governance_artifacts, phase="governance")
         async with Network(install, WORKDIR / "net-gov", base_port=25500) as network:
             network.config.enable_config_voting = True
             network.config.global_version = profile[0]
@@ -1251,7 +1309,7 @@ async def main() -> int:
                 faucet = network.zerostate.main_wallet(client)
                 lite_cfg = WORKDIR / "liteclient.gov.config.json"
                 lite_cfg.write_text(node.liteserver_config.to_json())
-                await run_governance_checks(faucet, artifacts, lite_cfg, node, profile)
+                await run_governance_checks(faucet, governance_artifacts, lite_cfg, node, profile)
             finally:
                 for t in (node_task, dht_task):
                     t.cancel()
