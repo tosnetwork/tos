@@ -964,11 +964,12 @@ class Rehearsal:
 
         async def freeze_at_head():
             value = decode_governed_parameter(50, await read_parameter(self.client, 50))
-            return value if value and value[:2] == (1, freeze) else None
+            return value if isinstance(value, tuple) and value[:2] == (1, freeze) else None
 
         await eventually("ML-DSA-65 freeze committed", freeze_at_head)
         proof = await self.prove(self.client, self.lite, "freeze-65", [8, 34, 49, 50])
-        assert decode_governed_parameter(50, proven_config(proof, 50))[:2] == (1, freeze)
+        committed = decode_governed_parameter(50, proven_config(proof, 50))
+        assert isinstance(committed, tuple) and committed[:2] == (1, freeze)
         rotations = [
             (seat, MLDSA87) for seat, member in enumerate(self.members) if member[0] == MLDSA65
         ]
@@ -1183,6 +1184,7 @@ class Rehearsal:
             assert decode_governed_parameter(8, current_version) == 16
             if self.genesis_install is not None:
                 await self.upgrade_governance(faucet, initial_block)
+            existing = None
             if target is not None and set(target) == set(SUITE_NAMES):
                 assert self.genesis_install is not None
                 legacy_proof = (
@@ -1222,6 +1224,7 @@ class Rehearsal:
                 print("V17_TARGET_COMMITTEE_INSTALLED", json.dumps(actual), flush=True)
                 if set(target) == set(SUITE_NAMES):
                     await self.witness_three_suites(net, options, committee)
+                    assert existing is not None
                     await self.verify_checkpoint_upgrade(net, existing, committee)
                     historical = await self.recover_mixed_committee(net, dht, options, committee)
                     await self.retire_mldsa65(net, faucet, committee, historical)
