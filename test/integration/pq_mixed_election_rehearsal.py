@@ -8,12 +8,16 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
+from typing import Any, NotRequired, TypedDict
+from urllib.request import Request, urlopen
 
 from contract import WalletV1, WalletV1Blueprint
 from pytosiq_core import (
@@ -345,6 +349,83 @@ def audit_block_certificate(
         "certificate_size": len(certificate),
         "certificate_sha256": hashlib.sha256(certificate).hexdigest(),
     }
+
+
+class ExplorerReceipt(TypedDict):
+    method: str
+    params: dict[str, object]
+    http_status: int
+    response_bytes: int
+    response_sha256: str
+    response: dict[str, Any]
+    weight_by_suite: NotRequired[dict[int, int]]
+
+
+def read_explorer_rpc(rpc_port: int, method: str, params: dict[str, object]) -> ExplorerReceipt:
+    envelope = {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": method,
+        "params": params,
+    }
+    request = Request(
+        f"http://127.0.0.1:{rpc_port}/jsonRPC",
+        data=json.dumps(envelope).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urlopen(request, timeout=35) as response:
+        assert response.status == 200, response.status
+        raw = response.read((17 << 20) + 1)
+    assert len(raw) <= 17 << 20, "proof response exceeds the receipt budget"
+    reply = json.loads(raw)
+    assert reply["id"] == 17 and "result" in reply, reply
+    return {
+        "method": method,
+        "params": params,
+        "http_status": 200,
+        "response_bytes": len(raw),
+        "response_sha256": hashlib.sha256(raw).hexdigest(),
+        "response": reply,
+    }
+
+
+def read_explorer_finality(
+    rpc_port: int, block, committee, expected_signers: set[str]
+) -> ExplorerReceipt:
+    receipt = read_explorer_rpc(
+        rpc_port, "getMasterchainBlockSignatures", {"seqno": block.seqno, "with_proof": True}
+    )
+    result = receipt["response"]["result"]
+    assert result["@type"] == "blocks.blockSignatures.simplexPq"
+    identity = result["id"]
+    assert identity["workchain"] == block.workchain and identity["seqno"] == block.seqno
+    assert int(identity["shard"]) == block.shard
+    assert base64.b64decode(identity["root_hash"], validate=True) == block.root_hash
+    assert base64.b64decode(identity["file_hash"], validate=True) == block.file_hash
+    assert result["proof"]["to"] == identity
+    verification = result["verification"]
+    assert verification["status"] == "node_verified"
+    assert verification["scope"] == "anchored_finality"
+    assert verification["expected_session_id"] == result["session_id"]
+    members = {row["controller_id_hex"]: row for row in committee["validators"]}
+    reported_signers = set()
+    weight_by_suite = {}
+    for signature in result["signatures"]:
+        signer = base64.b64decode(signature["validator_id"], validate=True).hex()
+        member = members[signer]
+        suite = signature["algorithm_id"]
+        assert signer not in reported_signers and suite == member["algorithm_id"]
+        reported_signers.add(signer)
+        assert len(base64.b64decode(signature["signature"], validate=True)) == SUITE_LENGTH[suite]
+        weight_by_suite[suite] = weight_by_suite.get(suite, 0) + member["weight"]
+    assert reported_signers == expected_signers and set(weight_by_suite) == set(SUITE_NAMES)
+    total = sum(member["weight"] for member in members.values())
+    assert int(verification["total_weight"]) == total
+    assert int(verification["verified_weight"]) == sum(weight_by_suite.values())
+    assert int(verification["quorum_threshold"]) == (total * 2 + 2) // 3
+    assert int(verification["verified_weight"]) >= int(verification["quorum_threshold"])
+    receipt["weight_by_suite"] = weight_by_suite
+    return receipt
 
 
 async def current_head(client: ToslibClient):
@@ -1045,11 +1126,14 @@ class Rehearsal:
             (observer.directory / name).exists()
             for name in ("state", "celldb", "archive", "static")
         ), "observer must begin from an empty block and state database"
+        with socket.socket() as rpc_address:
+            rpc_address.bind(("127.0.0.1", 0))
+            rpc_port = rpc_address.getsockname()[1]
         await observer._run(
             self.install.validator_engine_exe,
             observer._local_config,
             net.zerostate.as_validator_config(),
-            options,
+            replace(options, args=[*options.args, "--json-rpc-address", f"127.0.0.1:{rpc_port}"]),
         )
         observer_reader = await observer.toslib_client()
         shards = await self.matching_observation(
@@ -1061,6 +1145,42 @@ class Rehearsal:
         assert committee_members(
             decode_validator_set(proven_config(proof, 34))
         ) == committee_members(committee)
+        witnessed_seats = three_suite_witness_seats(self.wallets, committee)
+        witness_signers = {self.wallets[seat].address.hash_part.hex() for seat in witnessed_seats}
+        receipt = await asyncio.to_thread(
+            read_explorer_finality, rpc_port, witness, committee, witness_signers
+        )
+        cp34 = await asyncio.to_thread(
+            read_explorer_rpc,
+            rpc_port,
+            "getConfigParam",
+            {"param": 34, "block_id": receipt["response"]["result"]["id"], "with_proof": True},
+        )
+        config = cp34["response"]["result"]
+        assert config["block_id"] == receipt["response"]["result"]["id"]
+        assert config["state_proof"] and config["config_proof"]
+        reported = decode_validator_set(
+            Cell.one_from_boc(base64.b64decode(config["config"]["bytes"], validate=True))
+        )
+        assert reported["cell_hash"] == proven_config(proof, 34).hash.hex()
+        assert {
+            base64.b64decode(row["validator_id"], validate=True).hex(): (
+                row["algorithm_id"],
+                base64.b64decode(row["key_id"], validate=True).hex(),
+                int(row["weight"]),
+            )
+            for row in config["validator_set"]["validators"]
+        } == {
+            row["controller_id_hex"]: (
+                row["algorithm_id"],
+                row["consensus_key_id_hex"],
+                row["weight"],
+            )
+            for row in reported["validators"]
+        }
+        (self.out / "mixed-explorer-rpc-evidence.json").write_text(
+            json.dumps([receipt, cp34], indent=2) + "\n"
+        )
         (self.out / "recovery-evidence.json").write_text(
             json.dumps(
                 {
