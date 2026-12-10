@@ -383,7 +383,8 @@ def main() -> None:
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--build", type=Path, default=REPO / "build")
     parser.add_argument("--capture", type=Path)
-    parser.add_argument("--base-port", type=int, default=42000)
+    # Keep all three reserved fixture ranges below the usual Linux ephemeral ports.
+    parser.add_argument("--base-port", type=int, default=27600)
     parser.add_argument("--wallet-index-fixtures", action="store_true")
     parser.add_argument(
         "--mixed-consensus",
