@@ -706,6 +706,13 @@ def _tail_percentiles_ms(values: list[float]) -> dict[str, float | int | None]:
     }
 
 
+def _persisted_percentiles_ms(values: list[float]) -> dict[str, float | int | None]:
+    return {
+        **_tail_percentiles_ms(values),
+        "p50": _nearest_rank(values, 0.50) if values else None,
+    }
+
+
 def workload_steady_masterchain_blocks(window: dict[str, Any]) -> list[ObservedBlock]:
     """Select distinct applied heads actually reported during the steady send window."""
     start = window["steady_start_unix_ns"]
@@ -753,6 +760,8 @@ def _persisted_finality_sample(
     trace_paths: dict[str, Path],
     observed: list[ObservedBlock],
     consensus: dict[int, dict[str, Any]],
+    *,
+    shared_monotonic_clock: bool = False,
 ) -> dict[str, Any]:
     """Measure proposal to durable marker on the same proposer for each agreed block."""
     trace_ids: dict[int, str] = {}
@@ -766,10 +775,10 @@ def _persisted_finality_sample(
     wanted = set(trace_ids.values())
     generation: dict[str, list[tuple[str, int]]] = {}
     markers: dict[tuple[str, str], list[int]] = {}
-    missing_traces = []
+    missing_traces = set()
     for node, path in trace_paths.items():
         if not path.is_file():
-            missing_traces.append(node)
+            missing_traces.add(node)
             continue
         for _, line in _complete_jsonl_lines(path):
             row = json.loads(line)
@@ -827,6 +836,7 @@ def _persisted_finality_sample(
             row["reason"] = "candidate_collator_mismatch"
             continue
         row["proposer_node"] = node
+        row["generated_monotonic_ns"] = start
         endings = markers.get((trace_id, node), [])
         if len(endings) != 1:
             row["reason"] = "ambiguous_proposer_marker" if endings else "missing_proposer_marker"
@@ -836,18 +846,64 @@ def _persisted_finality_sample(
             row["reason"] = "non_monotonic_pair"
             continue
         duration = (end - start) / 1_000_000
-        row.update(generated_monotonic_ns=start, marker_monotonic_ns=end, duration_ms=duration)
+        row.update(marker_monotonic_ns=end, duration_ms=duration)
         durations.append(duration)
+
+    marker_counts = dict.fromkeys(trace_paths, 0)
+    validator_durations: dict[str, list[float]] = {node: [] for node in trace_paths}
+    for row in observations:
+        trace_id = row["candidate_trace_id"]
+        candidate = consensus.get(row["height"])
+        identifiable = (
+            trace_id is not None
+            and candidate is not None
+            and not candidate["candidate_digest_ambiguous"]
+        )
+        start = row.get("generated_monotonic_ns")
+        per_node: dict[str, dict[str, Any]] = {}
+        for node in trace_paths:
+            marker: dict[str, Any] = {}
+            per_node[node] = marker
+            timestamps = markers.get((trace_id, node), [])
+            if not identifiable:
+                marker["reason"] = "unverified_candidate_identity"
+            elif node in missing_traces:
+                marker["reason"] = "missing_trace_file"
+            elif len(timestamps) != 1:
+                marker["reason"] = "ambiguous_marker" if timestamps else "missing_marker"
+            else:
+                end = timestamps[0]
+                marker["marker_monotonic_ns"] = end
+                marker_counts[node] += 1
+                if start is None:
+                    marker["reason"] = "missing_verified_generation"
+                elif not shared_monotonic_clock and node != row["proposer_node"]:
+                    marker["reason"] = "unqualified_clock_domain"
+                elif end < start:
+                    marker["reason"] = "non_monotonic_pair"
+                else:
+                    elapsed = (end - start) / 1_000_000
+                    marker["duration_ms"] = elapsed
+                    validator_durations[node].append(elapsed)
+        row["validator_markers"] = per_node
 
     return {
         "scope": "observed masterchain blocks, measured on each proposer",
         "release_evidence_eligible": False,
         "expected_blocks": len(observed),
         "missing_trace_files": sorted(missing_traces),
-        "distribution_ms": {
-            **_tail_percentiles_ms(durations),
-            "p50": _nearest_rank(durations, 0.50) if durations else None,
+        "validator_marker_coverage": {
+            "clock_domain": "shared_linux_monotonic" if shared_monotonic_clock else "per_node_only",
+            "nodes": {
+                node: {
+                    "expected_markers": len(observed),
+                    "observed_markers": marker_counts[node],
+                    "distribution_ms": _persisted_percentiles_ms(validator_durations[node]),
+                }
+                for node in sorted(trace_paths)
+            },
         },
+        "distribution_ms": _persisted_percentiles_ms(durations),
         "observations": observations,
     }
 
@@ -907,25 +963,34 @@ async def workload_persisted_finality(
     consensus = _structured_masterchain_timing(session_logs, selected) if selected else {}
     results = []
     for window, observed in zip(windows, observed_windows, strict=True):
-        sample = _persisted_finality_sample(trace_paths, observed, consensus)
+        sample = _persisted_finality_sample(
+            trace_paths, observed, consensus, shared_monotonic_clock=shared_monotonic_clock
+        )
         lower = window["steady_start_monotonic_ns"]
         upper = window["send_end_monotonic_ns"]
         generation_duration = None
+        per_validator_generation_duration = None
         if shared_monotonic_clock:
             durations = []
+            by_validator: dict[str, list[float]] = {node: [] for node in trace_paths}
             observed_at = {block.height: block.observed_monotonic_ns for block in observed}
             for row in sample["observations"]:
-                if "duration_ms" not in row:
+                if "generated_monotonic_ns" not in row:
                     continue
                 in_window = (
                     lower <= row["generated_monotonic_ns"] <= min(upper, observed_at[row["height"]])
                 )
                 row["generated_in_steady_window"] = in_window
                 if in_window:
-                    durations.append(row["duration_ms"])
-            generation_duration = {
-                **_tail_percentiles_ms(durations),
-                "p50": _nearest_rank(durations, 0.50) if durations else None,
+                    if "duration_ms" in row:
+                        durations.append(row["duration_ms"])
+                    for node, marker in row["validator_markers"].items():
+                        if "duration_ms" in marker:
+                            by_validator[node].append(marker["duration_ms"])
+            generation_duration = _persisted_percentiles_ms(durations)
+            per_validator_generation_duration = {
+                node: _persisted_percentiles_ms(durations)
+                for node, durations in by_validator.items()
             }
         sample.update(
             {
@@ -935,6 +1000,7 @@ async def workload_persisted_finality(
                     str(block.height): validated_by_height[block.height] for block in observed
                 },
                 "generation_in_steady_window_distribution_ms": generation_duration,
+                "generation_in_steady_window_by_validator_ms": per_validator_generation_duration,
                 "clock_domain": "shared_linux_monotonic"
                 if shared_monotonic_clock
                 else "unqualified",
@@ -1798,6 +1864,7 @@ async def observe_sustained_consensus(
     *,
     simplex_validator_names: list[str] | None = None,
     finality_trace_paths: dict[str, Path] | None = None,
+    shared_monotonic_clock: bool = False,
     wall_clocks_comparable: bool = True,
     lite_budget: LiteConnectionBudget | None = None,
 ) -> dict[str, Any]:
@@ -1946,7 +2013,10 @@ async def observe_sustained_consensus(
     )
     if finality_trace_paths is not None:
         summary["persisted_finality_at_proposers"] = _persisted_finality_sample(
-            finality_trace_paths, observed, consensus_by_height
+            finality_trace_paths,
+            observed,
+            consensus_by_height,
+            shared_monotonic_clock=shared_monotonic_clock,
         )
     summary["lite_query_pacing"] = {
         "window_seconds": pacer.window_seconds,
@@ -2115,6 +2185,8 @@ async def run_cluster(
                     node.name: path
                     for node, path in zip(validator_nodes, trace_paths[:validators], strict=True)
                 },
+                shared_monotonic_clock=backend.manifest()["kind"] == "local-process"
+                and local_monotonic_clock_shared([node.process_id for node in validator_nodes]),
                 wall_clocks_comparable=backend.manifest()["kind"] == "local-process",
             )
             if sustained is not None

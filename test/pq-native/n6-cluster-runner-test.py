@@ -911,6 +911,22 @@ def check_persisted_finality_sample(directory: Path) -> None:
         and report["release_evidence_eligible"] is False,
         "absent raw data or diagnostic release status was hidden",
     )
+    require(
+        rows[30]["validator_markers"]["peer"].get("reason") == "unqualified_clock_domain"
+        and rows[31]["validator_markers"]["proposer"].get("reason") == "missing_marker"
+        and rows[34]["validator_markers"]["proposer"].get("reason") == "ambiguous_marker"
+        and rows[30]["validator_markers"]["absent"].get("reason") == "missing_trace_file"
+        and report["validator_marker_coverage"]["nodes"]["peer"]["observed_markers"] == 2,
+        "whole-committee evidence hid a missing or ambiguous marker or compared independent clocks",
+    )
+    shared = _persisted_finality_sample(paths, observed, consensus, shared_monotonic_clock=True)
+    shared_rows = {row["height"]: row["validator_markers"] for row in shared["observations"]}
+    require(
+        shared_rows[30]["peer"]["reason"] == "non_monotonic_pair"
+        and shared_rows[31]["peer"]["duration_ms"] == 60.0
+        and shared["validator_marker_coverage"]["nodes"]["peer"]["distribution_ms"]["count"] == 1,
+        "shared clock evidence lost a peer marker or used a negative duration",
+    )
     for collators, reason in (
         ([], "missing_candidate_collator"),
         (["proposer", "peer"], "ambiguous_candidate_collator"),
@@ -1190,7 +1206,10 @@ def check_sustained_timing_split(directory: Path) -> None:
         ],
     }
     peer_trace = directory / "peer-trace.jsonl"
-    peer_trace.touch()
+    peer_trace.write_text(
+        json.dumps(event("node-b", parent_trace, "finalized_marker_written", 4_500_000, 5_000_000))
+        + "\n"
+    )
     traces = {"node-a": proposer_trace, "node-b": peer_trace}
     names = {name: client(name) for name in traces}
     (joined,) = asyncio.run(workload_persisted_finality([window], names, logs, traces))
@@ -1246,6 +1265,11 @@ def check_sustained_timing_split(directory: Path) -> None:
         tail_result["generation_in_steady_window_distribution_ms"]["p99"] == 3.0,
         "a slow persistence marker after the steady window was silently discarded",
     )
+    require(
+        tail_result["generation_in_steady_window_by_validator_ms"]["node-b"]["p99"] == 3.5
+        and joined["generation_in_steady_window_by_validator_ms"] is None,
+        "peer tails were silently lost or measured across an unqualified clock domain",
+    )
     try:
         incompatible = {name: client(name, file_tag=17) for name in traces}
         asyncio.run(workload_persisted_finality([window], incompatible, logs, traces))
@@ -1277,7 +1301,8 @@ def check_sustained_timing_split(directory: Path) -> None:
         {"node-a": proposer_trace}, [ObservedBlock(6, agreed[6], 5_000_000)], ambiguous
     )
     require(
-        report["observations"][0].get("reason") == "ambiguous_candidate_digest",
+        report["observations"][0].get("reason") == "ambiguous_candidate_digest"
+        and report["validator_marker_coverage"]["nodes"]["node-a"]["observed_markers"] == 0,
         "same candidate digest in two different slots became a timing sample",
     )
 

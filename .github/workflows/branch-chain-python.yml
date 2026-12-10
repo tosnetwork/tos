@@ -505,6 +505,12 @@ jobs:
           for replies in sample["validated_block_ids_by_node"].values():
               assert sorted(replies) == sample["validator_nodes"]
               assert len(set(replies.values())) == 1 and next(iter(replies.values())) in expected_blocks
+          coverage = sample["validator_marker_coverage"]["nodes"]
+          durations = sample["generation_in_steady_window_by_validator_ms"]
+          assert sorted(coverage) == sorted(durations) == sample["validator_nodes"]
+          for node, markers in coverage.items():
+              assert markers["expected_markers"] == len(expected_blocks), markers
+              assert 0 < durations[node]["count"] <= markers["observed_markers"] <= len(expected_blocks), (node, markers)
           PY
 
       - name: Retain v17 mixed workload head evidence
