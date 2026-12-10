@@ -13,8 +13,10 @@ import json
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
+
+NON_ROUTABLE_ZERO_NETWORK = IPv4Network("0.0.0.0/8")
 
 
 class ProcessBackend(ABC):
@@ -103,13 +105,28 @@ class RemoteCommandBackend(ProcessBackend):
                     ) from error
                 if address is None or (
                     address.is_loopback
-                    or address.is_unspecified
+                    or address in NON_ROUTABLE_ZERO_NETWORK
                     or address.is_link_local
                     or address.is_multicast
                     or address.is_reserved
                 ):
                     raise ValueError(f"node {node_name} requires a routable unicast IPv4 address")
                 self._node_ipv4[node_name] = address
+
+    @classmethod
+    def from_inventory(cls, inventory: Mapping[str, object]) -> RemoteCommandBackend:
+        commands = inventory.get("commands")
+        if not isinstance(commands, Mapping):
+            raise ValueError("remote-command inventory commands must be an object")
+        profile = inventory.get("network_profile")
+        if profile is not None and not isinstance(profile, str):
+            raise ValueError("remote-command network_profile must be a string")
+        if "node_ipv4" not in inventory:
+            return cls(commands, profile)
+        addresses = inventory["node_ipv4"]
+        if not isinstance(addresses, Mapping):
+            raise ValueError("node_ipv4 must be an address object")
+        return cls(commands, profile, node_ipv4=addresses)
 
     def base_environment(self) -> dict[str, str]:
         # The remote launcher inherits its own host environment.

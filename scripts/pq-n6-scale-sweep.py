@@ -40,11 +40,7 @@ async def main() -> int:
         backend = LocalProcessBackend()
     else:
         inventory = json.loads(args.remote_command_inventory.read_text(encoding="utf-8"))
-        backend = RemoteCommandBackend(
-            inventory["commands"],
-            inventory.get("network_profile"),
-            node_ipv4=inventory.get("node_ipv4"),
-        )
+        backend = RemoteCommandBackend.from_inventory(inventory)
     result = await run_scale_sweep(
         Install(args.build_dir.resolve(), root),
         args.artifact_dir.resolve(),

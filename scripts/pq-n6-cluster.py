@@ -61,11 +61,7 @@ async def main() -> int:
         backend = LocalProcessBackend()
     else:
         inventory = json.loads(args.remote_command_inventory.read_text())
-        backend = RemoteCommandBackend(
-            inventory["commands"],
-            inventory.get("network_profile"),
-            node_ipv4=inventory.get("node_ipv4"),
-        )
+        backend = RemoteCommandBackend.from_inventory(inventory)
     if args.scenario == "sustained-consensus":
         if args.sustain_blocks is None and args.sustain_seconds is None:
             raise ValueError(

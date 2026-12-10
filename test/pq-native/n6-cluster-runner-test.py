@@ -207,6 +207,7 @@ def check_routed_inventory() -> None:
         (addresses | {"node-1": "127.0.0.1"}, "routable unicast IPv4"),
         (addresses | {"node-1": "224.0.0.1"}, "routable unicast IPv4"),
         (addresses | {"node-1": "0.0.0.0"}, "routable unicast IPv4"),
+        (addresses | {"node-1": "0.1.2.3"}, "routable unicast IPv4"),
         (addresses | {"node-1": "169.254.3.1"}, "routable unicast IPv4"),
         (addresses | {"node-1": "255.255.255.255"}, "routable unicast IPv4"),
         (addresses | {"node-1": "2001:db8::1"}, "routable unicast IPv4"),
@@ -217,6 +218,13 @@ def check_routed_inventory() -> None:
             require(reason in str(error), f"incorrect rejection for {invalid}: {error}")
         else:
             raise AssertionError(f"routed inventory accepted {invalid}")
+
+    try:
+        RemoteCommandBackend.from_inventory({"commands": commands, "node_ipv4": None})
+    except ValueError as error:
+        require("node_ipv4 must be an address object" in str(error), f"wrong null error: {error}")
+    else:
+        raise AssertionError("explicit null address mapping fell back to loopback")
 
 
 class FakeBlockClient:
