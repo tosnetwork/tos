@@ -36,18 +36,22 @@ candidates under [ConfigParam 50](ConfigParam.md#configparam-50).
 
 ## 1. Install the tools
 
-Linux release archives (x86_64 and arm64) and the node image ship, next to
-`validator-engine`:
+Use the tools built from the TOS release selected for your network. The
+[Linux node archive](../assembly/native/build-node-binaries.sh) ships
+`tos-pq-consensus-key`. The [node image](../Dockerfile) ships both key and
+vote tools in `/usr/local/bin`. The [macOS release](../assembly/native/build-macos-release.sh)
+ships both tools on Intel and Apple silicon. These key tools use POSIX file
+permissions and are intended for validator operators on Linux and macOS.
 
-| Tool | Purpose |
-|---|---|
-| `tos-pq-consensus-key` | create, import, show, export the consensus key; bind it into a stopped node |
-| `tos-pq-vote` | sign configuration votes, complaint votes and stake authorizations with the consensus key |
+| Tool | Purpose | Source build target |
+|---|---|---|
+| `tos-pq-consensus-key` | Create, inspect, back up and bind the consensus key to a stopped node | `tos-pq-consensus-key` |
+| `tos-pq-vote` | Sign configuration votes, complaint votes and stake authorizations | `tos-pq-vote` |
+| `tos-proof-verify` | Verify a saved proof bundle from the network's trusted genesis anchor | `tos-proof-verify` |
 
-In the image they are in `/usr/local/bin`. From source, `tos-pq-consensus-key`
-and `tos-pq-vote` are targets of the main build. The key tools handle files
-with POSIX semantics and are not shipped for Windows or macOS; on macOS, build
-them from source with the validator ([macOS validators](Validator.md#macos-validators)).
+The release operator can supply the governance and proof tools separately from
+the node archive. See [the v17 activation build](GlobalVersions.md#version-17-activation-build)
+for the required artifacts and checks before enabling ML-DSA-87.
 
 ## 2. Run a full node first
 

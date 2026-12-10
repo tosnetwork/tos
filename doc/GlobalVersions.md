@@ -649,6 +649,27 @@ Keep CP8 at v16 until every validator in the TOS activation roster has
 acknowledged the pinned TOS build. Standalone RTOS compatibility is tracked
 separately from this rollout.
 
+Prepare a release manifest with the TOS revision, platform and SHA-256 for
+each installed artifact. Record the on-chain cell hash as well as the file
+digest for each governance code BOC.
+
+| Artifact | Source |
+|---|---|
+| Validator, lite client and `tos-pq-consensus-key` | Platform node release and its `BUILD-INFO` |
+| `tos-pq-vote`, Fift and its includes | Matching full tool release or the `tos-pq-vote` and `fift` build targets |
+| `tos-proof-verify` and the `libtosproofverify` C ABI | Matching `tos-proof-verify` and `tos-proof-embedded` build targets |
+| Config and Elector code BOCs | Generated Config and Elector Fift sources from the same build, assembled by its Fift binary |
+
+From a fresh installation, generate and show a disposable ML-DSA-87 key and
+check that both commands print the same identity. Use it to sign a
+configuration vote for an isolated test chain. Confirm the installed proof
+CLI and C ABI both verify an archived 44/87 mixed-chain proof from the trusted
+genesis anchor. Check that the operator tooling and the explorer agree with
+the proven ConfigParam 34 descriptors. Record the tested platform digests and
+the expected Config and Elector cell hashes before the live activation
+vote. See the [validator operator guide](validator-operator-guide.md#1-install-the-tools)
+for the key and vote commands.
+
 For the 15 -> 16 transition specifically, `tools/pq/activation.py` validates a proposal against
 this sequence -- evidence bound to one release, explicit owner approvals, and a roster in which
 every validator acknowledges the binary it runs -- and emits an unsigned `ConfigParam 8` payload.
