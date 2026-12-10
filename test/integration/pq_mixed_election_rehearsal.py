@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Activate v17 and rotate four validators from ML-DSA-44 to ML-DSA-87."""
+"""Activate v17 and rehearse elections with a configured consensus committee."""
 
 import argparse
 import asyncio
@@ -37,7 +37,10 @@ from tostester.pq_election_fixture import (
     elector_reply,
 )
 from tostester.pq_initial_validator import (
+    CONSENSUS_SUITE_BITS,
+    CONSENSUS_SUITE_LENGTHS,
     MLDSA44,
+    MLDSA65,
     MLDSA87,
     make_deterministic_pq_initial_validator,
 )
@@ -50,7 +53,19 @@ ELECTOR = Address("-1:" + "33" * 32)
 TOS = 10**9
 STAKE = 11_000 * TOS
 FUNDING = 80_000 * TOS
-SUITE_LENGTH = {MLDSA44: 2420, MLDSA87: 4627}
+SUITE_NAMES = {MLDSA44: "mldsa44", MLDSA65: "mldsa65", MLDSA87: "mldsa87"}
+SUITE_LENGTH = {suite: lengths[1] for suite, lengths in CONSENSUS_SUITE_LENGTHS.items()}
+
+
+def target_committee(value):
+    identifiers = {name: suite for suite, name in SUITE_NAMES.items()}
+    try:
+        committee = tuple(identifiers[name] for name in value.split(","))
+    except KeyError as error:
+        raise argparse.ArgumentTypeError(f"unknown consensus suite {error.args[0]}") from error
+    if len(committee) != 7:
+        raise argparse.ArgumentTypeError("target committee requires seven comma-separated suites")
+    return committee
 
 
 async def eventually[T](
@@ -227,6 +242,24 @@ def require_mixed_quorum(committee):
     assert set(weights) == {MLDSA44, MLDSA87}, weights
     assert all(weight * 3 <= sum(weights.values()) * 2 for weight in weights.values()), weights
     return weights
+
+
+def three_suite_witness_seats(wallets, committee):
+    members = {row["controller_id_hex"]: row for row in committee["validators"]}
+    by_suite = {MLDSA44: [], MLDSA65: [], MLDSA87: []}
+    weights = {}
+    for seat, wallet in enumerate(wallets):
+        row = members[wallet.address.hash_part.hex()]
+        by_suite[row["algorithm_id"]].append(seat)
+        weights[seat] = row["weight"]
+    if [len(by_suite[suite]) for suite in (MLDSA44, MLDSA65, MLDSA87)] != [3, 2, 2]:
+        raise ValueError("the three-suite witness requires a 3/2/2 committee")
+    live = set(by_suite[MLDSA44][:2] + by_suite[MLDSA65] + by_suite[MLDSA87][:1])
+    total = sum(weights.values())
+    active = sum(weights[seat] for seat in live)
+    if active * 3 <= total * 2 or any((active - weights[seat]) * 3 > total * 2 for seat in live):
+        raise ValueError("the online seats do not require all five signers for a quorum")
+    return live
 
 
 async def current_head(client: ToslibClient):
@@ -553,7 +586,7 @@ class Rehearsal:
         dictionary = state.data.begin_parse().load_ref().begin_parse().load_hashmap(32)
         assert dictionary is not None and 49 not in dictionary
 
-    async def stake(self, seat, election, round_number):
+    async def stake(self, seat, election, round_number, *, compare_explicit_key=False):
         node, wallet = self.nodes[seat], self.wallets[seat]
         expected_suite, expected_key, adnl = self.members[seat]
         authorization = tos_api.Engine_validator_createPqStakeAuthorizationRequest(
@@ -565,6 +598,19 @@ class Rehearsal:
         signed = authorization.parse_result(await node.engine_console.request(authorization))
         assert signed.validator_id == wallet.address.hash_part
         assert (signed.algorithm_id, signed.key_id.hex()) == (expected_suite, expected_key)
+        if compare_explicit_key:
+            explicit = tos_api.Engine_validator_createPqStakeAuthorizationWithKeyRequest(
+                election_date=election,
+                max_factor=authorization.max_factor,
+                adnl_addr=authorization.adnl_addr,
+                src_addr=authorization.src_addr,
+                key_id=bytes.fromhex(expected_key),
+            )
+            checked = explicit.parse_result(await node.engine_console.request(explicit))
+            assert checked.validator_id == signed.validator_id
+            assert checked.algorithm_id == signed.algorithm_id
+            assert checked.key_id == signed.key_id
+            assert checked.public_key == signed.public_key
         query = 0x4D4C0000 + 16 * round_number + seat
         order = await asyncio.to_thread(
             build_production_pool_stake_order,
@@ -594,19 +640,26 @@ class Rehearsal:
         assert result == (0xF374484C, 0), (seat, result)
         print(f"election {election}: seat {seat + 1} accepted suite {expected_suite}", flush=True)
 
-    async def rotate(self, net, seat, committee):
+    async def rotate(self, net, committee, round_number, rotations, *, legacy_run=False):
         election = committee["utime_until"]
-        node = self.nodes[seat]
-        seed = self.out / "network" / f"seat-{seat + 1}-successor.seed"
-        await asyncio.to_thread(
-            subprocess.run,
-            [self.install.pq_consensus_key_exe, "generate", seed, "--algorithm", "mldsa87"],
-            check=True,
-            capture_output=True,
-        )
-        stage = tos_api.Engine_validator_addPqConsensusKeyRequest(str(seed), election, 0)
-        successor = stage.parse_result(await node.engine_console.request(stage))
-        self.members[seat] = (MLDSA87, successor.key_id.hex(), self.members[seat][2])
+        for seat, suite in rotations:
+            node = self.nodes[seat]
+            seed = self.out / "network" / f"seat-{seat + 1}-round-{round_number}.seed"
+            await asyncio.to_thread(
+                subprocess.run,
+                [
+                    self.install.pq_consensus_key_exe,
+                    "generate",
+                    seed,
+                    "--algorithm",
+                    SUITE_NAMES[suite],
+                ],
+                check=True,
+                capture_output=True,
+            )
+            stage = tos_api.Engine_validator_addPqConsensusKeyRequest(str(seed), election, 0)
+            successor = stage.parse_result(await node.engine_console.request(stage))
+            self.members[seat] = (suite, successor.key_id.hex(), self.members[seat][2])
         expected = {
             wallet.address.hash_part.hex(): member
             for wallet, member in zip(self.wallets, self.members, strict=True)
@@ -621,13 +674,15 @@ class Rehearsal:
 
         await eventually(f"election {election} opens", open_election, 360)
         seats = range(len(self.nodes))
-        if seat == 0 and self.legacy_install is not None:
+        if legacy_run and round_number == 1 and self.legacy_install is not None:
             # Obtain the old process's 44 authorization before the first 87 transaction.
-            await self.stake(len(self.nodes) - 1, election, seat + 1)
+            await self.stake(len(self.nodes) - 1, election, round_number)
             seats = range(len(self.nodes) - 1)
         async with asyncio.TaskGroup() as stakes:
             for index in seats:
-                stakes.create_task(self.stake(index, election, seat + 1))
+                stakes.create_task(
+                    self.stake(index, election, round_number, compare_explicit_key=not legacy_run)
+                )
 
         async def has_expected(index):
             cell = await read_parameter(self.client, index)
@@ -640,19 +695,64 @@ class Rehearsal:
 
         await eventually(f"election {election} successor set", lambda: has_expected(36), 360)
         queued = await self.prove(
-            self.client, self.lite, f"rotation-{seat + 1}-queued", [8, 34, 36, 49]
+            self.client, self.lite, f"rotation-{round_number}-queued", [8, 34, 36, 49]
         )
         assert committee_members(decode_validator_set(proven_config(queued, 36))) == expected
         active = await eventually(f"election {election} activation", lambda: has_expected(34), 180)
         activation_height = (await current_head(self.client)).seqno
         await asyncio.wait_for(net.wait_mc_block(activation_height + 8), 120)
-        proof = await self.prove(self.client, self.lite, f"rotation-{seat + 1}-active", [8, 34, 49])
+        proof = await self.prove(
+            self.client, self.lite, f"rotation-{round_number}-active", [8, 34, 49]
+        )
         assert committee_members(decode_validator_set(proven_config(proof, 34))) == expected
-        if seat == 1:
+        if legacy_run and round_number == 2:
             # Neither suite can sign a valid finality proof alone in the two-by-two set.
             weights = require_mixed_quorum(decode_validator_set(proven_config(proof, 34)))
             print(f"finalized with both suites required, installed weights {weights}", flush=True)
         return active
+
+    async def witness_three_suites(self, net, options, committee):
+        live = three_suite_witness_seats(self.wallets, committee)
+        stopped = [seat for seat in range(len(self.nodes)) if seat not in live]
+        # Keep the proof reader online even when the first seat is not in the witness.
+        proof_seat = min(live)
+        reader = await self.nodes[proof_seat].toslib_client()
+        lite = self.out / "lite-three-suite-witness.json"
+        lite.write_text(self.nodes[proof_seat].liteserver_config.to_json())
+        offline = []
+        try:
+            for seat in stopped:
+                await self.nodes[seat].stop()
+                offline.append(seat)
+            before = (await current_head(reader)).seqno
+            target_height = before + 8
+
+            async def at_witness_height():
+                head = await current_head(reader)
+                return head if head.seqno >= target_height else None
+
+            block = await eventually("three-suite quorum chain head", at_witness_height, 120)
+            proof = await self.prove(reader, lite, "three-suite-witness", [8, 34, 49], block)
+            proven = decode_validator_set(proven_config(proof, 34))
+            assert committee_members(proven) == committee_members(committee)
+            assert three_suite_witness_seats(self.wallets, proven) == live
+            (self.out / "three-suite-online-seats.json").write_text(
+                json.dumps(
+                    {
+                        "online": sorted(live),
+                        "stopped": stopped,
+                        "start": before,
+                        "target": proof["target"],
+                        "committee": proven,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        finally:
+            for seat in offline:
+                await self.nodes[seat].run(options)
+        await asyncio.wait_for(net.wait_mc_block(block.seqno + 5), 120)
 
     async def repair_legacy_node(
         self, net: Network, reader: ToslibClient, lite: Path, options: StartOptions
@@ -734,8 +834,8 @@ class Rehearsal:
         await self.prove(repaired, lite, "legacy-repaired-head", [8, 34, 49], head)
         print("V17_PARTIAL_UPGRADE_FORWARD_REPAIR_OK", flush=True)
 
-    async def run(self, base_port, *, wallet_governance=False):
-        blueprints = [WalletV1Blueprint(-1) for _ in range(4)]
+    async def run(self, base_port, *, wallet_governance=False, target=None):
+        blueprints = [WalletV1Blueprint(-1) for _ in range(4 if target is None else len(target))]
         options = StartOptions(threads=1, verbosity=3)
         async with Network(
             self.install,
@@ -756,7 +856,9 @@ class Rehearsal:
             config.validator_election_stage_a_profile = True
             config.validator_election_stage_a_start_before = 220
             config.bootstrap_validator_set_valid_for = 300
-            config.validator_election_experiment_faucet_balance_nanotos = 400_000 * TOS
+            config.validator_election_experiment_faucet_balance_nanotos = (
+                400_000 * TOS if target is None else FUNDING * len(target) + 80_000 * TOS
+            )
             dht = net.create_dht_node()
             for seat, blueprint in enumerate(blueprints):
                 node = net.create_full_node()
@@ -849,9 +951,29 @@ class Rehearsal:
                     faucet, critical, config.global_id, config.auth_network_tag
                 )
                 return
+            if target is not None:
+                # Retain 44 through the v16 genesis and initial v17 election.
+                mask = sum(CONSENSUS_SUITE_BITS[suite] for suite in {*target, MLDSA44})
+                await self.vote(faucet, "admit-target", 49, admission(mask), mask)
+                rotations = [(seat, suite) for seat, suite in enumerate(target) if suite != MLDSA44]
+                committee = await self.rotate(net, committee, 1, rotations)
+                actual = {
+                    row["controller_id_hex"]: row["algorithm_id"] for row in committee["validators"]
+                }
+                expected = {
+                    wallet.address.hash_part.hex(): suite
+                    for wallet, suite in zip(self.wallets, target, strict=True)
+                }
+                assert actual == expected
+                print("V17_TARGET_COMMITTEE_INSTALLED", json.dumps(actual), flush=True)
+                if set(target) == set(SUITE_NAMES):
+                    await self.witness_three_suites(net, options, committee)
+                return
             await self.vote(faucet, "admit-both", 49, admission(3), 3)
             for seat in range(4):
-                committee = await self.rotate(net, seat, committee)
+                committee = await self.rotate(
+                    net, committee, seat + 1, [(seat, MLDSA87)], legacy_run=True
+                )
                 if seat == 0 and legacy is not None:
                     await self.repair_legacy_node(net, *legacy, options)
             await self.vote(faucet, "freeze-44", 50, retirement(1, 1), (1, 1, 1))
@@ -903,9 +1025,17 @@ def main():
     parser.add_argument("--legacy-build", type=Path)
     parser.add_argument("--legacy-genesis", type=Path, nargs=2, metavar=("BUILD", "SOURCE"))
     parser.add_argument("--wallet-governance", action="store_true")
+    parser.add_argument(
+        "--target-committee",
+        type=target_committee,
+        metavar="SUITE,SUITE,...",
+        help="seven target suites in seat order after v16-to-v17 activation",
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--base-port", type=int, default=29840)
     args = parser.parse_args()
+    if args.target_committee and (args.wallet_governance or args.legacy_build):
+        parser.error("--target-committee is incompatible with the legacy-node and wallet drills")
     out = args.out.resolve()
     out.mkdir(parents=True)
     genesis_install = Install(*args.legacy_genesis) if args.legacy_genesis else None
@@ -916,7 +1046,9 @@ def main():
             out,
             args.legacy_build,
             genesis_install,
-        ).run(args.base_port, wallet_governance=args.wallet_governance)
+        ).run(
+            args.base_port, wallet_governance=args.wallet_governance, target=args.target_committee
+        )
     )
 
 
