@@ -112,9 +112,11 @@ MUTATIONS = {
         [
             ("            engine.slh_counter = engine.slh_counter.saturating_add(1);\n", ""),
             (
-                "            engine.try_use_gas(base_gas)?;\n",
                 "            engine.try_use_gas(base_gas)?;\n"
-                "            engine.slh_counter = engine.slh_counter.saturating_add(1);\n",
+                "            let key = read_bytes_priced(engine, key, SLH_PUBLIC_KEY_BYTES, SLH_BYTE_GAS)?;\n",
+                "            engine.try_use_gas(base_gas)?;\n"
+                "            engine.slh_counter = engine.slh_counter.saturating_add(1);\n"
+                "            let key = read_bytes_priced(engine, key, SLH_PUBLIC_KEY_BYTES, SLH_BYTE_GAS)?;\n",
             ),
         ],
         ("p-child-oog-base-then-parent",),
