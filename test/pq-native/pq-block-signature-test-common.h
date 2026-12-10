@@ -73,12 +73,18 @@ struct Fixture {
   tos::BlockIdExt id{block_id()};
   td::Bits256 session{hash_of("pq-finality-session")};
 
-  explicit Fixture(std::optional<std::size_t> rotated_validator = std::nullopt) {
+  explicit Fixture(std::optional<std::size_t> mldsa87_validator = std::nullopt,
+                   std::optional<std::size_t> mldsa65_validator = std::nullopt) {
     std::vector<tos::ValidatorDescr> descriptors;
     for (std::size_t i = 0; i < weights.size(); ++i) {
       std::array<char, 32> seed{};
       seed.fill(static_cast<char>(0x31 + i));
-      const auto algorithm = rotated_validator == i ? tos::pq::PQAlgorithmId::mldsa87 : tos::pq::PQAlgorithmId::mldsa44;
+      auto algorithm = tos::pq::PQAlgorithmId::mldsa44;
+      if (mldsa87_validator == i) {
+        algorithm = tos::pq::PQAlgorithmId::mldsa87;
+      } else if (mldsa65_validator == i) {
+        algorithm = tos::pq::PQAlgorithmId::mldsa65;
+      }
       auto store = tos::pq::ValidatorPQKeyStore::from_seed(std::string_view(seed.data(), seed.size()), algorithm);
       if (!store.has_value()) {
         fail("PQ_BLOCK_SIGNATURE_FIXTURE_KEY_DERIVATION_FAILED");
