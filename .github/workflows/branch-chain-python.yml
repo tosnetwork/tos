@@ -447,6 +447,7 @@ jobs:
 
       - name: Exercise node-authorized DNS governance on v16 and v17
         timeout-minutes: 22
+        shell: bash
         run: |
           set -euo pipefail
           uv run --frozen python -B scripts/test_dns_governance_evidence.py
