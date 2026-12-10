@@ -486,6 +486,7 @@ jobs:
             build/retained-chain-evidence/explorer/explorer-restart-receipt.json
             build/retained-chain-evidence/explorer/http-transcript.jsonl
             build/simplex2-release/ci-observer-churn/summary.json
+            build/simplex2-release/ci-observer-churn/network/node*/log
             build/simplex2-release/ci-observer-churn/observer-logs/*.log
           if-no-files-found: ignore
           retention-days: 14
