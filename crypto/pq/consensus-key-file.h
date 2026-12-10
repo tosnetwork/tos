@@ -10,7 +10,7 @@
 // compromised validator costs an operator the key it can rotate and not the authority
 // that rotates it.
 //
-// A legacy file is a raw ML-DSA-44 seed. ML-DSA-87 files carry a version and
+// A legacy file is a raw ML-DSA-44 seed. ML-DSA-65 and ML-DSA-87 files carry a version and
 // algorithm header. The seed stays separate from the ADNL keyring and is wiped
 // after key derivation. The offline operator export preserves the full encoding.
 //

@@ -643,17 +643,24 @@ and raising it activates nothing. The safe sequence:
 
 ### Version 17 activation build
 
-Pin one TOS release and its per-platform binary digests for the entire committee.
-That release must contain both the ML-DSA-87 transition and the v17 suite 3
-tariff in this document. Record each validator's installed build in the
-activation roster before submitting the CP8 vote. An earlier build can
-advertise support for version 17 and still charge 4,500 for suite 3. Mixing
-that build with the 2,500 build after CP8 activation can diverge on transaction
-fees and state hashes.
+Pin one release with ML-DSA-44, ML-DSA-65, ML-DSA-87 and the version 17
+suite 3 tariff. Record the release and per-platform binary digests for the
+entire validator committee and check the matching releases on participating
+archive nodes, lite servers and proof consumers. Confirm committee
+acknowledgments before submitting the CP8 vote.
 
-Keep CP8 at v16 until every validator in the TOS activation roster has
-acknowledged the pinned TOS build. Standalone RTOS compatibility is tracked
-separately from this rollout.
+Keep CP8 at version 16 while installing the release and its matching Config
+and Elector code. CP8 version 17 enables TVM suite 6 even when CP49 still
+admits only ML-DSA-44. An ML-DSA-87-only version 17 build rejects suite 6
+while this release executes it. Earlier version 17 builds may also charge
+4,500 for suite 3 instead of 2,500. Either difference can change transaction
+results, gas and state hashes.
+
+A network that already activated version 17 with an earlier build needs a
+new consensus activation gate before enabling suite 6. Upgrading those
+validators one at a time while suite 6 is executable can split the chain.
+The version 17 rollout described here starts from version 16.
+Standalone RTOS validation is tracked separately.
 
 Prepare a release manifest with the TOS revision, platform and SHA-256 for
 each installed artifact. Record the on-chain cell hash as well as the file
@@ -666,11 +673,11 @@ digest for each governance code BOC.
 | `tos-proof-verify` and the `libtosproofverify` C ABI | Matching `tos-proof-verify` and `tos-proof-embedded` build targets |
 | Config and Elector code BOCs | Generated Config and Elector Fift sources from the same build, assembled by its Fift binary |
 
-From a fresh installation, generate and show a disposable ML-DSA-87 key and
-check that both commands print the same identity. Use it to sign a
-configuration vote for an isolated test chain. Confirm the installed proof
-CLI and C ABI both verify an archived 44/87 mixed-chain proof from the trusted
-genesis anchor. Check that the operator tooling and the explorer agree with
+From a fresh installation, generate and show disposable ML-DSA-65 and
+ML-DSA-87 keys and check that both commands print the expected identity. Use
+each key to sign a configuration vote for an isolated test chain. Confirm the
+installed proof CLI and C ABI verify a proof containing all three suites
+from the test chain's trusted genesis anchor. Check that the operator tooling and the explorer agree with
 the proven ConfigParam 34 descriptors. Record the tested platform digests and
 the expected Config and Elector cell hashes before the live activation
 vote. See the [validator operator guide](validator-operator-guide.md#1-install-the-tools)
