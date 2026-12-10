@@ -82,28 +82,31 @@ def check(tool: Path, work: Path, shim: Path | None) -> None:
     if not shown44.stdout.startswith(b"algorithm mldsa44\n") or explicit44.stat().st_size != 32:
         raise Failure("explicit ML-DSA-44 changed the legacy encoding")
 
-    key87 = home / "mldsa87.key"
-    generated87 = run(tool, ["generate", str(key87), "--algorithm", "mldsa87"])
-    if generated87.returncode != 0 or not generated87.stdout.startswith(b"algorithm mldsa87\n"):
-        raise Failure("ML-DSA-87 generation failed")
-    if key87.stat().st_size != 40 or key87.stat().st_mode & 0o077:
-        raise Failure("the tagged key file has an incorrect size or permissions")
-    exported87 = run(tool, ["export", str(key87)])
-    if exported87.returncode != 0 or len(exported87.stdout.strip()) != 80:
-        raise Failure("ML-DSA-87 export did not preserve the tagged encoding")
-    restored87 = home / "restored87.key"
-    imported87 = run(tool, ["import", str(restored87)], exported87.stdout)
-    for flags in ([], ["--algorithm", "mldsa44"]):
-        mismatch = run(tool, ["show", str(restored87), *flags])
-        if mismatch.returncode == 0 or b"key algorithm does not match" not in mismatch.stderr:
-            raise Failure("show treated an ML-DSA-87 key as ML-DSA-44")
-    shown87 = run(tool, ["show", str(restored87), "--algorithm", "mldsa87"])
-    if imported87.returncode != 0 or shown87.returncode != 0:
-        raise Failure("ML-DSA-87 reimport failed")
-    if not shown87.stdout.startswith(b"algorithm mldsa87\n"):
-        raise Failure("ML-DSA-87 reimport lost its algorithm")
-    if key_id_of(shown87.stdout) != key_id_of(generated87.stdout):
-        raise Failure("ML-DSA-87 reimport changed its key identity")
+    for algorithm in ("mldsa65", "mldsa87"):
+        key = home / f"{algorithm}.key"
+        flags = ["--algorithm", algorithm]
+        prefix = f"algorithm {algorithm}\n".encode()
+        generated = run(tool, ["generate", str(key), *flags])
+        if generated.returncode != 0 or not generated.stdout.startswith(prefix):
+            raise Failure(f"{algorithm} generation failed")
+        if key.stat().st_size != 40 or key.stat().st_mode & 0o077:
+            raise Failure("the tagged key file has an incorrect size or permissions")
+        exported = run(tool, ["export", str(key)])
+        if exported.returncode != 0 or len(exported.stdout.strip()) != 80:
+            raise Failure(f"{algorithm} export did not preserve the tagged encoding")
+        restored = home / f"restored-{algorithm}.key"
+        imported = run(tool, ["import", str(restored)], exported.stdout)
+        for wrong_flags in ([], ["--algorithm", "mldsa44"]):
+            mismatch = run(tool, ["show", str(restored), *wrong_flags])
+            if mismatch.returncode == 0 or b"key algorithm does not match" not in mismatch.stderr:
+                raise Failure(f"show treated an {algorithm} key as ML-DSA-44")
+        shown = run(tool, ["show", str(restored), *flags])
+        if imported.returncode != 0 or shown.returncode != 0:
+            raise Failure(f"{algorithm} reimport failed")
+        if not shown.stdout.startswith(prefix):
+            raise Failure(f"{algorithm} reimport lost its algorithm")
+        if key_id_of(shown.stdout) != key_id_of(generated.stdout):
+            raise Failure(f"{algorithm} reimport changed its key identity")
 
     # Two generated keys are two keys.
     other = run(tool, ["generate", str(home / "b.key")])
@@ -1366,7 +1369,7 @@ def main() -> int:
             print(f"CONSENSUS_KEY_TOOL_FAILED {failure}", file=sys.stderr)
             return 1
     print(
-        "CONSENSUS_KEY_TOOL_OK ML-DSA-44 and ML-DSA-87 generate/import/show round-trips; invalid "
+        "CONSENSUS_KEY_TOOL_OK ML-DSA-44, ML-DSA-65, and ML-DSA-87 generate/import/show round-trips; invalid "
         "encodings and algorithm selections are refused; only export prints a seed, only into a "
         "pipe, and export | import moves it; bind-node binds a stopped node's configuration "
         "under the configuration lock and refuses everything else; add-node-key, "

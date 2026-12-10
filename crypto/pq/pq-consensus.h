@@ -1,7 +1,7 @@
 /* Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: LGPL-2.0-or-later */
 #pragma once
 // PQ-native consensus identity primitives. Pure declarations: the fixed
-// ML-DSA-44 lengths, the consensus algorithm id, the consensus key/signature
+// ML-DSA lengths, the consensus algorithm id, the consensus key/signature
 // value types, and the stable key-id derivation. Encoding to cells (PQBytes) and
 // the signer live in separate units; this header carries no backend dependency.
 #include <array>
@@ -13,6 +13,7 @@
 #include <string_view>
 
 #include "mldsa44.h"
+#include "mldsa65.h"
 #include "mldsa87.h"
 #include "pq-launch-limits.h"
 
@@ -20,7 +21,7 @@ namespace tos::pq {
 
 // The consensus signature suites implemented by the node. ConfigParam 49
 // controls validator admission. Unknown algorithm ids fail closed.
-enum class PQAlgorithmId : std::uint16_t { unknown = 0, mldsa44 = 1, mldsa87 = 5 };
+enum class PQAlgorithmId : std::uint16_t { unknown = 0, mldsa44 = 1, mldsa87 = 5, mldsa65 = 6 };
 
 // ConfigParam 49 and 50 bit positions are independent of the wire algorithm IDs.
 constexpr unsigned consensus_suite_bit(PQAlgorithmId algorithm) noexcept {
@@ -50,6 +51,8 @@ constexpr std::size_t consensus_signature_bytes(PQAlgorithmId algorithm) noexcep
       return mldsa44_signature_bytes;
     case PQAlgorithmId::mldsa87:
       return mldsa87_signature_bytes;
+    case PQAlgorithmId::mldsa65:
+      return mldsa65_signature_bytes;
     default:
       return 0;
   }

@@ -143,11 +143,13 @@ pub const MLDSA44_ALGORITHM_ID: u16 = 1;
 pub const MLDSA44_PUBLIC_KEY_BYTES: usize = 1312;
 
 pub const MLDSA87_ALGORITHM_ID: u16 = 5;
+pub const MLDSA65_ALGORITHM_ID: u16 = 6;
 
 pub fn consensus_suite_lengths(algorithm_id: u16) -> Option<(usize, usize)> {
     match algorithm_id {
         MLDSA44_ALGORITHM_ID => Some((MLDSA44_PUBLIC_KEY_BYTES, 2420)),
         MLDSA87_ALGORITHM_ID => Some((2592, 4627)),
+        MLDSA65_ALGORITHM_ID => Some((1952, 3309)),
         _ => None,
     }
 }

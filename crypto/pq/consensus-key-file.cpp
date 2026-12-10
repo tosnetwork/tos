@@ -22,7 +22,9 @@ static_assert(seed_bytes == detail::seed_file_bytes, "a consensus seed is a seed
 using detail::Descriptor;
 using detail::directory_is_private;
 using detail::parent_directory;
-constexpr std::string_view mldsa87_header{"TOSPQ\x01\x05\x00", 8};
+constexpr std::size_t tagged_key_header_bytes = tagged_consensus_key_bytes - seed_bytes;
+constexpr std::string_view mldsa65_header{"TOSPQ\x01\x06\x00", tagged_key_header_bytes};
+constexpr std::string_view mldsa87_header{"TOSPQ\x01\x05\x00", tagged_key_header_bytes};
 
 std::string_view key_bytes(const ConsensusKeyMaterial& key) noexcept {
   return {reinterpret_cast<const char*>(key.buffer.bytes.data()), key.buffer.bytes.size()};
@@ -32,8 +34,13 @@ PQAlgorithmId decode_algorithm(std::string_view bytes) noexcept {
   if (bytes.size() == seed_bytes) {
     return PQAlgorithmId::mldsa44;
   }
-  if (bytes.size() == tagged_consensus_key_bytes && bytes.starts_with(mldsa87_header)) {
-    return PQAlgorithmId::mldsa87;
+  if (bytes.size() == tagged_consensus_key_bytes) {
+    if (bytes.starts_with(mldsa65_header)) {
+      return PQAlgorithmId::mldsa65;
+    }
+    if (bytes.starts_with(mldsa87_header)) {
+      return PQAlgorithmId::mldsa87;
+    }
   }
   return PQAlgorithmId::unknown;
 }
@@ -121,7 +128,7 @@ std::string_view ConsensusKeyMaterial::encoded() const noexcept {
   if (algorithm == PQAlgorithmId::mldsa44) {
     return key_bytes(*this).substr(0, seed_bytes);
   }
-  if (algorithm == PQAlgorithmId::mldsa87) {
+  if (algorithm == PQAlgorithmId::mldsa65 || algorithm == PQAlgorithmId::mldsa87) {
     return key_bytes(*this);
   }
   return {};
@@ -129,7 +136,7 @@ std::string_view ConsensusKeyMaterial::encoded() const noexcept {
 
 std::string_view ConsensusKeyMaterial::seed() const noexcept {
   const auto bytes = encoded();
-  return algorithm == PQAlgorithmId::mldsa87 ? bytes.substr(mldsa87_header.size()) : bytes;
+  return bytes.size() == tagged_consensus_key_bytes ? bytes.substr(tagged_key_header_bytes) : bytes;
 }
 
 std::optional<ConsensusKeyFileError> read_consensus_key_material(std::string_view path,
@@ -284,9 +291,10 @@ std::variant<ConsensusPQKey, ConsensusKeyFileError> create_consensus_key(std::st
   ConsensusKeyMaterial key;
   key.algorithm = algorithm;
   auto* seed = key.buffer.bytes.data();
-  if (algorithm == PQAlgorithmId::mldsa87) {
-    std::memcpy(seed, mldsa87_header.data(), mldsa87_header.size());
-    seed += mldsa87_header.size();
+  if (algorithm == PQAlgorithmId::mldsa65 || algorithm == PQAlgorithmId::mldsa87) {
+    const auto header = algorithm == PQAlgorithmId::mldsa65 ? mldsa65_header : mldsa87_header;
+    std::memcpy(seed, header.data(), header.size());
+    seed += header.size();
   } else if (algorithm != PQAlgorithmId::mldsa44) {
     return ConsensusKeyFileError::derivation_failed;
   }
