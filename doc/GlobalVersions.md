@@ -608,8 +608,8 @@ the minimum supported validator hardware.
 
 ConfigParam 49 encodes the validator signature policy as
 `pq_consensus_policy_v1#a2 suites:uint8`. An absent parameter admits ML-DSA-44
-only. Bit 0 admits ML-DSA-44 and bit 1 admits ML-DSA-87. The allowed masks are
-1, 3 and 2. An explicit policy requires global version 17 or later. Governance
+only. Bits 0, 1 and 2 admit ML-DSA-44, ML-DSA-87 and ML-DSA-65 respectively.
+The allowed masks are 1 through 7. An explicit policy requires global version 17 or later. Governance
 cannot delete an installed policy or lower the version below 17 while it is
 present. Install the approved v17 activation build and matching contracts
 across the committee while CP8 is at v16. Activate v17 by critical CP8 vote

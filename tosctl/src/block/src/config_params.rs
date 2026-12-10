@@ -790,7 +790,9 @@ impl ConfigParamEnum {
     }
 }
 
-/// Bit 0 admits ML-DSA-44. Bit 1 admits ML-DSA-87.
+const CONSENSUS_SUITE_MASK: u8 = 0x07;
+
+/// Bits 0, 1 and 2 admit ML-DSA-44, ML-DSA-87 and ML-DSA-65 respectively.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConsensusSuitePolicy {
     pub suites: u8,
@@ -798,7 +800,7 @@ pub struct ConsensusSuitePolicy {
 
 impl Serializable for ConsensusSuitePolicy {
     fn write_to(&self, cell: &mut BuilderData) -> Result<()> {
-        if !(1..=3).contains(&self.suites) {
+        if self.suites == 0 || self.suites & !CONSENSUS_SUITE_MASK != 0 {
             fail!("invalid consensus suite mask")
         }
         cell.append_u8(0xa2)?.append_u8(self.suites)?;
@@ -816,7 +818,7 @@ impl Deserializable for ConsensusSuitePolicy {
             fail!("invalid consensus suite policy cell")
         }
         self.suites = cell.get_next_byte()?;
-        if !(1..=3).contains(&self.suites) {
+        if self.suites == 0 || self.suites & !CONSENSUS_SUITE_MASK != 0 {
             fail!("invalid consensus suite mask")
         }
         Ok(())
@@ -833,7 +835,10 @@ pub struct ConsensusSuiteRetirement {
 
 impl Serializable for ConsensusSuiteRetirement {
     fn write_to(&self, cell: &mut BuilderData) -> Result<()> {
-        if self.sequence == 0 || self.suites > 3 || (self.suites == 0 && self.acknowledged) {
+        if self.sequence == 0
+            || self.suites & !CONSENSUS_SUITE_MASK != 0
+            || (self.suites == 0 && self.acknowledged)
+        {
             fail!("invalid consensus suite retirement")
         }
         cell.append_u8(0xa3)?
@@ -856,7 +861,10 @@ impl Deserializable for ConsensusSuiteRetirement {
         self.sequence = cell.get_next_u64()?;
         self.suites = cell.get_next_byte()?;
         self.acknowledged = cell.get_next_bit()?;
-        if self.sequence == 0 || self.suites > 3 || (self.suites == 0 && self.acknowledged) {
+        if self.sequence == 0
+            || self.suites & !CONSENSUS_SUITE_MASK != 0
+            || (self.suites == 0 && self.acknowledged)
+        {
             fail!("invalid consensus suite retirement")
         }
         Ok(())

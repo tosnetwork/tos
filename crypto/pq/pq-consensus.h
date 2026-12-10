@@ -30,10 +30,16 @@ constexpr unsigned consensus_suite_bit(PQAlgorithmId algorithm) noexcept {
       return 1u;
     case PQAlgorithmId::mldsa87:
       return 2u;
+    case PQAlgorithmId::mldsa65:
+      return 4u;
     default:
       return 0u;
   }
 }
+
+inline constexpr unsigned all_consensus_suites = consensus_suite_bit(PQAlgorithmId::mldsa44) |
+                                                 consensus_suite_bit(PQAlgorithmId::mldsa87) |
+                                                 consensus_suite_bit(PQAlgorithmId::mldsa65);
 
 // Fixed suite lengths (from the vendored backend), promoted into the consensus layer.
 struct PQSuite {

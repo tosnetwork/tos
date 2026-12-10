@@ -1943,8 +1943,8 @@ static td::Result<unsigned> pq_consensus_policy_mask(vm::Dictionary& dict) {
     return 1u;
   }
   block::gen::PqConsensusPolicy::Record policy_record;
-  if (!tlb::unpack_cell(std::move(policy), policy_record) || policy_record.suites < 1 || policy_record.suites > 3 ||
-      !pq_consensus_policy_version_active(dict)) {
+  if (!tlb::unpack_cell(std::move(policy), policy_record) || !policy_record.suites ||
+      (policy_record.suites & ~tos::pq::all_consensus_suites) || !pq_consensus_policy_version_active(dict)) {
     return td::Status::Error("invalid consensus signature policy (ConfigParam 49)");
   }
   return static_cast<unsigned>(policy_record.suites);
@@ -1984,8 +1984,8 @@ td::Result<ConsensusRetirement> unpack_consensus_retirement(vm::Dictionary& dict
     return ConsensusRetirement{};
   }
   block::gen::PqConsensusRetirement::Record record;
-  if (!dict.int_key_exists(49) || !tlb::unpack_cell(std::move(cell), record) || !record.sequence || record.suites > 3 ||
-      (record.suites == 0 && record.acknowledged)) {
+  if (!dict.int_key_exists(49) || !tlb::unpack_cell(std::move(cell), record) || !record.sequence ||
+      (record.suites & ~tos::pq::all_consensus_suites) || (record.suites == 0 && record.acknowledged)) {
     return td::Status::Error("invalid consensus signature retirement request (ConfigParam 50)");
   }
   return ConsensusRetirement{record.sequence, static_cast<unsigned>(record.suites), record.acknowledged};
@@ -2052,7 +2052,9 @@ td::Status validate_consensus_retirement(vm::Dictionary& old_dict, vm::Dictionar
       (after.sequence > before.sequence && after.acknowledged)) {
     return td::Status::Error("invalid consensus signature retirement sequence");
   }
-  if (after.sequence > before.sequence && ((after.suites & new_suites) != after.suites || after.suites == new_suites)) {
+  // A freeze must cover suites admitted before this block and leave room for an election.
+  if (after.sequence > before.sequence &&
+      ((after.suites & old_suites & new_suites) != after.suites || after.suites == new_suites)) {
     return td::Status::Error("invalid suites in consensus signature retirement request");
   }
   if (before.suites || after.suites) {

@@ -1327,14 +1327,24 @@ mod config43_vectors {
 fn consensus_policy_and_retirement_round_trip() {
     use crate::config_params::{ConsensusSuitePolicy, ConsensusSuiteRetirement};
 
-    let policy = ConsensusSuitePolicy { suites: 3 };
-    let policy_cell = policy.serialize().unwrap();
-    match ConfigParamEnum::construct_from_cell_and_number(policy_cell, 49).unwrap() {
-        ConfigParamEnum::ConfigParam49(decoded) => assert_eq!(decoded, policy),
-        _ => panic!("incorrect consensus policy variant"),
+    for suites in 1..=7 {
+        let policy = ConsensusSuitePolicy { suites };
+        let policy_cell = policy.serialize().unwrap();
+        match ConfigParamEnum::construct_from_cell_and_number(policy_cell, 49).unwrap() {
+            ConfigParamEnum::ConfigParam49(decoded) => assert_eq!(decoded, policy),
+            _ => panic!("incorrect consensus policy variant"),
+        }
+    }
+    for suites in [0, 8, 255] {
+        assert!(ConsensusSuitePolicy { suites }.serialize().is_err());
+        let mut raw = BuilderData::new();
+        raw.append_u8(0xa2).unwrap().append_u8(suites).unwrap();
+        assert!(
+            ConfigParamEnum::construct_from_cell_and_number(raw.into_cell().unwrap(), 49).is_err()
+        );
     }
 
-    let acknowledgement = ConsensusSuiteRetirement { sequence: 7, suites: 1, acknowledged: true };
+    let acknowledgement = ConsensusSuiteRetirement { sequence: 7, suites: 4, acknowledged: true };
     let retirement_cell = acknowledgement.serialize().unwrap();
     match ConfigParamEnum::construct_from_cell_and_number(retirement_cell, 50).unwrap() {
         ConfigParamEnum::ConfigParam50(decoded) => assert_eq!(decoded, acknowledgement),

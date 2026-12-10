@@ -311,8 +311,7 @@ int address_held_by_another_validator(int validator_id, int adnl_addr) inline {
   var adnl_addr = cs~load_uint(256);
   var signature = cs~load_ref();
   cs.end_parse();
-  throw_unless(pq::error::algorithm, (algorithm_id == pq::algorithm::mldsa44) |
-                                     (algorithm_id == pq::algorithm::mldsa87));
+  throw_unless(pq::error::algorithm, pq::suite_bit(algorithm_id) != 0);
   ;; a member is named by the account that sends its stake, and its key by key_id
   var validator_id = src_addr;
   int suites = pq::read_policy(config_param(pq::policy_parameter));
@@ -321,7 +320,7 @@ int address_held_by_another_validator(int validator_id, int adnl_addr) inline {
   ifnot (pq::policy_allows?(suites, algorithm_id)) {
     return return_stake(s_addr, query_id, 1);
   }
-  if ((algorithm_id == pq::algorithm::mldsa87) & (msg_value < pq::verification_value(-1, algorithm_id))) {
+  if (pq::wide_validator_suite?(algorithm_id) & (msg_value < pq::verification_value(-1, algorithm_id))) {
     return return_stake(s_addr, query_id, 1);
   }
   var key_id = pq::validator_key_id(algorithm_id, public_key);

@@ -51,5 +51,5 @@ tos_executor = { path = '../../executor' }
 tos_vm = { path = '../../vm' }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 tempfile = "3"
-# Independent test signers for authentication and ML-DSA-87 handovers.
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "ml-dsa-87", "default-rng"] }
+# Independent test signers for authentication and mixed-suite handovers.
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "default-rng"] }

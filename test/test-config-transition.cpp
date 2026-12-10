@@ -286,8 +286,9 @@ td::Ref<vm::Cell> with_consensus_set(td::Ref<vm::Cell> config, int param,
     identity.data()[2] = 0x27;
     vm::CellBuilder member;
     if (const auto suite = suites[i]) {
-      const auto key_size =
-          *suite == ConsensusSuite::mldsa44 ? tos::pq::mldsa44_public_key_bytes : tos::pq::mldsa87_public_key_bytes;
+      const auto key_size = *suite == ConsensusSuite::mldsa65   ? tos::pq::mldsa65_public_key_bytes
+                            : *suite == ConsensusSuite::mldsa87 ? tos::pq::mldsa87_public_key_bytes
+                                                                : tos::pq::mldsa44_public_key_bytes;
       std::string key(key_size, 'v');
       key[0] = static_cast<char>(i >> 8);
       key[1] = static_cast<char>(i);
@@ -429,8 +430,51 @@ TEST(ConfigTransition, pq_policy_rejects_empty_mask) {
 }
 
 TEST(ConfigTransition, pq_policy_rejects_unknown_suite) {
-  auto status = block::valid_config_transition(consensus_config(1, 0, 0, false), consensus_config(5, 0, 0, false));
+  auto status = block::valid_config_transition(consensus_config(1, 0, 0, false), consensus_config(8, 0, 0, false));
   ASSERT_TRUE(status.is_error() && status.message() == "invalid consensus signature policy (ConfigParam 49)");
+}
+
+TEST(ConfigTransition, pq_mldsa65_admission_and_retirement) {
+  const auto pre_activation = consensus_config(0, 0, 0, false, 16);
+  const auto mixed = consensus_config(7, 0, 0, false);
+  const auto activation = block::valid_config_transition(pre_activation, mixed);
+  ASSERT_TRUE(activation.is_error() &&
+              activation.message() == "consensus signature policy requires committed global version 17");
+  expect_ok(block::valid_config_transition(consensus_config(3, 0, 0, false), mixed));
+  for (unsigned suites = 1; suites <= 7; ++suites) {
+    auto config = consensus_config(suites, 0, 0, false);
+    expect_ok(block::valid_config_transition(config, config));
+  }
+  const auto mixed_set =
+      with_consensus_set(mixed, 34, {ConsensusSuite::mldsa44, ConsensusSuite::mldsa65, ConsensusSuite::mldsa87});
+  expect_ok(block::valid_config_transition(mixed, mixed_set));
+  const auto default_set = with_consensus_set(consensus_config(0, 0, 0, false), 34, ConsensusSuite::mldsa65);
+  ASSERT_TRUE(block::valid_config_transition(consensus_config(0, 0, 0, false), default_set).is_error());
+
+  const auto freeze = consensus_config(7, 1, 4, false);
+  const auto acknowledged = consensus_config(7, 1, 4, true);
+  const auto retired = consensus_config(3, 1, 4, true);
+  auto pending65 = elector_accounts(6);
+  auto pending87 = elector_accounts(5);
+  expect_ok(block::valid_config_transition(mixed, freeze));
+  ASSERT_TRUE(block::valid_config_transition(freeze, acknowledged, &pending65).is_error());
+  ASSERT_TRUE(block::valid_config_transition(acknowledged, retired, &pending65).is_error());
+  expect_ok(block::valid_config_transition(freeze, acknowledged, &pending87));
+  for (int param : {34, 35, 36, 37}) {
+    auto proposed = with_consensus_set(retired, param, ConsensusSuite::mldsa65);
+    auto status = block::valid_config_transition(acknowledged, proposed, &pending87);
+    ASSERT_TRUE(status.is_error() &&
+                status.message().str().find("has a disallowed consensus signature suite") != std::string::npos);
+  }
+  auto history = with_consensus_set(retired, 32, ConsensusSuite::mldsa65);
+  expect_ok(block::valid_config_transition(acknowledged, history, &pending87));
+}
+
+TEST(ConfigTransition, pq_mldsa65_cannot_freeze_in_admission_block) {
+  const auto before = consensus_config(3, 0, 0, false);
+  const auto simultaneous = consensus_config(7, 1, 4, false);
+  const auto status = block::valid_config_transition(before, simultaneous);
+  ASSERT_TRUE(status.is_error() && status.message() == "invalid suites in consensus signature retirement request");
 }
 
 TEST(ConfigTransition, pq_policy_cannot_retire_current_or_next_suite) {

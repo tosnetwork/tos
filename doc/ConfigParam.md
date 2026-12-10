@@ -21,8 +21,8 @@ The validator consensus signature policy is `pq_consensus_policy_v1#a2 suites:ui
 The validator policy and retirement schemas are in [pq-consensus-config.tlb](../crypto/block/pq-consensus-config.tlb), which the block codec generator reads alongside the base schema.
 The slot follows the authentication policy at 48 and is separate from the bridge
 and settlement assignments at 81–84. An absent value admits ML-DSA-44 only, as
-in existing genesis configurations. Bit 0 admits ML-DSA-44 and bit 1 admits
-ML-DSA-87. The valid masks are 1, 2 and 3.
+in existing genesis configurations. Bits 0, 1 and 2 admit ML-DSA-44, ML-DSA-87 and ML-DSA-65 respectively.
+The valid masks are 1 through 7.
 
 Validators install or change the value through a configuration-contract vote.
 The policy is available after global version 17 is committed in ConfigParam 8.
@@ -126,7 +126,7 @@ network's configured value gates these instructions.
 
 | Minimum version | Instruction | Reference |
 |---|---|---|
-| 17 | `PQCHECKSIG_SUITE` with suite 5 (ML-DSA-87) | [GlobalVersions.md](GlobalVersions.md#version-17-ml-dsa-87-validator-signatures) |
+| 17 | `PQCHECKSIG_SUITE` with suites 5 and 6 (ML-DSA-87 and ML-DSA-65) | [GlobalVersions.md](GlobalVersions.md#version-17-ml-dsa-87-validator-signatures) |
 | 16 | `PQCHECKSIG_MLDSA44` | [tvm-mldsa44.md](tvm-mldsa44.md) |
 | 16 | `PQCHECKSIG_FALCON512_PADDED` | [wallet-falcon-fndsa.md](wallet-falcon-fndsa.md) |
 | 16 | `POSEIDON2_PERM8`, `POSEIDON2_HASH7` | [GlobalVersions.md](GlobalVersions.md) |
