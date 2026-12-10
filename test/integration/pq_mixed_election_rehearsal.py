@@ -1443,7 +1443,7 @@ class Rehearsal:
             + "\n"
         )
 
-    async def retire_mldsa65(self, net, faucet, committee, historical):
+    async def retire_mldsa65(self, net, faucet, committee, historical, options):
         freeze = CONSENSUS_SUITE_BITS[MLDSA65]
         await self.submit_votes(
             faucet, 50, retirement(1, freeze), "freeze-65", audit_first_65=committee
@@ -1474,9 +1474,30 @@ class Rehearsal:
         await self.vote(faucet, "retire-65", 49, admission(admitted), admitted)
         await self.vote(faucet, "clear-65-freeze", 50, retirement(2, 0), (2, 0, 0))
 
-        replay = await self.prove(
-            self.client, self.lite, "retired-65-history", [8, 34, 49], historical
+        # Reopen a former 65 validator's database after 65 has been retired.
+        seat, _ = rotations[0]
+        restarted = self.nodes[seat]
+        await restarted.stop()
+        before = await current_head(self.client)
+        await asyncio.wait_for(net.wait_mc_block(before.seqno + 5), 120)
+        target = await current_head(self.client)
+        await restarted.run(options)
+        reader = await restarted.toslib_client()
+        await self.matching_observation(
+            reader, self.client, target, "restarted former ML-DSA-65 validator"
         )
+        lite = self.out / "lite-retired-65-restarted.json"
+        lite.write_text(restarted.liteserver_config.to_json())
+
+        head = await self.prove(reader, lite, "retired-65-restarted-head", [8, 34, 49, 50], target)
+        assert decode_governed_parameter(49, proven_config(head, 49)) == admitted
+        assert decode_governed_parameter(50, proven_config(head, 50)) == (2, 0, 0)
+        assert committee_members(
+            decode_validator_set(proven_config(head, 34))
+        ) == committee_members(successor)
+
+        replay = await self.prove(reader, lite, "retired-65-history", [8, 34, 49], historical)
+        assert decode_governed_parameter(49, proven_config(replay, 49)) == admitted | freeze
         historical_set = decode_validator_set(proven_config(replay, 34))
         assert committee_members(historical_set) == committee_members(committee)
 
@@ -1717,7 +1738,7 @@ class Rehearsal:
                     assert existing is not None
                     await self.verify_checkpoint_upgrade(net, existing, committee)
                     historical = await self.recover_mixed_committee(net, dht, options, committee)
-                    await self.retire_mldsa65(net, faucet, committee, historical)
+                    await self.retire_mldsa65(net, faucet, committee, historical, options)
                 return
             await self.vote(faucet, "admit-both", 49, admission(3), 3)
             for seat in range(4):
