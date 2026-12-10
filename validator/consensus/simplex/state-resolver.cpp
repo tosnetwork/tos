@@ -15,6 +15,7 @@
 #include "td/actor/coro_utils.h"
 #include "td/utils/ScopeGuard.h"
 #include "td/utils/memory-tracker.h"
+#include "validator/measurement/measurement-contract.h"
 
 #include "bus.h"
 #include "completed-lru.h"
@@ -1126,6 +1127,8 @@ class StateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
     }
     auto key = create_serialize_tl_object<tl::db_key_finalizedBlock>(id.to_tl());
     co_await bus.db->set(std::move(key), td::BufferSlice());
+    measurement::record_trace_lazy([&] { return id.hash.as_array(); },
+                                   measurement::TraceStage::finalized_marker_written);
     co_return td::Unit{};
   }
 };

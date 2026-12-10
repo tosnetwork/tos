@@ -84,6 +84,22 @@ jobs:
               --scenario sustained-consensus --sustain-seconds 120 \
               > "pq-comparison/$suite-run.log" 2>&1; then
               status=1
+            elif ! python - "$directory/result.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          result = json.loads(path.read_text())
+          diagnostic = result["sustained_observation"]["persisted_finality_at_proposers"]
+          count = diagnostic["distribution_ms"]["count"]
+          expected = diagnostic["expected_blocks"]
+          print(f"{path.parent.name}: durable proposer markers for {count}/{expected} agreed blocks")
+          if not 0 < count <= expected or diagnostic["release_evidence_eligible"] is not False:
+              raise SystemExit("invalid persisted finality diagnostic coverage")
+          PY
+            then
+              status=1
             fi
             tail -n 200 "pq-comparison/$suite-run.log" > "pq-comparison/$suite-tail.log"
             if test -d "$directory/network"; then

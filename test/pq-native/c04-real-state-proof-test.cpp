@@ -20,6 +20,8 @@
 #include "common/delay.h"
 #include "quic/quic-sender.h"
 #include "td/actor/actor.h"
+#include "td/utils/ScopeGuard.h"
+#include "td/utils/misc.h"
 #include "td/utils/port/path.h"
 #include "validator/consensus/chain-state.h"
 #include "validator/consensus/db-path.h"
@@ -33,6 +35,7 @@
 #include "validator/impl/ext-message-pool.hpp"
 #include "validator/impl/shard.hpp"
 #include "validator/manager.hpp"
+#include "validator/measurement/measurement-contract.h"
 #include "validator/pq-finality-verification.h"
 #include "vm/boc.h"
 #include "vm/cells/MerkleUpdate.h"
@@ -899,6 +902,54 @@ class N5ReplayObserver final : public td::actor::SpawnsWith<sx::Bus>, public td:
     }
     n5_replay_state->observed.fetch_add(1, std::memory_order_release);
   }
+};
+
+struct N5MarkerWriteGate {
+  std::atomic<bool> entered{false};
+  std::atomic<bool> released{false};
+};
+
+class N5MarkerGatedDb final : public consensus::Db {
+ public:
+  N5MarkerGatedDb(std::unique_ptr<consensus::Db> database, td::BufferSlice marker,
+                  std::shared_ptr<N5MarkerWriteGate> gate)
+      : database_(std::move(database)), marker_(std::move(marker)), gate_(std::move(gate)) {
+  }
+
+  std::optional<td::BufferSlice> get(td::Slice key) const override {
+    return database_->get(key);
+  }
+
+  std::vector<std::pair<td::BufferSlice, td::BufferSlice>> get_by_prefix(td::uint32 prefix) const override {
+    return database_->get_by_prefix(prefix);
+  }
+
+  td::actor::Task<std::optional<td::BufferSlice>> get_latest(td::BufferSlice key) const override {
+    return database_->get_latest(std::move(key));
+  }
+
+  td::actor::Task<> set(td::BufferSlice key, td::BufferSlice value) override {
+    if (key.as_slice() == marker_.as_slice()) {
+      gate_->entered.store(true, std::memory_order_release);
+      const auto deadline = td::Timestamp::in(30.0);
+      while (!gate_->released.load(std::memory_order_acquire)) {
+        if (deadline.is_in_past()) {
+          co_return td::Status::Error(ErrorCode::cancelled, "N5 marker write gate timed out");
+        }
+        co_await td::actor::coro_sleep(td::Timestamp::in(0.005));
+      }
+    }
+    co_return co_await database_->set(std::move(key), std::move(value));
+  }
+
+  td::actor::Task<> close() override {
+    return database_->close();
+  }
+
+ private:
+  std::unique_ptr<consensus::Db> database_;
+  td::BufferSlice marker_;
+  std::shared_ptr<N5MarkerWriteGate> gate_;
 };
 
 std::shared_ptr<sx::Bus> n5_joined_bus(td::Ref<block::ValidatorSet> set, ValidatorSessionId session,
@@ -2773,6 +2824,12 @@ int main(int argc, char **argv) {
   }
   if (n5_joined || n5_cut1 || n5_cut2 || n5_cut3 || n5_cut4 || n5_cut5 || n5_cut6 || n5_continue) {
     auto db_root = require_ok(td::mkdtemp("", "n5-joined-finalcert-"), "N5 joined DB root");
+    const auto trace_path = db_root + "/n6-finality.jsonl";
+    measurement::install_sink(
+        require_ok(measurement::create_jsonl_file_sink(trace_path, "n5-fixture"), "open N6 finality measurement"));
+    SCOPE_EXIT {
+      measurement::install_sink(nullptr);
+    };
     std::cout << "N5_JOINED_DB_ROOT=" << db_root << '\n';
     std::filesystem::create_directories(db_root + "/static");
     {
@@ -2872,10 +2929,27 @@ int main(int argc, char **argv) {
     if (!wait_result("seed")) {
       return 1;
     }
+    const auto trace_count = [&](std::string_view stage) {
+      const auto trace_id = "\"trace_id\":\"" + td::to_lower(candidate_id.hash.to_hex()) + "\"";
+      const auto stage_key = "\"stage\":\"" + std::string(stage) + "\"";
+      size_t count = 0;
+      std::ifstream file(trace_path);
+      for (std::string line; std::getline(file, line);) {
+        if (line.find(trace_id) != std::string::npos && line.find(stage_key) != std::string::npos) {
+          ++count;
+        }
+      }
+      return count;
+    };
+    auto marker_gate = n5_joined ? std::make_shared<N5MarkerWriteGate>() : nullptr;
     scheduler.run_in_context([&] {
       facade = td::actor::create_actor<N5AcceptFacade>("n5-joined-facade", manager.get(), vset, cut3_gate,
                                                        n5_cut3 ? std::optional<BlockIdExt>{id1} : std::nullopt);
       auto trusted = n5_joined_bus(vset, context.expected_session_id, facade.get(), journal_path);
+      if (marker_gate) {
+        auto key = create_serialize_tl_object<tos_api::consensus_simplex_db_key_finalizedBlock>(candidate_id.to_tl());
+        trusted->db = std::make_unique<N5MarkerGatedDb>(std::move(trusted->db), std::move(key), marker_gate);
+      }
       trusted->stop_promise =
           td::PromiseCreator::lambda([&](td::Result<td::Unit> outcome) { bus_stopped = outcome.is_ok(); });
       bus = runtime.start(std::move(trusted), "n5-joined-simplex");
@@ -2901,6 +2975,20 @@ int main(int argc, char **argv) {
           cut2_gate, cut3_gate,
           td::PromiseCreator::lambda([&](td::Result<td::Unit> outcome) { result.emplace(std::move(outcome)); }));
     });
+    bool marker_emitted_while_pending = false;
+    if (marker_gate) {
+      const auto deadline = td::Timestamp::in(30.0);
+      while (!marker_gate->entered.load(std::memory_order_acquire) && !result.has_value() && !deadline.is_in_past()) {
+        scheduler.run(0.01);
+      }
+      const bool entered = marker_gate->entered.load(std::memory_order_acquire);
+      marker_emitted_while_pending = trace_count("finalized_marker_written") != 0;
+      marker_gate->released.store(true, std::memory_order_release);
+      if (!entered) {
+        std::cerr << "N6_FINALITY_TRACE_FAILED: fixture never reached the marker write gate\n";
+        return 1;
+      }
+    }
     if (!wait_result(n5_cut3 ? "BlockProof-before-finalized-marker" : "Pool-to-finalized-marker")) {
       if (n5_cut3) {
         cancel_cut3_gate();
@@ -2921,7 +3009,16 @@ int main(int argc, char **argv) {
       }
       return 1;
     }
+    if (marker_emitted_while_pending) {
+      std::cerr << "N6_FINALITY_TRACE_FAILED: marker event while the database write was pending\n";
+      return 1;
+    }
+    if (trace_count("finalization_certificate_observed") == 0) {
+      std::cerr << "N6_FINALITY_TRACE_FAILED: missing the fixture FinalCert event\n";
+      return 1;
+    }
     if (n5_cut1 || n5_cut2 || n5_cut3) {
+      const bool marker_emitted_at_cut = trace_count("finalized_marker_written") != 0;
       // Cut1 has no StateResolver/BlockAccepter, so only the FinalCert journal
       // can complete. Cut2 has both actors, but holds the proof promise after
       // production #13 storage and before BlockProof storage. Cut3 holds the
@@ -2970,6 +3067,10 @@ int main(int argc, char **argv) {
         manager.reset();
       });
       scheduler.stop();
+      if (marker_emitted_at_cut) {
+        std::cerr << "N6_FINALITY_TRACE_FAILED: early marker event before the write gate\n";
+        return 1;
+      }
       std::string mode = n5_cut3 ? "--n5-cut3-reopen" : n5_cut2 ? "--n5-cut2-reopen" : "--n5-cut1-reopen";
       std::string proof = n5_cut3 ? cut3_proof_hash->ok() : std::string{};
       char *child_argv[] = {argv[0],
@@ -3015,6 +3116,10 @@ int main(int argc, char **argv) {
     }
     if (!proof_hash.has_value() || proof_hash->is_error()) {
       std::cerr << "N5_JOINED_FAILED: production BlockProof absent after marker\n";
+      return 1;
+    }
+    if (trace_count("finalized_marker_written") != 1) {
+      std::cerr << "N6_FINALITY_TRACE_FAILED: expected one committed fixture marker event\n";
       return 1;
     }
     std::cout << "N5_JOINED_SAME_CERT_WRITTEN slot=" << candidate_id.slot
