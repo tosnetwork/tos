@@ -1154,7 +1154,12 @@ class Rehearsal:
             read_explorer_rpc,
             rpc_port,
             "getConfigParam",
-            {"param": 34, "block_id": receipt["response"]["result"]["id"], "with_proof": True},
+            {
+                "param": 34,
+                "block_id": receipt["response"]["result"]["id"],
+                "include_decoded": True,
+                "with_proof": True,
+            },
         )
         config = cp34["response"]["result"]
         assert config["block_id"] == receipt["response"]["result"]["id"]
