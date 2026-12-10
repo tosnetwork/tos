@@ -358,19 +358,19 @@
         {
           "properties": {
             "algorithm_id": {"const": 1},
-            "signature": {"pattern": "^[A-Za-z0-9+/]{3226}[AEIMQUYcgkosw048]=$"}
+            "signature": {"minLength": 3228, "maxLength": 3228, "pattern": "^[A-Za-z0-9+/]{3226}[AEIMQUYcgkosw048]=$"}
           }
         },
         {
           "properties": {
             "algorithm_id": {"const": 5},
-            "signature": {"pattern": "^[A-Za-z0-9+/]{6169}[AQgw]==$"}
+            "signature": {"minLength": 6172, "maxLength": 6172, "pattern": "^[A-Za-z0-9+/]{6169}[AQgw]==$"}
           }
         },
         {
           "properties": {
             "algorithm_id": {"const": 6},
-            "signature": {"pattern": "^[A-Za-z0-9+/]{4412}$"}
+            "signature": {"minLength": 4412, "maxLength": 4412, "pattern": "^[A-Za-z0-9+/]{4412}$"}
           }
         }
       ],
