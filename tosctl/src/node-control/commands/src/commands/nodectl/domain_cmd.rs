@@ -24,7 +24,9 @@ use base64::Engine as _;
 use chain_block::{Cell, ConfigParamEnum, MsgAddressInt};
 use chain_rpc_client::v2::RPCStackEntry;
 use chain_rpc_client::v2::client_json_rpc::ClientJsonRpc;
-use chain_rpc_client::v2::data_models::{AccountState, BlockIdExt, RunGetMethodParams};
+use chain_rpc_client::v2::data_models::{
+    AccountState, BlockIdExt, GetAddressInformationRes, RunGetMethodParams,
+};
 use colored::Colorize;
 use common::app_config::AppConfig;
 use common::chain_utils::{display_tos, tos_to_nanotos};
@@ -242,13 +244,27 @@ impl DomainResolveCmd {
         let mut hops_left = MAX_RESOLVER_HOPS;
         let mut resolver_path: Vec<String> = Vec::new();
         let mut hop_blocks: Vec<Option<BlockIdExt>> = Vec::new();
+        let mut not_found_reason = None;
         let outcome = loop {
             resolver_path.push(resolver.to_string());
-            let (parser, block) = dnsresolve_with_block(&rpc_client, &resolver, &query, &category)
+            let hop_number = resolver_path.len();
+            let answer = dnsresolve_with_block(&rpc_client, &resolver, &query, &category)
                 .await
-                .with_context(|| {
-                    format!("dnsresolve on {resolver} (hop {})", resolver_path.len())
-                })?;
+                .with_context(|| format!("dnsresolve on {resolver} (hop {hop_number})"))?;
+            let (parser, block) = match answer {
+                HopAnswer::Stack(parser, block) => (parser, block),
+                HopAnswer::Unavailable(block) => {
+                    // The node does not say why the account is unavailable.
+                    let account = account_at_block(&rpc_client, &resolver, block.as_ref())
+                        .await
+                        .with_context(|| format!("state of {resolver} (hop {hop_number})"))?;
+                    let deployed = account.code.as_ref().is_some_and(|code| !code.is_empty());
+                    not_found_reason =
+                        Some(undeployed_resolver(&resolver, hop_number, account.state, deployed)?);
+                    hop_blocks.push(block);
+                    break HopOutcome::NotFound;
+                }
+            };
             hop_blocks.push(block);
             let hop = dns::decode_dnsresolve(&parser)?;
             match dns::validate_hop(&query, &hop, hops_left)? {
@@ -290,6 +306,7 @@ impl DomainResolveCmd {
             item_address,
             item,
             item_unavailable_reason,
+            not_found_reason,
             resolved_at_unix: unix_now()?,
         })?;
 
@@ -301,7 +318,12 @@ impl DomainResolveCmd {
         println!("canonical name: {}", report.canonical_name);
         println!("category:       {} ({})", report.category_hash_label(), report.category_hash);
         match report.result.as_str() {
-            "not_found" => println!("result:         {}", "not found".yellow()),
+            "not_found" => {
+                println!("result:         {}", "not found".yellow());
+                if let Some(reason) = &report.not_found_reason {
+                    println!("reason:         {reason}");
+                }
+            }
             "no_record" => println!("result:         {}", no_record_line(&report)),
             "record_rejected" => println!(
                 "result:         {} {}",
@@ -1382,6 +1404,8 @@ struct ResolveReport {
     record_type: Option<String>,
     record_value: Option<String>,
     reject_reason: Option<String>,
+    /// Why the name is "not_found", when a hop says more than "no such name".
+    not_found_reason: Option<String>,
     root_resolver_address: String,
     root_source: String,
     resolver_path: Vec<String>,
@@ -1443,7 +1467,29 @@ struct ResolveInputs<'a> {
     item_address: Option<String>,
     item: Option<ItemReport>,
     item_unavailable_reason: Option<String>,
+    not_found_reason: Option<String>,
     resolved_at_unix: i64,
+}
+
+/// A resolver that a name is delegated to and that holds no contract means
+/// the name is not registered in that state: the zone delegates every
+/// well-formed label to the address its Domain Item would have. It says
+/// nothing about earlier states. Returns the reason to report.
+/// Anything else that makes a resolver unavailable is a fault, not an answer:
+/// the root resolver itself, a frozen account, or an account with code.
+fn undeployed_resolver(
+    resolver: &MsgAddressInt,
+    hop_number: usize,
+    state: AccountState,
+    deployed: bool,
+) -> anyhow::Result<String> {
+    ensure!(hop_number > 1, "the root resolver {resolver} is not available (account is {state})");
+    ensure!(
+        state == AccountState::Uninitialized && !deployed,
+        "the resolver {resolver} (hop {hop_number}) is not available (account is {state}); \
+         failing closed"
+    );
+    Ok(format!("the name is delegated to {resolver}, where no contract is deployed"))
 }
 
 /// The result line for a name that was resolved to its last resolver and holds
@@ -1496,12 +1542,7 @@ fn build_resolve_report(inputs: ResolveInputs<'_>) -> anyhow::Result<ResolveRepo
     let first_hop_block = inputs.hop_blocks.first().cloned().flatten();
     let last_hop_block = inputs.hop_blocks.last().cloned().flatten();
     let blocks_consistent = match (&first_hop_block, &last_hop_block) {
-        (Some(a), Some(b)) => {
-            a.workchain == b.workchain
-                && a.shard == b.shard
-                && a.seqno == b.seqno
-                && a.root_hash == b.root_hash
-        }
+        (Some(a), Some(b)) => same_block(a, b),
         _ => false,
     };
     let category_name = known_category_name(&inputs.category).map(str::to_owned).or_else(|| {
@@ -1515,6 +1556,7 @@ fn build_resolve_report(inputs: ResolveInputs<'_>) -> anyhow::Result<ResolveRepo
         record_type,
         record_value,
         reject_reason,
+        not_found_reason: inputs.not_found_reason,
         root_resolver_address: inputs.root,
         root_source: inputs.root_source,
         hops_used: inputs.resolver_path.len(),
@@ -1589,12 +1631,23 @@ fn print_item_report(item: &ItemReport) {
 /// One dnsresolve get-method call surfacing the block it ran against.
 /// `ContractProvider::get_method` discards the response's `block_id`, so the
 /// resolve loop talks to the RPC layer directly with the same conversions.
+/// The exit code a node reports for a get-method on an account it could not
+/// run: absent, uninitialized or frozen.
+const ACCOUNT_UNAVAILABLE_EXIT_CODE: i32 = -256;
+
+/// What one resolver said, with the block it was asked at.
+enum HopAnswer {
+    Stack(TvmStackParser, Option<BlockIdExt>),
+    /// The account could not be run; its state says why.
+    Unavailable(Option<BlockIdExt>),
+}
+
 async fn dnsresolve_with_block(
     rpc_client: &ClientJsonRpc,
     resolver: &MsgAddressInt,
     query: &[u8],
     category: &[u8; 32],
-) -> anyhow::Result<(TvmStackParser, Option<BlockIdExt>)> {
+) -> anyhow::Result<HopAnswer> {
     let stack = dns::dnsresolve_stack(query, category)?;
     let result = rpc_client
         .run_get_method(&RunGetMethodParams {
@@ -1605,14 +1658,52 @@ async fn dnsresolve_with_block(
         })
         .await
         .map_err(|e| anyhow::anyhow!("dnsresolve error: {e}"))?;
-    ensure!(result.exit_code == 0, "dnsresolve error: exit_code={}", result.exit_code);
     let block = result.block_id;
+    if result.exit_code == ACCOUNT_UNAVAILABLE_EXIT_CODE {
+        return Ok(HopAnswer::Unavailable(block));
+    }
+    ensure!(result.exit_code == 0, "dnsresolve error: exit_code={}", result.exit_code);
     // the JSON-RPC server serializes the TVM stack top-first; decoders
     // expect bottom-first (same convention as ContractProviderImpl)
-    Ok((
+    Ok(HopAnswer::Stack(
         TvmStackParser::new(result.stack.into_iter().rev().map(Into::into).collect::<Vec<_>>()),
         block,
     ))
+}
+
+const MASTERCHAIN_ID: i32 = -1;
+
+fn same_block(a: &BlockIdExt, b: &BlockIdExt) -> bool {
+    a.workchain == b.workchain
+        && a.shard == b.shard
+        && a.seqno == b.seqno
+        && a.root_hash == b.root_hash
+        && a.file_hash == b.file_hash
+}
+
+/// The state of an account in the block a get-method ran against. The two
+/// reads describe one state only if the node answers both from that block, so
+/// anything else is refused: a get-method answer that names no masterchain
+/// block, or an account answer from another block.
+async fn account_at_block(
+    rpc_client: &ClientJsonRpc,
+    address: &MsgAddressInt,
+    block: Option<&BlockIdExt>,
+) -> anyhow::Result<GetAddressInformationRes> {
+    let block = block.context("the node did not say which block the get-method ran against")?;
+    ensure!(
+        block.workchain == MASTERCHAIN_ID,
+        "the get-method ran against {}, which is not a masterchain block",
+        block_label(block)
+    );
+    let account = rpc_client.get_address_information_at(address, block.seqno).await?;
+    ensure!(
+        same_block(&account.block_id, block),
+        "the account was read at {} and the get-method ran against {}; failing closed",
+        block_label(&account.block_id),
+        block_label(block)
+    );
+    Ok(account)
 }
 
 fn block_label(block: &BlockIdExt) -> String {
@@ -1915,6 +2006,7 @@ mod domain_cli_tests {
             item_address: None,
             item: None,
             item_unavailable_reason: None,
+            not_found_reason: None,
             resolved_at_unix: 1_700_000_000,
         })
         .expect("report")
@@ -1941,6 +2033,169 @@ mod domain_cli_tests {
         }
         assert!(no_record_line(&report_for(&outcome, "all")).contains("holds no records"));
         assert!(no_record_line(&report_for(&outcome, "wallet")).contains("in this category"));
+    }
+
+    /// Serves one JSON-RPC answer and hands back the request it received.
+    async fn spawn_account_server(
+        result: serde_json::Value,
+    ) -> (String, tokio::task::JoinHandle<serde_json::Value>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind test endpoint");
+        let addr = listener.local_addr().expect("endpoint address");
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut raw = Vec::new();
+            let request: serde_json::Value = loop {
+                let mut chunk = [0u8; 4096];
+                let read = socket.read(&mut chunk).await.expect("read request");
+                assert!(read > 0, "the request ended before its body was complete");
+                raw.extend_from_slice(&chunk[..read]);
+                let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]).to_ascii_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse().ok())
+                    .expect("content-length header");
+                let body = &raw[head_end + 4..];
+                if body.len() >= length {
+                    break serde_json::from_slice(&body[..length]).expect("JSON request");
+                }
+            };
+            let body = serde_json::json!({
+                "jsonrpc": "2.0", "id": request["id"].clone(), "result": result,
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.expect("write response");
+            socket.shutdown().await.expect("close");
+            request
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn masterchain_block(seqno: u32, hash_byte: u8) -> BlockIdExt {
+        BlockIdExt {
+            r#type: "tos.blockIdExt".to_owned(),
+            workchain: -1,
+            shard: i64::MIN,
+            seqno,
+            root_hash: vec![hash_byte; 32],
+            file_hash: vec![hash_byte; 32],
+        }
+    }
+
+    /// An account nobody deployed, as the node reports it at `block`.
+    fn undeployed_account_answer(block: &BlockIdExt) -> serde_json::Value {
+        serde_json::json!({
+            "@type": "raw.fullAccountState",
+            "balance": "0",
+            "code": "",
+            "data": "",
+            "last_transaction_id": {
+                "@type": "internal.transactionId", "lt": "0",
+                "hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            },
+            "block_id": serde_json::to_value(block).expect("block"),
+            "sync_utime": 0,
+            "state": "uninitialized",
+            "frozen_hash": "",
+        })
+    }
+
+    #[tokio::test]
+    async fn the_account_is_read_at_the_block_the_get_method_ran_against() {
+        let item: MsgAddressInt =
+            "0:3333333333333333333333333333333333333333333333333333333333333333"
+                .parse()
+                .expect("address");
+        let asked = masterchain_block(100, 0xaa);
+
+        // The node answers from the block asked for.
+        let (url, served) = spawn_account_server(undeployed_account_answer(&asked)).await;
+        let client = ClientJsonRpc::connect(url, None).expect("client");
+        let account = account_at_block(&client, &item, Some(&asked)).await.expect("same block");
+        assert!(account.state == AccountState::Uninitialized);
+        let request = served.await.expect("server task");
+        assert_eq!(request["method"], "getAddressInformation");
+        assert_eq!(request["params"]["seqno"], 100, "the read must be pinned");
+
+        // An endpoint that answers from another block is not believed: neither
+        // an older block, nor another block at the same height.
+        for other in [masterchain_block(90, 0xaa), masterchain_block(100, 0xbb)] {
+            let (url, served) = spawn_account_server(undeployed_account_answer(&other)).await;
+            let client = ClientJsonRpc::connect(url, None).expect("client");
+            let refused = account_at_block(&client, &item, Some(&asked))
+                .await
+                .err()
+                .expect("another block must be refused");
+            assert!(refused.to_string().contains("failing closed"), "{refused}");
+            served.await.expect("server task");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_read_without_a_masterchain_block_is_refused_before_network_io() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind endpoint");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let url = format!("http://{}", listener.local_addr().expect("endpoint address"));
+        let client = ClientJsonRpc::connect(url, None).expect("client");
+        let item: MsgAddressInt =
+            "0:3333333333333333333333333333333333333333333333333333333333333333"
+                .parse()
+                .expect("address");
+
+        let refused = account_at_block(&client, &item, None).await.err().expect("no block");
+        assert!(refused.to_string().contains("did not say which block"), "{refused}");
+        let mut shard_block = masterchain_block(100, 0xaa);
+        shard_block.workchain = 0;
+        let refused =
+            account_at_block(&client, &item, Some(&shard_block)).await.err().expect("shard block");
+        assert!(refused.to_string().contains("not a masterchain block"), "{refused}");
+        assert!(
+            matches!(listener.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            "a refused read must not reach the endpoint"
+        );
+    }
+
+    #[test]
+    fn only_an_undeployed_delegated_resolver_means_the_name_is_not_registered() {
+        let item: MsgAddressInt =
+            "0:3333333333333333333333333333333333333333333333333333333333333333"
+                .parse()
+                .expect("address");
+        let reason = undeployed_resolver(&item, 3, AccountState::Uninitialized, false)
+            .expect("an undeployed Item is an answer");
+        assert!(reason.contains(&item.to_string()) && reason.contains("no contract"), "{reason}");
+
+        // The root resolver has to exist: without it nothing can be said.
+        let refused =
+            undeployed_resolver(&item, 1, AccountState::Uninitialized, false).expect_err("root");
+        assert!(refused.to_string().contains("root resolver"), "{refused}");
+        // A frozen account is a registered name that cannot be read.
+        let refused =
+            undeployed_resolver(&item, 3, AccountState::Frozen, false).expect_err("frozen");
+        assert!(refused.to_string().contains("frozen"), "{refused}");
+        // An account that holds code and still could not be run is a fault.
+        for state in [AccountState::Active, AccountState::Uninitialized] {
+            assert!(undeployed_resolver(&item, 3, state, true).is_err());
+        }
+        assert!(undeployed_resolver(&item, 3, AccountState::Active, false).is_err());
+
+        let mut report = report_for(&HopOutcome::NotFound, "all");
+        assert!(report.not_found_reason.is_none());
+        report.not_found_reason = Some(reason.clone());
+        let value = serde_json::to_value(&report).expect("serializable");
+        assert_eq!(
+            (value["result"].as_str(), value["not_found_reason"].as_str()),
+            (Some("not_found"), Some(reason.as_str()))
+        );
     }
 
     #[test]
@@ -1979,6 +2234,7 @@ mod domain_cli_tests {
             item_address: Some("0:aa".to_owned()),
             item: Some(item),
             item_unavailable_reason: None,
+            not_found_reason: None,
             resolved_at_unix: 1_700_000_000,
         })
         .expect("report");
