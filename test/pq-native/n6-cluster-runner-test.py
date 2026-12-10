@@ -610,7 +610,9 @@ def check_simplex_skip_run_correlation(directory: Path) -> None:
         }
         for previous, current in zip(observed, observed[1:], strict=False)
     ]
-    evidence = analyze_simplex_skip_runs(logs, intervals, validator_names)
+    partial = directory / "pending-skip-session.jsonl"
+    partial.write_bytes(logs["node-b"].read_bytes() + b'{"@type":')
+    evidence = analyze_simplex_skip_runs({**logs, "node-b": partial}, intervals, validator_names)
     require(evidence["run_count"] == 2, "observed SkipCerts were not grouped into two runs")
     require(
         [run["length"] for run in evidence["runs"]] == [12, 5],
@@ -748,6 +750,10 @@ def check_persisted_finality_sample(directory: Path) -> None:
         height: {
             "candidate_hash": base64.b64encode(raw).decode(),
             "block_id": f"agreed-block-{height}" if height != 36 else "wrong-file-hash",
+            "session_id": "diagnostic-session",
+            "candidate_slot": height,
+            "candidate_digest_ambiguous": False,
+            "candidate_collators": ["proposer"],
         }
         for height, raw in candidate_ids.items()
     }
@@ -821,6 +827,14 @@ def check_persisted_finality_sample(directory: Path) -> None:
         and report["release_evidence_eligible"] is False,
         "absent raw data or diagnostic release status was hidden",
     )
+    for collators, reason in (
+        ([], "missing_candidate_collator"),
+        (["proposer", "peer"], "ambiguous_candidate_collator"),
+        (["peer"], "candidate_collator_mismatch"),
+    ):
+        wrong = {30: {**consensus[30], "candidate_collators": collators}}
+        only = _persisted_finality_sample(paths, observed[:1], wrong)["observations"]
+        require(only[0].get("reason") == reason, f"collator attribution must refuse {reason}")
 
     write("peer", [event("proposer", ids[30], "candidate_generated", 1, 1)])
     try:
@@ -897,6 +911,7 @@ def check_sustained_timing_split(directory: Path) -> None:
                             "id": candidate,
                             "parent": parent,
                             "block": {"id": block_data},
+                            "is_collator": node == "node-a",
                         },
                     },
                     {
@@ -952,8 +967,22 @@ def check_sustained_timing_split(directory: Path) -> None:
         )
         logs[node] = path
 
-    consensus = _structured_masterchain_timing(logs, agreed)
+    partial = directory / "pending-timing-session.jsonl"
+    partial.write_bytes(logs["node-b"].read_bytes() + b'{"@type":"consensus.stats.events",')
+    consensus = _structured_masterchain_timing({**logs, "node-b": partial}, agreed)
     require(set(consensus) == {5, 6, 7}, "structured finalization did not join by full block id")
+    with partial.open("ab") as pending:
+        pending.write(b"\n")
+    for analyze in (
+        lambda: _structured_masterchain_timing({**logs, "node-b": partial}, agreed),
+        lambda: analyze_simplex_skip_runs({**logs, "node-b": partial}, [], list(nodes)),
+    ):
+        try:
+            analyze()
+        except RuntimeError as error:
+            require("malformed structured consensus" in str(error), f"wrong JSONL error: {error}")
+        else:
+            raise AssertionError("a complete malformed structured row was accepted")
     wrong_ids = dict(agreed)
     wrong_ids[5] = agreed[5].replace("05" * 32, "ff" * 32)
     require(wrong_ids[5] != agreed[5], "wrong full-ID control did not change its input")
@@ -986,6 +1015,30 @@ def check_sustained_timing_split(directory: Path) -> None:
     require(
         report["distribution_ms"]["p50"] == 3.0,
         "structured finality must join the agreed parent to its own durable marker",
+    )
+    candidate_log = json.loads(logs["node-a"].read_text())
+    candidate_received = next(
+        item
+        for item in candidate_log["events"]
+        if item["event"].get("block", {}).get("id", {}).get("seqno") == 6
+    )
+    prior_slot = {
+        **candidate_received,
+        "event": {
+            **candidate_received["event"],
+            "id": {**candidate_received["event"]["id"], "slot": 4},
+        },
+    }
+    alias_log = directory / "candidate-alias.jsonl"
+    candidate_log["events"].append(prior_slot)
+    alias_log.write_text(json.dumps(candidate_log) + "\n")
+    ambiguous = _structured_masterchain_timing({**logs, "node-a": alias_log}, agreed)
+    report = _persisted_finality_sample(
+        {"node-a": proposer_trace}, [ObservedBlock(6, agreed[6], 5_000_000)], ambiguous
+    )
+    require(
+        report["observations"][0].get("reason") == "ambiguous_candidate_digest",
+        "same candidate digest in two different slots became a timing sample",
     )
 
     def info(node: str, height: int, end_ms: int) -> dict[str, object]:
@@ -1199,6 +1252,8 @@ def main() -> int:
             )
             + "\n"
         )
+        with second.open("a") as pending:
+            pending.write('{"kind":"trace",')
         evidence = analyze_live_finality([first, second])
         require(
             evidence.sender_node == "node-a" and evidence.verifier_node == "node-b",
@@ -1222,6 +1277,8 @@ def main() -> int:
             )
             + "\n"
         )
+        with milestones_path.open("a") as pending:
+            pending.write('{"kind":"trace",')
         milestones = analyze_consensus_milestones([milestones_path], 100)
         require(
             (
@@ -1232,6 +1289,19 @@ def main() -> int:
             == (10, 20, 30),
             "consensus milestones are not distinct and ordered",
         )
+        for path in (second, milestones_path):
+            with path.open("ab") as pending:
+                pending.write(b"\n")
+        for analyze in (
+            lambda: analyze_live_finality([first, second]),
+            lambda: analyze_consensus_milestones([milestones_path], 100),
+        ):
+            try:
+                analyze()
+            except json.JSONDecodeError:
+                pass
+            else:
+                raise AssertionError("a complete malformed raw trace row was accepted")
         validate_node_isolation(
             [
                 {
