@@ -18,7 +18,7 @@
 //! messages, so it is driven the way the chain drives it.
 
 use chain_block::{Account, ConfigParams, MsgAddressInt, ShardStateUnsplit, TransactionTickTock};
-use tos_sandbox::{generate_zerostate_state, Blockchain};
+use tos_sandbox::{Blockchain, generate_zerostate_state};
 
 #[path = "elector_security_audit/mod.rs"]
 mod security_audit;
@@ -2375,10 +2375,9 @@ fn consensus_suite_governance_rotates_the_same_seats_and_retires_44() {
     );
     assert_eq!(raw_parameter(&chain, 49), Some(only_87));
     let previous = chain.blockchain.config_params().prev_validator_set().expect("historical set");
-    assert!(previous
-        .list()
-        .iter()
-        .any(|seat| seat.consensus_key_id().ok() == Some(old[3].key_id())));
+    assert!(
+        previous.list().iter().any(|seat| seat.consensus_key_id().ok() == Some(old[3].key_id()))
+    );
 
     let clear = retirement_cell(2, 0, false);
     assert_eq!(

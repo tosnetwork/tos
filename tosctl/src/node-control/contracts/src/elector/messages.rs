@@ -13,8 +13,8 @@
 //! nothing here states who is voting: the index, the election and the complaint are all
 //! the message carries, besides the signature.
 use chain_block::{
-    consensus_suite_lengths, pq_bytes, BuilderData, Cell, IBitstring, UInt256,
-    CONSENSUS_ALGORITHM_IDS,
+    BuilderData, CONSENSUS_ALGORITHM_IDS, Cell, IBitstring, UInt256, consensus_suite_lengths,
+    pq_bytes,
 };
 
 pub mod opcodes {
