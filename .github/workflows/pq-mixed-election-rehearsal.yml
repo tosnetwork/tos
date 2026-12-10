@@ -66,11 +66,13 @@ jobs:
             -p contracts --example pq_pool_stake_order
           cargo test --manifest-path tosctl/src/Cargo.toml --locked --no-run \
             -p contracts --test wallet_self_pay_v2_sandbox
-      - name: Check the wallet proposal encoding and committee selection
+      - name: Check the wallet proposal encoding and seven-seat genesis
         id: wallet-encoding
         env:
           PYTHONPATH: .
-        run: uv run pytest -q test/integration/test_pq_wallet_governance.py test/integration/test_pq_mixed_committee.py
+        run: |
+          uv run pytest -q test/integration/test_pq_wallet_governance.py test/integration/test_pq_mixed_committee.py
+          uv run pytest -q test/tostester/tests/tostester/test_zerostate_supply.py -k explicit_seven_pq_genesis
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ae2f4f74cfd86293900e36b982a892ad5f9debe4

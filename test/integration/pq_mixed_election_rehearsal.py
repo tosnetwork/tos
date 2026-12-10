@@ -1546,6 +1546,8 @@ class Rehearsal:
             config.deployment_fee_schedule = wallet_governance
             config.validator_economics_profile = True
             config.validator_election_stage_a_profile = True
+            if target is not None:
+                config.validator_election_stage_a_pq_genesis_count = len(blueprints)
             config.validator_election_stage_a_start_before = 220
             config.bootstrap_validator_set_valid_for = 300
             config.validator_election_experiment_faucet_balance_nanotos = (

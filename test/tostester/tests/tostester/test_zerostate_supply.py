@@ -254,6 +254,46 @@ def test_validator_economics_profile_requires_exactly_four_keys(tmp_path):
         create_zerostate(install, tmp_path, config, [], [pq_validator] * 4)
 
 
+def test_stage_a_explicit_seven_pq_genesis_preserves_legacy_policy(tmp_path):
+    install = Install(BUILD_DIR, REPO)
+    config = NetworkConfig(
+        global_id=-879844,
+        validator_economics_profile=True,
+        validator_election_stage_a_profile=True,
+        validator_election_stage_a_start_before=220,
+        bootstrap_validator_set_valid_for=300,
+        shard_validators=7,
+    )
+    validators = []
+    for index in range(1, 8):
+        public_key = bytes([index + 20]) * 1312
+        key_id = hashlib.sha256(b"TOS-PQ-CONSENSUS-KEY-v1\x01\x00" + public_key).digest()
+        validators.append(
+            PqInitialValidator(
+                validator_id=bytes([index]) * 32,
+                key_id=key_id,
+                public_key=public_key,
+                adnl_id=bytes([index + 30]) * 32,
+            )
+        )
+    with pytest.raises(ValueError, match="exactly four genesis validators"):
+        create_zerostate(install, tmp_path, config, [], validators)
+    config.validator_election_stage_a_pq_genesis_count = 7
+    with pytest.raises(ValueError, match="validator count must match the explicit count"):
+        create_zerostate(install, tmp_path, config, [], validators[:-1])
+    zerostate = create_zerostate(install, tmp_path, config, [], validators)
+    state = _load_masterchain_state(zerostate.masterchain.file)
+    assert _decoded_pq_weights(state) == (7, 7, 119, [17] * 7)
+    vset = _config_cells(state)[34].copy()
+    assert vset.load_uint(8) == 0x12
+    since = vset.load_uint(32)
+    assert vset.load_uint(32) - since == 300
+    assert _config(state, 8, ConfigParam8).version == 16
+    assert _config(state, 15, ConfigParam15).elections_start_before == 220
+    assert _config(state, 16, ConfigParam16).min_validators == 4
+    assert 49 not in _config_cells(state)
+
+
 def test_validator_election_stage_a_profile_is_isolated_and_accelerated(tmp_path):
     install = Install(BUILD_DIR, REPO)
 
