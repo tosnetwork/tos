@@ -117,7 +117,11 @@ class ScannerStageTests(unittest.IsolatedAsyncioTestCase):
 
         def send(root, build, configs, bocs, rate, senders, pace, startup):
             now = time.time()
-            return now, [chain.SendRecord(i, now, now, True, None) for i in range(len(bocs))]
+            return (
+                now,
+                time.monotonic_ns(),
+                [chain.SendRecord(i, now, now, True, None) for i in range(len(bocs))],
+            )
 
         with (
             patch.object(chain, "Scanner", ShortDeadlineScanner),
@@ -156,6 +160,9 @@ class ScannerStageTests(unittest.IsolatedAsyncioTestCase):
         evidence = second["workload_head_evidence"]
         self.assertEqual(evidence["observer_node"], "node-1")
         self.assertFalse(evidence["release_evidence_eligible"])
+        self.assertLessEqual(
+            evidence["steady_start_monotonic_ns"], evidence["send_end_monotonic_ns"]
+        )
         self.assertGreaterEqual(len(evidence["observations"]), 2)
         for row in evidence["observations"]:
             self.assertEqual(row["head_source"], "shard_client")

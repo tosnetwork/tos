@@ -523,7 +523,7 @@ class Bench:
             asyncio.create_task(sample_node_progress(drained)) if METRIC_ENDPOINTS else None
         )
         try:
-            t0, records = await asyncio.to_thread(
+            t0, send_start_monotonic_ns, records = await asyncio.to_thread(
                 sender.distributed_send,
                 ROOT,
                 a.build,
@@ -534,6 +534,7 @@ class Bench:
                 chain.SOURCE_SEND_RATE,
                 SENDER_STARTUP_SECONDS,
             )
+            send_end_monotonic_ns = time.monotonic_ns()
             t_sent = time.time()
             await asyncio.sleep(a.drain)
             drained.set()
@@ -571,7 +572,12 @@ class Bench:
         if self.scanner_node is not None:
             result["workload_head_evidence"] = {
                 "observer_node": self.scanner_node,
-                **scanner.workload_head_evidence(t0 + a.warmup, t_sent),
+                **scanner.workload_head_evidence(
+                    t0 + a.warmup,
+                    t_sent,
+                    steady_start_monotonic_ns=send_start_monotonic_ns + a.warmup * 1_000_000_000,
+                    send_end_monotonic_ns=send_end_monotonic_ns,
+                ),
             }
         if node_metrics is not None:
             samples, metrics_after = node_metrics

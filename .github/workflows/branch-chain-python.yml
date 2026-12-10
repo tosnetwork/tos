@@ -489,6 +489,7 @@ jobs:
           for row in steady:
               assert row["head_source"] == "shard_client", row
               assert heads["steady_start_unix_ns"] <= row["started_unix_ns"] <= row["observed_unix_ns"] <= heads["send_end_unix_ns"], row
+              assert heads["steady_start_monotonic_ns"] <= row["started_monotonic_ns"] <= row["observed_monotonic_ns"] <= heads["send_end_monotonic_ns"], row
               assert re.fullmatch(r"\(-1,8000000000000000,\d+\):[0-9a-f]{64}:[0-9a-f]{64}", row["masterchain_block"]), row
               assert re.fullmatch(r"\(0,8000000000000000,\d+\):[0-9a-f]{64}:[0-9a-f]{64}", row["shard_block"]), row
           PY
