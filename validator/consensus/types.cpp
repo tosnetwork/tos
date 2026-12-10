@@ -34,7 +34,8 @@ bool PeerValidator::check_signature(ValidatorSessionId session, td::Slice data, 
   // context itself, and fails closed on a malformed key, wrong length or bad signature, so a
   // key of the wrong shape is an invalid signature, not a crash.
   const auto msg = signed_data.as_slice();
-  tos::health::OperationTimer timer(tos::health::pq_verify);
+  tos::health::OperationTimer timer(
+      tos::health::pq_stats(consensus_key.algorithm_id, &tos::health::PqSuiteStats::verify));
   const auto valid = tos::pq::verify_consensus_signature(
                          consensus_key.algorithm_id, std::string_view(msg.data(), msg.size()),
                          tos::pq::simplex_sign_context, std::string_view(signature.data(), signature.size()),

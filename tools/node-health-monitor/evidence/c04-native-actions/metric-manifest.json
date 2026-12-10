@@ -1,8 +1,8 @@
 {
-  "existing_max_series": 107,
+  "existing_max_series": 171,
   "new_max_series": 142,
-  "union_max_series": 249,
-  "profile_limit": 256,
+  "union_max_series": 313,
+  "profile_limit": 384,
   "tuples": [
     {
       "name": "tos_consensus_actions_total",

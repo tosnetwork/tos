@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <limits>
 
+#include "../crypto/pq/pq-consensus.h"
+
 namespace tos::health {
 // Fixed process-wide counters. No labels, allocation, locks, or retries on the
 // business path. Snapshots are approximate concurrent reads, not atomic views.
@@ -34,15 +36,32 @@ struct OperationStats {
     increment(buckets[success ? 0 : 1][bucket], 1);
   }
 };
-inline OperationStats pq_sign;
-inline OperationStats pq_verify;
+struct PqSuiteStats {
+  pq::PQAlgorithmId algorithm;
+  const char *label;
+  OperationStats sign;
+  OperationStats verify;
+};
+inline PqSuiteStats pq_suites[] = {
+    {pq::PQAlgorithmId::mldsa44, "mldsa44", {}, {}},
+    {pq::PQAlgorithmId::mldsa87, "mldsa87", {}, {}},
+};
+
+inline OperationStats *pq_stats(pq::PQAlgorithmId algorithm, OperationStats PqSuiteStats::*operation) noexcept {
+  for (auto &suite : pq_suites) {
+    if (suite.algorithm == algorithm) {
+      return &(suite.*operation);
+    }
+  }
+  return nullptr;
+}
 // Disabled for the uninstrumented A/B performance baseline.
 inline std::atomic<bool> enabled{false};
 
 class OperationTimer {
  public:
-  explicit OperationTimer(OperationStats &stats) noexcept
-      : stats_(stats), active_(enabled.load(std::memory_order_relaxed)) {
+  explicit OperationTimer(OperationStats *stats) noexcept
+      : stats_(stats), active_(stats && enabled.load(std::memory_order_relaxed)) {
     if (active_) {
       start_ = std::chrono::steady_clock::now();
     }
@@ -51,7 +70,7 @@ class OperationTimer {
     if (active_) {
       const auto micros =
           std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start_).count();
-      stats_.observe(micros < 0 ? 0 : static_cast<std::uint64_t>(micros), success);
+      stats_->observe(micros < 0 ? 0 : static_cast<std::uint64_t>(micros), success);
       active_ = false;
     }
   }
@@ -62,9 +81,9 @@ class OperationTimer {
   OperationTimer &operator=(const OperationTimer &) = delete;
 
  private:
-  OperationStats &stats_;
+  OperationStats *stats_;
   bool active_;
   std::chrono::steady_clock::time_point start_{};
 };
-static_assert(sizeof(OperationStats) * 2 < 4096);
+static_assert(sizeof(pq_suites) < 4096);
 }  // namespace tos::health

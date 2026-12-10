@@ -10,18 +10,20 @@
 int main() {
   auto key = tos::pq::ValidatorPQKeyStore::from_seed(std::string(32, '\x42'));
   assert(key.has_value());
-  auto before = tos::health::pq_sign.completed.load();
+  auto &stats44 = *tos::health::pq_stats(tos::pq::PQAlgorithmId::mldsa44, &tos::health::PqSuiteStats::sign);
+  auto &stats87 = *tos::health::pq_stats(tos::pq::PQAlgorithmId::mldsa87, &tos::health::PqSuiteStats::sign);
+  auto before = stats44.completed.load();
   tos::health::enabled.store(false);
   auto disabled = key->sign_consensus("health fixture disabled");
   assert(disabled.has_value());
-  assert(tos::health::pq_sign.completed.load() == before);
+  assert(stats44.completed.load() == before);
   tos::health::enabled.store(true);
   auto signature = key->sign_consensus("health fixture enabled");
   assert(signature.has_value());
-  assert(tos::health::pq_sign.completed.load() == before + 1);
-  assert(tos::health::pq_sign.failed.load() == 0);
+  assert(stats44.completed.load() == before + 1);
+  assert(stats44.failed.load() == 0);
   std::uint64_t count = 0;
-  for (const auto &bucket : tos::health::pq_sign.buckets[0]) {
+  for (const auto &bucket : stats44.buckets[0]) {
     count += bucket.load();
   }
   assert(count == 1);
@@ -29,6 +31,11 @@ int main() {
                                  key->consensus_key().public_key) == tos::pq::VerifyResult::valid);
   auto invalid = key->sign_consensus(std::string(tos::pq::mldsa44_max_message_bytes + 1, 'x'));
   assert(!invalid.has_value());
-  assert(tos::health::pq_sign.completed.load() == before + 1);
-  assert(tos::health::pq_sign.failed.load() == 1);
+  assert(stats44.completed.load() == before + 1);
+  assert(stats44.failed.load() == 1);
+  auto key87 = tos::pq::ValidatorPQKeyStore::from_seed(std::string(32, '\x43'), tos::pq::PQAlgorithmId::mldsa87);
+  assert(key87.has_value());
+  assert(key87->sign_consensus("health fixture suite 87").has_value());
+  assert(stats87.completed.load() == 1);
+  assert(stats44.completed.load() == before + 1);
 }

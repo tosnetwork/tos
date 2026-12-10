@@ -183,7 +183,7 @@ std::optional<ConsensusPQSignature> ValidatorPQKeyStore::sign_within_deadline(st
 }
 
 std::optional<ConsensusPQSignature> ValidatorPQKeyStore::sign_consensus(std::string_view message) const noexcept {
-  tos::health::OperationTimer timer(tos::health::pq_sign);
+  tos::health::OperationTimer timer(tos::health::pq_stats(key_.algorithm_id, &tos::health::PqSuiteStats::sign));
   auto signature = sign_within_deadline(simplex_sign_context, message);
   timer.finish(signature.has_value());
   if (signature.has_value()) {
