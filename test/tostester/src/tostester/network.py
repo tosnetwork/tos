@@ -23,7 +23,7 @@ from toslib import EngineConsoleClient, ToslibClient, ToslibError, ToslibEventLo
 from .install import Install
 from .key import Key
 from .log_streamer import LogStreamer
-from .pq_initial_validator import CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA87
+from .pq_initial_validator import CONSENSUS_SUITE_LENGTHS, MLDSA44
 from .process_backend import LocalProcessBackend, ProcessBackend
 from .zerostate import NetworkConfig, PqInitialValidator, Zerostate, create_zerostate
 
@@ -669,7 +669,7 @@ class FullNode(Network.Node):
             raise ValueError("unknown post-quantum consensus suite")
         public_bytes, _ = lengths
         # Import takes the same serialized seed used by the production backup tool.
-        encoded_seed = b"TOSPQ\x01\x05\x00" + seed if algorithm_id == MLDSA87 else seed
+        encoded_seed = seed if algorithm_id == MLDSA44 else b"TOSPQ\x01" + algorithm_id.to_bytes(2, "little") + seed
         # The production loader refuses a consensus seed in a group-writable directory.
         # Test worktrees commonly use umask 0002, so make this validator's directory
         # owner-only before asking the production provisioning tool to place the seed.

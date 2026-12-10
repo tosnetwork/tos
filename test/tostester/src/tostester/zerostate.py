@@ -759,8 +759,9 @@ def create_zerostate(
     if suites is not None:
         if config.global_version < 17:
             raise ValueError("Genesis consensus suite policy requires global version 17")
-        if type(suites) is not int or suites not in (1, 2, 3):
-            raise ValueError("Genesis consensus suite mask must be 1, 2 or 3")
+        known_suites = sum(CONSENSUS_SUITE_BITS.values())
+        if type(suites) is not int or suites <= 0 or suites & ~known_suites:
+            raise ValueError("Genesis consensus suite mask must admit known suites")
         if validator_keys:
             raise ValueError("Genesis consensus suite policy requires PQ validators")
         pq_consensus_policy_param = f"\n<b x{{a2}} s, {suites} 8 u, b> 49 config!"
