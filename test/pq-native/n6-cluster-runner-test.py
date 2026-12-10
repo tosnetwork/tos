@@ -42,6 +42,8 @@ from tostester.n6_cluster import (  # noqa: E402
     validate_latency_backend,
     validate_lite_transport_source,
     validate_node_isolation,
+    workload_persisted_finality,
+    workload_steady_masterchain_blocks,
 )
 from tostester.process_backend import LocalProcessBackend, RemoteCommandBackend  # noqa: E402
 
@@ -940,6 +942,47 @@ def check_persisted_finality_sample(directory: Path) -> None:
         raise AssertionError("the analyzer accepted a non-integer timing value")
 
 
+def check_workload_steady_masterchain_blocks() -> None:
+    def head(height: int, start: int, finish: int, tag: int = 5) -> dict[str, object]:
+        return {
+            "masterchain_block": f"(-1,8000000000000000,{height}):"
+            f"{bytes([tag]).hex() * 32}:{bytes([tag + 1]).hex() * 32}",
+            "started_unix_ns": start,
+            "observed_unix_ns": finish,
+            "started_monotonic_ns": start + 1000,
+            "observed_monotonic_ns": finish + 1000,
+        }
+
+    window = {
+        "steady_start_unix_ns": 100,
+        "send_end_unix_ns": 200,
+        "steady_start_monotonic_ns": 1100,
+        "send_end_monotonic_ns": 1200,
+        "observations": [
+            head(9, 99, 101),
+            head(10, 100, 150),
+            head(10, 150, 175),
+            head(12, 170, 180),
+            head(13, 190, 210),
+            {**head(14, 160, 170), "started_monotonic_ns": 1260, "observed_monotonic_ns": 1270},
+        ],
+    }
+    records = workload_steady_masterchain_blocks(window)
+    require(
+        [(item.height, item.observed_monotonic_ns) for item in records] == [(10, 1150), (12, 1180)],
+        "load-window selection must exclude boundary crossings, keep the earliest repeated head and leave gaps",
+    )
+    conflict = {**window, "observations": [head(10, 100, 150), head(10, 150, 175, tag=10)]}
+    try:
+        workload_steady_masterchain_blocks(conflict)
+    except ValueError as error:
+        require(
+            "conflicting workload masterchain IDs" in str(error), f"wrong conflict error: {error}"
+        )
+    else:
+        raise AssertionError("load-window selection hid conflicting block IDs at one height")
+
+
 def check_sustained_timing_split(directory: Path) -> None:
     session = "masterchain-session"
     nodes = ("node-a", "node-b")
@@ -1097,6 +1140,61 @@ def check_sustained_timing_split(directory: Path) -> None:
         report["distribution_ms"]["p50"] == 3.0,
         "structured finality must join the agreed parent to its own durable marker",
     )
+    requests: list[str] = []
+
+    def client(name: str, file_tag: int = 16) -> SimpleNamespace:
+        async def lookup_block(*, workchain: int, shard: int, seqno: int) -> SimpleNamespace:
+            require(
+                (workchain, shard, seqno) == (-1, -(2**63), 6),
+                "queried a head outside the load window",
+            )
+            requests.append(name)
+            return SimpleNamespace(
+                workchain=workchain,
+                shard=shard,
+                seqno=seqno,
+                root_hash=bytes([6]) * 32,
+                file_hash=bytes([file_tag]) * 32,
+            )
+
+        return SimpleNamespace(lookup_block=lookup_block)
+
+    window = {
+        "steady_start_unix_ns": 100,
+        "send_end_unix_ns": 200,
+        "steady_start_monotonic_ns": 1100,
+        "send_end_monotonic_ns": 1200,
+        "observations": [
+            {
+                "masterchain_block": agreed[6],
+                "started_unix_ns": 105,
+                "observed_unix_ns": 110,
+                "started_monotonic_ns": 1105,
+                "observed_monotonic_ns": 1110,
+            },
+        ],
+    }
+    peer_trace = directory / "peer-trace.jsonl"
+    peer_trace.touch()
+    traces = {"node-a": proposer_trace, "node-b": peer_trace}
+    names = {name: client(name) for name in traces}
+    (joined,) = asyncio.run(workload_persisted_finality([window], names, logs, traces))
+    require(
+        sorted(requests) == ["node-a", "node-b"]
+        and joined["observations"][0]["block_id"] == agreed[6]
+        and joined["distribution_ms"]["p50"] == 3.0,
+        "the settled load finality join omitted a validator or measured another block",
+    )
+    try:
+        incompatible = {name: client(name, file_tag=17) for name in traces}
+        asyncio.run(workload_persisted_finality([window], incompatible, logs, traces))
+    except RuntimeError as error:
+        require(
+            "scanner disagrees with validators" in str(error), f"wrong load fork rejection: {error}"
+        )
+    else:
+        raise AssertionError("the load scanner's hash mismatch was hidden by validator agreement")
+
     candidate_log = json.loads(logs["node-a"].read_text())
     candidate_received = next(
         item
@@ -1408,6 +1506,7 @@ def main() -> int:
         check_sustained_summary()
         check_simplex_skip_run_correlation(root)
         check_persisted_finality_sample(root)
+        check_workload_steady_masterchain_blocks()
         check_sustained_timing_split(root)
         check_latency_profile_binding()
         no_latency = load_latency_profile(

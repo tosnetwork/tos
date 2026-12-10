@@ -52,6 +52,10 @@ from pqbench.workload import (  # noqa: E402
 )
 from pytosiq_core import Address  # noqa: E402
 from tostester.install import Install  # noqa: E402
+from tostester.n6_cluster import (  # noqa: E402
+    SUSTAINED_SESSION_LOG_FLUSH_SECONDS,
+    workload_persisted_finality,
+)
 from tostester.network import FullNode, Network, StartOptions  # noqa: E402
 from tostester.pq_initial_validator import (  # noqa: E402
     CONSENSUS_SUITE_BITS,
@@ -945,7 +949,9 @@ def set_ingress_ls_priority(ingress: list[FullNode], priority: int, out: Path) -
     log.info("ingress liteserver check priority set to %d on %d nodes", priority, len(ingress))
 
 
-def node_arg_conflict(node_arg: list[str], metrics_base_port: int | None) -> str | None:
+def node_arg_conflict(
+    node_arg: list[str], metrics_base_port: int | None, *, capture_finality: bool = False
+) -> str | None:
     """Why --node-arg would clash with an option the harness sets itself, or None.
 
     A second --exporter-address makes the engine open a second exporter and abort; a second
@@ -957,6 +963,8 @@ def node_arg_conflict(node_arg: list[str], metrics_base_port: int | None) -> str
             return "--node-arg cannot set --session-logs: the harness reads its own session logs"
         if name == "--exporter-address" and metrics_base_port:
             return "--node-arg cannot set --exporter-address together with --metrics-base-port"
+        if capture_finality and name in {"--measurement-jsonl", "--measurement-node-id"}:
+            return f"--node-arg cannot set {name}: the v17 harness owns the finality trace"
     return None
 
 
@@ -1149,7 +1157,9 @@ async def main(a: argparse.Namespace) -> int:
         raise SystemExit("--send-via ingress needs --ingress-nodes 1 or more")
     if a.ingress_ls_priority >= 0 and a.ingress_nodes <= 0:
         raise SystemExit("--ingress-ls-priority needs --ingress-nodes 1 or more")
-    reason = node_arg_conflict(a.node_arg, a.metrics_base_port)
+    reason = node_arg_conflict(
+        a.node_arg, a.metrics_base_port, capture_finality=a.consensus_algorithm is not None
+    )
     if reason:
         raise SystemExit(reason)
     # The engine console splits its command on whitespace, so the options file path must have none.
@@ -1234,12 +1244,25 @@ async def main(a: argparse.Namespace) -> int:
             ingress.append(node)
         METRIC_ENDPOINTS.clear()
         METRIC_ENDPOINTS.update(metrics_endpoints([*nodes, *ingress], a.metrics_base_port, backend))
+        trace_paths = (
+            {node.name: node.directory / "n6-trace.jsonl" for node in nodes}
+            if a.consensus_algorithm is not None
+            else {}
+        )
         async with asyncio.TaskGroup() as group:
             group.create_task(dht.run())
             for node in nodes:
-                group.create_task(
-                    node.run(StartOptions(verbosity=a.node_verbosity, args=node_args(a, node.name)))
-                )
+                extra = node_args(a, node.name)
+                if node.name in trace_paths:
+                    extra.extend(
+                        [
+                            "--measurement-jsonl",
+                            str(trace_paths[node.name]),
+                            "--measurement-node-id",
+                            node.name,
+                        ]
+                    )
+                group.create_task(node.run(StartOptions(verbosity=a.node_verbosity, args=extra)))
         await network.wait_mc_block(seqno=1)
         await network.wait_block(workchain=0, shard=chain.BASECHAIN_SHARD, seqno=1)
         if ingress:
@@ -1318,6 +1341,18 @@ async def main(a: argparse.Namespace) -> int:
                     if a.stop_on_saturation and result["saturated"] is True:
                         log.info("saturated at %g/s; skipping higher rates", rate)
                         break
+            if trace_paths:
+                await asyncio.sleep(SUSTAINED_SESSION_LOG_FLUSH_SECONDS)
+                finality = await workload_persisted_finality(
+                    [stage["workload_head_evidence"] for stage in results],
+                    {node.name: await node.toslib_client() for node in nodes},
+                    {node.name: node.session_log_path for node in nodes},
+                    trace_paths,
+                )
+                for stage, sample in zip(results, finality, strict=True):
+                    stage["workload_persisted_finality"] = sample
+                    stage_path = a.out / f"stage-quantum-{stage['offered_rate']:g}" / "result.json"
+                    stage_path.write_text(json.dumps(stage, indent=2) + "\n")
             report = {
                 "scope": (
                     "LOCAL_ENGINEERING_EVIDENCE_ONLY: one host, co-located validators; not public capacity"

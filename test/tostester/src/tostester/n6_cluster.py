@@ -702,6 +702,47 @@ def _tail_percentiles_ms(values: list[float]) -> dict[str, float | int | None]:
     }
 
 
+def workload_steady_masterchain_blocks(window: dict[str, Any]) -> list[ObservedBlock]:
+    """Select distinct applied heads actually reported during the steady send window."""
+    start = window["steady_start_unix_ns"]
+    end = window["send_end_unix_ns"]
+    start_mono = window["steady_start_monotonic_ns"]
+    end_mono = window["send_end_monotonic_ns"]
+    if type(start) is not int or type(end) is not int or not 0 <= start <= end:
+        raise ValueError("invalid workload send window")
+    if type(start_mono) is not int or type(end_mono) is not int or not 0 <= start_mono <= end_mono:
+        raise ValueError("invalid workload monotonic send window")
+    by_height: dict[int, ObservedBlock] = {}
+    for row in window["observations"]:
+        sent, received = row["started_unix_ns"], row["observed_unix_ns"]
+        if type(sent) is not int or type(received) is not int:
+            raise ValueError("invalid workload observation wall timestamp")
+        if not start <= sent <= received <= end:
+            continue
+        sent_mono, received_mono = row["started_monotonic_ns"], row["observed_monotonic_ns"]
+        if (
+            type(sent_mono) is not int
+            or type(received_mono) is not int
+            or not 0 <= sent_mono <= received_mono
+        ):
+            raise ValueError("invalid workload observation monotonic timestamp")
+        if not start_mono <= sent_mono <= received_mono <= end_mono:
+            continue
+        block_id = row["masterchain_block"]
+        match = re.fullmatch(
+            r"\(-1,8000000000000000,(0|[1-9][0-9]*)\):[0-9a-f]{64}:[0-9a-f]{64}", block_id
+        )
+        if match is None:
+            raise ValueError("invalid workload masterchain block ID")
+        height = int(match[1])
+        previous = by_height.get(height)
+        if previous is not None and previous.block_id != block_id:
+            raise ValueError(f"conflicting workload masterchain IDs at height {height}")
+        if previous is None or received_mono < previous.observed_monotonic_ns:
+            by_height[height] = ObservedBlock(height, block_id, received_mono)
+    return [by_height[height] for height in sorted(by_height)]
+
+
 def _persisted_finality_sample(
     trace_paths: dict[str, Path],
     observed: list[ObservedBlock],
@@ -803,6 +844,51 @@ def _persisted_finality_sample(
         },
         "observations": observations,
     }
+
+
+async def workload_persisted_finality(
+    windows: list[dict[str, Any]],
+    validator_clients: dict[str, Any],
+    session_logs: dict[str, Path],
+    trace_paths: dict[str, Path],
+) -> list[dict[str, Any]]:
+    """Verify the load scanner's heads across the committee, then analyze each window."""
+    if (
+        not validator_clients
+        or validator_clients.keys() != session_logs.keys()
+        or (validator_clients.keys() != trace_paths.keys())
+    ):
+        raise ValueError("workload finality requires matching validator clients and trace paths")
+    observed_windows = [workload_steady_masterchain_blocks(window) for window in windows]
+    selected: dict[int, str] = {}
+    for observed in observed_windows:
+        for block in observed:
+            if selected.setdefault(block.height, block.block_id) != block.block_id:
+                raise ValueError(
+                    f"workload windows disagree on masterchain ID at height {block.height}"
+                )
+
+    pacer = LiteQueryPacer(lite_connection_budget())
+    for height, block_id in sorted(selected.items()):
+        await pacer.acquire(LITE_QUERIES_PER_LOOKUP)
+        agreed = await require_agreed_masterchain_block(validator_clients, height)
+        if agreed != block_id:
+            raise RuntimeError(
+                f"workload scanner disagrees with validators at masterchain height {height}"
+            )
+
+    consensus = _structured_masterchain_timing(session_logs, selected) if selected else {}
+    return [
+        {
+            **_persisted_finality_sample(trace_paths, observed, consensus),
+            "validator_nodes": sorted(validator_clients),
+            "steady_start_unix_ns": window["steady_start_unix_ns"],
+            "send_end_unix_ns": window["send_end_unix_ns"],
+            "steady_start_monotonic_ns": window["steady_start_monotonic_ns"],
+            "send_end_monotonic_ns": window["send_end_monotonic_ns"],
+        }
+        for window, observed in zip(windows, observed_windows, strict=True)
+    ]
 
 
 def _lite_transport_retry_summary(

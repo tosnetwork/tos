@@ -492,6 +492,13 @@ jobs:
               assert heads["steady_start_monotonic_ns"] <= row["started_monotonic_ns"] <= row["observed_monotonic_ns"] <= heads["send_end_monotonic_ns"], row
               assert re.fullmatch(r"\(-1,8000000000000000,\d+\):[0-9a-f]{64}:[0-9a-f]{64}", row["masterchain_block"]), row
               assert re.fullmatch(r"\(0,8000000000000000,\d+\):[0-9a-f]{64}:[0-9a-f]{64}", row["shard_block"]), row
+          sample = stage["workload_persisted_finality"]
+          expected_blocks = {row["masterchain_block"] for row in steady}
+          assert sample["release_evidence_eligible"] is False
+          assert sample["validator_nodes"] == ["node-1", "node-2", "node-3", "node-4"]
+          assert sample["expected_blocks"] == len(expected_blocks)
+          assert {row["block_id"] for row in sample["observations"]} == expected_blocks
+          assert 0 < sample["distribution_ms"]["count"] <= len(expected_blocks), sample
           PY
 
       - name: Retain v17 mixed workload head evidence
@@ -503,6 +510,8 @@ jobs:
             ${{ runner.temp }}/bench-mixed-v17/results.json
             ${{ runner.temp }}/bench-mixed-v17/stage-quantum-1/result.json
             ${{ runner.temp }}/bench-mixed-v17/stage-quantum-1/blocks.csv
+            ${{ runner.temp }}/bench-mixed-v17/network/node*/n6-trace.jsonl
+            ${{ runner.temp }}/bench-mixed-v17/network/node*/session-logs
           if-no-files-found: ignore
           retention-days: 14
 
