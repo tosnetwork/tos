@@ -634,6 +634,46 @@ with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
         if diagnostic["release_evidence_eligible"]:
             fail("diagnostic scaffolding claimed release eligibility")
 
+        collection_inputs = {
+            "repo": root,
+            "config": complete_config(),
+            "criteria_path": criteria,
+            "matrix_path": matrix,
+            "mode": "collection",
+            "n5_closure_path": closure_external,
+            "correctness_questions_path": resolved_questions,
+            "measurement_gaps_path": live_gaps,
+        }
+        collection = module.create_manifest(**collection_inputs)
+        if collection["mode"] != "collection" or collection["release_evidence_eligible"]:
+            fail("collection manifest did not preserve its non-release status")
+
+        invalid_collection_inputs = (
+            (
+                "criteria_path",
+                repo_root / "test/pq-native/fixtures/N6-ACCEPTANCE-CRITERIA.json",
+                "unreviewed hardware profile",
+            ),
+            ("n5_closure_path", None, "no N5 closure artifact"),
+            ("correctness_questions_path", None, "requires a correctness-question registry"),
+            ("measurement_gaps_path", None, "requires a measurement-gap registry"),
+            ("measurement_gaps_path", resolved_gaps, "verification is not implemented"),
+        )
+        for field, value, reason in invalid_collection_inputs:
+            try:
+                module.create_manifest(**(collection_inputs | {field: value}))
+                fail(f"collection accepted an invalid {field}")
+            except module.ManifestError as exc:
+                if reason not in str(exc):
+                    fail(f"invalid collection {field} reported the wrong reason: {exc}")
+
+        try:
+            module.validate_manifest(collection | {"release_evidence_eligible": True})
+            fail("a collection manifest claimed release eligibility")
+        except module.ManifestError as exc:
+            if "collection manifest cannot claim release eligibility" not in str(exc):
+                fail(f"collection eligibility reported the wrong reason: {exc}")
+
         # Exercise manifest shape and dirty-tree guards independently of the
         # deliberately closed measurement-resolution implementation.
         with patch.object(module, "validate_open_measurement_gaps"):
@@ -668,6 +708,12 @@ with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
                 fail(f"missing criteria hash reported the wrong reason: {exc}")
 
         (root / "dirty-untracked").write_text("dirty\n", encoding="utf-8")
+        try:
+            module.create_manifest(**collection_inputs)
+            fail("collection accepted a dirty tree")
+        except module.ManifestError as exc:
+            if "dirty git tree" not in str(exc):
+                fail(f"dirty collection tree reported the wrong reason: {exc}")
         with patch.object(module, "validate_open_measurement_gaps"):
             try:
                 module.create_manifest(

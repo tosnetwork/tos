@@ -3,8 +3,9 @@
 
 This module deliberately does not start validators.  It validates and writes the
 contract a later runner must satisfy before doing so.  Diagnostic manifests are
-never release evidence; release manifests additionally require a clean tree and
-an exact-commit N5 closure artifact.
+never release evidence. Collection and release manifests require a clean tree,
+reviewed thresholds and an exact-commit N5 closure artifact. Collection can
+precede measurement-gap closure and never claims release evidence eligibility.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
+MEASUREMENT_MODES = ("diagnostic", "collection", "release")
 REQUIRED_CORRECTNESS_QUESTION_IDS = (
     "classical-e2e-fixtures-incompatible-with-pq-consensus",
     "classical-config-vote-tooling-incompatible-with-pq-contract",
@@ -40,7 +42,8 @@ REQUIRED_MEASUREMENT_GAP_IDS = (
 )
 
 # A gap the owner deferred to the testnet does not block diagnostic runs or the
-# development ledger, and always blocks a release-grade run. Upstream operating
+# development ledger. It blocks release eligibility, but can be measured during
+# collection. Upstream operating
 # experience may be recorded next to such a gap as a prior, but it is never a
 # resolution. Measured results need a future independent verifier below.
 DEFERRED_GAP_STATUS = "DEFERRED_TO_TESTNET"
@@ -468,10 +471,13 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
             or any(ch not in "0123456789abcdef" for ch in value)
         ):
             raise ManifestError(f"manifest field {field} is not a SHA-256 digest")
-    if manifest["mode"] == "release" and manifest["dirty_tree"]:
+    mode = manifest["mode"]
+    if mode not in MEASUREMENT_MODES:
+        raise ManifestError(f"unknown measurement mode {mode}")
+    if mode != "diagnostic" and manifest["dirty_tree"]:
         raise ManifestError("release-grade measurement refuses a dirty git tree")
-    if manifest["mode"] != "release" and manifest["release_evidence_eligible"]:
-        raise ManifestError("diagnostic manifest cannot claim release eligibility")
+    if mode != "release" and manifest["release_evidence_eligible"]:
+        raise ManifestError(f"{mode} manifest cannot claim release eligibility")
 
 
 def create_manifest(
@@ -485,12 +491,12 @@ def create_manifest(
     correctness_questions_path: Path | None = None,
     measurement_gaps_path: Path | None = None,
 ) -> dict[str, Any]:
-    if mode not in ("diagnostic", "release"):
+    if mode not in MEASUREMENT_MODES:
         raise ManifestError(f"unknown measurement mode {mode}")
     commit = _run_git(repo, "rev-parse", "HEAD")
     tree = _run_git(repo, "rev-parse", "HEAD^{tree}")
     dirty = bool(_run_git(repo, "status", "--porcelain", "--untracked-files=all"))
-    if mode == "release":
+    if mode != "diagnostic":
         if correctness_questions_path is None:
             raise ManifestError(
                 "release-grade measurement requires a correctness-question registry"
@@ -498,7 +504,7 @@ def create_manifest(
         validate_open_correctness_questions(correctness_questions_path, release=True)
         if measurement_gaps_path is None:
             raise ManifestError("release-grade measurement requires a measurement-gap registry")
-        validate_open_measurement_gaps(measurement_gaps_path, release=True)
+        validate_open_measurement_gaps(measurement_gaps_path, release=mode == "release")
         if n5_closure_path is None:
             raise ManifestError(
                 f"release-grade measurement refuses commit {commit}: "
@@ -507,12 +513,13 @@ def create_manifest(
         validate_n5_closure(n5_closure_path, commit)
         if dirty:
             raise ManifestError("release-grade measurement refuses a dirty git tree")
-    elif correctness_questions_path is not None:
-        validate_open_correctness_questions(correctness_questions_path, release=False)
-    if mode != "release" and measurement_gaps_path is not None:
-        validate_open_measurement_gaps(measurement_gaps_path, release=False)
+    else:
+        if correctness_questions_path is not None:
+            validate_open_correctness_questions(correctness_questions_path, release=False)
+        if measurement_gaps_path is not None:
+            validate_open_measurement_gaps(measurement_gaps_path, release=False)
 
-    load_acceptance_criteria(criteria_path, release=mode == "release")
+    load_acceptance_criteria(criteria_path, release=mode != "diagnostic")
 
     host = observed_host()
     host.update(config.get("host", {}))
@@ -545,7 +552,7 @@ def main() -> int:
     parser.add_argument("--acceptance-criteria", type=Path, required=True)
     parser.add_argument("--test-matrix", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("diagnostic", "release"), required=True)
+    parser.add_argument("--mode", choices=MEASUREMENT_MODES, required=True)
     parser.add_argument("--n5-closure", type=Path)
     parser.add_argument("--correctness-questions", type=Path)
     parser.add_argument("--measurement-gaps", type=Path)
