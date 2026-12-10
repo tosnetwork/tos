@@ -115,17 +115,31 @@ class RemoteCommandBackend(ProcessBackend):
 
     @classmethod
     def from_inventory(cls, inventory: Mapping[str, object]) -> RemoteCommandBackend:
-        commands = inventory.get("commands")
-        if not isinstance(commands, Mapping):
+        raw_commands = inventory.get("commands")
+        if not isinstance(raw_commands, Mapping):
             raise ValueError("remote-command inventory commands must be an object")
+        commands: dict[str, tuple[str, ...]] = {}
+        for name, command in raw_commands.items():
+            if not isinstance(name, str) or not isinstance(command, (list, tuple)):
+                raise ValueError("every command must have a node name and a non-empty argv array")
+            argv = tuple(arg for arg in command if isinstance(arg, str))
+            if not argv or len(argv) != len(command):
+                raise ValueError(f"node {name} must have a non-empty argv array of strings")
+            commands[name] = argv
+
         profile = inventory.get("network_profile")
         if profile is not None and not isinstance(profile, str):
             raise ValueError("remote-command network_profile must be a string")
         if "node_ipv4" not in inventory:
             return cls(commands, profile)
-        addresses = inventory["node_ipv4"]
-        if not isinstance(addresses, Mapping):
+        raw_addresses = inventory["node_ipv4"]
+        if not isinstance(raw_addresses, Mapping):
             raise ValueError("node_ipv4 must be an address object")
+        addresses: dict[str, str] = {}
+        for name, address in raw_addresses.items():
+            if not isinstance(name, str) or not isinstance(address, str):
+                raise ValueError("node_ipv4 must map node names to IPv4 strings")
+            addresses[name] = address
         return cls(commands, profile, node_ipv4=addresses)
 
     def base_environment(self) -> dict[str, str]:

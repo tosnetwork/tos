@@ -219,6 +219,14 @@ def check_routed_inventory() -> None:
         else:
             raise AssertionError(f"routed inventory accepted {invalid}")
 
+    for invalid_command in ("echo", ["echo", 1]):
+        try:
+            RemoteCommandBackend.from_inventory({"commands": {"node-1": invalid_command}})
+        except ValueError as error:
+            require("a non-empty argv array" in str(error), f"wrong malformed argv error: {error}")
+        else:
+            raise AssertionError(f"inventory accepted malformed node argv: {invalid_command!r}")
+
     try:
         RemoteCommandBackend.from_inventory({"commands": commands, "node_ipv4": None})
     except ValueError as error:
