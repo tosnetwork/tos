@@ -1882,6 +1882,11 @@ impl Loader {
         Ok(Instruction::new("PQCHECKSIG_FALCON512_PADDED"))
     }
 
+    pub(super) fn pq_suite(&mut self, slice: &mut SliceData) -> Result<Instruction> {
+        check_eq!(slice.get_next_int(24)?, 0xf93102);
+        Ok(Instruction::new("PQCHECKSIG_SUITE"))
+    }
+
     pub(super) fn lms_fee_hash(&mut self, slice: &mut SliceData) -> Result<Instruction> {
         check_eq!(slice.get_next_int(24)?, 0xf93103);
         Ok(Instruction::new("LMSCHECKFEEHASH"))

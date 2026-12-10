@@ -464,6 +464,14 @@ mod pq_mldsa44_tests {
     }
 
     #[test]
+    fn pq_suite_assembles_to_its_code_and_disassembles_back() {
+        let mut slice = compile_code("PQCHECKSIG_SUITE").expect("assembles");
+        assert_eq!(slice.remaining_bits(), 24);
+        assert_eq!(slice.get_bytestring(0), vec![0xF9, 0x31, 0x02]);
+        assert_eq!(disasm(&mut slice).expect("disassembles").trim(), "PQCHECKSIG_SUITE");
+    }
+
+    #[test]
     fn pq_mldsa44_survives_a_round_trip_beside_other_instructions() {
         let source = "NOP\nPQCHECKSIG_MLDSA44\nDROP\n";
         let mut slice = compile_code(source).expect("assembles");
