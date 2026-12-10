@@ -59,7 +59,7 @@ REAL_TARGETS: tuple[tuple[int, int], ...] = (
     (124029, 124028),
 )
 
-HEX_FAMILIES = frozenset({"vote", "finality", "session", "validator-set"})
+HEX_FAMILIES = frozenset({"vote", "finality", "finality-mixed", "session", "validator-set"})
 NO_BLOBS = 1 << 24
 DEFAULT_BLOB_THRESHOLD = 2048
 
@@ -954,6 +954,7 @@ FAMILIES = (
     "session",
     "vote",
     "finality",
+    "finality-mixed",
     "proof-link",
     "key-block-context",
     "decode-proof",

@@ -43,6 +43,7 @@ A family is frozen in one file per context source, `<family>-real` (`replay`), `
 | `session` | 8 | 17 | | each constructor and options-hash branch, other network, config, catchain seqno, key block, member order, classical members |
 | `vote` | 24 | 8 | 52 | every signature of the 8 real certificates; mutations; RTOS `pq-finality`, `live-pq`, `live-pq-chain` notarize/finalize rows |
 | `finality` | 16 | 22 | 9 | each real block through its proof and as an explicit set; mutations of a real certificate; the RTOS two-validator set |
+| `finality-mixed` | | 2 | | ML-DSA-44/65/87 quorum, then the same certificate with one bit flipped in its ML-DSA-65 signature |
 | `decode-proof` | 11 | | | 8 block proofs and 3 key-block proofs |
 | `key-block-context` | 8 | | | |
 | `proof-link` | 8 | 5 | | |
@@ -60,6 +61,12 @@ expected session, signatures made in another session, a wrong catchain seqno, a 
 validator weight or key id (the set commitment covers both), a wrong block, the approve role for final
 signatures, the set of a later election, a mixed classical/PQ set. On the RTOS two-validator set, whose
 commitment can be recomputed: a rotated (expired) key, a key id not derived from the key, unequal weights.
+
+The frozen mixed-suite contexts use the synthetic keys, block, slot and candidate from
+`test/pq-native/pq-block-signature-test-common.h` (`Fixture{1, 2}`, signers 0, 1 and 2).
+The valid certificate has weight 9 out of 10. The modified certificate keeps the same signers,
+descriptors and weight. Its first ML-DSA-65 signature byte differs by one bit. These contexts are
+stored separately from the regenerated archive and RTOS contexts.
 
 Every authored or converted fixture carries its expectation in `metadata.note` (`{"expect": {...}}`, a
 partial effect). The effects come from the reference; `consensus_contexts.py check` (ctest
