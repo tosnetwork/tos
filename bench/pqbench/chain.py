@@ -203,20 +203,32 @@ class Scanner:
             )
         return heads[0]
 
-    def workload_head_evidence(self, steady_start: float, send_end: float) -> dict[str, Any]:
+    def workload_head_evidence(
+        self,
+        steady_start: float,
+        send_end: float,
+        *,
+        steady_start_monotonic_ns: int,
+        send_end_monotonic_ns: int,
+    ) -> dict[str, Any]:
         lower, upper = round(steady_start * 1_000_000_000), round(send_end * 1_000_000_000)
         return {
             "scope": "masterchain and shard heads reported by the workload scanner",
             "release_evidence_eligible": False,
             "steady_start_unix_ns": lower,
             "send_end_unix_ns": upper,
+            "steady_start_monotonic_ns": steady_start_monotonic_ns,
+            "send_end_monotonic_ns": send_end_monotonic_ns,
             "observations": [
                 {
                     **asdict(row),
-                    "within_steady_window": lower
-                    <= row.started_unix_ns
-                    <= row.observed_unix_ns
-                    <= upper,
+                    "within_steady_window": (
+                        lower <= row.started_unix_ns <= row.observed_unix_ns <= upper
+                        and steady_start_monotonic_ns
+                        <= row.started_monotonic_ns
+                        <= row.observed_monotonic_ns
+                        <= send_end_monotonic_ns
+                    ),
                 }
                 for row in sorted(self.head_observations, key=lambda row: row.started_monotonic_ns)
             ],

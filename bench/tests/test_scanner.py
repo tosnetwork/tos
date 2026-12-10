@@ -142,12 +142,28 @@ class ScannerTests(unittest.IsolatedAsyncioTestCase):
         ):
             for _ in range(5):
                 await scanner.start_position()
-        report = scanner.workload_head_evidence(100e-9, 200e-9)
+        start = min(row.started_monotonic_ns for row in scanner.head_observations)
+        end = max(row.observed_monotonic_ns for row in scanner.head_observations)
+        report = scanner.workload_head_evidence(
+            100e-9, 200e-9, steady_start_monotonic_ns=start, send_end_monotonic_ns=end
+        )
         self.assertFalse(report["release_evidence_eligible"])
         self.assertEqual(
             [row["within_steady_window"] for row in report["observations"]],
             [False, True, False, False, False],
         )
+
+    def test_wall_clock_rollback_does_not_count_a_drain_query(self):
+        scanner = chain.Scanner(create_autospec(chain.PacedClient, instance=True), {})
+        scanner.head_observations.append(
+            chain.WorkloadHeadObservation(
+                "masterchain", "shard", "shard_client", 140, 150, 1160, 1170
+            )
+        )
+        report = scanner.workload_head_evidence(
+            100e-9, 200e-9, steady_start_monotonic_ns=1000, send_end_monotonic_ns=1100
+        )
+        self.assertFalse(report["observations"][0]["within_steady_window"])
 
     async def test_start_and_stop_report_the_applied_head(self):
         advertised, applied = object(), object()
