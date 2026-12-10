@@ -214,8 +214,10 @@ def parse_args() -> argparse.Namespace:
         "--keep-running", action="store_true", help="leave the net up after the bench (Ctrl-C ends)"
     )
     a = p.parse_args()
-    if a.metrics_base_port is None and any(
-        arg.split("=", 1)[0] == "--exporter-address" for arg in a.node_arg
+    if (
+        a.remote_command_inventory is None
+        and a.metrics_base_port is None
+        and any(arg.split("=", 1)[0] == "--exporter-address" for arg in a.node_arg)
     ):
         a.metrics_base_port = 0
     if (
@@ -260,6 +262,8 @@ def configure_consensus(config: NetworkConfig, seats: int, profile: str | None) 
 def bench_process_backend(args: argparse.Namespace) -> ProcessBackend:
     if args.remote_command_inventory is None:
         return LocalProcessBackend()
+    if any(arg.split("=", 1)[0] == "--exporter-address" for arg in args.node_arg):
+        raise ValueError("remote bench cannot set --node-arg=--exporter-address")
     inventory = json.loads(args.remote_command_inventory.read_text(encoding="utf-8"))
     if not isinstance(inventory, dict):
         raise ValueError("remote bench inventory must be a JSON object")
@@ -1106,6 +1110,24 @@ def source_commit() -> str:
     ).stdout.strip()
 
 
+def benchmark_provenance(
+    backend: ProcessBackend, controller_build: dict[str, object]
+) -> dict[str, object]:
+    host = {
+        "platform": platform.platform(),
+        "cpus": os.cpu_count(),
+        "affinity": sorted(os.sched_getaffinity(0)),
+    }
+    if isinstance(backend, LocalProcessBackend):
+        return {"node_build": controller_build, "host": host}
+    return {
+        "controller_node_build": controller_build,
+        "controller_host": host,
+        "remote_validator_builds_verified": False,
+        "remote_validator_hosts_verified": False,
+    }
+
+
 async def main(a: argparse.Namespace) -> int:
     # Refuse before anything is created: an ingress-only run without ingress nodes would
     # otherwise measure something else than it claims.
@@ -1139,7 +1161,8 @@ async def main(a: argparse.Namespace) -> int:
     code = contracts.build(a.build, a.out / "contracts")
     install = Install(a.build, ROOT)
     build_info = buildinfo.node_build(a.build)
-    buildinfo.warn_unless_product(log, a.build, build_info)
+    if isinstance(backend, LocalProcessBackend):
+        buildinfo.warn_unless_product(log, a.build, build_info)
     install.toslibjson.client_set_verbosity_level(1)
     working_dir = a.out / "network"
     working_dir.mkdir()
@@ -1292,12 +1315,7 @@ async def main(a: argparse.Namespace) -> int:
                 "global_version": global_version,
                 "workload": "self-pay Quantum wallet, ML-DSA-44 PRIMARY, one external per transfer",
                 "source_commit": commit,
-                "node_build": build_info,
-                "host": {
-                    "platform": platform.platform(),
-                    "cpus": os.cpu_count(),
-                    "affinity": sorted(os.sched_getaffinity(0)),
-                },
+                **benchmark_provenance(backend, build_info),
                 "validators": a.validators,
                 "global_id": net_id,
                 "block_limits": a.block_limits,

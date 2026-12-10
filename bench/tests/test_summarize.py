@@ -505,6 +505,7 @@ class NodeArgTests(unittest.TestCase):
             path = Path(raw) / "inventory.json"
             args = argparse.Namespace(
                 remote_command_inventory=path,
+                node_arg=[],
                 validators=1,
                 ingress_nodes=1,
                 metrics_base_port=40000,
@@ -526,6 +527,45 @@ class NodeArgTests(unittest.TestCase):
             args.metrics_base_port = 40000
             backend = bench.bench_process_backend(args)
             self.assertEqual(backend.manifest()["node_ipv4"], addresses)
+
+    def test_remote_cli_cannot_bypass_the_metrics_endpoint_policy(self):
+        roles = ("dht-0", "node-1", "node-2", "node-3", "node-4")
+        with tempfile.TemporaryDirectory() as raw:
+            inventory = Path(raw) / "inventory.json"
+            inventory.write_text(
+                json.dumps(
+                    {
+                        "commands": {role: ["/bin/false"] for role in roles},
+                        "node_ipv4": {
+                            role: f"10.47.0.{index}" for index, role in enumerate(roles, 2)
+                        },
+                    }
+                )
+            )
+            argv = ["bench", "--out", ".", "--remote-command-inventory", str(inventory)]
+            override = "--node-arg=--exporter-address=127.0.0.1:2003"
+            with patch.object(sys, "argv", [*argv, override]):
+                args = bench.parse_args()
+            self.assertIsNone(args.metrics_base_port)
+            for given_port in ([], ["--metrics-base-port", "0"]):
+                with patch.object(sys, "argv", [*argv, override, *given_port]):
+                    args = bench.parse_args()
+                with self.assertRaisesRegex(ValueError, "cannot set --node-arg=--exporter-address"):
+                    bench.bench_process_backend(args)
+
+    def test_remote_report_cannot_attribute_controller_build_to_validators(self):
+        local = bench.LocalProcessBackend()
+        remote = bench.RemoteCommandBackend({"node-1": ["/bin/false"]})
+        build: dict[str, object] = {"product_allocator": True}
+        local_report = bench.benchmark_provenance(local, build)
+        remote_report = bench.benchmark_provenance(remote, build)
+        self.assertEqual(local_report["node_build"], build)
+        self.assertEqual(remote_report["controller_node_build"], build)
+        self.assertEqual(remote_report["controller_host"], local_report["host"])
+        self.assertNotIn("node_build", remote_report)
+        self.assertNotIn("host", remote_report)
+        self.assertIs(remote_report["remote_validator_builds_verified"], False)
+        self.assertIs(remote_report["remote_validator_hosts_verified"], False)
 
     def test_remote_metrics_use_each_routed_ip_and_refuse_transport_overlap(self):
         backend = bench.RemoteCommandBackend.from_inventory(

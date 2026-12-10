@@ -201,9 +201,11 @@ N6 `commands` and `node_ipv4` objects, covering `dht-0`, the validators, and
 any ingress nodes. The commands invoke `python -m tostester.remote_process`
 on hosts that can read and write the staged build and node paths. Pass
 `--metrics-base-port` explicitly. Use 0 to disable the benchmark's exporter
-or a free range on the routed test network. The reported topology and
-measurements are diagnostic. Fleet provisioning and production acceptance
-use the separately reviewed release measurement plan.
+or a free range on the routed test network. The benchmark owns the routed
+exporter address and rejects raw overrides. Routed results label build,
+CPU and affinity data as controller metadata and record the remote builds
+and hosts as unverified. Fleet provisioning and production acceptance use
+the separately reviewed release measurement plan.
 
 ## Limits the bench respects
 
