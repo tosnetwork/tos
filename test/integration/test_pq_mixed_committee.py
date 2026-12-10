@@ -1,10 +1,19 @@
 """Offline checks for the seven-validator election and witness selections."""
 
 import argparse
+import struct
 from types import SimpleNamespace
 
 import pytest
-from pq_mixed_election_rehearsal import target_committee, three_suite_witness_seats
+from contract.pq_auth import byte_chain
+from pq_mixed_election_rehearsal import (
+    SUITE_LENGTH,
+    audit_block_certificate,
+    read_block_certificate,
+    target_committee,
+    three_suite_witness_seats,
+)
+from pytosiq_core import HashMap, begin_cell
 
 
 @pytest.mark.parametrize("suite, identifier", [("mldsa44", 1), ("mldsa65", 6), ("mldsa87", 5)])
@@ -37,3 +46,59 @@ def test_choose_quorum_that_requires_all_three_suites():
     committee["validators"][6]["weight"] = 10
     with pytest.raises(ValueError, match="requires? all five|require all five"):
         three_suite_witness_seats(wallets, committee)
+
+
+@pytest.mark.parametrize("include_third_suite", [True, False])
+def test_audit_exact_archived_workchain_certificate(tmp_path, include_third_suite):
+    block = SimpleNamespace(
+        workchain=0,
+        shard=-(1 << 63),
+        seqno=32,
+        root_hash=b"\xab" * 32,
+        file_hash=b"\xcd" * 32,
+    )
+    identities = [(bytes([i]) * 32, suite) for i, suite in enumerate((1, 5, 6, 1), start=1)]
+    members = [
+        {"controller_id_hex": identity.hex(), "algorithm_id": suite, "weight": 1}
+        for identity, suite in identities
+    ]
+    # Replacing the sole 65 signer with another 44 signer keeps quorum weight intact.
+    signers = identities[:3] if include_third_suite else [*identities[:2], identities[3]]
+    expected_signers = {identity.hex() for identity, _suite in signers}
+    entries = HashMap(16)
+    for index, (identity, suite) in enumerate(signers):
+        length = SUITE_LENGTH[suite]
+        packed = begin_cell().store_uint(length, 32).store_ref(byte_chain(bytes(length))).end_cell()
+        pair = begin_cell().store_bytes(identity).store_uint(suite, 16).store_ref(packed).end_cell()
+        entries.set_int_key(index, pair)
+    certificate = (
+        begin_cell()
+        .store_uint(0x13, 8)
+        .store_uint(7, 32)
+        .store_uint(8, 32)
+        .store_uint(len(signers), 32)
+        .store_uint(len(signers), 64)
+        .store_dict(entries.serialize())
+        .store_bytes(b"\x11" * 32)
+        .store_uint(9, 32)
+        .store_ref(begin_cell().end_cell())
+        .end_cell()
+        .to_boc()
+    )
+    name = f"signatures_(0,8000000000000000,32):{block.root_hash.hex()}:{block.file_hash.hex()}"
+    package = tmp_path / "files/packages/temp.archive.0.0_8000000000000000.pack"
+    package.parent.mkdir(parents=True)
+    package.write_bytes(
+        struct.pack("<III", 0xAE8FDD01, (len(name) << 16) | 0x1E8B, len(certificate))
+        + name.upper().encode()
+        + certificate
+    )
+    actual = read_block_certificate(tmp_path, block)
+    assert actual is not None and actual == certificate
+    if include_third_suite:
+        audited = audit_block_certificate(actual, {"validators": members}, expected_signers)
+        assert audited["weight_by_suite"] == {1: 1, 5: 1, 6: 1}
+        assert (audited["weight"], audited["total_weight"]) == (3, 4)
+    else:
+        with pytest.raises(AssertionError, match="must contain all three suites"):
+            audit_block_certificate(actual, {"validators": members}, expected_signers)

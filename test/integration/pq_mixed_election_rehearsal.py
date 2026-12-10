@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -46,7 +47,7 @@ from tostester.pq_initial_validator import (
     make_deterministic_pq_initial_validator,
 )
 
-from scripts.x02_config34_proof import decode_validator_set
+from scripts.x02_config34_proof import decode_validator_set, unpack_pq_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = Address("-1:" + "55" * 32)
@@ -269,6 +270,76 @@ def historical_identity(block):
 
 def block_identity(block):
     return (block.workchain, block.shard, block.seqno, block.root_hash.hex(), block.file_hash.hex())
+
+
+def read_block_certificate(directory: Path, block) -> bytes | None:
+    """Read the native archive entry keyed by the full block identity, including both hashes."""
+    workchain, shard, seqno, root_hash, file_hash = block_identity(block)
+    unsigned_shard = shard & ((1 << 64) - 1)
+    name = f"signatures_({workchain},{unsigned_shard:016x},{seqno}):{root_hash}:{file_hash}"
+    entry_name = name.encode()
+    for path in (directory / "files/packages").glob("temp.archive.*.pack"):
+        with path.open("rb") as package:
+            limit = os.fstat(package.fileno()).st_size
+            if limit < 4:
+                continue  # The native writer may have just created this file.
+            assert package.read(4) == struct.pack("<I", 0xAE8FDD01), path
+            while package.tell() + 8 <= limit:
+                header, size = struct.unpack("<II", package.read(8))
+                assert header & 0xFFFF == 0x1E8B, path
+                name_size = header >> 16
+                next_entry = package.tell() + name_size + size
+                if next_entry > limit:
+                    break  # Ignore a record still being appended during this read.
+                if package.read(name_size).lower() == entry_name:
+                    assert 0 < size <= 1 << 20
+                    return package.read(size)
+                package.seek(next_entry)
+    return None
+
+
+def audit_block_certificate(certificate: bytes, committee, expected_signers: set[str]):
+    """Inspect the exact certificate the validator verified before writing it to its package."""
+    cell = Cell.one_from_boc(certificate).begin_parse()
+    assert cell.load_uint(8) == 0x13, "expected a final Simplex PQ certificate"
+    validator_set_hash = cell.load_uint(32)
+    catchain_seqno = cell.load_uint(32)
+    signer_count = cell.load_uint(32)
+    stored_weight = cell.load_uint(64)
+    signatures = cell.load_dict(16)
+    session_id = cell.load_bytes(32).hex()
+    slot = cell.load_uint(32)
+    candidate_hash = cell.load_ref().hash.hex()
+    assert cell.remaining_bits == cell.remaining_refs == 0
+    assert signatures is not None and signer_count == len(signatures)
+    members = {row["controller_id_hex"]: row for row in committee["validators"]}
+    by_suite = {}
+    seen = set()
+    for signature in signatures.values():
+        signer = signature.load_bytes(32).hex()
+        suite = signature.load_uint(16)
+        assert signer not in seen and suite == members[signer]["algorithm_id"]
+        seen.add(signer)
+        assert len(unpack_pq_bytes(signature.load_ref())) == SUITE_LENGTH[suite]
+        assert signature.remaining_bits == signature.remaining_refs == 0
+        by_suite[suite] = by_suite.get(suite, 0) + members[signer]["weight"]
+    assert set(by_suite) == set(SUITE_NAMES), "certificate must contain all three suites"
+    assert seen == expected_signers, "certificate does not match the five witness seats"
+    total_weight = sum(member["weight"] for member in members.values())
+    assert sum(by_suite.values()) == stored_weight and stored_weight * 3 > total_weight * 2
+    return {
+        "validators": sorted(seen),
+        "validator_set_hash": validator_set_hash,
+        "catchain_seqno": catchain_seqno,
+        "session_id": session_id,
+        "slot": slot,
+        "candidate_cell_hash": candidate_hash,
+        "weight_by_suite": by_suite,
+        "weight": stored_weight,
+        "total_weight": total_weight,
+        "certificate_size": len(certificate),
+        "certificate_sha256": hashlib.sha256(certificate).hexdigest(),
+    }
 
 
 async def current_head(client: ToslibClient):
@@ -859,6 +930,21 @@ class Rehearsal:
             proven = decode_validator_set(proven_config(proof, 34))
             assert committee_members(proven) == committee_members(committee)
             assert three_suite_witness_seats(self.wallets, proven) == live
+            expected_signers = {self.wallets[seat].address.hash_part.hex() for seat in live}
+            certificates = {}
+            for chain, certified_block in (("masterchain", block), ("workchain", advanced[0])):
+                carrier = None
+                for seat in sorted(live):
+                    carrier = read_block_certificate(self.nodes[seat].directory, certified_block)
+                    if carrier is not None:
+                        break
+                assert carrier is not None, f"finalized {chain} certificate was not stored"
+                checked = audit_block_certificate(carrier, proven, expected_signers)
+                (self.out / f"{label}-{chain}-certificate.boc").write_bytes(carrier)
+                certificates[chain] = {"block": block_identity(certified_block), **checked}
+            assert (
+                certificates["masterchain"]["session_id"] != certificates["workchain"]["session_id"]
+            )
             (self.out / f"{label}-online-seats.json").write_text(
                 json.dumps(
                     {
@@ -868,6 +954,7 @@ class Rehearsal:
                         "target": proof["target"],
                         "committee": proven,
                         "advanced_workchain_heads": [block_identity(shard) for shard in advanced],
+                        "certificates": certificates,
                     },
                     indent=2,
                 )
