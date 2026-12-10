@@ -54,6 +54,7 @@ from pytosiq_core import Address  # noqa: E402
 from tostester.install import Install  # noqa: E402
 from tostester.n6_cluster import (  # noqa: E402
     SUSTAINED_SESSION_LOG_FLUSH_SECONDS,
+    local_monotonic_clock_shared,
     workload_persisted_finality,
 )
 from tostester.network import FullNode, Network, StartOptions  # noqa: E402
@@ -1348,6 +1349,8 @@ async def main(a: argparse.Namespace) -> int:
                     {node.name: await node.toslib_client() for node in nodes},
                     {node.name: node.session_log_path for node in nodes},
                     trace_paths,
+                    shared_monotonic_clock=isinstance(backend, LocalProcessBackend)
+                    and local_monotonic_clock_shared([node.process_id for node in nodes]),
                 )
                 for stage, sample in zip(results, finality, strict=True):
                     stage["workload_persisted_finality"] = sample

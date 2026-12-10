@@ -499,6 +499,12 @@ jobs:
           assert sample["expected_blocks"] == len(expected_blocks)
           assert {row["block_id"] for row in sample["observations"]} == expected_blocks
           assert 0 < sample["distribution_ms"]["count"] <= len(expected_blocks), sample
+          assert sample["clock_domain"] == "shared_linux_monotonic", sample
+          assert 0 < sample["generation_in_steady_window_distribution_ms"]["count"] <= len(expected_blocks), sample
+          assert len(sample["validated_block_ids_by_node"]) == len(expected_blocks), sample
+          for replies in sample["validated_block_ids_by_node"].values():
+              assert sorted(replies) == sample["validator_nodes"]
+              assert len(set(replies.values())) == 1 and next(iter(replies.values())) in expected_blocks
           PY
 
       - name: Retain v17 mixed workload head evidence
