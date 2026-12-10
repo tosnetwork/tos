@@ -45,7 +45,8 @@ fn mixed_validator_signature_lengths_match_the_registered_suite() {
             assert_eq!(validate_node(&parsed), Ok(()));
         } else {
             let mut parsed = parse_lite(&wire).unwrap();
-            let lite_server::SignatureSet::LiteServer_SignatureSet_SimplexPq(value) = &mut parsed else {
+            let lite_server::SignatureSet::LiteServer_SignatureSet_SimplexPq(value) = &mut parsed
+            else {
                 panic!("expected a lite signature set");
             };
             let mut longer = value.signatures[0].clone();
