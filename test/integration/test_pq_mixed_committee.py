@@ -12,9 +12,38 @@ from pq_mixed_election_rehearsal import (
     read_block_certificate,
     target_committee,
     three_suite_witness_seats,
+    verify_first_config_vote,
     verify_single_complaint_vote,
 )
 from pytosiq_core import HashMap, begin_cell
+
+
+@pytest.mark.parametrize("stored_seat", [3, 4])
+def test_config_vote_counts_the_expected_current_seat(stored_seat):
+    set_hash = bytes([2]) * 32
+    proposal = begin_cell().store_uint(0xF3, 8).end_cell()
+    voters = HashMap(16)
+    voters.set_int_key(stored_seat, begin_cell().store_uint(200, 32).end_cell())
+    record = (
+        begin_cell()
+        .store_uint(0xCE, 8)
+        .store_uint(300, 32)
+        .store_ref(proposal)
+        .store_bit(1)
+        .store_dict(voters.serialize())
+        .store_int(80, 64)
+        .store_bytes(set_hash)
+        .store_uint(0, 24)
+        .end_cell()
+    )
+    if stored_seat == 3:
+        assert (
+            verify_first_config_vote(record.begin_parse(), proposal.hash, set_hash, 3, 120, 10)
+            == 80
+        )
+    else:
+        with pytest.raises(AssertionError, match="unexpected Config voters"):
+            verify_first_config_vote(record.begin_parse(), proposal.hash, set_hash, 3, 120, 10)
 
 
 @pytest.mark.parametrize("stored_weight", [70, 69])

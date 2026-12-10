@@ -32,7 +32,7 @@ from pytosiq_core import (
     begin_cell,
 )
 from tosapi import tos_api
-from tosapi.toslib_api import Internal_transactionId
+from tosapi.toslib_api import Internal_transactionId, Msg_dataRaw
 from toslib.client import ToslibClient
 from toslib.toslibjson import ToslibError
 from tostester.install import Install, run_fift
@@ -65,6 +65,8 @@ REGISTER_COMPLAINT = 0x52674370
 COMPLAINT_REGISTERED = 0xF2676350
 PQ_COMPLAINT_VOTE = 0x5051636F
 COMPLAINT_VOTE_COUNTED = 0xD6745241
+PQ_CONFIG_VOTE = 0x5051766F
+CONFIG_VOTE_COUNTED = 0xD6745242
 
 
 def target_committee(value):
@@ -253,6 +255,19 @@ def verify_single_complaint_vote(record, complaint_hash, set_hash, seat, total_w
     weight = record.load_int(64)
     assert weight >= 0 and weight == total_weight * 2 // 3 - seat_weight, "wrong complaint weight"
     assert not record.remaining_bits and not record.remaining_refs
+    return weight
+
+
+def verify_first_config_vote(record, proposal_hash, set_hash, seat, total_weight, seat_weight):
+    assert record.load_uint(8) == 0xCE
+    record.skip_bits(32)  # Expiration.
+    assert record.load_ref().hash == proposal_hash and record.load_bit()
+    voters = record.load_dict(16)
+    assert voters is not None and set(voters) == {seat}, "unexpected Config voters"
+    weight = record.load_int(64)
+    assert weight >= 0 and weight == total_weight * 3 // 4 - seat_weight, "wrong Config weight"
+    assert record.load_bytes(32) == set_hash, "Config vote belongs to another validator set"
+    assert record.remaining_bits == 24 and not record.remaining_refs  # Rounds, wins, losses.
     return weight
 
 
@@ -636,7 +651,15 @@ class Rehearsal:
         await self.prove_persisted_abi(self.install, "reopened-client-mixed")
 
     async def submit_votes(
-        self, faucet: WalletV1, index, value, label, *, critical=True, expected_current=None
+        self,
+        faucet: WalletV1,
+        index,
+        value,
+        label,
+        *,
+        critical=True,
+        expected_current=None,
+        audit_first_65=None,
     ):
         current = await read_parameter(self.client, index)
         if expected_current is not None:
@@ -650,7 +673,7 @@ class Rehearsal:
             state = await self.client.raw_get_account_state(CONFIG)
             data = Cell.one_from_boc(state.data).begin_parse()
             data.load_ref()
-            return True if int.from_bytes(digest) in (data.load_dict(256) or {}) else None
+            return (data.load_dict(256) or {}).get(int.from_bytes(digest))
 
         await eventually(f"{label} proposal registration", registered)
         # Each validator signs the same proposal with its own installed consensus key.
@@ -665,8 +688,74 @@ class Rehearsal:
             signature.skip_bits(32 + 64 + 16 + 256)
             assert signature.load_ref().begin_parse().load_uint(32) == SUITE_LENGTH[member[0]]
             ballots.append(body)
-        for wallet, ballot in zip(self.wallets, ballots, strict=True):
+        pending = list(zip(self.wallets, ballots, strict=True))
+        if audit_first_65 is not None:
+            seat = next(i for i, member in enumerate(self.members) if member[0] == MLDSA65)
+            wallet, ballot = pending.pop(seat)
+            await self.witness_first_config_vote(wallet, ballot, digest, audit_first_65, registered)
+        for wallet, ballot in pending:
             await wallet.send(transfer(wallet, CONFIG, ballot, TOS))
+
+    async def witness_first_config_vote(self, wallet, ballot, digest, committee, read_proposal):
+        voter = next(
+            row
+            for row in committee["validators"]
+            if row["controller_id_hex"] == wallet.address.hash_part.hex()
+        )
+        assert voter["algorithm_id"] == MLDSA65
+        set_hash = bytes.fromhex(committee["cell_hash"])
+        fields = ballot.begin_parse()
+        assert fields.load_uint(32) == PQ_CONFIG_VOTE
+        query = fields.load_uint(64)
+        assert fields.load_uint(16) == voter["index"] and fields.load_bytes(32) == digest
+        assert len(unpack_pq_bytes(fields.load_ref())) == SUITE_LENGTH[MLDSA65]
+        assert not fields.remaining_bits and not fields.remaining_refs
+        await wallet.send(transfer(wallet, CONFIG, ballot, TOS))
+
+        async def receipt():
+            for transaction in await self.recent_wallet_transactions(wallet):
+                message = transaction.in_msg
+                if (
+                    message is None
+                    or message.source is None
+                    or not isinstance(message.msg_data, Msg_dataRaw)
+                ):
+                    continue
+                address = message.source.account_address
+                if not address or Address(address) != CONFIG:
+                    continue
+                answer = Cell.one_from_boc(message.msg_data.body).begin_parse()
+                if answer.remaining_bits == 96 and not answer.remaining_refs:
+                    op = answer.load_uint(32)
+                    if answer.load_uint(64) == query:
+                        return op
+            return None
+
+        op = await eventually("Config counts the first ML-DSA-65 ballot", receipt)
+        assert op == CONFIG_VOTE_COUNTED, hex(op)
+        status = await read_proposal()
+        assert status is not None
+        status_boc = status.to_cell().to_boc()
+        total_weight = sum(row["weight"] for row in committee["validators"])
+        remaining = verify_first_config_vote(
+            status, digest, set_hash, voter["index"], total_weight, voter["weight"]
+        )
+        (self.out / "mldsa65-config-vote.json").write_text(
+            json.dumps(
+                {
+                    "proposal_hash": digest.hex(),
+                    "validator_set": set_hash.hex(),
+                    "voter": voter,
+                    "total_weight": total_weight,
+                    "weight_remaining": remaining,
+                    "receipt": {"query_id": query, "op": op},
+                    "ballot_boc": base64.b64encode(ballot.to_boc()).decode(),
+                    "proposal_status_boc": base64.b64encode(status_boc).decode(),
+                },
+                indent=2,
+            )
+            + "\n"
+        )
 
     async def vote(
         self,
@@ -882,14 +971,17 @@ class Rehearsal:
         dictionary = state.data.begin_parse().load_ref().begin_parse().load_hashmap(32)
         assert dictionary is not None and 49 not in dictionary
 
-    async def elector_receipt(self, wallet, query):
+    async def recent_wallet_transactions(self, wallet):
         account = await self.client.raw_get_account_state(wallet.address)
         if account.last_transaction_id is None:
-            return None
+            return []
         history = await self.client.raw_get_transactions(
             wallet.address, account.last_transaction_id
         )
-        return elector_reply(history.transactions, query)
+        return history.transactions
+
+    async def elector_receipt(self, wallet, query):
+        return elector_reply(await self.recent_wallet_transactions(wallet), query)
 
     async def stake(self, seat, election, round_number, *, compare_explicit_key=False):
         node, wallet = self.nodes[seat], self.wallets[seat]
@@ -1319,7 +1411,9 @@ class Rehearsal:
 
     async def retire_mldsa65(self, net, faucet, committee, historical):
         freeze = CONSENSUS_SUITE_BITS[MLDSA65]
-        await self.submit_votes(faucet, 50, retirement(1, freeze), "freeze-65")
+        await self.submit_votes(
+            faucet, 50, retirement(1, freeze), "freeze-65", audit_first_65=committee
+        )
 
         async def freeze_at_head():
             value = decode_governed_parameter(50, await read_parameter(self.client, 50))
