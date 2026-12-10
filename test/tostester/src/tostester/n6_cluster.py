@@ -691,6 +691,99 @@ def _tail_percentiles_ms(values: list[float]) -> dict[str, float | int | None]:
     }
 
 
+def _persisted_finality_sample(
+    trace_paths: dict[str, Path],
+    observed: list[ObservedBlock],
+    consensus: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    """Measure proposal to durable marker on the same proposer for each agreed block."""
+    trace_ids: dict[int, str] = {}
+    for block in observed:
+        identity = consensus.get(block.height)
+        if identity is not None and identity.get("block_id") == block.block_id:
+            candidate = base64.b64decode(identity["candidate_hash"], validate=True)
+            if len(candidate) != 32:
+                raise ValueError(f"invalid candidate trace identity for height {block.height}")
+            trace_ids[block.height] = candidate.hex()
+    wanted = set(trace_ids.values())
+    generation: dict[str, list[tuple[str, int]]] = {}
+    markers: dict[tuple[str, str], list[int]] = {}
+    missing_traces = []
+    for node, path in trace_paths.items():
+        if not path.is_file():
+            missing_traces.append(node)
+            continue
+        with path.open("rb") as records:
+            for line in records:
+                # The node can still be appending the last record at the observation boundary.
+                if not line.endswith(b"\n"):
+                    break
+                row = json.loads(line)
+                if row.get("kind") != "trace" or row.get("trace_id") not in wanted:
+                    continue
+                stage = row.get("stage")
+                if stage not in {"candidate_generated", "finalized_marker_written"}:
+                    continue
+                if row.get("node_id") != node:
+                    raise ValueError(f"persisted finality record does not match trace node {node}")
+                trace_id, timestamp = row["trace_id"], row.get("monotonic_ns")
+                if type(timestamp) is not int or timestamp < 0:
+                    raise ValueError(f"invalid persisted finality timestamp from node {node}")
+                if stage == "candidate_generated":
+                    generation.setdefault(trace_id, []).append((node, timestamp))
+                else:
+                    markers.setdefault((trace_id, node), []).append(timestamp)
+
+    observations: list[dict[str, Any]] = []
+    durations = []
+    for block in observed:
+        trace_id = trace_ids.get(block.height)
+        row: dict[str, Any] = {
+            "height": block.height,
+            "block_id": block.block_id,
+            "candidate_trace_id": trace_id,
+        }
+        observations.append(row)
+        if trace_id is None:
+            row["reason"] = (
+                "candidate_identity_block_mismatch"
+                if block.height in consensus
+                else "missing_candidate_identity"
+            )
+            continue
+        origins = generation.get(trace_id, [])
+        if len(origins) != 1:
+            row["reason"] = (
+                "ambiguous_candidate_generation" if origins else "missing_candidate_generation"
+            )
+            continue
+        node, start = origins[0]
+        row["proposer_node"] = node
+        endings = markers.get((trace_id, node), [])
+        if len(endings) != 1:
+            row["reason"] = "ambiguous_proposer_marker" if endings else "missing_proposer_marker"
+            continue
+        end = endings[0]
+        if end < start:
+            row["reason"] = "non_monotonic_pair"
+            continue
+        duration = (end - start) / 1_000_000
+        row.update(generated_monotonic_ns=start, marker_monotonic_ns=end, duration_ms=duration)
+        durations.append(duration)
+
+    return {
+        "scope": "observed masterchain blocks, measured on each proposer",
+        "release_evidence_eligible": False,
+        "expected_blocks": len(observed),
+        "missing_trace_files": sorted(missing_traces),
+        "distribution_ms": {
+            **_tail_percentiles_ms(durations),
+            "p50": _nearest_rank(durations, 0.50) if durations else None,
+        },
+        "observations": observations,
+    }
+
+
 def _lite_transport_retry_summary(
     retry_counts: dict[str, dict[str, int]],
 ) -> dict[str, Any]:
@@ -1109,6 +1202,7 @@ def _structured_masterchain_timing(
             "session_id": session_id,
             "candidate_slot": candidate_key[1],
             "candidate_hash": candidate_key[2],
+            "block_id": block_text,
             "first_finalize_certificate_node": earliest_node,
             "finalizing_candidate_slot": finalizing_key[1],
             "finalization_through_descendant": finalizing_key != candidate_key,
@@ -1525,6 +1619,7 @@ async def observe_sustained_consensus(
     zerostate_block_id: str,
     *,
     simplex_validator_names: list[str] | None = None,
+    finality_trace_paths: dict[str, Path] | None = None,
     wall_clocks_comparable: bool = True,
     lite_budget: LiteConnectionBudget | None = None,
 ) -> dict[str, Any]:
@@ -1671,6 +1766,10 @@ async def observe_sustained_consensus(
         simplex_skip_evidence=skip_evidence,
         timing_split=timing_split,
     )
+    if finality_trace_paths is not None:
+        summary["persisted_finality_at_proposers"] = _persisted_finality_sample(
+            finality_trace_paths, observed, consensus_by_height
+        )
     summary["lite_query_pacing"] = {
         "window_seconds": pacer.window_seconds,
         "observer_queries_per_window": pacer.capacity,
@@ -1834,6 +1933,10 @@ async def run_cluster(
                 sustained,
                 block_id_text(network.zerostate.as_block()),
                 simplex_validator_names=[node.name for node in validator_nodes],
+                finality_trace_paths={
+                    node.name: path
+                    for node, path in zip(validator_nodes, trace_paths[:validators], strict=True)
+                },
                 wall_clocks_comparable=backend.manifest()["kind"] == "local-process",
             )
             if sustained is not None
