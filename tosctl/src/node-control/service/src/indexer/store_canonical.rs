@@ -723,12 +723,14 @@ impl IndexerStore {
     /// lowest pending height, since later heights wait for it anyway.
     ///
     /// Rows that have never failed come first, oldest checkpoint first. Rows
-    /// that have failed get a fixed share of `limit`, fewest attempts first,
-    /// and any room the fresh rows leave. Rows that keep failing therefore
-    /// cannot fill the window and stop fresh work behind them. A failed row is
-    /// offered again only once its backoff has passed (see
-    /// [`refresh_retry_delay`]), so a failure that repeats costs at most one
-    /// read per row per backoff, not one per pass.
+    /// that have failed get a fixed share of `limit`, and any room the fresh
+    /// rows leave, so rows that keep failing cannot fill the window and stop
+    /// fresh work behind them. A failed row is offered again only once its
+    /// backoff has passed (see [`refresh_retry_delay`]), earliest due first:
+    /// a failure that repeats costs at most one read per row per backoff, not
+    /// one per pass, and a row that fails more often waits longer than one
+    /// that fails less. Due rows are found through an index on the due time,
+    /// so rows still waiting cost nothing to pass over.
     pub fn address_refresh_queue(&self, limit: usize) -> anyhow::Result<Vec<AddressRefresh>> {
         self.address_refresh_queue_at(limit, refresh_clock())
     }
@@ -744,15 +746,13 @@ impl IndexerStore {
         let retry_share = limit / ADDRESS_REFRESH_RETRY_SHARE_DIVISOR;
         let fresh_limit = limit.saturating_sub(retry_share);
         let conn = self.lock()?;
-        let mut queue =
-            read_address_refresh_heads(&conn, "attempts = 0", "mc_seqno, address", fresh_limit)?;
+        let mut queue = read_address_refresh_heads(&conn, &FRESH_HEADS, fresh_limit, None)?;
         let fresh_read = queue.len();
-        let due = format!("attempts > 0 AND retry_after <= {}", i64::try_from(now)?);
         queue.extend(read_address_refresh_heads(
             &conn,
-            &due,
-            "attempts, mc_seqno, address",
+            &DUE_RETRY_HEADS,
             limit.saturating_sub(fresh_read),
+            Some(i64::try_from(now)?),
         )?);
         // Fresh rows the share held back fill whatever the retries left.
         let room = limit.saturating_sub(queue.len());
@@ -847,27 +847,50 @@ pub(crate) fn refresh_retry_delay(failures: u32) -> u64 {
 const ADDRESS_REFRESH_RETRY_SHARE_DIVISOR: usize = 8;
 
 // A row is its address's head when no lower height of the address is
-// queued; the primary key answers that per row, so a scan in schedule order
+// queued; the primary key answers that per row, so a scan in index order
 // stops after `limit` heads.
-const ADDRESS_REFRESH_HEAD: &str = "SELECT address, touch_count, last_block_seqno, last_gen_utime,
-        mc_seqno, mc_root_hash, mc_file_hash, attempts
-     FROM indexer_address_refresh AS r INDEXED BY idx_address_refresh_schedule
-     WHERE NOT EXISTS (SELECT 1 FROM indexer_address_refresh AS lower
-                       WHERE lower.address = r.address AND lower.mc_seqno < r.mc_seqno)";
+fn address_refresh_heads_sql(index: &str, filter: &str, order: &str) -> String {
+    format!(
+        "SELECT address, touch_count, last_block_seqno, last_gen_utime,
+                mc_seqno, mc_root_hash, mc_file_hash, attempts
+         FROM indexer_address_refresh AS r INDEXED BY {index}
+         WHERE NOT EXISTS (SELECT 1 FROM indexer_address_refresh AS lower
+                           WHERE lower.address = r.address AND lower.mc_seqno < r.mc_seqno)
+           AND {filter} ORDER BY {order} LIMIT ?1"
+    )
+}
+
+/// Heads that have never failed, oldest checkpoint first.
+static FRESH_HEADS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    address_refresh_heads_sql("idx_address_refresh_schedule", "attempts = 0", "mc_seqno, address")
+});
+
+/// Failed heads whose backoff has passed (`?2` is now), earliest due first.
+/// The retry index starts with the due time, so the scan stops at the first
+/// row not yet due instead of passing over every row still waiting.
+static DUE_RETRY_HEADS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    address_refresh_heads_sql(
+        "idx_address_refresh_retry",
+        "attempts > 0 AND retry_after <= ?2",
+        "retry_after, mc_seqno, address",
+    )
+});
 
 fn read_address_refresh_heads(
     conn: &Connection,
-    filter: &str,
-    order: &str,
+    sql: &str,
     limit: usize,
+    now: Option<i64>,
 ) -> anyhow::Result<Vec<AddressRefresh>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
     let limit = i64::try_from(limit)?;
-    let mut statement =
-        conn.prepare(&format!("{ADDRESS_REFRESH_HEAD} AND {filter} ORDER BY {order} LIMIT ?1"))?;
-    let rows = statement.query_map(params![limit], address_refresh_row)?;
+    let mut statement = conn.prepare(sql)?;
+    let rows = match now {
+        Some(now) => statement.query_map(params![limit, now], address_refresh_row)?,
+        None => statement.query_map(params![limit], address_refresh_row)?,
+    };
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
@@ -879,9 +902,7 @@ fn read_address_refresh_heads_after(
 ) -> anyhow::Result<Vec<AddressRefresh>> {
     let skip = i64::try_from(skip)?;
     let limit = i64::try_from(limit)?;
-    let mut statement = conn.prepare(&format!(
-        "{ADDRESS_REFRESH_HEAD} AND attempts = 0 ORDER BY mc_seqno, address LIMIT ?1 OFFSET ?2"
-    ))?;
+    let mut statement = conn.prepare(&format!("{} OFFSET ?2", *FRESH_HEADS))?;
     let rows = statement.query_map(params![limit, skip], address_refresh_row)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
@@ -1566,6 +1587,78 @@ mod tests {
         assert_eq!(refresh_retry_delay(0), 10);
     }
 
+    /// SQLite VM steps one due-retry read takes at `now`, and what it returns.
+    fn due_retry_read_steps(store: &IndexerStore, now: i64) -> (i32, Vec<String>) {
+        let conn = store.lock().unwrap();
+        let mut statement = conn.prepare(&DUE_RETRY_HEADS).unwrap();
+        let addresses = statement
+            .query_map(params![64_i64, now], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        (statement.get_status(rusqlite::StatementStatus::VmStep), addresses)
+    }
+
+    #[test]
+    fn rows_still_waiting_cost_nothing_to_pass_over() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+                 INSERT INTO indexer_address_refresh
+                     (address, touch_count, last_block_seqno, last_gen_utime, mc_seqno,
+                      mc_root_hash, mc_file_hash, attempts, retry_after)
+                 SELECT printf('0:waiting-%05d', i), 1, 1, 1, i, 'root', 'file', 10, 4600
+                 FROM n;",
+            )
+            .unwrap();
+        }
+        // Nothing is due: the read stops at the first row still waiting.
+        let (steps, due) = due_retry_read_steps(&store, 1_000);
+        assert!(due.is_empty());
+        assert!(steps < 200, "{steps} VM steps to find no due row among 20000 waiting");
+        // One row is due, behind all the waiting ones in checkpoint order.
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "INSERT INTO indexer_address_refresh
+                     (address, touch_count, last_block_seqno, last_gen_utime, mc_seqno,
+                      mc_root_hash, mc_file_hash, attempts, retry_after)
+                 VALUES ('0:due', 1, 1, 1, 30000, 'root', 'file', 1, 900)",
+                [],
+            )
+            .unwrap();
+        }
+        let (steps, due) = due_retry_read_steps(&store, 1_000);
+        assert_eq!(due, ["0:due"]);
+        assert!(steps < 200, "{steps} VM steps to find one due row among 20000 waiting");
+    }
+
+    #[test]
+    fn due_retries_come_earliest_due_first() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO indexer_address_refresh
+                     (address, touch_count, last_block_seqno, last_gen_utime, mc_seqno,
+                      mc_root_hash, mc_file_hash, attempts, retry_after)
+                 VALUES ('0:late', 1, 1, 1, 5, 'r', 'f', 1, 300),
+                        ('0:early', 1, 1, 1, 9, 'r', 'f', 4, 100),
+                        ('0:waiting', 1, 1, 1, 1, 'r', 'f', 1, 2000);",
+            )
+            .unwrap();
+        }
+        let order = store
+            .address_refresh_queue_at(8, 1_000)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.address)
+            .collect::<Vec<_>>();
+        assert_eq!(order, ["0:early", "0:late"]);
+    }
+
     #[test]
     fn a_failed_row_waits_out_its_backoff_while_fresh_work_goes_on() {
         let store = IndexerStore::open_in_memory().unwrap();
@@ -1605,8 +1698,11 @@ mod tests {
         {
             // As a build that predates the column leaves the table.
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("ALTER TABLE indexer_address_refresh DROP COLUMN retry_after;")
-                .unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_address_refresh_retry;
+                 ALTER TABLE indexer_address_refresh DROP COLUMN retry_after;",
+            )
+            .unwrap();
         }
         let store = IndexerStore::open_for_tests(&path).unwrap();
         // Due at once: the column defaults to 0.

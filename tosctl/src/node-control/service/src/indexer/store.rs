@@ -284,6 +284,13 @@ fn add_address_refresh_retry_column(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    // Failed rows in due order: the scheduler finds the due ones without
+    // passing over those still waiting.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_address_refresh_retry
+             ON indexer_address_refresh(retry_after, mc_seqno, address) WHERE attempts > 0",
+        [],
+    )?;
     Ok(())
 }
 
