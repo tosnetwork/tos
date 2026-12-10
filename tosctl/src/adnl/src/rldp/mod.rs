@@ -1550,10 +1550,11 @@ impl RldpNode {
                 #[cfg(feature = "telemetry")]
                 tag: context.tag,
             };
-            // The send time is read before the send: the task can be suspended
-            // inside it for longer than the peer needs to acknowledge the chunk.
-            let sent_at_micros = context.peer.stats.timestamp_micros();
-            context.adnl.send_custom(&chunk, &context.peers).await?;
+            let sent_at_micros = stamp_then_send(
+                || context.peer.stats.timestamp_micros(),
+                context.adnl.send_custom(&chunk, &context.peers),
+            )
+            .await?;
             transfer.on_send(is_probe, &context.peer, sent_at_micros)?;
             if let Ok(Some(ack)) = transfer.ack_pong.try_recv() {
                 new_received = on_ack(transfer, ack)?
@@ -1605,5 +1606,50 @@ impl Subscriber for RldpNode {
             Ok(msg) => self.consume_message_part(MessagePart::V2(msg), peers).await,
             Err(_) => Ok(false),
         }
+    }
+}
+
+/// Runs a send and returns the time read before it started.
+///
+/// The send time is read before the send: the task can be suspended inside it
+/// for longer than the peer needs to acknowledge the chunk, so a time read
+/// afterwards could be later than the moment the acknowledgement arrived.
+async fn stamp_then_send<T>(
+    clock: impl FnOnce() -> u64,
+    send: impl std::future::Future<Output = Result<T>>,
+) -> Result<u64> {
+    let sent_at_micros = clock();
+    send.await?;
+    Ok(sent_at_micros)
+}
+
+#[cfg(test)]
+mod send_stamp_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[tokio::test]
+    async fn the_send_time_is_read_before_the_send_runs() {
+        // The send advances the clock, as a send that suspends the task does.
+        let now = AtomicU64::new(1_000);
+        let send = async {
+            tokio::task::yield_now().await;
+            now.store(9_000, Ordering::SeqCst);
+            Ok(())
+        };
+        let stamp = stamp_then_send(|| now.load(Ordering::SeqCst), send).await;
+        assert_eq!(stamp.ok(), Some(1_000));
+        assert_eq!(now.load(Ordering::SeqCst), 9_000, "the send must have run");
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_yields_no_send_time() {
+        let now = AtomicU64::new(1_000);
+        let send = async {
+            let failed: Result<()> = Err(error!("send refused"));
+            failed
+        };
+        let stamp = stamp_then_send(|| now.load(Ordering::SeqCst), send).await;
+        assert!(stamp.is_err());
     }
 }
