@@ -21,6 +21,44 @@ fn parse_lite(bytes: &[u8]) -> anyhow::Result<lite_server::SignatureSet> {
 }
 
 #[test]
+fn mixed_validator_signature_lengths_match_the_registered_suite() {
+    let fixture = include_str!("../../../../../test/pq-native/pq-signature-tl-vectors.txt");
+    for carrier in ["node", "lite"] {
+        let row = fixture
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(fields)
+            .find(|row| row.get(1) == Some(&"accept") && row.get(3) == Some(&carrier))
+            .expect("44 wire fixture");
+        let wire = hex::decode(row[13]).unwrap();
+        let validator_id = chain_block::UInt256::from([42; 32]);
+        if carrier == "node" {
+            let mut parsed = parse_node(&wire).unwrap();
+            let tos_node::SignatureSet::TosNode_SignatureSet_SimplexPq(value) = &mut parsed else {
+                panic!("expected a node signature set");
+            };
+            let mut longer = value.signatures[0].clone();
+            longer.validator_id = validator_id;
+            longer.algorithm_id = 5;
+            longer.signature = vec![0; 4627];
+            value.signatures.push(longer);
+            assert_eq!(validate_node(&parsed), Ok(()));
+        } else {
+            let mut parsed = parse_lite(&wire).unwrap();
+            let lite_server::SignatureSet::LiteServer_SignatureSet_SimplexPq(value) = &mut parsed else {
+                panic!("expected a lite signature set");
+            };
+            let mut longer = value.signatures[0].clone();
+            longer.validator_id = validator_id;
+            longer.algorithm_id = 5;
+            longer.signature = vec![0; 4627];
+            value.signatures.push(longer);
+            assert_eq!(validate_lite(&parsed), Ok(()));
+        }
+    }
+}
+
+#[test]
 fn pq_signature_tl_vectors_match_cpp() {
     let fixture = concat!(
         env!("CARGO_MANIFEST_DIR"),

@@ -176,8 +176,8 @@ interface PqBlockSignaturesV1 {
   signatures: Array<{
     "@type": "blocks.signature.pq";
     validator_id: Bits256;          // stable identity carried by native record
-    algorithm_id: 1;                // sole admitted PQ consensus suite in baseline
-    signature: Bytes;               // exactly 2420 decoded bytes
+    algorithm_id: 1 | 5;            // ML-DSA-44 or ML-DSA-87
+    signature: Bytes;               // exact decoded length for the validator's algorithm
   }>;
   verification: {
     status: "node_verified";
@@ -335,7 +335,7 @@ including the anchor bridge; per-reply limits alone do not bound unpaid work.
 | Bound | Requirement |
 | --- | --- |
 | Signers | Native maximum 400; a finalized successful certificate cannot be empty |
-| Signature | 2420 bytes per ML-DSA-44 record |
+| Signature | 2,420 bytes for ML-DSA-44 (ID 1), 4,627 bytes for ML-DSA-87 (ID 5) |
 | Candidate | Native maximum 1024 decoded bytes |
 | Signing payload | Proposed maximum 3072 decoded bytes; exact native bytes, never truncate |
 | Native PQ signature carrier | Preserve native 1 MiB hard limit; do not apply it to an entire multi-link proof |
