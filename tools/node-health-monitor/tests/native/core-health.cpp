@@ -14,19 +14,19 @@ int main() {
   assert(stats.buckets[0][12].load() == 1);
   tos::health::enabled.store(false);
   {
-    tos::health::OperationTimer timer(stats);
+    tos::health::OperationTimer timer(&stats);
     timer.finish(true);
   }
   assert(stats.completed.load() == 2);
   tos::health::enabled.store(true);
   {
-    tos::health::OperationTimer timer(stats);
+    tos::health::OperationTimer timer(&stats);
     timer.finish(true);
     timer.finish(true);
   }
   assert(stats.completed.load() == 3);
   {
-    tos::health::OperationTimer timer(stats);
+    tos::health::OperationTimer timer(&stats);
   }
   assert(stats.failed.load() == 2);
   std::thread a([&] {
