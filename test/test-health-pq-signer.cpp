@@ -12,6 +12,8 @@ int main() {
   assert(key.has_value());
   auto &stats44 = *tos::health::pq_stats(tos::pq::PQAlgorithmId::mldsa44, &tos::health::PqSuiteStats::sign);
   auto &stats87 = *tos::health::pq_stats(tos::pq::PQAlgorithmId::mldsa87, &tos::health::PqSuiteStats::sign);
+  auto *stats65 = tos::health::pq_stats(tos::pq::PQAlgorithmId::mldsa65, &tos::health::PqSuiteStats::sign);
+  assert(stats65 != nullptr);
   auto before = stats44.completed.load();
   tos::health::enabled.store(false);
   auto disabled = key->sign_consensus("health fixture disabled");
@@ -37,5 +39,13 @@ int main() {
   assert(key87.has_value());
   assert(key87->sign_consensus("health fixture suite 87").has_value());
   assert(stats87.completed.load() == 1);
+  auto key65 = tos::pq::ValidatorPQKeyStore::from_seed(std::string(32, '\x65'), tos::pq::PQAlgorithmId::mldsa65);
+  assert(key65.has_value());
+  assert(key65->sign_consensus("health fixture suite 65").has_value());
+  assert(!key65->sign_consensus(std::string(tos::pq::mldsa44_max_message_bytes + 1, 'x')));
+  assert(stats65->completed.load() == 1);
+  assert(stats65->failed.load() == 1);
+  assert(stats87.completed.load() == 1);
+  assert(stats87.failed.load() == 0);
   assert(stats44.completed.load() == before + 1);
 }

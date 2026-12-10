@@ -64,9 +64,9 @@ def check_metric_manifest(value):
         )
         tuple_bytes += len(tuples) * family["bytes_per_tuple"]
     assert (
-        computed == value["computed_max_series"] == 171 and computed <= value["max_series"] == 192
+        computed == value["computed_max_series"] == 235 and computed <= value["max_series"] == 256
     )
-    assert tuple_bytes == value["declared_tuple_value_bytes"] == 1418
+    assert tuple_bytes == value["declared_tuple_value_bytes"] == 1962
     approved = value["approved_registry_metric_names"]
     assert len(approved) == len(set(approved)) <= value["registry_capacity_slots"]
     assert set(approved) <= set(names)
