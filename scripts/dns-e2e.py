@@ -43,6 +43,11 @@ contract suites (crypto/smartcont/dns/run-tests.sh), not here.
 Exit 0 iff every check passes. Run from the repo root:
   ninja -C build validator-engine dht-server create-state fift lite-client
   uv run python scripts/dns-e2e.py
+
+Set DNS_E2E_PHASES=governance to run only the governance route. Its default
+suite is ML-DSA-44 at v16. DNS_E2E_GOVERNANCE_SUITE=mldsa65 selects v17 with
+only ML-DSA-65 admitted. The test retains the node-produced vote, Config
+execution and activation receipts, and lite-client resolution transcript.
 """
 
 import asyncio
@@ -72,7 +77,13 @@ from pytosiq_core.tlb.transaction import Transaction
 from tosapi import tos_api
 from tostester.install import Install
 from tostester.network import Network, StartOptions
-from tostester.pq_initial_validator import make_deterministic_pq_initial_validator
+from tostester.pq_initial_validator import (
+    CONSENSUS_SUITE_BITS,
+    CONSENSUS_SUITE_LENGTHS,
+    MLDSA44,
+    MLDSA65,
+    make_deterministic_pq_initial_validator,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 BUILD_DIR = Path(os.environ.get("TOS_BUILD_DIR", REPO / "build"))
@@ -100,7 +111,9 @@ def check(label: str, ok: bool, detail: str = "") -> bool:
     return ok
 
 
-def rpc_call(rpc_method: str, *, rpc_timeout: float = 10, **params):
+def rpc_call(
+    rpc_method: str, *, rpc_timeout: float = 10, allow_config_absent: bool = False, **params
+):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": rpc_method, "params": params}).encode()
     req = urllib.request.Request(
         f"http://{RPC}/jsonRPC", data=body, headers={"Content-Type": "application/json"}
@@ -143,6 +156,17 @@ def rpc_call(rpc_method: str, *, rpc_timeout: float = 10, **params):
         },
     )
     result = json.loads(raw.decode())
+    error = result.get("error")
+    if (
+        status == 200
+        and allow_config_absent
+        and rpc_method == "getConfigParam"
+        and "result" not in result
+        and isinstance(error, dict)
+        and error.get("code") == -32004
+        and (error.get("data") or {}).get("reason") == "CONFIG_PARAM_ABSENT"
+    ):
+        return result
     if status != 200 or "error" in result or "result" not in result:
         raise RuntimeError(f"{rpc_method} RPC failed: HTTP {status}, {result}")
     return result
@@ -687,15 +711,37 @@ def lite_client_dnsresolve(global_config: Path, name: str) -> str:
 
 def param4_root_id() -> str | None:
     """Hex account id in ConfigParam 4, or None while the parameter is absent."""
-    try:
-        cfg = rpc_call("getConfigParam", config_id=4).get("result") or {}
-        raw = cfg.get("config", {}).get("bytes", "")
-        if not raw:
-            return None
-        cell = Cell.one_from_boc(base64.b64decode(raw))
-        return cell.begin_parse().load_bytes(32).hex()
-    except Exception:
+    reply = rpc_call("getConfigParam", config_id=4, allow_config_absent=True)
+    if "error" in reply:
         return None
+    raw = (reply.get("result") or {}).get("config", {}).get("bytes")
+    if not raw:
+        raise RuntimeError("ConfigParam 4 returned no configuration cell")
+    cell = Cell.one_from_boc(base64.b64decode(raw, validate=True)).begin_parse()
+    if cell.remaining_bits != 256 or cell.remaining_refs:
+        raise RuntimeError("ConfigParam 4 does not encode one root account ID")
+    return cell.load_bytes(32).hex()
+
+
+def governance_profile(suite: str) -> tuple[int, int, int | None]:
+    if suite == "mldsa44":
+        return 16, MLDSA44, None
+    if suite == "mldsa65":
+        return 17, MLDSA65, CONSENSUS_SUITE_BITS[MLDSA65]
+    raise ValueError(f"unknown DNS governance suite {suite!r}")
+
+
+def governance_vote_fields(vote: Cell, proposal_hash: bytes, algorithm: int) -> dict[str, int]:
+    body = vote.begin_parse()
+    if body.remaining_bits != 32 + 64 + 16 + 256 or body.remaining_refs != 1:
+        raise ValueError("DNS governance vote has the wrong body shape")
+    opcode, query_id, index = body.load_uint(32), body.load_uint(64), body.load_uint(16)
+    if opcode != 0x5051766F or body.load_bytes(32) != proposal_hash:
+        raise ValueError("DNS governance vote does not name the expected proposal")
+    signature_bytes = body.load_ref().begin_parse().load_uint(32)
+    if signature_bytes != CONSENSUS_SUITE_LENGTHS[algorithm][1]:
+        raise ValueError("DNS governance vote signature has the wrong suite length")
+    return {"query_id": query_id, "validator_index": index, "signature_bytes": signature_bytes}
 
 
 def config_contract_address() -> str:
@@ -705,7 +751,11 @@ def config_contract_address() -> str:
 
 
 async def run_governance_checks(
-    faucet, artifacts: dict, global_config: Path, validator_node
+    faucet,
+    artifacts: dict,
+    global_config: Path,
+    validator_node,
+    profile: tuple[int, int, int | None],
 ) -> None:
     root_addr = artifacts["root"]
     collection_addr = artifacts["collection"]
@@ -714,7 +764,18 @@ async def run_governance_checks(
     print("\n=== GOVERNANCE: ConfigParam 4 introduced by proposal ===")
     if not check("json-rpc ready", await wait_rpc_ready()):
         return
-    check("ConfigParam 4 absent at genesis", param4_root_id() is None)
+    version, algorithm, admission = profile
+    cp8 = rpc_call("getConfigParam", config_id=8)["result"]["config"]["bytes"]
+    live_version = Cell.one_from_boc(base64.b64decode(cp8, validate=True)).begin_parse()
+    if (live_version.load_uint(8), live_version.load_uint(32)) != (0xC4, version):
+        raise RuntimeError("DNS governance chain did not activate the expected global version")
+    if admission is not None:
+        cp49 = rpc_call("getConfigParam", config_id=49)["result"]["config"]["bytes"]
+        live_policy = Cell.one_from_boc(base64.b64decode(cp49, validate=True)).begin_parse()
+        if (live_policy.load_uint(8), live_policy.load_uint(8)) != (0xA2, admission):
+            raise RuntimeError("DNS governance chain has the wrong consensus admission policy")
+    initial_cp4 = param4_root_id()
+    check("ConfigParam 4 absent at genesis", initial_cp4 is None)
     out = lite_client_dnsresolve(global_config, f"{LABEL}.tos")
     check(
         "lite-client fails closed without parameter 4",
@@ -884,10 +945,12 @@ async def run_governance_checks(
     )
     response = request.parse_result(await validator_node.engine_console.request(request))
     vote = Cell.one_from_boc(response.to_send)
+    vote_fields = governance_vote_fields(vote, phash_bytes, algorithm)
+    (WORKDIR / "node-vote.boc").write_bytes(response.to_send)
     vote_faucet_lt, vote_config_lt = last_lt(faucet_addr), last_lt(config_addr)
     vote_before_head = finalized_mc_header()
     await faucet.send(transfer_message(faucet, config_addr, 1 * NANO, vote))
-    await governance_receipt(
+    vote_receipt = await governance_receipt(
         "ConfigParam 4 PQ vote",
         faucet_addr,
         config_addr,
@@ -910,10 +973,33 @@ async def run_governance_checks(
     check("ConfigParam 4 appears after the validator vote", activated)
 
     out = lite_client_dnsresolve(global_config, f"{LABEL}.tos")
-    check(
+    (WORKDIR / "governance-resolution.txt").write_text(out, encoding="utf-8")
+    resolution_ok = check(
         "resolution works on the running chain after activation",
         VECTORS["alice_item_address"].split(":")[1].upper() in out,
         out[-400:],
+    )
+    (WORKDIR / "governance-outcome.json").write_text(
+        json.dumps(
+            {
+                "global_version": version,
+                "algorithm_id": algorithm,
+                "admission_mask": admission,
+                "proposal_hash": phash_bytes.hex(),
+                "validator_id": response.perm_key.hex(),
+                "vote_body_hash": vote.hash.hex(),
+                "vote_transaction_id": vote_receipt["config_tx"]["transaction_id"],
+                "initial_cp4": initial_cp4,
+                "activated_cp4": param4_root_id(),
+                "root_account_id": root_id.hex(),
+                "expected_item": VECTORS["alice_item_address"],
+                "resolution_ok": resolution_ok,
+                **vote_fields,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
     )
 
 
@@ -1146,14 +1232,14 @@ async def main() -> int:
 
     # Phase B: governance activation on a chain born without ConfigParam 4
     if "governance" in phases:
+        profile = governance_profile(os.environ.get("DNS_E2E_GOVERNANCE_SUITE", "mldsa44"))
         async with Network(install, WORKDIR / "net-gov", base_port=25500) as network:
             network.config.enable_config_voting = True
-            # This phase exercises the PQ vote instruction. Production Genesis
-            # remains at v14 pending a separate, coordinated v16 activation.
-            network.config.global_version = 16
+            network.config.global_version = profile[0]
+            network.config.pq_consensus_suites = profile[2]
             dht = network.create_dht_node()
             node = network.create_full_node()
-            make_deterministic_pq_initial_validator(node, 0)
+            make_deterministic_pq_initial_validator(node, 0, algorithm_id=profile[1])
             node.announce_to(dht)
             dht_task = asyncio.create_task(dht.run())
             node_task = asyncio.create_task(
@@ -1165,7 +1251,7 @@ async def main() -> int:
                 faucet = network.zerostate.main_wallet(client)
                 lite_cfg = WORKDIR / "liteclient.gov.config.json"
                 lite_cfg.write_text(node.liteserver_config.to_json())
-                await run_governance_checks(faucet, artifacts, lite_cfg, node)
+                await run_governance_checks(faucet, artifacts, lite_cfg, node, profile)
             finally:
                 for t in (node_task, dht_task):
                     t.cancel()
