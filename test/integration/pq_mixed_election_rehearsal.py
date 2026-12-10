@@ -298,7 +298,9 @@ def read_block_certificate(directory: Path, block) -> bytes | None:
     return None
 
 
-def audit_block_certificate(certificate: bytes, committee, expected_signers: set[str]):
+def audit_block_certificate(
+    certificate: bytes, committee, expected_signers: set[str], *, workchain: bool = False
+):
     """Inspect the exact certificate the validator verified before writing it to its package."""
     cell = Cell.one_from_boc(certificate).begin_parse()
     assert cell.load_uint(8) == 0x13, "expected a final Simplex PQ certificate"
@@ -313,6 +315,9 @@ def audit_block_certificate(certificate: bytes, committee, expected_signers: set
     assert cell.remaining_bits == cell.remaining_refs == 0
     assert signatures is not None and signer_count == len(signatures)
     members = {row["controller_id_hex"]: row for row in committee["validators"]}
+    # The workchain uses the full committee in this fixture. The protocol
+    # assigns each shard validator unit weight after choosing the subgroup.
+    weights = {signer: 1 if workchain else row["weight"] for signer, row in members.items()}
     by_suite = {}
     seen = set()
     for signature in signatures.values():
@@ -322,10 +327,10 @@ def audit_block_certificate(certificate: bytes, committee, expected_signers: set
         seen.add(signer)
         assert len(unpack_pq_bytes(signature.load_ref())) == SUITE_LENGTH[suite]
         assert signature.remaining_bits == signature.remaining_refs == 0
-        by_suite[suite] = by_suite.get(suite, 0) + members[signer]["weight"]
+        by_suite[suite] = by_suite.get(suite, 0) + weights[signer]
     assert set(by_suite) == set(SUITE_NAMES), "certificate must contain all three suites"
     assert seen == expected_signers, "certificate does not match the five witness seats"
-    total_weight = sum(member["weight"] for member in members.values())
+    total_weight = sum(weights.values())
     assert sum(by_suite.values()) == stored_weight and stored_weight * 3 > total_weight * 2
     return {
         "validators": sorted(seen),
@@ -419,7 +424,7 @@ class Rehearsal:
         print(f"{label} verified at height {block.seqno}", flush=True)
         return result
 
-    async def prove_live_checkpoint(self, verifier, state, label, *, invalid_material=None):
+    async def prove_live_checkpoint(self, verifier, state, label, *, material=None, reject=False):
         request = self.out / "upgrade-live-request.json"
         if not request.exists():
             request.write_text('{"mode":"live","max_age_seconds":300,"config_params":[8,34]}\n')
@@ -433,7 +438,7 @@ class Rehearsal:
             "--state",
             state,
         ]
-        if invalid_material is None:
+        if material is None:
             args.extend(
                 [
                     "--liteserver",
@@ -445,7 +450,7 @@ class Rehearsal:
                 ]
             )
         else:
-            args.extend(["--material", invalid_material])
+            args.extend(["--material", material])
         process = await asyncio.create_subprocess_exec(
             *args,
             stdout=asyncio.subprocess.PIPE,
@@ -455,10 +460,13 @@ class Rehearsal:
         (self.out / f"{label}.json").write_bytes(stdout)
         (self.out / f"{label}.stderr").write_bytes(stderr)
         result = json.loads(stdout)
-        if invalid_material is None:
-            assert process.returncode == 0 and result["status"] == "verified", (label, result)
+        if reject:
+            assert process.returncode == 1 and result["status"] == "refused", (label, result)
+            assert result["reason"].startswith(
+                "proof chain response is not the expected lite API answer:"
+            ), result
         else:
-            assert process.returncode != 0 and result["status"] == "refused", (label, result)
+            assert process.returncode == 0 and result["status"] == "verified", (label, result)
         return result
 
     async def prove_persisted_abi(self, install, label, *, initialize=False, reject=False):
@@ -498,19 +506,31 @@ class Rehearsal:
             first["target"]
         )
 
+        await asyncio.wait_for(net.wait_mc_block(first["target"]["seqno"] + 4), 120)
+        # Capture the next checkpoint from a copy so both replays start from
+        # the same already-persisted mixed head.
+        capture_state = self.out / "checkpoint-capture.tmp"
+        capture_state.write_bytes(saved_bytes)
+        captured = await self.prove_live_checkpoint(
+            self.verifier, capture_state, "reopened-client-mixed"
+        )
+        capture_state.unlink()
+        good = self.out / "reopened-client-mixed-material"
         bad = self.out / "bad-checkpoint-material"
-        shutil.copytree(self.out / "new-client-mixed-material", bad)
+        shutil.copytree(good, bad)
         fragment = bad / "chain-0000.tl"
         payload = fragment.read_bytes()
         fragment.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
         await self.prove_live_checkpoint(
-            self.verifier, state, "bad-checkpoint", invalid_material=bad
+            self.verifier, state, "bad-checkpoint", material=bad, reject=True
         )
         assert state.read_bytes() == saved_bytes, "a refused proof replaced the checkpoint"
         await self.prove_persisted_abi(self.install, "bad-checkpoint", reject=True)
 
-        await asyncio.wait_for(net.wait_mc_block(first["target"]["seqno"] + 4), 120)
-        reopened = await self.prove_live_checkpoint(self.verifier, state, "reopened-client-mixed")
+        reopened = await self.prove_live_checkpoint(
+            self.verifier, state, "reopened-client-mixed-replay", material=good
+        )
+        assert reopened["target"] == captured["target"]
         assert reopened["live"]["descends_from"] == historical_identity(first["target"])
         assert reopened["target"]["seqno"] > first["target"]["seqno"]
         assert historical_identity(json.loads(state.read_bytes())["head"]) == historical_identity(
@@ -926,10 +946,18 @@ class Rehearsal:
             block, advanced = await eventually(
                 "three-suite quorum masterchain and workchain advance", at_witness_height, 120
             )
-            proof = await self.prove(reader, lite, label, [8, 34, 49], block)
+            proof = await self.prove(reader, lite, label, [8, 28, 34, 49], block)
             proven = decode_validator_set(proven_config(proof, 34))
             assert committee_members(proven) == committee_members(committee)
             assert three_suite_witness_seats(self.wallets, proven) == live
+            catchain = proven_config(proof, 28).begin_parse()
+            tag = catchain.load_uint(8)
+            assert tag in (0xC1, 0xC2)
+            if tag == 0xC2:
+                catchain.skip_bits(8)
+            catchain.skip_bits(96)
+            shard_group = catchain.load_uint(32)
+            assert proven["main"] == proven["total"] and shard_group >= proven["total"]
             expected_signers = {self.wallets[seat].address.hash_part.hex() for seat in live}
             certificates = {}
             for chain, certified_block in (("masterchain", block), ("workchain", advanced[0])):
@@ -939,7 +967,9 @@ class Rehearsal:
                     if carrier is not None:
                         break
                 assert carrier is not None, f"finalized {chain} certificate was not stored"
-                checked = audit_block_certificate(carrier, proven, expected_signers)
+                checked = audit_block_certificate(
+                    carrier, proven, expected_signers, workchain=chain == "workchain"
+                )
                 (self.out / f"{label}-{chain}-certificate.boc").write_bytes(carrier)
                 certificates[chain] = {"block": block_identity(certified_block), **checked}
             assert (

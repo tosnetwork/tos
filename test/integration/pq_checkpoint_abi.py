@@ -12,7 +12,8 @@ class Material(ct.Structure):
 
 
 def read_evidence(root: Path, label: str, reject: bool):
-    capture = json.loads((root / f"{'new-client-mixed' if reject else label}.json").read_bytes())
+    capture_label = "reopened-client-mixed" if reject else label
+    capture = json.loads((root / f"{capture_label}.json").read_bytes())
     material = root / f"{label}-material"
     paths = [(1, material / "masterchain-info.tl"), (4, material / "config.tl")]
     paths += [(2, path) for path in sorted(material.glob("chain-*.tl"))]
@@ -77,7 +78,7 @@ def main():
         ct.byref(used),
     )
     if args.reject:
-        assert status != 0 and used.value == 0
+        assert status == -2 and used.value == 0, f"expected invalid-proof status, got {status}"
         assert original is not None and checkpoint.read_bytes() == original
         print(json.dumps({"status": "refused", "checkpoint_preserved": True}))
     else:

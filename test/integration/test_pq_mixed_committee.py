@@ -59,7 +59,7 @@ def test_audit_exact_archived_workchain_certificate(tmp_path, include_third_suit
     )
     identities = [(bytes([i]) * 32, suite) for i, suite in enumerate((1, 5, 6, 1), start=1)]
     members = [
-        {"controller_id_hex": identity.hex(), "algorithm_id": suite, "weight": 1}
+        {"controller_id_hex": identity.hex(), "algorithm_id": suite, "weight": 1 << 57}
         for identity, suite in identities
     ]
     # Replacing the sole 65 signer with another 44 signer keeps quorum weight intact.
@@ -96,9 +96,13 @@ def test_audit_exact_archived_workchain_certificate(tmp_path, include_third_suit
     actual = read_block_certificate(tmp_path, block)
     assert actual is not None and actual == certificate
     if include_third_suite:
-        audited = audit_block_certificate(actual, {"validators": members}, expected_signers)
+        audited = audit_block_certificate(
+            actual, {"validators": members}, expected_signers, workchain=True
+        )
         assert audited["weight_by_suite"] == {1: 1, 5: 1, 6: 1}
         assert (audited["weight"], audited["total_weight"]) == (3, 4)
     else:
         with pytest.raises(AssertionError, match="must contain all three suites"):
-            audit_block_certificate(actual, {"validators": members}, expected_signers)
+            audit_block_certificate(
+                actual, {"validators": members}, expected_signers, workchain=True
+            )
