@@ -118,7 +118,12 @@ pub fn upgrade(query_id: u64, new_code: Cell) -> anyhow::Result<Cell> {
 fn append_stake_fields(builder: &mut BuilderData, params: &NewStakeParams) -> anyhow::Result<()> {
     let (key_bytes, signature_bytes) = chain_block::consensus_suite_lengths(params.algorithm_id)
         .with_context(|| format!("unsupported PQ stake algorithm {}", params.algorithm_id))?;
-    let suite = if params.algorithm_id == 1 { "ML-DSA-44" } else { "ML-DSA-87" };
+    let suite = match params.algorithm_id {
+        chain_block::MLDSA44_ALGORITHM_ID => "ML-DSA-44",
+        chain_block::MLDSA65_ALGORITHM_ID => "ML-DSA-65",
+        chain_block::MLDSA87_ALGORITHM_ID => "ML-DSA-87",
+        _ => "PQ",
+    };
     anyhow::ensure!(
         params.validator_pubkey.len() == key_bytes,
         "a stake authorization needs an {suite} public key of {key_bytes} bytes, not {}",
@@ -335,6 +340,26 @@ mod tests {
         assert_eq!(slice.get_next_u32().unwrap(), opcodes::NEW_STAKE);
         assert_eq!(slice.get_next_u64().unwrap(), params.query_id);
         assert_elector_fields(&mut slice, &params);
+    }
+
+    #[test]
+    fn test_mldsa65_pool_stake_round_trip_and_diagnostic() {
+        let mut params = NewStakeParams {
+            algorithm_id: chain_block::MLDSA65_ALGORITHM_ID,
+            validator_pubkey: &[0x21; 1952],
+            signature: &[0x64; 3309],
+            ..stake_params(&[])
+        };
+        let mut slice = SliceData::load_cell(new_stake(&params).unwrap()).unwrap();
+        assert_eq!(slice.get_next_u32().unwrap(), opcodes::NEW_STAKE);
+        assert_eq!(slice.get_next_u64().unwrap(), params.query_id);
+        let coins = Coins::construct_from(&mut slice).unwrap();
+        assert_eq!(coins.as_u128(), u128::from(params.stake_amount));
+        assert_elector_fields(&mut slice, &params);
+
+        params.signature = &[0x64; 4627];
+        let error = new_stake(&params).unwrap_err().to_string();
+        assert!(error.contains("ML-DSA-65, which is 3309 bytes"), "{error}");
     }
 
     #[test]
