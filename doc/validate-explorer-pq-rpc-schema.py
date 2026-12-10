@@ -312,6 +312,10 @@ def main(schema=SCHEMA):
             ("PqSignature", {**longer, "algorithm_id": 255}, False),
         ]
     )
+    for signature in (carrier["signatures"][0], longer):
+        cases.append(
+            ("PqSignature", {**signature, "signature": signature["signature"] + "\n"}, False)
+        )
     middle = {**carrier["signatures"][0], "algorithm_id": 6, "signature": encoded(3309)}
     cases.extend(
         [
