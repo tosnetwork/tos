@@ -1673,6 +1673,7 @@ async def run_cluster(
     sustained: SustainedObservationConfig | None = None,
     consensus_algorithm: int | None = None,
     *,
+    consensus_suite_mix: tuple[int, ...] | None = None,
     validator_verbosity: int = 4,
 ) -> dict[str, Any]:
     from .network import Network, StartOptions
@@ -1682,6 +1683,15 @@ async def run_cluster(
         raise ValueError("N6.3 diagnostic Genesis requires at least four PQ validators")
     if consensus_algorithm is not None and consensus_algorithm not in CONSENSUS_SUITE_BITS:
         raise ValueError("unknown N6 consensus suite")
+    if consensus_suite_mix is not None and (
+        consensus_algorithm is not None
+        or len(set(consensus_suite_mix)) < 2
+        or len(consensus_suite_mix) > validators
+        or any(suite not in CONSENSUS_SUITE_BITS for suite in consensus_suite_mix)
+    ):
+        raise ValueError("invalid N6 consensus suite mix")
+    suites = consensus_suite_mix or (consensus_algorithm or MLDSA44,)
+    roster = tuple(suites[index % len(suites)] for index in range(validators))
     latency_profile = load_latency_profile(
         latency_profile_path
         or install.source_dir / "test/pq-native/n6-scale-profiles/no-simulated-latency.json"
@@ -1719,6 +1729,8 @@ async def run_cluster(
     }
     if consensus_algorithm is not None:
         manifest["consensus_algorithm_id"] = consensus_algorithm
+    if consensus_suite_mix is not None:
+        manifest["consensus_algorithm_ids_by_seat"] = roster
     (artifact_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n"
     )
@@ -1728,11 +1740,17 @@ async def run_cluster(
         install, network_dir, base_port=base_port, process_backend=backend
     ) as network:
         network.config.shard_validators = validators
-        if consensus_algorithm is not None:
-            # Both algorithm comparisons share v17, with distinct genesis domains.
+        if consensus_algorithm is not None or consensus_suite_mix is not None:
+            # All comparisons share v17 and each suite set has its own genesis domain.
             network.config.global_version = 17
-            network.config.global_id = -87100 - consensus_algorithm
-            network.config.pq_consensus_suites = CONSENSUS_SUITE_BITS[consensus_algorithm]
+            network.config.pq_consensus_suites = sum(
+                CONSENSUS_SUITE_BITS[suite] for suite in set(roster)
+            )
+            network.config.global_id = (
+                -87100 - consensus_algorithm
+                if consensus_algorithm is not None
+                else -87120 - network.config.pq_consensus_suites
+            )
         if sustained is not None:
             consensus = network.config.mc_consensus
             if (
@@ -1750,7 +1768,7 @@ async def run_cluster(
             node.make_initial_pq_validator(
                 hashlib.sha256(f"n6-validator-id-{index}".encode()).digest(),
                 hashlib.sha256(f"n6-validator-seed-{index}".encode()).digest(),
-                algorithm_id=MLDSA44 if consensus_algorithm is None else consensus_algorithm,
+                algorithm_id=roster[index],
             )
             node.announce_to(dht)
             validator_nodes.append(node)
