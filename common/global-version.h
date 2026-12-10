@@ -24,6 +24,7 @@ namespace tos {
 // above this one is logged and then executed anyway, so raising this does not
 // activate an instruction on a network without the corresponding configuration.
 constexpr int MLDSA87_MIN_VERSION = 17;
+constexpr int MLDSA65_MIN_VERSION = 17;
 constexpr int SUPPORTED_VERSION = 17;
 
 }  // namespace tos

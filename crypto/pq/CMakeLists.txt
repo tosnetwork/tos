@@ -184,7 +184,7 @@ target_link_libraries(test-pq-signer PRIVATE tos_pq_consensus_signer tos_pq_cons
 add_test(NAME pq-signer COMMAND test-pq-signer)
 if(TARGET tos_crypto)
   target_sources(tos_crypto PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../vm/pqops.cpp")
-  target_link_libraries(tos_crypto PRIVATE tos_mldsa44 tos_mldsa87)
+  target_link_libraries(tos_crypto PRIVATE tos_mldsa44 tos_mldsa65 tos_mldsa87)
   add_executable(test-pq-mldsa44 "${PQ_TEST_DIR}/test.cpp")
   add_executable(test-pq-bytes "${PQ_TEST_DIR}/pq-bytes-test.cpp")
   set_target_properties(test-pq-bytes PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)

@@ -443,6 +443,7 @@ pub enum GlobalCapabilities {
 }
 
 pub const MLDSA87_MIN_VERSION: u32 = 17;
+pub const MLDSA65_MIN_VERSION: u32 = 17;
 pub const SUPPORTED_VERSION: u32 = 17;
 pub const LT_ALIGN: u64 = 1_000_000;
 

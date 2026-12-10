@@ -1,4 +1,4 @@
-"""Build the WASM getter input from the shared ML-DSA-87 conformance vector."""
+"""Build the WASM getter input from the shared ML-DSA conformance vectors."""
 
 import base64
 import json
@@ -7,7 +7,10 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "auth-extensions"))
+sys.path.insert(0, str(TESTS / "rescue-fee-gate"))
 from cells import Cell, from_boc, make_dict  # noqa: E402
+from mldsa65_parity import valid_operands  # noqa: E402
+from suite_scenarios import chain  # noqa: E402
 
 
 def b64(cell):
@@ -27,13 +30,20 @@ def config(version):
 
 
 def main():
-    vector = (TESTS / "rescue-fee-gate" / "mldsa87-valid.tsv").read_text().strip().split("\t")
-    assert vector[:5] == ["mldsa87-live-stake", "17", "1000000", "V", "int:5"]
-    # DROP the getter id, PUSHREF the four operands, then execute
-    # 5 PUSHINT, PQCHECKSIG_SUITE, and 42 THROWIFNOT.
-    code = Cell().raw(bytes.fromhex("308888888875f93102f2aa"))
-    for operand in vector[5:]:
-        code.ref(from_boc(bytes.fromhex(operand)))
+    suite = int(sys.argv[1]) if len(sys.argv) > 1 else 5
+    if suite == 5:
+        vector = (TESTS / "rescue-fee-gate" / "mldsa87-valid.tsv").read_text().strip().split("\t")
+        assert vector[:5] == ["mldsa87-live-stake", "17", "1000000", "V", "int:5"]
+        operands = [from_boc(bytes.fromhex(operand)) for operand in vector[5:]]
+    elif suite == 6:
+        operands = [chain(data) for data in valid_operands()]
+    else:
+        raise ValueError(f"unsupported smoke test suite {suite}")
+    # DROP the getter id, PUSHREF the four operands, PUSHINT the suite,
+    # then execute PQCHECKSIG_SUITE and 42 THROWIFNOT.
+    code = Cell().raw(bytes.fromhex(f"3088888888{0x70 + suite:02x}f93102f2aa"))
+    for operand in operands:
+        code.ref(operand)
     print(
         json.dumps(
             {
@@ -45,7 +55,7 @@ def main():
                     "unixtime": 1,
                     "balance": "0",
                     "rand_seed": "00" * 32,
-                    "gas_limit": vector[2],
+                    "gas_limit": "1000000",
                     "debug_enabled": False,
                 },
                 "stack": b64(Cell().uint(0, 24)),

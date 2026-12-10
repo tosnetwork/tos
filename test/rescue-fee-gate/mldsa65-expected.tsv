@@ -1,0 +1,14 @@
+mldsa65-valid	0	16561	-1	2
+mldsa65-before-v17	5	84	99	2
+mldsa65-changed-signature	0	16561	0	2
+mldsa65-changed-context	0	16561	0	2
+mldsa65-short-key	9	16606	99	2
+mldsa65-short-signature	9	16606	99	2
+mldsa65-oversized-context	9	16684	99	2
+mldsa65-oversized-message	9	31112	99	2
+mldsa65-one-byte-message	0	16540	0	2
+mldsa65-two-byte-message	0	16541	0	2
+mldsa65-out-of-gas-at-base	-14	12034	99	2
+mldsa65-out-of-gas-reading-key	-14	12334	99	2
+mldsa65-two-calls	0	30160	-1	16
+mldsa65-two-calls-low-gas	-14	28990	99	15

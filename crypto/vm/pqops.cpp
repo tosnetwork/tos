@@ -4,6 +4,7 @@
 #include "pq/falcon512.h"
 #include "pq/lms-fee.h"
 #include "pq/mldsa44.h"
+#include "pq/mldsa65.h"
 #include "pq/mldsa87.h"
 #include "pq/slhdsa128s.h"
 #include "vm/cells/CellSlice.h"
@@ -32,8 +33,7 @@ std::string read_pq_bytes(VmState* st, td::Ref<Cell> cell, std::size_t limit,
     }
     bool special = false;
     auto cs = load_cell_slice_special(cell, special);  // ordinary VM load gas applies
-    if (special || cs.get_cell_level() != 0 || cs.get_level() != 0 ||
-        (cs.size() & 7) != 0 || cs.size_refs() > 1) {
+    if (special || cs.get_cell_level() != 0 || cs.get_level() != 0 || (cs.size() & 7) != 0 || cs.size_refs() > 1) {
       throw VmError{Excno::cell_und, "non-canonical PQ byte chain"};
     }
     const std::size_t size = cs.size() / 8;
@@ -41,8 +41,8 @@ std::string read_pq_bytes(VmState* st, td::Ref<Cell> cell, std::size_t limit,
     if (size > max_chunk_bytes) {
       throw VmError{Excno::cell_und, "PQ byte chain chunk exceeds cell capacity"};
     }
-    if ((cs.size_refs() && size != max_chunk_bytes) ||
-        (size == 0 && (!result.empty() || cs.size_refs())) || size > limit - result.size()) {
+    if ((cs.size_refs() && size != max_chunk_bytes) || (size == 0 && (!result.empty() || cs.size_refs())) ||
+        size > limit - result.size()) {
       throw VmError{Excno::cell_und, "invalid PQ byte chain size"};
     }
     // Checked deduction precedes copying; limit bounds both memory and work.
@@ -149,17 +149,23 @@ int exec_pq_suite(VmState* st) {
       push_verify_result(stack, tos::pq::verify_mldsa44(message, context, signature, public_key), "ML-DSA-44");
       return 0;
     }
+    case pq_suite_mldsa65:
     case pq_suite_mldsa87: {
-      if (st->get_global_version() < tos::MLDSA87_MIN_VERSION) {
+      const bool suite65 = suite == pq_suite_mldsa65;
+      const int min_version = suite65 ? tos::MLDSA65_MIN_VERSION : tos::MLDSA87_MIN_VERSION;
+      if (st->get_global_version() < min_version) {
         throw VmError{Excno::range_chk, "unknown PQ suite"};
       }
-      st->consume_gas_chk(pq_mldsa87_base_gas);
-      const auto public_key = read_pq_bytes(st, public_key_cell, tos::pq::mldsa87_public_key_bytes);
-      const auto signature = read_pq_bytes(st, signature_cell, tos::pq::mldsa87_signature_bytes);
+      st->consume_gas_chk(suite65 ? pq_mldsa65_base_gas : pq_mldsa87_base_gas);
+      const auto public_key = read_pq_bytes(
+          st, public_key_cell, suite65 ? tos::pq::mldsa65_public_key_bytes : tos::pq::mldsa87_public_key_bytes);
+      const auto signature = read_pq_bytes(
+          st, signature_cell, suite65 ? tos::pq::mldsa65_signature_bytes : tos::pq::mldsa87_signature_bytes);
       const auto context = read_pq_bytes(st, context_cell, tos::pq::mldsa44_max_context_bytes);
-      const auto message =
-          read_pq_bytes(st, message_cell, tos::pq::mldsa44_max_message_bytes, pq_mldsa87_message_byte_gas);
-      push_verify_result(stack, tos::pq::verify_mldsa87(message, context, signature, public_key), "ML-DSA-87");
+      const auto message = read_pq_bytes(st, message_cell, tos::pq::mldsa44_max_message_bytes,
+                                         suite65 ? pq_mldsa65_message_byte_gas : pq_mldsa87_message_byte_gas);
+      const auto verify = suite65 ? tos::pq::verify_mldsa65 : tos::pq::verify_mldsa87;
+      push_verify_result(stack, verify(message, context, signature, public_key), suite65 ? "ML-DSA-65" : "ML-DSA-87");
       return 0;
     }
     case pq_suite_falcon512: {
