@@ -147,6 +147,18 @@ impl TvmStackParser {
         Ok(SliceData::from_raw(bytes, bit_len))
     }
 
+    /// Whether the entry is a TVM `null`. This node's JSON-RPC renders `null`
+    /// as an empty `tvm.stackEntryList`; an unsupported entry is accepted
+    /// too. A number is never `null` here, even zero: a getter that returns
+    /// an integer must not read as one that returned nothing.
+    pub fn is_null(&self, index: usize) -> anyhow::Result<bool> {
+        Ok(match self.entry(index)? {
+            StackEntry::Tvm_StackEntryUnsupported => true,
+            StackEntry::Tvm_StackEntryList(list) => list.list.elements().is_empty(),
+            _ => false,
+        })
+    }
+
     pub fn bool(&self, index: usize) -> anyhow::Result<bool> {
         Ok(self.i64(index)? != 0)
     }
@@ -275,6 +287,22 @@ mod tests {
 
     fn create_slice_entry(bytes: Vec<u8>) -> StackEntry {
         StackEntry::Tvm_StackEntrySlice(StackEntrySlice { slice: slice::Slice { bytes } })
+    }
+
+    #[test]
+    fn is_null_accepts_only_the_null_renderings() {
+        let slice = create_slice_entry(vec![0x80]);
+        let parser = TvmStackParser::new(vec![
+            create_list_entry(Vec::new()),
+            create_unsupported_entry(),
+            create_number_entry("0"),
+            create_list_entry(vec![create_number_entry("1")]),
+            slice,
+            create_tuple_entry(Vec::new()),
+        ]);
+        let observed = (0..6).map(|index| parser.is_null(index).unwrap()).collect::<Vec<_>>();
+        assert_eq!(observed, [true, true, false, false, false, false]);
+        assert!(parser.is_null(6).is_err(), "an index past the stack is an error, not null");
     }
 
     #[test]

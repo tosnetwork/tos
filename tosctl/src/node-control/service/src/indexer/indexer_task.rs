@@ -1771,8 +1771,18 @@ async fn decode_dns_domain(
     let auction_end_time = auction_stack.i64(2)?;
     let max_bid_amount = auction_stack.decimal_string(1)?.parse::<u128>()?;
     anyhow::ensure!(auction_end_time >= 0, "negative DNS auction end time");
-    let max_bid_address =
-        parse_optional_dns_address(auction_stack.slice(0)?)?.map(|value| value.to_string());
+    // With no auction, the Item answers `(null, 0, 0)`: no bidder is a TVM
+    // `null`, not an `addr_none` slice. A `null` bidder with a bid or an end
+    // time is not an answer the Item gives.
+    let max_bid_address = if auction_stack.is_null(0)? {
+        anyhow::ensure!(
+            auction_end_time == 0 && max_bid_amount == 0,
+            "DNS auction has a bid or an end time but no bidder"
+        );
+        None
+    } else {
+        parse_optional_dns_address(auction_stack.slice(0)?)?.map(|value| value.to_string())
+    };
     let auction = (auction_end_time != 0).then_some(contracts::dns::AuctionInfo {
         max_bid_address: max_bid_address.as_deref().map(str::parse).transpose()?,
         max_bid_amount,
@@ -4875,6 +4885,52 @@ mod dns_item_tests {
             assert_eq!(dto["collection"], collection.to_string());
             assert_eq!(dto["name"], "alice.tos");
             assert_eq!(store.dns_domain_history(0, "", 10).unwrap().len(), 1);
+        }
+    }
+
+    fn null_entry() -> tl_api::tos::tvm::StackEntry {
+        use tl_api::tos::tvm::{List, list, stackentry::StackEntryList};
+        tl_api::tos::tvm::StackEntry::Tvm_StackEntryList(StackEntryList {
+            list: List::Tvm_List(list::List { elements: Vec::new() }),
+        })
+    }
+
+    fn set_auction_info(chain: &ZoneChain, item: &str, stack: Vec<tl_api::tos::tvm::StackEntry>) {
+        *chain.items.lock().unwrap().get_mut(item).unwrap().get_mut("get_auction_info").unwrap() =
+            stack;
+    }
+
+    #[tokio::test]
+    async fn an_item_with_no_auction_answers_a_null_bidder_and_is_indexed() {
+        let collection = address(0, 0x5a);
+        let chain = ZoneChain::delegating(&address(-1, 0x11), &collection);
+        let item = script_item(&chain, &collection);
+        // What a deployed Item answers once its auction is over.
+        set_auction_info(&chain, &item, vec![null_entry(), number("0"), number("0")]);
+        let (outcome, store) = observe(chain, &item).await;
+        outcome.unwrap();
+        let record = store.get(&item).unwrap().expect("indexed");
+        assert_eq!(record.kind, "dns_domain");
+        let dto: serde_json::Value = serde_json::from_str(&record.dto_json).unwrap();
+        assert_eq!(dto["max_bid_address"], serde_json::Value::Null);
+        assert_eq!(dto["max_bid_amount"], "0");
+        assert_eq!(store.dns_domain_history(0, "", 10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_null_bidder_with_a_bid_or_an_end_time_is_refused() {
+        for (amount, end) in [("5", "0"), ("0", "1800000500")] {
+            let collection = address(0, 0x5a);
+            let chain = ZoneChain::delegating(&address(-1, 0x11), &collection);
+            let item = script_item(&chain, &collection);
+            set_auction_info(&chain, &item, vec![null_entry(), number(amount), number(end)]);
+            let (outcome, store) = observe(chain, &item).await;
+            let error = format!("{:#}", outcome.expect_err("refused"));
+            assert!(
+                error.contains("a bid or an end time but no bidder"),
+                "{amount} {end}: {error}"
+            );
+            assert_nothing_indexed(&store, &item);
         }
     }
 
