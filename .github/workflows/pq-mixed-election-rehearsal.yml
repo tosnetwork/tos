@@ -61,7 +61,8 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
             -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 4 --target create-state toslibjson \
-            tos-pq-consensus-key generate-random-id dht-server validator-engine tos-proof-verify tos-proof-embedded
+            tos-pq-consensus-key generate-random-id dht-server validator-engine validator-engine-console \
+            tos-proof-verify tos-proof-embedded
           cargo build --manifest-path tosctl/src/Cargo.toml --locked \
             -p contracts --example pq_pool_stake_order
           cargo test --manifest-path tosctl/src/Cargo.toml --locked --no-run \

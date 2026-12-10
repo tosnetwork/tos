@@ -7,11 +7,13 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -244,6 +246,40 @@ def committee_members(committee):
         )
         for row in committee["validators"]
     }
+
+
+async def create_complaint_ballot(
+    node: FullNode, out: Path, election: int, complaint_hash: bytes, validator_id: bytes
+) -> bytes:
+    # The Python console client does not admit createComplaintVote.
+    with tempfile.TemporaryDirectory(prefix="complaint-vote-", dir=out) as directory:
+        filename = "ballot.boc"
+        command = f"create-complaint-vote {election} 0x{complaint_hash.hex()} {filename}"
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [*shlex.split(node.engine_console_cmd), "-c", command, "-t", "20"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        output = result.stdout + "\n" + result.stderr
+        reported = [
+            line.strip().removeprefix("success: validator=").lower()
+            for line in output.splitlines()
+            if line.strip().startswith("success: validator=")
+        ]
+        if reported != [validator_id.hex()]:
+            raise RuntimeError(
+                f"Complaint vote console reported an unexpected validator: {output.strip()}"
+            )
+        try:
+            return (Path(directory) / filename).read_bytes()
+        except FileNotFoundError as error:
+            raise RuntimeError(
+                "Complaint vote console returned without writing a ballot"
+            ) from error
 
 
 def verify_single_complaint_vote(record, complaint_hash, set_hash, seat, total_weight, seat_weight):
@@ -1368,12 +1404,10 @@ class Rehearsal:
         (complaint_id,) = await complaints()
         complaint_hash = complaint_id.to_bytes(32, "big")
 
-        control = tos_api.Engine_validator_createComplaintVoteRequest(
-            election, ("0x" + complaint_hash.hex()).encode()
+        signed_ballot = await create_complaint_ballot(
+            node, self.out, election, complaint_hash, wallet.address.hash_part
         )
-        signed = control.parse_result(await node.engine_console.request(control))
-        assert signed.perm_key == wallet.address.hash_part
-        body = Cell.one_from_boc(signed.to_send)
+        body = Cell.one_from_boc(signed_ballot)
         ballot = body.begin_parse()
         assert ballot.load_uint(32) == PQ_COMPLAINT_VOTE
         vote_query = ballot.load_uint(64)
@@ -1401,7 +1435,7 @@ class Rehearsal:
                     "total_weight": total_weight,
                     "weight_remaining": remaining,
                     "receipt": {"query_id": vote_query, "op": counted[0], "detail": counted[1]},
-                    "ballot_boc": base64.b64encode(signed.to_send).decode(),
+                    "ballot_boc": base64.b64encode(signed_ballot).decode(),
                     "complaint_status_boc": base64.b64encode(record_boc).decode(),
                 },
                 indent=2,

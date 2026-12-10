@@ -1,9 +1,13 @@
 """Offline checks for the seven-validator election and witness selections."""
 
 import argparse
+import asyncio
+import shlex
 import struct
+import sys
 from types import SimpleNamespace
 
+import pq_mixed_election_rehearsal as rehearsal
 import pytest
 from contract.pq_auth import byte_chain
 from pq_mixed_election_rehearsal import (
@@ -44,6 +48,34 @@ def test_config_vote_counts_the_expected_current_seat(stored_seat):
     else:
         with pytest.raises(AssertionError, match="unexpected Config voters"):
             verify_first_config_vote(record.begin_parse(), proposal.hash, set_hash, 3, 120, 10)
+
+
+@pytest.mark.parametrize("result", ["valid", "wrong-validator", "missing-ballot"])
+def test_complaint_ballot_uses_native_console(tmp_path, result):
+    validator = bytes([1]) * 32
+    complaint = bytes([2]) * 32
+    boc = begin_cell().store_uint(0xBC, 8).end_cell().to_boc()
+    reported_validator = complaint if result == "wrong-validator" else validator
+    console = tmp_path / "native console.py"
+    console.write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "command, election, complaint, output = sys.argv[2].split()\n"
+        "assert command == 'create-complaint-vote' and election == '17'\n"
+        f"assert complaint == '0x{complaint.hex()}'\n"
+        f"print('success: validator={reported_validator.hex().upper()}')\n"
+        + (f"Path(output).write_bytes({bytes(boc)!r})\n" if result != "missing-ballot" else "")
+    )
+    node = SimpleNamespace(engine_console_cmd=shlex.join([sys.executable, str(console)]))
+
+    async def create():
+        return await rehearsal.create_complaint_ballot(node, tmp_path, 17, complaint, validator)
+
+    if result == "valid":
+        assert asyncio.run(create()) == boc
+    else:
+        with pytest.raises(RuntimeError, match="unexpected validator|without writing a ballot"):
+            asyncio.run(create())
 
 
 @pytest.mark.parametrize("stored_weight", [70, 69])
