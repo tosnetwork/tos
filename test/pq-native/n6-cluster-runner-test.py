@@ -139,6 +139,26 @@ async def check_backends(directory: Path) -> None:
         process.returncode == 0 and stdout == b"remote",
         "remote-command backend did not execute the requested command",
     )
+    with patch.dict(
+        os.environ, {"TOS_N6_REMOTE_FIXTURE": "host", "TOS_N6_EXPLICIT_FIXTURE": "original"}
+    ):
+        for resource_monitor in (False, True):
+            overrides = {"TOS_N6_EXPLICIT_FIXTURE": "override"}
+            if resource_monitor:
+                overrides["TOS_N6_RESOURCE_JSONL"] = str(directory / "remote-resource.jsonl")
+            process = await remote.spawn(
+                "node-1",
+                "/bin/sh",
+                ["-c", 'printf "%s:%s" "$TOS_N6_REMOTE_FIXTURE" "$TOS_N6_EXPLICIT_FIXTURE"'],
+                directory,
+                overrides,
+                capture_stdout=True,
+            )
+            stdout, _ = await process.communicate()
+            require(
+                process.returncode == 0 and stdout == b"host:override",
+                f"remote child lost host environment or explicit overrides ({resource_monitor=})",
+            )
     require(
         local.manifest() == {"kind": "local-process"},
         "local process backend manifest changed",
@@ -152,6 +172,51 @@ async def check_backends(directory: Path) -> None:
         },
         "remote-command backend manifest changed",
     )
+
+
+def check_routed_inventory() -> None:
+    commands = {"node-1": ["fixture"], "dht-0": ["fixture"]}
+    addresses = {"node-1": "10.47.0.2", "dht-0": "10.47.0.3"}
+    remote = RemoteCommandBackend(commands, node_ipv4=addresses)
+    require(
+        str(remote.ipv4_address("node-1")) == "10.47.0.2"
+        and str(remote.ipv4_address("dht-0")) == "10.47.0.3",
+        "routed inventory did not supply the selected node addresses",
+    )
+    require(remote.manifest()["node_ipv4"] == addresses, "manifest lost routed addresses")
+    require(
+        remote.base_environment() == {},
+        "remote launch forwarded the controller environment instead of explicit overrides",
+    )
+    try:
+        remote.ipv4_address("node-2")
+    except ValueError as error:
+        require(
+            "no IPv4 address for node-2" in str(error), f"incorrect missing-node error: {error}"
+        )
+    else:
+        raise AssertionError("a routed node without an inventory address fell back to loopback")
+    require(
+        str(LocalProcessBackend().ipv4_address("node-1")) == "127.0.0.1"
+        and str(RemoteCommandBackend(commands).ipv4_address("node-1")) == "127.0.0.1",
+        "existing loopback backends changed",
+    )
+    for invalid, reason in (
+        ({"node-1": addresses["node-1"]}, "match the command nodes"),
+        (addresses | {"node-2": "10.47.0.4"}, "match the command nodes"),
+        (addresses | {"node-1": "127.0.0.1"}, "routable unicast IPv4"),
+        (addresses | {"node-1": "224.0.0.1"}, "routable unicast IPv4"),
+        (addresses | {"node-1": "0.0.0.0"}, "routable unicast IPv4"),
+        (addresses | {"node-1": "169.254.3.1"}, "routable unicast IPv4"),
+        (addresses | {"node-1": "255.255.255.255"}, "routable unicast IPv4"),
+        (addresses | {"node-1": "2001:db8::1"}, "routable unicast IPv4"),
+    ):
+        try:
+            RemoteCommandBackend(commands, node_ipv4=invalid)
+        except ValueError as error:
+            require(reason in str(error), f"incorrect rejection for {invalid}: {error}")
+        else:
+            raise AssertionError(f"routed inventory accepted {invalid}")
 
 
 class FakeBlockClient:
@@ -1122,6 +1187,7 @@ def main() -> int:
         validate_lite_transport_source(ROOT)
         check_threshold_proposal_source_binding()
         asyncio.run(check_backends(root))
+        check_routed_inventory()
         asyncio.run(check_sustained_agreement())
         asyncio.run(check_sustained_transport_retry())
         asyncio.run(check_startup_transport_retry())
