@@ -1295,6 +1295,7 @@ async def main(a: argparse.Namespace) -> int:
             if a.consensus_algorithm is not None
             else {}
         )
+        validator_ips = {node.name: str(backend.ipv4_address(node.name)) for node in nodes}
         async with asyncio.TaskGroup() as group:
             group.create_task(dht.run())
             for node in nodes:
@@ -1305,6 +1306,11 @@ async def main(a: argparse.Namespace) -> int:
                         "TOS_N6_RESOURCE_JSONL": str(node.directory / "n6-resource.jsonl"),
                         "TOS_N6_RESOURCE_RUN_ID": a.measurement_run_id,
                     }
+                    if isinstance(backend, RemoteCommandBackend):
+                        env["TOS_N6_VALIDATOR_IPV4"] = validator_ips[node.name]
+                        env["TOS_N6_VALIDATOR_PEERS"] = ",".join(
+                            address for name, address in validator_ips.items() if name != node.name
+                        )
                 if node.name in trace_paths:
                     extra.extend(
                         [

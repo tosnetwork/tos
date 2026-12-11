@@ -61,6 +61,8 @@ def main() -> None:
         process.terminate()
 
     signal.signal(signal.SIGTERM, terminate)
+    source = spec["env"].get("TOS_N6_VALIDATOR_IPV4")
+    peers = spec["env"].get("TOS_N6_VALIDATOR_PEERS")
     with Path(resource_path).open("w") as stream:
         try:
             if process.poll() is None:
@@ -68,6 +70,7 @@ def main() -> None:
                     process.pid,
                     spec.get("node_name", ""),
                     spec["env"].get("TOS_N6_RESOURCE_RUN_ID"),
+                    route_requirements=(source, peers.split(",")) if source and peers else None,
                 )
                 while process.poll() is None:
                     stream.write(json.dumps(sampler.sample(), sort_keys=True) + "\n")

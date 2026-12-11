@@ -9,6 +9,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from .n6_host_network import linux_validator_links
+from .n6_host_storage import linux_validator_storage
 from .n6_resource_metrics import read_process_sample, summarize_steady_process
 
 
@@ -58,7 +60,14 @@ def stopped_sample(error: OSError) -> dict[str, object]:
 
 
 class ResourceSampler:
-    def __init__(self, pid: int, node_id: str, run_id: str | None) -> None:
+    def __init__(
+        self,
+        pid: int,
+        node_id: str,
+        run_id: str | None,
+        *,
+        route_requirements: tuple[str, list[str]] | None = None,
+    ) -> None:
         self.proc = Path(f"/proc/{pid}")
         stat = self._read_stat()
         with (self.proc / "exe").open("rb") as executable:
@@ -82,7 +91,10 @@ class ResourceSampler:
             "time_namespace_inode": clock.st_ino,
             "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
             "cpu_affinity": self.cpu_affinity,
+            "storage": linux_validator_storage(pid),
         }
+        if route_requirements is not None:
+            self.process["network"] = linux_validator_links(pid, *route_requirements)
 
     def _read_stat(self) -> list[str]:
         # The comm field is enclosed in parentheses and may itself contain spaces and ')' characters.

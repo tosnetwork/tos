@@ -2149,10 +2149,80 @@ def check_host_cpu_evidence() -> None:
             raise AssertionError(f"CPU evidence verifier accepted invalid {expected}")
 
 
+def check_host_storage_evidence() -> None:
+    from tostester.n6_host_storage import verify_nvme_storage
+
+    nvme = {"device": "nvme0n1", "backing": [], "transport": "pcie", "rotational": "0"}
+    partition = {"device": "nvme0n1p1", "backing": ["259:0"]}
+    volume = {"device": "dm-0", "backing": ["259:1"]}
+    topology = {"253:0": volume, "259:1": partition, "259:0": nvme}
+    witness = {
+        "database_path": "/test/node-1/db",
+        "filesystem_device": "253:0",
+        "block_topology": topology,
+    }
+    require(
+        verify_nvme_storage(witness)["backing_devices"] == {"259:0": "nvme0n1"},
+        "database storage did not resolve its partition and mapped block device",
+    )
+    for wrong, expected in (
+        ({"filesystem_device": "0:128"}, "filesystem backing device"),
+        ({"block_topology": {"253:0": volume}}, "missing dependency"),
+        ({"block_topology": {**topology, "259:0": {**nvme, "backing": ["253:0"]}}}, "cycle"),
+        ({"block_topology": {**topology, "259:2": nvme}}, "disconnected"),
+        ({"block_topology": {**topology, "259:0": {**nvme, "transport": "tcp"}}}, "PCIe NVMe"),
+        ({"block_topology": {**topology, "259:0": {**nvme, "rotational": "1"}}}, "PCIe NVMe"),
+        ({"block_topology": {**topology, "259:0": {**nvme, "device": "vda"}}}, "PCIe NVMe"),
+    ):
+        try:
+            verify_nvme_storage({**witness, **wrong})
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"storage verifier accepted invalid {expected}")
+
+
+def check_host_network_evidence() -> None:
+    from tostester.n6_host_network import verify_validator_links
+
+    source, peer, another_peer = "10.47.0.1", "10.47.0.2", "10.47.0.3"
+    port = {"lower": [], "physical": True, "operstate": "up", "speed_mbps": 1000}
+    interfaces = {"vlan100": {"lower": ["eth0"]}, "eth0": port}
+    routes = {
+        address: {"dst": address, "from": source, "dev": "vlan100"}
+        for address in (peer, another_peer)
+    }
+    witness = {"source": source, "peer_routes": routes, "interfaces": interfaces}
+    require(
+        verify_validator_links(witness, source, {peer, another_peer}, 1000) == {"eth0": 1000},
+        "validator route did not resolve the configured VLAN to its physical port",
+    )
+    for wrong, expected in (
+        ({"peer_routes": {peer: routes[peer]}}, "approved IPv4 roster"),
+        (
+            {"peer_routes": {**routes, peer: {**routes[peer], "from": another_peer}}},
+            "unexpected route",
+        ),
+        ({"interfaces": {**interfaces, "eth0": {**port, "speed_mbps": 100}}}, "physical link"),
+        ({"interfaces": {**interfaces, "eth0": {**port, "operstate": "down"}}}, "physical link"),
+        ({"interfaces": {**interfaces, "eth0": {**port, "physical": False}}}, "physical link"),
+        ({"interfaces": {**interfaces, "eth0": {"lower": ["vlan100"]}}}, "cycle"),
+        ({"interfaces": {**interfaces, "eth1": port}}, "disconnected"),
+    ):
+        try:
+            verify_validator_links({**witness, **wrong}, source, {peer, another_peer}, 1000)
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"network verifier accepted invalid {expected}")
+
+
 def main() -> int:
     check_clock_calibration()
     check_calibrated_resource_window()
     check_host_cpu_evidence()
+    check_host_storage_evidence()
+    check_host_network_evidence()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         trace = "ab" * 32

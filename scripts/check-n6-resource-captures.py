@@ -10,6 +10,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test/tostester/src"))
 from tostester.n6_host_cpu import verify_cpu_evidence  # noqa: E402
+from tostester.n6_host_network import verify_validator_links  # noqa: E402
+from tostester.n6_host_storage import verify_nvme_storage  # noqa: E402
 from tostester.n6_resource_windows import (  # noqa: E402
     bind_workload_window,
     derive_resource_windows,
@@ -211,6 +213,11 @@ def main() -> None:
             clock_calibration["verified_machine_identities_sha256"] = expected_machine_identities
     verified = {}
     verified_cpu = {}
+    verified_storage = {}
+    verified_links = {}
+    approved_addresses = (
+        {host["node_ipv4"] for host in approved_hosts.values()} if approved_hosts else set()
+    )
     for node in nodes:
         name = node.get("name")
         if not isinstance(name, str) or re.fullmatch(r"node-\d+", name) is None or name in verified:
@@ -253,6 +260,13 @@ def main() -> None:
                 )
                 if first != last:
                     raise ValueError("CPU evidence changed between the two probes")
+                verified_storage[name] = verify_nvme_storage(process.get("storage"))
+                source, link_speed = host["node_ipv4"], host.get("network_link_mbps")
+                if type(link_speed) is not int or link_speed < 1000:
+                    raise ValueError("approved network link must be at least 1000 Mbps")
+                verified_links[name] = verify_validator_links(
+                    process.get("network"), source, approved_addresses - {source}, link_speed
+                )
             except ValueError as error:
                 raise ValueError(f"{name}: {error}") from error
             verified_cpu[name] = first
@@ -267,6 +281,8 @@ def main() -> None:
     if clock_calibration is not None:
         if approved_hosts is not None:
             clock_calibration["verified_host_cpu"] = verified_cpu
+            clock_calibration["verified_host_storage"] = verified_storage
+            clock_calibration["verified_host_network"] = verified_links
         report["resource_clock_calibration"] = clock_calibration
     print(json.dumps(report, indent=2, sort_keys=True))
 
