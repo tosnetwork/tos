@@ -295,8 +295,12 @@ async def _observer_churn(args: argparse.Namespace) -> int:
         )
 
         evidence: list[NodeEvidence] = []
+        observer_logs = artifact_dir / "observer-logs"
+        observer_logs.mkdir()
         for index, node in enumerate(nodes):
-            text = ANSI_ESCAPE.sub("", node.log_path.read_text(errors="replace"))
+            raw = node.log_path.read_bytes()
+            (observer_logs / f"node-{index + 1}.log").write_bytes(raw)
+            text = ANSI_ESCAPE.sub("", raw.decode(errors="replace"))
             created = _matches(text, OBSERVER_CREATED)
             started = _matches(text, OBSERVER_STARTED)
             destroyed = _matches(text, OBSERVER_DESTROYED)

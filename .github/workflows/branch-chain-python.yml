@@ -417,6 +417,80 @@ jobs:
           uv sync --no-dev
           uv run test/tostester/generate_tl.py
 
+      - name: Exercise retained observer churn on seven validators
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence=build/retained-chain-evidence
+          mkdir -p "$evidence"
+          uv run python -B scripts/test_retained_chain_evidence.py
+          head=$(git rev-parse HEAD)
+          printf '%s\n' "$head" > "$evidence/source-commit.txt"
+          build/validator-engine/validator-engine -V > "$evidence/engine-version.txt" 2>&1
+          grep -F "Commit: $head," "$evidence/engine-version.txt"
+          sha256sum build/validator-engine/validator-engine build/dht-server/dht-server \
+            build/lite-client/proof-verify/tos-proof-verify \
+            build/operator-rust-target/debug/tosctl test/integration/test_simplex2_release.py \
+            scripts/localnet-jsonrpc.py scripts/toscan-explorer-e2e.py \
+            scripts/e03_config34_identity.py scripts/e03_http_trace.py \
+            scripts/verify_retained_chain_evidence.py > "$evidence/inputs.sha256"
+          uv run python -u test/integration/test_simplex2_release.py observer-churn \
+            --artifact-dir build/simplex2-release/ci-observer-churn 2>&1 | tee "$evidence/observer-console.log"
+          uv run python scripts/verify_retained_chain_evidence.py observer \
+            build/simplex2-release/ci-observer-churn/summary.json "$head" \
+            build/simplex2-release/ci-observer-churn/observer-logs
+
+      - name: Exercise retained native localnet and TOSCAN consumer
+        timeout-minutes: 15
+        shell: bash
+        env:
+          TOS_AUTH_NETWORK_TAG: "4545454545454545454545454545454545454545454545454545454545454545"
+          TOSCAN_E2E_TIMEOUT_SCALE: "3"
+        run: |
+          set -euo pipefail
+          evidence="$PWD/build/retained-chain-evidence"
+          # The job container and checkout have different owners. Keep private
+          # CLI state under a directory owned by the current user.
+          scratch=$(mktemp -d /tmp/tos-explorer-ci.XXXXXXXX)
+          explorer="$scratch/explorer"
+          mkdir -p "$evidence/explorer"
+          retain_evidence() {
+            for name in config34-identity-raw.json config34-identity-from-boc.json \
+              config34-genesis-public.json explorer-restart-receipt.json http-transcript.jsonl; do
+              if [[ -f "$explorer/$name" ]]; then
+                cp "$explorer/$name" "$evidence/explorer/"
+              fi
+            done
+          }
+          trap retain_evidence EXIT
+          export E03_HTTP_TRANSCRIPT="$explorer/http-transcript.jsonl"
+          uv run pytest -q scripts/test_e03_localnet_route.py
+          uv run python -u scripts/toscan-explorer-e2e.py \
+            --tosctl "$PWD/build/operator-rust-target/debug/tosctl" \
+            --workdir "$explorer" 2>&1 | tee "$evidence/explorer-console.log"
+          uv run python scripts/verify_retained_chain_evidence.py explorer "$explorer"
+          sha256sum --check "$evidence/inputs.sha256"
+
+      - name: Retain observer and TOSCAN chain receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: retained-observer-explorer-${{ github.sha }}
+          path: |
+            build/retained-chain-evidence/*.txt
+            build/retained-chain-evidence/*.sha256
+            build/retained-chain-evidence/*-console.log
+            build/retained-chain-evidence/explorer/config34-identity-*.json
+            build/retained-chain-evidence/explorer/config34-genesis-public.json
+            build/retained-chain-evidence/explorer/explorer-restart-receipt.json
+            build/retained-chain-evidence/explorer/http-transcript.jsonl
+            build/simplex2-release/ci-observer-churn/summary.json
+            build/simplex2-release/ci-observer-churn/network/node*/log
+            build/simplex2-release/ci-observer-churn/observer-logs/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Exercise local bench signing and delivery on four validators
         timeout-minutes: 12
         run: |
