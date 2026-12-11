@@ -3,8 +3,8 @@
 wc0-token-index-e2e.py — end-to-end proof of the wc=0 wallet index's
 *state-verified* token indexing (https://github.com/tosnetwork/doc/blob/main/tos-blockchain/tos-wc0-wallet-index.md).
 
-Boots a single-process local TOS chain (same machinery as localnet-jsonrpc.py),
-then exercises the security-critical verification path through real contracts:
+Boots a one-validator local chain and the standalone tos-rpc and tos-wallet-index
+services, then exercises the token verification path through real contracts:
 
   ACCEPT  Deploy a genuine TOS Token V1 token master, mint to a fresh owner O. The
           owner's token-wallet W is created on-chain; the indexer must run
@@ -19,7 +19,8 @@ then exercises the security-critical verification path through real contracts:
 Together these prove the indexer trusts committed contract state, not message
 claims. Exit code 0 iff both scenarios pass.
 
-Run from the repository root: uv run python scripts/wc0-token-index-e2e.py
+Build tos-rpc and tos-wallet-index in build/ before running this script from the
+repository root with uv run python scripts/wc0-token-index-e2e.py.
 """
 
 import asyncio
@@ -60,6 +61,8 @@ MINTER_BOC = REPO / "build/slice1-gas-parity/token-minter-func.boc"
 WALLET_BOC = REPO / "build/slice1-gas-parity/token-wallet-func.boc"
 
 RPC = "127.0.0.1:18545"
+WALLET_RPC = "127.0.0.1:18546"
+WALLET_INDEX = "127.0.0.1:18547"
 WORKDIR = REPO / "test/integration/.wc0-token-index-e2e"
 RPC_TRANSCRIPT = WORKDIR / "rpc-transcript.jsonl"
 CHAIN_EVIDENCE = WORKDIR / "chain-evidence.jsonl"
@@ -67,8 +70,9 @@ CHAIN_EVIDENCE = WORKDIR / "chain-evidence.jsonl"
 
 def rpc_call(rpc_method: str, **params):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": rpc_method, "params": params}).encode()
+    endpoint = WALLET_RPC if rpc_method in {"getAccountTokens", "getAccountEvent"} else RPC
     req = urllib.request.Request(
-        f"http://{RPC}/jsonRPC", data=body, headers={"Content-Type": "application/json"}
+        f"http://{endpoint}/jsonRPC", data=body, headers={"Content-Type": "application/json"}
     )
     try:
         with urllib.request.urlopen(req, timeout=8) as resp:
@@ -155,6 +159,8 @@ def record_provenance() -> None:
         REPO / "build/crypto/func",
         REPO / "build/crypto/fift",
         REPO / "build/validator-engine/validator-engine",
+        REPO / "build/services/tos-wallet-index",
+        REPO / "build/services/tos-rpc",
     ]
     hashes = {str(path.relative_to(REPO)): sha256_file(path) for path in paths}
     (WORKDIR / "provenance.json").write_text(
@@ -529,8 +535,47 @@ async def main() -> int:
 
         dht_task = asyncio.create_task(dht.run())
         node_task = asyncio.create_task(node.run(StartOptions(args=["--json-rpc-address", RPC])))
+        services = []
         try:
             await asyncio.wait_for(network.wait_mc_block(seqno=1), timeout=120)
+            liteservers = workdir / "liteservers.json"
+            liteservers.write_text(node.liteserver_config.to_json())
+            binaries = install.build_dir / "services"
+            with (workdir / "wallet-index.log").open("wb") as log:
+                index = await asyncio.create_subprocess_exec(
+                    binaries / "tos-wallet-index",
+                    "--source-db",
+                    node.directory,
+                    "--data-dir",
+                    workdir / "wallet-service",
+                    "--listen",
+                    WALLET_INDEX,
+                    stdout=log,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                services.append(index)
+            with (workdir / "tos-rpc.log").open("wb") as log:
+                gateway = await asyncio.create_subprocess_exec(
+                    binaries / "tos-rpc",
+                    "-C",
+                    liteservers,
+                    "--listen",
+                    WALLET_RPC,
+                    "--readonly",
+                    "--index-address",
+                    WALLET_INDEX,
+                    stdout=log,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                services.append(gateway)
+
+            def wallet_index_ready() -> bool:
+                with urllib.request.urlopen(f"http://{WALLET_INDEX}/readyz", timeout=5) as response:
+                    return response.status == 200
+
+            if await poll(wallet_index_ready, timeout=95) is not True:
+                raise RuntimeError("wallet index did not become ready; see wallet-index.log")
+
             client = await node.toslib_client()
             faucet = network.zerostate.main_wallet(client)
             wallet_code = load_code(WALLET_BOC)
@@ -719,6 +764,14 @@ async def main() -> int:
             # Sanity: the attacker's own forged self-claim must also be absent.
             check_attacker_self_index(attacker_raw, failures)
         finally:
+            for service in reversed(services):
+                if service.returncode is None:
+                    service.terminate()
+                    try:
+                        await asyncio.wait_for(service.wait(), timeout=5)
+                    except TimeoutError:
+                        service.kill()
+                        await service.wait()
             for t in (node_task, dht_task):
                 t.cancel()
             await asyncio.gather(node_task, dht_task, return_exceptions=True)
