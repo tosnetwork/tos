@@ -716,6 +716,8 @@ with (
         inventory.write_text(raw_inventory, encoding="utf-8")
         collection_inputs["host_inventory_path"] = inventory
         collection = module.create_manifest(**collection_inputs)
+        if collection.get("n5_closure_sha256") != module.sha256_file(closure_external):
+            fail("collection did not bind the exact N5 receipt")
         if collection.get("host_inventory_sha256") != module.sha256_file(inventory):
             fail("collection did not bind its host inventory bytes")
 
@@ -748,15 +750,37 @@ with (
                 if "host inventory" not in str(exc) or expected not in str(exc):
                     fail(f"bad host inventory reported the wrong refusal: {exc}")
         inventory.write_text(raw_inventory, encoding="utf-8")
-        module.validate_manifest_inputs(collection, criteria, matrix, inventory)
+        module.validate_manifest_inputs(
+            collection, criteria, matrix, inventory, n5_closure_path=closure_external
+        )
         inventory.write_text(raw_inventory + "\n", encoding="utf-8")
         try:
-            module.validate_manifest_inputs(collection, criteria, matrix, inventory)
+            module.validate_manifest_inputs(
+                collection, criteria, matrix, inventory, n5_closure_path=closure_external
+            )
             fail("a changed host inventory matched the collection manifest")
         except module.ManifestError as exc:
             if "host_inventory_sha256" not in str(exc):
                 fail(f"host inventory digest reported the wrong refusal: {exc}")
         inventory.write_text(raw_inventory, encoding="utf-8")
+        raw_closure = closure_external.read_bytes()
+        try:
+            closure_external.write_bytes(raw_closure + b"\n")
+            module.validate_manifest_inputs(
+                collection, criteria, matrix, inventory, n5_closure_path=closure_external
+            )
+            fail("a changed N5 receipt matched the collection manifest")
+        except module.ManifestError as exc:
+            if "n5_closure_sha256" not in str(exc):
+                fail(f"N5 receipt digest reported the wrong refusal: {exc}")
+        finally:
+            closure_external.write_bytes(raw_closure)
+        try:
+            module.validate_manifest_inputs(collection, criteria, matrix, inventory)
+            fail("collection readback accepted a missing N5 receipt")
+        except module.ManifestError as exc:
+            if "requires the N5 closure artifact" not in str(exc):
+                fail(f"missing N5 receipt reported the wrong refusal: {exc}")
         with patch.object(module, "validate_open_measurement_gaps"):
             manifest = module.create_manifest(**(collection_inputs | {"mode": "release"}))
         module.validate_manifest(manifest)

@@ -398,6 +398,8 @@ def validate_manifest_inputs(
     criteria_path: Path,
     matrix_path: Path,
     host_inventory_path: Path | None = None,
+    *,
+    n5_closure_path: Path | None = None,
 ) -> None:
     if manifest.get("acceptance_criteria_sha256") != sha256_file(criteria_path):
         raise ManifestError(
@@ -415,6 +417,12 @@ def validate_manifest_inputs(
             raise ManifestError("manifest host_inventory_sha256 does not match the host inventory")
         criteria = load_acceptance_criteria(criteria_path, release=True)
         validate_host_inventory(raw_inventory, manifest, criteria["release_hardware_profile"])
+        if n5_closure_path is None:
+            raise ManifestError("release-grade readback requires the N5 closure artifact")
+        digest = manifest.get("n5_closure_sha256")
+        if not is_sha256(digest):
+            raise ManifestError("manifest field n5_closure_sha256 is not a SHA-256 digest")
+        validate_n5_closure(n5_closure_path, manifest["git_commit"], expected_sha256=digest)
 
 
 def _cpu_model() -> str:
@@ -466,22 +474,28 @@ def observed_host() -> dict[str, Any]:
     }
 
 
-def validate_n5_closure(path: Path, commit: str) -> None:
+def validate_n5_closure(path: Path, commit: str, *, expected_sha256: str | None = None) -> str:
     try:
-        closure = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = path.read_bytes()
+        closure = json.loads(raw)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ManifestError(f"N5 closure artifact is unreadable: {exc}") from exc
-    if closure.get("status") != "CLOSED":
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ManifestError("manifest n5_closure_sha256 does not match the N5 closure artifact")
+    if not isinstance(closure, dict) or closure.get("status") != "CLOSED":
         raise ManifestError("N5 closure artifact does not say CLOSED")
     if closure.get("commit") != commit:
         raise ManifestError("N5 closure artifact does not name the measured commit")
-    gaps = closure.get("gaps", {})
-    if gaps.get("validator_manager_actor") is not True:
+    gaps = closure.get("gaps")
+    if not isinstance(gaps, dict) or gaps.get("validator_manager_actor") is not True:
         raise ManifestError("N5 closure artifact lacks ValidatorManager actor integration")
-    if gaps.get("crash_restart_cuts") != 5:
+    cuts = gaps.get("crash_restart_cuts")
+    if type(cuts) is not int or cuts != 5:
         raise ManifestError("N5 closure artifact lacks all five crash/restart cuts")
     if gaps.get("check_proof_actor") is not True:
         raise ManifestError("N5 closure artifact lacks production CheckProof actor coverage")
+    return digest
 
 
 def validate_open_correctness_questions(path: Path, *, release: bool) -> None:
@@ -665,6 +679,8 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         raise ManifestError("release-grade measurement refuses a dirty git tree")
     if mode != "diagnostic" and not is_sha256(manifest.get("host_inventory_sha256")):
         raise ManifestError("release-grade measurement requires a host inventory SHA-256 digest")
+    if mode != "diagnostic" and not is_sha256(manifest.get("n5_closure_sha256")):
+        raise ManifestError("release-grade measurement requires an N5 closure SHA-256 digest")
     if mode != "release" and manifest["release_evidence_eligible"]:
         raise ManifestError(f"{mode} manifest cannot claim release eligibility")
 
@@ -686,6 +702,7 @@ def create_manifest(
     commit = _run_git(repo, "rev-parse", "HEAD")
     tree = _run_git(repo, "rev-parse", "HEAD^{tree}")
     dirty = bool(_run_git(repo, "status", "--porcelain", "--untracked-files=all"))
+    n5_closure_sha256 = None
     if mode != "diagnostic":
         if correctness_questions_path is None:
             raise ManifestError(
@@ -700,7 +717,7 @@ def create_manifest(
                 f"release-grade measurement refuses commit {commit}: "
                 "no N5 closure artifact was supplied for that exact commit"
             )
-        validate_n5_closure(n5_closure_path, commit)
+        n5_closure_sha256 = validate_n5_closure(n5_closure_path, commit)
         if dirty:
             raise ManifestError("release-grade measurement refuses a dirty git tree")
     else:
@@ -732,8 +749,12 @@ def create_manifest(
     }
     if mode != "diagnostic" and host_inventory_path is not None:
         manifest["host_inventory_sha256"] = sha256_file(host_inventory_path)
+    if n5_closure_sha256 is not None:
+        manifest["n5_closure_sha256"] = n5_closure_sha256
     validate_manifest(manifest)
-    validate_manifest_inputs(manifest, criteria_path, matrix_path, host_inventory_path)
+    validate_manifest_inputs(
+        manifest, criteria_path, matrix_path, host_inventory_path, n5_closure_path=n5_closure_path
+    )
     return manifest
 
 
