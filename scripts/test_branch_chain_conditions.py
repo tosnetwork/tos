@@ -35,6 +35,21 @@ class BranchConditionTests(unittest.TestCase):
                     self.workflow.replace(command, command + " || true", 1)
                 )
 
+    def test_stage_a_requires_full_mldsa65_rehearsal(self):
+        for original, mutant in (
+            ("--mode pq-launch-gate", "--mode pq-election"),
+            ("--consensus-algorithm mldsa65", "--consensus-algorithm mldsa44"),
+        ):
+            with (
+                self.subTest(mutant=mutant),
+                self.assertRaisesRegex(RuntimeError, "retained Stage A route"),
+            ):
+                first_line = self.workflow.index("python -u scripts/validator-election-stage-a.py")
+                before, route = self.workflow[:first_line], self.workflow[first_line:]
+                self.guard.validate_retained_agent_wallet_routes(
+                    before + route.replace(original, mutant, 1)
+                )
+
     def test_checkout_trust_is_immediate_scoped_and_fail_closed(self):
         self.guard.validate_checkout_trust(self.workflow)
         step = re.search(

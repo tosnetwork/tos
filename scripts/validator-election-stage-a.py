@@ -91,17 +91,21 @@ from tostester.pq_election_fixture import (  # noqa: E402
     require_pq_stake_authorization_binding,
 )
 from tostester.pq_initial_validator import (  # noqa: E402
+    CONSENSUS_SUITE_BITS,
     MLDSA44,
+    MLDSA65,
     MLDSA87,
     make_deterministic_pq_initial_validator,
 )
 from tostester.zerostate import VALIDATOR_ECONOMICS_FAUCET_TOS  # noqa: E402
 from x01_window_evidence import validate as validate_x01_window  # noqa: E402
 from x02_config34_proof import VERIFIER_RELATIVE as ANCHORED_VERIFIER  # noqa: E402
+from x02_config34_proof import decode_validator_set  # noqa: E402
 from x02_config34_proof import verify_bundle as verify_config34_bundle  # noqa: E402
 
 NANO = 1_000_000_000
 VALIDATOR_COUNT = 4
+CONSENSUS_ALGORITHMS = {"mldsa44": MLDSA44, "mldsa65": MLDSA65, "mldsa87": MLDSA87}
 ELECTOR = Address((-1, bytes.fromhex("33" * 32)))
 EFFECTIVE_STAKE = 10_000 * NANO
 PQ_STAKE_MESSAGE_VALUE = 11_000 * NANO  # sandbox-tested margin above the 10,000 TOS floor
@@ -511,10 +515,10 @@ class ValidatorElectionRehearsal:
         if self.fixture_only or self.pq_election:
             if len(self.pools) != VALIDATOR_COUNT:
                 raise AssertionError("PQ staking pools were not derived before Genesis")
-            config.global_version = 17 if self.consensus_algorithm == MLDSA87 else 16
-            if self.consensus_algorithm == MLDSA87:
-                config.global_id = -8705
-                config.pq_consensus_suites = 2
+            config.global_version = 16 if self.consensus_algorithm == MLDSA44 else 17
+            if self.consensus_algorithm != MLDSA44:
+                config.global_id = -6506 if self.consensus_algorithm == MLDSA65 else -8705
+                config.pq_consensus_suites = CONSENSUS_SUITE_BITS[self.consensus_algorithm]
         if self.pq_full:
             config.validator_election_experiment_faucet_balance_nanotos = (
                 PQ_FULL_GENESIS_FAUCET_FUNDING
@@ -2036,7 +2040,14 @@ class ValidatorElectionRehearsal:
         assert self.client is not None
         assert self.f01_previous_config_height is not None
         assert self.f01_previous_config_hash is not None
-        after_hash = (await self.client.get_config_param(34)).hash.hex()
+        active_config = await self.client.get_config_param(34)
+        if self.consensus_algorithm == MLDSA65:
+            active_set = decode_validator_set(active_config)
+            if [member["algorithm_id"] for member in active_set["validators"]] != [
+                MLDSA65
+            ] * VALIDATOR_COUNT:
+                raise AssertionError("Stage A Config34 does not contain four ML-DSA-65 validators")
+        after_hash = active_config.hash.hex()
         upper = await self.masterchain_seqno()
         self.f01_directory.mkdir(parents=True, exist_ok=True)
 
@@ -3389,16 +3400,25 @@ class ValidatorElectionRehearsal:
         if self.client is None:
             raise AssertionError("global version read-back has no lite client")
         version = ConfigParam8.deserialize((await self.client.get_config_param(8)).begin_parse())
-        expected = 17 if self.consensus_algorithm == MLDSA87 else 16
+        expected = 16 if self.consensus_algorithm == MLDSA44 else 17
         if version.version != expected:
             raise AssertionError(
                 f"live PQ fixture global version is {version.version}, expected {expected}"
             )
-        if self.consensus_algorithm == MLDSA87:
+        if self.consensus_algorithm != MLDSA44:
+            expected_policy = 0xA200 | CONSENSUS_SUITE_BITS[self.consensus_algorithm]
             policy = (await self.client.get_config_param(49)).begin_parse()
-            if policy.load_uint(16) != 0xA202 or policy.remaining_bits or policy.remaining_refs:
-                raise AssertionError("live PQ fixture does not admit only ML-DSA-87")
-        self.event("global_version_read_back", global_version=version.version)
+            if (
+                policy.load_uint(16) != expected_policy
+                or policy.remaining_bits
+                or policy.remaining_refs
+            ):
+                raise AssertionError("live PQ fixture CP49 does not admit only the requested suite")
+        self.event(
+            "global_version_read_back",
+            global_version=version.version,
+            consensus_algorithm_id=self.consensus_algorithm,
+        )
 
     async def deploy_pq_fixture_accounts(self, faucet: WalletV1) -> None:
         if self.pool_code is None:
@@ -5034,9 +5054,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--consensus-algorithm",
-        choices=("mldsa44", "mldsa87"),
+        choices=tuple(CONSENSUS_ALGORITHMS),
         default="mldsa44",
-        help="consensus suite for a separate fixture-check or pq-election chain",
+        help="consensus suite for the temporary PQ fixture or election chain",
     )
     parser.add_argument(
         "--output-root",
@@ -5116,6 +5136,13 @@ async def async_main() -> int:
     args = parse_args()
     if args.consensus_algorithm == "mldsa87" and args.mode not in ("fixture-check", "pq-election"):
         raise ValueError("ML-DSA-87 requires fixture-check or pq-election mode")
+    if args.consensus_algorithm == "mldsa65" and args.mode not in (
+        "fixture-check",
+        "pq-election",
+        "pq-launch-gate",
+        "launch-gate",
+    ):
+        raise ValueError("ML-DSA-65 requires a PQ fixture or launch-gate mode")
     if args.f01_extended_election_window and args.mode not in ("launch-gate", "pq-launch-gate"):
         raise ValueError("F01 extended election window requires launch-gate mode")
     profile = f01_profile(PROFILES[args.stage], args.f01_extended_election_window)
@@ -5167,7 +5194,7 @@ async def async_main() -> int:
         fixture_only=(args.mode == "fixture-check"),
         pq_election=(args.mode in ("launch-gate", "pq-election", "pq-launch-gate")),
         pq_full=(args.mode in ("launch-gate", "pq-launch-gate")),
-        consensus_algorithm=MLDSA87 if args.consensus_algorithm == "mldsa87" else MLDSA44,
+        consensus_algorithm=CONSENSUS_ALGORITHMS[args.consensus_algorithm],
     )
     try:
         await stage.execute()

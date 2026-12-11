@@ -42,6 +42,37 @@ def test_default_cli_selects_complete_pq_launch_gate_profile():
     assert stage_a.parse_args(["--mode", "pq-launch-gate"]).mode == "pq-launch-gate"
 
 
+def test_full_mldsa65_rehearsal_dispatches_with_pq_election(monkeypatch, tmp_path):
+    async def execute(rehearsal):
+        assert rehearsal.pq_full and rehearsal.pq_election
+        rehearsal.pools = [object()] * 4
+        config = stage_a.NetworkConfig()
+        rehearsal.configure_network_profile(config)
+        assert (config.global_version, config.pq_consensus_suites) == (17, 4)
+        assert config.global_id != stage_a.NetworkConfig().global_id
+        assert config.validator_election_experiment_faucet_balance_nanotos == (
+            stage_a.PQ_FULL_GENESIS_FAUCET_FUNDING
+        )
+        rehearsal.event("pq_full_launch_gate_passed")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT),
+            "--mode",
+            "pq-launch-gate",
+            "--consensus-algorithm",
+            "mldsa65",
+            "--output-root",
+            str(tmp_path),
+        ],
+    )
+    monkeypatch.setattr(stage_a.ValidatorElectionRehearsal, "execute", execute)
+
+    assert asyncio.run(stage_a.async_main()) == 0
+
+
 def test_pq_followup_requires_the_pq_election_fixture(tmp_path):
     with pytest.raises(ValueError, match="requires the PQ election fixture"):
         stage_a.ValidatorElectionRehearsal(

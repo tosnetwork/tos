@@ -763,6 +763,17 @@ def validate_retained_agent_wallet_routes(text: str) -> None:
             f"retained chain route missing or bypassed: {script}",
         )
 
+    stage_a = re.escape(
+        "uv run --frozen python -u scripts/validator-election-stage-a.py "
+        "--mode pq-launch-gate --stage a --consensus-algorithm mldsa65 "
+        "--build-dir build --output-root build/retained-stage-a "
+        "--pq-pool-stake-order-binary build/operator-rust-target/debug/examples/pq_pool_stake_order"
+    )
+    require(
+        re.search(rf"(?m)^\s+{stage_a}[ \t]*$", text) is not None,
+        "retained Stage A route must run the complete ML-DSA-65 rehearsal",
+    )
+
 
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
