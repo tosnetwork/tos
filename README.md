@@ -30,7 +30,7 @@ quantum resistant.
 | --- | --- | --- |
 | Validator consensus | ML-DSA-44 (ID 1) by default. ML-DSA-65 (ID 6) and ML-DSA-87 (ID 5) when admitted by chain governance | Authenticity of PQ validator consensus signatures |
 | Validator stake | Authorization with an admitted consensus suite, bound to the staking account, election and ADNL | A stake registers only for the account that sends it and the key that signed it |
-| Contract verification | Native `PQCHECKSIG_SUITE` for suites 1–4 from version 16 and suite 5 from version 17, plus dedicated `PQCHECKSIG_MLDSA44`, `PQCHECKSIG_FALCON512_PADDED` and `LMSCHECKFEEHASH` | Explicit PQ authorization in contracts that use it |
+| Contract verification | Native `PQCHECKSIG_SUITE` for suites 1–4 from version 16 and suites 5 and 6 from version 17, plus dedicated `PQCHECKSIG_MLDSA44`, `PQCHECKSIG_FALCON512_PADDED` and `LMSCHECKFEEHASH` | Explicit PQ authorization in contracts that use it |
 | Quantum wallet | ML-DSA-44 primary key, SLH-DSA-SHA2-128s protection and recovery key | Asset authority and recovery of a PQ-only wallet |
 | Wallet fees | LMS fee profile (hash-based, stateful) | Payment of the specified fee classes only; no asset authority |
 | Shielded note spending | One-time ML-DSA-44 key per note | Authorization bound to the private transaction intent |
@@ -46,7 +46,7 @@ remain visible within their respective interfaces.
 ## Post-quantum signature suites
 
 The canonical genesis starts at global version 16 with TVM suites 1–4.
-Global version 17 activates suite 5. The verifier enforces each suite's input bounds and gas schedule.
+Global version 17 activates suites 5 and 6. The verifier enforces each suite's input bounds and gas schedule.
 
 | Suite | Algorithm | Used by | Status |
 | --- | --- | --- | --- |
