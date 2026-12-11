@@ -9,7 +9,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test/tostester/src"))
-from tostester.n6_resource_windows import derive_resource_windows  # noqa: E402
+from tostester.n6_resource_windows import (  # noqa: E402
+    bind_workload_window,
+    derive_resource_windows,
+)
 from tostester.n6_resources import ResourceWindow, verify_frozen_resource_capture  # noqa: E402
 
 
@@ -26,6 +29,9 @@ def main() -> None:
     parser.add_argument("--before-probes", type=Path)
     parser.add_argument("--after-probes", type=Path)
     parser.add_argument("--controller-window", type=Path)
+    parser.add_argument("--workload-report", type=Path)
+    parser.add_argument("--expected-workload-report-sha256")
+    parser.add_argument("--workload-stage-index", type=int)
     args = parser.parse_args()
     calibration_paths = (args.before_probes, args.after_probes, args.controller_window)
     calibration_requested = any(path is not None for path in calibration_paths)
@@ -37,6 +43,17 @@ def main() -> None:
         args.expected_run_id is None or args.expected_validator_engine_sha256 is None
     ):
         parser.error("window verification requires an expected run ID and validator engine digest")
+    workload = (
+        args.workload_report,
+        args.expected_workload_report_sha256,
+        args.workload_stage_index,
+    )
+    if any(param is not None for param in workload) and (
+        not calibration_requested or any(param is None for param in workload)
+    ):
+        parser.error(
+            "workload binding requires the report, expected digest, stage index and probe inputs"
+        )
     root = args.artifact_dir.resolve()
     manifest = json.loads((root / "manifest.json").read_text())
     result = json.loads((root / "result.json").read_text())
@@ -52,14 +69,22 @@ def main() -> None:
         raise ValueError("manifest, result and expected run identities differ")
     validators = manifest.get("validators")
     nodes = result.get("nodes")
+    workload_digest = manifest.get("workload_report_sha256")
+    if "workload_report_sha256" in manifest and (
+        not isinstance(workload_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", workload_digest) is None
+        or workload_digest != args.expected_workload_report_sha256
+    ):
+        raise ValueError("resource archive requires its original workload report digest")
+    observer_count = 0 if workload_digest is not None else 1
     if (
         type(validators) is not int
         or validators < 4
         or not isinstance(nodes, list)
-        or len(nodes) != validators + 1
+        or len(nodes) != validators + observer_count
         or any(not isinstance(node, dict) for node in nodes)
         or sum(node.get("role") == "validator" for node in nodes) != validators
-        or sum(node.get("role") == "non-validator-verifier" for node in nodes) != 1
+        or sum(node.get("role") == "non-validator-verifier" for node in nodes) != observer_count
     ):
         raise ValueError("resource capture roster differs from the cluster manifest")
     windows = {}
@@ -92,11 +117,17 @@ def main() -> None:
             "after": args.after_probes.read_bytes(),
             "window": args.controller_window.read_bytes(),
         }
+        window_config = json.loads(inputs["window"])
+        if args.workload_report is not None:
+            inputs["workload"] = args.workload_report.read_bytes()
+            digest = hashlib.sha256(inputs["workload"]).hexdigest()
+            if digest != args.expected_workload_report_sha256:
+                raise ValueError("workload report digest differs from the expected archive")
+            window_config = bind_workload_window(
+                json.loads(inputs["workload"]), window_config, run_id, args.workload_stage_index
+            )
         windows, bounds = derive_resource_windows(
-            json.loads(inputs["before"]),
-            json.loads(inputs["after"]),
-            json.loads(inputs["window"]),
-            run_id,
+            json.loads(inputs["before"]), json.loads(inputs["after"]), window_config, run_id
         )
         clock_calibration = {
             "input_sha256": {
@@ -104,6 +135,8 @@ def main() -> None:
             },
             "host_window_bounds_ns": bounds,
         }
+        if args.workload_report is not None:
+            clock_calibration["workload_stage_index"] = args.workload_stage_index
     verified = {}
     for node in nodes:
         name = node.get("name")

@@ -29,6 +29,48 @@ def _clock_id(clock: Any) -> str:
     return json.dumps(clock, sort_keys=True)
 
 
+def bind_workload_window(report: Any, limits: Any, run_id: str, stage_index: int) -> dict[str, Any]:
+    """Select the measured steady window from the exact archived workload report."""
+    if (
+        not isinstance(report, dict)
+        or report.get("run_id") != run_id
+        or report.get("global_version") != 17
+        or not isinstance(limits, dict)
+        or limits.get("run_id") != run_id
+    ):
+        raise ValueError("workload report and clock limits do not identify the same v17 run")
+    backend = report.get("backend")
+    if (
+        not isinstance(backend, dict)
+        or backend.get("kind") != "remote-command"
+        or backend.get("inventory_sha256") != limits.get("inventory_sha256")
+    ):
+        raise ValueError("workload report uses a different remote-command inventory")
+    stages = report.get("stages")
+    if not isinstance(stages, list) or not 0 <= stage_index < len(stages):
+        raise ValueError("workload stage index is outside the archived report")
+    stage = stages[stage_index]
+    if not isinstance(stage, dict) or stage.get("valid") is False:
+        raise ValueError("the archived workload stage is invalid")
+    evidence = stage.get("workload_head_evidence")
+    if not isinstance(evidence, dict):
+        raise ValueError("workload stage has no steady send window")
+    controller = report.get("controller_clock")
+    _clock_id(controller)
+    measured = {
+        "controller_clock": controller,
+        "start_monotonic_ns": _nonnegative_int(
+            evidence.get("steady_start_monotonic_ns"), "steady_start_monotonic_ns"
+        ),
+        "end_monotonic_ns": _nonnegative_int(
+            evidence.get("send_end_monotonic_ns"), "send_end_monotonic_ns"
+        ),
+    }
+    if any(key in limits and limits[key] != value for key, value in measured.items()):
+        raise ValueError("supplied clock window differs from the archived workload stage")
+    return {**limits, **measured}
+
+
 def derive_resource_windows(
     before: Any, after: Any, config: Any, run_id: str
 ) -> tuple[dict[str, ResourceWindow], dict[str, dict[str, tuple[int, int]]]]:

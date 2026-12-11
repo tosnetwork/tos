@@ -3,7 +3,6 @@
 
 import argparse
 import asyncio
-import hashlib
 import json
 from pathlib import Path
 
@@ -19,11 +18,7 @@ async def main() -> None:
     args = parser.parse_args()
     if len(set(args.node)) != len(args.node):
         parser.error("probe nodes must be distinct")
-    inventory_bytes = args.remote_command_inventory.read_bytes()
-    inventory = json.loads(inventory_bytes)
-    if not isinstance(inventory, dict):
-        raise ValueError("remote-command inventory must be an object")
-    backend = RemoteCommandBackend.from_inventory(inventory)
+    backend = RemoteCommandBackend.from_inventory_bytes(args.remote_command_inventory.read_bytes())
     async with asyncio.TaskGroup() as tasks:
         probes = {
             node: tasks.create_task(backend.probe_clock(node, args.run_id, phase=args.phase))
@@ -34,7 +29,7 @@ async def main() -> None:
             {
                 "run_id": args.run_id,
                 "phase": args.phase,
-                "inventory_sha256": hashlib.sha256(inventory_bytes).hexdigest(),
+                "inventory_sha256": backend.inventory_sha256,
                 "probes": {node: probe.result() for node, probe in probes.items()},
             },
             indent=2,

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import secrets
@@ -95,6 +96,7 @@ class RemoteCommandBackend(ProcessBackend):
     ):
         self._commands = {name: tuple(command) for name, command in commands.items()}
         self._network_profile = network_profile
+        self.inventory_sha256: str | None = None
         if not self._commands or any(not command for command in self._commands.values()):
             raise ValueError("remote-command inventory must contain non-empty commands")
         self._node_ipv4: dict[str, IPv4Address] | None = None
@@ -118,6 +120,15 @@ class RemoteCommandBackend(ProcessBackend):
                 ):
                     raise ValueError(f"node {node_name} requires a routable unicast IPv4 address")
                 self._node_ipv4[node_name] = address
+
+    @classmethod
+    def from_inventory_bytes(cls, raw_inventory: bytes) -> RemoteCommandBackend:
+        inventory = json.loads(raw_inventory)
+        if not isinstance(inventory, dict):
+            raise ValueError("remote-command inventory must be a JSON object")
+        backend = cls.from_inventory(inventory)
+        backend.inventory_sha256 = hashlib.sha256(raw_inventory).hexdigest()
+        return backend
 
     @classmethod
     def from_inventory(cls, inventory: Mapping[str, object]) -> RemoteCommandBackend:
@@ -266,4 +277,6 @@ class RemoteCommandBackend(ProcessBackend):
             result["node_ipv4"] = {name: str(address) for name, address in self._node_ipv4.items()}
         if self._network_profile is not None:
             result["network_profile"] = self._network_profile
+        if self.inventory_sha256 is not None:
+            result["inventory_sha256"] = self.inventory_sha256
         return result

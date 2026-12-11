@@ -1832,7 +1832,7 @@ def check_clock_calibration() -> None:
 
 
 def check_calibrated_resource_window() -> None:
-    from tostester.n6_resource_windows import derive_resource_windows
+    from tostester.n6_resource_windows import bind_workload_window, derive_resource_windows
 
     controller = {"boot_id": "controller", "time_namespace_device": 1, "time_namespace_inode": 2}
     host = {**controller, "boot_id": "validator"}
@@ -1872,7 +1872,46 @@ def check_calibrated_resource_window() -> None:
 
     before = batch("before", "0" * 32, 100, 113, 206, 208)
     after = batch("after", "1" * 32, 250, 261, 351, 355)
-    windows, bounds = derive_resource_windows(before, after, window, run_id)
+    report = {
+        "run_id": run_id,
+        "global_version": 17,
+        "backend": {"kind": "remote-command", "inventory_sha256": inventory},
+        "controller_clock": controller,
+        "stages": [
+            {
+                "workload_head_evidence": {
+                    "steady_start_monotonic_ns": 180,
+                    "send_end_monotonic_ns": 200,
+                }
+            }
+        ],
+    }
+    limits = {
+        key: value
+        for key, value in window.items()
+        if key not in {"controller_clock", "start_monotonic_ns", "end_monotonic_ns"}
+    }
+    bound_window = bind_workload_window(report, limits, run_id, 0)
+    require(bound_window == window, "calibration did not use the exact workload boundaries")
+    for workload, configuration, stage, expected in (
+        (report, {**limits, "start_monotonic_ns": 181}, 0, "differs from the archived workload"),
+        (report, {**limits, "inventory_sha256": "f" * 64}, 0, "different remote-command inventory"),
+        (report, limits, 1, "outside the archived report"),
+        ({**report, "run_id": "other-run"}, limits, 0, "same v17 run"),
+        (
+            {**report, "stages": [{**report["stages"][0], "valid": False}]},
+            limits,
+            0,
+            "stage is invalid",
+        ),
+    ):
+        try:
+            bind_workload_window(workload, configuration, run_id, stage)
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"workload window accepted mismatched {expected} evidence")
+    windows, bounds = derive_resource_windows(before, after, bound_window, run_id)
     require(
         bounds[node] == {"start": (275, 281), "end": (295, 301)}
         and (windows[node].start_monotonic_ns, windows[node].end_monotonic_ns) == (275, 301),

@@ -6,6 +6,7 @@ Run: uv run python bench/tests/test_summarize.py
 import argparse
 import asyncio
 import csv
+import hashlib
 import json
 import socket
 import sys
@@ -527,6 +528,10 @@ class NodeArgTests(unittest.TestCase):
             args.metrics_base_port = 40000
             backend = bench.bench_process_backend(args)
             self.assertEqual(backend.manifest()["node_ipv4"], addresses)
+            self.assertEqual(
+                backend.manifest()["inventory_sha256"],
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
 
     def test_remote_cli_cannot_bypass_the_metrics_endpoint_policy(self):
         roles = ("dht-0", "node-1", "node-2", "node-3", "node-4")

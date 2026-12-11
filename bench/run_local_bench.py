@@ -52,11 +52,13 @@ from pqbench.workload import (  # noqa: E402
 )
 from pytosiq_core import Address  # noqa: E402
 from tostester.install import Install  # noqa: E402
+from tostester.n6_clock import linux_monotonic_identity  # noqa: E402
 from tostester.n6_cluster import (  # noqa: E402
     SUSTAINED_SESSION_LOG_FLUSH_SECONDS,
     local_monotonic_clock_shared,
     workload_persisted_finality,
 )
+from tostester.n6_resources import freeze_resource_capture  # noqa: E402
 from tostester.network import FullNode, Network, StartOptions  # noqa: E402
 from tostester.pq_initial_validator import (  # noqa: E402
     CONSENSUS_SUITE_BITS,
@@ -98,6 +100,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--signer", type=Path, default=ROOT / "build/bench-pq-signer/bench-pq-signer")
     p.add_argument("--out", type=Path, required=True, help="new directory for all outputs")
     p.add_argument("--validators", type=int, default=4)
+    p.add_argument(
+        "--measurement-run-id",
+        help="bind a routed v17 workload report to a preregistered measurement run",
+    )
     p.add_argument(
         "--consensus-algorithm",
         choices=tuple(CONSENSUS_PROFILES),
@@ -269,10 +275,7 @@ def bench_process_backend(args: argparse.Namespace) -> ProcessBackend:
         return LocalProcessBackend()
     if any(arg.split("=", 1)[0] == "--exporter-address" for arg in args.node_arg):
         raise ValueError("remote bench cannot set --node-arg=--exporter-address")
-    inventory = json.loads(args.remote_command_inventory.read_text(encoding="utf-8"))
-    if not isinstance(inventory, dict):
-        raise ValueError("remote bench inventory must be a JSON object")
-    backend = RemoteCommandBackend.from_inventory(inventory)
+    backend = RemoteCommandBackend.from_inventory_bytes(args.remote_command_inventory.read_bytes())
     node_names = [
         "dht-0",
         *(f"node-{seat}" for seat in range(1, args.validators + args.ingress_nodes + 1)),
@@ -1151,6 +1154,39 @@ def benchmark_provenance(
     }
 
 
+def archive_workload_resources(
+    output: Path, nodes: list[FullNode], run_id: str, workload_report: bytes
+) -> None:
+    root = output / "measurement-resources"
+    captures = root / "resource-captures"
+    captures.mkdir(parents=True)
+    receipts = []
+    for node in nodes:
+        path = captures / f"{node.name}.jsonl"
+        receipt = freeze_resource_capture(
+            node.directory / "n6-resource.jsonl", path, node.name, run_id
+        )
+        receipts.append(
+            {
+                "name": node.name,
+                "role": "validator",
+                "resource_capture": receipt,
+                "resource_capture_path": path.relative_to(root).as_posix(),
+            }
+        )
+    (root / "result.json").write_text(json.dumps({"run_id": run_id, "nodes": receipts}) + "\n")
+    (root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "validators": len(nodes),
+                "workload_report_sha256": hashlib.sha256(workload_report).hexdigest(),
+            }
+        )
+        + "\n"
+    )
+
+
 async def main(a: argparse.Namespace) -> int:
     # Refuse before anything is created: an ingress-only run without ingress nodes would
     # otherwise measure something else than it claims.
@@ -1170,6 +1206,15 @@ async def main(a: argparse.Namespace) -> int:
         backend = bench_process_backend(a)
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error
+    if a.measurement_run_id is not None and (
+        not a.measurement_run_id.strip()
+        or a.consensus_algorithm is None
+        or not isinstance(backend, RemoteCommandBackend)
+    ):
+        raise SystemExit(
+            "--measurement-run-id requires a nonempty run ID and a routed v17 benchmark"
+        )
+    controller_clock = linux_monotonic_identity() if a.measurement_run_id is not None else None
     a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=False)
     commit = source_commit()
@@ -1254,6 +1299,12 @@ async def main(a: argparse.Namespace) -> int:
             group.create_task(dht.run())
             for node in nodes:
                 extra = node_args(a, node.name)
+                env = {}
+                if a.measurement_run_id is not None:
+                    env = {
+                        "TOS_N6_RESOURCE_JSONL": str(node.directory / "n6-resource.jsonl"),
+                        "TOS_N6_RESOURCE_RUN_ID": a.measurement_run_id,
+                    }
                 if node.name in trace_paths:
                     extra.extend(
                         [
@@ -1263,7 +1314,9 @@ async def main(a: argparse.Namespace) -> int:
                             node.name,
                         ]
                     )
-                group.create_task(node.run(StartOptions(verbosity=a.node_verbosity, args=extra)))
+                group.create_task(
+                    node.run(StartOptions(verbosity=a.node_verbosity, args=extra, env=env))
+                )
         await network.wait_mc_block(seqno=1)
         await network.wait_block(workchain=0, shard=chain.BASECHAIN_SHARD, seqno=1)
         if ingress:
@@ -1404,7 +1457,16 @@ async def main(a: argparse.Namespace) -> int:
                 "read_retries": sum(c.retries for c in opened),
                 "stages": results,
             }
-            (a.out / "results.json").write_text(json.dumps(report, indent=2) + "\n")
+            if controller_clock is not None:
+                if linux_monotonic_identity() != controller_clock:
+                    raise RuntimeError("benchmark controller clock changed during the measurement")
+                report.update(run_id=a.measurement_run_id, controller_clock=controller_clock)
+            report_bytes = (json.dumps(report, indent=2) + "\n").encode()
+            (a.out / "results.json").write_bytes(report_bytes)
+            if a.measurement_run_id is not None:
+                await asyncio.to_thread(
+                    archive_workload_resources, a.out, nodes, a.measurement_run_id, report_bytes
+                )
             print(
                 json.dumps(
                     {
