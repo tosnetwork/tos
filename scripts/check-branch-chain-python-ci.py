@@ -741,6 +741,26 @@ def validate_node_data_sync_modes(root: Path) -> None:
     require("self.describe(expected)?;" in service, "service start bypasses checked description")
 
 
+RETAINED_AGENT_WALLET_SCRIPTS = (
+    "agent-query-api-e2e.py",
+    "agent-chain-index-e2e.py",
+    "proof-attestation-e2e.py",
+    "capability-registry-e2e.py",
+    "dispute-e2e.py",
+    "service-actor-e2e.py",
+    "wc0-token-index-e2e.py",
+)
+
+
+def validate_retained_agent_wallet_routes(text: str) -> None:
+    for script in RETAINED_AGENT_WALLET_SCRIPTS:
+        command = re.escape(f"uv run --frozen python -u scripts/{script}")
+        require(
+            re.search(rf"(?m)^\s+(?:run: )?{command}[ \t]*$", text) is not None,
+            f"retained chain route missing or bypassed: {script}",
+        )
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     workflow = root / ".github/workflows/branch-chain-python.yml"
@@ -758,6 +778,7 @@ def main() -> int:
     # Refuse runtime conditions: a job- or step-level `if:` is
     # how the existing real-chain job became a green-looking skipped check.
     validate_unconditional_steps(text)
+    validate_retained_agent_wallet_routes(text)
     require("uv sync --no-dev" in text, "workflow does not install repository Python dependencies")
     require(
         "test/tostester/generate_tl.py" in text,

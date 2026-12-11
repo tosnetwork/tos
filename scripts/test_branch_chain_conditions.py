@@ -23,6 +23,18 @@ class BranchConditionTests(unittest.TestCase):
     def test_always_archive_is_accepted(self):
         self.guard.validate_unconditional_steps(self.workflow)
 
+    def test_retained_agent_wallet_routes_are_required(self):
+        self.guard.validate_retained_agent_wallet_routes(self.workflow)
+        for script in self.guard.RETAINED_AGENT_WALLET_SCRIPTS:
+            command = f"uv run --frozen python -u scripts/{script}"
+            with (
+                self.subTest(command=command),
+                self.assertRaisesRegex(RuntimeError, "retained chain route missing or bypassed"),
+            ):
+                self.guard.validate_retained_agent_wallet_routes(
+                    self.workflow.replace(command, command + " || true", 1)
+                )
+
     def test_checkout_trust_is_immediate_scoped_and_fail_closed(self):
         self.guard.validate_checkout_trust(self.workflow)
         step = re.search(
