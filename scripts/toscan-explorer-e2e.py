@@ -42,10 +42,8 @@ from e03_http_trace import record as record_e03_http
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_WORKDIR = REPO / "test/integration/.toscan-explorer-e2e"
-DEFAULT_PROOF_VERIFIER = (
-    Path(os.environ.get("TOS_BUILD_DIR", REPO / "build")).resolve()
-    / "lite-client/proof-verify/tos-proof-verify"
-)
+BUILD_DIR = Path(os.environ.get("TOS_BUILD_DIR", REPO / "build")).resolve()
+DEFAULT_PROOF_VERIFIER = BUILD_DIR / "lite-client/proof-verify/tos-proof-verify"
 CONTRACT_KINDS = {
     "agent_account",
     "capability_registry",
@@ -466,7 +464,7 @@ def main():
         witness = verify_e03_genesis_member(
             decoded_config34,
             workdir / "localnet" / "node1",
-            REPO / "build/crypto/pq/tos-pq-consensus-key",
+            BUILD_DIR / "crypto/pq/tos-pq-consensus-key",
         )
         (workdir / "config34-identity-from-boc.json").write_text(
             json.dumps({**decoded_config34, "genesis_member_verified": True}, indent=2) + "\n"
