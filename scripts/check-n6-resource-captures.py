@@ -10,10 +10,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test/tostester/src"))
 from tostester.n6_finality_capture import (  # noqa: E402
+    bound_candidate_carriers,
     bound_workload_finality,
     evaluate_finalized_height_stall,
     evaluate_workload_finality,
     replay_workload_finality,
+    verify_candidate_carriers,
     verify_workload_block_proofs,
 )
 from tostester.n6_host_cpu import verify_cpu_evidence  # noqa: E402
@@ -75,6 +77,7 @@ def main() -> None:
     parser.add_argument("--expected-native-proof-verifier-sha256")
     parser.add_argument("--trusted-anchor", type=Path)
     parser.add_argument("--expected-trusted-anchor-sha256")
+    parser.add_argument("--candidate-carriers", action="store_true")
     args = parser.parse_args()
     calibration_paths = (args.before_probes, args.after_probes, args.controller_window)
     calibration_requested = any(path is not None for path in calibration_paths)
@@ -123,6 +126,8 @@ def main() -> None:
         parser.error(
             "calibrated block proof replay requires finality, material, verifier, anchor and both digests"
         )
+    if args.candidate_carriers and not all(proof_args):
+        parser.error("calibrated candidate carriers require raw block proof verification")
     root = args.artifact_dir.resolve()
     manifest = json.loads((root / "manifest.json").read_text())
     result = json.loads((root / "result.json").read_text())
@@ -394,16 +399,33 @@ def main() -> None:
         )
         finality = replay_workload_finality(args.finality_artifact_dir, workload_report, run_id)
         stage = finality["stages"][args.workload_stage_index]
+        clock_limits = {
+            "max_rate_error_ppm": window_config["max_rate_error_ppm"],
+            "max_clock_uncertainty_ns": window_config["max_clock_uncertainty_ns"],
+        }
         if all(proof_args):
             report["verified_finality_block_proofs"] = verify_workload_block_proofs(
                 {"stages": [stage]}, *proof_args
             )
+        if args.candidate_carriers:
+            carriers = verify_candidate_carriers(
+                args.finality_artifact_dir, workload_report, {"stages": [stage]}
+            )
+            transport = bound_candidate_carriers(
+                carriers,
+                pairs,
+                process_clocks,
+                steady_start_ns=window_config["start_monotonic_ns"],
+                steady_end_ns=window_config["end_monotonic_ns"],
+                **clock_limits,
+            )
+            report["calibrated_candidate_carriers"] = transport
+            thresholds_passed = thresholds_passed and transport["all_deliveries_bounded"]
         bounded = bound_workload_finality(
             stage,
             pairs,
             process_clocks,
-            max_rate_error_ppm=window_config["max_rate_error_ppm"],
-            max_clock_uncertainty_ns=window_config["max_clock_uncertainty_ns"],
+            **clock_limits,
         )
         report["calibrated_finality"] = {
             **bounded,

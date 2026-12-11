@@ -5,7 +5,7 @@ import json
 import re
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -145,17 +145,15 @@ def replay_workload_finality(root: Path, report: dict[str, Any], run_id: str) ->
     return {"run_id": run_id, "stages": results, "release_evidence_eligible": False}
 
 
-def bound_workload_finality(
-    sample: dict[str, Any],
+def _calibrated_event_bounds(
+    seats: Iterable[str],
     probes: dict[str, tuple[ClockProbe, ClockProbe]],
     process_clocks: dict[str, str],
     *,
     max_rate_error_ppm: int,
     max_clock_uncertainty_ns: int,
-) -> dict[str, Any]:
-    """Bound proposal-to-marker time using the frozen trace and verified process clocks."""
-    seats = sample["validator_marker_coverage"]["nodes"]
-    if probes.keys() != seats.keys() or process_clocks.keys() != seats.keys():
+) -> Callable[[str, int], ClockInterval]:
+    if probes.keys() != set(seats) or process_clocks.keys() != probes.keys():
         raise ValueError("finality probes and process clocks must cover the replayed committee")
     for node, (first, last) in probes.items():
         if (
@@ -174,6 +172,26 @@ def bound_workload_finality(
             raise ValueError("finality event clock uncertainty exceeds the approved limit")
         return interval
 
+    return bound
+
+
+def bound_workload_finality(
+    sample: dict[str, Any],
+    probes: dict[str, tuple[ClockProbe, ClockProbe]],
+    process_clocks: dict[str, str],
+    *,
+    max_rate_error_ppm: int,
+    max_clock_uncertainty_ns: int,
+) -> dict[str, Any]:
+    """Bound proposal-to-marker time using the frozen trace and verified process clocks."""
+    seats = sample["validator_marker_coverage"]["nodes"]
+    bound = _calibrated_event_bounds(
+        seats,
+        probes,
+        process_clocks,
+        max_rate_error_ppm=max_rate_error_ppm,
+        max_clock_uncertainty_ns=max_clock_uncertainty_ns,
+    )
     observations = []
     upper_times: dict[str, list[float]] = {node: [] for node in seats}
     for row in sample["observations"]:
@@ -220,6 +238,91 @@ def bound_workload_finality(
         and all(len(times) == len(observations) for times in upper_times.values()),
         "upper_ms_by_validator": {
             node: _persisted_percentiles_ms(times) for node, times in upper_times.items()
+        },
+        "observations": observations,
+    }
+
+
+def bound_candidate_carriers(
+    carriers: list[dict[str, Any]],
+    probes: dict[str, tuple[ClockProbe, ClockProbe]],
+    process_clocks: dict[str, str],
+    *,
+    steady_start_ns: int,
+    steady_end_ns: int,
+    max_rate_error_ppm: int,
+    max_clock_uncertainty_ns: int,
+) -> dict[str, Any]:
+    """Bound overlay submission-to-authenticated-receive time for each expected peer."""
+    if (
+        type(steady_start_ns) is not int
+        or type(steady_end_ns) is not int
+        or not 0 <= steady_start_ns < steady_end_ns
+    ):
+        raise ValueError("invalid candidate carrier measurement window")
+    bound = _calibrated_event_bounds(
+        process_clocks,
+        probes,
+        process_clocks,
+        max_rate_error_ppm=max_rate_error_ppm,
+        max_clock_uncertainty_ns=max_clock_uncertainty_ns,
+    )
+    observations = []
+    expected = dict.fromkeys(process_clocks, 0)
+    upper_times: dict[str, list[float]] = {node: [] for node in process_clocks}
+    uncertain_sends = 0
+    in_window = 0
+    for carrier in carriers:
+        proposer = carrier["proposer_node"]
+        times = carrier["received_monotonic_ns_by_node"]
+        if (
+            proposer not in process_clocks
+            or proposer in times
+            or not times.keys() <= process_clocks.keys()
+        ):
+            raise ValueError("candidate carrier receipt has a node outside its expected route")
+        peers = {}
+        row = {**carrier, "deliveries": peers}
+        observations.append(row)
+        try:
+            sent = bound(proposer, carrier["sent_monotonic_ns"])
+        except ValueError as error:
+            row["reason"] = str(error)
+            uncertain_sends += 1
+            continue
+        if sent.latest_ns < steady_start_ns or sent.earliest_ns > steady_end_ns:
+            row["reason"] = "candidate send outside the steady window"
+            continue
+        if not steady_start_ns <= sent.earliest_ns <= sent.latest_ns <= steady_end_ns:
+            row["reason"] = "candidate send uncertainty crosses the steady window edge"
+            uncertain_sends += 1
+            continue
+        in_window += 1
+        for node in sorted(process_clocks.keys() - {proposer}):
+            expected[node] += 1
+            if node not in times:
+                peers[node] = {"reason": "missing authenticated candidate receive"}
+                continue
+            try:
+                earliest, latest = bound_elapsed(sent, bound(node, times[node]))
+            except ValueError as error:
+                peers[node] = {"reason": str(error)}
+            else:
+                peers[node] = {"lower_ns": earliest, "upper_ns": latest}
+                upper_times[node].append(latest / 1_000_000)
+    return {
+        "in_window_candidates": in_window,
+        "unclassified_sends": uncertain_sends,
+        "all_deliveries_bounded": bool(in_window)
+        and not uncertain_sends
+        and all(len(upper_times[node]) == count for node, count in expected.items()),
+        "nodes": {
+            node: {
+                "expected_deliveries": count,
+                "bounded_deliveries": len(upper_times[node]),
+                "upper_distribution_ms": _persisted_percentiles_ms(upper_times[node]),
+            }
+            for node, count in sorted(expected.items())
         },
         "observations": observations,
     }

@@ -58,6 +58,7 @@ from tostester.n6_cluster import (  # noqa: E402
     workload_steady_masterchain_blocks,
 )
 from tostester.n6_finality_capture import (  # noqa: E402
+    bound_candidate_carriers,
     bound_workload_finality,
     collect_workload_block_proofs,
     evaluate_finalized_height_stall,
@@ -2269,6 +2270,49 @@ def check_calibrated_workload_finality() -> None:
         and calibrated["observations"][0]["markers"]["node-2"]["upper_ns"] == 160
         and calibrated["upper_ms_by_validator"]["node-2"]["p99"] == 160 / 1_000_000,
         "cross-host persistence lost the worst-case clock envelope",
+    )
+    candidate = {
+        "block_id": "test-block",
+        "proposer_node": "node-1",
+        "sent_monotonic_ns": 300,
+        "received_monotonic_ns_by_node": {"node-2": 820},
+    }
+    transport = bound_candidate_carriers(
+        [candidate], probes, clocks, steady_start_ns=1100, steady_end_ns=1600, **limits
+    )
+    require(
+        transport["all_deliveries_bounded"]
+        and transport["nodes"]["node-1"]["expected_deliveries"] == 0
+        and transport["nodes"]["node-2"]["expected_deliveries"] == 1
+        and transport["nodes"]["node-2"]["upper_distribution_ms"]["p99"] == 160 / 1_000_000
+        and transport["observations"][0]["deliveries"]["node-2"]
+        == {"lower_ns": 70, "upper_ns": 160},
+        "candidate carrier lost the peer coverage or conservative clock envelope",
+    )
+    for receives, reason in (
+        ({}, "missing authenticated candidate receive"),
+        ({"node-2": 920}, "calibration probes do not bracket the event"),
+    ):
+        incomplete_transport = bound_candidate_carriers(
+            [{**candidate, "received_monotonic_ns_by_node": receives}],
+            probes,
+            clocks,
+            steady_start_ns=1100,
+            steady_end_ns=1600,
+            **limits,
+        )
+        require(
+            not incomplete_transport["all_deliveries_bounded"]
+            and incomplete_transport["nodes"]["node-2"]["expected_deliveries"] == 1
+            and incomplete_transport["observations"][0]["deliveries"]["node-2"]["reason"] == reason,
+            "a missing or unbounded peer delivery dropped out of the expected coverage",
+        )
+    boundary = bound_candidate_carriers(
+        [candidate], probes, clocks, steady_start_ns=1350, steady_end_ns=1600, **limits
+    )
+    require(
+        boundary["unclassified_sends"] == 1 and not boundary["all_deliveries_bounded"],
+        "candidate send uncertainty was silently excluded at the steady-window edge",
     )
     at_limit = evaluate_workload_finality(calibrated, Decimal("0.000160"))
     above_limit = evaluate_workload_finality(calibrated, Decimal("0.000159"))
