@@ -105,10 +105,10 @@ def test_product_first_stake_reads_the_complete_elector_order(
         received(wallet, recover),
     ]
     monkeypatch.setattr(module.lifecycle_module, "_decoded_transaction", lambda raw: raw)
-    (order,) = module.wallet_elector_stakes(transactions, wallet)
+    ((order, _),) = module.elector_stakes(transactions, wallet)
     assert (order.query_id, order.adnl_addr, order.algorithm_id) == (17, adnl, suite)
     assert (order.public_key, order.signature) == (public_key, signature)
-    assert module.wallet_elector_stakes(transactions, stranger)[0].query_id == 18
+    assert module.elector_stakes(transactions, stranger)[0][0].query_id == 18
     held = SimpleNamespace(algorithm_id=suite, public_key=public_key)
     module.require_node_stake_order(order, held, 123)
     with pytest.raises(RuntimeError, match="does not match the node"):
@@ -118,7 +118,7 @@ def test_product_first_stake_reads_the_complete_elector_order(
     with pytest.raises(RuntimeError, match="does not match the node"):
         module.require_node_stake_order(order, held, 124)
     with pytest.raises(ValueError, match="trailing data"):
-        module.wallet_elector_stakes(
+        module.elector_stakes(
             [received(wallet, Builder().store_cell(stake(19)).store_uint(1, 1).end_cell())], wallet
         )
     printed = (
@@ -127,6 +127,45 @@ def test_product_first_stake_reads_the_complete_elector_order(
     assert module.created_wallet_address(printed) == wallet
     with pytest.raises(RuntimeError, match="printed 0 addresses"):
         module.created_wallet_address("OK")
+
+
+def test_product_pool_stake_binds_the_exact_forwarded_message(monkeypatch):
+    module = _first_stake_module()
+    wallet = Address((-1, bytes([0x31]) * 32))
+    pool = Address((-1, bytes([0x32]) * 32))
+    body = (
+        Builder()
+        .store_uint(0x4E73744B, 32)
+        .store_uint(17, 64)
+        .store_coins(11000_000_000_000)
+        .store_uint(6, 16)
+        .store_ref(_pq_bytes(bytes([0x11]) * 1952))
+        .store_uint(123, 32)
+        .store_uint(0x10000, 32)
+        .store_bytes(bytes([0xA5]) * 32)
+        .store_ref(_pq_bytes(bytes([0x22]) * 3309))
+        .end_cell()
+    )
+
+    def recorded(source, destination, payload):
+        return MessageAny.deserialize(
+            _internal_message(source, destination, payload, bounced=False).serialize().begin_parse()
+        )
+
+    forwarded = recorded(pool, lifecycle.ELECTOR, module.elector_body_from_pool_order(body))
+    incoming = recorded(wallet, pool, body)
+    assert incoming.cell is not None and forwarded.cell is not None
+    pool_tx = SimpleNamespace(in_msg=incoming, out_msgs=[forwarded])
+    monkeypatch.setattr(module.lifecycle_module, "_decoded_transaction", lambda raw: raw)
+    assert module.require_pool_stake_forwarding([pool_tx], wallet, pool, forwarded, 17) == {
+        "wallet_to_pool_message_hash": incoming.cell.hash.hex(),
+        "pool_to_elector_message_hash": forwarded.cell.hash.hex(),
+    }
+    with pytest.raises(RuntimeError, match="does not match the Elector"):
+        module.require_pool_stake_forwarding([pool_tx], wallet, pool, forwarded, 18)
+    pool_tx.out_msgs = []
+    with pytest.raises(RuntimeError, match="did not emit the exact Elector message"):
+        module.require_pool_stake_forwarding([pool_tx], wallet, pool, forwarded, 17)
 
 
 @pytest.mark.asyncio

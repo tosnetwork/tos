@@ -25,13 +25,20 @@ on:
         description: Exercise both production first-stake callers on an isolated v17 ML-DSA-65 chain
         type: boolean
         default: false
+      stake_route:
+        description: Product first-stake route for both callers
+        type: choice
+        options:
+          - direct
+          - pool
+        default: direct
 
 permissions:
   contents: read
   packages: read
 
 concurrency:
-  group: pq-mixed-election-${{ github.event.pull_request.number || github.ref }}${{ inputs.exact_ancestor && '-exact-ancestor' || inputs.product_stake && '-product-stake' || '' }}
+  group: pq-mixed-election-${{ github.event.pull_request.number || github.ref }}${{ inputs.exact_ancestor && '-exact-ancestor' || inputs.product_stake && format('-product-stake-{0}', inputs.stake_route) || '' }}
   # Preserve a running election so a later commit cannot interrupt its evidence.
   cancel-in-progress: false
 
@@ -304,6 +311,8 @@ jobs:
 
   product-first-stake:
     if: ${{ inputs.product_stake && !inputs.exact_ancestor }}
+    env:
+      STAKE_ROUTE: ${{ inputs.stake_route }}
     runs-on: ubuntu-24.04
     timeout-minutes: 165
     container:
@@ -340,14 +349,14 @@ jobs:
         timeout-minutes: 45
         run: |
           uv run python scripts/pq-config-wallet-first-stake-e2e.py \
-            --caller config-wallet --consensus-algorithm mldsa65 \
+            --caller config-wallet --consensus-algorithm mldsa65 --stake-route "$STAKE_ROUTE" \
             --run-root product-stake-evidence/config-wallet
       - name: Stake through the election daemon
         if: ${{ !cancelled() && steps.stake-build.outcome == 'success' }}
         timeout-minutes: 45
         run: |
           uv run python scripts/pq-config-wallet-first-stake-e2e.py \
-            --caller daemon --consensus-algorithm mldsa65 \
+            --caller daemon --consensus-algorithm mldsa65 --stake-route "$STAKE_ROUTE" \
             --run-root product-stake-evidence/daemon --base-port 25200 --rpc-port 25220 --service-port 25230
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
