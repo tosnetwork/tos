@@ -580,9 +580,8 @@ quarantine attribute and Gatekeeper refuses to start it; after checking it
 against `SHA256SUMS`, remove the attribute with
 `xattr -d com.apple.quarantine <file>`.
 
-Each artifact joins the `full` set, under names of the form
-`<binary>-macos-arm64` and `<binary>-macos-x86-64`, once its workflow has
-succeeded on a tag, as
+The artifact joins the `full` set, under names of the form
+`<binary>-macos-arm64`, once its workflow has succeeded on a tag, as
 [Cutting a release](#cutting-a-release) requires of every new build input.
 
 ### Windows client tools
