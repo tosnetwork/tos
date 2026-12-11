@@ -23,7 +23,12 @@ from pytosiq_core.tlb.tlb import require
 from tosapi import tos_api, toslib_api
 from tostester.install import Install
 from tostester.network import FullNode, Network, StartOptions, _retryable_startup_lite_error
-from tostester.pq_initial_validator import deterministic_pq_initial_validator_seed
+from tostester.pq_initial_validator import (
+    MLDSA44,
+    MLDSA65,
+    MLDSA87,
+    deterministic_pq_initial_validator_seed,
+)
 from tostester.wallet_index_verify_fixtures import WalletFixtures
 
 from toslib import ToslibClient, ToslibError
@@ -122,13 +127,14 @@ async def run(
     *,
     wallet_index_fixtures: bool = False,
     wallet_index_only: bool = False,
+    mixed_consensus: bool = False,
 ) -> None:
     if root.exists():
         raise RuntimeError("fixture root already exists; refusing to overwrite")
     root.mkdir(mode=0o700, parents=True)
     install = Install(build, REPO)
     install.toslibjson.client_set_verbosity_level(0)
-    if not wallet_index_only:
+    if not wallet_index_only and not mixed_consensus:
         await check_nonlocal_refusal(install, root, base_port + 100)
     async with Network(install, root / "network", base_port=base_port) as network:
         genesis_time = previous_bucket_genesis(int(time.time()))
@@ -143,12 +149,19 @@ async def run(
         network.config.shard_validators = 4
         network.config.bootstrap_validator_set_valid_for = PERIOD * 3
         network.config.bootstrap_next_validator_set_since = activation_time
+        suites = (MLDSA44, MLDSA44, MLDSA44, MLDSA44)
+        if mixed_consensus:
+            suites = (MLDSA44, MLDSA65, MLDSA87, MLDSA44)
+            network.config.global_version = 17
+            network.config.pq_consensus_suites = 0b111
         dht = network.create_dht_node()
         validators = []
-        for index in range(1, 5):
+        for index, suite in enumerate(suites, start=1):
             node = network.create_full_node()
             node.make_initial_pq_validator(
-                index.to_bytes(32, "big"), deterministic_pq_initial_validator_seed(index)
+                index.to_bytes(32, "big"),
+                deterministic_pq_initial_validator_seed(index),
+                algorithm_id=suite,
             )
             node.announce_to(dht)
             validators.append(node)
@@ -257,6 +270,7 @@ async def run(
         lite_config = source.liteserver_config
         lite_config.validator = validator_config
         joined_client = ToslibClient(lite_config, install.toslibjson)
+        mixed_evidence = {}
         try:
             await joined_client.init()
             joined_tip = await tip(joined_client, anchor.seqno + 4, timeout=240)
@@ -272,15 +286,54 @@ async def run(
             )
             if same != joined_tip:
                 raise RuntimeError("joining source followed another frontier full identity")
+            if mixed_consensus:
+                from scripts.x02_config34_proof import decode_validator_set
+
+                validators_at_tip = decode_validator_set(await joined_client.get_config_param(34))
+                observed = tuple(
+                    sorted(row["algorithm_id"] for row in validators_at_tip["validators"])
+                )
+                if observed != tuple(sorted(suites)):
+                    raise RuntimeError(f"joining source reported unexpected CP34 suites {observed}")
+                anchor_shards = (await client.get_shards(anchor)).shards
+                anchor_workchain_seqno = max(shard.seqno for shard in anchor_shards)
+                async with asyncio.timeout(120):
+                    while True:
+                        applied = (await joined_client.get_masterchain_info_ext(mode=1)).last
+                        if applied is not None and applied.seqno > anchor.seqno:
+                            joined_shards = (await joined_client.get_shards(applied)).shards
+                            if any(shard.seqno > anchor_workchain_seqno for shard in joined_shards):
+                                break
+                        await asyncio.sleep(0.2)
+                await tip(client, applied.seqno)
+                if joined_shards != (await client.get_shards(applied)).shards:
+                    raise RuntimeError("joining source has a different applied workchain frontier")
+                mixed_evidence = {
+                    "committee": validators_at_tip,
+                    "shard_client_masterchain": applied.to_dict(),
+                    "workchain_frontier": [shard.to_dict() for shard in joined_shards],
+                }
         finally:
             await joined_client.aclose()
         await source.stop()
         assert_no_zero_state(source.directory)
-        if (
-            "finished downloading and storing shard state (-1,8000000000000000,"
-            not in source.log_path.read_text(errors="replace")
-        ):
+        download_prefix = "finished downloading and storing shard state (-1,8000000000000000,"
+        if mixed_consensus:
+            download_prefix += f"{anchor.seqno}):{anchor.root_hash.hex()}:{anchor.file_hash.hex()}"
+        if download_prefix.lower() not in source.log_path.read_text(errors="replace").lower():
             raise RuntimeError("source never completed the native masterchain state download")
+        if mixed_consensus:
+            receipt = {
+                "result": "NATIVE_MIXED_PERSISTENT_STATE_JOIN_OK",
+                "init_block": init.to_dict(),
+                "frontier": joined_tip.to_dict(),
+                "zero_state_files": 0,
+                "static_supplied": False,
+                **mixed_evidence,
+            }
+            (root / "init-block-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+            print(json.dumps(receipt), flush=True)
+            return
         # Prepare an independent, never-started receiver identity. Do not copy the
         # source's keyring or chain roots into it.
         (target.directory / "config.json").write_text(target._local_config.to_json())
@@ -333,13 +386,24 @@ def main() -> None:
     parser.add_argument("--base-port", type=int, default=42000)
     parser.add_argument("--wallet-index-fixtures", action="store_true")
     parser.add_argument(
+        "--mixed-consensus",
+        action="store_true",
+        help="join an empty observer at a native persistent state on a 44/65/87 v17 chain",
+    )
+    parser.add_argument(
         "--wallet-index-only",
         action="store_true",
         help="build the real joined chain and wallet traffic without the unrelated capture checks",
     )
     args = parser.parse_args()
-    if not args.wallet_index_only and args.capture is None:
-        parser.error("--capture is required unless --wallet-index-only is selected")
+    if args.mixed_consensus and (
+        args.wallet_index_only or args.wallet_index_fixtures or args.capture
+    ):
+        parser.error("--mixed-consensus cannot be combined with wallet or capture options")
+    if not args.wallet_index_only and not args.mixed_consensus and args.capture is None:
+        parser.error(
+            "--capture is required unless --wallet-index-only or --mixed-consensus is selected"
+        )
     # Public-network refusal controls deliberately terminate the engine at startup.
     # Core files are not useful evidence and must not multiply fixture disk usage.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -352,6 +416,7 @@ def main() -> None:
             args.base_port,
             wallet_index_fixtures=args.wallet_index_fixtures,
             wallet_index_only=args.wallet_index_only,
+            mixed_consensus=args.mixed_consensus,
         )
     )
 

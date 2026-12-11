@@ -207,6 +207,21 @@ int main() {
   const auto malformed87 = import_consensus_key(dir + "/invalid87.key", std::string(tagged_consensus_key_bytes, 'x'));
   assert(std::get<ConsensusKeyFileError>(malformed87) == ConsensusKeyFileError::wrong_size);
 
+  const auto suite65 = PQAlgorithmId::mldsa65;
+  const auto path65 = dir + "/mldsa65.key";
+  const auto generated65 = create_consensus_key(path65, suite65);
+  assert(std::holds_alternative<ConsensusPQKey>(generated65));
+  ConsensusKeyMaterial material65;
+  assert(!read_consensus_key_material(path65, material65));
+  assert(material65.algorithm == suite65);
+  assert(material65.seed().size() == consensus_seed_bytes);
+  assert(material65.encoded().starts_with(std::string_view("TOSPQ\x01\x06\x00", 8)));
+  const auto restored65 = dir + "/restored65.key";
+  const auto imported65 = import_consensus_key(restored65, material65.encoded());
+  assert(std::get<ConsensusPQKey>(imported65) == std::get<ConsensusPQKey>(generated65));
+  assert(std::get<ValidatorPQKeyStore>(load_consensus_key(restored65)).consensus_key() ==
+         std::get<ConsensusPQKey>(generated65));
+
   std::printf(
       "CONSENSUS_KEY_FILE_OK create/load/import round-trips; symlink, directory, "
       "group-readable, short, long, and world-writable-directory each refused on their "

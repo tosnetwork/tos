@@ -10,7 +10,7 @@ from pathlib import Path
 
 from tostester.install import Install
 from tostester.n6_cluster import SustainedObservationConfig, run_cluster
-from tostester.pq_initial_validator import MLDSA44, MLDSA87
+from tostester.pq_initial_validator import MLDSA44, MLDSA65, MLDSA87
 from tostester.process_backend import LocalProcessBackend, RemoteCommandBackend
 
 
@@ -28,8 +28,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--consensus-algorithm",
-        choices=("mldsa44", "mldsa87"),
-        help="run an isolated version-17 comparison with one admitted suite",
+        choices=("mldsa44", "mldsa65", "mldsa87", "mixed"),
+        help="run an isolated version-17 comparison with one suite or a 44/65/87 committee",
     )
     parser.add_argument("--base-port", type=int, default=29400)
     parser.add_argument(
@@ -89,7 +89,12 @@ async def main() -> int:
         args.scenario == "lite-framed-tcp",
         sustained=sustained,
         validator_verbosity=args.validator_verbosity,
-        consensus_algorithm={"mldsa44": MLDSA44, "mldsa87": MLDSA87}.get(args.consensus_algorithm),
+        consensus_algorithm={"mldsa44": MLDSA44, "mldsa65": MLDSA65, "mldsa87": MLDSA87}.get(
+            args.consensus_algorithm
+        ),
+        consensus_suite_mix=(MLDSA44, MLDSA65, MLDSA87)
+        if args.consensus_algorithm == "mixed"
+        else None,
     )
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0

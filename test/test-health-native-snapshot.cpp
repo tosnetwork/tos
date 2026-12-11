@@ -346,6 +346,8 @@ int main(int argc, char **argv) {
   tos::health::pq_stats(tos::pq::PQAlgorithmId::mldsa44, &tos::health::PqSuiteStats::sign)
       ->completed.store(9007199254740993ULL);
   tos::health::pq_stats(tos::pq::PQAlgorithmId::mldsa87, &tos::health::PqSuiteStats::sign)->completed.store(7);
+  tos::health::pq_stats(tos::pq::PQAlgorithmId::mldsa65, &tos::health::PqSuiteStats::sign)->completed.store(11);
+  tos::health::pq_stats(tos::pq::PQAlgorithmId::mldsa65, &tos::health::PqSuiteStats::verify)->failed.store(3);
   td::actor::Scheduler scheduler({1});
   td::actor::ActorOwn<tos::PrometheusExporter> exporter;
   td::actor::ActorOwn<Fixture> fixture;

@@ -15,9 +15,10 @@ bundle = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bundle)
 
 
-# The reviewed wallet bundle predates ML-DSA-87. Its dispatcher gains one suite
-# and its unknown-suite test uses ID 6. It also predates the v17 SLH-DSA tariff.
-# Pin the updated sources separately to preserve the reviewed bundle's identities.
+# The reviewed wallet bundle predates the v17 ML-DSA-87 and ML-DSA-65
+# validator suites and the v17 SLH-DSA tariff. Its wallet checks stay pinned
+# to the reviewed artifacts; record compatible dispatcher sources separately.
+# The suite 6 tariff of 8,000 gas updates the compatible dispatcher identities.
 # These pairs are exact identities, not a rule that accepts later edits.
 COMPATIBLE_SOURCE_UPDATES = {
     "repository/crypto/pq/wallet-pq-signer-c.h": (
@@ -56,8 +57,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "c1a6a2ba318fc9ed106f0c0f208ce1c64b8eb02c060a8a2f25e17a47982bf6ab",
         },
         {
-            "bytes": 18886,
-            "sha256": "45fb0bac346ba26c25c24bda4c7b79b1bc7eb51de1f33496bdb601e3f291bff3",
+            "bytes": 20507,
+            "sha256": "bde0b4fbefeac62d7d4dfb60c10747b5d7351a7af8a754b5aed15d5de153f2a7",
         },
     ),
     "repository/crypto/vm/pqops.cpp": (
@@ -66,8 +67,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "de67838ae0d8f588227edb12a256a6652d70f6b82f1191aa0b91471f34894ef5",
         },
         {
-            "bytes": 12703,
-            "sha256": "5149790474de2ce5f498cccf383c5ce274d699ed91277a00d659fbac81a9c60b",
+            "bytes": 13190,
+            "sha256": "7d54d272f91bc5bc19b310c8587dc1b8a020292db6d8639523efe0d49fd41fa9",
         },
     ),
     "repository/crypto/vm/pqops.h": (
@@ -76,8 +77,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "bcf3fbe94c6c621d8dea86fd2eca84c42d3ccb932c37498d696f844e776e864e",
         },
         {
-            "bytes": 3507,
-            "sha256": "8a5af69a16ac08f7515ca98956f59553cdcd9a2bd3d1726e4641b61a94ea3ff9",
+            "bytes": 4136,
+            "sha256": "37fc8e167340da9ef10fc49aba970086d9138f4cc5366e0f5f73e2746648ab77",
         },
     ),
     "repository/test/rescue-fee-gate/suite-scenarios.tsv": (
@@ -160,7 +161,7 @@ def self_test(manifest, inputs):
         if bundle.digest(inputs[name]) != extension:
             continue
         changed = dict(inputs)
-        changed[name] += b"\n// changed source after adding suite 5\n"
+        changed[name] += b"\n// changed source after adding a v17 suite\n"
         refused(f"changed-suite-extension-{index}", manifest, changed, name)
         changed = copy.deepcopy(manifest)
         changed["files"][name] = {**reviewed, "sha256": "0" * 64}

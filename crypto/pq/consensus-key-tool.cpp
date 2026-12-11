@@ -30,6 +30,7 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <variant>
 
 #include "consensus-key-file.h"
@@ -44,11 +45,36 @@ void print_hex(std::string_view bytes) {
   std::fputs(tos::pq::identity_hex(bytes).c_str(), stdout);
 }
 
+constexpr std::pair<std::string_view, tos::pq::PQAlgorithmId> algorithms[] = {
+    {"mldsa44", tos::pq::PQAlgorithmId::mldsa44},
+    {"mldsa65", tos::pq::PQAlgorithmId::mldsa65},
+    {"mldsa87", tos::pq::PQAlgorithmId::mldsa87},
+};
+
+std::string_view algorithm_name(tos::pq::PQAlgorithmId algorithm) {
+  for (const auto& [name, id] : algorithms) {
+    if (id == algorithm) {
+      return name;
+    }
+  }
+  return "unknown";
+}
+
+tos::pq::PQAlgorithmId algorithm_id(std::string_view name) {
+  for (const auto& [label, id] : algorithms) {
+    if (label == name) {
+      return id;
+    }
+  }
+  return tos::pq::PQAlgorithmId::unknown;
+}
+
 // What a validator set records for this key, and nothing else. The identity is derived
 // from the file every time rather than remembered, because the point of printing it is
 // to compare it against what the chain says.
 void report(const tos::pq::ConsensusPQKey& key) {
-  std::printf("algorithm %s\nkey_id    ", key.algorithm_id == tos::pq::PQAlgorithmId::mldsa87 ? "mldsa87" : "mldsa44");
+  const auto name = algorithm_name(key.algorithm_id);
+  std::printf("algorithm %.*s\nkey_id    ", static_cast<int>(name.size()), name.data());
   print_hex(std::string_view(reinterpret_cast<const char*>(key.key_id.data()), key.key_id.size()));
   std::fputs("\npublic    ", stdout);
   print_hex(key.public_key);
@@ -122,9 +148,9 @@ bool read_seed_hex(std::string& seed) {
 
 int usage() {
   std::fputs(
-      "usage: tos-pq-consensus-key generate KEYFILE [--algorithm mldsa44|mldsa87]\n"
+      "usage: tos-pq-consensus-key generate KEYFILE [--algorithm mldsa44|mldsa65|mldsa87]\n"
       "       tos-pq-consensus-key import KEYFILE   (64 legacy or 80 tagged hex characters on stdin)\n"
-      "       tos-pq-consensus-key show KEYFILE [--algorithm mldsa44|mldsa87]\n"
+      "       tos-pq-consensus-key show KEYFILE [--algorithm mldsa44|mldsa65|mldsa87]\n"
       "       tos-pq-consensus-key export KEYFILE   (the seed to a pipe, never a terminal or file)\n"
       "       tos-pq-consensus-key bind-node [--replace] DB_ROOT KEYFILE VALIDATOR_ID\n"
       "       tos-pq-consensus-key add-node-key DB_ROOT KEYFILE VALID_FROM [EXPIRE_AT]\n"
@@ -589,11 +615,9 @@ int main(int argc, char** argv) {
     if ((command != "generate" && command != "show") || std::string_view(argv[3]) != "--algorithm") {
       return usage();
     }
-    const std::string_view name(argv[4]);
-    if (name == "mldsa87") {
-      algorithm = tos::pq::PQAlgorithmId::mldsa87;
-    } else if (name != "mldsa44") {
-      std::fputs("unknown consensus algorithm; use mldsa44 or mldsa87\n", stderr);
+    algorithm = algorithm_id(argv[4]);
+    if (algorithm == tos::pq::PQAlgorithmId::unknown) {
+      std::fputs("unknown consensus algorithm; use mldsa44, mldsa65, or mldsa87\n", stderr);
       return 1;
     }
   }

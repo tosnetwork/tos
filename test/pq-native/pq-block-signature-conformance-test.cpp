@@ -394,30 +394,38 @@ int main() {
     fail("PQ_BLOCK_SIGNATURE_WEIGHT_MISMATCH case=trusted-session-boundary");
   }
 
-  Fixture mixed{1};
+  Fixture mixed{1, 2};
   mixed.session = block::derive_validator_session_identity(
                       global_id, opts_hash, param30_hash, shard, Fixture::catchain_seqno,
                       mixed.validator_set->export_vector(), vertical_seqno, previous_key_block_seqno, new_catchain_ids)
                       .session_id;
-  const auto mixed_quorum = mixed.sign(quorum_signers, mixed.session, Fixture::slot, base_candidate, true, mixed.id);
+  const std::vector<std::size_t> mixed_signers{0, 1, 2};
+  const auto mixed_weight = mixed.weight_of(mixed_signers);
+  const auto mixed_quorum = mixed.sign(mixed_signers, mixed.session, Fixture::slot, base_candidate, true, mixed.id);
   if (mixed.session == fixture.session || mixed_quorum[0].algorithm_id != tos::pq::PQAlgorithmId::mldsa44 ||
-      mixed_quorum[1].algorithm_id != tos::pq::PQAlgorithmId::mldsa87) {
+      mixed_quorum[1].algorithm_id != tos::pq::PQAlgorithmId::mldsa87 ||
+      mixed_quorum[2].algorithm_id != tos::pq::PQAlgorithmId::mldsa65) {
     fail("PQ_BLOCK_SIGNATURE_WRONG_SESSION_OR_SUITE case=mixed-quorum");
   }
-  auto mixed_persisted = require_ok(
-      persisted(mixed, mixed_quorum, mixed.session, Fixture::slot, base_candidate, quorum_weight, mixed.validator_set),
-      "mixed-quorum-construction");
+  auto mixed_cell = require_ok(block::BlockSignatureSet::serialize_simplex_pq(
+                                   mixed_quorum, Fixture::catchain_seqno, mixed.validator_set->get_validator_set_hash(),
+                                   mixed_weight, mixed.session, Fixture::slot, base_candidate),
+                               "mixed-quorum-construction");
+  const auto mixed_boc = require_ok(vm::std_boc_serialize(std::move(mixed_cell), 31), "mixed-quorum-boc-encode");
+  auto mixed_root = require_ok(vm::std_boc_deserialize(mixed_boc.as_slice()), "mixed-quorum-boc-decode");
+  auto mixed_persisted =
+      require_ok(block::BlockSignatureSet::fetch(std::move(mixed_root), mixed.validator_set), "mixed-quorum-parse");
   const block::PQFinalityVerificationContext mixed_context{mixed.validator_set, mixed.id, mixed.session};
   if (require_ok(block::verify_pq_finality(mixed_context, *mixed_persisted, block::FinalityRole::Final),
-                 "mixed-quorum") != quorum_weight ||
+                 "mixed-quorum") != mixed_weight ||
       require_ok(block::verify_pq_finality(trusted_context, *persisted_valid, block::FinalityRole::Final),
                  "historical-quorum-after-rotation") != quorum_weight) {
     fail("PQ_BLOCK_SIGNATURE_WEIGHT_MISMATCH case=mixed-quorum");
   }
 
   auto mislabelled_quorum = clone_pairs(mixed_quorum);
-  mislabelled_quorum[0].algorithm_id = mixed_quorum[1].algorithm_id;
-  mislabelled_quorum[0].signature = mixed_quorum[1].signature.clone();
+  mislabelled_quorum[2].algorithm_id = mixed_quorum[1].algorithm_id;
+  mislabelled_quorum[2].signature = mixed_quorum[1].signature.clone();
   auto mislabelled =
       require_ok(block::BlockSignatureSet::create_simplex_pq_final(
                      std::move(mislabelled_quorum), Fixture::catchain_seqno,

@@ -121,7 +121,7 @@ class Config34Decoding(unittest.TestCase):
     def test_decode_mixed_validator_set(self):
         seats = HashMap(16)
         expected = []
-        for index, (suite, length) in enumerate(((1, 1312), (5, 2592))):
+        for index, (suite, length) in enumerate(((1, 1312), (5, 2592), (6, 1952))):
             public_key = bytes([0x10 + index]) * length
             key_id = hashlib.sha256(
                 b"TOS-PQ-CONSENSUS-KEY-v1" + suite.to_bytes(2, "little") + public_key
@@ -147,9 +147,9 @@ class Config34Decoding(unittest.TestCase):
             .store_uint(0x12, 8)
             .store_uint(ELECTION, 32)
             .store_uint(ELECTION + 3600, 32)
-            .store_uint(2, 16)
-            .store_uint(2, 16)
-            .store_uint(34, 64)
+            .store_uint(len(expected), 16)
+            .store_uint(len(expected), 16)
+            .store_uint(17 * len(expected), 64)
             .store_dict(seats.serialize())
             .end_cell()
         )

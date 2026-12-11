@@ -45,6 +45,7 @@ struct PqSuiteStats {
 inline PqSuiteStats pq_suites[] = {
     {pq::PQAlgorithmId::mldsa44, "mldsa44", {}, {}},
     {pq::PQAlgorithmId::mldsa87, "mldsa87", {}, {}},
+    {pq::PQAlgorithmId::mldsa65, "mldsa65", {}, {}},
 };
 
 inline OperationStats *pq_stats(pq::PQAlgorithmId algorithm, OperationStats PqSuiteStats::*operation) noexcept {

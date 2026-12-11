@@ -9,6 +9,10 @@ on:
         description: Start one validator with the original ML-DSA-44 binary and upgrade it during the rehearsal
         type: boolean
         default: false
+      target_committee:
+        description: Seven suite names for the isolated v17 election. The 3/2/2 roster also runs the quorum and retirement drills.
+        type: string
+        default: mldsa44,mldsa44,mldsa44,mldsa65,mldsa65,mldsa87,mldsa87
 
 permissions:
   contents: read
@@ -57,16 +61,19 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
             -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 4 --target create-state toslibjson \
-            tos-pq-consensus-key generate-random-id dht-server validator-engine tos-proof-verify
+            tos-pq-consensus-key generate-random-id dht-server validator-engine validator-engine-console \
+            tos-proof-verify tos-proof-embedded
           cargo build --manifest-path tosctl/src/Cargo.toml --locked \
             -p contracts --example pq_pool_stake_order
           cargo test --manifest-path tosctl/src/Cargo.toml --locked --no-run \
             -p contracts --test wallet_self_pay_v2_sandbox
-      - name: Check the wallet governance proposal encoding
+      - name: Check the wallet proposal encoding and seven-seat genesis
         id: wallet-encoding
         env:
           PYTHONPATH: .
-        run: uv run pytest -q test/integration/test_pq_wallet_governance.py
+        run: |
+          uv run pytest -q test/integration/test_pq_wallet_governance.py test/integration/test_pq_mixed_committee.py
+          uv run pytest -q test/tostester/tests/tostester/test_zerostate_supply.py -k explicit_seven_pq_genesis
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ae2f4f74cfd86293900e36b982a892ad5f9debe4
@@ -79,9 +86,9 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE/legacy-src"
           cmake -S legacy-src -B legacy-build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
             -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
-          targets=(create-state gen_fif_smartcont_auto_config_code gen_fif_smartcont_auto_elector_code)
+          targets=(create-state gen_fif_smartcont_auto_config_code gen_fif_smartcont_auto_elector_code tos-proof-verify tos-proof-embedded)
           if [[ "$LEGACY_REPAIR" == true ]]; then
-            targets+=(validator-engine tos-proof-verify)
+            targets+=(validator-engine)
           fi
           cmake --build legacy-build --parallel 4 --target "${targets[@]}"
       - name: Activate v17 and rotate each seat on a four-validator loopback chain
@@ -102,6 +109,17 @@ jobs:
             --build build --stake-order-tool tosctl/src/target/debug/examples/pq_pool_stake_order \
             --legacy-genesis legacy-build legacy-src \
             --out election-artifacts/proofs "${legacy[@]}" 2>&1 | tee election-artifacts/runtime.log
+      - name: Verify the configured seven-validator v17 committee
+        timeout-minutes: 36
+        env:
+          PYTHONPATH: .
+          TARGET_COMMITTEE: ${{ inputs.target_committee || 'mldsa44,mldsa44,mldsa44,mldsa65,mldsa65,mldsa87,mldsa87' }}
+        run: |
+          uv run python test/integration/pq_mixed_election_rehearsal.py \
+            --build build --stake-order-tool tosctl/src/target/debug/examples/pq_pool_stake_order \
+            --legacy-genesis legacy-build legacy-src --target-committee "$TARGET_COMMITTEE" \
+            --base-port 30400 --out election-artifacts/seven-proofs \
+            2>&1 | tee election-artifacts/seven-runtime.log
       - name: Vote CP21 from 20,000 to 32,000 and resubmit the exact v17 wallet payment
         if: ${{ !cancelled() && steps.build-tools.outcome == 'success' && steps.wallet-encoding.outcome == 'success' }}
         timeout-minutes: 10
@@ -112,6 +130,16 @@ jobs:
             --build build --stake-order-tool tosctl/src/target/debug/examples/pq_pool_stake_order \
             --wallet-governance --base-port 30100 \
             --out election-artifacts/wallet-proofs 2>&1 | tee election-artifacts/wallet-runtime.log
+      - name: Join an empty observer by native persistent-state download on a mixed v17 chain
+        if: ${{ !cancelled() && steps.build-tools.outcome == 'success' }}
+        timeout-minutes: 12
+        env:
+          PYTHONPATH: .
+        run: |
+          mkdir -p election-artifacts
+          uv run python test/integration/node_sync_init_block.py --build build \
+            --root election-artifacts/mixed-persistent-state --base-port 30700 --mixed-consensus \
+            2>&1 | tee election-artifacts/mixed-persistent-state.log
       - name: Record validator log tails
         if: always()
         run: |
@@ -125,6 +153,8 @@ jobs:
           }
           record_tails proofs logs
           record_tails wallet-proofs wallet-logs
+          record_tails seven-proofs seven-logs
+          record_tails mixed-persistent-state mixed-persistent-logs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -142,4 +172,13 @@ jobs:
             election-artifacts/wallet-proofs/*.json
             election-artifacts/wallet-proofs/*.stderr
             election-artifacts/wallet-proofs/*-material/
+            election-artifacts/seven-runtime.log
+            election-artifacts/seven-logs/
+            election-artifacts/seven-proofs/*.json
+            election-artifacts/seven-proofs/*-certificate.boc
+            election-artifacts/seven-proofs/*.stderr
+            election-artifacts/seven-proofs/*-material/
+            election-artifacts/mixed-persistent-state.log
+            election-artifacts/mixed-persistent-state/init-block-receipt.json
+            election-artifacts/mixed-persistent-logs/
           retention-days: 14

@@ -151,6 +151,8 @@ class NetworkConfig:
     quantum_v17_cli_credit: bool = False
     validator_economics_profile: bool = False
     validator_election_stage_a_profile: bool = False
+    # Test-only PQ bootstrap size for Stage A. The economics profile defaults to four seats.
+    validator_election_stage_a_pq_genesis_count: int | None = None
     # TEST-ONLY: the unaccelerated Stage B rehearsal. It keeps every production
     # timing and economics value and only allows the explicit faucet override,
     # because its wallets need more than the production bootstrap balance.
@@ -759,8 +761,9 @@ def create_zerostate(
     if suites is not None:
         if config.global_version < 17:
             raise ValueError("Genesis consensus suite policy requires global version 17")
-        if type(suites) is not int or suites not in (1, 2, 3):
-            raise ValueError("Genesis consensus suite mask must be 1, 2 or 3")
+        known_suites = sum(CONSENSUS_SUITE_BITS.values())
+        if type(suites) is not int or suites <= 0 or suites & ~known_suites:
+            raise ValueError("Genesis consensus suite mask must admit known suites")
         if validator_keys:
             raise ValueError("Genesis consensus suite policy requires PQ validators")
         pq_consensus_policy_param = f"\n<b x{{a2}} s, {suites} 8 u, b> 49 config!"
@@ -888,7 +891,17 @@ def create_zerostate(
             raise ValueError(
                 "validator election experiment faucet balance must be positive integer nanotos"
             )
-    if config.validator_economics_profile and validator_count != 4:
+    stage_a_pq_genesis_count = config.validator_election_stage_a_pq_genesis_count
+    if stage_a_pq_genesis_count is not None:
+        if not config.validator_election_stage_a_profile or not pq_validators:
+            raise ValueError("validator count override requires the Stage A PQ genesis profile")
+        if (
+            type(stage_a_pq_genesis_count) is not int
+            or not 4 <= stage_a_pq_genesis_count <= MAX_MASTERCHAIN_COMMITTEE
+            or stage_a_pq_genesis_count != validator_count
+        ):
+            raise ValueError("Stage A PQ genesis validator count must match the explicit count")
+    elif config.validator_economics_profile and validator_count != 4:
         raise ValueError("validator economics profile requires exactly four genesis validators")
     profile_public_keys = (
         [key.public_key.key for key in validator_keys]

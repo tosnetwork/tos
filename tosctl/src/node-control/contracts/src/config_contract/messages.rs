@@ -13,8 +13,8 @@
 //! vote names, so nothing here states who is voting: the index and what is being voted
 //! on are all the message carries, besides the signature.
 use chain_block::{
-    BuilderData, Cell, IBitstring, MLDSA44_ALGORITHM_ID, MLDSA87_ALGORITHM_ID, UInt256,
-    consensus_suite_lengths, pq_bytes,
+    BuilderData, CONSENSUS_ALGORITHM_IDS, Cell, IBitstring, UInt256, consensus_suite_lengths,
+    pq_bytes,
 };
 
 pub mod opcodes {
@@ -67,13 +67,13 @@ pub fn signed_vote(
     proposal_hash: &[u8; 32],
     signature: &[u8],
 ) -> anyhow::Result<Cell> {
-    if ![MLDSA44_ALGORITHM_ID, MLDSA87_ALGORITHM_ID]
+    if !CONSENSUS_ALGORITHM_IDS
         .into_iter()
         .filter_map(consensus_suite_lengths)
         .any(|(_, size)| signature.len() == size)
     {
         anyhow::bail!(
-            "a validator vote requires an ML-DSA-44 or ML-DSA-87 signature, got {} bytes",
+            "a validator vote requires an ML-DSA-44, ML-DSA-65 or ML-DSA-87 signature, got {} bytes",
             signature.len()
         );
     }
@@ -297,15 +297,17 @@ mod tests {
     /// that has not been converted would do, and it fails here rather than on chain,
     /// where it would have cost the sender the message.
     #[test]
-    fn mldsa87_vote_payload_round_trips() {
-        let (_, size) = consensus_suite_lengths(MLDSA87_ALGORITHM_ID).unwrap();
-        let signature = vec![0xA5; size];
-        let mut body =
-            SliceData::load_cell(signed_vote(1, 2, &[0; 32], &signature).unwrap()).unwrap();
-        let stored = body.checked_drain_reference().unwrap();
-        assert_eq!(pq_bytes::unpack_pq_bytes(&stored, size).unwrap(), signature);
-        for wrong in [size - 1, size + 1] {
-            assert!(signed_vote(1, 2, &[0; 32], &vec![0; wrong]).is_err());
+    fn validator_vote_payload_round_trips() {
+        for algorithm in [chain_block::MLDSA65_ALGORITHM_ID, chain_block::MLDSA87_ALGORITHM_ID] {
+            let (_, size) = consensus_suite_lengths(algorithm).unwrap();
+            let signature = vec![0xA5; size];
+            let mut body =
+                SliceData::load_cell(signed_vote(1, 2, &[0; 32], &signature).unwrap()).unwrap();
+            let stored = body.checked_drain_reference().unwrap();
+            assert_eq!(pq_bytes::unpack_pq_bytes(&stored, size).unwrap(), signature);
+            for wrong in [size - 1, size + 1] {
+                assert!(signed_vote(1, 2, &[0; 32], &vec![0; wrong]).is_err());
+            }
         }
     }
 

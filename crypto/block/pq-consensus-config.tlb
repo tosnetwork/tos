@@ -1,6 +1,6 @@
 // Validator consensus algorithm admission and retirement configuration.
 
-// Bit 0 admits ML-DSA-44, bit 1 admits ML-DSA-87. Absence means ML-DSA-44 only.
+// Bits 0, 1 and 2 admit ML-DSA-44, ML-DSA-87 and ML-DSA-65. Absence means ML-DSA-44 only.
 pq_consensus_policy_v1#a2 suites:uint8 = PqConsensusPolicy;
 _ PqConsensusPolicy = ConfigParam 49;
 

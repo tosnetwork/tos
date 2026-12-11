@@ -211,6 +211,16 @@ def check(mode, padding=None):
                     rb'(?=[^\n]*result="success")(?=[^\n]*suite="mldsa87")[^\n]*\} 7\.000000\n',
                     body,
                 )
+                assert re.search(
+                    rb'\ntos_pq_operations_total\{(?=[^\n]*operation="sign")'
+                    rb'(?=[^\n]*result="success")(?=[^\n]*suite="mldsa65")[^\n]*\} 11\.000000\n',
+                    body,
+                )
+                assert re.search(
+                    rb'\ntos_pq_operations_total\{(?=[^\n]*operation="verify")'
+                    rb'(?=[^\n]*result="failure")(?=[^\n]*suite="mldsa65")[^\n]*\} 3\.000000\n',
+                    body,
+                )
                 assert (
                     b'tos_health_source_collection_completed_timestamp_seconds{source="fixture"}'
                     in body
@@ -274,7 +284,8 @@ def check(mode, padding=None):
             if mode == "gateoff":
                 assert value["payload"]["pq_sign"] is None
             else:
-                assert value["payload"]["pq_sign"]["succeeded"] == "9007199254741000"
+                assert value["payload"]["pq_sign"]["succeeded"] == "9007199254741011"
+                assert value["payload"]["pq_verify"]["failed"] == "3"
             assert body.endswith(b"# EOF\n") and len(body) <= 2 * 1024 * 1024
             assert value["payload"]["bytes"] == len(body)
             assert value["payload"]["openmetrics_hash"] == hashlib.sha256(body).hexdigest()

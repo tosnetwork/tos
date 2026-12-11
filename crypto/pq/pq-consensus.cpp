@@ -13,6 +13,8 @@ VerifyResult verify_consensus_signature(PQAlgorithmId algorithm, std::string_vie
       return verify_mldsa44(message, context, signature, public_key);
     case PQAlgorithmId::mldsa87:
       return verify_mldsa87(message, context, signature, public_key);
+    case PQAlgorithmId::mldsa65:
+      return verify_mldsa65(message, context, signature, public_key);
     default:
       return VerifyResult::malformed_input;
   }
@@ -25,6 +27,8 @@ std::size_t suite_public_key_bytes(PQAlgorithmId a) noexcept {
       return mldsa44_public_key_bytes;
     case PQAlgorithmId::mldsa87:
       return mldsa87_public_key_bytes;
+    case PQAlgorithmId::mldsa65:
+      return mldsa65_public_key_bytes;
     default:
       return 0;
   }

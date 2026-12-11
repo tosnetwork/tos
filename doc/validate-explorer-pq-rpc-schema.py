@@ -316,6 +316,16 @@ def main(schema=SCHEMA):
         cases.append(
             ("PqSignature", {**signature, "signature": signature["signature"] + "\n"}, False)
         )
+    middle = {**carrier["signatures"][0], "algorithm_id": 6, "signature": encoded(3309)}
+    cases.extend(
+        [
+            ("PqSignature", middle, True),
+            ("PqSignature", {**middle, "signature": encoded(3308)}, False),
+            ("PqSignature", {**middle, "signature": encoded(3310)}, False),
+            ("PqSignature", {**middle, "signature": middle["signature"] + "\n"}, False),
+            ("PqSignature", {**middle, "algorithm_id": 5}, False),
+        ]
+    )
     primary = dict(algorithm_id=1, public_key=encoded(1312))
     rescue = dict(algorithm_id=3, public_key=encoded(32), policy="ready")
     module = dict(

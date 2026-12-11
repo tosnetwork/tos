@@ -28,6 +28,21 @@ target_include_directories(tos_mldsa44 PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT
 target_compile_definitions(tos_mldsa44 PRIVATE MLD_CONFIG_FILE="mldsa44-config.h")
 target_link_libraries(tos_mldsa44 PRIVATE tos_mldsa_native)
 
+add_library(tos_mldsa65_native STATIC "${TOS_MLDSA_SOURCE_DIR}/mldsa/mldsa_native.c")
+set_target_properties(tos_mldsa65_native PROPERTIES C_STANDARD 90 C_STANDARD_REQUIRED YES
+  POSITION_INDEPENDENT_CODE ON)
+target_include_directories(tos_mldsa65_native PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+  "${TOS_MLDSA_SOURCE_DIR}/mldsa")
+target_compile_definitions(tos_mldsa65_native PRIVATE MLD_CONFIG_FILE="mldsa65-config.h")
+
+add_library(tos_mldsa65 STATIC mldsa65.cpp)
+set_target_properties(tos_mldsa65 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_features(tos_mldsa65 PUBLIC cxx_std_17)
+target_include_directories(tos_mldsa65 PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>" "$<INSTALL_INTERFACE:include/tos/pq>"
+  PRIVATE "${TOS_MLDSA_SOURCE_DIR}/mldsa")
+target_compile_definitions(tos_mldsa65 PRIVATE MLD_CONFIG_FILE="mldsa65-config.h")
+target_link_libraries(tos_mldsa65 PRIVATE tos_mldsa65_native)
+
 add_library(tos_mldsa87_native STATIC "${TOS_MLDSA_SOURCE_DIR}/mldsa/mldsa_native.c")
 set_target_properties(tos_mldsa87_native PROPERTIES C_STANDARD 90 C_STANDARD_REQUIRED YES
   POSITION_INDEPENDENT_CODE ON)
@@ -56,7 +71,7 @@ add_library(tos_pq_consensus STATIC pq-consensus.cpp)
 set_target_properties(tos_pq_consensus PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(tos_pq_consensus PUBLIC cxx_std_20)
 target_include_directories(tos_pq_consensus PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>" "$<INSTALL_INTERFACE:include/tos/pq>")
-target_link_libraries(tos_pq_consensus PUBLIC tos_mldsa44 PRIVATE tos_mldsa87 OpenSSL::Crypto)
+target_link_libraries(tos_pq_consensus PUBLIC tos_mldsa44 PRIVATE tos_mldsa87 tos_mldsa65 OpenSSL::Crypto)
 
 # Validator CONSENSUS PQ signer: a separate sign-enabled backend (own namespace),
 # never linked into the consensus verify path or the ADNL keyring.
@@ -70,6 +85,11 @@ set_target_properties(tos_pq_consensus_signer87_backend PROPERTIES C_STANDARD 90
 target_include_directories(tos_pq_consensus_signer87_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${TOS_MLDSA_SOURCE_DIR}/mldsa")
 target_compile_definitions(tos_pq_consensus_signer87_backend PRIVATE MLD_CONFIG_FILE="consensus-signer87-config.h")
 
+add_library(tos_pq_consensus_signer65_backend STATIC "${TOS_MLDSA_SOURCE_DIR}/mldsa/mldsa_native.c")
+set_target_properties(tos_pq_consensus_signer65_backend PROPERTIES C_STANDARD 90 C_STANDARD_REQUIRED YES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(tos_pq_consensus_signer65_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${TOS_MLDSA_SOURCE_DIR}/mldsa")
+target_compile_definitions(tos_pq_consensus_signer65_backend PRIVATE MLD_CONFIG_FILE="consensus-signer65-config.h")
+
 add_library(tos_pq_consensus_signer STATIC consensus-pq-signer.cpp consensus-key-file.cpp)
 set_target_properties(tos_pq_consensus_signer PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(tos_pq_consensus_signer PUBLIC cxx_std_20)
@@ -78,7 +98,7 @@ target_compile_definitions(tos_pq_consensus_signer PRIVATE MLD_CONFIG_FILE="cons
 # consensus-key-file.h includes OpenSSL headers, so every consumer needs them from the
 # OpenSSL this links, not from whatever the system search path holds.
 target_link_libraries(tos_pq_consensus_signer PUBLIC tos_pq_consensus OpenSSL::Crypto
-                      PRIVATE tos_pq_consensus_signer_backend tos_pq_consensus_signer87_backend)
+                      PRIVATE tos_pq_consensus_signer_backend tos_pq_consensus_signer87_backend tos_pq_consensus_signer65_backend)
 
 # The engine's exclusive hold on the consensus key files it signs with. Only the engine
 # links it; the operator tools that read a seed offline do not take the lock.
@@ -99,7 +119,7 @@ target_include_directories(tos_pq_consensus_signer_test_clock PUBLIC "${CMAKE_CU
 target_compile_definitions(tos_pq_consensus_signer_test_clock PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h"
                            PUBLIC TOS_PQ_SIGNER_TEST_CLOCK=1)
 target_link_libraries(tos_pq_consensus_signer_test_clock PUBLIC tos_pq_consensus OpenSSL::Crypto
-                      PRIVATE tos_pq_consensus_signer_backend tos_pq_consensus_signer87_backend)
+                      PRIVATE tos_pq_consensus_signer_backend tos_pq_consensus_signer87_backend tos_pq_consensus_signer65_backend)
 
 
 # Provisioning for the node's consensus key. It links the same library the node loads
@@ -164,7 +184,7 @@ target_link_libraries(test-pq-signer PRIVATE tos_pq_consensus_signer tos_pq_cons
 add_test(NAME pq-signer COMMAND test-pq-signer)
 if(TARGET tos_crypto)
   target_sources(tos_crypto PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../vm/pqops.cpp")
-  target_link_libraries(tos_crypto PRIVATE tos_mldsa44 tos_mldsa87)
+  target_link_libraries(tos_crypto PRIVATE tos_mldsa44 tos_mldsa65 tos_mldsa87)
   add_executable(test-pq-mldsa44 "${PQ_TEST_DIR}/test.cpp")
   add_executable(test-pq-bytes "${PQ_TEST_DIR}/pq-bytes-test.cpp")
   set_target_properties(test-pq-bytes PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
@@ -556,9 +576,10 @@ endif()
 
 if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # Static SDK consumers need the transitive verifier libraries in the export.
-  install(TARGETS tos_mldsa_native tos_mldsa44 tos_mldsa87_native tos_mldsa87 tos_pq_consensus
+  install(TARGETS tos_mldsa_native tos_mldsa44 tos_mldsa87_native tos_mldsa87 tos_mldsa65_native tos_mldsa65
+    tos_pq_consensus
     tos_falcon512_native tos_falcon512 EXPORT Toslib ARCHIVE DESTINATION lib)
-  install(FILES mldsa44.h mldsa87.h pq-consensus.h pq-launch-limits.h falcon512.h falcon512-native.h
+  install(FILES mldsa44.h mldsa87.h mldsa65.h pq-consensus.h pq-launch-limits.h falcon512.h falcon512-native.h
     DESTINATION include/tos/pq)
 endif()
 add_executable(test-falcon512-fuzz "${CMAKE_CURRENT_SOURCE_DIR}/../../test/pq-falcon512/fuzz.c")

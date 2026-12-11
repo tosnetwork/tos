@@ -33,7 +33,54 @@ public final class QuantumProofNative {
         if (name.equals("libraries.tl")) return 7;
         return 0;
     }
+    private static String checkpointRootHash(Path checkpoint) throws Exception {
+        String state = new String(bytes(checkpoint), java.nio.charset.StandardCharsets.UTF_8);
+        java.util.regex.Matcher match = java.util.regex.Pattern
+            .compile("\"head\":\\{[^}]*\"root_hash\":\"([0-9a-f]{64})\"").matcher(state);
+        if (!match.find()) throw new AssertionError("checkpoint head root hash is absent");
+        return match.group(1);
+    }
+
+    private static void checkpointStep(String[] args) throws Exception {
+        System.load(args[0]);
+        Path root = java.nio.file.Paths.get(args[1]);
+        String label = args[3];
+        Path directory = java.nio.file.Paths.get(args[4]);
+        long now = Long.parseLong(args[5]);
+        boolean initialize = label.equals("old-client-v16");
+        boolean reject = label.equals("bad-checkpoint");
+        Path checkpoint = directory.resolve("checkpoint.json");
+        byte[] anchor = bytes(root.resolve("anchor.json"));
+        byte[] request = bytes(root.resolve("upgrade-live-request.json"));
+        ArrayList<Integer> tags = new ArrayList<>();
+        ArrayList<byte[]> material = new ArrayList<>();
+        try (Stream<Path> paths = Files.list(root.resolve(label + "-material"))) {
+            for (Path path : (Iterable<Path>) paths.sorted()::iterator) {
+                int tag = kind(path.getFileName().toString());
+                if (tag == 0) throw new AssertionError("unknown proof material: " + path);
+                tags.add(tag);
+                material.add(bytes(path));
+            }
+        }
+        int[] kinds = tags.stream().mapToInt(Integer::intValue).toArray();
+        byte[][] data = material.toArray(new byte[0][]);
+        if (reject) {
+            byte[] before = bytes(checkpoint);
+            refused(label, () -> nativeVerifyLivePersisted(directory.toString(), false, anchor, request, now, kinds, data));
+            check(label + "-preserved", java.util.Arrays.equals(before, bytes(checkpoint)));
+            return;
+        }
+        byte[] result = nativeVerifyLivePersisted(directory.toString(), initialize, anchor, request, now, kinds, data);
+        check(label + "-verified", new String(result, java.nio.charset.StandardCharsets.UTF_8).contains("\"status\":\"verified\""));
+        check(label + "-same-head", args[6].equals(checkpointRootHash(checkpoint)));
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 7 && args[2].equals("--checkpoint-step")) {
+            checkpointStep(args);
+            return;
+        }
+
         if (args.length != 2) throw new IllegalArgumentException("library and public fixture directory required");
         System.load(args[0]);
         Path root = java.nio.file.Paths.get(args[1]);

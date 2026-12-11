@@ -16,6 +16,15 @@ const MAX_CONTEXT_BYTES: usize = 255;
 const BYTE_GAS: i64 = 0;
 const CHUNK_BYTES: usize = 127;
 
+type MldsaVerify = unsafe extern "C" fn(
+    signature: *const u8,
+    message: *const u8,
+    message_len: usize,
+    context: *const u8,
+    context_len: usize,
+    public_key: *const u8,
+) -> i32;
+
 extern "C" {
     fn tos_rust_mldsa44_native_verify(
         sig: *const u8,
@@ -26,6 +35,14 @@ extern "C" {
         public_key: *const u8,
     ) -> i32;
     fn tos_rust_mldsa87_native_verify(
+        sig: *const u8,
+        message: *const u8,
+        message_len: usize,
+        context: *const u8,
+        context_len: usize,
+        public_key: *const u8,
+    ) -> i32;
+    fn tos_rust_mldsa65_native_verify(
         sig: *const u8,
         message: *const u8,
         message_len: usize,
@@ -209,6 +226,14 @@ const MLDSA87_BASE_GAS: i64 = 12_000;
 const MLDSA87_MESSAGE_BYTE_GAS: i64 = 1;
 const MLDSA87_PUBLIC_KEY_BYTES: usize = 2592;
 const MLDSA87_SIGNATURE_BYTES: usize = 4627;
+const SUITE_MLDSA65: i32 = 6;
+// Two thirds of the ML-DSA-87 charge, matching the C++ VM; operand cells are
+// paid at their normal prices. Re-measure on minimum validator hardware
+// before activation.
+const MLDSA65_BASE_GAS: i64 = 8_000;
+const MLDSA65_MESSAGE_BYTE_GAS: i64 = 1;
+const MLDSA65_PUBLIC_KEY_BYTES: usize = 1952;
+const MLDSA65_SIGNATURE_BYTES: usize = 3309;
 // Flat charge; the bytes are paid by cell loads. Repeated verification of loaded cells would
 // cost only reload gas, so one top-level execution and all its child VMs share at most
 // SLH_MAX_PER_EXECUTION attempts, consumed before any SLH gas is charged.
@@ -277,22 +302,43 @@ pub(super) fn execute_pq_suite(engine: &mut Engine) -> Status {
                 fail!(ExceptionCode::FatalError, "ML-DSA-44 verifier backend failure")
             }
         }
-        SUITE_MLDSA87 => {
-            if engine.block_version() < chain_block::MLDSA87_MIN_VERSION {
+        SUITE_MLDSA65 | SUITE_MLDSA87 => {
+            let (min_version, base_gas, byte_gas, key_bytes, sig_bytes, name, verify) =
+                if suite == SUITE_MLDSA65 {
+                    (
+                        chain_block::MLDSA65_MIN_VERSION,
+                        MLDSA65_BASE_GAS,
+                        MLDSA65_MESSAGE_BYTE_GAS,
+                        MLDSA65_PUBLIC_KEY_BYTES,
+                        MLDSA65_SIGNATURE_BYTES,
+                        "ML-DSA-65",
+                        tos_rust_mldsa65_native_verify as MldsaVerify,
+                    )
+                } else {
+                    (
+                        chain_block::MLDSA87_MIN_VERSION,
+                        MLDSA87_BASE_GAS,
+                        MLDSA87_MESSAGE_BYTE_GAS,
+                        MLDSA87_PUBLIC_KEY_BYTES,
+                        MLDSA87_SIGNATURE_BYTES,
+                        "ML-DSA-87",
+                        tos_rust_mldsa87_native_verify as MldsaVerify,
+                    )
+                };
+            if engine.block_version() < min_version {
                 fail!(ExceptionCode::RangeCheckError, "unknown PQ suite");
             }
-            engine.try_use_gas(MLDSA87_BASE_GAS)?;
-            let key = read_bytes(engine, key, MLDSA87_PUBLIC_KEY_BYTES)?;
-            let signature = read_bytes(engine, signature, MLDSA87_SIGNATURE_BYTES)?;
+            engine.try_use_gas(base_gas)?;
+            let key = read_bytes(engine, key, key_bytes)?;
+            let signature = read_bytes(engine, signature, sig_bytes)?;
             let context = read_bytes(engine, context, MAX_CONTEXT_BYTES)?;
-            let message =
-                read_bytes_priced(engine, message, MAX_MESSAGE_BYTES, MLDSA87_MESSAGE_BYTE_GAS)?;
-            if key.len() != MLDSA87_PUBLIC_KEY_BYTES || signature.len() != MLDSA87_SIGNATURE_BYTES {
-                return push_outcome(engine, None, "ML-DSA-87");
+            let message = read_bytes_priced(engine, message, MAX_MESSAGE_BYTES, byte_gas)?;
+            if key.len() != key_bytes || signature.len() != sig_bytes {
+                return push_outcome(engine, None, name);
             }
             // SAFETY: fixed-size buffers checked above, owned for this synchronous call.
             let status = unsafe {
-                tos_rust_mldsa87_native_verify(
+                verify(
                     signature.as_ptr(),
                     message.as_ptr(),
                     message.len(),
@@ -301,14 +347,14 @@ pub(super) fn execute_pq_suite(engine: &mut Engine) -> Status {
                     key.as_ptr(),
                 )
             };
-            // Both parameter sets use the vendored verifier's common invalid-signature status.
+            // All parameter sets use the vendored verifier's common invalid-signature status.
             let invalid_signature = unsafe { tos_rust_mldsa44_invalid_signature };
             if status == 0 {
-                push_outcome(engine, Some(true), "ML-DSA-87")
+                push_outcome(engine, Some(true), name)
             } else if status == invalid_signature {
-                push_outcome(engine, Some(false), "ML-DSA-87")
+                push_outcome(engine, Some(false), name)
             } else {
-                fail!(ExceptionCode::FatalError, "ML-DSA-87 verifier backend failure")
+                fail!(ExceptionCode::FatalError, "{} verifier backend failure", name)
             }
         }
         SUITE_FALCON512 => {

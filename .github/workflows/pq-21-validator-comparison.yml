@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: pq-21-validator-comparison-${{ github.event.pull_request.number || github.ref }}
-  # Keep the two measurements on the machine that started the pair.
+  # Keep all four measurements on the same machine.
   cancel-in-progress: false
 
 defaults:
@@ -21,7 +21,7 @@ defaults:
 jobs:
   paired-loopback-comparison:
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 135
     container:
       image: ghcr.io/${{ github.repository }}-builder:ubuntu-24.04
       credentials:
@@ -46,14 +46,14 @@ jobs:
         uses: ./.github/actions/native-cache
         with:
           profile: pq-mixed-election-release
-      - name: Build one native validator for both runs
+      - name: Build one native validator for the four runs
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
             -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 4 --target create-state toslibjson \
             tos-pq-consensus-key generate-random-id dht-server validator-engine
-      - name: Measure both suites on the same runner
-        timeout-minutes: 32
+      - name: Measure the three single-suite committees and the mixed committee
+        timeout-minutes: 62
         run: |
           mkdir -p pq-comparison
           {
@@ -76,7 +76,7 @@ jobs:
           status=0
           # Debug logs contend with 21 validators and the verifier on a four-vCPU runner.
           # Keep the structured finality events and proof checks enabled at log level 3.
-          for suite in mldsa44 mldsa87; do
+          for suite in mldsa44 mldsa65 mldsa87 mixed; do
             directory="$GITHUB_WORKSPACE/pq-comparison/$suite"
             if ! timeout --signal=INT --kill-after=30s 14m uv run python scripts/pq-n6-cluster.py \
               --build-dir build --artifact-dir "$directory" --base-port "$base_port" \

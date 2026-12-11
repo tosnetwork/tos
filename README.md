@@ -10,8 +10,8 @@
 
 TOS is an open-source Layer-1 blockchain with a masterchain, shardchains and
 native TVM smart-contract execution. Its canonical genesis uses **ML-DSA-44
-validator signatures**. Global version 17 enables **ML-DSA-87** verification in
-the TVM and lets governance admit it for validator consensus. The TVM also
+validator signatures**. The v17 activation build enables **ML-DSA-65** and **ML-DSA-87** verification
+in the TVM and lets governance admit either for validator consensus. The TVM also
 supports Falcon-512, SLH-DSA-SHA2-128s and an LMS fee profile. The PQ wallets
 use dedicated authorization, recovery and fee profiles. The shielded pool
 combines zero-knowledge transaction proofs with
@@ -28,9 +28,9 @@ quantum resistant.
 
 | Layer | Implemented mechanism | What it protects |
 | --- | --- | --- |
-| Validator consensus | ML-DSA-44 (ID 1) by default. ML-DSA-87 (ID 5) when admitted by chain governance | Authenticity of PQ validator consensus signatures |
+| Validator consensus | ML-DSA-44 (ID 1) by default. ML-DSA-65 (ID 6) and ML-DSA-87 (ID 5) when admitted by chain governance | Authenticity of PQ validator consensus signatures |
 | Validator stake | Authorization with an admitted consensus suite, bound to the staking account, election and ADNL | A stake registers only for the account that sends it and the key that signed it |
-| Contract verification | Native `PQCHECKSIG_SUITE` for suites 1–4 from version 16 and suite 5 from version 17, plus dedicated `PQCHECKSIG_MLDSA44`, `PQCHECKSIG_FALCON512_PADDED` and `LMSCHECKFEEHASH` | Explicit PQ authorization in contracts that use it |
+| Contract verification | Native `PQCHECKSIG_SUITE` for suites 1–4 from version 16 and suites 5 and 6 from version 17, plus dedicated `PQCHECKSIG_MLDSA44`, `PQCHECKSIG_FALCON512_PADDED` and `LMSCHECKFEEHASH` | Explicit PQ authorization in contracts that use it |
 | Quantum wallet | ML-DSA-44 primary key, SLH-DSA-SHA2-128s protection and recovery key | Asset authority and recovery of a PQ-only wallet |
 | Wallet fees | LMS fee profile (hash-based, stateful) | Payment of the specified fee classes only; no asset authority |
 | Shielded note spending | One-time ML-DSA-44 key per note | Authorization bound to the private transaction intent |
@@ -46,7 +46,7 @@ remain visible within their respective interfaces.
 ## Post-quantum signature suites
 
 The canonical genesis starts at global version 16 with TVM suites 1–4.
-Global version 17 activates suite 5. The verifier enforces each suite's input bounds and gas schedule.
+Global version 17 activates suites 5 and 6. The verifier enforces each suite's input bounds and gas schedule.
 
 | Suite | Algorithm | Used by | Status |
 | --- | --- | --- | --- |
@@ -55,6 +55,7 @@ Global version 17 activates suite 5. The verifier enforces each suite's input bo
 | 3 | SLH-DSA-SHA2-128s (FIPS 205) | Quantum wallet protection and recovery key | Implemented |
 | 4 | LMS fee profile | Quantum wallet fee authorization | Implemented; authorizes fees only |
 | 5 | ML-DSA-87 (FIPS 204) | Validator consensus keys, stake authorizations and validator votes | Available in the TVM from global version 17. Validator use requires ConfigParam 49 admission |
+| 6 | ML-DSA-65 (FIPS 204) | Validator consensus keys, stake authorizations and validator votes | Available in the TVM from global version 17. Validator use requires ConfigParam 49 admission |
 
 The wallet suites are implemented and tested in this repository. Production
 custody and default activation depend on the release gates in the
@@ -73,6 +74,7 @@ The canonical genesis profile uses:
 - elections in which a wallet or nominator pool stakes directly with the Elector.
 
 ML-DSA-44 public keys are 1,312 bytes and signatures are 2,420 bytes.
+ML-DSA-65 public keys are 1,952 bytes and signatures are 3,309 bytes.
 ML-DSA-87 public keys are 2,592 bytes and signatures are 4,627 bytes.
 Certificates and proofs checked across a rotation use the suite recorded in
 each validator's descriptor.

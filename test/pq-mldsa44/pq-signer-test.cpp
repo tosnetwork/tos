@@ -154,6 +154,21 @@ int main() {
   assert(valid_public_key(PQAlgorithmId::mldsa87, key87->consensus_key().public_key));
   assert(valid_signature(PQAlgorithmId::mldsa87, signature87->signature));
 
+  const auto suite65 = PQAlgorithmId::mldsa65;
+  const auto key65 = ValidatorPQKeyStore::from_seed(seed, suite65);
+  assert(key65);
+  assert(key65->consensus_key().public_key.size() == 1952);
+  assert(key65->consensus_key().key_id != key87->consensus_key().key_id);
+  assert(key65->consensus_key().key_id != a->consensus_key().key_id);
+  const auto signature65 = key65->sign_consensus(msg);
+  assert(signature65 && signature65->algorithm_id == suite65 && signature65->signature.size() == 3309);
+  assert(verify_consensus_signature(suite65, msg, simplex_sign_context, signature65->signature,
+                                    key65->consensus_key().public_key) == VerifyResult::valid);
+  assert(verify_consensus_signature(suite65, msg, validator_election_context, signature65->signature,
+                                    key65->consensus_key().public_key) == VerifyResult::invalid);
+  assert(verify_consensus_signature(PQAlgorithmId::mldsa87, msg, simplex_sign_context, signature65->signature,
+                                    key65->consensus_key().public_key) == VerifyResult::malformed_input);
+
   printf(
       "PQ_SIGNER_OK signer->verifier valid for all three signed surfaces; context-substitution(all 4 frozen "
       "surfaces)+tamper+wrongmsg rejected; "

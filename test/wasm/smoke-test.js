@@ -66,56 +66,58 @@ async function main() {
     fail(`the emulator reports ${JSON.stringify(emulatorVersion)}, not commit ${commit}`);
   }
 
-  const vector = JSON.parse(execFileSync('python3', [path.join(__dirname, 'mldsa87-smoke-input.py')], {
-    encoding: 'utf8',
-  }));
-  // A FunC assembly directive runs inside the compiler's embedded Fift.
-  const assembly = `0 B{${Buffer.from(vector.params.code, 'base64').toString('hex')}} B>boc <s 17 1024 runvmx { 0 0 / drop } if NOP`;
-  const compiledWithVerification = await compile(`() verify_at_compile_time() impure asm ${JSON.stringify(assembly)};\n() recv_internal() impure { verify_at_compile_time(); }`);
-  if (compiledWithVerification.status !== 'ok') {
-    fail(`embedded Fift failed to verify ML-DSA-87: ${compiledWithVerification.message}`);
-  }
   const fift = path.resolve(dir, 'fift.js');
   const fiftVersion = execFileSync(process.execPath, [fift, '-V'], { encoding: 'utf8' });
   if (!fiftVersion.includes(`Commit: ${commit},`)) {
     fail(`Fift reports ${JSON.stringify(fiftVersion.trim())}, not commit ${commit}`);
   }
-  for (const [version, exitCode] of [[17, '0'], [16, '5']]) {
-    const input = `0 "${vector.params.code}" base64>B B>boc <s ${version} 1024 runvmx . cr\n`;
-    const result = spawnSync(process.execPath, [fift, '-v', '0', '-n', '-'], {
-      input,
+  for (const suite of [5, 6]) {
+    const vector = JSON.parse(execFileSync('python3', [path.join(__dirname, 'mldsa87-smoke-input.py'), String(suite)], {
       encoding: 'utf8',
-      timeout: 20000,
-    });
-    const actual = result.stdout?.trim();
-    if (result.error || result.status !== 0 || actual !== exitCode) {
-      const detail = result.error?.message || result.stderr?.split('\n')
-        .filter((line) => line.length < 500).slice(0, 8).join('\n');
-      fail(`Fift suite 5 under v${version}: expected ${exitCode}, got ${JSON.stringify(actual)} (process status ${result.status})\n${detail}`);
+    }));
+    // A FunC assembly directive runs inside the compiler's embedded Fift.
+    const assembly = `0 B{${Buffer.from(vector.params.code, 'base64').toString('hex')}} B>boc <s 17 1024 runvmx { 0 0 / drop } if NOP`;
+    const compiledWithVerification = await compile(`() verify_at_compile_time() impure asm ${JSON.stringify(assembly)};\n() recv_internal() impure { verify_at_compile_time(); }`);
+    if (compiledWithVerification.status !== 'ok') {
+      fail(`embedded Fift failed to verify suite ${suite}: ${compiledWithVerification.message}`);
     }
-  }
-
-  function getMethod(version, exitCode) {
-    const inputs = [JSON.stringify(vector.params), vector.stack, vector.versions[version]].map((input) => {
-      const size = emulator.lengthBytesUTF8(input) + 1;
-      const pointer = emulator._malloc(size);
-      emulator.stringToUTF8(input, pointer, size);
-      return pointer;
-    });
-    let resultPtr = 0;
-    try {
-      resultPtr = emulator._run_get_method(...inputs);
-      const reply = JSON.parse(emulator.UTF8ToString(resultPtr));
-      if (!reply.output?.success || reply.output.vm_exit_code !== exitCode) {
-        fail(`suite 5 under v${version} returned ${JSON.stringify(reply.output ?? reply)}`);
+    for (const [version, exitCode] of [[17, '0'], [16, '5']]) {
+      const input = `0 "${vector.params.code}" base64>B B>boc <s ${version} 1024 runvmx . cr\n`;
+      const result = spawnSync(process.execPath, [fift, '-v', '0', '-n', '-'], {
+        input,
+        encoding: 'utf8',
+        timeout: 20000,
+      });
+      const actual = result.stdout?.trim();
+      if (result.error || result.status !== 0 || actual !== exitCode) {
+        const detail = result.error?.message || result.stderr?.split('\n')
+          .filter((line) => line.length < 500).slice(0, 8).join('\n');
+        fail(`Fift suite ${suite} under v${version}: expected ${exitCode}, got ${JSON.stringify(actual)} (process status ${result.status})\n${detail}`);
       }
-    } finally {
-      for (const input of inputs) emulator._free(input);
-      if (resultPtr) emulator._free(resultPtr);
     }
+
+    function getMethod(version, exitCode) {
+      const inputs = [JSON.stringify(vector.params), vector.stack, vector.versions[version]].map((input) => {
+        const size = emulator.lengthBytesUTF8(input) + 1;
+        const pointer = emulator._malloc(size);
+        emulator.stringToUTF8(input, pointer, size);
+        return pointer;
+      });
+      let resultPtr = 0;
+      try {
+        resultPtr = emulator._run_get_method(...inputs);
+        const reply = JSON.parse(emulator.UTF8ToString(resultPtr));
+        if (!reply.output?.success || reply.output.vm_exit_code !== exitCode) {
+          fail(`suite ${suite} under v${version} returned ${JSON.stringify(reply.output ?? reply)}`);
+        }
+      } finally {
+        for (const input of inputs) emulator._free(input);
+        if (resultPtr) emulator._free(resultPtr);
+      }
+    }
+    getMethod(16, 5);
+    getMethod(17, 0);
   }
-  getMethod(16, 5);
-  getMethod(17, 0);
 
   console.log(`wasm smoke test: passed (code hash ${good.codeHashHex}, commit ${commit})`);
 }

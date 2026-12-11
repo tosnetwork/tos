@@ -17,6 +17,8 @@
 namespace tos::pq {
 
 struct ValidatorPQKeyStore::Secret {
+  static_assert(MLDSA44_SECRETKEYBYTES <= MLDSA87_SECRETKEYBYTES);
+  static_assert(MLDSA65_SECRETKEYBYTES <= MLDSA87_SECRETKEYBYTES);
   std::array<std::uint8_t, MLDSA87_SECRETKEYBYTES> sk{};
   ~Secret() {
     OPENSSL_cleanse(sk.data(), sk.size());

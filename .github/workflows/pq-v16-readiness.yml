@@ -111,14 +111,16 @@ jobs:
           build/crypto/pq/test-pq-v16-parity artifacts/scenarios.tsv > artifacts/cpp.tsv
           tosctl/src/target/release/examples/pq-parity artifacts/scenarios.tsv > artifacts/rust.tsv
           python test/pq-readiness/compare.py artifacts/scenarios.tsv artifacts/cpp.tsv artifacts/rust.tsv --out artifacts/parity.json
-      - name: Verify ML-DSA-87 suite parity and gas
+      - name: Verify ML-DSA-65 and ML-DSA-87 suite parity and gas
         run: |
           python test/rescue-fee-gate/mldsa87_parity.py artifacts/mldsa87-scenarios.tsv
-          build/crypto/pq/test-pq-suite-parity artifacts/mldsa87-scenarios.tsv > artifacts/mldsa87-cpp.tsv
-          tosctl/src/target/release/examples/suite-parity artifacts/mldsa87-scenarios.tsv > artifacts/mldsa87-rust.tsv
-          cat test/rescue-fee-gate/suite-expected.tsv test/rescue-fee-gate/mldsa87-expected.tsv > artifacts/mldsa87-expected.tsv
-          python test/rescue-fee-gate/compare.py artifacts/mldsa87-scenarios.tsv \
-            artifacts/mldsa87-cpp.tsv artifacts/mldsa87-rust.tsv artifacts/mldsa87-expected.tsv
+          python test/rescue-fee-gate/mldsa65_parity.py artifacts/mldsa65-scenarios.tsv
+          cat artifacts/mldsa87-scenarios.tsv artifacts/mldsa65-scenarios.tsv > artifacts/mldsa-v17-scenarios.tsv
+          build/crypto/pq/test-pq-suite-parity artifacts/mldsa-v17-scenarios.tsv > artifacts/mldsa-v17-cpp.tsv
+          tosctl/src/target/release/examples/suite-parity artifacts/mldsa-v17-scenarios.tsv > artifacts/mldsa-v17-rust.tsv
+          cat test/rescue-fee-gate/suite-expected.tsv test/rescue-fee-gate/mldsa87-expected.tsv test/rescue-fee-gate/mldsa65-expected.tsv > artifacts/mldsa-v17-expected.tsv
+          python test/rescue-fee-gate/compare.py artifacts/mldsa-v17-scenarios.tsv \
+            artifacts/mldsa-v17-cpp.tsv artifacts/mldsa-v17-rust.tsv artifacts/mldsa-v17-expected.tsv
       - name: Compare whole transactions, so the action phase is covered too
         run: |
           python test/pq-readiness/tx_parity.py --build build \
@@ -188,7 +190,7 @@ jobs:
           for name in commit.txt scenarios.tsv cpp.tsv rust.tsv parity.json tx-parity/emulator.tsv tx-parity/rust.tsv sdk/sdk.json sdk/contracts.json sdk/module-func.boc sdk/module-tol.boc sdk/wallet-func.boc sdk/wallet-tol.boc sdk/agent.boc; do
             cmp "$X/$name" "$A/$name"
           done
-          for name in mldsa87-scenarios.tsv mldsa87-cpp.tsv mldsa87-rust.tsv mldsa87-expected.tsv; do
+          for name in mldsa87-scenarios.tsv mldsa65-scenarios.tsv mldsa-v17-scenarios.tsv mldsa-v17-cpp.tsv mldsa-v17-rust.tsv mldsa-v17-expected.tsv; do
             cmp "$X/$name" "$A/$name"
           done
           python - <<'PY'
