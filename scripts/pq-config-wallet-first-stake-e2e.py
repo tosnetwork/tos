@@ -35,8 +35,10 @@ from tostester.install import Install  # noqa: E402
 from tostester.pq_election_fixture import (  # noqa: E402
     NEW_STAKE_OP,
     STAKE_ACCEPTED_OP,
+    StakeOrder,
     parse_stake_order,
 )
+from tostester.zerostate import PqInitialValidator  # noqa: E402
 
 spec = importlib.util.spec_from_file_location(
     "nominator_pool_lifecycle", REPO / "scripts/nominator-pool-lifecycle-e2e.py"
@@ -72,8 +74,8 @@ def reserve_ports(*ports: int) -> None:
             sock.close()
 
 
-def wallet_elector_stakes(transactions: list, wallet: Address) -> list[tuple[int, bytes]]:
-    """Each NEW_STAKE the product wallet sent straight to the Elector: (query ID, ADNL).
+def wallet_elector_stakes(transactions: list, wallet: Address) -> list[StakeOrder]:
+    """Read each complete NEW_STAKE the product wallet sent straight to the Elector.
 
     The ADNL comes from the body the Elector parsed, because the CLI may create a
     fresh transport address rather than use the fixture's.
@@ -90,9 +92,17 @@ def wallet_elector_stakes(transactions: list, wallet: Address) -> list[tuple[int
         view = message.body.begin_parse()
         if view.remaining_bits < 96 or view.load_uint(32) != NEW_STAKE_OP:
             continue
-        order = parse_stake_order(message.body, with_amount=False)
-        stakes.append((order.query_id, order.adnl_addr))
+        stakes.append(parse_stake_order(message.body, with_amount=False))
     return stakes
+
+
+def require_node_stake_order(order: StakeOrder, held: PqInitialValidator, election: int) -> None:
+    if (
+        order.algorithm_id != held.algorithm_id
+        or order.public_key != held.public_key
+        or order.stake_at != election
+    ):
+        raise RuntimeError("the Elector stake does not match the node's suite, key or election")
 
 
 def created_wallet_address(output: str) -> Address:
@@ -156,12 +166,14 @@ async def cli(
 
 
 async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> None:
+    algorithm = lifecycle_module.CONSENSUS_ALGORITHMS[args.consensus_algorithm]
     life = lifecycle_module.PoolLifecycle(
         Install(args.build_dir, REPO),
         run_dir,
         args.base_port,
         campaign_run_id="pq-config-wallet-product-first-stake",
         product_rpc_address=f"127.0.0.1:{args.rpc_port}",
+        consensus_algorithm=algorithm,
     )
     # tosctl refuses to write its configuration and vault under a
     # group-writable checkout; evidence stays in run_dir.
@@ -219,12 +231,15 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
         life.prepare_pq_election_fixture()
         life.stake_spare_directly(wallet)
         await life.bring_up_network()
+        await life.verify_live_global_version()
+        report["consensus_algorithm_id"] = algorithm
+        report["verified_global_version"] = 16 if algorithm == lifecycle_module.MLDSA44 else 17
         await life.fund_wallets()
         await life.deploy_pool()
         assert life.client is not None and life.network is not None
         node = life.nodes[PRODUCT_NODE]
         held = node.pq_initial_validator
-        if held is None or held.validator_id != wallet.hash_part:
+        if held is None or held.validator_id != wallet.hash_part or held.algorithm_id != algorithm:
             raise AssertionError("the product node's validator id is not the product wallet")
 
         document = json.loads(config.read_text())
@@ -450,14 +465,16 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
         # A product first-stake acknowledgement must be located by the exact
         # query id of the wallet's stake as the Elector received it.
         stakes = wallet_elector_stakes(elector_txs, wallet)
-        report["stake_feedback"] = {"elector_stake_query_ids": [query for query, _ in stakes]}
+        report["stake_feedback"] = {"elector_stake_query_ids": [order.query_id for order in stakes]}
         if cli_error is not None and len(stakes) != 1:
             raise RuntimeError(
                 f"product CLI failed before an exact Elector stake was observed: {cli_error}"
             )
         if len(stakes) != 1:
             raise RuntimeError(f"expected one product stake, found {len(stakes)}")
-        query_id, adnl = stakes[0]
+        order = stakes[0]
+        require_node_stake_order(order, held, election)
+        query_id, adnl = order.query_id, order.adnl_addr
         # The Elector answers the sender, so its reply is in the wallet's history.
         # A CLI parse failure can occur before that answer arrives; give the exact
         # query a bounded observation window, and an absent answer at the boundary
@@ -496,6 +513,9 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
             "query_id": query_id,
             "elector_reply": reply,
             "elector_stake_seen": True,
+            "consensus_algorithm_id": order.algorithm_id,
+            "key_id": held.key_id.hex(),
+            "signature_bytes": len(order.signature),
             "feedback_window_seconds": 45,
             "classification": "ELECTOR_REPLY_OBSERVED" if reply is not None else "INCONCLUSIVE",
         }
@@ -533,7 +553,26 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
             ),
             interval=5,
         )
+        active_set = lifecycle_module.decode_validator_set(await life.client.get_config_param(34))
+        members = active_set["validators"]
+        product_members = [
+            member for member in members if member["controller_id_hex"] == wallet_hex
+        ]
+        if (
+            active_set["utime_since"] != election
+            or len(members) != selection.total
+            or any(member["algorithm_id"] != algorithm for member in members)
+            or len(product_members) != 1
+            or product_members[0]["adnl_id_hex"] != adnl.hex()
+            or product_members[0]["consensus_key_id_hex"] != held.key_id.hex()
+        ):
+            raise RuntimeError(
+                "live ConfigParam 34 did not install the product stake's suite and key"
+            )
         report["live_config34"] = {
+            "cell_hash": active_set["cell_hash"],
+            "consensus_algorithm_id": algorithm,
+            "key_id": held.key_id.hex(),
             "utime_since": selection.utime_since,
             "validator_id": wallet_hex,
             "adnl_id": adnl.hex(),
@@ -572,6 +611,9 @@ async def main() -> int:
     parser.add_argument("--rpc-port", type=int, default=25120)
     parser.add_argument("--service-port", type=int, default=25130)
     parser.add_argument("--caller", choices=("config-wallet", "daemon"), default="config-wallet")
+    parser.add_argument(
+        "--consensus-algorithm", choices=lifecycle_module.CONSENSUS_ALGORITHMS, default="mldsa44"
+    )
     args = parser.parse_args()
     reserve_ports(*range(args.base_port, args.base_port + 17), args.rpc_port, args.service_port)
     run_dir = (args.run_root / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")).resolve()

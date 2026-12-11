@@ -66,23 +66,30 @@ def _first_stake_module():
     return module
 
 
-def test_product_first_stake_reads_the_adnl_the_elector_received(monkeypatch):
+@pytest.mark.parametrize(
+    ("suite", "public_bytes", "signature_bytes"), [(1, 1312, 2420), (6, 1952, 3309)]
+)
+def test_product_first_stake_reads_the_complete_elector_order(
+    monkeypatch, suite, public_bytes, signature_bytes
+):
     module = _first_stake_module()
     wallet = Address((-1, bytes([0x31]) * 32))
     stranger = Address((-1, bytes([0x42]) * 32))
     adnl = bytes([0xA5]) * 32
+    public_key = bytes([0x11]) * public_bytes
+    signature = bytes([0x22]) * signature_bytes
 
     def stake(query_id):
         return (
             Builder()
             .store_uint(0x4E73744B, 32)
             .store_uint(query_id, 64)
-            .store_uint(1, 16)
-            .store_ref(_pq_bytes(bytes([0x11]) * 1312))
+            .store_uint(suite, 16)
+            .store_ref(_pq_bytes(public_key))
             .store_uint(123, 32)
             .store_uint(0x10000, 32)
             .store_bytes(adnl)
-            .store_ref(_pq_bytes(bytes([0x22]) * 2420))
+            .store_ref(_pq_bytes(signature))
             .end_cell()
         )
 
@@ -98,8 +105,18 @@ def test_product_first_stake_reads_the_adnl_the_elector_received(monkeypatch):
         received(wallet, recover),
     ]
     monkeypatch.setattr(module.lifecycle_module, "_decoded_transaction", lambda raw: raw)
-    assert module.wallet_elector_stakes(transactions, wallet) == [(17, adnl)]
-    assert module.wallet_elector_stakes(transactions, stranger) == [(18, adnl)]
+    (order,) = module.wallet_elector_stakes(transactions, wallet)
+    assert (order.query_id, order.adnl_addr, order.algorithm_id) == (17, adnl, suite)
+    assert (order.public_key, order.signature) == (public_key, signature)
+    assert module.wallet_elector_stakes(transactions, stranger)[0].query_id == 18
+    held = SimpleNamespace(algorithm_id=suite, public_key=public_key)
+    module.require_node_stake_order(order, held, 123)
+    with pytest.raises(RuntimeError, match="does not match the node"):
+        module.require_node_stake_order(
+            order, SimpleNamespace(algorithm_id=2, public_key=public_key), 123
+        )
+    with pytest.raises(RuntimeError, match="does not match the node"):
+        module.require_node_stake_order(order, held, 124)
     with pytest.raises(ValueError, match="trailing data"):
         module.wallet_elector_stakes(
             [received(wallet, Builder().store_cell(stake(19)).store_uint(1, 1).end_cell())], wallet
