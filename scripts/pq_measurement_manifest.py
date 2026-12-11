@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import subprocess
@@ -191,8 +192,15 @@ def load_acceptance_criteria(path: Path, *, release: bool) -> dict[str, Any]:
 
     for field in POSITIVE_CRITERIA_FIELDS + ZERO_CRITERIA_FIELDS:
         value = criteria.get(field)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-            raise ManifestError(f"acceptance criteria field {field} is not a non-negative number")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or (isinstance(value, float) and not math.isfinite(value))
+            or value < 0
+        ):
+            raise ManifestError(
+                f"acceptance criteria field {field} is not a finite non-negative number"
+            )
     for field in (
         "max_cpu_fraction",
         "max_rss_fraction",
