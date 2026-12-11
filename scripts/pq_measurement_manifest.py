@@ -16,9 +16,11 @@ import json
 import math
 import os
 import platform
+import re
 import subprocess
 import sys
 import uuid
+from collections import Counter
 from ipaddress import IPv4Address, IPv4Network
 from itertools import product
 from pathlib import Path
@@ -423,6 +425,147 @@ def validate_manifest_inputs(
         if not is_sha256(digest):
             raise ManifestError("manifest field n5_closure_sha256 is not a SHA-256 digest")
         validate_n5_closure(n5_closure_path, manifest["git_commit"], expected_sha256=digest)
+
+
+def audit_collection_matrix(
+    manifest_paths: list[Path],
+    criteria_path: Path,
+    matrix_path: Path,
+    host_inventory_path: Path,
+    n5_closure_path: Path,
+) -> dict[str, Any]:
+    """Check that every planned case and repetition has one frozen collection manifest."""
+    matrix_bytes = matrix_path.read_bytes()
+    matrix_sha256 = hashlib.sha256(matrix_bytes).hexdigest()
+    reference = None
+    seen_runs: set[str] = set()
+    runs: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+    counts: Counter[tuple[str, str, str]] = Counter()
+    network_settings: dict[str, dict[str, Any]] = {}
+    fault_schedules: dict[tuple[str, str, int], str] = {}
+    for path in manifest_paths:
+        raw = path.read_bytes()
+        manifest = json.loads(raw)
+        if (
+            not isinstance(manifest, dict)
+            or type(manifest.get("schema_version")) is not int
+            or manifest["schema_version"] != SCHEMA_VERSION
+            or manifest.get("mode") != "collection"
+            or manifest.get("dirty_tree") is not False
+            or manifest.get("release_evidence_eligible") is not False
+        ):
+            raise ManifestError(f"{path}: expected a clean collection manifest")
+        validate_manifest(manifest)
+        for field in ("git_commit", "git_tree"):
+            if not isinstance(manifest[field], str) or not re.fullmatch(
+                r"[0-9a-f]{40}", manifest[field]
+            ):
+                raise ManifestError(f"{path}: invalid Git object ID in {field}")
+        if manifest["test_matrix_sha256"] != matrix_sha256:
+            raise ManifestError(f"{path}: collection uses a different test matrix")
+        validate_manifest_inputs(
+            manifest,
+            criteria_path,
+            matrix_path,
+            host_inventory_path,
+            n5_closure_path=n5_closure_path,
+        )
+        common = {
+            key: manifest[key]
+            for key in (
+                "git_commit",
+                "git_tree",
+                "test_matrix_sha256",
+                "acceptance_criteria_sha256",
+                "host_inventory_sha256",
+                "n5_closure_sha256",
+            )
+        }
+        common["validator_engine_sha256"] = _lookup(manifest, ("build", "validator_engine_sha256"))
+        common["protocol_settings"] = {
+            field: manifest["chain"][field]
+            for field in (
+                "node_count",
+                "shard_committee_count",
+                "validator_pool_count",
+                "config_param_16",
+                "config_param_28",
+                "config_param_30",
+                "block_limits",
+                "gas_limits",
+                "collated_data_limits",
+            )
+        }
+        common["pending_finality_limits"] = manifest["resources"]["pending_finality"]
+        if reference is None:
+            reference = common
+        elif common != reference:
+            raise ManifestError(f"{path}: collection does not share the frozen build and inputs")
+
+        run_id = manifest["run_id"]
+        if not isinstance(run_id, str) or not run_id.strip() or run_id in seen_runs:
+            raise ManifestError(f"{path}: invalid or repeated collection run ID")
+        seen_runs.add(run_id)
+        suite, network, workload = (
+            manifest["chain"]["committee_suite"],
+            manifest["network"]["profile_name"],
+            manifest["workload"]["profile"],
+        )
+        repetition = manifest["workload"]["repetition"]
+        key = (suite, network, workload, repetition)
+        if key in runs:
+            raise ManifestError(
+                f"{path}: collection repeats a scheduled case and repetition {key!r}"
+            )
+        settings = {
+            field: manifest["network"][field]
+            for field in ("latency_matrix_sha256", "jitter", "loss", "bandwidth_cap")
+        }
+        if not is_sha256(settings["latency_matrix_sha256"]):
+            raise ManifestError(f"{path}: collection has an invalid latency matrix digest")
+        if network_settings.setdefault(network, settings) != settings:
+            raise ManifestError(
+                f"{path}: collection changed settings for network profile {network}"
+            )
+        fault_schedule = manifest["workload"]["fault_schedule_sha256"]
+        fault_key = network, workload, repetition
+        if not is_sha256(fault_schedule):
+            raise ManifestError(f"{path}: collection has an invalid fault schedule digest")
+        if fault_schedules.setdefault(fault_key, fault_schedule) != fault_schedule:
+            raise ManifestError(
+                f"{path}: collection changed the matched fault schedule {fault_key!r}"
+            )
+        runs[key] = {
+            "committee_suite": suite,
+            "network_profile": network,
+            "workload": workload,
+            "repetition": repetition,
+            "run_id": run_id,
+            "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+            "fault_schedule_sha256": fault_schedule,
+        }
+        counts[suite, network, workload] += 1
+    if reference is None:
+        raise ManifestError("no collection manifests supplied")
+
+    schedule = json.loads(matrix_bytes)["cases"]
+    for case in schedule:
+        combination = case["committee_suite"], case["network_profile"], case["workload"]
+        if counts[combination] != case["repetitions"]:
+            raise ManifestError(
+                f"collection case {combination!r} has {counts[combination]} of "
+                f"{case['repetitions']} scheduled repetitions"
+            )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "kind": "collection-plan-coverage",
+        "case_count": len(schedule),
+        "run_count": len(runs),
+        "inputs": reference,
+        "network_profiles": network_settings,
+        "runs": [runs[key] for key in sorted(runs)],
+        "release_evidence_eligible": False,
+    }
 
 
 def _cpu_model() -> str:

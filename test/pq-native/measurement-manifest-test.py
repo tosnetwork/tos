@@ -753,6 +753,105 @@ with (
         module.validate_manifest_inputs(
             collection, criteria, matrix, inventory, n5_closure_path=closure_external
         )
+        matrix_cases = json.loads(matrix.read_bytes())["cases"]
+        plan_dir = Path(inventory_dir) / "plan"
+        plan_dir.mkdir()
+        plans = []
+        for index, case in enumerate(matrix_cases):
+            for repetition in range(1, case["repetitions"] + 1):
+                planned = {
+                    **collection,
+                    "run_id": f"test-case-{index}-repeat-{repetition}",
+                    "chain": {**collection["chain"], "committee_suite": case["committee_suite"]},
+                    "network": {**collection["network"], "profile_name": case["network_profile"]},
+                    "workload": {
+                        **collection["workload"],
+                        **{
+                            field: case[field]
+                            for field in (
+                                "warmup_duration_seconds",
+                                "measurement_duration_seconds",
+                                "drain_duration_seconds",
+                                "target_transactions_per_second",
+                            )
+                        },
+                        "profile": case["workload"],
+                        "repetition": repetition,
+                    },
+                }
+                path = plan_dir / f"{index:02d}-{repetition}.json"
+                path.write_text(json.dumps(planned), encoding="utf-8")
+                plans.append(path)
+
+        def audit(paths):
+            return module.audit_collection_matrix(
+                paths, criteria, matrix, inventory, closure_external
+            )
+
+        result = audit(plans)
+        if (
+            result["case_count"] != 36
+            or result["run_count"] != 72
+            or result["release_evidence_eligible"] is not False
+            or audit(list(reversed(plans))) != result
+        ):
+            fail("complete collection matrix did not give a deterministic preregistration receipt")
+        cli = [
+            sys.executable,
+            str(repo_root / "scripts/check-n6-collection-matrix.py"),
+            "--acceptance-criteria",
+            str(criteria),
+            "--test-matrix",
+            str(matrix),
+            "--host-inventory",
+            str(inventory),
+            "--n5-closure",
+            str(closure_external),
+        ]
+        cli_output = subprocess.check_output([*cli, *map(str, plans)], text=True)
+        if json.loads(cli_output) != result:
+            fail("collection matrix CLI returned a different preregistration receipt")
+
+        def refuse_collection(paths, expected):
+            try:
+                audit(paths)
+                fail(f"collection audit accepted {expected}")
+            except module.ManifestError as exc:
+                if expected not in str(exc):
+                    fail(f"collection audit reported the wrong refusal: {exc}")
+
+        refuse_collection(plans[:-1], "scheduled repetitions")
+        refuse_collection([*plans, plans[0]], "repeated collection run ID")
+        duplicate = plan_dir / "duplicate.json"
+        duplicate.write_text(
+            json.dumps({**json.loads(plans[0].read_bytes()), "run_id": "different-run"}),
+            encoding="utf-8",
+        )
+        refuse_collection([*plans, duplicate], "repeats a scheduled case and repetition")
+        changed = plan_dir / "changed.json"
+        last = json.loads(plans[-1].read_bytes())
+        for mutant, expected in (
+            ({"run_id": json.loads(plans[0].read_bytes())["run_id"]}, "repeated collection run ID"),
+            ({"git_tree": "a" * 40}, "share the frozen build and inputs"),
+            ({"git_tree": "not-a-tree"}, "invalid Git object ID"),
+            ({"release_evidence_eligible": True}, "expected a clean collection manifest"),
+            ({"test_matrix_sha256": "f" * 64}, "different test matrix"),
+            (
+                {"network": {**last["network"], "jitter": "different"}},
+                "changed settings for network profile",
+            ),
+            (
+                {"workload": {**last["workload"], "fault_schedule_sha256": "c" * 64}},
+                "changed the matched fault schedule",
+            ),
+            (
+                {"chain": {**last["chain"], "block_limits": "different"}},
+                "share the frozen build and inputs",
+            ),
+        ):
+            changed.write_text(json.dumps({**last, **mutant}), encoding="utf-8")
+            refuse_collection([*plans[:-1], changed], expected)
+
         inventory.write_text(raw_inventory + "\n", encoding="utf-8")
         try:
             module.validate_manifest_inputs(
