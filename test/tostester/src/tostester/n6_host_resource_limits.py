@@ -14,9 +14,9 @@ RESOURCE_LIMITS = (
 )
 
 
-def approved_resource_limits(
+def read_approved_criteria(
     raw: bytes, expected_sha256: Any, hardware_profile: Any
-) -> dict[str, Decimal]:
+) -> dict[str, Any]:
     if hashlib.sha256(raw).hexdigest() != expected_sha256:
         raise ValueError("resource thresholds do not match the approved criteria digest")
     criteria = json.loads(raw, parse_float=Decimal)
@@ -30,6 +30,13 @@ def approved_resource_limits(
         or criteria.get("release_hardware_profile") != hardware_profile
     ):
         raise ValueError("resource thresholds do not name the approved hardware profile")
+    return criteria
+
+
+def approved_resource_limits(
+    raw: bytes, expected_sha256: Any, hardware_profile: Any
+) -> dict[str, Decimal]:
+    criteria = read_approved_criteria(raw, expected_sha256, hardware_profile)
     limits = {}
     for name in RESOURCE_LIMITS:
         value = criteria.get(name)
@@ -39,6 +46,16 @@ def approved_resource_limits(
             raise ValueError(f"invalid approved resource threshold {name}")
         limits[name] = value
     return limits
+
+
+def approved_finality_limit(raw: bytes, expected_sha256: Any, hardware_profile: Any) -> Decimal:
+    criteria = read_approved_criteria(raw, expected_sha256, hardware_profile)
+    value = criteria.get("max_p99_persisted_finality_ms")
+    if type(value) is int:
+        value = Decimal(value)
+    if not isinstance(value, Decimal) or not value.is_finite() or value <= 0:
+        raise ValueError("invalid approved max_p99_persisted_finality_ms")
+    return value
 
 
 def _reading(row: Any, field: str, *, positive: bool = False) -> int:

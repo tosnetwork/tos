@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 from contextlib import redirect_stderr
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -59,8 +60,10 @@ from tostester.n6_cluster import (  # noqa: E402
 from tostester.n6_finality_capture import (  # noqa: E402
     bound_workload_finality,
     collect_workload_block_proofs,
+    evaluate_workload_finality,
     verify_workload_block_proofs,
 )
+from tostester.n6_host_resource_limits import approved_finality_limit  # noqa: E402
 from tostester.process_backend import LocalProcessBackend, RemoteCommandBackend  # noqa: E402
 
 
@@ -2136,6 +2139,24 @@ def check_calibrated_workload_finality() -> None:
         and calibrated["upper_ms_by_validator"]["node-2"]["p99"] == 160 / 1_000_000,
         "cross-host persistence lost the worst-case clock envelope",
     )
+    at_limit = evaluate_workload_finality(calibrated, Decimal("0.000160"))
+    above_limit = evaluate_workload_finality(calibrated, Decimal("0.000159"))
+    require(at_limit["passed"], "finality rejected an inclusive p99 threshold")
+    require(
+        not above_limit["passed"]
+        and not above_limit["nodes"]["node-2"]["passed"]
+        and above_limit["nodes"]["node-2"]["p99_upper_ns"] == 160,
+        "finality accepted an upper bound above the exact p99 threshold",
+    )
+    percentile_control = {
+        "upper_ms_by_validator": {"node-1": {}},
+        "observations": [{"markers": {"node-1": {"upper_ns": upper}}} for upper in range(1, 101)],
+    }
+    require(
+        evaluate_workload_finality(percentile_control, Decimal("0.000099"))["passed"]
+        and not evaluate_workload_finality(percentile_control, Decimal("0.000098"))["passed"],
+        "finality did not use the inclusive nearest-rank p99",
+    )
     too_wide = bound_workload_finality(
         sample, probes, clocks, max_rate_error_ppm=0, max_clock_uncertainty_ns=49
     )
@@ -2152,12 +2173,40 @@ def check_calibrated_workload_finality() -> None:
         and out_of_window["upper_ms_by_validator"]["node-1"]["count"] == 1,
         "an uncertainty failure disappeared from the validator results",
     )
+    incomplete = evaluate_workload_finality(out_of_window, Decimal("100"))
+    require(
+        not incomplete["passed"] and incomplete["nodes"]["node-2"]["missing_bounds"] == 1,
+        "finality accepted a committee with missing timestamp bounds",
+    )
     try:
         bound_workload_finality(sample, probes, {**clocks, "node-2": "other-clock"}, **limits)
     except ValueError as error:
         require("differs from the measured process" in str(error), str(error))
     else:
         raise AssertionError("finality accepted a calibration for a different process clock")
+
+    criteria = (
+        b'{"schema_version":1,"release_hardware_profile":"approved",'
+        b'"max_p99_persisted_finality_ms":0.000160}'
+    )
+    digest = hashlib.sha256(criteria).hexdigest()
+    require(
+        approved_finality_limit(criteria, digest, "approved") == Decimal("0.000160"),
+        "finality threshold lost precision while reading the approved source",
+    )
+    for altered, expected_digest, reason in (
+        (criteria.replace(b"0.000160", b"1"), digest, "approved criteria digest"),
+        (criteria.replace(b"0.000160", b"NaN"), None, "invalid approved"),
+        (criteria.replace(b"0.000160", b"0"), None, "invalid approved"),
+    ):
+        try:
+            approved_finality_limit(
+                altered, expected_digest or hashlib.sha256(altered).hexdigest(), "approved"
+            )
+        except ValueError as error:
+            require(reason in str(error), str(error))
+        else:
+            raise AssertionError("unapproved finality threshold passed")
 
 
 def check_calibrated_resource_window() -> None:

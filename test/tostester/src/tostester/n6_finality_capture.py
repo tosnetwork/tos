@@ -6,6 +6,8 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Iterable
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -193,6 +195,32 @@ def bound_workload_finality(
             node: _persisted_percentiles_ms(times) for node, times in upper_times.items()
         },
         "observations": observations,
+    }
+
+
+def evaluate_workload_finality(calibrated: dict[str, Any], max_p99_ms: Decimal) -> dict[str, Any]:
+    """Apply the approved p99 limit to every seat, including incomplete samples."""
+    limit_ns = Fraction(max_p99_ms) * 1_000_000
+    observations = calibrated["observations"]
+    seats = {}
+    for node in calibrated["upper_ms_by_validator"]:
+        upper_ns = sorted(
+            marker["upper_ns"]
+            for row in observations
+            if "upper_ns" in (marker := row["markers"].get(node, {}))
+        )
+        count = len(upper_ns)
+        p99 = upper_ns[(99 * count + 99) // 100 - 1] if count else None
+        seats[node] = {
+            "bounded_markers": count,
+            "missing_bounds": len(observations) - count,
+            "p99_upper_ns": p99,
+            "passed": p99 is not None and count == len(observations) and p99 <= limit_ns,
+        }
+    return {
+        "max_p99_persisted_finality_ms": str(max_p99_ms),
+        "passed": bool(seats) and all(seat["passed"] for seat in seats.values()),
+        "nodes": seats,
     }
 
 
