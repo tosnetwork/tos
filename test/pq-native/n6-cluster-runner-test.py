@@ -1554,6 +1554,36 @@ def main() -> int:
             == (10, 20, 30),
             "consensus milestones are not distinct and ordered",
         )
+        remote = analyze_live_finality([first, second], wall_clocks_comparable=False)
+        require(
+            (remote.propagation_ns, remote.queueing_ns, remote.verification_ns) == (None, 7, 12),
+            "remote transfer reported unqualified propagation or lost local timing",
+        )
+        late_sender = root / "late-sender.jsonl"
+        late_sender.write_text(
+            json.dumps(event("node-a", trace, "finality_broadcast_sent", 10, 200, 984260)) + "\n"
+        )
+        skewed = analyze_live_finality([late_sender, second], wall_clocks_comparable=False)
+        require(
+            skewed.payload_bytes == 984260 and skewed.propagation_ns is None,
+            "remote clock skew invalidated an independently verified route",
+        )
+        remote_milestones = analyze_consensus_milestones(
+            [milestones_path], 10_000, wall_clocks_comparable=False
+        )
+        require(
+            remote_milestones.time_to_first_proposal_ns is None
+            and remote_milestones.time_to_first_notarization_certificate_ns is None
+            and remote_milestones.time_to_first_final_certificate_ns is None,
+            "remote consensus milestones reported unqualified wall-clock timing",
+        )
+        try:
+            analyze_consensus_milestones([first], 0, wall_clocks_comparable=False)
+        except RuntimeError as exc:
+            require("no candidate_generated milestone" in str(exc), "wrong missing-stage refusal")
+        else:
+            raise AssertionError("remote mode accepted missing consensus stages")
+
         for path in (second, milestones_path):
             with path.open("ab") as pending:
                 pending.write(b"\n")

@@ -57,16 +57,16 @@ class FinalityRouteEvidence:
     sender_node: str
     verifier_node: str
     payload_bytes: int
-    propagation_ns: int
+    propagation_ns: int | None
     queueing_ns: int
     verification_ns: int
 
 
 @dataclass(frozen=True)
 class ConsensusMilestones:
-    time_to_first_proposal_ns: int
-    time_to_first_notarization_certificate_ns: int
-    time_to_first_final_certificate_ns: int
+    time_to_first_proposal_ns: int | None
+    time_to_first_notarization_certificate_ns: int | None
+    time_to_first_final_certificate_ns: int | None
 
 
 @dataclass(frozen=True)
@@ -146,7 +146,9 @@ def read_trace(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for _, line in _complete_jsonl_lines(path)]
 
 
-def analyze_live_finality(trace_paths: list[Path]) -> FinalityRouteEvidence:
+def analyze_live_finality(
+    trace_paths: list[Path], *, wall_clocks_comparable: bool = True
+) -> FinalityRouteEvidence:
     events = [
         event for path in trace_paths for event in read_trace(path) if event.get("kind") == "trace"
     ]
@@ -186,10 +188,14 @@ def analyze_live_finality(trace_paths: list[Path]) -> FinalityRouteEvidence:
             received_bytes = received.get("exact_bytes")
             if not isinstance(sent_bytes, int) or sent_bytes <= 0 or sent_bytes != received_bytes:
                 continue
-            propagation = received["wall_unix_ns"] - sender["wall_unix_ns"]
+            propagation = (
+                received["wall_unix_ns"] - sender["wall_unix_ns"]
+                if wall_clocks_comparable
+                else None
+            )
             queueing = start["monotonic_ns"] - received["monotonic_ns"]
             verification = finish["monotonic_ns"] - start["monotonic_ns"]
-            if min(propagation, queueing, verification) < 0:
+            if min(queueing, verification) < 0 or (propagation is not None and propagation < 0):
                 continue
             return FinalityRouteEvidence(
                 trace_id=trace_id,
@@ -207,39 +213,43 @@ def analyze_live_finality(trace_paths: list[Path]) -> FinalityRouteEvidence:
 
 
 def analyze_consensus_milestones(
-    trace_paths: list[Path], measurement_started_wall_ns: int
+    trace_paths: list[Path],
+    measurement_started_wall_ns: int,
+    *,
+    wall_clocks_comparable: bool = True,
 ) -> ConsensusMilestones:
     events = [
         event for path in trace_paths for event in read_trace(path) if event.get("kind") == "trace"
     ]
 
-    def elapsed(stage: str) -> int:
+    def elapsed(stage: str) -> int | None:
         timestamps = [event.get("wall_unix_ns") for event in events if event.get("stage") == stage]
-        if not timestamps or any(not isinstance(value, int) for value in timestamps):
+        if not timestamps or any(type(value) is not int for value in timestamps):
             raise RuntimeError(f"N6_SCALE_SWEEP_FAILURE: no {stage} milestone was observed")
-        valid_timestamps = [value for value in timestamps if isinstance(value, int)]
-        result = min(valid_timestamps) - measurement_started_wall_ns
+        if not wall_clocks_comparable:
+            return None
+        result = (
+            min(value for value in timestamps if type(value) is int) - measurement_started_wall_ns
+        )
         if result < 0:
             raise RuntimeError(
-                f"N6_SCALE_SWEEP_FAILURE: {stage} predates the recorded measurement start; "
-                "remote hosts require synchronized clocks"
+                f"N6_SCALE_SWEEP_FAILURE: {stage} predates the recorded measurement start"
             )
         return result
 
-    result = ConsensusMilestones(
-        time_to_first_proposal_ns=elapsed("candidate_generated"),
-        time_to_first_notarization_certificate_ns=elapsed("notarization_certificate_observed"),
-        time_to_first_final_certificate_ns=elapsed("finalization_certificate_observed"),
-    )
-    if not (
-        result.time_to_first_proposal_ns
-        < result.time_to_first_notarization_certificate_ns
-        < result.time_to_first_final_certificate_ns
+    proposal = elapsed("candidate_generated")
+    notarization = elapsed("notarization_certificate_observed")
+    finalization = elapsed("finalization_certificate_observed")
+    if (
+        proposal is not None
+        and notarization is not None
+        and finalization is not None
+        and not (proposal < notarization < finalization)
     ):
         raise RuntimeError(
             "N6_SCALE_SWEEP_FAILURE: proposal, notarization and FinalCert milestones are not distinct"
         )
-    return result
+    return ConsensusMilestones(proposal, notarization, finalization)
 
 
 def validate_node_isolation(nodes: list[dict[str, Any]]) -> None:
@@ -2060,6 +2070,7 @@ async def run_cluster(
         latency_profile_path
         or install.source_dir / "test/pq-native/n6-scale-profiles/no-simulated-latency.json"
     )
+    backend_is_local = backend.manifest()["kind"] == "local-process"
     validate_latency_backend(latency_profile, backend.manifest())
     artifact_dir.mkdir(parents=True, exist_ok=False)
     network_dir = artifact_dir / "network"
@@ -2161,7 +2172,7 @@ async def run_cluster(
                     ),
                 )
             )
-            if backend.manifest()["kind"] == "local-process":
+            if backend_is_local:
                 monitors.append(
                     asyncio.create_task(_resource_monitor(node, resource_path, monitor_stop))
                 )
@@ -2185,9 +2196,9 @@ async def run_cluster(
                     node.name: path
                     for node, path in zip(validator_nodes, trace_paths[:validators], strict=True)
                 },
-                shared_monotonic_clock=backend.manifest()["kind"] == "local-process"
+                shared_monotonic_clock=backend_is_local
                 and local_monotonic_clock_shared([node.process_id for node in validator_nodes]),
-                wall_clocks_comparable=backend.manifest()["kind"] == "local-process",
+                wall_clocks_comparable=backend_is_local,
             )
             if sustained is not None
             else None
@@ -2196,13 +2207,17 @@ async def run_cluster(
         evidence: FinalityRouteEvidence | None = None
         while time.monotonic() < deadline:
             try:
-                evidence = analyze_live_finality(trace_paths)
+                evidence = analyze_live_finality(
+                    trace_paths, wall_clocks_comparable=backend_is_local
+                )
                 break
             except RuntimeError:
                 await asyncio.sleep(0.25)
         if evidence is None:
-            evidence = analyze_live_finality(trace_paths)
-        milestones = analyze_consensus_milestones(trace_paths, measurement_started_wall_ns)
+            evidence = analyze_live_finality(trace_paths, wall_clocks_comparable=backend_is_local)
+        milestones = analyze_consensus_milestones(
+            trace_paths, measurement_started_wall_ns, wall_clocks_comparable=backend_is_local
+        )
 
         lite: dict[str, Any] | None = None
         if require_lite:
