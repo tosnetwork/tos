@@ -801,6 +801,8 @@ async def run_checks(faucet) -> None:
 
 
 async def main() -> int:
+    from tostester.pq_initial_validator import CONSENSUS_SUITE_BITS, MLDSA44, MLDSA65
+
     if not Path(TOSCTL).exists():
         print(f"FATAL: tosctl binary not found at {TOSCTL} "
               f"(build with: cargo build --manifest-path tosctl/src/Cargo.toml -p tosctl)",
@@ -818,7 +820,13 @@ async def main() -> int:
         dht = network.create_dht_node()
         node = network.create_full_node()
         observers = [network.create_full_node() for _ in OBSERVER_RPCS]
-        make_deterministic_pq_initial_validator(node, 0)
+        algorithm = {"mldsa44": MLDSA44, "mldsa65": MLDSA65}[
+            os.environ.get("TOS_E2E_CONSENSUS_ALGORITHM", "mldsa44")
+        ]
+        if algorithm == MLDSA65:
+            network.config.global_version = 17
+            network.config.pq_consensus_suites = CONSENSUS_SUITE_BITS[algorithm]
+        make_deterministic_pq_initial_validator(node, 0, algorithm_id=algorithm)
         node.announce_to(dht)
         for observer in observers:
             observer.announce_to(dht)

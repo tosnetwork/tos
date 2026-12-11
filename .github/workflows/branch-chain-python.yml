@@ -663,6 +663,19 @@ jobs:
       - name: Check E04 exact cancellation and expiry controls
         run: uv run pytest -q test/pq-native/test_e04_negative_windows.py
 
+      - name: Exercise retained Agent Wallet, Task Escrow and composed workflows with ML-DSA-65
+        timeout-minutes: 20
+        shell: bash
+        env:
+          TOS_BUILD_DIR: ${{ github.workspace }}/build
+          TOSCTL: ${{ github.workspace }}/build/operator-rust-target/debug/tosctl
+          TOS_E2E_CONSENSUS_ALGORITHM: mldsa65
+        run: |
+          set -euo pipefail
+          uv run --frozen python -u scripts/agent-wallet-account-e2e.py
+          uv run --frozen python -u scripts/agent-task-escrow-e2e.py
+          uv run --frozen python -u scripts/agent-economy-composed-e2e.py
+
       - name: Exercise retained Agent and Task HTTP routes and index discovery
         timeout-minutes: 12
         shell: bash
@@ -696,6 +709,10 @@ jobs:
         with:
           name: retained-agent-wallet-manifests-${{ github.sha }}
           path: |
+            test/integration/.agent-wallet-account-e2e/process-map.json
+            test/integration/.task-escrow-e2e/process-map.json
+            test/integration/.agent-economy-composed-e2e/manifest.json
+            test/integration/.agent-economy-composed-e2e/process-map.json
             test/integration/.agent-query-api-e2e/manifest.json
             test/integration/.agent-chain-index-e2e/manifest.json
             test/integration/.proof-attestation-e2e/manifest.json

@@ -742,6 +742,9 @@ def validate_node_data_sync_modes(root: Path) -> None:
 
 
 RETAINED_AGENT_WALLET_SCRIPTS = (
+    "agent-wallet-account-e2e.py",
+    "agent-task-escrow-e2e.py",
+    "agent-economy-composed-e2e.py",
     "agent-query-api-e2e.py",
     "agent-chain-index-e2e.py",
     "proof-attestation-e2e.py",
