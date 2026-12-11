@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 
@@ -74,17 +75,27 @@ class ResourceSampler:
         }
 
 
-def read_resource_capture(path: Path, node_id: str, run_id: str) -> dict[str, object]:
+def read_resource_capture(
+    path: Path, node_id: str, run_id: str, *, require_complete: bool = False
+) -> dict[str, object]:
     """Bind raw resource samples to the requested run and one process lifetime."""
     process = None
     samples = 0
     stopped = None
     last_monotonic_ns = None
     last_cpu_ticks = None
+    digest = hashlib.sha256()
+    size = 0
     with path.open("rb") as stream:
         for line in stream:
             if not line.endswith(b"\n"):
+                if require_complete:
+                    raise ValueError(
+                        f"{path}: frozen resource capture has an incomplete final record"
+                    )
                 break
+            digest.update(line)
+            size += len(line)
             row = json.loads(line)
             if not isinstance(row, dict) or stopped is not None:
                 raise ValueError(f"{path}: invalid resource record")
@@ -100,10 +111,10 @@ def read_resource_capture(path: Path, node_id: str, run_id: str) -> dict[str, ob
             ):
                 raise ValueError(f"{path}: resource sample identity differs")
             if process is None:
-                digest = identity.get("executable_sha256")
+                executable_digest = identity.get("executable_sha256")
                 if (
-                    not isinstance(digest, str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    not isinstance(executable_digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", executable_digest)
                     or not identity.get("boot_id")
                     or any(
                         type(identity.get(field)) is not int or identity[field] <= 0
@@ -131,4 +142,39 @@ def read_resource_capture(path: Path, node_id: str, run_id: str) -> dict[str, ob
             samples += 1
     if not samples:
         raise ValueError(f"{path} has no resource samples")
-    return {"process": process, "sample_count": samples, "terminal_error": stopped}
+    return {
+        "process": process,
+        "sample_count": samples,
+        "terminal_error": stopped,
+        "capture_sha256": digest.hexdigest(),
+        "capture_bytes": size,
+    }
+
+
+def freeze_resource_capture(
+    live_path: Path, frozen_path: Path, node_id: str, run_id: str
+) -> dict[str, object]:
+    """Archive the complete rows present when the live stream is opened."""
+    with live_path.open("rb") as source, frozen_path.open("xb") as destination:
+        remaining = os.fstat(source.fileno()).st_size
+        while remaining:
+            line = source.readline(remaining)
+            if not line.endswith(b"\n"):
+                break
+            destination.write(line)
+            remaining -= len(line)
+    return read_resource_capture(frozen_path, node_id, run_id, require_complete=True)
+
+
+def verify_frozen_resource_capture(
+    path: Path, node_id: str, run_id: str, receipt: Mapping[str, object]
+) -> dict[str, object]:
+    verified = read_resource_capture(path, node_id, run_id, require_complete=True)
+    if verified["capture_sha256"] != receipt.get("capture_sha256") or verified[
+        "capture_bytes"
+    ] != receipt.get("capture_bytes"):
+        raise ValueError(f"{path}: resource capture digest differs from the receipt")
+    for field in ("process", "sample_count", "terminal_error"):
+        if verified[field] != receipt.get(field):
+            raise ValueError(f"{path}: resource {field} differs from the receipt")
+    return verified

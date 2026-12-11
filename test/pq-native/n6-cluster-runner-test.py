@@ -256,6 +256,35 @@ def check_resource_provenance_refusals(directory: Path) -> None:
         raise AssertionError("a monitoring error was counted as a live sample")
 
 
+def check_frozen_resource_capture(directory: Path) -> None:
+    from tostester.n6_resources import freeze_resource_capture, verify_frozen_resource_capture
+
+    live = directory / "live-resource.jsonl"
+    source = (directory / "qualified-resource.jsonl").read_bytes()
+    live.write_bytes(source + b'{"partial"')
+    frozen = directory / "frozen-resource.jsonl"
+    receipt = freeze_resource_capture(live, frozen, "node-1", "resource-ci")
+    require(frozen.read_bytes() == source, "the frozen capture includes an incomplete live row")
+    require(
+        receipt["capture_sha256"] == hashlib.sha256(source).hexdigest()
+        and receipt["capture_bytes"] == len(source),
+        "resource receipt does not bind the exact archived bytes",
+    )
+    live.write_bytes(source + b'{"another": "row"}\n')
+    verify_frozen_resource_capture(frozen, "node-1", "resource-ci", receipt)
+    rows = source.splitlines(keepends=True)
+    row = json.loads(rows[-1])
+    row["wall_unix_ns"] += 1
+    rows[-1] = (json.dumps(row, sort_keys=True) + "\n").encode()
+    frozen.write_bytes(b"".join(rows))
+    try:
+        verify_frozen_resource_capture(frozen, "node-1", "resource-ci", receipt)
+    except ValueError as error:
+        require("capture digest differs" in str(error), str(error))
+    else:
+        raise AssertionError("a changed archived sample passed receipt verification")
+
+
 def check_routed_inventory() -> None:
     commands = {"node-1": ["fixture"], "dht-0": ["fixture"]}
     addresses = {"node-1": "10.47.0.2", "dht-0": "10.47.0.3"}
@@ -1742,6 +1771,7 @@ def main() -> int:
         asyncio.run(check_backends(root))
         asyncio.run(check_remote_resource_identity(root))
         check_resource_provenance_refusals(root)
+        check_frozen_resource_capture(root)
         check_routed_inventory()
         asyncio.run(check_sustained_agreement())
         asyncio.run(check_sustained_transport_retry())

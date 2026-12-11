@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, TypeVar
 
-from .n6_resources import ResourceSampler, read_resource_capture, stopped_sample
+from .n6_resources import ResourceSampler, freeze_resource_capture, stopped_sample
 
 EVIDENCE_CLASS = "DIAGNOSTIC_SCAFFOLDING_ONLY"
 PROOF_BYTES = re.compile(r"got block proof .* \((?P<bytes>[0-9]+) bytes\)")
@@ -2251,9 +2251,15 @@ async def run_cluster(
         validate_node_isolation(node_results)
         monitor_stop.set()
         await asyncio.gather(*monitors)
+        capture_dir = artifact_dir / "resource-captures"
+        capture_dir.mkdir()
         for node, path in zip(node_results, resource_paths, strict=True):
+            frozen = capture_dir / f"{node['name']}.jsonl"
             try:
-                node["resource_capture"] = read_resource_capture(path, node["name"], run_id)
+                node["resource_capture"] = freeze_resource_capture(
+                    path, frozen, node["name"], run_id
+                )
+                node["resource_capture_path"] = str(frozen.relative_to(artifact_dir))
             except (OSError, ValueError) as error:
                 raise RuntimeError(f"N6_CLUSTER_ISOLATION_FAILURE: {error}") from error
         result = {
