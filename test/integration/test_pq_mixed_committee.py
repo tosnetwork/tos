@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import base64
 import shlex
 import struct
 import sys
@@ -116,6 +117,17 @@ def test_target_committee_refuses_invalid_seats(value):
         target_committee(value)
 
 
+@pytest.mark.parametrize(
+    ("roster", "run_witness"),
+    [
+        ("mldsa44,mldsa44,mldsa44,mldsa65,mldsa65,mldsa87,mldsa87", True),
+        ("mldsa44,mldsa44,mldsa65,mldsa65,mldsa65,mldsa87,mldsa87", False),
+    ],
+)
+def test_witness_drill_requires_its_exact_roster(roster, run_witness):
+    assert rehearsal.supports_three_suite_witness(target_committee(roster)) is run_witness
+
+
 def test_choose_quorum_that_requires_all_three_suites():
     wallets = [
         SimpleNamespace(address=SimpleNamespace(hash_part=bytes([i]) * 32)) for i in range(7)
@@ -137,6 +149,126 @@ def test_choose_quorum_that_requires_all_three_suites():
         three_suite_witness_seats(wallets, committee)
 
 
+def test_choose_witness_at_the_inclusive_quorum_boundary():
+    wallets = [
+        SimpleNamespace(address=SimpleNamespace(hash_part=bytes([i]) * 32)) for i in range(7)
+    ]
+    suites = target_committee("mldsa44,mldsa44,mldsa44,mldsa65,mldsa65,mldsa87,mldsa87")
+    weights = [2, 2, 1, 1, 1, 1, 1]
+    committee = {
+        "validators": [
+            {
+                "controller_id_hex": wallet.address.hash_part.hex(),
+                "algorithm_id": suite,
+                "weight": weight,
+            }
+            for wallet, suite, weight in zip(wallets, suites, weights, strict=True)
+        ]
+    }
+    live = three_suite_witness_seats(wallets, committee)
+    active = sum(weights[seat] for seat in live)
+    assert active == 6
+    assert all(active - weights[seat] < 6 for seat in live)
+
+
+def certificate_boc(signers, weight):
+    entries = HashMap(16)
+    for index, (identity, suite) in enumerate(signers):
+        length = SUITE_LENGTH[suite]
+        packed = begin_cell().store_uint(length, 32).store_ref(byte_chain(bytes(length))).end_cell()
+        pair = begin_cell().store_bytes(identity).store_uint(suite, 16).store_ref(packed).end_cell()
+        entries.set_int_key(index, pair)
+    return (
+        begin_cell()
+        .store_uint(0x13, 8)
+        .store_uint(7, 32)
+        .store_uint(8, 32)
+        .store_uint(len(signers), 32)
+        .store_uint(weight, 64)
+        .store_dict(entries.serialize())
+        .store_bytes(b"\x11" * 32)
+        .store_uint(9, 32)
+        .store_ref(begin_cell().end_cell())
+        .end_cell()
+        .to_boc()
+    )
+
+
+def test_audit_accepts_certificate_at_exactly_two_thirds():
+    signers = [(bytes([i]) * 32, suite) for i, suite in enumerate((1, 5, 6), start=1)]
+    members = [
+        {"controller_id_hex": identity.hex(), "algorithm_id": suite, "weight": weight}
+        for (identity, suite), weight in zip([*signers, (bytes(32), 1)], [2, 1, 1, 2], strict=True)
+    ]
+    audited = audit_block_certificate(
+        certificate_boc(signers, 4),
+        {"validators": members},
+        {identity.hex() for identity, _ in signers},
+    )
+    assert (audited["weight"], audited["total_weight"]) == (4, 6)
+
+
+def test_rpc_receipt_rejects_a_changed_signature_of_the_same_size(monkeypatch):
+    signers = [(bytes([i]) * 32, suite) for i, suite in enumerate((1, 5, 6), start=1)]
+    members = [
+        {"controller_id_hex": identity.hex(), "algorithm_id": suite, "weight": 1}
+        for identity, suite in signers
+    ]
+    block = SimpleNamespace(
+        workchain=-1, shard=-(1 << 63), seqno=809, root_hash=bytes(32), file_hash=bytes(32)
+    )
+
+    def encode(raw):
+        return base64.b64encode(raw).decode()
+
+    identity = {
+        "workchain": block.workchain,
+        "shard": str(block.shard),
+        "seqno": block.seqno,
+        "root_hash": encode(block.root_hash),
+        "file_hash": encode(block.file_hash),
+    }
+    signatures = [
+        {
+            "validator_id": encode(signer),
+            "algorithm_id": suite,
+            "signature": encode(bytes(SUITE_LENGTH[suite])),
+        }
+        for signer, suite in signers
+    ]
+    result = {
+        "@type": "blocks.blockSignatures.simplexPq",
+        "id": identity,
+        "proof": {"to": identity},
+        "session_id": "session",
+        "verification": {
+            "status": "node_verified",
+            "scope": "anchored_finality",
+            "expected_session_id": "session",
+            "total_weight": "3",
+            "verified_weight": "3",
+            "quorum_threshold": "2",
+        },
+        "signatures": signatures,
+    }
+    monkeypatch.setattr(rehearsal, "read_explorer_rpc", lambda *_: {"response": {"result": result}})
+    args = (
+        0,
+        block,
+        {"validators": members},
+        {signer.hex() for signer, _suite in signers},
+        certificate_boc(signers, 3),
+    )
+    assert rehearsal.read_explorer_finality(*args).get("certificate_sha256")
+    signature = signatures[2]["signature"]
+    assert isinstance(signature, str)
+    payload = bytearray(base64.b64decode(signature))
+    payload[0] ^= 1
+    signatures[2]["signature"] = encode(payload)
+    with pytest.raises(AssertionError, match="differ from archived certificate"):
+        rehearsal.read_explorer_finality(*args)
+
+
 @pytest.mark.parametrize("include_third_suite", [True, False])
 def test_audit_exact_archived_workchain_certificate(tmp_path, include_third_suite):
     block = SimpleNamespace(
@@ -154,26 +286,7 @@ def test_audit_exact_archived_workchain_certificate(tmp_path, include_third_suit
     # Replacing the sole 65 signer with another 44 signer keeps quorum weight intact.
     signers = identities[:3] if include_third_suite else [*identities[:2], identities[3]]
     expected_signers = {identity.hex() for identity, _suite in signers}
-    entries = HashMap(16)
-    for index, (identity, suite) in enumerate(signers):
-        length = SUITE_LENGTH[suite]
-        packed = begin_cell().store_uint(length, 32).store_ref(byte_chain(bytes(length))).end_cell()
-        pair = begin_cell().store_bytes(identity).store_uint(suite, 16).store_ref(packed).end_cell()
-        entries.set_int_key(index, pair)
-    certificate = (
-        begin_cell()
-        .store_uint(0x13, 8)
-        .store_uint(7, 32)
-        .store_uint(8, 32)
-        .store_uint(len(signers), 32)
-        .store_uint(len(signers), 64)
-        .store_dict(entries.serialize())
-        .store_bytes(b"\x11" * 32)
-        .store_uint(9, 32)
-        .store_ref(begin_cell().end_cell())
-        .end_cell()
-        .to_boc()
-    )
+    certificate = certificate_boc(signers, len(signers))
     name = f"signatures_(0,8000000000000000,32):{block.root_hash.hex()}:{block.file_hash.hex()}"
     package = tmp_path / "files/packages/temp.archive.0.0_8000000000000000.pack"
     package.parent.mkdir(parents=True)

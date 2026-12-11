@@ -1572,11 +1572,10 @@ async fn decode_and_store(
 /// the exact published masterchain block its touches became canonical in,
 /// and folds that snapshot into the lifetime ledger. The snapshot comes only
 /// from `pool_snapshots`, which computes both get-methods locally on the
-/// pool's proven state; the chain RPC endpoint is not consulted for it at
-/// all. Any failure -- a block the verifier cannot authenticate from its
-/// anchor, missing proof material, a local execution failure -- leaves the
-/// refresh pending, so the ledger never advances past an observation it
-/// could not prove.
+/// pool's proven state; the chain RPC endpoint is not consulted for it.
+/// Before the first pool snapshot, a proven uninitialized account can
+/// complete a funding height without writing any pool ledger state. An
+/// unproven height stays pending.
 async fn refresh_nominator_pool(
     pool_snapshots: &dyn PoolSnapshotSource,
     store: &IndexerStore,
@@ -1584,12 +1583,23 @@ async fn refresh_nominator_pool(
     refresh: &AddressRefresh,
 ) -> anyhow::Result<()> {
     let address_value = address.parse::<MsgAddressInt>()?;
-    let snapshot = pool_snapshots
+    let snapshot = match pool_snapshots
         .nominator_pool_snapshot(
             &address_value,
             &ReadPolicy::Historical(refresh.checkpoint.clone()),
         )
-        .await?;
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            if store.kind_of(address)?.as_deref() != Some(NOMINATOR_POOL_KIND)
+                && pool_snapshots.is_proven_uninitialized(&address_value, &refresh.checkpoint).await
+            {
+                return Ok(());
+            }
+            return Err(error);
+        }
+    };
     anyhow::ensure!(
         snapshot.checkpoint == refresh.checkpoint,
         "pool snapshot answers for masterchain {} instead of {}",
