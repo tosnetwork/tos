@@ -19,6 +19,7 @@ import platform
 import subprocess
 import sys
 import uuid
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,7 @@ MEASURED_RESOLUTION_KIND = "MEASURED_RELEASE_RESULT"
 RESOLUTION_FIELDS = ("resolved_by", "resolution_kind", "evidence_results")
 
 REQUIRED_SCALES = (21,)
+REQUIRED_COMMITTEE_SUITES = ("mldsa44", "mldsa65", "mldsa87", "mixed")
 REQUIRED_NETWORK_PROFILES = ("baseline", "launch-wan", "degraded")
 REQUIRED_WORKLOADS = ("consensus-isolation", "target-load", "high-load")
 POSITIVE_CRITERIA_FIELDS = (
@@ -222,16 +224,94 @@ def load_acceptance_criteria(path: Path, *, release: bool) -> dict[str, Any]:
     return criteria
 
 
+def validate_release_matrix(raw: bytes, manifest: dict[str, Any]) -> None:
+    """Check the pre-registered comparison and the single case this manifest will run."""
+    try:
+        matrix = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ManifestError(f"test matrix is unreadable: {exc}") from exc
+    if (
+        not isinstance(matrix, dict)
+        or type(matrix.get("schema_version")) is not int
+        or matrix["schema_version"] != SCHEMA_VERSION
+        or not isinstance(matrix.get("cases"), list)
+    ):
+        raise ManifestError("test matrix must contain a version-1 cases array")
+
+    expected = set(
+        product(REQUIRED_COMMITTEE_SUITES, REQUIRED_NETWORK_PROFILES, REQUIRED_WORKLOADS)
+    )
+    cases = {}
+    workload_settings = {}
+    settings_fields = (
+        "warmup_duration_seconds",
+        "measurement_duration_seconds",
+        "drain_duration_seconds",
+        "target_transactions_per_second",
+    )
+    for case in matrix["cases"]:
+        if not isinstance(case, dict):
+            raise ManifestError("test matrix case must be an object")
+        key = (case.get("committee_suite"), case.get("network_profile"), case.get("workload"))
+        if not all(isinstance(value, str) for value in key) or key not in expected:
+            raise ManifestError(f"test matrix contains an unknown combination: {key!r}")
+        if key in cases:
+            raise ManifestError(f"test matrix repeats combination {key!r}")
+        workload = key[2]
+        for field in (*settings_fields, "repetitions"):
+            value = case.get(field)
+            minimum = (
+                0
+                if field == "warmup_duration_seconds"
+                or (workload == "consensus-isolation" and field == "target_transactions_per_second")
+                else 1
+            )
+            if type(value) is not int or value < minimum:
+                raise ManifestError(f"test matrix case {key!r} has invalid {field}")
+        if workload == "consensus-isolation" and case["target_transactions_per_second"] != 0:
+            raise ManifestError("test matrix consensus-isolation cannot submit transaction load")
+        settings = {field: case[field] for field in (*settings_fields, "repetitions")}
+        if workload_settings.setdefault(workload, settings) != settings:
+            raise ManifestError(f"test matrix must use the same settings for every {workload} case")
+        cases[key] = case
+    if missing := expected - cases.keys():
+        raise ManifestError(f"test matrix is missing combinations: {sorted(missing)!r}")
+    rate = "target_transactions_per_second"
+    if workload_settings["high-load"][rate] <= workload_settings["target-load"][rate]:
+        raise ManifestError("test matrix high-load rate must exceed target-load rate")
+
+    selected = (
+        _lookup(manifest, ("chain", "committee_suite")),
+        _lookup(manifest, ("network", "profile_name")),
+        _lookup(manifest, ("workload", "profile")),
+    )
+    if not all(isinstance(value, str) for value in selected) or selected not in cases:
+        raise ManifestError(f"manifest combination {selected!r} is absent from the test matrix")
+    size = _lookup(manifest, ("chain", "masterchain_committee_count"))
+    if type(size) is not int or size not in REQUIRED_SCALES:
+        raise ManifestError("manifest committee size is outside the test matrix scale")
+    case = cases[selected]
+    for field in settings_fields:
+        value = _lookup(manifest, ("workload", field))
+        if type(value) is not int or value != case[field]:
+            raise ManifestError(f"manifest workload {field} differs from the test matrix")
+    repetition = _lookup(manifest, ("workload", "repetition"))
+    if type(repetition) is not int or not 1 <= repetition <= case["repetitions"]:
+        raise ManifestError("manifest repetition is outside the test matrix")
+
+
 def validate_manifest_inputs(
     manifest: dict[str, Any], criteria_path: Path, matrix_path: Path
 ) -> None:
-    for field, path in (
-        ("acceptance_criteria_sha256", criteria_path),
-        ("test_matrix_sha256", matrix_path),
-    ):
-        actual = sha256_file(path)
-        if manifest.get(field) != actual:
-            raise ManifestError(f"manifest {field} does not match {path.name}")
+    if manifest.get("acceptance_criteria_sha256") != sha256_file(criteria_path):
+        raise ManifestError(
+            f"manifest acceptance_criteria_sha256 does not match {criteria_path.name}"
+        )
+    raw_matrix = matrix_path.read_bytes()
+    if manifest.get("test_matrix_sha256") != hashlib.sha256(raw_matrix).hexdigest():
+        raise ManifestError(f"manifest test_matrix_sha256 does not match {matrix_path.name}")
+    if manifest.get("mode") in ("collection", "release"):
+        validate_release_matrix(raw_matrix, manifest)
 
 
 def _cpu_model() -> str:

@@ -6,7 +6,9 @@ import json
 import subprocess
 import sys
 import tempfile
+from itertools import product
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 
@@ -39,7 +41,7 @@ def run(*args: str, cwd: Path) -> None:
     )
 
 
-def complete_config() -> dict[str, object]:
+def complete_config() -> dict[str, Any]:
     return {
         "run_id": "manifest-contract-test",
         "build": {
@@ -65,8 +67,9 @@ def complete_config() -> dict[str, object]:
         },
         "chain": {
             "global_id": -239,
-            "node_count": 4,
-            "masterchain_committee_count": 4,
+            "node_count": 21,
+            "masterchain_committee_count": 21,
+            "committee_suite": "mldsa44",
             "shard_committee_count": 4,
             "validator_pool_count": 4,
             "config_param_16": {
@@ -81,7 +84,7 @@ def complete_config() -> dict[str, object]:
             "collated_data_limits": {"bytes": 1},
         },
         "network": {
-            "profile_name": "fixture",
+            "profile_name": "baseline",
             "latency_matrix_sha256": "a" * 64,
             "jitter": "0ms",
             "loss": "0%",
@@ -90,7 +93,10 @@ def complete_config() -> dict[str, object]:
         "workload": {
             "profile": "consensus-isolation",
             "warmup_duration_seconds": 1,
-            "measurement_duration_seconds": 1,
+            "measurement_duration_seconds": 10,
+            "drain_duration_seconds": 5,
+            "target_transactions_per_second": 0,
+            "repetition": 1,
             "fault_schedule_sha256": "b" * 64,
         },
         "resources": {
@@ -133,6 +139,29 @@ def complete_criteria() -> dict[str, object]:
     }
 
 
+def complete_matrix() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "cases": [
+            {
+                "committee_suite": suite,
+                "network_profile": network,
+                "workload": workload,
+                "warmup_duration_seconds": 1,
+                "measurement_duration_seconds": 10,
+                "drain_duration_seconds": 5,
+                "target_transactions_per_second": rate,
+                "repetitions": 2,
+            }
+            for suite, network, (workload, rate) in product(
+                ("mldsa44", "mldsa65", "mldsa87", "mixed"),
+                ("baseline", "launch-wan", "degraded"),
+                (("consensus-isolation", 0), ("target-load", 10), ("high-load", 20)),
+            )
+        ],
+    }
+
+
 with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
     root = Path(raw)
     run("git", "init", "-q", cwd=root)
@@ -145,7 +174,7 @@ with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
     criteria = root / "criteria.json"
     matrix = root / "matrix.json"
     criteria.write_text(json.dumps(complete_criteria()) + "\n", encoding="utf-8")
-    matrix.write_text('{"schema_version":1}\n', encoding="utf-8")
+    matrix.write_text(json.dumps(complete_matrix()), encoding="utf-8")
     closure = root / "closure.json"
     closure.write_text(
         json.dumps(
@@ -647,6 +676,49 @@ with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
         collection = module.create_manifest(**collection_inputs)
         if collection["mode"] != "collection" or collection["release_evidence_eligible"]:
             fail("collection manifest did not preserve its non-release status")
+
+        with tempfile.TemporaryDirectory(prefix="n6-matrix-variant-") as matrix_dir:
+            malformed_matrix = Path(matrix_dir) / "matrix.json"
+            for expected, mutate in (
+                ("missing combinations", lambda cases: cases.pop()),
+                ("repeats combination", lambda cases: cases.append(cases[0])),
+                ("unknown combination", lambda cases: cases[0].update(committee_suite="other")),
+                (
+                    "invalid target_transactions_per_second",
+                    lambda cases: cases[2].update(target_transactions_per_second=0),
+                ),
+                (
+                    "same settings",
+                    lambda cases: cases[4].update(measurement_duration_seconds=11),
+                ),
+            ):
+                variant = complete_matrix()
+                mutate(variant["cases"])
+                malformed_matrix.write_text(json.dumps(variant), encoding="utf-8")
+                try:
+                    module.create_manifest(
+                        **(collection_inputs | {"matrix_path": malformed_matrix})
+                    )
+                    fail(f"collection accepted a test matrix that should report {expected}")
+                except module.ManifestError as exc:
+                    if "test matrix" not in str(exc) or expected not in str(exc):
+                        fail(f"invalid test matrix reported the wrong refusal: {exc}")
+
+        for section, field, value in (
+            ("chain", "masterchain_committee_count", 20),
+            ("chain", "committee_suite", "other"),
+            ("network", "profile_name", "unknown"),
+            ("workload", "measurement_duration_seconds", 9),
+            ("workload", "repetition", 3),
+        ):
+            config = complete_config()
+            config[section][field] = value
+            try:
+                module.create_manifest(**(collection_inputs | {"config": config}))
+                fail(f"collection accepted a plan outside the test matrix: {section}.{field}")
+            except module.ManifestError as exc:
+                if "test matrix" not in str(exc):
+                    fail(f"out-of-matrix plan reported the wrong refusal: {exc}")
 
         invalid_collection_inputs = (
             (
