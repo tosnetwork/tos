@@ -24,6 +24,7 @@ from tostester.n6_cluster import (  # noqa: E402
     SustainedObservationConfig,
     _is_lite_transport_error,
     _masterchain_heights,
+    _persisted_finality_sample,
     _require_structured_finalization,
     _resource_monitor,
     _simplex_session_log_paths,
@@ -690,7 +691,9 @@ def check_simplex_skip_run_correlation(directory: Path) -> None:
         }
         for previous, current in zip(observed, observed[1:], strict=False)
     ]
-    evidence = analyze_simplex_skip_runs(logs, intervals, validator_names)
+    partial = directory / "pending-skip-session.jsonl"
+    partial.write_bytes(logs["node-b"].read_bytes() + b'{"@type":')
+    evidence = analyze_simplex_skip_runs({**logs, "node-b": partial}, intervals, validator_names)
     require(evidence["run_count"] == 2, "observed SkipCerts were not grouped into two runs")
     require(
         [run["length"] for run in evidence["runs"]] == [12, 5],
@@ -821,6 +824,122 @@ def check_latency_profile_binding() -> None:
     )
 
 
+def check_persisted_finality_sample(directory: Path) -> None:
+    candidate_ids = {height: bytes([height]) * 32 for height in range(30, 38) if height != 35}
+    ids = {height: raw.hex() for height, raw in candidate_ids.items()}
+    consensus = {
+        height: {
+            "candidate_hash": base64.b64encode(raw).decode(),
+            "block_id": f"agreed-block-{height}" if height != 36 else "wrong-file-hash",
+            "session_id": "diagnostic-session",
+            "candidate_slot": height,
+            "candidate_digest_ambiguous": False,
+            "candidate_collators": ["proposer"],
+        }
+        for height, raw in candidate_ids.items()
+    }
+    observed = [
+        ObservedBlock(height, f"agreed-block-{height}", height * 1_000_000)
+        for height in range(30, 38)
+    ]
+    paths = {node: directory / f"{node}-persisted.jsonl" for node in ("proposer", "peer", "absent")}
+
+    def write(node, rows):
+        paths[node].write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+
+    write(
+        "proposer",
+        [
+            event("proposer", ids[30], "candidate_generated", 20_000_000, 900_000_000),
+            event(
+                "proposer", ids[30], "finalization_certificate_observed", 25_000_000, 910_000_000
+            ),
+            event("proposer", ids[30], "finalized_marker_written", 32_000_000, 500_000_000),
+            event("proposer", ids[31], "candidate_generated", 40_000_000, 910_000_000),
+            event("proposer", ids[32], "finalized_marker_written", 50_000_000, 940_000_000),
+            event("proposer", ids[33], "candidate_generated", 60_000_000, 950_000_000),
+            event("proposer", ids[33], "finalized_marker_written", 59_000_000, 950_000_000),
+            event("proposer", ids[34], "candidate_generated", 70_000_000, 960_000_000),
+            event("proposer", ids[34], "finalized_marker_written", 73_000_000, 961_000_000),
+            event("proposer", ids[34], "finalized_marker_written", 74_000_000, 962_000_000),
+            event("proposer", ids[36], "candidate_generated", 10, 10),
+            event("proposer", ids[36], "finalized_marker_written", 11, 10),
+            event("proposer", ids[37], "candidate_generated", 90, 95),
+            event("proposer", ids[37], "finalized_marker_written", 100, 105),
+        ],
+    )
+    write(
+        "peer",
+        [
+            event("peer", ids[30], "finalized_marker_written", 2_000_000, 1),
+            event("peer", ids[31], "finalized_marker_written", 100_000_000, 2),
+            event("peer", ids[37], "candidate_generated", 1, 2),
+        ],
+    )
+    with paths["peer"].open("a") as pending_write:
+        pending_write.write('{"kind":"trace",')
+    report = _persisted_finality_sample(paths, observed, consensus)
+    rows = {row["height"]: row for row in report["observations"]}
+    require(
+        report["distribution_ms"] == {"count": 1, "p50": 12.0, "p95": 12.0, "p99": 12.0},
+        "only an ordered same-process producer and marker pair is a sample",
+    )
+    require(
+        rows[30]["block_id"] == "agreed-block-30"
+        and rows[30]["proposer_node"] == "proposer"
+        and rows[30]["duration_ms"] == 12.0,
+        "a proposer sample lost its exact agreed-block identity or used wall time",
+    )
+    require(
+        {height: rows[height]["reason"] for height in range(31, 38)}
+        == {
+            31: "missing_proposer_marker",
+            32: "missing_candidate_generation",
+            33: "non_monotonic_pair",
+            34: "ambiguous_proposer_marker",
+            35: "missing_candidate_identity",
+            36: "candidate_identity_block_mismatch",
+            37: "ambiguous_candidate_generation",
+        },
+        "missing and ambiguous observations must be reported without cross-node pairing",
+    )
+    require(
+        report["missing_trace_files"] == ["absent"]
+        and report["release_evidence_eligible"] is False,
+        "absent raw data or diagnostic release status was hidden",
+    )
+    for collators, reason in (
+        ([], "missing_candidate_collator"),
+        (["proposer", "peer"], "ambiguous_candidate_collator"),
+        (["peer"], "candidate_collator_mismatch"),
+    ):
+        wrong = {30: {**consensus[30], "candidate_collators": collators}}
+        only = _persisted_finality_sample(paths, observed[:1], wrong)["observations"]
+        require(only[0].get("reason") == reason, f"collator attribution must refuse {reason}")
+
+    write("peer", [event("proposer", ids[30], "candidate_generated", 1, 1)])
+    try:
+        _persisted_finality_sample(paths, observed, consensus)
+    except ValueError as error:
+        require(
+            "does not match trace node peer" in str(error), f"wrong provenance rejection: {error}"
+        )
+    else:
+        raise AssertionError("the analyzer accepted another node's records as peer timing")
+
+    bad_timestamp = event("peer", ids[30], "finalized_marker_written", 1, 1)
+    bad_timestamp["monotonic_ns"] = True
+    write("peer", [bad_timestamp])
+    try:
+        _persisted_finality_sample(paths, observed, consensus)
+    except ValueError as error:
+        require(
+            "invalid persisted finality timestamp" in str(error), f"wrong clock rejection: {error}"
+        )
+    else:
+        raise AssertionError("the analyzer accepted a non-integer timing value")
+
+
 def check_sustained_timing_split(directory: Path) -> None:
     session = "masterchain-session"
     nodes = ("node-a", "node-b")
@@ -873,6 +992,7 @@ def check_sustained_timing_split(directory: Path) -> None:
                             "id": candidate,
                             "parent": parent,
                             "block": {"id": block_data},
+                            "is_collator": node == "node-a",
                         },
                     },
                     {
@@ -928,8 +1048,22 @@ def check_sustained_timing_split(directory: Path) -> None:
         )
         logs[node] = path
 
-    consensus = _structured_masterchain_timing(logs, agreed)
+    partial = directory / "pending-timing-session.jsonl"
+    partial.write_bytes(logs["node-b"].read_bytes() + b'{"@type":"consensus.stats.events",')
+    consensus = _structured_masterchain_timing({**logs, "node-b": partial}, agreed)
     require(set(consensus) == {5, 6, 7}, "structured finalization did not join by full block id")
+    with partial.open("ab") as pending:
+        pending.write(b"\n")
+    for analyze in (
+        lambda: _structured_masterchain_timing({**logs, "node-b": partial}, agreed),
+        lambda: analyze_simplex_skip_runs({**logs, "node-b": partial}, [], list(nodes)),
+    ):
+        try:
+            analyze()
+        except RuntimeError as error:
+            require("malformed structured consensus" in str(error), f"wrong JSONL error: {error}")
+        else:
+            raise AssertionError("a complete malformed structured row was accepted")
     wrong_ids = dict(agreed)
     wrong_ids[5] = agreed[5].replace("05" * 32, "ff" * 32)
     require(wrong_ids[5] != agreed[5], "wrong full-ID control did not change its input")
@@ -941,6 +1075,51 @@ def check_sustained_timing_split(directory: Path) -> None:
         consensus[6]["finalization_through_descendant"] is True
         and consensus[6]["finalizing_candidate_slot"] == 60,
         "an empty descendant FinalCert did not finalize its block-bearing parent",
+    )
+    parent_trace = (bytes([26]) * 32).hex()
+    descendant_trace = (bytes([90]) * 32).hex()
+    proposer_trace = directory / "structured-proposer.jsonl"
+    proposer_trace.write_text(
+        "\n".join(
+            json.dumps(item)
+            for item in (
+                event("node-a", parent_trace, "candidate_generated", 1_000_000, 1_000_000),
+                event("node-a", descendant_trace, "finalized_marker_written", 2_000_000, 2_000_000),
+                event("node-a", parent_trace, "finalized_marker_written", 4_000_000, 4_000_000),
+            )
+        )
+        + "\n"
+    )
+    report = _persisted_finality_sample(
+        {"node-a": proposer_trace}, [ObservedBlock(6, agreed[6], 5_000_000)], consensus
+    )
+    require(
+        report["distribution_ms"]["p50"] == 3.0,
+        "structured finality must join the agreed parent to its own durable marker",
+    )
+    candidate_log = json.loads(logs["node-a"].read_text())
+    candidate_received = next(
+        item
+        for item in candidate_log["events"]
+        if item["event"].get("block", {}).get("id", {}).get("seqno") == 6
+    )
+    prior_slot = {
+        **candidate_received,
+        "event": {
+            **candidate_received["event"],
+            "id": {**candidate_received["event"]["id"], "slot": 4},
+        },
+    }
+    alias_log = directory / "candidate-alias.jsonl"
+    candidate_log["events"].append(prior_slot)
+    alias_log.write_text(json.dumps(candidate_log) + "\n")
+    ambiguous = _structured_masterchain_timing({**logs, "node-a": alias_log}, agreed)
+    report = _persisted_finality_sample(
+        {"node-a": proposer_trace}, [ObservedBlock(6, agreed[6], 5_000_000)], ambiguous
+    )
+    require(
+        report["observations"][0].get("reason") == "ambiguous_candidate_digest",
+        "same candidate digest in two different slots became a timing sample",
     )
 
     def info(node: str, height: int, end_ms: int) -> dict[str, object]:
@@ -1154,6 +1333,8 @@ def main() -> int:
             )
             + "\n"
         )
+        with second.open("a") as pending:
+            pending.write('{"kind":"trace",')
         evidence = analyze_live_finality([first, second])
         require(
             evidence.sender_node == "node-a" and evidence.verifier_node == "node-b",
@@ -1177,6 +1358,8 @@ def main() -> int:
             )
             + "\n"
         )
+        with milestones_path.open("a") as pending:
+            pending.write('{"kind":"trace",')
         milestones = analyze_consensus_milestones([milestones_path], 100)
         require(
             (
@@ -1187,6 +1370,19 @@ def main() -> int:
             == (10, 20, 30),
             "consensus milestones are not distinct and ordered",
         )
+        for path in (second, milestones_path):
+            with path.open("ab") as pending:
+                pending.write(b"\n")
+        for analyze in (
+            lambda: analyze_live_finality([first, second]),
+            lambda: analyze_consensus_milestones([milestones_path], 100),
+        ):
+            try:
+                analyze()
+            except json.JSONDecodeError:
+                pass
+            else:
+                raise AssertionError("a complete malformed raw trace row was accepted")
         validate_node_isolation(
             [
                 {
@@ -1211,6 +1407,7 @@ def main() -> int:
         asyncio.run(check_observer_retry_window_composition())
         check_sustained_summary()
         check_simplex_skip_run_correlation(root)
+        check_persisted_finality_sample(root)
         check_sustained_timing_split(root)
         check_latency_profile_binding()
         no_latency = load_latency_profile(
