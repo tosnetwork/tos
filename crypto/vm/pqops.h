@@ -33,9 +33,10 @@ inline constexpr int pq_suite_mldsa65 = 6;
 // This initial tariff requires calibration before public deployment of suite 5.
 inline constexpr long long pq_mldsa87_base_gas = 12000;
 inline constexpr long long pq_mldsa87_message_byte_gas = 1;
-// Two thirds of the ML-DSA-87 charge, so suites 1, 6 and 5 are priced 1:2:3 (4,000, 8,000 and
-// 12,000). Measured verification times are about 1:1.6:2.6 (107, 172 and 283 us for a 64-byte
-// message on a development host), leaving ML-DSA-65 about 24% above the ML-DSA-44 rate.
+// Two thirds of the ML-DSA-87 charge. The nominal verification tariffs of suites 1, 6 and 5,
+// before suite 1's free-check allowance and operand charges, are 4,000, 8,000 and 12,000 (1:2:3).
+// Measured verification times are about 1:1.6:2.6 (107, 172 and 283 us for a 64-byte message on
+// a development host), leaving ML-DSA-65 about 24% above the nominal ML-DSA-44 rate.
 // Re-measure the ratio on minimum validator hardware before activation.
 inline constexpr long long pq_mldsa65_base_gas = 8000;
 inline constexpr long long pq_mldsa65_message_byte_gas = 1;
