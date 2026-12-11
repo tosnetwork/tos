@@ -227,9 +227,10 @@ const MLDSA87_MESSAGE_BYTE_GAS: i64 = 1;
 const MLDSA87_PUBLIC_KEY_BYTES: usize = 2592;
 const MLDSA87_SIGNATURE_BYTES: usize = 4627;
 const SUITE_MLDSA65: i32 = 6;
-// Same initial compute allowance as ML-DSA-87. Measure on minimum validator
-// hardware before activation; operand cells are paid at their normal prices.
-const MLDSA65_BASE_GAS: i64 = 12_000;
+// Two thirds of the ML-DSA-87 charge, matching the C++ VM; operand cells are
+// paid at their normal prices. Re-measure on minimum validator hardware
+// before activation.
+const MLDSA65_BASE_GAS: i64 = 8_000;
 const MLDSA65_MESSAGE_BYTE_GAS: i64 = 1;
 const MLDSA65_PUBLIC_KEY_BYTES: usize = 1952;
 const MLDSA65_SIGNATURE_BYTES: usize = 3309;
