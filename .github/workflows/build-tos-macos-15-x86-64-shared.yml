@@ -44,10 +44,14 @@ jobs:
     - name: Install build tools
       run: |
         # Homebrew publishes no Intel bottles, so on an image that lacks a
-        # formula it compiles the formula and its dependencies from source.
-        # For ccache that tree includes LLVM, which runs past the job timeout.
-        # These five build from source in about a minute.
-        brew install ninja pkg-config autoconf automake libtool
+        # formula it compiles the formula and its dependencies from source,
+        # downloading the source from the project's own server. For ccache
+        # that tree includes LLVM, which runs past the job timeout; for
+        # automake the download from GNU's server can time out. Formulae
+        # the image already has are kept as they are, never rebuilt to
+        # upgrade them.
+        export HOMEBREW_NO_INSTALL_UPGRADE=1
+        brew install ninja pkg-config autoconf libtool
         # ccache, and ripgrep for the source-guard tests (as on Linux), come
         # from their projects' release binaries, pinned by SHA-256.
         tools="$RUNNER_TEMP/tools"
@@ -55,6 +59,21 @@ jobs:
         fetch() {
           curl -sSLf --retry 3 -o "$tools/$1" "$2"
           echo "$3  $tools/$1" | shasum -a 256 -c -
+        }
+        # The first mirror that answers; the pinned hash decides whether its
+        # copy is used.
+        fetch_any() {
+          local name="$1" sum="$2" url
+          shift 2
+          for url in "$@"; do
+            if curl -sSLf --connect-timeout 15 --max-time 300 --retry 2 -o "$tools/$name" "$url"; then
+              echo "$sum  $tools/$name" | shasum -a 256 -c -
+              return
+            fi
+            echo "unavailable: $url"
+          done
+          echo "no mirror served $name" >&2
+          return 1
         }
         fetch ccache.tar.gz \
           https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz \
@@ -64,6 +83,20 @@ jobs:
           aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa
         tar -xzf "$tools/ccache.tar.gz" -C "$tools/bin" --strip-components 1 ccache-4.14.4-darwin/ccache
         tar -xzf "$tools/ripgrep.tar.gz" -C "$tools/bin" --strip-components 1 ripgrep-16.0.0-x86_64-apple-darwin/rg
+        # automake (secp256k1's autogen.sh needs it) from the GNU release,
+        # pinned by SHA-256 and installed here. aclocal also reads the macro
+        # directory of the Homebrew autoconf and libtool it runs with.
+        fetch_any automake.tar.xz \
+          f6f34dad4cbe395715762b0710f7c511e39bd5cf777e6b95818ccbecf7714248 \
+          https://ftpmirror.gnu.org/automake/automake-1.20.tar.xz \
+          https://mirrors.kernel.org/gnu/automake/automake-1.20.tar.xz \
+          https://ftp.gnu.org/gnu/automake/automake-1.20.tar.xz
+        mkdir "$tools/automake-src"
+        tar -xJf "$tools/automake.tar.xz" -C "$tools/automake-src" --strip-components 1
+        (cd "$tools/automake-src" && ./configure -q --prefix="$tools" && make -s install)
+        mkdir -p "$tools/share/aclocal"
+        echo "$(brew --prefix)/share/aclocal" > "$tools/share/aclocal/dirlist"
+        "$tools/bin/automake" --version | head -1
         "$tools/bin/ccache" --version | head -1
         "$tools/bin/rg" --version | head -1
         echo "$tools/bin" >> "$GITHUB_PATH"
