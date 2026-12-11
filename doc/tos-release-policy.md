@@ -535,12 +535,12 @@ the release's `SHA256SUMS` before relying on it.
 
 ### macOS binaries
 
-Two workflows run `assembly/native/build-macos-release.sh` on every `v*` tag:
-`.github/workflows/build-tos-macos-15-arm64-release.yml` on `macos-15` uploads
-`tos-arm64-macos` for Apple silicon, and
-`.github/workflows/build-tos-macos-15-x86-64-release.yml` on `macos-15-intel`
-uploads `tos-x86-64-macos` for Intel Macs. The script builds for the
-architecture of the host it runs on. Each artifact holds the node binaries of the
+`.github/workflows/build-tos-macos-15-arm64-release.yml` runs
+`assembly/native/build-macos-release.sh` on `macos-15` on every `v*` tag and
+uploads `tos-arm64-macos` for Apple silicon. The script builds for the
+architecture of the host it runs on; its Intel branch is kept for building
+from source on an Intel Mac, which CI does not build or test, and no Intel
+artifact is produced. Each artifact holds the node binaries of the
 table above, `tosctl`, the tools of the Linux tool zip (`fift`, `func`, `tol`,
 `proxy-liteserver`, `rldp-http-proxy`, `http-proxy`, `storage-daemon`,
 `storage-daemon-cli`, `toslib-cli`, `tos-pq-key`, `tos-pq-vote`,
@@ -553,7 +553,7 @@ workflow tests:
   CPU, which the top-level CMake file selects on Apple silicon in any case),
   RocksDB's `PORTABLE=armv8-a`, and `tosctl` built with
   `-C target-cpu=apple-m1`; on Intel, `TOS_ARCH`, `PORTABLE` and the `tosctl`
-  target CPU all `x86-64-v2`, the level the Intel CI build is fixed to;
+  target CPU all `x86-64-v2`;
 - minimum macOS 15.0 (`CMAKE_OSX_DEPLOYMENT_TARGET` and
   `MACOSX_DEPLOYMENT_TARGET`) for the C, C++ and Rust code alike;
 - the system allocator: the macOS build and its tests do not use jemalloc;
@@ -571,19 +571,17 @@ passes `codesign --verify` (the script signs every shipped file ad hoc, on both
 architectures, because the Intel linker does not) and links only
 libraries under `/usr/lib` and `/System/Library`. `BUILD-INFO` records the
 build host's macOS and SDK, the compiler, the flags, each file's libraries and
-SHA-256. `scripts/test_release_artifacts.py` fails if either workflow or the
+SHA-256. `scripts/test_release_artifacts.py` fails if the workflow or the
 script loses a recipe flag or a check. An Intel Mac is not a validator host
-([macOS validators](Validator.md#macos-validators)); the Intel artifact is for
-nodes and tools.
+([macOS validators](Validator.md#macos-validators)).
 
 The binaries are not notarized. A file downloaded with a browser carries the
 quarantine attribute and Gatekeeper refuses to start it; after checking it
 against `SHA256SUMS`, remove the attribute with
 `xattr -d com.apple.quarantine <file>`.
 
-Each artifact joins the `full` set, under names of the form
-`<binary>-macos-arm64` and `<binary>-macos-x86-64`, once its workflow has
-succeeded on a tag, as
+The artifact joins the `full` set, under names of the form
+`<binary>-macos-arm64`, once its workflow has succeeded on a tag, as
 [Cutting a release](#cutting-a-release) requires of every new build input.
 
 ### Windows client tools

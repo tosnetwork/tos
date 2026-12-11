@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import subprocess
 import sys
 import tempfile
+from itertools import product
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 
@@ -39,13 +42,14 @@ def run(*args: str, cwd: Path) -> None:
     )
 
 
-def complete_config() -> dict[str, object]:
+def complete_config() -> dict[str, Any]:
     return {
         "run_id": "manifest-contract-test",
         "build": {
             "build_type": "RelWithDebInfo",
             "compiler": "test-compiler",
             "compiler_version": "1",
+            "validator_engine_sha256": "a" * 64,
             "linker": "test-linker",
             "cmake_options": ["TOS_USE_ROCKSDB=ON"],
             "pq_algorithm": "ML-DSA-44",
@@ -65,8 +69,9 @@ def complete_config() -> dict[str, object]:
         },
         "chain": {
             "global_id": -239,
-            "node_count": 4,
-            "masterchain_committee_count": 4,
+            "node_count": 21,
+            "masterchain_committee_count": 21,
+            "committee_suite": "mldsa44",
             "shard_committee_count": 4,
             "validator_pool_count": 4,
             "config_param_16": {
@@ -81,7 +86,7 @@ def complete_config() -> dict[str, object]:
             "collated_data_limits": {"bytes": 1},
         },
         "network": {
-            "profile_name": "fixture",
+            "profile_name": "baseline",
             "latency_matrix_sha256": "a" * 64,
             "jitter": "0ms",
             "loss": "0%",
@@ -90,7 +95,10 @@ def complete_config() -> dict[str, object]:
         "workload": {
             "profile": "consensus-isolation",
             "warmup_duration_seconds": 1,
-            "measurement_duration_seconds": 1,
+            "measurement_duration_seconds": 10,
+            "drain_duration_seconds": 5,
+            "target_transactions_per_second": 0,
+            "repetition": 1,
             "fault_schedule_sha256": "b" * 64,
         },
         "resources": {
@@ -133,7 +141,59 @@ def complete_criteria() -> dict[str, object]:
     }
 
 
-with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
+def complete_matrix() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "cases": [
+            {
+                "committee_suite": suite,
+                "network_profile": network,
+                "workload": workload,
+                "warmup_duration_seconds": 1,
+                "measurement_duration_seconds": 10,
+                "drain_duration_seconds": 5,
+                "target_transactions_per_second": rate,
+                "repetitions": 2,
+            }
+            for suite, network, (workload, rate) in product(
+                ("mldsa44", "mldsa65", "mldsa87", "mixed"),
+                ("baseline", "launch-wan", "degraded"),
+                (("consensus-isolation", 0), ("target-load", 10), ("high-load", 20)),
+            )
+        ],
+    }
+
+
+def complete_inventory(commit: str) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "hardware_profile": "test-hardware",
+        "git_commit": commit,
+        "validator_engine_sha256": "a" * 64,
+        "hosts": [
+            {
+                "slot": index,
+                "host_id": f"host-{index}",
+                "machine_identity_sha256": hashlib.sha256(f"test-{index}".encode()).hexdigest(),
+                "node_ipv4": f"10.0.0.{index}",
+                "cpu_model": "test-cpu",
+                "physical_cores": 8,
+                "cpu_governor": "performance",
+                "turbo_or_boost_enabled": False,
+                "memory_bytes": 16 * 1024**3,
+                "storage": "nvme",
+                "network_link_mbps": 1000,
+                "bare_metal": True,
+            }
+            for index in range(1, 22)
+        ],
+    }
+
+
+with (
+    tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw,
+    tempfile.TemporaryDirectory(prefix="n6-host-inventory-") as inventory_dir,
+):
     root = Path(raw)
     run("git", "init", "-q", cwd=root)
     run("git", "config", "user.email", "measurement@example.invalid", cwd=root)
@@ -145,7 +205,7 @@ with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
     criteria = root / "criteria.json"
     matrix = root / "matrix.json"
     criteria.write_text(json.dumps(complete_criteria()) + "\n", encoding="utf-8")
-    matrix.write_text('{"schema_version":1}\n', encoding="utf-8")
+    matrix.write_text(json.dumps(complete_matrix()), encoding="utf-8")
     closure = root / "closure.json"
     closure.write_text(
         json.dumps(
@@ -411,7 +471,6 @@ with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
         except module.ManifestError as exc:
             expected = (
                 "release-grade measurement refuses open correctness questions: "
-                "classical-config-vote-tooling-incompatible-with-pq-contract, "
                 "classical-e2e-fixtures-incompatible-with-pq-consensus, "
                 "classical-stake-producers-incompatible-with-pq-elector, "
                 "merkle-base-state-mismatch"
@@ -634,20 +693,264 @@ with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
         if diagnostic["release_evidence_eligible"]:
             fail("diagnostic scaffolding claimed release eligibility")
 
-        # Exercise manifest shape and dirty-tree guards independently of the
-        # deliberately closed measurement-resolution implementation.
-        with patch.object(module, "validate_open_measurement_gaps"):
-            manifest = module.create_manifest(
-                repo=root,
-                config=complete_config(),
-                criteria_path=criteria,
-                matrix_path=matrix,
-                mode="release",
-                n5_closure_path=closure_external,
-                correctness_questions_path=resolved_questions,
-                measurement_gaps_path=resolved_gaps,
+        collection_inputs = {
+            "repo": root,
+            "config": complete_config(),
+            "criteria_path": criteria,
+            "matrix_path": matrix,
+            "mode": "collection",
+            "n5_closure_path": closure_external,
+            "correctness_questions_path": resolved_questions,
+            "measurement_gaps_path": live_gaps,
+        }
+        try:
+            module.create_manifest(**collection_inputs)
+            fail("collection accepted a missing host inventory")
+        except module.ManifestError as exc:
+            if "requires a host inventory" not in str(exc):
+                fail(f"missing host inventory reported the wrong refusal: {exc}")
+
+        inventory = Path(inventory_dir) / "inventory.json"
+        raw_inventory = json.dumps(complete_inventory(commit))
+        inventory.write_text(raw_inventory, encoding="utf-8")
+        collection_inputs["host_inventory_path"] = inventory
+        collection = module.create_manifest(**collection_inputs)
+        if collection.get("n5_closure_sha256") != module.sha256_file(closure_external):
+            fail("collection did not bind the exact N5 receipt")
+        if collection.get("host_inventory_sha256") != module.sha256_file(inventory):
+            fail("collection did not bind its host inventory bytes")
+
+        for expected, mutate in (
+            ("21 hosts", lambda data: data["hosts"].pop()),
+            ("slot", lambda data: data["hosts"][0].update(slot=2)),
+            ("host_id", lambda data: data["hosts"][0].update(host_id="host-2")),
+            (
+                "machine_identity_sha256",
+                lambda data: data["hosts"][0].update(
+                    machine_identity_sha256=data["hosts"][1]["machine_identity_sha256"]
+                ),
+            ),
+            ("node_ipv4", lambda data: data["hosts"][0].update(node_ipv4="127.0.0.1")),
+            ("physical_cores", lambda data: data["hosts"][0].update(physical_cores=7)),
+            ("bare_metal", lambda data: data["hosts"][0].update(bare_metal=False)),
+            ("git_commit", lambda data: data.update(git_commit="0" * 40)),
+            (
+                "validator_engine_sha256",
+                lambda data: data.update(validator_engine_sha256="b" * 64),
+            ),
+        ):
+            invalid = complete_inventory(commit)
+            mutate(invalid)
+            inventory.write_text(json.dumps(invalid), encoding="utf-8")
+            try:
+                module.create_manifest(**collection_inputs)
+                fail(f"collection accepted an invalid host inventory {expected}")
+            except module.ManifestError as exc:
+                if "host inventory" not in str(exc) or expected not in str(exc):
+                    fail(f"bad host inventory reported the wrong refusal: {exc}")
+        inventory.write_text(raw_inventory, encoding="utf-8")
+        module.validate_manifest_inputs(
+            collection, criteria, matrix, inventory, n5_closure_path=closure_external
+        )
+        matrix_cases = json.loads(matrix.read_bytes())["cases"]
+        plan_dir = Path(inventory_dir) / "plan"
+        plan_dir.mkdir()
+        plans = []
+        for index, case in enumerate(matrix_cases):
+            for repetition in range(1, case["repetitions"] + 1):
+                planned = {
+                    **collection,
+                    "run_id": f"test-case-{index}-repeat-{repetition}",
+                    "chain": {**collection["chain"], "committee_suite": case["committee_suite"]},
+                    "network": {**collection["network"], "profile_name": case["network_profile"]},
+                    "workload": {
+                        **collection["workload"],
+                        **{
+                            field: case[field]
+                            for field in (
+                                "warmup_duration_seconds",
+                                "measurement_duration_seconds",
+                                "drain_duration_seconds",
+                                "target_transactions_per_second",
+                            )
+                        },
+                        "profile": case["workload"],
+                        "repetition": repetition,
+                    },
+                }
+                path = plan_dir / f"{index:02d}-{repetition}.json"
+                path.write_text(json.dumps(planned), encoding="utf-8")
+                plans.append(path)
+
+        def audit(paths):
+            return module.audit_collection_matrix(
+                paths, criteria, matrix, inventory, closure_external
             )
+
+        result = audit(plans)
+        if (
+            result["case_count"] != 36
+            or result["run_count"] != 72
+            or result["release_evidence_eligible"] is not False
+            or audit(list(reversed(plans))) != result
+        ):
+            fail("complete collection matrix did not give a deterministic preregistration receipt")
+        cli = [
+            sys.executable,
+            str(repo_root / "scripts/check-n6-collection-matrix.py"),
+            "--acceptance-criteria",
+            str(criteria),
+            "--test-matrix",
+            str(matrix),
+            "--host-inventory",
+            str(inventory),
+            "--n5-closure",
+            str(closure_external),
+        ]
+        cli_output = subprocess.check_output([*cli, *map(str, plans)], text=True)
+        if json.loads(cli_output) != result:
+            fail("collection matrix CLI returned a different preregistration receipt")
+
+        def refuse_collection(paths, expected):
+            try:
+                audit(paths)
+                fail(f"collection audit accepted {expected}")
+            except module.ManifestError as exc:
+                if expected not in str(exc):
+                    fail(f"collection audit reported the wrong refusal: {exc}")
+
+        refuse_collection(plans[:-1], "scheduled repetitions")
+        refuse_collection([*plans, plans[0]], "repeated collection run ID")
+        duplicate = plan_dir / "duplicate.json"
+        duplicate.write_text(
+            json.dumps({**json.loads(plans[0].read_bytes()), "run_id": "different-run"}),
+            encoding="utf-8",
+        )
+        refuse_collection([*plans, duplicate], "repeats a scheduled case and repetition")
+        changed = plan_dir / "changed.json"
+        last = json.loads(plans[-1].read_bytes())
+        for mutant, expected in (
+            ({"run_id": json.loads(plans[0].read_bytes())["run_id"]}, "repeated collection run ID"),
+            ({"git_tree": "a" * 40}, "share the frozen build and inputs"),
+            ({"git_tree": "not-a-tree"}, "invalid Git object ID"),
+            ({"release_evidence_eligible": True}, "expected a clean collection manifest"),
+            ({"test_matrix_sha256": "f" * 64}, "different test matrix"),
+            (
+                {"network": {**last["network"], "jitter": "different"}},
+                "changed settings for network profile",
+            ),
+            (
+                {"workload": {**last["workload"], "fault_schedule_sha256": "c" * 64}},
+                "changed the matched fault schedule",
+            ),
+            (
+                {"chain": {**last["chain"], "block_limits": "different"}},
+                "share the frozen build and inputs",
+            ),
+        ):
+            changed.write_text(json.dumps({**last, **mutant}), encoding="utf-8")
+            refuse_collection([*plans[:-1], changed], expected)
+
+        inventory.write_text(raw_inventory + "\n", encoding="utf-8")
+        try:
+            module.validate_manifest_inputs(
+                collection, criteria, matrix, inventory, n5_closure_path=closure_external
+            )
+            fail("a changed host inventory matched the collection manifest")
+        except module.ManifestError as exc:
+            if "host_inventory_sha256" not in str(exc):
+                fail(f"host inventory digest reported the wrong refusal: {exc}")
+        inventory.write_text(raw_inventory, encoding="utf-8")
+        raw_closure = closure_external.read_bytes()
+        try:
+            closure_external.write_bytes(raw_closure + b"\n")
+            module.validate_manifest_inputs(
+                collection, criteria, matrix, inventory, n5_closure_path=closure_external
+            )
+            fail("a changed N5 receipt matched the collection manifest")
+        except module.ManifestError as exc:
+            if "n5_closure_sha256" not in str(exc):
+                fail(f"N5 receipt digest reported the wrong refusal: {exc}")
+        finally:
+            closure_external.write_bytes(raw_closure)
+        try:
+            module.validate_manifest_inputs(collection, criteria, matrix, inventory)
+            fail("collection readback accepted a missing N5 receipt")
+        except module.ManifestError as exc:
+            if "requires the N5 closure artifact" not in str(exc):
+                fail(f"missing N5 receipt reported the wrong refusal: {exc}")
+        with patch.object(module, "validate_open_measurement_gaps"):
+            manifest = module.create_manifest(**(collection_inputs | {"mode": "release"}))
         module.validate_manifest(manifest)
+
+        with tempfile.TemporaryDirectory(prefix="n6-matrix-variant-") as matrix_dir:
+            malformed_matrix = Path(matrix_dir) / "matrix.json"
+            for expected, mutate in (
+                ("missing combinations", lambda cases: cases.pop()),
+                ("repeats combination", lambda cases: cases.append(cases[0])),
+                ("unknown combination", lambda cases: cases[0].update(committee_suite="other")),
+                (
+                    "invalid target_transactions_per_second",
+                    lambda cases: cases[2].update(target_transactions_per_second=0),
+                ),
+                (
+                    "same settings",
+                    lambda cases: cases[4].update(measurement_duration_seconds=11),
+                ),
+            ):
+                variant = complete_matrix()
+                mutate(variant["cases"])
+                malformed_matrix.write_text(json.dumps(variant), encoding="utf-8")
+                try:
+                    module.create_manifest(
+                        **(collection_inputs | {"matrix_path": malformed_matrix})
+                    )
+                    fail(f"collection accepted a test matrix that should report {expected}")
+                except module.ManifestError as exc:
+                    if "test matrix" not in str(exc) or expected not in str(exc):
+                        fail(f"invalid test matrix reported the wrong refusal: {exc}")
+
+        for section, field, value in (
+            ("chain", "masterchain_committee_count", 20),
+            ("chain", "committee_suite", "other"),
+            ("network", "profile_name", "unknown"),
+            ("workload", "measurement_duration_seconds", 9),
+            ("workload", "repetition", 3),
+        ):
+            config = complete_config()
+            config[section][field] = value
+            try:
+                module.create_manifest(**(collection_inputs | {"config": config}))
+                fail(f"collection accepted a plan outside the test matrix: {section}.{field}")
+            except module.ManifestError as exc:
+                if "test matrix" not in str(exc):
+                    fail(f"out-of-matrix plan reported the wrong refusal: {exc}")
+
+        invalid_collection_inputs = (
+            (
+                "criteria_path",
+                repo_root / "test/pq-native/fixtures/N6-ACCEPTANCE-CRITERIA.json",
+                "unreviewed hardware profile",
+            ),
+            ("n5_closure_path", None, "no N5 closure artifact"),
+            ("correctness_questions_path", None, "requires a correctness-question registry"),
+            ("measurement_gaps_path", None, "requires a measurement-gap registry"),
+            ("measurement_gaps_path", resolved_gaps, "verification is not implemented"),
+        )
+        for field, value, reason in invalid_collection_inputs:
+            try:
+                module.create_manifest(**(collection_inputs | {field: value}))
+                fail(f"collection accepted an invalid {field}")
+            except module.ManifestError as exc:
+                if reason not in str(exc):
+                    fail(f"invalid collection {field} reported the wrong reason: {exc}")
+
+        try:
+            module.validate_manifest(collection | {"release_evidence_eligible": True})
+            fail("a collection manifest claimed release eligibility")
+        except module.ManifestError as exc:
+            if "collection manifest cannot claim release eligibility" not in str(exc):
+                fail(f"collection eligibility reported the wrong reason: {exc}")
 
         missing_commit = dict(manifest)
         missing_commit.pop("git_commit")
@@ -668,6 +971,12 @@ with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
                 fail(f"missing criteria hash reported the wrong reason: {exc}")
 
         (root / "dirty-untracked").write_text("dirty\n", encoding="utf-8")
+        try:
+            module.create_manifest(**collection_inputs)
+            fail("collection accepted a dirty tree")
+        except module.ManifestError as exc:
+            if "dirty git tree" not in str(exc):
+                fail(f"dirty collection tree reported the wrong reason: {exc}")
         with patch.object(module, "validate_open_measurement_gaps"):
             try:
                 module.create_manifest(

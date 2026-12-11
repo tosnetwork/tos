@@ -519,12 +519,85 @@ jobs:
                   assert reading["lag_blocks"] == reading["masterchain_seqno"] - reading["shardclient_seqno"], reading
           PY
 
+      - name: Exercise node-authorized DNS governance on v16 and v17
+        timeout-minutes: 22
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --frozen python -B scripts/test_dns_governance_evidence.py
+          evidence="$RUNNER_TEMP/dns-governance-evidence"
+          work=test/integration/.dns-e2e
+          engine="$PWD/build/validator-engine/validator-engine"
+          engine_sha=$(sha256sum "$engine" | cut -d' ' -f1)
+          for suite in mldsa44 mldsa65; do
+            output="$evidence/$suite"
+            mkdir -p "$output"
+            status=0
+            TOS_BUILD_DIR="$PWD/build" DNS_E2E_PHASES=governance DNS_E2E_GOVERNANCE_SUITE="$suite" \
+              uv run --frozen python -u scripts/dns-e2e.py | tee "$output/console.log" || status=$?
+            for file in governance-provenance.json governance-engine-version.txt rpc-transcript.jsonl governance-evidence.jsonl registration-evidence.json governance-outcome.json governance-resolution.stdout governance-resolution.stderr node-vote.boc; do
+              if test -f "$work/$file"; then
+                cp "$work/$file" "$output/$file"
+              fi
+            done
+            test "$status" -eq 0
+            test "$(sha256sum "$engine" | cut -d' ' -f1)" = "$engine_sha"
+            uv run --frozen python - "$output" "$suite" "$(git rev-parse HEAD)" "$engine_sha" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+          from pytosiq_core import Cell
+
+          out, suite, source_commit, engine_sha = Path(sys.argv[1]), *sys.argv[2:]
+          version, algorithm, mask, size = {
+              "mldsa44": (16, 1, None, 2420), "mldsa65": (17, 6, 4, 3309)
+          }[suite]
+          outcome = json.loads((out / "governance-outcome.json").read_text())
+          assert (outcome["global_version"], outcome["algorithm_id"], outcome["admission_mask"], outcome["signature_bytes"]) == (version, algorithm, mask, size), outcome
+          provenance = json.loads((out / "governance-provenance.json").read_text())
+          assert provenance["source_commit"] == provenance["engine_build_commit"] == source_commit
+          assert provenance["artifacts"]["validator_engine"]["sha256"] == engine_sha
+          engine_version = (out / "governance-engine-version.txt").read_text()
+          assert re.findall(r"\bCommit: ([0-9a-f]{40})(?=,|\s|$)", engine_version) == [source_commit]
+          assert outcome["initial_cp4"] is None and outcome["activated_cp4"] == outcome["root_account_id"], outcome
+          receipts = [json.loads(line) for line in (out / "governance-evidence.jsonl").read_text().splitlines()]
+          assert [receipt["label"] for receipt in receipts] == ["ConfigParam 4 proposal", "ConfigParam 4 PQ vote"]
+          vote = receipts[-1]
+          assert vote["config_tx"]["transaction_id"] == outcome["vote_transaction_id"]
+          assert Cell.one_from_boc((out / "node-vote.boc").read_bytes()).hash.hex() == vote["body_hash"] == outcome["vote_body_hash"]
+          registration = json.loads((out / "registration-evidence.json").read_text())
+          assert registration["prelaunch"] is False and registration["auction_start"] == provenance["auction_start_time"]
+          assert outcome["resolution_ok"] is True and outcome["resolution_exit_code"] == 0
+          assert outcome["resolution_domain"] == "alice.tos"
+          root, collection, item = outcome["resolver_path"]
+          assert (root, collection) == (provenance["root"], provenance["collection"])
+          assert re.fullmatch(r"0:[0-9a-f]{64}", item.lower())
+          lines = [line.strip() for line in (out / "governance-resolution.stdout").read_text().splitlines()]
+          terminal = "Result for domain 'alice.tos' (all categories)"
+          assert lines.count(terminal) == 1
+          block_line, path_line = lines[lines.index(terminal) + 1 : lines.index(terminal) + 3]
+          assert block_line.startswith("resolved at block ") and block_line.endswith(" in 3 hop(s)")
+          assert path_line.lower() == f"resolver path: {root} {collection} {item}".lower()
+          PY
+          done
+
+      - name: Retain DNS governance vote and resolution receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dns-governance-${{ github.sha }}
+          path: ${{ runner.temp }}/dns-governance-evidence/
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Exercise explorer RPCs on candidate and ordinary version-16 networks
         timeout-minutes: 10
         run: |
           uv run python scripts/test-explorer-pq-rpc.py --out build/explorer-rpc-candidate-v16
           uv run python scripts/test-explorer-pq-rpc.py --ordinary-config --out build/explorer-rpc-ordinary-v16
           uv run --with jsonschema==4.26.0 python scripts/validate-explorer-pq-receipt.py build/explorer-rpc-candidate-v16/*/rpc-evidence.json build/explorer-rpc-ordinary-v16/*/rpc-evidence.json
+          uv run --with jsonschema==4.26.0 python doc/validate-explorer-pq-rpc-schema.py
 
       - name: Retain public explorer RPC response receipts
         if: always()
@@ -651,6 +724,9 @@ jobs:
 
       - name: Run the complete Python suite
         run: uv run pytest
+
+      - name: Exercise explorer proof verifier configuration
+        run: uv run pytest -q scripts/test_e03_localnet_route.py
 
       - name: Read back the disposable Quantum admission candidate
         timeout-minutes: 5
