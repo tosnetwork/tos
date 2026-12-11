@@ -11,6 +11,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import time
 from bisect import bisect_right
 from collections import deque
@@ -625,6 +626,7 @@ async def require_agreed_masterchain_block(
     clients: dict[str, Any],
     height: int,
     *,
+    validated_block_ids: dict[str, str] | None = None,
     query_events: list[dict[str, Any]] | None = None,
     transport_retry_counts: dict[str, dict[str, int]] | None = None,
     transport_retry_budget_seconds: float = SUSTAINED_TRANSPORT_RETRY_SECONDS,
@@ -686,6 +688,8 @@ async def require_agreed_masterchain_block(
             f"N6_SUSTAINED_CONSENSUS_FAILURE: masterchain block-id disagreement "
             f"at height {height}: {details}"
         )
+    if validated_block_ids is not None:
+        validated_block_ids.update(by_node)
     return next(iter(distinct))
 
 
@@ -700,6 +704,49 @@ def _tail_percentiles_ms(values: list[float]) -> dict[str, float | int | None]:
         "p95": _nearest_rank(values, 0.95) if values else None,
         "p99": _nearest_rank(values, 0.99) if values else None,
     }
+
+
+def workload_steady_masterchain_blocks(window: dict[str, Any]) -> list[ObservedBlock]:
+    """Select distinct applied heads actually reported during the steady send window."""
+    start = window["steady_start_unix_ns"]
+    end = window["send_end_unix_ns"]
+    start_mono = window["steady_start_monotonic_ns"]
+    end_mono = window["send_end_monotonic_ns"]
+    if type(start) is not int or type(end) is not int or not 0 <= start <= end:
+        raise ValueError("invalid workload send window")
+    if type(start_mono) is not int or type(end_mono) is not int or not 0 <= start_mono <= end_mono:
+        raise ValueError("invalid workload monotonic send window")
+    by_height: dict[int, ObservedBlock] = {}
+    for row in window["observations"]:
+        if row["head_source"] != "shard_client":
+            continue
+        sent, received = row["started_unix_ns"], row["observed_unix_ns"]
+        if type(sent) is not int or type(received) is not int:
+            raise ValueError("invalid workload observation wall timestamp")
+        if not start <= sent <= received <= end:
+            continue
+        sent_mono, received_mono = row["started_monotonic_ns"], row["observed_monotonic_ns"]
+        if (
+            type(sent_mono) is not int
+            or type(received_mono) is not int
+            or not 0 <= sent_mono <= received_mono
+        ):
+            raise ValueError("invalid workload observation monotonic timestamp")
+        if not start_mono <= sent_mono <= received_mono <= end_mono:
+            continue
+        block_id = row["masterchain_block"]
+        match = re.fullmatch(
+            r"\(-1,8000000000000000,(0|[1-9][0-9]*)\):[0-9a-f]{64}:[0-9a-f]{64}", block_id
+        )
+        if match is None:
+            raise ValueError("invalid workload masterchain block ID")
+        height = int(match[1])
+        previous = by_height.get(height)
+        if previous is not None and previous.block_id != block_id:
+            raise ValueError(f"conflicting workload masterchain IDs at height {height}")
+        if previous is None or received_mono < previous.observed_monotonic_ns:
+            by_height[height] = ObservedBlock(height, block_id, received_mono)
+    return [by_height[height] for height in sorted(by_height)]
 
 
 def _persisted_finality_sample(
@@ -803,6 +850,102 @@ def _persisted_finality_sample(
         },
         "observations": observations,
     }
+
+
+def local_monotonic_clock_shared(pids: list[int | None]) -> bool:
+    if sys.platform != "linux" or not pids or any(pid is None or pid <= 0 for pid in pids):
+        return False
+    try:
+        controller = Path("/proc/self/ns/time").stat()
+        for pid in pids:
+            node = Path(f"/proc/{pid}/ns/time").stat()
+            if (node.st_dev, node.st_ino) != (controller.st_dev, controller.st_ino):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+async def workload_persisted_finality(
+    windows: list[dict[str, Any]],
+    validator_clients: dict[str, Any],
+    session_logs: dict[str, Path],
+    trace_paths: dict[str, Path],
+    *,
+    shared_monotonic_clock: bool = False,
+) -> list[dict[str, Any]]:
+    """Verify the load scanner's heads across the committee, then analyze each window."""
+    if (
+        not validator_clients
+        or validator_clients.keys() != session_logs.keys()
+        or (validator_clients.keys() != trace_paths.keys())
+    ):
+        raise ValueError("workload finality requires matching validator clients and trace paths")
+    observed_windows = [workload_steady_masterchain_blocks(window) for window in windows]
+    selected: dict[int, str] = {}
+    for observed in observed_windows:
+        for block in observed:
+            if selected.setdefault(block.height, block.block_id) != block.block_id:
+                raise ValueError(
+                    f"workload windows disagree on masterchain ID at height {block.height}"
+                )
+
+    pacer = LiteQueryPacer(lite_connection_budget())
+    validated_by_height: dict[int, dict[str, str]] = {}
+    for height, block_id in sorted(selected.items()):
+        await pacer.acquire(LITE_QUERIES_PER_LOOKUP)
+        validated: dict[str, str] = {}
+        agreed = await require_agreed_masterchain_block(
+            validator_clients, height, validated_block_ids=validated
+        )
+        if agreed != block_id:
+            raise RuntimeError(
+                f"workload scanner disagrees with validators at masterchain height {height}"
+            )
+        validated_by_height[height] = validated
+
+    consensus = _structured_masterchain_timing(session_logs, selected) if selected else {}
+    results = []
+    for window, observed in zip(windows, observed_windows, strict=True):
+        sample = _persisted_finality_sample(trace_paths, observed, consensus)
+        lower = window["steady_start_monotonic_ns"]
+        upper = window["send_end_monotonic_ns"]
+        generation_duration = None
+        if shared_monotonic_clock:
+            durations = []
+            observed_at = {block.height: block.observed_monotonic_ns for block in observed}
+            for row in sample["observations"]:
+                if "duration_ms" not in row:
+                    continue
+                in_window = (
+                    lower <= row["generated_monotonic_ns"] <= min(upper, observed_at[row["height"]])
+                )
+                row["generated_in_steady_window"] = in_window
+                if in_window:
+                    durations.append(row["duration_ms"])
+            generation_duration = {
+                **_tail_percentiles_ms(durations),
+                "p50": _nearest_rank(durations, 0.50) if durations else None,
+            }
+        sample.update(
+            {
+                "scope": "applied masterchain heads observed by the workload scanner during steady sending",
+                "validator_nodes": sorted(validator_clients),
+                "validated_block_ids_by_node": {
+                    str(block.height): validated_by_height[block.height] for block in observed
+                },
+                "generation_in_steady_window_distribution_ms": generation_duration,
+                "clock_domain": "shared_linux_monotonic"
+                if shared_monotonic_clock
+                else "unqualified",
+                "steady_start_unix_ns": window["steady_start_unix_ns"],
+                "send_end_unix_ns": window["send_end_unix_ns"],
+                "steady_start_monotonic_ns": lower,
+                "send_end_monotonic_ns": upper,
+            }
+        )
+        results.append(sample)
+    return results
 
 
 def _lite_transport_retry_summary(
