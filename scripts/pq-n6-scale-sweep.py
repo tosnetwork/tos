@@ -25,7 +25,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="allow multiple co-located local scale points; never release evidence",
     )
-    parser.add_argument("--remote-command-inventory", type=Path)
+    parser.add_argument(
+        "--remote-command-inventory",
+        type=Path,
+        help="JSON inventory of commands and optional node_ipv4 addresses keyed by node name",
+    )
     return parser.parse_args()
 
 
@@ -36,7 +40,7 @@ async def main() -> int:
         backend = LocalProcessBackend()
     else:
         inventory = json.loads(args.remote_command_inventory.read_text(encoding="utf-8"))
-        backend = RemoteCommandBackend(inventory["commands"], inventory.get("network_profile"))
+        backend = RemoteCommandBackend.from_inventory(inventory)
     result = await run_scale_sweep(
         Install(args.build_dir.resolve(), root),
         args.artifact_dir.resolve(),

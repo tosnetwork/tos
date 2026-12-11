@@ -13,10 +13,19 @@ import json
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
+
+NON_ROUTABLE_ZERO_NETWORK = IPv4Network("0.0.0.0/8")
 
 
 class ProcessBackend(ABC):
+    def base_environment(self) -> dict[str, str]:
+        return os.environ.copy()
+
+    def ipv4_address(self, node_name: str) -> IPv4Address:
+        return IPv4Address("127.0.0.1")
+
     @abstractmethod
     async def spawn(
         self,
@@ -67,13 +76,83 @@ class RemoteCommandBackend(ProcessBackend):
     ``python -m tostester.remote_process`` on the selected host. The remote
     filesystem is expected to expose the paths in the launch specification;
     staging those files belongs to deployment tooling, not this test library.
+    A routed inventory also supplies a reachable IPv4 address for every command
+    node. A command-only inventory retains the loopback diagnostic topology.
     """
 
-    def __init__(self, commands: Mapping[str, Sequence[str]], network_profile: str | None = None):
+    def __init__(
+        self,
+        commands: Mapping[str, Sequence[str]],
+        network_profile: str | None = None,
+        *,
+        node_ipv4: Mapping[str, str] | None = None,
+    ):
         self._commands = {name: tuple(command) for name, command in commands.items()}
         self._network_profile = network_profile
         if not self._commands or any(not command for command in self._commands.values()):
             raise ValueError("remote-command inventory must contain non-empty commands")
+        self._node_ipv4: dict[str, IPv4Address] | None = None
+        if node_ipv4 is not None:
+            if not isinstance(node_ipv4, Mapping) or node_ipv4.keys() != self._commands.keys():
+                raise ValueError("routed inventory IPv4 entries must match the command nodes")
+            self._node_ipv4 = {}
+            for node_name, value in node_ipv4.items():
+                try:
+                    address = IPv4Address(value) if isinstance(value, str) else None
+                except ValueError as error:
+                    raise ValueError(
+                        f"node {node_name} requires a routable unicast IPv4 address"
+                    ) from error
+                if address is None or (
+                    address.is_loopback
+                    or address in NON_ROUTABLE_ZERO_NETWORK
+                    or address.is_link_local
+                    or address.is_multicast
+                    or address.is_reserved
+                ):
+                    raise ValueError(f"node {node_name} requires a routable unicast IPv4 address")
+                self._node_ipv4[node_name] = address
+
+    @classmethod
+    def from_inventory(cls, inventory: Mapping[str, object]) -> RemoteCommandBackend:
+        raw_commands = inventory.get("commands")
+        if not isinstance(raw_commands, Mapping):
+            raise ValueError("remote-command inventory commands must be an object")
+        commands: dict[str, tuple[str, ...]] = {}
+        for name, command in raw_commands.items():
+            if not isinstance(name, str) or not isinstance(command, (list, tuple)):
+                raise ValueError("every command must have a node name and a non-empty argv array")
+            argv = tuple(arg for arg in command if isinstance(arg, str))
+            if not argv or len(argv) != len(command):
+                raise ValueError(f"node {name} must have a non-empty argv array of strings")
+            commands[name] = argv
+
+        profile = inventory.get("network_profile")
+        if profile is not None and not isinstance(profile, str):
+            raise ValueError("remote-command network_profile must be a string")
+        if "node_ipv4" not in inventory:
+            return cls(commands, profile)
+        raw_addresses = inventory["node_ipv4"]
+        if not isinstance(raw_addresses, Mapping):
+            raise ValueError("node_ipv4 must be an address object")
+        addresses: dict[str, str] = {}
+        for name, address in raw_addresses.items():
+            if not isinstance(name, str) or not isinstance(address, str):
+                raise ValueError("node_ipv4 must map node names to IPv4 strings")
+            addresses[name] = address
+        return cls(commands, profile, node_ipv4=addresses)
+
+    def base_environment(self) -> dict[str, str]:
+        # The remote launcher inherits its own host environment.
+        return {}
+
+    def ipv4_address(self, node_name: str) -> IPv4Address:
+        if self._node_ipv4 is None:
+            return super().ipv4_address(node_name)
+        try:
+            return self._node_ipv4[node_name]
+        except KeyError as error:
+            raise ValueError(f"routed inventory has no IPv4 address for {node_name}") from error
 
     async def spawn(
         self,
@@ -111,6 +190,8 @@ class RemoteCommandBackend(ProcessBackend):
             "nodes": sorted(self._commands),
             "provisioning": "external",
         }
+        if self._node_ipv4 is not None:
+            result["node_ipv4"] = {name: str(address) for name, address in self._node_ipv4.items()}
         if self._network_profile is not None:
             result["network_profile"] = self._network_profile
         return result

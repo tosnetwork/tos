@@ -104,6 +104,9 @@ jobs:
           test/pq-native/test_f01_finalized_ids.py
           test/pq-native/test_x02_config34_proof.py
 
+      - name: Check routed N6 config without starting nodes
+        run: uv run --frozen pytest -q -p no:cacheprovider test/pq-native/test_n6_routed_config.py
+
       - name: Build the TEST ONLY post-quantum signer
         run: |
           cmake -S test/pq-contracts -B build-pq-signer -G Ninja -DCMAKE_BUILD_TYPE=Release

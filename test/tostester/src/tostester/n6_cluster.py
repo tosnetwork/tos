@@ -1862,7 +1862,7 @@ async def run_cluster(
                 install.lite_client_exe,
                 ["-C", str(config_path), "-r", "-t", "30", "-c", command],
                 verifier.directory,
-                os.environ.copy(),
+                backend.base_environment(),
                 capture_stdout=True,
             )
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=45.0)
