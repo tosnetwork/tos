@@ -39,9 +39,13 @@ def main() -> None:
         raw = args.workload_report.read_bytes()
         if hashlib.sha256(raw).hexdigest() != args.expected_workload_report_sha256:
             raise ValueError("workload report digest differs from the expected archive")
-        result = replay_workload_finality(args.artifact_dir, json.loads(raw), args.expected_run_id)
+        report = json.loads(raw)
+        result = replay_workload_finality(args.artifact_dir, report, args.expected_run_id)
         if all(proof_args):
-            result["verified_block_proofs"] = verify_workload_block_proofs(result, *proof_args)
+            proofs = verify_workload_block_proofs(result, *proof_args)
+            if "captured_block_proofs" in report and proofs != report["captured_block_proofs"]:
+                raise ValueError("verified block proofs differ from the workload capture")
+            result["verified_block_proofs"] = proofs
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         raise SystemExit(f"N6_WORKLOAD_FINALITY_FAILURE: {error}") from error
     print(json.dumps(result, indent=2, sort_keys=True))

@@ -447,12 +447,25 @@ jobs:
           PY
 
       - name: Exercise the same wallet load on a mixed v17 committee
-        timeout-minutes: 8
+        timeout-minutes: 12
         run: |
-          uv run python bench/run_local_bench.py --out "$RUNNER_TEMP/bench-mixed-v17" \
+          bench_dir="$RUNNER_TEMP/bench-mixed-v17"
+          native_verifier=build/lite-client/proof-verify/tos-proof-verify
+          uv run python bench/run_local_bench.py --out "$bench_dir" \
             --validators 4 --consensus-algorithm mixed --send-via validators \
             --wallets 16 --rates 1 --duration 10 --warmup 0 --drain 20 \
-            --node-verbosity 2 --sinks 4 --signer-threads 1
+            --node-verbosity 2 --sinks 4 --signer-threads 1 \
+            --finality-proof-verifier "$native_verifier"
+          report="$bench_dir/results.json"
+          uv run python scripts/check-n6-workload-finality.py --artifact-dir "$bench_dir" \
+            --workload-report "$report" --expected-workload-report-sha256 "$(sha256sum "$report" | cut -d ' ' -f1)" \
+            --expected-run-id "$(jq -er .run_id "$report")" \
+            --block-proof-material "$bench_dir/measurement-block-proofs" \
+            --native-proof-verifier "$native_verifier" \
+            --expected-native-proof-verifier-sha256 "$(sha256sum "$native_verifier" | cut -d ' ' -f1)" \
+            --trusted-anchor "$bench_dir/measurement-block-proofs/anchor.json" \
+            --expected-trusted-anchor-sha256 "$(jq -er .captured_block_proofs.anchor_sha256 "$report")" \
+            > "$bench_dir/offline-finality.json"
           uv run python - "$RUNNER_TEMP/bench-mixed-v17/results.json" <<'PY'
           import hashlib
           import json
@@ -524,6 +537,9 @@ jobs:
             ${{ runner.temp }}/bench-mixed-v17/stage-quantum-1/blocks.csv
             ${{ runner.temp }}/bench-mixed-v17/network/node*/n6-trace.jsonl
             ${{ runner.temp }}/bench-mixed-v17/network/node*/session-logs
+            ${{ runner.temp }}/bench-mixed-v17/measurement-finality/node*/*.jsonl
+            ${{ runner.temp }}/bench-mixed-v17/measurement-block-proofs
+            ${{ runner.temp }}/bench-mixed-v17/offline-finality.json
           if-no-files-found: ignore
           retention-days: 14
 

@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -137,6 +138,47 @@ def verify_workload_block_proofs(
     anchor_sha256: str,
 ) -> dict[str, Any]:
     """Verify raw PQ finality proofs for every distinct masterchain head used by replay."""
+    return _workload_block_proofs(
+        result["stages"], material, verifier, verifier_sha256, anchor, anchor_sha256
+    )
+
+
+def collect_workload_block_proofs(
+    stages: list[dict[str, Any]],
+    output: Path,
+    verifier: Path,
+    anchor: dict[str, Any],
+    liteserver_config: str,
+) -> dict[str, Any]:
+    """Acquire history proofs after measurement, from the benchmark's own liteserver."""
+    material = output / "measurement-block-proofs"
+    material.mkdir()
+    anchor_path = material / "anchor.json"
+    anchor_path.write_text(json.dumps(anchor) + "\n")
+    with tempfile.TemporaryDirectory(prefix="n6-workload-source-") as tmp:
+        source = Path(tmp) / "liteserver.json"
+        source.write_text(liteserver_config)
+        return _workload_block_proofs(
+            (stage["workload_persisted_finality"] for stage in stages),
+            material,
+            verifier,
+            _sha256(verifier),
+            anchor_path,
+            _sha256(anchor_path),
+            liteserver=source,
+        )
+
+
+def _workload_block_proofs(
+    stages: Iterable[dict[str, Any]],
+    material: Path,
+    verifier: Path,
+    verifier_sha256: str,
+    anchor: Path,
+    anchor_sha256: str,
+    *,
+    liteserver: Path | None = None,
+) -> dict[str, Any]:
     verifier = verifier.resolve(strict=True)
     if _sha256(verifier) != verifier_sha256:
         raise ValueError("native verifier digest differs from the expected build")
@@ -144,7 +186,7 @@ def verify_workload_block_proofs(
     if hashlib.sha256(anchor_bytes).hexdigest() != anchor_sha256:
         raise ValueError("native proof anchor digest differs from the expected anchor")
     block_ids = {}
-    for stage in result["stages"]:
+    for stage in stages:
         for row in stage["observations"]:
             if block_ids.setdefault(row["height"], row["block_id"]) != row["block_id"]:
                 raise ValueError("cannot verify conflicting workload masterchain IDs")
@@ -172,7 +214,18 @@ def verify_workload_block_proofs(
                 "file_hash": match[2],
             }
             proof_dir = material / str(height)
-            if proof_dir.resolve() != proof_dir or not proof_dir.is_dir():
+            if liteserver is not None:
+                options = [
+                    "--liteserver",
+                    str(liteserver),
+                    "--save-material",
+                    str(proof_dir),
+                    "--timeout-seconds",
+                    "20",
+                ]
+            elif proof_dir.resolve() == proof_dir and proof_dir.is_dir():
+                options = ["--material", str(proof_dir)]
+            else:
                 raise ValueError(f"missing canonical proof material at height {height}")
             request.write_text(json.dumps({"mode": "historical", "target": target}))
             try:
@@ -184,8 +237,7 @@ def verify_workload_block_proofs(
                         str(trusted_anchor),
                         "--request",
                         str(request),
-                        "--material",
-                        str(proof_dir),
+                        *options,
                     ],
                     capture_output=True,
                     text=True,
@@ -204,8 +256,10 @@ def verify_workload_block_proofs(
                 or not isinstance(receipt.get("target"), dict)
                 or any(receipt["target"].get(field) != value for field, value in target.items())
             ):
+                reason = receipt.get("reason") if isinstance(receipt, dict) else None
+                detail = f" ({reason})" if isinstance(reason, str) else ""
                 raise ValueError(
-                    f"native verifier refused the exact masterchain ID at height {height}"
+                    f"native verifier refused the exact masterchain ID at height {height}{detail}"
                 )
             verified[str(height)] = block_id
     if _sha256(verifier) != verifier_sha256:

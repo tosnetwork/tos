@@ -56,7 +56,10 @@ from tostester.n6_cluster import (  # noqa: E402
     workload_persisted_finality,
     workload_steady_masterchain_blocks,
 )
-from tostester.n6_finality_capture import verify_workload_block_proofs  # noqa: E402
+from tostester.n6_finality_capture import (  # noqa: E402
+    collect_workload_block_proofs,
+    verify_workload_block_proofs,
+)
 from tostester.process_backend import LocalProcessBackend, RemoteCommandBackend  # noqa: E402
 
 
@@ -1498,6 +1501,36 @@ def check_workload_block_proofs(directory: Path) -> None:
                 require(should_verify, "bad native proof verdict was accepted")
                 require(receipt["verified_block_ids"] == {"7": block_id}, "wrong verified block ID")
             require(invoke.call_count == 1, "same observation was verified more than once")
+
+    output = directory / "proof-capture"
+    output.mkdir()
+    anchor_data = {"kind": "zerostate"}
+
+    def acquisition(command, **_):
+        require(command[6] == "--liteserver", "expected liteserver acquisition")
+        require(json.loads(Path(command[7]).read_text()) == {"liteservers": []}, "wrong source")
+        require(command[8] == "--save-material", "raw proof bytes were not archived")
+        target_dir = Path(command[9])
+        target_dir.mkdir()
+        (target_dir / "chain-0000.tl").write_bytes(b"proof")
+        require(json.loads(Path(command[3]).read_text()) == anchor_data, "wrong chain anchor")
+        request = json.loads(Path(command[5]).read_text())
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"status": "verified", "interface": "tos-proof-verify/1", **request}),
+        )
+
+    with patch("tostester.n6_finality_capture.subprocess.run", side_effect=acquisition):
+        captured = collect_workload_block_proofs(
+            [{"workload_persisted_finality": stage}],
+            output,
+            verifier,
+            anchor_data,
+            '{"liteservers": []}',
+        )
+    material = output / "measurement-block-proofs"
+    require((material / "7" / "chain-0000.tl").read_bytes() == b"proof", "missing raw proof")
+    require(captured["verified_block_ids"] == {"7": block_id}, "wrong acquired block ID")
 
 
 def check_sustained_timing_split(directory: Path) -> None:

@@ -37,6 +37,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "test/tostester/src")]
@@ -58,7 +59,10 @@ from tostester.n6_cluster import (  # noqa: E402
     local_monotonic_clock_shared,
     workload_persisted_finality,
 )
-from tostester.n6_finality_capture import freeze_workload_finality  # noqa: E402
+from tostester.n6_finality_capture import (  # noqa: E402
+    collect_workload_block_proofs,
+    freeze_workload_finality,
+)
 from tostester.n6_resources import freeze_resource_capture  # noqa: E402
 from tostester.network import FullNode, Network, StartOptions  # noqa: E402
 from tostester.pq_initial_validator import (  # noqa: E402
@@ -104,6 +108,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--measurement-run-id",
         help="bind a routed v17 workload report to a preregistered measurement run",
+    )
+    p.add_argument(
+        "--finality-proof-verifier",
+        type=Path,
+        metavar="BIN",
+        help="archive raw masterchain proofs with this native verifier after the v17 workload",
     )
     p.add_argument(
         "--consensus-algorithm",
@@ -1216,6 +1226,16 @@ async def main(a: argparse.Namespace) -> int:
             "--measurement-run-id requires a nonempty run ID and a routed v17 benchmark"
         )
     controller_clock = linux_monotonic_identity() if a.measurement_run_id is not None else None
+    finality_run_id = a.measurement_run_id
+    if a.finality_proof_verifier is not None:
+        if a.consensus_algorithm is None:
+            raise SystemExit("--finality-proof-verifier requires a v17 consensus algorithm")
+        if not a.finality_proof_verifier.is_file() or not os.access(
+            a.finality_proof_verifier, os.X_OK
+        ):
+            raise SystemExit("--finality-proof-verifier must name an executable file")
+        if finality_run_id is None:
+            finality_run_id = f"diagnostic-{uuid4()}"
     a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=False)
     commit = source_commit()
@@ -1403,15 +1423,16 @@ async def main(a: argparse.Namespace) -> int:
                         log.info("saturated at %g/s; skipping higher rates", rate)
                         break
             finality_capture = None
+            captured_block_proofs = None
             if trace_paths:
                 await asyncio.sleep(SUSTAINED_SESSION_LOG_FLUSH_SECONDS)
                 session_paths = {node.name: node.session_log_path for node in nodes}
                 finality_paths = trace_paths
-                if a.measurement_run_id is not None:
+                if finality_run_id is not None:
                     session_paths, finality_paths, finality_capture = await asyncio.to_thread(
                         freeze_workload_finality,
                         a.out,
-                        a.measurement_run_id,
+                        finality_run_id,
                         session_paths,
                         trace_paths,
                     )
@@ -1427,6 +1448,23 @@ async def main(a: argparse.Namespace) -> int:
                     stage["workload_persisted_finality"] = sample
                     stage_path = a.out / f"stage-quantum-{stage['offered_rate']:g}" / "result.json"
                     stage_path.write_text(json.dumps(stage, indent=2) + "\n")
+                if a.finality_proof_verifier is not None:
+                    zero = network.zerostate.masterchain
+                    captured_block_proofs = await asyncio.to_thread(
+                        collect_workload_block_proofs,
+                        results,
+                        a.out,
+                        a.finality_proof_verifier,
+                        {
+                            "kind": "zerostate",
+                            "workchain": -1,
+                            "shard": "8000000000000000",
+                            "seqno": 0,
+                            "root_hash": zero.root_hash.hex(),
+                            "file_hash": zero.file_hash.hex(),
+                        },
+                        nodes[0].liteserver_config.to_json(),
+                    )
             report = {
                 "scope": (
                     "LOCAL_ENGINEERING_EVIDENCE_ONLY: one host, co-located validators; not public capacity"
@@ -1489,6 +1527,9 @@ async def main(a: argparse.Namespace) -> int:
                 )
             if finality_capture is not None:
                 report["finality_capture"] = finality_capture
+                report["run_id"] = finality_run_id
+            if captured_block_proofs is not None:
+                report["captured_block_proofs"] = captured_block_proofs
             report_bytes = (json.dumps(report, indent=2) + "\n").encode()
             (a.out / "results.json").write_bytes(report_bytes)
             if a.measurement_run_id is not None:
