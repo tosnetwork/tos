@@ -460,6 +460,7 @@ jobs:
           uv run python scripts/check-n6-workload-finality.py --artifact-dir "$bench_dir" \
             --workload-report "$report" --expected-workload-report-sha256 "$(sha256sum "$report" | cut -d ' ' -f1)" \
             --expected-run-id "$(jq -er .run_id "$report")" \
+            --candidate-carriers \
             --block-proof-material "$bench_dir/measurement-block-proofs" \
             --native-proof-verifier "$native_verifier" \
             --expected-native-proof-verifier-sha256 "$(sha256sum "$native_verifier" | cut -d ' ' -f1)" \

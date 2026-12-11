@@ -4,18 +4,19 @@
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
 
-#include <map>
 #include <limits>
+#include <map>
 #include <vector>
 
 #include "adnl/adnl-node-id.hpp"
 #include "auto/tl/tos_api.h"
 #include "overlay/overlays.h"
+#include "simplex/misbehavior.h"
 #include "td/utils/Status.h"
 #include "td/utils/logging.h"
+#include "validator/measurement/measurement-contract.h"
 
 #include "bus.h"
-#include "simplex/misbehavior.h"
 
 namespace tos::validator::consensus {
 
@@ -93,8 +94,11 @@ class BlockSyncOverlayImpl : public td::actor::SpawnsWith<Bus>, public td::actor
   template <>
   void handle(BusHandle, std::shared_ptr<const CandidateGenerated> event) {
     td::BufferSlice extra = create_serialize_tl_object<tl::broadcastExtra>(event->candidate->id.slot);
+    auto payload = event->candidate->serialize();
+    measurement::record_trace_lazy([&] { return event->candidate->id.hash.as_array(); },
+                                   measurement::TraceStage::candidate_first_sent, payload.size());
     td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_fec_with_extra, local_adnl_id_, overlay_id_,
-                            local_adnl_id_.pubkey_hash(), 0, event->candidate->serialize(), std::move(extra));
+                            local_adnl_id_.pubkey_hash(), 0, std::move(payload), std::move(extra));
   }
 
  private:
@@ -157,7 +161,10 @@ class BlockSyncOverlayImpl : public td::actor::SpawnsWith<Bus>, public td::actor
       owning_bus().publish<MisbehaviorReport>(peer_it->second.idx, proof);
       return;
     }
-    owning_bus().publish<CandidateReceived>(maybe_candidate.move_as_ok());
+    auto candidate = maybe_candidate.move_as_ok();
+    measurement::record_trace_lazy([&] { return candidate->id.hash.as_array(); },
+                                   measurement::TraceStage::candidate_first_received, raw_bytes.size());
+    owning_bus().publish<CandidateReceived>(std::move(candidate));
   }
 
   td::actor::Task<> precheck_broadcast(PublicKeyHash src, td::Bits256 broadcast_id, td::BufferSlice extra,

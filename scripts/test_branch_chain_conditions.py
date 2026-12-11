@@ -26,6 +26,7 @@ class BranchConditionTests(unittest.TestCase):
     def test_mixed_workload_archive_keeps_the_verified_inputs(self):
         self.guard.validate_mixed_workload_archive(self.workflow)
         for before, after in (
+            ("--candidate-carriers", "--help"),
             ("measurement-finality measurement-block-proofs", "measurement-finality"),
             ("offline-finality.json measurement-finality", "measurement-finality"),
             ("          tar --create --gzip", "          # tar --create --gzip"),

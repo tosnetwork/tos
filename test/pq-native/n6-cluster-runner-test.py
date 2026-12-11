@@ -62,6 +62,7 @@ from tostester.n6_finality_capture import (  # noqa: E402
     collect_workload_block_proofs,
     evaluate_finalized_height_stall,
     evaluate_workload_finality,
+    verify_candidate_carriers,
     verify_workload_block_proofs,
 )
 from tostester.n6_host_resource_limits import approved_finality_limit  # noqa: E402
@@ -1623,6 +1624,48 @@ def check_calibrated_proof_cli(directory: Path) -> None:
                 raise AssertionError("incomplete calibrated proof invocation was accepted")
 
 
+def check_candidate_carriers(directory: Path) -> None:
+    root = directory / "candidate-carrier"
+    candidate = "33" * 32
+    finality = {
+        "stages": [
+            {
+                "observations": [
+                    {
+                        "candidate_trace_id": candidate,
+                        "proposer_node": "node-1",
+                        "block_id": "agreed-block-100",
+                    }
+                ]
+            }
+        ],
+    }
+    report = {"finality_capture": {"nodes": {}}}
+    sent = event("node-1", candidate, "candidate_first_sent", 400, 1000, 2100)
+    received = event("node-2", candidate, "candidate_first_received", 550, 1050, 2100)
+    for receiver, expected_failure in (
+        ([], "unambiguous cross-node route"),
+        ([{**received, "node_id": "node-1"}], "invalid candidate carrier trace"),
+        ([{**received, "exact_bytes": 2101}], "send and receive sizes differ"),
+        ([received, {**received, "monotonic_ns": 700}], None),
+    ):
+        for node, records in (("node-1", [sent]), ("node-2", receiver)):
+            path = root / "measurement-finality" / node / "trace.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            raw = "".join(json.dumps(row) + "\n" for row in records).encode()
+            path.write_bytes(raw)
+            report["finality_capture"]["nodes"][node] = {"trace": hashlib.sha256(raw).hexdigest()}
+        try:
+            (row,) = verify_candidate_carriers(root, report, finality)
+        except ValueError as error:
+            require(expected_failure is not None and expected_failure in str(error), str(error))
+        else:
+            require(expected_failure is None, "malformed candidate carrier archive was accepted")
+            require(row["block_id"] == "agreed-block-100", "wrong candidate block ID")
+            require(row["sent_monotonic_ns"] == 400 and row["payload_bytes"] == 2100, "wrong send")
+            require(row["received_monotonic_ns_by_node"] == {"node-2": 550}, "wrong first receive")
+
+
 def check_sustained_timing_split(directory: Path) -> None:
     session = "masterchain-session"
     nodes = ("node-a", "node-b")
@@ -2936,6 +2979,7 @@ def main() -> int:
         check_sustained_timing_split(root)
         check_workload_block_proofs(root)
         check_calibrated_proof_cli(root)
+        check_candidate_carriers(root)
         check_latency_profile_binding()
         no_latency = load_latency_profile(
             ROOT / "test/pq-native/n6-scale-profiles/no-simulated-latency.json"

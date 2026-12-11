@@ -13,6 +13,7 @@ from typing import Any
 
 from .n6_clock import ClockInterval, ClockProbe, bound_controller_time, bound_elapsed
 from .n6_cluster import (
+    _complete_jsonl_lines,
     _persisted_finality_sample,
     _persisted_percentiles_ms,
     _structured_masterchain_timing,
@@ -308,6 +309,87 @@ def verify_workload_block_proofs(
     return _workload_block_proofs(
         result["stages"], material, verifier, verifier_sha256, anchor, anchor_sha256
     )
+
+
+def verify_candidate_carriers(
+    root: Path, report: dict[str, Any], finality: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Match authenticated candidate payloads to the raw replay's finalized block IDs."""
+    observations = {}
+    for stage in finality["stages"]:
+        for row in stage["observations"]:
+            candidate = row.get("candidate_trace_id")
+            if not isinstance(candidate, str) or row.get("proposer_node") is None:
+                raise ValueError(
+                    f"{row['block_id']}: candidate carrier lacks an identified proposer"
+                )
+            previous = observations.setdefault(candidate, row)
+            if (
+                previous["block_id"] != row["block_id"]
+                or previous["proposer_node"] != row["proposer_node"]
+            ):
+                raise ValueError(
+                    f"{candidate}: finalized candidate carrier has conflicting identities"
+                )
+    if not observations:
+        raise ValueError("no finalized candidates have an identified proposer for carrier replay")
+    traffic: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
+    root = root.resolve(strict=True)
+    for node, digests in report["finality_capture"]["nodes"].items():
+        path = _finality_path(root, node, "trace")
+        if path.resolve() != path or _sha256(path) != digests["trace"]:
+            raise ValueError(f"{node}: candidate carrier trace digest differs")
+        for _, line in _complete_jsonl_lines(path):
+            event = json.loads(line)
+            kind, stage, candidate = event.get("kind"), event.get("stage"), event.get("trace_id")
+            if (
+                kind != "trace"
+                or stage not in ("candidate_first_sent", "candidate_first_received")
+                or candidate not in observations
+            ):
+                continue
+            size, timestamp = event.get("exact_bytes"), event.get("monotonic_ns")
+            if (
+                event.get("node_id") != node
+                or type(size) is not int
+                or size <= 0
+                or type(timestamp) is not int
+                or timestamp < 0
+            ):
+                raise ValueError(f"{node}: invalid candidate carrier trace")
+            by_node = traffic.setdefault((candidate, stage), {})
+            first_timestamp, first_size = by_node.setdefault(node, (timestamp, size))
+            if size != first_size:
+                raise ValueError(f"{node}: candidate carrier was recorded with different sizes")
+            by_node[node] = (min(timestamp, first_timestamp), size)
+        if _sha256(path) != digests["trace"]:
+            raise ValueError(f"{node}: candidate carrier trace changed during replay")
+
+    carriers = []
+    for candidate, observation in observations.items():
+        proposer = observation["proposer_node"]
+        senders = traffic.get((candidate, "candidate_first_sent"), {})
+        received = traffic.get((candidate, "candidate_first_received"), {})
+        if set(senders) != {proposer} or not received or proposer in received:
+            raise ValueError(
+                f"{candidate}: candidate carrier lacks an unambiguous cross-node route"
+            )
+        sent_at, size = senders[proposer]
+        if any(received_size != size for _, received_size in received.values()):
+            raise ValueError(f"{candidate}: candidate carrier send and receive sizes differ")
+        carriers.append(
+            {
+                "block_id": observation["block_id"],
+                "candidate_trace_id": candidate,
+                "proposer_node": proposer,
+                "sent_monotonic_ns": sent_at,
+                "payload_bytes": size,
+                "received_monotonic_ns_by_node": {
+                    node: timing[0] for node, timing in sorted(received.items())
+                },
+            }
+        )
+    return carriers
 
 
 def collect_workload_block_proofs(

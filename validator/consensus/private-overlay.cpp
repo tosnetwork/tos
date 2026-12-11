@@ -19,6 +19,7 @@
 #include "td/utils/logging.h"
 #include "validator/consensus/simplex/carrier-limits.h"
 #include "validator/consensus/simplex/misbehavior.h"
+#include "validator/measurement/measurement-contract.h"
 
 #include "bus.h"
 #include "stats.h"
@@ -183,9 +184,11 @@ class PrivateOverlayImpl : public td::actor::SpawnsWith<Bus>, public td::actor::
       return;
     }
     td::BufferSlice extra = create_serialize_tl_object<tos_api::consensus_broadcastExtra>(event->candidate->id.slot);
+    auto payload = event->candidate->serialize();
+    measurement::record_trace_lazy([&] { return event->candidate->id.hash.as_array(); },
+                                   measurement::TraceStage::candidate_first_sent, payload.size());
     td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_fec_with_extra, local_adnl_id_, overlay_id_,
-                            owning_bus()->local_id->transport_key_id, 0, event->candidate->serialize(),
-                            std::move(extra));
+                            owning_bus()->local_id->transport_key_id, 0, std::move(payload), std::move(extra));
   }
 
  private:
@@ -291,6 +294,8 @@ class PrivateOverlayImpl : public td::actor::SpawnsWith<Bus>, public td::actor::
       return;
     }
     auto candidate = maybe_candidate.move_as_ok();
+    measurement::record_trace_lazy([&] { return candidate->id.hash.as_array(); },
+                                   measurement::TraceStage::candidate_first_received, raw_bytes.size());
     if (!candidate->is_empty()) {
       const auto& block = std::get<BlockCandidate>(candidate->block);
       td::actor::send_closure(bus.manager, &ManagerFacade::cache_block_candidate, block.clone());

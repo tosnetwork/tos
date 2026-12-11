@@ -181,6 +181,12 @@ def validate_mixed_workload_archive(text: str) -> None:
     )
     require(
         re.search(rf"(?m)^\s*{re.escape(packing)}\s*$", body) is not None
+        and re.search(
+            r"(?m)^\s*uv run python scripts/check-n6-workload-finality\.py [^\n]+"
+            r" --candidate-carriers --block-proof-material ",
+            body,
+        )
+        is not None
         and re.search(rf"(?m)^\s*path: {re.escape(archive)}\s*$", upload.group("body")) is not None,
         "mixed workload archive must publish the raw proofs, traces and replay",
     )
