@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test/tostester/src"))
 from tostester.n6_finality_capture import (  # noqa: E402
     bound_workload_finality,
+    evaluate_finalized_height_stall,
     evaluate_workload_finality,
     replay_workload_finality,
 )
@@ -19,6 +20,7 @@ from tostester.n6_host_network import verify_validator_links  # noqa: E402
 from tostester.n6_host_resource_limits import (  # noqa: E402
     approved_finality_limit,
     approved_resource_limits,
+    approved_stall_limit,
     evaluate_host_resources,
 )
 from tostester.n6_host_storage import verify_nvme_storage  # noqa: E402
@@ -144,6 +146,7 @@ def main() -> None:
     approved_hosts = None
     limits = None
     finality_limit = None
+    stall_limit = None
     before = after = None
     workload_report = None
     expected_machine_identities = None
@@ -221,6 +224,7 @@ def main() -> None:
                     limits = approved_resource_limits(*criteria_args)
                     if args.finality_artifact_dir is not None:
                         finality_limit = approved_finality_limit(*criteria_args)
+                        stall_limit = approved_stall_limit(*criteria_args)
         before, after = json.loads(inputs["before"]), json.loads(inputs["after"])
         windows, bounds = derive_resource_windows(
             before,
@@ -389,6 +393,15 @@ def main() -> None:
         if finality_limit is not None:
             evaluated = evaluate_workload_finality(bounded, finality_limit)
             report["finality_threshold"] = evaluated
+            thresholds_passed = thresholds_passed and evaluated["passed"]
+        if stall_limit is not None:
+            evaluated = evaluate_finalized_height_stall(
+                bounded,
+                window_config["start_monotonic_ns"],
+                window_config["end_monotonic_ns"],
+                stall_limit,
+            )
+            report["finalized_height_stall_threshold"] = evaluated
             thresholds_passed = thresholds_passed and evaluated["passed"]
     print(json.dumps(report, indent=2, sort_keys=True))
     if not thresholds_passed:

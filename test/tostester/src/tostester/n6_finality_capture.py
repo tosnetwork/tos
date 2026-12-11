@@ -171,7 +171,14 @@ def bound_workload_finality(
                 raise ValueError("missing verified proposal timestamp")
             proposed = bound(proposer, proposed_at)
         except ValueError as error:
-            observations.append({"block_id": row["block_id"], "reason": str(error), "markers": {}})
+            observations.append(
+                {
+                    "block_id": row["block_id"],
+                    "height": row["height"],
+                    "reason": str(error),
+                    "markers": {},
+                }
+            )
             continue
         markers = {}
         for node in seats:
@@ -180,13 +187,21 @@ def bound_workload_finality(
                 written_at = marker.get("marker_monotonic_ns")
                 if written_at is None:
                     raise ValueError(marker.get("reason", "missing persisted marker"))
-                earliest, latest = bound_elapsed(proposed, bound(node, written_at))
+                persisted = bound(node, written_at)
+                earliest, latest = bound_elapsed(proposed, persisted)
             except ValueError as error:
                 markers[node] = {"reason": str(error)}
             else:
-                markers[node] = {"lower_ns": earliest, "upper_ns": latest}
+                markers[node] = {
+                    "lower_ns": earliest,
+                    "upper_ns": latest,
+                    "persisted_controller_earliest_ns": persisted.earliest_ns,
+                    "persisted_controller_latest_ns": persisted.latest_ns,
+                }
                 upper_times[node].append(latest / 1_000_000)
-        observations.append({"block_id": row["block_id"], "markers": markers})
+        observations.append(
+            {"block_id": row["block_id"], "height": row["height"], "markers": markers}
+        )
     return {
         "expected_blocks": len(observations),
         "all_markers_bounded": bool(observations)
@@ -219,6 +234,52 @@ def evaluate_workload_finality(calibrated: dict[str, Any], max_p99_ms: Decimal) 
         }
     return {
         "max_p99_persisted_finality_ms": str(max_p99_ms),
+        "passed": bool(seats) and all(seat["passed"] for seat in seats.values()),
+        "nodes": seats,
+    }
+
+
+def evaluate_finalized_height_stall(
+    calibrated: dict[str, Any], start_ns: int, end_ns: int, max_stall_ms: Decimal
+) -> dict[str, Any]:
+    """Bound elapsed time between consecutive durable heights over the steady window."""
+    if type(start_ns) is not int or type(end_ns) is not int or not 0 <= start_ns < end_ns:
+        raise ValueError("invalid finality stall measurement window")
+    limit_ns = Fraction(max_stall_ms) * 1_000_000
+    observations = calibrated["observations"]
+    heights = [row["height"] for row in observations]
+    fully_observed = bool(heights) and all(
+        following == prior + 1 for prior, following in zip(heights, heights[1:])
+    )
+    seats = {}
+    for node in calibrated["upper_ms_by_validator"]:
+        spans = []
+        for row in observations:
+            marker = row["markers"].get(node, {})
+            if "persisted_controller_earliest_ns" in marker:
+                earliest = marker["persisted_controller_earliest_ns"]
+                latest = marker["persisted_controller_latest_ns"]
+                spans.append(
+                    (max(start_ns, min(earliest, end_ns)), max(start_ns, min(latest, end_ns)))
+                )
+        complete = fully_observed and len(spans) == len(heights)
+        ordered = [(start_ns, start_ns), *spans, (end_ns, end_ns)]
+        causal = True
+        earliest_possible = start_ns
+        for earliest, latest in ordered:
+            earliest_possible = max(earliest_possible, earliest)
+            causal = causal and earliest_possible <= latest
+        upper = max(current[1] - previous[0] for previous, current in zip(ordered, ordered[1:]))
+        seats[node] = {
+            "bounded_markers": len(spans),
+            "expected_blocks": len(heights),
+            "causal_order_possible": causal,
+            "max_stall_upper_ns": upper,
+            "passed": complete and causal and upper <= limit_ns,
+        }
+    return {
+        "max_finalized_height_stall_ms": str(max_stall_ms),
+        "consecutive_heights_complete": fully_observed,
         "passed": bool(seats) and all(seat["passed"] for seat in seats.values()),
         "nodes": seats,
     }

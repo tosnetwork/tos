@@ -50,11 +50,20 @@ def approved_resource_limits(
 
 def approved_finality_limit(raw: bytes, expected_sha256: Any, hardware_profile: Any) -> Decimal:
     criteria = read_approved_criteria(raw, expected_sha256, hardware_profile)
-    value = criteria.get("max_p99_persisted_finality_ms")
+    return _approved_duration_ms(criteria, "max_p99_persisted_finality_ms")
+
+
+def approved_stall_limit(raw: bytes, expected_sha256: Any, hardware_profile: Any) -> Decimal:
+    criteria = read_approved_criteria(raw, expected_sha256, hardware_profile)
+    return _approved_duration_ms(criteria, "max_finalized_height_stall_ms")
+
+
+def _approved_duration_ms(criteria: dict[str, Any], name: str) -> Decimal:
+    value = criteria.get(name)
     if type(value) is int:
         value = Decimal(value)
     if not isinstance(value, Decimal) or not value.is_finite() or value <= 0:
-        raise ValueError("invalid approved max_p99_persisted_finality_ms")
+        raise ValueError(f"invalid approved {name}")
     return value
 
 

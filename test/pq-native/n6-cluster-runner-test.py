@@ -60,6 +60,7 @@ from tostester.n6_cluster import (  # noqa: E402
 from tostester.n6_finality_capture import (  # noqa: E402
     bound_workload_finality,
     collect_workload_block_proofs,
+    evaluate_finalized_height_stall,
     evaluate_workload_finality,
     verify_workload_block_proofs,
 )
@@ -2125,6 +2126,7 @@ def check_calibrated_workload_finality() -> None:
         "observations": [
             {
                 "block_id": "test-block",
+                "height": 7,
                 "proposer_node": "node-1",
                 "generated_monotonic_ns": 300,
                 "validator_markers": markers,
@@ -2135,7 +2137,8 @@ def check_calibrated_workload_finality() -> None:
     calibrated = bound_workload_finality(sample, probes, clocks, **limits)
     require(
         calibrated["all_markers_bounded"]
-        and calibrated["observations"][0]["markers"]["node-2"] == {"lower_ns": 70, "upper_ns": 160}
+        and calibrated["observations"][0]["markers"]["node-2"]["lower_ns"] == 70
+        and calibrated["observations"][0]["markers"]["node-2"]["upper_ns"] == 160
         and calibrated["upper_ms_by_validator"]["node-2"]["p99"] == 160 / 1_000_000,
         "cross-host persistence lost the worst-case clock envelope",
     )
@@ -2207,6 +2210,65 @@ def check_calibrated_workload_finality() -> None:
             require(reason in str(error), str(error))
         else:
             raise AssertionError("unapproved finality threshold passed")
+
+
+def check_finalized_height_stall() -> None:
+    def marker(height: int, earliest: int, latest: int) -> dict:
+        return {
+            "height": height,
+            "markers": {
+                "node-1": {
+                    "persisted_controller_earliest_ns": earliest,
+                    "persisted_controller_latest_ns": latest,
+                }
+            },
+        }
+
+    first, second, third = marker(10, 1300, 1320), marker(11, 1450, 1480), marker(12, 1520, 1540)
+    sample = {
+        "upper_ms_by_validator": {"node-1": {}},
+        "observations": [first, second, third],
+    }
+    result = evaluate_finalized_height_stall(sample, 1200, 1600, Decimal("0.000180"))
+    require(
+        result["passed"] and result["nodes"]["node-1"]["max_stall_upper_ns"] == 180,
+        "finalized-height stall lost the upper bound",
+    )
+    require(
+        not evaluate_finalized_height_stall(sample, 1200, 1600, Decimal("0.000179"))["passed"],
+        "finalized-height stall passed above the approved limit",
+    )
+    skipped = evaluate_finalized_height_stall(
+        {**sample, "observations": [first, third]}, 1200, 1600, Decimal("100")
+    )
+    require(
+        not skipped["passed"] and not skipped["consecutive_heights_complete"],
+        "finalized-height stall accepted missed heights",
+    )
+    missing = evaluate_finalized_height_stall(
+        {**sample, "observations": [first, {**second, "markers": {}}, third]},
+        1200,
+        1600,
+        Decimal("100"),
+    )
+    require(not missing["passed"], "finalized-height stall hid a missing durable marker")
+    impossible = evaluate_finalized_height_stall(
+        {**sample, "observations": [first, marker(11, 1210, 1440), marker(12, 1240, 1290)]},
+        1200,
+        1600,
+        Decimal("100"),
+    )
+    require(
+        not impossible["passed"] and not impossible["nodes"]["node-1"]["causal_order_possible"],
+        "finalized-height stall accepted a globally impossible sequence",
+    )
+    boundaries = evaluate_finalized_height_stall(
+        {**sample, "observations": [marker(10, 1440, 1450)]}, 1200, 1600, Decimal("0.000240")
+    )
+    require(
+        not boundaries["passed"] and boundaries["nodes"]["node-1"]["max_stall_upper_ns"] == 250,
+        "finalized-height stall hid the wait from the start of the workload",
+    )
 
 
 def check_calibrated_resource_window() -> None:
@@ -2647,6 +2709,7 @@ def check_host_resource_limits() -> None:
 def main() -> int:
     check_clock_calibration()
     check_calibrated_workload_finality()
+    check_finalized_height_stall()
     check_calibrated_resource_window()
     check_host_cpu_evidence()
     check_host_storage_evidence()
