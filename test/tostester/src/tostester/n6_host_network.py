@@ -22,6 +22,7 @@ def _interface_tree(name: str, interfaces: dict[str, Any]) -> None:
             _interface_tree(child, interfaces)
     else:
         evidence["physical"] = (path / "device").exists()
+        evidence["ifindex"] = int((path / "ifindex").read_text())
         evidence["operstate"] = (path / "operstate").read_text().strip()
         try:
             evidence["speed_mbps"] = int((path / "speed").read_text().strip())

@@ -2217,12 +2217,71 @@ def check_host_network_evidence() -> None:
             raise AssertionError(f"network verifier accepted invalid {expected}")
 
 
+def check_host_io_metrics() -> None:
+    from tostester.n6_host_io_metrics import summarize_steady_host_io
+
+    def row(start, end, rx, tx, busy, *, ifindex=2, speed=1000, diskseq=3):
+        return {
+            "start_monotonic_ns": start * 1_000_000,
+            "end_monotonic_ns": end * 1_000_000,
+            "links": {
+                "eth0": {
+                    "ifindex": ifindex,
+                    "speed_mbps": speed,
+                    "rx_bytes": rx,
+                    "tx_bytes": tx,
+                }
+            },
+            "disks": {"259:0": {"busy_ms": busy, "diskseq": diskseq}},
+        }
+
+    window = 50_000_000, 400_000_000
+    before = row(40, 60, 0, 0, 0)
+    first = row(80, 100, 100, 100, 20)
+    second = row(200, 210, 6_250_100, 3_125_100, 50)
+    actual = summarize_steady_host_io(
+        [(61_000_000, before), (101_000_000, first), (211_000_000, second)], window
+    )
+    require(
+        actual["sample_count"] == 2
+        and actual["link_bytes_peak_ppm"]
+        == {
+            "eth0": {
+                "ifindex": 2,
+                "speed_mbps": 1000,
+                "rx_peak_ppm": 500_000,
+                "tx_peak_ppm": 250_000,
+            },
+        }
+        and actual["disk_io_ticks_peak_ppm"] == {"259:0": 300_000},
+        "steady device fractions did not use only complete, calibrated intervals",
+    )
+    for invalid, expected in (
+        (None, "snapshot is missing"),
+        (row(100, 101, 110, 110, 30), "snapshots overlap"),
+        ({**second, "links": {}}, "missing links or disks"),
+        (row(200, 210, 110, 110, 30, ifindex=4), "identity or speed changed"),
+        (row(200, 210, 110, 110, 30, speed=100), "identity or speed changed"),
+        (row(200, 210, 99, 110, 30), "byte counter decreased"),
+        (row(200, 210, 110, 110, 19), "busy counter changed"),
+        (row(200, 210, 110, 110, 30, diskseq=8), "busy counter changed"),
+        (row(200, 212, 110, 110, 30), "timestamps are inconsistent"),
+    ):
+        try:
+            summarize_steady_host_io([(101_000_000, first), (211_000_000, invalid)], window)
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"host I/O verifier accepted invalid {expected}")
+
+
 def main() -> int:
     check_clock_calibration()
     check_calibrated_resource_window()
     check_host_cpu_evidence()
     check_host_storage_evidence()
     check_host_network_evidence()
+    check_host_io_metrics()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         trace = "ab" * 32

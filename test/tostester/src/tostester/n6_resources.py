@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from .n6_host_io_metrics import linux_host_io_sample, summarize_steady_host_io
 from .n6_host_network import linux_validator_links
 from .n6_host_storage import linux_validator_storage
 from .n6_resource_metrics import read_process_sample, summarize_steady_process
@@ -79,6 +80,7 @@ class ResourceSampler:
         self._verify_clock_identity(clock)
         self.start_ticks = int(stat[19])
         self.cpu_affinity = sorted(os.sched_getaffinity(pid))
+        storage = linux_validator_storage(pid)
         self.process = {
             "node_id": node_id,
             "run_id": run_id,
@@ -91,10 +93,21 @@ class ResourceSampler:
             "time_namespace_inode": clock.st_ino,
             "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
             "cpu_affinity": self.cpu_affinity,
-            "storage": linux_validator_storage(pid),
+            "storage": storage,
         }
+        self.host_links: tuple[str, ...] = ()
+        self.host_disks: tuple[str, ...] = ()
         if route_requirements is not None:
-            self.process["network"] = linux_validator_links(pid, *route_requirements)
+            network = linux_validator_links(pid, *route_requirements)
+            self.process["network"] = network
+            interfaces, topology = network.get("interfaces"), storage.get("block_topology")
+            if isinstance(interfaces, dict) and isinstance(topology, dict):
+                self.host_links = tuple(
+                    name for name, row in interfaces.items() if not row["lower"] and row["physical"]
+                )
+                self.host_disks = tuple(
+                    number for number, row in topology.items() if not row["backing"]
+                )
 
     def _read_stat(self) -> list[str]:
         # The comm field is enclosed in parentheses and may itself contain spaces and ')' characters.
@@ -129,12 +142,19 @@ class ResourceSampler:
         if sorted(os.sched_getaffinity(int(self.proc.name))) != self.cpu_affinity:
             raise ProcessLookupError("resource monitor process CPU affinity changed")
         self._verify_clock_identity((self.proc / "ns/time").stat())
+        hardware = {}
+        if self.host_links and self.host_disks:
+            try:
+                hardware["host_io"] = linux_host_io_sample(self.host_links, self.host_disks)
+            except (OSError, ValueError, IndexError) as error:
+                hardware["host_io_error"] = str(error)
         return {
             **resource_clock(),
             "process": self.process,
             "status": status,
             "cpu_ticks": int(stat[11]) + int(stat[12]),
             "io": io,
+            **hardware,
         }
 
 
@@ -146,8 +166,11 @@ def read_resource_capture(
     require_complete: bool = False,
     window: ResourceWindow | None = None,
     metrics_bounds: tuple[int, int] | None = None,
+    require_host_io: bool = False,
 ) -> dict[str, object]:
     """Bind raw resource samples to the requested run and one process lifetime."""
+    if require_host_io and metrics_bounds is None:
+        raise ValueError("steady host I/O verification requires calibrated metrics bounds")
     if metrics_bounds is not None and (
         window is None
         or not window.start_monotonic_ns
@@ -159,6 +182,7 @@ def read_resource_capture(
             "calibrated steady resource interval is empty or outside the capture window"
         )
     metric_records = []
+    device_records = []
     process = None
     samples = 0
     stopped = None
@@ -244,6 +268,8 @@ def read_resource_capture(
             ):
                 try:
                     metric_records.append(read_process_sample(row, monotonic_ns, cpu_ticks))
+                    if require_host_io:
+                        device_records.append((monotonic_ns, row.get("host_io")))
                 except ValueError as error:
                     raise ValueError(f"{path}: {error}") from error
             process = identity
@@ -278,6 +304,10 @@ def read_resource_capture(
         result["steady_process_metrics"] = summarize_steady_process(
             metric_records, process["clock_ticks_per_second"], metrics_bounds
         )
+        if require_host_io:
+            result["steady_host_io_metrics"] = summarize_steady_host_io(
+                device_records, metrics_bounds
+            )
     return result
 
 
@@ -304,9 +334,16 @@ def verify_frozen_resource_capture(
     *,
     window: ResourceWindow | None = None,
     metrics_bounds: tuple[int, int] | None = None,
+    require_host_io: bool = False,
 ) -> dict[str, object]:
     verified = read_resource_capture(
-        path, node_id, run_id, require_complete=True, window=window, metrics_bounds=metrics_bounds
+        path,
+        node_id,
+        run_id,
+        require_complete=True,
+        window=window,
+        metrics_bounds=metrics_bounds,
+        require_host_io=require_host_io,
     )
     if verified["capture_sha256"] != receipt.get("capture_sha256") or verified[
         "capture_bytes"

@@ -30,16 +30,18 @@ def _block_topology(device: Path, sysfs: Path) -> dict[str, dict[str, object]]:
     return topology
 
 
-def _describe_leaf(block: Path, sysfs: Path) -> dict[str, str | None]:
+def _describe_leaf(block: Path, sysfs: Path) -> dict[str, str | int | None]:
     controller = block.parent.name
     transport = None
     if re.fullmatch(r"nvme\d+", controller):
         path = sysfs / "class/nvme" / controller
         if path.resolve(strict=True) == block.parent:
             transport = (path / "transport").read_text().strip()
+    sequence = block / "diskseq"
     return {
         "transport": transport,
         "rotational": (block / "queue/rotational").read_text().strip(),
+        "diskseq": int(sequence.read_text()) if sequence.exists() else None,
     }
 
 

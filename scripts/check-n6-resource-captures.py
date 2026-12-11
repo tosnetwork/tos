@@ -240,6 +240,7 @@ def main() -> None:
             receipt,
             window=windows.get(name),
             metrics_bounds=metrics_bounds.get(name),
+            require_host_io=approved_hosts is not None,
         )
         process = actual["process"]
         assert isinstance(process, dict)
@@ -267,6 +268,27 @@ def main() -> None:
                 verified_links[name] = verify_validator_links(
                     process.get("network"), source, approved_addresses - {source}, link_speed
                 )
+                observed_io = actual["steady_host_io_metrics"]
+                assert isinstance(observed_io, dict)
+                expected_links = {
+                    link: (process["network"]["interfaces"][link].get("ifindex"), speed)
+                    for link, speed in verified_links[name].items()
+                }
+                expected_disks = {
+                    device: process["storage"]["block_topology"][device].get("diskseq")
+                    for device in verified_storage[name]["backing_devices"]
+                }
+                if (
+                    observed_io["disk_sequences"] != expected_disks
+                    or {
+                        device: (metrics["ifindex"], metrics["speed_mbps"])
+                        for device, metrics in observed_io["link_bytes_peak_ppm"].items()
+                    }
+                    != expected_links
+                ):
+                    raise ValueError(
+                        "steady host I/O device or link speed differs from launch evidence"
+                    )
             except ValueError as error:
                 raise ValueError(f"{name}: {error}") from error
             verified_cpu[name] = first
