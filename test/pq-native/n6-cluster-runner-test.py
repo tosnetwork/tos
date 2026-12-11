@@ -300,8 +300,8 @@ async def check_remote_clock_probe_refusals() -> None:
                 raise AssertionError(f"clock probe accepted {alteration}")
 
 
-async def check_remote_resource_identity(directory: Path) -> None:
-    output = directory / "qualified-resource.jsonl"
+async def check_remote_resource_identity(directory: Path, *, shared_clock: bool) -> None:
+    output = directory / ("qualified-resource.jsonl" if shared_clock else "live-unqualified.jsonl")
     remote = RemoteCommandBackend({"node-1": [sys.executable, "-m", "tostester.remote_process"]})
     program = (
         "from pathlib import Path; import time; "
@@ -332,8 +332,18 @@ async def check_remote_resource_identity(directory: Path) -> None:
         and identity.get("boot_id") == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         and identity.get("start_ticks") == expected_start_ticks
         and identity.get("clock_ticks_per_second") == os.sysconf("SC_CLK_TCK")
-        and type(identity.get("time_namespace_inode")) is int,
+        and identity.get("sample_clock")
+        == ("shared_linux_monotonic" if shared_clock else "unqualified_linux_monotonic"),
         "remote samples are missing their run, boot, executable or process identity",
+    )
+    if shared_clock:
+        namespace = Path("/proc/self/ns/time").stat()
+        expected_namespace = namespace.st_dev, namespace.st_ino
+    else:
+        expected_namespace = None, None
+    require(
+        (identity["time_namespace_device"], identity["time_namespace_inode"]) == expected_namespace,
+        "remote samples do not identify the observed clock namespace",
     )
     require(
         all(
@@ -847,6 +857,56 @@ async def check_resource_monitor_terminal_record(directory: Path) -> None:
         and isinstance(records[0]["wall_unix_ns"], int),
         "resource monitor did not record why proc sampling stopped",
     )
+
+
+async def check_resource_monitor_without_time_namespace(directory: Path) -> None:
+    from tostester.n6_resources import (
+        ResourceSampler,
+        ResourceWindow,
+        freeze_resource_capture,
+        read_resource_capture,
+    )
+
+    output = directory / "unqualified-resource.jsonl"
+    frozen = directory / "frozen-unqualified-resource.jsonl"
+    node = SimpleNamespace(name="node-a", process_id=os.getpid())
+    stop = asyncio.Event()
+    original_stat = Path.stat
+    original_sample = ResourceSampler.sample
+    samples = 0
+
+    def stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
+        if path in {Path("/proc/self/ns/time"), Path(f"/proc/{node.process_id}/ns/time")}:
+            raise FileNotFoundError(str(path))
+        return original_stat(path, *args, **kwargs)
+
+    def sample(sampler: ResourceSampler) -> dict[str, object]:
+        nonlocal samples
+        row = original_sample(sampler)
+        samples += 1
+        if samples == 2:
+            stop.set()
+        return row
+
+    with patch.object(Path, "stat", stat), patch.object(ResourceSampler, "sample", sample):
+        await asyncio.wait_for(_resource_monitor(node, output, stop, "diagnostic"), timeout=5)
+
+    capture = freeze_resource_capture(output, frozen, node.name, "diagnostic")
+    identity = capture["process"]
+    require(capture["sample_count"] >= 2 and capture["terminal_error"] is None, str(capture))
+    require(identity["sample_clock"] == "unqualified_linux_monotonic", str(identity))
+    require(
+        identity["time_namespace_device"] is None and identity["time_namespace_inode"] is None,
+        str(identity),
+    )
+    times = [json.loads(line)["monotonic_ns"] for line in frozen.read_text().splitlines()]
+    window = ResourceWindow(identity["boot_id"], 1, 2, times[0], times[-1], times[-1] - times[0])
+    try:
+        read_resource_capture(frozen, node.name, "diagnostic", window=window)
+    except ValueError as error:
+        require("resource clock identity differs" in str(error), str(error))
+    else:
+        raise AssertionError("admitted unqualified diagnostics to a calibrated resource window")
 
 
 async def check_observer_retry_window_composition() -> None:
@@ -3031,9 +3091,12 @@ def main() -> int:
         check_threshold_proposal_source_binding()
         asyncio.run(check_backends(root))
         asyncio.run(check_remote_clock_probe_refusals())
+        shared_clock = sys.platform == "linux" and Path("/proc/self/ns/time").exists()
         if sys.platform == "linux":
+            asyncio.run(check_resource_monitor_without_time_namespace(root))
+            asyncio.run(check_remote_resource_identity(root, shared_clock=shared_clock))
+        if shared_clock:
             asyncio.run(check_remote_clock_probe())
-            asyncio.run(check_remote_resource_identity(root))
         else:
             write_resource_capture_fixture(root)
         check_resource_provenance_refusals(root)

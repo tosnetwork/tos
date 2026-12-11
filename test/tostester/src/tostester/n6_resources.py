@@ -60,6 +60,14 @@ def stopped_sample(error: OSError) -> dict[str, object]:
     }
 
 
+def _time_namespace(path: Path) -> tuple[int, int] | None:
+    try:
+        clock = path.stat()
+    except FileNotFoundError:
+        return None
+    return clock.st_dev, clock.st_ino
+
+
 class ResourceSampler:
     def __init__(
         self,
@@ -75,9 +83,8 @@ class ResourceSampler:
             identity = os.fstat(executable.fileno())
             self.executable_inode = identity.st_dev, identity.st_ino
             executable_sha256 = hashlib.file_digest(executable, "sha256").hexdigest()
-        clock = (self.proc / "ns/time").stat()
-        self.clock_identity = clock.st_dev, clock.st_ino
-        self._verify_clock_identity(clock)
+        self.clock_identity = self._read_clock_identity()
+        clock_device, clock_inode = self.clock_identity or (None, None)
         self.start_ticks = int(stat[19])
         self.cpu_affinity = sorted(os.sched_getaffinity(pid))
         storage = linux_validator_storage(pid)
@@ -87,10 +94,14 @@ class ResourceSampler:
             "pid": pid,
             "start_ticks": self.start_ticks,
             "executable_sha256": executable_sha256,
-            "sample_clock": "shared_linux_monotonic",
+            "sample_clock": (
+                "shared_linux_monotonic"
+                if self.clock_identity is not None
+                else "unqualified_linux_monotonic"
+            ),
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            "time_namespace_device": clock.st_dev,
-            "time_namespace_inode": clock.st_ino,
+            "time_namespace_device": clock_device,
+            "time_namespace_inode": clock_inode,
             "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
             "cpu_affinity": self.cpu_affinity,
             "storage": storage,
@@ -113,13 +124,12 @@ class ResourceSampler:
         # The comm field is enclosed in parentheses and may itself contain spaces and ')' characters.
         return (self.proc / "stat").read_text().rpartition(") ")[2].split()
 
-    def _verify_clock_identity(self, target_clock: os.stat_result) -> None:
-        sampler_clock = Path("/proc/self/ns/time").stat()
-        if (target_clock.st_dev, target_clock.st_ino) != self.clock_identity or (
-            sampler_clock.st_dev,
-            sampler_clock.st_ino,
-        ) != self.clock_identity:
+    def _read_clock_identity(self) -> tuple[int, int] | None:
+        target_clock = _time_namespace(self.proc / "ns/time")
+        sampler_clock = _time_namespace(Path("/proc/self/ns/time"))
+        if target_clock != sampler_clock:
             raise ProcessLookupError("resource sampler and validator clock namespaces differ")
+        return target_clock
 
     def sample(self) -> dict[str, object]:
         status = {}
@@ -141,7 +151,8 @@ class ResourceSampler:
             raise ProcessLookupError("resource monitor process identity changed")
         if sorted(os.sched_getaffinity(int(self.proc.name))) != self.cpu_affinity:
             raise ProcessLookupError("resource monitor process CPU affinity changed")
-        self._verify_clock_identity((self.proc / "ns/time").stat())
+        if self._read_clock_identity() != self.clock_identity:
+            raise ProcessLookupError("resource monitor clock namespace changed")
         hardware = {}
         if self.host_links and self.host_disks:
             try:
@@ -229,17 +240,26 @@ def read_resource_capture(
                         for field in (
                             "pid",
                             "start_ticks",
-                            "time_namespace_inode",
                             "clock_ticks_per_second",
                         )
                     )
                 ):
                     raise ValueError(f"{path}: invalid resource process provenance")
+                namespace_inode = identity.get("time_namespace_inode")
+                namespace_device = identity.get("time_namespace_device")
+                unqualified = identity.get("sample_clock") == "unqualified_linux_monotonic"
+                if unqualified:
+                    if namespace_inode is not None or namespace_device is not None:
+                        raise ValueError(
+                            f"{path}: unqualified resource capture has namespace identity"
+                        )
+                elif type(namespace_inode) is not int or namespace_inode <= 0:
+                    raise ValueError(f"{path}: invalid resource process provenance")
                 if window is not None and (
                     identity.get("sample_clock") != "shared_linux_monotonic"
                     or identity["boot_id"] != window.boot_id
-                    or identity.get("time_namespace_device") != window.time_namespace_device
-                    or identity["time_namespace_inode"] != window.time_namespace_inode
+                    or namespace_device != window.time_namespace_device
+                    or namespace_inode != window.time_namespace_inode
                 ):
                     raise ValueError(f"{path}: resource clock identity differs from the window")
             monotonic_ns, cpu_ticks = row.get("monotonic_ns"), row.get("cpu_ticks")
