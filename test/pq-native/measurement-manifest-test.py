@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -48,6 +49,7 @@ def complete_config() -> dict[str, Any]:
             "build_type": "RelWithDebInfo",
             "compiler": "test-compiler",
             "compiler_version": "1",
+            "validator_engine_sha256": "a" * 64,
             "linker": "test-linker",
             "cmake_options": ["TOS_USE_ROCKSDB=ON"],
             "pq_algorithm": "ML-DSA-44",
@@ -162,7 +164,36 @@ def complete_matrix() -> dict[str, Any]:
     }
 
 
-with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
+def complete_inventory(commit: str) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "hardware_profile": "test-hardware",
+        "git_commit": commit,
+        "validator_engine_sha256": "a" * 64,
+        "hosts": [
+            {
+                "slot": index,
+                "host_id": f"host-{index}",
+                "machine_identity_sha256": hashlib.sha256(f"test-{index}".encode()).hexdigest(),
+                "node_ipv4": f"10.0.0.{index}",
+                "cpu_model": "test-cpu",
+                "physical_cores": 8,
+                "cpu_governor": "performance",
+                "turbo_or_boost_enabled": False,
+                "memory_bytes": 16 * 1024**3,
+                "storage": "nvme",
+                "network_link_mbps": 1000,
+                "bare_metal": True,
+            }
+            for index in range(1, 22)
+        ],
+    }
+
+
+with (
+    tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw,
+    tempfile.TemporaryDirectory(prefix="n6-host-inventory-") as inventory_dir,
+):
     root = Path(raw)
     run("git", "init", "-q", cwd=root)
     run("git", "config", "user.email", "measurement@example.invalid", cwd=root)
@@ -673,9 +704,62 @@ with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
             "correctness_questions_path": resolved_questions,
             "measurement_gaps_path": live_gaps,
         }
+        try:
+            module.create_manifest(**collection_inputs)
+            fail("collection accepted a missing host inventory")
+        except module.ManifestError as exc:
+            if "requires a host inventory" not in str(exc):
+                fail(f"missing host inventory reported the wrong refusal: {exc}")
+
+        inventory = Path(inventory_dir) / "inventory.json"
+        raw_inventory = json.dumps(complete_inventory(commit))
+        inventory.write_text(raw_inventory, encoding="utf-8")
+        collection_inputs["host_inventory_path"] = inventory
         collection = module.create_manifest(**collection_inputs)
-        if collection["mode"] != "collection" or collection["release_evidence_eligible"]:
-            fail("collection manifest did not preserve its non-release status")
+        if collection.get("host_inventory_sha256") != module.sha256_file(inventory):
+            fail("collection did not bind its host inventory bytes")
+
+        for expected, mutate in (
+            ("21 hosts", lambda data: data["hosts"].pop()),
+            ("slot", lambda data: data["hosts"][0].update(slot=2)),
+            ("host_id", lambda data: data["hosts"][0].update(host_id="host-2")),
+            (
+                "machine_identity_sha256",
+                lambda data: data["hosts"][0].update(
+                    machine_identity_sha256=data["hosts"][1]["machine_identity_sha256"]
+                ),
+            ),
+            ("node_ipv4", lambda data: data["hosts"][0].update(node_ipv4="127.0.0.1")),
+            ("physical_cores", lambda data: data["hosts"][0].update(physical_cores=7)),
+            ("bare_metal", lambda data: data["hosts"][0].update(bare_metal=False)),
+            ("git_commit", lambda data: data.update(git_commit="0" * 40)),
+            (
+                "validator_engine_sha256",
+                lambda data: data.update(validator_engine_sha256="b" * 64),
+            ),
+        ):
+            invalid = complete_inventory(commit)
+            mutate(invalid)
+            inventory.write_text(json.dumps(invalid), encoding="utf-8")
+            try:
+                module.create_manifest(**collection_inputs)
+                fail(f"collection accepted an invalid host inventory {expected}")
+            except module.ManifestError as exc:
+                if "host inventory" not in str(exc) or expected not in str(exc):
+                    fail(f"bad host inventory reported the wrong refusal: {exc}")
+        inventory.write_text(raw_inventory, encoding="utf-8")
+        module.validate_manifest_inputs(collection, criteria, matrix, inventory)
+        inventory.write_text(raw_inventory + "\n", encoding="utf-8")
+        try:
+            module.validate_manifest_inputs(collection, criteria, matrix, inventory)
+            fail("a changed host inventory matched the collection manifest")
+        except module.ManifestError as exc:
+            if "host_inventory_sha256" not in str(exc):
+                fail(f"host inventory digest reported the wrong refusal: {exc}")
+        inventory.write_text(raw_inventory, encoding="utf-8")
+        with patch.object(module, "validate_open_measurement_gaps"):
+            manifest = module.create_manifest(**(collection_inputs | {"mode": "release"}))
+        module.validate_manifest(manifest)
 
         with tempfile.TemporaryDirectory(prefix="n6-matrix-variant-") as matrix_dir:
             malformed_matrix = Path(matrix_dir) / "matrix.json"
@@ -745,21 +829,6 @@ with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
         except module.ManifestError as exc:
             if "collection manifest cannot claim release eligibility" not in str(exc):
                 fail(f"collection eligibility reported the wrong reason: {exc}")
-
-        # Exercise manifest shape and dirty-tree guards independently of the
-        # deliberately closed measurement-resolution implementation.
-        with patch.object(module, "validate_open_measurement_gaps"):
-            manifest = module.create_manifest(
-                repo=root,
-                config=complete_config(),
-                criteria_path=criteria,
-                matrix_path=matrix,
-                mode="release",
-                n5_closure_path=closure_external,
-                correctness_questions_path=resolved_questions,
-                measurement_gaps_path=resolved_gaps,
-            )
-        module.validate_manifest(manifest)
 
         missing_commit = dict(manifest)
         missing_commit.pop("git_commit")

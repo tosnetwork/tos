@@ -19,6 +19,7 @@ import platform
 import subprocess
 import sys
 import uuid
+from ipaddress import IPv4Address, IPv4Network
 from itertools import product
 from pathlib import Path
 from typing import Any
@@ -162,6 +163,14 @@ def _run_git(repo: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
+def is_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -300,8 +309,95 @@ def validate_release_matrix(raw: bytes, manifest: dict[str, Any]) -> None:
         raise ManifestError("manifest repetition is outside the test matrix")
 
 
+def validate_host_inventory(raw: bytes, manifest: dict[str, Any], hardware_profile: str) -> None:
+    """Validate declared release inputs. Run evidence must verify actual hosts separately."""
+    try:
+        inventory = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ManifestError(f"host inventory is unreadable: {exc}") from exc
+    if (
+        not isinstance(inventory, dict)
+        or type(inventory.get("schema_version")) is not int
+        or inventory["schema_version"] != SCHEMA_VERSION
+    ):
+        raise ManifestError("host inventory must be a version-1 object")
+    binary = _lookup(manifest, ("build", "validator_engine_sha256"))
+    if not is_sha256(binary):
+        raise ManifestError("host inventory requires manifest build.validator_engine_sha256")
+    for key, expected in (
+        ("hardware_profile", hardware_profile),
+        ("git_commit", manifest["git_commit"]),
+        ("validator_engine_sha256", binary),
+    ):
+        if inventory.get(key) != expected:
+            raise ManifestError(f"host inventory {key} differs from the manifest inputs")
+
+    size = _lookup(manifest, ("chain", "masterchain_committee_count"))
+    hosts = inventory.get("hosts")
+    if not isinstance(hosts, list) or len(hosts) != size:
+        raise ManifestError(f"host inventory must contain {size} hosts")
+    slots = set(range(1, size + 1))
+    used: dict[str, set[str]] = {
+        "host_id": set(),
+        "machine_identity_sha256": set(),
+        "node_ipv4": set(),
+    }
+    zero_network = IPv4Network("0.0.0.0/8")
+    for host in hosts:
+        if not isinstance(host, dict):
+            raise ManifestError("host inventory entry must be an object")
+        slot = host.get("slot")
+        if type(slot) is not int or slot not in slots:
+            raise ManifestError(f"host inventory has invalid or repeated slot {slot!r}")
+        slots.remove(slot)
+        for field in ("host_id", "cpu_model"):
+            value = host.get(field)
+            if not isinstance(value, str) or not value or value != value.strip():
+                raise ManifestError(f"host inventory slot {slot} has invalid {field}")
+        if not is_sha256(host.get("machine_identity_sha256")):
+            raise ManifestError(f"host inventory slot {slot} has invalid machine_identity_sha256")
+        address = host.get("node_ipv4")
+        try:
+            ip = IPv4Address(address) if isinstance(address, str) else None
+        except ValueError:
+            ip = None
+        if ip is None or (
+            ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip in zero_network
+        ):
+            raise ManifestError(f"host inventory slot {slot} requires a routable node_ipv4")
+        for field, seen in used.items():
+            value = host[field]
+            if value in seen:
+                raise ManifestError(f"host inventory slot {slot} repeats {field}")
+            seen.add(value)
+        for field, minimum in (
+            ("physical_cores", 8),
+            ("memory_bytes", 16 * 1024**3),
+            ("network_link_mbps", 1000),
+        ):
+            value = host.get(field)
+            if type(value) is not int or value < minimum:
+                raise ManifestError(f"host inventory slot {slot} requires {field} >= {minimum}")
+        for field, expected in (
+            ("storage", "nvme"),
+            ("cpu_governor", "performance"),
+            ("turbo_or_boost_enabled", False),
+            ("bare_metal", True),
+        ):
+            value = host.get(field)
+            if type(value) is not type(expected) or value != expected:
+                raise ManifestError(f"host inventory slot {slot} requires {field}={expected!r}")
+
+
 def validate_manifest_inputs(
-    manifest: dict[str, Any], criteria_path: Path, matrix_path: Path
+    manifest: dict[str, Any],
+    criteria_path: Path,
+    matrix_path: Path,
+    host_inventory_path: Path | None = None,
 ) -> None:
     if manifest.get("acceptance_criteria_sha256") != sha256_file(criteria_path):
         raise ManifestError(
@@ -312,6 +408,13 @@ def validate_manifest_inputs(
         raise ManifestError(f"manifest test_matrix_sha256 does not match {matrix_path.name}")
     if manifest.get("mode") in ("collection", "release"):
         validate_release_matrix(raw_matrix, manifest)
+        if host_inventory_path is None:
+            raise ManifestError("release-grade measurement requires a host inventory")
+        raw_inventory = host_inventory_path.read_bytes()
+        if manifest.get("host_inventory_sha256") != hashlib.sha256(raw_inventory).hexdigest():
+            raise ManifestError("manifest host_inventory_sha256 does not match the host inventory")
+        criteria = load_acceptance_criteria(criteria_path, release=True)
+        validate_host_inventory(raw_inventory, manifest, criteria["release_hardware_profile"])
 
 
 def _cpu_model() -> str:
@@ -553,17 +656,15 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
             raise ManifestError(f"manifest has empty required field {'.'.join(path)}")
     for field in ("acceptance_criteria_sha256", "test_matrix_sha256"):
         value = manifest[field]
-        if (
-            not isinstance(value, str)
-            or len(value) != 64
-            or any(ch not in "0123456789abcdef" for ch in value)
-        ):
+        if not is_sha256(value):
             raise ManifestError(f"manifest field {field} is not a SHA-256 digest")
     mode = manifest["mode"]
     if mode not in MEASUREMENT_MODES:
         raise ManifestError(f"unknown measurement mode {mode}")
     if mode != "diagnostic" and manifest["dirty_tree"]:
         raise ManifestError("release-grade measurement refuses a dirty git tree")
+    if mode != "diagnostic" and not is_sha256(manifest.get("host_inventory_sha256")):
+        raise ManifestError("release-grade measurement requires a host inventory SHA-256 digest")
     if mode != "release" and manifest["release_evidence_eligible"]:
         raise ManifestError(f"{mode} manifest cannot claim release eligibility")
 
@@ -578,6 +679,7 @@ def create_manifest(
     n5_closure_path: Path | None,
     correctness_questions_path: Path | None = None,
     measurement_gaps_path: Path | None = None,
+    host_inventory_path: Path | None = None,
 ) -> dict[str, Any]:
     if mode not in MEASUREMENT_MODES:
         raise ManifestError(f"unknown measurement mode {mode}")
@@ -628,8 +730,10 @@ def create_manifest(
         "acceptance_criteria_sha256": sha256_file(criteria_path),
         "test_matrix_sha256": sha256_file(matrix_path),
     }
+    if mode != "diagnostic" and host_inventory_path is not None:
+        manifest["host_inventory_sha256"] = sha256_file(host_inventory_path)
     validate_manifest(manifest)
-    validate_manifest_inputs(manifest, criteria_path, matrix_path)
+    validate_manifest_inputs(manifest, criteria_path, matrix_path, host_inventory_path)
     return manifest
 
 
@@ -639,6 +743,7 @@ def main() -> int:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--acceptance-criteria", type=Path, required=True)
     parser.add_argument("--test-matrix", type=Path, required=True)
+    parser.add_argument("--host-inventory", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=MEASUREMENT_MODES, required=True)
     parser.add_argument("--n5-closure", type=Path)
@@ -656,6 +761,7 @@ def main() -> int:
             n5_closure_path=args.n5_closure,
             correctness_questions_path=args.correctness_questions,
             measurement_gaps_path=args.measurement_gaps,
+            host_inventory_path=args.host_inventory,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(
