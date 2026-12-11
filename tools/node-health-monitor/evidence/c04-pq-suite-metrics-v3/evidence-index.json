@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "previous_evidence": "../c04-pq-suite-metrics-v2/evidence-index.json",
+  "artifacts": [
+    {
+      "path": "metric-manifest.json",
+      "sha256": "6e3c6da9a3f5d1fabd6f0fbb897052ed662155db094ecce332e2a8f528af6f11",
+      "bytes": 49546
+    },
+    {
+      "path": "metric-union.json",
+      "sha256": "15089ba99e65a448aca2a02c62ae20298d77f5dc53a60a1d2abc9d217820f2f1",
+      "bytes": 99789
+    }
+  ]
+}
