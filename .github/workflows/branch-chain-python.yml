@@ -461,6 +461,7 @@ jobs:
           from pathlib import Path
           from pytosiq_core import Cell
           from scripts.x02_config34_proof import decode_validator_set
+          from tostester.n6_cluster import workload_steady_masterchain_blocks
 
           report = json.loads(Path(sys.argv[1]).read_bytes())
           roster = [1, 6, 5, 1]
@@ -493,18 +494,24 @@ jobs:
               assert re.fullmatch(r"\(-1,8000000000000000,\d+\):[0-9a-f]{64}:[0-9a-f]{64}", row["masterchain_block"]), row
               assert re.fullmatch(r"\(0,8000000000000000,\d+\):[0-9a-f]{64}:[0-9a-f]{64}", row["shard_block"]), row
           sample = stage["workload_persisted_finality"]
-          expected_blocks = {row["masterchain_block"] for row in steady}
+          expected_blocks = {
+              str(block.height): block.block_id
+              for block in workload_steady_masterchain_blocks(heads)
+          }
           assert sample["release_evidence_eligible"] is False
           assert sample["validator_nodes"] == ["node-1", "node-2", "node-3", "node-4"]
           assert sample["expected_blocks"] == len(expected_blocks)
-          assert {row["block_id"] for row in sample["observations"]} == expected_blocks
+          observations = sample["observations"]
+          assert len(observations) == len(expected_blocks), observations
+          assert {str(row["height"]): row["block_id"] for row in observations} == expected_blocks, observations
           assert 0 < sample["distribution_ms"]["count"] <= len(expected_blocks), sample
           assert sample["clock_domain"] == "shared_linux_monotonic", sample
           assert 0 < sample["generation_in_steady_window_distribution_ms"]["count"] <= len(expected_blocks), sample
-          assert len(sample["validated_block_ids_by_node"]) == len(expected_blocks), sample
-          for replies in sample["validated_block_ids_by_node"].values():
-              assert sorted(replies) == sample["validator_nodes"]
-              assert len(set(replies.values())) == 1 and next(iter(replies.values())) in expected_blocks
+          expected_replies = {
+              height: dict.fromkeys(sample["validator_nodes"], block_id)
+              for height, block_id in expected_blocks.items()
+          }
+          assert sample["validated_block_ids_by_node"] == expected_replies, sample
           PY
 
       - name: Retain v17 mixed workload head evidence
