@@ -58,6 +58,7 @@ from tostester.n6_cluster import (  # noqa: E402
     local_monotonic_clock_shared,
     workload_persisted_finality,
 )
+from tostester.n6_finality_capture import freeze_workload_finality  # noqa: E402
 from tostester.n6_resources import freeze_resource_capture  # noqa: E402
 from tostester.network import FullNode, Network, StartOptions  # noqa: E402
 from tostester.pq_initial_validator import (  # noqa: E402
@@ -1401,13 +1402,24 @@ async def main(a: argparse.Namespace) -> int:
                     if a.stop_on_saturation and result["saturated"] is True:
                         log.info("saturated at %g/s; skipping higher rates", rate)
                         break
+            finality_capture = None
             if trace_paths:
                 await asyncio.sleep(SUSTAINED_SESSION_LOG_FLUSH_SECONDS)
+                session_paths = {node.name: node.session_log_path for node in nodes}
+                finality_paths = trace_paths
+                if a.measurement_run_id is not None:
+                    session_paths, finality_paths, finality_capture = await asyncio.to_thread(
+                        freeze_workload_finality,
+                        a.out,
+                        a.measurement_run_id,
+                        session_paths,
+                        trace_paths,
+                    )
                 finality = await workload_persisted_finality(
                     [stage["workload_head_evidence"] for stage in results],
                     {node.name: await node.toslib_client() for node in nodes},
-                    {node.name: node.session_log_path for node in nodes},
-                    trace_paths,
+                    session_paths,
+                    finality_paths,
                     shared_monotonic_clock=isinstance(backend, LocalProcessBackend)
                     and local_monotonic_clock_shared([node.process_id for node in nodes]),
                 )
@@ -1475,6 +1487,8 @@ async def main(a: argparse.Namespace) -> int:
                         "drain_duration_seconds": a.drain,
                     },
                 )
+            if finality_capture is not None:
+                report["finality_capture"] = finality_capture
             report_bytes = (json.dumps(report, indent=2) + "\n").encode()
             (a.out / "results.json").write_bytes(report_bytes)
             if a.measurement_run_id is not None:

@@ -1367,6 +1367,90 @@ def check_workload_steady_masterchain_blocks() -> None:
         require(not local_monotonic_clock_shared([None]), "an unknown node process was admitted")
 
 
+def check_workload_finality_capture(directory, sessions, agreed, first_candidate) -> None:
+    from tostester.n6_finality_capture import freeze_workload_finality, replay_workload_finality
+
+    traces = {}
+    for node in sessions:
+        path = directory / f"live-{node}-capture.jsonl"
+        rows = [event(node, first_candidate.hex(), "finalized_marker_written", 200, 1)]
+        if node == "node-1":
+            rows.insert(0, event(node, first_candidate.hex(), "candidate_generated", 100, 1))
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows) + '{"partial":')
+        traces[node] = path
+    frozen_sessions, frozen_traces, capture = freeze_workload_finality(
+        directory, "finality-archive-test", sessions, traces
+    )
+    require(
+        all(path.read_bytes().endswith(b"\n") for path in frozen_traces.values()),
+        "finality archive retained an incomplete live trace row",
+    )
+
+    window = {
+        "steady_start_unix_ns": 100,
+        "send_end_unix_ns": 200,
+        "steady_start_monotonic_ns": 1100,
+        "send_end_monotonic_ns": 1200,
+        "observations": [
+            {
+                "masterchain_block": agreed[height],
+                "head_source": "shard_client",
+                "started_unix_ns": 110 + height,
+                "observed_unix_ns": 120 + height,
+                "started_monotonic_ns": 1110 + height,
+                "observed_monotonic_ns": 1120 + height,
+            }
+            for height in (5, 7)
+        ],
+    }
+    selected = {height: agreed[height] for height in (5, 7)}
+    claimed = _persisted_finality_sample(
+        frozen_traces,
+        workload_steady_masterchain_blocks(window),
+        _structured_masterchain_timing(frozen_sessions, selected),
+    )
+    claimed["validator_nodes"] = sorted(sessions)
+    claimed["validated_block_ids_by_node"] = {
+        str(height): dict.fromkeys(sessions, block_id) for height, block_id in selected.items()
+    }
+    report = {
+        "run_id": "finality-archive-test",
+        "validators": len(sessions),
+        "finality_capture": capture,
+        "stages": [{"workload_head_evidence": window, "workload_persisted_finality": claimed}],
+    }
+    replay = replay_workload_finality(directory, report, report["run_id"])
+    (stage,) = replay["stages"]
+    require(
+        stage["distribution_ms"]["count"] == 1
+        and stage["unobserved_heights_between_heads"] == 1
+        and stage["validator_marker_coverage"]["nodes"]["node-2"]["observed_markers"] == 1
+        and replay["release_evidence_eligible"] is False,
+        "finality replay hid a gap or failed to recompute the one complete proposer sample",
+    )
+    for field, value, expected in (
+        ("validated_block_ids_by_node", {}, "validator's block IDs"),
+        ("distribution_ms", {"p99": 123}, "reported distribution or coverage"),
+    ):
+        original = claimed[field]
+        claimed[field] = value
+        try:
+            replay_workload_finality(directory, report, report["run_id"])
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"finality replay accepted mismatched {field}")
+        claimed[field] = original
+    with frozen_traces["node-1"].open("ab") as changed:
+        changed.write(b"{}\n")
+    try:
+        replay_workload_finality(directory, report, report["run_id"])
+    except ValueError as error:
+        require("archived trace digest" in str(error), str(error))
+    else:
+        raise AssertionError("finality replay accepted trace bytes changed after capture")
+
+
 def check_sustained_timing_split(directory: Path) -> None:
     session = "masterchain-session"
     nodes = ("node-a", "node-b")
@@ -1474,6 +1558,13 @@ def check_sustained_timing_split(directory: Path) -> None:
             encoding="utf-8",
         )
         logs[node] = path
+
+    check_workload_finality_capture(
+        directory,
+        {f"node-{index}": logs[node] for index, node in enumerate(nodes, 1)},
+        agreed,
+        bytes([25]) * 32,
+    )
 
     partial = directory / "pending-timing-session.jsonl"
     partial.write_bytes(logs["node-b"].read_bytes() + b'{"@type":"consensus.stats.events",')

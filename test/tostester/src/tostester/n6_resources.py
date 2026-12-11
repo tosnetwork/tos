@@ -311,9 +311,7 @@ def read_resource_capture(
     return result
 
 
-def freeze_resource_capture(
-    live_path: Path, frozen_path: Path, node_id: str, run_id: str
-) -> dict[str, object]:
+def freeze_complete_jsonl(live_path: Path, frozen_path: Path) -> None:
     """Archive the complete rows present when the live stream is opened."""
     with live_path.open("rb") as source, frozen_path.open("xb") as destination:
         remaining = os.fstat(source.fileno()).st_size
@@ -323,6 +321,12 @@ def freeze_resource_capture(
                 break
             destination.write(line)
             remaining -= len(line)
+
+
+def freeze_resource_capture(
+    live_path: Path, frozen_path: Path, node_id: str, run_id: str
+) -> dict[str, object]:
+    freeze_complete_jsonl(live_path, frozen_path)
     return read_resource_capture(frozen_path, node_id, run_id, require_complete=True)
 
 
