@@ -551,6 +551,7 @@ jobs:
           uv run python scripts/test-explorer-pq-rpc.py --out build/explorer-rpc-candidate-v16
           uv run python scripts/test-explorer-pq-rpc.py --ordinary-config --out build/explorer-rpc-ordinary-v16
           uv run --with jsonschema==4.26.0 python scripts/validate-explorer-pq-receipt.py build/explorer-rpc-candidate-v16/*/rpc-evidence.json build/explorer-rpc-ordinary-v16/*/rpc-evidence.json
+          uv run --with jsonschema==4.26.0 python doc/validate-explorer-pq-rpc-schema.py
 
       - name: Retain public explorer RPC response receipts
         if: always()
@@ -677,6 +678,9 @@ jobs:
 
       - name: Run the complete Python suite
         run: uv run pytest
+
+      - name: Exercise explorer proof verifier configuration
+        run: uv run pytest -q scripts/test_e03_localnet_route.py
 
       - name: Read back the disposable Quantum admission candidate
         timeout-minutes: 5
