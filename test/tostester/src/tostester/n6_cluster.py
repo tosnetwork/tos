@@ -14,6 +14,7 @@ import subprocess
 import time
 from bisect import bisect_right
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, TypeVar
@@ -128,10 +129,20 @@ def validate_latency_backend(profile: LatencyProfile, backend_manifest: dict[str
         )
 
 
+def _complete_jsonl_lines(path: Path) -> Iterator[tuple[int, bytes]]:
+    with path.open("rb") as records:
+        for line_number, line in enumerate(records, 1):
+            # An active writer can append more bytes after the reader reaches EOF.
+            if not line.endswith(b"\n"):
+                break
+            if line.rstrip(b"\r\n"):
+                yield line_number, line
+
+
 def read_trace(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line]
+    return [json.loads(line) for _, line in _complete_jsonl_lines(path)]
 
 
 def analyze_live_finality(trace_paths: list[Path]) -> FinalityRouteEvidence:
@@ -691,6 +702,109 @@ def _tail_percentiles_ms(values: list[float]) -> dict[str, float | int | None]:
     }
 
 
+def _persisted_finality_sample(
+    trace_paths: dict[str, Path],
+    observed: list[ObservedBlock],
+    consensus: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    """Measure proposal to durable marker on the same proposer for each agreed block."""
+    trace_ids: dict[int, str] = {}
+    for block in observed:
+        identity = consensus.get(block.height)
+        if identity is not None and identity.get("block_id") == block.block_id:
+            candidate = base64.b64decode(identity["candidate_hash"], validate=True)
+            if len(candidate) != 32:
+                raise ValueError(f"invalid candidate trace identity for height {block.height}")
+            trace_ids[block.height] = candidate.hex()
+    wanted = set(trace_ids.values())
+    generation: dict[str, list[tuple[str, int]]] = {}
+    markers: dict[tuple[str, str], list[int]] = {}
+    missing_traces = []
+    for node, path in trace_paths.items():
+        if not path.is_file():
+            missing_traces.append(node)
+            continue
+        for _, line in _complete_jsonl_lines(path):
+            row = json.loads(line)
+            if row.get("kind") != "trace" or row.get("trace_id") not in wanted:
+                continue
+            stage = row.get("stage")
+            if stage not in {"candidate_generated", "finalized_marker_written"}:
+                continue
+            if row.get("node_id") != node:
+                raise ValueError(f"persisted finality record does not match trace node {node}")
+            trace_id, timestamp = row["trace_id"], row.get("monotonic_ns")
+            if type(timestamp) is not int or timestamp < 0:
+                raise ValueError(f"invalid persisted finality timestamp from node {node}")
+            if stage == "candidate_generated":
+                generation.setdefault(trace_id, []).append((node, timestamp))
+            else:
+                markers.setdefault((trace_id, node), []).append(timestamp)
+
+    observations: list[dict[str, Any]] = []
+    durations = []
+    for block in observed:
+        trace_id = trace_ids.get(block.height)
+        row: dict[str, Any] = {
+            "height": block.height,
+            "block_id": block.block_id,
+            "candidate_trace_id": trace_id,
+        }
+        observations.append(row)
+        if trace_id is None:
+            row["reason"] = (
+                "candidate_identity_block_mismatch"
+                if block.height in consensus
+                else "missing_candidate_identity"
+            )
+            continue
+        identity = consensus[block.height]
+        row.update(session_id=identity["session_id"], candidate_slot=identity["candidate_slot"])
+        if identity["candidate_digest_ambiguous"]:
+            row["reason"] = "ambiguous_candidate_digest"
+            continue
+        collators = identity["candidate_collators"]
+        if len(collators) != 1:
+            row["reason"] = (
+                "ambiguous_candidate_collator" if collators else "missing_candidate_collator"
+            )
+            continue
+        origins = generation.get(trace_id, [])
+        if len(origins) != 1:
+            row["reason"] = (
+                "ambiguous_candidate_generation" if origins else "missing_candidate_generation"
+            )
+            continue
+        node, start = origins[0]
+        if node != collators[0]:
+            row["reason"] = "candidate_collator_mismatch"
+            continue
+        row["proposer_node"] = node
+        endings = markers.get((trace_id, node), [])
+        if len(endings) != 1:
+            row["reason"] = "ambiguous_proposer_marker" if endings else "missing_proposer_marker"
+            continue
+        end = endings[0]
+        if end < start:
+            row["reason"] = "non_monotonic_pair"
+            continue
+        duration = (end - start) / 1_000_000
+        row.update(generated_monotonic_ns=start, marker_monotonic_ns=end, duration_ms=duration)
+        durations.append(duration)
+
+    return {
+        "scope": "observed masterchain blocks, measured on each proposer",
+        "release_evidence_eligible": False,
+        "expected_blocks": len(observed),
+        "missing_trace_files": sorted(missing_traces),
+        "distribution_ms": {
+            **_tail_percentiles_ms(durations),
+            "p50": _nearest_rank(durations, 0.50) if durations else None,
+        },
+        "observations": observations,
+    }
+
+
 def _lite_transport_retry_summary(
     retry_counts: dict[str, dict[str, int]],
 ) -> dict[str, Any]:
@@ -939,6 +1053,8 @@ def _structured_masterchain_timing(
     candidates: dict[tuple[str, int, str], tuple[int, str]] = {}
     receptions: dict[tuple[str, int, str], dict[str, float]] = {}
     parents: dict[tuple[str, int, str], tuple[str, int, str] | None] = {}
+    digest_candidates: dict[bytes, set[tuple[str, int, str]]] = {}
+    collators: dict[tuple[str, int, str], set[str]] = {}
     finalization: dict[tuple[str, int, str], list[tuple[str, float]]] = {}
     accepted: dict[tuple[str, int, str], list[tuple[str, float]]] = {}
 
@@ -956,9 +1072,7 @@ def _structured_masterchain_timing(
                 "N6_SUSTAINED_CONSENSUS_FAILURE: structured consensus session log "
                 f"is missing for {node_name}: {path}"
             )
-        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if not line:
-                continue
+        for line_number, line in _complete_jsonl_lines(path):
             try:
                 batch = json.loads(line)
             except json.JSONDecodeError as error:
@@ -989,6 +1103,15 @@ def _structured_masterchain_timing(
                     candidate_key = key(session_id, event.get("id"))
                     if candidate_key is None:
                         continue
+                    digest = base64.b64decode(candidate_key[2], validate=True)
+                    if len(digest) != 32:
+                        raise RuntimeError(
+                            "N6_SUSTAINED_CONSENSUS_FAILURE: invalid structured candidate hash "
+                            f"for {node_name} at {path}:{line_number}"
+                        )
+                    digest_candidates.setdefault(digest, set()).add(candidate_key)
+                    if event.get("is_collator") is True:
+                        collators.setdefault(candidate_key, set()).add(node_name)
                     parent = event.get("parent")
                     if not isinstance(parent, dict):
                         raise RuntimeError(
@@ -1109,6 +1232,14 @@ def _structured_masterchain_timing(
             "session_id": session_id,
             "candidate_slot": candidate_key[1],
             "candidate_hash": candidate_key[2],
+            "block_id": block_text,
+            "candidate_digest_ambiguous": len(digest_candidates[base64.b64decode(candidate_key[2])])
+            > 1,
+            "candidate_collators": sorted(
+                node
+                for node in collators.get(candidate_key, set())
+                if (session_id, node) in metadata
+            ),
             "first_finalize_certificate_node": earliest_node,
             "finalizing_candidate_slot": finalizing_key[1],
             "finalization_through_descendant": finalizing_key != candidate_key,
@@ -1146,9 +1277,7 @@ def analyze_simplex_skip_runs(
                 "N6_SUSTAINED_CONSENSUS_FAILURE: "
                 f"structured consensus session log is missing for {node_name}: {path}"
             )
-        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if not line:
-                continue
+        for line_number, line in _complete_jsonl_lines(path):
             try:
                 batch = json.loads(line)
             except json.JSONDecodeError as error:
@@ -1525,6 +1654,7 @@ async def observe_sustained_consensus(
     zerostate_block_id: str,
     *,
     simplex_validator_names: list[str] | None = None,
+    finality_trace_paths: dict[str, Path] | None = None,
     wall_clocks_comparable: bool = True,
     lite_budget: LiteConnectionBudget | None = None,
 ) -> dict[str, Any]:
@@ -1671,6 +1801,10 @@ async def observe_sustained_consensus(
         simplex_skip_evidence=skip_evidence,
         timing_split=timing_split,
     )
+    if finality_trace_paths is not None:
+        summary["persisted_finality_at_proposers"] = _persisted_finality_sample(
+            finality_trace_paths, observed, consensus_by_height
+        )
     summary["lite_query_pacing"] = {
         "window_seconds": pacer.window_seconds,
         "observer_queries_per_window": pacer.capacity,
@@ -1834,6 +1968,10 @@ async def run_cluster(
                 sustained,
                 block_id_text(network.zerostate.as_block()),
                 simplex_validator_names=[node.name for node in validator_nodes],
+                finality_trace_paths={
+                    node.name: path
+                    for node, path in zip(validator_nodes, trace_paths[:validators], strict=True)
+                },
                 wall_clocks_comparable=backend.manifest()["kind"] == "local-process",
             )
             if sustained is not None
