@@ -285,6 +285,78 @@ def check_frozen_resource_capture(directory: Path) -> None:
         raise AssertionError("a changed archived sample passed receipt verification")
 
 
+def check_resource_window(directory: Path) -> None:
+    from tostester.n6_resources import ResourceWindow, read_resource_capture
+
+    source = directory / "qualified-resource.jsonl"
+    identity = json.loads(source.read_text().splitlines()[0])["process"]
+    capture = directory / "window-resource.jsonl"
+
+    def write_capture(times: tuple[int, ...], *, boot_id: str | None = None) -> None:
+        process = dict(identity)
+        if boot_id is not None:
+            process["boot_id"] = boot_id
+        records = (
+            {"process": process, "monotonic_ns": stamp, "cpu_ticks": index}
+            for index, stamp in enumerate(times)
+        )
+        capture.write_text("".join(json.dumps(row) + "\n" for row in records))
+
+    window = ResourceWindow(
+        identity["boot_id"],
+        identity["time_namespace_device"],
+        identity["time_namespace_inode"],
+        20,
+        60,
+        20,
+    )
+
+    def coverage() -> object:
+        return read_resource_capture(
+            capture, "node-1", "resource-ci", require_complete=True, window=window
+        )["window_coverage"]
+
+    for times, boot_id, error_text in (
+        ((23, 35, 50, 60), None, "does not bracket"),
+        ((5, 20, 35, 50), None, "does not bracket"),
+        ((4, 16, 43, 52, 67), None, "sample gap"),
+        ((7, 23, 40, 57, 66), "wrong-boot", "clock identity"),
+    ):
+        write_capture(times, boot_id=boot_id)
+        try:
+            coverage()
+        except ValueError as error:
+            require(error_text in str(error), str(error))
+        else:
+            raise AssertionError(f"resource window accepted {error_text}")
+
+    write_capture((1, 7, 23, 40, 57, 66, 100))
+    records = [json.loads(line) for line in capture.read_text().splitlines()]
+    for record in records:
+        record["process"].pop("sample_clock", None)
+    capture.write_text("".join(json.dumps(row) + "\n" for row in records))
+    try:
+        coverage()
+    except ValueError as error:
+        require("clock identity" in str(error), str(error))
+    else:
+        raise AssertionError("resource window trusted a capture without sampler clock provenance")
+
+    write_capture((1, 7, 23, 40, 57, 66, 100))
+    require(
+        coverage()
+        == {
+            "start_monotonic_ns": 20,
+            "end_monotonic_ns": 60,
+            "first_bracketing_sample_ns": 7,
+            "last_bracketing_sample_ns": 66,
+            "largest_sample_gap_ns": 17,
+            "samples_in_window": 3,
+        },
+        "window coverage counted samples or gaps outside the nearest bracket",
+    )
+
+
 def check_routed_inventory() -> None:
     commands = {"node-1": ["fixture"], "dht-0": ["fixture"]}
     addresses = {"node-1": "10.47.0.2", "dht-0": "10.47.0.3"}
@@ -1772,6 +1844,7 @@ def main() -> int:
         asyncio.run(check_remote_resource_identity(root))
         check_resource_provenance_refusals(root)
         check_frozen_resource_capture(root)
+        check_resource_window(root)
         check_routed_inventory()
         asyncio.run(check_sustained_agreement())
         asyncio.run(check_sustained_transport_retry())

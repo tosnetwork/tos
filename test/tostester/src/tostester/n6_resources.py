@@ -6,7 +6,40 @@ import os
 import re
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class ResourceWindow:
+    """Required sample coverage in the validator host's monotonic clock domain."""
+
+    boot_id: str
+    time_namespace_device: int
+    time_namespace_inode: int
+    start_monotonic_ns: int
+    end_monotonic_ns: int
+    max_sample_gap_ns: int
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.boot_id, str)
+            or not self.boot_id
+            or any(
+                type(value) is not int or value < 0
+                for value in (
+                    self.time_namespace_device,
+                    self.time_namespace_inode,
+                    self.start_monotonic_ns,
+                    self.end_monotonic_ns,
+                    self.max_sample_gap_ns,
+                )
+            )
+            or self.time_namespace_inode == 0
+            or self.end_monotonic_ns <= self.start_monotonic_ns
+            or self.max_sample_gap_ns == 0
+        ):
+            raise ValueError("invalid resource measurement window")
 
 
 def resource_clock() -> dict[str, int]:
@@ -31,6 +64,8 @@ class ResourceSampler:
             self.executable_inode = identity.st_dev, identity.st_ino
             executable_sha256 = hashlib.file_digest(executable, "sha256").hexdigest()
         clock = (self.proc / "ns/time").stat()
+        self.clock_identity = clock.st_dev, clock.st_ino
+        self._verify_clock_identity(clock)
         self.start_ticks = int(stat[19])
         self.process = {
             "node_id": node_id,
@@ -38,6 +73,7 @@ class ResourceSampler:
             "pid": pid,
             "start_ticks": self.start_ticks,
             "executable_sha256": executable_sha256,
+            "sample_clock": "shared_linux_monotonic",
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             "time_namespace_device": clock.st_dev,
             "time_namespace_inode": clock.st_ino,
@@ -47,6 +83,14 @@ class ResourceSampler:
     def _read_stat(self) -> list[str]:
         # The comm field is enclosed in parentheses and may itself contain spaces and ')' characters.
         return (self.proc / "stat").read_text().rpartition(") ")[2].split()
+
+    def _verify_clock_identity(self, target_clock: os.stat_result) -> None:
+        sampler_clock = Path("/proc/self/ns/time").stat()
+        if (target_clock.st_dev, target_clock.st_ino) != self.clock_identity or (
+            sampler_clock.st_dev,
+            sampler_clock.st_ino,
+        ) != self.clock_identity:
+            raise ProcessLookupError("resource sampler and validator clock namespaces differ")
 
     def sample(self) -> dict[str, object]:
         status = {}
@@ -66,6 +110,7 @@ class ResourceSampler:
             != self.executable_inode
         ):
             raise ProcessLookupError("resource monitor process identity changed")
+        self._verify_clock_identity((self.proc / "ns/time").stat())
         return {
             **resource_clock(),
             "process": self.process,
@@ -76,7 +121,12 @@ class ResourceSampler:
 
 
 def read_resource_capture(
-    path: Path, node_id: str, run_id: str, *, require_complete: bool = False
+    path: Path,
+    node_id: str,
+    run_id: str,
+    *,
+    require_complete: bool = False,
+    window: ResourceWindow | None = None,
 ) -> dict[str, object]:
     """Bind raw resource samples to the requested run and one process lifetime."""
     process = None
@@ -84,6 +134,10 @@ def read_resource_capture(
     stopped = None
     last_monotonic_ns = None
     last_cpu_ticks = None
+    first_bracketing_sample = None
+    last_bracketing_sample = None
+    largest_sample_gap = 0
+    samples_in_window = 0
     digest = hashlib.sha256()
     size = 0
     with path.open("rb") as stream:
@@ -127,6 +181,13 @@ def read_resource_capture(
                     )
                 ):
                     raise ValueError(f"{path}: invalid resource process provenance")
+                if window is not None and (
+                    identity.get("sample_clock") != "shared_linux_monotonic"
+                    or identity["boot_id"] != window.boot_id
+                    or identity.get("time_namespace_device") != window.time_namespace_device
+                    or identity["time_namespace_inode"] != window.time_namespace_inode
+                ):
+                    raise ValueError(f"{path}: resource clock identity differs from the window")
             monotonic_ns, cpu_ticks = row.get("monotonic_ns"), row.get("cpu_ticks")
             if (
                 type(monotonic_ns) is not int
@@ -137,18 +198,44 @@ def read_resource_capture(
                 or (last_cpu_ticks is not None and cpu_ticks < last_cpu_ticks)
             ):
                 raise ValueError(f"{path}: resource sample counters are invalid")
+            if window is not None:
+                if monotonic_ns <= window.start_monotonic_ns:
+                    first_bracketing_sample = monotonic_ns
+                elif last_bracketing_sample is None and first_bracketing_sample is not None:
+                    assert last_monotonic_ns is not None
+                    largest_sample_gap = max(largest_sample_gap, monotonic_ns - last_monotonic_ns)
+                if window.start_monotonic_ns <= monotonic_ns <= window.end_monotonic_ns:
+                    samples_in_window += 1
+                if monotonic_ns >= window.end_monotonic_ns and last_bracketing_sample is None:
+                    last_bracketing_sample = monotonic_ns
             process = identity
             last_monotonic_ns, last_cpu_ticks = monotonic_ns, cpu_ticks
             samples += 1
     if not samples:
         raise ValueError(f"{path} has no resource samples")
-    return {
+    result: dict[str, object] = {
         "process": process,
         "sample_count": samples,
         "terminal_error": stopped,
         "capture_sha256": digest.hexdigest(),
         "capture_bytes": size,
     }
+    if window is not None:
+        if first_bracketing_sample is None or last_bracketing_sample is None:
+            raise ValueError(f"{path}: resource capture does not bracket the measurement window")
+        if largest_sample_gap > window.max_sample_gap_ns:
+            raise ValueError(f"{path}: resource sample gap exceeds the measurement limit")
+        if samples_in_window < 2:
+            raise ValueError(f"{path}: resource measurement window has fewer than two samples")
+        result["window_coverage"] = {
+            "start_monotonic_ns": window.start_monotonic_ns,
+            "end_monotonic_ns": window.end_monotonic_ns,
+            "first_bracketing_sample_ns": first_bracketing_sample,
+            "last_bracketing_sample_ns": last_bracketing_sample,
+            "largest_sample_gap_ns": largest_sample_gap,
+            "samples_in_window": samples_in_window,
+        }
+    return result
 
 
 def freeze_resource_capture(
@@ -167,9 +254,14 @@ def freeze_resource_capture(
 
 
 def verify_frozen_resource_capture(
-    path: Path, node_id: str, run_id: str, receipt: Mapping[str, object]
+    path: Path,
+    node_id: str,
+    run_id: str,
+    receipt: Mapping[str, object],
+    *,
+    window: ResourceWindow | None = None,
 ) -> dict[str, object]:
-    verified = read_resource_capture(path, node_id, run_id, require_complete=True)
+    verified = read_resource_capture(path, node_id, run_id, require_complete=True, window=window)
     if verified["capture_sha256"] != receipt.get("capture_sha256") or verified[
         "capture_bytes"
     ] != receipt.get("capture_bytes"):
