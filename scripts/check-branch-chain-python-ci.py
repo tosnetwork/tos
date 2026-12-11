@@ -774,6 +774,16 @@ def validate_retained_agent_wallet_routes(text: str) -> None:
         "retained Stage A route must run the complete ML-DSA-65 rehearsal",
     )
 
+    lifecycle = re.escape(
+        "uv run --frozen python -u scripts/nominator-pool-lifecycle-e2e.py "
+        "--consensus-algorithm mldsa65 --fixture-agents --campaign-run-id ci-mldsa65-nominator "
+        "--build-dir build --run-dir build/retained-nominator-pool"
+    )
+    require(
+        re.search(rf"(?m)^\s+run: {lifecycle}[ \t]*$", text) is not None,
+        "retained Nominator Pool route must run the ML-DSA-65 lifecycle",
+    )
+
 
 def main() -> int:
     root = Path(__file__).resolve().parents[1]

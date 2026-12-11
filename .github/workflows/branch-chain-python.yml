@@ -744,6 +744,20 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Exercise the retained Nominator Pool lifecycle with ML-DSA-65
+        timeout-minutes: 60
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/operator-rust-target
+        run: uv run --frozen python -u scripts/nominator-pool-lifecycle-e2e.py --consensus-algorithm mldsa65 --fixture-agents --campaign-run-id ci-mldsa65-nominator --build-dir build --run-dir build/retained-nominator-pool
+
+      - name: Retain the Nominator Pool lifecycle report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: retained-nominator-pool-mldsa65-${{ github.sha }}
+          path: build/retained-nominator-pool/*/report.json
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Boot a four-validator PQ chain and exercise a transfer
         run: uv run python test/integration/test_basic.py
 

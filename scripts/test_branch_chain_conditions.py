@@ -50,6 +50,19 @@ class BranchConditionTests(unittest.TestCase):
                     before + route.replace(original, mutant, 1)
                 )
 
+    def test_nominator_pool_requires_mldsa65_lifecycle(self):
+        command = "python -u scripts/nominator-pool-lifecycle-e2e.py"
+        for mutant in (
+            self.workflow.replace(command, "true # " + command, 1),
+            self.workflow.replace(
+                command + " --consensus-algorithm mldsa65",
+                command + " --consensus-algorithm mldsa44",
+                1,
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "retained Nominator Pool route"):
+                self.guard.validate_retained_agent_wallet_routes(mutant)
+
     def test_checkout_trust_is_immediate_scoped_and_fail_closed(self):
         self.guard.validate_checkout_trust(self.workflow)
         step = re.search(
