@@ -17,13 +17,13 @@ def main() -> None:
     parser.add_argument("--spec-base64", required=True)
     args = parser.parse_args()
     spec = json.loads(base64.urlsafe_b64decode(args.spec_base64).decode())
+    env = os.environ.copy()
+    env.update(spec["env"])
     resource_path = spec["env"].get("TOS_N6_RESOURCE_JSONL")
     if resource_path is None:
         os.chdir(spec["cwd"])
-        os.execvpe(spec["executable"], [spec["executable"], *spec["args"]], spec["env"])
-    process = subprocess.Popen(
-        [spec["executable"], *spec["args"]], cwd=spec["cwd"], env=spec["env"]
-    )
+        os.execvpe(spec["executable"], [spec["executable"], *spec["args"]], env)
+    process = subprocess.Popen([spec["executable"], *spec["args"]], cwd=spec["cwd"], env=env)
 
     def terminate(_signal: int, _frame: object) -> None:
         process.terminate()
