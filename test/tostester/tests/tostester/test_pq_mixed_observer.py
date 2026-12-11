@@ -1,4 +1,4 @@
-import importlib
+import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,8 +11,15 @@ from tostester.n6_cluster import LITE_LOOKUP_STALE_ANCHOR
 
 @pytest.mark.asyncio
 async def test_mixed_observer_retries_lookup_with_stale_anchor(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4]))
-    rehearsal = importlib.import_module("test.integration.pq_mixed_election_rehearsal")
+    root = Path(__file__).resolve().parents[4]
+    monkeypatch.syspath_prepend(str(root))
+    # Load the script directly because CPython can provide its own test package.
+    spec = importlib.util.spec_from_file_location(
+        "pq_mixed_election_rehearsal", root / "test/integration/pq_mixed_election_rehearsal.py"
+    )
+    assert spec is not None and spec.loader is not None
+    rehearsal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rehearsal)
     target = SimpleNamespace(workchain=-1, shard=-(1 << 63), seqno=24)
     shards = [
         SimpleNamespace(
