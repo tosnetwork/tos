@@ -15,8 +15,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from itertools import combinations
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 from urllib.request import Request, urlopen
@@ -314,8 +316,18 @@ def require_mixed_quorum(committee):
         suite = member["algorithm_id"]
         weights[suite] = weights.get(suite, 0) + member["weight"]
     assert set(weights) == {MLDSA44, MLDSA87}, weights
-    assert all(weight * 3 <= sum(weights.values()) * 2 for weight in weights.values()), weights
+    threshold = quorum_threshold(sum(weights.values()))
+    assert all(weight < threshold for weight in weights.values()), weights
     return weights
+
+
+def quorum_threshold(total_weight: int) -> int:
+    # Match the inclusive threshold in tos/quorum.h.
+    return (2 * total_weight + 2) // 3
+
+
+def supports_three_suite_witness(suites):
+    return Counter(suites) == {MLDSA44: 3, MLDSA65: 2, MLDSA87: 2}
 
 
 def three_suite_witness_seats(wallets, committee):
@@ -326,14 +338,16 @@ def three_suite_witness_seats(wallets, committee):
         row = members[wallet.address.hash_part.hex()]
         by_suite[row["algorithm_id"]].append(seat)
         weights[seat] = row["weight"]
-    if [len(by_suite[suite]) for suite in (MLDSA44, MLDSA65, MLDSA87)] != [3, 2, 2]:
+    if not supports_three_suite_witness(row["algorithm_id"] for row in members.values()):
         raise ValueError("the three-suite witness requires a 3/2/2 committee")
-    live = set(by_suite[MLDSA44][:2] + by_suite[MLDSA65] + by_suite[MLDSA87][:1])
-    total = sum(weights.values())
-    active = sum(weights[seat] for seat in live)
-    if active * 3 <= total * 2 or any((active - weights[seat]) * 3 > total * 2 for seat in live):
-        raise ValueError("the online seats do not require all five signers for a quorum")
-    return live
+    threshold = quorum_threshold(sum(weights.values()))
+    for pair in combinations(by_suite[MLDSA44], 2):
+        for signer in by_suite[MLDSA87]:
+            live = {*pair, *by_suite[MLDSA65], signer}
+            active = sum(weights[seat] for seat in live)
+            if active >= threshold and all(active - weights[seat] < threshold for seat in live):
+                return live
+    raise ValueError("the online seats do not require all five signers for a quorum")
 
 
 def historical_identity(block):
@@ -364,16 +378,26 @@ def read_block_certificate(directory: Path, block) -> bytes | None:
                 if next_entry > limit:
                     break  # Ignore a record still being appended during this read.
                 if package.read(name_size).lower() == entry_name:
-                    assert 0 < size <= 1 << 20
+                    assert 0 < size <= 2 << 20
                     return package.read(size)
                 package.seek(next_entry)
     return None
 
 
-def audit_block_certificate(
-    certificate: bytes, committee, expected_signers: set[str], *, workchain: bool = False
-):
-    """Inspect the exact certificate the validator verified before writing it to its package."""
+class ArchivedCertificate(TypedDict):
+    validator_set_hash: int
+    catchain_seqno: int
+    session_id: str
+    slot: int
+    candidate_cell_hash: str
+    weight: int
+    certificate_size: int
+    certificate_sha256: str
+
+
+def decode_block_certificate(
+    certificate: bytes,
+) -> tuple[ArchivedCertificate, dict[tuple[str, int], bytes]]:
     cell = Cell.one_from_boc(certificate).begin_parse()
     assert cell.load_uint(8) == 0x13, "expected a final Simplex PQ certificate"
     validator_set_hash = cell.load_uint(32)
@@ -386,36 +410,51 @@ def audit_block_certificate(
     candidate_hash = cell.load_ref().hash.hex()
     assert cell.remaining_bits == cell.remaining_refs == 0
     assert signatures is not None and signer_count == len(signatures)
+    parts = {}
+    for signature in signatures.values():
+        signer = signature.load_bytes(32).hex()
+        suite = signature.load_uint(16)
+        payload = unpack_pq_bytes(signature.load_ref())
+        assert suite in SUITE_LENGTH and len(payload) == SUITE_LENGTH[suite]
+        assert signature.remaining_bits == signature.remaining_refs == 0
+        assert (signer, suite) not in parts, "duplicate archived signature"
+        parts[signer, suite] = payload
+    return {
+        "validator_set_hash": validator_set_hash,
+        "catchain_seqno": catchain_seqno,
+        "session_id": session_id,
+        "slot": slot,
+        "candidate_cell_hash": candidate_hash,
+        "weight": stored_weight,
+        "certificate_size": len(certificate),
+        "certificate_sha256": hashlib.sha256(certificate).hexdigest(),
+    }, parts
+
+
+def audit_block_certificate(
+    certificate: bytes, committee, expected_signers: set[str], *, workchain: bool = False
+):
+    """Inspect the exact certificate the validator verified before writing it to its package."""
+    archived, signatures = decode_block_certificate(certificate)
     members = {row["controller_id_hex"]: row for row in committee["validators"]}
     # The workchain uses the full committee in this fixture. The protocol
     # assigns each shard validator unit weight after choosing the subgroup.
     weights = {signer: 1 if workchain else row["weight"] for signer, row in members.items()}
     by_suite = {}
     seen = set()
-    for signature in signatures.values():
-        signer = signature.load_bytes(32).hex()
-        suite = signature.load_uint(16)
+    for signer, suite in signatures:
         assert signer not in seen and suite == members[signer]["algorithm_id"]
         seen.add(signer)
-        assert len(unpack_pq_bytes(signature.load_ref())) == SUITE_LENGTH[suite]
-        assert signature.remaining_bits == signature.remaining_refs == 0
         by_suite[suite] = by_suite.get(suite, 0) + weights[signer]
     assert set(by_suite) == set(SUITE_NAMES), "certificate must contain all three suites"
     assert seen == expected_signers, "certificate does not match the five witness seats"
     total_weight = sum(weights.values())
-    assert sum(by_suite.values()) == stored_weight and stored_weight * 3 > total_weight * 2
+    assert sum(by_suite.values()) == archived["weight"] >= quorum_threshold(total_weight)
     return {
+        **archived,
         "validators": sorted(seen),
-        "validator_set_hash": validator_set_hash,
-        "catchain_seqno": catchain_seqno,
-        "session_id": session_id,
-        "slot": slot,
-        "candidate_cell_hash": candidate_hash,
         "weight_by_suite": by_suite,
-        "weight": stored_weight,
         "total_weight": total_weight,
-        "certificate_size": len(certificate),
-        "certificate_sha256": hashlib.sha256(certificate).hexdigest(),
     }
 
 
@@ -427,6 +466,7 @@ class ExplorerReceipt(TypedDict):
     response_sha256: str
     response: dict[str, Any]
     weight_by_suite: NotRequired[dict[int, int]]
+    certificate_sha256: NotRequired[str]
 
 
 def read_explorer_rpc(rpc_port: int, method: str, params: dict[str, object]) -> ExplorerReceipt:
@@ -458,7 +498,7 @@ def read_explorer_rpc(rpc_port: int, method: str, params: dict[str, object]) -> 
 
 
 def read_explorer_finality(
-    rpc_port: int, block, committee, expected_signers: set[str]
+    rpc_port: int, block, committee, expected_signers: set[str], certificate: bytes
 ) -> ExplorerReceipt:
     receipt = read_explorer_rpc(
         rpc_port, "getMasterchainBlockSignatures", {"seqno": block.seqno, "with_proof": True}
@@ -477,6 +517,7 @@ def read_explorer_finality(
     assert verification["expected_session_id"] == result["session_id"]
     members = {row["controller_id_hex"]: row for row in committee["validators"]}
     reported_signers = set()
+    reported_signatures = {}
     weight_by_suite = {}
     for signature in result["signatures"]:
         signer = base64.b64decode(signature["validator_id"], validate=True).hex()
@@ -484,15 +525,22 @@ def read_explorer_finality(
         suite = signature["algorithm_id"]
         assert signer not in reported_signers and suite == member["algorithm_id"]
         reported_signers.add(signer)
-        assert len(base64.b64decode(signature["signature"], validate=True)) == SUITE_LENGTH[suite]
+        data = base64.b64decode(signature["signature"], validate=True)
+        assert len(data) == SUITE_LENGTH[suite]
+        reported_signatures[signer, suite] = data
         weight_by_suite[suite] = weight_by_suite.get(suite, 0) + member["weight"]
+    archived, archived_signatures = decode_block_certificate(certificate)
+    assert reported_signatures == archived_signatures, (
+        "RPC signatures differ from archived certificate"
+    )
     assert reported_signers == expected_signers and set(weight_by_suite) == set(SUITE_NAMES)
     total = sum(member["weight"] for member in members.values())
     assert int(verification["total_weight"]) == total
     assert int(verification["verified_weight"]) == sum(weight_by_suite.values())
-    assert int(verification["quorum_threshold"]) == (total * 2 + 2) // 3
+    assert int(verification["quorum_threshold"]) == quorum_threshold(total)
     assert int(verification["verified_weight"]) >= int(verification["quorum_threshold"])
     receipt["weight_by_suite"] = weight_by_suite
+    receipt["certificate_sha256"] = archived["certificate_sha256"]
     return receipt
 
 
@@ -1302,8 +1350,9 @@ class Rehearsal:
         ) == committee_members(committee)
         witnessed_seats = three_suite_witness_seats(self.wallets, committee)
         witness_signers = {self.wallets[seat].address.hash_part.hex() for seat in witnessed_seats}
+        certificate = (self.out / "after-65-restart-masterchain-certificate.boc").read_bytes()
         receipt = await asyncio.to_thread(
-            read_explorer_finality, rpc_port, witness, committee, witness_signers
+            read_explorer_finality, rpc_port, witness, committee, witness_signers, certificate
         )
         cp34 = await asyncio.to_thread(
             read_explorer_rpc,
@@ -1739,7 +1788,7 @@ class Rehearsal:
                 }
                 assert actual == expected
                 print("V17_TARGET_COMMITTEE_INSTALLED", json.dumps(actual), flush=True)
-                if set(target) == set(SUITE_NAMES):
+                if supports_three_suite_witness(target):
                     await self.witness_mldsa65_complaint_vote(committee)
                     await self.witness_three_suites(net, options, committee)
                     assert existing is not None

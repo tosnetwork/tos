@@ -55,8 +55,8 @@ if [ ! -f CMakeLists.txt ] || [ ! -d validator-engine ]; then die "run from the 
 # validators verify with (doc/Validator.md). apple-m1 is the baseline of every
 # Apple silicon CPU; the top-level CMake file selects it on Apple silicon
 # whatever TOS_ARCH says, so it is set here to be what the cache records.
-# x86-64-v2 is the level the Intel CI build is fixed to. RocksDB reads its own
-# level from PORTABLE.
+# x86-64-v2 is the level of the Linux x86-64 release build. RocksDB reads its
+# own level from PORTABLE.
 case "$(uname -m)" in
   arm64)
     ARCH=arm64

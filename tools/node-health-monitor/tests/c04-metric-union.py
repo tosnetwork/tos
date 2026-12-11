@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-evidence = root / 'evidence/c04-native-actions'
+evidence = root / 'evidence/c04-pq-suite-metrics-v3'
 base_path = root / 'contracts/metric-manifest.json'
 c04_path = evidence / 'metric-manifest.json'
 base = json.loads(base_path.read_bytes())
@@ -43,5 +43,10 @@ receipt = {'base_manifest_sha256': hashlib.sha256(base_path.read_bytes()).hexdig
            'c04_manifest_sha256': hashlib.sha256(c04_path.read_bytes()).hexdigest(),
            'base_series': 235, 'new_series': 142, 'union_series': 377,
            'profile_ceiling': 384, 'global_ceiling': 2048, 'expanded_union': union}
-(evidence / 'metric-union.json').write_text(json.dumps(receipt, indent=2) + '\n')
+assert json.loads((evidence / 'metric-union.json').read_bytes()) == receipt
+index = json.loads((evidence / 'evidence-index.json').read_bytes())
+for entry in index['artifacts']:
+    content = (evidence / entry['path']).read_bytes()
+    assert len(content) == entry['bytes']
+    assert hashlib.sha256(content).hexdigest() == entry['sha256']
 print('C04_METRIC_UNION_PASS: 235 + 142 = 377 unique series <= 384 profile <= 2048 global')
