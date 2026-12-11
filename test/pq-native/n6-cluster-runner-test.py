@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import runpy
 import sys
 import tempfile
@@ -191,6 +192,18 @@ async def check_remote_clock_probe() -> None:
     remote = RemoteCommandBackend({"node-1": [sys.executable, "-m", "tostester.remote_process"]})
     evidence = await remote.probe_clock("node-1", "clock-probe-ci", phase="before")
     request, response = evidence["request"], evidence["response"]
+    identity_path = Path("/etc/machine-id")
+    machine_id = identity_path.read_bytes().strip().lower() if identity_path.exists() else b""
+    expected_identity = (
+        hashlib.sha256(machine_id).hexdigest()
+        if re.fullmatch(rb"[0-9a-f]{32}", machine_id) and machine_id != b"0" * 32
+        else None
+    )
+    require(
+        response.get("machine_identity_sha256") == expected_identity
+        and "machine_id" not in response,
+        "remote clock probe did not retain the machine identity digest",
+    )
     require(
         response["run_id"] == request["run_id"] == "clock-probe-ci"
         and response["node_name"] == request["node_name"] == "node-1"
@@ -1934,7 +1947,13 @@ def check_calibrated_resource_window() -> None:
         }
         probe = {
             "request": request,
-            "response": {**request, "clock": host, "received_ns": a, "sent_ns": b},
+            "response": {
+                **request,
+                "clock": host,
+                "received_ns": a,
+                "sent_ns": b,
+                "machine_identity_sha256": "b" * 64,
+            },
             "controller_clock": controller,
             "controller_sent_ns": sent,
             "controller_received_ns": received,
@@ -1988,6 +2007,63 @@ def check_calibrated_resource_window() -> None:
         else:
             raise AssertionError(f"workload window accepted mismatched {expected} evidence")
     windows, bounds = derive_resource_windows(before, after, bound_window, run_id)
+    planned = {node: "b" * 64}
+    require(
+        (windows, bounds)
+        == derive_resource_windows(
+            before, after, bound_window, run_id, expected_machine_identities=planned
+        ),
+        "approved machine binding changed valid timing bounds",
+    )
+    for phase in (before, after):
+        original = phase["probes"][node]["response"]
+        for wrong in ("c" * 64, None):
+            phase["probes"][node]["response"] = {**original, "machine_identity_sha256": wrong}
+            try:
+                derive_resource_windows(
+                    before, after, bound_window, run_id, expected_machine_identities=planned
+                )
+            except ValueError as error:
+                require("approved machine identity" in str(error), str(error))
+            else:
+                raise AssertionError("accepted a clock probe from an unapproved machine")
+        phase["probes"][node]["response"] = original
+    for phase, nonce in ((before, "2" * 32), (after, "3" * 32)):
+        first = phase["probes"][node]
+        phase["probes"]["node-2"] = {
+            **first,
+            "request": {**first["request"], "node_name": "node-2", "nonce": nonce},
+            "response": {
+                **first["response"],
+                "node_name": "node-2",
+                "nonce": nonce,
+                "machine_identity_sha256": "c" * 64,
+            },
+        }
+    try:
+        derive_resource_windows(
+            before,
+            after,
+            bound_window,
+            run_id,
+            expected_machine_identities={**planned, "node-2": "c" * 64},
+        )
+    except ValueError as error:
+        require("share a kernel boot identity" in str(error), str(error))
+    else:
+        raise AssertionError("accepted two approved seats sharing one kernel boot")
+    for phase in (before, after):
+        phase["probes"]["node-2"]["response"]["clock"] = {**host, "boot_id": "validator-2"}
+    windows_two, _ = derive_resource_windows(
+        before,
+        after,
+        bound_window,
+        run_id,
+        expected_machine_identities={**planned, "node-2": "c" * 64},
+    )
+    require(windows_two["node-2"].boot_id == "validator-2", "valid second host was not bound")
+    before["probes"].pop("node-2")
+    after["probes"].pop("node-2")
     require(
         bounds[node] == {"start": (275, 281), "end": (295, 301)}
         and (windows[node].start_monotonic_ns, windows[node].end_monotonic_ns) == (275, 301),

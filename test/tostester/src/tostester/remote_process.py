@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import time
@@ -26,6 +28,12 @@ def answer_clock_probe(spec: dict[str, object], received_ns: int) -> None:
     ):
         raise ValueError("invalid N6 clock probe request")
     response = {**spec, "clock": linux_monotonic_identity(), "received_ns": received_ns}
+    try:
+        machine_id = Path("/etc/machine-id").read_bytes().strip().lower()
+    except FileNotFoundError:
+        machine_id = b""
+    if re.fullmatch(rb"[0-9a-f]{32}", machine_id) and machine_id != b"0" * 32:
+        response["machine_identity_sha256"] = hashlib.sha256(machine_id).hexdigest()
     response["sent_ns"] = time.monotonic_ns()
     print(json.dumps(response), flush=True)
 

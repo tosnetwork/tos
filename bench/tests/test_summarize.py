@@ -747,10 +747,16 @@ class WorkloadContractTests(unittest.TestCase):
 
         commit, binary, run = "b" * 40, "3" * 64, "workload-ci"
         addresses = {f"node-{slot}": f"10.47.0.{slot}" for slot in range(1, 22)}
+        identities = {node: hashlib.sha256(node.encode()).hexdigest() for node in addresses}
         hosts = json.dumps(
             {
                 "hosts": [
-                    {"slot": slot, "node_ipv4": addresses[f"node-{slot}"]} for slot in range(1, 22)
+                    {
+                        "slot": slot,
+                        "node_ipv4": addresses[f"node-{slot}"],
+                        "machine_identity_sha256": identities[f"node-{slot}"],
+                    }
+                    for slot in range(1, 22)
                 ]
             }
         ).encode()
@@ -805,7 +811,22 @@ class WorkloadContractTests(unittest.TestCase):
                 }
             ],
         }
-        verify_workload_contract(manifest, hosts, declared, 0, binary)
+        self.assertEqual(verify_workload_contract(manifest, hosts, declared, 0, binary), identities)
+        for invalid_identity, error_text in (
+            (None, "missing or invalid approved machine identity"),
+            (identities["node-2"], "repeats an approved machine identity"),
+        ):
+            altered = json.loads(hosts)
+            altered["hosts"][0]["machine_identity_sha256"] = invalid_identity
+            payload = json.dumps(altered).encode()
+            with self.assertRaisesRegex(ValueError, error_text):
+                verify_workload_contract(
+                    {**manifest, "host_inventory_sha256": hashlib.sha256(payload).hexdigest()},
+                    payload,
+                    declared,
+                    0,
+                    binary,
+                )
         wrong_policy = Builder().store_uint(0xA201, 16).end_cell()
         for mutation, error_text in (
             ({"source_commit": "a" * 40}, "source commit"),

@@ -38,7 +38,11 @@ def main() -> None:
         help="bind the workload to a previously validated N6 measurement manifest",
     )
     parser.add_argument("--expected-measurement-manifest-sha256")
-    parser.add_argument("--host-inventory", type=Path)
+    parser.add_argument(
+        "--host-inventory",
+        type=Path,
+        help="approved seats and SHA-256 digests of the normalized Linux machine IDs",
+    )
     args = parser.parse_args()
     calibration_paths = (args.before_probes, args.after_probes, args.controller_window)
     calibration_requested = any(path is not None for path in calibration_paths)
@@ -137,6 +141,7 @@ def main() -> None:
             "window": args.controller_window.read_bytes(),
         }
         window_config = json.loads(inputs["window"])
+        expected_machine_identities = None
         if args.workload_report is not None:
             inputs["workload"] = args.workload_report.read_bytes()
             digest = hashlib.sha256(inputs["workload"]).hexdigest()
@@ -158,7 +163,7 @@ def main() -> None:
                     raise ValueError(
                         "measurement manifest digest differs from the expected archive"
                     )
-                verify_workload_contract(
+                expected_machine_identities = verify_workload_contract(
                     json.loads(inputs["measurement_manifest"]),
                     inputs["hosts"],
                     workload_report,
@@ -170,7 +175,11 @@ def main() -> None:
                         "workload resource roster differs from the measured validator count"
                     )
         windows, bounds = derive_resource_windows(
-            json.loads(inputs["before"]), json.loads(inputs["after"]), window_config, run_id
+            json.loads(inputs["before"]),
+            json.loads(inputs["after"]),
+            window_config,
+            run_id,
+            expected_machine_identities=expected_machine_identities,
         )
         if args.measurement_manifest is not None and set(windows) != {
             f"node-{slot}" for slot in range(1, validators + 1)
@@ -191,6 +200,8 @@ def main() -> None:
         }
         if args.workload_report is not None:
             clock_calibration["workload_stage_index"] = args.workload_stage_index
+        if expected_machine_identities is not None:
+            clock_calibration["verified_machine_identities_sha256"] = expected_machine_identities
     verified = {}
     for node in nodes:
         name = node.get("name")

@@ -72,7 +72,12 @@ def bind_workload_window(report: Any, limits: Any, run_id: str, stage_index: int
 
 
 def derive_resource_windows(
-    before: Any, after: Any, config: Any, run_id: str
+    before: Any,
+    after: Any,
+    config: Any,
+    run_id: str,
+    *,
+    expected_machine_identities: dict[str, str] | None = None,
 ) -> tuple[dict[str, ResourceWindow], dict[str, dict[str, tuple[int, int]]]]:
     if not isinstance(config, dict) or config.get("run_id") != run_id:
         raise ValueError("controller window does not identify the expected run")
@@ -98,10 +103,20 @@ def derive_resource_windows(
             raise ValueError(f"{phase} probes do not identify the same run and inventory")
     if not before["probes"] or before["probes"].keys() != after["probes"].keys():
         raise ValueError("before and after probe rosters differ")
+    if expected_machine_identities is not None and (
+        expected_machine_identities.keys() != before["probes"].keys()
+        or len(set(expected_machine_identities.values())) != len(expected_machine_identities)
+        or any(
+            re.fullmatch(r"[0-9a-f]{64}", value) is None
+            for value in expected_machine_identities.values()
+        )
+    ):
+        raise ValueError("probe roster differs from the approved machine identities")
 
     windows = {}
     intervals = {}
     nonces: set[str] = set()
+    boot_ids: set[str] = set()
     for node in before["probes"]:
         probes = []
         for phase, batch in (("before", before), ("after", after)):
@@ -131,6 +146,13 @@ def derive_resource_windows(
             nonces.add(nonce)
             if _clock_id(row.get("controller_clock")) != controller:
                 raise ValueError(f"{node}: controller clock differs from the approved window")
+            if (
+                expected_machine_identities is not None
+                and response.get("machine_identity_sha256") != expected_machine_identities[node]
+            ):
+                raise ValueError(
+                    f"{node}: {phase} clock probe differs from the approved machine identity"
+                )
             host_clock = response.get("clock")
             probes.append(
                 ClockProbe(
@@ -153,5 +175,9 @@ def derive_resource_windows(
             end_monotonic_ns=end_bounds[1],
             max_sample_gap_ns=max_gap,
         )
+        boot_id = windows[node].boot_id
+        if expected_machine_identities is not None and boot_id in boot_ids:
+            raise ValueError(f"{node}: approved host seats share a kernel boot identity")
+        boot_ids.add(boot_id)
         intervals[node] = {"start": start_bounds, "end": end_bounds}
     return windows, intervals
