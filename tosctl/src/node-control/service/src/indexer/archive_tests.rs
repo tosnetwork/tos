@@ -1,5 +1,7 @@
 use super::*;
-use crate::indexer::archive_replay::{seal_checkpoints, stage};
+use crate::indexer::archive_replay::{
+    NotArchived, routine_unavailability, seal_checkpoints, stage,
+};
 use chain_block::{
     AccountStatus, BlkPrevInfo, Block, BlockExtra, BlockInfo, ExtBlkRef, McBlockExtra,
     Serializable, ShardAccountBlocks, ShardIdent, Transaction,
@@ -326,7 +328,8 @@ fn unavailable_shard_rolls_back_all_hidden_heights() -> anyhow::Result<()> {
     let err = stage(&f.archive, &path, 0, &f.end, None)
         .err()
         .expect("missing intermediate shard must fail");
-    assert!(err.to_string().contains("missing or oversized archive block"), "{err}");
+    assert!(err.is::<NotArchived>(), "{err}");
+    assert!(err.to_string().contains("missing archive block at 0:"), "{err}");
     assert_eq!(store.published_mc_seqno()?, 0);
     assert_eq!(store.pending_batch()?, previous);
     Ok(())
@@ -391,5 +394,40 @@ async fn a_dense_pruned_range_shrinks_and_keeps_unchanged_shards_within_budget()
     assert_eq!(index.published_mc_seqno()?, 16);
     scan_with(&f.provider, &index, &limits).await;
     assert_eq!(index.published_mc_seqno()?, 32);
+    Ok(())
+}
+
+#[test]
+fn a_window_past_the_imported_tip_is_routine_and_a_bad_body_is_not() -> anyhow::Result<()> {
+    let f = Fixture::new(4)?;
+    let store = f.index("index")?;
+    let path = store.database_path()?.unwrap();
+    let anchor = f.provider.by_seqno.lock().unwrap()[&(-1, i64::MIN, f.end.seqno)].id.clone().unwrap();
+
+    // An oversized body is corruption, never a block the importer has yet to reach.
+    let db = Connection::open(&f.archive)?;
+    db.execute(
+        "UPDATE archive_blocks SET boc=zeroblob(?1) WHERE file_hash=?2",
+        rusqlite::params![(8usize << 20) + 1, anchor.file_hash.clone()],
+    )?;
+    let oversized = stage(&f.archive, &path, 0, &f.end, None)
+        .err()
+        .expect("an oversized body must fail");
+    assert!(!oversized.is::<NotArchived>(), "{oversized}");
+    assert!(oversized.to_string().contains("oversized or empty archive block"), "{oversized}");
+    assert!(!routine_unavailability(&oversized, f.end.seqno, f.end.seqno));
+
+    // The newest block not imported yet: the window's own anchor is absent.
+    db.execute("DELETE FROM archive_blocks WHERE file_hash=?1", [anchor.file_hash])?;
+    let pending = stage(&f.archive, &path, 0, &f.end, None)
+        .err()
+        .expect("a window past the cache must fail");
+    assert!(pending.is::<NotArchived>(), "{pending}");
+    let tip = f.end.seqno;
+    assert!(routine_unavailability(&pending, tip, f.end.seqno));
+    assert!(routine_unavailability(&pending, tip + 128, f.end.seqno));
+    // Deeper in history a missing block means the cache has a gap.
+    assert!(!routine_unavailability(&pending, tip + 129, f.end.seqno));
+    assert_eq!(store.published_mc_seqno()?, 0);
     Ok(())
 }
