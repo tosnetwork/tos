@@ -42,35 +42,31 @@ jobs:
         echo "timestamp=$(date -u "+%Y%m%d%H%M_%S")" >> "$GITHUB_OUTPUT"
 
     - name: Install build tools
-      id: build-tools
-      timeout-minutes: 20
-      env:
-        HOMEBREW_NO_AUTO_UPDATE: "1"
-        HOMEBREW_NO_INSTALL_UPGRADE: "1"
       run: |
+        # Homebrew publishes no Intel bottles, so on an image that lacks a
+        # formula it compiles the formula and its dependencies from source.
+        # For ccache that tree includes LLVM, which runs past the job timeout.
+        # These five build from source in about a minute.
         brew install ninja pkg-config autoconf automake libtool
-
-        # Intel Homebrew can build LLVM and Rust from source for these tools.
-        # Use their pinned release binaries and keep the source guards enabled.
-        tools_dir="$(mktemp -d "$RUNNER_TEMP/tos-build-tools.XXXXXX")"
-        install_release_tool() {
-          local url="$1" sha256="$2" directory="$3" executable="$4"
-          local archive="$tools_dir/$directory.tar.gz"
-          curl --fail --location --retry 3 --max-time 120 --output "$archive" "$url"
-          printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c
-          tar -xzf "$archive" -C "$tools_dir" "$directory/$executable"
-          install -m 0755 "$tools_dir/$directory/$executable" "$tools_dir/$executable"
-          "$tools_dir/$executable" --version
+        # ccache, and ripgrep for the source-guard tests (as on Linux), come
+        # from their projects' release binaries, pinned by SHA-256.
+        tools="$RUNNER_TEMP/tools"
+        mkdir -p "$tools/bin"
+        fetch() {
+          curl -sSLf --retry 3 -o "$tools/$1" "$2"
+          echo "$3  $tools/$1" | shasum -a 256 -c -
         }
-        install_release_tool \
+        fetch ccache.tar.gz \
           https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz \
-          de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72 \
-          ccache-4.14.4-darwin ccache
-        install_release_tool \
-          https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/ripgrep-15.1.0-x86_64-apple-darwin.tar.gz \
-          64811cb24e77cac3057d6c40b63ac9becf9082eedd54ca411b475b755d334882 \
-          ripgrep-15.1.0-x86_64-apple-darwin rg
-        echo "$tools_dir" >> "$GITHUB_PATH"
+          de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
+        fetch ripgrep.tar.gz \
+          https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-apple-darwin.tar.gz \
+          aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa
+        tar -xzf "$tools/ccache.tar.gz" -C "$tools/bin" --strip-components 1 ccache-4.14.4-darwin/ccache
+        tar -xzf "$tools/ripgrep.tar.gz" -C "$tools/bin" --strip-components 1 ripgrep-16.0.0-x86_64-apple-darwin/rg
+        "$tools/bin/ccache" --version | head -1
+        "$tools/bin/rg" --version | head -1
+        echo "$tools/bin" >> "$GITHUB_PATH"
 
     - name: Restore cache TOS
       id: cache-tos
@@ -93,7 +89,7 @@ jobs:
         ./build-macos-shared.sh -t -c
 
     - name: Print ccache stats after TOS build
-      if: ${{ always() && steps.build-tools.outcome == 'success' }}
+      if: ${{ always() }}
       run: |
         ccache -sp
         ccache -z
