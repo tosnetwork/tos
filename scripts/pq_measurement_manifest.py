@@ -3,8 +3,9 @@
 
 This module deliberately does not start validators.  It validates and writes the
 contract a later runner must satisfy before doing so.  Diagnostic manifests are
-never release evidence; release manifests additionally require a clean tree and
-an exact-commit N5 closure artifact.
+never release evidence. Collection and release manifests require a clean tree,
+reviewed thresholds and an exact-commit N5 closure artifact. Collection can
+precede measurement-gap closure and never claims release evidence eligibility.
 """
 
 from __future__ import annotations
@@ -12,15 +13,21 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
+import re
 import subprocess
 import sys
 import uuid
+from collections import Counter
+from ipaddress import IPv4Address, IPv4Network
+from itertools import product
 from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
+MEASUREMENT_MODES = ("diagnostic", "collection", "release")
 REQUIRED_CORRECTNESS_QUESTION_IDS = (
     "classical-e2e-fixtures-incompatible-with-pq-consensus",
     "classical-config-vote-tooling-incompatible-with-pq-contract",
@@ -40,7 +47,8 @@ REQUIRED_MEASUREMENT_GAP_IDS = (
 )
 
 # A gap the owner deferred to the testnet does not block diagnostic runs or the
-# development ledger, and always blocks a release-grade run. Upstream operating
+# development ledger. It blocks release eligibility, but can be measured during
+# collection. Upstream operating
 # experience may be recorded next to such a gap as a prior, but it is never a
 # resolution. Measured results need a future independent verifier below.
 DEFERRED_GAP_STATUS = "DEFERRED_TO_TESTNET"
@@ -50,6 +58,7 @@ MEASURED_RESOLUTION_KIND = "MEASURED_RELEASE_RESULT"
 RESOLUTION_FIELDS = ("resolved_by", "resolution_kind", "evidence_results")
 
 REQUIRED_SCALES = (21,)
+REQUIRED_COMMITTEE_SUITES = ("mldsa44", "mldsa65", "mldsa87", "mixed")
 REQUIRED_NETWORK_PROFILES = ("baseline", "launch-wan", "degraded")
 REQUIRED_WORKLOADS = ("consensus-isolation", "target-load", "high-load")
 POSITIVE_CRITERIA_FIELDS = (
@@ -156,6 +165,14 @@ def _run_git(repo: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
+def is_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -188,8 +205,15 @@ def load_acceptance_criteria(path: Path, *, release: bool) -> dict[str, Any]:
 
     for field in POSITIVE_CRITERIA_FIELDS + ZERO_CRITERIA_FIELDS:
         value = criteria.get(field)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-            raise ManifestError(f"acceptance criteria field {field} is not a non-negative number")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or (isinstance(value, float) and not math.isfinite(value))
+            or value < 0
+        ):
+            raise ManifestError(
+                f"acceptance criteria field {field} is not a finite non-negative number"
+            )
     for field in (
         "max_cpu_fraction",
         "max_rss_fraction",
@@ -211,16 +235,337 @@ def load_acceptance_criteria(path: Path, *, release: bool) -> dict[str, Any]:
     return criteria
 
 
-def validate_manifest_inputs(
-    manifest: dict[str, Any], criteria_path: Path, matrix_path: Path
-) -> None:
-    for field, path in (
-        ("acceptance_criteria_sha256", criteria_path),
-        ("test_matrix_sha256", matrix_path),
+def validate_release_matrix(raw: bytes, manifest: dict[str, Any]) -> None:
+    """Check the pre-registered comparison and the single case this manifest will run."""
+    try:
+        matrix = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ManifestError(f"test matrix is unreadable: {exc}") from exc
+    if (
+        not isinstance(matrix, dict)
+        or type(matrix.get("schema_version")) is not int
+        or matrix["schema_version"] != SCHEMA_VERSION
+        or not isinstance(matrix.get("cases"), list)
     ):
-        actual = sha256_file(path)
-        if manifest.get(field) != actual:
-            raise ManifestError(f"manifest {field} does not match {path.name}")
+        raise ManifestError("test matrix must contain a version-1 cases array")
+
+    expected = set(
+        product(REQUIRED_COMMITTEE_SUITES, REQUIRED_NETWORK_PROFILES, REQUIRED_WORKLOADS)
+    )
+    cases = {}
+    workload_settings = {}
+    settings_fields = (
+        "warmup_duration_seconds",
+        "measurement_duration_seconds",
+        "drain_duration_seconds",
+        "target_transactions_per_second",
+    )
+    for case in matrix["cases"]:
+        if not isinstance(case, dict):
+            raise ManifestError("test matrix case must be an object")
+        key = (case.get("committee_suite"), case.get("network_profile"), case.get("workload"))
+        if not all(isinstance(value, str) for value in key) or key not in expected:
+            raise ManifestError(f"test matrix contains an unknown combination: {key!r}")
+        if key in cases:
+            raise ManifestError(f"test matrix repeats combination {key!r}")
+        workload = key[2]
+        for field in (*settings_fields, "repetitions"):
+            value = case.get(field)
+            minimum = (
+                0
+                if field == "warmup_duration_seconds"
+                or (workload == "consensus-isolation" and field == "target_transactions_per_second")
+                else 1
+            )
+            if type(value) is not int or value < minimum:
+                raise ManifestError(f"test matrix case {key!r} has invalid {field}")
+        if workload == "consensus-isolation" and case["target_transactions_per_second"] != 0:
+            raise ManifestError("test matrix consensus-isolation cannot submit transaction load")
+        settings = {field: case[field] for field in (*settings_fields, "repetitions")}
+        if workload_settings.setdefault(workload, settings) != settings:
+            raise ManifestError(f"test matrix must use the same settings for every {workload} case")
+        cases[key] = case
+    if missing := expected - cases.keys():
+        raise ManifestError(f"test matrix is missing combinations: {sorted(missing)!r}")
+    rate = "target_transactions_per_second"
+    if workload_settings["high-load"][rate] <= workload_settings["target-load"][rate]:
+        raise ManifestError("test matrix high-load rate must exceed target-load rate")
+
+    selected = (
+        _lookup(manifest, ("chain", "committee_suite")),
+        _lookup(manifest, ("network", "profile_name")),
+        _lookup(manifest, ("workload", "profile")),
+    )
+    if not all(isinstance(value, str) for value in selected) or selected not in cases:
+        raise ManifestError(f"manifest combination {selected!r} is absent from the test matrix")
+    size = _lookup(manifest, ("chain", "masterchain_committee_count"))
+    if type(size) is not int or size not in REQUIRED_SCALES:
+        raise ManifestError("manifest committee size is outside the test matrix scale")
+    case = cases[selected]
+    for field in settings_fields:
+        value = _lookup(manifest, ("workload", field))
+        if type(value) is not int or value != case[field]:
+            raise ManifestError(f"manifest workload {field} differs from the test matrix")
+    repetition = _lookup(manifest, ("workload", "repetition"))
+    if type(repetition) is not int or not 1 <= repetition <= case["repetitions"]:
+        raise ManifestError("manifest repetition is outside the test matrix")
+
+
+def validate_host_inventory(raw: bytes, manifest: dict[str, Any], hardware_profile: str) -> None:
+    """Validate declared release inputs. Run evidence must verify actual hosts separately."""
+    try:
+        inventory = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ManifestError(f"host inventory is unreadable: {exc}") from exc
+    if (
+        not isinstance(inventory, dict)
+        or type(inventory.get("schema_version")) is not int
+        or inventory["schema_version"] != SCHEMA_VERSION
+    ):
+        raise ManifestError("host inventory must be a version-1 object")
+    binary = _lookup(manifest, ("build", "validator_engine_sha256"))
+    if not is_sha256(binary):
+        raise ManifestError("host inventory requires manifest build.validator_engine_sha256")
+    for key, expected in (
+        ("hardware_profile", hardware_profile),
+        ("git_commit", manifest["git_commit"]),
+        ("validator_engine_sha256", binary),
+    ):
+        if inventory.get(key) != expected:
+            raise ManifestError(f"host inventory {key} differs from the manifest inputs")
+
+    size = _lookup(manifest, ("chain", "masterchain_committee_count"))
+    hosts = inventory.get("hosts")
+    if not isinstance(hosts, list) or len(hosts) != size:
+        raise ManifestError(f"host inventory must contain {size} hosts")
+    slots = set(range(1, size + 1))
+    used: dict[str, set[str]] = {
+        "host_id": set(),
+        "machine_identity_sha256": set(),
+        "node_ipv4": set(),
+    }
+    zero_network = IPv4Network("0.0.0.0/8")
+    for host in hosts:
+        if not isinstance(host, dict):
+            raise ManifestError("host inventory entry must be an object")
+        slot = host.get("slot")
+        if type(slot) is not int or slot not in slots:
+            raise ManifestError(f"host inventory has invalid or repeated slot {slot!r}")
+        slots.remove(slot)
+        for field in ("host_id", "cpu_model"):
+            value = host.get(field)
+            if not isinstance(value, str) or not value or value != value.strip():
+                raise ManifestError(f"host inventory slot {slot} has invalid {field}")
+        if not is_sha256(host.get("machine_identity_sha256")):
+            raise ManifestError(f"host inventory slot {slot} has invalid machine_identity_sha256")
+        address = host.get("node_ipv4")
+        try:
+            ip = IPv4Address(address) if isinstance(address, str) else None
+        except ValueError:
+            ip = None
+        if ip is None or (
+            ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip in zero_network
+        ):
+            raise ManifestError(f"host inventory slot {slot} requires a routable node_ipv4")
+        for field, seen in used.items():
+            value = host[field]
+            if value in seen:
+                raise ManifestError(f"host inventory slot {slot} repeats {field}")
+            seen.add(value)
+        for field, minimum in (
+            ("physical_cores", 8),
+            ("memory_bytes", 16 * 1024**3),
+            ("network_link_mbps", 1000),
+        ):
+            value = host.get(field)
+            if type(value) is not int or value < minimum:
+                raise ManifestError(f"host inventory slot {slot} requires {field} >= {minimum}")
+        for field, expected in (
+            ("storage", "nvme"),
+            ("cpu_governor", "performance"),
+            ("turbo_or_boost_enabled", False),
+            ("bare_metal", True),
+        ):
+            value = host.get(field)
+            if type(value) is not type(expected) or value != expected:
+                raise ManifestError(f"host inventory slot {slot} requires {field}={expected!r}")
+
+
+def validate_manifest_inputs(
+    manifest: dict[str, Any],
+    criteria_path: Path,
+    matrix_path: Path,
+    host_inventory_path: Path | None = None,
+    *,
+    n5_closure_path: Path | None = None,
+) -> None:
+    if manifest.get("acceptance_criteria_sha256") != sha256_file(criteria_path):
+        raise ManifestError(
+            f"manifest acceptance_criteria_sha256 does not match {criteria_path.name}"
+        )
+    raw_matrix = matrix_path.read_bytes()
+    if manifest.get("test_matrix_sha256") != hashlib.sha256(raw_matrix).hexdigest():
+        raise ManifestError(f"manifest test_matrix_sha256 does not match {matrix_path.name}")
+    if manifest.get("mode") in ("collection", "release"):
+        validate_release_matrix(raw_matrix, manifest)
+        if host_inventory_path is None:
+            raise ManifestError("release-grade measurement requires a host inventory")
+        raw_inventory = host_inventory_path.read_bytes()
+        if manifest.get("host_inventory_sha256") != hashlib.sha256(raw_inventory).hexdigest():
+            raise ManifestError("manifest host_inventory_sha256 does not match the host inventory")
+        criteria = load_acceptance_criteria(criteria_path, release=True)
+        validate_host_inventory(raw_inventory, manifest, criteria["release_hardware_profile"])
+        if n5_closure_path is None:
+            raise ManifestError("release-grade readback requires the N5 closure artifact")
+        digest = manifest.get("n5_closure_sha256")
+        if not is_sha256(digest):
+            raise ManifestError("manifest field n5_closure_sha256 is not a SHA-256 digest")
+        validate_n5_closure(n5_closure_path, manifest["git_commit"], expected_sha256=digest)
+
+
+def audit_collection_matrix(
+    manifest_paths: list[Path],
+    criteria_path: Path,
+    matrix_path: Path,
+    host_inventory_path: Path,
+    n5_closure_path: Path,
+) -> dict[str, Any]:
+    """Check that every planned case and repetition has one frozen collection manifest."""
+    matrix_bytes = matrix_path.read_bytes()
+    matrix_sha256 = hashlib.sha256(matrix_bytes).hexdigest()
+    reference = None
+    seen_runs: set[str] = set()
+    runs: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+    counts: Counter[tuple[str, str, str]] = Counter()
+    network_settings: dict[str, dict[str, Any]] = {}
+    fault_schedules: dict[tuple[str, str, int], str] = {}
+    for path in manifest_paths:
+        raw = path.read_bytes()
+        manifest = json.loads(raw)
+        if (
+            not isinstance(manifest, dict)
+            or type(manifest.get("schema_version")) is not int
+            or manifest["schema_version"] != SCHEMA_VERSION
+            or manifest.get("mode") != "collection"
+            or manifest.get("dirty_tree") is not False
+            or manifest.get("release_evidence_eligible") is not False
+        ):
+            raise ManifestError(f"{path}: expected a clean collection manifest")
+        validate_manifest(manifest)
+        for field in ("git_commit", "git_tree"):
+            if not isinstance(manifest[field], str) or not re.fullmatch(
+                r"[0-9a-f]{40}", manifest[field]
+            ):
+                raise ManifestError(f"{path}: invalid Git object ID in {field}")
+        if manifest["test_matrix_sha256"] != matrix_sha256:
+            raise ManifestError(f"{path}: collection uses a different test matrix")
+        validate_manifest_inputs(
+            manifest,
+            criteria_path,
+            matrix_path,
+            host_inventory_path,
+            n5_closure_path=n5_closure_path,
+        )
+        common = {
+            key: manifest[key]
+            for key in (
+                "git_commit",
+                "git_tree",
+                "test_matrix_sha256",
+                "acceptance_criteria_sha256",
+                "host_inventory_sha256",
+                "n5_closure_sha256",
+            )
+        }
+        common["validator_engine_sha256"] = _lookup(manifest, ("build", "validator_engine_sha256"))
+        common["protocol_settings"] = {
+            field: manifest["chain"][field]
+            for field in (
+                "node_count",
+                "shard_committee_count",
+                "validator_pool_count",
+                "config_param_16",
+                "config_param_28",
+                "config_param_30",
+                "block_limits",
+                "gas_limits",
+                "collated_data_limits",
+            )
+        }
+        common["pending_finality_limits"] = manifest["resources"]["pending_finality"]
+        if reference is None:
+            reference = common
+        elif common != reference:
+            raise ManifestError(f"{path}: collection does not share the frozen build and inputs")
+
+        run_id = manifest["run_id"]
+        if not isinstance(run_id, str) or not run_id.strip() or run_id in seen_runs:
+            raise ManifestError(f"{path}: invalid or repeated collection run ID")
+        seen_runs.add(run_id)
+        suite, network, workload = (
+            manifest["chain"]["committee_suite"],
+            manifest["network"]["profile_name"],
+            manifest["workload"]["profile"],
+        )
+        repetition = manifest["workload"]["repetition"]
+        key = (suite, network, workload, repetition)
+        if key in runs:
+            raise ManifestError(
+                f"{path}: collection repeats a scheduled case and repetition {key!r}"
+            )
+        settings = {
+            field: manifest["network"][field]
+            for field in ("latency_matrix_sha256", "jitter", "loss", "bandwidth_cap")
+        }
+        if not is_sha256(settings["latency_matrix_sha256"]):
+            raise ManifestError(f"{path}: collection has an invalid latency matrix digest")
+        if network_settings.setdefault(network, settings) != settings:
+            raise ManifestError(
+                f"{path}: collection changed settings for network profile {network}"
+            )
+        fault_schedule = manifest["workload"]["fault_schedule_sha256"]
+        fault_key = network, workload, repetition
+        if not is_sha256(fault_schedule):
+            raise ManifestError(f"{path}: collection has an invalid fault schedule digest")
+        if fault_schedules.setdefault(fault_key, fault_schedule) != fault_schedule:
+            raise ManifestError(
+                f"{path}: collection changed the matched fault schedule {fault_key!r}"
+            )
+        runs[key] = {
+            "committee_suite": suite,
+            "network_profile": network,
+            "workload": workload,
+            "repetition": repetition,
+            "run_id": run_id,
+            "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+            "fault_schedule_sha256": fault_schedule,
+        }
+        counts[suite, network, workload] += 1
+    if reference is None:
+        raise ManifestError("no collection manifests supplied")
+
+    schedule = json.loads(matrix_bytes)["cases"]
+    for case in schedule:
+        combination = case["committee_suite"], case["network_profile"], case["workload"]
+        if counts[combination] != case["repetitions"]:
+            raise ManifestError(
+                f"collection case {combination!r} has {counts[combination]} of "
+                f"{case['repetitions']} scheduled repetitions"
+            )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "kind": "collection-plan-coverage",
+        "case_count": len(schedule),
+        "run_count": len(runs),
+        "inputs": reference,
+        "network_profiles": network_settings,
+        "runs": [runs[key] for key in sorted(runs)],
+        "release_evidence_eligible": False,
+    }
 
 
 def _cpu_model() -> str:
@@ -272,22 +617,28 @@ def observed_host() -> dict[str, Any]:
     }
 
 
-def validate_n5_closure(path: Path, commit: str) -> None:
+def validate_n5_closure(path: Path, commit: str, *, expected_sha256: str | None = None) -> str:
     try:
-        closure = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = path.read_bytes()
+        closure = json.loads(raw)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ManifestError(f"N5 closure artifact is unreadable: {exc}") from exc
-    if closure.get("status") != "CLOSED":
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ManifestError("manifest n5_closure_sha256 does not match the N5 closure artifact")
+    if not isinstance(closure, dict) or closure.get("status") != "CLOSED":
         raise ManifestError("N5 closure artifact does not say CLOSED")
     if closure.get("commit") != commit:
         raise ManifestError("N5 closure artifact does not name the measured commit")
-    gaps = closure.get("gaps", {})
-    if gaps.get("validator_manager_actor") is not True:
+    gaps = closure.get("gaps")
+    if not isinstance(gaps, dict) or gaps.get("validator_manager_actor") is not True:
         raise ManifestError("N5 closure artifact lacks ValidatorManager actor integration")
-    if gaps.get("crash_restart_cuts") != 5:
+    cuts = gaps.get("crash_restart_cuts")
+    if type(cuts) is not int or cuts != 5:
         raise ManifestError("N5 closure artifact lacks all five crash/restart cuts")
     if gaps.get("check_proof_actor") is not True:
         raise ManifestError("N5 closure artifact lacks production CheckProof actor coverage")
+    return digest
 
 
 def validate_open_correctness_questions(path: Path, *, release: bool) -> None:
@@ -462,16 +813,19 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
             raise ManifestError(f"manifest has empty required field {'.'.join(path)}")
     for field in ("acceptance_criteria_sha256", "test_matrix_sha256"):
         value = manifest[field]
-        if (
-            not isinstance(value, str)
-            or len(value) != 64
-            or any(ch not in "0123456789abcdef" for ch in value)
-        ):
+        if not is_sha256(value):
             raise ManifestError(f"manifest field {field} is not a SHA-256 digest")
-    if manifest["mode"] == "release" and manifest["dirty_tree"]:
+    mode = manifest["mode"]
+    if mode not in MEASUREMENT_MODES:
+        raise ManifestError(f"unknown measurement mode {mode}")
+    if mode != "diagnostic" and manifest["dirty_tree"]:
         raise ManifestError("release-grade measurement refuses a dirty git tree")
-    if manifest["mode"] != "release" and manifest["release_evidence_eligible"]:
-        raise ManifestError("diagnostic manifest cannot claim release eligibility")
+    if mode != "diagnostic" and not is_sha256(manifest.get("host_inventory_sha256")):
+        raise ManifestError("release-grade measurement requires a host inventory SHA-256 digest")
+    if mode != "diagnostic" and not is_sha256(manifest.get("n5_closure_sha256")):
+        raise ManifestError("release-grade measurement requires an N5 closure SHA-256 digest")
+    if mode != "release" and manifest["release_evidence_eligible"]:
+        raise ManifestError(f"{mode} manifest cannot claim release eligibility")
 
 
 def create_manifest(
@@ -484,13 +838,15 @@ def create_manifest(
     n5_closure_path: Path | None,
     correctness_questions_path: Path | None = None,
     measurement_gaps_path: Path | None = None,
+    host_inventory_path: Path | None = None,
 ) -> dict[str, Any]:
-    if mode not in ("diagnostic", "release"):
+    if mode not in MEASUREMENT_MODES:
         raise ManifestError(f"unknown measurement mode {mode}")
     commit = _run_git(repo, "rev-parse", "HEAD")
     tree = _run_git(repo, "rev-parse", "HEAD^{tree}")
     dirty = bool(_run_git(repo, "status", "--porcelain", "--untracked-files=all"))
-    if mode == "release":
+    n5_closure_sha256 = None
+    if mode != "diagnostic":
         if correctness_questions_path is None:
             raise ManifestError(
                 "release-grade measurement requires a correctness-question registry"
@@ -498,21 +854,22 @@ def create_manifest(
         validate_open_correctness_questions(correctness_questions_path, release=True)
         if measurement_gaps_path is None:
             raise ManifestError("release-grade measurement requires a measurement-gap registry")
-        validate_open_measurement_gaps(measurement_gaps_path, release=True)
+        validate_open_measurement_gaps(measurement_gaps_path, release=mode == "release")
         if n5_closure_path is None:
             raise ManifestError(
                 f"release-grade measurement refuses commit {commit}: "
                 "no N5 closure artifact was supplied for that exact commit"
             )
-        validate_n5_closure(n5_closure_path, commit)
+        n5_closure_sha256 = validate_n5_closure(n5_closure_path, commit)
         if dirty:
             raise ManifestError("release-grade measurement refuses a dirty git tree")
-    elif correctness_questions_path is not None:
-        validate_open_correctness_questions(correctness_questions_path, release=False)
-    if mode != "release" and measurement_gaps_path is not None:
-        validate_open_measurement_gaps(measurement_gaps_path, release=False)
+    else:
+        if correctness_questions_path is not None:
+            validate_open_correctness_questions(correctness_questions_path, release=False)
+        if measurement_gaps_path is not None:
+            validate_open_measurement_gaps(measurement_gaps_path, release=False)
 
-    load_acceptance_criteria(criteria_path, release=mode == "release")
+    load_acceptance_criteria(criteria_path, release=mode != "diagnostic")
 
     host = observed_host()
     host.update(config.get("host", {}))
@@ -533,8 +890,14 @@ def create_manifest(
         "acceptance_criteria_sha256": sha256_file(criteria_path),
         "test_matrix_sha256": sha256_file(matrix_path),
     }
+    if mode != "diagnostic" and host_inventory_path is not None:
+        manifest["host_inventory_sha256"] = sha256_file(host_inventory_path)
+    if n5_closure_sha256 is not None:
+        manifest["n5_closure_sha256"] = n5_closure_sha256
     validate_manifest(manifest)
-    validate_manifest_inputs(manifest, criteria_path, matrix_path)
+    validate_manifest_inputs(
+        manifest, criteria_path, matrix_path, host_inventory_path, n5_closure_path=n5_closure_path
+    )
     return manifest
 
 
@@ -544,8 +907,9 @@ def main() -> int:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--acceptance-criteria", type=Path, required=True)
     parser.add_argument("--test-matrix", type=Path, required=True)
+    parser.add_argument("--host-inventory", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("diagnostic", "release"), required=True)
+    parser.add_argument("--mode", choices=MEASUREMENT_MODES, required=True)
     parser.add_argument("--n5-closure", type=Path)
     parser.add_argument("--correctness-questions", type=Path)
     parser.add_argument("--measurement-gaps", type=Path)
@@ -561,6 +925,7 @@ def main() -> int:
             n5_closure_path=args.n5_closure,
             correctness_questions_path=args.correctness_questions,
             measurement_gaps_path=args.measurement_gaps,
+            host_inventory_path=args.host_inventory,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(
