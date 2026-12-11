@@ -41,7 +41,11 @@ def parse_args() -> argparse.Namespace:
     duration.add_argument("--sustain-blocks", type=int)
     duration.add_argument("--sustain-seconds", type=float)
     parser.add_argument("--slow-interval-factor", type=float, default=3.0)
-    parser.add_argument("--remote-command-inventory", type=Path)
+    parser.add_argument(
+        "--remote-command-inventory",
+        type=Path,
+        help="JSON inventory of commands and optional node_ipv4 addresses keyed by node name",
+    )
     parser.add_argument(
         "--trace-adnl-queries",
         action="store_true",
@@ -57,7 +61,7 @@ async def main() -> int:
         backend = LocalProcessBackend()
     else:
         inventory = json.loads(args.remote_command_inventory.read_text())
-        backend = RemoteCommandBackend(inventory["commands"], inventory.get("network_profile"))
+        backend = RemoteCommandBackend.from_inventory(inventory)
     if args.scenario == "sustained-consensus":
         if args.sustain_blocks is None and args.sustain_seconds is None:
             raise ValueError(

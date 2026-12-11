@@ -133,7 +133,7 @@ class Network:
         def _new_network_address(self) -> _IPv4AddressAndPort:
             self._network._port += 1
             return _IPv4AddressAndPort(
-                IPv4Address("127.0.0.1"),
+                self._network.process_backend.ipv4_address(self.name),
                 self._network._port,
             )
 
@@ -220,7 +220,8 @@ class Network:
                 cmd_flags += ["--threads", str(start_options.threads)]
             cmd_flags += list(start_options.args)
 
-            process_env = os.environ.copy()
+            backend = self._network.process_backend
+            process_env = backend.base_environment()
             process_env.update(start_options.env)
             if not self._network._direct_node_logs:
                 # Streamed evidence collectors depend on a complete sequence of
@@ -233,7 +234,6 @@ class Network:
                 command = "rr"
                 cmd_flags = ["record", str(executable), *cmd_flags]
 
-            backend = self._network.process_backend
             launch = (self.name, command, cmd_flags, self._directory, process_env)
             if self._network._direct_node_logs:
                 if not isinstance(backend, LocalProcessBackend):
