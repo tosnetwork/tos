@@ -204,6 +204,12 @@ async def check_remote_clock_probe() -> None:
         and "machine_id" not in response,
         "remote clock probe did not retain the machine identity digest",
     )
+    if expected_identity is not None:
+        require(
+            sorted(int(cpu) for cpu in response["cpu_evidence"]["affinity_topology"])
+            == sorted(os.sched_getaffinity(0)),
+            "remote clock probe did not retain the live Linux CPU topology",
+        )
     require(
         response["run_id"] == request["run_id"] == "clock-probe-ci"
         and response["node_name"] == request["node_name"] == "node-1"
@@ -2082,9 +2088,71 @@ def check_calibrated_resource_window() -> None:
             raise AssertionError(f"resource calibration accepted {invalid}")
 
 
+def check_host_cpu_evidence() -> None:
+    from tostester.n6_host_cpu import verify_cpu_evidence
+
+    affinity = list(range(16))
+    model = "CPU fixture"
+    approved = {"cpu_model": model}
+    topology = {
+        str(cpu): {"siblings": f"{cpu % 8},{cpu % 8 + 8}", "governor": "performance"}
+        for cpu in affinity
+    }
+    evidence = {
+        "models": [model],
+        "mem_total_kib": 16 * 1024**2,
+        "affinity_topology": topology,
+        "intel_no_turbo": "1",
+        "cpufreq_boost": None,
+        "virtualization": {"status": 1, "kind": "none"},
+    }
+    require(
+        verify_cpu_evidence(evidence, approved, affinity)["affinity_physical_cores"] == 8,
+        "sixteen threads on eight cores counted incorrectly",
+    )
+    for observed, pinned, expected in (
+        (evidence, [0, 1, 2, 3, 8, 9, 10, 11], "fewer than eight"),
+        ({**evidence, "intel_no_turbo": "0"}, affinity, "boost"),
+        ({**evidence, "intel_no_turbo": None}, affinity, "boost"),
+        ({**evidence, "virtualization": {"status": 0, "kind": "kvm"}}, affinity, "bare-metal"),
+        ({**evidence, "mem_total_kib": 15 * 1024**2}, affinity, "memory"),
+        ({**evidence, "models": ["incorrect"]}, affinity, "CPU model"),
+        (
+            {
+                **evidence,
+                "affinity_topology": {
+                    **topology,
+                    "0": {**topology["0"], "governor": "powersave"},
+                },
+            },
+            affinity,
+            "governor",
+        ),
+        (
+            {
+                **evidence,
+                "affinity_topology": {
+                    **topology,
+                    "8": {**topology["8"], "siblings": "8,9"},
+                },
+            },
+            affinity,
+            "overlapping CPU sibling",
+        ),
+        (evidence, None, "affinity topology"),
+    ):
+        try:
+            verify_cpu_evidence(observed, approved, pinned)
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"CPU evidence verifier accepted invalid {expected}")
+
+
 def main() -> int:
     check_clock_calibration()
     check_calibrated_resource_window()
+    check_host_cpu_evidence()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         trace = "ab" * 32

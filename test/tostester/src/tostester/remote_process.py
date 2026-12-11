@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from .n6_clock import linux_monotonic_identity
+from .n6_host_cpu import linux_cpu_evidence
 from .n6_resources import ResourceSampler, stopped_sample
 
 
@@ -34,6 +35,7 @@ def answer_clock_probe(spec: dict[str, object], received_ns: int) -> None:
         machine_id = b""
     if re.fullmatch(rb"[0-9a-f]{32}", machine_id) and machine_id != b"0" * 32:
         response["machine_identity_sha256"] = hashlib.sha256(machine_id).hexdigest()
+        response["cpu_evidence"] = linux_cpu_evidence()
     response["sent_ns"] = time.monotonic_ns()
     print(json.dumps(response), flush=True)
 

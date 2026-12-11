@@ -69,6 +69,7 @@ class ResourceSampler:
         self.clock_identity = clock.st_dev, clock.st_ino
         self._verify_clock_identity(clock)
         self.start_ticks = int(stat[19])
+        self.cpu_affinity = sorted(os.sched_getaffinity(pid))
         self.process = {
             "node_id": node_id,
             "run_id": run_id,
@@ -80,6 +81,7 @@ class ResourceSampler:
             "time_namespace_device": clock.st_dev,
             "time_namespace_inode": clock.st_ino,
             "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
+            "cpu_affinity": self.cpu_affinity,
         }
 
     def _read_stat(self) -> list[str]:
@@ -112,6 +114,8 @@ class ResourceSampler:
             != self.executable_inode
         ):
             raise ProcessLookupError("resource monitor process identity changed")
+        if sorted(os.sched_getaffinity(int(self.proc.name))) != self.cpu_affinity:
+            raise ProcessLookupError("resource monitor process CPU affinity changed")
         self._verify_clock_identity((self.proc / "ns/time").stat())
         return {
             **resource_clock(),

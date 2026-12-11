@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test/tostester/src"))
+from tostester.n6_host_cpu import verify_cpu_evidence  # noqa: E402
 from tostester.n6_resource_windows import (  # noqa: E402
     bind_workload_window,
     derive_resource_windows,
@@ -113,6 +114,8 @@ def main() -> None:
     metrics_bounds = {}
     windows_digest = None
     clock_calibration = None
+    approved_hosts = None
+    before = after = None
     if args.clock_windows is not None:
         windows_bytes = args.clock_windows.read_bytes()
         window_config = json.loads(windows_bytes)
@@ -163,20 +166,24 @@ def main() -> None:
                     raise ValueError(
                         "measurement manifest digest differs from the expected archive"
                     )
-                expected_machine_identities = verify_workload_contract(
+                approved_hosts = verify_workload_contract(
                     json.loads(inputs["measurement_manifest"]),
                     inputs["hosts"],
                     workload_report,
                     args.workload_stage_index,
                     args.expected_validator_engine_sha256,
                 )
+                expected_machine_identities = {
+                    name: host["machine_identity_sha256"] for name, host in approved_hosts.items()
+                }
                 if observer_count or validators != workload_report["validators"]:
                     raise ValueError(
                         "workload resource roster differs from the measured validator count"
                     )
+        before, after = json.loads(inputs["before"]), json.loads(inputs["after"])
         windows, bounds = derive_resource_windows(
-            json.loads(inputs["before"]),
-            json.loads(inputs["after"]),
+            before,
+            after,
             window_config,
             run_id,
             expected_machine_identities=expected_machine_identities,
@@ -203,6 +210,7 @@ def main() -> None:
         if expected_machine_identities is not None:
             clock_calibration["verified_machine_identities_sha256"] = expected_machine_identities
     verified = {}
+    verified_cpu = {}
     for node in nodes:
         name = node.get("name")
         if not isinstance(name, str) or re.fullmatch(r"node-\d+", name) is None or name in verified:
@@ -233,6 +241,21 @@ def main() -> None:
             and process["executable_sha256"] != args.expected_validator_engine_sha256
         ):
             raise ValueError(f"node {name} ran a different validator engine")
+        if approved_hosts is not None:
+            assert before is not None and after is not None
+            host, affinity = approved_hosts[name], process.get("cpu_affinity")
+            try:
+                first, last = (
+                    verify_cpu_evidence(
+                        batch["probes"][name]["response"].get("cpu_evidence"), host, affinity
+                    )
+                    for batch in (before, after)
+                )
+                if first != last:
+                    raise ValueError("CPU evidence changed between the two probes")
+            except ValueError as error:
+                raise ValueError(f"{name}: {error}") from error
+            verified_cpu[name] = first
         verified[name] = actual
     report = {"run_id": run_id, "resource_captures": verified}
     if (windows_digest is not None or clock_calibration is not None) and set(windows) != set(
@@ -242,6 +265,8 @@ def main() -> None:
     if windows_digest is not None:
         report["resource_clock_windows_sha256"] = windows_digest
     if clock_calibration is not None:
+        if approved_hosts is not None:
+            clock_calibration["verified_host_cpu"] = verified_cpu
         report["resource_clock_calibration"] = clock_calibration
     print(json.dumps(report, indent=2, sort_keys=True))
 

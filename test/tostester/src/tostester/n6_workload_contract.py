@@ -44,8 +44,8 @@ def verify_workload_contract(
     report: Any,
     stage_index: int,
     expected_binary: str,
-) -> dict[str, str]:
-    """Check the scheduled workload and return each seat's approved machine digest."""
+) -> dict[str, dict[str, Any]]:
+    """Check the scheduled workload and return the approved hosts indexed by seat."""
     if (
         not isinstance(manifest, dict)
         or type(manifest.get("schema_version")) is not int
@@ -121,6 +121,7 @@ def verify_workload_contract(
         raise ValueError("measurement host inventory does not cover all validator seats")
     slots = set(range(1, seats + 1))
     identities: dict[str, str] = {}
+    approved_hosts: dict[str, dict[str, Any]] = {}
     for host in hosts:
         slot = host.get("slot") if isinstance(host, dict) else None
         if type(slot) is not int or slot not in slots:
@@ -134,6 +135,7 @@ def verify_workload_contract(
         if not isinstance(identity, str) or re.fullmatch(r"[0-9a-f]{64}", identity) is None:
             raise ValueError(f"missing or invalid approved machine identity at seat {slot}")
         identities[f"node-{slot}"] = identity
+        approved_hosts[f"node-{slot}"] = host
         slots.remove(slot)
     if len(set(identities.values())) != seats:
         raise ValueError("measurement host inventory repeats an approved machine identity")
@@ -184,4 +186,4 @@ def verify_workload_contract(
         or end - start < measurement_seconds * 1_000_000_000 - send_interval_ns
     ):
         raise ValueError("observed steady send window was too short for the measurement manifest")
-    return identities
+    return approved_hosts

@@ -811,7 +811,10 @@ class WorkloadContractTests(unittest.TestCase):
                 }
             ],
         }
-        self.assertEqual(verify_workload_contract(manifest, hosts, declared, 0, binary), identities)
+        approved = verify_workload_contract(manifest, hosts, declared, 0, binary)
+        self.assertEqual(
+            {node: host["machine_identity_sha256"] for node, host in approved.items()}, identities
+        )
         for invalid_identity, error_text in (
             (None, "missing or invalid approved machine identity"),
             (identities["node-2"], "repeats an approved machine identity"),
