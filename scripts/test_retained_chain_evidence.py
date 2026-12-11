@@ -160,6 +160,37 @@ def _nominator_pool_report():
         "failures": [],
         "not_exercised": [],
         "pool_address": pool.to_str(),
+        "agent_nominator_rewards": [
+            {
+                "agent_id": f"agent-{index}",
+                "delegation_wallet": f"0:{index:064x}",
+                "recorded_principal_nanotos": 100,
+                "principal_before_recovery_nanotos": 100,
+                "principal_after_recovery_nanotos": 107,
+                "ledger_reward_delta_nanotos": 7,
+                "election_reward_floor_nanotos": 6,
+            }
+            for index in range(1, 9)
+        ],
+        "post_stake_control": {
+            "delegation_wallet": f"0:{9:064x}",
+            "recorded_principal_nanotos": 100,
+            "principal_before_recovery_nanotos": 100,
+            "principal_after_recovery_nanotos": 100,
+            "ledger_reward_delta_nanotos": 0,
+            "expected_reward_nanotos": 0,
+        },
+        "reward_evidence": {
+            "election_id": start,
+            "stake_amount_sent_nanotos": 1000,
+            "elector_returned_credit_nanotos": 1080,
+            "gross_election_reward_nanotos": 80,
+            "validator_reward_share_bps": 4000,
+            "validator_election_reward_nanotos": 32,
+            "nominator_election_reward_nanotos": 48,
+            "nominator_ledger_reward_nanotos": 56,
+            "agent_election_reward_floor_nanotos": {f"agent-{index}": 6 for index in range(1, 9)},
+        },
         "events": [
             {
                 "event": "global_version_read_back",
@@ -358,6 +389,30 @@ class RetainedChainEvidenceTests(unittest.TestCase):
         ):
             wrong = copy.deepcopy(report)
             record = wrong["events"][event_i]
+            for key in path[:-1]:
+                record = record[key]
+            record[path[-1]] = value
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, error):
+                verify_nominator_pool(wrong)
+
+    def test_nominator_pool_rejects_inconsistent_reward_reports(self):
+        report = _nominator_pool_report()
+        verify_nominator_pool(report)
+        for path, value, error in (
+            (("reward_evidence", "elector_returned_credit_nanotos"), 1081, "Elector credit"),
+            (("reward_evidence", "election_id"), 99, "Elector credit"),
+            (
+                ("agent_nominator_rewards", 0, "delegation_wallet"),
+                f"0:{2:064x}",
+                "distinct agents",
+            ),
+            (("agent_nominator_rewards", 0, "ledger_reward_delta_nanotos"), 8, "reconcile for"),
+            (("agent_nominator_rewards", 0, "election_reward_floor_nanotos"), 7, "reconcile for"),
+            (("reward_evidence", "nominator_ledger_reward_nanotos"), 57, "ledger total"),
+            (("post_stake_control", "principal_after_recovery_nanotos"), 101, "late control"),
+        ):
+            wrong = copy.deepcopy(report)
+            record = wrong
             for key in path[:-1]:
                 record = record[key]
             record[path[-1]] = value

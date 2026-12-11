@@ -190,6 +190,80 @@ def _pool_transaction(witness: dict, pool):
     return transaction.lt, message
 
 
+def verify_nominator_pool_rewards(report: dict, election_id: int) -> None:
+    def amount(row: dict, field: str) -> int:
+        result = row.get(field)
+        if type(result) is not int or not 0 <= result < 2**64:
+            raise ValueError(f"invalid Nominator Pool amount {field}")
+        return result
+
+    agents = report["agent_nominator_rewards"]
+    control = report["post_stake_control"]
+    agent_ids = {row["agent_id"] for row in agents}
+    wallets = {row["delegation_wallet"] for row in [*agents, control]}
+    if (
+        len(agents) != 8
+        or len(agent_ids) != 8
+        or any(not isinstance(name, str) or not name for name in agent_ids)
+        or len(wallets) != 9
+        or any(re.fullmatch(r"0:[0-9a-f]{64}", wallet) is None for wallet in wallets)
+    ):
+        raise ValueError(
+            "Nominator Pool rewards require eight distinct agents and a separate control"
+        )
+
+    reward = report["reward_evidence"]
+    staked = amount(reward, "stake_amount_sent_nanotos")
+    returned = amount(reward, "elector_returned_credit_nanotos")
+    gross = amount(reward, "gross_election_reward_nanotos")
+    validator_cut = gross * 4000 // 10_000
+    distributable = gross - validator_cut
+    floors = reward["agent_election_reward_floor_nanotos"]
+    if (
+        reward["election_id"] != election_id
+        or staked == 0
+        or gross == 0
+        or returned - staked != gross
+        or reward["validator_reward_share_bps"] != 4000
+        or amount(reward, "validator_election_reward_nanotos") != validator_cut
+        or amount(reward, "nominator_election_reward_nanotos") != distributable
+        or set(floors) != agent_ids
+    ):
+        raise ValueError("Nominator Pool Elector credit or reward distribution does not reconcile")
+
+    principal_total = sum(amount(row, "recorded_principal_nanotos") for row in agents)
+    if not principal_total:
+        raise ValueError("missing Nominator Pool reward principal")
+    ledger_total = 0
+    for row in agents:
+        principal = amount(row, "recorded_principal_nanotos")
+        before = amount(row, "principal_before_recovery_nanotos")
+        after = amount(row, "principal_after_recovery_nanotos")
+        delta = amount(row, "ledger_reward_delta_nanotos")
+        floor = distributable * principal // principal_total
+        if (
+            principal != before
+            or after - before != delta
+            or floor == 0
+            or delta < floor
+            or amount(row, "election_reward_floor_nanotos") != floor
+            or amount(floors, row["agent_id"]) != floor
+        ):
+            raise ValueError(f"Nominator Pool reward does not reconcile for {row['agent_id']}")
+        ledger_total += delta
+    if ledger_total != amount(reward, "nominator_ledger_reward_nanotos"):
+        raise ValueError("Nominator Pool reported ledger total differs from the eight rewards")
+    control_principal = amount(control, "recorded_principal_nanotos")
+    if not (
+        control_principal
+        == amount(control, "principal_before_recovery_nanotos")
+        == amount(control, "principal_after_recovery_nanotos")
+        and amount(control, "ledger_reward_delta_nanotos") == 0
+        and amount(control, "expected_reward_nanotos") == 0
+    ):
+        raise ValueError("Nominator Pool late control did not preserve its zero reward")
+
+
 def verify_nominator_pool(report: dict) -> None:
     from pytosiq_core import Address, Cell
     from tostester.pq_election_fixture import ELECTOR, STAKE_ACCEPTED_OP, parse_stake_order
@@ -262,6 +336,7 @@ def verify_nominator_pool(report: dict) -> None:
         or members[0]["consensus_key_id_hex"] != elected["pool_key_id"]
     ):
         raise ValueError("elected Config34 does not match the ML-DSA-65 pool order")
+    verify_nominator_pool_rewards(report, order.stake_at)
 
 
 def main() -> None:
