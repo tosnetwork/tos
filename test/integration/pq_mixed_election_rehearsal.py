@@ -40,6 +40,7 @@ from tosapi.toslib_api import Internal_transactionId, Msg_dataRaw
 from toslib.client import ToslibClient
 from toslib.toslibjson import ToslibError
 from tostester.install import Install, run_fift
+from tostester.n6_cluster import LITE_LOOKUP_STALE_ANCHOR
 from tostester.network import FullNode, Network, StartOptions, _retryable_startup_lite_error
 from tostester.pq_election_fixture import (
     build_production_pool_stake_order,
@@ -1281,12 +1282,18 @@ class Rehearsal:
                 if not _retryable_startup_lite_error(error):
                     raise
                 return None
-            return last if last.seqno >= target.seqno else None
+            if last.seqno < target.seqno:
+                return None
+            try:
+                return await reader.lookup_block(
+                    workchain=target.workchain, shard=target.shard, seqno=target.seqno
+                )
+            except ToslibError as error:
+                if error.code != 500 or str(error) != LITE_LOOKUP_STALE_ANCHOR:
+                    raise
+                return None
 
-        await eventually(label, ready, 180)
-        adopted = await reader.lookup_block(
-            workchain=target.workchain, shard=target.shard, seqno=target.seqno
-        )
+        adopted = await eventually(label, ready, 180)
         assert adopted == target, f"{label}: different masterchain block identity"
         expected = (await reference.get_shards(target)).shards
         actual = (await reader.get_shards(adopted)).shards

@@ -9,7 +9,14 @@ import os
 from pathlib import Path
 
 
-def record(url: str, request_body: bytes | None, status: int, response_body: bytes) -> None:
+def record(
+    url: str,
+    request_body: bytes | None,
+    status: int,
+    response_body: bytes,
+    *,
+    phase: str | None = None,
+) -> None:
     destination = os.environ.get("E03_HTTP_TRANSCRIPT")
     if not destination:
         return
@@ -19,5 +26,7 @@ def record(url: str, request_body: bytes | None, status: int, response_body: byt
         "status": status,
         "response_body": response_body.decode(),
     }
+    if phase is not None:
+        entry["phase"] = phase
     with Path(destination).open("a", encoding="utf-8") as output:
         output.write(json.dumps(entry, separators=(",", ":")) + "\n")
