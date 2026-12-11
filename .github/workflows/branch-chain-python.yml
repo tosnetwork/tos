@@ -591,6 +591,42 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Exercise the same wallet load on a mixed v17 committee
+        timeout-minutes: 8
+        run: |
+          uv run python bench/run_local_bench.py --out "$RUNNER_TEMP/bench-mixed-v17" \
+            --validators 4 --consensus-algorithm mixed --send-via validators \
+            --wallets 16 --rates 1 --duration 10 --warmup 0 --drain 20 \
+            --node-verbosity 2 --sinks 4 --signer-threads 1
+          uv run python - "$RUNNER_TEMP/bench-mixed-v17/results.json" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+          from pytosiq_core import Cell
+          from scripts.x02_config34_proof import decode_validator_set
+
+          report = json.loads(Path(sys.argv[1]).read_bytes())
+          roster = [1, 6, 5, 1]
+          assert report["consensus_algorithm_ids_by_seat"] == roster, report
+          params = report["chain_config"]
+          version = Cell.one_from_boc(bytes.fromhex(params["8"]["boc"])).begin_parse()
+          policy = Cell.one_from_boc(bytes.fromhex(params["49"]["boc"])).begin_parse()
+          assert (version.load_uint(8), version.load_uint(32)) == (0xc4, 17)
+          assert (policy.load_uint(8), policy.load_uint(8)) == (0xa2, 7)
+          current = decode_validator_set(Cell.one_from_boc(bytes.fromhex(params["34"]["boc"])))
+          actual = {row["controller_id_hex"]: row["algorithm_id"] for row in current["validators"]}
+          expected = {
+              hashlib.sha256(f"bench-validator-id-{seat}".encode()).hexdigest(): algorithm
+              for seat, algorithm in enumerate(roster)
+          }
+          assert actual == expected, actual
+          assert report["release_evidence_eligible"] is False
+          stage, = report["stages"]
+          assert stage["messages_sent"] == stage["transfers_executed"] == 10, stage
+          assert stage["scanner_lag"] is None and stage["blocks"] > 0, stage
+          PY
+
       - name: Exercise explorer RPCs on candidate and ordinary version-16 networks
         timeout-minutes: 10
         run: |

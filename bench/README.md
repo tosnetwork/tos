@@ -185,6 +185,28 @@ either way.
 * `bench.log`, `contracts/` (compiled code with hashes) and `network/` (node
   logs and configuration).
 
+## Compare v17 validator signature suites
+
+Set `--consensus-algorithm mldsa44|mldsa65|mldsa87|mixed` to boot a disposable
+v17 network with that validator roster. In the mixed case, the seats cycle
+through 44, 65 and 87. Run all four profiles with the same build, wallet seed,
+offered rates, warmup, duration and drain window. The transactions use the
+same ML-DSA-44 PRIMARY wallets in every profile. The result retains the
+validator roster, the live ConfigParam 8, 34 and 49 cells and the existing
+transfer and sink accounting. Without the option the original benchmark
+Genesis and ML-DSA-44 validators are used.
+
+For a routed diagnostic, pass `--remote-command-inventory` with the existing
+N6 `commands` and `node_ipv4` objects, covering `dht-0`, the validators, and
+any ingress nodes. The commands invoke `python -m tostester.remote_process`
+on hosts that can read and write the staged build and node paths. Pass
+`--metrics-base-port` explicitly. Use 0 to disable the benchmark's exporter
+or a free range on the routed test network. The benchmark owns the routed
+exporter address and rejects raw overrides. Routed results label build,
+CPU and affinity data as controller metadata and record the remote builds
+and hosts as unverified. Fleet provisioning and production acceptance use
+the separately reviewed release measurement plan.
+
 ## Limits the bench respects
 
 * Liteserver admission: each connection admits 64 queries/s with 32 in flight,
