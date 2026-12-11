@@ -4,6 +4,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .n6_host_network import linux_link_duplex
+
 
 def linux_host_io_sample(interfaces: tuple[str, ...], disks: tuple[str, ...]) -> dict[str, object]:
     start = time.monotonic_ns()
@@ -17,6 +19,7 @@ def linux_host_io_sample(interfaces: tuple[str, ...], disks: tuple[str, ...]) ->
             "speed_mbps": int((base / "speed").read_text()),
             "rx_bytes": int((base / "statistics/rx_bytes").read_text()),
             "tx_bytes": int((base / "statistics/tx_bytes").read_text()),
+            "duplex": linux_link_duplex(base),
         }
     block = {}
     for number in disks:
@@ -66,7 +69,7 @@ def summarize_steady_host_io(
     if len(intervals) < 2:
         raise ValueError("steady interval has fewer than two complete host I/O snapshots")
 
-    link_result: dict[str, dict[str, int]] = {}
+    link_result: dict[str, dict[str, Any]] = {}
     disk_result: dict[str, int] = {}
     disk_sequences: dict[str, int | None] = {}
     for left, right in zip(intervals, intervals[1:]):
@@ -77,16 +80,28 @@ def summarize_steady_host_io(
             current = right[2][name]
             speed = _counter(previous, "speed_mbps")
             index = _counter(previous, "ifindex")
+            duplex = previous.get("duplex")
             if (
                 not speed
                 or not index
                 or index != _counter(current, "ifindex")
                 or speed != _counter(current, "speed_mbps")
+                or duplex not in (None, "full", "half")
+                or duplex != current.get("duplex")
             ):
                 raise ValueError(f"{name}: host link identity or speed changed")
             peak = link_result.setdefault(
-                name, {"ifindex": index, "speed_mbps": speed, "rx_peak_ppm": 0, "tx_peak_ppm": 0}
+                name,
+                {
+                    "ifindex": index,
+                    "speed_mbps": speed,
+                    "duplex": duplex,
+                    "rx_peak_ppm": 0,
+                    "tx_peak_ppm": 0,
+                    "shared_peak_ppm": 0,
+                },
             )
+            total = 0
             for direction in ("rx", "tx"):
                 field = f"{direction}_bytes"
                 delta = _counter(current, field) - _counter(previous, field)
@@ -95,6 +110,10 @@ def summarize_steady_host_io(
                 label = f"{direction}_peak_ppm"
                 # A bit per megabit/second takes 1000 nanoseconds.
                 peak[label] = max(peak[label], _ppm(delta * 8 * 1000, speed * duration))
+                total += delta
+            peak["shared_peak_ppm"] = max(
+                peak["shared_peak_ppm"], _ppm(total * 8 * 1000, speed * duration)
+            )
         for number, previous in left[3].items():
             current = right[3][number]
             delta = _counter(current, "busy_ms") - _counter(previous, "busy_ms")

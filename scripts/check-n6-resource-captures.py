@@ -11,6 +11,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test/tostester/src"))
 from tostester.n6_host_cpu import verify_cpu_evidence  # noqa: E402
 from tostester.n6_host_network import verify_validator_links  # noqa: E402
+from tostester.n6_host_resource_limits import (  # noqa: E402
+    approved_resource_limits,
+    evaluate_host_resources,
+)
 from tostester.n6_host_storage import verify_nvme_storage  # noqa: E402
 from tostester.n6_resource_windows import (  # noqa: E402
     bind_workload_window,
@@ -41,6 +45,11 @@ def main() -> None:
         help="bind the workload to a previously validated N6 measurement manifest",
     )
     parser.add_argument("--expected-measurement-manifest-sha256")
+    parser.add_argument(
+        "--acceptance-criteria",
+        type=Path,
+        help="evaluate the four resource limits from the exact approved measurement criteria",
+    )
     parser.add_argument(
         "--host-inventory",
         type=Path,
@@ -79,6 +88,8 @@ def main() -> None:
         parser.error(
             "manifest binding requires the manifest, expected digest, host inventory and workload inputs"
         )
+    if args.acceptance_criteria is not None and args.measurement_manifest is None:
+        parser.error("resource threshold evaluation requires the approved measurement manifest")
     root = args.artifact_dir.resolve()
     manifest = json.loads((root / "manifest.json").read_text())
     result = json.loads((root / "result.json").read_text())
@@ -117,6 +128,7 @@ def main() -> None:
     windows_digest = None
     clock_calibration = None
     approved_hosts = None
+    limits = None
     before = after = None
     if args.clock_windows is not None:
         windows_bytes = args.clock_windows.read_bytes()
@@ -168,8 +180,9 @@ def main() -> None:
                     raise ValueError(
                         "measurement manifest digest differs from the expected archive"
                     )
+                plan = json.loads(inputs["measurement_manifest"])
                 approved_hosts = verify_workload_contract(
-                    json.loads(inputs["measurement_manifest"]),
+                    plan,
                     inputs["hosts"],
                     workload_report,
                     args.workload_stage_index,
@@ -181,6 +194,13 @@ def main() -> None:
                 if observer_count or validators != workload_report["validators"]:
                     raise ValueError(
                         "workload resource roster differs from the measured validator count"
+                    )
+                if args.acceptance_criteria is not None:
+                    inputs["acceptance_criteria"] = args.acceptance_criteria.read_bytes()
+                    limits = approved_resource_limits(
+                        inputs["acceptance_criteria"],
+                        plan.get("acceptance_criteria_sha256"),
+                        json.loads(inputs["hosts"]).get("hardware_profile"),
                     )
         before, after = json.loads(inputs["before"]), json.loads(inputs["after"])
         windows, bounds = derive_resource_windows(
@@ -215,6 +235,7 @@ def main() -> None:
     verified_cpu = {}
     verified_storage = {}
     verified_links = {}
+    threshold_results = {}
     approved_addresses = (
         {host["node_ipv4"] for host in approved_hosts.values()} if approved_hosts else set()
     )
@@ -271,7 +292,11 @@ def main() -> None:
                 observed_io = actual["steady_host_io_metrics"]
                 assert isinstance(observed_io, dict)
                 expected_links = {
-                    link: (process["network"]["interfaces"][link].get("ifindex"), speed)
+                    link: (
+                        process["network"]["interfaces"][link].get("ifindex"),
+                        speed,
+                        process["network"]["interfaces"][link].get("duplex"),
+                    )
                     for link, speed in verified_links[name].items()
                 }
                 expected_disks = {
@@ -281,7 +306,7 @@ def main() -> None:
                 if (
                     observed_io["disk_sequences"] != expected_disks
                     or {
-                        device: (metrics["ifindex"], metrics["speed_mbps"])
+                        device: (metrics["ifindex"], metrics["speed_mbps"], metrics["duplex"])
                         for device, metrics in observed_io["link_bytes_peak_ppm"].items()
                     }
                     != expected_links
@@ -289,6 +314,8 @@ def main() -> None:
                     raise ValueError(
                         "steady host I/O device or link speed differs from launch evidence"
                     )
+                if limits is not None:
+                    threshold_results[name] = evaluate_host_resources(host, first, actual, limits)
             except ValueError as error:
                 raise ValueError(f"{name}: {error}") from error
             verified_cpu[name] = first
@@ -306,7 +333,12 @@ def main() -> None:
             clock_calibration["verified_host_storage"] = verified_storage
             clock_calibration["verified_host_network"] = verified_links
         report["resource_clock_calibration"] = clock_calibration
+    thresholds_passed = all(value["passed"] for value in threshold_results.values())
+    if limits is not None:
+        report["resource_thresholds"] = {"passed": thresholds_passed, "nodes": threshold_results}
     print(json.dumps(report, indent=2, sort_keys=True))
+    if not thresholds_passed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

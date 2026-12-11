@@ -24,10 +24,19 @@ def _interface_tree(name: str, interfaces: dict[str, Any]) -> None:
         evidence["physical"] = (path / "device").exists()
         evidence["ifindex"] = int((path / "ifindex").read_text())
         evidence["operstate"] = (path / "operstate").read_text().strip()
+        evidence["duplex"] = linux_link_duplex(path)
         try:
             evidence["speed_mbps"] = int((path / "speed").read_text().strip())
         except (OSError, ValueError):
             evidence["speed_mbps"] = None
+
+
+def linux_link_duplex(path: Path) -> str | None:
+    try:
+        value = (path / "duplex").read_text().strip().lower()
+    except OSError:
+        return None
+    return value if value in ("full", "half") else None
 
 
 def linux_validator_links(pid: int, source: str, peers: list[str]) -> dict[str, object]:

@@ -2249,8 +2249,10 @@ def check_host_io_metrics() -> None:
             "eth0": {
                 "ifindex": 2,
                 "speed_mbps": 1000,
+                "duplex": None,
                 "rx_peak_ppm": 500_000,
                 "tx_peak_ppm": 250_000,
+                "shared_peak_ppm": 750_000,
             },
         }
         and actual["disk_io_ticks_peak_ppm"] == {"259:0": 300_000},
@@ -2275,6 +2277,90 @@ def check_host_io_metrics() -> None:
             raise AssertionError(f"host I/O verifier accepted invalid {expected}")
 
 
+def check_host_resource_limits() -> None:
+    from tostester.n6_host_resource_limits import approved_resource_limits, evaluate_host_resources
+
+    profile = "approved-fixture"
+    criteria = {
+        "schema_version": 1,
+        "release_hardware_profile": profile,
+        "max_cpu_fraction": 0.65,
+        "max_rss_fraction": 0.5,
+        "max_network_fraction": 0.5,
+        "max_disk_busy_fraction": 0.6,
+    }
+    raw = json.dumps(criteria).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    thresholds = approved_resource_limits(raw, digest, profile)
+    for invalid, expected_digest, expected_profile, reason in (
+        (raw, "0" * 64, profile, "criteria digest"),
+        (raw, digest, "another-profile", "approved hardware profile"),
+        (raw, digest, "OWNER_REVIEW_REQUIRED", "approved hardware profile"),
+        (
+            b'{"schema_version":1,"release_hardware_profile":"approved-fixture",'
+            b'"max_cpu_fraction":NaN}',
+            None,
+            profile,
+            "invalid approved resource threshold",
+        ),
+        (
+            json.dumps({**criteria, "max_rss_fraction": True}).encode(),
+            None,
+            profile,
+            "invalid approved resource threshold",
+        ),
+    ):
+        try:
+            approved_resource_limits(
+                invalid, expected_digest or hashlib.sha256(invalid).hexdigest(), expected_profile
+            )
+        except ValueError as error:
+            require(reason in str(error), str(error))
+        else:
+            raise AssertionError(f"resource criteria accepted invalid {reason}")
+
+    host = {"physical_cores": 8, "memory_bytes": 32 * 1024**3, "network_link_mbps": 1000}
+    cpu = {"affinity_physical_cores": 12, "memory_bytes": 16 * 1024**3}
+    link = {
+        "duplex": "full",
+        "speed_mbps": 2000,
+        "rx_peak_ppm": 250_000,
+        "tx_peak_ppm": 100_000,
+        "shared_peak_ppm": 300_000,
+    }
+    replay = {
+        "steady_process_metrics": {
+            "cpu_millicores": {"p100": 5200},
+            "rss_bytes": {"p100": 8 * 1024**3},
+        },
+        "steady_host_io_metrics": {
+            "link_bytes_peak_ppm": {"eth0": link},
+            "disk_io_ticks_peak_ppm": {"259:0": 600_000},
+        },
+    }
+    result = evaluate_host_resources(host, cpu, replay, thresholds)
+    require(
+        result["passed"] is True
+        and {key: item["peak_ppm"] for key, item in result["checks"].items()}
+        == {
+            "max_cpu_fraction": 650_000,
+            "max_rss_fraction": 500_000,
+            "max_network_fraction": 500_000,
+            "max_disk_busy_fraction": 600_000,
+        },
+        "resource threshold evaluation did not accept the exact approved boundaries",
+    )
+    link["duplex"] = "half"
+    replay["steady_host_io_metrics"]["disk_io_ticks_peak_ppm"]["259:0"] = 600_001
+    result = evaluate_host_resources(host, cpu, replay, thresholds)
+    require(
+        result["passed"] is False
+        and {key for key, item in result["checks"].items() if not item["passed"]}
+        == {"max_network_fraction", "max_disk_busy_fraction"},
+        "resource threshold evaluation did not retain all over-limit measurements",
+    )
+
+
 def main() -> int:
     check_clock_calibration()
     check_calibrated_resource_window()
@@ -2282,6 +2368,7 @@ def main() -> int:
     check_host_storage_evidence()
     check_host_network_evidence()
     check_host_io_metrics()
+    check_host_resource_limits()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         trace = "ab" * 32
