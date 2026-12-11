@@ -417,6 +417,80 @@ jobs:
           uv sync --no-dev
           uv run test/tostester/generate_tl.py
 
+      - name: Exercise retained observer churn on seven validators
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence=build/retained-chain-evidence
+          mkdir -p "$evidence"
+          uv run python -B scripts/test_retained_chain_evidence.py
+          head=$(git rev-parse HEAD)
+          printf '%s\n' "$head" > "$evidence/source-commit.txt"
+          build/validator-engine/validator-engine -V > "$evidence/engine-version.txt" 2>&1
+          grep -F "Commit: $head," "$evidence/engine-version.txt"
+          sha256sum build/validator-engine/validator-engine build/dht-server/dht-server \
+            build/lite-client/proof-verify/tos-proof-verify \
+            build/operator-rust-target/debug/tosctl test/integration/test_simplex2_release.py \
+            scripts/localnet-jsonrpc.py scripts/toscan-explorer-e2e.py \
+            scripts/e03_config34_identity.py scripts/e03_http_trace.py \
+            scripts/verify_retained_chain_evidence.py > "$evidence/inputs.sha256"
+          uv run python -u test/integration/test_simplex2_release.py observer-churn \
+            --artifact-dir build/simplex2-release/ci-observer-churn 2>&1 | tee "$evidence/observer-console.log"
+          uv run python scripts/verify_retained_chain_evidence.py observer \
+            build/simplex2-release/ci-observer-churn/summary.json "$head" \
+            build/simplex2-release/ci-observer-churn/observer-logs
+
+      - name: Exercise retained native localnet and TOSCAN consumer
+        timeout-minutes: 15
+        shell: bash
+        env:
+          TOS_AUTH_NETWORK_TAG: "4545454545454545454545454545454545454545454545454545454545454545"
+          TOSCAN_E2E_TIMEOUT_SCALE: "3"
+        run: |
+          set -euo pipefail
+          evidence="$PWD/build/retained-chain-evidence"
+          # The job container and checkout have different owners. Keep private
+          # CLI state under a directory owned by the current user.
+          scratch=$(mktemp -d /tmp/tos-explorer-ci.XXXXXXXX)
+          explorer="$scratch/explorer"
+          mkdir -p "$evidence/explorer"
+          retain_evidence() {
+            for name in config34-identity-raw.json config34-identity-from-boc.json \
+              config34-genesis-public.json explorer-restart-receipt.json http-transcript.jsonl; do
+              if [[ -f "$explorer/$name" ]]; then
+                cp "$explorer/$name" "$evidence/explorer/"
+              fi
+            done
+          }
+          trap retain_evidence EXIT
+          export E03_HTTP_TRANSCRIPT="$explorer/http-transcript.jsonl"
+          uv run pytest -q scripts/test_e03_localnet_route.py
+          uv run python -u scripts/toscan-explorer-e2e.py \
+            --tosctl "$PWD/build/operator-rust-target/debug/tosctl" \
+            --workdir "$explorer" 2>&1 | tee "$evidence/explorer-console.log"
+          uv run python scripts/verify_retained_chain_evidence.py explorer "$explorer"
+          sha256sum --check "$evidence/inputs.sha256"
+
+      - name: Retain observer and TOSCAN chain receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: retained-observer-explorer-${{ github.sha }}
+          path: |
+            build/retained-chain-evidence/*.txt
+            build/retained-chain-evidence/*.sha256
+            build/retained-chain-evidence/*-console.log
+            build/retained-chain-evidence/explorer/config34-identity-*.json
+            build/retained-chain-evidence/explorer/config34-genesis-public.json
+            build/retained-chain-evidence/explorer/explorer-restart-receipt.json
+            build/retained-chain-evidence/explorer/http-transcript.jsonl
+            build/simplex2-release/ci-observer-churn/summary.json
+            build/simplex2-release/ci-observer-churn/network/node*/log
+            build/simplex2-release/ci-observer-churn/observer-logs/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Exercise local bench signing and delivery on four validators
         timeout-minutes: 12
         run: |
@@ -445,6 +519,78 @@ jobs:
                   assert reading["shardclient_seqno"] > 0, reading
                   assert reading["lag_blocks"] == reading["masterchain_seqno"] - reading["shardclient_seqno"], reading
           PY
+
+      - name: Exercise node-authorized DNS governance on v16 and v17
+        timeout-minutes: 22
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --frozen python -B scripts/test_dns_governance_evidence.py
+          evidence="$RUNNER_TEMP/dns-governance-evidence"
+          work=test/integration/.dns-e2e
+          engine="$PWD/build/validator-engine/validator-engine"
+          engine_sha=$(sha256sum "$engine" | cut -d' ' -f1)
+          for suite in mldsa44 mldsa65; do
+            output="$evidence/$suite"
+            mkdir -p "$output"
+            status=0
+            TOS_BUILD_DIR="$PWD/build" DNS_E2E_PHASES=governance DNS_E2E_GOVERNANCE_SUITE="$suite" \
+              uv run --frozen python -u scripts/dns-e2e.py | tee "$output/console.log" || status=$?
+            for file in governance-provenance.json governance-engine-version.txt rpc-transcript.jsonl governance-evidence.jsonl registration-evidence.json governance-outcome.json governance-resolution.stdout governance-resolution.stderr node-vote.boc; do
+              if test -f "$work/$file"; then
+                cp "$work/$file" "$output/$file"
+              fi
+            done
+            test "$status" -eq 0
+            test "$(sha256sum "$engine" | cut -d' ' -f1)" = "$engine_sha"
+            uv run --frozen python - "$output" "$suite" "$(git rev-parse HEAD)" "$engine_sha" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+          from pytosiq_core import Cell
+
+          out, suite, source_commit, engine_sha = Path(sys.argv[1]), *sys.argv[2:]
+          version, algorithm, mask, size = {
+              "mldsa44": (16, 1, None, 2420), "mldsa65": (17, 6, 4, 3309)
+          }[suite]
+          outcome = json.loads((out / "governance-outcome.json").read_text())
+          assert (outcome["global_version"], outcome["algorithm_id"], outcome["admission_mask"], outcome["signature_bytes"]) == (version, algorithm, mask, size), outcome
+          provenance = json.loads((out / "governance-provenance.json").read_text())
+          assert provenance["source_commit"] == provenance["engine_build_commit"] == source_commit
+          assert provenance["artifacts"]["validator_engine"]["sha256"] == engine_sha
+          engine_version = (out / "governance-engine-version.txt").read_text()
+          assert re.findall(r"\bCommit: ([0-9a-f]{40})(?=,|\s|$)", engine_version) == [source_commit]
+          assert outcome["initial_cp4"] is None and outcome["activated_cp4"] == outcome["root_account_id"], outcome
+          receipts = [json.loads(line) for line in (out / "governance-evidence.jsonl").read_text().splitlines()]
+          assert [receipt["label"] for receipt in receipts] == ["ConfigParam 4 proposal", "ConfigParam 4 PQ vote"]
+          vote = receipts[-1]
+          assert vote["config_tx"]["transaction_id"] == outcome["vote_transaction_id"]
+          assert Cell.one_from_boc((out / "node-vote.boc").read_bytes()).hash.hex() == vote["body_hash"] == outcome["vote_body_hash"]
+          registration = json.loads((out / "registration-evidence.json").read_text())
+          assert registration["prelaunch"] is False and registration["auction_start"] == provenance["auction_start_time"]
+          assert outcome["resolution_ok"] is True and outcome["resolution_exit_code"] == 0
+          assert outcome["resolution_domain"] == "alice.tos"
+          root, collection, item = outcome["resolver_path"]
+          assert (root, collection) == (provenance["root"], provenance["collection"])
+          assert re.fullmatch(r"0:[0-9a-f]{64}", item.lower())
+          lines = [line.strip() for line in (out / "governance-resolution.stdout").read_text().splitlines()]
+          terminal = "Result for domain 'alice.tos' (all categories)"
+          assert lines.count(terminal) == 1
+          block_line, path_line = lines[lines.index(terminal) + 1 : lines.index(terminal) + 3]
+          assert block_line.startswith("resolved at block ") and block_line.endswith(" in 3 hop(s)")
+          assert path_line.lower() == f"resolver path: {root} {collection} {item}".lower()
+          PY
+          done
+
+      - name: Retain DNS governance vote and resolution receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dns-governance-${{ github.sha }}
+          path: ${{ runner.temp }}/dns-governance-evidence/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Exercise the same wallet load on a mixed v17 committee
         timeout-minutes: 8

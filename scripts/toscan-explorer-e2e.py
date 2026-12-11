@@ -5,20 +5,18 @@
 This test starts a native validator, the read-only ``tosctl explorer``
 profile, and the real Agent Economy seed. It verifies route isolation,
 canonical indexing, rich transaction/message data, contract discovery, and
-durable recovery after restarting the explorer process.
+index visibility after restarting the explorer process.
 
-Run it locally before a release, or after any change to the explorer surface::
+Build the native node and ``tos-proof-verify`` before running this gate::
 
     python scripts/toscan-explorer-e2e.py
 
-It takes well under a minute on a machine that has already built the node,
-which is why it is not wired to run on every push: in CI the same check spent
-most of its life being cancelled part-way through the compile in front of it.
-The workflow still carries it under ``workflow_dispatch`` for when a result has
-to come from a clean machine rather than a developer's.
+Branch CI reuses its compiled node and explorer and archives raw responses for
+readback. The standalone dispatch workflow remains available for separate runs.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -58,7 +56,7 @@ CONTRACT_KINDS = {
 NOMINATOR_POOL_KIND = "contract.pool.nominator"
 
 
-def request_json(url: str, body=None, timeout=15):
+def request_json(url: str, body=None, timeout=15, *, phase: str | None = None):
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(
         url,
@@ -68,11 +66,11 @@ def request_json(url: str, body=None, timeout=15):
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
-            record_e03_http(url, data, response.status, raw)
+            record_e03_http(url, data, response.status, raw, phase=phase)
             return response.status, json.loads(raw.decode())
     except urllib.error.HTTPError as error:
         raw = error.read()
-        record_e03_http(url, data, error.code, raw)
+        record_e03_http(url, data, error.code, raw, phase=phase)
         return error.code, json.loads(raw.decode()) if raw else {}
 
 
@@ -465,7 +463,7 @@ def main():
         )
         decoded_config34 = decode_e03_config34(config_response)
         verify_e03_config34(config_response, decoded_config34)
-        verify_e03_genesis_member(
+        witness = verify_e03_genesis_member(
             decoded_config34,
             workdir / "localnet" / "node1",
             REPO / "build/crypto/pq/tos-pq-consensus-key",
@@ -473,6 +471,7 @@ def main():
         (workdir / "config34-identity-from-boc.json").write_text(
             json.dumps({**decoded_config34, "genesis_member_verified": True}, indent=2) + "\n"
         )
+        (workdir / "config34-genesis-public.json").write_text(json.dumps(witness, indent=2) + "\n")
         print("PASS: PQ Config34 JSON, BOC, and independently provisioned genesis identity match")
 
         if args.browser_command:
@@ -493,8 +492,16 @@ def main():
             )
             print("PASS: real-chain browser journey")
 
-        before = request_json(f"{explorer_origin}/explorer/status")[1]["result"]
+        status_url = f"{explorer_origin}/explorer/status"
+        index_path = config.with_name("tosctl-indexer.db")
+        before = request_json(status_url, phase="before-restart")[1]["result"]
+        assert explorer.poll() is None
+        before_pid = explorer.pid
+        prior_index = index_path.stat()
+        config_before = hashlib.sha256(config.read_bytes()).hexdigest()
         stop(explorer)
+        prior_exit = explorer.returncode
+        assert prior_exit is not None
         explorer = start(
             [str(tosctl), "explorer", "-c", str(config)],
             REPO,
@@ -505,11 +512,38 @@ def main():
             lambda: request_json(f"{explorer_origin}/health")[0] == 200,
             timeout=45,
         )
-        after = request_json(f"{explorer_origin}/explorer/status")[1]["result"]
+        after = request_json(status_url, phase="after-restart")[1]["result"]
+        assert explorer.poll() is None and explorer.pid != before_pid
+        next_index = index_path.stat()
+        before_index = [prior_index.st_dev, prior_index.st_ino]
+        after_index = [next_index.st_dev, next_index.st_ino]
+        config_after = hashlib.sha256(config.read_bytes()).hexdigest()
+        assert before_index == after_index and config_before == config_after
         assert after["blocks"] >= before["blocks"]
         assert after["transactions"] >= before["transactions"]
         assert after["contracts"] == before["contracts"] == 6
-        print("PASS: restart preserves block, transaction and contract discovery")
+        (workdir / "explorer-restart-receipt.json").write_text(
+            json.dumps(
+                {
+                    "status_url": status_url,
+                    "rpc_url": f"{rpc_origin}/jsonRPC",
+                    "config": str(config),
+                    "config_before": config_before,
+                    "config_after": config_after,
+                    "index_path": str(index_path),
+                    "index_before": before_index,
+                    "index_after": after_index,
+                    "old_pid": before_pid,
+                    "old_exit": prior_exit,
+                    "new_pid": explorer.pid,
+                    "before": before,
+                    "after": after,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        print("PASS: after restart, the explorer exposes the previously indexed counts")
         print("TOSCAN REAL-CHAIN GATE: PASS")
     except Exception:
         for name in ("node.log", "explorer.log", "explorer-restart.log"):
