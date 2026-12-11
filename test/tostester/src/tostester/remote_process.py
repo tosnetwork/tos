@@ -11,14 +11,34 @@ import subprocess
 import time
 from pathlib import Path
 
+from .n6_clock import linux_monotonic_identity
 from .n6_resources import ResourceSampler, stopped_sample
+
+
+def answer_clock_probe(spec: dict[str, object], received_ns: int) -> None:
+    if (
+        set(spec) != {"operation", "run_id", "node_name", "nonce", "phase"}
+        or spec["phase"] not in ("before", "after")
+        or any(
+            not isinstance(spec[key], str) or not spec[key]
+            for key in ("run_id", "node_name", "nonce")
+        )
+    ):
+        raise ValueError("invalid N6 clock probe request")
+    response = {**spec, "clock": linux_monotonic_identity(), "received_ns": received_ns}
+    response["sent_ns"] = time.monotonic_ns()
+    print(json.dumps(response), flush=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--spec-base64", required=True)
     args = parser.parse_args()
+    received_ns = time.monotonic_ns()
     spec = json.loads(base64.urlsafe_b64decode(args.spec_base64).decode())
+    if spec.get("operation") == "clock_probe":
+        answer_clock_probe(spec, received_ns)
+        return
     env = os.environ.copy()
     env.update(spec["env"])
     resource_path = spec["env"].get("TOS_N6_RESOURCE_JSONL")

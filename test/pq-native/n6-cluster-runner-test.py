@@ -12,6 +12,7 @@ import os
 import runpy
 import sys
 import tempfile
+import time
 from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
@@ -183,6 +184,84 @@ async def check_backends(directory: Path) -> None:
         },
         "remote-command backend manifest changed",
     )
+
+
+async def check_remote_clock_probe() -> None:
+    remote = RemoteCommandBackend({"node-1": [sys.executable, "-m", "tostester.remote_process"]})
+    evidence = await remote.probe_clock("node-1", "clock-probe-ci", phase="before")
+    request, response = evidence["request"], evidence["response"]
+    require(
+        response["run_id"] == request["run_id"] == "clock-probe-ci"
+        and response["node_name"] == request["node_name"] == "node-1"
+        and response["nonce"] == request["nonce"]
+        and response["phase"] == request["phase"] == "before",
+        "remote clock probe lost its request identity",
+    )
+    clock = Path("/proc/self/ns/time").stat()
+    require(
+        response["clock"]
+        == evidence["controller_clock"]
+        == {
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "time_namespace_device": clock.st_dev,
+            "time_namespace_inode": clock.st_ino,
+        },
+        "remote clock probe did not retain the actual clock domain",
+    )
+    require(
+        evidence["controller_sent_ns"]
+        <= response["received_ns"]
+        <= response["sent_ns"]
+        <= evidence["controller_received_ns"],
+        "local protocol control is outside the enclosing controller timestamps",
+    )
+    event = time.monotonic_ns()
+    after = await remote.probe_clock("node-1", "clock-probe-ci", phase="after")
+    require(request["nonce"] != after["request"]["nonce"], "clock probe requests repeated a nonce")
+    clock_id = json.dumps(response["clock"], sort_keys=True)
+
+    def probe(row: dict) -> ClockProbe:
+        return ClockProbe(
+            json.dumps(row["controller_clock"], sort_keys=True),
+            json.dumps(row["response"]["clock"], sort_keys=True),
+            row["controller_sent_ns"],
+            row["response"]["received_ns"],
+            row["response"]["sent_ns"],
+            row["controller_received_ns"],
+        )
+
+    bounded = bound_controller_time(
+        event, clock_id, probe(evidence), probe(after), max_rate_error_ppm=0
+    )
+    require(
+        bounded.earliest_ns <= event <= bounded.latest_ns, "probe pair excluded an actual event"
+    )
+
+
+async def check_remote_clock_probe_refusals() -> None:
+    responder = (
+        "import base64,json,sys; "
+        "from tostester.n6_clock import linux_monotonic_identity; "
+        "response=json.loads(base64.urlsafe_b64decode(sys.argv[-1])); "
+        "response.update(clock=linux_monotonic_identity(), received_ns=5, sent_ns=6); "
+        "response.update(json.loads(sys.argv[1])); print(json.dumps(response))"
+    )
+    for alteration, error_text in (
+        ({"nonce": "stale"}, "does not match its request"),
+        ({"run_id": "other-run"}, "does not match its request"),
+        ({"phase": "after"}, "does not match its request"),
+        ({"sent_ns": 4}, "invalid remote clock identity or timestamps"),
+        ({"clock": {"boot_id": "other-boot"}}, "invalid remote clock identity or timestamps"),
+    ):
+        remote = RemoteCommandBackend(
+            {"node-1": [sys.executable, "-c", responder, json.dumps(alteration)]}
+        )
+        try:
+            await remote.probe_clock("node-1", "clock-probe-ci", phase="before")
+        except ValueError as error:
+            require(error_text in str(error), str(error))
+        else:
+            raise AssertionError(f"clock probe accepted {alteration}")
 
 
 async def check_remote_resource_identity(directory: Path) -> None:
@@ -1841,6 +1920,8 @@ def main() -> int:
         validate_lite_transport_source(ROOT)
         check_threshold_proposal_source_binding()
         asyncio.run(check_backends(root))
+        asyncio.run(check_remote_clock_probe())
+        asyncio.run(check_remote_clock_probe_refusals())
         asyncio.run(check_remote_resource_identity(root))
         check_resource_provenance_refusals(root)
         check_frozen_resource_capture(root)

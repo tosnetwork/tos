@@ -6,6 +6,16 @@ maximum relative rate error before using these bounds as release evidence.
 """
 
 from dataclasses import dataclass
+from pathlib import Path
+
+
+def linux_monotonic_identity() -> dict[str, str | int]:
+    clock = Path("/proc/self/ns/time").stat()
+    return {
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "time_namespace_device": clock.st_dev,
+        "time_namespace_inode": clock.st_ino,
+    }
 
 
 @dataclass(frozen=True)
