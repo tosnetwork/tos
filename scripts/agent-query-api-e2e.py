@@ -435,12 +435,23 @@ async def run_checks(faucet) -> None:
     print("\n=== start tosctld HTTP daemon ===")
     env = dict(os.environ)
     env["VAULT_URL"] = f"file://{PRIVATE_DIR}/e2e-vault.json?master_key={MASTER_KEY}"
-    service_proc = await asyncio.create_subprocess_exec(
-        TOSCTL, "service", "-c", str(CONFIG),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
-    )
+    daemon_config = json.loads(CONFIG.read_text())
+    wallet_template = json.loads(CONFIG.read_text())["wallets"]["creator"]
+    daemon_config["master_wallet"] = {
+        **wallet_template,
+        "key": {"type_id": 0, "pvt_key": base64.b64encode(os.urandom(32)).decode()},
+    }
+    CONFIG.write_text(json.dumps(daemon_config, indent=2))
+    with (WORKDIR / "tosctld-service.log").open("wb") as service_log:
+        service_proc = await asyncio.create_subprocess_exec(
+            TOSCTL, "service", "-c", str(CONFIG),
+            stdout=service_log, stderr=asyncio.subprocess.STDOUT, env=env,
+        )
     try:
-        check("tosctld health endpoint ready", await wait_http_ready())
+        ready = await wait_http_ready()
+        check("tosctld health endpoint ready", ready, "see tosctld-service.log")
+        if not ready:
+            return
 
         print("\n=== GET /agents/{address} ===")
         status, body = await http_get_async(f"/agents/{agent_account}")
@@ -528,12 +539,13 @@ async def run_checks(faucet) -> None:
         check("wrong-kind contract returns 404 not_found",
               is_not_found(status, body), f"status={status} body={body}")
     finally:
-        service_proc.terminate()
-        try:
-            await asyncio.wait_for(service_proc.wait(), timeout=10)
-        except TimeoutError:
-            service_proc.kill()
-            await service_proc.wait()
+        if service_proc.returncode is None:
+            service_proc.terminate()
+            try:
+                await asyncio.wait_for(service_proc.wait(), timeout=10)
+            except TimeoutError:
+                service_proc.kill()
+                await service_proc.wait()
 
 
 def same_addr(candidate, want: str) -> bool:
