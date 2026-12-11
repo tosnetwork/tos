@@ -23,6 +23,37 @@ from pq_mixed_election_rehearsal import (
 from pytosiq_core import HashMap, begin_cell
 
 
+@pytest.mark.parametrize("status", [0, 9])
+def test_live_consumer_gets_only_loopback_and_public_evidence(tmp_path, status):
+    consumer = tmp_path / "live consumer"
+    consumer.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "assert sys.argv[1] == 'http://127.0.0.1:23456'\n"
+        "public = Path(sys.argv[2])\n"
+        "assert sorted(p.name for p in public.iterdir()) == "
+        "['after-65-restart-masterchain-certificate.boc', 'mixed-explorer-rpc-evidence.json']\n"
+        "print('consumer received the native RPC address')\n"
+        f"sys.exit({status})\n"
+    )
+    consumer.chmod(0o700)
+    out = tmp_path / "receipts"
+    out.mkdir()
+    for filename in (
+        "after-65-restart-masterchain-certificate.boc",
+        "mixed-explorer-rpc-evidence.json",
+    ):
+        (out / filename).touch()
+    (out / "private-node-state").mkdir()
+    if status:
+        with pytest.raises(RuntimeError, match="live explorer check exited with 9"):
+            asyncio.run(rehearsal.run_live_explorer_check(consumer, 23456, out))
+    else:
+        asyncio.run(rehearsal.run_live_explorer_check(consumer, 23456, out))
+    assert "consumer received the native RPC address" in (out / "live-explorer.log").read_text()
+
+
 @pytest.mark.parametrize("stored_seat", [3, 4])
 def test_config_vote_counts_the_expected_current_seat(stored_seat):
     set_hash = bytes([2]) * 32

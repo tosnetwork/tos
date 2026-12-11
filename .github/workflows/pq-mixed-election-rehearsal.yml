@@ -13,6 +13,10 @@ on:
         description: Seven suite names for the isolated v17 election. The 3/2/2 roster also runs the quorum and retirement drills.
         type: string
         default: mldsa44,mldsa44,mldsa44,mldsa65,mldsa65,mldsa87,mldsa87
+      live_explorer:
+        description: Verify the 3/2/2 witness through Toscan and tos-ops while the isolated observer is running
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,6 +40,16 @@ jobs:
       credentials:
         username: ${{ github.repository_owner }}
         password: ${{ secrets.GITHUB_TOKEN }}
+    services:
+      postgres:
+        image: ${{ inputs.live_explorer && 'postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24' || '' }}
+        env:
+          POSTGRES_USER: toscan
+          POSTGRES_DB: toscan
+          POSTGRES_PASSWORD: ci-only
+        options: >-
+          --health-cmd "pg_isready -U toscan -d toscan"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -91,6 +105,42 @@ jobs:
             targets+=(validator-engine)
           fi
           cmake --build legacy-build --parallel 4 --target "${targets[@]}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: ${{ inputs.live_explorer }}
+        with:
+          repository: tosnetwork/toscan
+          ref: dc458fa95a435e4b4dc70e4e6ad13bf0285405a0
+          path: toscan-src
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: ${{ inputs.live_explorer }}
+        with:
+          repository: tosnetwork/tos-ops
+          ref: 95ac0b9ec98374df678b4f969e71be8dcca5d482
+          path: tos-ops-src
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        if: ${{ inputs.live_explorer }}
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install the Toscan and tos-ops test dependencies
+        if: ${{ inputs.live_explorer }}
+        working-directory: toscan-src
+        run: |
+          npm install --global pnpm@9.15.4
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+          uv run --no-project --with dilithium-py==1.1.0 python -c 'from dilithium_py.ml_dsa import ML_DSA_65'
+          cat > "$RUNNER_TEMP/toscan-live-check" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          uv run --no-project --with dilithium-py==1.1.0 python \
+            "$GITHUB_WORKSPACE/scripts/tos-ops-live-mixed-e2e.py" "$GITHUB_WORKSPACE/tos-ops-src" "$@"
+          cd "$GITHUB_WORKSPACE/toscan-src"
+          exec pnpm exec tsx "$GITHUB_WORKSPACE/scripts/toscan-live-mixed-e2e.mjs" "$PWD" "$@"
+          SH
+          chmod 700 "$RUNNER_TEMP/toscan-live-check"
       - name: Activate v17 and rotate each seat on a four-validator loopback chain
         timeout-minutes: 36
         env:
@@ -113,12 +163,18 @@ jobs:
         timeout-minutes: 36
         env:
           PYTHONPATH: .
+          LIVE_EXPLORER: ${{ inputs.live_explorer }}
+          TOSCAN_LIVE_DATABASE_URL: postgresql://toscan:ci-only@postgres:5432/toscan
           TARGET_COMMITTEE: ${{ inputs.target_committee || 'mldsa44,mldsa44,mldsa44,mldsa65,mldsa65,mldsa87,mldsa87' }}
         run: |
+          check=()
+          if [[ "$LIVE_EXPLORER" == true ]]; then
+            check=(--live-explorer-check "$RUNNER_TEMP/toscan-live-check")
+          fi
           uv run python test/integration/pq_mixed_election_rehearsal.py \
             --build build --stake-order-tool tosctl/src/target/debug/examples/pq_pool_stake_order \
             --legacy-genesis legacy-build legacy-src --target-committee "$TARGET_COMMITTEE" \
-            --base-port 30400 --out election-artifacts/seven-proofs \
+            --base-port 30400 --out election-artifacts/seven-proofs "${check[@]}" \
             2>&1 | tee election-artifacts/seven-runtime.log
       - name: Vote CP21 from 20,000 to 32,000 and resubmit the exact v17 wallet payment
         if: ${{ !cancelled() && steps.build-tools.outcome == 'success' && steps.wallet-encoding.outcome == 'success' }}
@@ -175,6 +231,12 @@ jobs:
             election-artifacts/seven-runtime.log
             election-artifacts/seven-logs/
             election-artifacts/seven-proofs/*.json
+            election-artifacts/seven-proofs/live-explorer.log
+            election-artifacts/seven-proofs/live-explorer/ops-receipt.json
+            election-artifacts/seven-proofs/live-explorer/ops-rpc.jsonl
+            election-artifacts/seven-proofs/live-explorer/browser-receipt.json
+            election-artifacts/seven-proofs/live-explorer/browser-proof.json
+            election-artifacts/seven-proofs/live-explorer/browser-finality.png
             election-artifacts/seven-proofs/*-certificate.boc
             election-artifacts/seven-proofs/*.stderr
             election-artifacts/seven-proofs/*-material/
