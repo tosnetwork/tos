@@ -17,10 +17,11 @@ fn validate_pairs<'a>(
     }
     let mut validators = HashSet::with_capacity(count);
     for (validator_id, algorithm_id, signature) in pairs {
-        if algorithm_id != MLDSA44_ALGORITHM_ID {
-            return Err("unsupported_algorithm");
-        }
-        if signature.len() != SIGNATURE_BYTES {
+        let (_, expected) = u16::try_from(algorithm_id)
+            .ok()
+            .and_then(chain_block::consensus_suite_lengths)
+            .ok_or("unsupported_algorithm")?;
+        if signature.len() != expected {
             return Err("signature_length");
         }
         if !validators.insert(validator_id.clone()) {

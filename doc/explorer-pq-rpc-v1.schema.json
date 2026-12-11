@@ -348,16 +348,26 @@
           "$ref": "#/$defs/Bits256"
         },
         "algorithm_id": {
-          "const": 1
+          "enum": [1, 5]
         },
         "signature": {
-          "$ref": "#/$defs/Bytes",
-          "minLength": 3228,
-          "maxLength": 3228,
-          "pattern": "^[A-Za-z0-9+/]{3227}=$",
-          "description": "Exactly 2420 decoded bytes; native parser must also enforce canonical pad bits."
+          "$ref": "#/$defs/Bytes"
         }
       },
+      "oneOf": [
+        {
+          "properties": {
+            "algorithm_id": {"const": 1},
+            "signature": {"minLength": 3228, "maxLength": 3228, "pattern": "^[A-Za-z0-9+/]{3226}[AEIMQUYcgkosw048]=$"}
+          }
+        },
+        {
+          "properties": {
+            "algorithm_id": {"const": 5},
+            "signature": {"minLength": 6172, "maxLength": 6172, "pattern": "^[A-Za-z0-9+/]{6169}[AQgw]==$"}
+          }
+        }
+      ],
       "required": [
         "@type",
         "validator_id",

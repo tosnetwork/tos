@@ -558,7 +558,7 @@ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # Static SDK consumers need the transitive verifier libraries in the export.
   install(TARGETS tos_mldsa_native tos_mldsa44 tos_mldsa87_native tos_mldsa87 tos_pq_consensus
     tos_falcon512_native tos_falcon512 EXPORT Toslib ARCHIVE DESTINATION lib)
-  install(FILES mldsa44.h mldsa87.h pq-consensus.h falcon512.h falcon512-native.h
+  install(FILES mldsa44.h mldsa87.h pq-consensus.h pq-launch-limits.h falcon512.h falcon512-native.h
     DESTINATION include/tos/pq)
 endif()
 add_executable(test-falcon512-fuzz "${CMAKE_CURRENT_SOURCE_DIR}/../../test/pq-falcon512/fuzz.c")

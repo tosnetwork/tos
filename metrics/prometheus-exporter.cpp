@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <limits>
 
 #include "td/actor/coro_utils.h"
 #include "td/utils/AsyncStderrLog.h"
@@ -267,36 +268,48 @@ void PrometheusExporter::collection_completed(td::Result<metrics::MetricSet> res
                                           .type = "histogram",
                                           .help = "Consensus PQ operation duration.",
                                           .metrics = {}};
-    for (auto [operation, stats] : {std::pair{"sign", &health::pq_sign}, std::pair{"verify", &health::pq_verify}}) {
-      auto &typed = stats == &health::pq_sign ? sign : verify;
-      typed.complete = stats->complete.load(std::memory_order_relaxed);
-      for (size_t result = 0; result < 2; ++result) {
-        auto labels = metrics::LabelSet{
-            {{"operation", operation}, {"suite", "mldsa44"}, {"result", result == 0 ? "success" : "failure"}}};
-        const auto count = (result == 0 ? stats->completed : stats->failed).load(std::memory_order_relaxed);
-        (result == 0 ? typed.succeeded : typed.failed) = count;
-        operations.metrics.push_back(
-            {.suffix = "", .label_set = labels, .samples = {{.label_set = {}, .value = static_cast<double>(count)}}});
-        std::uint64_t cumulative = 0;
-        for (size_t bucket = 0; bucket < 13; ++bucket) {
-          cumulative += stats->buckets[result][bucket].load(std::memory_order_relaxed);
-          auto boundary =
-              bucket == 12 ? std::string("+Inf")
-                           : std::to_string(static_cast<double>(health::OperationStats::bounds_us[bucket]) / 1000000.0);
+    for (auto [operation, member] :
+         {std::pair{"sign", &health::PqSuiteStats::sign}, std::pair{"verify", &health::PqSuiteStats::verify}}) {
+      auto &typed = member == &health::PqSuiteStats::sign ? sign : verify;
+      typed.complete = true;
+      for (const auto &suite : health::pq_suites) {
+        const auto *stats = &(suite.*member);
+        typed.complete = typed.complete && stats->complete.load(std::memory_order_relaxed);
+        for (size_t result = 0; result < 2; ++result) {
+          auto labels = metrics::LabelSet{
+              {{"operation", operation}, {"suite", suite.label}, {"result", result == 0 ? "success" : "failure"}}};
+          const auto count = (result == 0 ? stats->completed : stats->failed).load(std::memory_order_relaxed);
+          auto &total = result == 0 ? typed.succeeded : typed.failed;
+          if (count > std::numeric_limits<std::uint64_t>::max() - total) {
+            typed.complete = false;
+            total = std::numeric_limits<std::uint64_t>::max();
+          } else {
+            total += count;
+          }
+          operations.metrics.push_back(
+              {.suffix = "", .label_set = labels, .samples = {{.label_set = {}, .value = static_cast<double>(count)}}});
+          std::uint64_t cumulative = 0;
+          for (size_t bucket = 0; bucket < 13; ++bucket) {
+            cumulative += stats->buckets[result][bucket].load(std::memory_order_relaxed);
+            auto boundary =
+                bucket == 12
+                    ? std::string("+Inf")
+                    : std::to_string(static_cast<double>(health::OperationStats::bounds_us[bucket]) / 1000000.0);
+            duration.metrics.push_back(
+                {.suffix = "bucket",
+                 .label_set = labels,
+                 .samples = {{.label_set = {{{"le", boundary}}}, .value = static_cast<double>(cumulative)}}});
+          }
+          duration.metrics.push_back({.suffix = "count",
+                                      .label_set = labels,
+                                      .samples = {{.label_set = {}, .value = static_cast<double>(cumulative)}}});
           duration.metrics.push_back(
-              {.suffix = "bucket",
+              {.suffix = "sum",
                .label_set = labels,
-               .samples = {{.label_set = {{{"le", boundary}}}, .value = static_cast<double>(cumulative)}}});
+               .samples = {
+                   {.label_set = {},
+                    .value = static_cast<double>(stats->sum_us[result].load(std::memory_order_relaxed)) / 1000000.0}}});
         }
-        duration.metrics.push_back({.suffix = "count",
-                                    .label_set = labels,
-                                    .samples = {{.label_set = {}, .value = static_cast<double>(cumulative)}}});
-        duration.metrics.push_back(
-            {.suffix = "sum",
-             .label_set = labels,
-             .samples = {
-                 {.label_set = {},
-                  .value = static_cast<double>(stats->sum_us[result].load(std::memory_order_relaxed)) / 1000000.0}}});
       }
       set.families.push_back(std::move(metrics::MetricFamily::make_scalar(prefix_ + "_health_pq_accounting_complete",
                                                                           "gauge", typed.complete ? 1 : 0))

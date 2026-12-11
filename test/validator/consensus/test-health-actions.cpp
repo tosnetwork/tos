@@ -28,6 +28,9 @@ using namespace tos::validator;
 using namespace tos::validator::consensus;
 using namespace tos::health;
 
+static auto &pq_sign = *pq_stats(pq::PQAlgorithmId::mldsa44, &PqSuiteStats::sign);
+static auto &pq_verify = *pq_stats(pq::PQAlgorithmId::mldsa44, &PqSuiteStats::verify);
+
 namespace {
 std::string mode, output_directory;
 std::atomic<unsigned> writes{0}, broadcasts{0};

@@ -176,8 +176,8 @@ interface PqBlockSignaturesV1 {
   signatures: Array<{
     "@type": "blocks.signature.pq";
     validator_id: Bits256;          // stable identity carried by native record
-    algorithm_id: 1;                // sole admitted PQ consensus suite in baseline
-    signature: Bytes;               // exactly 2420 decoded bytes
+    algorithm_id: 1 | 5;            // ML-DSA-44 or ML-DSA-87
+    signature: Bytes;               // exact decoded length for the validator's algorithm
   }>;
   verification: {
     status: "node_verified";
@@ -279,7 +279,8 @@ require candidate_object.block == requested full BlockId
 candidate_id = consensus.candidateId(slot, get_tl_object_sha256(candidate_object))
 vote_bytes = native boxed serialization(consensus.simplex.finalizeVote(candidate_id))
 payload = native boxed serialization(consensus.dataToSign(session_id, vote_bytes))
-verify_mldsa44(payload, "TOS-CONSENSUS-SIMPLEX-v1", signature, effective_public_key)
+verify_consensus_signature(descriptor.algorithm_id, payload,
+    "TOS-CONSENSUS-SIMPLEX-v1", signature, descriptor.public_key)
 ```
 
 Use the native hash/serialization functions exactly; no JSON hashing, UTF-8 hex
@@ -287,8 +288,12 @@ conversion, extra SHA-256 of `payload`, or guessed constructor IDs. The response
 `signing_payload` MUST equal the native output. Empty/reference candidates still
 require the native block-ID check. Notarize/approve votes are not finality responses.
 
-For every stable validator ID, load its effective descriptor, require suite 1,
-check 1312-byte public key and native derived `key_id`, and verify its signature.
+For every stable validator ID, load its authenticated effective descriptor and
+require the signature record's `algorithm_id` to match it. Use the descriptor's
+algorithm to verify the signature. For ID 1 (ML-DSA-44), require a 1,312-byte
+public key and a 2,420-byte signature. For ID 5 (ML-DSA-87), require a 2,592-byte
+public key and a 4,627-byte signature. Check the native derived `key_id` using
+that same suite and public key. Reject unsupported algorithms.
 Accumulate unique signer weight using checked arithmetic. Use `tos::quorum_threshold`
 (`ceil(2*total_weight/3)` in this baseline), not a newly invented strict >2/3 rule.
 The identity/key derivation uses `derive_key_id` and its exact frozen domain.
@@ -335,10 +340,10 @@ including the anchor bridge; per-reply limits alone do not bound unpaid work.
 | Bound | Requirement |
 | --- | --- |
 | Signers | Native maximum 400; a finalized successful certificate cannot be empty |
-| Signature | 2420 bytes per ML-DSA-44 record |
+| Signature | 2,420 bytes for ML-DSA-44 (ID 1), 4,627 bytes for ML-DSA-87 (ID 5) |
 | Candidate | Native maximum 1024 decoded bytes |
 | Signing payload | Proposed maximum 3072 decoded bytes; exact native bytes, never truncate |
-| Native PQ signature carrier | Preserve native 1 MiB hard limit; do not apply it to an entire multi-link proof |
+| Native PQ signature carrier | Native 2 MiB hard limit on each serialized carrier. Whole-proof limits are separate. |
 | Raw proof bytes in R1 | Proposed 8 MiB per reply, checked before parsing/JSON encoding |
 | Cumulative R1 proof work | Proposed 32 MiB raw evidence, 16 proof queries and 64 native links across target and anchor bridge; checked counters; overflow/budget exhaustion is `RESOURCE_LIMIT` |
 | Complete R1 JSON result | Proposed 16 MiB; proof expansion, metadata and envelope counted with checked arithmetic |

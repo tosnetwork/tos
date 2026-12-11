@@ -856,6 +856,7 @@ impl Handlers {
                     Handlers::new()
                         .set(0x00, Loader::pq_mldsa44)
                         .set(0x01, Loader::pq_falcon512)
+                        .set(0x02, Loader::pq_suite)
                         .set(0x03, Loader::lms_fee_hash),
                 )
                 .add_subset(

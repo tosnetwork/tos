@@ -162,6 +162,16 @@ pub trait PoolSnapshotSource: Send + Sync {
         address: &MsgAddressInt,
         policy: &ReadPolicy,
     ) -> anyhow::Result<NominatorPoolSnapshot>;
+
+    /// Prove an existing, uninitialized account at this exact history point.
+    /// If the source cannot prove it, the indexer must keep the refresh pending.
+    async fn is_proven_uninitialized(
+        &self,
+        _address: &MsgAddressInt,
+        _checkpoint: &MasterchainCheckpoint,
+    ) -> bool {
+        false
+    }
 }
 
 #[async_trait::async_trait]
@@ -172,6 +182,22 @@ impl PoolSnapshotSource for ProvenGetterProvider {
         policy: &ReadPolicy,
     ) -> anyhow::Result<NominatorPoolSnapshot> {
         read_proven_nominator_pool_snapshot(self, address, policy).await
+    }
+
+    async fn is_proven_uninitialized(
+        &self,
+        address: &MsgAddressInt,
+        checkpoint: &MasterchainCheckpoint,
+    ) -> bool {
+        self.read_funded_account_with_config(
+            address,
+            &[],
+            &ReadPolicy::Historical(checkpoint.clone()),
+        )
+        .await
+        .is_ok_and(|account| {
+            account.account().status() == chain_block::AccountStatus::AccStateUninit
+        })
     }
 }
 

@@ -206,6 +206,11 @@ def check(mode, padding=None):
             if mode != "gateoff":
                 assert b"_pq_operation_duration_seconds_bucket{" in body
                 assert b"_pq_operation_duration_seconds__bucket" not in body
+                assert re.search(
+                    rb'\ntos_pq_operations_total\{(?=[^\n]*operation="sign")'
+                    rb'(?=[^\n]*result="success")(?=[^\n]*suite="mldsa87")[^\n]*\} 7\.000000\n',
+                    body,
+                )
                 assert (
                     b'tos_health_source_collection_completed_timestamp_seconds{source="fixture"}'
                     in body
@@ -269,7 +274,7 @@ def check(mode, padding=None):
             if mode == "gateoff":
                 assert value["payload"]["pq_sign"] is None
             else:
-                assert value["payload"]["pq_sign"]["succeeded"] == "9007199254740993"
+                assert value["payload"]["pq_sign"]["succeeded"] == "9007199254741000"
             assert body.endswith(b"# EOF\n") and len(body) <= 2 * 1024 * 1024
             assert value["payload"]["bytes"] == len(body)
             assert value["payload"]["openmetrics_hash"] == hashlib.sha256(body).hexdigest()

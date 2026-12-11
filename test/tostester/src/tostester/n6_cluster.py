@@ -32,6 +32,9 @@ SUSTAINED_SESSION_LOG_FLUSH_SECONDS = 5.1
 LITE_LAST_BLOCK_SYNC_FAILED = "INTERNAL: get last block failed "
 LITE_TRANSPORT_FAILURE = "LITE_SERVER_NETWORK"
 LITE_SERVER_TIMEOUT = "LITE_SERVER_UNKNOWN: timeout"
+LITE_LOOKUP_STALE_ANCHOR = (
+    "LITE_SERVER_UNKNOWN: specified mc block is older than block's masterchain ref"
+)
 LITE_LAST_BLOCK_SYNC_TIMEOUT = (
     LITE_LAST_BLOCK_SYNC_FAILED + LITE_SERVER_TIMEOUT + ("(during last block synchronization)")
 )
@@ -314,19 +317,31 @@ async def _resource_monitor(node: Any, output: Path, stop: asyncio.Event) -> Non
                 pass
 
 
-def _is_lite_transport_error(error: BaseException) -> bool:
+def _is_toslib_server_error(error: BaseException) -> bool:
     # Keep this source-only gate importable without loading toslib's optional
     # runtime dependencies, while still matching the exact production error
     # type rather than treating arbitrary exceptions as transport failures.
-    if not (
+    return (
         type(error).__module__ == "toslib.toslibjson"
         and type(error).__qualname__ == "ToslibError"
         and getattr(error, "code", None) == 500
-    ):
+    )
+
+
+def _is_lite_transport_error(error: BaseException) -> bool:
+    if not _is_toslib_server_error(error):
         return False
     message = str(error)
     return message in (LITE_SERVER_TIMEOUT, LITE_LAST_BLOCK_SYNC_TIMEOUT) or message.startswith(
         (LITE_TRANSPORT_FAILURE, LITE_LAST_BLOCK_SYNC_FAILED + LITE_TRANSPORT_FAILURE)
+    )
+
+
+def _is_lite_lookup_retryable_error(error: BaseException) -> bool:
+    # The head poll reports the server height. A lookup authenticates the
+    # selected height against a separately acquired last-block anchor.
+    return _is_lite_transport_error(error) or (
+        _is_toslib_server_error(error) and str(error) == LITE_LOOKUP_STALE_ANCHOR
     )
 
 
@@ -458,6 +473,7 @@ async def _retry_lite_transport(
     operation_name: str,
     operation: Callable[[], Awaitable[T]],
     *,
+    is_retryable: Callable[[BaseException], bool] = _is_lite_transport_error,
     retry_counts: dict[str, dict[str, int]] | None = None,
     retry_count_operation: str | None = None,
     retry_budget_seconds: float = SUSTAINED_TRANSPORT_RETRY_SECONDS,
@@ -468,7 +484,7 @@ async def _retry_lite_transport(
         try:
             return await operation()
         except Exception as error:
-            if not _is_lite_transport_error(error):
+            if not is_retryable(error):
                 raise
             if retry_counts is not None:
                 retry_operation = retry_count_operation or operation_name
@@ -643,6 +659,7 @@ async def require_agreed_masterchain_block(
             name,
             f"lookup_block(height={height})",
             attempt,
+            is_retryable=_is_lite_lookup_retryable_error,
             retry_counts=transport_retry_counts,
             retry_count_operation="lookup_block",
             retry_budget_seconds=transport_retry_budget_seconds,

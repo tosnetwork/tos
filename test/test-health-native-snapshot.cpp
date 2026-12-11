@@ -343,7 +343,9 @@ int main(int argc, char **argv) {
   tos::health::node_state.block_data_net_failures.store(7);
   tos::health::node_state.refusal_answers.answered.store(13);
   tos::health::node_state.refusal_answers.suppressed.store(4);
-  tos::health::pq_sign.completed.store(9007199254740993ULL);
+  tos::health::pq_stats(tos::pq::PQAlgorithmId::mldsa44, &tos::health::PqSuiteStats::sign)
+      ->completed.store(9007199254740993ULL);
+  tos::health::pq_stats(tos::pq::PQAlgorithmId::mldsa87, &tos::health::PqSuiteStats::sign)->completed.store(7);
   td::actor::Scheduler scheduler({1});
   td::actor::ActorOwn<tos::PrometheusExporter> exporter;
   td::actor::ActorOwn<Fixture> fixture;

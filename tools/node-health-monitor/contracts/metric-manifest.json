@@ -5,11 +5,11 @@
     "node",
     "masterchain"
   ],
-  "max_series": 128,
-  "computed_max_series": 107,
+  "max_series": 192,
+  "computed_max_series": 171,
   "r4_global_core_max_series": 2048,
   "max_openmetrics_bytes": 2097152,
-  "declared_tuple_value_bytes": 874,
+  "declared_tuple_value_bytes": 1418,
   "tuple_storage_note": "Value-field accounting only; not total registry, strings, actor, heap or publisher body memory.",
   "registry_capacity_slots": 64,
   "approved_registry_metric_names": [],
@@ -43,6 +43,26 @@
         [
           "verify",
           "mldsa44",
+          "failure"
+        ],
+        [
+          "sign",
+          "mldsa87",
+          "success"
+        ],
+        [
+          "sign",
+          "mldsa87",
+          "failure"
+        ],
+        [
+          "verify",
+          "mldsa87",
+          "success"
+        ],
+        [
+          "verify",
+          "mldsa87",
           "failure"
         ]
       ],
@@ -89,6 +109,26 @@
         [
           "verify",
           "mldsa44",
+          "failure"
+        ],
+        [
+          "sign",
+          "mldsa87",
+          "success"
+        ],
+        [
+          "sign",
+          "mldsa87",
+          "failure"
+        ],
+        [
+          "verify",
+          "mldsa87",
+          "success"
+        ],
+        [
+          "verify",
+          "mldsa87",
           "failure"
         ]
       ],
@@ -423,5 +463,5 @@
       "bytes_per_tuple": 8
     }
   ],
-  "scope_note": "C01 fixed publisher/source subset. The 128 cap is not the R4 global core cap. No C04 business metric is approved or registered; fixture-only source labels are excluded. Production performance acceptance is not_run."
+  "scope_note": "C01 fixed publisher/source subset. The 192 cap is not the R4 global core cap. No C04 business metric is approved or registered; fixture-only source labels are excluded. Production performance acceptance is not_run."
 }
