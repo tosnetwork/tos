@@ -437,6 +437,82 @@ def check_resource_window(directory: Path) -> None:
     )
 
 
+def check_resource_metrics(directory: Path) -> None:
+    from tostester.n6_resources import ResourceWindow, read_resource_capture
+
+    fixture = directory / "qualified-resource.jsonl"
+    identity = json.loads(fixture.read_text().splitlines()[0])["process"]
+    identity["clock_ticks_per_second"] = 100
+    capture = directory / "metric-resource.jsonl"
+    rows = [
+        {
+            "process": identity,
+            "monotonic_ns": stamp * 1_000_000,
+            "cpu_ticks": cpu,
+            "status": {"VmRSS": f"{rss} kB"},
+            "io": f"read_bytes: {index * 1024}\nwrite_bytes: {index * 8192}\n",
+        }
+        for index, (stamp, cpu, rss) in enumerate(
+            (
+                (100, 0, 5000),
+                (200, 10, 200),
+                (400, 20, 300),
+                (600, 40, 210),
+                (800, 50, 250),
+                (900, 1000, 5000),
+            )
+        )
+    ]
+    window = ResourceWindow(
+        identity["boot_id"],
+        identity["time_namespace_device"],
+        identity["time_namespace_inode"],
+        100_000_000,
+        900_000_000,
+        200_000_000,
+    )
+
+    def measure() -> dict:
+        capture.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return read_resource_capture(
+            capture,
+            "node-1",
+            "resource-ci",
+            require_complete=True,
+            window=window,
+            metrics_bounds=(200_000_000, 800_000_000),
+        )["steady_process_metrics"]
+
+    metrics = measure()
+    require(
+        metrics["sample_count"] == 4 and metrics["interval_count"] == 3, "wrong steady sample count"
+    )
+    require(
+        metrics["cpu_millicores"]["p50"] == 500 and metrics["cpu_millicores"]["p99"] == 1000,
+        "CPU ticks were attributed outside the steady interval",
+    )
+    require(metrics["rss_bytes"]["p99"] == 300 * 1024, "RSS did not use steady Linux KiB samples")
+    require(
+        metrics["read_bytes_delta"] == 3072 and metrics["write_bytes_delta"] == 24576,
+        "I/O deltas did not use the steady endpoints",
+    )
+    rss = rows[3].pop("status")
+    try:
+        measure()
+    except ValueError as error:
+        require("valid VmRSS" in str(error), str(error))
+    else:
+        raise AssertionError("steady resource metrics accepted a sample without VmRSS")
+    rows[3]["status"] = rss
+    rows[3]["io"] = "read_bytes: 0\nwrite_bytes: 3\n"
+    try:
+        measure()
+    except ValueError as error:
+        require("I/O counters decreased" in str(error), str(error))
+    else:
+        raise AssertionError("steady resource metrics accepted a decreasing I/O counter")
+
+
 def check_routed_inventory() -> None:
     commands = {"node-1": ["fixture"], "dht-0": ["fixture"]}
     addresses = {"node-1": "10.47.0.2", "dht-0": "10.47.0.3"}
@@ -2054,6 +2130,7 @@ def main() -> int:
         check_resource_provenance_refusals(root)
         check_frozen_resource_capture(root)
         check_resource_window(root)
+        check_resource_metrics(root)
         check_routed_inventory()
         asyncio.run(check_sustained_agreement())
         asyncio.run(check_sustained_transport_retry())

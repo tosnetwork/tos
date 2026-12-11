@@ -9,6 +9,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from .n6_resource_metrics import read_process_sample, summarize_steady_process
+
 
 @dataclass(frozen=True)
 class ResourceWindow:
@@ -127,8 +129,20 @@ def read_resource_capture(
     *,
     require_complete: bool = False,
     window: ResourceWindow | None = None,
+    metrics_bounds: tuple[int, int] | None = None,
 ) -> dict[str, object]:
     """Bind raw resource samples to the requested run and one process lifetime."""
+    if metrics_bounds is not None and (
+        window is None
+        or not window.start_monotonic_ns
+        <= metrics_bounds[0]
+        < metrics_bounds[1]
+        <= window.end_monotonic_ns
+    ):
+        raise ValueError(
+            "calibrated steady resource interval is empty or outside the capture window"
+        )
+    metric_records = []
     process = None
     samples = 0
     stopped = None
@@ -208,6 +222,14 @@ def read_resource_capture(
                     samples_in_window += 1
                 if monotonic_ns >= window.end_monotonic_ns and last_bracketing_sample is None:
                     last_bracketing_sample = monotonic_ns
+            if (
+                metrics_bounds is not None
+                and metrics_bounds[0] <= monotonic_ns <= metrics_bounds[1]
+            ):
+                try:
+                    metric_records.append(read_process_sample(row, monotonic_ns, cpu_ticks))
+                except ValueError as error:
+                    raise ValueError(f"{path}: {error}") from error
             process = identity
             last_monotonic_ns, last_cpu_ticks = monotonic_ns, cpu_ticks
             samples += 1
@@ -235,6 +257,11 @@ def read_resource_capture(
             "largest_sample_gap_ns": largest_sample_gap,
             "samples_in_window": samples_in_window,
         }
+    if metrics_bounds is not None:
+        assert process is not None
+        result["steady_process_metrics"] = summarize_steady_process(
+            metric_records, process["clock_ticks_per_second"], metrics_bounds
+        )
     return result
 
 
@@ -260,8 +287,11 @@ def verify_frozen_resource_capture(
     receipt: Mapping[str, object],
     *,
     window: ResourceWindow | None = None,
+    metrics_bounds: tuple[int, int] | None = None,
 ) -> dict[str, object]:
-    verified = read_resource_capture(path, node_id, run_id, require_complete=True, window=window)
+    verified = read_resource_capture(
+        path, node_id, run_id, require_complete=True, window=window, metrics_bounds=metrics_bounds
+    )
     if verified["capture_sha256"] != receipt.get("capture_sha256") or verified[
         "capture_bytes"
     ] != receipt.get("capture_bytes"):

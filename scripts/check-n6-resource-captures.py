@@ -106,6 +106,7 @@ def main() -> None:
     ):
         raise ValueError("resource capture roster differs from the cluster manifest")
     windows = {}
+    metrics_bounds = {}
     windows_digest = None
     clock_calibration = None
     if args.clock_windows is not None:
@@ -175,6 +176,13 @@ def main() -> None:
             f"node-{slot}" for slot in range(1, validators + 1)
         }:
             raise ValueError("resource clock probes do not cover the scheduled validator seats")
+        if args.measurement_manifest is not None:
+            # Coverage uses the outer envelope. Only the inner interval is
+            # guaranteed to be inside steady load for all admissible offsets.
+            metrics_bounds = {
+                node: (interval["start"][1], interval["end"][0])
+                for node, interval in bounds.items()
+            }
         clock_calibration = {
             "input_sha256": {
                 label: hashlib.sha256(data).hexdigest() for label, data in inputs.items()
@@ -200,7 +208,12 @@ def main() -> None:
         if (windows_digest is not None or clock_calibration is not None) and name not in windows:
             raise ValueError(f"node {name} has no resource measurement window")
         actual = verify_frozen_resource_capture(
-            capture, name, run_id, receipt, window=windows.get(name)
+            capture,
+            name,
+            run_id,
+            receipt,
+            window=windows.get(name),
+            metrics_bounds=metrics_bounds.get(name),
         )
         process = actual["process"]
         assert isinstance(process, dict)
