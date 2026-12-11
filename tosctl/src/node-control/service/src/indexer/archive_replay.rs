@@ -52,11 +52,14 @@ impl std::error::Error for RangeLimit {}
 /// The block cache does not hold this block yet. Near the tip this is the
 /// normal state: the cache importer polls the node's archive every 30 seconds,
 /// so the newest blocks reach it after the live scanner has seen them.
+/// `master` is the masterchain height that needed the block: the block itself
+/// for a masterchain block, the height being applied for a shard block.
 #[derive(Debug)]
 pub(super) struct NotArchived {
     workchain: i32,
     shard: i64,
     seqno: u32,
+    master: u32,
 }
 impl std::fmt::Display for NotArchived {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -70,10 +73,13 @@ impl std::error::Error for NotArchived {}
 /// some 60 blocks behind; this allows twice that.
 const ARCHIVE_TIP_LAG: u32 = 128;
 
-/// A window that fails only because its newest blocks are not imported yet is
-/// routine; any other failure, or a gap deeper in history, is worth a warning.
-pub(super) fn routine_unavailability(error: &anyhow::Error, tip: u32, end: u32) -> bool {
-    error.is::<NotArchived>() && tip.saturating_sub(end) <= ARCHIVE_TIP_LAG
+/// A window that fails only because a block near the tip is not imported yet
+/// is routine. The distance is that of the missing block, not of the window's
+/// end, so a hole deeper in history still warns, as does any other failure.
+pub(super) fn routine_unavailability(error: &anyhow::Error, tip: u32) -> bool {
+    error
+        .downcast_ref::<NotArchived>()
+        .is_some_and(|missing| tip.saturating_sub(missing.master) <= ARCHIVE_TIP_LAG)
 }
 
 struct Archive {
@@ -89,7 +95,7 @@ impl Archive {
         Ok(Self { db, bytes_left: MAX_WINDOW_BYTES, work_left: MAX_WORK })
     }
 
-    fn block(&mut self, id: &BlockFullId) -> Result<Block> {
+    fn block(&mut self, id: &BlockFullId, master: u32) -> Result<Block> {
         self.work_left = self.work_left.checked_sub(1).ok_or(RangeLimit)?;
         let limit = MAX_BODY;
         let row: Option<(i64, Option<Vec<u8>>)> = self
@@ -108,6 +114,7 @@ impl Archive {
                     workchain: id.workchain,
                     shard: id.shard,
                     seqno: id.seqno,
+                    master,
                 }
                 .into());
             }
@@ -140,7 +147,7 @@ impl Archive {
     fn apply_height(&mut self, writer: &IndexerStore, id: &BlockFullId) -> Result<()> {
         let anchor = checkpoint_of(id);
         writer.begin_batch(&anchor)?;
-        let master = self.block(id)?;
+        let master = self.block(id, id.seqno)?;
         commit_block(writer, &ScannedTarget::Master, id, &master, id.seqno)?;
         let extra = master.read_extra()?.read_custom()?.context("missing masterchain extra")?;
         let mut heads = Vec::new();
@@ -163,7 +170,7 @@ impl Archive {
                 ShardStep::Resolve(child) => {
                     if !writer.resolve_at_frontier(id.seqno, &child)? {
                         let parents: Vec<_> = self
-                            .block(&child)?
+                            .block(&child, id.seqno)?
                             .read_info()?
                             .read_prev_ids()?
                             .iter()
@@ -174,7 +181,7 @@ impl Archive {
                     }
                 }
                 ShardStep::Scan(child) => {
-                    let block = self.block(&child)?;
+                    let block = self.block(&child, id.seqno)?;
                     commit_block(
                         writer,
                         &ScannedTarget::Shard(child.clone()),
@@ -287,7 +294,7 @@ pub(super) fn stage(
     let mut window = Vec::new();
     let mut id = end.clone();
     while id.seqno > published {
-        let block = archive.block(&id)?;
+        let block = archive.block(&id, id.seqno)?;
         let parent = parent_of_master(&id, &block)?;
         window.push(id);
         id = parent;
@@ -337,7 +344,7 @@ pub fn seal_checkpoints(
         // Sealing streams one block at a time; its total work is the explicit interval.
         archive.work_left = 1;
         archive.bytes_left = MAX_BODY;
-        let block = archive.block(&id)?;
+        let block = archive.block(&id, id.seqno)?;
         tx.execute(
             "INSERT INTO checkpoints VALUES (?1, ?2, ?3)",
             rusqlite::params![id.seqno, id.root_hash, id.file_hash],
@@ -439,7 +446,7 @@ pub(super) async fn try_window(
                 end = published + (anchor.seqno - published) / 2;
                 continue;
             }
-            Err(error) if routine_unavailability(&error, tip.last.seqno, anchor.seqno) => {
+            Err(error) if routine_unavailability(&error, tip.last.seqno) => {
                 tracing::debug!(target:"indexer", end=anchor.seqno, %error, "archive not yet imported near the tip; resuming live scan");
                 return Ok(None);
             }

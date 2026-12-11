@@ -415,7 +415,7 @@ fn a_window_past_the_imported_tip_is_routine_and_a_bad_body_is_not() -> anyhow::
         .expect("an oversized body must fail");
     assert!(!oversized.is::<NotArchived>(), "{oversized}");
     assert!(oversized.to_string().contains("oversized or empty archive block"), "{oversized}");
-    assert!(!routine_unavailability(&oversized, f.end.seqno, f.end.seqno));
+    assert!(!routine_unavailability(&oversized, f.end.seqno));
 
     // The newest block not imported yet: the window's own anchor is absent.
     db.execute("DELETE FROM archive_blocks WHERE file_hash=?1", [anchor.file_hash])?;
@@ -424,10 +424,23 @@ fn a_window_past_the_imported_tip_is_routine_and_a_bad_body_is_not() -> anyhow::
         .expect("a window past the cache must fail");
     assert!(pending.is::<NotArchived>(), "{pending}");
     let tip = f.end.seqno;
-    assert!(routine_unavailability(&pending, tip, f.end.seqno));
-    assert!(routine_unavailability(&pending, tip + 128, f.end.seqno));
-    // Deeper in history a missing block means the cache has a gap.
-    assert!(!routine_unavailability(&pending, tip + 129, f.end.seqno));
+    assert!(routine_unavailability(&pending, tip));
+    assert!(routine_unavailability(&pending, tip + 128));
+    assert!(!routine_unavailability(&pending, tip + 129));
+
+    // A hole deeper in the window warns even when the window ends near the tip:
+    // the anchor is 127 blocks from the tip, the missing parent 129.
+    let restored = Fixture::new(4)?;
+    let deeper = restored.provider.by_seqno.lock().unwrap()[&(-1, i64::MIN, 2)].id.clone().unwrap();
+    Connection::open(&restored.archive)?
+        .execute("DELETE FROM archive_blocks WHERE file_hash=?1", [deeper.file_hash])?;
+    let index = restored.index("hole")?;
+    let hole = stage(&restored.archive, &index.database_path()?.unwrap(), 0, &restored.end, None)
+        .err()
+        .expect("a hole inside the window must fail");
+    assert!(hole.is::<NotArchived>(), "{hole}");
+    assert!(hole.to_string().contains("missing archive block at -1:"), "{hole}");
+    assert!(!routine_unavailability(&hole, restored.end.seqno + 127));
     assert_eq!(store.published_mc_seqno()?, 0);
     Ok(())
 }
