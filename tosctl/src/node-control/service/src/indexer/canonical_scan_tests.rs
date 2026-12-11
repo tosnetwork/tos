@@ -67,6 +67,7 @@ pub(super) struct ChainState {
     pub(super) parents: HashMap<Key, Vec<BlockIdExt>>,
     pub(super) shards: HashMap<u32, Vec<BlockIdExt>>,
     pub(super) pools: HashMap<String, BTreeMap<u32, PoolFixture>>,
+    pub(super) funded_uninitialized_pool_heights: HashSet<u32>,
     pub(super) historical_get_methods: bool,
     /// Pinned reads below this masterchain seqno fail, like a node that has
     /// pruned older state.
@@ -324,6 +325,23 @@ impl PoolSnapshotSource for FakeChain {
             answered.root_hash = "ab".repeat(32);
         }
         Ok(snapshot_of(&fixture, answered))
+    }
+
+    async fn is_proven_uninitialized(
+        &self,
+        address: &MsgAddressInt,
+        checkpoint: &MasterchainCheckpoint,
+    ) -> bool {
+        self.with(|state| {
+            address.to_string() == pool_address()
+                && state.historical_get_methods
+                && checkpoint.seqno >= state.oldest_servable_seqno
+                && state.funded_uninitialized_pool_heights.contains(&checkpoint.seqno)
+                && state.blocks.get(&(-1, MC, checkpoint.seqno)).is_some_and(|(id, _)| {
+                    hex::encode(&id.root_hash) == checkpoint.root_hash
+                        && hex::encode(&id.file_hash) == checkpoint.file_hash
+                })
+        })
     }
 }
 
@@ -1362,6 +1380,22 @@ async fn assert_ledger_stays_unavailable(chain: &Arc<FakeChain>) {
     assert_eq!(response.1["error"]["kind"], "nominator_ledger_rebuilding");
     assert!(store.nominator_ledger_entries(&nominator(ALICE_KEY)).unwrap().is_empty());
     assert_eq!(store.address_refresh_queue(10).unwrap().len(), 1, "the observation is retried");
+}
+
+#[tokio::test]
+async fn a_proven_funding_height_does_not_block_initial_pool_activation() {
+    let chain = FakeChain::new();
+    chain.with(|s| s.funded_uninitialized_pool_heights.insert(1));
+    pool_height(&chain, 1, 0, 1, None);
+    pool_height(&chain, 2, 0, 1, fixture(IDLE, &[(ALICE_KEY, 1_200, 0)]));
+    let store = IndexerStore::open_in_memory().unwrap();
+    for _ in 0..3 {
+        run_tick(&chain, &store, &limits(10, 100)).await.unwrap();
+    }
+    let response = api(&store, ALICE_KEY);
+    assert_eq!(response.0, 200, "{}", response.1);
+    assert_eq!(response.1["result"][0]["amount"], "1200");
+    assert!(store.address_refresh_queue(10).unwrap().is_empty());
 }
 
 #[tokio::test]

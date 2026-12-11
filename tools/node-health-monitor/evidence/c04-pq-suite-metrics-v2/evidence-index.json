@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "previous_evidence": "../c04-native-actions/evidence-index.json",
+  "artifacts": [
+    {
+      "path": "metric-manifest.json",
+      "sha256": "7b07bc5ccd1832d7f3056a95e117185249bd6871c4613541ff4029917d847924",
+      "bytes": 49546
+    },
+    {
+      "path": "metric-union.json",
+      "sha256": "17053b579d66cf213ee8fa2333a64e2e3dc9c78a1e358ce6bb376f06f6d84393",
+      "bytes": 79245
+    }
+  ]
+}

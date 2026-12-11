@@ -227,7 +227,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target \
             validator-engine dht-server create-state generate-random-id toslibjson \
-            tos-pq-consensus-key -j"$(nproc)"
+            tos-pq-consensus-key tos-proof-verify -j"$(nproc)"
           ccache --show-stats
       - name: Build tosctl explorer
         run: cargo build --manifest-path tosctl/src/Cargo.toml -p tosctl --locked
