@@ -589,7 +589,7 @@ and one gas per message byte in addition to ordinary cell-load charges.
 This initial tariff needs target-host calibration before public activation.
 Suite 6 (Pure ML-DSA-65) is also available from version 17 in this build.
 It expects a 1,952-byte public key and a 3,309-byte signature, with the
-same message and context limits. Its initial charge is 12,000 base gas
+same message and context limits. Its initial charge is 8,000 base gas
 and one gas per message byte, in addition to ordinary cell-load charges.
 The shorter operands lower the cold cell-load charge. The compute tariff
 requires minimum-hardware calibration before public activation.

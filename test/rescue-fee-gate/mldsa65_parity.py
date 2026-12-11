@@ -50,13 +50,13 @@ def main():
         row("one-byte-message", "I", msg=b"a"),
         row("two-byte-message", "I", msg=b"ab"),
         row("out-of-gas-at-base", "E-14", gas=1000),
-        row("out-of-gas-reading-key", "E-14", gas=12_300),
+        row("out-of-gas-reading-key", "E-14", gas=8_300),
     ]
     verify = call((message, context, signature, public), 6)
     repeated = program(*verify, *verify, AND).boc().hex()
     rows += [
         "\t".join(["mldsa65-two-calls", "17", "1000000", "V", *(["skip"] * 5), repeated]),
-        "\t".join(["mldsa65-two-calls-low-gas", "17", "28000", "E-14", *(["skip"] * 5), repeated]),
+        "\t".join(["mldsa65-two-calls-low-gas", "17", "20000", "E-14", *(["skip"] * 5), repeated]),
     ]
     args.output.write_text("\n".join(rows) + "\n")
 
