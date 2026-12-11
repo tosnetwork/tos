@@ -31,20 +31,20 @@ instance for each compilation.
 
 macOS is built from source: see
 [macOS Development Build](#macos-development-build). On Apple silicon it can
-run a node and a validator ([macOS validators](doc/Validator.md#macos-validators));
-on Intel it can run a node and the tools. CI builds and tests both on every
-pull request and push to `main`
-(`.github/workflows/build-tos-macos-15-arm64-shared.yml` on Apple silicon,
-`.github/workflows/build-tos-macos-15-x86-64-shared.yml` on Intel).
-`.github/workflows/build-tos-macos-15-arm64-release.yml` and
-`.github/workflows/build-tos-macos-15-x86-64-release.yml` package the same
+run a node and a validator ([macOS validators](doc/Validator.md#macos-validators)).
+CI builds and tests it on every pull request and push to `main`
+(`.github/workflows/build-tos-macos-15-arm64-shared.yml`).
+`.github/workflows/build-tos-macos-15-arm64-release.yml` packages the same
 build for release on every version tag, with
-`assembly/native/build-macos-release.sh`: Release, Apple clang, `apple-m1` on
-Apple silicon and `x86-64-v2` on Intel, minimum macOS 15.0, the system
-allocator, and only libraries macOS itself provides. Their artifacts
-`tos-arm64-macos` and `tos-x86-64-macos` join the release once each workflow
+`assembly/native/build-macos-release.sh`: Release, Apple clang, `apple-m1`,
+minimum macOS 15.0, the system allocator, and only libraries macOS itself
+provides. Its artifact `tos-arm64-macos` joins the release once the workflow
 has succeeded on a tag ([release policy](doc/tos-release-policy.md)); until
 then there are no macOS release assets.
+
+An Intel Mac is not built or tested by CI and has no release artifact. The
+tree and `build-macos-release.sh` still build there from source, for a node and
+the tools; an Intel Mac is not a validator host.
 
 One exception is not a node platform: `.github/workflows/quantum-mobile-native.yml`
 also runs on macOS. It compiles and runs the post-quantum native C API in
