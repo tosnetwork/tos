@@ -164,6 +164,28 @@ def validate_checkout_trust(text: str) -> None:
     )
 
 
+def validate_mixed_workload_archive(text: str) -> None:
+    prefix = r"(?ms)^      - name: "
+    suffix = r"\n(?P<body>.*?)(?=^      - |\Z)"
+    workload = re.search(
+        prefix + "Exercise the same wallet load on a mixed v17 committee" + suffix, text
+    )
+    upload = re.search(prefix + "Retain v17 mixed workload head evidence" + suffix, text)
+    require(workload is not None and upload is not None, "mixed workload archive is missing")
+    archive = "build/bench-mixed-v17-evidence.tar.gz"
+    body = re.sub(r"[ \t]*\\\n[ \t]*", " ", workload.group("body"))
+    packing = (
+        f'tar --create --gzip --file {archive} --directory "$bench_dir" '
+        "results.json offline-finality.json measurement-finality measurement-block-proofs "
+        "stage-quantum-1/result.json stage-quantum-1/blocks.csv"
+    )
+    require(
+        re.search(rf"(?m)^\s*{re.escape(packing)}\s*$", body) is not None
+        and re.search(rf"(?m)^\s*path: {re.escape(archive)}\s*$", upload.group("body")) is not None,
+        "mixed workload archive must publish the raw proofs, traces and replay",
+    )
+
+
 def validate_unconditional_steps(text: str) -> None:
     # Always-on evidence upload cannot skip a test. All jobs and runtime gates
     # retain the unconditional coverage rule, including any other upload step.
@@ -759,6 +781,7 @@ def main() -> int:
     # Refuse runtime conditions: a job- or step-level `if:` is
     # how the existing real-chain job became a green-looking skipped check.
     validate_unconditional_steps(text)
+    validate_mixed_workload_archive(text)
     require("uv sync --no-dev" in text, "workflow does not install repository Python dependencies")
     require(
         "test/tostester/generate_tl.py" in text,

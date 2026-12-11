@@ -449,7 +449,7 @@ jobs:
       - name: Exercise the same wallet load on a mixed v17 committee
         timeout-minutes: 12
         run: |
-          bench_dir="$RUNNER_TEMP/bench-mixed-v17"
+          bench_dir="$GITHUB_WORKSPACE/build/bench-mixed-v17"
           native_verifier=build/lite-client/proof-verify/tos-proof-verify
           uv run python bench/run_local_bench.py --out "$bench_dir" \
             --validators 4 --consensus-algorithm mixed --send-via validators \
@@ -466,7 +466,7 @@ jobs:
             --trusted-anchor "$bench_dir/measurement-block-proofs/anchor.json" \
             --expected-trusted-anchor-sha256 "$(jq -er .captured_block_proofs.anchor_sha256 "$report")" \
             > "$bench_dir/offline-finality.json"
-          uv run python - "$RUNNER_TEMP/bench-mixed-v17/results.json" <<'PY'
+          uv run python - "$report" <<'PY'
           import hashlib
           import json
           import re
@@ -506,11 +506,17 @@ jobs:
               assert re.fullmatch(r"\(-1,8000000000000000,\d+\):[0-9a-f]{64}:[0-9a-f]{64}", row["masterchain_block"]), row
               assert re.fullmatch(r"\(0,8000000000000000,\d+\):[0-9a-f]{64}:[0-9a-f]{64}", row["shard_block"]), row
           sample = stage["workload_persisted_finality"]
-          expected_blocks = {row["masterchain_block"] for row in steady}
+          observed_blocks = {row["masterchain_block"] for row in steady}
+          observed_heights = sorted({int(block.split(",")[2].split(")")[0]) for block in observed_blocks})
+          heights = list(range(observed_heights[0], observed_heights[-1] + 1))
+          assert sample["backfilled_block_range"] is True and sample["observed_head_heights"] == observed_heights
+          expected_blocks = {row["block_id"] for row in sample["observations"]}
           assert sample["release_evidence_eligible"] is False
           assert sample["validator_nodes"] == ["node-1", "node-2", "node-3", "node-4"]
-          assert sample["expected_blocks"] == len(expected_blocks)
-          assert {row["block_id"] for row in sample["observations"]} == expected_blocks
+          assert sample["expected_blocks"] == len(heights) == len(expected_blocks)
+          assert observed_blocks <= expected_blocks
+          assert [row["height"] for row in sample["observations"]] == heights
+          assert set(report["captured_block_proofs"]["verified_block_ids"].values()) == expected_blocks
           assert 0 < sample["distribution_ms"]["count"] <= len(expected_blocks), sample
           assert sample["clock_domain"] == "shared_linux_monotonic", sample
           assert 0 < sample["generation_in_steady_window_distribution_ms"]["count"] <= len(expected_blocks), sample
@@ -525,21 +531,16 @@ jobs:
               assert markers["expected_markers"] == len(expected_blocks), markers
               assert 0 < durations[node]["count"] <= markers["observed_markers"] <= len(expected_blocks), (node, markers)
           PY
+          tar --create --gzip --file build/bench-mixed-v17-evidence.tar.gz --directory "$bench_dir" \
+            results.json offline-finality.json measurement-finality measurement-block-proofs \
+            stage-quantum-1/result.json stage-quantum-1/blocks.csv
 
       - name: Retain v17 mixed workload head evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: bench-mixed-v17-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/bench-mixed-v17/results.json
-            ${{ runner.temp }}/bench-mixed-v17/stage-quantum-1/result.json
-            ${{ runner.temp }}/bench-mixed-v17/stage-quantum-1/blocks.csv
-            ${{ runner.temp }}/bench-mixed-v17/network/node*/n6-trace.jsonl
-            ${{ runner.temp }}/bench-mixed-v17/network/node*/session-logs
-            ${{ runner.temp }}/bench-mixed-v17/measurement-finality/node*/*.jsonl
-            ${{ runner.temp }}/bench-mixed-v17/measurement-block-proofs
-            ${{ runner.temp }}/bench-mixed-v17/offline-finality.json
+          path: build/bench-mixed-v17-evidence.tar.gz
           if-no-files-found: ignore
           retention-days: 14
 
