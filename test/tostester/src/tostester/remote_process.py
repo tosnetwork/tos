@@ -11,6 +11,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from .n6_resources import ResourceSampler, stopped_sample
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -30,26 +32,19 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, terminate)
     with Path(resource_path).open("w") as stream:
-        while process.poll() is None:
-            try:
-                status = Path(f"/proc/{process.pid}/status").read_text()
-                stat = Path(f"/proc/{process.pid}/stat").read_text().split()
-            except FileNotFoundError:
-                break
-            stream.write(
-                json.dumps(
-                    {
-                        "monotonic_ns": time.monotonic_ns(),
-                        "wall_unix_ns": time.time_ns(),
-                        "status": status,
-                        "cpu_ticks": int(stat[13]) + int(stat[14]),
-                    },
-                    sort_keys=True,
+        try:
+            if process.poll() is None:
+                sampler = ResourceSampler(
+                    process.pid,
+                    spec.get("node_name", ""),
+                    spec["env"].get("TOS_N6_RESOURCE_RUN_ID"),
                 )
-                + "\n"
-            )
-            stream.flush()
-            time.sleep(0.2)
+                while process.poll() is None:
+                    stream.write(json.dumps(sampler.sample(), sort_keys=True) + "\n")
+                    stream.flush()
+                    time.sleep(0.2)
+        except OSError as error:
+            stream.write(json.dumps(stopped_sample(error), sort_keys=True) + "\n")
     raise SystemExit(process.wait())
 
 

@@ -116,7 +116,9 @@ def main() -> None:
             low, high = stages["previous_finalcert"], stages["target_finalcert"]
             samples = [json.loads(line) for line in sample_path.read_text().splitlines() if line]
             samples = [
-                sample for sample in samples if low <= sample.get("wall_unix_ns", 0) / 1e9 <= high
+                sample
+                for sample in samples
+                if "cpu_ticks" in sample and low <= sample.get("wall_unix_ns", 0) / 1e9 <= high
             ]
             if len(samples) >= 2:
                 resources[node_dir.name] = {

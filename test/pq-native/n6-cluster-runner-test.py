@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import os
@@ -182,6 +183,77 @@ async def check_backends(directory: Path) -> None:
         },
         "remote-command backend manifest changed",
     )
+
+
+async def check_remote_resource_identity(directory: Path) -> None:
+    output = directory / "qualified-resource.jsonl"
+    remote = RemoteCommandBackend({"node-1": [sys.executable, "-m", "tostester.remote_process"]})
+    program = (
+        "from pathlib import Path; import time; "
+        "Path('/proc/self/comm').write_text('validator ) qa'); "
+        "Path('resource-stat.txt').write_text(Path('/proc/self/stat').read_text()); time.sleep(0.7)"
+    )
+    process = await remote.spawn(
+        "node-1",
+        sys.executable,
+        ["-c", program],
+        directory,
+        {"TOS_N6_RESOURCE_JSONL": str(output), "TOS_N6_RESOURCE_RUN_ID": "resource-ci"},
+        capture_stdout=True,
+    )
+    _, stderr = await process.communicate()
+    require(process.returncode == 0, f"remote resource fixture failed: {stderr!r}")
+    records = [json.loads(line) for line in output.read_text().splitlines()]
+    require(len(records) >= 2, "remote sampler did not record the live process twice")
+    identity = records[0].get("process")
+    stat = (directory / "resource-stat.txt").read_text().rpartition(") ")[2].split()
+    expected_start_ticks = int(stat[19])
+    require(
+        isinstance(identity, dict)
+        and identity.get("node_id") == "node-1"
+        and identity.get("run_id") == "resource-ci"
+        and identity.get("executable_sha256")
+        == hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+        and identity.get("boot_id") == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        and identity.get("start_ticks") == expected_start_ticks
+        and identity.get("clock_ticks_per_second") == os.sysconf("SC_CLK_TCK")
+        and type(identity.get("time_namespace_inode")) is int,
+        "remote samples are missing their run, boot, executable or process identity",
+    )
+    require(
+        all(
+            row.get("process") == identity
+            and type(row.get("cpu_ticks")) is int
+            and isinstance(row.get("status"), dict)
+            and "VmRSS" in row["status"]
+            and "write_bytes: " in row["io"]
+            for row in records
+        ),
+        "remote resource samples do not use the common analyzable format",
+    )
+
+
+def check_resource_provenance_refusals(directory: Path) -> None:
+    from tostester.n6_resources import read_resource_capture
+
+    source = directory / "qualified-resource.jsonl"
+    capture = read_resource_capture(source, "node-1", "resource-ci")
+    require(capture["sample_count"] >= 2, "resource capture lost real samples")
+    for node, run in (("node-2", "resource-ci"), ("node-1", "old-run")):
+        try:
+            read_resource_capture(source, node, run)
+        except ValueError as error:
+            require("resource sample identity differs" in str(error), str(error))
+        else:
+            raise AssertionError("resource capture accepted another node or run")
+    terminal = directory / "terminal-resource.jsonl"
+    terminal.write_text('{"kind":"resource_monitor_stopped","reason":"PermissionError"}\n')
+    try:
+        read_resource_capture(terminal, "node-1", "resource-ci")
+    except ValueError as error:
+        require("has no resource samples" in str(error), str(error))
+    else:
+        raise AssertionError("a monitoring error was counted as a live sample")
 
 
 def check_routed_inventory() -> None:
@@ -1668,6 +1740,8 @@ def main() -> int:
         validate_lite_transport_source(ROOT)
         check_threshold_proposal_source_binding()
         asyncio.run(check_backends(root))
+        asyncio.run(check_remote_resource_identity(root))
+        check_resource_provenance_refusals(root)
         check_routed_inventory()
         asyncio.run(check_sustained_agreement())
         asyncio.run(check_sustained_transport_retry())

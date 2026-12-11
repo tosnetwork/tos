@@ -168,6 +168,7 @@ class RemoteCommandBackend(ProcessBackend):
         except KeyError as error:
             raise ValueError(f"remote-command inventory has no entry for {node_name}") from error
         specification = {
+            "node_name": node_name,
             "executable": os.fspath(executable),
             "args": [os.fspath(arg) for arg in args],
             "cwd": os.fspath(cwd),

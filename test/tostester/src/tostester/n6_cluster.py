@@ -13,12 +13,15 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from bisect import bisect_right
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, TypeVar
+
+from .n6_resources import ResourceSampler, read_resource_capture, stopped_sample
 
 EVIDENCE_CLASS = "DIAGNOSTIC_SCAFFOLDING_ONLY"
 PROOF_BYTES = re.compile(r"got block proof .* \((?P<bytes>[0-9]+) bytes\)")
@@ -288,55 +291,24 @@ def block_id_text(block: Any) -> str:
     )
 
 
-async def _resource_monitor(node: Any, output: Path, stop: asyncio.Event) -> None:
+async def _resource_monitor(
+    node: Any, output: Path, stop: asyncio.Event, run_id: str | None = None
+) -> None:
     pid = node.process_id
     if pid is None:
         raise RuntimeError(f"node {node.name} has no process for resource monitoring")
     with output.open("w") as stream:
-        while not stop.is_set():
-            status: dict[str, str] = {}
-            try:
-                for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-                    if ":" in line:
-                        key, value = line.split(":", 1)
-                        if key in {"VmRSS", "VmHWM", "Threads"}:
-                            status[key] = value.strip()
-                stat = Path(f"/proc/{pid}/stat").read_text().split()
-                io = Path(f"/proc/{pid}/io").read_text()
-            except (FileNotFoundError, PermissionError) as error:
-                stream.write(
-                    json.dumps(
-                        {
-                            "kind": "resource_monitor_stopped",
-                            "monotonic_ns": time.monotonic_ns(),
-                            "wall_unix_ns": time.time_ns(),
-                            "reason": type(error).__name__,
-                            "detail": str(error),
-                        },
-                        sort_keys=True,
-                    )
-                    + "\n"
-                )
+        try:
+            sampler = ResourceSampler(pid, node.name, run_id)
+            while not stop.is_set():
+                stream.write(json.dumps(sampler.sample(), sort_keys=True) + "\n")
                 stream.flush()
-                break
-            stream.write(
-                json.dumps(
-                    {
-                        "monotonic_ns": time.monotonic_ns(),
-                        "wall_unix_ns": time.time_ns(),
-                        "status": status,
-                        "cpu_ticks": int(stat[13]) + int(stat[14]),
-                        "io": io,
-                    },
-                    sort_keys=True,
-                )
-                + "\n"
-            )
-            stream.flush()
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=0.2)
-            except TimeoutError:
-                pass
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=0.2)
+                except TimeoutError:
+                    pass
+        except OSError as error:
+            stream.write(json.dumps(stopped_sample(error), sort_keys=True) + "\n")
 
 
 def _is_toslib_server_error(error: BaseException) -> bool:
@@ -2083,8 +2055,10 @@ async def run_cluster(
         ["git", "-C", install.source_dir, "rev-parse", "HEAD"], text=True
     ).strip()
     criteria = install.source_dir / "test/pq-native/fixtures/N6-ACCEPTANCE-CRITERIA.json"
+    run_id = str(uuid.uuid4())
     manifest: dict[str, Any] = {
         "schema_version": 1,
+        "run_id": run_id,
         "evidence_class": EVIDENCE_CLASS,
         "release_evidence_eligible": False,
         "git_commit": commit,
@@ -2163,7 +2137,10 @@ async def run_cluster(
                 StartOptions(
                     threads=2,
                     verbosity=validator_verbosity,
-                    env={"TOS_N6_RESOURCE_JSONL": str(resource_path)},
+                    env={
+                        "TOS_N6_RESOURCE_JSONL": str(resource_path),
+                        "TOS_N6_RESOURCE_RUN_ID": run_id,
+                    },
                     args=(
                         "--measurement-jsonl",
                         str(trace_path),
@@ -2174,7 +2151,9 @@ async def run_cluster(
             )
             if backend_is_local:
                 monitors.append(
-                    asyncio.create_task(_resource_monitor(node, resource_path, monitor_stop))
+                    asyncio.create_task(
+                        _resource_monitor(node, resource_path, monitor_stop, run_id)
+                    )
                 )
 
         startup_transport_retry_counts = {
@@ -2256,7 +2235,7 @@ async def run_cluster(
                 "verified": True,
             }
 
-        node_results = [
+        node_results: list[dict[str, Any]] = [
             {
                 "name": node.name,
                 "role": "validator" if index < validators else "non-validator-verifier",
@@ -2270,12 +2249,16 @@ async def run_cluster(
             for index, node in enumerate(all_nodes)
         ]
         validate_node_isolation(node_results)
-        if any(not path.is_file() or path.stat().st_size == 0 for path in resource_paths):
-            raise RuntimeError(
-                "N6_CLUSTER_ISOLATION_FAILURE: a node has no resource-monitor output"
-            )
+        monitor_stop.set()
+        await asyncio.gather(*monitors)
+        for node, path in zip(node_results, resource_paths, strict=True):
+            try:
+                node["resource_capture"] = read_resource_capture(path, node["name"], run_id)
+            except (OSError, ValueError) as error:
+                raise RuntimeError(f"N6_CLUSTER_ISOLATION_FAILURE: {error}") from error
         result = {
             "schema_version": 1,
+            "run_id": run_id,
             "evidence_class": EVIDENCE_CLASS,
             "release_evidence_eligible": False,
             "backend": backend.manifest(),
@@ -2292,8 +2275,6 @@ async def run_cluster(
         (artifact_dir / "result.json").write_text(
             json.dumps(result, indent=2, sort_keys=True) + "\n"
         )
-        monitor_stop.set()
-        await asyncio.gather(*monitors)
         return result
 
 
