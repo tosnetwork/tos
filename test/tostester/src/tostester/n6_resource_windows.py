@@ -71,27 +71,20 @@ def bind_workload_window(report: Any, limits: Any, run_id: str, stage_index: int
     return {**limits, **measured}
 
 
-def derive_resource_windows(
+def validate_paired_probes(
     before: Any,
     after: Any,
     config: Any,
     run_id: str,
     *,
     expected_machine_identities: dict[str, str] | None = None,
-) -> tuple[dict[str, ResourceWindow], dict[str, dict[str, tuple[int, int]]]]:
+) -> dict[str, tuple[ClockProbe, ClockProbe]]:
     if not isinstance(config, dict) or config.get("run_id") != run_id:
         raise ValueError("controller window does not identify the expected run")
     inventory = config.get("inventory_sha256")
     if not isinstance(inventory, str) or re.fullmatch(r"[0-9a-f]{64}", inventory) is None:
         raise ValueError("controller window does not name the expected inventory digest")
     controller = _clock_id(config.get("controller_clock"))
-    start = _nonnegative_int(config.get("start_monotonic_ns"), "start_monotonic_ns")
-    end = _nonnegative_int(config.get("end_monotonic_ns"), "end_monotonic_ns")
-    max_width = _nonnegative_int(config.get("max_clock_uncertainty_ns"), "max_clock_uncertainty_ns")
-    max_gap = _nonnegative_int(config.get("max_sample_gap_ns"), "max_sample_gap_ns")
-    rate = _nonnegative_int(config.get("max_rate_error_ppm"), "max_rate_error_ppm")
-    if end <= start or max_gap == 0:
-        raise ValueError("invalid controller measurement window or sampling limit")
     for phase, batch in (("before", before), ("after", after)):
         if (
             not isinstance(batch, dict)
@@ -113,8 +106,7 @@ def derive_resource_windows(
     ):
         raise ValueError("probe roster differs from the approved machine identities")
 
-    windows = {}
-    intervals = {}
+    pairs = {}
     nonces: set[str] = set()
     boot_ids: set[str] = set()
     for node in before["probes"]:
@@ -165,6 +157,35 @@ def derive_resource_windows(
                 )
             )
         first, last = probes
+        boot_id = json.loads(first.host_clock_id)["boot_id"]
+        if expected_machine_identities is not None and boot_id in boot_ids:
+            raise ValueError(f"{node}: approved host seats share a kernel boot identity")
+        boot_ids.add(boot_id)
+        pairs[node] = (first, last)
+    return pairs
+
+
+def derive_resource_windows(
+    before: Any,
+    after: Any,
+    config: Any,
+    run_id: str,
+    *,
+    expected_machine_identities: dict[str, str] | None = None,
+) -> tuple[dict[str, ResourceWindow], dict[str, dict[str, tuple[int, int]]]]:
+    pairs = validate_paired_probes(
+        before, after, config, run_id, expected_machine_identities=expected_machine_identities
+    )
+    start = _nonnegative_int(config.get("start_monotonic_ns"), "start_monotonic_ns")
+    end = _nonnegative_int(config.get("end_monotonic_ns"), "end_monotonic_ns")
+    max_width = _nonnegative_int(config.get("max_clock_uncertainty_ns"), "max_clock_uncertainty_ns")
+    max_gap = _nonnegative_int(config.get("max_sample_gap_ns"), "max_sample_gap_ns")
+    rate = _nonnegative_int(config.get("max_rate_error_ppm"), "max_rate_error_ppm")
+    if end <= start or max_gap == 0:
+        raise ValueError("invalid controller measurement window or sampling limit")
+    windows = {}
+    intervals = {}
+    for node, (first, last) in pairs.items():
         start_bounds = bound_host_time(start, first, last, max_rate_error_ppm=rate)
         end_bounds = bound_host_time(end, first, last, max_rate_error_ppm=rate)
         if any(upper - lower > max_width for lower, upper in (start_bounds, end_bounds)):
@@ -175,9 +196,5 @@ def derive_resource_windows(
             end_monotonic_ns=end_bounds[1],
             max_sample_gap_ns=max_gap,
         )
-        boot_id = windows[node].boot_id
-        if expected_machine_identities is not None and boot_id in boot_ids:
-            raise ValueError(f"{node}: approved host seats share a kernel boot identity")
-        boot_ids.add(boot_id)
         intervals[node] = {"start": start_bounds, "end": end_bounds}
     return windows, intervals

@@ -9,6 +9,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test/tostester/src"))
+from tostester.n6_finality_capture import (  # noqa: E402
+    bound_workload_finality,
+    replay_workload_finality,
+)
 from tostester.n6_host_cpu import verify_cpu_evidence  # noqa: E402
 from tostester.n6_host_network import verify_validator_links  # noqa: E402
 from tostester.n6_host_resource_limits import (  # noqa: E402
@@ -19,6 +23,7 @@ from tostester.n6_host_storage import verify_nvme_storage  # noqa: E402
 from tostester.n6_resource_windows import (  # noqa: E402
     bind_workload_window,
     derive_resource_windows,
+    validate_paired_probes,
 )
 from tostester.n6_resources import ResourceWindow, verify_frozen_resource_capture  # noqa: E402
 
@@ -55,6 +60,11 @@ def main() -> None:
         type=Path,
         help="approved seats and SHA-256 digests of the normalized Linux machine IDs",
     )
+    parser.add_argument(
+        "--finality-artifact-dir",
+        type=Path,
+        help="replay frozen workload traces using the verified remote process clocks",
+    )
     args = parser.parse_args()
     calibration_paths = (args.before_probes, args.after_probes, args.controller_window)
     calibration_requested = any(path is not None for path in calibration_paths)
@@ -90,6 +100,8 @@ def main() -> None:
         )
     if args.acceptance_criteria is not None and args.measurement_manifest is None:
         parser.error("resource threshold evaluation requires the approved measurement manifest")
+    if args.finality_artifact_dir is not None and args.measurement_manifest is None:
+        parser.error("calibrated finality requires the approved measurement manifest and probes")
     root = args.artifact_dir.resolve()
     manifest = json.loads((root / "manifest.json").read_text())
     result = json.loads((root / "result.json").read_text())
@@ -130,6 +142,8 @@ def main() -> None:
     approved_hosts = None
     limits = None
     before = after = None
+    workload_report = None
+    expected_machine_identities = None
     if args.clock_windows is not None:
         windows_bytes = args.clock_windows.read_bytes()
         window_config = json.loads(windows_bytes)
@@ -158,7 +172,6 @@ def main() -> None:
             "window": args.controller_window.read_bytes(),
         }
         window_config = json.loads(inputs["window"])
-        expected_machine_identities = None
         if args.workload_report is not None:
             inputs["workload"] = args.workload_report.read_bytes()
             digest = hashlib.sha256(inputs["workload"]).hexdigest()
@@ -336,6 +349,36 @@ def main() -> None:
     thresholds_passed = all(value["passed"] for value in threshold_results.values())
     if limits is not None:
         report["resource_thresholds"] = {"passed": thresholds_passed, "nodes": threshold_results}
+    if args.finality_artifact_dir is not None:
+        assert workload_report is not None and expected_machine_identities is not None
+        clock_fields = ("boot_id", "time_namespace_device", "time_namespace_inode")
+        process_clocks = {
+            name: json.dumps(
+                {field: capture["process"][field] for field in clock_fields}, sort_keys=True
+            )
+            for name, capture in verified.items()
+        }
+        pairs = validate_paired_probes(
+            before,
+            after,
+            window_config,
+            run_id,
+            expected_machine_identities=expected_machine_identities,
+        )
+        finality = replay_workload_finality(args.finality_artifact_dir, workload_report, run_id)
+        stage = finality["stages"][args.workload_stage_index]
+        report["calibrated_finality"] = {
+            **bound_workload_finality(
+                stage,
+                pairs,
+                process_clocks,
+                max_rate_error_ppm=window_config["max_rate_error_ppm"],
+                max_clock_uncertainty_ns=window_config["max_clock_uncertainty_ns"],
+            ),
+            "workload_stage_index": args.workload_stage_index,
+            "unobserved_heights_between_heads": stage["unobserved_heights_between_heads"],
+            "release_evidence_eligible": False,
+        }
     print(json.dumps(report, indent=2, sort_keys=True))
     if not thresholds_passed:
         raise SystemExit(1)

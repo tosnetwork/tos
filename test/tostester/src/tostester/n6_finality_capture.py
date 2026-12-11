@@ -9,8 +9,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from .n6_clock import ClockInterval, ClockProbe, bound_controller_time, bound_elapsed
 from .n6_cluster import (
     _persisted_finality_sample,
+    _persisted_percentiles_ms,
     _structured_masterchain_timing,
     workload_steady_masterchain_blocks,
 )
@@ -127,6 +129,71 @@ def replay_workload_finality(root: Path, report: dict[str, Any], run_id: str) ->
     if any(_sha256(path) != digest for path, digest in receipts.items()):
         raise ValueError("finality capture changed during replay")
     return {"run_id": run_id, "stages": results, "release_evidence_eligible": False}
+
+
+def bound_workload_finality(
+    sample: dict[str, Any],
+    probes: dict[str, tuple[ClockProbe, ClockProbe]],
+    process_clocks: dict[str, str],
+    *,
+    max_rate_error_ppm: int,
+    max_clock_uncertainty_ns: int,
+) -> dict[str, Any]:
+    """Bound proposal-to-marker time using the frozen trace and verified process clocks."""
+    seats = sample["validator_marker_coverage"]["nodes"]
+    if probes.keys() != seats.keys() or process_clocks.keys() != seats.keys():
+        raise ValueError("finality probes and process clocks must cover the replayed committee")
+    for node, (first, last) in probes.items():
+        if (
+            first.host_clock_id != process_clocks[node]
+            or last.host_clock_id != process_clocks[node]
+        ):
+            raise ValueError(f"{node}: calibrated clock differs from the measured process")
+    if type(max_clock_uncertainty_ns) is not int or max_clock_uncertainty_ns < 0:
+        raise ValueError("invalid finality clock uncertainty bound")
+
+    def bound(node: str, time_ns: int) -> ClockInterval:
+        interval = bound_controller_time(
+            time_ns, process_clocks[node], *probes[node], max_rate_error_ppm=max_rate_error_ppm
+        )
+        if interval.latest_ns - interval.earliest_ns > max_clock_uncertainty_ns:
+            raise ValueError("finality event clock uncertainty exceeds the approved limit")
+        return interval
+
+    observations = []
+    upper_times: dict[str, list[float]] = {node: [] for node in seats}
+    for row in sample["observations"]:
+        proposer, proposed_at = row.get("proposer_node"), row.get("generated_monotonic_ns")
+        try:
+            if proposer not in seats or proposed_at is None:
+                raise ValueError("missing verified proposal timestamp")
+            proposed = bound(proposer, proposed_at)
+        except ValueError as error:
+            observations.append({"block_id": row["block_id"], "reason": str(error), "markers": {}})
+            continue
+        markers = {}
+        for node in seats:
+            marker = row["validator_markers"][node]
+            try:
+                written_at = marker.get("marker_monotonic_ns")
+                if written_at is None:
+                    raise ValueError(marker.get("reason", "missing persisted marker"))
+                earliest, latest = bound_elapsed(proposed, bound(node, written_at))
+            except ValueError as error:
+                markers[node] = {"reason": str(error)}
+            else:
+                markers[node] = {"lower_ns": earliest, "upper_ns": latest}
+                upper_times[node].append(latest / 1_000_000)
+        observations.append({"block_id": row["block_id"], "markers": markers})
+    return {
+        "expected_blocks": len(observations),
+        "all_markers_bounded": bool(observations)
+        and all(len(times) == len(observations) for times in upper_times.values()),
+        "upper_ms_by_validator": {
+            node: _persisted_percentiles_ms(times) for node, times in upper_times.items()
+        },
+        "observations": observations,
+    }
 
 
 def verify_workload_block_proofs(

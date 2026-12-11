@@ -57,6 +57,7 @@ from tostester.n6_cluster import (  # noqa: E402
     workload_steady_masterchain_blocks,
 )
 from tostester.n6_finality_capture import (  # noqa: E402
+    bound_workload_finality,
     collect_workload_block_proofs,
     verify_workload_block_proofs,
 )
@@ -2099,6 +2100,66 @@ def check_clock_calibration() -> None:
             raise AssertionError(f"clock-calibration accepted a sample without {expected} evidence")
 
 
+def check_calibrated_workload_finality() -> None:
+    names = ("node-1", "node-2")
+    clocks = dict(zip(names, ("host-a", "host-b"), strict=True))
+    probes = {
+        "node-1": (
+            ClockProbe("controller", "host-a", 1100, 100, 140, 1200),
+            ClockProbe("controller", "host-a", 1500, 490, 540, 1620),
+        ),
+        "node-2": (
+            ClockProbe("controller", "host-b", 1410, 800, 800, 1450),
+            ClockProbe("controller", "host-b", 1500, 900, 900, 1580),
+        ),
+    }
+    markers = {
+        "node-1": {"marker_monotonic_ns": 340},
+        "node-2": {"marker_monotonic_ns": 820},
+    }
+    sample = {
+        "validator_marker_coverage": {"nodes": dict.fromkeys(names)},
+        "observations": [
+            {
+                "block_id": "test-block",
+                "proposer_node": "node-1",
+                "generated_monotonic_ns": 300,
+                "validator_markers": markers,
+            }
+        ],
+    }
+    limits = {"max_rate_error_ppm": 0, "max_clock_uncertainty_ns": 50}
+    calibrated = bound_workload_finality(sample, probes, clocks, **limits)
+    require(
+        calibrated["all_markers_bounded"]
+        and calibrated["observations"][0]["markers"]["node-2"] == {"lower_ns": 70, "upper_ns": 160}
+        and calibrated["upper_ms_by_validator"]["node-2"]["p99"] == 160 / 1_000_000,
+        "cross-host persistence lost the worst-case clock envelope",
+    )
+    too_wide = bound_workload_finality(
+        sample, probes, clocks, max_rate_error_ppm=0, max_clock_uncertainty_ns=49
+    )
+    require(
+        not too_wide["all_markers_bounded"]
+        and "uncertainty" in too_wide["observations"][0]["reason"],
+        "finality accepted wider uncertainty than allowed",
+    )
+    markers["node-2"] = {"marker_monotonic_ns": 920}
+    out_of_window = bound_workload_finality(sample, probes, clocks, **limits)
+    require(
+        not out_of_window["all_markers_bounded"]
+        and "bracket" in out_of_window["observations"][0]["markers"]["node-2"]["reason"]
+        and out_of_window["upper_ms_by_validator"]["node-1"]["count"] == 1,
+        "an uncertainty failure disappeared from the validator results",
+    )
+    try:
+        bound_workload_finality(sample, probes, {**clocks, "node-2": "other-clock"}, **limits)
+    except ValueError as error:
+        require("differs from the measured process" in str(error), str(error))
+    else:
+        raise AssertionError("finality accepted a calibration for a different process clock")
+
+
 def check_calibrated_resource_window() -> None:
     from tostester.n6_resource_windows import bind_workload_window, derive_resource_windows
 
@@ -2536,6 +2597,7 @@ def check_host_resource_limits() -> None:
 
 def main() -> int:
     check_clock_calibration()
+    check_calibrated_workload_finality()
     check_calibrated_resource_window()
     check_host_cpu_evidence()
     check_host_storage_evidence()
