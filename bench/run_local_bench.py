@@ -1443,6 +1443,7 @@ async def main(a: argparse.Namespace) -> int:
                     finality_paths,
                     shared_monotonic_clock=isinstance(backend, LocalProcessBackend)
                     and local_monotonic_clock_shared([node.process_id for node in nodes]),
+                    backfill_intermediate_heights=finality_run_id is not None,
                 )
                 for stage, sample in zip(results, finality, strict=True):
                     stage["workload_persisted_finality"] = sample

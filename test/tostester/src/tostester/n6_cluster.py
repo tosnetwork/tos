@@ -16,7 +16,7 @@ import time
 import uuid
 from bisect import bisect_right
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, TypeVar
@@ -81,9 +81,13 @@ class SustainedObservationConfig:
 
 
 @dataclass(frozen=True)
-class ObservedBlock:
+class MasterchainBlock:
     height: int
     block_id: str
+
+
+@dataclass(frozen=True)
+class ObservedBlock(MasterchainBlock):
     observed_monotonic_ns: int
 
 
@@ -740,7 +744,7 @@ def workload_steady_masterchain_blocks(window: dict[str, Any]) -> list[ObservedB
 
 def _persisted_finality_sample(
     trace_paths: dict[str, Path],
-    observed: list[ObservedBlock],
+    observed: Sequence[MasterchainBlock],
     consensus: dict[int, dict[str, Any]],
     *,
     shared_monotonic_clock: bool = False,
@@ -904,6 +908,48 @@ def local_monotonic_clock_shared(pids: list[int | None]) -> bool:
     return True
 
 
+def workload_block_heights(observed: Sequence[ObservedBlock], complete: bool) -> Sequence[int]:
+    if observed and complete:
+        return range(observed[0].height, observed[-1].height + 1)
+    return [block.height for block in observed]
+
+
+def reconcile_workload_blocks(
+    observed: Sequence[ObservedBlock],
+    validated: dict[str, dict[str, str]],
+    validators: Sequence[str],
+    complete: bool,
+) -> list[MasterchainBlock]:
+    heights = workload_block_heights(observed, complete)
+    if len(validated) != len(heights):
+        raise ValueError("archived workload heads do not match each validator's block IDs")
+    direct = {block.height: block.block_id for block in observed}
+    expected_nodes = set(validators)
+    blocks = []
+    for height in heights:
+        ids = validated.get(str(height))
+        if (
+            not isinstance(ids, dict)
+            or ids.keys() != expected_nodes
+            or any(not isinstance(block_id, str) for block_id in ids.values())
+        ):
+            raise ValueError("archived workload heads do not match each validator's block IDs")
+        block_ids = set(ids.values())
+        if len(block_ids) != 1:
+            raise ValueError("archived workload heads do not match each validator's block IDs")
+        (block_id,) = block_ids
+        if (
+            re.fullmatch(
+                rf"\(-1,8000000000000000,{height}\):[0-9a-f]{{64}}:[0-9a-f]{{64}}", block_id
+            )
+            is None
+            or direct.get(height, block_id) != block_id
+        ):
+            raise ValueError("archived workload heads do not match each validator's block IDs")
+        blocks.append(MasterchainBlock(height, block_id))
+    return blocks
+
+
 async def workload_persisted_finality(
     windows: list[dict[str, Any]],
     validator_clients: dict[str, Any],
@@ -911,6 +957,7 @@ async def workload_persisted_finality(
     trace_paths: dict[str, Path],
     *,
     shared_monotonic_clock: bool = False,
+    backfill_intermediate_heights: bool = False,
 ) -> list[dict[str, Any]]:
     """Verify the load scanner's heads across the committee, then analyze each window."""
     if (
@@ -930,13 +977,20 @@ async def workload_persisted_finality(
 
     pacer = LiteQueryPacer(lite_connection_budget())
     validated_by_height: dict[int, dict[str, str]] = {}
-    for height, block_id in sorted(selected.items()):
+    heights = sorted(
+        {
+            height
+            for observed in observed_windows
+            for height in workload_block_heights(observed, backfill_intermediate_heights)
+        }
+    )
+    for height in heights:
         await pacer.acquire(LITE_QUERIES_PER_LOOKUP)
         validated: dict[str, str] = {}
         agreed = await require_agreed_masterchain_block(
             validator_clients, height, validated_block_ids=validated
         )
-        if agreed != block_id:
+        if selected.setdefault(height, agreed) != agreed:
             raise RuntimeError(
                 f"workload scanner disagrees with validators at masterchain height {height}"
             )
@@ -945,8 +999,15 @@ async def workload_persisted_finality(
     consensus = _structured_masterchain_timing(session_logs, selected) if selected else {}
     results = []
     for window, observed in zip(windows, observed_windows, strict=True):
+        validated_ids = {
+            str(height): validated_by_height[height]
+            for height in workload_block_heights(observed, backfill_intermediate_heights)
+        }
+        blocks = reconcile_workload_blocks(
+            observed, validated_ids, sorted(validator_clients), backfill_intermediate_heights
+        )
         sample = _persisted_finality_sample(
-            trace_paths, observed, consensus, shared_monotonic_clock=shared_monotonic_clock
+            trace_paths, blocks, consensus, shared_monotonic_clock=shared_monotonic_clock
         )
         lower = window["steady_start_monotonic_ns"]
         upper = window["send_end_monotonic_ns"]
@@ -957,7 +1018,7 @@ async def workload_persisted_finality(
             by_validator: dict[str, list[float]] = {node: [] for node in trace_paths}
             observed_at = {block.height: block.observed_monotonic_ns for block in observed}
             for row in sample["observations"]:
-                if "generated_monotonic_ns" not in row:
+                if "generated_monotonic_ns" not in row or row["height"] not in observed_at:
                     continue
                 in_window = (
                     lower <= row["generated_monotonic_ns"] <= min(upper, observed_at[row["height"]])
@@ -978,9 +1039,7 @@ async def workload_persisted_finality(
             {
                 "scope": "applied masterchain heads observed by the workload scanner during steady sending",
                 "validator_nodes": sorted(validator_clients),
-                "validated_block_ids_by_node": {
-                    str(block.height): validated_by_height[block.height] for block in observed
-                },
+                "validated_block_ids_by_node": validated_ids,
                 "generation_in_steady_window_distribution_ms": generation_duration,
                 "generation_in_steady_window_by_validator_ms": per_validator_generation_duration,
                 "clock_domain": "shared_linux_monotonic"
@@ -992,6 +1051,10 @@ async def workload_persisted_finality(
                 "send_end_monotonic_ns": upper,
             }
         )
+        if backfill_intermediate_heights:
+            sample["scope"] = "verified masterchain range between steady workload head observations"
+            sample["backfilled_block_range"] = True
+            sample["observed_head_heights"] = [block.height for block in observed]
         results.append(sample)
     return results
 

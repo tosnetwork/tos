@@ -16,6 +16,7 @@ from .n6_cluster import (
     _persisted_finality_sample,
     _persisted_percentiles_ms,
     _structured_masterchain_timing,
+    reconcile_workload_blocks,
     workload_steady_masterchain_blocks,
 )
 from .n6_resources import freeze_complete_jsonl
@@ -98,18 +99,27 @@ def replay_workload_finality(root: Path, report: dict[str, Any], run_id: str) ->
             raise ValueError("workload stage has no persisted finality report")
         claimed = stage["workload_persisted_finality"]
         observed = workload_steady_masterchain_blocks(stage["workload_head_evidence"])
-        if claimed.get("validator_nodes") != sorted(nodes) or claimed.get(
-            "validated_block_ids_by_node"
-        ) != {str(block.height): dict.fromkeys(nodes, block.block_id) for block in observed}:
+        validated = claimed.get("validated_block_ids_by_node")
+        complete = claimed.get("backfilled_block_range", False)
+        if (
+            claimed.get("validator_nodes") != sorted(nodes)
+            or not isinstance(validated, dict)
+            or type(complete) is not bool
+            or (
+                complete
+                and claimed.get("observed_head_heights") != [block.height for block in observed]
+            )
+        ):
             raise ValueError("archived workload heads do not match each validator's block IDs")
-        for block in observed:
+        blocks = reconcile_workload_blocks(observed, validated, sorted(nodes), complete)
+        for block in blocks:
             if selected.setdefault(block.height, block.block_id) != block.block_id:
                 raise ValueError("archived stages disagree on a masterchain block ID")
-        per_stage.append((observed, claimed))
+        per_stage.append((observed, blocks, claimed))
     consensus = _structured_masterchain_timing(sessions, selected) if selected else {}
     results = []
-    for observed, claimed in per_stage:
-        sample = _persisted_finality_sample(traces, observed, consensus)
+    for observed, blocks, claimed in per_stage:
+        sample = _persisted_finality_sample(traces, blocks, consensus)
         coverage = sample["validator_marker_coverage"]["nodes"]
         declared = claimed["validator_marker_coverage"]["nodes"]
         if (
@@ -127,6 +137,7 @@ def replay_workload_finality(root: Path, report: dict[str, Any], run_id: str) ->
         sample["unobserved_heights_between_heads"] = (
             observed[-1].height - observed[0].height + 1 - len(observed) if observed else 0
         )
+        sample["backfilled_heights"] = len(blocks) - len(observed)
         results.append(sample)
     if any(_sha256(path) != digest for path, digest in receipts.items()):
         raise ValueError("finality capture changed during replay")

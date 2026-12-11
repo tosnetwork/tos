@@ -1450,6 +1450,62 @@ def check_workload_finality_capture(directory, sessions, agreed, first_candidate
         else:
             raise AssertionError(f"finality replay accepted mismatched {field}")
         claimed[field] = original
+
+    requests = []
+
+    def client(node):
+        async def lookup_block(*, workchain, shard, seqno):
+            requests.append((node, seqno))
+            _, root, file = agreed[seqno].split(":")
+            return SimpleNamespace(
+                workchain=workchain,
+                shard=shard,
+                seqno=seqno,
+                root_hash=bytes.fromhex(root),
+                file_hash=bytes.fromhex(file),
+            )
+
+        return SimpleNamespace(lookup_block=lookup_block)
+
+    (filled,) = asyncio.run(
+        workload_persisted_finality(
+            [window],
+            {node: client(node) for node in sessions},
+            frozen_sessions,
+            frozen_traces,
+            backfill_intermediate_heights=True,
+            shared_monotonic_clock=True,
+        )
+    )
+    require(
+        set(requests) == {(node, height) for node in sessions for height in (5, 6, 7)}
+        and filled["observed_head_heights"] == [5, 7]
+        and [row["height"] for row in filled["observations"]] == [5, 6, 7]
+        and "generated_in_steady_window" not in filled["observations"][1],
+        "intermediate height was skipped or misreported as directly observed",
+    )
+    report["stages"][0]["workload_persisted_finality"] = filled
+    (filled_sample,) = replay_workload_finality(directory, report, report["run_id"])["stages"]
+    require(
+        filled_sample["unobserved_heights_between_heads"] == 1
+        and filled_sample["backfilled_heights"] == 1
+        and filled_sample["observations"][1]["block_id"] == agreed[6],
+        "offline replay lost a previously confirmed intermediate height",
+    )
+    validated = filled["validated_block_ids_by_node"]
+    middle = validated["6"]
+    for bad in (None, {**middle, "node-2": agreed[7]}):
+        if bad is None:
+            del validated["6"]
+        else:
+            validated["6"] = bad
+        try:
+            replay_workload_finality(directory, report, report["run_id"])
+        except ValueError as error:
+            require("validator's block IDs" in str(error), str(error))
+        else:
+            raise AssertionError("replay accepted an absent or inconsistent intermediate block")
+        validated["6"] = middle
     with frozen_traces["node-1"].open("ab") as changed:
         changed.write(b"{}\n")
     try:
