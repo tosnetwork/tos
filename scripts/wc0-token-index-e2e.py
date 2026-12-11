@@ -28,6 +28,7 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -48,7 +49,11 @@ from pytosiq_core import (
 )
 from tostester.install import Install
 from tostester.network import Network, StartOptions
-from tostester.pq_initial_validator import make_deterministic_pq_initial_validator
+from tostester.pq_initial_validator import MLDSA65, make_deterministic_pq_initial_validator
+from tostester.retained_consensus import (
+    capture_single_mldsa65_receipt,
+    configure_retained_consensus,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -530,7 +535,10 @@ async def main() -> int:
     async with Network(install, workdir) as network:
         dht = network.create_dht_node()
         node = network.create_full_node()
-        make_deterministic_pq_initial_validator(node, 0)
+        algorithm = configure_retained_consensus(
+            network.config, os.environ.get("TOS_E2E_CONSENSUS_ALGORITHM", "mldsa44")
+        )
+        make_deterministic_pq_initial_validator(node, 0, algorithm_id=algorithm)
         node.announce_to(dht)
 
         dht_task = asyncio.create_task(dht.run())
@@ -763,6 +771,12 @@ async def main() -> int:
 
             # Sanity: the attacker's own forged self-claim must also be absent.
             check_attacker_self_index(attacker_raw, failures)
+            if algorithm == MLDSA65:
+                held = node.pq_initial_validator
+                assert held is not None
+                await capture_single_mldsa65_receipt(
+                    rpc_call, RPC, held, WORKDIR / "consensus-receipt.json"
+                )
         finally:
             for service in reversed(services):
                 if service.returncode is None:

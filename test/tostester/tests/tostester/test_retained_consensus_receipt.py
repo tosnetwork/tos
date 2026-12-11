@@ -4,8 +4,8 @@ from typing import Any
 
 import pytest
 from pytosiq_core import Builder
-from tostester.retained_consensus import capture_mldsa65_receipt
-from tostester.zerostate import PqInitialValidator
+from tostester.retained_consensus import capture_mldsa65_receipt, configure_retained_consensus
+from tostester.zerostate import NetworkConfig, PqInitialValidator
 
 
 def encoded(value):
@@ -59,18 +59,41 @@ def fixture_results():
     return held, block, config, finality
 
 
-@pytest.mark.parametrize("control", ["valid", "wrong-key", "wrong-block", "wrong-suite"])
+def test_select_retained_consensus_without_overwriting_the_legacy_defaults():
+    config = NetworkConfig()
+    assert configure_retained_consensus(config, "mldsa44") == 1
+    assert config.global_version == 16 and config.pq_consensus_suites is None
+    with pytest.raises(ValueError, match="unknown retained consensus suite"):
+        configure_retained_consensus(config, "typo")
+    assert config.global_version == 16 and config.pq_consensus_suites is None
+    assert configure_retained_consensus(config, "mldsa65") == 6
+    assert config.global_version == 17 and config.pq_consensus_suites == 4
+
+
+@pytest.mark.parametrize(
+    "control", ["valid", "single-validator", "wrong-key", "wrong-block", "wrong-suite"]
+)
 @pytest.mark.asyncio
 async def test_retained_consensus_receipt(tmp_path, control):
     held, block, config, certificate = fixture_results()
-    endpoints = ("primary", "observer1", "observer2")
+    endpoints = (
+        ("primary",) if control == "single-validator" else ("primary", "observer1", "observer2")
+    )
 
     def rpc(method, *, endpoint, **params):
         assert endpoint in endpoints
         if method == "getMasterchainInfo":
-            return {"result": {"last": {**block, "seqno": 6 if endpoint == "primary" else 5}}}
+            return {
+                "result": {
+                    "last": {
+                        **block,
+                        "seqno": 6 if len(endpoints) == 3 and endpoint == "primary" else 5,
+                    }
+                }
+            }
         assert params["block_id"] == block and params["with_proof"] is True
         if method == "getConfigParam":
+            assert params["include_decoded"] is True
             value = deepcopy(config[params["param"]])
             if params["param"] == 34 and control == "wrong-key":
                 value["validator_set"]["validators"][0]["key_id"] = encoded(b"z" * 32)
@@ -84,10 +107,12 @@ async def test_retained_consensus_receipt(tmp_path, control):
         return {"result": value}
 
     path = tmp_path / "consensus-receipt.json"
-    if control != "valid":
+    if control.startswith("wrong-"):
         with pytest.raises(ValueError, match="ML-DSA-65 receipt"):
             await capture_mldsa65_receipt(rpc, endpoints, held, path)
         assert not path.exists()
     else:
-        await capture_mldsa65_receipt(rpc, endpoints, held, path)
+        await capture_mldsa65_receipt(
+            rpc, endpoints, held, path, expected_views=1 if control == "single-validator" else 3
+        )
         assert path.is_file()

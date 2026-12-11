@@ -5,15 +5,38 @@ import base64
 import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pytosiq_core import Cell
 from pytosiq_core.tlb.config import ConfigParam8
 
-from .pq_initial_validator import CONSENSUS_SUITE_BITS, CONSENSUS_SUITE_LENGTHS, MLDSA65
-from .zerostate import PqInitialValidator
+from .pq_initial_validator import CONSENSUS_SUITE_BITS, CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA65
+from .zerostate import NetworkConfig, PqInitialValidator
 
 BLOCK_ID_FIELDS = ("workchain", "shard", "seqno", "root_hash", "file_hash")
+
+
+def configure_retained_consensus(config: NetworkConfig, suite: str) -> int:
+    if suite == "mldsa44":
+        return MLDSA44
+    if suite != "mldsa65":
+        raise ValueError(f"unknown retained consensus suite {suite!r}")
+    config.global_version = 17
+    config.pq_consensus_suites = CONSENSUS_SUITE_BITS[MLDSA65]
+    return MLDSA65
+
+
+async def capture_single_mldsa65_receipt(
+    rpc_call: Callable[..., dict[str, Any]],
+    endpoint: str,
+    held: PqInitialValidator,
+    output: Path,
+) -> None:
+    def call(method: str, *, endpoint: str, **params: Any) -> dict[str, Any]:
+        del endpoint
+        return rpc_call(method, **params)
+
+    await capture_mldsa65_receipt(call, (endpoint,), held, output, expected_views=1)
 
 
 def block_identity(block: dict[str, Any]) -> tuple[Any, ...]:
@@ -25,10 +48,16 @@ async def capture_mldsa65_receipt(
     endpoints: Sequence[str],
     held: PqInitialValidator,
     output: Path,
+    *,
+    expected_views: Literal[1, 3] = 3,
 ) -> None:
-    """Read policy, roster and matching native finality from three live nodes."""
-    if len(set(endpoints)) != 3 or len(endpoints) != 3 or held.algorithm_id != MLDSA65:
-        raise ValueError("ML-DSA-65 receipt requires the validator and two independent observers")
+    """Read the policy, roster and finality from the requested live nodes."""
+    if (
+        len(endpoints) != expected_views
+        or len(set(endpoints)) != expected_views
+        or held.algorithm_id != MLDSA65
+    ):
+        raise ValueError("ML-DSA-65 receipt requires the requested independent live nodes")
 
     async def read(endpoint: str, method: str, **params: Any) -> dict[str, Any]:
         response = await asyncio.to_thread(rpc_call, method, endpoint=endpoint, **params)
@@ -49,7 +78,7 @@ async def capture_mldsa65_receipt(
             "getConfigParam",
             block_id=target,
             param=number,
-            include_decoded=number == 34,
+            include_decoded=True,
             with_proof=True,
         )
         for number in (8, 34, 49)

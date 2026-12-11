@@ -828,6 +828,7 @@ jobs:
         env:
           TOS_BUILD_DIR: ${{ github.workspace }}/build
           TOSCTL: ${{ github.workspace }}/build/operator-rust-target/debug/tosctl
+          TOS_E2E_CONSENSUS_ALGORITHM: mldsa65
         run: |
           set -euo pipefail
           uv run --frozen python -u scripts/agent-query-api-e2e.py
@@ -839,6 +840,7 @@ jobs:
         env:
           TOS_BUILD_DIR: ${{ github.workspace }}/build
           TOSCTL: ${{ github.workspace }}/build/operator-rust-target/debug/tosctl
+          TOS_E2E_CONSENSUS_ALGORITHM: mldsa65
         run: |
           set -euo pipefail
           uv run --frozen python -u scripts/proof-attestation-e2e.py
@@ -848,6 +850,8 @@ jobs:
 
       - name: Exercise the retained token route through standalone wallet services
         timeout-minutes: 12
+        env:
+          TOS_E2E_CONSENSUS_ALGORITHM: mldsa65
         run: uv run --frozen python -u scripts/wc0-token-index-e2e.py
 
       - name: Retain manifests for the agent and wallet route rehearsals
@@ -865,12 +869,19 @@ jobs:
             test/integration/.agent-economy-composed-e2e/consensus-receipt.json
             test/integration/.agent-economy-composed-e2e/chain-evidence.jsonl
             test/integration/.agent-query-api-e2e/manifest.json
+            test/integration/.agent-query-api-e2e/consensus-receipt.json
             test/integration/.agent-chain-index-e2e/manifest.json
+            test/integration/.agent-chain-index-e2e/consensus-receipt.json
             test/integration/.proof-attestation-e2e/manifest.json
+            test/integration/.proof-attestation-e2e/consensus-receipt.json
             test/integration/.capability-registry-e2e/manifest.json
+            test/integration/.capability-registry-e2e/consensus-receipt.json
             test/integration/.dispute-e2e/manifest.json
+            test/integration/.dispute-e2e/consensus-receipt.json
             test/integration/.service-actor-e2e/provenance.json
+            test/integration/.service-actor-e2e/consensus-receipt.json
             test/integration/.wc0-token-index-e2e/provenance.json
+            test/integration/.wc0-token-index-e2e/consensus-receipt.json
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
