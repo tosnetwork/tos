@@ -19,6 +19,12 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "test/tostester/src"))
 
+from tostester.n6_clock import (  # noqa: E402
+    ClockInterval,
+    ClockProbe,
+    bound_controller_time,
+    bound_elapsed,
+)
 from tostester.n6_cluster import (  # noqa: E402
     ObservedBlock,
     SustainedObservationConfig,
@@ -1497,7 +1503,56 @@ def check_sustained_timing_split(directory: Path) -> None:
         raise AssertionError("structured finalization consumer accepted missing certificates")
 
 
+def check_clock_calibration() -> None:
+    before = ClockProbe("controller", "host-a", 1100, 100, 140, 1200)
+    after = ClockProbe("controller", "host-a", 1500, 490, 540, 1620)
+    origin = bound_controller_time(300, "host-a", before, after, max_rate_error_ppm=0)
+    require(origin == ClockInterval("controller", 1310, 1360), "asymmetric probe was collapsed")
+    drifted = bound_controller_time(300, "host-a", before, after, max_rate_error_ppm=100_000)
+    require(drifted == ClockInterval("controller", 1291, 1376), "rate error was lost")
+    finish = ClockInterval("controller", 1410, 1490)
+    require(bound_elapsed(origin, finish) == (50, 180), "delay lost worst-case endpoint error")
+    require(
+        bound_elapsed(origin, ClockInterval("controller", 1340, 1400)) == (0, 90),
+        "overlapping event bounds were not handled conservatively",
+    )
+    for operation, expected in (
+        (
+            lambda: bound_controller_time(99, "host-a", before, after, max_rate_error_ppm=0),
+            "bracket",
+        ),
+        (
+            lambda: bound_controller_time(
+                300, "different-boot", before, after, max_rate_error_ppm=0
+            ),
+            "clock identity",
+        ),
+        (
+            lambda: bound_controller_time(
+                300,
+                "host-a",
+                before,
+                ClockProbe("controller", "host-a", 1900, 490, 540, 2010),
+                max_rate_error_ppm=0,
+            ),
+            "inconsistent",
+        ),
+        (
+            lambda: bound_elapsed(origin, ClockInterval("changed-controller", 1410, 1490)),
+            "clock identity",
+        ),
+        (lambda: bound_elapsed(origin, ClockInterval("controller", 1200, 1290)), "causal"),
+    ):
+        try:
+            operation()
+        except ValueError as exc:
+            require(expected in str(exc), "wrong clock-calibration refusal")
+        else:
+            raise AssertionError(f"clock-calibration accepted a sample without {expected} evidence")
+
+
 def main() -> int:
+    check_clock_calibration()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         trace = "ab" * 32
