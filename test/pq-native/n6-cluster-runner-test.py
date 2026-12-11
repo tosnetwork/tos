@@ -1594,6 +1594,35 @@ def check_workload_block_proofs(directory: Path) -> None:
     require(captured["verified_block_ids"] == {"7": block_id}, "wrong acquired block ID")
 
 
+def check_calibrated_proof_cli(directory: Path) -> None:
+    checker = ROOT / "scripts/check-n6-resource-captures.py"
+    material = ["--block-proof-material", str(directory / "proofs")]
+    proof_options = material + [
+        "--native-proof-verifier",
+        str(directory / "verifier"),
+        "--expected-native-proof-verifier-sha256",
+        "ab" * 32,
+        "--trusted-anchor",
+        str(directory / "anchor.json"),
+        "--expected-trusted-anchor-sha256",
+        "cd" * 32,
+    ]
+    for options in (material, proof_options):
+        stderr = io.StringIO()
+        argv = [str(checker), "--artifact-dir", str(directory), *options]
+        with redirect_stderr(stderr), patch.object(sys, "argv", argv):
+            try:
+                runpy.run_path(str(checker), run_name="__main__")
+            except SystemExit as error:
+                require(
+                    error.code == 2
+                    and "calibrated block proof replay requires" in stderr.getvalue(),
+                    "proof options were not refused for missing calibration or proof inputs",
+                )
+            else:
+                raise AssertionError("incomplete calibrated proof invocation was accepted")
+
+
 def check_sustained_timing_split(directory: Path) -> None:
     session = "masterchain-session"
     nodes = ("node-a", "node-b")
@@ -2906,6 +2935,7 @@ def main() -> int:
         check_workload_steady_masterchain_blocks()
         check_sustained_timing_split(root)
         check_workload_block_proofs(root)
+        check_calibrated_proof_cli(root)
         check_latency_profile_binding()
         no_latency = load_latency_profile(
             ROOT / "test/pq-native/n6-scale-profiles/no-simulated-latency.json"

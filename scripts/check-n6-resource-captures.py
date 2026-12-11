@@ -14,6 +14,7 @@ from tostester.n6_finality_capture import (  # noqa: E402
     evaluate_finalized_height_stall,
     evaluate_workload_finality,
     replay_workload_finality,
+    verify_workload_block_proofs,
 )
 from tostester.n6_host_cpu import verify_cpu_evidence  # noqa: E402
 from tostester.n6_host_network import verify_validator_links  # noqa: E402
@@ -69,6 +70,11 @@ def main() -> None:
         type=Path,
         help="replay frozen workload traces using the verified remote process clocks",
     )
+    parser.add_argument("--block-proof-material", type=Path)
+    parser.add_argument("--native-proof-verifier", type=Path)
+    parser.add_argument("--expected-native-proof-verifier-sha256")
+    parser.add_argument("--trusted-anchor", type=Path)
+    parser.add_argument("--expected-trusted-anchor-sha256")
     args = parser.parse_args()
     calibration_paths = (args.before_probes, args.after_probes, args.controller_window)
     calibration_requested = any(path is not None for path in calibration_paths)
@@ -106,6 +112,17 @@ def main() -> None:
         parser.error("resource threshold evaluation requires the approved measurement manifest")
     if args.finality_artifact_dir is not None and args.measurement_manifest is None:
         parser.error("calibrated finality requires the approved measurement manifest and probes")
+    proof_args = (
+        args.block_proof_material,
+        args.native_proof_verifier,
+        args.expected_native_proof_verifier_sha256,
+        args.trusted_anchor,
+        args.expected_trusted_anchor_sha256,
+    )
+    if any(proof_args) and (not all(proof_args) or args.finality_artifact_dir is None):
+        parser.error(
+            "calibrated block proof replay requires finality, material, verifier, anchor and both digests"
+        )
     root = args.artifact_dir.resolve()
     manifest = json.loads((root / "manifest.json").read_text())
     result = json.loads((root / "result.json").read_text())
@@ -377,6 +394,10 @@ def main() -> None:
         )
         finality = replay_workload_finality(args.finality_artifact_dir, workload_report, run_id)
         stage = finality["stages"][args.workload_stage_index]
+        if all(proof_args):
+            report["verified_finality_block_proofs"] = verify_workload_block_proofs(
+                {"stages": [stage]}, *proof_args
+            )
         bounded = bound_workload_finality(
             stage,
             pairs,
