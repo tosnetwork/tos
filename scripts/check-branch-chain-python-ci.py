@@ -192,6 +192,45 @@ def validate_mixed_workload_archive(text: str) -> None:
     )
 
 
+def validate_mixed_workload_failure_archive(text: str) -> re.Match[str]:
+    workload = re.search(
+        r"(?ms)^      - name: Exercise the same wallet load on a mixed v17 committee\n"
+        r"        id: mixed_workload\n",
+        text,
+    )
+    upload = re.search(
+        r"(?ms)^      - name: Retain v17 mixed workload failure evidence\n"
+        r"(?P<body>.*?)(?=^      - |\Z)",
+        text,
+    )
+    require(
+        workload is not None and upload is not None and workload.end() < upload.start(),
+        "mixed workload failure evidence must follow the workload step",
+    )
+    expected = (
+        "        if: failure() && steps.mixed_workload.outcome == 'failure'\n"
+        "        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n"
+        "        with:\n"
+        "          name: bench-mixed-v17-failure-${{ github.sha }}\n"
+        "          path: |\n"
+        "            build/bench-mixed-v17/results.json\n"
+        "            build/bench-mixed-v17/offline-finality.json\n"
+        "            build/bench-mixed-v17/measurement-finality/\n"
+        "            build/bench-mixed-v17/measurement-block-proofs/\n"
+        "            build/bench-mixed-v17/stage-quantum-1/result.json\n"
+        "            build/bench-mixed-v17/stage-quantum-1/blocks.csv\n"
+        "            build/bench-mixed-v17/network/node*/n6-trace.jsonl\n"
+        "            build/bench-mixed-v17/network/node*/session-logs\n"
+        "          if-no-files-found: ignore\n"
+        "          retention-days: 14"
+    )
+    require(
+        upload.group("body").rstrip("\n") == expected,
+        "mixed workload failure evidence must upload only the approved diagnostic paths",
+    )
+    return upload
+
+
 def validate_unconditional_steps(text: str) -> None:
     # Always-on evidence upload cannot skip a test. All jobs and runtime gates
     # retain the unconditional coverage rule, including any other upload step.
@@ -227,6 +266,8 @@ def validate_unconditional_steps(text: str) -> None:
             text = text.replace(
                 archive.group(0), archive.group(0).replace("        if: always()\n", ""), 1
             )
+    failure_archive = validate_mixed_workload_failure_archive(text)
+    text = text[: failure_archive.start()] + text[failure_archive.end() :]
     for name, command in (
         ("Collect disposable node failure logs", "python3 scripts/collect-disposable-node-logs.py"),
         ("Retain disposable node failure logs", None),

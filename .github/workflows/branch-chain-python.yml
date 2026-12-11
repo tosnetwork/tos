@@ -593,6 +593,7 @@ jobs:
           retention-days: 14
 
       - name: Exercise the same wallet load on a mixed v17 committee
+        id: mixed_workload
         timeout-minutes: 12
         run: |
           bench_dir="$GITHUB_WORKSPACE/build/bench-mixed-v17"
@@ -687,6 +688,23 @@ jobs:
         with:
           name: bench-mixed-v17-${{ github.sha }}
           path: build/bench-mixed-v17-evidence.tar.gz
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Retain v17 mixed workload failure evidence
+        if: failure() && steps.mixed_workload.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bench-mixed-v17-failure-${{ github.sha }}
+          path: |
+            build/bench-mixed-v17/results.json
+            build/bench-mixed-v17/offline-finality.json
+            build/bench-mixed-v17/measurement-finality/
+            build/bench-mixed-v17/measurement-block-proofs/
+            build/bench-mixed-v17/stage-quantum-1/result.json
+            build/bench-mixed-v17/stage-quantum-1/blocks.csv
+            build/bench-mixed-v17/network/node*/n6-trace.jsonl
+            build/bench-mixed-v17/network/node*/session-logs
           if-no-files-found: ignore
           retention-days: 14
 
