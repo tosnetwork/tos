@@ -155,6 +155,23 @@ def verify_genesis_member(decoded, node_dir: Path, key_tool: Path):
     assert base64.b64decode(member["pq_public_key"], validate=True) == bytes.fromhex(
         public.group(1)
     )
+    return {
+        "validator_id": base64.b64encode(validator_id).decode(),
+        "adnl_address": base64.b64encode(adnl).decode(),
+        "key_id": base64.b64encode(bytes.fromhex(key_id.group(1))).decode(),
+        "pq_public_key": base64.b64encode(bytes.fromhex(public.group(1))).decode(),
+    }
+
+
+def verify_public_genesis_witness(decoded, witness: dict) -> None:
+    assert decoded["total"] == decoded["main"] == 1
+    member = decoded["validators"][0]
+    expected = hashlib.sha256(INITIAL_VALIDATOR_DOMAIN + b"validator-id\x00" + bytes(4)).digest()
+    assert base64.b64decode(witness["validator_id"], validate=True) == expected
+    for field in ("validator_id", "adnl_address", "key_id", "pq_public_key"):
+        assert witness[field] == member[field], (
+            f"Config34 genesis {field} differs from public witness"
+        )
 
 
 def main():
