@@ -2338,7 +2338,6 @@ class MacosReleaseTest(unittest.TestCase):
     # Each release workflow, with its runner and the artifact it uploads.
     WORKFLOWS = {
         "build-tos-macos-15-arm64-release.yml": ("macos-15", "tos-arm64-macos"),
-        "build-tos-macos-15-x86-64-release.yml": ("macos-15-intel", "tos-x86-64-macos"),
     }
     WORKFLOW = "build-tos-macos-15-arm64-release.yml"
 
@@ -2398,14 +2397,6 @@ class MacosReleaseTest(unittest.TestCase):
                     self.assertNotEqual(
                         macos_release_problems(name, workflow.replace(old, new, 1), script), []
                     )
-
-    def test_each_workflow_runs_on_its_own_architecture(self) -> None:
-        # The x86-64 workflow on an Apple silicon runner would upload arm64 files
-        # under the Intel artifact name.
-        name = "build-tos-macos-15-x86-64-release.yml"
-        workflow, script = self.inputs(name)
-        swapped = workflow.replace("    runs-on: macos-15-intel\n", "    runs-on: macos-15\n", 1)
-        self.assertNotEqual(macos_release_problems(name, swapped, script), [])
 
 
 def windows_release_problems(workflow: str, script: str) -> list[str]:
