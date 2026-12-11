@@ -313,6 +313,7 @@ jobs:
     if: ${{ inputs.product_stake && !inputs.exact_ancestor }}
     env:
       STAKE_ROUTE: ${{ inputs.stake_route }}
+      TOS_AUTH_NETWORK_TAG: "5454545454545454545454545454545454545454545454545454545454545454"
     runs-on: ubuntu-24.04
     timeout-minutes: 165
     container:
