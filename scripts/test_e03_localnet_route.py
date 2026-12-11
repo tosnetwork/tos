@@ -32,6 +32,36 @@ def load_seed(monkeypatch):
     return module
 
 
+def test_explorer_config_uses_local_genesis_and_lite_proof_verifier(monkeypatch, tmp_path):
+    path = Path(__file__).with_name("toscan-explorer-e2e.py")
+    spec = importlib.util.spec_from_file_location("e03_explorer", path)
+    explorer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(explorer)
+    config = tmp_path / "tosctl-explorer.json"
+    verifier = tmp_path / "tos-proof-verify"
+    genesis = tmp_path / "localnet" / "state" / "zerostate.boc"
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[1:3] == ["config", "generate"]:
+            config.write_text("{}")
+        else:
+            kwargs["stdout"].write('{"schema_version":1}\n')
+
+    monkeypatch.setattr(explorer.subprocess, "run", run)
+    monkeypatch.setattr(explorer, "DEFAULT_PROOF_VERIFIER", verifier, raising=False)
+    explorer.generate_explorer_config(
+        tmp_path / "tosctl", config, "http://127.0.0.1:19451", "127.0.0.1:19453"
+    )
+    assert calls[-1] == [str(verifier), "anchor", "--zerostate", str(genesis)]
+    proof = json.loads(config.read_text())["proof_verifier"]
+    assert proof["executable"] == str(verifier)
+    assert proof["anchor_file"] == str(tmp_path / "proof-anchor.json")
+    assert Path(proof["anchor_file"]).read_text() == '{"schema_version":1}\n'
+    assert proof["liteserver_config"] == str(tmp_path / "localnet" / "lite-client.json")
+
+
 def test_pool_creation_names_owner_and_validator_wallets_only(monkeypatch):
     seed = load_seed(monkeypatch)
     calls = []

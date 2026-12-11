@@ -46,6 +46,24 @@ with tempfile.TemporaryDirectory(prefix="n6-criteria-hash-") as raw:
         if "zero threshold" not in str(exc):
             fail(f"zero threshold reported the wrong release refusal: {exc}")
 
+    reviewed = dict(reviewed_zero)
+    reviewed.update(dict.fromkeys(module.POSITIVE_CRITERIA_FIELDS, 1))
+    threshold = "max_p99_persisted_finality_ms"
+    reviewed_criteria = root / "reviewed-criteria.json"
+    reviewed_criteria.write_text(json.dumps(reviewed), encoding="utf-8")
+    module.load_acceptance_criteria(reviewed_criteria, release=True)
+    for encoded in ("NaN", "Infinity", "-Infinity", "1e309"):
+        reviewed_criteria.write_text(
+            json.dumps(reviewed | {threshold: "VALUE"}).replace('"VALUE"', encoded),
+            encoding="utf-8",
+        )
+        try:
+            module.load_acceptance_criteria(reviewed_criteria, release=True)
+            fail(f"accepted non-finite {threshold}: {encoded}")
+        except module.ManifestError as exc:
+            if threshold not in str(exc):
+                fail(f"non-finite threshold reported the wrong refusal: {exc}")
+
     copied_criteria.write_text(json.dumps(criteria, sort_keys=True) + "\n", encoding="utf-8")
     matrix.write_text('{"schema_version":1}\n', encoding="utf-8")
     manifest = {

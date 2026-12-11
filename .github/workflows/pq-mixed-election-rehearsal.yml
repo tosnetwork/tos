@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       target_committee:
-        description: Seven comma-separated suite names for the isolated v17 election
+        description: Seven suite names for the isolated v17 election. The 3/2/2 roster also runs the quorum and retirement drills.
         type: string
         default: mldsa44,mldsa44,mldsa44,mldsa65,mldsa65,mldsa87,mldsa87
 

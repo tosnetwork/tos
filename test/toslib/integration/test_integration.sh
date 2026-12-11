@@ -20,6 +20,7 @@ trap cleanup EXIT
 echo "=== Building consumer project ==="
 cmake -S "$SCRIPT_DIR" -B "$CONSUMER_BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE \
   -DCMAKE_PREFIX_PATH="$INSTALL_PREFIX"
 
 cmake --build "$CONSUMER_BUILD_DIR" -j
