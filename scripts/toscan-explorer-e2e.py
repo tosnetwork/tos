@@ -44,6 +44,10 @@ from e03_http_trace import record as record_e03_http
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_WORKDIR = REPO / "test/integration/.toscan-explorer-e2e"
+DEFAULT_PROOF_VERIFIER = (
+    Path(os.environ.get("TOS_BUILD_DIR", REPO / "build")).resolve()
+    / "lite-client/proof-verify/tos-proof-verify"
+)
 CONTRACT_KINDS = {
     "agent_account",
     "capability_registry",
@@ -142,6 +146,24 @@ def generate_explorer_config(tosctl: Path, path: Path, rpc_origin: str, http_bin
     config["voting"] = None
     config["tick_interval"] = 1
     config["log"] = None
+    localnet = path.parent / "localnet"
+    anchor = path.parent / "proof-anchor.json"
+    with anchor.open("w") as output:
+        subprocess.run(
+            [
+                str(DEFAULT_PROOF_VERIFIER),
+                "anchor",
+                "--zerostate",
+                str(localnet / "state/zerostate.boc"),
+            ],
+            check=True,
+            stdout=output,
+        )
+    config["proof_verifier"] = {
+        "executable": str(DEFAULT_PROOF_VERIFIER),
+        "anchor_file": str(anchor),
+        "liteserver_config": str(localnet / "lite-client.json"),
+    }
     path.write_text(json.dumps(config, indent=2) + "\n")
 
 
@@ -209,6 +231,8 @@ def main():
     tosctl = Path(args.tosctl).resolve()
     if not tosctl.exists():
         parser.error(f"tosctl binary not found: {tosctl}")
+    if not os.access(DEFAULT_PROOF_VERIFIER, os.X_OK):
+        parser.error(f"build tos-proof-verify before running the gate: {DEFAULT_PROOF_VERIFIER}")
     shutil.rmtree(workdir, ignore_errors=True)
     workdir.mkdir(parents=True)
     rpc_origin = f"http://127.0.0.1:{args.rpc_port}"
