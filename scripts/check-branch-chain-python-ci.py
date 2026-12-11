@@ -775,6 +775,12 @@ def validate_retained_agent_wallet_routes(text: str) -> None:
         re.search(rf"(?m)^\s+{stage_a}[ \t]*$", text) is not None,
         "retained Stage A route must run the complete ML-DSA-65 rehearsal",
     )
+    for suffix in ("elector-input-transaction", "pool-order"):
+        artifact = f"build/retained-stage-a/*/artifacts/pq-round-*-validator-*-{suffix}.boc"
+        require(
+            re.search(rf"(?m)^\s+{re.escape(artifact)}[ \t]*$", text) is not None,
+            f"retained Stage A route must archive raw {suffix} BOCs",
+        )
 
     lifecycle = re.escape(
         "uv run --frozen python -u scripts/nominator-pool-lifecycle-e2e.py "

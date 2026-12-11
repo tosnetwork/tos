@@ -896,14 +896,46 @@ jobs:
           cargo build --manifest-path tosctl/src/Cargo.toml --locked -p contracts --example pq_pool_stake_order
           uv run --frozen python -u scripts/validator-election-stage-a.py --mode pq-launch-gate --stage a --consensus-algorithm mldsa65 --build-dir build --output-root build/retained-stage-a --pq-pool-stake-order-binary build/operator-rust-target/debug/examples/pq_pool_stake_order
 
-      - name: Retain the Stage A report and validator transition manifest
+      - name: Verify the Stage A archive contains all twelve public stake orders
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          report_path, = Path("build/retained-stage-a").glob("*/report.json")
+          report = json.loads(report_path.read_bytes())
+          expected = {(round_number, seat) for round_number in range(1, 4) for seat in range(1, 5)}
+          seen = set()
+          for event in report["events"]:
+              if event["event"] != "pq_candidate_elector_input_observed":
+                  continue
+              key = event["round"], event["validator"]
+              if key not in expected or key in seen:
+                  raise SystemExit(f"Unexpected or duplicate Stage A stake order {key}")
+              stem = f"pq-round-{key[0]}-validator-{key[1]}"
+              directory = report_path.parent / "artifacts"
+              transaction = (directory / f"{stem}-elector-input-transaction.boc").read_bytes()
+              provenance = event["elector_input_boc"]
+              if len(transaction) != provenance["size"] or hashlib.sha256(transaction).hexdigest() != provenance["sha256"]:
+                  raise SystemExit(f"Stage A Elector transaction archive does not match the report for {key}")
+              if not (directory / f"{stem}-pool-order.boc").read_bytes():
+                  raise SystemExit(f"Missing Stage A pool order bytes for {key}")
+              seen.add(key)
+          if seen != expected:
+              raise SystemExit(f"Missing Stage A stake order records for {sorted(expected - seen)}")
+          PY
+
+      - name: Retain the Stage A report, validator transitions and stake orders
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: retained-stage-a-mldsa65-${{ github.sha }}
           path: |
             build/retained-stage-a/*/report.json
             build/retained-stage-a/*/artifacts/f01-finality/capture-manifest.json
-          if-no-files-found: warn
+            build/retained-stage-a/*/artifacts/pq-round-*-validator-*-elector-input-transaction.boc
+            build/retained-stage-a/*/artifacts/pq-round-*-validator-*-pool-order.boc
+          if-no-files-found: error
           retention-days: 14
 
       - name: Exercise the retained Nominator Pool lifecycle with ML-DSA-65
