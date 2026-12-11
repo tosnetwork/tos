@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test/tostester/src"))
+from tostester.n6_resource_windows import derive_resource_windows  # noqa: E402
 from tostester.n6_resources import ResourceWindow, verify_frozen_resource_capture  # noqa: E402
 
 
@@ -22,7 +23,20 @@ def main() -> None:
         type=Path,
         help="Require coverage in already calibrated per-node monotonic windows",
     )
+    parser.add_argument("--before-probes", type=Path)
+    parser.add_argument("--after-probes", type=Path)
+    parser.add_argument("--controller-window", type=Path)
     args = parser.parse_args()
+    calibration_paths = (args.before_probes, args.after_probes, args.controller_window)
+    calibration_requested = any(path is not None for path in calibration_paths)
+    if calibration_requested and (
+        args.clock_windows is not None or any(path is None for path in calibration_paths)
+    ):
+        parser.error("provide all three calibration inputs or --clock-windows")
+    if (calibration_requested or args.clock_windows is not None) and (
+        args.expected_run_id is None or args.expected_validator_engine_sha256 is None
+    ):
+        parser.error("window verification requires an expected run ID and validator engine digest")
     root = args.artifact_dir.resolve()
     manifest = json.loads((root / "manifest.json").read_text())
     result = json.loads((root / "result.json").read_text())
@@ -50,9 +64,8 @@ def main() -> None:
         raise ValueError("resource capture roster differs from the cluster manifest")
     windows = {}
     windows_digest = None
+    clock_calibration = None
     if args.clock_windows is not None:
-        if args.expected_run_id is None or args.expected_validator_engine_sha256 is None:
-            parser.error("--clock-windows requires an expected run ID and validator engine digest")
         windows_bytes = args.clock_windows.read_bytes()
         window_config = json.loads(windows_bytes)
         if (
@@ -69,6 +82,28 @@ def main() -> None:
         except TypeError as error:
             raise ValueError("resource window file has malformed node windows") from error
         windows_digest = hashlib.sha256(windows_bytes).hexdigest()
+    elif (
+        args.before_probes is not None
+        and args.after_probes is not None
+        and args.controller_window is not None
+    ):
+        inputs = {
+            "before": args.before_probes.read_bytes(),
+            "after": args.after_probes.read_bytes(),
+            "window": args.controller_window.read_bytes(),
+        }
+        windows, bounds = derive_resource_windows(
+            json.loads(inputs["before"]),
+            json.loads(inputs["after"]),
+            json.loads(inputs["window"]),
+            run_id,
+        )
+        clock_calibration = {
+            "input_sha256": {
+                label: hashlib.sha256(data).hexdigest() for label, data in inputs.items()
+            },
+            "host_window_bounds_ns": bounds,
+        }
     verified = {}
     for node in nodes:
         name = node.get("name")
@@ -83,7 +118,7 @@ def main() -> None:
             or not isinstance(receipt, dict)
         ):
             raise ValueError(f"node {name} has no portable resource capture receipt")
-        if windows_digest is not None and name not in windows:
+        if (windows_digest is not None or clock_calibration is not None) and name not in windows:
             raise ValueError(f"node {name} has no resource measurement window")
         actual = verify_frozen_resource_capture(
             capture, name, run_id, receipt, window=windows.get(name)
@@ -97,10 +132,14 @@ def main() -> None:
             raise ValueError(f"node {name} ran a different validator engine")
         verified[name] = actual
     report = {"run_id": run_id, "resource_captures": verified}
+    if (windows_digest is not None or clock_calibration is not None) and set(windows) != set(
+        verified
+    ):
+        raise ValueError("resource window file includes a node outside the expected roster")
     if windows_digest is not None:
-        if set(windows) != set(verified):
-            raise ValueError("resource window file includes a node outside the expected roster")
         report["resource_clock_windows_sha256"] = windows_digest
+    if clock_calibration is not None:
+        report["resource_clock_calibration"] = clock_calibration
     print(json.dumps(report, indent=2, sort_keys=True))
 
 

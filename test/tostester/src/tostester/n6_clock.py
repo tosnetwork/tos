@@ -35,20 +35,13 @@ class ClockInterval:
     latest_ns: int
 
 
-def bound_controller_time(
+def _validate_probes(
     event_ns: int,
     host_clock_id: str,
     before: ClockProbe,
     after: ClockProbe,
-    *,
     max_rate_error_ppm: int,
-) -> ClockInterval:
-    """Map an event bracketed by two probes to the controller's monotonic clock.
-
-    Each request and response provides one bound. Both one-way delays may be
-    asymmetric. Expand each bound for relative rate error over the time from
-    its host timestamp to the event, then intersect the bounds.
-    """
+) -> None:
     if (
         not host_clock_id
         or before.host_clock_id != host_clock_id
@@ -74,6 +67,18 @@ def bound_controller_time(
             or probe.host_received_ns > probe.host_sent_ns
         ):
             raise ValueError("invalid calibration probe timestamp order")
+
+
+def bound_controller_time(
+    event_ns: int,
+    host_clock_id: str,
+    before: ClockProbe,
+    after: ClockProbe,
+    *,
+    max_rate_error_ppm: int,
+) -> ClockInterval:
+    """Map a host event bracketed by two probes to the controller's monotonic clock."""
+    _validate_probes(event_ns, host_clock_id, before, after, max_rate_error_ppm)
     if not (
         before.controller_received_ns < after.controller_sent_ns
         and before.host_sent_ns <= event_ns <= after.host_received_ns
@@ -103,6 +108,49 @@ def bound_controller_time(
     if earliest > latest:
         raise ValueError("calibration probes give inconsistent clock bounds")
     return ClockInterval(before.controller_clock_id, earliest, latest)
+
+
+def bound_host_time(
+    event_ns: int, before: ClockProbe, after: ClockProbe, *, max_rate_error_ppm: int
+) -> tuple[int, int]:
+    """Bound the host's time at a bracketed controller event."""
+    _validate_probes(event_ns, before.host_clock_id, before, after, max_rate_error_ppm)
+    if not (
+        before.controller_received_ns <= event_ns <= after.controller_sent_ns
+        and before.host_sent_ns < after.host_received_ns
+    ):
+        raise ValueError("calibration probes do not bracket the controller event")
+
+    # Divide by the smallest possible controller/host rate when inverting
+    # the approved relative rate bound. Delays need not be symmetric.
+    denominator = 1_000_000 - max_rate_error_ppm
+
+    def drift(stamp_ns: int) -> int:
+        return (abs(event_ns - stamp_ns) * max_rate_error_ppm + denominator - 1) // denominator
+
+    earliest = max(
+        before.host_sent_ns,
+        *(
+            probe.host_sent_ns
+            + event_ns
+            - probe.controller_received_ns
+            - drift(probe.controller_received_ns)
+            for probe in (before, after)
+        ),
+    )
+    latest = min(
+        after.host_received_ns,
+        *(
+            probe.host_received_ns
+            + event_ns
+            - probe.controller_sent_ns
+            + drift(probe.controller_sent_ns)
+            for probe in (before, after)
+        ),
+    )
+    if earliest > latest:
+        raise ValueError("calibration probes give inconsistent host clock bounds")
+    return earliest, latest
 
 
 def bound_elapsed(start: ClockInterval, finish: ClockInterval) -> tuple[int, int]:

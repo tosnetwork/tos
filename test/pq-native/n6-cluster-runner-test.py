@@ -26,6 +26,7 @@ from tostester.n6_clock import (  # noqa: E402
     ClockProbe,
     bound_controller_time,
     bound_elapsed,
+    bound_host_time,
 )
 from tostester.n6_cluster import (  # noqa: E402
     ObservedBlock,
@@ -1756,6 +1757,23 @@ def check_sustained_timing_split(directory: Path) -> None:
 
 
 def check_clock_calibration() -> None:
+    # The host runs 100 ns ahead. Round trips are intentionally asymmetric.
+    before = ClockProbe("controller", "host", 100, 206, 208, 113)
+    after = ClockProbe("controller", "host", 250, 351, 355, 261)
+    require(
+        bound_host_time(180, before, after, max_rate_error_ppm=0) == (275, 281),
+        "inverse bounds did not preserve the asymmetric send/receive envelope",
+    )
+    require(
+        bound_host_time(
+            150,
+            ClockProbe("controller", "host", 100, 200, 200, 100),
+            ClockProbe("controller", "host", 200, 400, 400, 200),
+            max_rate_error_ppm=500_000,
+        )
+        == (300, 300),
+        "inverse clock-rate bound excluded the fastest admissible host",
+    )
     before = ClockProbe("controller", "host-a", 1100, 100, 140, 1200)
     after = ClockProbe("controller", "host-a", 1500, 490, 540, 1620)
     origin = bound_controller_time(300, "host-a", before, after, max_rate_error_ppm=0)
@@ -1769,6 +1787,16 @@ def check_clock_calibration() -> None:
         "overlapping event bounds were not handled conservatively",
     )
     for operation, expected in (
+        (lambda: bound_host_time(1000, before, after, max_rate_error_ppm=0), "bracket"),
+        (
+            lambda: bound_host_time(
+                1300,
+                before,
+                ClockProbe("controller", "changed-host", 1500, 490, 540, 1620),
+                max_rate_error_ppm=0,
+            ),
+            "clock identity",
+        ),
         (
             lambda: bound_controller_time(99, "host-a", before, after, max_rate_error_ppm=0),
             "bracket",
@@ -1803,8 +1831,69 @@ def check_clock_calibration() -> None:
             raise AssertionError(f"clock-calibration accepted a sample without {expected} evidence")
 
 
+def check_calibrated_resource_window() -> None:
+    from tostester.n6_resource_windows import derive_resource_windows
+
+    controller = {"boot_id": "controller", "time_namespace_device": 1, "time_namespace_inode": 2}
+    host = {**controller, "boot_id": "validator"}
+    run_id, node, inventory = "resource-ci", "node-1", "a" * 64
+    window = {
+        "run_id": run_id,
+        "inventory_sha256": inventory,
+        "controller_clock": controller,
+        "start_monotonic_ns": 180,
+        "end_monotonic_ns": 200,
+        "max_sample_gap_ns": 20,
+        "max_clock_uncertainty_ns": 6,
+        "max_rate_error_ppm": 0,
+    }
+
+    def batch(phase: str, nonce: str, sent: int, received: int, a: int, b: int) -> dict:
+        request = {
+            "operation": "clock_probe",
+            "run_id": run_id,
+            "node_name": node,
+            "phase": phase,
+            "nonce": nonce,
+        }
+        probe = {
+            "request": request,
+            "response": {**request, "clock": host, "received_ns": a, "sent_ns": b},
+            "controller_clock": controller,
+            "controller_sent_ns": sent,
+            "controller_received_ns": received,
+        }
+        return {
+            "run_id": run_id,
+            "phase": phase,
+            "inventory_sha256": inventory,
+            "probes": {node: probe},
+        }
+
+    before = batch("before", "0" * 32, 100, 113, 206, 208)
+    after = batch("after", "1" * 32, 250, 261, 351, 355)
+    windows, bounds = derive_resource_windows(before, after, window, run_id)
+    require(
+        bounds[node] == {"start": (275, 281), "end": (295, 301)}
+        and (windows[node].start_monotonic_ns, windows[node].end_monotonic_ns) == (275, 301),
+        "resource reader selected the inner uncertain boundaries instead of the outer envelope",
+    )
+    for invalid, expected in (
+        ({"max_clock_uncertainty_ns": 5}, "uncertainty"),
+        ({"inventory_sha256": "b" * 64}, "inventory"),
+        ({"start_monotonic_ns": 112}, "bracket"),
+    ):
+        try:
+            derive_resource_windows(before, after, {**window, **invalid}, run_id)
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"resource calibration accepted {invalid}")
+
+
 def main() -> int:
     check_clock_calibration()
+    check_calibrated_resource_window()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         trace = "ab" * 32
