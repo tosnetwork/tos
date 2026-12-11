@@ -856,9 +856,14 @@ jobs:
           name: retained-agent-wallet-manifests-${{ github.sha }}
           path: |
             test/integration/.agent-wallet-account-e2e/process-map.json
+            test/integration/.agent-wallet-account-e2e/consensus-receipt.json
             test/integration/.task-escrow-e2e/process-map.json
+            test/integration/.task-escrow-e2e/consensus-receipt.json
+            test/integration/.task-escrow-e2e/e07-premature-timeout-receipts.json
             test/integration/.agent-economy-composed-e2e/manifest.json
             test/integration/.agent-economy-composed-e2e/process-map.json
+            test/integration/.agent-economy-composed-e2e/consensus-receipt.json
+            test/integration/.agent-economy-composed-e2e/chain-evidence.jsonl
             test/integration/.agent-query-api-e2e/manifest.json
             test/integration/.agent-chain-index-e2e/manifest.json
             test/integration/.proof-attestation-e2e/manifest.json

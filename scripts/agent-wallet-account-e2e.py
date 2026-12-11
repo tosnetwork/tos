@@ -721,6 +721,14 @@ async def main() -> int:
             client = await node.toslib_client()
             faucet = network.zerostate.main_wallet(client)
             await run_checks(faucet, node)
+            if algorithm == MLDSA65:
+                from tostester.retained_consensus import capture_mldsa65_receipt
+
+                held = node.pq_initial_validator
+                assert held is not None
+                await capture_mldsa65_receipt(
+                    rpc_call, (RPC, *OBSERVER_RPCS), held, WORKDIR / "consensus-receipt.json"
+                )
         finally:
             for task in (node_task, dht_task, *observer_tasks):
                 task.cancel()
