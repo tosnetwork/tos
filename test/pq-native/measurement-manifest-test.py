@@ -411,7 +411,6 @@ with tempfile.TemporaryDirectory(prefix="measurement-manifest-") as raw:
         except module.ManifestError as exc:
             expected = (
                 "release-grade measurement refuses open correctness questions: "
-                "classical-config-vote-tooling-incompatible-with-pq-contract, "
                 "classical-e2e-fixtures-incompatible-with-pq-consensus, "
                 "classical-stake-producers-incompatible-with-pq-elector, "
                 "merkle-base-state-mismatch"
