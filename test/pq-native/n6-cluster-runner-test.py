@@ -270,12 +270,16 @@ async def check_remote_clock_probe() -> None:
 
 
 async def check_remote_clock_probe_refusals() -> None:
+    clock = {
+        "boot_id": "clock-probe-fixture",
+        "time_namespace_device": 1,
+        "time_namespace_inode": 2,
+    }
     responder = (
         "import base64,json,sys; "
-        "from tostester.n6_clock import linux_monotonic_identity; "
         "response=json.loads(base64.urlsafe_b64decode(sys.argv[-1])); "
-        "response.update(clock=linux_monotonic_identity(), received_ns=5, sent_ns=6); "
-        "response.update(json.loads(sys.argv[1])); print(json.dumps(response))"
+        "response.update(clock=json.loads(sys.argv[1]), received_ns=5, sent_ns=6); "
+        "response.update(json.loads(sys.argv[2])); print(json.dumps(response))"
     )
     for alteration, error_text in (
         ({"nonce": "stale"}, "does not match its request"),
@@ -285,14 +289,15 @@ async def check_remote_clock_probe_refusals() -> None:
         ({"clock": {"boot_id": "other-boot"}}, "invalid remote clock identity or timestamps"),
     ):
         remote = RemoteCommandBackend(
-            {"node-1": [sys.executable, "-c", responder, json.dumps(alteration)]}
+            {"node-1": [sys.executable, "-c", responder, json.dumps(clock), json.dumps(alteration)]}
         )
-        try:
-            await remote.probe_clock("node-1", "clock-probe-ci", phase="before")
-        except ValueError as error:
-            require(error_text in str(error), str(error))
-        else:
-            raise AssertionError(f"clock probe accepted {alteration}")
+        with patch("tostester.process_backend.linux_monotonic_identity", return_value=clock):
+            try:
+                await remote.probe_clock("node-1", "clock-probe-ci", phase="before")
+            except ValueError as error:
+                require(error_text in str(error), str(error))
+            else:
+                raise AssertionError(f"clock probe accepted {alteration}")
 
 
 async def check_remote_resource_identity(directory: Path) -> None:
@@ -343,12 +348,34 @@ async def check_remote_resource_identity(directory: Path) -> None:
     )
 
 
+def write_resource_capture_fixture(directory: Path) -> None:
+    process = {
+        "node_id": "node-1",
+        "run_id": "resource-ci",
+        "pid": 1,
+        "executable_sha256": "a" * 64,
+        "boot_id": "resource-ci-fixture",
+        "start_ticks": 1,
+        "time_namespace_device": 1,
+        "time_namespace_inode": 2,
+        "clock_ticks_per_second": 100,
+        "sample_clock": "shared_linux_monotonic",
+    }
+    samples = [
+        {"process": process, "monotonic_ns": stamp, "wall_unix_ns": stamp, "cpu_ticks": tick}
+        for tick, stamp in enumerate((10, 20))
+    ]
+    (directory / "qualified-resource.jsonl").write_text(
+        "".join(json.dumps(sample) + "\n" for sample in samples)
+    )
+
+
 def check_resource_provenance_refusals(directory: Path) -> None:
     from tostester.n6_resources import read_resource_capture
 
     source = directory / "qualified-resource.jsonl"
     capture = read_resource_capture(source, "node-1", "resource-ci")
-    require(capture["sample_count"] >= 2, "resource capture lost real samples")
+    require(capture["sample_count"] >= 2, "resource capture lost complete samples")
     for node, run in (("node-2", "resource-ci"), ("node-1", "old-run")):
         try:
             read_resource_capture(source, node, run)
@@ -3003,9 +3030,12 @@ def main() -> int:
         validate_lite_transport_source(ROOT)
         check_threshold_proposal_source_binding()
         asyncio.run(check_backends(root))
-        asyncio.run(check_remote_clock_probe())
         asyncio.run(check_remote_clock_probe_refusals())
-        asyncio.run(check_remote_resource_identity(root))
+        if sys.platform == "linux":
+            asyncio.run(check_remote_clock_probe())
+            asyncio.run(check_remote_resource_identity(root))
+        else:
+            write_resource_capture_fixture(root)
         check_resource_provenance_refusals(root)
         check_frozen_resource_capture(root)
         check_resource_window(root)
