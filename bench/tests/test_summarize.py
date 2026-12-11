@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -738,6 +738,121 @@ class NodeBuildTest(unittest.TestCase):
         needed = buildinfo.needed_libraries(Path(sys.executable).resolve())
         if needed is not None:  # readelf is installed and the interpreter is an ELF file
             self.assertTrue(any(name.startswith("libc.so") for name in needed), needed)
+
+
+class WorkloadContractTests(unittest.TestCase):
+    def test_preregistered_workload(self) -> None:
+        from pytosiq_core import Builder
+        from tostester.n6_workload_contract import verify_workload_contract
+
+        commit, binary, run = "b" * 40, "3" * 64, "workload-ci"
+        addresses = {f"node-{slot}": f"10.47.0.{slot}" for slot in range(1, 22)}
+        hosts = json.dumps(
+            {
+                "hosts": [
+                    {"slot": slot, "node_ipv4": addresses[f"node-{slot}"]} for slot in range(1, 22)
+                ]
+            }
+        ).encode()
+        schedule = {
+            "warmup_duration_seconds": 30,
+            "measurement_duration_seconds": 120,
+            "drain_duration_seconds": 60,
+        }
+        manifest = {
+            "schema_version": 1,
+            "mode": "collection",
+            "dirty_tree": False,
+            "run_id": run,
+            "git_commit": commit,
+            "host_inventory_sha256": hashlib.sha256(hosts).hexdigest(),
+            "build": {"validator_engine_sha256": binary},
+            "chain": {
+                "committee_suite": "mldsa65",
+                "masterchain_committee_count": 21,
+                "global_id": -87204,
+            },
+            "network": {"profile_name": "baseline"},
+            "workload": {
+                "profile": "target-load",
+                "target_transactions_per_second": 20,
+                **schedule,
+            },
+        }
+        version = Builder().store_uint(0xC4, 8).store_uint(17, 32).store_uint(494, 64).end_cell()
+        policy = Builder().store_uint(0xA204, 16).end_cell()
+        declared: dict[str, Any] = {
+            "run_id": run,
+            "source_commit": commit,
+            "validators": 21,
+            "global_id": -87204,
+            "consensus_profile": "mldsa65",
+            "consensus_algorithm_ids_by_seat": [6] * 21,
+            "backend": {"network_profile": "baseline", "node_ipv4": addresses},
+            "chain_config": {
+                key: {"hash": cell.hash.hex(), "boc": cell.to_boc().hex()}
+                for key, cell in (("8", version), ("49", policy))
+            },
+            "workload_schedule": schedule,
+            "stages": [
+                {
+                    "offered_rate": 20.0,
+                    "messages_sent": 3000,
+                    "workload_head_evidence": {
+                        "steady_start_monotonic_ns": 100,
+                        "send_end_monotonic_ns": 120_000_000_100,
+                    },
+                }
+            ],
+        }
+        verify_workload_contract(manifest, hosts, declared, 0, binary)
+        wrong_policy = Builder().store_uint(0xA201, 16).end_cell()
+        for mutation, error_text in (
+            ({"source_commit": "a" * 40}, "source commit"),
+            ({"validators": 20}, "committee size"),
+            ({"consensus_algorithm_ids_by_seat": [1] + [6] * 20}, "seat algorithms"),
+            (
+                {
+                    "chain_config": {
+                        "8": declared["chain_config"]["8"],
+                        "49": {"boc": wrong_policy.to_boc().hex(), "hash": wrong_policy.hash.hex()},
+                    }
+                },
+                "observed CP8 or CP49",
+            ),
+            (
+                {
+                    "backend": {
+                        **declared["backend"],
+                        "node_ipv4": {**addresses, "node-21": "10.47.0.22"},
+                    }
+                },
+                "routed address",
+            ),
+            ({"workload_schedule": {**schedule, "warmup_duration_seconds": 31}}, "warmup_duration"),
+            ({"stages": [{**declared["stages"][0], "offered_rate": 21}]}, "offered rate"),
+            ({"stages": [{**declared["stages"][0], "messages_sent": 2999}]}, "send count"),
+            (
+                {
+                    "stages": [
+                        {
+                            **declared["stages"][0],
+                            "workload_head_evidence": {
+                                "steady_start_monotonic_ns": 100,
+                                "send_end_monotonic_ns": 1000,
+                            },
+                        }
+                    ]
+                },
+                "too short",
+            ),
+        ):
+            try:
+                verify_workload_contract(manifest, hosts, {**declared, **mutation}, 0, binary)
+            except ValueError as error:
+                self.assertIn(error_text, str(error))
+            else:
+                raise AssertionError(f"workload contract accepted incorrect {error_text}")
 
 
 if __name__ == "__main__":

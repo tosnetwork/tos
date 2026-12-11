@@ -32,6 +32,13 @@ def main() -> None:
     parser.add_argument("--workload-report", type=Path)
     parser.add_argument("--expected-workload-report-sha256")
     parser.add_argument("--workload-stage-index", type=int)
+    parser.add_argument(
+        "--measurement-manifest",
+        type=Path,
+        help="bind the workload to a previously validated N6 measurement manifest",
+    )
+    parser.add_argument("--expected-measurement-manifest-sha256")
+    parser.add_argument("--host-inventory", type=Path)
     args = parser.parse_args()
     calibration_paths = (args.before_probes, args.after_probes, args.controller_window)
     calibration_requested = any(path is not None for path in calibration_paths)
@@ -53,6 +60,17 @@ def main() -> None:
     ):
         parser.error(
             "workload binding requires the report, expected digest, stage index and probe inputs"
+        )
+    planned_inputs = (
+        args.measurement_manifest,
+        args.expected_measurement_manifest_sha256,
+        args.host_inventory,
+    )
+    if any(param is not None for param in planned_inputs) and (
+        args.workload_report is None or any(param is None for param in planned_inputs)
+    ):
+        parser.error(
+            "manifest binding requires the manifest, expected digest, host inventory and workload inputs"
         )
     root = args.artifact_dir.resolve()
     manifest = json.loads((root / "manifest.json").read_text())
@@ -123,12 +141,40 @@ def main() -> None:
             digest = hashlib.sha256(inputs["workload"]).hexdigest()
             if digest != args.expected_workload_report_sha256:
                 raise ValueError("workload report digest differs from the expected archive")
+            workload_report = json.loads(inputs["workload"])
             window_config = bind_workload_window(
-                json.loads(inputs["workload"]), window_config, run_id, args.workload_stage_index
+                workload_report, window_config, run_id, args.workload_stage_index
             )
+            if args.measurement_manifest is not None:
+                from tostester.n6_workload_contract import verify_workload_contract
+
+                inputs["measurement_manifest"] = args.measurement_manifest.read_bytes()
+                inputs["hosts"] = args.host_inventory.read_bytes()
+                if (
+                    hashlib.sha256(inputs["measurement_manifest"]).hexdigest()
+                    != args.expected_measurement_manifest_sha256
+                ):
+                    raise ValueError(
+                        "measurement manifest digest differs from the expected archive"
+                    )
+                verify_workload_contract(
+                    json.loads(inputs["measurement_manifest"]),
+                    inputs["hosts"],
+                    workload_report,
+                    args.workload_stage_index,
+                    args.expected_validator_engine_sha256,
+                )
+                if observer_count or validators != workload_report["validators"]:
+                    raise ValueError(
+                        "workload resource roster differs from the measured validator count"
+                    )
         windows, bounds = derive_resource_windows(
             json.loads(inputs["before"]), json.loads(inputs["after"]), window_config, run_id
         )
+        if args.measurement_manifest is not None and set(windows) != {
+            f"node-{slot}" for slot in range(1, validators + 1)
+        }:
+            raise ValueError("resource clock probes do not cover the scheduled validator seats")
         clock_calibration = {
             "input_sha256": {
                 label: hashlib.sha256(data).hexdigest() for label, data in inputs.items()

@@ -1460,7 +1460,15 @@ async def main(a: argparse.Namespace) -> int:
             if controller_clock is not None:
                 if linux_monotonic_identity() != controller_clock:
                     raise RuntimeError("benchmark controller clock changed during the measurement")
-                report.update(run_id=a.measurement_run_id, controller_clock=controller_clock)
+                report.update(
+                    run_id=a.measurement_run_id,
+                    controller_clock=controller_clock,
+                    workload_schedule={
+                        "warmup_duration_seconds": a.warmup,
+                        "measurement_duration_seconds": a.duration - a.warmup,
+                        "drain_duration_seconds": a.drain,
+                    },
+                )
             report_bytes = (json.dumps(report, indent=2) + "\n").encode()
             (a.out / "results.json").write_bytes(report_bytes)
             if a.measurement_run_id is not None:
