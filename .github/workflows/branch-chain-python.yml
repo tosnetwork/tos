@@ -952,6 +952,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Verify the raw Nominator Pool order, Elector reply and elected committee
+        run: uv run --frozen python scripts/verify_retained_chain_evidence.py nominator-pool build/retained-nominator-pool/*/report.json
+
       - name: Boot a four-validator PQ chain and exercise a transfer
         run: uv run python test/integration/test_basic.py
 

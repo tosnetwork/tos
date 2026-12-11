@@ -885,6 +885,17 @@ async def test_second_stake_feedback_records_exact_elector_reason(tmp_path, monk
     assert event["pool_order_transaction_lt"] == "70"
     assert event["classification"] == "ELECTOR_REPLY_OBSERVED"
 
+    await runner.record_pool_stake_feedback(query_id, label="pool-stake")
+    raw_receipt = runner.report.events[-1]["raw_receipt"]
+    for kind, expected in (("order", order_transaction), ("reply", elector_transaction)):
+        assert raw_receipt[kind] == {
+            "lt": str(expected.transaction_id.lt),
+            "cell_hash": expected.transaction_id.hash.hex(),
+            "boc_base64": base64.b64encode(expected.data).decode(),
+            "sha256": hashlib.sha256(expected.data).hexdigest(),
+        }
+    assert "raw_receipt" not in event
+
     class MissingOrder(FakeClient):
         async def raw_get_transactions(self, address, cursor):
             if address == pool and cursor is pool_second_page:

@@ -213,7 +213,7 @@ def _decoded_transaction(raw_transaction: Any) -> Transaction:
     return Transaction.deserialize(Cell.one_from_boc(raw_transaction.data).begin_parse())
 
 
-def _pool_order_transaction_lt(transactions: list[Any], query_id: int) -> str | None:
+def _pool_order_transaction(transactions: list[Any], query_id: int) -> Any | None:
     for raw_transaction in transactions:
         transaction = _decoded_transaction(raw_transaction)
         message = transaction.in_msg
@@ -222,8 +222,18 @@ def _pool_order_transaction_lt(transactions: list[Any], query_id: int) -> str | 
         body = message.body.begin_parse()
         if body.remaining_bits >= 96 and body.load_uint(32) == 0x4E73744B:
             if body.load_uint(64) == query_id:
-                return str(transaction.lt)
+                return raw_transaction
     return None
+
+
+def _raw_transaction_receipt(transaction: Any) -> dict[str, str]:
+    identity = transaction.transaction_id
+    return {
+        "lt": str(identity.lt),
+        "cell_hash": identity.hash.hex(),
+        "boc_base64": base64.b64encode(transaction.data).decode(),
+        "sha256": hashlib.sha256(transaction.data).hexdigest(),
+    }
 
 
 def _queued_stake_refusal(transactions: list[Any], query_id: int) -> dict[str, Any] | None:
@@ -1895,10 +1905,11 @@ class PoolLifecycle:
 
     # ----- plumbing -------------------------------------------------------
 
-    def event(self, name: str, **details: Any) -> None:
+    def event(self, name: str, **details: Any) -> dict[str, Any]:
         record = {"at": utc_now(), "event": name, **details}
         self.report.events.append(record)
         print(f"[{record['at']}] {name} {json.dumps(details, default=str)}", flush=True)
+        return record
 
     def check(self, name: str, passed: bool, **details: Any) -> bool:
         self.report.checks.append({"at": utc_now(), "check": name, "passed": passed, **details})
@@ -2263,7 +2274,8 @@ class PoolLifecycle:
             assert self.client is not None
             held = self.nodes[0].pq_initial_validator
             assert held is not None
-            active = decode_validator_set(await self.client.get_config_param(34))
+            config34 = await self.client.get_config_param(34)
+            active = decode_validator_set(config34)
             members = active["validators"]
             primary = [row for row in members if row["controller_id_hex"] == validator_id]
             if (
@@ -2273,11 +2285,12 @@ class PoolLifecycle:
                 or primary[0]["consensus_key_id_hex"] != held.key_id.hex()
             ):
                 raise AssertionError("elected Config34 does not bind the pool to its held suite and key")
-            self.event(
+            event = self.event(
                 "elected_consensus_suite_read_back", election_id=election_id,
                 consensus_algorithm_id=self.consensus_algorithm, validator_count=len(members),
                 config34_cell_hash=active["cell_hash"], pool_key_id=held.key_id.hex(),
             )
+            event["config34_boc_base64"] = base64.b64encode(config34.to_boc()).decode()
         index = selection.validator_adnl_pairs.index((validator_id, adnl_id))
         selected_weight = selection.weights[index] if index < len(selection.weights) else None
         self.pool_validator_selection = {
@@ -3886,6 +3899,7 @@ class PoolLifecycle:
             "pool_latest_cursor_lt": None,
             "collection_errors": {},
         }
+        raw_receipt = None
         try:
             pool_transactions, pages, complete, latest = await _transactions_since(
                 self.client, self.pool_address, pool_baseline
@@ -3894,11 +3908,21 @@ class PoolLifecycle:
             details["pool_pages_scanned"] = pages
             details["pool_window_complete"] = complete
             details["pool_latest_cursor_lt"] = str(latest.lt)
-            details["pool_order_transaction_lt"] = _pool_order_transaction_lt(
-                pool_transactions, query_id
-            )
+            order = _pool_order_transaction(pool_transactions, query_id)
+            if order is not None:
+                details["pool_order_transaction_lt"] = str(order.transaction_id.lt)
             details["elector_reply"] = elector_reply(pool_transactions, query_id)
             details["elector_bounce"] = pool_elector_bounce(pool_transactions, query_id)
+            if label == "pool-stake" and complete and order is not None:
+                reply = next(
+                    (item for item in pool_transactions if elector_reply([item], query_id)),
+                    None,
+                )
+                if reply is not None:
+                    raw_receipt = {
+                        "order": _raw_transaction_receipt(order),
+                        "reply": _raw_transaction_receipt(reply),
+                    }
         except Exception as error:  # noqa: BLE001 - preserve the original stake timeout
             details["collection_errors"]["pool"] = repr(error)
         details["classification"] = (
@@ -3908,7 +3932,9 @@ class PoolLifecycle:
             else "ELECTOR_BOUNCE_OBSERVED" if details["elector_bounce"] is not None
             else "INCONCLUSIVE"
         )
-        self.event("pool_stake_feedback", **details)
+        event = self.event("pool_stake_feedback", **details)
+        if raw_receipt is not None:
+            event["raw_receipt"] = raw_receipt
 
     async def nominator_components(self, nominator: Nominator) -> tuple[int, int]:
         assert self.pool_address is not None

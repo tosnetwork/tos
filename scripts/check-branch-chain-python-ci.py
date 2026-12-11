@@ -791,6 +791,14 @@ def validate_retained_agent_wallet_routes(text: str) -> None:
         re.search(rf"(?m)^\s+run: {lifecycle}[ \t]*$", text) is not None,
         "retained Nominator Pool route must run the ML-DSA-65 lifecycle",
     )
+    receipt_verifier = re.escape(
+        "uv run --frozen python scripts/verify_retained_chain_evidence.py nominator-pool "
+        "build/retained-nominator-pool/*/report.json"
+    )
+    require(
+        re.search(rf"(?m)^\s+run: {receipt_verifier}[ \t]*$", text) is not None,
+        "retained Nominator Pool route must verify the raw receipt",
+    )
 
 
 def main() -> int:

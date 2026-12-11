@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Validate archived receipts from the branch observer and TOSCAN routes."""
+"""Validate archived receipts from the retained branch chain routes."""
 
 import argparse
+import base64
+import hashlib
 import json
 import re
 import runpy
@@ -162,6 +164,106 @@ def verify_explorer(workdir: Path) -> None:
     verify_public_genesis_witness(decoded, witness)
 
 
+def _pool_transaction(witness: dict, pool):
+    from pytosiq_core import Cell, InternalMsgInfo, Transaction
+
+    boc = base64.b64decode(witness["boc_base64"], validate=True)
+    if hashlib.sha256(boc).hexdigest() != witness["sha256"]:
+        raise ValueError("pool transaction BOC digest differs")
+    cell = Cell.one_from_boc(boc)
+    if cell.hash.hex() != witness["cell_hash"]:
+        raise ValueError("pool transaction cell hash differs")
+    transaction = Transaction.deserialize(cell.begin_parse())
+    if not isinstance(transaction, Transaction):
+        raise ValueError("pool witness does not contain a transaction")
+    message = transaction.in_msg
+    if (
+        transaction.account_addr != pool.hash_part
+        or str(transaction.lt) != witness["lt"]
+        or message is None
+        or not isinstance(message.info, InternalMsgInfo)
+        or message.info.dest != pool
+        or message.info.bounced
+        or getattr(transaction.description, "aborted", None) is not False
+    ):
+        raise ValueError("pool witness is not a successful inbound transaction for this pool")
+    return transaction.lt, message
+
+
+def verify_nominator_pool(report: dict) -> None:
+    from pytosiq_core import Address, Cell
+    from tostester.pq_election_fixture import ELECTOR, STAKE_ACCEPTED_OP, parse_stake_order
+    from tostester.pq_initial_validator import MLDSA65
+    from x02_config34_proof import decode_validator_set
+
+    if report["passed"] is not True or report["failures"] or report["not_exercised"]:
+        raise ValueError("Nominator Pool lifecycle did not pass")
+
+    def one_event(name: str, label: str | None = None) -> dict:
+        matches = [
+            row
+            for row in report["events"]
+            if row["event"] == name and (label is None or row.get("label") == label)
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"expected exactly one {name} event for {label}")
+        return matches[0]
+
+    pool = Address(report["pool_address"])
+    version = one_event("global_version_read_back")
+    sent = one_event("pool_stake_order", "pool-stake")
+    feedback = one_event("pool_stake_feedback", "pool-stake")
+    elected = one_event("elected_consensus_suite_read_back")
+    raw = feedback.get("raw_receipt")
+    if not raw or feedback["pool_window_complete"] is not True:
+        raise ValueError("Nominator Pool archive is missing the raw first-stake receipt")
+    order_lt, order_message = _pool_transaction(raw["order"], pool)
+    reply_lt, reply_message = _pool_transaction(raw["reply"], pool)
+    order = parse_stake_order(order_message.body, with_amount=True)
+    reply = reply_message.body.begin_parse()
+    if (
+        not int(feedback["pool_pre_order_cursor_lt"])
+        < order_lt
+        < reply_lt
+        <= int(feedback["pool_latest_cursor_lt"])
+        or str(order_lt) != feedback["pool_order_transaction_lt"]
+        or reply_message.info.src != ELECTOR
+        or reply.remaining_bits != 128
+        or reply.remaining_refs
+        or reply.load_uint(32) != STAKE_ACCEPTED_OP
+        or reply.load_uint(64) != order.query_id
+        or reply.load_uint(32) != 0
+        or sent["query_id"] != order.query_id
+        or feedback["query_id"] != order.query_id
+        or feedback["elector_reply"] != [STAKE_ACCEPTED_OP, 0]
+        or feedback["elector_bounce"] is not None
+    ):
+        raise ValueError("pool order and Elector acceptance do not match")
+
+    config34 = decode_validator_set(
+        Cell.one_from_boc(base64.b64decode(elected["config34_boc_base64"], validate=True))
+    )
+    rows = config34["validators"]
+    members = [row for row in rows if row["controller_id_hex"] == pool.hash_part.hex()]
+    if (
+        version["global_version"] != 17
+        or version["consensus_algorithm_id"] != MLDSA65
+        or elected["consensus_algorithm_id"] != MLDSA65
+        or order.algorithm_id != MLDSA65
+        or any(row["algorithm_id"] != MLDSA65 for row in rows)
+        or config34["cell_hash"] != elected["config34_cell_hash"]
+        or len(rows) != elected["validator_count"]
+        or sent["election_id"] != order.stake_at
+        or elected["election_id"] != order.stake_at
+        or config34["utime_since"] != order.stake_at
+        or len(members) != 1
+        or members[0]["adnl_id_hex"] != order.adnl_addr.hex()
+        or members[0]["public_key_sha256"] != hashlib.sha256(order.public_key).hexdigest()
+        or members[0]["consensus_key_id_hex"] != elected["pool_key_id"]
+    ):
+        raise ValueError("elected Config34 does not match the ML-DSA-65 pool order")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="route", required=True)
@@ -171,13 +273,17 @@ def main() -> None:
     observer.add_argument("logs", type=Path)
     explorer = subparsers.add_parser("explorer")
     explorer.add_argument("workdir", type=Path)
+    nominator = subparsers.add_parser("nominator-pool")
+    nominator.add_argument("report", type=Path)
     args = parser.parse_args()
     if args.route == "observer":
         receipt = json.loads(args.summary.read_text())
         verify_observer(receipt, args.commit)
         verify_observer_logs(receipt, args.logs)
-    else:
+    elif args.route == "explorer":
         verify_explorer(args.workdir)
+    else:
+        verify_nominator_pool(json.loads(args.report.read_text()))
     print(f"retained chain evidence accepted for {args.route}")
 
 

@@ -204,9 +204,11 @@ def validate(source: str, root: Path) -> None:
             and "previous_transaction_id" in ast.unparse(history)
             and "cursor = previous" in ast.unparse(history),
             "second-stake feedback no longer pages raw transactions to the pre-order cursor")
-    require(all(calls(feedback, name) for name in (
-        "elector_reply", "pool_elector_bounce", "_pool_order_transaction_lt",
-    )), "second-stake feedback no longer reads the Elector reply and bounce")
+    require("details['elector_reply'] = elector_reply(pool_transactions, query_id)" in feedback_text
+            and "details['elector_bounce'] = pool_elector_bounce(pool_transactions, query_id)"
+            in feedback_text
+            and bool(calls(feedback, "_pool_order_transaction")),
+            "second-stake feedback no longer reads the Elector reply and bounce")
     require("INCONCLUSIVE" in ast.unparse(feedback)
             and "pool_order_transaction_lt" in ast.unparse(feedback)
             and "pool_window_complete" in ast.unparse(feedback),

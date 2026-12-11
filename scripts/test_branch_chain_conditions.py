@@ -63,6 +63,14 @@ class BranchConditionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "retained Nominator Pool route"):
                 self.guard.validate_retained_agent_wallet_routes(mutant)
 
+    def test_nominator_pool_requires_raw_receipt_verification(self):
+        cmd = "scripts/verify_retained_chain_evidence.py nominator-pool"
+        self.assertIn(cmd, self.workflow)
+        with self.assertRaisesRegex(RuntimeError, "Nominator Pool.*raw receipt"):
+            self.guard.validate_retained_agent_wallet_routes(
+                self.workflow.replace(cmd, "true # " + cmd, 1)
+            )
+
     def test_checkout_trust_is_immediate_scoped_and_fail_closed(self):
         self.guard.validate_checkout_trust(self.workflow)
         step = re.search(
