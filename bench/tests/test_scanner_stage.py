@@ -29,7 +29,13 @@ class ShortDeadlineScanner(chain.Scanner):
 
 def shard_heads(start, head):
     def reply(seqno):
-        shard = SimpleNamespace(workchain=0, shard=chain.BASECHAIN_SHARD, seqno=seqno)
+        shard = SimpleNamespace(
+            workchain=0,
+            shard=chain.BASECHAIN_SHARD,
+            seqno=seqno,
+            root_hash=b"s" * 32,
+            file_hash=b"g" * 32,
+        )
         return SimpleNamespace(shards=[shard])
 
     return itertools.chain([reply(start)], itertools.repeat(reply(head)))
@@ -52,7 +58,14 @@ class ScannerStageTests(unittest.IsolatedAsyncioTestCase):
             thermal_log=None,
         )
         transport = AsyncMock()
-        advertised_mc, applied_mc = object(), object()
+        advertised_mc = object()
+        applied_mc = SimpleNamespace(
+            workchain=-1,
+            shard=chain.BASECHAIN_SHARD,
+            seqno=87,
+            root_hash=b"r" * 32,
+            file_hash=b"f" * 32,
+        )
         transport.get_masterchain_info_ext.side_effect = lambda mode: SimpleNamespace(
             mode=mode, capabilities=15, last={0: advertised_mc, 1: applied_mc}[mode]
         )
@@ -104,7 +117,11 @@ class ScannerStageTests(unittest.IsolatedAsyncioTestCase):
 
         def send(root, build, configs, bocs, rate, senders, pace, startup):
             now = time.time()
-            return now, [chain.SendRecord(i, now, now, True, None) for i in range(len(bocs))]
+            return (
+                now,
+                time.monotonic_ns(),
+                [chain.SendRecord(i, now, now, True, None) for i in range(len(bocs))],
+            )
 
         with (
             patch.object(chain, "Scanner", ShortDeadlineScanner),
@@ -121,6 +138,7 @@ class ScannerStageTests(unittest.IsolatedAsyncioTestCase):
         ):
             first = await asyncio.wait_for(run.stage(4), timeout=5)
             heads = shard_heads(103, 104)
+            run.scanner_node = "node-1"
             second = await run.stage(3)
 
         transport.get_masterchain_info.assert_not_awaited()
@@ -136,8 +154,19 @@ class ScannerStageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["transfers_executed"], 2)
         self.assertEqual(first["requests_accepted_but_not_delivered"], 1)
         self.assertEqual(first["sink_value_gained_nanotos"], 2 * transfer)
+        self.assertNotIn("workload_head_evidence", first)
         self.assertIsNone(second["scanner_lag"])
         self.assertEqual(second["transfers_executed"], 3)
+        evidence = second["workload_head_evidence"]
+        self.assertEqual(evidence["observer_node"], "node-1")
+        self.assertFalse(evidence["release_evidence_eligible"])
+        self.assertLessEqual(
+            evidence["steady_start_monotonic_ns"], evidence["send_end_monotonic_ns"]
+        )
+        self.assertGreaterEqual(len(evidence["observations"]), 2)
+        for row in evidence["observations"]:
+            self.assertEqual(row["head_source"], "shard_client")
+            self.assertTrue(row["masterchain_block"].startswith("(-1,8000000000000000,87):"))
         for rate, result, seqno in [(4, first, 101), (3, second, 104)]:
             stage_dir = args.out / f"stage-quantum-{rate}"
             self.assertEqual(json.loads((stage_dir / "result.json").read_text()), result)

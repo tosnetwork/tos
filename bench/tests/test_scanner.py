@@ -71,6 +71,100 @@ class ScanNode:
 
 
 class ScannerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_workload_head_evidence_uses_the_applied_full_block_ids(self):
+        advertised = SimpleNamespace(seqno=14)
+        applied = SimpleNamespace(
+            workchain=-1,
+            shard=chain.BASECHAIN_SHARD,
+            seqno=13,
+            root_hash=b"r" * 32,
+            file_hash=b"f" * 32,
+        )
+        shard = SimpleNamespace(
+            workchain=0,
+            shard=chain.BASECHAIN_SHARD,
+            seqno=12,
+            root_hash=b"s" * 32,
+            file_hash=b"g" * 32,
+        )
+        client = create_autospec(chain.PacedClient, instance=True)
+        client.call.side_effect = [
+            SimpleNamespace(mode=0, capabilities=15, last=advertised),
+            SimpleNamespace(mode=1, capabilities=15, last=applied),
+            SimpleNamespace(shards=[shard]),
+        ]
+        scanner = chain.Scanner(client, {}, capture_head_evidence=True)
+        with patch.object(chain.time, "time_ns", side_effect=[100, 200]):
+            await scanner.start_position()
+        observed = scanner.head_observations
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(
+            (observed[0].masterchain_block, observed[0].shard_block),
+            (
+                f"(-1,8000000000000000,13):{applied.root_hash.hex()}:{applied.file_hash.hex()}",
+                f"(0,8000000000000000,12):{shard.root_hash.hex()}:{shard.file_hash.hex()}",
+            ),
+        )
+        self.assertEqual(observed[0].head_source, "shard_client")
+        self.assertEqual((observed[0].started_unix_ns, observed[0].observed_unix_ns), (100, 200))
+        self.assertEqual(client.call.await_args_list[-1].args, ("get_shards", applied))
+
+    async def test_only_complete_head_requests_inside_send_window_are_marked_steady(self):
+        block = SimpleNamespace(
+            workchain=-1,
+            shard=chain.BASECHAIN_SHARD,
+            seqno=10,
+            root_hash=b"r" * 32,
+            file_hash=b"f" * 32,
+        )
+        shard = SimpleNamespace(**{**vars(block), "workchain": 0})
+        client = create_autospec(chain.PacedClient, instance=True)
+        client.call.side_effect = [
+            SimpleNamespace(mode=0, capabilities=7, last=block),
+            SimpleNamespace(shards=[shard]),
+        ] * 5
+        scanner = chain.Scanner(client, {}, capture_head_evidence=True)
+        with patch.object(
+            chain.time,
+            "time_ns",
+            side_effect=[
+                90,
+                110,
+                100,
+                200,
+                190,
+                220,
+                210,
+                230,
+                180,
+                170,
+            ],
+        ):
+            for _ in range(5):
+                await scanner.start_position()
+        start = min(row.started_monotonic_ns for row in scanner.head_observations)
+        end = max(row.observed_monotonic_ns for row in scanner.head_observations)
+        report = scanner.workload_head_evidence(
+            100e-9, 200e-9, steady_start_monotonic_ns=start, send_end_monotonic_ns=end
+        )
+        self.assertFalse(report["release_evidence_eligible"])
+        self.assertEqual(
+            [row["within_steady_window"] for row in report["observations"]],
+            [False, True, False, False, False],
+        )
+
+    def test_wall_clock_rollback_does_not_count_a_drain_query(self):
+        scanner = chain.Scanner(create_autospec(chain.PacedClient, instance=True), {})
+        scanner.head_observations.append(
+            chain.WorkloadHeadObservation(
+                "masterchain", "shard", "shard_client", 140, 150, 1160, 1170
+            )
+        )
+        report = scanner.workload_head_evidence(
+            100e-9, 200e-9, steady_start_monotonic_ns=1000, send_end_monotonic_ns=1100
+        )
+        self.assertFalse(report["observations"][0]["within_steady_window"])
+
     async def test_start_and_stop_report_the_applied_head(self):
         advertised, applied = object(), object()
         shard = SimpleNamespace(workchain=0, shard=chain.BASECHAIN_SHARD, seqno=12)

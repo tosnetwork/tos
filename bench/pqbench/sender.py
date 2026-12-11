@@ -90,8 +90,8 @@ def distributed_send(
 ):
     """Send bocs at `rate` over `senders` identities in worker processes.
 
-    Returns the schedule start (after workers have had `start_delay` seconds to
-    connect) and the SendRecords in message order.
+    Returns the wall and monotonic schedule starts (after workers have had
+    `start_delay` seconds to connect) and the SendRecords in message order.
     """
     from pqbench.chain import SendRecord
 
@@ -102,6 +102,7 @@ def distributed_send(
             f"offered {rate:g}/s exceeds {senders} senders x {per_connection_rate:g}/s"
         )
     workers = max(1, -(-senders // PER_WORKER_CONNECTIONS))
+    start_monotonic_ns = time.monotonic_ns() + round(start_delay * 1_000_000_000)
     start = time.time() + start_delay
     shares: list[list[tuple[int, float, bytes]]] = [[] for _ in range(workers)]
     for i, boc in enumerate(bocs):
@@ -125,4 +126,4 @@ def distributed_send(
     records.sort(key=lambda r: r.index)
     if len(records) != len(bocs):
         raise RuntimeError("a sender worker lost records")
-    return start, records
+    return start, start_monotonic_ns, records

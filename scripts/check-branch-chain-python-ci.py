@@ -171,6 +171,7 @@ def validate_unconditional_steps(text: str) -> None:
         "Retain Quantum candidate configuration and boot evidence",
         "Retain DNS governance vote and resolution receipts",
         "Retain observer and TOSCAN chain receipts",
+        "Retain v17 mixed workload head evidence",
         "Retain public explorer RPC response receipts",
         "Retain public self-pay proofs",
         "Retain native init-block publisher evidence",
