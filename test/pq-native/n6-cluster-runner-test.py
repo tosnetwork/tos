@@ -56,6 +56,7 @@ from tostester.n6_cluster import (  # noqa: E402
     workload_persisted_finality,
     workload_steady_masterchain_blocks,
 )
+from tostester.n6_finality_capture import verify_workload_block_proofs  # noqa: E402
 from tostester.process_backend import LocalProcessBackend, RemoteCommandBackend  # noqa: E402
 
 
@@ -1451,6 +1452,54 @@ def check_workload_finality_capture(directory, sessions, agreed, first_candidate
         raise AssertionError("finality replay accepted trace bytes changed after capture")
 
 
+def check_workload_block_proofs(directory: Path) -> None:
+    material = directory / "material"
+    (material / "7").mkdir(parents=True)
+    verifier = directory / "test-verifier"
+    verifier.write_bytes(b"pinned verifier")
+    verifier_digest = hashlib.sha256(verifier.read_bytes()).hexdigest()
+    anchor = directory / "test-anchor"
+    anchor.write_bytes(b"trusted anchor")
+    anchor_digest = hashlib.sha256(anchor.read_bytes()).hexdigest()
+    root, file = "11" * 32, "22" * 32
+    block_id = f"(-1,8000000000000000,7):{root}:{file}"
+    stage = {"observations": [{"height": 7, "block_id": block_id}]}
+    result = {"stages": [stage, stage]}
+
+    for overrides, should_verify in (
+        ({"interface": "unexpected"}, False),
+        ({"root_hash": "33" * 32}, False),
+        ({}, True),
+    ):
+
+        def native(command, **_):
+            request = json.loads(Path(command[5]).read_text())
+            require(request["mode"] == "historical", "native proof was not pinned to history")
+            require(Path(command[3]).read_bytes() == anchor.read_bytes(), "wrong trust anchor")
+            require(request["target"]["root_hash"] == root, "wrong requested root hash")
+            verdict = {
+                "status": "verified",
+                "interface": overrides.get("interface", "tos-proof-verify/1"),
+                "mode": "historical",
+                "target": request["target"],
+            }
+            if "root_hash" in overrides:
+                verdict["target"]["root_hash"] = overrides["root_hash"]
+            return SimpleNamespace(returncode=0, stdout=json.dumps(verdict))
+
+        with patch("tostester.n6_finality_capture.subprocess.run", side_effect=native) as invoke:
+            try:
+                receipt = verify_workload_block_proofs(
+                    result, material, verifier, verifier_digest, anchor, anchor_digest
+                )
+            except ValueError as error:
+                require(not should_verify and "exact masterchain ID" in str(error), str(error))
+            else:
+                require(should_verify, "bad native proof verdict was accepted")
+                require(receipt["verified_block_ids"] == {"7": block_id}, "wrong verified block ID")
+            require(invoke.call_count == 1, "same observation was verified more than once")
+
+
 def check_sustained_timing_split(directory: Path) -> None:
     session = "masterchain-session"
     nodes = ("node-a", "node-b")
@@ -2593,6 +2642,7 @@ def main() -> int:
         check_persisted_finality_sample(root)
         check_workload_steady_masterchain_blocks()
         check_sustained_timing_split(root)
+        check_workload_block_proofs(root)
         check_latency_profile_binding()
         no_latency = load_latency_profile(
             ROOT / "test/pq-native/n6-scale-profiles/no-simulated-latency.json"

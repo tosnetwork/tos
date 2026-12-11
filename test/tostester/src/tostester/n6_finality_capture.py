@@ -1,7 +1,10 @@
 """Freeze and replay the workload's primary consensus and persistence records."""
 
 import hashlib
+import json
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -123,3 +126,92 @@ def replay_workload_finality(root: Path, report: dict[str, Any], run_id: str) ->
     if any(_sha256(path) != digest for path, digest in receipts.items()):
         raise ValueError("finality capture changed during replay")
     return {"run_id": run_id, "stages": results, "release_evidence_eligible": False}
+
+
+def verify_workload_block_proofs(
+    result: dict[str, Any],
+    material: Path,
+    verifier: Path,
+    verifier_sha256: str,
+    anchor: Path,
+    anchor_sha256: str,
+) -> dict[str, Any]:
+    """Verify raw PQ finality proofs for every distinct masterchain head used by replay."""
+    verifier = verifier.resolve(strict=True)
+    if _sha256(verifier) != verifier_sha256:
+        raise ValueError("native verifier digest differs from the expected build")
+    anchor_bytes = anchor.read_bytes()
+    if hashlib.sha256(anchor_bytes).hexdigest() != anchor_sha256:
+        raise ValueError("native proof anchor digest differs from the expected anchor")
+    block_ids = {}
+    for stage in result["stages"]:
+        for row in stage["observations"]:
+            if block_ids.setdefault(row["height"], row["block_id"]) != row["block_id"]:
+                raise ValueError("cannot verify conflicting workload masterchain IDs")
+    if not block_ids:
+        raise ValueError("no workload masterchain heads to verify")
+
+    verified = {}
+    material = material.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="n6-workload-proof-") as tmp:
+        trusted_anchor = Path(tmp) / "anchor.json"
+        trusted_anchor.write_bytes(anchor_bytes)
+        request = Path(tmp) / "request.json"
+        for height, block_id in sorted(block_ids.items()):
+            match = re.fullmatch(
+                rf"\(-1,8000000000000000,{height}\):([0-9a-f]{{64}}):([0-9a-f]{{64}})",
+                block_id,
+            )
+            if match is None:
+                raise ValueError(f"invalid masterchain block ID at height {height}")
+            target = {
+                "workchain": -1,
+                "shard": "8000000000000000",
+                "seqno": height,
+                "root_hash": match[1],
+                "file_hash": match[2],
+            }
+            proof_dir = material / str(height)
+            if proof_dir.resolve() != proof_dir or not proof_dir.is_dir():
+                raise ValueError(f"missing canonical proof material at height {height}")
+            request.write_text(json.dumps({"mode": "historical", "target": target}))
+            try:
+                response = subprocess.run(
+                    [
+                        str(verifier),
+                        "verify",
+                        "--anchor",
+                        str(trusted_anchor),
+                        "--request",
+                        str(request),
+                        "--material",
+                        str(proof_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+                receipt = json.loads(response.stdout)
+            except (ValueError, subprocess.TimeoutExpired) as error:
+                raise ValueError(f"cannot read native proof verdict at height {height}") from error
+            if (
+                response.returncode != 0
+                or not isinstance(receipt, dict)
+                or receipt.get("status") != "verified"
+                or receipt.get("interface") != "tos-proof-verify/1"
+                or receipt.get("mode") != "historical"
+                or not isinstance(receipt.get("target"), dict)
+                or any(receipt["target"].get(field) != value for field, value in target.items())
+            ):
+                raise ValueError(
+                    f"native verifier refused the exact masterchain ID at height {height}"
+                )
+            verified[str(height)] = block_id
+    if _sha256(verifier) != verifier_sha256:
+        raise ValueError("native verifier changed during proof replay")
+    return {
+        "anchor_sha256": anchor_sha256,
+        "native_verifier_sha256": verifier_sha256,
+        "verified_block_ids": verified,
+    }
