@@ -66,7 +66,9 @@ def restart(before, after):
     }
 
 
-def _nominator_pool_report(*, order_suite=5, config34_suite=5):
+def _nominator_pool_report(
+    *, order_suite=5, config34_suite=5, order_value=10_001_000_000_000, attached=20_000_000_000
+):
     from contract.pq_auth import byte_chain
     from pytosiq_core import (
         Address,
@@ -92,7 +94,16 @@ def _nominator_pool_report(*, order_suite=5, config34_suite=5):
 
     def transaction(source, lt, body):
         info = InternalMsgInfo(
-            True, True, False, source, pool, CurrencyCollection(tomis=1), 0, 0, 0, 0
+            True,
+            True,
+            False,
+            source,
+            pool,
+            CurrencyCollection(tomis=attached if source == wallet else 1),
+            0,
+            0,
+            0,
+            0,
         )
         message = MessageAny(info, None, body).serialize()
         root = (
@@ -123,7 +134,7 @@ def _nominator_pool_report(*, order_suite=5, config34_suite=5):
         Builder()
         .store_uint(NEW_STAKE_OP, 32)
         .store_uint(query_id, 64)
-        .store_coins(10)
+        .store_coins(order_value)
         .store_uint(order_suite, 16)
         .store_ref(pq_bytes(key))
         .store_uint(start, 32)
@@ -191,8 +202,8 @@ def _nominator_pool_report(*, order_suite=5, config34_suite=5):
         },
         "reward_evidence": {
             "election_id": start,
-            "stake_amount_sent_nanotos": 1000,
-            "elector_returned_credit_nanotos": 1080,
+            "stake_amount_sent_nanotos": 10_000_000_000_000,
+            "elector_returned_credit_nanotos": 10_000_000_000_080,
             "gross_election_reward_nanotos": 80,
             "validator_reward_share_bps": 4000,
             "validator_election_reward_nanotos": 32,
@@ -651,11 +662,30 @@ class RetainedChainEvidenceTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "isolated"):
                 verify_nominator_pool(report)
 
+    def test_nominator_pool_binds_principal_to_the_order(self):
+        for value, reported, attached in (
+            (10_001_000_000_000, 10_000_000_000_001, 20_000_000_000),
+            (10_001_000_000_001, 10_000_000_000_000, 20_000_000_000),
+            (499_999_999_999, 498_999_999_999, 20_000_000_000),
+            (10_001_000_000_000, 10_000_000_000_000, 999_999_999),
+        ):
+            report = _nominator_pool_report(order_value=value, attached=attached)
+            reward = report["reward_evidence"]
+            reward["stake_amount_sent_nanotos"] = reported
+            reward["elector_returned_credit_nanotos"] = reported + 80
+            with self.subTest(value=value, reported=reported, attached=attached):
+                with self.assertRaisesRegex(ValueError, "pool order principal"):
+                    verify_nominator_pool(report)
+
     def test_nominator_pool_rejects_inconsistent_reward_reports(self):
         report = _nominator_pool_report()
         verify_nominator_pool(report)
         for path, value, error in (
-            (("reward_evidence", "elector_returned_credit_nanotos"), 1081, "Elector credit"),
+            (
+                ("reward_evidence", "elector_returned_credit_nanotos"),
+                10_000_000_000_081,
+                "Elector credit",
+            ),
             (("reward_evidence", "election_id"), 99, "Elector credit"),
             (
                 ("agent_nominator_rewards", 0, "delegation_wallet"),

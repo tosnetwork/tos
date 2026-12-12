@@ -209,7 +209,7 @@ def _pool_transaction(witness: dict, pool):
     return transaction.lt, message
 
 
-def verify_nominator_pool_rewards(report: dict, election_id: int) -> None:
+def verify_nominator_pool_rewards(report: dict, election_id: int, principal_sent: int) -> None:
     def amount(row: dict, field: str) -> int:
         result = row.get(field)
         if type(result) is not int or not 0 <= result < 2**64:
@@ -233,6 +233,8 @@ def verify_nominator_pool_rewards(report: dict, election_id: int) -> None:
 
     reward = report["reward_evidence"]
     staked = amount(reward, "stake_amount_sent_nanotos")
+    if staked != principal_sent:
+        raise ValueError("reported stake differs from the raw pool order principal")
     returned = amount(reward, "elector_returned_credit_nanotos")
     gross = amount(reward, "gross_election_reward_nanotos")
     validator_cut = gross * 4000 // 10_000
@@ -366,7 +368,16 @@ def _verify_nominator_pool_lifecycle(report: dict) -> tuple[int, str]:
         or members[0]["consensus_key_id_hex"] != elected["pool_key_id"]
     ):
         raise ValueError("elected Config34 does not match the ML-DSA-65 pool order")
-    verify_nominator_pool_rewards(report, order.stake_at)
+    # pool.fc NEW_STAKE checks the message value separately from the
+    # requested stake. The Elector receives the latter less ONE_TOS().
+    one_tos = 1_000_000_000
+    if (
+        order_message.info.value.tomis < one_tos
+        or order.stake_amount is None
+        or order.stake_amount < 500 * one_tos
+    ):
+        raise ValueError("invalid pool order principal or attached value")
+    verify_nominator_pool_rewards(report, order.stake_at, order.stake_amount - one_tos)
     return order.stake_at, config34["cell_hash"]
 
 
