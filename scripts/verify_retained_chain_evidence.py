@@ -7,10 +7,29 @@ import hashlib
 import json
 import re
 import runpy
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
 OBSERVER_METRICS = ("observer_created", "observer_started", "observer_destroyed")
+CAMPAIGN_APPROVAL_SCHEMA = "tos.e16.campaign-provenance-approval.v1"
+CAMPAIGN_CHAIN_SCHEMA = "tos.e16.authenticated-chain-receipt.v1"
+CAMPAIGN_COMMERCE_SCHEMA = "tos.e16.authenticated-commerce-receipt.v1"
+CAMPAIGN_ARTIFACTS = (
+    "validator-report.json",
+    "eight-agent-manifest.json",
+    "chain-receipt.json",
+    "commerce-receipt.json",
+    "chain-evidence",
+    "commerce-evidence",
+    "tos-validator-engine",
+    "tosctl",
+    "openfox",
+    "openfox-e16-preflight",
+)
+OPENFOX_PREFLIGHT = "TestCampaignValidatorDelegationExternalEvidencePreflight"
 
 
 def verify_observer(receipt: dict, commit: str) -> None:
@@ -265,6 +284,17 @@ def verify_nominator_pool_rewards(report: dict, election_id: int) -> None:
 
 
 def verify_nominator_pool(report: dict) -> None:
+    """Check a diagnostic isolated-chain receipt with no real-campaign admission."""
+    if (
+        report.get("evidence_class") != "IDENTITY_BOUND_SIMULATION"
+        or report.get("network") != "tos:local-accelerated-nominator-pool-sidecar"
+        or report.get("network_domain") is not None
+    ):
+        raise ValueError("Nominator Pool diagnostic requires an isolated sidecar receipt")
+    _verify_nominator_pool_lifecycle(report)
+
+
+def _verify_nominator_pool_lifecycle(report: dict) -> tuple[int, str]:
     from pytosiq_core import Address, Cell
     from tostester.pq_election_fixture import ELECTOR, STAKE_ACCEPTED_OP, parse_stake_order
     from tostester.pq_initial_validator import MLDSA65
@@ -337,6 +367,225 @@ def verify_nominator_pool(report: dict) -> None:
     ):
         raise ValueError("elected Config34 does not match the ML-DSA-65 pool order")
     verify_nominator_pool_rewards(report, order.stake_at)
+    return order.stake_at, config34["cell_hash"]
+
+
+def _canonical_hex(value: object, length: int) -> bool:
+    return isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", value) is not None
+
+
+def _strict_json(raw: bytes, label: str) -> dict:
+    def unique_keys(pairs: list) -> dict:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"{label} has duplicate key {key!r}")
+            result[key] = value
+        return result
+
+    data = json.loads(raw, object_pairs_hook=unique_keys)
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} must be an object")
+    return data
+
+
+def _campaign_approval(path: Path, trusted_sha256: str) -> dict:
+    raw = path.read_bytes()
+    if not _canonical_hex(trusted_sha256, 64) or hashlib.sha256(raw).hexdigest() != trusted_sha256:
+        raise ValueError("campaign approval differs from the independently supplied digest")
+    approval = _strict_json(raw, "campaign approval")
+    fields = {"schema", "campaign_run_id", "network_domain", "source_commits", "artifact_sha256"}
+    if set(approval) != fields or approval["schema"] != CAMPAIGN_APPROVAL_SCHEMA:
+        raise ValueError("invalid campaign approval schema")
+    run_id = approval["campaign_run_id"]
+    if not isinstance(run_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._:-]{6,126}[A-Za-z0-9]", run_id
+    ):
+        raise ValueError("invalid approved campaign run ID")
+    domain = approval["network_domain"]
+    fixed_domain = {
+        "network_id",
+        "global_id",
+        "workchain_id",
+        "zero_state_root_hash",
+        "zero_state_file_hash",
+    }
+    if (
+        not isinstance(domain, dict)
+        or set(domain) != fixed_domain
+        or domain["network_id"] != "tos:local-three-node"
+        or type(domain["global_id"]) is not int
+        or not -(2**31) <= domain["global_id"] < 2**31
+        or domain["global_id"] in (0, 3)
+        or type(domain["workchain_id"]) is not int
+        or domain["workchain_id"] != 0
+        or any(
+            not isinstance(domain[key], str)
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", domain[key]) is None
+            for key in ("zero_state_root_hash", "zero_state_file_hash")
+        )
+    ):
+        raise ValueError("invalid approved full campaign genesis")
+    for name, keys, digits in (
+        ("source_commits", {"tos", "openfox"}, 40),
+        ("artifact_sha256", set(CAMPAIGN_ARTIFACTS), 64),
+    ):
+        mapping = approval[name]
+        if (
+            not isinstance(mapping, dict)
+            or set(mapping) != keys
+            or any(not _canonical_hex(value, digits) for value in mapping.values())
+        ):
+            raise ValueError(f"invalid approved campaign {name}")
+    return approval
+
+
+def _campaign_receipt(
+    receipt: dict, schema: str, approval: dict, role: str, binary_names: tuple[str, ...]
+) -> None:
+    pins = approval["artifact_sha256"]
+    identity = {
+        "schema": schema,
+        "campaign_run_id": approval["campaign_run_id"],
+        "network_domain": approval["network_domain"],
+        "source_commit": approval["source_commits"][role],
+        "binary_sha256": {name: pins[name] for name in binary_names},
+    }
+    if any(receipt.get(key) != value for key, value in identity.items()):
+        raise ValueError(
+            f"{role} authenticated receipt differs from approved campaign identity or build"
+        )
+
+
+def _verify_campaign_settlements(receipt: dict, manifest: dict) -> None:
+    from pytosiq_core import Address
+
+    targets = {
+        row["agent_id"]: Address(row["target"]).to_str(is_user_friendly=False).lower()
+        for row in manifest["agents"]
+    }
+    if len(manifest["agents"]) != 8 or len(targets) != 8 or len(set(targets.values())) != 8:
+        raise ValueError("approved campaign needs eight distinct Agent Account targets")
+    settlements = receipt.get("settlements")
+    if not isinstance(settlements, list) or not settlements:
+        raise ValueError("authenticated commerce receipt contains no finalized settlements")
+    transactions = set()
+    for row in settlements:
+        transaction = row.get("transaction_hash")
+        payer, payee = row.get("payer_agent_id"), row.get("payee_agent_id")
+        amount = row.get("amount_nanotos")
+        if (
+            not _canonical_hex(transaction, 64)
+            or transaction in transactions
+            or payer == payee
+            or payer not in targets
+            or payee not in targets
+            or row.get("payer_wallet") != targets[payer]
+            or row.get("payee_wallet") != targets[payee]
+            or type(amount) is not int
+            or not 0 < amount < 2**64
+        ):
+            raise ValueError("authenticated settlement does not bind two approved campaign wallets")
+        transactions.add(transaction)
+
+
+def _run_openfox_campaign_preflight(root: Path, approval: dict) -> None:
+    domain = approval["network_domain"]
+    result = subprocess.run(
+        [str(root / "openfox-e16-preflight"), "-test.v", "-test.run", f"^{OPENFOX_PREFLIGHT}$"],
+        cwd=root,
+        env={
+            "OPENFOX_CAMPAIGN_VALIDATOR_EVIDENCE_PREFLIGHT": "1",
+            "OPENFOX_CAMPAIGN_ROUND5": "1",
+            "OPENFOX_EIGHT_AGENT_CAMPAIGN_ROOT": str(root),
+            "OPENFOX_CAMPAIGN_RUN_ID": approval["campaign_run_id"],
+            "OPENFOX_TOS_NETWORK_GLOBAL_ID": str(domain["global_id"]),
+            "OPENFOX_TOS_TARGET_WORKCHAIN_ID": str(domain["workchain_id"]),
+            "OPENFOX_TOS_ZERO_STATE_ROOT_HASH": domain["zero_state_root_hash"],
+            "OPENFOX_TOS_ZERO_STATE_FILE_HASH": domain["zero_state_file_hash"],
+            "OPENFOX_CAMPAIGN_NOMINATOR_REWARD_EVIDENCE": str(root / "validator-report.json"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    digest = approval["artifact_sha256"]["validator-report.json"]
+    if (
+        result.returncode
+        or f"--- PASS: {OPENFOX_PREFLIGHT} (" not in result.stdout
+        or f"state=verified_same_genesis_campaign_wallets digest=sha256:{digest} "
+        not in result.stdout
+    ):
+        raise ValueError(
+            f"pinned OpenFox same-genesis preflight refused the report:\n{result.stdout}"
+        )
+
+
+def verify_nominator_campaign(approval_path: Path, trusted_sha256: str, artifacts: Path) -> None:
+    """Check approved provenance using owner-pinned, independently authenticated receipts."""
+    approval = _campaign_approval(approval_path, trusted_sha256)
+    pins = approval["artifact_sha256"]
+    staged = {"validator-report.json", "eight-agent-manifest.json", "openfox-e16-preflight"}
+    documents = {}
+    with tempfile.TemporaryDirectory(prefix="tos-e16-preflight-") as scratch:
+        root = Path(scratch)
+        for name, expected in pins.items():
+            path = artifacts / name
+            if name in staged:
+                # The checked bytes are the same private bytes the Go preflight consumes.
+                shutil.copyfile(path, root / name)
+                path = root / name
+                path.chmod(0o700 if name == "openfox-e16-preflight" else 0o600)
+            if name.endswith(".json"):
+                raw = path.read_bytes()
+                actual = hashlib.sha256(raw).hexdigest()
+            else:
+                with path.open("rb") as stream:
+                    actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            if actual != expected:
+                raise ValueError(f"approved campaign artifact digest differs for {name}")
+            if name.endswith(".json"):
+                documents[name] = _strict_json(raw, name)
+
+        report = documents["validator-report.json"]
+        if (
+            report.get("campaign_run_id") != approval["campaign_run_id"]
+            or report.get("network_domain") != approval["network_domain"]
+            or report.get("evidence_class") != "SAME_GENESIS_CAMPAIGN_WALLETS"
+            or report.get("network") != "tos:local-accelerated-unified-campaign"
+        ):
+            raise ValueError(
+                "real campaign report differs from approved run, genesis or evidence class"
+            )
+        election, config34 = _verify_nominator_pool_lifecycle(report)
+        chain = documents["chain-receipt.json"]
+        _campaign_receipt(
+            chain, CAMPAIGN_CHAIN_SCHEMA, approval, "tos", ("tos-validator-engine", "tosctl")
+        )
+        chain_claims = {
+            "chain_evidence_sha256": pins["chain-evidence"],
+            "validator_report_sha256": pins["validator-report.json"],
+            "global_version": 17,
+            "consensus_algorithm_id": 6,
+            "election_id": election,
+            "config34_cell_hash": config34,
+        }
+        if any(chain.get(key) != value for key, value in chain_claims.items()):
+            raise ValueError(
+                "authenticated chain receipt does not bind v17 suite-6 election evidence"
+            )
+        commerce = documents["commerce-receipt.json"]
+        _campaign_receipt(commerce, CAMPAIGN_COMMERCE_SCHEMA, approval, "openfox", ("openfox",))
+        if (
+            commerce.get("commerce_evidence_sha256") != pins["commerce-evidence"]
+            or commerce.get("agent_manifest_sha256") != pins["eight-agent-manifest.json"]
+        ):
+            raise ValueError(
+                "authenticated commerce receipt does not bind the evidence and Agent manifest"
+            )
+        _verify_campaign_settlements(commerce, documents["eight-agent-manifest.json"])
+        _run_openfox_campaign_preflight(root, approval)
 
 
 def main() -> None:
@@ -348,8 +597,18 @@ def main() -> None:
     observer.add_argument("logs", type=Path)
     explorer = subparsers.add_parser("explorer")
     explorer.add_argument("workdir", type=Path)
-    nominator = subparsers.add_parser("nominator-pool")
+    nominator = subparsers.add_parser("nominator-pool", help="diagnose isolated sidecar evidence")
     nominator.add_argument("report", type=Path)
+    campaign = subparsers.add_parser(
+        "nominator-campaign", help="cross-check independently authenticated same-genesis evidence"
+    )
+    campaign.add_argument(
+        "approval", type=Path, help=f"operator approval using {CAMPAIGN_APPROVAL_SCHEMA}"
+    )
+    campaign.add_argument("--approval-sha256", required=True, help="out-of-band trusted digest")
+    campaign.add_argument(
+        "artifacts", type=Path, help="directory of independently authenticated artifacts"
+    )
     args = parser.parse_args()
     if args.route == "observer":
         receipt = json.loads(args.summary.read_text())
@@ -357,8 +616,17 @@ def main() -> None:
         verify_observer_logs(receipt, args.logs)
     elif args.route == "explorer":
         verify_explorer(args.workdir)
-    else:
+    elif args.route == "nominator-pool":
         verify_nominator_pool(json.loads(args.report.read_text()))
+        print("isolated Nominator Pool diagnostic passed")
+        return
+    else:
+        try:
+            verify_nominator_campaign(args.approval, args.approval_sha256, args.artifacts)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
+            campaign.error(str(error))
+        print("same-genesis Nominator Pool campaign provenance preflight passed")
+        return
     print(f"retained chain evidence accepted for {args.route}")
 
 
