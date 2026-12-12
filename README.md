@@ -176,7 +176,7 @@ Fift, FunC and Tol support contract development; Rust tooling supports node
 control and operator workflows. Health tooling exposes observations and
 coverage gaps: missing telemetry is not a healthy zero.
 
-Supported validator hosts run Ubuntu 24.04 on x86-64 or arm64. macOS supports
+Supported validator hosts run Ubuntu 24.04 or 26.04 LTS on x86-64 or arm64. macOS supports
 wallet, CLI, SDK and developer workflows. See [validator requirements](doc/Validator.md)
 and [macOS development builds](BUILD.md#macos-development-build).
 
