@@ -2,6 +2,8 @@ name: Apple silicon wallet payment rehearsal
 
 on:
   workflow_dispatch:
+  push:
+    branches: ['ci/quantum-wallet-macos-payment']
 
 permissions:
   contents: read
