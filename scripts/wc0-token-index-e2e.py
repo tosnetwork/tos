@@ -49,11 +49,7 @@ from pytosiq_core import (
 )
 from tostester.install import Install
 from tostester.network import Network, StartOptions
-from tostester.pq_initial_validator import MLDSA65, make_deterministic_pq_initial_validator
-from tostester.retained_consensus import (
-    capture_single_mldsa65_receipt,
-    configure_retained_consensus,
-)
+from tostester.pq_initial_validator import make_deterministic_pq_initial_validator
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -535,6 +531,12 @@ async def main() -> int:
     async with Network(install, workdir) as network:
         dht = network.create_dht_node()
         node = network.create_full_node()
+        from tostester.pq_initial_validator import MLDSA65
+        from tostester.retained_consensus import (
+            capture_single_mldsa65_receipt,
+            configure_retained_consensus,
+        )
+
         algorithm = configure_retained_consensus(
             network.config, os.environ.get("TOS_E2E_CONSENSUS_ALGORITHM", "mldsa44")
         )

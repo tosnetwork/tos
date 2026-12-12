@@ -30,7 +30,6 @@ stubs = {
         "tostester.install",
         "tostester.network",
         "tostester.pq_initial_validator",
-        "tostester.retained_consensus",
         "pytosiq_core",
         "contract",
     )
@@ -38,11 +37,7 @@ stubs = {
 stubs["tostester.install"].Install = object
 stubs["tostester.network"].Network = object
 stubs["tostester.network"].StartOptions = object
-vars(stubs["tostester.pq_initial_validator"])["MLDSA65"] = 5
 stubs["tostester.pq_initial_validator"].make_deterministic_pq_initial_validator = object
-vars(stubs["tostester.retained_consensus"]).update(
-    capture_single_mldsa65_receipt=object, configure_retained_consensus=object
-)
 stubs["contract"].tos = object
 for name in (
     "Address",
