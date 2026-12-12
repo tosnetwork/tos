@@ -40,7 +40,7 @@ jobs:
       - name: Check out the exact integrated candidate source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 4a565ebe99e947a863ee3c850e91e714d2b3f567
+          ref: d3a747d6a0d4db9f1c186bf8bf321c792b6fadd4
           path: candidate-source
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
@@ -54,7 +54,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE/baseline-source"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/candidate-source"
           test "$(git -C baseline-source rev-parse HEAD)" = dbbe385b5d8db79ad3556521f1ff17571505c22b
-          test "$(git -C candidate-source rev-parse HEAD)" = 4a565ebe99e947a863ee3c850e91e714d2b3f567
+          test "$(git -C candidate-source rev-parse HEAD)" = d3a747d6a0d4db9f1c186bf8bf321c792b6fadd4
           uv sync --frozen --no-dev
           uv run --frozen --no-dev python test/tostester/generate_tl.py
           uv run --frozen --no-dev pytest -q test/integration/test_pq_v16_rolling_binary_compat.py
@@ -80,7 +80,7 @@ jobs:
           candidate=$(candidate-build/validator-engine/validator-engine -V)
           printf '%s\n' "$baseline" "$candidate"
           grep -Fq 'Commit: dbbe385b5d8db79ad3556521f1ff17571505c22b,' <<< "$baseline"
-          grep -Fq 'Commit: 4a565ebe99e947a863ee3c850e91e714d2b3f567,' <<< "$candidate"
+          grep -Fq 'Commit: d3a747d6a0d4db9f1c186bf8bf321c792b6fadd4,' <<< "$candidate"
       - name: Reopen each validator database on the isolated v16 chain
         id: rehearsal
         timeout-minutes: 30

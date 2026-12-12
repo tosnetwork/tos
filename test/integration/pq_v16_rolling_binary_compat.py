@@ -31,7 +31,7 @@ from tostester.pq_initial_validator import (
 from scripts.x02_config34_proof import decode_validator_set
 
 BASELINE = "dbbe385b5d8db79ad3556521f1ff17571505c22b"
-CANDIDATE = "4a565ebe99e947a863ee3c850e91e714d2b3f567"
+CANDIDATE = "d3a747d6a0d4db9f1c186bf8bf321c792b6fadd4"
 GLOBAL_ID = -839317
 SEATS = 4
 ROOT = Path(__file__).resolve().parents[2]
