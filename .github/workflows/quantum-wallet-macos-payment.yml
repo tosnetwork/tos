@@ -1,0 +1,142 @@
+name: Apple silicon wallet payment rehearsal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  apple-package:
+    if: github.run_attempt == 1
+    uses: ./.github/workflows/build-tos-macos-15-arm64-release.yml
+
+  apple-sign:
+    needs: apple-package
+    runs-on: macos-15
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PACKET: apple-paid-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Verify package, create ML-DSA-65 wallet and restore it
+        run: |
+          python scripts/quantum_macos_payment_packets.py             tos-wallet-tools-arm64-macos "$RUNNER_TEMP/archive" --literal-name
+          python scripts/quantum-macos-payment-signer.py prepare             --private "$RUNNER_TEMP/wallet-private"             --archive "$RUNNER_TEMP/archive/tos-wallet-tools-macos-arm64.tar.gz"             --out "$RUNNER_TEMP/apple-identity"
+          python scripts/quantum_macos_payment_packets.py             node-ready "$RUNNER_TEMP/node-ready" --timeout 12000
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.PACKET }}-apple-identity
+          path: ${{ runner.temp }}/apple-identity/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Sign initial payment with the restored packaged wallet
+        run: |
+          python scripts/quantum_macos_payment_packets.py             tip-proof-1 "$RUNNER_TEMP/tip-proof-1" --timeout 480
+          python scripts/quantum-macos-payment-signer.py sign             --private "$RUNNER_TEMP/wallet-private" --identity "$RUNNER_TEMP/apple-identity"             --tip "$RUNNER_TEMP/tip-proof-1" --payment 1 --out "$RUNNER_TEMP/apple-payment-1"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.PACKET }}-apple-payment-1
+          path: ${{ runner.temp }}/apple-payment-1/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Sign subsequent payment at nonce 1
+        run: |
+          python scripts/quantum_macos_payment_packets.py             tip-proof-2 "$RUNNER_TEMP/tip-proof-2" --timeout 150
+          python scripts/quantum-macos-payment-signer.py sign             --private "$RUNNER_TEMP/wallet-private" --identity "$RUNNER_TEMP/apple-identity"             --tip "$RUNNER_TEMP/tip-proof-2" --payment 2 --out "$RUNNER_TEMP/apple-payment-2"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.PACKET }}-apple-payment-2
+          path: ${{ runner.temp }}/apple-payment-2/
+          if-no-files-found: error
+          retention-days: 3
+
+  ubuntu-relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PACKET: apple-paid-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: Build an isolated fixture and native proof verifier
+        run: |
+          if [ "$GITHUB_RUN_ATTEMPT" -ne 1 ]; then
+            echo "Dispatch a fresh rehearsal to issue a new genesis and package artifact" >&2
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install -y ninja-build autoconf automake libtool texinfo pkg-config             libgflags-dev libreadline-dev libgsl-dev libjemalloc-dev libgmp-dev gperf libssl-dev
+          cmake -S . -B build-fixture -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-fixture --parallel 4 --target             validator-engine dht-server gen_fif create-state toslibjson             generate-random-id tos-pq-consensus-key tos-proof-verify
+          uv sync --frozen --no-dev
+          uv run --frozen test/tostester/generate_tl.py
+          uv run --frozen pytest -q scripts/test_quantum_macos_payment_packets.py             scripts/test_quantum_self_pay_fixture.py
+          mkdir "$RUNNER_TEMP/exchange" "$RUNNER_TEMP/node-ready"
+          PYTHONPATH=scripts python3 -c '
+          from pathlib import Path
+          from quantum_macos_payment_packets import github_binding, make_packet
+          import os
+          make_packet(Path(os.environ["RUNNER_TEMP"]) / "node-ready", github_binding(), "node-ready", {})
+          '
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.PACKET }}-node-ready
+          path: ${{ runner.temp }}/node-ready/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Fund the restored Apple wallet and acquire live proof material
+        run: |
+          exchange="$RUNNER_TEMP/exchange"
+          python3 scripts/quantum_macos_payment_packets.py             apple-identity "$exchange/apple-identity" --timeout 14000
+          nohup uv run --frozen python scripts/quantum-macos-payment-chain.py             --build "$PWD/build-fixture"             --verifier "$PWD/build-fixture/lite-client/proof-verify/tos-proof-verify"             --exchange "$exchange" --private "$RUNNER_TEMP/fixture-private"             > "$RUNNER_TEMP/fixture.log" 2>&1 </dev/null &
+          echo "$!" > "$RUNNER_TEMP/fixture.pid"
+          bash scripts/wait-quantum-macos-payment.sh tip-proof-1 260
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.PACKET }}-tip-proof-1
+          path: ${{ runner.temp }}/exchange/tip-proof-1/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Relay exact Apple BOC and prove first payment
+        run: |
+          python3 scripts/quantum_macos_payment_packets.py             apple-payment-1 "$RUNNER_TEMP/exchange/apple-payment-1" --timeout 80
+          bash scripts/wait-quantum-macos-payment.sh tip-proof-2 115
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.PACKET }}-tip-proof-2
+          path: ${{ runner.temp }}/exchange/tip-proof-2/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Relay exact Apple BOC and prove subsequent payment
+        run: |
+          python3 scripts/quantum_macos_payment_packets.py             apple-payment-2 "$RUNNER_TEMP/exchange/apple-payment-2" --timeout 80
+          bash scripts/wait-quantum-macos-payment.sh complete 115
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.PACKET }}-finality
+          path: ${{ runner.temp }}/exchange/finality/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Stop the isolated fixture on exit
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/fixture.pid"; then
+            kill "$(cat "$RUNNER_TEMP/fixture.pid")" 2>/dev/null || true
+          fi
+          if test -f "$RUNNER_TEMP/fixture.log"; then
+            tail -n 60 "$RUNNER_TEMP/fixture.log"
+          fi
