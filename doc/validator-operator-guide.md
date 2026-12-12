@@ -39,9 +39,10 @@ candidates under [ConfigParam 50](ConfigParam.md#configparam-50).
 Use the tools built from the TOS release selected for your network. The
 [Linux node archive](../assembly/native/build-node-binaries.sh) ships
 `tos-pq-consensus-key`. The [node image](../Dockerfile) ships both key and
-vote tools in `/usr/local/bin`. The [macOS release](../assembly/native/build-macos-release.sh)
-ships both tools on Intel and Apple silicon. These key tools use POSIX file
-permissions and are intended for validator operators on Linux and macOS.
+vote tools in `/usr/local/bin`. The [macOS tools package](tos-release-policy.md#macos-binaries)
+includes both tools on Apple silicon. Intel Mac operators can build them
+from source. Both are local provisioning tools and use POSIX file
+permissions. Deploy the validator on Ubuntu 24.04 on x86-64 or arm64.
 
 | Tool | Purpose | Source build target |
 |---|---|---|

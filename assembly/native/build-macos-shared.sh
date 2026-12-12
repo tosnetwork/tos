@@ -1,23 +1,29 @@
 #!/bin/bash
-# macOS on Apple silicon or Intel: the same targets as build-ubuntu-shared.sh,
-# built with Apple clang against the selected SDK (BUILD.md, macOS Development Build).
-# There are no macOS release artifacts, so this script has no artifact step.
+# macOS development build with Apple clang and the selected SDK.
+# Use -s for the client and SDK targets exercised in CI, or -t for the full
+# local development and test build documented in BUILD.md.
 
 with_tests=false
 with_ccache=false
+with_sdk_tests=false
 
-while getopts 'tc' flag; do
+while getopts 'tcs' flag; do
   case "${flag}" in
     t) with_tests=true ;;
     c) with_ccache=true ;;
+    s) with_sdk_tests=true ;;
     *) break
        ;;
   esac
 done
 
+if [ "$with_tests" = true ] && [ "$with_sdk_tests" = true ]; then
+  echo "choose -s for client and SDK tests or -t for all development tests" >&2
+  exit 1
+fi
+
 test "$(uname -s)" = Darwin || { echo "this script builds on macOS only"; exit 1; }
-# The CPU level a CI build is fixed to, and the hardware SHA-256 backend a
-# validator on this architecture must verify with (doc/Validator.md).
+# The CPU level of the CI build and its hardware SHA-256 backend.
 case "$(uname -m)" in
   arm64) CI_ARCH=armv8-a SLHDSA_BACKEND=TOS_SLHDSA_ARMV8_SHA2 ;;
   x86_64) CI_ARCH=x86-64-v2 SLHDSA_BACKEND=TOS_SLHDSA_SHA_NI ;;
@@ -71,12 +77,14 @@ cmake -GNinja .. \
 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$(pwd)/install" \
 "${CMAKE_EXTRA_ARGS[@]}" | tee configure.txt
 test "${PIPESTATUS[0]}" -eq 0 || { echo "Can't configure tos"; exit 1; }
-# A validator on macOS must verify with the hardware SHA-256 backend
-# (doc/Validator.md); a build without it is refused here.
+# Keep the hardware SHA-256 backend enabled for the SDK and tools.
 grep -Fx -- "-- SLH-DSA SHA-256 backend: $SLHDSA_BACKEND=ON" configure.txt \
   || { echo "the hardware SHA-256 backend $SLHDSA_BACKEND is not enabled"; exit 1; }
 
-if [ "$with_tests" = true ]; then
+if [ "$with_sdk_tests" = true ]; then
+  ninja fift func tol toslibjson toslib-cli emulator lite-client validator-engine-console \
+    tos-pq-consensus-key tos-pq-vote test-fift test-toslib-offline test-emulator || exit 1
+elif [ "$with_tests" = true ]; then
 ninja storage-daemon storage-daemon-cli fift func tol toslib toslibjson toslib-cli \
       validator-engine tos-rpc tos-wallet-index lite-client validator-engine-console blockchain-explorer \
       generate-random-id json2tlo dht-server http-proxy rldp-http-proxy dht-ping-servers dht-resolve \
@@ -103,11 +111,12 @@ ninja -C pq-key tos-pq-key
 test $? -eq 0 || { echo "Can't compile tos-pq-key"; exit 1; }
 
 # simple binaries' test
-./storage/storage-daemon/storage-daemon -V || exit 1
-./validator-engine/validator-engine -V || exit 1
+if [ "$with_sdk_tests" = false ]; then
+  ./storage/storage-daemon/storage-daemon -V || exit 1
+  ./validator-engine/validator-engine -V || exit 1
+  otool -L ./validator-engine/validator-engine || exit 1
+fi
 ./lite-client/lite-client -V || exit 1
 ./crypto/fift  -V || exit 1
-
-otool -L ./validator-engine/validator-engine || exit 1
 
 cd ..

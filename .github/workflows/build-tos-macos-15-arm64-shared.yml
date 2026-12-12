@@ -1,9 +1,7 @@
 name: MacOS-15 TOS build (shared, arm64)
 
-# macOS on Apple silicon can run a validator (doc/Validator.md, macOS
-# validators) and is built from source only, so this full build is its only
-# continuous evidence. It runs on every pull request to main and every push to
-# main, unfiltered by path, for the reason the Linux shared builds give.
+# Keep the wallet CLI, SDK and development tools covered on Apple silicon.
+# The Linux shared and integration workflows cover validator operation.
 on:
   pull_request:
     branches: [main]
@@ -19,10 +17,6 @@ concurrency:
 
 permissions:
   contents: read
-
-env:
-  # Explicit public namespace for disposable CI networks.
-  TOS_AUTH_NETWORK_TAG: "4343434343434343434343434343434343434343434343434343434343434343"
 
 jobs:
   build:
@@ -42,7 +36,6 @@ jobs:
 
     - name: Install build tools
       run: |
-        # ripgrep: the source-guard tests search the tree with it, as on Linux.
         brew install ninja pkg-config autoconf automake libtool ccache ripgrep
 
     - name: Restore cache TOS
@@ -57,13 +50,11 @@ jobs:
     - name: Install repository-pinned Rust toolchain
       run: scripts/install-rust-toolchain.sh
 
-    - name: Build TOS
+    - name: Build macOS clients, SDK and development tools
       env:
         CCACHE_MAXSIZE: 2G
       run: |
-        cp assembly/native/build-macos-shared.sh .
-        chmod +x build-macos-shared.sh
-        ./build-macos-shared.sh -t -c
+        bash assembly/native/build-macos-shared.sh -s -c
 
     - name: Print ccache stats after TOS build
       if: ${{ always() }}
@@ -78,36 +69,23 @@ jobs:
         path: ~/.ccache
         key: ${{ steps.cache-tos.outputs.cache-primary-key }}
 
-    # The suite reads git history and runs uv-based harnesses.
-    - name: Install uv
-      uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-      # Pinned to scripts/build-tool-pins.json, so the step never looks up the
-      # latest release over the GitHub API.
-      with:
-        version: "0.11.7"
-
-    # Linux routes all of 127.0.0.0/8 on lo; macOS only the addresses aliased
-    # on lo0. The loopback-aliases tests bind sources up to 127.0.0.39.
-    - name: Alias loopback sources
-      run: |
-        for i in $(seq 2 39); do sudo ifconfig lo0 alias "127.0.0.$i" up; done
-
-    # Labels (CMakeLists.txt, BUILD.md): linux-only and gnu-tools need Linux or
-    # GNU tooling; macos-known-failure lists the tests whose preconditions do
-    # not hold on macOS. Serial, as on a three-core runner parallel tests
-    # contend for time-bounded steps.
-    - name: Run Tests
+    - name: Test the SDK, emulator and development tools
       env:
         TMPDIR: /private/tmp
       run: |
-        cd build
-        ctest --output-on-failure --timeout 1800 -LE 'linux-only|gnu-tools|macos-known-failure'
+        ctest --test-dir build --output-on-failure --no-tests=error --timeout 1800 \
+          -R '^(test-(fift|func-legacy|tol|tol-raw-opcode-capacity|tol-scaffolds|toslib-offline|emulator)|pq-signing-tool-integers)$'
 
-    - name: Run node data tools tests
+    - name: Test the wallet CLI and node data tools
       env:
         TMPDIR: /private/tmp
       run: |
         # The same PATH as the build: GNU ar writes archives Apple's linker rejects.
         PATH="$(echo "$PATH" | tr ':' '\n' | grep -v -E 'binutils|llvm|coreutils' | paste -sd: -)"
         export PATH="/usr/bin:$PATH"
+        export OPENSSL_DIR="$PWD/build/third-party/openssl" OPENSSL_STATIC=1
+        cargo test --locked --release --manifest-path tosctl/src/Cargo.toml -p commands \
+          --features pq-wallet --lib wallet_self_pay_cmd::tests
+        cargo test --locked --release --manifest-path tosctl/src/Cargo.toml -p commands \
+          --features pq-wallet --lib wallet_version_choice_tests
         cargo test --locked --release --manifest-path tosctl/src/Cargo.toml -p node-data-sync
