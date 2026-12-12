@@ -2143,11 +2143,6 @@ async def run_cluster(
         manifest["consensus_algorithm_id"] = consensus_algorithm
     if consensus_suite_mix is not None:
         manifest["consensus_algorithm_ids_by_seat"] = roster
-    (artifact_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-    )
-    validate_lite_transport_source(install.source_dir)
-
     async with Network(
         install, network_dir, base_port=base_port, process_backend=backend
     ) as network:
@@ -2163,6 +2158,14 @@ async def run_cluster(
                 if consensus_algorithm is not None
                 else -87120 - network.config.pq_consensus_suites
             )
+        manifest.update(
+            global_id=network.config.global_id,
+            global_version=network.config.global_version,
+        )
+        (artifact_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        )
+        validate_lite_transport_source(install.source_dir)
         if sustained is not None:
             consensus = network.config.mc_consensus
             if (

@@ -8,7 +8,12 @@ from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Any
 
-from pq_measurement_manifest import ManifestError, audit_collection_matrix, is_sha256
+# This CLI imports its sibling from the script directory.
+from pq_measurement_manifest import (  # pyright: ignore[reportImplicitRelativeImport]
+    ManifestError,
+    audit_collection_matrix,
+    is_sha256,
+)
 
 # Consensus-suite IDs in the version-17 validator descriptor.
 SUITE_IDS = {"mldsa44": 1, "mldsa65": 6, "mldsa87": 5}
@@ -54,19 +59,27 @@ def check_collector_report(
         raise ManifestError("workload report differs from its preregistered run ID")
     if report.get("git_commit" if isolation else "source_commit") != commit:
         raise ManifestError("collector report describes a different source commit")
+    for field, label in (("global_id", "global ID"), ("global_version", "global version")):
+        received = report.get(field)
+        if type(received) is not int or received != planned[field]:
+            raise ManifestError(f"collector report describes a different {label}")
     if report.get("validators") != len(validators):
         raise ManifestError("collector report has a different validator count")
 
     suite = planned["committee_suite"]
-    expected_suites = set(SUITE_IDS.values()) if suite == "mixed" else {SUITE_IDS[suite]}
+    expected_suites = tuple(SUITE_IDS.values()) if suite == "mixed" else (SUITE_IDS[suite],)
+    expected_roster = [
+        expected_suites[seat % len(expected_suites)] for seat in range(len(validators))
+    ]
     roster = report.get("consensus_algorithm_ids_by_seat")
-    if isolation and roster is None:
-        roster = [report.get("consensus_algorithm_id", SUITE_IDS["mldsa44"])] * len(validators)
+    if isolation and "consensus_algorithm_id" in report:
+        if suite == "mixed" or "consensus_algorithm_ids_by_seat" in report:
+            raise ManifestError("collector report describes a different committee suite")
+        roster = [report["consensus_algorithm_id"]] * len(validators)
     if (
         not isinstance(roster, list)
-        or len(roster) != len(validators)
         or any(type(value) is not int for value in roster)
-        or set(roster) != expected_suites
+        or roster != expected_roster
         or (not isolation and report.get("consensus_profile") != suite)
     ):
         raise ManifestError("collector report describes a different committee suite")
@@ -186,7 +199,7 @@ def check_evidence_intake(args: argparse.Namespace) -> dict[str, Any]:
             raise ManifestError(f"{run_id}: reused collector run ID")
         collector_ids.add(collector_id)
         report_sha256 = row.get("report_sha256")
-        if not is_sha256(report_sha256):
+        if not isinstance(report_sha256, str) or not is_sha256(report_sha256):
             raise ManifestError(f"{run_id}: invalid collector report digest")
         if report_sha256 in report_digests:
             raise ManifestError(f"{run_id}: reused collector report")
