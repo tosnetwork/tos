@@ -543,6 +543,8 @@ def audit_collection_matrix(
             "run_id": run_id,
             "manifest_sha256": hashlib.sha256(raw).hexdigest(),
             "fault_schedule_sha256": fault_schedule,
+            "global_id": manifest["chain"]["global_id"],
+            "global_version": manifest["chain"]["global_version"],
         }
         counts[suite, network, workload] += 1
     if reference is None:
@@ -818,6 +820,15 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
     mode = manifest["mode"]
     if mode not in MEASUREMENT_MODES:
         raise ManifestError(f"unknown measurement mode {mode}")
+    if mode != "diagnostic":
+        global_id = manifest["chain"]["global_id"]
+        global_version = manifest["chain"].get("global_version")
+        if type(global_id) is not int or not -(2**31) <= global_id < 2**31:
+            raise ManifestError(
+                "release-grade measurement requires an explicit signed 32-bit global ID"
+            )
+        if type(global_version) is not int or global_version != 17:
+            raise ManifestError("release-grade measurement requires explicit global version 17")
     if mode != "diagnostic" and manifest["dirty_tree"]:
         raise ManifestError("release-grade measurement refuses a dirty git tree")
     if mode != "diagnostic" and not is_sha256(manifest.get("host_inventory_sha256")):

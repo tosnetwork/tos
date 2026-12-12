@@ -69,6 +69,7 @@ def complete_config() -> dict[str, Any]:
         },
         "chain": {
             "global_id": -239,
+            "global_version": 17,
             "node_count": 21,
             "masterchain_committee_count": 21,
             "committee_suite": "mldsa44",
@@ -755,12 +756,24 @@ with (
         plan_dir = Path(inventory_dir) / "plan"
         plan_dir.mkdir()
         plans = []
+        domain_ids = {
+            "mldsa44": (-87101, -87201),
+            "mldsa65": (-87105, -87204),
+            "mldsa87": (-87106, -87202),
+            "mixed": (-87127, -87207),
+        }
         for index, case in enumerate(matrix_cases):
             for repetition in range(1, case["repetitions"] + 1):
                 planned = {
                     **collection,
                     "run_id": f"test-case-{index}-repeat-{repetition}",
-                    "chain": {**collection["chain"], "committee_suite": case["committee_suite"]},
+                    "chain": {
+                        **collection["chain"],
+                        "committee_suite": case["committee_suite"],
+                        "global_id": domain_ids[case["committee_suite"]][
+                            0 if case["workload"] == "consensus-isolation" else 1
+                        ],
+                    },
                     "network": {**collection["network"], "profile_name": case["network_profile"]},
                     "workload": {
                         **collection["workload"],
@@ -810,6 +823,434 @@ with (
         if json.loads(cli_output) != result:
             fail("collection matrix CLI returned a different preregistration receipt")
 
+        approved_plan = plan_dir / "approved-plan.json"
+        official_index = plan_dir / "evidence-index.json"
+        reports = plan_dir / "collector-reports"
+        reports.mkdir()
+
+        def write_json(path, value):
+            raw = (json.dumps(value, sort_keys=True) + "\n").encode()
+            path.write_bytes(raw)
+            return hashlib.sha256(raw).hexdigest()
+
+        plan_sha256 = write_json(approved_plan, result)
+        nodes = {
+            f"node-{host['slot']}": host["node_ipv4"] for host in json.loads(raw_inventory)["hosts"]
+        }
+        evidence_runs = []
+        collector_reports = []
+        isolation_results = {}
+        matrix_workloads = {case["workload"]: case for case in matrix_cases}
+        # Use wire literals independently of the intake and collector constants.
+        suite_ids = {"mldsa44": 1, "mldsa65": 5, "mldsa87": 6}
+        run_global_ids = {
+            manifest["run_id"]: manifest["chain"]["global_id"]
+            for path in plans
+            for manifest in (json.loads(path.read_bytes()),)
+        }
+        for row in result["runs"]:
+            report = {
+                "run_id": row["run_id"],
+                "backend": {
+                    "kind": "remote-command",
+                    "provisioning": "external",
+                    "nodes": list(nodes),
+                    "node_ipv4": nodes,
+                    "network_profile": row["network_profile"],
+                },
+                "validators": 21,
+                "global_id": run_global_ids[row["run_id"]],
+                "global_version": 17,
+                "release_evidence_eligible": False,
+            }
+            suite = row["committee_suite"]
+            roster = tuple(suite_ids.values()) * 7 if suite == "mixed" else [suite_ids[suite]] * 21
+            if row["workload"] == "consensus-isolation":
+                report["git_commit"] = commit
+                report["sustained_observation"] = {"blocks": None, "seconds": 10.0}
+                if suite == "mixed":
+                    report["consensus_algorithm_ids_by_seat"] = roster
+                else:
+                    report["consensus_algorithm_id"] = suite_ids[suite]
+            else:
+                report["source_commit"] = commit
+                report["controller_clock"] = {"boot_id": f"workload-{len(evidence_runs)}"}
+                report["consensus_profile"] = suite
+                report["consensus_algorithm_ids_by_seat"] = roster
+                settings = matrix_workloads[row["workload"]]
+                report["workload_schedule"] = {
+                    field: settings[field]
+                    for field in (
+                        "warmup_duration_seconds",
+                        "measurement_duration_seconds",
+                        "drain_duration_seconds",
+                    )
+                }
+                rate = settings["target_transactions_per_second"]
+                sent_count = rate * (
+                    settings["warmup_duration_seconds"] + settings["measurement_duration_seconds"]
+                )
+                observed_blocks = [
+                    {
+                        "height": height,
+                        "block_id": f"(-1,8000000000000000,{height}):{len(evidence_runs):064x}:{height:064x}",
+                    }
+                    for height in (11, 12, 13)
+                ]
+                clocks = {
+                    "steady_start_unix_ns": 100,
+                    "send_end_unix_ns": 10_000_000_100,
+                    "steady_start_monotonic_ns": 100,
+                    "send_end_monotonic_ns": 10_000_000_100,
+                }
+                report["stages"] = [
+                    {
+                        "workload": "quantum",
+                        "offered_rate": rate,
+                        "transfers_planned": sent_count,
+                        "messages_sent": sent_count,
+                        "transfers_executed": sent_count - 1,
+                        "transfers_unaccounted": 1,
+                        "blocks": 4,
+                        "workload_head_evidence": {
+                            **clocks,
+                            "observer_node": "node-21",
+                            "observations": [
+                                {
+                                    "head_source": "shard_client",
+                                    "masterchain_block": block["block_id"],
+                                    "started_unix_ns": stamp,
+                                    "observed_unix_ns": stamp + 1,
+                                    "started_monotonic_ns": stamp,
+                                    "observed_monotonic_ns": stamp + 1,
+                                }
+                                for block, stamp in zip(
+                                    observed_blocks[::2], (200, 9_000_000_000), strict=True
+                                )
+                            ],
+                        },
+                        "workload_persisted_finality": {
+                            **clocks,
+                            "observed_head_heights": [11, 13],
+                            "expected_blocks": 3,
+                            "backfilled_block_range": True,
+                            "observations": observed_blocks,
+                            "validator_nodes": sorted(nodes),
+                            "validated_block_ids_by_node": {
+                                str(block["height"]): dict.fromkeys(nodes, block["block_id"])
+                                for block in observed_blocks
+                            },
+                        },
+                    }
+                ]
+            raw = (json.dumps(report, sort_keys=True) + "\n").encode()
+            sha256 = hashlib.sha256(raw).hexdigest()
+            (reports / f"{sha256}.json").write_bytes(raw)
+            evidence_run = {
+                "run_id": row["run_id"],
+                "manifest_sha256": row["manifest_sha256"],
+                "collector_run_id": report["run_id"],
+                "report_sha256": sha256,
+            }
+            if row["workload"] == "consensus-isolation":
+                wall = 123456 + len(evidence_runs) * 60_000_000_000
+                stages = (
+                    ("finality_broadcast_sent", "node-1", 10),
+                    ("peer_finality_broadcast_received", "node-2", 100),
+                    ("peer_finality_verification_started", "node-2", 106),
+                    ("peer_finality_broadcast_verified", "node-2", 111),
+                )
+                events = [
+                    {
+                        "kind": "trace",
+                        "stage": stage,
+                        "node_id": node,
+                        "trace_id": "same-block",
+                        "wall_unix_ns": wall + monotonic,
+                        "monotonic_ns": monotonic,
+                    }
+                    for stage, node, monotonic in stages
+                ]
+                events[0]["exact_bytes"] = events[1]["exact_bytes"] = 100
+                completed = {
+                    "run_id": report["run_id"],
+                    "manifest_sha256": sha256,
+                    "backend": report["backend"],
+                    "sustained_observation": {
+                        "configured_seconds": 10.0,
+                        "configured_blocks": None,
+                        "elapsed_seconds": 10.1,
+                        "masterchain_blocks_produced": 2,
+                        "start_height": 11,
+                        "final_common_height": 13,
+                        "started_monotonic_ns": 100,
+                        "finished_monotonic_ns": 10_100_000_100,
+                        "per_node_final_height": dict.fromkeys(nodes, 13),
+                        "agreement": {
+                            "same_block_per_height": True,
+                            "checked_through_height": 13,
+                            "block_ids": {
+                                str(
+                                    h
+                                ): f"(-1,8000000000000000,{h}):{len(evidence_runs):064x}:{h:064x}"
+                                for h in range(11, 14)
+                            },
+                        },
+                    },
+                    "finality_route_events": events,
+                    "live_finality": {
+                        "trace_id": "same-block",
+                        "sender_node": "node-1",
+                        "verifier_node": "node-2",
+                        "payload_bytes": 100,
+                        "propagation_ns": None,
+                        "queueing_ns": 6,
+                        "verification_ns": 5,
+                    },
+                }
+                completion_path = plan_dir / "isolation-result.json"
+                digest = write_json(completion_path, completed)
+                completion_path.replace(reports / f"{digest}.json")
+                evidence_run["result_sha256"] = digest
+                isolation_results[len(evidence_runs)] = completed
+            evidence_runs.append(evidence_run)
+            collector_reports.append(report)
+        evidence_index = {
+            "schema_version": 1,
+            "approved_plan_sha256": plan_sha256,
+            "runs": evidence_runs,
+        }
+        intake = [
+            cli[0],
+            str(repo_root / "scripts/check-n6-release-evidence-intake.py"),
+            *cli[2:],
+            "--approved-plan",
+            str(approved_plan),
+            "--evidence-index",
+            str(official_index),
+            "--collector-reports",
+            str(reports),
+        ]
+
+        def take(index, expected=None, *, plan_pin=plan_sha256, evidence_pin=None, paths=plans):
+            actual_pin = write_json(official_index, index)
+            outcome = subprocess.run(
+                [
+                    *intake,
+                    "--approved-plan-sha256",
+                    plan_pin,
+                    "--attested-index-sha256",
+                    evidence_pin or actual_pin,
+                    *map(str, paths),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if expected is not None:
+                if outcome.returncode == 0 or expected not in outcome.stderr:
+                    fail(f"release intake did not refuse {expected}: {outcome.stderr}")
+            elif outcome.returncode:
+                fail(f"release intake rejected the sealed fixture matrix: {outcome.stderr}")
+            else:
+                receipt = json.loads(outcome.stdout)
+                if (
+                    receipt["case_count"] != 36
+                    or receipt["run_count"] != 72
+                    or receipt["release_evidence_eligible"] is not False
+                ):
+                    fail(f"release intake emitted an invalid receipt: {receipt}")
+
+        repeated_prestart = [
+            {k: v for k, v in report.items() if k != "run_id"} for report in collector_reports[:2]
+        ]
+        if repeated_prestart[0] != repeated_prestart[1]:
+            fail("isolation repetition fixture did not retain identical pre-start configuration")
+        take(evidence_index)
+        take(evidence_index, "approved plan differs from its trusted digest", plan_pin="b" * 64)
+        take(
+            evidence_index, "evidence index differs from its trusted digest", evidence_pin="c" * 64
+        )
+        take(evidence_index, "scheduled repetitions", paths=plans[:-1])
+        take({**evidence_index, "approved_plan_sha256": "d" * 64}, "different approved plan")
+        take({**evidence_index, "runs": evidence_runs[:-1]}, "cover every planned run")
+
+        def with_first_run(**changes):
+            return {**evidence_index, "runs": [{**evidence_runs[0], **changes}, *evidence_runs[1:]]}
+
+        take(with_first_run(run_id="unplanned"), "unknown or repeated planned run")
+        take(
+            {**evidence_index, "runs": [evidence_runs[1], *evidence_runs[1:]]},
+            "unknown or repeated planned run",
+        )
+        take(with_first_run(manifest_sha256="e" * 64), "different collection manifest")
+        take(
+            with_first_run(collector_run_id=evidence_runs[1]["collector_run_id"]),
+            "reused collector run ID",
+        )
+        take(
+            with_first_run(report_sha256=evidence_runs[1]["report_sha256"]),
+            "reused collector report",
+        )
+        take(with_first_run(report_sha256="f" * 64), "collector report")
+
+        first_report = collector_reports[0]
+
+        def with_report(position=0, **changes):
+            temp = plan_dir / "modified-report.json"
+            sha256 = write_json(temp, {**collector_reports[position], **changes})
+            temp.replace(reports / f"{sha256}.json")
+            rows = list(evidence_runs)
+            rows[position] = {**rows[position], "report_sha256": sha256}
+            return {**evidence_index, "runs": rows}
+
+        def with_completion(position=0, **changes):
+            temp = plan_dir / "modified-result.json"
+            digest = write_json(temp, {**isolation_results[position], **changes})
+            temp.replace(reports / f"{digest}.json")
+            rows = list(evidence_runs)
+            rows[position] = {**rows[position], "result_sha256": digest}
+            return {**evidence_index, "runs": rows}
+
+        take(with_first_run(result_sha256=None), "requires a completed result digest")
+        take(with_first_run(result_sha256="a" * 64), "completed isolation result is unreadable")
+        take(
+            with_first_run(result_sha256=evidence_runs[1]["result_sha256"]),
+            "reused collector report",
+        )
+        take(
+            with_completion(run_id="wrong-run"),
+            "isolation result describes a different collector run",
+        )
+        take(
+            with_completion(manifest_sha256=evidence_runs[1]["report_sha256"]),
+            "bind the original manifest",
+        )
+        for invalid in (
+            None,
+            {},
+            {**isolation_results[0]["sustained_observation"], "elapsed_seconds": 9.9},
+            {**isolation_results[0]["sustained_observation"], "agreement": {}},
+            {**isolation_results[0]["sustained_observation"], "finished_monotonic_ns": 110},
+            {**isolation_results[0]["sustained_observation"], "per_node_final_height": {}},
+        ):
+            take(with_completion(sustained_observation=invalid), "incomplete isolation observation")
+        take(with_completion(finality_route_events=[]), "lacks the completed finality route events")
+        take(with_completion(live_finality={}), "summary does not match")
+        take(
+            with_completion(1, finality_route_events=isolation_results[0]["finality_route_events"]),
+            "reused completed collector observations",
+        )
+        take(with_report(run_id="unattested-run"), "different collector run")
+        take(with_report(git_commit="e" * 40), "different source commit")
+        take(with_report(consensus_algorithm_ids_by_seat=[1] * 21), "different committee suite")
+        take(with_report(global_id=-12345), "different global ID")
+        take(with_report(global_version=16), "different global version")
+        take(
+            with_report(consensus_algorithm_ids_by_seat=[1] * 19 + [6, 5]),
+            "different committee suite",
+        )
+        take(
+            with_report(consensus_algorithm_ids_by_seat=[5, 1, 6] * 7), "different committee suite"
+        )
+        take(
+            with_report(consensus_algorithm_ids_by_seat=[1, 6, 5] * 7), "different committee suite"
+        )
+        take(
+            with_report(consensus_algorithm_ids_by_seat=[1, 4, 2] * 7), "different committee suite"
+        )
+        for suite, stale_suite_id, policy_bit in (("mldsa65", 6, 0x04), ("mldsa87", 5, 0x02)):
+            isolation_run = next(
+                index
+                for index, run in enumerate(result["runs"])
+                if run["workload"] == "consensus-isolation" and run["committee_suite"] == suite
+            )
+            take(
+                with_report(isolation_run, consensus_algorithm_id=stale_suite_id),
+                "different committee suite",
+            )
+            take(
+                with_report(isolation_run, consensus_algorithm_id=policy_bit),
+                "different committee suite",
+            )
+        explicit_44_run = next(
+            index
+            for index, run in enumerate(result["runs"])
+            if run["workload"] == "consensus-isolation" and run["committee_suite"] == "mldsa44"
+        )
+        default_44 = collector_reports[explicit_44_run].pop("consensus_algorithm_id")
+        take(with_report(explicit_44_run), "different committee suite")
+        collector_reports[explicit_44_run]["consensus_algorithm_id"] = default_44
+        target_run = next(
+            index for index, run in enumerate(result["runs"]) if run["workload"] == "target-load"
+        )
+        take(with_report(target_run, stages=[{"offered_rate": 0}]), "preregistered load schedule")
+        completed_stage = collector_reports[target_run]["stages"][0]
+        sample = completed_stage["workload_persisted_finality"]
+        incomplete = "incomplete workload observations"
+        take(
+            with_report(target_run, stages=[{"offered_rate": completed_stage["offered_rate"]}]),
+            incomplete,
+        )
+        heads = completed_stage["workload_head_evidence"]
+        for bad_stage in (
+            {"workload_head_evidence": {**heads, "observations": []}},
+            {"workload_head_evidence": {**heads, "observer_node": "node-2"}},
+            {"workload_persisted_finality": {**sample, "steady_start_monotonic_ns": 1}},
+            {"workload_persisted_finality": {**sample, "observed_head_heights": [11, 12]}},
+            {
+                "workload_persisted_finality": {
+                    **sample,
+                    "expected_blocks": 2,
+                    "observations": sample["observations"][:-1],
+                    "validated_block_ids_by_node": {
+                        k: v for k, v in sample["validated_block_ids_by_node"].items() if k != "13"
+                    },
+                }
+            },
+            {
+                "workload_head_evidence": {
+                    "steady_start_monotonic_ns": 1,
+                    "send_end_monotonic_ns": 2,
+                }
+            },
+            {"messages_sent": 0},
+            {"messages_sent": True},
+            {"transfers_executed": completed_stage["messages_sent"] + 1},
+            {"transfers_unaccounted": 0},
+            {"transfers_planned": completed_stage["messages_sent"] + 1},
+            {"blocks": 0},
+            {"workload_persisted_finality": None},
+            {"workload_persisted_finality": {**sample, "observations": []}},
+            {"workload_persisted_finality": {**sample, "validated_block_ids_by_node": {}}},
+            {
+                "workload_persisted_finality": {
+                    **sample,
+                    "observations": sample["observations"][::-1],
+                }
+            },
+        ):
+            take(with_report(target_run, stages=[{**completed_stage, **bad_stage}]), incomplete)
+        take(
+            with_report(target_run + 1, stages=[{**completed_stage, "sign_seconds": 1.2}]),
+            "reused completed collector observations",
+        )
+        changed_run_id = "unplanned-workload-collector-run"
+        changed_index = with_report(target_run, run_id=changed_run_id)
+        changed_index["runs"][target_run]["collector_run_id"] = changed_run_id
+        take(changed_index, "workload report differs from its preregistered run ID")
+        take(with_report(backend={"kind": "local-process"}), "externally routed backend")
+        take(
+            with_report(backend={**first_report["backend"], "network_profile": "degraded"}),
+            "different network profile",
+        )
+        address_map = {**nodes, "node-1": "127.0.0.1"}
+        take(
+            with_report(backend={**first_report["backend"], "node_ipv4": address_map}),
+            "approved validator address",
+        )
+        (reports / f"{evidence_runs[0]['report_sha256']}.json").write_text("{}")
+        take(evidence_index, "collector report differs from its trusted digest")
+
         def refuse_collection(paths, expected):
             try:
                 audit(paths)
@@ -828,6 +1269,16 @@ with (
         refuse_collection([*plans, duplicate], "repeats a scheduled case and repetition")
         changed = plan_dir / "changed.json"
         last = json.loads(plans[-1].read_bytes())
+        missing_version = {
+            key: value for key, value in last["chain"].items() if key != "global_version"
+        }
+        for chain, expected in (
+            (missing_version, "explicit global version 17"),
+            ({**last["chain"], "global_version": 16}, "explicit global version 17"),
+            ({**last["chain"], "global_id": 2**31}, "signed 32-bit global ID"),
+        ):
+            changed.write_text(json.dumps({**last, "chain": chain}), encoding="utf-8")
+            refuse_collection([*plans[:-1], changed], expected)
         for mutant, expected in (
             ({"run_id": json.loads(plans[0].read_bytes())["run_id"]}, "repeated collection run ID"),
             ({"git_tree": "a" * 40}, "share the frozen build and inputs"),

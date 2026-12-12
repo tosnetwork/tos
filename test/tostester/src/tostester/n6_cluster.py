@@ -154,7 +154,10 @@ def read_trace(path: Path) -> list[dict[str, Any]]:
 
 
 def analyze_live_finality(
-    trace_paths: list[Path], *, wall_clocks_comparable: bool = True
+    trace_paths: list[Path],
+    *,
+    wall_clocks_comparable: bool = True,
+    matched_events: list[dict[str, Any]] | None = None,
 ) -> FinalityRouteEvidence:
     events = [
         event for path in trace_paths for event in read_trace(path) if event.get("kind") == "trace"
@@ -204,6 +207,8 @@ def analyze_live_finality(
             verification = finish["monotonic_ns"] - start["monotonic_ns"]
             if min(queueing, verification) < 0 or (propagation is not None and propagation < 0):
                 continue
+            if matched_events is not None:
+                matched_events.extend((sender, received, start, finish))
             return FinalityRouteEvidence(
                 trace_id=trace_id,
                 sender_node=sender["node_id"],
@@ -1965,7 +1970,8 @@ async def observe_sustained_consensus(
     interval_retry_baseline = _lite_transport_retry_total(transport_retry_counts)
     observed = [ObservedBlock(start_height, block_ids[start_height], time.monotonic_ns())]
     next_height = start_height + 1
-    started = time.monotonic()
+    started_ns = time.monotonic_ns()
+    started = started_ns / 1_000_000_000
     expected_seconds = (
         config.blocks * config.target_block_rate_ms / 1000
         if config.blocks is not None
@@ -2005,7 +2011,8 @@ async def observe_sustained_consensus(
             observed.append(ObservedBlock(next_height, block_id, time.monotonic_ns()))
             next_height += 1
 
-        elapsed = time.monotonic() - started
+        finished_ns = time.monotonic_ns()
+        elapsed = (finished_ns - started_ns) / 1_000_000_000
         if config.blocks is not None and observed[-1].height - start_height >= config.blocks:
             break
         if config.seconds is not None and elapsed >= config.seconds:
@@ -2063,6 +2070,9 @@ async def observe_sustained_consensus(
             consensus_by_height,
             shared_monotonic_clock=shared_monotonic_clock,
         )
+    summary["started_monotonic_ns"] = started_ns
+    summary["finished_monotonic_ns"] = finished_ns
+    summary["elapsed_seconds"] = elapsed
     summary["lite_query_pacing"] = {
         "window_seconds": pacer.window_seconds,
         "observer_queries_per_window": pacer.capacity,
@@ -2143,11 +2153,6 @@ async def run_cluster(
         manifest["consensus_algorithm_id"] = consensus_algorithm
     if consensus_suite_mix is not None:
         manifest["consensus_algorithm_ids_by_seat"] = roster
-    (artifact_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-    )
-    validate_lite_transport_source(install.source_dir)
-
     async with Network(
         install, network_dir, base_port=base_port, process_backend=backend
     ) as network:
@@ -2163,6 +2168,13 @@ async def run_cluster(
                 if consensus_algorithm is not None
                 else -87120 - network.config.pq_consensus_suites
             )
+        manifest.update(
+            global_id=network.config.global_id,
+            global_version=network.config.global_version,
+        )
+        manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+        (artifact_dir / "manifest.json").write_bytes(manifest_bytes)
+        validate_lite_transport_source(install.source_dir)
         if sustained is not None:
             consensus = network.config.mc_consensus
             if (
@@ -2247,16 +2259,23 @@ async def run_cluster(
         )
         deadline = time.monotonic() + 60.0
         evidence: FinalityRouteEvidence | None = None
+        matched_events: list[dict[str, Any]] = []
         while time.monotonic() < deadline:
             try:
                 evidence = analyze_live_finality(
-                    trace_paths, wall_clocks_comparable=backend_is_local
+                    trace_paths,
+                    wall_clocks_comparable=backend_is_local,
+                    matched_events=matched_events,
                 )
                 break
             except RuntimeError:
                 await asyncio.sleep(0.25)
         if evidence is None:
-            evidence = analyze_live_finality(trace_paths, wall_clocks_comparable=backend_is_local)
+            evidence = analyze_live_finality(
+                trace_paths,
+                wall_clocks_comparable=backend_is_local,
+                matched_events=matched_events,
+            )
         milestones = analyze_consensus_milestones(
             trace_paths, measurement_started_wall_ns, wall_clocks_comparable=backend_is_local
         )
@@ -2332,6 +2351,8 @@ async def run_cluster(
             "release_evidence_eligible": False,
             "backend": backend.manifest(),
             "nodes": node_results,
+            "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "finality_route_events": matched_events,
             "live_finality": asdict(evidence),
             "consensus_milestones": asdict(milestones),
             "startup_lite_transport_retries": _lite_transport_retry_summary(
