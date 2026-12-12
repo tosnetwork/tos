@@ -21,6 +21,16 @@ on:
     paths:
       - '.github/workflows/build-tos-linux-node-binaries.yml'
       - 'assembly/native/build-node-binaries.sh'
+      - 'assembly/native/build-quantum-wallet-tools.sh'
+      - 'scripts/quantum-wallet-tools-package.py'
+      - 'scripts/quantum-self-pay-cli-e2e.py'
+      - 'lite-client/proof-verify/**'
+      - 'crypto/pq/wallet-*'
+      - 'crypto/smartcont/wallet-quantum-self-pay*.fc'
+      - 'tosctl/src/wallet-pq-signer/**'
+      - 'tosctl/src/node-control/commands/src/commands/nodectl/wallet_self_pay_cmd.rs'
+      - 'tosctl/src/node-control/contracts/src/wallet_self_pay.rs'
+      - 'tosctl/src/node-control/contracts/assets/quantum-self-pay-*.boc'
       - 'scripts/release-artifacts.json'
       - 'test/pq-mldsa44/consensus_key_tool_test.py'
       - 'scripts/install-llvm-toolchain.sh'
@@ -52,9 +62,11 @@ jobs:
           - arch: x86_64
             runner: ubuntu-24.04
             artifact: tos-node-x86_64-linux
+            wallet_artifact: tos-wallet-tools-x86_64-linux
           - arch: arm64
             runner: ubuntu-24.04-arm
             artifact: tos-node-arm64-linux
+            wallet_artifact: tos-wallet-tools-arm64-linux
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
 
@@ -121,5 +133,69 @@ jobs:
       with:
         name: ${{ matrix.artifact }}
         path: node-binaries
+        if-no-files-found: error
+        retention-days: 14
+
+    - name: Set up Python for wallet packaging and chain acceptance
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: '3.14'
+
+    - name: Build and exercise the opt-in Quantum wallet archive
+      run: assembly/native/build-quantum-wallet-tools.sh build-node node-binaries wallet-binaries
+
+    - name: Set up the pinned Python project installer
+      uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+
+    - name: Verify real payments with the extracted wallet tools
+      timeout-minutes: 24
+      env:
+        TOS_AUTH_NETWORK_TAG: "4343434343434343434343434343434343434343434343434343434343434343"
+        TOS_WALLET_PLATFORM: linux-${{ matrix.arch }}
+      run: |
+        set -euo pipefail
+        cmake --build build-node --parallel 4 --target gen_fif create-state toslibjson
+        uv sync --frozen --no-dev
+        uv run --frozen test/tostester/generate_tl.py
+        tools="$RUNNER_TEMP/wallet-tools"
+        archive="wallet-binaries/tos-wallet-tools-$TOS_WALLET_PLATFORM.tar.gz"
+        mkdir -m 0700 "$tools"
+        tar -xf "$archive" -C "$tools"
+        (cd "$tools" && sha256sum --check --strict SHA256SUMS)
+        for mode in primary rescue; do
+          extra=()
+          if [ "$mode" = rescue ]; then extra=(--rescue-at-default-credit); fi
+          evidence="$RUNNER_TEMP/wallet-proof-$mode"
+          uv run --frozen python scripts/quantum-self-pay-cli-e2e.py \
+            --build-dir build-node --tosctl "$tools/bin/tosctl" \
+            --proof-verifier "$tools/bin/tos-proof-verify" --algorithm mldsa65 \
+            --out "$evidence" "${extra[@]}"
+          python3 scripts/quantum-wallet-tools-package.py receipt \
+            --out "$evidence" --archive "$archive" --extracted "$tools" \
+            --platform "$TOS_WALLET_PLATFORM" --commit "$GITHUB_SHA" --mode "$mode"
+        done
+        (cd "$tools" && sha256sum --check --strict SHA256SUMS)
+
+    - name: Upload public proofs from the packaged Linux wallet
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: quantum-wallet-package-proofs-${{ matrix.arch }}-${{ github.sha }}
+        path: |
+          ${{ runner.temp }}/wallet-proof-primary/*.json
+          ${{ runner.temp }}/wallet-proof-primary/*.boc
+          ${{ runner.temp }}/wallet-proof-primary/*-verifier.log
+          ${{ runner.temp }}/wallet-proof-primary/*-material/
+          ${{ runner.temp }}/wallet-proof-rescue/*.json
+          ${{ runner.temp }}/wallet-proof-rescue/*.boc
+          ${{ runner.temp }}/wallet-proof-rescue/*-verifier.log
+          ${{ runner.temp }}/wallet-proof-rescue/*-material/
+        if-no-files-found: error
+        retention-days: 14
+
+    - name: Upload the opt-in Linux wallet release input
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ matrix.wallet_artifact }}
+        path: wallet-binaries/tos-wallet-tools-linux-${{ matrix.arch }}.tar.gz
         if-no-files-found: error
         retention-days: 14

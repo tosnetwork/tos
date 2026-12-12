@@ -14,13 +14,16 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("release_artifacts", HERE / "release-artifacts.py")
@@ -1136,10 +1139,13 @@ class RepositoryConfigTest(unittest.TestCase):
         # node binaries, built separately with the node recipe.
         tools = {"tos-x86_64-linux", "tos-arm64-linux"}
         node = {"tos-node-x86_64-linux", "tos-node-arm64-linux"}
+        wallet = {"tos-wallet-tools-x86_64-linux", "tos-wallet-tools-arm64-linux"}
         config = json.loads((HERE / "release-artifacts.json").read_text())
-        self.assertEqual({entry["artifact"] for entry in config["build_workflows"]}, tools | node)
-        self.assertEqual(len(config["build_workflows"]), len(tools | node))
-        expected_sets = {"full": tools | node, "tol": tools}
+        self.assertEqual(
+            {entry["artifact"] for entry in config["build_workflows"]}, tools | node | wallet
+        )
+        self.assertEqual(len(config["build_workflows"]), len(tools | node | wallet))
+        expected_sets = {"full": tools | node | wallet, "tol": tools}
         self.assertEqual(set(config["release_sets"]), set(expected_sets))
         for name, release_set in config["release_sets"].items():
             items = [*release_set["assets"], *release_set.get("bundles", [])]
@@ -1178,6 +1184,17 @@ class RepositoryConfigTest(unittest.TestCase):
                 f'collect \\\n            --repo "$GITHUB_REPOSITORY" --set {release_set}', text
             )
             self.assertNotIn("--set ", text.replace(f"--set {release_set} ", ""), workflow)
+
+    def test_full_release_publishes_separate_linux_wallet_archives(self) -> None:
+        config = json.loads((HERE / "release-artifacts.json").read_text())
+        by_name = {asset["name"]: asset for asset in config["release_sets"]["full"]["assets"]}
+        by_artifact = {entry["artifact"]: entry["workflow"] for entry in config["build_workflows"]}
+        for arch in ("x86_64", "arm64"):
+            asset = f"tos-wallet-tools-linux-{arch}.tar.gz"
+            artifact = f"tos-wallet-tools-{arch}-linux"
+            self.assertEqual(by_name[asset], {"artifact": artifact, "path": asset, "name": asset})
+            self.assertEqual(by_artifact[artifact], "build-tos-linux-node-binaries.yml")
+            self.assertEqual(by_name[f"tosctl-linux-{arch}"]["artifact"], f"tos-node-{arch}-linux")
 
     def test_release_workflows_attest_what_they_publish(self) -> None:
         # The attestation job signs with the publisher's identity. It may
@@ -1353,7 +1370,12 @@ def node_workflow_leg_problems(workflow: str) -> list[str]:
     """Each architecture is one unconditional leg on its runner, uploading its artifact."""
     workflow_name = NodeBinaryReleaseTest.WORKFLOW
     expected = [
-        {"arch": arch, "runner": runner, "artifact": artifact}
+        {
+            "arch": arch,
+            "runner": runner,
+            "artifact": artifact,
+            "wallet_artifact": f"tos-wallet-tools-{arch}-linux",
+        }
         for arch, (artifact, runner, _cpu, _rust_cpu) in NodeBinaryReleaseTest.ARCHES.items()
     ]
     problems: list[str] = []
@@ -1374,7 +1396,11 @@ def node_workflow_leg_problems(workflow: str) -> list[str]:
     ):
         if re.search(pattern, jobs):
             problems.append(f"{workflow_name} has {why}; both legs must always run")
-    for line in ("    runs-on: ${{ matrix.runner }}\n", "        name: ${{ matrix.artifact }}\n"):
+    for line in (
+        "    runs-on: ${{ matrix.runner }}\n",
+        "        name: ${{ matrix.artifact }}\n",
+        "        name: ${{ matrix.wallet_artifact }}\n",
+    ):
         if line not in jobs:
             problems.append(f"{workflow_name} lost {line.strip()!r}")
     return problems
@@ -2547,6 +2573,84 @@ class WindowsReleaseTest(unittest.TestCase):
                 self.assertNotEqual(
                     windows_release_problems(workflow.replace(old, new, 1), script), []
                 )
+
+
+class QuantumWalletToolsArchiveTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = HERE / "quantum-wallet-tools-package.py"
+        spec = importlib.util.spec_from_file_location("quantum_wallet_tools", source)
+        assert spec is not None and spec.loader is not None
+        cls.wallet = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.wallet)
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.staging = self.root / "staging"
+        for name in self.wallet.CONTENT:
+            file = self.staging / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(f"public fixture for {name}\n")
+            file.chmod(0o755 if name in self.wallet.BINARIES else 0o644)
+        (self.staging / "SHA256SUMS").write_text(self.wallet.checksums(self.staging))
+        (self.staging / "SHA256SUMS").chmod(0o644)
+
+    def archive(self, name="wallet.tar.gz"):
+        path = self.root / name
+        with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "1234567890"}):
+            self.wallet.save_archive(self.staging, path)
+        return path
+
+    def test_extract_preserves_the_two_executable_modes_and_rebuilds_same_bytes(self):
+        archive = self.archive()
+        self.assertEqual(archive.read_bytes(), self.archive("second.tar.gz").read_bytes())
+        extracted = self.root / "extracted"
+        self.wallet.unpack(archive, extracted)
+        for name in ("bin/tosctl", "bin/tos-proof-verify"):
+            self.assertEqual((extracted / name).stat().st_mode & 0o777, 0o755)
+
+    def test_incorrect_feature_package_inventory_cannot_look_complete(self):
+        archive = self.root / "missing.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            for file in sorted(self.staging.rglob("*")):
+                if file.is_file() and file.name != "tos-proof-verify":
+                    bundle.add(file, arcname=file.relative_to(self.staging))
+        with self.assertRaisesRegex(ValueError, "unexpected wallet package inventory"):
+            self.wallet.unpack(archive, self.root / "extracted")
+
+    def test_refuses_wrong_file_mode_or_bytes(self):
+        cli = self.staging / "bin/tosctl"
+        cli.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "invalid wallet package member bin/tosctl"):
+            self.wallet.unpack(self.archive(), self.root / "wrong-mode")
+        cli.chmod(0o755)
+        cli.write_text("substituted executable")
+        with self.assertRaisesRegex(ValueError, "wallet package hashes differ"):
+            self.wallet.unpack(self.archive("tampered.tar.gz"), self.root / "wrong-hash")
+
+    def test_payment_receipt_requires_the_requested_credit_and_binds_the_tools(self):
+        commit = "a" * 40
+        (self.staging / "BUILD-INFO").write_text(f"tos_revision {commit}\n")
+        evidence = self.root / "proof"
+        evidence.mkdir()
+        mode = evidence / "payment-profile.json"
+        profile = {"algorithm": "mldsa65", "version": 17, "gas_credit": 32_000}
+        mode.write_text(json.dumps(profile))
+        for index in range(1, 4):
+            (evidence / f"payment-{index}-transaction.json").write_text("{}")
+        archive = self.archive()
+        args = (evidence, archive, self.staging, "linux-x86_64", commit)
+        with self.assertRaisesRegex(ValueError, "another profile or credit"):
+            self.wallet.write_payment_receipt(*args, "rescue")
+        self.wallet.write_payment_receipt(*args, "primary")
+        receipt = json.loads((evidence / "package-receipt.json").read_text())
+        self.assertEqual(
+            receipt["archive_sha256"], hashlib.sha256(archive.read_bytes()).hexdigest()
+        )
+        self.assertEqual(receipt["profile"], profile)
+        self.assertEqual(set(receipt["binaries"]), {"bin/tosctl", "bin/tos-proof-verify"})
 
 
 if __name__ == "__main__":
