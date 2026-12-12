@@ -50,6 +50,7 @@ from tostester.n6_cluster import (  # noqa: E402
     local_monotonic_clock_shared,
     observe_sustained_consensus,
     require_agreed_masterchain_block,
+    run_cluster,
     summarize_sustained_observation,
     validate_latency_backend,
     validate_lite_transport_source,
@@ -1254,6 +1255,83 @@ def check_simplex_skip_run_correlation(directory: Path) -> None:
         ),
         "skip telemetry blind spot did not name its missing event types",
     )
+
+
+async def check_initial_manifest_chain_identity(root: Path) -> None:
+    class BeforeStartup(Exception):
+        pass
+
+    configured_networks = []
+
+    class UnstartedNetwork:
+        def __init__(self, *args, **kwargs):
+            self.config = SimpleNamespace(global_version=16, global_id=3, pq_consensus_suites=None)
+            configured_networks.append(self.config)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *unused):
+            return None
+
+        def create_dht_node(self):
+            raise BeforeStartup
+
+    backend = LocalProcessBackend()
+    install = SimpleNamespace(source_dir=ROOT)
+    network_module = SimpleNamespace(Network=UnstartedNetwork, StartOptions=object)
+    choices = (
+        (None, None, 16, 3, None, None),
+        (1, None, 17, -87101, None, 0x01),
+        (5, None, 17, -87105, None, 0x04),
+        (6, None, 17, -87106, None, 0x02),
+        (None, (1, 5, 6), 17, -87127, [1, 5, 6] * 7, 0x07),
+        (None, (1, 5, 6), 17, -87127, [1, 5, 6] * 7, 0x07),
+    )
+    mixed_manifests = []
+    with patch.dict(sys.modules, {"tostester.network": network_module}):
+        for index, (algorithm, mix, version, global_id, roster, policy_mask) in enumerate(choices):
+            archive = root / f"initial-chain-identity-{index}"
+            try:
+                await run_cluster(
+                    install,
+                    archive,
+                    backend,
+                    21,
+                    29400,
+                    False,
+                    consensus_algorithm=algorithm,
+                    consensus_suite_mix=mix,
+                )
+            except BeforeStartup:
+                pass
+            else:
+                raise AssertionError("initial manifest test reached a live collector run")
+            manifest = json.loads((archive / "manifest.json").read_bytes())
+            require(
+                manifest.get("global_version") == version
+                and manifest.get("global_id") == global_id,
+                "initial isolation manifest did not archive the configured chain identity",
+            )
+            require(
+                manifest.get("consensus_algorithm_id") == algorithm
+                and manifest.get("consensus_algorithm_ids_by_seat") == roster,
+                "initial isolation manifest did not retain the explicit suite choice",
+            )
+            require(
+                configured_networks[-1].pq_consensus_suites == policy_mask,
+                "initial isolation collector conflated a suite ID with its CP49 admission bit",
+            )
+            require(
+                manifest.get("release_evidence_eligible") is False
+                and not (archive / "result.json").exists(),
+                "initial isolation manifest claimed a completed or release-eligible run",
+            )
+            if mix:
+                mixed_manifests.append(manifest)
+    left, right = mixed_manifests
+    require(left.pop("run_id") != right.pop("run_id"), "isolation run IDs were reused")
+    require(left == right, "isolation producer changed configuration between identical repetitions")
 
 
 def check_latency_profile_binding() -> None:
@@ -3031,7 +3109,18 @@ def main() -> int:
             == (10, 20, 30),
             "consensus milestones are not distinct and ordered",
         )
-        remote = analyze_live_finality([first, second], wall_clocks_comparable=False)
+        matched = []
+        remote = analyze_live_finality(
+            [first, second], wall_clocks_comparable=False, matched_events=matched
+        )
+        require(
+            matched
+            == [
+                json.loads(first.read_text().splitlines()[0]),
+                *map(json.loads, second.read_text().splitlines()[:3]),
+            ],
+            "finality archive did not retain the four actual trace records",
+        )
         require(
             (remote.propagation_ns, remote.queueing_ns, remote.verification_ns) == (None, 7, 12),
             "remote transfer reported unqualified propagation or lost local timing",
@@ -3118,6 +3207,7 @@ def main() -> int:
         check_calibrated_proof_cli(root)
         check_candidate_carriers(root)
         check_latency_profile_binding()
+        asyncio.run(check_initial_manifest_chain_identity(root))
         no_latency = load_latency_profile(
             ROOT / "test/pq-native/n6-scale-profiles/no-simulated-latency.json"
         )

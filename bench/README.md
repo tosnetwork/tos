@@ -207,6 +207,76 @@ CPU and affinity data as controller metadata and record the remote builds
 and hosts as unverified. Fleet provisioning and production acceptance use
 the separately reviewed release measurement plan.
 
+## N6 release collection intake
+
+First run `scripts/check-n6-collection-matrix.py` on every preregistered
+manifest. Preserve its exact JSON output. It includes all 36 case combinations
+and their scheduled repetitions. Every collection manifest declares its
+signed 32-bit chain global ID and global version 17. The plan binds those
+values per run and fixes the source tree, engine, criteria, test matrix, host
+inventory and N5 closure. Obtain the approved output's
+SHA-256 digest from the release owner through a trusted channel before collection.
+
+Use the actual v17 collector signing domains when preparing the matrix.
+In 44, 65, 87, mixed order the isolation IDs are -87101, -87105, -87106,
+-87127. The transaction benchmark IDs are -87201, -87204, -87202, -87207.
+The first three isolation IDs use the descriptor ID. The mixed isolation
+and workload IDs use the admission mask.
+
+For isolation use `--scenario sustained-consensus --sustain-seconds N`
+with the approved measurement duration. The completed report must cover
+that duration between recorded monotonic timestamps and show at least two
+block intervals with per-node heights and consecutive agreed block IDs.
+One successful propagation by itself is insufficient. The receipt does
+not attest separate warmup or drain periods for the isolation collector.
+
+Preserve the collector's original JSON bytes for each run. For isolation,
+retain the pre-start `manifest.json` and the completed `result.json`. The
+result carries the original manifest digest, the same observed run ID, and
+the four recorded finality transport events for broadcast, receipt, verification
+start and verification success. Identical pre-start configurations are expected
+across repetitions. Intake detects replay by comparing the completed event
+records, independent of archive paths and run IDs. Independent replay still
+needs the raw chain proof. Select `--consensus-algorithm mldsa44` explicitly
+for the v17 ML-DSA-44 isolation run. The default isolated diagnostic uses v16.
+
+For transaction workload runs, preserve `results.json` and use the
+preregistered run ID. The single timed stage must send the scheduled count
+across warmup and measurement, cover the steady interval through the last
+scheduled attempt, and reconcile executed and unaccounted transfers. A
+shortfall in executed transfers is a measurement result. The intake checks
+that the assigned scanner recorded at least two distinct applied heads in
+the steady window and that every validator agrees on each block ID in the
+contiguous measured
+range (at least two blocks). Repeating that range under a new ID or with
+different metadata is rejected. This check does not verify block proofs.
+
+Place all reports in the collector reports directory
+as `<sha256>.json`, named by the digest of each original file.
+
+An independent evidence reviewer supplies an index with `schema_version` set
+to 1, `approved_plan_sha256` and one `runs` entry per scheduled run. Each entry
+carries `run_id` and `manifest_sha256` from the approved plan, the archive's
+`collector_run_id` and `report_sha256`. For isolation the latter is the digest
+of the pre-start manifest, and the entry must also include the completed
+`result_sha256`. Obtain the index SHA-256 through the independent reviewer's
+trusted channel.
+
+Run `scripts/check-n6-release-evidence-intake.py` with the same manifests and
+inputs plus `--approved-plan`, `--approved-plan-sha256`, `--evidence-index`,
+`--attested-index-sha256` and `--collector-reports`. The trusted digests must
+come from the two approval channels. Computing them from the delivered bundle
+would only check internal consistency. The intake records whether the approved
+plan and collector reports match, including the chain identity, version,
+declared routed validator seats, suite order, profile and transaction schedule.
+The mixed committee repeats validator descriptor IDs `[1, 5, 6]` seven
+times in ML-DSA-44, ML-DSA-65 and ML-DSA-87 seat order. Their separate
+CP49 admission bits are `0x01`, `0x04` and `0x02` respectively.
+A release decision additionally needs
+independent replay of the host probes, proofs, resource metrics, and transport
+and finality evidence. The intake receipt always sets
+`release_evidence_eligible` to false.
+
 ## Limits the bench respects
 
 * Liteserver admission: each connection admits 64 queries/s with 32 in flight,
