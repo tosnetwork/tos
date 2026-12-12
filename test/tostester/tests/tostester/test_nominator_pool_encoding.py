@@ -2123,3 +2123,27 @@ def test_integrated_claim_limits_name_scripted_custody_and_single_host(tmp_path)
         == 30 * lifecycle.NANO
     )
     assert report["agent_nominator_rewards"][0]["wallet_funding_nanotos"] == (29 * lifecycle.NANO)
+
+
+def test_relative_run_dir_passes_absolute_pool_artifact_to_compiler(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    runner = lifecycle.PoolLifecycle(
+        SimpleNamespace(build_dir=tmp_path / "build"),
+        Path("runs"),
+        0,
+        campaign_run_id="relative-output",
+    )
+
+    class CompilerReached(Exception):
+        pass
+
+    def capture(argv, **kwargs):
+        if argv[0] == "cargo":
+            return SimpleNamespace(returncode=0)
+        assert Path(argv[0]).name == "build-nominator-pool-v1.sh"
+        assert Path(argv[1]) == tmp_path / "runs/artifacts/nominator-pool-v1.boc"
+        raise CompilerReached
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", capture)
+    with pytest.raises(CompilerReached):
+        runner.prepare_pq_election_fixture()

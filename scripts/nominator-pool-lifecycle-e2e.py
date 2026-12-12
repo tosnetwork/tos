@@ -1774,7 +1774,7 @@ class PoolLifecycle:
         self.install = install
         self.run_dir = run_dir
         self.network_dir = run_dir / "network"
-        self.artifacts_dir = run_dir / "artifacts"
+        self.artifacts_dir = (run_dir / "artifacts").resolve()
         self.base_port = base_port
         self.campaign_run_id = validate_campaign_run_id(campaign_run_id)
         self.agent_bindings = list(agent_bindings or DEFAULT_AGENT_BINDINGS)
