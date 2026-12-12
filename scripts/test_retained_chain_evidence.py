@@ -66,7 +66,7 @@ def restart(before, after):
     }
 
 
-def _nominator_pool_report():
+def _nominator_pool_report(*, order_suite=5, config34_suite=5):
     from contract.pq_auth import byte_chain
     from pytosiq_core import (
         Address,
@@ -82,7 +82,7 @@ def _nominator_pool_report():
 
     pool = Address((-1, b"\x44" * 32))
     wallet = Address((-1, b"\x55" * 32))
-    suite = 6
+    suite = 5
     query_id, start = 123, 456
     adnl, key = b"\x66" * 32, b"\x88" * 1952
     key_id = derive_key_id(suite, key)
@@ -124,7 +124,7 @@ def _nominator_pool_report():
         .store_uint(NEW_STAKE_OP, 32)
         .store_uint(query_id, 64)
         .store_coins(10)
-        .store_uint(suite, 16)
+        .store_uint(order_suite, 16)
         .store_ref(pq_bytes(key))
         .store_uint(start, 32)
         .store_uint(1 << 16, 32)
@@ -143,7 +143,7 @@ def _nominator_pool_report():
         Builder()
         .store_uint(0xB3, 8)
         .store_bytes(pool.hash_part)
-        .store_uint(suite, 16)
+        .store_uint(config34_suite, 16)
         .store_bytes(key_id)
         .store_uint(1, 64)
         .store_bytes(adnl)
@@ -285,7 +285,7 @@ class NominatorCampaignProvenanceTests(unittest.TestCase):
             "chain_evidence_sha256": self.digest("chain-evidence"),
             "validator_report_sha256": self.digest("validator-report.json"),
             "global_version": 17,
-            "consensus_algorithm_id": 6,
+            "consensus_algorithm_id": 5,
             "election_id": 456,
             "config34_cell_hash": self.report["events"][3]["config34_cell_hash"],
         }
@@ -393,7 +393,8 @@ class NominatorCampaignProvenanceTests(unittest.TestCase):
                 "IDENTITY_BOUND_SIMULATION",
                 "evidence class",
             ),
-            ("chain-receipt.json", self.chain, "global_version", 16, "suite-6 election"),
+            ("chain-receipt.json", self.chain, "global_version", 16, "suite-5 election"),
+            ("chain-receipt.json", self.chain, "consensus_algorithm_id", 6, "suite-5 election"),
             (
                 "chain-receipt.json",
                 self.chain,
@@ -407,9 +408,9 @@ class NominatorCampaignProvenanceTests(unittest.TestCase):
                 self.chain,
                 "chain_evidence_sha256",
                 "00" * 32,
-                "suite-6 election",
+                "suite-5 election",
             ),
-            ("chain-receipt.json", self.chain, "config34_cell_hash", "00" * 32, "suite-6 election"),
+            ("chain-receipt.json", self.chain, "config34_cell_hash", "00" * 32, "suite-5 election"),
             (
                 "commerce-receipt.json",
                 self.commerce,
@@ -630,6 +631,15 @@ class RetainedChainEvidenceTests(unittest.TestCase):
             record[path[-1]] = value
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, error):
                 verify_nominator_pool(wrong)
+
+    def test_nominator_pool_refuses_old_mldsa65_labels_in_raw_order_and_config34(self):
+        verify_nominator_pool(_nominator_pool_report())
+        for field, error in (
+            ("order_suite", "public key"),
+            ("config34_suite", "wrong public key length for validator suite 6"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, error):
+                verify_nominator_pool(_nominator_pool_report(**{field: 6}))
 
     def test_nominator_diagnostic_rejects_nonisolated_claims(self):
         for changes in (

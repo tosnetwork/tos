@@ -524,6 +524,8 @@ def _run_openfox_campaign_preflight(root: Path, approval: dict) -> None:
 
 def verify_nominator_campaign(approval_path: Path, trusted_sha256: str, artifacts: Path) -> None:
     """Check approved provenance using owner-pinned, independently authenticated receipts."""
+    from tostester.pq_initial_validator import MLDSA65
+
     approval = _campaign_approval(approval_path, trusted_sha256)
     pins = approval["artifact_sha256"]
     staged = {"validator-report.json", "eight-agent-manifest.json", "openfox-e16-preflight"}
@@ -567,13 +569,13 @@ def verify_nominator_campaign(approval_path: Path, trusted_sha256: str, artifact
             "chain_evidence_sha256": pins["chain-evidence"],
             "validator_report_sha256": pins["validator-report.json"],
             "global_version": 17,
-            "consensus_algorithm_id": 6,
+            "consensus_algorithm_id": MLDSA65,
             "election_id": election,
             "config34_cell_hash": config34,
         }
         if any(chain.get(key) != value for key, value in chain_claims.items()):
             raise ValueError(
-                "authenticated chain receipt does not bind v17 suite-6 election evidence"
+                f"authenticated chain receipt does not bind v17 suite-{MLDSA65} election evidence"
             )
         commerce = documents["commerce-receipt.json"]
         _campaign_receipt(commerce, CAMPAIGN_COMMERCE_SCHEMA, approval, "openfox", ("openfox",))

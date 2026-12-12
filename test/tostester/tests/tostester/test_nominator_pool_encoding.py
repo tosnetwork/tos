@@ -891,7 +891,7 @@ def _pq_bytes(data):
 
 
 @pytest.mark.parametrize(
-    ("algorithm_id", "key_length", "signature_length"), [(1, 1312, 2420), (6, 1952, 3309)]
+    ("algorithm_id", "key_length", "signature_length"), [(1, 1312, 2420), (5, 1952, 3309)]
 )
 def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(
     monkeypatch, algorithm_id, key_length, signature_length
@@ -973,7 +973,7 @@ def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(
         asyncio.run(subject.authorized_pool_order(0, 1_700_000_000, pool_address))
     del seen["sign_as"]
 
-    authorization.algorithm_id = 6 if algorithm_id == 1 else 1
+    authorization.algorithm_id = 5 if algorithm_id == 1 else 6
     with pytest.raises(AssertionError, match="authorization differs from its held key"):
         asyncio.run(subject.authorized_pool_order(0, 1_700_000_000, pool_address))
     authorization.algorithm_id = algorithm_id
