@@ -238,15 +238,15 @@ gate. Fixture configuration is v16; live-genesis acceptance is still pending.
 
 The v2 profile uses a separate StateInit and address. Its state and authority
 version is 2, its request magic is `0x51535032`, and its fixed PRIMARY suite
-is 5 with a 2,592-byte public key and a 4,627-byte signature. The role contexts
+is 6 with a 2,592-byte public key and a 4,627-byte signature. The role contexts
 are `TOS-QSP-MLDSA87-v2` and `TOS-QSP-SLH128S-v2`. The local retirement bit
-is bit 5. ConfigParam 48 supplies the namespace. Its existing retirement
+is bit 6. ConfigParam 48 supplies the namespace. Its existing retirement
 fields govern suite 1, so an 87 wallet uses its own rescue-controlled local
-lock for suite 5. The receiver requires global version 17 for external
+lock for suite 6. The receiver requires global version 17 for external
 messages. The v1 bytecode hash remains
 `4f4d4d55622992eeee9b4db05c2b447ca05d9c49e6ad5d027c7f9b16d759b93b`.
 
-With the v17 base charges of 12,000 gas for suite 5 and 2,500 gas for
+With the v17 base charges of 12,000 gas for suite 6 and 2,500 gas for
 SLH-DSA, the sandbox measured the following minimum initial credits for
 these transaction shapes.
 
@@ -283,13 +283,13 @@ committed input, deployed code and recipient balance against chain proofs.
 
 The v3 profile has its own StateInit, address and identity schema
 `tos-quantum-self-pay-identity-v3`. It uses state and authority version 3,
-request magic `0x51535033` and local retirement bit 6. The fixed PRIMARY
-suite is 6 with a 1,952-byte public key and a 3,309-byte signature.
+request magic `0x51535033` and local retirement bit 5. The fixed PRIMARY
+suite is 5 with a 1,952-byte public key and a 3,309-byte signature.
 The contexts are `TOS-QSP-MLDSA65-v3` for PRIMARY and
 `TOS-QSP-SLH128S-v3` for RESCUE. The wallet checks the signed network
 domain and requires v17. ConfigParam 49 controls validator admission.
 The v3 code hash is
-`60894a6976eb5ade062dc8a07a437596016c3d097d5ec2930c1c2969a185fca5`.
+`f51ba3f47d6bf7a6ca8087b281c31b2363361def54ec3c7bb8c01675fe9dc0a3`.
 
 The sandbox runs the pinned receiver with the v17 tariff. It brackets
 each budget independently and verifies that the transaction sends the

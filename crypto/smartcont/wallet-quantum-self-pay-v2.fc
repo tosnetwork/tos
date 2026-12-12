@@ -4,9 +4,9 @@
 #include "pq-bytes.fc";
 
 const int qsp::state_version = 2;
-const int qsp::primary_suite = 5;
+const int qsp::primary_suite = 6;
 const int qsp::primary_key_bytes = 2592;
-const int qsp::retired_bit = 32;
+const int qsp::retired_bit = 1 << qsp::primary_suite;
 const int qsp::request = 0x51535032;
 
 cell qsp_primary_context() asm "<b x{544f532d5153502d4d4c44534138372d7632} s, b> PUSHREF";

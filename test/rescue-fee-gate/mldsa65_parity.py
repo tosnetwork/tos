@@ -1,4 +1,4 @@
-"""Generate suite 6 scenarios for C++ and Rust TVM from a fixed independent vector."""
+"""Generate suite 5 scenarios for C++ and Rust TVM from a fixed independent vector."""
 
 import argparse
 from pathlib import Path
@@ -29,6 +29,7 @@ def main():
         expected,
         *,
         version=17,
+        suite=5,
         gas=1_000_000,
         msg=message,
         ctx=context,
@@ -36,10 +37,13 @@ def main():
         key=public,
     ):
         operands = (boc(data) for data in (msg, ctx, sig, key))
-        return "\t".join([f"mldsa65-{name}", str(version), str(gas), expected, "int:6", *operands])
+        return "\t".join(
+            [f"mldsa65-{name}", str(version), str(gas), expected, f"int:{suite}", *operands]
+        )
 
     rows = [
         row("valid", "V"),
+        row("old-suite-label", "E9", suite=6),
         row("before-v17", "E5", version=16),
         row("changed-signature", "I", sig=changed_signature),
         row("changed-context", "I", ctx=context[:-1] + b"2"),
@@ -52,7 +56,7 @@ def main():
         row("out-of-gas-at-base", "E-14", gas=1000),
         row("out-of-gas-reading-key", "E-14", gas=8_300),
     ]
-    verify = call((message, context, signature, public), 6)
+    verify = call((message, context, signature, public), 5)
     repeated = program(*verify, *verify, AND).boc().hex()
     rows += [
         "\t".join(["mldsa65-two-calls", "17", "1000000", "V", *(["skip"] * 5), repeated]),

@@ -12,6 +12,10 @@ import pq_mixed_election_rehearsal as rehearsal
 import pytest
 from contract.pq_auth import byte_chain
 from pq_mixed_election_rehearsal import (
+    CONSENSUS_SUITE_BITS,
+    MLDSA44,
+    MLDSA65,
+    MLDSA87,
     SUITE_LENGTH,
     audit_block_certificate,
     read_block_certificate,
@@ -106,9 +110,20 @@ def test_complaint_vote_counts_only_the_proven_current_seat(stored_weight):
             verify_single_complaint_vote(record.begin_parse(), complaint.hash, set_hash, 3, 120, 10)
 
 
-@pytest.mark.parametrize("suite, identifier", [("mldsa44", 1), ("mldsa65", 6), ("mldsa87", 5)])
+@pytest.mark.parametrize("suite, identifier", [("mldsa44", 1), ("mldsa65", 5), ("mldsa87", 6)])
 def test_target_committee_accepts_uniform_sets(suite, identifier):
     assert target_committee(",".join([suite] * 7)) == (identifier,) * 7
+
+
+def test_v17_suite_order_preserves_admission_bits_and_signature_lengths():
+    assert {
+        (name, identifier, CONSENSUS_SUITE_BITS[identifier], SUITE_LENGTH[identifier])
+        for name, identifier in (("mldsa44", MLDSA44), ("mldsa65", MLDSA65), ("mldsa87", MLDSA87))
+    } == {
+        ("mldsa44", 1, 0x01, 2420),
+        ("mldsa65", 5, 0x04, 3309),
+        ("mldsa87", 6, 0x02, 4627),
+    }
 
 
 @pytest.mark.parametrize("value", ["mldsa44", ",".join(["mldsa44"] * 6 + ["unknown"])])
@@ -195,7 +210,9 @@ def certificate_boc(signers, weight):
 
 
 def test_audit_accepts_certificate_at_exactly_two_thirds():
-    signers = [(bytes([i]) * 32, suite) for i, suite in enumerate((1, 5, 6), start=1)]
+    signers = [
+        (bytes([i]) * 32, suite) for i, suite in enumerate((MLDSA44, MLDSA87, MLDSA65), start=1)
+    ]
     members = [
         {"controller_id_hex": identity.hex(), "algorithm_id": suite, "weight": weight}
         for (identity, suite), weight in zip([*signers, (bytes(32), 1)], [2, 1, 1, 2], strict=True)
@@ -209,7 +226,9 @@ def test_audit_accepts_certificate_at_exactly_two_thirds():
 
 
 def test_rpc_receipt_rejects_a_changed_signature_of_the_same_size(monkeypatch):
-    signers = [(bytes([i]) * 32, suite) for i, suite in enumerate((1, 5, 6), start=1)]
+    signers = [
+        (bytes([i]) * 32, suite) for i, suite in enumerate((MLDSA44, MLDSA87, MLDSA65), start=1)
+    ]
     members = [
         {"controller_id_hex": identity.hex(), "algorithm_id": suite, "weight": 1}
         for identity, suite in signers
@@ -278,7 +297,10 @@ def test_audit_exact_archived_workchain_certificate(tmp_path, include_third_suit
         root_hash=b"\xab" * 32,
         file_hash=b"\xcd" * 32,
     )
-    identities = [(bytes([i]) * 32, suite) for i, suite in enumerate((1, 5, 6, 1), start=1)]
+    identities = [
+        (bytes([i]) * 32, suite)
+        for i, suite in enumerate((MLDSA44, MLDSA87, MLDSA65, MLDSA44), start=1)
+    ]
     members = [
         {"controller_id_hex": identity.hex(), "algorithm_id": suite, "weight": 1 << 57}
         for identity, suite in identities
@@ -301,7 +323,7 @@ def test_audit_exact_archived_workchain_certificate(tmp_path, include_third_suit
         audited = audit_block_certificate(
             actual, {"validators": members}, expected_signers, workchain=True
         )
-        assert audited["weight_by_suite"] == {1: 1, 5: 1, 6: 1}
+        assert audited["weight_by_suite"] == {MLDSA44: 1, MLDSA65: 1, MLDSA87: 1}
         assert (audited["weight"], audited["total_weight"]) == (3, 4)
     else:
         with pytest.raises(AssertionError, match="must contain all three suites"):

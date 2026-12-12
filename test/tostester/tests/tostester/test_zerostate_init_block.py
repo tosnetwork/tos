@@ -172,13 +172,13 @@ def test_next_set_refuses_gaps_or_expiry_overflow(tmp_path, since):
 @pytest.mark.parametrize(
     ("version", "policy", "algorithm", "error"),
     [
-        (16, 2, 5, "^Genesis consensus suite policy requires global version 17$"),
+        (16, 2, MLDSA87, "^Genesis consensus suite policy requires global version 17$"),
         (17, 0, MLDSA44, "suite mask must admit known suites"),
         (17, 8, MLDSA44, "suite mask must admit known suites"),
         (17, 4, MLDSA44, "suite is not admitted"),
         (17, 3, MLDSA65, "suite is not admitted"),
-        (16, None, 5, "suite is not admitted"),
-        (17, 1, 5, "suite is not admitted"),
+        (16, None, MLDSA87, "suite is not admitted"),
+        (17, 1, MLDSA87, "suite is not admitted"),
         (17, 2, 1, "suite is not admitted"),
         (17, 3, 7, "unknown Genesis consensus suite"),
     ],

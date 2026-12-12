@@ -23,8 +23,9 @@ using detail::Descriptor;
 using detail::directory_is_private;
 using detail::parent_directory;
 constexpr std::size_t tagged_key_header_bytes = tagged_consensus_key_bytes - seed_bytes;
-constexpr std::string_view mldsa65_header{"TOSPQ\x01\x06\x00", tagged_key_header_bytes};
-constexpr std::string_view mldsa87_header{"TOSPQ\x01\x05\x00", tagged_key_header_bytes};
+// Reject draft v17 tags (version 1). Their suite IDs had the opposite meaning.
+constexpr std::string_view mldsa65_header{"TOSPQ\x02\x05\x00", tagged_key_header_bytes};
+constexpr std::string_view mldsa87_header{"TOSPQ\x02\x06\x00", tagged_key_header_bytes};
 
 std::string_view key_bytes(const ConsensusKeyMaterial& key) noexcept {
   return {reinterpret_cast<const char*>(key.buffer.bytes.data()), key.buffer.bytes.size()};

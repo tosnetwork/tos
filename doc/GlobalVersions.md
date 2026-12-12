@@ -581,13 +581,13 @@ same as having the mechanism.
 
 ## Version 17: ML-DSA-87 validator signatures
 
-`PQCHECKSIG_SUITE` accepts suite 5 (Pure ML-DSA-87) from version 17. The
+`PQCHECKSIG_SUITE` accepts suite 6 (Pure ML-DSA-87) from version 17. The
 instruction expects a 2,592-byte public key and a 4,627-byte signature in
 canonical ordinary-cell byte chains. Message and context limits are 8,192
 and 255 bytes, respectively. The VM charges 12,000 gas before verification
 and one gas per message byte in addition to ordinary cell-load charges.
 This initial tariff needs target-host calibration before public activation.
-Suite 6 (Pure ML-DSA-65) is also available from version 17 in this build.
+Suite 5 (Pure ML-DSA-65) is also available from version 17 in this build.
 It expects a 1,952-byte public key and a 3,309-byte signature, with the
 same message and context limits. Its initial charge is 8,000 base gas
 and one gas per message byte, in addition to ordinary cell-load charges.
@@ -601,7 +601,7 @@ Version 16 retains the 4,500 base charge. The operand cell charges and the
 single-attempt limit shared with child VMs continue to apply. The complete
 stack-prepared check is 9,039 gas (row `s3-valid-v17` in
 `test/rescue-fee-gate/mldsa87-expected.tsv`). This VM tariff applies to
-both ML-DSA-44 and ML-DSA-87 wallet recovery. ConfigParam 21 is independent.
+all three quantum wallet recovery profiles. ConfigParam 21 is independent.
 The v16 reference-hardware calibration predates this tariff. Before v17
 activation, measure verification cost and sustained admission capacity on
 the minimum supported validator hardware.
@@ -614,7 +614,7 @@ cannot delete an installed policy or lower the version below 17 while it is
 present. Install the approved v17 activation build and matching contracts
 across the committee while CP8 is at v16. Activate v17 by critical CP8 vote
 and wait for the version to be committed before proposing suite admission. At v16 the VM
-still returns the original unknown-suite result for suite 5.
+still returns the original unknown-suite result for suites 5 and 6.
 
 A policy change must accommodate every current and next validator set,
 including temporary sets. The Elector checks the policy before accepting a
@@ -650,16 +650,18 @@ archive nodes, lite servers and proof consumers. Confirm committee
 acknowledgments before submitting the CP8 vote.
 
 Keep CP8 at version 16 while installing the release and its matching Config
-and Elector code. CP8 version 17 enables TVM suite 6 even when CP49 still
-admits only ML-DSA-44. An ML-DSA-87-only version 17 build rejects suite 6
-while this release executes it. Earlier version 17 builds may also charge
-4,500 for suite 3 instead of 2,500. Either difference can change transaction
-results, gas and state hashes.
+and Elector code. CP8 version 17 enables TVM suites 5 (ML-DSA-65) and
+6 (ML-DSA-87) even when CP49 admits only ML-DSA-44. Earlier experimental
+v17 builds assigned 5 to ML-DSA-87 and either rejected 6 or assigned it
+to ML-DSA-65. Some also charged 4,500 for suite 3 instead of 2,500.
+Mixing these builds can change transaction results, gas and state hashes.
 
-A network that already activated version 17 with an earlier build needs a
-new consensus activation gate before enabling suite 6. Upgrading those
-validators one at a time while suite 6 is executable can split the chain.
-The version 17 rollout described here starts from version 16.
+This rollout starts from v16. A chain already using the draft v17 numbering
+needs a separate activation and migration plan or a fresh genesis. Never
+reinterpret old certificates or wallet state under the new IDs. Consensus
+key IDs bind the numeric suite. Generate fresh tagged keys for 65 and 87
+(file format version 2) and regenerate the matching descriptors. The raw
+32-byte ML-DSA-44 seed format and CP49/CP50 masks are unchanged.
 Standalone RTOS validation is tracked separately.
 
 Prepare a release manifest with the TOS revision, platform and SHA-256 for

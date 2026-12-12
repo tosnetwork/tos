@@ -552,7 +552,7 @@ jobs:
 
           out, suite, source_commit, engine_sha = Path(sys.argv[1]), *sys.argv[2:]
           version, algorithm, mask, size = {
-              "mldsa44": (16, 1, None, 2420), "mldsa65": (17, 6, 4, 3309)
+              "mldsa44": (16, 1, None, 2420), "mldsa65": (17, 5, 4, 3309)
           }[suite]
           outcome = json.loads((out / "governance-outcome.json").read_text())
           assert (outcome["global_version"], outcome["algorithm_id"], outcome["admission_mask"], outcome["signature_bytes"]) == (version, algorithm, mask, size), outcome

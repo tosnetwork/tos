@@ -415,7 +415,7 @@ vote. For CP8, build a `#c4` cell with version 17 and the existing 64-bit
 capability mask. Use a critical, current-hash-bound proposal. Wait for a
 finalized masterchain proof showing CP8 at version 17, then propose the mixed
 CP49 policy in a later block. Keep a proof for the pre-activation state for
-replay checks. At v16, TVM still uses the historical suite-5 rejection.
+replay checks. At v16, TVM still uses the historical rejection of suites 5 and 6.
 Inventory applications with version allowlists before the CP8 vote.
 PredictionMarket V1 permits new risk only through v16 and preserves its exit
 operations after the transition.
@@ -506,7 +506,7 @@ ref@ hashu 256 u>B Bx. cr
    in CP34. Verify finality through the handover and a proposal vote signed
    by the successor once it is active. Repeat one seat per election.
 3. After CP34 and CP36, including any temporary sets in CP35 or CP37, contain
-   only suite 5, adopt `freeze-44.boc` as CP50. Verify that the Elector's
+   only suite 6, adopt `freeze-44.boc` as CP50. Verify that the Elector's
    acknowledgement for the same sequence and mask is committed before
    proposing `admit-87.boc` as CP49. A pending election can delay the
    acknowledgement until its accepted 44 candidates clear.

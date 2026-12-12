@@ -111,17 +111,17 @@ class Config34Decoding(unittest.TestCase):
     def test_ml_dsa_87_key_id_uses_its_own_suite_and_length(self):
         public = bytes(range(256)) * 10 + bytes(32)
         self.assertEqual(
-            proof.derive_key_id(5, public),
-            hashlib.sha256(b"TOS-PQ-CONSENSUS-KEY-v1" + b"\x05\x00" + public).digest(),
+            proof.derive_key_id(6, public),
+            hashlib.sha256(b"TOS-PQ-CONSENSUS-KEY-v1" + b"\x06\x00" + public).digest(),
         )
-        for suite, key in ((1, public), (5, public[:-1]), (6, public)):
+        for suite, key in ((1, public), (6, public[:-1]), (5, public)):
             with self.subTest(suite=suite, size=len(key)), self.assertRaises(proof.ProofRefused):
                 proof.derive_key_id(suite, key)
 
     def test_decode_mixed_validator_set(self):
         seats = HashMap(16)
         expected = []
-        for index, (suite, length) in enumerate(((1, 1312), (5, 2592), (6, 1952))):
+        for index, (suite, length) in enumerate(((1, 1312), (5, 1952), (6, 2592))):
             public_key = bytes([0x10 + index]) * length
             key_id = hashlib.sha256(
                 b"TOS-PQ-CONSENSUS-KEY-v1" + suite.to_bytes(2, "little") + public_key

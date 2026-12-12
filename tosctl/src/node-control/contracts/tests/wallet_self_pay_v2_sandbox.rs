@@ -102,7 +102,7 @@ fn authority_cell(
     authority.append_u8(2).unwrap();
     authority.append_u32(global_id).unwrap();
     authority.append_raw(namespace, 256).unwrap();
-    authority.append_u8(5).unwrap();
+    authority.append_u8(chain_block::MLDSA87_ALGORITHM_ID as u8).unwrap();
     authority.checked_append_reference(byte_chain(&public.into_bytes()).unwrap()).unwrap();
     authority.append_raw(rescue_key, 256).unwrap();
     authority.append_u8(policy).unwrap();
@@ -282,7 +282,7 @@ fn self_pay_v2_signed_first_payment_and_pre_accept_envelope() {
         (sandbox, result)
     };
     let (old, result) = attempt(16, 50_000);
-    let error = result.err().expect("v16 accepted suite 5").to_string();
+    let error = result.err().expect("v16 accepted ML-DSA-87").to_string();
     assert!(error.contains("exit code: 1806"), "{error}");
     assert_eq!(old.get_account(&wallet.address).unwrap().status(), AccountStatus::AccStateUninit);
 
@@ -381,7 +381,7 @@ fn self_pay_v2_rescue_can_retire_primary_and_still_pay() {
     let deadline = chain_v17.now() + 120;
     let mut lock_payload = BuilderData::new();
     lock_payload.append_u32(0x4c4f434b).unwrap();
-    lock_payload.append_u8(5).unwrap();
+    lock_payload.append_u8(chain_block::MLDSA87_ALGORITHM_ID as u8).unwrap();
     let lock = wallet.request(2, 3, 0, deadline, lock_payload.into_cell().unwrap());
     let lock_signature = rescue_signature(&tool, &secret, &lock);
     let lock = wallet.external(lock, &lock_signature, true);

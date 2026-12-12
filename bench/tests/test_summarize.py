@@ -452,9 +452,9 @@ class NodeArgTests(unittest.TestCase):
     def test_same_workload_can_select_each_v17_committee(self):
         for option, expected, bitset in (
             ("mldsa44", (1, 1, 1, 1), 1),
-            ("mldsa65", (6, 6, 6, 6), 4),
-            ("mldsa87", (5, 5, 5, 5), 2),
-            ("mixed", (1, 6, 5, 1), 7),
+            ("mldsa65", (5, 5, 5, 5), 4),
+            ("mldsa87", (6, 6, 6, 6), 2),
+            ("mixed", (1, 5, 6, 1), 7),
         ):
             with self.subTest(option=option):
                 config = bench.NetworkConfig()
@@ -793,7 +793,7 @@ class WorkloadContractTests(unittest.TestCase):
             "validators": 21,
             "global_id": -87204,
             "consensus_profile": "mldsa65",
-            "consensus_algorithm_ids_by_seat": [6] * 21,
+            "consensus_algorithm_ids_by_seat": [5] * 21,
             "backend": {"network_profile": "baseline", "node_ipv4": addresses},
             "chain_config": {
                 key: {"hash": cell.hash.hex(), "boc": cell.to_boc().hex()}
@@ -834,7 +834,7 @@ class WorkloadContractTests(unittest.TestCase):
         for mutation, error_text in (
             ({"source_commit": "a" * 40}, "source commit"),
             ({"validators": 20}, "committee size"),
-            ({"consensus_algorithm_ids_by_seat": [1] + [6] * 20}, "seat algorithms"),
+            ({"consensus_algorithm_ids_by_seat": [1] + [5] * 20}, "seat algorithms"),
             (
                 {
                     "chain_config": {

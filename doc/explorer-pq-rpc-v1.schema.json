@@ -363,13 +363,13 @@
         },
         {
           "properties": {
-            "algorithm_id": {"const": 5},
+            "algorithm_id": {"const": 6},
             "signature": {"minLength": 6172, "maxLength": 6172, "pattern": "^[A-Za-z0-9+/]{6169}[AQgw]==$"}
           }
         },
         {
           "properties": {
-            "algorithm_id": {"const": 6},
+            "algorithm_id": {"const": 5},
             "signature": {"minLength": 4412, "maxLength": 4412, "pattern": "^[A-Za-z0-9+/]{4412}$"}
           }
         }

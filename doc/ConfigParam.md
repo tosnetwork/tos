@@ -126,7 +126,7 @@ network's configured value gates these instructions.
 
 | Minimum version | Instruction | Reference |
 |---|---|---|
-| 17 | `PQCHECKSIG_SUITE` with suites 5 and 6 (ML-DSA-87 and ML-DSA-65) | [GlobalVersions.md](GlobalVersions.md#version-17-ml-dsa-87-validator-signatures) |
+| 17 | `PQCHECKSIG_SUITE` with suites 5 and 6 (ML-DSA-65 and ML-DSA-87) | [GlobalVersions.md](GlobalVersions.md#version-17-ml-dsa-87-validator-signatures) |
 | 16 | `PQCHECKSIG_MLDSA44` | [tvm-mldsa44.md](tvm-mldsa44.md) |
 | 16 | `PQCHECKSIG_FALCON512_PADDED` | [wallet-falcon-fndsa.md](wallet-falcon-fndsa.md) |
 | 16 | `POSEIDON2_PERM8`, `POSEIDON2_HASH7` | [GlobalVersions.md](GlobalVersions.md) |
