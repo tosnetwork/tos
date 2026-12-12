@@ -13,8 +13,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from verify_retained_chain_evidence import (
+    CAMPAIGN_APPROVAL_SCHEMA,
+    CAMPAIGN_ARTIFACTS,
+    CAMPAIGN_CHAIN_SCHEMA,
+    CAMPAIGN_COMMERCE_SCHEMA,
+    OPENFOX_PREFLIGHT,
+    _run_openfox_campaign_preflight,
     verify_explorer,
     verify_explorer_restart,
+    verify_nominator_campaign,
     verify_nominator_pool,
     verify_observer,
     verify_observer_logs,
@@ -156,6 +163,8 @@ def _nominator_pool_report():
         .end_cell()
     )
     return {
+        "evidence_class": "IDENTITY_BOUND_SIMULATION",
+        "network": "tos:local-accelerated-nominator-pool-sidecar",
         "passed": True,
         "failures": [],
         "not_exercised": [],
@@ -229,6 +238,233 @@ def _nominator_pool_report():
             },
         ],
     }
+
+
+class NominatorCampaignProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.approval_path = self.root / "approval.json"
+        self.domain = {
+            "network_id": "tos:local-three-node",
+            "global_id": 76543219,
+            "workchain_id": 0,
+            "zero_state_root_hash": "sha256:" + "31" * 32,
+            "zero_state_file_hash": "sha256:" + "32" * 32,
+        }
+        self.identity = {
+            "campaign_run_id": "campaign-validation-fixture",
+            "network_domain": self.domain,
+        }
+        self.commits = {"tos": "21" * 20, "openfox": "22" * 20}
+        self.report = {
+            **_nominator_pool_report(),
+            **self.identity,
+            "evidence_class": "SAME_GENESIS_CAMPAIGN_WALLETS",
+            "network": "tos:local-accelerated-unified-campaign",
+        }
+        self.manifest = {
+            "agents": [
+                {"agent_id": row["agent_id"], "target": row["delegation_wallet"]}
+                for row in self.report["agent_nominator_rewards"]
+            ],
+        }
+        for name in CAMPAIGN_ARTIFACTS:
+            if not name.endswith(".json"):
+                (self.root / name).write_bytes(f"unexecuted fixture for {name}".encode())
+        self.write_json("validator-report.json", self.report)
+        self.write_json("eight-agent-manifest.json", self.manifest)
+        self.chain = {
+            **self.identity,
+            "schema": CAMPAIGN_CHAIN_SCHEMA,
+            "source_commit": self.commits["tos"],
+            "binary_sha256": {
+                name: self.digest(name) for name in ("tos-validator-engine", "tosctl")
+            },
+            "chain_evidence_sha256": self.digest("chain-evidence"),
+            "validator_report_sha256": self.digest("validator-report.json"),
+            "global_version": 17,
+            "consensus_algorithm_id": 6,
+            "election_id": 456,
+            "config34_cell_hash": self.report["events"][3]["config34_cell_hash"],
+        }
+        self.commerce = {
+            **self.identity,
+            "schema": CAMPAIGN_COMMERCE_SCHEMA,
+            "source_commit": self.commits["openfox"],
+            "binary_sha256": {"openfox": self.digest("openfox")},
+            "commerce_evidence_sha256": self.digest("commerce-evidence"),
+            "agent_manifest_sha256": self.digest("eight-agent-manifest.json"),
+            "settlements": [
+                {
+                    "payer_agent_id": "agent-1",
+                    "payer_wallet": f"0:{1:064x}",
+                    "payee_agent_id": "agent-2",
+                    "payee_wallet": f"0:{2:064x}",
+                    "transaction_hash": "56" * 32,
+                    "amount_nanotos": 1,
+                }
+            ],
+        }
+        self.write_json("chain-receipt.json", self.chain)
+        self.write_json("commerce-receipt.json", self.commerce)
+
+    def write_json(self, name, value):
+        (self.root / name).write_text(json.dumps(value))
+
+    def digest(self, name):
+        return hashlib.sha256((self.root / name).read_bytes()).hexdigest()
+
+    def pin(self, **changes):
+        approval = {
+            "schema": CAMPAIGN_APPROVAL_SCHEMA,
+            **self.identity,
+            "source_commits": self.commits,
+            "artifact_sha256": {name: self.digest(name) for name in CAMPAIGN_ARTIFACTS},
+            **changes,
+        }
+        self.write_json("approval.json", approval)
+        return self.digest("approval.json")
+
+    def test_approved_inputs_reach_exact_report_in_private_openfox_stage(self):
+        trusted = self.pin()
+
+        def check_openfox_stage(root, approval):
+            for name in (
+                "validator-report.json",
+                "eight-agent-manifest.json",
+                "openfox-e16-preflight",
+            ):
+                staged = root / name
+                self.assertEqual(staged.read_bytes(), (self.root / name).read_bytes())
+                self.assertEqual(staged.stat().st_mode & 0o077, 0)
+            self.assertEqual(approval["network_domain"], self.domain)
+
+        with patch(
+            "verify_retained_chain_evidence._run_openfox_campaign_preflight", check_openfox_stage
+        ):
+            verify_nominator_campaign(self.approval_path, trusted, self.root)
+
+    def test_requires_independent_approval_digest_and_all_pins(self):
+        trusted = self.pin()
+        for supplied in ("", "00" * 32):
+            with (
+                self.subTest(supplied=supplied),
+                self.assertRaisesRegex(ValueError, "independently supplied"),
+            ):
+                verify_nominator_campaign(self.approval_path, supplied, self.root)
+        for field in ("source_commits", "artifact_sha256"):
+            malformed = self.pin(**{field: {}})
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                verify_nominator_campaign(self.approval_path, malformed, self.root)
+        self.pin()
+        self.assertEqual(trusted, self.digest("approval.json"))
+        for name in CAMPAIGN_ARTIFACTS:
+            original = (self.root / name).read_bytes()
+            (self.root / name).write_bytes(original + b" ")
+            with (
+                self.subTest(name=name),
+                self.assertRaisesRegex(ValueError, f"digest differs for {name}"),
+            ):
+                verify_nominator_campaign(self.approval_path, trusted, self.root)
+            (self.root / name).write_bytes(original)
+
+    def test_refuses_wrong_bound_scope_even_when_artifact_hashes_match(self):
+        for name, original, key, wrong, error in (
+            (
+                "validator-report.json",
+                self.report,
+                "campaign_run_id",
+                "wrong-campaign",
+                "approved run",
+            ),
+            (
+                "validator-report.json",
+                self.report,
+                "network_domain",
+                {**self.domain, "zero_state_file_hash": "sha256:" + "ff" * 32},
+                "approved run",
+            ),
+            (
+                "validator-report.json",
+                self.report,
+                "evidence_class",
+                "IDENTITY_BOUND_SIMULATION",
+                "evidence class",
+            ),
+            ("chain-receipt.json", self.chain, "global_version", 16, "suite-6 election"),
+            (
+                "chain-receipt.json",
+                self.chain,
+                "source_commit",
+                "00" * 20,
+                "approved campaign identity",
+            ),
+            ("chain-receipt.json", self.chain, "binary_sha256", {}, "approved campaign identity"),
+            (
+                "chain-receipt.json",
+                self.chain,
+                "chain_evidence_sha256",
+                "00" * 32,
+                "suite-6 election",
+            ),
+            ("chain-receipt.json", self.chain, "config34_cell_hash", "00" * 32, "suite-6 election"),
+            (
+                "commerce-receipt.json",
+                self.commerce,
+                "agent_manifest_sha256",
+                "00" * 32,
+                "Agent manifest",
+            ),
+            ("commerce-receipt.json", self.commerce, "settlements", [], "no finalized settlements"),
+            (
+                "commerce-receipt.json",
+                self.commerce,
+                "settlements",
+                [{**self.commerce["settlements"][0], "payee_wallet": f"0:{3:064x}"}],
+                "two approved campaign wallets",
+            ),
+        ):
+            self.write_json(name, {**original, key: wrong})
+            trusted = self.pin()
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, error):
+                verify_nominator_campaign(self.approval_path, trusted, self.root)
+            self.write_json(name, original)
+
+    def test_openfox_preflight_requires_exact_passing_test_and_report_digest(self):
+        self.pin()
+        approval = json.loads(self.approval_path.read_text())
+        report_hash = self.digest("validator-report.json")
+        accepted_log = (
+            f"state=verified_same_genesis_campaign_wallets digest=sha256:{report_hash} rewarded_agents=8\n"
+            f"--- PASS: {OPENFOX_PREFLIGHT} (0.00s)\n"
+        )
+        with patch("verify_retained_chain_evidence.subprocess.run") as run:
+            run.return_value = SimpleNamespace(returncode=0, stdout=accepted_log)
+            _run_openfox_campaign_preflight(self.root, approval)
+            invocation = run.call_args
+            self.assertEqual(invocation.args[0][0], str(self.root / "openfox-e16-preflight"))
+            env = invocation.kwargs["env"]
+            self.assertEqual(env["OPENFOX_CAMPAIGN_ROUND5"], "1")
+            self.assertEqual(
+                env["OPENFOX_TOS_ZERO_STATE_ROOT_HASH"], self.domain["zero_state_root_hash"]
+            )
+            self.assertEqual(
+                env["OPENFOX_TOS_ZERO_STATE_FILE_HASH"], self.domain["zero_state_file_hash"]
+            )
+            self.assertNotIn("VAULT_URL", env)
+            for exit_code, stdout in (
+                (0, accepted_log.replace("--- PASS:", "--- SKIP:")),
+                (0, accepted_log.replace(report_hash, "00" * 32)),
+                (1, accepted_log),
+            ):
+                run.return_value = SimpleNamespace(returncode=exit_code, stdout=stdout)
+                with (
+                    self.subTest(exit_code=exit_code, stdout=stdout),
+                    self.assertRaisesRegex(ValueError, "preflight refused"),
+                ):
+                    _run_openfox_campaign_preflight(self.root, approval)
 
 
 class RetainedChainEvidenceTests(unittest.TestCase):
@@ -394,6 +630,16 @@ class RetainedChainEvidenceTests(unittest.TestCase):
             record[path[-1]] = value
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, error):
                 verify_nominator_pool(wrong)
+
+    def test_nominator_diagnostic_rejects_nonisolated_claims(self):
+        for changes in (
+            {"evidence_class": "SAME_GENESIS_CAMPAIGN_WALLETS"},
+            {"network": "tos:local-accelerated-unified-campaign"},
+            {"network_domain": {"global_id": 3}},
+        ):
+            report = {**_nominator_pool_report(), **changes}
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "isolated"):
+                verify_nominator_pool(report)
 
     def test_nominator_pool_rejects_inconsistent_reward_reports(self):
         report = _nominator_pool_report()
