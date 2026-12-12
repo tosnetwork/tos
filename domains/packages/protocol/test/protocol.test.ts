@@ -31,6 +31,9 @@ import {
   minPrice,
   minimumNextBid,
   outbidRefund,
+  ownerTransferBody,
+  transferBody,
+  loadAddress,
   parseBoc,
   parseRawAddress,
   parseRecordForCategory,
@@ -348,5 +351,35 @@ describe('BOC parsing', () => {
     const parsed = parseBoc(serializeBoc(root));
     expect(parsed.hashHex()).toBe(root.hashHex());
     expect(parsed.refs[0]?.hashHex()).toBe(child.hashHex());
+  });
+});
+
+describe('domain ownership transfer', () => {
+  const owner = parseRawAddress('0:' + '22'.repeat(32));
+  const master = parseRawAddress('-1:' + '33'.repeat(32));
+  const base = parseRawAddress('0:' + '33'.repeat(32));
+
+  it('omits the response for a masterchain wallet and preserves the forward amount', () => {
+    const slice = ownerTransferBody(owner, master, 5n, 9n).beginParse();
+    expect(slice.loadUint(32)).toBe(0x5fcc3d14n);
+    expect(slice.loadUint(64)).toBe(9n);
+    expect(loadAddress(slice)).toEqual(owner);
+    expect(slice.loadUint(2)).toBe(0n);
+    expect(slice.loadUint(1)).toBe(0n);
+    expect(slice.loadUint(4)).toBe(1n);
+    expect(slice.loadUint(8)).toBe(5n);
+    expect(slice.remainingBits).toBe(0);
+  });
+
+  it('preserves the basechain refund', () => {
+    expect(ownerTransferBody(owner, base).hash()).toEqual(transferBody(owner, base).hash());
+  });
+
+  it('refuses a masterchain recipient', () => {
+    expect(() => ownerTransferBody(master, base)).toThrow(/workchain 0/);
+  });
+
+  it('refuses a non-basechain explicit response', () => {
+    expect(() => transferBody(owner, master)).toThrow(/workchain 0/);
   });
 });

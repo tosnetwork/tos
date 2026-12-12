@@ -594,6 +594,19 @@ pub fn change_record_body(
     })
 }
 
+/// Transfer with the response destination selected from the sending wallet.
+pub fn owner_transfer_body(
+    new_owner: &MsgAddressInt,
+    sender: &MsgAddressInt,
+    forward_amount: u64,
+    query_id: u64,
+) -> anyhow::Result<Cell> {
+    // The item accepts only basechain responses. With addr_none the
+    // contract retains the excess instead of sending a refund.
+    let response = (sender.workchain_id() == 0).then_some(sender);
+    encode_transfer(new_owner, response, forward_amount, query_id)
+}
+
 /// Standard NFT transfer (owner only; refused while an auction is active).
 pub fn transfer_body(
     new_owner: &MsgAddressInt,
@@ -601,9 +614,24 @@ pub fn transfer_body(
     forward_amount: u64,
     query_id: u64,
 ) -> anyhow::Result<Cell> {
+    ensure!(response_to.workchain_id() == 0, "response address must be on workchain 0");
+    encode_transfer(new_owner, Some(response_to), forward_amount, query_id)
+}
+
+fn encode_transfer(
+    new_owner: &MsgAddressInt,
+    response_to: Option<&MsgAddressInt>,
+    forward_amount: u64,
+    query_id: u64,
+) -> anyhow::Result<Cell> {
+    ensure!(new_owner.workchain_id() == 0, "new owner must be on workchain 0");
     message(OP_TRANSFER, query_id, |body| {
         new_owner.write_to(body)?;
-        response_to.write_to(body)?;
+        if let Some(address) = response_to {
+            address.write_to(body)?;
+        } else {
+            body.append_raw(&[0], 2)?; // addr_none$00
+        }
         body.append_bit_zero()?; // no custom payload
         Coins::new(forward_amount).write_to(body)?;
         Ok(())
@@ -1202,6 +1230,44 @@ mod tests {
         assert!(!s.get_next_bit().expect("payload bit"));
         assert_eq!(Coins::construct_from(&mut s).expect("fwd").as_u128(), 5);
         assert_eq!(s.remaining_bits(), 0);
+    }
+
+    #[test]
+    fn domain_transfer_masterchain_sender_omits_response() {
+        let owner = addr(0, 0x22);
+        let body = owner_transfer_body(&owner, &addr(-1, 0x33), 5, 9).unwrap();
+        let mut s = SliceData::load_cell(body).unwrap();
+        assert_eq!(s.get_next_u32().unwrap(), OP_TRANSFER);
+        assert_eq!(s.get_next_u64().unwrap(), 9);
+        assert_eq!(MsgAddressInt::construct_from(&mut s).unwrap(), owner);
+        assert!(!s.get_next_bit().unwrap());
+        assert!(!s.get_next_bit().unwrap());
+        assert!(!s.get_next_bit().unwrap());
+        assert_eq!(Coins::construct_from(&mut s).unwrap().as_u128(), 5);
+        assert_eq!((s.remaining_bits(), s.remaining_references()), (0, 0));
+    }
+
+    #[test]
+    fn domain_transfer_rejects_wrong_owner_chain() {
+        for wc in [-1, 1] {
+            assert!(owner_transfer_body(&addr(wc, 1), &addr(0, 2), 0, 7).is_err());
+        }
+    }
+
+    #[test]
+    fn domain_transfer_rejects_wrong_response_chain() {
+        for wc in [-1, 1] {
+            assert!(transfer_body(&addr(0, 1), &addr(wc, 2), 0, 7).is_err());
+        }
+    }
+
+    #[test]
+    fn domain_transfer_basechain_keeps_sender_response() {
+        let (owner, sender) = (addr(0, 1), addr(0, 2));
+        assert_eq!(
+            owner_transfer_body(&owner, &sender, 0, 7).unwrap(),
+            transfer_body(&owner, &sender, 0, 7).unwrap()
+        );
     }
 
     // ── record codecs ─────────────────────────────────────────────────────

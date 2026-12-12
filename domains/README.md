@@ -77,3 +77,11 @@ CSP cannot enforce `frame-ancestors`). Before public deployment, run the
 localnet acceptance suite with a real injected wallet and commission an
 independent application and contract review. The UI deliberately stays
 mainnet-only and disables registration before the published launch time.
+
+### Transfer destinations
+
+The new owner must be on workchain 0. The web app and `tosctl domain transfer`
+return excess value to a workchain 0 sender. For a masterchain wallet or
+another sender outside workchain 0, both clients encode `addr_none` and the
+item keeps the excess. The amount forwarded to the new owner is independent
+of this choice.

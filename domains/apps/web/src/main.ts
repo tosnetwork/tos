@@ -2,7 +2,7 @@ import {
   CATEGORY_WALLET, bidBody, bytesToBase64, canonicalizeName, changeRecordBody,
   finishAuctionBody, formatRawAddress, hexToBytes, labelContractError, labelUiWarnings,
   makeSmcAddressRecord, minPrice, minimumNextBid, parseRawAddress, registerBody,
-  releaseBody, secondLevelLabel, serializeBoc, transferBody, type Cell,
+  releaseBody, secondLevelLabel, serializeBoc, ownerTransferBody, type Cell,
 } from '@tos-domains/protocol';
 import config from './config.json';
 import { inspectDomain, type DomainSnapshot, type RpcConfig } from './rpc.js';
@@ -134,8 +134,10 @@ function prepare(action: DomainAction, { domain, zone, input }: Inspection, acco
       requireOwner(domain, account); body = changeRecordBody(CATEGORY_WALLET, makeSmcAddressRecord(parseRawAddress(account))); amount = 100_000_000n; break;
     case 'transfer': {
       requireOwner(domain, account);
-      const recipient = prompt('New owner raw address (workchain:64 hex characters)')?.trim() ?? '';
-      body = transferBody(parseRawAddress(recipient), parseRawAddress(account)); amount = 100_000_000n; break;
+      const sender = parseRawAddress(account);
+      const notice = sender.workchain === 0 ? '' : ' The item will retain excess funds.';
+      const recipient = prompt('New owner raw address (0:64 hex characters).' + notice)?.trim() ?? '';
+      body = ownerTransferBody(parseRawAddress(recipient), sender); amount = 100_000_000n; break;
     }
   }
   return { address: destination, amount: amount.toString(), payload: bytesToBase64(serializeBoc(body)) };
