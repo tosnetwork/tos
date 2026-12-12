@@ -9,6 +9,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -550,14 +551,56 @@ async def current_head(client: ToslibClient):
     return head
 
 
+async def run_live_explorer_check(executable: Path, rpc_port: int, out: Path) -> None:
+    """Run a consumer while the witness observer is still serving the chain."""
+    public = out / "live-explorer"
+    public.mkdir(mode=0o700)
+    for filename in (
+        "mixed-explorer-rpc-evidence.json",
+        "after-65-restart-masterchain-certificate.boc",
+    ):
+        shutil.copyfile(out / filename, public / filename)
+    with (out / "live-explorer.log").open("xb") as log:
+        process = await asyncio.create_subprocess_exec(
+            executable,
+            f"http://127.0.0.1:{rpc_port}",
+            public,
+            stdout=log,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            status = await asyncio.wait_for(process.wait(), 120)
+        finally:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+    if status != 0:
+        raise RuntimeError(
+            f"live explorer check exited with {status}; see {out / 'live-explorer.log'}"
+        )
+
+
 class Rehearsal:
-    def __init__(self, build, order_tool, out, legacy_build=None, genesis_install=None):
+    def __init__(
+        self,
+        build,
+        order_tool,
+        out,
+        legacy_build=None,
+        genesis_install=None,
+        live_explorer_check: Path | None = None,
+    ):
         self.install = Install(build, ROOT)
         self.legacy_install = Install(legacy_build, ROOT) if legacy_build is not None else None
         self.genesis_install = genesis_install
         self.verifier = build / "lite-client/proof-verify/tos-proof-verify"
         self.order_tool = order_tool
         self.out = out
+        self.live_explorer_check = live_explorer_check
         self.anchor = out / "anchor.json"
         self.lite = out / "lite-primary.json"
         self.nodes: list[FullNode] = []
@@ -1402,6 +1445,8 @@ class Rehearsal:
             )
             + "\n"
         )
+        if self.live_explorer_check is not None:
+            await run_live_explorer_check(self.live_explorer_check, rpc_port, self.out)
         return witness
 
     async def witness_mldsa65_complaint_vote(self, committee):
@@ -1858,6 +1903,11 @@ def main():
         metavar="SUITE,SUITE,...",
         help="seven target suites in seat order after v16-to-v17 activation",
     )
+    parser.add_argument(
+        "--live-explorer-check",
+        type=Path,
+        help="execute this check with the live observer URL and its public witness directory",
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--base-port", type=int, default=29840)
     args = parser.parse_args()
@@ -1865,6 +1915,14 @@ def main():
         parser.error("--target-committee is incompatible with the legacy-node and wallet drills")
     if args.target_committee and not args.legacy_genesis:
         parser.error("--target-committee requires the original v16 genesis and proof build")
+    if args.live_explorer_check is not None:
+        if not args.target_committee or not supports_three_suite_witness(args.target_committee):
+            parser.error("--live-explorer-check requires the 3/2/2 three-suite witness")
+        args.live_explorer_check = args.live_explorer_check.resolve()
+        if not args.live_explorer_check.is_file() or not os.access(
+            args.live_explorer_check, os.X_OK
+        ):
+            parser.error("--live-explorer-check must be an executable file")
     out = args.out.resolve()
     out.mkdir(parents=True)
     genesis_install = Install(*args.legacy_genesis) if args.legacy_genesis else None
@@ -1875,6 +1933,7 @@ def main():
             out,
             args.legacy_build,
             genesis_install,
+            args.live_explorer_check,
         ).run(
             args.base_port, wallet_governance=args.wallet_governance, target=args.target_committee
         )

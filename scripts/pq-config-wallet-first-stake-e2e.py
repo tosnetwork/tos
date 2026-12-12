@@ -5,7 +5,7 @@ The fixture only provisions the chain, the support pools and funds. The product
 CLI creates its operator wallet before Genesis, so the spare node can be
 configured with that wallet as its validator id, then activates it. The selected
 caller (interactive command or election daemon) asks the node to authorize the
-wallet as the stake's sender and sends the stake straight to the Elector.
+wallet or its bound pool as the sender of the stake sent to the Elector.
 Neither mode is a production-duration or independently hosted network claim.
 """
 
@@ -30,13 +30,17 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "test/tostester/src"))
-from pytosiq_core import Address, Cell  # noqa: E402
+from pytosiq_core import Address, Cell, InternalMsgInfo, MessageAny  # noqa: E402
 from tostester.install import Install  # noqa: E402
 from tostester.pq_election_fixture import (  # noqa: E402
     NEW_STAKE_OP,
     STAKE_ACCEPTED_OP,
+    StakeOrder,
+    elector_body_from_pool_order,
+    make_pool_fixture,
     parse_stake_order,
 )
+from tostester.zerostate import PqInitialValidator  # noqa: E402
 
 spec = importlib.util.spec_from_file_location(
     "nominator_pool_lifecycle", REPO / "scripts/nominator-pool-lifecycle-e2e.py"
@@ -72,27 +76,83 @@ def reserve_ports(*ports: int) -> None:
             sock.close()
 
 
-def wallet_elector_stakes(transactions: list, wallet: Address) -> list[tuple[int, bytes]]:
-    """Each NEW_STAKE the product wallet sent straight to the Elector: (query ID, ADNL).
-
-    The ADNL comes from the body the Elector parsed, because the CLI may create a
-    fresh transport address rather than use the fixture's.
-    """
+def elector_stakes(transactions: list, sender: Address) -> list[tuple[StakeOrder, MessageAny]]:
+    """Read each complete NEW_STAKE that the selected account sent to the Elector."""
     stakes = []
     for raw in transactions:
         message = lifecycle_module._decoded_transaction(raw).in_msg
         if (
             message is None
-            or not isinstance(message.info, lifecycle_module.InternalMsgInfo)
-            or message.info.src != wallet
+            or not isinstance(message.info, InternalMsgInfo)
+            or message.info.bounced
+            or message.info.src != sender
+            or message.info.dest != lifecycle_module.ELECTOR
         ):
             continue
         view = message.body.begin_parse()
         if view.remaining_bits < 96 or view.load_uint(32) != NEW_STAKE_OP:
             continue
-        order = parse_stake_order(message.body, with_amount=False)
-        stakes.append((order.query_id, order.adnl_addr))
+        stakes.append((parse_stake_order(message.body, with_amount=False), message))
     return stakes
+
+
+def require_pool_stake_forwarding(
+    pool_transactions: list,
+    wallet: Address,
+    pool: Address,
+    forwarded: MessageAny,
+    query_id: int,
+) -> dict[str, str]:
+    """Find the original wallet order and its exact forwarded Elector message."""
+    matches = []
+    for raw in pool_transactions:
+        transaction = lifecycle_module._decoded_transaction(raw)
+        incoming = transaction.in_msg
+        if (
+            incoming is None
+            or incoming.cell is None
+            or not isinstance(incoming.info, InternalMsgInfo)
+            or incoming.info.bounced
+            or incoming.info.src != wallet
+            or incoming.info.dest != pool
+        ):
+            continue
+        view = incoming.body.begin_parse()
+        if (
+            view.remaining_bits < 96
+            or view.load_uint(32) != NEW_STAKE_OP
+            or view.load_uint(64) != query_id
+        ):
+            continue
+        parse_stake_order(incoming.body, with_amount=True)
+        if elector_body_from_pool_order(incoming.body).hash != forwarded.body.hash:
+            raise RuntimeError("wallet pool order does not match the Elector stake")
+        matches.append((incoming, transaction.out_msgs))
+    if len(matches) != 1 or forwarded.cell is None:
+        raise RuntimeError("wallet pool order does not match the Elector query unambiguously")
+    incoming, outgoing = matches[0]
+    assert incoming.cell is not None
+    if (
+        sum(
+            message.cell is not None and message.cell.hash == forwarded.cell.hash
+            for message in outgoing
+        )
+        != 1
+    ):
+        raise RuntimeError("the pool transaction did not emit the exact Elector message")
+    return {
+        "wallet_to_pool_message_hash": incoming.cell.hash.hex(),
+        "pool_to_elector_message_hash": forwarded.cell.hash.hex(),
+    }
+
+
+def require_node_stake_order(order: StakeOrder, held: PqInitialValidator, election: int) -> None:
+    if (
+        order.algorithm_id != held.algorithm_id
+        or order.public_key != held.public_key
+        or order.stake_at != election
+    ):
+        raise RuntimeError("the Elector stake does not match the node's suite, key or election")
 
 
 def created_wallet_address(output: str) -> Address:
@@ -156,12 +216,14 @@ async def cli(
 
 
 async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> None:
+    algorithm = lifecycle_module.CONSENSUS_ALGORITHMS[args.consensus_algorithm]
     life = lifecycle_module.PoolLifecycle(
         Install(args.build_dir, REPO),
         run_dir,
         args.base_port,
         campaign_run_id="pq-config-wallet-product-first-stake",
         product_rpc_address=f"127.0.0.1:{args.rpc_port}",
+        consensus_algorithm=algorithm,
     )
     # tosctl refuses to write its configuration and vault under a
     # group-writable checkout; evidence stays in run_dir.
@@ -184,9 +246,10 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
         "validator_engine": sha256(life.install.validator_engine_exe),
     }
     report["caller"] = args.caller
+    report["stake_route"] = args.stake_route
     report["claim_boundary"] = (
-        f"one product {args.caller} first stake sent by the operator wallet straight to the "
-        "Elector on an accelerated co-located PQ chain; no other caller or scale claim"
+        f"one product {args.caller} first stake over route {args.stake_route} to the Elector "
+        "on an accelerated co-located PQ chain; no other caller or scale claim"
     )
     report["test_only_genesis_faucet_nanotos"] = 150_000 * NANO
     try:
@@ -199,8 +262,8 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
         )
         config.chmod(0o600)
         # The wallet key and address exist before Genesis: the spare node is
-        # configured with the wallet as its validator id, because the Elector
-        # names a member by the account that sends its stake.
+        # configured with the stake sender as its validator id. That sender
+        # is the wallet on the direct route and the bound pool on the pool route.
         wallet = created_wallet_address(
             await cli(
                 binary,
@@ -217,15 +280,28 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
         )
         report["product_wallet"] = lifecycle_module.raw_address(wallet)
         life.prepare_pq_election_fixture()
-        life.stake_spare_directly(wallet)
+        pool = None
+        if args.stake_route == "pool":
+            assert life.single_pool_code is not None
+            pool = make_pool_fixture(life.single_pool_code, wallet, wallet)
+        staking_account = pool.address if pool is not None else wallet
+        life.stake_spare_directly(staking_account)
+        report["staking_account"] = lifecycle_module.raw_address(staking_account)
         await life.bring_up_network()
+        await life.verify_live_global_version()
+        report["consensus_algorithm_id"] = algorithm
+        report["verified_global_version"] = 16 if algorithm == lifecycle_module.MLDSA44 else 17
         await life.fund_wallets()
         await life.deploy_pool()
         assert life.client is not None and life.network is not None
         node = life.nodes[PRODUCT_NODE]
         held = node.pq_initial_validator
-        if held is None or held.validator_id != wallet.hash_part:
-            raise AssertionError("the product node's validator id is not the product wallet")
+        if (
+            held is None
+            or held.validator_id != staking_account.hash_part
+            or held.algorithm_id != algorithm
+        ):
+            raise AssertionError("the product node does not identify the selected staking account")
 
         document = json.loads(config.read_text())
         document["chain_rpc"] = {
@@ -258,10 +334,28 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
         ):
             raise AssertionError("tosctl lists the operator wallet at another address")
         faucet = life.network.zerostate.main_wallet(life.client)
+        if pool is not None:
+            await life.send(
+                faucet,
+                dest=pool.address,
+                amount=STAKE + PRODUCT_WALLET_FEES,
+                body=Cell.empty(),
+                label="product-pool-deploy",
+                init=pool.state_init,
+            )
+            state = await life.retry(
+                lambda: life.client.raw_get_account_state(pool.address),
+                timeout=60,
+                description="product pool deployed",
+                predicate=lambda value: bool(value.code),
+            )
+            if Cell.one_from_boc(state.code).hash != life.single_pool_code.hash:
+                raise RuntimeError("the product pool deployed with unexpected code")
+        wallet_funding = PRODUCT_WALLET_FEES if pool is not None else STAKE + PRODUCT_WALLET_FEES
         await life.send(
             faucet,
             dest=wallet,
-            amount=STAKE + PRODUCT_WALLET_FEES,
+            amount=wallet_funding,
             body=Cell.empty(),
             label="product-wallet-fund",
         )
@@ -269,7 +363,7 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
             lambda: life.balance(wallet),
             timeout=60,
             description="product wallet funded",
-            predicate=lambda value: value >= STAKE + PRODUCT_WALLET_FEES,
+            predicate=lambda value: value >= wallet_funding,
         )
         await cli(binary, config, env, "wallet", "activate", "--name", "operator")
         active = await life.retry(
@@ -286,6 +380,12 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
             "enable": False,
             "status": "idle",
         }
+        if pool is not None:
+            document.setdefault("pools", {})["operator-pool"] = {
+                "kind": "snp",
+                "address": lifecycle_module.raw_address(pool.address),
+            }
+            document["bindings"][PRODUCT_BINDING]["pool"] = "operator-pool"
         if args.caller == "daemon":
             document["master_wallet"] = document["wallets"]["operator"]
             document["bindings"][PRODUCT_BINDING]["enable"] = True
@@ -330,8 +430,10 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
         elector_baseline = (
             await life.client.raw_get_account_state(lifecycle_module.ELECTOR)
         ).last_transaction_id
-        wallet_baseline = (await life.client.raw_get_account_state(wallet)).last_transaction_id
-        if elector_baseline is None or wallet_baseline is None:
+        account_baseline = (
+            await life.client.raw_get_account_state(staking_account)
+        ).last_transaction_id
+        if elector_baseline is None or account_baseline is None:
             raise RuntimeError("cannot bound product stake transaction history")
         # The CLI may fail after the wallet message is included. Keep the
         # exact contract feedback in that case instead of ending observation
@@ -379,11 +481,11 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
                 )
                 if not complete:
                     raise RuntimeError("daemon Elector transaction window is incomplete")
-                if wallet_elector_stakes(elector_probe, wallet):
+                if elector_stakes(elector_probe, staking_account):
                     break
                 await asyncio.sleep(1)
             else:
-                raise RuntimeError("daemon did not send a wallet-to-Elector NEW_STAKE within 150s")
+                raise RuntimeError("daemon did not produce a NEW_STAKE at the Elector within 150s")
             log_text = log_path.read_text(errors="replace")
             if f"node [{PRODUCT_BINDING}] send stake" not in log_text:
                 raise RuntimeError("Elector stake observed but daemon send-stake log is absent")
@@ -448,57 +550,75 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
         if not elector_complete:
             raise RuntimeError("product stake transaction window is incomplete")
         # A product first-stake acknowledgement must be located by the exact
-        # query id of the wallet's stake as the Elector received it.
-        stakes = wallet_elector_stakes(elector_txs, wallet)
-        report["stake_feedback"] = {"elector_stake_query_ids": [query for query, _ in stakes]}
+        # query id of the stake as the Elector received it.
+        stakes = elector_stakes(elector_txs, staking_account)
+        report["stake_feedback"] = {
+            "elector_stake_query_ids": [order.query_id for order, _ in stakes]
+        }
         if cli_error is not None and len(stakes) != 1:
             raise RuntimeError(
                 f"product CLI failed before an exact Elector stake was observed: {cli_error}"
             )
         if len(stakes) != 1:
             raise RuntimeError(f"expected one product stake, found {len(stakes)}")
-        query_id, adnl = stakes[0]
-        # The Elector answers the sender, so its reply is in the wallet's history.
+        order, forwarded = stakes[0]
+        require_node_stake_order(order, held, election)
+        query_id, adnl = order.query_id, order.adnl_addr
+        # The Elector answers the sender, so its reply is in the staking account's history.
         # A CLI parse failure can occur before that answer arrives; give the exact
         # query a bounded observation window, and an absent answer at the boundary
         # is still inconclusive.
         reply = None
-        wallet_txs: list = []
-        wallet_pages = 0
-        wallet_complete = False
+        account_txs: list = []
+        account_pages = 0
+        account_complete = False
         feedback_deadline = time.monotonic() + 45
         while True:
             (
-                wallet_txs,
-                wallet_pages,
-                wallet_complete,
+                account_txs,
+                account_pages,
+                account_complete,
                 _,
-            ) = await lifecycle_module._transactions_since(life.client, wallet, wallet_baseline)
-            if not wallet_complete:
-                raise RuntimeError("wallet feedback transaction window is incomplete")
-            reply = lifecycle_module.elector_reply(wallet_txs, query_id)
+            ) = await lifecycle_module._transactions_since(
+                life.client, staking_account, account_baseline
+            )
+            if not account_complete:
+                raise RuntimeError("staking account feedback transaction window is incomplete")
+            reply = lifecycle_module.elector_reply(account_txs, query_id)
             if reply is not None or time.monotonic() >= feedback_deadline:
                 break
             await asyncio.sleep(1)
-        for name, transactions in (("elector", elector_txs), ("wallet", wallet_txs)):
+        account_label = "pool" if pool is not None else "wallet"
+        for name, transactions in (("elector", elector_txs), (account_label, account_txs)):
             path = run_dir / f"product-stake-{name}-transactions.json"
             path.write_text(json.dumps([tx.to_dict() for tx in transactions], indent=2) + "\n")
             report["transaction_coverage"][f"{name}_raw_path"] = str(path)
             report["transaction_coverage"][f"{name}_raw_sha256"] = sha256(path)
         report["transaction_coverage"].update(
             {
-                "wallet_count": len(wallet_txs),
-                "wallet_pages": wallet_pages,
-                "wallet_complete": wallet_complete,
+                f"{account_label}_count": len(account_txs),
+                f"{account_label}_pages": account_pages,
+                f"{account_label}_complete": account_complete,
             }
         )
         report["stake_feedback"] = {
             "query_id": query_id,
             "elector_reply": reply,
             "elector_stake_seen": True,
+            "consensus_algorithm_id": order.algorithm_id,
+            "key_id": held.key_id.hex(),
+            "signature_bytes": len(order.signature),
             "feedback_window_seconds": 45,
             "classification": "ELECTOR_REPLY_OBSERVED" if reply is not None else "INCONCLUSIVE",
         }
+        if pool is not None:
+            report["pool_forwarding"] = require_pool_stake_forwarding(
+                account_txs,
+                wallet,
+                pool.address,
+                forwarded,
+                query_id,
+            )
         if daemon is not None:
             daemon.send_signal(signal.SIGINT)
             try:
@@ -522,20 +642,39 @@ async def product_run(args: argparse.Namespace, run_dir: Path, report: dict) -> 
 
         for index in (1, 2, 3):
             await life.stake_support_pool(index, election)
-        wallet_hex = wallet.hash_part.hex()
+        staking_id = staking_account.hash_part.hex()
         selection = await life.retry(
             life.config34_selection,
             timeout=900,
-            description="product wallet and ADNL paired in live Config34",
+            description="product staking account and ADNL paired in live Config34",
             predicate=lambda value: (
                 value.utime_since == election
-                and (wallet_hex, adnl.hex()) in value.validator_adnl_pairs
+                and (staking_id, adnl.hex()) in value.validator_adnl_pairs
             ),
             interval=5,
         )
+        active_set = lifecycle_module.decode_validator_set(await life.client.get_config_param(34))
+        members = active_set["validators"]
+        product_members = [
+            member for member in members if member["controller_id_hex"] == staking_id
+        ]
+        if (
+            active_set["utime_since"] != election
+            or len(members) != selection.total
+            or any(member["algorithm_id"] != algorithm for member in members)
+            or len(product_members) != 1
+            or product_members[0]["adnl_id_hex"] != adnl.hex()
+            or product_members[0]["consensus_key_id_hex"] != held.key_id.hex()
+        ):
+            raise RuntimeError(
+                "live ConfigParam 34 did not install the product stake's suite and key"
+            )
         report["live_config34"] = {
+            "cell_hash": active_set["cell_hash"],
+            "consensus_algorithm_id": algorithm,
+            "key_id": held.key_id.hex(),
             "utime_since": selection.utime_since,
-            "validator_id": wallet_hex,
+            "validator_id": staking_id,
             "adnl_id": adnl.hex(),
             "pairs": selection.validator_adnl_pairs,
         }
@@ -572,6 +711,10 @@ async def main() -> int:
     parser.add_argument("--rpc-port", type=int, default=25120)
     parser.add_argument("--service-port", type=int, default=25130)
     parser.add_argument("--caller", choices=("config-wallet", "daemon"), default="config-wallet")
+    parser.add_argument("--stake-route", choices=("direct", "pool"), default="direct")
+    parser.add_argument(
+        "--consensus-algorithm", choices=lifecycle_module.CONSENSUS_ALGORITHMS, default="mldsa44"
+    )
     args = parser.parse_args()
     reserve_ports(*range(args.base_port, args.base_port + 17), args.rpc_port, args.service_port)
     run_dir = (args.run_root / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")).resolve()

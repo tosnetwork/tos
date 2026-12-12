@@ -66,23 +66,30 @@ def _first_stake_module():
     return module
 
 
-def test_product_first_stake_reads_the_adnl_the_elector_received(monkeypatch):
+@pytest.mark.parametrize(
+    ("suite", "public_bytes", "signature_bytes"), [(1, 1312, 2420), (5, 1952, 3309)]
+)
+def test_product_first_stake_reads_the_complete_elector_order(
+    monkeypatch, suite, public_bytes, signature_bytes
+):
     module = _first_stake_module()
     wallet = Address((-1, bytes([0x31]) * 32))
     stranger = Address((-1, bytes([0x42]) * 32))
     adnl = bytes([0xA5]) * 32
+    public_key = bytes([0x11]) * public_bytes
+    signature = bytes([0x22]) * signature_bytes
 
     def stake(query_id):
         return (
             Builder()
             .store_uint(0x4E73744B, 32)
             .store_uint(query_id, 64)
-            .store_uint(1, 16)
-            .store_ref(_pq_bytes(bytes([0x11]) * 1312))
+            .store_uint(suite, 16)
+            .store_ref(_pq_bytes(public_key))
             .store_uint(123, 32)
             .store_uint(0x10000, 32)
             .store_bytes(adnl)
-            .store_ref(_pq_bytes(bytes([0x22]) * 2420))
+            .store_ref(_pq_bytes(signature))
             .end_cell()
         )
 
@@ -98,10 +105,20 @@ def test_product_first_stake_reads_the_adnl_the_elector_received(monkeypatch):
         received(wallet, recover),
     ]
     monkeypatch.setattr(module.lifecycle_module, "_decoded_transaction", lambda raw: raw)
-    assert module.wallet_elector_stakes(transactions, wallet) == [(17, adnl)]
-    assert module.wallet_elector_stakes(transactions, stranger) == [(18, adnl)]
+    ((order, _),) = module.elector_stakes(transactions, wallet)
+    assert (order.query_id, order.adnl_addr, order.algorithm_id) == (17, adnl, suite)
+    assert (order.public_key, order.signature) == (public_key, signature)
+    assert module.elector_stakes(transactions, stranger)[0][0].query_id == 18
+    held = SimpleNamespace(algorithm_id=suite, public_key=public_key)
+    module.require_node_stake_order(order, held, 123)
+    with pytest.raises(RuntimeError, match="does not match the node"):
+        module.require_node_stake_order(
+            order, SimpleNamespace(algorithm_id=2, public_key=public_key), 123
+        )
+    with pytest.raises(RuntimeError, match="does not match the node"):
+        module.require_node_stake_order(order, held, 124)
     with pytest.raises(ValueError, match="trailing data"):
-        module.wallet_elector_stakes(
+        module.elector_stakes(
             [received(wallet, Builder().store_cell(stake(19)).store_uint(1, 1).end_cell())], wallet
         )
     printed = (
@@ -110,6 +127,45 @@ def test_product_first_stake_reads_the_adnl_the_elector_received(monkeypatch):
     assert module.created_wallet_address(printed) == wallet
     with pytest.raises(RuntimeError, match="printed 0 addresses"):
         module.created_wallet_address("OK")
+
+
+def test_product_pool_stake_binds_the_exact_forwarded_message(monkeypatch):
+    module = _first_stake_module()
+    wallet = Address((-1, bytes([0x31]) * 32))
+    pool = Address((-1, bytes([0x32]) * 32))
+    body = (
+        Builder()
+        .store_uint(0x4E73744B, 32)
+        .store_uint(17, 64)
+        .store_coins(11000_000_000_000)
+        .store_uint(5, 16)
+        .store_ref(_pq_bytes(bytes([0x11]) * 1952))
+        .store_uint(123, 32)
+        .store_uint(0x10000, 32)
+        .store_bytes(bytes([0xA5]) * 32)
+        .store_ref(_pq_bytes(bytes([0x22]) * 3309))
+        .end_cell()
+    )
+
+    def recorded(source, destination, payload):
+        return MessageAny.deserialize(
+            _internal_message(source, destination, payload, bounced=False).serialize().begin_parse()
+        )
+
+    forwarded = recorded(pool, lifecycle.ELECTOR, module.elector_body_from_pool_order(body))
+    incoming = recorded(wallet, pool, body)
+    assert incoming.cell is not None and forwarded.cell is not None
+    pool_tx = SimpleNamespace(in_msg=incoming, out_msgs=[forwarded])
+    monkeypatch.setattr(module.lifecycle_module, "_decoded_transaction", lambda raw: raw)
+    assert module.require_pool_stake_forwarding([pool_tx], wallet, pool, forwarded, 17) == {
+        "wallet_to_pool_message_hash": incoming.cell.hash.hex(),
+        "pool_to_elector_message_hash": forwarded.cell.hash.hex(),
+    }
+    with pytest.raises(RuntimeError, match="does not match the Elector"):
+        module.require_pool_stake_forwarding([pool_tx], wallet, pool, forwarded, 18)
+    pool_tx.out_msgs = []
+    with pytest.raises(RuntimeError, match="did not emit the exact Elector message"):
+        module.require_pool_stake_forwarding([pool_tx], wallet, pool, forwarded, 17)
 
 
 @pytest.mark.asyncio
@@ -829,6 +885,17 @@ async def test_second_stake_feedback_records_exact_elector_reason(tmp_path, monk
     assert event["pool_order_transaction_lt"] == "70"
     assert event["classification"] == "ELECTOR_REPLY_OBSERVED"
 
+    await runner.record_pool_stake_feedback(query_id, label="pool-stake")
+    raw_receipt = runner.report.events[-1]["raw_receipt"]
+    for kind, expected in (("order", order_transaction), ("reply", elector_transaction)):
+        assert raw_receipt[kind] == {
+            "lt": str(expected.transaction_id.lt),
+            "cell_hash": expected.transaction_id.hash.hex(),
+            "boc_base64": base64.b64encode(expected.data).decode(),
+            "sha256": hashlib.sha256(expected.data).hexdigest(),
+        }
+    assert "raw_receipt" not in event
+
     class MissingOrder(FakeClient):
         async def raw_get_transactions(self, address, cursor):
             if address == pool and cursor is pool_second_page:
@@ -879,16 +946,21 @@ def _pq_bytes(data):
     return Builder().store_uint(len(data), 32).store_ref(byte_chain(data)).end_cell()
 
 
-def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypatch):
+@pytest.mark.parametrize(
+    ("algorithm_id", "key_length", "signature_length"), [(1, 1312, 2420), (5, 1952, 3309)]
+)
+def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(
+    monkeypatch, algorithm_id, key_length, signature_length
+):
     pool_address = Address((-1, bytes([0x22]) * 32))
     adnl = bytes([0x33]) * 32
     key_id = bytes([0x44]) * 32
-    public_key = bytes([0x55]) * 1312
-    signature = bytes([0x66]) * 2420
+    public_key = bytes([0x55]) * key_length
+    signature = bytes([0x66]) * signature_length
     authorization = SimpleNamespace(
         validator_id=pool_address.hash_part,
         key_id=key_id,
-        algorithm_id=1,
+        algorithm_id=algorithm_id,
         public_key=public_key,
         signature=signature,
     )
@@ -912,7 +984,7 @@ def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypat
             .store_uint(0x4E73744B, 32)
             .store_uint(kwargs["query_id"], 64)
             .store_coins(kwargs["stake_amount"])
-            .store_uint(1, 16)
+            .store_uint(kwargs["algorithm_id"], 16)
             .store_ref(_pq_bytes(kwargs["public_key"]))
             .store_uint(kwargs["stake_at"], 32)
             .store_uint(kwargs["max_factor"], 32)
@@ -931,7 +1003,9 @@ def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypat
         SimpleNamespace(
             validator_key=SimpleNamespace(id=adnl),
             engine_console=SimpleNamespace(request=request),
-            pq_initial_validator=SimpleNamespace(key_id=key_id, public_key=public_key),
+            pq_initial_validator=SimpleNamespace(
+                key_id=key_id, public_key=public_key, algorithm_id=algorithm_id
+            ),
         )
     ]
     body = asyncio.run(subject.authorized_pool_order(0, 1_700_000_000, pool_address))
@@ -943,16 +1017,22 @@ def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypat
         "src_addr": pool_address.hash_part,
     }
     assert "witness" not in seen["builder"]
+    assert seen["builder"]["algorithm_id"] == algorithm_id
     assert seen["builder"]["public_key"] == public_key
     assert seen["builder"]["signature"] == signature
     assert seen["builder"]["adnl_addr"] == adnl
     assert seen["builder"]["stake_amount"] == lifecycle.POOL_STAKE_VALUE
     assert body.begin_parse().load_uint(32) == 0x4E73744B
 
-    seen["sign_as"] = bytes([0x67]) * 2420
+    seen["sign_as"] = bytes([0x67]) * signature_length
     with pytest.raises(AssertionError, match="pool order differs from its authorization"):
         asyncio.run(subject.authorized_pool_order(0, 1_700_000_000, pool_address))
     del seen["sign_as"]
+
+    authorization.algorithm_id = 5 if algorithm_id == 1 else 1
+    with pytest.raises(AssertionError, match="authorization differs from its held key"):
+        asyncio.run(subject.authorized_pool_order(0, 1_700_000_000, pool_address))
+    authorization.algorithm_id = algorithm_id
 
     authorization.validator_id = bytes([0x77]) * 32
     with pytest.raises(AssertionError, match="account other than its pool"):
