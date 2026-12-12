@@ -1261,9 +1261,12 @@ async def check_initial_manifest_chain_identity(root: Path) -> None:
     class BeforeStartup(Exception):
         pass
 
+    configured_networks = []
+
     class UnstartedNetwork:
         def __init__(self, *args, **kwargs):
-            self.config = SimpleNamespace(global_version=16, global_id=3)
+            self.config = SimpleNamespace(global_version=16, global_id=3, pq_consensus_suites=None)
+            configured_networks.append(self.config)
 
         async def __aenter__(self):
             return self
@@ -1278,14 +1281,16 @@ async def check_initial_manifest_chain_identity(root: Path) -> None:
     install = SimpleNamespace(source_dir=ROOT)
     network_module = SimpleNamespace(Network=UnstartedNetwork, StartOptions=object)
     choices = (
-        (None, None, 16, 3, None),
-        (1, None, 17, -87101, None),
-        (None, (1, 6, 5), 17, -87127, [1, 6, 5] * 7),
-        (None, (1, 6, 5), 17, -87127, [1, 6, 5] * 7),
+        (None, None, 16, 3, None, None),
+        (1, None, 17, -87101, None, 0x01),
+        (5, None, 17, -87105, None, 0x04),
+        (6, None, 17, -87106, None, 0x02),
+        (None, (1, 5, 6), 17, -87127, [1, 5, 6] * 7, 0x07),
+        (None, (1, 5, 6), 17, -87127, [1, 5, 6] * 7, 0x07),
     )
     mixed_manifests = []
     with patch.dict(sys.modules, {"tostester.network": network_module}):
-        for index, (algorithm, mix, version, global_id, roster) in enumerate(choices):
+        for index, (algorithm, mix, version, global_id, roster, policy_mask) in enumerate(choices):
             archive = root / f"initial-chain-identity-{index}"
             try:
                 await run_cluster(
@@ -1312,6 +1317,10 @@ async def check_initial_manifest_chain_identity(root: Path) -> None:
                 manifest.get("consensus_algorithm_id") == algorithm
                 and manifest.get("consensus_algorithm_ids_by_seat") == roster,
                 "initial isolation manifest did not retain the explicit suite choice",
+            )
+            require(
+                configured_networks[-1].pq_consensus_suites == policy_mask,
+                "initial isolation collector conflated a suite ID with its CP49 admission bit",
             )
             require(
                 manifest.get("release_evidence_eligible") is False

@@ -246,8 +246,10 @@ come from the two approval channels. Computing them from the delivered bundle
 would only check internal consistency. The intake records whether the approved
 plan and collector reports match, including the chain identity, version,
 declared routed validator seats, suite order, profile and transaction schedule.
-The mixed committee uses seven repeats of ML-DSA-44, ML-DSA-65 and ML-DSA-87,
-in that seat order. A release decision additionally needs
+The mixed committee repeats validator descriptor IDs `[1, 5, 6]` seven
+times in ML-DSA-44, ML-DSA-65 and ML-DSA-87 seat order. Their separate
+CP49 admission bits are `0x01`, `0x04` and `0x02` respectively.
+A release decision additionally needs
 independent replay of the host probes, proofs, resource metrics, and transport
 and finality evidence. The intake receipt always sets
 `release_evidence_eligible` to false.

@@ -15,8 +15,10 @@ from pq_measurement_manifest import (  # pyright: ignore[reportImplicitRelativeI
     is_sha256,
 )
 
-# Consensus-suite IDs in the version-17 validator descriptor.
-SUITE_IDS = {"mldsa44": 1, "mldsa65": 6, "mldsa87": 5}
+# Version-17 validator descriptor IDs are separate from the CP49 admission bits.
+# Keep this CLI usable with just the standard library. The intake tests pin these
+# wire IDs independently and compare collector provisioning with the CP49 masks.
+SUITE_IDS = {"mldsa44": 1, "mldsa65": 5, "mldsa87": 6}
 NON_ROUTABLE_ZERO_NETWORK = IPv4Network("0.0.0.0/8")
 
 

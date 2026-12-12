@@ -834,7 +834,8 @@ with (
         collector_reports = []
         isolation_results = {}
         matrix_workloads = {case["workload"]: case for case in matrix_cases}
-        suite_ids = {"mldsa44": 1, "mldsa65": 6, "mldsa87": 5}
+        # Use wire literals independently of the intake and collector constants.
+        suite_ids = {"mldsa44": 1, "mldsa65": 5, "mldsa87": 6}
         run_global_ids = {
             manifest["run_id"]: manifest["chain"]["global_id"]
             for path in plans
@@ -1055,8 +1056,28 @@ with (
             "different committee suite",
         )
         take(
-            with_report(consensus_algorithm_ids_by_seat=[6, 1, 5] * 7), "different committee suite"
+            with_report(consensus_algorithm_ids_by_seat=[5, 1, 6] * 7), "different committee suite"
         )
+        take(
+            with_report(consensus_algorithm_ids_by_seat=[1, 6, 5] * 7), "different committee suite"
+        )
+        take(
+            with_report(consensus_algorithm_ids_by_seat=[1, 4, 2] * 7), "different committee suite"
+        )
+        for suite, stale_suite_id, policy_bit in (("mldsa65", 6, 0x04), ("mldsa87", 5, 0x02)):
+            isolation_run = next(
+                index
+                for index, run in enumerate(result["runs"])
+                if run["workload"] == "consensus-isolation" and run["committee_suite"] == suite
+            )
+            take(
+                with_report(isolation_run, consensus_algorithm_id=stale_suite_id),
+                "different committee suite",
+            )
+            take(
+                with_report(isolation_run, consensus_algorithm_id=policy_bit),
+                "different committee suite",
+            )
         explicit_44_run = next(
             index
             for index, run in enumerate(result["runs"])
