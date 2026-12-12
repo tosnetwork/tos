@@ -829,6 +829,17 @@ async def test_second_stake_feedback_records_exact_elector_reason(tmp_path, monk
     assert event["pool_order_transaction_lt"] == "70"
     assert event["classification"] == "ELECTOR_REPLY_OBSERVED"
 
+    await runner.record_pool_stake_feedback(query_id, label="pool-stake")
+    raw_receipt = runner.report.events[-1]["raw_receipt"]
+    for kind, expected in (("order", order_transaction), ("reply", elector_transaction)):
+        assert raw_receipt[kind] == {
+            "lt": str(expected.transaction_id.lt),
+            "cell_hash": expected.transaction_id.hash.hex(),
+            "boc_base64": base64.b64encode(expected.data).decode(),
+            "sha256": hashlib.sha256(expected.data).hexdigest(),
+        }
+    assert "raw_receipt" not in event
+
     class MissingOrder(FakeClient):
         async def raw_get_transactions(self, address, cursor):
             if address == pool and cursor is pool_second_page:
@@ -879,16 +890,21 @@ def _pq_bytes(data):
     return Builder().store_uint(len(data), 32).store_ref(byte_chain(data)).end_cell()
 
 
-def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypatch):
+@pytest.mark.parametrize(
+    ("algorithm_id", "key_length", "signature_length"), [(1, 1312, 2420), (6, 1952, 3309)]
+)
+def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(
+    monkeypatch, algorithm_id, key_length, signature_length
+):
     pool_address = Address((-1, bytes([0x22]) * 32))
     adnl = bytes([0x33]) * 32
     key_id = bytes([0x44]) * 32
-    public_key = bytes([0x55]) * 1312
-    signature = bytes([0x66]) * 2420
+    public_key = bytes([0x55]) * key_length
+    signature = bytes([0x66]) * signature_length
     authorization = SimpleNamespace(
         validator_id=pool_address.hash_part,
         key_id=key_id,
-        algorithm_id=1,
+        algorithm_id=algorithm_id,
         public_key=public_key,
         signature=signature,
     )
@@ -912,7 +928,7 @@ def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypat
             .store_uint(0x4E73744B, 32)
             .store_uint(kwargs["query_id"], 64)
             .store_coins(kwargs["stake_amount"])
-            .store_uint(1, 16)
+            .store_uint(kwargs["algorithm_id"], 16)
             .store_ref(_pq_bytes(kwargs["public_key"]))
             .store_uint(kwargs["stake_at"], 32)
             .store_uint(kwargs["max_factor"], 32)
@@ -931,7 +947,9 @@ def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypat
         SimpleNamespace(
             validator_key=SimpleNamespace(id=adnl),
             engine_console=SimpleNamespace(request=request),
-            pq_initial_validator=SimpleNamespace(key_id=key_id, public_key=public_key),
+            pq_initial_validator=SimpleNamespace(
+                key_id=key_id, public_key=public_key, algorithm_id=algorithm_id
+            ),
         )
     ]
     body = asyncio.run(subject.authorized_pool_order(0, 1_700_000_000, pool_address))
@@ -943,16 +961,22 @@ def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypat
         "src_addr": pool_address.hash_part,
     }
     assert "witness" not in seen["builder"]
+    assert seen["builder"]["algorithm_id"] == algorithm_id
     assert seen["builder"]["public_key"] == public_key
     assert seen["builder"]["signature"] == signature
     assert seen["builder"]["adnl_addr"] == adnl
     assert seen["builder"]["stake_amount"] == lifecycle.POOL_STAKE_VALUE
     assert body.begin_parse().load_uint(32) == 0x4E73744B
 
-    seen["sign_as"] = bytes([0x67]) * 2420
+    seen["sign_as"] = bytes([0x67]) * signature_length
     with pytest.raises(AssertionError, match="pool order differs from its authorization"):
         asyncio.run(subject.authorized_pool_order(0, 1_700_000_000, pool_address))
     del seen["sign_as"]
+
+    authorization.algorithm_id = 6 if algorithm_id == 1 else 1
+    with pytest.raises(AssertionError, match="authorization differs from its held key"):
+        asyncio.run(subject.authorized_pool_order(0, 1_700_000_000, pool_address))
+    authorization.algorithm_id = algorithm_id
 
     authorization.validator_id = bytes([0x77]) * 32
     with pytest.raises(AssertionError, match="account other than its pool"):
