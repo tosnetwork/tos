@@ -593,13 +593,28 @@ jobs:
           retention-days: 14
 
       - name: Exercise the same wallet load on a mixed v17 committee
-        timeout-minutes: 8
+        id: mixed_workload
+        timeout-minutes: 12
         run: |
-          uv run python bench/run_local_bench.py --out "$RUNNER_TEMP/bench-mixed-v17" \
+          bench_dir="$GITHUB_WORKSPACE/build/bench-mixed-v17"
+          native_verifier=build/lite-client/proof-verify/tos-proof-verify
+          uv run python bench/run_local_bench.py --out "$bench_dir" \
             --validators 4 --consensus-algorithm mixed --send-via validators \
             --wallets 16 --rates 1 --duration 10 --warmup 0 --drain 20 \
-            --node-verbosity 2 --sinks 4 --signer-threads 1
-          uv run python - "$RUNNER_TEMP/bench-mixed-v17/results.json" <<'PY'
+            --node-verbosity 2 --sinks 4 --signer-threads 1 \
+            --finality-proof-verifier "$native_verifier"
+          report="$bench_dir/results.json"
+          uv run python scripts/check-n6-workload-finality.py --artifact-dir "$bench_dir" \
+            --workload-report "$report" --expected-workload-report-sha256 "$(sha256sum "$report" | cut -d ' ' -f1)" \
+            --expected-run-id "$(jq -er .run_id "$report")" \
+            --candidate-carriers \
+            --block-proof-material "$bench_dir/measurement-block-proofs" \
+            --native-proof-verifier "$native_verifier" \
+            --expected-native-proof-verifier-sha256 "$(sha256sum "$native_verifier" | cut -d ' ' -f1)" \
+            --trusted-anchor "$bench_dir/measurement-block-proofs/anchor.json" \
+            --expected-trusted-anchor-sha256 "$(jq -er .captured_block_proofs.anchor_sha256 "$report")" \
+            > "$bench_dir/offline-finality.json"
+          uv run python - "$report" <<'PY'
           import hashlib
           import json
           import re
@@ -607,7 +622,7 @@ jobs:
           from pathlib import Path
           from pytosiq_core import Cell
           from scripts.x02_config34_proof import decode_validator_set
-          from tostester.n6_cluster import workload_steady_masterchain_blocks
+          from tostester.n6_cluster import reconcile_workload_blocks, workload_steady_masterchain_blocks
 
           report = json.loads(Path(sys.argv[1]).read_bytes())
           roster = [1, 6, 5, 1]
@@ -640,37 +655,56 @@ jobs:
               assert re.fullmatch(r"\(-1,8000000000000000,\d+\):[0-9a-f]{64}:[0-9a-f]{64}", row["masterchain_block"]), row
               assert re.fullmatch(r"\(0,8000000000000000,\d+\):[0-9a-f]{64}:[0-9a-f]{64}", row["shard_block"]), row
           sample = stage["workload_persisted_finality"]
-          expected_blocks = {
-              str(block.height): block.block_id
-              for block in workload_steady_masterchain_blocks(heads)
-          }
+          observed = workload_steady_masterchain_blocks(heads)
+          assert sample["backfilled_block_range"] is True
+          assert sample["observed_head_heights"] == [block.height for block in observed]
           assert sample["release_evidence_eligible"] is False
           assert sample["validator_nodes"] == ["node-1", "node-2", "node-3", "node-4"]
-          assert sample["expected_blocks"] == len(expected_blocks)
+          blocks = reconcile_workload_blocks(
+              observed, sample["validated_block_ids_by_node"], sample["validator_nodes"], complete=True,
+          )
+          expected_blocks = {str(block.height): block.block_id for block in blocks}
           observations = sample["observations"]
-          assert len(observations) == len(expected_blocks), observations
+          assert sample["expected_blocks"] == len(observations) == len(expected_blocks)
           assert {str(row["height"]): row["block_id"] for row in observations} == expected_blocks, observations
+          assert report["captured_block_proofs"]["verified_block_ids"] == expected_blocks
           assert 0 < sample["distribution_ms"]["count"] <= len(expected_blocks), sample
           assert sample["clock_domain"] == "shared_linux_monotonic", sample
           assert 0 < sample["generation_in_steady_window_distribution_ms"]["count"] <= len(expected_blocks), sample
-          expected_replies = {
-              height: dict.fromkeys(sample["validator_nodes"], block_id)
-              for height, block_id in expected_blocks.items()
-          }
-          assert sample["validated_block_ids_by_node"] == expected_replies, sample
+          coverage = sample["validator_marker_coverage"]["nodes"]
+          durations = sample["generation_in_steady_window_by_validator_ms"]
+          assert sorted(coverage) == sorted(durations) == sample["validator_nodes"]
+          for node, markers in coverage.items():
+              assert markers["expected_markers"] == len(expected_blocks), markers
+              assert 0 < durations[node]["count"] <= markers["observed_markers"] <= len(expected_blocks), (node, markers)
           PY
+          tar --create --gzip --file build/bench-mixed-v17-evidence.tar.gz --directory "$bench_dir" \
+            results.json offline-finality.json measurement-finality measurement-block-proofs \
+            stage-quantum-1/result.json stage-quantum-1/blocks.csv
 
       - name: Retain v17 mixed workload head evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: bench-mixed-v17-${{ github.sha }}
+          path: build/bench-mixed-v17-evidence.tar.gz
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Retain v17 mixed workload failure evidence
+        if: failure() && steps.mixed_workload.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bench-mixed-v17-failure-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/bench-mixed-v17/results.json
-            ${{ runner.temp }}/bench-mixed-v17/stage-quantum-1/result.json
-            ${{ runner.temp }}/bench-mixed-v17/stage-quantum-1/blocks.csv
-            ${{ runner.temp }}/bench-mixed-v17/network/node*/n6-trace.jsonl
-            ${{ runner.temp }}/bench-mixed-v17/network/node*/session-logs
+            build/bench-mixed-v17/results.json
+            build/bench-mixed-v17/offline-finality.json
+            build/bench-mixed-v17/measurement-finality/
+            build/bench-mixed-v17/measurement-block-proofs/
+            build/bench-mixed-v17/stage-quantum-1/result.json
+            build/bench-mixed-v17/stage-quantum-1/blocks.csv
+            build/bench-mixed-v17/network/node*/n6-trace.jsonl
+            build/bench-mixed-v17/network/node*/session-logs
           if-no-files-found: ignore
           retention-days: 14
 

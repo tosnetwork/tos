@@ -23,6 +23,45 @@ class BranchConditionTests(unittest.TestCase):
     def test_always_archive_is_accepted(self):
         self.guard.validate_unconditional_steps(self.workflow)
 
+    def test_mixed_workload_archive_keeps_the_verified_inputs(self):
+        self.guard.validate_mixed_workload_archive(self.workflow)
+        for before, after in (
+            ("--candidate-carriers", "--help"),
+            ("measurement-finality measurement-block-proofs", "measurement-finality"),
+            ("offline-finality.json measurement-finality", "measurement-finality"),
+            ("          tar --create --gzip", "          # tar --create --gzip"),
+            (
+                "path: build/bench-mixed-v17-evidence.tar.gz",
+                "path: build/bench-mixed-v17/results.json",
+            ),
+        ):
+            changed = self.workflow.replace(before, after, 1)
+            self.assertNotEqual(changed, self.workflow)
+            with (
+                self.subTest(after=after),
+                self.assertRaisesRegex(RuntimeError, "mixed workload archive"),
+            ):
+                self.guard.validate_mixed_workload_archive(changed)
+
+    def test_mixed_workload_failure_retains_raw_evidence(self):
+        name = "Retain v17 mixed workload failure evidence"
+        self.assertIn(f"      - name: {name}\n", self.workflow)
+        self.guard.validate_mixed_workload_failure_archive(self.workflow)
+        for before, after in (
+            (name, "Unknown mixed workload failure evidence"),
+            ("steps.mixed_workload.outcome == 'failure'", "always()"),
+            ("        id: mixed_workload\n", ""),
+            ("build/bench-mixed-v17/measurement-block-proofs/", "build/"),
+            ("            build/bench-mixed-v17/network/node*/n6-trace.jsonl\n", ""),
+        ):
+            changed = self.workflow.replace(before, after, 1)
+            self.assertNotEqual(changed, self.workflow)
+            with (
+                self.subTest(after=after),
+                self.assertRaisesRegex(RuntimeError, "mixed workload failure"),
+            ):
+                self.guard.validate_mixed_workload_failure_archive(changed)
+
     def test_checkout_trust_is_immediate_scoped_and_fail_closed(self):
         self.guard.validate_checkout_trust(self.workflow)
         step = re.search(

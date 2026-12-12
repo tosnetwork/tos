@@ -13,12 +13,15 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from bisect import bisect_right
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, TypeVar
+
+from .n6_resources import ResourceSampler, freeze_resource_capture, stopped_sample
 
 EVIDENCE_CLASS = "DIAGNOSTIC_SCAFFOLDING_ONLY"
 PROOF_BYTES = re.compile(r"got block proof .* \((?P<bytes>[0-9]+) bytes\)")
@@ -57,16 +60,16 @@ class FinalityRouteEvidence:
     sender_node: str
     verifier_node: str
     payload_bytes: int
-    propagation_ns: int
+    propagation_ns: int | None
     queueing_ns: int
     verification_ns: int
 
 
 @dataclass(frozen=True)
 class ConsensusMilestones:
-    time_to_first_proposal_ns: int
-    time_to_first_notarization_certificate_ns: int
-    time_to_first_final_certificate_ns: int
+    time_to_first_proposal_ns: int | None
+    time_to_first_notarization_certificate_ns: int | None
+    time_to_first_final_certificate_ns: int | None
 
 
 @dataclass(frozen=True)
@@ -78,9 +81,13 @@ class SustainedObservationConfig:
 
 
 @dataclass(frozen=True)
-class ObservedBlock:
+class MasterchainBlock:
     height: int
     block_id: str
+
+
+@dataclass(frozen=True)
+class ObservedBlock(MasterchainBlock):
     observed_monotonic_ns: int
 
 
@@ -146,7 +153,9 @@ def read_trace(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for _, line in _complete_jsonl_lines(path)]
 
 
-def analyze_live_finality(trace_paths: list[Path]) -> FinalityRouteEvidence:
+def analyze_live_finality(
+    trace_paths: list[Path], *, wall_clocks_comparable: bool = True
+) -> FinalityRouteEvidence:
     events = [
         event for path in trace_paths for event in read_trace(path) if event.get("kind") == "trace"
     ]
@@ -186,10 +195,14 @@ def analyze_live_finality(trace_paths: list[Path]) -> FinalityRouteEvidence:
             received_bytes = received.get("exact_bytes")
             if not isinstance(sent_bytes, int) or sent_bytes <= 0 or sent_bytes != received_bytes:
                 continue
-            propagation = received["wall_unix_ns"] - sender["wall_unix_ns"]
+            propagation = (
+                received["wall_unix_ns"] - sender["wall_unix_ns"]
+                if wall_clocks_comparable
+                else None
+            )
             queueing = start["monotonic_ns"] - received["monotonic_ns"]
             verification = finish["monotonic_ns"] - start["monotonic_ns"]
-            if min(propagation, queueing, verification) < 0:
+            if min(queueing, verification) < 0 or (propagation is not None and propagation < 0):
                 continue
             return FinalityRouteEvidence(
                 trace_id=trace_id,
@@ -207,39 +220,43 @@ def analyze_live_finality(trace_paths: list[Path]) -> FinalityRouteEvidence:
 
 
 def analyze_consensus_milestones(
-    trace_paths: list[Path], measurement_started_wall_ns: int
+    trace_paths: list[Path],
+    measurement_started_wall_ns: int,
+    *,
+    wall_clocks_comparable: bool = True,
 ) -> ConsensusMilestones:
     events = [
         event for path in trace_paths for event in read_trace(path) if event.get("kind") == "trace"
     ]
 
-    def elapsed(stage: str) -> int:
+    def elapsed(stage: str) -> int | None:
         timestamps = [event.get("wall_unix_ns") for event in events if event.get("stage") == stage]
-        if not timestamps or any(not isinstance(value, int) for value in timestamps):
+        if not timestamps or any(type(value) is not int for value in timestamps):
             raise RuntimeError(f"N6_SCALE_SWEEP_FAILURE: no {stage} milestone was observed")
-        valid_timestamps = [value for value in timestamps if isinstance(value, int)]
-        result = min(valid_timestamps) - measurement_started_wall_ns
+        if not wall_clocks_comparable:
+            return None
+        result = (
+            min(value for value in timestamps if type(value) is int) - measurement_started_wall_ns
+        )
         if result < 0:
             raise RuntimeError(
-                f"N6_SCALE_SWEEP_FAILURE: {stage} predates the recorded measurement start; "
-                "remote hosts require synchronized clocks"
+                f"N6_SCALE_SWEEP_FAILURE: {stage} predates the recorded measurement start"
             )
         return result
 
-    result = ConsensusMilestones(
-        time_to_first_proposal_ns=elapsed("candidate_generated"),
-        time_to_first_notarization_certificate_ns=elapsed("notarization_certificate_observed"),
-        time_to_first_final_certificate_ns=elapsed("finalization_certificate_observed"),
-    )
-    if not (
-        result.time_to_first_proposal_ns
-        < result.time_to_first_notarization_certificate_ns
-        < result.time_to_first_final_certificate_ns
+    proposal = elapsed("candidate_generated")
+    notarization = elapsed("notarization_certificate_observed")
+    finalization = elapsed("finalization_certificate_observed")
+    if (
+        proposal is not None
+        and notarization is not None
+        and finalization is not None
+        and not (proposal < notarization < finalization)
     ):
         raise RuntimeError(
             "N6_SCALE_SWEEP_FAILURE: proposal, notarization and FinalCert milestones are not distinct"
         )
-    return result
+    return ConsensusMilestones(proposal, notarization, finalization)
 
 
 def validate_node_isolation(nodes: list[dict[str, Any]]) -> None:
@@ -278,55 +295,24 @@ def block_id_text(block: Any) -> str:
     )
 
 
-async def _resource_monitor(node: Any, output: Path, stop: asyncio.Event) -> None:
+async def _resource_monitor(
+    node: Any, output: Path, stop: asyncio.Event, run_id: str | None = None
+) -> None:
     pid = node.process_id
     if pid is None:
         raise RuntimeError(f"node {node.name} has no process for resource monitoring")
     with output.open("w") as stream:
-        while not stop.is_set():
-            status: dict[str, str] = {}
-            try:
-                for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-                    if ":" in line:
-                        key, value = line.split(":", 1)
-                        if key in {"VmRSS", "VmHWM", "Threads"}:
-                            status[key] = value.strip()
-                stat = Path(f"/proc/{pid}/stat").read_text().split()
-                io = Path(f"/proc/{pid}/io").read_text()
-            except (FileNotFoundError, PermissionError) as error:
-                stream.write(
-                    json.dumps(
-                        {
-                            "kind": "resource_monitor_stopped",
-                            "monotonic_ns": time.monotonic_ns(),
-                            "wall_unix_ns": time.time_ns(),
-                            "reason": type(error).__name__,
-                            "detail": str(error),
-                        },
-                        sort_keys=True,
-                    )
-                    + "\n"
-                )
+        try:
+            sampler = ResourceSampler(pid, node.name, run_id)
+            while not stop.is_set():
+                stream.write(json.dumps(sampler.sample(), sort_keys=True) + "\n")
                 stream.flush()
-                break
-            stream.write(
-                json.dumps(
-                    {
-                        "monotonic_ns": time.monotonic_ns(),
-                        "wall_unix_ns": time.time_ns(),
-                        "status": status,
-                        "cpu_ticks": int(stat[13]) + int(stat[14]),
-                        "io": io,
-                    },
-                    sort_keys=True,
-                )
-                + "\n"
-            )
-            stream.flush()
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=0.2)
-            except TimeoutError:
-                pass
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=0.2)
+                except TimeoutError:
+                    pass
+        except OSError as error:
+            stream.write(json.dumps(stopped_sample(error), sort_keys=True) + "\n")
 
 
 def _is_toslib_server_error(error: BaseException) -> bool:
@@ -706,6 +692,13 @@ def _tail_percentiles_ms(values: list[float]) -> dict[str, float | int | None]:
     }
 
 
+def _persisted_percentiles_ms(values: list[float]) -> dict[str, float | int | None]:
+    return {
+        **_tail_percentiles_ms(values),
+        "p50": _nearest_rank(values, 0.50) if values else None,
+    }
+
+
 def workload_steady_masterchain_blocks(window: dict[str, Any]) -> list[ObservedBlock]:
     """Select distinct applied heads actually reported during the steady send window."""
     start = window["steady_start_unix_ns"]
@@ -751,8 +744,10 @@ def workload_steady_masterchain_blocks(window: dict[str, Any]) -> list[ObservedB
 
 def _persisted_finality_sample(
     trace_paths: dict[str, Path],
-    observed: list[ObservedBlock],
+    observed: Sequence[MasterchainBlock],
     consensus: dict[int, dict[str, Any]],
+    *,
+    shared_monotonic_clock: bool = False,
 ) -> dict[str, Any]:
     """Measure proposal to durable marker on the same proposer for each agreed block."""
     trace_ids: dict[int, str] = {}
@@ -766,10 +761,10 @@ def _persisted_finality_sample(
     wanted = set(trace_ids.values())
     generation: dict[str, list[tuple[str, int]]] = {}
     markers: dict[tuple[str, str], list[int]] = {}
-    missing_traces = []
+    missing_traces = set()
     for node, path in trace_paths.items():
         if not path.is_file():
-            missing_traces.append(node)
+            missing_traces.add(node)
             continue
         for _, line in _complete_jsonl_lines(path):
             row = json.loads(line)
@@ -827,6 +822,7 @@ def _persisted_finality_sample(
             row["reason"] = "candidate_collator_mismatch"
             continue
         row["proposer_node"] = node
+        row["generated_monotonic_ns"] = start
         endings = markers.get((trace_id, node), [])
         if len(endings) != 1:
             row["reason"] = "ambiguous_proposer_marker" if endings else "missing_proposer_marker"
@@ -836,18 +832,64 @@ def _persisted_finality_sample(
             row["reason"] = "non_monotonic_pair"
             continue
         duration = (end - start) / 1_000_000
-        row.update(generated_monotonic_ns=start, marker_monotonic_ns=end, duration_ms=duration)
+        row.update(marker_monotonic_ns=end, duration_ms=duration)
         durations.append(duration)
+
+    marker_counts = dict.fromkeys(trace_paths, 0)
+    validator_durations: dict[str, list[float]] = {node: [] for node in trace_paths}
+    for row in observations:
+        trace_id = row["candidate_trace_id"]
+        candidate = consensus.get(row["height"])
+        identifiable = (
+            trace_id is not None
+            and candidate is not None
+            and not candidate["candidate_digest_ambiguous"]
+        )
+        start = row.get("generated_monotonic_ns")
+        per_node: dict[str, dict[str, Any]] = {}
+        for node in trace_paths:
+            marker: dict[str, Any] = {}
+            per_node[node] = marker
+            timestamps = markers.get((trace_id, node), [])
+            if not identifiable:
+                marker["reason"] = "unverified_candidate_identity"
+            elif node in missing_traces:
+                marker["reason"] = "missing_trace_file"
+            elif len(timestamps) != 1:
+                marker["reason"] = "ambiguous_marker" if timestamps else "missing_marker"
+            else:
+                end = timestamps[0]
+                marker["marker_monotonic_ns"] = end
+                marker_counts[node] += 1
+                if start is None:
+                    marker["reason"] = "missing_verified_generation"
+                elif not shared_monotonic_clock and node != row["proposer_node"]:
+                    marker["reason"] = "unqualified_clock_domain"
+                elif end < start:
+                    marker["reason"] = "non_monotonic_pair"
+                else:
+                    elapsed = (end - start) / 1_000_000
+                    marker["duration_ms"] = elapsed
+                    validator_durations[node].append(elapsed)
+        row["validator_markers"] = per_node
 
     return {
         "scope": "observed masterchain blocks, measured on each proposer",
         "release_evidence_eligible": False,
         "expected_blocks": len(observed),
         "missing_trace_files": sorted(missing_traces),
-        "distribution_ms": {
-            **_tail_percentiles_ms(durations),
-            "p50": _nearest_rank(durations, 0.50) if durations else None,
+        "validator_marker_coverage": {
+            "clock_domain": "shared_linux_monotonic" if shared_monotonic_clock else "per_node_only",
+            "nodes": {
+                node: {
+                    "expected_markers": len(observed),
+                    "observed_markers": marker_counts[node],
+                    "distribution_ms": _persisted_percentiles_ms(validator_durations[node]),
+                }
+                for node in sorted(trace_paths)
+            },
         },
+        "distribution_ms": _persisted_percentiles_ms(durations),
         "observations": observations,
     }
 
@@ -866,6 +908,48 @@ def local_monotonic_clock_shared(pids: list[int | None]) -> bool:
     return True
 
 
+def workload_block_heights(observed: Sequence[ObservedBlock], complete: bool) -> Sequence[int]:
+    if observed and complete:
+        return range(observed[0].height, observed[-1].height + 1)
+    return [block.height for block in observed]
+
+
+def reconcile_workload_blocks(
+    observed: Sequence[ObservedBlock],
+    validated: dict[str, dict[str, str]],
+    validators: Sequence[str],
+    complete: bool,
+) -> list[MasterchainBlock]:
+    heights = workload_block_heights(observed, complete)
+    if len(validated) != len(heights):
+        raise ValueError("archived workload heads do not match each validator's block IDs")
+    direct = {block.height: block.block_id for block in observed}
+    expected_nodes = set(validators)
+    blocks = []
+    for height in heights:
+        ids = validated.get(str(height))
+        if (
+            not isinstance(ids, dict)
+            or ids.keys() != expected_nodes
+            or any(not isinstance(block_id, str) for block_id in ids.values())
+        ):
+            raise ValueError("archived workload heads do not match each validator's block IDs")
+        block_ids = set(ids.values())
+        if len(block_ids) != 1:
+            raise ValueError("archived workload heads do not match each validator's block IDs")
+        (block_id,) = block_ids
+        if (
+            re.fullmatch(
+                rf"\(-1,8000000000000000,{height}\):[0-9a-f]{{64}}:[0-9a-f]{{64}}", block_id
+            )
+            is None
+            or direct.get(height, block_id) != block_id
+        ):
+            raise ValueError("archived workload heads do not match each validator's block IDs")
+        blocks.append(MasterchainBlock(height, block_id))
+    return blocks
+
+
 async def workload_persisted_finality(
     windows: list[dict[str, Any]],
     validator_clients: dict[str, Any],
@@ -873,6 +957,7 @@ async def workload_persisted_finality(
     trace_paths: dict[str, Path],
     *,
     shared_monotonic_clock: bool = False,
+    backfill_intermediate_heights: bool = False,
 ) -> list[dict[str, Any]]:
     """Verify the load scanner's heads across the committee, then analyze each window."""
     if (
@@ -892,13 +977,20 @@ async def workload_persisted_finality(
 
     pacer = LiteQueryPacer(lite_connection_budget())
     validated_by_height: dict[int, dict[str, str]] = {}
-    for height, block_id in sorted(selected.items()):
+    heights = sorted(
+        {
+            height
+            for observed in observed_windows
+            for height in workload_block_heights(observed, backfill_intermediate_heights)
+        }
+    )
+    for height in heights:
         await pacer.acquire(LITE_QUERIES_PER_LOOKUP)
         validated: dict[str, str] = {}
         agreed = await require_agreed_masterchain_block(
             validator_clients, height, validated_block_ids=validated
         )
-        if agreed != block_id:
+        if selected.setdefault(height, agreed) != agreed:
             raise RuntimeError(
                 f"workload scanner disagrees with validators at masterchain height {height}"
             )
@@ -907,34 +999,49 @@ async def workload_persisted_finality(
     consensus = _structured_masterchain_timing(session_logs, selected) if selected else {}
     results = []
     for window, observed in zip(windows, observed_windows, strict=True):
-        sample = _persisted_finality_sample(trace_paths, observed, consensus)
+        validated_ids = {
+            str(height): validated_by_height[height]
+            for height in workload_block_heights(observed, backfill_intermediate_heights)
+        }
+        blocks = reconcile_workload_blocks(
+            observed, validated_ids, sorted(validator_clients), backfill_intermediate_heights
+        )
+        sample = _persisted_finality_sample(
+            trace_paths, blocks, consensus, shared_monotonic_clock=shared_monotonic_clock
+        )
         lower = window["steady_start_monotonic_ns"]
         upper = window["send_end_monotonic_ns"]
         generation_duration = None
+        per_validator_generation_duration = None
         if shared_monotonic_clock:
             durations = []
+            by_validator: dict[str, list[float]] = {node: [] for node in trace_paths}
             observed_at = {block.height: block.observed_monotonic_ns for block in observed}
             for row in sample["observations"]:
-                if "duration_ms" not in row:
+                if "generated_monotonic_ns" not in row or row["height"] not in observed_at:
                     continue
                 in_window = (
                     lower <= row["generated_monotonic_ns"] <= min(upper, observed_at[row["height"]])
                 )
                 row["generated_in_steady_window"] = in_window
                 if in_window:
-                    durations.append(row["duration_ms"])
-            generation_duration = {
-                **_tail_percentiles_ms(durations),
-                "p50": _nearest_rank(durations, 0.50) if durations else None,
+                    if "duration_ms" in row:
+                        durations.append(row["duration_ms"])
+                    for node, marker in row["validator_markers"].items():
+                        if "duration_ms" in marker:
+                            by_validator[node].append(marker["duration_ms"])
+            generation_duration = _persisted_percentiles_ms(durations)
+            per_validator_generation_duration = {
+                node: _persisted_percentiles_ms(durations)
+                for node, durations in by_validator.items()
             }
         sample.update(
             {
                 "scope": "applied masterchain heads observed by the workload scanner during steady sending",
                 "validator_nodes": sorted(validator_clients),
-                "validated_block_ids_by_node": {
-                    str(block.height): validated_by_height[block.height] for block in observed
-                },
+                "validated_block_ids_by_node": validated_ids,
                 "generation_in_steady_window_distribution_ms": generation_duration,
+                "generation_in_steady_window_by_validator_ms": per_validator_generation_duration,
                 "clock_domain": "shared_linux_monotonic"
                 if shared_monotonic_clock
                 else "unqualified",
@@ -944,6 +1051,10 @@ async def workload_persisted_finality(
                 "send_end_monotonic_ns": upper,
             }
         )
+        if backfill_intermediate_heights:
+            sample["scope"] = "verified masterchain range between steady workload head observations"
+            sample["backfilled_block_range"] = True
+            sample["observed_head_heights"] = [block.height for block in observed]
         results.append(sample)
     return results
 
@@ -1798,6 +1909,7 @@ async def observe_sustained_consensus(
     *,
     simplex_validator_names: list[str] | None = None,
     finality_trace_paths: dict[str, Path] | None = None,
+    shared_monotonic_clock: bool = False,
     wall_clocks_comparable: bool = True,
     lite_budget: LiteConnectionBudget | None = None,
 ) -> dict[str, Any]:
@@ -1946,7 +2058,10 @@ async def observe_sustained_consensus(
     )
     if finality_trace_paths is not None:
         summary["persisted_finality_at_proposers"] = _persisted_finality_sample(
-            finality_trace_paths, observed, consensus_by_height
+            finality_trace_paths,
+            observed,
+            consensus_by_height,
+            shared_monotonic_clock=shared_monotonic_clock,
         )
     summary["lite_query_pacing"] = {
         "window_seconds": pacer.window_seconds,
@@ -1990,6 +2105,7 @@ async def run_cluster(
         latency_profile_path
         or install.source_dir / "test/pq-native/n6-scale-profiles/no-simulated-latency.json"
     )
+    backend_is_local = backend.manifest()["kind"] == "local-process"
     validate_latency_backend(latency_profile, backend.manifest())
     artifact_dir.mkdir(parents=True, exist_ok=False)
     network_dir = artifact_dir / "network"
@@ -2002,8 +2118,10 @@ async def run_cluster(
         ["git", "-C", install.source_dir, "rev-parse", "HEAD"], text=True
     ).strip()
     criteria = install.source_dir / "test/pq-native/fixtures/N6-ACCEPTANCE-CRITERIA.json"
+    run_id = str(uuid.uuid4())
     manifest: dict[str, Any] = {
         "schema_version": 1,
+        "run_id": run_id,
         "evidence_class": EVIDENCE_CLASS,
         "release_evidence_eligible": False,
         "git_commit": commit,
@@ -2082,7 +2200,10 @@ async def run_cluster(
                 StartOptions(
                     threads=2,
                     verbosity=validator_verbosity,
-                    env={"TOS_N6_RESOURCE_JSONL": str(resource_path)},
+                    env={
+                        "TOS_N6_RESOURCE_JSONL": str(resource_path),
+                        "TOS_N6_RESOURCE_RUN_ID": run_id,
+                    },
                     args=(
                         "--measurement-jsonl",
                         str(trace_path),
@@ -2091,9 +2212,11 @@ async def run_cluster(
                     ),
                 )
             )
-            if backend.manifest()["kind"] == "local-process":
+            if backend_is_local:
                 monitors.append(
-                    asyncio.create_task(_resource_monitor(node, resource_path, monitor_stop))
+                    asyncio.create_task(
+                        _resource_monitor(node, resource_path, monitor_stop, run_id)
+                    )
                 )
 
         startup_transport_retry_counts = {
@@ -2115,7 +2238,9 @@ async def run_cluster(
                     node.name: path
                     for node, path in zip(validator_nodes, trace_paths[:validators], strict=True)
                 },
-                wall_clocks_comparable=backend.manifest()["kind"] == "local-process",
+                shared_monotonic_clock=backend_is_local
+                and local_monotonic_clock_shared([node.process_id for node in validator_nodes]),
+                wall_clocks_comparable=backend_is_local,
             )
             if sustained is not None
             else None
@@ -2124,13 +2249,17 @@ async def run_cluster(
         evidence: FinalityRouteEvidence | None = None
         while time.monotonic() < deadline:
             try:
-                evidence = analyze_live_finality(trace_paths)
+                evidence = analyze_live_finality(
+                    trace_paths, wall_clocks_comparable=backend_is_local
+                )
                 break
             except RuntimeError:
                 await asyncio.sleep(0.25)
         if evidence is None:
-            evidence = analyze_live_finality(trace_paths)
-        milestones = analyze_consensus_milestones(trace_paths, measurement_started_wall_ns)
+            evidence = analyze_live_finality(trace_paths, wall_clocks_comparable=backend_is_local)
+        milestones = analyze_consensus_milestones(
+            trace_paths, measurement_started_wall_ns, wall_clocks_comparable=backend_is_local
+        )
 
         lite: dict[str, Any] | None = None
         if require_lite:
@@ -2169,7 +2298,7 @@ async def run_cluster(
                 "verified": True,
             }
 
-        node_results = [
+        node_results: list[dict[str, Any]] = [
             {
                 "name": node.name,
                 "role": "validator" if index < validators else "non-validator-verifier",
@@ -2183,12 +2312,22 @@ async def run_cluster(
             for index, node in enumerate(all_nodes)
         ]
         validate_node_isolation(node_results)
-        if any(not path.is_file() or path.stat().st_size == 0 for path in resource_paths):
-            raise RuntimeError(
-                "N6_CLUSTER_ISOLATION_FAILURE: a node has no resource-monitor output"
-            )
+        monitor_stop.set()
+        await asyncio.gather(*monitors)
+        capture_dir = artifact_dir / "resource-captures"
+        capture_dir.mkdir()
+        for node, path in zip(node_results, resource_paths, strict=True):
+            frozen = capture_dir / f"{node['name']}.jsonl"
+            try:
+                node["resource_capture"] = freeze_resource_capture(
+                    path, frozen, node["name"], run_id
+                )
+                node["resource_capture_path"] = str(frozen.relative_to(artifact_dir))
+            except (OSError, ValueError) as error:
+                raise RuntimeError(f"N6_CLUSTER_ISOLATION_FAILURE: {error}") from error
         result = {
             "schema_version": 1,
+            "run_id": run_id,
             "evidence_class": EVIDENCE_CLASS,
             "release_evidence_eligible": False,
             "backend": backend.manifest(),
@@ -2205,8 +2344,6 @@ async def run_cluster(
         (artifact_dir / "result.json").write_text(
             json.dumps(result, indent=2, sort_keys=True) + "\n"
         )
-        monitor_stop.set()
-        await asyncio.gather(*monitors)
         return result
 
 

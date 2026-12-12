@@ -5,13 +5,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import os
+import re
 import runpy
 import sys
 import tempfile
+import time
 from contextlib import redirect_stderr
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,6 +23,13 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "test/tostester/src"))
 
+from tostester.n6_clock import (  # noqa: E402
+    ClockInterval,
+    ClockProbe,
+    bound_controller_time,
+    bound_elapsed,
+    bound_host_time,
+)
 from tostester.n6_cluster import (  # noqa: E402
     ObservedBlock,
     SustainedObservationConfig,
@@ -46,6 +57,16 @@ from tostester.n6_cluster import (  # noqa: E402
     workload_persisted_finality,
     workload_steady_masterchain_blocks,
 )
+from tostester.n6_finality_capture import (  # noqa: E402
+    bound_candidate_carriers,
+    bound_workload_finality,
+    collect_workload_block_proofs,
+    evaluate_finalized_height_stall,
+    evaluate_workload_finality,
+    verify_candidate_carriers,
+    verify_workload_block_proofs,
+)
+from tostester.n6_host_resource_limits import approved_finality_limit  # noqa: E402
 from tostester.process_backend import LocalProcessBackend, RemoteCommandBackend  # noqa: E402
 
 
@@ -176,6 +197,387 @@ async def check_backends(directory: Path) -> None:
         },
         "remote-command backend manifest changed",
     )
+
+
+async def check_remote_clock_probe() -> None:
+    remote = RemoteCommandBackend({"node-1": [sys.executable, "-m", "tostester.remote_process"]})
+    evidence = await remote.probe_clock("node-1", "clock-probe-ci", phase="before")
+    request, response = evidence["request"], evidence["response"]
+    identity_path = Path("/etc/machine-id")
+    machine_id = identity_path.read_bytes().strip().lower() if identity_path.exists() else b""
+    expected_identity = (
+        hashlib.sha256(machine_id).hexdigest()
+        if re.fullmatch(rb"[0-9a-f]{32}", machine_id) and machine_id != b"0" * 32
+        else None
+    )
+    require(
+        response.get("machine_identity_sha256") == expected_identity
+        and "machine_id" not in response,
+        "remote clock probe did not retain the machine identity digest",
+    )
+    if expected_identity is not None:
+        require(
+            sorted(int(cpu) for cpu in response["cpu_evidence"]["affinity_topology"])
+            == sorted(os.sched_getaffinity(0)),
+            "remote clock probe did not retain the live Linux CPU topology",
+        )
+    require(
+        response["run_id"] == request["run_id"] == "clock-probe-ci"
+        and response["node_name"] == request["node_name"] == "node-1"
+        and response["nonce"] == request["nonce"]
+        and response["phase"] == request["phase"] == "before",
+        "remote clock probe lost its request identity",
+    )
+    clock = Path("/proc/self/ns/time").stat()
+    require(
+        response["clock"]
+        == evidence["controller_clock"]
+        == {
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "time_namespace_device": clock.st_dev,
+            "time_namespace_inode": clock.st_ino,
+        },
+        "remote clock probe did not retain the actual clock domain",
+    )
+    require(
+        evidence["controller_sent_ns"]
+        <= response["received_ns"]
+        <= response["sent_ns"]
+        <= evidence["controller_received_ns"],
+        "local protocol control is outside the enclosing controller timestamps",
+    )
+    event = time.monotonic_ns()
+    after = await remote.probe_clock("node-1", "clock-probe-ci", phase="after")
+    require(request["nonce"] != after["request"]["nonce"], "clock probe requests repeated a nonce")
+    clock_id = json.dumps(response["clock"], sort_keys=True)
+
+    def probe(row: dict) -> ClockProbe:
+        return ClockProbe(
+            json.dumps(row["controller_clock"], sort_keys=True),
+            json.dumps(row["response"]["clock"], sort_keys=True),
+            row["controller_sent_ns"],
+            row["response"]["received_ns"],
+            row["response"]["sent_ns"],
+            row["controller_received_ns"],
+        )
+
+    bounded = bound_controller_time(
+        event, clock_id, probe(evidence), probe(after), max_rate_error_ppm=0
+    )
+    require(
+        bounded.earliest_ns <= event <= bounded.latest_ns, "probe pair excluded an actual event"
+    )
+
+
+async def check_remote_clock_probe_refusals() -> None:
+    clock = {
+        "boot_id": "clock-probe-fixture",
+        "time_namespace_device": 1,
+        "time_namespace_inode": 2,
+    }
+    responder = (
+        "import base64,json,sys; "
+        "response=json.loads(base64.urlsafe_b64decode(sys.argv[-1])); "
+        "response.update(clock=json.loads(sys.argv[1]), received_ns=5, sent_ns=6); "
+        "response.update(json.loads(sys.argv[2])); print(json.dumps(response))"
+    )
+    for alteration, error_text in (
+        ({"nonce": "stale"}, "does not match its request"),
+        ({"run_id": "other-run"}, "does not match its request"),
+        ({"phase": "after"}, "does not match its request"),
+        ({"sent_ns": 4}, "invalid remote clock identity or timestamps"),
+        ({"clock": {"boot_id": "other-boot"}}, "invalid remote clock identity or timestamps"),
+    ):
+        remote = RemoteCommandBackend(
+            {"node-1": [sys.executable, "-c", responder, json.dumps(clock), json.dumps(alteration)]}
+        )
+        with patch("tostester.process_backend.linux_monotonic_identity", return_value=clock):
+            try:
+                await remote.probe_clock("node-1", "clock-probe-ci", phase="before")
+            except ValueError as error:
+                require(error_text in str(error), str(error))
+            else:
+                raise AssertionError(f"clock probe accepted {alteration}")
+
+
+async def check_remote_resource_identity(directory: Path, *, shared_clock: bool) -> None:
+    output = directory / ("qualified-resource.jsonl" if shared_clock else "live-unqualified.jsonl")
+    remote = RemoteCommandBackend({"node-1": [sys.executable, "-m", "tostester.remote_process"]})
+    program = (
+        "from pathlib import Path; import time; "
+        "Path('/proc/self/comm').write_text('validator ) qa'); "
+        "Path('resource-stat.txt').write_text(Path('/proc/self/stat').read_text()); time.sleep(0.7)"
+    )
+    process = await remote.spawn(
+        "node-1",
+        sys.executable,
+        ["-c", program],
+        directory,
+        {"TOS_N6_RESOURCE_JSONL": str(output), "TOS_N6_RESOURCE_RUN_ID": "resource-ci"},
+        capture_stdout=True,
+    )
+    _, stderr = await process.communicate()
+    require(process.returncode == 0, f"remote resource fixture failed: {stderr!r}")
+    records = [json.loads(line) for line in output.read_text().splitlines()]
+    require(len(records) >= 2, "remote sampler did not record the live process twice")
+    identity = records[0].get("process")
+    stat = (directory / "resource-stat.txt").read_text().rpartition(") ")[2].split()
+    expected_start_ticks = int(stat[19])
+    require(
+        isinstance(identity, dict)
+        and identity.get("node_id") == "node-1"
+        and identity.get("run_id") == "resource-ci"
+        and identity.get("executable_sha256")
+        == hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+        and identity.get("boot_id") == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        and identity.get("start_ticks") == expected_start_ticks
+        and identity.get("clock_ticks_per_second") == os.sysconf("SC_CLK_TCK")
+        and identity.get("sample_clock")
+        == ("shared_linux_monotonic" if shared_clock else "unqualified_linux_monotonic"),
+        "remote samples are missing their run, boot, executable or process identity",
+    )
+    if shared_clock:
+        namespace = Path("/proc/self/ns/time").stat()
+        expected_namespace = namespace.st_dev, namespace.st_ino
+    else:
+        expected_namespace = None, None
+    require(
+        (identity["time_namespace_device"], identity["time_namespace_inode"]) == expected_namespace,
+        "remote samples do not identify the observed clock namespace",
+    )
+    require(
+        all(
+            row.get("process") == identity
+            and type(row.get("cpu_ticks")) is int
+            and isinstance(row.get("status"), dict)
+            and "VmRSS" in row["status"]
+            and "write_bytes: " in row["io"]
+            for row in records
+        ),
+        "remote resource samples do not use the common analyzable format",
+    )
+
+
+def write_resource_capture_fixture(directory: Path) -> None:
+    process = {
+        "node_id": "node-1",
+        "run_id": "resource-ci",
+        "pid": 1,
+        "executable_sha256": "a" * 64,
+        "boot_id": "resource-ci-fixture",
+        "start_ticks": 1,
+        "time_namespace_device": 1,
+        "time_namespace_inode": 2,
+        "clock_ticks_per_second": 100,
+        "sample_clock": "shared_linux_monotonic",
+    }
+    samples = [
+        {"process": process, "monotonic_ns": stamp, "wall_unix_ns": stamp, "cpu_ticks": tick}
+        for tick, stamp in enumerate((10, 20))
+    ]
+    (directory / "qualified-resource.jsonl").write_text(
+        "".join(json.dumps(sample) + "\n" for sample in samples)
+    )
+
+
+def check_resource_provenance_refusals(directory: Path) -> None:
+    from tostester.n6_resources import read_resource_capture
+
+    source = directory / "qualified-resource.jsonl"
+    capture = read_resource_capture(source, "node-1", "resource-ci")
+    require(capture["sample_count"] >= 2, "resource capture lost complete samples")
+    for node, run in (("node-2", "resource-ci"), ("node-1", "old-run")):
+        try:
+            read_resource_capture(source, node, run)
+        except ValueError as error:
+            require("resource sample identity differs" in str(error), str(error))
+        else:
+            raise AssertionError("resource capture accepted another node or run")
+    terminal = directory / "terminal-resource.jsonl"
+    terminal.write_text('{"kind":"resource_monitor_stopped","reason":"PermissionError"}\n')
+    try:
+        read_resource_capture(terminal, "node-1", "resource-ci")
+    except ValueError as error:
+        require("has no resource samples" in str(error), str(error))
+    else:
+        raise AssertionError("a monitoring error was counted as a live sample")
+
+
+def check_frozen_resource_capture(directory: Path) -> None:
+    from tostester.n6_resources import freeze_resource_capture, verify_frozen_resource_capture
+
+    live = directory / "live-resource.jsonl"
+    source = (directory / "qualified-resource.jsonl").read_bytes()
+    live.write_bytes(source + b'{"partial"')
+    frozen = directory / "frozen-resource.jsonl"
+    receipt = freeze_resource_capture(live, frozen, "node-1", "resource-ci")
+    require(frozen.read_bytes() == source, "the frozen capture includes an incomplete live row")
+    require(
+        receipt["capture_sha256"] == hashlib.sha256(source).hexdigest()
+        and receipt["capture_bytes"] == len(source),
+        "resource receipt does not bind the exact archived bytes",
+    )
+    live.write_bytes(source + b'{"another": "row"}\n')
+    verify_frozen_resource_capture(frozen, "node-1", "resource-ci", receipt)
+    rows = source.splitlines(keepends=True)
+    row = json.loads(rows[-1])
+    row["wall_unix_ns"] += 1
+    rows[-1] = (json.dumps(row, sort_keys=True) + "\n").encode()
+    frozen.write_bytes(b"".join(rows))
+    try:
+        verify_frozen_resource_capture(frozen, "node-1", "resource-ci", receipt)
+    except ValueError as error:
+        require("capture digest differs" in str(error), str(error))
+    else:
+        raise AssertionError("a changed archived sample passed receipt verification")
+
+
+def check_resource_window(directory: Path) -> None:
+    from tostester.n6_resources import ResourceWindow, read_resource_capture
+
+    source = directory / "qualified-resource.jsonl"
+    identity = json.loads(source.read_text().splitlines()[0])["process"]
+    capture = directory / "window-resource.jsonl"
+
+    def write_capture(times: tuple[int, ...], *, boot_id: str | None = None) -> None:
+        process = dict(identity)
+        if boot_id is not None:
+            process["boot_id"] = boot_id
+        records = (
+            {"process": process, "monotonic_ns": stamp, "cpu_ticks": index}
+            for index, stamp in enumerate(times)
+        )
+        capture.write_text("".join(json.dumps(row) + "\n" for row in records))
+
+    window = ResourceWindow(
+        identity["boot_id"],
+        identity["time_namespace_device"],
+        identity["time_namespace_inode"],
+        20,
+        60,
+        20,
+    )
+
+    def coverage() -> object:
+        return read_resource_capture(
+            capture, "node-1", "resource-ci", require_complete=True, window=window
+        )["window_coverage"]
+
+    for times, boot_id, error_text in (
+        ((23, 35, 50, 60), None, "does not bracket"),
+        ((5, 20, 35, 50), None, "does not bracket"),
+        ((4, 16, 43, 52, 67), None, "sample gap"),
+        ((7, 23, 40, 57, 66), "wrong-boot", "clock identity"),
+    ):
+        write_capture(times, boot_id=boot_id)
+        try:
+            coverage()
+        except ValueError as error:
+            require(error_text in str(error), str(error))
+        else:
+            raise AssertionError(f"resource window accepted {error_text}")
+
+    write_capture((1, 7, 23, 40, 57, 66, 100))
+    records = [json.loads(line) for line in capture.read_text().splitlines()]
+    for record in records:
+        record["process"].pop("sample_clock", None)
+    capture.write_text("".join(json.dumps(row) + "\n" for row in records))
+    try:
+        coverage()
+    except ValueError as error:
+        require("clock identity" in str(error), str(error))
+    else:
+        raise AssertionError("resource window trusted a capture without sampler clock provenance")
+
+    write_capture((1, 7, 23, 40, 57, 66, 100))
+    require(
+        coverage()
+        == {
+            "start_monotonic_ns": 20,
+            "end_monotonic_ns": 60,
+            "first_bracketing_sample_ns": 7,
+            "last_bracketing_sample_ns": 66,
+            "largest_sample_gap_ns": 17,
+            "samples_in_window": 3,
+        },
+        "window coverage counted samples or gaps outside the nearest bracket",
+    )
+
+
+def check_resource_metrics(directory: Path) -> None:
+    from tostester.n6_resources import ResourceWindow, read_resource_capture
+
+    fixture = directory / "qualified-resource.jsonl"
+    identity = json.loads(fixture.read_text().splitlines()[0])["process"]
+    identity["clock_ticks_per_second"] = 100
+    capture = directory / "metric-resource.jsonl"
+    rows = [
+        {
+            "process": identity,
+            "monotonic_ns": stamp * 1_000_000,
+            "cpu_ticks": cpu,
+            "status": {"VmRSS": f"{rss} kB"},
+            "io": f"read_bytes: {index * 1024}\nwrite_bytes: {index * 8192}\n",
+        }
+        for index, (stamp, cpu, rss) in enumerate(
+            (
+                (100, 0, 5000),
+                (200, 10, 200),
+                (400, 20, 300),
+                (600, 40, 210),
+                (800, 50, 250),
+                (900, 1000, 5000),
+            )
+        )
+    ]
+    window = ResourceWindow(
+        identity["boot_id"],
+        identity["time_namespace_device"],
+        identity["time_namespace_inode"],
+        100_000_000,
+        900_000_000,
+        200_000_000,
+    )
+
+    def measure() -> dict:
+        capture.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return read_resource_capture(
+            capture,
+            "node-1",
+            "resource-ci",
+            require_complete=True,
+            window=window,
+            metrics_bounds=(200_000_000, 800_000_000),
+        )["steady_process_metrics"]
+
+    metrics = measure()
+    require(
+        metrics["sample_count"] == 4 and metrics["interval_count"] == 3, "wrong steady sample count"
+    )
+    require(
+        metrics["cpu_millicores"]["p50"] == 500 and metrics["cpu_millicores"]["p99"] == 1000,
+        "CPU ticks were attributed outside the steady interval",
+    )
+    require(metrics["rss_bytes"]["p99"] == 300 * 1024, "RSS did not use steady Linux KiB samples")
+    require(
+        metrics["read_bytes_delta"] == 3072 and metrics["write_bytes_delta"] == 24576,
+        "I/O deltas did not use the steady endpoints",
+    )
+    rss = rows[3].pop("status")
+    try:
+        measure()
+    except ValueError as error:
+        require("valid VmRSS" in str(error), str(error))
+    else:
+        raise AssertionError("steady resource metrics accepted a sample without VmRSS")
+    rows[3]["status"] = rss
+    rows[3]["io"] = "read_bytes: 0\nwrite_bytes: 3\n"
+    try:
+        measure()
+    except ValueError as error:
+        require("I/O counters decreased" in str(error), str(error))
+    else:
+        raise AssertionError("steady resource metrics accepted a decreasing I/O counter")
 
 
 def check_routed_inventory() -> None:
@@ -455,6 +857,56 @@ async def check_resource_monitor_terminal_record(directory: Path) -> None:
         and isinstance(records[0]["wall_unix_ns"], int),
         "resource monitor did not record why proc sampling stopped",
     )
+
+
+async def check_resource_monitor_without_time_namespace(directory: Path) -> None:
+    from tostester.n6_resources import (
+        ResourceSampler,
+        ResourceWindow,
+        freeze_resource_capture,
+        read_resource_capture,
+    )
+
+    output = directory / "unqualified-resource.jsonl"
+    frozen = directory / "frozen-unqualified-resource.jsonl"
+    node = SimpleNamespace(name="node-a", process_id=os.getpid())
+    stop = asyncio.Event()
+    original_stat = Path.stat
+    original_sample = ResourceSampler.sample
+    samples = 0
+
+    def stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
+        if path in {Path("/proc/self/ns/time"), Path(f"/proc/{node.process_id}/ns/time")}:
+            raise FileNotFoundError(str(path))
+        return original_stat(path, *args, **kwargs)
+
+    def sample(sampler: ResourceSampler) -> dict[str, object]:
+        nonlocal samples
+        row = original_sample(sampler)
+        samples += 1
+        if samples == 2:
+            stop.set()
+        return row
+
+    with patch.object(Path, "stat", stat), patch.object(ResourceSampler, "sample", sample):
+        await asyncio.wait_for(_resource_monitor(node, output, stop, "diagnostic"), timeout=5)
+
+    capture = freeze_resource_capture(output, frozen, node.name, "diagnostic")
+    identity = capture["process"]
+    require(capture["sample_count"] >= 2 and capture["terminal_error"] is None, str(capture))
+    require(identity["sample_clock"] == "unqualified_linux_monotonic", str(identity))
+    require(
+        identity["time_namespace_device"] is None and identity["time_namespace_inode"] is None,
+        str(identity),
+    )
+    times = [json.loads(line)["monotonic_ns"] for line in frozen.read_text().splitlines()]
+    window = ResourceWindow(identity["boot_id"], 1, 2, times[0], times[-1], times[-1] - times[0])
+    try:
+        read_resource_capture(frozen, node.name, "diagnostic", window=window)
+    except ValueError as error:
+        require("resource clock identity differs" in str(error), str(error))
+    else:
+        raise AssertionError("admitted unqualified diagnostics to a calibrated resource window")
 
 
 async def check_observer_retry_window_composition() -> None:
@@ -911,6 +1363,22 @@ def check_persisted_finality_sample(directory: Path) -> None:
         and report["release_evidence_eligible"] is False,
         "absent raw data or diagnostic release status was hidden",
     )
+    require(
+        rows[30]["validator_markers"]["peer"].get("reason") == "unqualified_clock_domain"
+        and rows[31]["validator_markers"]["proposer"].get("reason") == "missing_marker"
+        and rows[34]["validator_markers"]["proposer"].get("reason") == "ambiguous_marker"
+        and rows[30]["validator_markers"]["absent"].get("reason") == "missing_trace_file"
+        and report["validator_marker_coverage"]["nodes"]["peer"]["observed_markers"] == 2,
+        "whole-committee evidence hid a missing or ambiguous marker or compared independent clocks",
+    )
+    shared = _persisted_finality_sample(paths, observed, consensus, shared_monotonic_clock=True)
+    shared_rows = {row["height"]: row["validator_markers"] for row in shared["observations"]}
+    require(
+        shared_rows[30]["peer"]["reason"] == "non_monotonic_pair"
+        and shared_rows[31]["peer"]["duration_ms"] == 60.0
+        and shared["validator_marker_coverage"]["nodes"]["peer"]["distribution_ms"]["count"] == 1,
+        "shared clock evidence lost a peer marker or used a negative duration",
+    )
     for collators, reason in (
         ([], "missing_candidate_collator"),
         (["proposer", "peer"], "ambiguous_candidate_collator"),
@@ -995,6 +1463,295 @@ def check_workload_steady_masterchain_blocks() -> None:
             "a different Linux time namespace was admitted",
         )
         require(not local_monotonic_clock_shared([None]), "an unknown node process was admitted")
+
+
+def check_workload_finality_capture(directory, sessions, agreed, first_candidate) -> None:
+    from tostester.n6_finality_capture import freeze_workload_finality, replay_workload_finality
+
+    traces = {}
+    for node in sessions:
+        path = directory / f"live-{node}-capture.jsonl"
+        rows = [event(node, first_candidate.hex(), "finalized_marker_written", 200, 1)]
+        if node == "node-1":
+            rows.insert(0, event(node, first_candidate.hex(), "candidate_generated", 100, 1))
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows) + '{"partial":')
+        traces[node] = path
+    frozen_sessions, frozen_traces, capture = freeze_workload_finality(
+        directory, "finality-archive-test", sessions, traces
+    )
+    require(
+        all(path.read_bytes().endswith(b"\n") for path in frozen_traces.values()),
+        "finality archive retained an incomplete live trace row",
+    )
+
+    window = {
+        "steady_start_unix_ns": 100,
+        "send_end_unix_ns": 200,
+        "steady_start_monotonic_ns": 1100,
+        "send_end_monotonic_ns": 1200,
+        "observations": [
+            {
+                "masterchain_block": agreed[height],
+                "head_source": "shard_client",
+                "started_unix_ns": 110 + height,
+                "observed_unix_ns": 120 + height,
+                "started_monotonic_ns": 1110 + height,
+                "observed_monotonic_ns": 1120 + height,
+            }
+            for height in (5, 7)
+        ],
+    }
+    selected = {height: agreed[height] for height in (5, 7)}
+    claimed = _persisted_finality_sample(
+        frozen_traces,
+        workload_steady_masterchain_blocks(window),
+        _structured_masterchain_timing(frozen_sessions, selected),
+    )
+    claimed["validator_nodes"] = sorted(sessions)
+    claimed["validated_block_ids_by_node"] = {
+        str(height): dict.fromkeys(sessions, block_id) for height, block_id in selected.items()
+    }
+    report = {
+        "run_id": "finality-archive-test",
+        "validators": len(sessions),
+        "finality_capture": capture,
+        "stages": [{"workload_head_evidence": window, "workload_persisted_finality": claimed}],
+    }
+    replay = replay_workload_finality(directory, report, report["run_id"])
+    (stage,) = replay["stages"]
+    require(
+        stage["distribution_ms"]["count"] == 1
+        and stage["unobserved_heights_between_heads"] == 1
+        and stage["validator_marker_coverage"]["nodes"]["node-2"]["observed_markers"] == 1
+        and replay["release_evidence_eligible"] is False,
+        "finality replay hid a gap or failed to recompute the one complete proposer sample",
+    )
+    for field, value, expected in (
+        ("validated_block_ids_by_node", {}, "validator's block IDs"),
+        ("distribution_ms", {"p99": 123}, "reported distribution or coverage"),
+    ):
+        original = claimed[field]
+        claimed[field] = value
+        try:
+            replay_workload_finality(directory, report, report["run_id"])
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"finality replay accepted mismatched {field}")
+        claimed[field] = original
+
+    requests = []
+
+    def client(node):
+        async def lookup_block(*, workchain, shard, seqno):
+            requests.append((node, seqno))
+            _, root, file = agreed[seqno].split(":")
+            return SimpleNamespace(
+                workchain=workchain,
+                shard=shard,
+                seqno=seqno,
+                root_hash=bytes.fromhex(root),
+                file_hash=bytes.fromhex(file),
+            )
+
+        return SimpleNamespace(lookup_block=lookup_block)
+
+    (filled,) = asyncio.run(
+        workload_persisted_finality(
+            [window],
+            {node: client(node) for node in sessions},
+            frozen_sessions,
+            frozen_traces,
+            backfill_intermediate_heights=True,
+            shared_monotonic_clock=True,
+        )
+    )
+    require(
+        set(requests) == {(node, height) for node in sessions for height in (5, 6, 7)}
+        and filled["observed_head_heights"] == [5, 7]
+        and [row["height"] for row in filled["observations"]] == [5, 6, 7]
+        and "generated_in_steady_window" not in filled["observations"][1],
+        "intermediate height was skipped or misreported as directly observed",
+    )
+    report["stages"][0]["workload_persisted_finality"] = filled
+    (filled_sample,) = replay_workload_finality(directory, report, report["run_id"])["stages"]
+    require(
+        filled_sample["unobserved_heights_between_heads"] == 1
+        and filled_sample["backfilled_heights"] == 1
+        and filled_sample["observations"][1]["block_id"] == agreed[6],
+        "offline replay lost a previously confirmed intermediate height",
+    )
+    validated = filled["validated_block_ids_by_node"]
+    middle = validated["6"]
+    for bad in (None, {**middle, "node-2": agreed[7]}):
+        if bad is None:
+            del validated["6"]
+        else:
+            validated["6"] = bad
+        try:
+            replay_workload_finality(directory, report, report["run_id"])
+        except ValueError as error:
+            require("validator's block IDs" in str(error), str(error))
+        else:
+            raise AssertionError("replay accepted an absent or inconsistent intermediate block")
+        validated["6"] = middle
+    with frozen_traces["node-1"].open("ab") as changed:
+        changed.write(b"{}\n")
+    try:
+        replay_workload_finality(directory, report, report["run_id"])
+    except ValueError as error:
+        require("archived trace digest" in str(error), str(error))
+    else:
+        raise AssertionError("finality replay accepted trace bytes changed after capture")
+
+
+def check_workload_block_proofs(directory: Path) -> None:
+    material = directory / "material"
+    (material / "7").mkdir(parents=True)
+    verifier = directory / "test-verifier"
+    verifier.write_bytes(b"pinned verifier")
+    verifier_digest = hashlib.sha256(verifier.read_bytes()).hexdigest()
+    anchor = directory / "test-anchor"
+    anchor.write_bytes(b"trusted anchor")
+    anchor_digest = hashlib.sha256(anchor.read_bytes()).hexdigest()
+    root, file = "11" * 32, "22" * 32
+    block_id = f"(-1,8000000000000000,7):{root}:{file}"
+    stage = {"observations": [{"height": 7, "block_id": block_id}]}
+    result = {"stages": [stage, stage]}
+
+    for overrides, should_verify in (
+        ({"interface": "unexpected"}, False),
+        ({"root_hash": "33" * 32}, False),
+        ({}, True),
+    ):
+
+        def native(command, **_):
+            request = json.loads(Path(command[5]).read_text())
+            require(request["mode"] == "historical", "native proof was not pinned to history")
+            require(Path(command[3]).read_bytes() == anchor.read_bytes(), "wrong trust anchor")
+            require(request["target"]["root_hash"] == root, "wrong requested root hash")
+            verdict = {
+                "status": "verified",
+                "interface": overrides.get("interface", "tos-proof-verify/1"),
+                "mode": "historical",
+                "target": request["target"],
+            }
+            if "root_hash" in overrides:
+                verdict["target"]["root_hash"] = overrides["root_hash"]
+            return SimpleNamespace(returncode=0, stdout=json.dumps(verdict))
+
+        with patch("tostester.n6_finality_capture.subprocess.run", side_effect=native) as invoke:
+            try:
+                receipt = verify_workload_block_proofs(
+                    result, material, verifier, verifier_digest, anchor, anchor_digest
+                )
+            except ValueError as error:
+                require(not should_verify and "exact masterchain ID" in str(error), str(error))
+            else:
+                require(should_verify, "bad native proof verdict was accepted")
+                require(receipt["verified_block_ids"] == {"7": block_id}, "wrong verified block ID")
+            require(invoke.call_count == 1, "same observation was verified more than once")
+
+    output = directory / "proof-capture"
+    output.mkdir()
+    anchor_data = {"kind": "zerostate"}
+
+    def acquisition(command, **_):
+        require(command[6] == "--liteserver", "expected liteserver acquisition")
+        require(json.loads(Path(command[7]).read_text()) == {"liteservers": []}, "wrong source")
+        require(command[8] == "--save-material", "raw proof bytes were not archived")
+        target_dir = Path(command[9])
+        target_dir.mkdir()
+        (target_dir / "chain-0000.tl").write_bytes(b"proof")
+        require(json.loads(Path(command[3]).read_text()) == anchor_data, "wrong chain anchor")
+        request = json.loads(Path(command[5]).read_text())
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"status": "verified", "interface": "tos-proof-verify/1", **request}),
+        )
+
+    with patch("tostester.n6_finality_capture.subprocess.run", side_effect=acquisition):
+        captured = collect_workload_block_proofs(
+            [{"workload_persisted_finality": stage}],
+            output,
+            verifier,
+            anchor_data,
+            '{"liteservers": []}',
+        )
+    material = output / "measurement-block-proofs"
+    require((material / "7" / "chain-0000.tl").read_bytes() == b"proof", "missing raw proof")
+    require(captured["verified_block_ids"] == {"7": block_id}, "wrong acquired block ID")
+
+
+def check_calibrated_proof_cli(directory: Path) -> None:
+    checker = ROOT / "scripts/check-n6-resource-captures.py"
+    material = ["--block-proof-material", str(directory / "proofs")]
+    proof_options = material + [
+        "--native-proof-verifier",
+        str(directory / "verifier"),
+        "--expected-native-proof-verifier-sha256",
+        "ab" * 32,
+        "--trusted-anchor",
+        str(directory / "anchor.json"),
+        "--expected-trusted-anchor-sha256",
+        "cd" * 32,
+    ]
+    for options in (material, proof_options):
+        stderr = io.StringIO()
+        argv = [str(checker), "--artifact-dir", str(directory), *options]
+        with redirect_stderr(stderr), patch.object(sys, "argv", argv):
+            try:
+                runpy.run_path(str(checker), run_name="__main__")
+            except SystemExit as error:
+                require(
+                    error.code == 2
+                    and "calibrated block proof replay requires" in stderr.getvalue(),
+                    "proof options were not refused for missing calibration or proof inputs",
+                )
+            else:
+                raise AssertionError("incomplete calibrated proof invocation was accepted")
+
+
+def check_candidate_carriers(directory: Path) -> None:
+    root = directory / "candidate-carrier"
+    candidate = "33" * 32
+    finality = {
+        "stages": [
+            {
+                "observations": [
+                    {
+                        "candidate_trace_id": candidate,
+                        "proposer_node": "node-1",
+                        "block_id": "agreed-block-100",
+                    }
+                ]
+            }
+        ],
+    }
+    report = {"finality_capture": {"nodes": {}}}
+    sent = event("node-1", candidate, "candidate_first_sent", 400, 1000, 2100)
+    received = event("node-2", candidate, "candidate_first_received", 550, 1050, 2100)
+    for receiver, expected_failure in (
+        ([], "unambiguous cross-node route"),
+        ([{**received, "node_id": "node-1"}], "invalid candidate carrier trace"),
+        ([{**received, "exact_bytes": 2101}], "send and receive sizes differ"),
+        ([received, {**received, "monotonic_ns": 700}], None),
+    ):
+        for node, records in (("node-1", [sent]), ("node-2", receiver)):
+            path = root / "measurement-finality" / node / "trace.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            raw = "".join(json.dumps(row) + "\n" for row in records).encode()
+            path.write_bytes(raw)
+            report["finality_capture"]["nodes"][node] = {"trace": hashlib.sha256(raw).hexdigest()}
+        try:
+            (row,) = verify_candidate_carriers(root, report, finality)
+        except ValueError as error:
+            require(expected_failure is not None and expected_failure in str(error), str(error))
+        else:
+            require(expected_failure is None, "malformed candidate carrier archive was accepted")
+            require(row["block_id"] == "agreed-block-100", "wrong candidate block ID")
+            require(row["sent_monotonic_ns"] == 400 and row["payload_bytes"] == 2100, "wrong send")
+            require(row["received_monotonic_ns_by_node"] == {"node-2": 550}, "wrong first receive")
 
 
 def check_sustained_timing_split(directory: Path) -> None:
@@ -1105,6 +1862,13 @@ def check_sustained_timing_split(directory: Path) -> None:
         )
         logs[node] = path
 
+    check_workload_finality_capture(
+        directory,
+        {f"node-{index}": logs[node] for index, node in enumerate(nodes, 1)},
+        agreed,
+        bytes([25]) * 32,
+    )
+
     partial = directory / "pending-timing-session.jsonl"
     partial.write_bytes(logs["node-b"].read_bytes() + b'{"@type":"consensus.stats.events",')
     consensus = _structured_masterchain_timing({**logs, "node-b": partial}, agreed)
@@ -1190,7 +1954,10 @@ def check_sustained_timing_split(directory: Path) -> None:
         ],
     }
     peer_trace = directory / "peer-trace.jsonl"
-    peer_trace.touch()
+    peer_trace.write_text(
+        json.dumps(event("node-b", parent_trace, "finalized_marker_written", 4_500_000, 5_000_000))
+        + "\n"
+    )
     traces = {"node-a": proposer_trace, "node-b": peer_trace}
     names = {name: client(name) for name in traces}
     (joined,) = asyncio.run(workload_persisted_finality([window], names, logs, traces))
@@ -1246,6 +2013,11 @@ def check_sustained_timing_split(directory: Path) -> None:
         tail_result["generation_in_steady_window_distribution_ms"]["p99"] == 3.0,
         "a slow persistence marker after the steady window was silently discarded",
     )
+    require(
+        tail_result["generation_in_steady_window_by_validator_ms"]["node-b"]["p99"] == 3.5
+        and joined["generation_in_steady_window_by_validator_ms"] is None,
+        "peer tails were silently lost or measured across an unqualified clock domain",
+    )
     try:
         incompatible = {name: client(name, file_tag=17) for name in traces}
         asyncio.run(workload_persisted_finality([window], incompatible, logs, traces))
@@ -1277,7 +2049,8 @@ def check_sustained_timing_split(directory: Path) -> None:
         {"node-a": proposer_trace}, [ObservedBlock(6, agreed[6], 5_000_000)], ambiguous
     )
     require(
-        report["observations"][0].get("reason") == "ambiguous_candidate_digest",
+        report["observations"][0].get("reason") == "ambiguous_candidate_digest"
+        and report["validator_marker_coverage"]["nodes"]["node-a"]["observed_markers"] == 0,
         "same candidate digest in two different slots became a timing sample",
     )
 
@@ -1472,7 +2245,736 @@ def check_sustained_timing_split(directory: Path) -> None:
         raise AssertionError("structured finalization consumer accepted missing certificates")
 
 
+def check_clock_calibration() -> None:
+    # The host runs 100 ns ahead. Round trips are intentionally asymmetric.
+    before = ClockProbe("controller", "host", 100, 206, 208, 113)
+    after = ClockProbe("controller", "host", 250, 351, 355, 261)
+    require(
+        bound_host_time(180, before, after, max_rate_error_ppm=0) == (275, 281),
+        "inverse bounds did not preserve the asymmetric send/receive envelope",
+    )
+    require(
+        bound_host_time(
+            150,
+            ClockProbe("controller", "host", 100, 200, 200, 100),
+            ClockProbe("controller", "host", 200, 400, 400, 200),
+            max_rate_error_ppm=500_000,
+        )
+        == (300, 300),
+        "inverse clock-rate bound excluded the fastest admissible host",
+    )
+    before = ClockProbe("controller", "host-a", 1100, 100, 140, 1200)
+    after = ClockProbe("controller", "host-a", 1500, 490, 540, 1620)
+    origin = bound_controller_time(300, "host-a", before, after, max_rate_error_ppm=0)
+    require(origin == ClockInterval("controller", 1310, 1360), "asymmetric probe was collapsed")
+    drifted = bound_controller_time(300, "host-a", before, after, max_rate_error_ppm=100_000)
+    require(drifted == ClockInterval("controller", 1291, 1376), "rate error was lost")
+    finish = ClockInterval("controller", 1410, 1490)
+    require(bound_elapsed(origin, finish) == (50, 180), "delay lost worst-case endpoint error")
+    require(
+        bound_elapsed(origin, ClockInterval("controller", 1340, 1400)) == (0, 90),
+        "overlapping event bounds were not handled conservatively",
+    )
+    for operation, expected in (
+        (lambda: bound_host_time(1000, before, after, max_rate_error_ppm=0), "bracket"),
+        (
+            lambda: bound_host_time(
+                1300,
+                before,
+                ClockProbe("controller", "changed-host", 1500, 490, 540, 1620),
+                max_rate_error_ppm=0,
+            ),
+            "clock identity",
+        ),
+        (
+            lambda: bound_controller_time(99, "host-a", before, after, max_rate_error_ppm=0),
+            "bracket",
+        ),
+        (
+            lambda: bound_controller_time(
+                300, "different-boot", before, after, max_rate_error_ppm=0
+            ),
+            "clock identity",
+        ),
+        (
+            lambda: bound_controller_time(
+                300,
+                "host-a",
+                before,
+                ClockProbe("controller", "host-a", 1900, 490, 540, 2010),
+                max_rate_error_ppm=0,
+            ),
+            "inconsistent",
+        ),
+        (
+            lambda: bound_elapsed(origin, ClockInterval("changed-controller", 1410, 1490)),
+            "clock identity",
+        ),
+        (lambda: bound_elapsed(origin, ClockInterval("controller", 1200, 1290)), "causal"),
+    ):
+        try:
+            operation()
+        except ValueError as exc:
+            require(expected in str(exc), "wrong clock-calibration refusal")
+        else:
+            raise AssertionError(f"clock-calibration accepted a sample without {expected} evidence")
+
+
+def check_calibrated_workload_finality() -> None:
+    names = ("node-1", "node-2")
+    clocks = dict(zip(names, ("host-a", "host-b"), strict=True))
+    probes = {
+        "node-1": (
+            ClockProbe("controller", "host-a", 1100, 100, 140, 1200),
+            ClockProbe("controller", "host-a", 1500, 490, 540, 1620),
+        ),
+        "node-2": (
+            ClockProbe("controller", "host-b", 1410, 800, 800, 1450),
+            ClockProbe("controller", "host-b", 1500, 900, 900, 1580),
+        ),
+    }
+    markers = {
+        "node-1": {"marker_monotonic_ns": 340},
+        "node-2": {"marker_monotonic_ns": 820},
+    }
+    sample = {
+        "validator_marker_coverage": {"nodes": dict.fromkeys(names)},
+        "observations": [
+            {
+                "block_id": "test-block",
+                "height": 7,
+                "proposer_node": "node-1",
+                "generated_monotonic_ns": 300,
+                "validator_markers": markers,
+            }
+        ],
+    }
+    limits = {"max_rate_error_ppm": 0, "max_clock_uncertainty_ns": 50}
+    calibrated = bound_workload_finality(sample, probes, clocks, **limits)
+    require(
+        calibrated["all_markers_bounded"]
+        and calibrated["observations"][0]["markers"]["node-2"]["lower_ns"] == 70
+        and calibrated["observations"][0]["markers"]["node-2"]["upper_ns"] == 160
+        and calibrated["upper_ms_by_validator"]["node-2"]["p99"] == 160 / 1_000_000,
+        "cross-host persistence lost the worst-case clock envelope",
+    )
+    candidate = {
+        "block_id": "test-block",
+        "proposer_node": "node-1",
+        "sent_monotonic_ns": 300,
+        "received_monotonic_ns_by_node": {"node-2": 820},
+    }
+    transport = bound_candidate_carriers(
+        [candidate], probes, clocks, steady_start_ns=1100, steady_end_ns=1600, **limits
+    )
+    require(
+        transport["all_deliveries_bounded"]
+        and transport["nodes"]["node-1"]["expected_deliveries"] == 0
+        and transport["nodes"]["node-2"]["expected_deliveries"] == 1
+        and transport["nodes"]["node-2"]["upper_distribution_ms"]["p99"] == 160 / 1_000_000
+        and transport["observations"][0]["deliveries"]["node-2"]
+        == {"lower_ns": 70, "upper_ns": 160},
+        "candidate carrier lost the peer coverage or conservative clock envelope",
+    )
+    for receives, reason in (
+        ({}, "missing authenticated candidate receive"),
+        ({"node-2": 920}, "calibration probes do not bracket the event"),
+    ):
+        incomplete_transport = bound_candidate_carriers(
+            [{**candidate, "received_monotonic_ns_by_node": receives}],
+            probes,
+            clocks,
+            steady_start_ns=1100,
+            steady_end_ns=1600,
+            **limits,
+        )
+        require(
+            not incomplete_transport["all_deliveries_bounded"]
+            and incomplete_transport["nodes"]["node-2"]["expected_deliveries"] == 1
+            and incomplete_transport["observations"][0]["deliveries"]["node-2"]["reason"] == reason,
+            "a missing or unbounded peer delivery dropped out of the expected coverage",
+        )
+    boundary = bound_candidate_carriers(
+        [candidate], probes, clocks, steady_start_ns=1350, steady_end_ns=1600, **limits
+    )
+    require(
+        boundary["unclassified_sends"] == 1 and not boundary["all_deliveries_bounded"],
+        "candidate send uncertainty was silently excluded at the steady-window edge",
+    )
+    at_limit = evaluate_workload_finality(calibrated, Decimal("0.000160"))
+    above_limit = evaluate_workload_finality(calibrated, Decimal("0.000159"))
+    require(at_limit["passed"], "finality rejected an inclusive p99 threshold")
+    require(
+        not above_limit["passed"]
+        and not above_limit["nodes"]["node-2"]["passed"]
+        and above_limit["nodes"]["node-2"]["p99_upper_ns"] == 160,
+        "finality accepted an upper bound above the exact p99 threshold",
+    )
+    percentile_control = {
+        "upper_ms_by_validator": {"node-1": {}},
+        "observations": [{"markers": {"node-1": {"upper_ns": upper}}} for upper in range(1, 101)],
+    }
+    require(
+        evaluate_workload_finality(percentile_control, Decimal("0.000099"))["passed"]
+        and not evaluate_workload_finality(percentile_control, Decimal("0.000098"))["passed"],
+        "finality did not use the inclusive nearest-rank p99",
+    )
+    too_wide = bound_workload_finality(
+        sample, probes, clocks, max_rate_error_ppm=0, max_clock_uncertainty_ns=49
+    )
+    require(
+        not too_wide["all_markers_bounded"]
+        and "uncertainty" in too_wide["observations"][0]["reason"],
+        "finality accepted wider uncertainty than allowed",
+    )
+    markers["node-2"] = {"marker_monotonic_ns": 920}
+    out_of_window = bound_workload_finality(sample, probes, clocks, **limits)
+    require(
+        not out_of_window["all_markers_bounded"]
+        and "bracket" in out_of_window["observations"][0]["markers"]["node-2"]["reason"]
+        and out_of_window["upper_ms_by_validator"]["node-1"]["count"] == 1,
+        "an uncertainty failure disappeared from the validator results",
+    )
+    incomplete = evaluate_workload_finality(out_of_window, Decimal("100"))
+    require(
+        not incomplete["passed"] and incomplete["nodes"]["node-2"]["missing_bounds"] == 1,
+        "finality accepted a committee with missing timestamp bounds",
+    )
+    try:
+        bound_workload_finality(sample, probes, {**clocks, "node-2": "other-clock"}, **limits)
+    except ValueError as error:
+        require("differs from the measured process" in str(error), str(error))
+    else:
+        raise AssertionError("finality accepted a calibration for a different process clock")
+
+    criteria = (
+        b'{"schema_version":1,"release_hardware_profile":"approved",'
+        b'"max_p99_persisted_finality_ms":0.000160}'
+    )
+    digest = hashlib.sha256(criteria).hexdigest()
+    require(
+        approved_finality_limit(criteria, digest, "approved") == Decimal("0.000160"),
+        "finality threshold lost precision while reading the approved source",
+    )
+    for altered, expected_digest, reason in (
+        (criteria.replace(b"0.000160", b"1"), digest, "approved criteria digest"),
+        (criteria.replace(b"0.000160", b"NaN"), None, "invalid approved"),
+        (criteria.replace(b"0.000160", b"0"), None, "invalid approved"),
+    ):
+        try:
+            approved_finality_limit(
+                altered, expected_digest or hashlib.sha256(altered).hexdigest(), "approved"
+            )
+        except ValueError as error:
+            require(reason in str(error), str(error))
+        else:
+            raise AssertionError("unapproved finality threshold passed")
+
+
+def check_finalized_height_stall() -> None:
+    def marker(height: int, earliest: int, latest: int) -> dict:
+        return {
+            "height": height,
+            "markers": {
+                "node-1": {
+                    "persisted_controller_earliest_ns": earliest,
+                    "persisted_controller_latest_ns": latest,
+                }
+            },
+        }
+
+    first, second, third = marker(10, 1300, 1320), marker(11, 1450, 1480), marker(12, 1520, 1540)
+    sample = {
+        "upper_ms_by_validator": {"node-1": {}},
+        "observations": [first, second, third],
+    }
+    result = evaluate_finalized_height_stall(sample, 1200, 1600, Decimal("0.000180"))
+    require(
+        result["passed"] and result["nodes"]["node-1"]["max_stall_upper_ns"] == 180,
+        "finalized-height stall lost the upper bound",
+    )
+    require(
+        not evaluate_finalized_height_stall(sample, 1200, 1600, Decimal("0.000179"))["passed"],
+        "finalized-height stall passed above the approved limit",
+    )
+    skipped = evaluate_finalized_height_stall(
+        {**sample, "observations": [first, third]}, 1200, 1600, Decimal("100")
+    )
+    require(
+        not skipped["passed"] and not skipped["consecutive_heights_complete"],
+        "finalized-height stall accepted missed heights",
+    )
+    missing = evaluate_finalized_height_stall(
+        {**sample, "observations": [first, {**second, "markers": {}}, third]},
+        1200,
+        1600,
+        Decimal("100"),
+    )
+    require(not missing["passed"], "finalized-height stall hid a missing durable marker")
+    impossible = evaluate_finalized_height_stall(
+        {**sample, "observations": [first, marker(11, 1210, 1440), marker(12, 1240, 1290)]},
+        1200,
+        1600,
+        Decimal("100"),
+    )
+    require(
+        not impossible["passed"] and not impossible["nodes"]["node-1"]["causal_order_possible"],
+        "finalized-height stall accepted a globally impossible sequence",
+    )
+    boundaries = evaluate_finalized_height_stall(
+        {**sample, "observations": [marker(10, 1440, 1450)]}, 1200, 1600, Decimal("0.000240")
+    )
+    require(
+        not boundaries["passed"] and boundaries["nodes"]["node-1"]["max_stall_upper_ns"] == 250,
+        "finalized-height stall hid the wait from the start of the workload",
+    )
+
+
+def check_calibrated_resource_window() -> None:
+    from tostester.n6_resource_windows import bind_workload_window, derive_resource_windows
+
+    controller = {"boot_id": "controller", "time_namespace_device": 1, "time_namespace_inode": 2}
+    host = {**controller, "boot_id": "validator"}
+    run_id, node, inventory = "resource-ci", "node-1", "a" * 64
+    window = {
+        "run_id": run_id,
+        "inventory_sha256": inventory,
+        "controller_clock": controller,
+        "start_monotonic_ns": 180,
+        "end_monotonic_ns": 200,
+        "max_sample_gap_ns": 20,
+        "max_clock_uncertainty_ns": 6,
+        "max_rate_error_ppm": 0,
+    }
+
+    def batch(phase: str, nonce: str, sent: int, received: int, a: int, b: int) -> dict:
+        request = {
+            "operation": "clock_probe",
+            "run_id": run_id,
+            "node_name": node,
+            "phase": phase,
+            "nonce": nonce,
+        }
+        probe = {
+            "request": request,
+            "response": {
+                **request,
+                "clock": host,
+                "received_ns": a,
+                "sent_ns": b,
+                "machine_identity_sha256": "b" * 64,
+            },
+            "controller_clock": controller,
+            "controller_sent_ns": sent,
+            "controller_received_ns": received,
+        }
+        return {
+            "run_id": run_id,
+            "phase": phase,
+            "inventory_sha256": inventory,
+            "probes": {node: probe},
+        }
+
+    before = batch("before", "0" * 32, 100, 113, 206, 208)
+    after = batch("after", "1" * 32, 250, 261, 351, 355)
+    report = {
+        "run_id": run_id,
+        "global_version": 17,
+        "backend": {"kind": "remote-command", "inventory_sha256": inventory},
+        "controller_clock": controller,
+        "stages": [
+            {
+                "workload_head_evidence": {
+                    "steady_start_monotonic_ns": 180,
+                    "send_end_monotonic_ns": 200,
+                }
+            }
+        ],
+    }
+    limits = {
+        key: value
+        for key, value in window.items()
+        if key not in {"controller_clock", "start_monotonic_ns", "end_monotonic_ns"}
+    }
+    bound_window = bind_workload_window(report, limits, run_id, 0)
+    require(bound_window == window, "calibration did not use the exact workload boundaries")
+    for workload, configuration, stage, expected in (
+        (report, {**limits, "start_monotonic_ns": 181}, 0, "differs from the archived workload"),
+        (report, {**limits, "inventory_sha256": "f" * 64}, 0, "different remote-command inventory"),
+        (report, limits, 1, "outside the archived report"),
+        ({**report, "run_id": "other-run"}, limits, 0, "same v17 run"),
+        (
+            {**report, "stages": [{**report["stages"][0], "valid": False}]},
+            limits,
+            0,
+            "stage is invalid",
+        ),
+    ):
+        try:
+            bind_workload_window(workload, configuration, run_id, stage)
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"workload window accepted mismatched {expected} evidence")
+    windows, bounds = derive_resource_windows(before, after, bound_window, run_id)
+    planned = {node: "b" * 64}
+    require(
+        (windows, bounds)
+        == derive_resource_windows(
+            before, after, bound_window, run_id, expected_machine_identities=planned
+        ),
+        "approved machine binding changed valid timing bounds",
+    )
+    for phase in (before, after):
+        original = phase["probes"][node]["response"]
+        for wrong in ("c" * 64, None):
+            phase["probes"][node]["response"] = {**original, "machine_identity_sha256": wrong}
+            try:
+                derive_resource_windows(
+                    before, after, bound_window, run_id, expected_machine_identities=planned
+                )
+            except ValueError as error:
+                require("approved machine identity" in str(error), str(error))
+            else:
+                raise AssertionError("accepted a clock probe from an unapproved machine")
+        phase["probes"][node]["response"] = original
+    for phase, nonce in ((before, "2" * 32), (after, "3" * 32)):
+        first = phase["probes"][node]
+        phase["probes"]["node-2"] = {
+            **first,
+            "request": {**first["request"], "node_name": "node-2", "nonce": nonce},
+            "response": {
+                **first["response"],
+                "node_name": "node-2",
+                "nonce": nonce,
+                "machine_identity_sha256": "c" * 64,
+            },
+        }
+    try:
+        derive_resource_windows(
+            before,
+            after,
+            bound_window,
+            run_id,
+            expected_machine_identities={**planned, "node-2": "c" * 64},
+        )
+    except ValueError as error:
+        require("share a kernel boot identity" in str(error), str(error))
+    else:
+        raise AssertionError("accepted two approved seats sharing one kernel boot")
+    for phase in (before, after):
+        phase["probes"]["node-2"]["response"]["clock"] = {**host, "boot_id": "validator-2"}
+    windows_two, _ = derive_resource_windows(
+        before,
+        after,
+        bound_window,
+        run_id,
+        expected_machine_identities={**planned, "node-2": "c" * 64},
+    )
+    require(windows_two["node-2"].boot_id == "validator-2", "valid second host was not bound")
+    before["probes"].pop("node-2")
+    after["probes"].pop("node-2")
+    require(
+        bounds[node] == {"start": (275, 281), "end": (295, 301)}
+        and (windows[node].start_monotonic_ns, windows[node].end_monotonic_ns) == (275, 301),
+        "resource reader selected the inner uncertain boundaries instead of the outer envelope",
+    )
+    for invalid, expected in (
+        ({"max_clock_uncertainty_ns": 5}, "uncertainty"),
+        ({"inventory_sha256": "b" * 64}, "inventory"),
+        ({"start_monotonic_ns": 112}, "bracket"),
+    ):
+        try:
+            derive_resource_windows(before, after, {**window, **invalid}, run_id)
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"resource calibration accepted {invalid}")
+
+
+def check_host_cpu_evidence() -> None:
+    from tostester.n6_host_cpu import verify_cpu_evidence
+
+    affinity = list(range(16))
+    model = "CPU fixture"
+    approved = {"cpu_model": model}
+    topology = {
+        str(cpu): {"siblings": f"{cpu % 8},{cpu % 8 + 8}", "governor": "performance"}
+        for cpu in affinity
+    }
+    evidence = {
+        "models": [model],
+        "mem_total_kib": 16 * 1024**2,
+        "affinity_topology": topology,
+        "intel_no_turbo": "1",
+        "cpufreq_boost": None,
+        "virtualization": {"status": 1, "kind": "none"},
+    }
+    require(
+        verify_cpu_evidence(evidence, approved, affinity)["affinity_physical_cores"] == 8,
+        "sixteen threads on eight cores counted incorrectly",
+    )
+    for observed, pinned, expected in (
+        (evidence, [0, 1, 2, 3, 8, 9, 10, 11], "fewer than eight"),
+        ({**evidence, "intel_no_turbo": "0"}, affinity, "boost"),
+        ({**evidence, "intel_no_turbo": None}, affinity, "boost"),
+        ({**evidence, "virtualization": {"status": 0, "kind": "kvm"}}, affinity, "bare-metal"),
+        ({**evidence, "mem_total_kib": 15 * 1024**2}, affinity, "memory"),
+        ({**evidence, "models": ["incorrect"]}, affinity, "CPU model"),
+        (
+            {
+                **evidence,
+                "affinity_topology": {
+                    **topology,
+                    "0": {**topology["0"], "governor": "powersave"},
+                },
+            },
+            affinity,
+            "governor",
+        ),
+        (
+            {
+                **evidence,
+                "affinity_topology": {
+                    **topology,
+                    "8": {**topology["8"], "siblings": "8,9"},
+                },
+            },
+            affinity,
+            "overlapping CPU sibling",
+        ),
+        (evidence, None, "affinity topology"),
+    ):
+        try:
+            verify_cpu_evidence(observed, approved, pinned)
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"CPU evidence verifier accepted invalid {expected}")
+
+
+def check_host_storage_evidence() -> None:
+    from tostester.n6_host_storage import verify_nvme_storage
+
+    nvme = {"device": "nvme0n1", "backing": [], "transport": "pcie", "rotational": "0"}
+    partition = {"device": "nvme0n1p1", "backing": ["259:0"]}
+    volume = {"device": "dm-0", "backing": ["259:1"]}
+    topology = {"253:0": volume, "259:1": partition, "259:0": nvme}
+    witness = {
+        "database_path": "/test/node-1/db",
+        "filesystem_device": "253:0",
+        "block_topology": topology,
+    }
+    require(
+        verify_nvme_storage(witness)["backing_devices"] == {"259:0": "nvme0n1"},
+        "database storage did not resolve its partition and mapped block device",
+    )
+    for wrong, expected in (
+        ({"filesystem_device": "0:128"}, "filesystem backing device"),
+        ({"block_topology": {"253:0": volume}}, "missing dependency"),
+        ({"block_topology": {**topology, "259:0": {**nvme, "backing": ["253:0"]}}}, "cycle"),
+        ({"block_topology": {**topology, "259:2": nvme}}, "disconnected"),
+        ({"block_topology": {**topology, "259:0": {**nvme, "transport": "tcp"}}}, "PCIe NVMe"),
+        ({"block_topology": {**topology, "259:0": {**nvme, "rotational": "1"}}}, "PCIe NVMe"),
+        ({"block_topology": {**topology, "259:0": {**nvme, "device": "vda"}}}, "PCIe NVMe"),
+    ):
+        try:
+            verify_nvme_storage({**witness, **wrong})
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"storage verifier accepted invalid {expected}")
+
+
+def check_host_network_evidence() -> None:
+    from tostester.n6_host_network import verify_validator_links
+
+    source, peer, another_peer = "10.47.0.1", "10.47.0.2", "10.47.0.3"
+    port = {"lower": [], "physical": True, "operstate": "up", "speed_mbps": 1000}
+    interfaces = {"vlan100": {"lower": ["eth0"]}, "eth0": port}
+    routes = {
+        address: {"dst": address, "from": source, "dev": "vlan100"}
+        for address in (peer, another_peer)
+    }
+    witness = {"source": source, "peer_routes": routes, "interfaces": interfaces}
+    require(
+        verify_validator_links(witness, source, {peer, another_peer}, 1000) == {"eth0": 1000},
+        "validator route did not resolve the configured VLAN to its physical port",
+    )
+    for wrong, expected in (
+        ({"peer_routes": {peer: routes[peer]}}, "approved IPv4 roster"),
+        (
+            {"peer_routes": {**routes, peer: {**routes[peer], "from": another_peer}}},
+            "unexpected route",
+        ),
+        ({"interfaces": {**interfaces, "eth0": {**port, "speed_mbps": 100}}}, "physical link"),
+        ({"interfaces": {**interfaces, "eth0": {**port, "operstate": "down"}}}, "physical link"),
+        ({"interfaces": {**interfaces, "eth0": {**port, "physical": False}}}, "physical link"),
+        ({"interfaces": {**interfaces, "eth0": {"lower": ["vlan100"]}}}, "cycle"),
+        ({"interfaces": {**interfaces, "eth1": port}}, "disconnected"),
+    ):
+        try:
+            verify_validator_links({**witness, **wrong}, source, {peer, another_peer}, 1000)
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"network verifier accepted invalid {expected}")
+
+
+def check_host_io_metrics() -> None:
+    from tostester.n6_host_io_metrics import summarize_steady_host_io
+
+    def row(start, end, rx, tx, busy, *, ifindex=2, speed=1000, diskseq=3):
+        return {
+            "start_monotonic_ns": start * 1_000_000,
+            "end_monotonic_ns": end * 1_000_000,
+            "links": {
+                "eth0": {
+                    "ifindex": ifindex,
+                    "speed_mbps": speed,
+                    "rx_bytes": rx,
+                    "tx_bytes": tx,
+                }
+            },
+            "disks": {"259:0": {"busy_ms": busy, "diskseq": diskseq}},
+        }
+
+    window = 50_000_000, 400_000_000
+    before = row(40, 60, 0, 0, 0)
+    first = row(80, 100, 100, 100, 20)
+    second = row(200, 210, 6_250_100, 3_125_100, 50)
+    actual = summarize_steady_host_io(
+        [(61_000_000, before), (101_000_000, first), (211_000_000, second)], window
+    )
+    require(
+        actual["sample_count"] == 2
+        and actual["link_bytes_peak_ppm"]
+        == {
+            "eth0": {
+                "ifindex": 2,
+                "speed_mbps": 1000,
+                "duplex": None,
+                "rx_peak_ppm": 500_000,
+                "tx_peak_ppm": 250_000,
+                "shared_peak_ppm": 750_000,
+            },
+        }
+        and actual["disk_io_ticks_peak_ppm"] == {"259:0": 300_000},
+        "steady device fractions did not use only complete, calibrated intervals",
+    )
+    for invalid, expected in (
+        (None, "snapshot is missing"),
+        (row(100, 101, 110, 110, 30), "snapshots overlap"),
+        ({**second, "links": {}}, "missing links or disks"),
+        (row(200, 210, 110, 110, 30, ifindex=4), "identity or speed changed"),
+        (row(200, 210, 110, 110, 30, speed=100), "identity or speed changed"),
+        (row(200, 210, 99, 110, 30), "byte counter decreased"),
+        (row(200, 210, 110, 110, 19), "busy counter changed"),
+        (row(200, 210, 110, 110, 30, diskseq=8), "busy counter changed"),
+        (row(200, 212, 110, 110, 30), "timestamps are inconsistent"),
+    ):
+        try:
+            summarize_steady_host_io([(101_000_000, first), (211_000_000, invalid)], window)
+        except ValueError as error:
+            require(expected in str(error), str(error))
+        else:
+            raise AssertionError(f"host I/O verifier accepted invalid {expected}")
+
+
+def check_host_resource_limits() -> None:
+    from tostester.n6_host_resource_limits import approved_resource_limits, evaluate_host_resources
+
+    profile = "approved-fixture"
+    criteria = {
+        "schema_version": 1,
+        "release_hardware_profile": profile,
+        "max_cpu_fraction": 0.65,
+        "max_rss_fraction": 0.5,
+        "max_network_fraction": 0.5,
+        "max_disk_busy_fraction": 0.6,
+    }
+    raw = json.dumps(criteria).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    thresholds = approved_resource_limits(raw, digest, profile)
+    for invalid, expected_digest, expected_profile, reason in (
+        (raw, "0" * 64, profile, "criteria digest"),
+        (raw, digest, "another-profile", "approved hardware profile"),
+        (raw, digest, "OWNER_REVIEW_REQUIRED", "approved hardware profile"),
+        (
+            b'{"schema_version":1,"release_hardware_profile":"approved-fixture",'
+            b'"max_cpu_fraction":NaN}',
+            None,
+            profile,
+            "invalid approved resource threshold",
+        ),
+        (
+            json.dumps({**criteria, "max_rss_fraction": True}).encode(),
+            None,
+            profile,
+            "invalid approved resource threshold",
+        ),
+    ):
+        try:
+            approved_resource_limits(
+                invalid, expected_digest or hashlib.sha256(invalid).hexdigest(), expected_profile
+            )
+        except ValueError as error:
+            require(reason in str(error), str(error))
+        else:
+            raise AssertionError(f"resource criteria accepted invalid {reason}")
+
+    host = {"physical_cores": 8, "memory_bytes": 32 * 1024**3, "network_link_mbps": 1000}
+    cpu = {"affinity_physical_cores": 12, "memory_bytes": 16 * 1024**3}
+    link = {
+        "duplex": "full",
+        "speed_mbps": 2000,
+        "rx_peak_ppm": 250_000,
+        "tx_peak_ppm": 100_000,
+        "shared_peak_ppm": 300_000,
+    }
+    replay = {
+        "steady_process_metrics": {
+            "cpu_millicores": {"p100": 5200},
+            "rss_bytes": {"p100": 8 * 1024**3},
+        },
+        "steady_host_io_metrics": {
+            "link_bytes_peak_ppm": {"eth0": link},
+            "disk_io_ticks_peak_ppm": {"259:0": 600_000},
+        },
+    }
+    result = evaluate_host_resources(host, cpu, replay, thresholds)
+    require(
+        result["passed"] is True
+        and {key: item["peak_ppm"] for key, item in result["checks"].items()}
+        == {
+            "max_cpu_fraction": 650_000,
+            "max_rss_fraction": 500_000,
+            "max_network_fraction": 500_000,
+            "max_disk_busy_fraction": 600_000,
+        },
+        "resource threshold evaluation did not accept the exact approved boundaries",
+    )
+    link["duplex"] = "half"
+    replay["steady_host_io_metrics"]["disk_io_ticks_peak_ppm"]["259:0"] = 600_001
+    result = evaluate_host_resources(host, cpu, replay, thresholds)
+    require(
+        result["passed"] is False
+        and {key for key, item in result["checks"].items() if not item["passed"]}
+        == {"max_network_fraction", "max_disk_busy_fraction"},
+        "resource threshold evaluation did not retain all over-limit measurements",
+    )
+
+
 def main() -> int:
+    check_clock_calibration()
+    check_calibrated_workload_finality()
+    check_finalized_height_stall()
+    check_calibrated_resource_window()
+    check_host_cpu_evidence()
+    check_host_storage_evidence()
+    check_host_network_evidence()
+    check_host_io_metrics()
+    check_host_resource_limits()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         trace = "ab" * 32
@@ -1529,6 +3031,36 @@ def main() -> int:
             == (10, 20, 30),
             "consensus milestones are not distinct and ordered",
         )
+        remote = analyze_live_finality([first, second], wall_clocks_comparable=False)
+        require(
+            (remote.propagation_ns, remote.queueing_ns, remote.verification_ns) == (None, 7, 12),
+            "remote transfer reported unqualified propagation or lost local timing",
+        )
+        late_sender = root / "late-sender.jsonl"
+        late_sender.write_text(
+            json.dumps(event("node-a", trace, "finality_broadcast_sent", 10, 200, 984260)) + "\n"
+        )
+        skewed = analyze_live_finality([late_sender, second], wall_clocks_comparable=False)
+        require(
+            skewed.payload_bytes == 984260 and skewed.propagation_ns is None,
+            "remote clock skew invalidated an independently verified route",
+        )
+        remote_milestones = analyze_consensus_milestones(
+            [milestones_path], 10_000, wall_clocks_comparable=False
+        )
+        require(
+            remote_milestones.time_to_first_proposal_ns is None
+            and remote_milestones.time_to_first_notarization_certificate_ns is None
+            and remote_milestones.time_to_first_final_certificate_ns is None,
+            "remote consensus milestones reported unqualified wall-clock timing",
+        )
+        try:
+            analyze_consensus_milestones([first], 0, wall_clocks_comparable=False)
+        except RuntimeError as exc:
+            require("no candidate_generated milestone" in str(exc), "wrong missing-stage refusal")
+        else:
+            raise AssertionError("remote mode accepted missing consensus stages")
+
         for path in (second, milestones_path):
             with path.open("ab") as pending:
                 pending.write(b"\n")
@@ -1558,6 +3090,19 @@ def main() -> int:
         validate_lite_transport_source(ROOT)
         check_threshold_proposal_source_binding()
         asyncio.run(check_backends(root))
+        asyncio.run(check_remote_clock_probe_refusals())
+        shared_clock = sys.platform == "linux" and Path("/proc/self/ns/time").exists()
+        if sys.platform == "linux":
+            asyncio.run(check_resource_monitor_without_time_namespace(root))
+            asyncio.run(check_remote_resource_identity(root, shared_clock=shared_clock))
+        if shared_clock:
+            asyncio.run(check_remote_clock_probe())
+        else:
+            write_resource_capture_fixture(root)
+        check_resource_provenance_refusals(root)
+        check_frozen_resource_capture(root)
+        check_resource_window(root)
+        check_resource_metrics(root)
         check_routed_inventory()
         asyncio.run(check_sustained_agreement())
         asyncio.run(check_sustained_transport_retry())
@@ -1569,6 +3114,9 @@ def main() -> int:
         check_persisted_finality_sample(root)
         check_workload_steady_masterchain_blocks()
         check_sustained_timing_split(root)
+        check_workload_block_proofs(root)
+        check_calibrated_proof_cli(root)
+        check_candidate_carriers(root)
         check_latency_profile_binding()
         no_latency = load_latency_profile(
             ROOT / "test/pq-native/n6-scale-profiles/no-simulated-latency.json"

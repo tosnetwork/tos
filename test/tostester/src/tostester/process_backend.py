@@ -9,12 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
+import secrets
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
+from typing import Literal
+
+from .n6_clock import linux_monotonic_identity
 
 NON_ROUTABLE_ZERO_NETWORK = IPv4Network("0.0.0.0/8")
 
@@ -89,6 +96,7 @@ class RemoteCommandBackend(ProcessBackend):
     ):
         self._commands = {name: tuple(command) for name, command in commands.items()}
         self._network_profile = network_profile
+        self.inventory_sha256: str | None = None
         if not self._commands or any(not command for command in self._commands.values()):
             raise ValueError("remote-command inventory must contain non-empty commands")
         self._node_ipv4: dict[str, IPv4Address] | None = None
@@ -112,6 +120,15 @@ class RemoteCommandBackend(ProcessBackend):
                 ):
                     raise ValueError(f"node {node_name} requires a routable unicast IPv4 address")
                 self._node_ipv4[node_name] = address
+
+    @classmethod
+    def from_inventory_bytes(cls, raw_inventory: bytes) -> RemoteCommandBackend:
+        inventory = json.loads(raw_inventory)
+        if not isinstance(inventory, dict):
+            raise ValueError("remote-command inventory must be a JSON object")
+        backend = cls.from_inventory(inventory)
+        backend.inventory_sha256 = hashlib.sha256(raw_inventory).hexdigest()
+        return backend
 
     @classmethod
     def from_inventory(cls, inventory: Mapping[str, object]) -> RemoteCommandBackend:
@@ -163,16 +180,22 @@ class RemoteCommandBackend(ProcessBackend):
         env: Mapping[str, str],
         capture_stdout: bool = False,
     ) -> asyncio.subprocess.Process:
-        try:
-            prefix = self._commands[node_name]
-        except KeyError as error:
-            raise ValueError(f"remote-command inventory has no entry for {node_name}") from error
         specification = {
+            "node_name": node_name,
             "executable": os.fspath(executable),
             "args": [os.fspath(arg) for arg in args],
             "cwd": os.fspath(cwd),
             "env": dict(env),
         }
+        return await self._launch(node_name, specification, capture_stdout)
+
+    async def _launch(
+        self, node_name: str, specification: Mapping[str, object], capture_stdout: bool
+    ) -> asyncio.subprocess.Process:
+        try:
+            prefix = self._commands[node_name]
+        except KeyError as error:
+            raise ValueError(f"remote-command inventory has no entry for {node_name}") from error
         encoded = base64.urlsafe_b64encode(
             json.dumps(specification, separators=(",", ":")).encode()
         ).decode()
@@ -184,6 +207,66 @@ class RemoteCommandBackend(ProcessBackend):
             stderr=asyncio.subprocess.PIPE,
         )
 
+    async def probe_clock(
+        self, node_name: str, run_id: str, *, phase: Literal["before", "after"]
+    ) -> dict[str, object]:
+        """Record the remote transport's raw request/reply clock landmarks."""
+        if not run_id or not node_name:
+            raise ValueError("N6 clock probes require a run and node identity")
+        request = {
+            "operation": "clock_probe",
+            "run_id": run_id,
+            "node_name": node_name,
+            "nonce": secrets.token_hex(16),
+            "phase": phase,
+        }
+        controller_clock = linux_monotonic_identity()
+        controller_sent_ns = time.monotonic_ns()
+        process = await self._launch(node_name, request, True)
+        try:
+            stdout, _ = await asyncio.wait_for(process.communicate(), 15)
+            controller_received_ns = time.monotonic_ns()
+        except (TimeoutError, asyncio.CancelledError):
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+            raise
+        if process.returncode != 0:
+            raise ValueError(f"{node_name}: remote clock probe exited {process.returncode}")
+        try:
+            response = json.loads(stdout)
+        except (ValueError, UnicodeError) as error:
+            raise ValueError(f"{node_name}: malformed remote clock response") from error
+        if not isinstance(response, dict) or any(
+            response.get(key) != value for key, value in request.items()
+        ):
+            raise ValueError(f"{node_name}: remote clock response does not match its request")
+        clock = response.get("clock")
+        received, sent = response.get("received_ns"), response.get("sent_ns")
+        if (
+            not isinstance(clock, dict)
+            or clock.keys() != controller_clock.keys()
+            or not isinstance(clock["boot_id"], str)
+            or not clock["boot_id"]
+            or type(clock["time_namespace_device"]) is not int
+            or clock["time_namespace_device"] < 0
+            or type(clock["time_namespace_inode"]) is not int
+            or clock["time_namespace_inode"] <= 0
+            or type(received) is not int
+            or type(sent) is not int
+            or not 0 <= received <= sent
+            or controller_clock != linux_monotonic_identity()
+        ):
+            raise ValueError(f"{node_name}: invalid remote clock identity or timestamps")
+        return {
+            "request": request,
+            "response": response,
+            "controller_clock": controller_clock,
+            "controller_sent_ns": controller_sent_ns,
+            "controller_received_ns": controller_received_ns,
+        }
+
     def manifest(self) -> dict[str, object]:
         result: dict[str, object] = {
             "kind": "remote-command",
@@ -194,4 +277,6 @@ class RemoteCommandBackend(ProcessBackend):
             result["node_ipv4"] = {name: str(address) for name, address in self._node_ipv4.items()}
         if self._network_profile is not None:
             result["network_profile"] = self._network_profile
+        if self.inventory_sha256 is not None:
+            result["inventory_sha256"] = self.inventory_sha256
         return result
