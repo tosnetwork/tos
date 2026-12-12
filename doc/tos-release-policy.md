@@ -567,6 +567,21 @@ wallet and recipient checkpoint. The receipt binds each raw transaction
 to the authenticated wallet cursor, signed inbound BOC and recipient
 credit.
 
+Run the manual Apple silicon wallet payment rehearsal before signing off on
+Apple ML-DSA-65 payment support. Retain these public artifacts from the same
+successful run for 14 days.
+
+- The native Apple tools ZIP (`tos-wallet-tools-arm64-macos`) and the public
+  wallet identity packet (`apple-identity`).
+- The two raw live proof packets (`tip-proof-1` and `tip-proof-2`).
+- The two original Apple-signed BOC packets (`apple-payment-1` and
+  `apple-payment-2`) and the `finality` packet.
+
+Check that the finality receipts bind both original signed BOCs and their
+live proof packets to the verified Apple binaries. Verify the recipient's
+credit and the wallet's PRIMARY nonce transitions from 0 to 1 and from 1
+to 2 on the isolated Ubuntu chain.
+
 ### macOS binaries
 
 `.github/workflows/build-tos-macos-15-arm64-release.yml` runs
