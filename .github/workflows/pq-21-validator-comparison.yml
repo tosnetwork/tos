@@ -73,6 +73,7 @@ jobs:
 
           base_port=29400
           validators=21
+          read -r validator_sha256 _ < <(sha256sum build/validator-engine/validator-engine)
           status=0
           # Debug logs contend with 21 validators and the verifier on a four-vCPU runner.
           # Keep the structured finality events and proof checks enabled at log level 3.
@@ -99,6 +100,11 @@ jobs:
               raise SystemExit("invalid persisted finality diagnostic coverage")
           PY
             then
+              status=1
+            fi
+            if test -s "$directory/result.json" && ! python scripts/check-n6-resource-captures.py \
+              --artifact-dir "$directory" --expected-validator-engine-sha256 "$validator_sha256" \
+              > "$directory/resource-verification.json" 2>> "pq-comparison/$suite-run.log"; then
               status=1
             fi
             tail -n 200 "pq-comparison/$suite-run.log" > "pq-comparison/$suite-tail.log"
@@ -136,7 +142,9 @@ jobs:
             pq-comparison/*-disk-after-run.txt
             pq-comparison/*/manifest.json
             pq-comparison/*/result.json
+            pq-comparison/*/resource-verification.json
             pq-comparison/*/network/node*/n6-resource.jsonl
+            pq-comparison/*/resource-captures/*.jsonl
             pq-comparison/*/network/node*/n6-trace.jsonl
             pq-comparison/*/network/node*/session-logs
             pq-comparison/*/network/node*/node-tail.log

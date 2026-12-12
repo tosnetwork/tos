@@ -37,6 +37,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "test/tostester/src")]
@@ -52,11 +53,17 @@ from pqbench.workload import (  # noqa: E402
 )
 from pytosiq_core import Address  # noqa: E402
 from tostester.install import Install  # noqa: E402
+from tostester.n6_clock import linux_monotonic_identity  # noqa: E402
 from tostester.n6_cluster import (  # noqa: E402
     SUSTAINED_SESSION_LOG_FLUSH_SECONDS,
     local_monotonic_clock_shared,
     workload_persisted_finality,
 )
+from tostester.n6_finality_capture import (  # noqa: E402
+    collect_workload_block_proofs,
+    freeze_workload_finality,
+)
+from tostester.n6_resources import freeze_resource_capture  # noqa: E402
 from tostester.network import FullNode, Network, StartOptions  # noqa: E402
 from tostester.pq_initial_validator import (  # noqa: E402
     CONSENSUS_SUITE_BITS,
@@ -98,6 +105,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--signer", type=Path, default=ROOT / "build/bench-pq-signer/bench-pq-signer")
     p.add_argument("--out", type=Path, required=True, help="new directory for all outputs")
     p.add_argument("--validators", type=int, default=4)
+    p.add_argument(
+        "--measurement-run-id",
+        help="bind a routed v17 workload report to a preregistered measurement run",
+    )
+    p.add_argument(
+        "--finality-proof-verifier",
+        type=Path,
+        metavar="BIN",
+        help="archive raw masterchain proofs with this native verifier after the v17 workload",
+    )
     p.add_argument(
         "--consensus-algorithm",
         choices=tuple(CONSENSUS_PROFILES),
@@ -269,10 +286,7 @@ def bench_process_backend(args: argparse.Namespace) -> ProcessBackend:
         return LocalProcessBackend()
     if any(arg.split("=", 1)[0] == "--exporter-address" for arg in args.node_arg):
         raise ValueError("remote bench cannot set --node-arg=--exporter-address")
-    inventory = json.loads(args.remote_command_inventory.read_text(encoding="utf-8"))
-    if not isinstance(inventory, dict):
-        raise ValueError("remote bench inventory must be a JSON object")
-    backend = RemoteCommandBackend.from_inventory(inventory)
+    backend = RemoteCommandBackend.from_inventory_bytes(args.remote_command_inventory.read_bytes())
     node_names = [
         "dht-0",
         *(f"node-{seat}" for seat in range(1, args.validators + args.ingress_nodes + 1)),
@@ -1151,6 +1165,39 @@ def benchmark_provenance(
     }
 
 
+def archive_workload_resources(
+    output: Path, nodes: list[FullNode], run_id: str, workload_report: bytes
+) -> None:
+    root = output / "measurement-resources"
+    captures = root / "resource-captures"
+    captures.mkdir(parents=True)
+    receipts = []
+    for node in nodes:
+        path = captures / f"{node.name}.jsonl"
+        receipt = freeze_resource_capture(
+            node.directory / "n6-resource.jsonl", path, node.name, run_id
+        )
+        receipts.append(
+            {
+                "name": node.name,
+                "role": "validator",
+                "resource_capture": receipt,
+                "resource_capture_path": path.relative_to(root).as_posix(),
+            }
+        )
+    (root / "result.json").write_text(json.dumps({"run_id": run_id, "nodes": receipts}) + "\n")
+    (root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "validators": len(nodes),
+                "workload_report_sha256": hashlib.sha256(workload_report).hexdigest(),
+            }
+        )
+        + "\n"
+    )
+
+
 async def main(a: argparse.Namespace) -> int:
     # Refuse before anything is created: an ingress-only run without ingress nodes would
     # otherwise measure something else than it claims.
@@ -1170,6 +1217,25 @@ async def main(a: argparse.Namespace) -> int:
         backend = bench_process_backend(a)
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error
+    if a.measurement_run_id is not None and (
+        not a.measurement_run_id.strip()
+        or a.consensus_algorithm is None
+        or not isinstance(backend, RemoteCommandBackend)
+    ):
+        raise SystemExit(
+            "--measurement-run-id requires a nonempty run ID and a routed v17 benchmark"
+        )
+    controller_clock = linux_monotonic_identity() if a.measurement_run_id is not None else None
+    finality_run_id = a.measurement_run_id
+    if a.finality_proof_verifier is not None:
+        if a.consensus_algorithm is None:
+            raise SystemExit("--finality-proof-verifier requires a v17 consensus algorithm")
+        if not a.finality_proof_verifier.is_file() or not os.access(
+            a.finality_proof_verifier, os.X_OK
+        ):
+            raise SystemExit("--finality-proof-verifier must name an executable file")
+        if finality_run_id is None:
+            finality_run_id = f"diagnostic-{uuid4()}"
     a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=False)
     commit = source_commit()
@@ -1250,10 +1316,22 @@ async def main(a: argparse.Namespace) -> int:
             if a.consensus_algorithm is not None
             else {}
         )
+        validator_ips = {node.name: str(backend.ipv4_address(node.name)) for node in nodes}
         async with asyncio.TaskGroup() as group:
             group.create_task(dht.run())
             for node in nodes:
                 extra = node_args(a, node.name)
+                env = {}
+                if a.measurement_run_id is not None:
+                    env = {
+                        "TOS_N6_RESOURCE_JSONL": str(node.directory / "n6-resource.jsonl"),
+                        "TOS_N6_RESOURCE_RUN_ID": a.measurement_run_id,
+                    }
+                    if isinstance(backend, RemoteCommandBackend):
+                        env["TOS_N6_VALIDATOR_IPV4"] = validator_ips[node.name]
+                        env["TOS_N6_VALIDATOR_PEERS"] = ",".join(
+                            address for name, address in validator_ips.items() if name != node.name
+                        )
                 if node.name in trace_paths:
                     extra.extend(
                         [
@@ -1263,7 +1341,9 @@ async def main(a: argparse.Namespace) -> int:
                             node.name,
                         ]
                     )
-                group.create_task(node.run(StartOptions(verbosity=a.node_verbosity, args=extra)))
+                group.create_task(
+                    node.run(StartOptions(verbosity=a.node_verbosity, args=extra, env=env))
+                )
         await network.wait_mc_block(seqno=1)
         await network.wait_block(workchain=0, shard=chain.BASECHAIN_SHARD, seqno=1)
         if ingress:
@@ -1342,20 +1422,50 @@ async def main(a: argparse.Namespace) -> int:
                     if a.stop_on_saturation and result["saturated"] is True:
                         log.info("saturated at %g/s; skipping higher rates", rate)
                         break
+            finality_capture = None
+            captured_block_proofs = None
             if trace_paths:
                 await asyncio.sleep(SUSTAINED_SESSION_LOG_FLUSH_SECONDS)
+                session_paths = {node.name: node.session_log_path for node in nodes}
+                finality_paths = trace_paths
+                if finality_run_id is not None:
+                    session_paths, finality_paths, finality_capture = await asyncio.to_thread(
+                        freeze_workload_finality,
+                        a.out,
+                        finality_run_id,
+                        session_paths,
+                        trace_paths,
+                    )
                 finality = await workload_persisted_finality(
                     [stage["workload_head_evidence"] for stage in results],
                     {node.name: await node.toslib_client() for node in nodes},
-                    {node.name: node.session_log_path for node in nodes},
-                    trace_paths,
+                    session_paths,
+                    finality_paths,
                     shared_monotonic_clock=isinstance(backend, LocalProcessBackend)
                     and local_monotonic_clock_shared([node.process_id for node in nodes]),
+                    backfill_intermediate_heights=finality_run_id is not None,
                 )
                 for stage, sample in zip(results, finality, strict=True):
                     stage["workload_persisted_finality"] = sample
                     stage_path = a.out / f"stage-quantum-{stage['offered_rate']:g}" / "result.json"
                     stage_path.write_text(json.dumps(stage, indent=2) + "\n")
+                if a.finality_proof_verifier is not None:
+                    zero = network.zerostate.masterchain
+                    captured_block_proofs = await asyncio.to_thread(
+                        collect_workload_block_proofs,
+                        results,
+                        a.out,
+                        a.finality_proof_verifier,
+                        {
+                            "kind": "zerostate",
+                            "workchain": -1,
+                            "shard": "8000000000000000",
+                            "seqno": 0,
+                            "root_hash": zero.root_hash.hex(),
+                            "file_hash": zero.file_hash.hex(),
+                        },
+                        nodes[0].liteserver_config.to_json(),
+                    )
             report = {
                 "scope": (
                     "LOCAL_ENGINEERING_EVIDENCE_ONLY: one host, co-located validators; not public capacity"
@@ -1404,7 +1514,29 @@ async def main(a: argparse.Namespace) -> int:
                 "read_retries": sum(c.retries for c in opened),
                 "stages": results,
             }
-            (a.out / "results.json").write_text(json.dumps(report, indent=2) + "\n")
+            if controller_clock is not None:
+                if linux_monotonic_identity() != controller_clock:
+                    raise RuntimeError("benchmark controller clock changed during the measurement")
+                report.update(
+                    run_id=a.measurement_run_id,
+                    controller_clock=controller_clock,
+                    workload_schedule={
+                        "warmup_duration_seconds": a.warmup,
+                        "measurement_duration_seconds": a.duration - a.warmup,
+                        "drain_duration_seconds": a.drain,
+                    },
+                )
+            if finality_capture is not None:
+                report["finality_capture"] = finality_capture
+                report["run_id"] = finality_run_id
+            if captured_block_proofs is not None:
+                report["captured_block_proofs"] = captured_block_proofs
+            report_bytes = (json.dumps(report, indent=2) + "\n").encode()
+            (a.out / "results.json").write_bytes(report_bytes)
+            if a.measurement_run_id is not None:
+                await asyncio.to_thread(
+                    archive_workload_resources, a.out, nodes, a.measurement_run_id, report_bytes
+                )
             print(
                 json.dumps(
                     {
