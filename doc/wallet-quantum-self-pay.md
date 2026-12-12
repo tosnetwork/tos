@@ -11,7 +11,8 @@ Use the opt-in Quantum wallet tools for Ubuntu 24.04 on x86-64 or arm64. The
 archive includes `bin/tosctl` with `pq-wallet` and the matching native
 `bin/tos-proof-verify`. Apple silicon users can obtain the equivalent
 `tos-wallet-tools-arm64-macos` Actions artifact for a tag, targeting macOS
-15.0 and later. Select the commit and verify the archive as described in
+15.0 and later. Actions retains this download for 14 days. Select the
+commit and verify the archive as described in
 the [release policy](tos-release-policy.md#quantum-wallet-tools).
 
 Set `TAG` to the approved release tag and `PLATFORM` to
@@ -21,13 +22,24 @@ archive SHA-256 from the verification step as `WALLET_ARCHIVE_SHA256`.
 ```sh
 archive="tos-wallet-tools-$PLATFORM.tar.gz"
 wallet_tools="$HOME/.local/tos-wallet-tools/$TAG"
+wallet_tosctl="$wallet_tools/bin/tosctl"
+wallet_proof_verify="$wallet_tools/bin/tos-proof-verify"
 printf '%s  %s\n' "$WALLET_ARCHIVE_SHA256" "$archive" | shasum -a 256 -c - &&
   mkdir -p "$HOME/.local/tos-wallet-tools" &&
   mkdir "$wallet_tools" &&
   tar -xzf "$archive" -C "$wallet_tools" &&
-  (cd "$wallet_tools" && shasum -a 256 -c SHA256SUMS) &&
-  export PATH="$wallet_tools/bin:$PATH" &&
-  tosctl --version
+  (cd "$wallet_tools" && shasum -a 256 -c SHA256SUMS)
+```
+
+Call the extracted tools by their absolute paths. Both CLI builds can
+report the same version. The wallet build shows `--type` in the create help
+and recognizes both self-pay commands.
+
+```sh
+"$wallet_tosctl" --version &&
+  "$wallet_tosctl" wallet create --help | grep -F -- '--type' &&
+  "$wallet_tosctl" wallet self-pay-restore --help &&
+  "$wallet_tosctl" wallet self-pay-send --help
 ```
 
 For a source build, compile the proof verifier in the same checkout and
@@ -35,7 +47,10 @@ enable the existing wallet feature.
 
 ```sh
 cmake --build build --target tos-proof-verify
-cargo build --manifest-path tosctl/src/Cargo.toml --locked -p tosctl --features pq-wallet
+cargo build --manifest-path tosctl/src/Cargo.toml --target-dir build/wallet-cargo \
+  --locked -p tosctl --features pq-wallet
+wallet_tosctl="$PWD/build/wallet-cargo/debug/tosctl"
+wallet_proof_verify="$PWD/build/lite-client/proof-verify/tos-proof-verify"
 ```
 
 Use an encrypted vault configured for your local `tosctl`. Obtain the
@@ -44,7 +59,7 @@ intended chain's signed global ID (ConfigParam 19), AUTH namespace
 configuration before creating an address.
 
 ```sh
-tosctl wallet create --name my-quantum-wallet --type quantum --algorithm mldsa44 \
+"$wallet_tosctl" wallet create --name my-quantum-wallet --type quantum --algorithm mldsa44 \
   --quantum-global-id "$GLOBAL_ID" --quantum-namespace "$AUTH_NAMESPACE_HEX" \
   --quantum-identity wallet-identity.json --mnemonic-backup-file wallet-words.txt
 ```
@@ -64,7 +79,7 @@ To rebuild the encrypted vault records, use the original identity and words
 with the same wallet command and the configuration for the replacement vault.
 
 ```sh
-tosctl wallet self-pay-restore --quantum-identity wallet-identity.json \
+"$wallet_tosctl" wallet self-pay-restore --quantum-identity wallet-identity.json \
   --mnemonic-backup-file wallet-words.txt
 ```
 
@@ -72,10 +87,10 @@ Send funds to the printed basechain address and leave a balance for fees.
 Construct a payment locally after that deposit is finalized. Provide a proof
 verifier configuration with live state, lite-server endpoints and your trusted
 zerostate anchor. Create the anchor using
-`tos-proof-verify anchor --zerostate /absolute/path/to/zerostate.boc`. Use
+`"$wallet_proof_verify" anchor --zerostate /absolute/path/to/zerostate.boc`. Use
 absolute paths for `executable`, `anchor_file`, `liteserver_config`, and
-`live_state_file` in the JSON configuration. Point `executable` at the
-wallet bundle's `bin/tos-proof-verify` and set `live_max_age_seconds` to
+`live_state_file` in the JSON configuration. Set `executable` to the
+absolute path in `wallet_proof_verify` and set `live_max_age_seconds` to
 60. The command checks the chain parameters and the wallet's
 authenticated account at one checkpoint. If the account is funded and
 uninitialized, the first payment includes the original StateInit and deploys
@@ -83,7 +98,7 @@ the wallet. Later payments verify the installed code and use the proven nonce
 for the selected signing role.
 
 ```sh
-tosctl wallet self-pay-send --quantum-identity wallet-identity.json \
+"$wallet_tosctl" wallet self-pay-send --quantum-identity wallet-identity.json \
   --proof-config proof-verifier.json --recipient "$RECIPIENT_RAW_ADDRESS" \
   --amount-nanotos 1000000000 --output payment.boc
 ```
