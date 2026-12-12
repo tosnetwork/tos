@@ -832,6 +832,7 @@ with (
         }
         evidence_runs = []
         collector_reports = []
+        isolation_results = {}
         matrix_workloads = {case["workload"]: case for case in matrix_cases}
         suite_ids = {"mldsa44": 1, "mldsa65": 6, "mldsa87": 5}
         run_global_ids = {
@@ -852,7 +853,6 @@ with (
                 "validators": 21,
                 "global_id": run_global_ids[row["run_id"]],
                 "global_version": 17,
-                "fixture_observation_wall_ns": 123456 + len(evidence_runs) * 60_000_000_000,
                 "release_evidence_eligible": False,
             }
             suite = row["committee_suite"]
@@ -865,6 +865,7 @@ with (
                     report["consensus_algorithm_id"] = suite_ids[suite]
             else:
                 report["source_commit"] = commit
+                report["controller_clock"] = {"boot_id": f"workload-{len(evidence_runs)}"}
                 report["consensus_profile"] = suite
                 report["consensus_algorithm_ids_by_seat"] = roster
                 settings = matrix_workloads[row["workload"]]
@@ -880,14 +881,53 @@ with (
             raw = (json.dumps(report, sort_keys=True) + "\n").encode()
             sha256 = hashlib.sha256(raw).hexdigest()
             (reports / f"{sha256}.json").write_bytes(raw)
-            evidence_runs.append(
-                {
-                    "run_id": row["run_id"],
-                    "manifest_sha256": row["manifest_sha256"],
-                    "collector_run_id": report["run_id"],
-                    "report_sha256": sha256,
+            evidence_run = {
+                "run_id": row["run_id"],
+                "manifest_sha256": row["manifest_sha256"],
+                "collector_run_id": report["run_id"],
+                "report_sha256": sha256,
+            }
+            if row["workload"] == "consensus-isolation":
+                wall = 123456 + len(evidence_runs) * 60_000_000_000
+                stages = (
+                    ("finality_broadcast_sent", "node-1", 10),
+                    ("peer_finality_broadcast_received", "node-2", 100),
+                    ("peer_finality_verification_started", "node-2", 106),
+                    ("peer_finality_broadcast_verified", "node-2", 111),
+                )
+                events = [
+                    {
+                        "kind": "trace",
+                        "stage": stage,
+                        "node_id": node,
+                        "trace_id": "same-block",
+                        "wall_unix_ns": wall + monotonic,
+                        "monotonic_ns": monotonic,
+                    }
+                    for stage, node, monotonic in stages
+                ]
+                events[0]["exact_bytes"] = events[1]["exact_bytes"] = 100
+                completed = {
+                    "run_id": report["run_id"],
+                    "manifest_sha256": sha256,
+                    "backend": report["backend"],
+                    "finality_route_events": events,
+                    "live_finality": {
+                        "trace_id": "same-block",
+                        "sender_node": "node-1",
+                        "verifier_node": "node-2",
+                        "payload_bytes": 100,
+                        "propagation_ns": None,
+                        "queueing_ns": 6,
+                        "verification_ns": 5,
+                    },
                 }
-            )
+                completion_path = plan_dir / "isolation-result.json"
+                digest = write_json(completion_path, completed)
+                completion_path.replace(reports / f"{digest}.json")
+                evidence_run["result_sha256"] = digest
+                isolation_results[len(evidence_runs)] = completed
+            evidence_runs.append(evidence_run)
             collector_reports.append(report)
         evidence_index = {
             "schema_version": 1,
@@ -934,6 +974,11 @@ with (
                 ):
                     fail(f"release intake emitted an invalid receipt: {receipt}")
 
+        repeated_prestart = [
+            {k: v for k, v in report.items() if k != "run_id"} for report in collector_reports[:2]
+        ]
+        if repeated_prestart[0] != repeated_prestart[1]:
+            fail("isolation repetition fixture did not retain identical pre-start configuration")
         take(evidence_index)
         take(evidence_index, "approved plan differs from its trusted digest", plan_pin="b" * 64)
         take(
@@ -972,8 +1017,34 @@ with (
             rows[position] = {**rows[position], "report_sha256": sha256}
             return {**evidence_index, "runs": rows}
 
-        repeated_payload = {**collector_reports[0], "run_id": collector_reports[1]["run_id"]}
-        take(with_report(1, **repeated_payload), "reused collector report contents")
+        def with_completion(position=0, **changes):
+            temp = plan_dir / "modified-result.json"
+            digest = write_json(temp, {**isolation_results[position], **changes})
+            temp.replace(reports / f"{digest}.json")
+            rows = list(evidence_runs)
+            rows[position] = {**rows[position], "result_sha256": digest}
+            return {**evidence_index, "runs": rows}
+
+        take(with_first_run(result_sha256=None), "requires a completed result digest")
+        take(with_first_run(result_sha256="a" * 64), "completed isolation result is unreadable")
+        take(
+            with_first_run(result_sha256=evidence_runs[1]["result_sha256"]),
+            "reused collector report",
+        )
+        take(
+            with_completion(run_id="wrong-run"),
+            "isolation result describes a different collector run",
+        )
+        take(
+            with_completion(manifest_sha256=evidence_runs[1]["report_sha256"]),
+            "bind the original manifest",
+        )
+        take(with_completion(finality_route_events=[]), "lacks the completed finality route events")
+        take(with_completion(live_finality={}), "summary does not match")
+        take(
+            with_completion(1, finality_route_events=isolation_results[0]["finality_route_events"]),
+            "reused completed collector observations",
+        )
         take(with_report(run_id="unattested-run"), "different collector run")
         take(with_report(git_commit="e" * 40), "different source commit")
         take(with_report(consensus_algorithm_ids_by_seat=[1] * 21), "different committee suite")
