@@ -5,9 +5,11 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import re
 import runpy
 import shutil
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -368,6 +370,27 @@ def _verify_nominator_pool_lifecycle(report: dict) -> tuple[int, str]:
         or members[0]["consensus_key_id_hex"] != elected["pool_key_id"]
     ):
         raise ValueError("elected Config34 does not match the ML-DSA-65 pool order")
+    member = members[0]
+    expected_selection = {
+        "selection_status": "selected",
+        "election_id": order.stake_at,
+        "pool_validator_id": member["controller_id_hex"],
+        "validator_adnl_id": member["adnl_id_hex"],
+        "selected_pair": [member["controller_id_hex"], member["adnl_id_hex"]],
+        "selected_weight": member["weight"],
+        "validator_set_utime_since": config34["utime_since"],
+        "validator_set_utime_until": config34["utime_until"],
+        "validator_set_total": config34["total"],
+        "validator_set_main": config34["main"],
+        "validator_set_total_weight": sum(row["weight"] for row in rows),
+    }
+    selection = report.get("validator_selection")
+    if not isinstance(selection, dict) or any(
+        type(selection.get(name)) is not type(expected) or selection[name] != expected
+        for name, expected in expected_selection.items()
+    ):
+        raise ValueError("reported validator selection differs from elected Config34")
+
     # pool.fc NEW_STAKE checks the message value separately from the
     # requested stake. The Elector receives the latter less ONE_TOS().
     one_tos = 1_000_000_000
@@ -533,6 +556,36 @@ def _run_openfox_campaign_preflight(root: Path, approval: dict) -> None:
         )
 
 
+def _stage_finalized_report(path: Path, destination: Path) -> None:
+    """Snapshot the stable report under the lifecycle producer's persistent lock."""
+    import fcntl
+
+    lock = path.with_name(f".{path.name}.lock")
+    marker = path.with_name(f".{path.name}.in-progress")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(lock, flags | os.O_CREAT, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("campaign report lock is not a regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("campaign report producer is busy") from exc
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("campaign report is still in progress")
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError("campaign report is not a regular file")
+            with destination.open("xb") as out:
+                shutil.copyfileobj(source, out)
+    finally:
+        os.close(fd)
+
+
 def verify_nominator_campaign(approval_path: Path, trusted_sha256: str, artifacts: Path) -> None:
     """Check approved provenance using owner-pinned, independently authenticated receipts."""
     from tostester.pq_initial_validator import MLDSA65
@@ -547,7 +600,10 @@ def verify_nominator_campaign(approval_path: Path, trusted_sha256: str, artifact
             path = artifacts / name
             if name in staged:
                 # The checked bytes are the same private bytes the Go preflight consumes.
-                shutil.copyfile(path, root / name)
+                if name == "validator-report.json":
+                    _stage_finalized_report(path, root / name)
+                else:
+                    shutil.copyfile(path, root / name)
                 path = root / name
                 path.chmod(0o700 if name == "openfox-e16-preflight" else 0o600)
             if name.endswith(".json"):

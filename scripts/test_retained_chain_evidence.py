@@ -180,6 +180,19 @@ def _nominator_pool_report(
         "failures": [],
         "not_exercised": [],
         "pool_address": pool.to_str(),
+        "validator_selection": {
+            "selection_status": "selected",
+            "election_id": start,
+            "pool_validator_id": pool.hash_part.hex(),
+            "validator_adnl_id": adnl.hex(),
+            "selected_pair": [pool.hash_part.hex(), adnl.hex()],
+            "selected_weight": 1,
+            "validator_set_utime_since": start,
+            "validator_set_utime_until": start + 60,
+            "validator_set_total": 1,
+            "validator_set_main": 1,
+            "validator_set_total_weight": 1,
+        },
         "agent_nominator_rewards": [
             {
                 "agent_id": f"agent-{index}",
@@ -337,6 +350,22 @@ class NominatorCampaignProvenanceTests(unittest.TestCase):
         }
         self.write_json("approval.json", approval)
         return self.digest("approval.json")
+
+    def test_campaign_requires_finalized_source_report(self):
+        import fcntl
+
+        trusted = self.pin()
+        with patch("verify_retained_chain_evidence._run_openfox_campaign_preflight") as run:
+            marker = self.root / ".validator-report.json.in-progress"
+            marker.touch()
+            with self.subTest("unfinished"), self.assertRaisesRegex(ValueError, "in progress"):
+                verify_nominator_campaign(self.approval_path, trusted, self.root)
+            marker.unlink()
+            with (self.root / ".validator-report.json.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.subTest("writer"), self.assertRaisesRegex(ValueError, "busy"):
+                    verify_nominator_campaign(self.approval_path, trusted, self.root)
+            self.assertFalse(run.called)
 
     def test_approved_inputs_reach_exact_report_in_private_openfox_stage(self):
         trusted = self.pin()
@@ -660,6 +689,25 @@ class RetainedChainEvidenceTests(unittest.TestCase):
         ):
             report = {**_nominator_pool_report(), **changes}
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "isolated"):
+                verify_nominator_pool(report)
+
+    def test_nominator_pool_binds_structured_selection_to_config34(self):
+        selection = _nominator_pool_report()["validator_selection"]
+        for field, value in selection.items():
+            report = _nominator_pool_report()
+            row = report["validator_selection"]
+            if field == "validator_adnl_id":
+                row[field] = row["selected_pair"][1] = "ff" * 32
+            elif field == "selected_pair":
+                row[field].reverse()
+            elif isinstance(value, int):
+                row[field] = True if value == 1 else value + 1
+            else:
+                row[field] = "different"
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ValueError, "validator selection"),
+            ):
                 verify_nominator_pool(report)
 
     def test_nominator_pool_binds_principal_to_the_order(self):
