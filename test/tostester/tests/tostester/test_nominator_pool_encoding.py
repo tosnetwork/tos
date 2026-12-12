@@ -16,6 +16,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import runpy
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -900,9 +901,9 @@ async def test_first_stake_history_unavailable(tmp_path, monkeypatch, algorithm,
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", [None, "original-skipped", "wrong-amount"])
 async def test_first_stake_live_and_offline_checks_agree(tmp_path, monkeypatch, fault):
-    from test_retained_chain_evidence import _nominator_pool_report
+    fixture = runpy.run_path(str(REPO / "scripts/test_retained_chain_evidence.py"))
 
-    report = _nominator_pool_report(fault=fault)
+    report = fixture["_nominator_pool_report"](fault=fault)
     feedback = report["events"][2]
     runner = lifecycle.PoolLifecycle(
         None, tmp_path, 0, campaign_run_id="history-replay", consensus_algorithm=lifecycle.MLDSA65
