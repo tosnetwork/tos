@@ -29,27 +29,22 @@ They are workflow artifacts, not release assets. An instance of the `funcfiftlib
 module compiles once: the compiler keeps its state in globals, so create a new
 instance for each compilation.
 
-macOS is built from source: see
-[macOS Development Build](#macos-development-build). On Apple silicon it can
-run a node and a validator ([macOS validators](doc/Validator.md#macos-validators)).
-CI builds and tests it on every pull request and push to `main`
-(`.github/workflows/build-tos-macos-15-arm64-shared.yml`).
-`.github/workflows/build-tos-macos-15-arm64-release.yml` packages the same
-build for release on every version tag, with
-`assembly/native/build-macos-release.sh`: Release, Apple clang, `apple-m1`,
-minimum macOS 15.0, the system allocator, and only libraries macOS itself
-provides. Its artifact `tos-arm64-macos` joins the release once the workflow
-has succeeded on a tag ([release policy](doc/tos-release-policy.md)); until
-then there are no macOS release assets.
+Supported validator hosts run Ubuntu 24.04 on x86-64 or arm64.
+On macOS, use the wallet, CLI, SDK and developer tools to work with TOS, or
+build a local development network from source.
+[macOS Development Build](#macos-development-build) covers Apple silicon and Intel.
 
-An Intel Mac is not built or tested by CI and has no release artifact. The
-tree and `build-macos-release.sh` still build there from source, for a node and
-the tools; an Intel Mac is not a validator host.
+Apple silicon CI exercises the client and SDK targets on every pull request and
+push to `main` using `.github/workflows/build-tos-macos-15-arm64-shared.yml`.
+The tag and dispatch packaging workflow
+`.github/workflows/build-tos-macos-15-arm64-release.yml` uploads a separate
+`tos-arm64-macos` tools artifact. The formal release sets contain Linux
+binaries. See the [release policy](doc/tos-release-policy.md).
+Intel builds are available from source.
 
-One exception is not a node platform: `.github/workflows/quantum-mobile-native.yml`
-also runs on macOS. It compiles and runs the post-quantum native C API in
-`sdk/native/quantum` and the fee-state library behind its C state API, which
-the iOS wallet vendors, with Apple's toolchain.
+The [mobile wallet CI](.github/workflows/quantum-mobile-native.yml) also
+exercises the post-quantum native C API and fee-state library used by iOS
+wallets with Apple's toolchain.
 
 ## Linux Prerequisites
 
@@ -139,9 +134,11 @@ BOC, its hashes, and a release manifest.
 
 ## macOS Development Build
 
-For Apple silicon, including a validator host, and for Intel. `assembly/native/build-macos-shared.sh -t`
-runs the steps below, as CI does. Every third-party library is built from
-`third-party/`, so Homebrew provides only the build tools:
+For Apple silicon and Intel. Use `assembly/native/build-macos-shared.sh -t`
+for the full local development and test build. Apple silicon CI uses
+`assembly/native/build-macos-shared.sh -s` to build a focused set of client,
+SDK and development targets. Third-party libraries are built from
+`third-party/`, so Homebrew provides the build tools:
 
 ```bash
 xcode-select --install   # or a full Xcode
@@ -168,6 +165,13 @@ cmake --build build-macos -j"$(sysctl -n hw.ncpu)"
 SDK it names, configure again with the new path. A local network runs from this
 build with `TOS_BUILD_DIR=$PWD/build-macos` and `scripts/localnet-jsonrpc.py`.
 
+Build the `tosctl` quantum wallet commands with the same OpenSSL.
+
+```bash
+OPENSSL_DIR="$PWD/build-macos/third-party/openssl" OPENSSL_STATIC=1 \
+  cargo build --manifest-path tosctl/src/Cargo.toml --locked -p tosctl --features pq-wallet
+```
+
 Differences from Linux, by design:
 
 - The SLH-DSA verifier uses the hardware SHA-256 backend of the architecture,
@@ -193,10 +197,10 @@ cd build-macos
 TMPDIR=/private/tmp ctest -j"$(sysctl -n hw.ncpu)" -LE 'linux-only|loopback-aliases|gnu-tools|macos-known-failure'
 ```
 
-CI aliases the loopback sources and runs the `loopback-aliases` tests too, serially:
-`ctest --timeout 1800 -LE 'linux-only|gnu-tools|macos-known-failure'`.
-
-The labels mark tests that macOS cannot host, not failures of the code they test:
+The Apple silicon workflow runs selected Fift, FunC, Tol, toslib, emulator
+and signing-tool tests, plus the Rust wallet CLI and node data tests.
+For a full local development run, use the test labels to account for host
+requirements:
 
 - `linux-only`: the harness reads `/proc`, uses `LD_PRELOAD`, or drives a Linux
   container entrypoint.

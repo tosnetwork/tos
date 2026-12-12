@@ -1,20 +1,18 @@
 name: MacOS-15 TOS build (release, arm64)
 
-# The macOS release binaries for Apple silicon, built with
+# The macOS client, operator and developer tools for Apple silicon, built with
 # assembly/native/build-macos-release.sh: Release, Apple clang, a fixed CPU
 # level, minimum macOS 15.0, the system allocator and SOURCE_DATE_EPOCH set to
 # the commit time. The same script builds tosctl with the pinned Rust toolchain
-# and the committed Cargo.lock. The shared macOS build tests this recipe on
-# every pull request; this workflow packages it.
+# and the committed Cargo.lock.
 
 on:
-  # Release packaging: a version tag builds the binaries the release workflow
-  # collects (scripts/release-artifacts.json); dispatch builds them on demand.
+  # Version tags and manual dispatch build a separate macOS tools artifact.
+  # The formal release sets collect the Linux packages.
   push:
     tags: ['v*']
-  # A change to the recipe runs it before it merges. A pull-request run only
-  # uploads workflow artifacts with a read-only token; the release collects
-  # push and dispatch runs of the tag commit only (scripts/release-artifacts.py).
+  # Recipe changes exercise the build on pull requests. All runs upload a
+  # workflow artifact using a read-only repository token.
   pull_request:
     branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
@@ -40,7 +38,7 @@ permissions:
 
 jobs:
   build:
-    name: macOS release binaries (arm64)
+    name: macOS client and developer tools (arm64)
     runs-on: macos-15
     timeout-minutes: 360
     steps:
