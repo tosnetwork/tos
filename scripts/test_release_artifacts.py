@@ -2328,19 +2328,26 @@ def macos_release_problems(name: str, workflow: str, script: str) -> list[str]:
             "the macOS build script must ship the operator tools without the validator engine"
         )
     targets = re.search(r"\nTARGETS=\(([^)]*)\)", script)
-    if targets is None or "validator-engine" in targets.group(1).split():
-        problems.append("the macOS package must not build the validator engine")
+    commands = re.sub(r"(?m)#.*$", "", script)
+    if targets is None or re.search(r"(?<![\w-])validator-engine(?![\w-])", commands):
+        problems.append("the macOS recipe declares or invokes the validator engine")
     tool_files = re.search(r"\nTOOL_FILES=\(([^)]*)\)", script)
     required_tools = {
         "fift=crypto/fift",
         "func=crypto/func",
         "tol=tol/tol",
+        "proxy-liteserver=utils/proxy-liteserver",
+        "rldp-http-proxy=rldp-http-proxy/rldp-http-proxy",
+        "http-proxy=http/http-proxy",
+        "storage-daemon=storage/storage-daemon/storage-daemon",
+        "storage-daemon-cli=storage/storage-daemon/storage-daemon-cli",
         "toslib-cli=toslib/toslib-cli",
+        "tos-pq-vote=crypto/tos-pq-vote",
         "libtoslibjson.dylib=toslib/libtoslibjson.0.5.dylib",
         "libemulator.dylib=emulator/libemulator.dylib",
     }
-    if tool_files is None or not required_tools <= set(tool_files.group(1).split()):
-        problems.append("the macOS package lost a client or development tool")
+    if tool_files is None or required_tools != set(tool_files.group(1).split()):
+        problems.append("the macOS client and development tool inventory differs")
     versioned = re.search(r"\nVERSIONED_TARGETS=\(([^)]*)\)", script)
     expected_versioned = set(NodeBinaryReleaseTest.VERSIONED_BINARIES) - {"validator-engine"}
     if versioned is None or not expected_versioned <= set(versioned.group(1).split()):
@@ -2387,6 +2394,12 @@ class MacosReleaseTest(unittest.TestCase):
             '"$BUILD/$path" -V | grep -q "Commit: $REV" || die ': "true || die ",
             "export CCACHE_DISABLE=1\n": "",
             "  dht-server=dht-server/dht-server\n": "",
+            "  storage-daemon-cli=storage/storage-daemon/storage-daemon-cli\n": "",
+            "  tos-pq-vote=crypto/tos-pq-vote\n": "",
+            "TOOL_FILES=(\n": "TOOL_FILES=(\n  validator-engine=validator-engine/validator-engine\n",
+            'cmake --build "$BUILD" --parallel "$JOBS" --target "${TARGETS[@]}"\n': (
+                'cmake --build "$BUILD" --parallel "$JOBS" --target "${TARGETS[@]}" validator-engine\n'
+            ),
             "NODE_FILES=(\n": "NODE_FILES=(\n  validator-engine=validator-engine/validator-engine\n",
             "TARGETS=(validator-engine-console": "TARGETS=(validator-engine validator-engine-console",
             "  libtoslibjson.dylib=toslib/libtoslibjson.0.5.dylib\n": "",

@@ -563,8 +563,12 @@ macOS client and developer tool CI:
 - `SOURCE_DATE_EPOCH`, no compiler cache, and `tosctl` built with
   `--locked` and the pinned toolchain, as for the Linux node binaries.
 
+The archive uses the default `tosctl` features. CI also tests the optional
+quantum wallet commands. To use those commands, build `tosctl` with
+`pq-wallet` as described in [macOS Development Build](../BUILD.md#macos-development-build).
+
 The script refuses to finish unless the cache holds these values, every
-binary with `-V` reports the tagged commit, `tosctl --version` does too, and
+binary with `-V` reports the build commit, `tosctl --version` does too, and
 every shipped Mach-O file is built for that architecture only, requires
 macOS 15.0 and no later,
 passes `codesign --verify` (the script signs every shipped file ad hoc, on both
@@ -576,14 +580,13 @@ script loses a recipe flag, a check, or an operator tool. Supported
 [validator hosts](Validator.md#production-hardware-requirements) run Ubuntu 24.04
 on x86-64 or arm64.
 
-The binaries are not notarized. A file downloaded with a browser carries the
-quarantine attribute and Gatekeeper refuses to start it; after checking it
-against `SHA256SUMS`, remove the attribute with
-`xattr -d com.apple.quarantine <file>`.
+Download the ZIP from the Apple silicon workflow run. Check its SHA-256
+against the GitHub Actions artifact digest and the extracted binary hashes
+against `BUILD-INFO`. For a verified file that Gatekeeper quarantines,
+`xattr -d com.apple.quarantine <file>` removes that attribute.
 
-The artifact joins the `full` set, under names of the form
-`<binary>-macos-arm64`, once its workflow has succeeded on a tag, as
-[Cutting a release](#cutting-a-release) requires of every new build input.
+Adding the artifact to a formal release set requires an explicit change to
+`scripts/release-artifacts.json`.
 
 ### Windows client tools
 

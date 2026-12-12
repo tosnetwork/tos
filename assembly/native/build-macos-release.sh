@@ -46,7 +46,7 @@ OUT=$1
 JOBS=${2:-$(sysctl -n hw.ncpu)}
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || die "jobs must be a positive integer"
 [ "$(uname -s)" = Darwin ] || die "this script builds on macOS only"
-if [ ! -f CMakeLists.txt ] || [ ! -d validator-engine ]; then die "run from the repository root"; fi
+if [ ! -f CMakeLists.txt ] || [ ! -f tosctl/src/Cargo.toml ]; then die "run from the repository root"; fi
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "the checkout has local changes"
 [ ! -e "$OUT" ] || die "$OUT already exists"
 

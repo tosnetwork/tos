@@ -7,13 +7,12 @@ name: MacOS-15 TOS build (release, arm64)
 # and the committed Cargo.lock.
 
 on:
-  # Release packaging: a version tag builds the binaries the release workflow
-  # collects (scripts/release-artifacts.json); dispatch builds them on demand.
+  # Version tags and manual dispatch build a separate macOS tools artifact.
+  # The formal release sets collect the Linux packages.
   push:
     tags: ['v*']
-  # A change to the recipe runs it before it merges. A pull-request run only
-  # uploads workflow artifacts with a read-only token; the release collects
-  # push and dispatch runs of the tag commit only (scripts/release-artifacts.py).
+  # Recipe changes exercise the build on pull requests. All runs upload a
+  # workflow artifact using a read-only repository token.
   pull_request:
     branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
