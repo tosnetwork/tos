@@ -7,6 +7,7 @@ import hashlib
 import json
 import subprocess
 from pathlib import Path
+from typing import Any, TypedDict
 
 from pq_mixed_election_rehearsal import (
     block_identity,
@@ -34,6 +35,39 @@ CANDIDATE = "4a565ebe99e947a863ee3c850e91e714d2b3f567"
 GLOBAL_ID = -839317
 SEATS = 4
 ROOT = Path(__file__).resolve().parents[2]
+
+
+class BlockIdentity(TypedDict):
+    workchain: int
+    shard: str
+    seqno: int
+    root_hash: str
+    file_hash: str
+
+
+class ProcessEvidence(TypedDict):
+    cohort: str
+    pid: int
+    db_device: int
+    db_inode: int
+    revision: str
+    validator_sha256: str
+    controller_id: str
+    key_id: str
+    adnl_id: str
+    observed_block: BlockIdentity
+
+
+class ProviderEvidence(TypedDict):
+    config_hashes: dict[int, str]
+    certificate: dict[str, Any]
+
+
+class StageWitness(TypedDict):
+    target: BlockIdentity
+    config_hashes: dict[int, str]
+    providers: dict[str, ProviderEvidence]
+    processes: dict[int, ProcessEvidence]
 
 
 def require(condition, reason):
@@ -80,7 +114,7 @@ def build_identity(install, revision):
     }
 
 
-def target_identity(block):
+def target_identity(block) -> BlockIdentity:
     workchain, shard, seqno, root_hash, file_hash = block_identity(block)
     return {
         "workchain": workchain,
@@ -109,12 +143,12 @@ def proof_signers(material, target, committee, cohorts, *, require_mixed):
     for fragment in sorted(material.glob("chain-*.tl")):
         raw = fragment.read_bytes()
         proof, consumed = schemas.deserialize(raw)
-        require(
-            isinstance(proof, dict)
-            and proof.get("@type") == "liteServer.partialBlockProof"
-            and consumed == len(raw),
-            f"unexpected native chain material {fragment.name}",
-        )
+        if (
+            not isinstance(proof, dict)
+            or proof.get("@type") != "liteServer.partialBlockProof"
+            or consumed != len(raw)
+        ):
+            raise RuntimeError(f"unexpected native chain material {fragment.name}")
         matches.extend(
             (fragment, link["signatures"])
             for link in proof["steps"]
@@ -196,7 +230,9 @@ async def verify(install, receipt, label, target, params, material_args, *, abse
     return result
 
 
-async def collect_proof(install, installs, receipt, target, lite, members, cohorts):
+async def collect_proof(
+    install, installs, receipt, target, lite, members, cohorts
+) -> ProviderEvidence:
     receipt.mkdir()
     material = receipt / "material"
     # The verifier retains the exact proof before verification. Include the
@@ -212,6 +248,7 @@ async def collect_proof(install, installs, receipt, target, lite, members, cohor
     )
     material_args = ["--material", material]
     config_hashes = []
+    committee = None
     for cohort, verifier_install in installs.items():
         result = await verify(verifier_install, receipt, cohort, target, [8, 34], material_args)
         require(
@@ -233,7 +270,9 @@ async def collect_proof(install, installs, receipt, target, lite, members, cohor
                 material_args,
                 absent=index,
             )
-    require(config_hashes[0] == config_hashes[1], "native verifiers disagree on CP8 or CP34")
+    if committee is None or len(config_hashes) != 2:
+        raise RuntimeError("proof material was not verified by both builds")
+    require_same_configuration(config_hashes[0], config_hashes[1])
     signatures = proof_signers(
         material,
         target,
@@ -257,9 +296,10 @@ async def head_at(client, height):
     return await eventually(f"lite server at masterchain height {height}", usable, 120)
 
 
-def node_process(node, install, identity, block):
+def node_process(node, install, identity, block, *, cohort) -> ProcessEvidence:
     pid = node.process_id
-    require(pid is not None, f"{node.name} has no validator process")
+    if pid is None:
+        raise RuntimeError(f"{node.name} has no validator process")
     executable = Path(f"/proc/{pid}/exe")
     require(
         executable.samefile(install.validator_engine_exe), f"{node.name} has a different binary"
@@ -271,8 +311,10 @@ def node_process(node, install, identity, block):
     )
     database = node.directory.stat()
     key = node.pq_initial_validator
-    require(key is not None, f"{node.name} has no genesis key")
+    if key is None:
+        raise RuntimeError(f"{node.name} has no genesis key")
     return {
+        "cohort": cohort,
         "pid": pid,
         "db_device": database.st_dev,
         "db_inode": database.st_ino,
@@ -285,7 +327,9 @@ def node_process(node, install, identity, block):
     }
 
 
-async def witness(nodes, installs, builds, versions, members, out, stage, *, initial_config=None):
+async def witness(
+    nodes, installs, builds, versions, members, out, stage, *, initial_config=None
+) -> StageWitness:
     clients = [await node.toslib_client() for node in nodes]
     heads = await asyncio.gather(*(head_at(client, 4) for client in clients))
     # Pick a genuinely later target after all restarted processes answer.
@@ -298,15 +342,14 @@ async def witness(nodes, installs, builds, versions, members, out, stage, *, ini
     }
     stage_dir = out / f"stage-{stage}"
     stage_dir.mkdir()
-    processes = {}
-    providers = {}
+    processes: dict[int, ProcessEvidence] = {}
+    providers: dict[str, ProviderEvidence] = {}
     for seat, (node, client, version) in enumerate(zip(nodes, clients, versions, strict=True)):
         observed = await client.lookup_block(block.workchain, block.shard, seqno=block.seqno)
         require(target_identity(observed) == target, f"{node.name} serves a different block")
-        processes[seat] = {
-            "cohort": version,
-            **node_process(node, installs[version], builds[version], observed),
-        }
+        processes[seat] = node_process(
+            node, installs[version], builds[version], observed, cohort=version
+        )
         if version not in providers:
             lite = stage_dir / f"{version}-lite.json"
             lite.write_text(node.liteserver_config.to_json())
@@ -318,7 +361,7 @@ async def witness(nodes, installs, builds, versions, members, out, stage, *, ini
         require_same_configuration(config_hashes, proof["config_hashes"])
     if initial_config is not None:
         require_same_configuration(initial_config, config_hashes)
-    result = {
+    result: StageWitness = {
         "target": target,
         "config_hashes": config_hashes,
         "providers": providers,
@@ -368,7 +411,9 @@ async def prove_during_stop(nodes, installs, builds, versions, members, out, sea
         {
             "stopped_controller": stopped,
             "target": target,
-            "provider": node_process(survivor, installs[version], builds[version], observed),
+            "provider": node_process(
+                survivor, installs[version], builds[version], observed, cohort=version
+            ),
             **proof,
         },
     )
@@ -391,7 +436,8 @@ async def run(installs, builds, out, base_port):
             make_deterministic_pq_initial_validator(node, seat, algorithm_id=MLDSA44)
             node.announce_to(dht)
             key = node.pq_initial_validator
-            require(key is not None, "missing genesis key")
+            if key is None:
+                raise RuntimeError("missing genesis key")
             members[key.validator_id.hex()] = (MLDSA44, key.key_id.hex(), key.adnl_id.hex())
 
         await dht.run(StartOptions(threads=1, verbosity=2))
