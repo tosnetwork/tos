@@ -18,11 +18,22 @@ SPEC.loader.exec_module(bundle)
 # The reviewed wallet bundle predates the v17 ML-DSA-87 and ML-DSA-65
 # validator suites and the v17 SLH-DSA tariff. Its wallet checks stay pinned
 # to the reviewed artifacts; record compatible dispatcher sources separately.
-# The suite 6 tariff of 8,000 gas updates the compatible dispatcher identities.
+# The suite 5 tariff of 8,000 gas updates the compatible dispatcher identities.
 # The separate v3 wallet adds a new role and derivation domain while the reviewed
 # bundle continues to exercise its v1 ABI and vectors.
 # These pairs are exact identities, not a rule that accepts later edits.
 COMPATIBLE_SOURCE_UPDATES = {
+    # Only the comment listing the v16 and v17 suite IDs changed.
+    "repository/crypto/smartcont/pq.fc": (
+        {
+            "bytes": 844,
+            "sha256": "a0c96e263fcebd66f68bdd71a6cd5266678b588d2b851568729464980640f12d",
+        },
+        {
+            "bytes": 896,
+            "sha256": "976ea7010b5a35fee9316c9dc5c25f15b8697ea74f5ae85faba6c68f3e25279a",
+        },
+    ),
     "repository/crypto/pq/wallet-pq-signer-c.h": (
         {
             "bytes": 1921,
@@ -59,8 +70,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "c1a6a2ba318fc9ed106f0c0f208ce1c64b8eb02c060a8a2f25e17a47982bf6ab",
         },
         {
-            "bytes": 20507,
-            "sha256": "bde0b4fbefeac62d7d4dfb60c10747b5d7351a7af8a754b5aed15d5de153f2a7",
+            "bytes": 20585,
+            "sha256": "c76aa43e391d87eab1a7e7885e85c60c75d405fedb9bbc497dcb0f1a41325979",
         },
     ),
     "repository/crypto/vm/pqops.cpp": (
@@ -80,7 +91,7 @@ COMPATIBLE_SOURCE_UPDATES = {
         },
         {
             "bytes": 4136,
-            "sha256": "37fc8e167340da9ef10fc49aba970086d9138f4cc5366e0f5f73e2746648ab77",
+            "sha256": "98bf72263b64a82d09d0430a6f2b391a1b67197f4a2699b63a449de0155809fe",
         },
     ),
     "repository/test/rescue-fee-gate/suite-scenarios.tsv": (

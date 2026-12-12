@@ -25,6 +25,7 @@ from quantum_self_pay_fixture import (
     source_commit,
 )
 from quantum_self_pay_receipts import (
+    V3_CODE,
     file_sha256,
     proof_index,
     replay_proof,
@@ -40,6 +41,11 @@ class CliReceiptTests(unittest.TestCase):
         )
         self.cli = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.cli)
+
+    def test_receipt_code_hash_matches_the_embedded_v3_wallet(self):
+        assets = ROOT / "tosctl/src/node-control/contracts/assets"
+        code = one_cell((assets / "quantum-self-pay-v3.boc").read_bytes())
+        self.assertEqual(code.hash.hex(), V3_CODE)
 
     def test_historical_target_allows_verifier_metadata_and_binds_identity(self):
         cli = self.cli

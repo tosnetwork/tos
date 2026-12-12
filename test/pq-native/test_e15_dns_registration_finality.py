@@ -53,9 +53,9 @@ stubs["tostester.network"].Network = object
 stubs["tostester.network"].StartOptions = object
 stubs["tostester.pq_initial_validator"].make_deterministic_pq_initial_validator = object
 stubs["tostester.pq_initial_validator"].MLDSA44 = 1
-stubs["tostester.pq_initial_validator"].MLDSA65 = 6
-stubs["tostester.pq_initial_validator"].CONSENSUS_SUITE_BITS = {1: 1, 6: 4}
-stubs["tostester.pq_initial_validator"].CONSENSUS_SUITE_LENGTHS = {1: (1312, 2420), 6: (1952, 3309)}
+stubs["tostester.pq_initial_validator"].MLDSA65 = 5
+stubs["tostester.pq_initial_validator"].CONSENSUS_SUITE_BITS = {1: 1, 5: 4}
+stubs["tostester.pq_initial_validator"].CONSENSUS_SUITE_LENGTHS = {1: (1312, 2420), 5: (1952, 3309)}
 with patch.dict(sys.modules, stubs):
     spec.loader.exec_module(e15)
 

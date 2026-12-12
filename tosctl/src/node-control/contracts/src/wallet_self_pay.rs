@@ -34,9 +34,9 @@ impl Profile {
 
     pub fn suite(self) -> u8 {
         match self {
-            Self::MlDsa44 => 1,
-            Self::MlDsa87 => 5,
-            Self::MlDsa65 => 6,
+            Self::MlDsa44 => chain_block::MLDSA44_ALGORITHM_ID as u8,
+            Self::MlDsa87 => chain_block::MLDSA87_ALGORITHM_ID as u8,
+            Self::MlDsa65 => chain_block::MLDSA65_ALGORITHM_ID as u8,
         }
     }
 
@@ -57,11 +57,11 @@ impl Profile {
             ),
             Self::MlDsa87 => (
                 include_bytes!("../assets/quantum-self-pay-v2.boc"),
-                "0697b4fb023a0efa378e9338292b23064cfce7c26b98f509d2900e2b831d296b",
+                "65c533161d94f7f4816f9c3f554e1533a82d907c55dd2a252ac98b58dd51267c",
             ),
             Self::MlDsa65 => (
                 include_bytes!("../assets/quantum-self-pay-v3.boc"),
-                "60894a6976eb5ade062dc8a07a437596016c3d097d5ec2930c1c2969a185fca5",
+                "f51ba3f47d6bf7a6ca8087b281c31b2363361def54ec3c7bb8c01675fe9dc0a3",
             ),
         };
         let code = chain_block::read_single_root_boc(bytes)?;

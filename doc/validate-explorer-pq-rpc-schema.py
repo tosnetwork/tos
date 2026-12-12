@@ -302,12 +302,13 @@ def main(schema=SCHEMA):
     malformed_signature = copy.deepcopy(carrier)
     malformed_signature["signatures"][0]["signature"] = encoded(2419)
     cases.append(("PqSignaturesResult", malformed_signature, False))
-    longer = {**carrier["signatures"][0], "algorithm_id": 5, "signature": encoded(4627)}
+    longer = {**carrier["signatures"][0], "algorithm_id": 6, "signature": encoded(4627)}
     cases.extend(
         [
             ("PqSignature", longer, True),
             ("PqSignature", {**longer, "signature": encoded(4626)}, False),
             ("PqSignature", {**longer, "signature": encoded(4628)}, False),
+            ("PqSignature", {**longer, "algorithm_id": 5}, False),
             ("PqSignature", {**longer, "algorithm_id": 1}, False),
             ("PqSignature", {**longer, "algorithm_id": 255}, False),
         ]
@@ -316,14 +317,14 @@ def main(schema=SCHEMA):
         cases.append(
             ("PqSignature", {**signature, "signature": signature["signature"] + "\n"}, False)
         )
-    middle = {**carrier["signatures"][0], "algorithm_id": 6, "signature": encoded(3309)}
+    middle = {**carrier["signatures"][0], "algorithm_id": 5, "signature": encoded(3309)}
     cases.extend(
         [
             ("PqSignature", middle, True),
             ("PqSignature", {**middle, "signature": encoded(3308)}, False),
             ("PqSignature", {**middle, "signature": encoded(3310)}, False),
             ("PqSignature", {**middle, "signature": middle["signature"] + "\n"}, False),
-            ("PqSignature", {**middle, "algorithm_id": 5}, False),
+            ("PqSignature", {**middle, "algorithm_id": 6}, False),
         ]
     )
     primary = dict(algorithm_id=1, public_key=encoded(1312))

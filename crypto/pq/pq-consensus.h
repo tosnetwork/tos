@@ -21,7 +21,7 @@ namespace tos::pq {
 
 // The consensus signature suites implemented by the node. ConfigParam 49
 // controls validator admission. Unknown algorithm ids fail closed.
-enum class PQAlgorithmId : std::uint16_t { unknown = 0, mldsa44 = 1, mldsa87 = 5, mldsa65 = 6 };
+enum class PQAlgorithmId : std::uint16_t { unknown = 0, mldsa44 = 1, mldsa65 = 5, mldsa87 = 6 };
 
 // ConfigParam 49 and 50 bit positions are independent of the wire algorithm IDs.
 constexpr unsigned consensus_suite_bit(PQAlgorithmId algorithm) noexcept {

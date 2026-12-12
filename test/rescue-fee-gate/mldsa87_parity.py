@@ -15,7 +15,10 @@ def main():
     valid = (HERE / "mldsa87-valid.tsv").read_text().rstrip("\n")
     pre_activation = valid.split("\t")
     pre_activation[:4] = ["mldsa87-valid-before-v17", "16", pre_activation[2], "E5"]
-    rows = [valid]
+    legacy_label = valid.split("\t")
+    legacy_label[0] = "mldsa87-old-suite-label"
+    legacy_label[3:5] = ["E9", "int:5"]
+    rows = [valid, "\t".join(legacy_label)]
     key = bytes(2592)
     signature = bytes(4627)
 
@@ -30,7 +33,7 @@ def main():
         public=key,
     ):
         encoded = [boc(operand) for operand in (message, context, sig, public)]
-        row = [f"mldsa87-{name}", "17", str(gas), expected, "int:5", *encoded]
+        row = [f"mldsa87-{name}", "17", str(gas), expected, "int:6", *encoded]
         rows.append("\t".join(row))
 
     add("short-key", "E9", public=key[:-1])

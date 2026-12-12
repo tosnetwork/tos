@@ -331,7 +331,7 @@ mod tests {
     #[test]
     fn test_mldsa87_stake_round_trip() {
         let params = NewStakeParams {
-            algorithm_id: 5,
+            algorithm_id: chain_block::MLDSA87_ALGORITHM_ID,
             validator_pubkey: &[0x21; 2592],
             signature: &[0x64; 4627],
             ..stake_params(&[])

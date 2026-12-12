@@ -16,7 +16,7 @@ inline constexpr long long pq_falcon512_byte_gas = 1;
 // Generic instruction: message context signature public_key suite -> bool.
 // Suite 1 = ML-DSA-44 and suite 2 = Falcon-512 padded behave as F93100/F93101 (suite 2 shares
 // F93101's version gate); suite 3 is the SLH-DSA rescue root; suite 4 is the rescue fee gate's
-// one-level HSS/LMS verifier; suites 5 and 6 are Pure ML-DSA-87 and ML-DSA-65 from version 17.
+// one-level HSS/LMS verifier; suites 5 and 6 are Pure ML-DSA-65 and ML-DSA-87 from version 17.
 inline constexpr unsigned pq_suite_opcode = 0xf93102;
 // Fee admission: hash:uint256 leaf:uint20 signature key -> bool. Enabled at the genesis version.
 // Same H20/W4 compute tariff; implicit 32-byte message and empty context.
@@ -27,13 +27,13 @@ inline constexpr int pq_suite_mldsa44 = 1;
 inline constexpr int pq_suite_falcon512 = 2;
 inline constexpr int pq_suite_slhdsa128s = 3;
 inline constexpr int pq_suite_lms_fee = 4;
-inline constexpr int pq_suite_mldsa87 = 5;
-inline constexpr int pq_suite_mldsa65 = 6;
+inline constexpr int pq_suite_mldsa65 = 5;
+inline constexpr int pq_suite_mldsa87 = 6;
 // Charge before verification, even for an invalid signature or warm operand cells.
-// This initial tariff requires calibration before public deployment of suite 5.
+// This initial tariff requires calibration before public deployment of suite 6.
 inline constexpr long long pq_mldsa87_base_gas = 12000;
 inline constexpr long long pq_mldsa87_message_byte_gas = 1;
-// Two thirds of the ML-DSA-87 charge. The nominal verification tariffs of suites 1, 6 and 5,
+// Two thirds of the ML-DSA-87 charge. The nominal verification tariffs of suites 1, 5 and 6,
 // before suite 1's free-check allowance and operand charges, are 4,000, 8,000 and 12,000 (1:2:3).
 // Measured verification times are about 1:1.6:2.6 (107, 172 and 283 us for a 64-byte message on
 // a development host), leaving ML-DSA-65 about 24% above the nominal ML-DSA-44 rate.

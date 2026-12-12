@@ -176,7 +176,7 @@ interface PqBlockSignaturesV1 {
   signatures: Array<{
     "@type": "blocks.signature.pq";
     validator_id: Bits256;          // stable identity carried by native record
-    algorithm_id: 1 | 5 | 6;        // ML-DSA-44, ML-DSA-87 or ML-DSA-65
+    algorithm_id: 1 | 5 | 6;        // ML-DSA-44, ML-DSA-65 or ML-DSA-87
     signature: Bytes;               // exact decoded length for the validator's algorithm
   }>;
   verification: {
@@ -291,8 +291,8 @@ require the native block-ID check. Notarize/approve votes are not finality respo
 For every stable validator ID, load its authenticated effective descriptor and
 require the signature record's `algorithm_id` to match it. Use the descriptor's
 algorithm to verify the signature. For ID 1 (ML-DSA-44), require a 1,312-byte
-public key and a 2,420-byte signature. For ID 5 (ML-DSA-87), require a 2,592-byte
-public key and a 4,627-byte signature. For ID 6 (ML-DSA-65), require a 1,952-byte
+public key and a 2,420-byte signature. For ID 6 (ML-DSA-87), require a 2,592-byte
+public key and a 4,627-byte signature. For ID 5 (ML-DSA-65), require a 1,952-byte
 public key and a 3,309-byte signature. Check the native derived `key_id` using
 that same suite and public key. Reject unsupported algorithms.
 Accumulate unique signer weight using checked arithmetic. Use `tos::quorum_threshold`
@@ -341,7 +341,7 @@ including the anchor bridge; per-reply limits alone do not bound unpaid work.
 | Bound | Requirement |
 | --- | --- |
 | Signers | Native maximum 400; a finalized successful certificate cannot be empty |
-| Signature | 2,420 bytes for ML-DSA-44 (ID 1), 4,627 bytes for ML-DSA-87 (ID 5), 3,309 bytes for ML-DSA-65 (ID 6) |
+| Signature | 2,420 bytes for ML-DSA-44 (ID 1), 4,627 bytes for ML-DSA-87 (ID 6), 3,309 bytes for ML-DSA-65 (ID 5) |
 | Candidate | Native maximum 1024 decoded bytes |
 | Signing payload | Proposed maximum 3072 decoded bytes; exact native bytes, never truncate |
 | Native PQ signature carrier | Native 2 MiB hard limit on each serialized carrier. Whole-proof limits are separate. |

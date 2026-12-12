@@ -25,8 +25,9 @@ use chain_block::{Cell, HashmapE, HashmapType, SliceData, read_single_root_boc};
 /// Representation hashes of the configuration-contract code whose storage layout
 /// this module decodes. The current code is pinned against a generated zerostate.
 /// Earlier deployments can retain Config code that uses the same storage layout.
-pub const SUPPORTED_CONFIG_CODE_HASHES: [[u8; 32]; 5] = [
+pub const SUPPORTED_CONFIG_CODE_HASHES: [[u8; 32]; 6] = [
     CONFIG_CODE_HASH,
+    PREVIOUS_SUITE_ORDER_CONFIG_CODE_HASH,
     MLDSA87_CONFIG_CODE_HASH,
     INITIAL_V17_CONFIG_CODE_HASH,
     PREVIOUS_CONFIG_CODE_HASH,
@@ -34,6 +35,8 @@ pub const SUPPORTED_CONFIG_CODE_HASHES: [[u8; 32]; 5] = [
 ];
 
 const CONFIG_CODE_HASH: [u8; 32] =
+    hex_literal("0832a7de3e0e31d0a8ef5570c269615254c670f25065b8bce67634494c447e03");
+const PREVIOUS_SUITE_ORDER_CONFIG_CODE_HASH: [u8; 32] =
     hex_literal("ff6af66d1a247036cc4c8c5a74ab3b156b4cfbdd8aa2d43e712e84674f7f5b80");
 const MLDSA87_CONFIG_CODE_HASH: [u8; 32] =
     hex_literal("62347d11f0297e197cd6494975602c20324dde86cb45ad6f057609a4dca0b8c9");

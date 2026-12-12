@@ -820,7 +820,7 @@ Concretely:
 
 For an upgrade that preserves the active consensus and VM rules, use the
 following procedure for a single validator in a cluster of `N`. For the
-release that adds suite 5 to a running global-version-16 chain, follow the
+release that adds suites 5 and 6 to a running global-version-16 chain, follow the
 [coordinated cutover](validator-operator-guide.md#12-rehearse-and-verify-an-ml-dsa-44-to-ml-dsa-87-migration).
 
 ```bash

@@ -30,12 +30,12 @@ def config(version):
 
 
 def main():
-    suite = int(sys.argv[1]) if len(sys.argv) > 1 else 5
-    if suite == 5:
+    suite = int(sys.argv[1]) if len(sys.argv) > 1 else 6
+    if suite == 6:
         vector = (TESTS / "rescue-fee-gate" / "mldsa87-valid.tsv").read_text().strip().split("\t")
-        assert vector[:5] == ["mldsa87-live-stake", "17", "1000000", "V", "int:5"]
+        assert vector[:5] == ["mldsa87-live-stake", "17", "1000000", "V", "int:6"]
         operands = [from_boc(bytes.fromhex(operand)) for operand in vector[5:]]
-    elif suite == 6:
+    elif suite == 5:
         operands = [chain(data) for data in valid_operands()]
     else:
         raise ValueError(f"unsupported smoke test suite {suite}")

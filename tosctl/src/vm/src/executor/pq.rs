@@ -221,12 +221,12 @@ const SUITE_MLDSA44: i32 = 1;
 const SUITE_FALCON512: i32 = 2;
 const SUITE_SLHDSA128S: i32 = 3;
 const SUITE_LMS_FEE: i32 = 4;
-const SUITE_MLDSA87: i32 = 5;
+const SUITE_MLDSA87: i32 = chain_block::MLDSA87_ALGORITHM_ID as i32;
 const MLDSA87_BASE_GAS: i64 = 12_000;
 const MLDSA87_MESSAGE_BYTE_GAS: i64 = 1;
 const MLDSA87_PUBLIC_KEY_BYTES: usize = 2592;
 const MLDSA87_SIGNATURE_BYTES: usize = 4627;
-const SUITE_MLDSA65: i32 = 6;
+const SUITE_MLDSA65: i32 = chain_block::MLDSA65_ALGORITHM_ID as i32;
 // Two thirds of the ML-DSA-87 charge, matching the C++ VM; operand cells are
 // paid at their normal prices. Re-measure on minimum validator hardware
 // before activation.

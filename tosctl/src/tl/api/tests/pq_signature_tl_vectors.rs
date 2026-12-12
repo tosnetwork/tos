@@ -36,7 +36,7 @@ fn mixed_validator_signature_lengths_match_the_registered_suite() {
             let tos_node::SignatureSet::TosNode_SignatureSet_SimplexPq(value) = &mut parsed else {
                 panic!("expected a node signature set");
             };
-            for (algorithm_id, bytes) in [(6, 3309), (5, 4627)] {
+            for (algorithm_id, bytes) in [(5, 3309), (6, 4627)] {
                 let mut signature = value.signatures[0].clone();
                 signature.validator_id = chain_block::UInt256::from([algorithm_id as u8; 32]);
                 signature.algorithm_id = algorithm_id;
@@ -53,7 +53,7 @@ fn mixed_validator_signature_lengths_match_the_registered_suite() {
             else {
                 panic!("expected a lite signature set");
             };
-            for (algorithm_id, bytes) in [(6, 3309), (5, 4627)] {
+            for (algorithm_id, bytes) in [(5, 3309), (6, 4627)] {
                 let mut signature = value.signatures[0].clone();
                 signature.validator_id = chain_block::UInt256::from([algorithm_id as u8; 32]);
                 signature.algorithm_id = algorithm_id;
@@ -65,6 +65,55 @@ fn mixed_validator_signature_lengths_match_the_registered_suite() {
                 Ok(())
             );
         }
+    }
+}
+
+fn reject_cross_suite_signature_length(carrier: &str, algorithm_id: i32, bytes: usize) {
+    let fixture = include_str!("../../../../../test/pq-native/pq-signature-tl-vectors.txt");
+    let row = fixture
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(fields)
+        .find(|row| row.get(1) == Some(&"accept") && row.get(3) == Some(&carrier))
+        .expect("44 wire fixture");
+    let wire = hex::decode(row[13]).unwrap();
+    if carrier == "node" {
+        let mut parsed = parse_node(&wire).unwrap();
+        let tos_node::SignatureSet::TosNode_SignatureSet_SimplexPq(value) = &mut parsed else {
+            panic!("expected a node signature set");
+        };
+        value.signatures[0].algorithm_id = algorithm_id;
+        value.signatures[0].signature = vec![0; bytes];
+        assert_eq!(
+            validate_node(&parse_node(&serialize_boxed(&parsed).unwrap()).unwrap()),
+            Err("signature_length")
+        );
+    } else {
+        let mut parsed = parse_lite(&wire).unwrap();
+        let lite_server::SignatureSet::LiteServer_SignatureSet_SimplexPq(value) = &mut parsed
+        else {
+            panic!("expected a lite signature set");
+        };
+        value.signatures[0].algorithm_id = algorithm_id;
+        value.signatures[0].signature = vec![0; bytes];
+        assert_eq!(
+            validate_lite(&parse_lite(&serialize_boxed(&parsed).unwrap()).unwrap()),
+            Err("signature_length")
+        );
+    }
+}
+
+#[test]
+fn new_mldsa65_id_refuses_mldsa87_length() {
+    for carrier in ["node", "lite"] {
+        reject_cross_suite_signature_length(carrier, 5, 4627);
+    }
+}
+
+#[test]
+fn new_mldsa87_id_refuses_mldsa65_length() {
+    for carrier in ["node", "lite"] {
+        reject_cross_suite_signature_length(carrier, 6, 3309);
     }
 }
 

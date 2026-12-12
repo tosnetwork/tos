@@ -142,8 +142,8 @@ exactly the same constructors.
 pub const MLDSA44_ALGORITHM_ID: u16 = 1;
 pub const MLDSA44_PUBLIC_KEY_BYTES: usize = 1312;
 
-pub const MLDSA87_ALGORITHM_ID: u16 = 5;
-pub const MLDSA65_ALGORITHM_ID: u16 = 6;
+pub const MLDSA65_ALGORITHM_ID: u16 = 5;
+pub const MLDSA87_ALGORITHM_ID: u16 = 6;
 pub const CONSENSUS_ALGORITHM_IDS: [u16; 3] =
     [MLDSA44_ALGORITHM_ID, MLDSA65_ALGORITHM_ID, MLDSA87_ALGORITHM_ID];
 
