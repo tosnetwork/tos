@@ -1,17 +1,18 @@
 # Quantum wallet release status
 
-Updated 2026-11-08. The self-pay section below is current. The sections from
+Updated 2026-12-12. The self-pay section below is current. The sections from
 "Module and fee-vault design (being retired)" onward describe the earlier
 module/fee-vault design; they and their evidence keep their recorded source
 boundaries (pre-merge continuation of 2026-10-06, updated 2026-10-22).
 
 ## Direction
 
-The **self-pay Quantum wallet** (`crypto/smartcont/wallet-quantum-self-pay.fc`,
-[self-pay ABI](wallet-quantum-self-pay.md)) is the single Quantum wallet. The
-wallet pays its own fees and there is no fee vault. It accepts PRIMARY
-(ML-DSA-44) and RESCUE (SLH-DSA-SHA2-128s) externals directly, one transaction
-per operation. The module/fee-vault design below is being retired: its only
+The **self-pay Quantum wallet** pays its own fees and accepts PRIMARY and
+RESCUE external messages directly, one transaction per operation. PRIMARY uses
+ML-DSA-44 in v1, ML-DSA-87 in v2, and ML-DSA-65 in v3. The v2 and v3 profiles
+require protocol v17. All three use SLH-DSA-SHA2-128s for RESCUE. See the
+[self-pay ABI and gas requirements](wallet-quantum-self-pay.md). The
+module/fee-vault design below is being retired: its only
 external entry, the LMS fee vault, admits RESCUE requests only (PRIMARY is
 refused with 1818) and at most four fee-paid externals per vault per hour, and
 no product depends on it. Its source notes, including the fee vault's
@@ -19,7 +20,8 @@ NOT RELEASE READY note, leave the tree with that code.
 
 ## Self-pay wallet: current state
 
-The self-pay wallet is **merged into main and not yet released**.
+The original self-pay wallet is merged into main. The release gates below apply
+to the self-pay profiles, including the v3 candidate.
 
 - **Merged.** PR [302](https://github.com/tosnetwork/tos/pull/302) was merged on
   2026-10-26 as `6d9271292` after third-party review and CI. PR
@@ -43,7 +45,7 @@ Open before release:
 | --- | --- |
 | Independent review | Independent source and cryptography security review of the self-pay contract and its client signing paths. |
 | Mainnet namespace | The production AUTH namespace (ConfigParam 48) for mainnet is not chosen yet. |
-| Operator path | `tosctl wallet pq-*` creates, prepares, restores, inspects and signs offline but does not deploy or broadcast a self-pay wallet; that is planned, not merged. |
+| Operator path | A `tosctl` build with `pq-wallet` can create each profile with `wallet create --type quantum`, restore it with `wallet self-pay-restore`, and sign or broadcast with `wallet self-pay-send`. A prefunded wallet deploys with its first successful payment. Broadcast requires an explicit network pin. V3 awaits final isolated-chain acceptance and release approval. |
 | Live network | A public-testnet acceptance of PRIMARY execute, RESCUE execute, invalid signature, stale nonce or epoch, expired deadline and underfunded wallet has not run yet. |
 | Devices | Physical-device and production-signing acceptance of the mobile clients. |
 | Activation | Explicit approval of the self-pay wallet as the deployed default. |

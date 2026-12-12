@@ -2173,6 +2173,7 @@ mod wallet_version_choice_tests {
         ];
         assert!(Cli::try_parse_from(args).unwrap().wallet.quantum.is_quantum());
         assert!(Cli::try_parse_from(args.into_iter().chain(["--algorithm", "mldsa44"])).is_ok());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--algorithm", "mldsa65"])).is_ok());
         assert!(Cli::try_parse_from(args.into_iter().chain(["--algorithm", "mldsa87"])).is_ok());
         let error = Cli::try_parse_from(args.into_iter().chain(["--algorithm", "unknown"]))
             .err()

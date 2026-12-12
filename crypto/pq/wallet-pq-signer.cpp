@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "mldsa44.h"
+#include "mldsa65.h"
 #include "mldsa87.h"
 #include "mldsa_native.h"
 #include "slh_dsa.h"
@@ -14,10 +15,16 @@
 extern "C" {
 decltype(tos_wallet_pq_native_keypair_internal) tos_wallet_pq87_native_keypair_internal;
 decltype(tos_wallet_pq_native_signature_internal) tos_wallet_pq87_native_signature_internal;
+decltype(tos_wallet_pq_native_keypair_internal) tos_wallet_pq65_native_keypair_internal;
+decltype(tos_wallet_pq_native_signature_internal) tos_wallet_pq65_native_signature_internal;
 }
 
 namespace tos::pq {
 namespace {
+static_assert(MLDSA65_SECRETKEYBYTES <= MLDSA87_SECRETKEYBYTES);
+static_assert(MLDSA65_PUBLICKEYBYTES <= MLDSA87_PUBLICKEYBYTES);
+static_assert(MLDSA65_BYTES <= MLDSA87_BYTES);
+
 template <std::size_t N>
 struct Wiped {
   std::array<std::uint8_t, N> bytes{};
@@ -25,7 +32,42 @@ struct Wiped {
     OPENSSL_cleanse(bytes.data(), bytes.size());
   }
 };
+
+struct MldsaWalletSuite {
+  std::size_t key_bytes;
+  std::size_t signature_bytes;
+  decltype(&tos_wallet_pq_native_keypair_internal) keypair;
+  decltype(&tos_wallet_pq_native_signature_internal) sign;
+  decltype(&verify_mldsa44) verify;
+};
+
+const MldsaWalletSuite* mldsa_suite(WalletPQRole role) {
+  static constexpr MldsaWalletSuite suite44{mldsa44_public_key_bytes, mldsa44_signature_bytes,
+                                            tos_wallet_pq_native_keypair_internal,
+                                            tos_wallet_pq_native_signature_internal, verify_mldsa44};
+  static constexpr MldsaWalletSuite suite65{mldsa65_public_key_bytes, mldsa65_signature_bytes,
+                                            tos_wallet_pq65_native_keypair_internal,
+                                            tos_wallet_pq65_native_signature_internal, verify_mldsa65};
+  static constexpr MldsaWalletSuite suite87{mldsa87_public_key_bytes, mldsa87_signature_bytes,
+                                            tos_wallet_pq87_native_keypair_internal,
+                                            tos_wallet_pq87_native_signature_internal, verify_mldsa87};
+  switch (role) {
+    case WalletPQRole::primary:
+      return &suite44;
+    case WalletPQRole::primary65:
+      return &suite65;
+    case WalletPQRole::primary87:
+      return &suite87;
+    case WalletPQRole::rescue:
+      return nullptr;
+  }
+  return nullptr;
+}
+
 std::string_view context(WalletPQRole role, WalletPQPurpose purpose) {
+  if (role == WalletPQRole::primary65) {
+    return purpose == WalletPQPurpose::self_pay ? "TOS-QSP-MLDSA65-v3" : "";
+  }
   if (role == WalletPQRole::primary87) {
     return purpose == WalletPQPurpose::self_pay ? "TOS-QSP-MLDSA87-v2" : "";
   }
@@ -40,6 +82,8 @@ std::string_view context(WalletPQRole role, WalletPQPurpose purpose) {
       return role == WalletPQRole::rescue ? "TOS-RESCUE-FEE-PREP-v1" : "";
     case WalletPQPurpose::self_pay_v2_rescue:
       return role == WalletPQRole::rescue ? "TOS-QSP-SLH128S-v2" : "";
+    case WalletPQPurpose::self_pay_v3_rescue:
+      return role == WalletPQRole::rescue ? "TOS-QSP-SLH128S-v3" : "";
     case WalletPQPurpose::self_pay:
       return role == WalletPQRole::primary ? "TOS-QSP-MLDSA44-v1" : "TOS-QSP-SLH128S-v1";
   }
@@ -59,9 +103,7 @@ WalletPQSigner& WalletPQSigner::operator=(WalletPQSigner&&) noexcept = default;
 WalletPQSigner::~WalletPQSigner() = default;
 
 std::optional<WalletPQSigner> WalletPQSigner::generate(WalletPQRole role) {
-  const int size = role == WalletPQRole::primary || role == WalletPQRole::primary87 ? 32
-                   : role == WalletPQRole::rescue                                   ? 48
-                                                                                    : 0;
+  const int size = mldsa_suite(role) ? 32 : role == WalletPQRole::rescue ? 48 : 0;
   if (size == 0) {
     return std::nullopt;
   }
@@ -71,20 +113,18 @@ std::optional<WalletPQSigner> WalletPQSigner::generate(WalletPQRole role) {
   return from_seed(role, view(seed.bytes.data(), static_cast<std::size_t>(size)));
 }
 std::optional<WalletPQSigner> WalletPQSigner::from_seed(WalletPQRole role, std::string_view seed) {
-  const bool use_87 = role == WalletPQRole::primary87;
-  const bool use_mldsa = use_87 || role == WalletPQRole::primary;
-  if ((!use_mldsa && role != WalletPQRole::rescue) || seed.size() != (use_mldsa ? 32 : 48))
+  const auto* suite = mldsa_suite(role);
+  if ((!suite && role != WalletPQRole::rescue) || seed.size() != (suite ? 32 : 48))
     return std::nullopt;
   WalletPQSigner result;
   result.role_ = role;
   result.secret_ = std::make_unique<Secret>();
   auto bytes = reinterpret_cast<const std::uint8_t*>(seed.data());
-  if (use_mldsa) {
+  if (suite) {
     std::array<std::uint8_t, MLDSA87_PUBLICKEYBYTES> pk{};
-    const auto keypair = use_87 ? tos_wallet_pq87_native_keypair_internal : tos_wallet_pq_native_keypair_internal;
-    if (keypair(pk.data(), result.secret_->mldsa.bytes.data(), bytes) != 0)
+    if (suite->keypair(pk.data(), result.secret_->mldsa.bytes.data(), bytes) != 0)
       return std::nullopt;
-    result.public_key_.assign(view(pk.data(), use_87 ? MLDSA87_PUBLICKEYBYTES : MLDSA44_PUBLICKEYBYTES));
+    result.public_key_.assign(view(pk.data(), suite->key_bytes));
   } else {
     std::array<std::uint8_t, 32> pk{};
     if (slh_keygen_internal(result.secret_->slh.bytes.data(), pk.data(), bytes, bytes + 16, bytes + 32,
@@ -105,18 +145,15 @@ std::optional<std::string> WalletPQSigner::sign(WalletPQPurpose purpose, std::st
   auto message = reinterpret_cast<const std::uint8_t*>(digest.data());
   std::string result;
   VerifyResult verified;
-  if (role_ != WalletPQRole::rescue) {
-    const bool use_87 = role_ == WalletPQRole::primary87;
+  if (const auto* suite = mldsa_suite(role_)) {
     std::vector<std::uint8_t> prefix{0, static_cast<std::uint8_t>(ctx.size())};
     prefix.insert(prefix.end(), ctx.begin(), ctx.end());
     std::array<std::uint8_t, MLDSA87_BYTES> signature{};
-    const auto sign = use_87 ? tos_wallet_pq87_native_signature_internal : tos_wallet_pq_native_signature_internal;
-    if (sign(signature.data(), message, digest.size(), prefix.data(), prefix.size(), random.bytes.data(),
-             secret_->mldsa.bytes.data(), 0) != 0)
+    if (suite->sign(signature.data(), message, digest.size(), prefix.data(), prefix.size(), random.bytes.data(),
+                    secret_->mldsa.bytes.data(), 0) != 0)
       return std::nullopt;
-    result.assign(view(signature.data(), use_87 ? MLDSA87_BYTES : MLDSA44_BYTES));
-    verified =
-        use_87 ? verify_mldsa87(digest, ctx, result, public_key_) : verify_mldsa44(digest, ctx, result, public_key_);
+    result.assign(view(signature.data(), suite->signature_bytes));
+    verified = suite->verify(digest, ctx, result, public_key_);
   } else {
     std::array<std::uint8_t, 7856> signature{};
     if (slh_sign(signature.data(), message, digest.size(), reinterpret_cast<const std::uint8_t*>(ctx.data()),

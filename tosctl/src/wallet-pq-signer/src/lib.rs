@@ -26,6 +26,7 @@ pub enum Role {
     Primary = 1,
     Rescue = 2,
     Primary87 = 3,
+    Primary65 = 4,
 }
 
 impl Role {
@@ -33,6 +34,7 @@ impl Role {
         match self {
             Self::Primary => 1312,
             Self::Primary87 => 2592,
+            Self::Primary65 => 1952,
             Self::Rescue => 32,
         }
     }
@@ -40,6 +42,7 @@ impl Role {
         match self {
             Self::Primary => 2420,
             Self::Primary87 => 4627,
+            Self::Primary65 => 3309,
             Self::Rescue => 7856,
         }
     }
@@ -53,6 +56,7 @@ pub enum Purpose {
     Preparation = 3,
     SelfPay = 4,
     SelfPayV2Rescue = 5,
+    SelfPayV3Rescue = 6,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

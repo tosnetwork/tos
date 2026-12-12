@@ -977,6 +977,20 @@ jobs:
             --tosctl build/operator-rust-target/debug/tosctl --algorithm mldsa87 \
             --rescue-at-default-credit --out build/quantum-self-pay-cli-rescue-ci
 
+      - name: Create, restore and pay with the ML-DSA-65 wallet at CP21 32,000
+        timeout-minutes: 10
+        run: |
+          uv run python scripts/quantum-self-pay-cli-e2e.py --build-dir build \
+            --tosctl build/operator-rust-target/debug/tosctl --algorithm mldsa65 \
+            --out build/quantum-self-pay-cli-v3-ci
+
+      - name: Refuse v3 primary payment and deploy through rescue at CP21 20,000
+        timeout-minutes: 10
+        run: |
+          uv run python scripts/quantum-self-pay-cli-e2e.py --build-dir build \
+            --tosctl build/operator-rust-target/debug/tosctl --algorithm mldsa65 \
+            --rescue-at-default-credit --out build/quantum-self-pay-cli-v3-rescue-ci
+
       - name: Retain public self-pay proofs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -1001,6 +1015,14 @@ jobs:
             build/quantum-self-pay-cli-rescue-ci/*.boc
             build/quantum-self-pay-cli-rescue-ci/*-verifier.log
             build/quantum-self-pay-cli-rescue-ci/*-material/
+            build/quantum-self-pay-cli-v3-ci/*.json
+            build/quantum-self-pay-cli-v3-ci/*.boc
+            build/quantum-self-pay-cli-v3-ci/*-verifier.log
+            build/quantum-self-pay-cli-v3-ci/*-material/
+            build/quantum-self-pay-cli-v3-rescue-ci/*.json
+            build/quantum-self-pay-cli-v3-rescue-ci/*.boc
+            build/quantum-self-pay-cli-v3-rescue-ci/*-verifier.log
+            build/quantum-self-pay-cli-v3-rescue-ci/*-material/
           if-no-files-found: warn
           retention-days: 14
 

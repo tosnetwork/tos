@@ -22,6 +22,7 @@ pub fn role_tag(role: Role) -> &'static str {
     match role {
         Role::Primary => "ml-dsa-44",
         Role::Primary87 => "ml-dsa-87",
+        Role::Primary65 => "ml-dsa-65",
         Role::Rescue => "slh-dsa-sha2-128s",
     }
 }
@@ -50,7 +51,7 @@ async fn create_with_rng(
     fill: impl FnOnce(&mut [u8]) -> i32,
 ) -> Result<Signer, Rejected> {
     let size = match role {
-        Role::Primary | Role::Primary87 => 32,
+        Role::Primary | Role::Primary87 | Role::Primary65 => 32,
         Role::Rescue => 48,
     };
     let mut seed = ProtectedMemory::new(size).map_err(|_| Rejected)?;
@@ -116,6 +117,7 @@ pub fn restore_derived_and_wipe<'a>(
         let material = match role {
             Role::Primary => crate::kdf::Material::Primary,
             Role::Primary87 => crate::kdf::Material::Primary87,
+            Role::Primary65 => crate::kdf::Material::Primary65,
             Role::Rescue => crate::kdf::Material::Rescue,
         };
         let mut seed = ProtectedMemory::new(material.seed_bytes()).map_err(|_| Rejected)?;

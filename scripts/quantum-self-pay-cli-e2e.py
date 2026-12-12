@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove two real tosctl payments on a disposable Quantum self-pay chain."""
+"""Prove tosctl enrollment, restoration and payments on a disposable chain."""
 
 import argparse
 import asyncio
@@ -112,11 +112,11 @@ def check_committed_payment(transaction, receipt_hash, message_hash, recipient):
 
 
 async def exercise(build, tosctl, out, private, algorithm, rescue_at_default_credit):
-    use_87 = algorithm == "mldsa87"
-    version = 17 if use_87 else 16
-    credit = 32_000 if use_87 and not rescue_at_default_credit else 20_000
-    global_id = -5274187 if use_87 else -5274144
-    namespace = bytes.fromhex(("87" if use_87 else "44") * 32)
+    parameter_set = algorithm.removeprefix("mldsa")
+    version = 16 if parameter_set == "44" else 17
+    credit = 32_000 if version == 17 and not rescue_at_default_credit else 20_000
+    global_id = -5274100 - int(parameter_set)
+    namespace = bytes.fromhex(parameter_set * 32)
     rpc = "127.0.0.1:38547"
     config = private / "tosctl.json"
     await successful(tosctl, "config", "generate", "-o", config)
@@ -215,6 +215,33 @@ async def exercise(build, tosctl, out, private, algorithm, rescue_at_default_cre
         before = await account_at(verifier, anchor, lite, out, "funded", wallet, funded)
         assert before["balance"] == str(5 * TOS) and account_state(before).type_ == "account_uninit"
 
+        if algorithm == "mldsa65" and rescue_at_default_credit:
+            primary_boc = out / "insufficient-primary-credit.boc"
+            primary = await run(
+                tosctl,
+                "wallet",
+                "self-pay-send",
+                "--quantum-identity",
+                identity,
+                "--proof-config",
+                proof_config,
+                "--recipient",
+                "0:" + "d6" * 32,
+                "--amount-nanotos",
+                str(TOS),
+                "--output",
+                primary_boc,
+                "-c",
+                config,
+                env=create_env,
+            )
+            assert primary.returncode != 0 and "gas credit" in primary.stderr, primary.stderr
+            assert not primary_boc.exists()
+            write_json(
+                out / "primary-credit-refusal.json",
+                {"algorithm": algorithm, "gas_credit": credit, "signed_output_created": False},
+            )
+
         low_balance_boc = out / "insufficient-fees.boc"
         low_balance = await run(
             tosctl,
@@ -243,7 +270,7 @@ async def exercise(build, tosctl, out, private, algorithm, rescue_at_default_cre
         code_hash = None
         payments = (
             (create_env, restored_env, restored_env)
-            if use_87 and not rescue_at_default_credit
+            if version == 17 and not rescue_at_default_credit
             else (create_env, restored_env)
         )
         for number, env in enumerate(payments, start=1):
@@ -322,15 +349,15 @@ def main():
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--tosctl", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--algorithm", choices=("mldsa44", "mldsa87"), default="mldsa44")
+    parser.add_argument("--algorithm", choices=("mldsa44", "mldsa65", "mldsa87"), default="mldsa44")
     parser.add_argument(
         "--rescue-at-default-credit",
         action="store_true",
-        help="Pay with the v2 rescue key at CP21 credit 20,000",
+        help="Pay with the v2 or v3 rescue key at CP21 credit 20,000",
     )
     args = parser.parse_args()
-    if args.rescue_at_default_credit and args.algorithm != "mldsa87":
-        parser.error("--rescue-at-default-credit requires --algorithm mldsa87")
+    if args.rescue_at_default_credit and args.algorithm == "mldsa44":
+        parser.error("--rescue-at-default-credit requires --algorithm mldsa65 or mldsa87")
     out = args.out.resolve()
     out.mkdir()
     with tempfile.TemporaryDirectory(prefix="tos-self-pay-cli-") as private:

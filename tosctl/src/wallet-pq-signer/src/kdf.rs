@@ -25,6 +25,7 @@ pub struct DerivationContext {
 pub enum Material {
     Primary,
     Primary87,
+    Primary65,
     Rescue,
     /// Public independent random tree identity. Restoring a known tree must use
     /// its enrolled identity; replacement requires a newly generated identity.
@@ -36,7 +37,7 @@ pub enum Material {
 impl Material {
     pub fn seed_bytes(self) -> usize {
         match self {
-            Self::Primary | Self::Primary87 => 32,
+            Self::Primary | Self::Primary87 | Self::Primary65 => 32,
             Self::Rescue | Self::Fee { .. } => 48,
         }
     }
@@ -44,6 +45,7 @@ impl Material {
         let label: &[u8] = match self {
             Self::Primary => b"ML-DSA-44",
             Self::Primary87 => b"ML-DSA-87",
+            Self::Primary65 => b"ML-DSA-65",
             Self::Rescue => b"SLH-DSA-SHA2-128s",
             Self::Fee { .. } => b"TOS-FEE-LMS-SHA256-M32-v1",
         };
@@ -103,6 +105,7 @@ pub fn derive_signer_and_wipe(
     let material = match role {
         Role::Primary => Material::Primary,
         Role::Primary87 => Material::Primary87,
+        Role::Primary65 => Material::Primary65,
         Role::Rescue => Material::Rescue,
     };
     let mut seed = Zeroizing::new([0u8; 48]);
@@ -153,7 +156,7 @@ mod tests {
                             &vector["outputs"]["ML-DSA-44"]["info_hex"],
                             bytes(&vector["outputs"]["ML-DSA-44"]["material_hex"]),
                         ),
-                        Material::Primary87 => unreachable!("v1 fixture"),
+                        Material::Primary87 | Material::Primary65 => unreachable!("v1 fixture"),
                         Material::Rescue => (
                             &vector["outputs"]["SLH-DSA-SHA2-128s"]["info_hex"],
                             bytes(&vector["outputs"]["SLH-DSA-SHA2-128s"]["material_hex"]),

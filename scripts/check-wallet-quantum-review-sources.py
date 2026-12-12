@@ -19,6 +19,8 @@ SPEC.loader.exec_module(bundle)
 # validator suites and the v17 SLH-DSA tariff. Its wallet checks stay pinned
 # to the reviewed artifacts; record compatible dispatcher sources separately.
 # The suite 6 tariff of 8,000 gas updates the compatible dispatcher identities.
+# The separate v3 wallet adds a new role and derivation domain while the reviewed
+# bundle continues to exercise its v1 ABI and vectors.
 # These pairs are exact identities, not a rule that accepts later edits.
 COMPATIBLE_SOURCE_UPDATES = {
     "repository/crypto/pq/wallet-pq-signer-c.h": (
@@ -27,8 +29,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "d17bb7b0fede868aca2872674b454d217ae6eb84352a1421a3d4507a13a6ce6f",
         },
         {
-            "bytes": 2015,
-            "sha256": "f5de4e4e08b59720a12b0526e25580a14d6cef842007842aed58331bea46605d",
+            "bytes": 2110,
+            "sha256": "bf7d9267eea22e209dad596f419873aa02ac27a324412e0496a38244a701beff",
         },
     ),
     "repository/tosctl/src/node-control/contracts/src/wallet_quantum_manifest.rs": (
@@ -37,8 +39,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "058c170afeda46b05ce93b5f16bac201c70c4e4bef0c9ba01af00f25874681ee",
         },
         {
-            "bytes": 29931,
-            "sha256": "fdc2baad0a0495acac0c80ad7592f408207235c3ea1bd3c5dc7c88ad0249519c",
+            "bytes": 30037,
+            "sha256": "17e3913b0ad0ba119931e7f461d76e27ad424834ceeb093da4fbfffb8da60e65",
         },
     ),
     "repository/tosctl/src/wallet-pq-signer/src/kdf.rs": (
@@ -47,8 +49,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "7fafeb1316d17ef27d2d7bf368e2a3451dced935c9210f5f1554423bf46c999f",
         },
         {
-            "bytes": 9973,
-            "sha256": "73814be070c50ddeb099512fb67fbe52a1496d396285ad27b3d9db978586bf6f",
+            "bytes": 10121,
+            "sha256": "41a94fd4f12d32ced3df944786b4405955da00ae4410eabb7ab38478d598ac5e",
         },
     ),
     "repository/tosctl/src/vm/src/executor/pq.rs": (

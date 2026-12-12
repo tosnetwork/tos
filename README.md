@@ -31,7 +31,7 @@ quantum resistant.
 | Validator consensus | ML-DSA-44 (ID 1) by default. ML-DSA-65 (ID 6) and ML-DSA-87 (ID 5) when admitted by chain governance | Authenticity of PQ validator consensus signatures |
 | Validator stake | Authorization with an admitted consensus suite, bound to the staking account, election and ADNL | A stake registers only for the account that sends it and the key that signed it |
 | Contract verification | Native `PQCHECKSIG_SUITE` for suites 1–4 from version 16 and suites 5 and 6 from version 17, plus dedicated `PQCHECKSIG_MLDSA44`, `PQCHECKSIG_FALCON512_PADDED` and `LMSCHECKFEEHASH` | Explicit PQ authorization in contracts that use it |
-| Quantum wallet | ML-DSA-44 primary key, SLH-DSA-SHA2-128s protection and recovery key | Asset authority and recovery of a PQ-only wallet |
+| Quantum wallet | ML-DSA-44 primary key by default. ML-DSA-87 (v2) and ML-DSA-65 (v3) are selectable from v17. All profiles use a separate SLH-DSA-SHA2-128s protection and recovery key | Asset authority and recovery of a PQ-only wallet |
 | Wallet fees | LMS fee profile (hash-based, stateful) | Payment of the specified fee classes only; no asset authority |
 | Shielded note spending | One-time ML-DSA-44 key per note | Authorization bound to the private transaction intent |
 | Shielded note delivery | ML-KEM-768 + XChaCha20-Poly1305 | Confidential, authenticated delivery of note secrets |
@@ -54,8 +54,8 @@ Global version 17 activates suites 5 and 6. The verifier enforces each suite's i
 | 2 | Falcon-512, padded original profile | Falcon wallet authorization module | Experimental; formal FN-DSA will be a separately versioned profile |
 | 3 | SLH-DSA-SHA2-128s (FIPS 205) | Quantum wallet protection and recovery key | Implemented |
 | 4 | LMS fee profile | Quantum wallet fee authorization | Implemented; authorizes fees only |
-| 5 | ML-DSA-87 (FIPS 204) | Validator consensus keys, stake authorizations and validator votes | Available in the TVM from global version 17. Validator use requires ConfigParam 49 admission |
-| 6 | ML-DSA-65 (FIPS 204) | Validator consensus keys, stake authorizations and validator votes | Available in the TVM from global version 17. Validator use requires ConfigParam 49 admission |
+| 5 | ML-DSA-87 (FIPS 204) | Validator consensus keys, stake authorizations, validator votes and v2 Quantum wallet primary key | Available in the TVM from global version 17. Validator use requires ConfigParam 49 admission |
+| 6 | ML-DSA-65 (FIPS 204) | Validator consensus keys, stake authorizations, validator votes and v3 Quantum wallet primary key | Available in the TVM from global version 17. Validator use requires ConfigParam 49 admission |
 
 The wallet suites are implemented and tested in this repository. Production
 custody and default activation depend on the release gates in the
