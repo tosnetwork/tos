@@ -223,9 +223,9 @@
     {
       "workflow": "build-tos-linux-x86-64-shared.yml",
       "job": "build",
-      "name": "Install source-guard search tool",
+      "name": "Install native validator build dependencies",
       "original_sha256": "98a37e78ead17188b3f16cf4f8fdae999ee69a2d7e2c942e1908138a40b567ea",
-      "run_sha256": "98a37e78ead17188b3f16cf4f8fdae999ee69a2d7e2c942e1908138a40b567ea",
+      "run_sha256": "167623accc63e4933ffb315c5d060e15367978601affeb584a0aac3ba7769985",
       "original_if": null,
       "deduplicated": false
     },
@@ -324,7 +324,7 @@
       "job": "build",
       "name": "@if:matrix.os != 'ubuntu-24.04-arm'",
       "original_sha256": "cb1b7c59f760d0e633efe2454d9133d31e83e4b81f7b8294e37d33ff05779c56",
-      "run_sha256": "cb1b7c59f760d0e633efe2454d9133d31e83e4b81f7b8294e37d33ff05779c56",
+      "run_sha256": "a5432d6fe08513bf55fd30939fe9bc8675751851be154be993a064a4a5c534a5",
       "original_if": "matrix.os != 'ubuntu-24.04-arm'",
       "deduplicated": false
     },

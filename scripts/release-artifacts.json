@@ -15,6 +15,14 @@
     {
       "artifact": "tos-x86_64-linux",
       "workflow": "build-tos-linux-x86-64-appimage.yml"
+    },
+    {
+      "artifact": "tos-wallet-tools-x86_64-linux",
+      "workflow": "build-tos-linux-node-binaries.yml"
+    },
+    {
+      "artifact": "tos-wallet-tools-arm64-linux",
+      "workflow": "build-tos-linux-node-binaries.yml"
     }
   ],
   "release_sets": {
@@ -284,6 +292,16 @@
           "artifact": "tos-node-arm64-linux",
           "path": "BUILD-INFO",
           "name": "node-build-info-linux-arm64.txt"
+        },
+        {
+          "artifact": "tos-wallet-tools-x86_64-linux",
+          "path": "tos-wallet-tools-linux-x86_64.tar.gz",
+          "name": "tos-wallet-tools-linux-x86_64.tar.gz"
+        },
+        {
+          "artifact": "tos-wallet-tools-arm64-linux",
+          "path": "tos-wallet-tools-linux-arm64.tar.gz",
+          "name": "tos-wallet-tools-linux-arm64.tar.gz"
         }
       ],
       "bundles": [

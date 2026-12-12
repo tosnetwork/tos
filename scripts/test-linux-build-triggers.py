@@ -179,6 +179,20 @@ def tree_problems(workflows: Path = WORKFLOWS) -> list[str]:
 
 
 class TreeTest(unittest.TestCase):
+    def test_native_validator_platforms(self) -> None:
+        for filename, suffix in zip(SHARED_BUILDS, ("", "-arm"), strict=True):
+            with self.subTest(filename=filename):
+                job = (WORKFLOWS / filename).read_text().split("\njobs:\n")[1]
+                self.assertIn(f"        os: [ubuntu-24.04{suffix}, ubuntu-26.04{suffix}]\n", job)
+                self.assertIn("    runs-on: ${{ matrix.os }}\n", job)
+                self.assertIn("      fail-fast: false\n", job)
+                self.assertNotRegex(
+                    job, r"(?m)^\s*(?:continue-on-error|exclude|max-parallel|container):"
+                )
+                self.assertIn("./build-ubuntu-shared.sh -t -c", job)
+                self.assertIn("scripts/ci-ctest.py", job)
+                self.assertIn("clang-21", job)
+
     def test_every_linux_build_can_run(self) -> None:
         self.assertEqual(tree_problems(), [])
 
@@ -204,6 +218,29 @@ class TreeTest(unittest.TestCase):
                     "paths": [
                         ".github/workflows/build-tos-linux-node-binaries.yml",
                         "assembly/native/build-node-binaries.sh",
+                        "assembly/native/build-quantum-wallet-tools.sh",
+                        "scripts/quantum-wallet-tools-package.py",
+                        "CMakeLists.txt",
+                        "test/pq-native/data/proof-verify-real/**",
+                        "tosctl/src/Cargo.toml",
+                        "tosctl/src/node-control/nodectl/Cargo.toml",
+                        "tosctl/src/node-control/commands/Cargo.toml",
+                        "tosctl/src/node-control/contracts/Cargo.toml",
+                        "tosctl/src/node-control/common/src/app_config.rs",
+                        "tosctl/src/node-control/contracts/src/proven_getters.rs",
+                        "scripts/quantum_self_pay_receipts.py",
+                        "scripts/test_quantum_self_pay_fixture.py",
+                        "pyproject.toml",
+                        "uv.lock",
+                        "test/tostester/**",
+                        "scripts/quantum-self-pay-cli-e2e.py",
+                        "lite-client/proof-verify/**",
+                        "crypto/pq/wallet-*",
+                        "crypto/smartcont/wallet-quantum-self-pay*.fc",
+                        "tosctl/src/wallet-pq-signer/**",
+                        "tosctl/src/node-control/commands/src/commands/nodectl/wallet_self_pay_cmd.rs",
+                        "tosctl/src/node-control/contracts/src/wallet_self_pay.rs",
+                        "tosctl/src/node-control/contracts/assets/quantum-self-pay-*.boc",
                         "scripts/release-artifacts.json",
                         "test/pq-mldsa44/consensus_key_tool_test.py",
                         "scripts/install-llvm-toolchain.sh",
@@ -228,6 +265,23 @@ class TreeTest(unittest.TestCase):
                     "paths": [
                         ".github/workflows/build-tos-macos-15-arm64-release.yml",
                         "assembly/native/build-macos-release.sh",
+                        "assembly/native/build-quantum-wallet-tools.sh",
+                        "scripts/quantum-wallet-tools-package.py",
+                        "CMakeLists.txt",
+                        "test/pq-native/data/proof-verify-real/**",
+                        "tosctl/src/Cargo.toml",
+                        "tosctl/src/node-control/nodectl/Cargo.toml",
+                        "tosctl/src/node-control/commands/Cargo.toml",
+                        "tosctl/src/node-control/contracts/Cargo.toml",
+                        "tosctl/src/node-control/common/src/app_config.rs",
+                        "tosctl/src/node-control/contracts/src/proven_getters.rs",
+                        "lite-client/proof-verify/**",
+                        "crypto/pq/wallet-*",
+                        "crypto/smartcont/wallet-quantum-self-pay*.fc",
+                        "tosctl/src/wallet-pq-signer/**",
+                        "tosctl/src/node-control/commands/src/commands/nodectl/wallet_self_pay_cmd.rs",
+                        "tosctl/src/node-control/contracts/src/wallet_self_pay.rs",
+                        "tosctl/src/node-control/contracts/assets/quantum-self-pay-*.boc",
                         "scripts/release-artifacts.json",
                         "test/pq-mldsa44/consensus_key_tool_test.py",
                         "rust-toolchain.toml",

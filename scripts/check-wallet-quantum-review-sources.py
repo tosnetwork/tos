@@ -23,17 +23,6 @@ SPEC.loader.exec_module(bundle)
 # bundle continues to exercise its v1 ABI and vectors.
 # These pairs are exact identities, not a rule that accepts later edits.
 COMPATIBLE_SOURCE_UPDATES = {
-    # Only the comment listing the v16 and v17 suite IDs changed.
-    "repository/crypto/smartcont/pq.fc": (
-        {
-            "bytes": 844,
-            "sha256": "a0c96e263fcebd66f68bdd71a6cd5266678b588d2b851568729464980640f12d",
-        },
-        {
-            "bytes": 896,
-            "sha256": "976ea7010b5a35fee9316c9dc5c25f15b8697ea74f5ae85faba6c68f3e25279a",
-        },
-    ),
     "repository/crypto/pq/wallet-pq-signer-c.h": (
         {
             "bytes": 1921,

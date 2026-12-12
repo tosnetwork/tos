@@ -18,11 +18,9 @@ concurrency:
 env:
   # Explicit public namespace for disposable CI networks.
   TOS_AUTH_NETWORK_TAG: "4343434343434343434343434343434343434343434343434343434343434343"
-  REGISTRY: ghcr.io
 
 permissions:
   contents: read
-  packages: read
 
 jobs:
   build:
@@ -32,15 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
+        os: [ubuntu-24.04, ubuntu-26.04]
     runs-on: ${{ matrix.os }}
-    # Use pre-built builder image with Clang 21 + uv already installed.
-    # No external script downloads at build time — eliminates supply chain risk.
-    container:
-      image: ghcr.io/${{ github.repository }}-builder:${{ matrix.os }}
-      credentials:
-        username: ${{ github.repository_owner }}
-        password: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
     - name: Check out repository
@@ -48,16 +39,31 @@ jobs:
       with:
         fetch-depth: 0
 
+    - name: Check native validator build host
+      env:
+        RUNNER_LABEL: ${{ matrix.os }}
+      run: |
+        . /etc/os-release
+        test "$ID" = ubuntu
+        test "${RUNNER_LABEL%-arm}" = "ubuntu-$VERSION_ID"
+        test "$(uname -m)" = x86_64
+
     - name: Trust this checkout for repository tests
       run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-    # test-quorum-static-grep is part of the full CTest registry and fails
-    # closed when its search tool is absent. Keep that dependency explicit
-    # rather than relying on the contents of the pre-built builder image.
-    - name: Install source-guard search tool
+    - name: Install native validator build dependencies
       run: |
-        apt-get update
-        apt-get install -y ripgrep
+        set -euo pipefail
+        . /etc/os-release
+        sudo apt-get update
+        sudo apt-get install -y build-essential git cmake ninja-build libjemalloc-dev ccache ripgrep \
+          autoconf automake libtool pkg-config gperf jq libgmp-dev libssl-dev python3-dev
+        case "$VERSION_ID" in
+          24.04) sudo scripts/install-llvm-toolchain.sh 21 ;;
+          26.04) sudo apt-get install -y clang-21 lld-21 ;;
+          *) exit 1 ;;
+        esac
+        clang-21 --version
 
     - name: Reuse compatible native compiler objects
       uses: ./.github/actions/native-cache
@@ -83,6 +89,14 @@ jobs:
         git -C "$GITHUB_WORKSPACE" \
           -c safe.directory="$GITHUB_WORKSPACE" \
           diff --exit-code
+
+    # The suite reads git history and runs uv-based harnesses.
+    - name: Install uv
+      uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      # Pinned to scripts/build-tool-pins.json, so the step never looks up the
+      # latest release over the GitHub API.
+      with:
+        version: "0.11.7"
 
     - name: Run unit tests
       run: |

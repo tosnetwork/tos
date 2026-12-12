@@ -37,7 +37,7 @@ Validators are the verification backbone for AI actor workflows. Agent runners, 
 ## Production Hardware Requirements
 
 The following requirements apply to a normal TOS validator participating in
-consensus. The supported platform is Ubuntu 24.04 on x86-64 or arm64.
+consensus. Supported hosts run Ubuntu 24.04 or 26.04 LTS on x86-64 or arm64.
 Use a validator binary built with the production configuration and dedicate
 the node to its validator workload.
 
@@ -49,7 +49,7 @@ the node to its validator workload.
 | Storage | 100 GB NVMe SSD; a SATA SSD is not enough, see [Storage](#storage) | 2 × 1.92 TB enterprise NVMe SSD; target at least 250k read IOPS and 83k write IOPS per device |
 | Network | 200 Mbps symmetric bandwidth and about 70 TB of monthly transfer in and out combined, unmetered preferred; a public IPv4 address is strongly preferred. See [Bandwidth](#bandwidth) | 1 Gbps symmetric bandwidth, unmetered, with at least 200 Mbps of sustained upload, and a fixed public IPv4 address on the host's own interface (no NAT or port forwarding) |
 | Hosting and path | Any host whose ADNL and QUIC UDP ports are reachable from the other validators | Dedicated bare metal in a data center; no shared VPS or residential connection. UDP for ADNL and QUIC must not be filtered, shaped or rate-limited on the path, and the round-trip time to most other validators should be at most about 50-80 ms. See [Hosting and network path](#hosting-and-network-path) |
-| Operating system | Ubuntu 24.04 on x86-64 or arm64 | Ubuntu 24.04 on x86-64 or arm64, on a dedicated host |
+| Operating system | Ubuntu 24.04 or 26.04 LTS on x86-64 or arm64 | Ubuntu 24.04 or 26.04 LTS on x86-64 or arm64, on a dedicated host |
 
 ### Bandwidth
 
@@ -263,7 +263,7 @@ Use `tosctl`, the lite client, the remote validator console, the wallet and
 SDK, and the contract tools from macOS. See
 [macOS Development Build](../BUILD.md#macos-development-build) for source
 builds and local networks. The Apple silicon tools artifact excludes
-`validator-engine`. Run a supported validator on Ubuntu 24.04.
+`validator-engine`. Run a supported validator on Ubuntu 24.04 or 26.04 LTS.
 
 If you operate a validator on macOS, plan the move to a supported Ubuntu
 host before your next production rollout. Follow the

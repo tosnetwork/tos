@@ -42,7 +42,7 @@ Use the tools built from the TOS release selected for your network. The
 vote tools in `/usr/local/bin`. The [macOS tools package](tos-release-policy.md#macos-binaries)
 includes both tools on Apple silicon. Intel Mac operators can build them
 from source. Both are local provisioning tools and use POSIX file
-permissions. Deploy the validator on Ubuntu 24.04 on x86-64 or arm64.
+permissions. Deploy the validator on Ubuntu 24.04 or 26.04 LTS on x86-64 or arm64.
 
 | Tool | Purpose | Source build target |
 |---|---|---|

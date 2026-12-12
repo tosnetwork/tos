@@ -473,7 +473,6 @@ with (
             expected = (
                 "release-grade measurement refuses open correctness questions: "
                 "classical-e2e-fixtures-incompatible-with-pq-consensus, "
-                "classical-stake-producers-incompatible-with-pq-elector, "
                 "merkle-base-state-mismatch"
             )
             if expected not in str(exc):
