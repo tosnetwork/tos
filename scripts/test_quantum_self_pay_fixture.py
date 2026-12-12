@@ -7,13 +7,14 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from pytosiq_core import Address, Builder
+from pytosiq_core import Address, Builder, Transaction
 from quantum_self_pay_fixture import (
     GLOBAL_ID,
     NAMESPACE,
@@ -22,6 +23,13 @@ from quantum_self_pay_fixture import (
     byte_chain,
     one_cell,
     source_commit,
+)
+from quantum_self_pay_receipts import (
+    file_sha256,
+    proof_index,
+    replay_proof,
+    transaction_from_archive,
+    validate_gas,
 )
 
 
@@ -62,7 +70,7 @@ class CliReceiptTests(unittest.TestCase):
                 )
 
         self.assertEqual(asyncio.run(verify(False)), account)
-        with self.assertRaisesRegex(AssertionError, "proof"):
+        with self.assertRaisesRegex(ValueError, "proof"):
             asyncio.run(verify(True))
 
     def test_balance_proof_waits_for_the_shard_client_to_apply_the_observed_block(self):
@@ -91,13 +99,174 @@ class CliReceiptTests(unittest.TestCase):
         transaction = Builder().store_ref(inbound).end_cell()
         recipient = Address("0:" + "d7" * 32)
         info = SimpleNamespace(dest=recipient, value=SimpleNamespace(tomis=cli.TOS))
-        decoded = SimpleNamespace(
-            description=SimpleNamespace(aborted=False), out_msgs=[SimpleNamespace(info=info)]
+        description = SimpleNamespace(
+            aborted=False,
+            compute_ph=SimpleNamespace(type_="vm", success=True),
+            action=SimpleNamespace(valid=True, success=True),
         )
-        with patch.object(cli.Transaction, "deserialize", return_value=decoded):
+        decoded = SimpleNamespace(description=description, out_msgs=[SimpleNamespace(info=info)])
+        with patch.object(Transaction, "deserialize", return_value=decoded):
             cli.check_committed_payment(transaction, transaction.hash, other.hash, recipient)
-            with self.assertRaisesRegex(AssertionError, "different input was committed"):
+            with self.assertRaisesRegex(ValueError, "different input was committed"):
                 cli.check_committed_payment(transaction, transaction.hash, sent.hash, recipient)
+
+
+class PackagedPaymentEvidenceTests(unittest.TestCase):
+    def test_transaction_rejections_survive_optimized_python(self):
+        script = """
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from pytosiq_core import Address, Builder, Transaction
+from quantum_self_pay_receipts import TOS, check_committed_payment
+
+signed = Builder().store_uint(1, 8).end_cell()
+inbound = Builder().store_bit(1).store_ref(signed).end_cell()
+transaction = Builder().store_ref(inbound).end_cell()
+recipient = Address("0:" + "d7" * 32)
+other_recipient = Address("0:" + "d8" * 32)
+tests = {
+    "changed transaction hash": ("account proof did not authenticate transaction", bytes(32), signed.hash),
+    "different inbound message": ("different input was committed", transaction.hash, bytes(32)),
+    "aborted transaction": ("payment transaction was aborted", transaction.hash, signed.hash),
+    "failed compute": ("payment VM execution failed", transaction.hash, signed.hash),
+    "failed actions": ("payment action phase failed", transaction.hash, signed.hash),
+    "different recipient": ("different payment was committed", transaction.hash, signed.hash),
+    "different amount": ("different payment was committed", transaction.hash, signed.hash),
+}
+for problem, (error, tx_hash, message_hash) in tests.items():
+    description = SimpleNamespace(
+        aborted=problem == "aborted transaction",
+        compute_ph=SimpleNamespace(type_="vm", success=problem != "failed compute"),
+        action=SimpleNamespace(valid=True, success=problem != "failed actions"),
+    )
+    info = SimpleNamespace(
+        dest=other_recipient if problem == "different recipient" else recipient,
+        value=SimpleNamespace(tomis=TOS - 1 if problem == "different amount" else TOS),
+    )
+    decoded = SimpleNamespace(description=description, out_msgs=[SimpleNamespace(info=info)])
+    with patch.object(Transaction, "deserialize", return_value=decoded):
+        try:
+            check_committed_payment(transaction, tx_hash, message_hash, recipient)
+        except ValueError as exc:
+            if str(exc) != error:
+                raise
+        else:
+            raise RuntimeError(f"optimized interpreter accepted {problem}")
+    description.aborted = False
+    description.compute_ph.success = True
+    description.action.success = True
+    info.dest = recipient
+    info.value.tomis = TOS
+    with patch.object(Transaction, "deserialize", return_value=decoded):
+        check_committed_payment(transaction, transaction.hash, signed.hash, recipient)
+"""
+        result = subprocess.run(
+            [sys.executable, "-O", "-c", script],
+            cwd=Path(__file__).parent,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @staticmethod
+    def config(version, credit, paid):
+        protocol = Builder().store_uint(0xC4, 8).store_uint(version, 32).store_uint(0, 64)
+        gas = Builder().store_uint(0xD1, 8).store_uint(0, 64).store_uint(0, 64).store_uint(0xDD, 8)
+        for number in (1, paid, credit, 1_000_000, 0, 0):
+            gas.store_uint(number, 64)
+        rows = []
+        for param, builder in ((8, protocol), (21, gas)):
+            cell = builder.end_cell()
+            rows.append(
+                {
+                    "index": param,
+                    "cell_hash": cell.hash.hex(),
+                    "boc": base64.b64encode(cell.to_boc()).decode(),
+                }
+            )
+        return {"config_params": rows}
+
+    def test_credit_and_paid_limits_are_read_from_authenticated_cells(self):
+        for version, credit, paid in (
+            (16, 32_000, 29_000),
+            (17, 20_000, 29_000),
+            (17, 32_000, 28_999),
+        ):
+            with self.subTest(version=version, credit=credit, paid=paid):
+                with self.assertRaisesRegex(ValueError, "authenticated CP8 or CP21"):
+                    validate_gas(self.config(version, credit, paid), 32_000, 29_000)
+        for credit, paid in ((32_000, 29_000), (20_000, 24_000)):
+            self.assertEqual(
+                validate_gas(self.config(17, credit, paid), credit, paid),
+                {"version": 17, "gas_credit": credit, "gas_limit": paid},
+            )
+
+    def test_replay_requires_raw_config_material_and_indexes_its_bytes(self):
+        address = "0:" + "d7" * 32
+        target = {
+            "workchain": -1,
+            "shard": "8000000000000000",
+            "seqno": 20,
+            "root_hash": "1" * 64,
+            "file_hash": "2" * 64,
+        }
+        with tempfile.TemporaryDirectory() as scratch:
+            out = Path(scratch)
+            material = out / "wallet-material"
+            material.mkdir()
+            (material / "account.tl").write_bytes(b"public account proof")
+            request = out / "wallet-request.json"
+            request.write_text(
+                json.dumps(
+                    {
+                        "mode": "historical",
+                        "target": target,
+                        "account": address,
+                        "config_params": [8, 21],
+                    }
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "lacks raw account or configuration material"):
+                replay_proof(Path("verifier"), out, "wallet", address, config=True)
+            config = material / "config.tl"
+            config.write_bytes(b"public config proof")
+            result = {
+                **self.config(17, 32_000, 29_000),
+                "status": "verified",
+                "interface": "tos-proof-verify/1",
+                "request_sha256": file_sha256(request),
+                "target": target,
+                "account": {"address": address},
+            }
+            (out / "wallet-result.json").write_text(json.dumps(result))
+            with patch("quantum_self_pay_receipts.subprocess.run") as verify:
+                verify.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(result))
+                self.assertEqual(
+                    replay_proof(Path("verifier"), out, "wallet", address, config=True), result
+                )
+                altered = {**result, "target": {**target, "seqno": 21}}
+                verify.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(altered))
+                with self.assertRaisesRegex(ValueError, "proof replay differs"):
+                    replay_proof(Path("verifier"), out, "wallet", address, config=True)
+            self.assertEqual(proof_index(out)["wallet-material/config.tl"], file_sha256(config))
+
+    def test_transaction_requires_nonempty_boc_with_matching_hash(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "transaction.json"
+            path.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "missing raw finalized payment transaction"):
+                transaction_from_archive(path)
+            cell = Builder().store_uint(12, 8).end_cell()
+            transaction = {"hash": "0" * 64, "boc": cell.to_boc().hex()}
+            path.write_text(json.dumps(transaction))
+            with self.assertRaisesRegex(ValueError, "archived transaction hash differs"):
+                transaction_from_archive(path)
+            transaction["hash"] = cell.hash.hex()
+            path.write_text(json.dumps(transaction))
+            self.assertEqual(transaction_from_archive(path), cell)
 
 
 class FixtureTests(unittest.TestCase):
