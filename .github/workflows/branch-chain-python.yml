@@ -552,7 +552,7 @@ jobs:
 
           out, suite, source_commit, engine_sha = Path(sys.argv[1]), *sys.argv[2:]
           version, algorithm, mask, size = {
-              "mldsa44": (16, 1, None, 2420), "mldsa65": (17, 6, 4, 3309)
+              "mldsa44": (16, 1, None, 2420), "mldsa65": (17, 5, 4, 3309)
           }[suite]
           outcome = json.loads((out / "governance-outcome.json").read_text())
           assert (outcome["global_version"], outcome["algorithm_id"], outcome["admission_mask"], outcome["signature_bytes"]) == (version, algorithm, mask, size), outcome
@@ -625,8 +625,8 @@ jobs:
           from tostester.n6_cluster import reconcile_workload_blocks, workload_steady_masterchain_blocks
 
           report = json.loads(Path(sys.argv[1]).read_bytes())
-          roster = [1, 6, 5, 1]
-          assert report["consensus_algorithm_ids_by_seat"] == roster, report
+          roster = [1, 5, 6, 1]  # ML-DSA-44, 65, 87, 44
+          assert report["consensus_algorithm_ids_by_seat"] == roster, report["consensus_algorithm_ids_by_seat"]
           params = report["chain_config"]
           version = Cell.one_from_boc(bytes.fromhex(params["8"]["boc"])).begin_parse()
           policy = Cell.one_from_boc(bytes.fromhex(params["49"]["boc"])).begin_parse()

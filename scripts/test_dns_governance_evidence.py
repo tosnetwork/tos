@@ -18,7 +18,7 @@ class DnsGovernanceEvidenceTests(unittest.TestCase):
     def test_explicit_consensus_profiles(self):
         profile = DNS["governance_profile"]
         self.assertEqual(profile("mldsa44"), (16, 1, None))
-        self.assertEqual(profile("mldsa65"), (17, 6, 4))
+        self.assertEqual(profile("mldsa65"), (17, 5, 4))
         with self.assertRaisesRegex(ValueError, "unknown DNS governance suite"):
             profile("mldsa87")
 
@@ -39,7 +39,7 @@ class DnsGovernanceEvidenceTests(unittest.TestCase):
 
         inspect = DNS["governance_vote_fields"]
         self.assertEqual(
-            inspect(body(), subject, 6),
+            inspect(body(), subject, 5),
             {"query_id": 7, "validator_index": 0, "signature_bytes": 3309},
         )
         for vote in (body(opcode=1), body(digest=b"b" * 32), body(size=2420)):
@@ -47,7 +47,7 @@ class DnsGovernanceEvidenceTests(unittest.TestCase):
                 self.subTest(vote=vote.hash),
                 self.assertRaisesRegex(ValueError, "DNS governance vote"),
             ):
-                inspect(vote, subject, 6)
+                inspect(vote, subject, 5)
 
     def test_rpc_failure_is_not_an_absent_parameter(self):
         read = DNS["param4_root_id"]

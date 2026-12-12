@@ -8,7 +8,7 @@
 //   code cell, and rejects a source with a syntax error (the negative control:
 //   a compiler that answered "ok" to everything would pass the first check);
 // - the emulator reports the same commit. The emulator and the standalone
-//   Fift executable reject suite 5 under v16 and verify its signature under v17.
+//   Fift executable reject the v17 suites under v16 and verify them under v17.
 'use strict';
 
 const path = require('path');

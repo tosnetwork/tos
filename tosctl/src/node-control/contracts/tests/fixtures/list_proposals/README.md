@@ -32,8 +32,8 @@ disposable development network; nothing in them is secret.
 
 The configuration contract's code as the generated zerostate deploys it
 (representation hash
-`ff6af66d1a247036cc4c8c5a74ab3b156b4cfbdd8aa2d43e712e84674f7f5b80`; file SHA-256
-`78e4abd8b53add13471ea19597c393fb60f76f7c5e7fb868ee0528be02f673ed`), serialized the
+`0832a7de3e0e31d0a8ef5570c269615254c670f25065b8bce67634494c447e03`; file SHA-256
+`2bf0cfb04d55f0c418031b41d1e7074d64ddac5dc32110cffae0ab10fb514f6c`), serialized the
 way an account query returns it. The stored-state reader also accepts the previous
 Config revisions with the same storage layout. `config_list_proposals_sandbox.rs`
 checks this fixture against a generated zerostate.
@@ -84,5 +84,7 @@ validation, the removal of the `seqno` getter and the removal of the ConfigParam
 controller-policy rules each changed the code without changing the proposal storage
 layout. The ML-DSA-87 calibration changes the bytecode again through the shared
 validator-vote fee. ML-DSA-65 extends suite admission and vote verification with
-the same proposal storage layout. The decoder accepts five Config code hashes.
+the same proposal storage layout. The v17 suite assignment uses ID 5 for ML-DSA-65
+and ID 6 for ML-DSA-87 while preserving the layout again. The decoder accepts
+six Config code hashes, including the earlier suite assignment for archived state.
 The genesis-code test checks both hash membership and exact BOC bytes.

@@ -199,6 +199,7 @@ int main() {
   assert(material87.algorithm == PQAlgorithmId::mldsa87);
   assert(material87.seed().size() == consensus_seed_bytes);
   assert(material87.encoded().size() == tagged_consensus_key_bytes);
+  assert(material87.encoded().starts_with(std::string_view("TOSPQ\x02\x06\x00", 8)));
   const auto restored87 = dir + "/restored87.key";
   const auto imported87 = import_consensus_key(restored87, material87.encoded());
   assert(std::get<ConsensusPQKey>(imported87) == std::get<ConsensusPQKey>(generated87));
@@ -215,12 +216,19 @@ int main() {
   assert(!read_consensus_key_material(path65, material65));
   assert(material65.algorithm == suite65);
   assert(material65.seed().size() == consensus_seed_bytes);
-  assert(material65.encoded().starts_with(std::string_view("TOSPQ\x01\x06\x00", 8)));
+  assert(material65.encoded().starts_with(std::string_view("TOSPQ\x02\x05\x00", 8)));
   const auto restored65 = dir + "/restored65.key";
   const auto imported65 = import_consensus_key(restored65, material65.encoded());
   assert(std::get<ConsensusPQKey>(imported65) == std::get<ConsensusPQKey>(generated65));
   assert(std::get<ValidatorPQKeyStore>(load_consensus_key(restored65)).consensus_key() ==
          std::get<ConsensusPQKey>(generated65));
+
+  for (const char suite : {'\x05', '\x06'}) {
+    const std::string path = dir + "/old-tag-" + std::to_string(suite) + ".key";
+    const std::string old_key = std::string("TOSPQ\x01", 6) + suite + '\0' + seed;
+    write_file(path, old_key, 0600);
+    assert(refusal(load_consensus_key(path)) == ConsensusKeyFileError::wrong_size);
+  }
 
   std::printf(
       "CONSENSUS_KEY_FILE_OK create/load/import round-trips; symlink, directory, "

@@ -4846,7 +4846,7 @@ fn assert_complaint_is_carried(chain: &mut Chain, validators: &[&PqValidator], e
         let idx = index_of(chain, voter);
         let signature = voter.sign(&complaint_vote_preimage(chain, idx, election, &complaint));
 
-        if round == 0 && voter.algorithm_id() == 5 {
+        if round == 0 && voter.algorithm_id() == chain_block::MLDSA87_ALGORITHM_ID {
             let underfunded = chain
                 .blockchain
                 .send_message(sender.build_message(

@@ -10,7 +10,7 @@ from pytosiq_core import Address, Cell, MessageAny, Transaction
 from pytosiq_core.tlb.config import ConfigParam8, ConfigParam21
 
 TOS = 10**9
-V3_CODE = "60894a6976eb5ade062dc8a07a437596016c3d097d5ec2930c1c2969a185fca5"
+V3_CODE = "f51ba3f47d6bf7a6ca8087b281c31b2363361def54ec3c7bb8c01675fe9dc0a3"
 BLOCK_FIELDS = ("workchain", "shard", "seqno", "root_hash", "file_hash")
 MATERIAL_FILE = re.compile(r"(?:masterchain-info|config|account|chain-\d{4}|descent-\d{4})\.tl")
 

@@ -544,7 +544,7 @@ def main(out, *, include_mldsa87=False):
         add(
             "mldsa87-before-v17",
             "E5",
-            "int:5",
+            "int:6",
             msg,
             CTX_ML,
             mldsa87_signature,
@@ -554,7 +554,7 @@ def main(out, *, include_mldsa87=False):
         add(
             "mldsa87-base-out-of-gas",
             "E-14",
-            "int:5",
+            "int:6",
             msg,
             CTX_ML,
             mldsa87_signature,
@@ -565,7 +565,7 @@ def main(out, *, include_mldsa87=False):
         add(
             "mldsa87-truncated-signature",
             "E9",
-            "int:5",
+            "int:6",
             msg,
             CTX_ML,
             mldsa87_signature[:-1],
@@ -575,7 +575,7 @@ def main(out, *, include_mldsa87=False):
         add(
             "mldsa87-invalid-signature",
             "I",
-            "int:5",
+            "int:6",
             msg,
             CTX_ML,
             mldsa87_signature,

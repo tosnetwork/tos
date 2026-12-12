@@ -6,8 +6,8 @@
 ;; have refused after it was already authoritative, which is a halt rather than a bad
 ;; registration.
 ;;
-;; Requires TVM version 16 for SHA256C. Nothing here verifies a signature; that is
-;; PQCHECKSIG_MLDSA44, declared in pq.fc.
+;; Requires TVM version 16 for SHA256C and ML-DSA-44 verification, and version 17
+;; for ML-DSA-65 and ML-DSA-87 verification. The opcodes are declared in pq.fc.
 
 
 ;; The key material the descriptor is built from: the admitted suite, the canonical
@@ -17,13 +17,14 @@
 
 ;; Validator-specific decoding keeps the frozen wallet and application codec
 ;; byte-identical. Their ML-DSA-44 stored-key paths stay in pq-bytes.fc.
-const int pq::algorithm::mldsa87 = 5;
-const int pq::algorithm::mldsa65 = 6;
+const int pq::algorithm::mldsa65 = 5;
+const int pq::algorithm::mldsa87 = 6;
 const int pq::mldsa87_public_key_bytes = 2592;
 const int pq::mldsa87_signature_bytes = 4627;
 const int pq::mldsa65_public_key_bytes = 1952;
 const int pq::mldsa65_signature_bytes = 3309;
 
+;; CP49 and CP50 retain their existing bit order independently of the suite IDs.
 int pq::suite_bit(int algorithm_id) inline {
   if (algorithm_id == pq::algorithm::mldsa44) {
     return 1;

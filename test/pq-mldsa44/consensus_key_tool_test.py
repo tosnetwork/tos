@@ -82,7 +82,16 @@ def check(tool: Path, work: Path, shim: Path | None) -> None:
     if not shown44.stdout.startswith(b"algorithm mldsa44\n") or explicit44.stat().st_size != 32:
         raise Failure("explicit ML-DSA-44 changed the legacy encoding")
 
-    for algorithm in ("mldsa65", "mldsa87"):
+    for suite in (5, 6):
+        legacy = home / f"old-tag-suite-{suite}.key"
+        old_seed = b"TOSPQ\x01" + suite.to_bytes(2, "little") + bytes.fromhex(SEED_HEX)
+        refused = run(tool, ["import", str(legacy)], old_seed.hex().encode())
+        if refused.returncode == 0 or b"unsupported encoding" not in refused.stderr:
+            raise Failure(f"import did not refuse the old tagged suite {suite}")
+        if legacy.exists():
+            raise Failure(f"refused old tagged suite {suite} wrote a key file")
+
+    for algorithm, suite in (("mldsa65", 5), ("mldsa87", 6)):
         key = home / f"{algorithm}.key"
         flags = ["--algorithm", algorithm]
         prefix = f"algorithm {algorithm}\n".encode()
@@ -91,6 +100,8 @@ def check(tool: Path, work: Path, shim: Path | None) -> None:
             raise Failure(f"{algorithm} generation failed")
         if key.stat().st_size != 40 or key.stat().st_mode & 0o077:
             raise Failure("the tagged key file has an incorrect size or permissions")
+        if key.read_bytes()[:8] != b"TOSPQ\x02" + suite.to_bytes(2, "little"):
+            raise Failure(f"{algorithm} did not use tagged encoding v2 with suite {suite}")
         exported = run(tool, ["export", str(key)])
         if exported.returncode != 0 or len(exported.stdout.strip()) != 80:
             raise Failure(f"{algorithm} export did not preserve the tagged encoding")
