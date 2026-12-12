@@ -111,7 +111,7 @@ def check_committed_payment(transaction, receipt_hash, message_hash, recipient):
     assert outgoing.dest == recipient and outgoing.value.tomis == TOS
 
 
-async def exercise(build, tosctl, out, private, algorithm, rescue_at_default_credit):
+async def exercise(build, tosctl, verifier, out, private, algorithm, rescue_at_default_credit):
     parameter_set = algorithm.removeprefix("mldsa")
     version = 16 if parameter_set == "44" else 17
     credit = 32_000 if version == 17 and not rescue_at_default_credit else 20_000
@@ -158,7 +158,6 @@ async def exercise(build, tosctl, out, private, algorithm, rescue_at_default_cre
     wallet = Address(json.loads(identity.read_text())["address"])
     assert wallet.wc == 0
 
-    verifier = build / "lite-client/proof-verify/tos-proof-verify"
     anchor, lite = out / "anchor.json", out / "lite.json"
     proof_config, pin_file = out / "proof-config.json", out / "network-pin.json"
     async with Network(Install(build, ROOT), out / "network", base_port=39240) as network:
@@ -348,6 +347,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--tosctl", type=Path, required=True)
+    parser.add_argument("--proof-verifier", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--algorithm", choices=("mldsa44", "mldsa65", "mldsa87"), default="mldsa44")
     parser.add_argument(
@@ -356,6 +356,7 @@ def main():
         help="Pay with the v2 or v3 rescue key at CP21 credit 20,000",
     )
     args = parser.parse_args()
+    verifier = args.proof_verifier or args.build_dir / "lite-client/proof-verify/tos-proof-verify"
     if args.rescue_at_default_credit and args.algorithm == "mldsa44":
         parser.error("--rescue-at-default-credit requires --algorithm mldsa65 or mldsa87")
     out = args.out.resolve()
@@ -365,6 +366,7 @@ def main():
             exercise(
                 args.build_dir.resolve(),
                 args.tosctl.resolve(),
+                verifier.resolve(),
                 out,
                 Path(private),
                 args.algorithm,

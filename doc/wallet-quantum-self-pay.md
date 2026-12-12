@@ -7,14 +7,43 @@ the [release status](wallet-quantum-release-status.md).
 
 ## Create, restore, and fund a wallet with tosctl
 
-Build `tosctl` with its existing `pq-wallet` feature. Use the encrypted vault
-from your local `tosctl` configuration. Obtain the intended chain's signed
-global ID (ConfigParam 19), AUTH namespace (ConfigParam 48), zerostate, and
-lite-server configuration before creating an address.
+Use the opt-in Quantum wallet tools for Ubuntu 24.04 on x86-64 or arm64. The
+archive includes `bin/tosctl` with `pq-wallet` and the matching native
+`bin/tos-proof-verify`. Apple silicon users can obtain the equivalent
+`tos-wallet-tools-arm64-macos` Actions artifact for a tag, targeting macOS
+15.0 and later. Select the commit and verify the archive as described in
+the [release policy](tos-release-policy.md#quantum-wallet-tools).
+
+Set `TAG` to the approved release tag and `PLATFORM` to
+`linux-x86_64`, `linux-arm64`, or `macos-arm64`. Use the trusted
+archive SHA-256 from the verification step as `WALLET_ARCHIVE_SHA256`.
 
 ```sh
-cargo build --manifest-path tosctl/src/Cargo.toml --locked -p tosctl --features pq-wallet
+archive="tos-wallet-tools-$PLATFORM.tar.gz"
+wallet_tools="$HOME/.local/tos-wallet-tools/$TAG"
+printf '%s  %s\n' "$WALLET_ARCHIVE_SHA256" "$archive" | shasum -a 256 -c - &&
+  mkdir -p "$HOME/.local/tos-wallet-tools" &&
+  mkdir "$wallet_tools" &&
+  tar -xzf "$archive" -C "$wallet_tools" &&
+  (cd "$wallet_tools" && shasum -a 256 -c SHA256SUMS) &&
+  export PATH="$wallet_tools/bin:$PATH" &&
+  tosctl --version
+```
 
+For a source build, compile the proof verifier in the same checkout and
+enable the existing wallet feature.
+
+```sh
+cmake --build build --target tos-proof-verify
+cargo build --manifest-path tosctl/src/Cargo.toml --locked -p tosctl --features pq-wallet
+```
+
+Use an encrypted vault configured for your local `tosctl`. Obtain the
+intended chain's signed global ID (ConfigParam 19), AUTH namespace
+(ConfigParam 48), independently verified zerostate, and lite-server
+configuration before creating an address.
+
+```sh
 tosctl wallet create --name my-quantum-wallet --type quantum --algorithm mldsa44 \
   --quantum-global-id "$GLOBAL_ID" --quantum-namespace "$AUTH_NAMESPACE_HEX" \
   --quantum-identity wallet-identity.json --mnemonic-backup-file wallet-words.txt
@@ -42,7 +71,12 @@ tosctl wallet self-pay-restore --quantum-identity wallet-identity.json \
 Send funds to the printed basechain address and leave a balance for fees.
 Construct a payment locally after that deposit is finalized. Provide a proof
 verifier configuration with live state, lite-server endpoints and your trusted
-zerostate anchor. The command checks the chain parameters and the wallet's
+zerostate anchor. Create the anchor using
+`tos-proof-verify anchor --zerostate /absolute/path/to/zerostate.boc`. Use
+absolute paths for `executable`, `anchor_file`, `liteserver_config`, and
+`live_state_file` in the JSON configuration. Point `executable` at the
+wallet bundle's `bin/tos-proof-verify` and set `live_max_age_seconds` to
+60. The command checks the chain parameters and the wallet's
 authenticated account at one checkpoint. If the account is funded and
 uninitialized, the first payment includes the original StateInit and deploys
 the wallet. Later payments verify the installed code and use the proven nonce

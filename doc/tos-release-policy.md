@@ -532,6 +532,37 @@ has been verified across GitHub-hosted runners, so the
 release makes no reproducibility claim; compare a host build's SHA-256 with
 the release's `SHA256SUMS` before relying on it.
 
+### Quantum wallet tools
+
+The Linux release set includes the opt-in client archives
+`tos-wallet-tools-linux-x86_64.tar.gz` and
+`tos-wallet-tools-linux-arm64.tar.gz`. Apple silicon's tag-run tools
+workflow also archives `tos-wallet-tools-macos-arm64.tar.gz` in the
+`tos-wallet-tools-arm64-macos` Actions artifact. The operator package and
+the node installer's `tosctl` retain their default build profile.
+
+Select a release tag and verify the revision and the selected Linux
+archive's SHA-256 against that tag's `release-provenance.json` and
+`SHA256SUMS` using the [attestation procedure](#attestations). For macOS,
+verify the Actions run's commit and artifact
+ZIP digest before opening it. The wallet archive's own `SHA256SUMS` covers
+the extracted files. `BUILD-INFO` records the source commit, Rust profile,
+platform and proof interface. `bin/tosctl --version` reports the same
+commit. Use [the self-pay guide](wallet-quantum-self-pay.md) to install
+the files under a user-owned directory and configure the proof verifier.
+
+Both executables come from the same checkout. The wallet-profile CLI uses
+the pinned Cargo toolchain with `--release --locked --features pq-wallet`.
+The proof tool is the existing `tos-proof-verify` CMake target. The
+package includes the vendored ML-DSA, SLH-DSA, LMS and OpenSSL license
+texts. Linux uses Ubuntu 24.04's C++, C and OpenSSL runtimes. Apple silicon
+links OpenSSL statically from the same native build and verifies the
+architecture, macOS 15.0 deployment target, system library set and code
+signatures on both binaries. Ubuntu packaging rehearses signed v17
+payments with the extracted pair of executables on an isolated chain.
+The public acceptance artifacts include the CP21 mode, archive and
+binary digests, and the verifier material for each committed payment.
+
 ### macOS binaries
 
 `.github/workflows/build-tos-macos-15-arm64-release.yml` runs
@@ -563,9 +594,9 @@ macOS client and developer tool CI:
 - `SOURCE_DATE_EPOCH`, no compiler cache, and `tosctl` built with
   `--locked` and the pinned toolchain, as for the Linux node binaries.
 
-The archive uses the default `tosctl` features. CI also tests the optional
-quantum wallet commands. To use those commands, build `tosctl` with
-`pq-wallet` as described in [macOS Development Build](../BUILD.md#macos-development-build).
+The developer-tools archive uses the default `tosctl` features. To use the
+quantum wallet commands, select the [opt-in wallet archive](#quantum-wallet-tools)
+or follow the [macOS source build](../BUILD.md#macos-development-build).
 
 The script refuses to finish unless the cache holds these values, every
 binary with `-V` reports the build commit, `tosctl --version` does too, and
