@@ -67,7 +67,12 @@ def restart(before, after):
 
 
 def _nominator_pool_report(
-    *, order_suite=5, config34_suite=5, order_value=10_001_000_000_000, attached=20_000_000_000
+    *,
+    fault=None,
+    order_suite=5,
+    config34_suite=5,
+    order_value=10_001_000_000_000,
+    attached=20_000_000_000,
 ):
     from contract.pq_auth import byte_chain
     from pytosiq_core import (
@@ -79,7 +84,12 @@ def _nominator_pool_report(
         MessageAny,
     )
     from pytosiq_core.tlb.utils import HashUpdate
-    from tostester.pq_election_fixture import ELECTOR, NEW_STAKE_OP, STAKE_ACCEPTED_OP
+    from tostester.pq_election_fixture import (
+        ELECTOR,
+        NEW_STAKE_OP,
+        STAKE_ACCEPTED_OP,
+        elector_body_from_pool_order,
+    )
     from x02_config34_proof import derive_key_id
 
     pool = Address((-1, b"\x44" * 32))
@@ -106,6 +116,68 @@ def _nominator_pool_report(
             0,
         )
         message = MessageAny(info, None, body).serialize()
+        sending = source == wallet
+        outputs = HashMap(15, value_serializer=lambda msg, dst: dst.store_ref(msg))
+        count = 0
+        if sending and fault not in ("original-skipped", "missing-forward"):
+            outbound = InternalMsgInfo(
+                True,
+                True,
+                False,
+                pool,
+                wallet if fault == "wrong-destination" else ELECTOR,
+                CurrencyCollection(tomis=order_value + int(fault == "wrong-amount")),
+                0,
+                0,
+                lt + 1,
+                start,
+            )
+            forwarded = body if fault == "wrong-body" else elector_body_from_pool_order(body)
+            outputs.set(0, MessageAny(outbound, None, forwarded).serialize())
+            count = 1
+        # trans_ord with a VM computation and an optional action phase.
+        if fault == "original-skipped" or (not sending and fault == "skipped-reply"):
+            description = Builder().store_uint(0, 14).end_cell()
+        else:
+            vm = (
+                Builder()
+                .store_var_uint(1, 3)
+                .store_var_uint(1, 3)
+                .store_bit_int(0)
+                .store_int(0, 8)
+                .store_int(0, 32)
+                .store_bit_int(0)
+                .store_uint(1, 32)
+                .store_bytes(bytes(64))
+                .end_cell()
+            )
+            action = (
+                Builder()
+                .store_bool(not (sending and fault == "failed-action"))
+                .store_bool(True)
+                .store_bool(False)
+                .store_uint(0, 3)
+                .store_int(0, 32)
+                .store_bit_int(0)
+                .store_uint(count, 16)
+                .store_uint(0, 32)
+                .store_uint(count, 16)
+                .store_bytes(bytes(32))
+                .store_uint(0, 6)
+                .end_cell()
+            )
+            description = (
+                Builder()
+                .store_uint(0, 7)
+                .store_bit_int(1)
+                .store_bool(not (sending and fault == "failed-compute"))
+                .store_uint(0, 2)
+                .store_coins(0)
+                .store_ref(vm)
+                .store_maybe_ref(None if sending and fault == "no-action" else action)
+                .store_uint(0, 3)
+                .end_cell()
+            )
         root = (
             Builder()
             .store_uint(7, 4)
@@ -114,12 +186,14 @@ def _nominator_pool_report(
             .store_bytes(bytes(32))
             .store_uint(0, 64)
             .store_uint(start, 32)
-            .store_uint(0, 15)
+            .store_uint(count, 15)
             .store_uint(0b1010, 4)
-            .store_ref(Builder().store_maybe_ref(message).store_bit_int(0).end_cell())
+            .store_ref(
+                Builder().store_maybe_ref(message).store_dict(outputs.serialize()).end_cell()
+            )
             .store_cell(CurrencyCollection(tomis=0).serialize())
             .store_ref(HashUpdate(bytes(32), bytes(32)).serialize())
-            .store_ref(Builder().store_uint(0, 14).end_cell())
+            .store_ref(description)
             .end_cell()
         )
         boc = root.to_boc()
@@ -709,6 +783,22 @@ class RetainedChainEvidenceTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "validator selection"),
             ):
                 verify_nominator_pool(report)
+
+    def test_nominator_pool_requires_executed_stake_and_exact_forwarding(self):
+        verify_nominator_pool(_nominator_pool_report())
+        for fault in (
+            "original-skipped",
+            "skipped-reply",
+            "failed-compute",
+            "no-action",
+            "failed-action",
+            "missing-forward",
+            "wrong-destination",
+            "wrong-amount",
+            "wrong-body",
+        ):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, "execution|forward"):
+                verify_nominator_pool(_nominator_pool_report(fault=fault))
 
     def test_nominator_pool_binds_principal_to_the_order(self):
         for value, reported, attached in (

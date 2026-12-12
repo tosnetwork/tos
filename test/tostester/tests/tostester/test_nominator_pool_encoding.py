@@ -867,6 +867,75 @@ async def test_second_stake_feedback_records_exact_elector_reason(tmp_path, monk
     assert partial["classification"] == "INCONCLUSIVE"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "algorithm,label,required",
+    [(5, "pool-stake", True), (1, "pool-stake", False), (5, "pool-stake-after-drain", False)],
+)
+async def test_first_stake_history_unavailable(tmp_path, monkeypatch, algorithm, label, required):
+    runner = lifecycle.PoolLifecycle(
+        None, tmp_path, 0, campaign_run_id="history-timeout", consensus_algorithm=algorithm
+    )
+    runner.pool_address = Address((-1, bytes([0x51]) * 32))
+    runner.client = object()
+    runner.stake_feedback_baselines[7] = SimpleNamespace(lt=40, hash=bytes(32))
+
+    async def timeout(*args):
+        raise TimeoutError("history unavailable")
+
+    monkeypatch.setattr(lifecycle, "_transactions_since", timeout)
+    await runner.record_pool_stake_feedback(7, label=label)
+    event = runner.report.events[-1]
+    assert event["classification"] == "INCONCLUSIVE" and "raw_receipt" not in event
+    assert bool(runner.failures) is required
+    if required:
+        assert runner.report.checks[-1]["passed"] is False
+        runner.client = None
+        runner.write_report()
+        report = json.loads((tmp_path / "report.json").read_text())
+        assert not report["passed"] and lifecycle.FIRST_STAKE_CHECK in report["failures"]
+        assert lifecycle.FIRST_STAKE_CHECK not in report["not_exercised"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, "original-skipped", "wrong-amount"])
+async def test_first_stake_live_and_offline_checks_agree(tmp_path, monkeypatch, fault):
+    from test_retained_chain_evidence import _nominator_pool_report
+
+    report = _nominator_pool_report(fault=fault)
+    feedback = report["events"][2]
+    runner = lifecycle.PoolLifecycle(
+        None, tmp_path, 0, campaign_run_id="history-replay", consensus_algorithm=lifecycle.MLDSA65
+    )
+    runner.pool_address = Address(report["pool_address"])
+    runner.client = object()
+    runner.stake_feedback_baselines[123] = SimpleNamespace(lt=1, hash=bytes(32))
+    transactions = []
+    for name in ("reply", "order"):
+        witness = feedback["raw_receipt"][name]
+        data = base64.b64decode(witness["boc_base64"])
+        tx = lifecycle.Transaction.deserialize(Cell.one_from_boc(data).begin_parse())
+        transactions.append(
+            SimpleNamespace(
+                data=data,
+                transaction_id=SimpleNamespace(lt=tx.lt, hash=bytes.fromhex(witness["cell_hash"])),
+                in_msg=SimpleNamespace(
+                    source=toslib_api.AccountAddress(tx.in_msg.info.src.to_str()),
+                    msg_data=toslib_api.Msg_dataRaw(body=tx.in_msg.body.to_boc(), init_state=b""),
+                ),
+            )
+        )
+
+    async def collect(*args):
+        return transactions, 1, True, transactions[0].transaction_id
+
+    monkeypatch.setattr(lifecycle, "_transactions_since", collect)
+    await runner.record_pool_stake_feedback(123, label="pool-stake")
+    assert runner.report.events[-1]["raw_receipt"] == feedback["raw_receipt"]
+    assert runner.report.checks[-1]["passed"] is (fault is None)
+    assert bool(runner.failures) is (fault is not None)
+
+
 def test_config34_pq_identity_and_adnl_stay_in_one_record():
     validator_a = "11" * 32
     validator_b = "22" * 32

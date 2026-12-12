@@ -98,6 +98,7 @@ from tosapi import tos_api, toslib_api  # noqa: E402
 T = TypeVar("T")
 
 NANO = 1_000_000_000
+FIRST_STAKE_CHECK = "the first pool stake has an executed order and an Elector acceptance receipt"
 ELECTOR = Address((-1, bytes.fromhex("33" * 32)))
 
 # pool.fc constants.
@@ -3935,6 +3936,17 @@ class PoolLifecycle:
         event = self.event("pool_stake_feedback", **details)
         if raw_receipt is not None:
             event["raw_receipt"] = raw_receipt
+        if label == "pool-stake" and self.consensus_algorithm == MLDSA65:
+            from verify_retained_chain_evidence import verify_first_stake_receipt
+
+            try:
+                order, _ = verify_first_stake_receipt(event, self.pool_address)
+                if order.algorithm_id != MLDSA65:
+                    raise ValueError("first stake used a different consensus suite")
+            except Exception as error:  # noqa: BLE001 - fail the required check and retain diagnostics
+                self.check(FIRST_STAKE_CHECK, False, reason=str(error))
+            else:
+                self.check(FIRST_STAKE_CHECK, True)
 
     async def nominator_components(self, nominator: Nominator) -> tuple[int, int]:
         assert self.pool_address is not None
@@ -4567,6 +4579,8 @@ class PoolLifecycle:
             "the pool still holds enough to meet the network minimum",
             "draining the queue lets the pool back into an election",
         ]
+        if self.consensus_algorithm == MLDSA65:
+            expected.append(FIRST_STAKE_CHECK)
         if self.integrated_mode:
             expected += [
                 "three distinct RPC process views under one local operator expose the exact unified genesis",

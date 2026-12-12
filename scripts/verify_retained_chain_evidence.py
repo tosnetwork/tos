@@ -187,6 +187,7 @@ def verify_explorer(workdir: Path) -> None:
 
 def _pool_transaction(witness: dict, pool):
     from pytosiq_core import Cell, InternalMsgInfo, Transaction
+    from pytosiq_core.tlb.transaction import TransactionOrdinary
 
     boc = base64.b64decode(witness["boc_base64"], validate=True)
     if hashlib.sha256(boc).hexdigest() != witness["sha256"]:
@@ -208,7 +209,26 @@ def _pool_transaction(witness: dict, pool):
         or getattr(transaction.description, "aborted", None) is not False
     ):
         raise ValueError("pool witness is not a successful inbound transaction for this pool")
-    return transaction.lt, message
+    phases = transaction.description
+    if not isinstance(phases, TransactionOrdinary):
+        raise ValueError("pool execution requires an ordinary transaction")
+    compute = phases.compute_ph
+    action = phases.action
+    if (
+        compute.type_ != "vm"
+        or not compute.success
+        or compute.exit_code not in (0, 1)
+        or action is None
+        or not action.valid
+        or not action.success
+        or action.no_funds
+        or action.result_code != 0
+        or action.skipped_actions != 0
+        or action.msgs_created != transaction.outmsg_cnt
+        or transaction.outmsg_cnt != len(transaction.out_msgs)
+    ):
+        raise ValueError("pool execution requires successful compute and action phases")
+    return transaction.lt, message, transaction.out_msgs
 
 
 def verify_nominator_pool_rewards(report: dict, election_id: int, principal_sent: int) -> None:
@@ -287,6 +307,69 @@ def verify_nominator_pool_rewards(report: dict, election_id: int, principal_sent
         raise ValueError("Nominator Pool late control did not preserve its zero reward")
 
 
+def verify_first_stake_receipt(feedback: dict, pool):
+    """Apply the same first-stake requirements before readiness and during offline replay."""
+    from pytosiq_core import InternalMsgInfo
+    from tostester.pq_election_fixture import (
+        ELECTOR,
+        STAKE_ACCEPTED_OP,
+        elector_body_from_pool_order,
+        parse_stake_order,
+    )
+
+    raw = feedback.get("raw_receipt")
+    if not raw or feedback["pool_window_complete"] is not True:
+        raise ValueError("Nominator Pool archive is missing the raw first-stake receipt")
+    order_lt, order_message, outputs = _pool_transaction(raw["order"], pool)
+    reply_lt, reply_message, _ = _pool_transaction(raw["reply"], pool)
+    order = parse_stake_order(order_message.body, with_amount=True)
+    reply = reply_message.body.begin_parse()
+    if (
+        not int(feedback["pool_pre_order_cursor_lt"])
+        < order_lt
+        < reply_lt
+        <= int(feedback["pool_latest_cursor_lt"])
+        or str(order_lt) != feedback["pool_order_transaction_lt"]
+        or reply_message.info.src != ELECTOR
+        or reply.remaining_bits != 128
+        or reply.remaining_refs
+        or reply.load_uint(32) != STAKE_ACCEPTED_OP
+        or reply.load_uint(64) != order.query_id
+        or reply.load_uint(32) != 0
+        or feedback["query_id"] != order.query_id
+        or feedback["elector_reply"] not in ([STAKE_ACCEPTED_OP, 0], (STAKE_ACCEPTED_OP, 0))
+        or feedback["elector_bounce"] is not None
+    ):
+        raise ValueError("pool order and Elector acceptance do not match")
+
+    one_tos = 1_000_000_000
+    if (
+        order_message.info.value.tomis < one_tos
+        or order.stake_amount is None
+        or order.stake_amount < 500 * one_tos
+    ):
+        raise ValueError("invalid pool order principal or attached value")
+    # NEW_STAKE forwards the full requested value with fees paid separately.
+    # Only the principal used for reward accounting excludes one TOS.
+    if len(outputs) != 1:
+        raise ValueError("pool must forward exactly one stake message")
+    forwarded = outputs[0]
+    info = forwarded.info
+    if (
+        not isinstance(info, InternalMsgInfo)
+        or info.src != pool
+        or info.dest != ELECTOR
+        or info.bounced
+        or not info.bounce
+        or info.value.tomis != order.stake_amount
+        or info.value.other.dict
+        or forwarded.init is not None
+        or forwarded.body.hash != elector_body_from_pool_order(order_message.body).hash
+    ):
+        raise ValueError("pool forwarded a different Elector stake message")
+    return order, order.stake_amount - one_tos
+
+
 def verify_nominator_pool(report: dict) -> None:
     """Check a diagnostic isolated-chain receipt with no real-campaign admission."""
     if (
@@ -300,7 +383,6 @@ def verify_nominator_pool(report: dict) -> None:
 
 def _verify_nominator_pool_lifecycle(report: dict) -> tuple[int, str]:
     from pytosiq_core import Address, Cell
-    from tostester.pq_election_fixture import ELECTOR, STAKE_ACCEPTED_OP, parse_stake_order
     from tostester.pq_initial_validator import MLDSA65
     from x02_config34_proof import decode_validator_set
 
@@ -322,30 +404,8 @@ def _verify_nominator_pool_lifecycle(report: dict) -> tuple[int, str]:
     sent = one_event("pool_stake_order", "pool-stake")
     feedback = one_event("pool_stake_feedback", "pool-stake")
     elected = one_event("elected_consensus_suite_read_back")
-    raw = feedback.get("raw_receipt")
-    if not raw or feedback["pool_window_complete"] is not True:
-        raise ValueError("Nominator Pool archive is missing the raw first-stake receipt")
-    order_lt, order_message = _pool_transaction(raw["order"], pool)
-    reply_lt, reply_message = _pool_transaction(raw["reply"], pool)
-    order = parse_stake_order(order_message.body, with_amount=True)
-    reply = reply_message.body.begin_parse()
-    if (
-        not int(feedback["pool_pre_order_cursor_lt"])
-        < order_lt
-        < reply_lt
-        <= int(feedback["pool_latest_cursor_lt"])
-        or str(order_lt) != feedback["pool_order_transaction_lt"]
-        or reply_message.info.src != ELECTOR
-        or reply.remaining_bits != 128
-        or reply.remaining_refs
-        or reply.load_uint(32) != STAKE_ACCEPTED_OP
-        or reply.load_uint(64) != order.query_id
-        or reply.load_uint(32) != 0
-        or sent["query_id"] != order.query_id
-        or feedback["query_id"] != order.query_id
-        or feedback["elector_reply"] != [STAKE_ACCEPTED_OP, 0]
-        or feedback["elector_bounce"] is not None
-    ):
+    order, principal = verify_first_stake_receipt(feedback, pool)
+    if sent["query_id"] != order.query_id:
         raise ValueError("pool order and Elector acceptance do not match")
 
     config34 = decode_validator_set(
@@ -391,16 +451,7 @@ def _verify_nominator_pool_lifecycle(report: dict) -> tuple[int, str]:
     ):
         raise ValueError("reported validator selection differs from elected Config34")
 
-    # pool.fc NEW_STAKE checks the message value separately from the
-    # requested stake. The Elector receives the latter less ONE_TOS().
-    one_tos = 1_000_000_000
-    if (
-        order_message.info.value.tomis < one_tos
-        or order.stake_amount is None
-        or order.stake_amount < 500 * one_tos
-    ):
-        raise ValueError("invalid pool order principal or attached value")
-    verify_nominator_pool_rewards(report, order.stake_at, order.stake_amount - one_tos)
+    verify_nominator_pool_rewards(report, order.stake_at, principal)
     return order.stake_at, config34["cell_hash"]
 
 
