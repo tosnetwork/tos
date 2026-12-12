@@ -12,15 +12,15 @@ import tempfile
 from pathlib import Path
 
 from contract.pq_auth import transfer_message
-from pytosiq_core import Account, Address, Cell, MessageAny, Transaction, WalletMessage
+from pytosiq_core import Account, Address, Cell, MessageAny, WalletMessage
 from pytosiq_core.tlb.config import ConfigParam21
+from quantum_self_pay_receipts import TOS, check_committed_payment, file_sha256, payment_recipient
 from tosapi.toslib_api import Internal_transactionId
 from tostester.install import Install
 from tostester.network import Network, StartOptions
 from tostester.pq_initial_validator import make_deterministic_pq_initial_validator
 
 ROOT = Path(__file__).resolve().parents[1]
-TOS = 10**9
 
 
 def write_json(path, value):
@@ -40,17 +40,24 @@ async def successful(*command, env=None):
     return result.stdout
 
 
-async def account_at(verifier, anchor, lite, out, label, address, head):
+async def account_at(verifier, anchor, lite, out, label, address, head, *, prove_config=False):
     request = out / f"{label}-request.json"
-    target = {
-        "workchain": -1,
-        "shard": "8000000000000000",
-        "seqno": head.seqno,
-        "root_hash": head.root_hash.hex(),
-        "file_hash": head.file_hash.hex(),
-    }
+    target = (
+        {key: head[key] for key in ("workchain", "shard", "seqno", "root_hash", "file_hash")}
+        if isinstance(head, dict)
+        else {
+            "workchain": -1,
+            "shard": "8000000000000000",
+            "seqno": head.seqno,
+            "root_hash": head.root_hash.hex(),
+            "file_hash": head.file_hash.hex(),
+        }
+    )
     raw_address = address.to_str(is_user_friendly=False)
-    write_json(request, {"mode": "historical", "target": target, "account": raw_address})
+    query = {"mode": "historical", "target": target, "account": raw_address}
+    if prove_config:
+        query["config_params"] = [8, 21]
+    write_json(request, query)
     result = await run(
         verifier,
         "verify",
@@ -73,6 +80,12 @@ async def account_at(verifier, anchor, lite, out, label, address, head):
     assert all(proof["target"][key] == value for key, value in target.items()), label
     assert proof["account"]["address"] == raw_address, label
     return proof["account"]
+
+
+async def prove_cli_checkpoint(verifier, anchor, lite, out, label, address):
+    state = json.loads((out / "live-state.json").read_bytes())
+    write_json(out / f"{label}-live-state.json", state)
+    await account_at(verifier, anchor, lite, out, label, address, state["head"], prove_config=True)
 
 
 async def wait_for_balance(client, address, balance):
@@ -101,17 +114,9 @@ def account_state(proof):
     return account.storage.state
 
 
-def check_committed_payment(transaction, receipt_hash, message_hash, recipient):
-    assert transaction.hash == receipt_hash, "account proof did not authenticate transaction"
-    message = transaction.begin_parse().load_ref().begin_parse().load_maybe_ref()
-    assert message is not None and message.hash == message_hash, "different input was committed"
-    parsed = Transaction.deserialize(transaction.begin_parse())
-    assert not parsed.description.aborted and len(parsed.out_msgs) == 1
-    outgoing = parsed.out_msgs[0].info
-    assert outgoing.dest == recipient and outgoing.value.tomis == TOS
-
-
-async def exercise(build, tosctl, verifier, out, private, algorithm, rescue_at_default_credit):
+async def exercise(
+    build, tosctl, verifier, out, private, algorithm, rescue_at_default_credit, package_evidence
+):
     parameter_set = algorithm.removeprefix("mldsa")
     version = 16 if parameter_set == "44" else 17
     credit = 32_000 if version == 17 and not rescue_at_default_credit else 20_000
@@ -236,6 +241,8 @@ async def exercise(build, tosctl, verifier, out, private, algorithm, rescue_at_d
             )
             assert primary.returncode != 0 and "gas credit" in primary.stderr, primary.stderr
             assert not primary_boc.exists()
+            if package_evidence:
+                await prove_cli_checkpoint(verifier, anchor, lite, out, "primary-refusal", wallet)
             write_json(
                 out / "primary-credit-refusal.json",
                 {"algorithm": algorithm, "gas_credit": credit, "signed_output_created": False},
@@ -286,7 +293,7 @@ async def exercise(build, tosctl, verifier, out, private, algorithm, rescue_at_d
                     config,
                     env=env,
                 )
-            recipient = Address("0:" + f"{0xD6 + number:02x}" * 32)
+            recipient = payment_recipient(number)
             label = f"payment-{number}"
             payment = out / f"{label}.boc"
             stdout = await successful(
@@ -323,10 +330,23 @@ async def exercise(build, tosctl, verifier, out, private, algorithm, rescue_at_d
             assert receipt["cell_hash"] == f"tvm-cell-sha256:{root.hash.hex()}"
             assert receipt["network_domain"] == pin
             write_json(out / f"{label}-receipt.json", receipt)
+            if package_evidence:
+                await prove_cli_checkpoint(
+                    verifier, anchor, lite, out, f"{label}-preflight", wallet
+                )
 
             head = await wait_for_balance(client, recipient, TOS)
             proven_wallet, proven_recipient = await asyncio.gather(
-                account_at(verifier, anchor, lite, out, f"{label}-wallet", wallet, head),
+                account_at(
+                    verifier,
+                    anchor,
+                    lite,
+                    out,
+                    f"{label}-wallet",
+                    wallet,
+                    head,
+                    prove_config=package_evidence,
+                ),
                 account_at(verifier, anchor, lite, out, f"{label}-recipient", recipient, head),
             )
             assert proven_recipient["balance"] == str(TOS)
@@ -348,6 +368,11 @@ def main():
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--tosctl", type=Path, required=True)
     parser.add_argument("--proof-verifier", type=Path)
+    parser.add_argument(
+        "--package-evidence",
+        action="store_true",
+        help="retain V3 tool identities and authenticated preflight and payment configuration",
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--algorithm", choices=("mldsa44", "mldsa65", "mldsa87"), default="mldsa44")
     parser.add_argument(
@@ -359,8 +384,16 @@ def main():
     verifier = args.proof_verifier or args.build_dir / "lite-client/proof-verify/tos-proof-verify"
     if args.rescue_at_default_credit and args.algorithm == "mldsa44":
         parser.error("--rescue-at-default-credit requires --algorithm mldsa65 or mldsa87")
+    if args.package_evidence and args.algorithm != "mldsa65":
+        parser.error("--package-evidence requires --algorithm mldsa65")
     out = args.out.resolve()
     out.mkdir()
+    binaries = {"bin/tosctl": args.tosctl.resolve(), "bin/tos-proof-verify": verifier.resolve()}
+    invoked = (
+        {name: {"path": str(path), "sha256": file_sha256(path)} for name, path in binaries.items()}
+        if args.package_evidence
+        else None
+    )
     with tempfile.TemporaryDirectory(prefix="tos-self-pay-cli-") as private:
         asyncio.run(
             exercise(
@@ -371,8 +404,13 @@ def main():
                 Path(private),
                 args.algorithm,
                 args.rescue_at_default_credit,
+                args.package_evidence,
             )
         )
+    if invoked is not None:
+        for name, path in binaries.items():
+            assert file_sha256(path) == invoked[name]["sha256"], f"{name} changed during the run"
+        write_json(out / "invoked-binaries.json", invoked)
 
 
 if __name__ == "__main__":

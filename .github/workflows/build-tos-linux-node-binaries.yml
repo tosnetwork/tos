@@ -23,6 +23,19 @@ on:
       - 'assembly/native/build-node-binaries.sh'
       - 'assembly/native/build-quantum-wallet-tools.sh'
       - 'scripts/quantum-wallet-tools-package.py'
+      - 'CMakeLists.txt'
+      - 'test/pq-native/data/proof-verify-real/**'
+      - 'tosctl/src/Cargo.toml'
+      - 'tosctl/src/node-control/nodectl/Cargo.toml'
+      - 'tosctl/src/node-control/commands/Cargo.toml'
+      - 'tosctl/src/node-control/contracts/Cargo.toml'
+      - 'tosctl/src/node-control/common/src/app_config.rs'
+      - 'tosctl/src/node-control/contracts/src/proven_getters.rs'
+      - 'scripts/quantum_self_pay_receipts.py'
+      - 'scripts/test_quantum_self_pay_fixture.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'test/tostester/**'
       - 'scripts/quantum-self-pay-cli-e2e.py'
       - 'lite-client/proof-verify/**'
       - 'crypto/pq/wallet-*'
@@ -157,6 +170,7 @@ jobs:
         cmake --build build-node --parallel 4 --target gen_fif create-state toslibjson
         uv sync --frozen --no-dev
         uv run --frozen test/tostester/generate_tl.py
+        uv run --frozen pytest -q scripts/test_quantum_self_pay_fixture.py
         tools="$RUNNER_TEMP/wallet-tools"
         archive="wallet-binaries/tos-wallet-tools-$TOS_WALLET_PLATFORM.tar.gz"
         mkdir -m 0700 "$tools"
@@ -169,8 +183,8 @@ jobs:
           uv run --frozen python scripts/quantum-self-pay-cli-e2e.py \
             --build-dir build-node --tosctl "$tools/bin/tosctl" \
             --proof-verifier "$tools/bin/tos-proof-verify" --algorithm mldsa65 \
-            --out "$evidence" "${extra[@]}"
-          python3 scripts/quantum-wallet-tools-package.py receipt \
+            --package-evidence --out "$evidence" "${extra[@]}"
+          uv run --frozen python scripts/quantum-wallet-tools-package.py receipt \
             --out "$evidence" --archive "$archive" --extracted "$tools" \
             --platform "$TOS_WALLET_PLATFORM" --commit "$GITHUB_SHA" --mode "$mode"
         done

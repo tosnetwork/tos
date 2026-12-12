@@ -258,7 +258,40 @@ def verify_package(archive, platform, commit, default_cli):
     }
 
 
+def validate_archive_execution(evidence, archive, extracted, commit):
+    with tempfile.TemporaryDirectory(prefix="tos-wallet-archive-identity-") as scratch:
+        package = Path(scratch)
+        unpack(archive, package)
+        binaries = {name: digest(package / name) for name in sorted(BINARIES)}
+        require(
+            all(digest(extracted / name) == sha for name, sha in binaries.items()),
+            "invoked tool bytes differ from the original archive",
+        )
+        source = (package / "BUILD-INFO").read_text().splitlines()
+        require(f"tos_revision {commit}" in source, "wallet archive used another commit")
+    invoked = json.loads((evidence / "invoked-binaries.json").read_bytes())
+    require(set(invoked) == BINARIES, "wallet execution has incomplete tool identities")
+    paths = {}
+    for name, sha in binaries.items():
+        path = Path(invoked[name]["path"])
+        require(
+            invoked[name]["sha256"] == sha and path.is_absolute() and path.name == Path(name).name,
+            f"wallet execution used another {name}",
+        )
+        paths[name] = path
+    config = json.loads((evidence / "proof-config.json").read_bytes())
+    require(
+        paths["bin/tosctl"].parent == paths["bin/tos-proof-verify"].parent
+        and config["executable"] == str(paths["bin/tos-proof-verify"]),
+        "wallet execution did not use the paired proof verifier",
+    )
+    return binaries
+
+
 def write_payment_receipt(evidence, archive, extracted, platform, commit, role):
+    from quantum_self_pay_receipts import audit_payments, proof_index
+
+    binaries = validate_archive_execution(evidence, archive, extracted, commit)
     credit, payments = (32_000, 3) if role == "primary" else (20_000, 2)
     profile = json.loads((evidence / "payment-profile.json").read_bytes())
     require(
@@ -272,21 +305,23 @@ def write_payment_receipt(evidence, archive, extracted, platform, commit, role):
             == {"algorithm": "mldsa65", "gas_credit": credit, "signed_output_created": False},
             "wallet rescue evidence lacks the PRIMARY refusal",
         )
-    source = (extracted / "BUILD-INFO").read_text().splitlines()
-    require(f"tos_revision {commit}" in source, "wallet payment evidence used another commit")
-    transactions = {}
-    for number in range(1, payments + 1):
-        tx = evidence / f"payment-{number}-transaction.json"
-        transactions[tx.name] = digest(tx)
+    finalized = audit_payments(
+        extracted / "bin/tos-proof-verify",
+        evidence,
+        credit,
+        payments,
+        rescue=role == "rescue",
+    )
     result = {
         "source_commit": commit,
         "platform": platform,
         "archive": archive.name,
         "archive_sha256": digest(archive),
-        "binaries": {name: digest(extracted / name) for name in sorted(BINARIES)},
+        "binaries": binaries,
         "role": role,
         "profile": profile,
-        "transactions": transactions,
+        "payments": finalized,
+        "public_proof_sha256": proof_index(evidence),
     }
     (evidence / "package-receipt.json").write_text(json.dumps(result, indent=2) + "\n")
 
