@@ -2068,6 +2068,7 @@ async def observe_sustained_consensus(
             consensus_by_height,
             shared_monotonic_clock=shared_monotonic_clock,
         )
+    summary["elapsed_seconds"] = elapsed
     summary["lite_query_pacing"] = {
         "window_seconds": pacer.window_seconds,
         "observer_queries_per_window": pacer.capacity,

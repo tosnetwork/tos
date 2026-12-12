@@ -217,6 +217,18 @@ values per run and fixes the source tree, engine, criteria, test matrix, host
 inventory and N5 closure. Obtain the approved output's
 SHA-256 digest from the release owner through a trusted channel before collection.
 
+Use the actual v17 collector signing domains when preparing the matrix.
+In 44, 65, 87, mixed order the isolation IDs are -87101, -87105, -87106,
+-87127. The transaction benchmark IDs are -87201, -87204, -87202, -87207.
+The first three isolation IDs use the descriptor ID. The mixed isolation
+and workload IDs use the admission mask.
+
+For isolation use `--scenario sustained-consensus --sustain-seconds N`
+with the approved measurement duration. The completed report must cover
+that duration on the monotonic clock and at least two block intervals.
+One successful propagation by itself is insufficient. The receipt does
+not attest separate warmup or drain periods for the isolation collector.
+
 Preserve the collector's original JSON bytes for each run. For isolation,
 retain the pre-start `manifest.json` and the completed `result.json`. The
 result carries the original manifest digest, the same observed run ID, and
@@ -228,7 +240,15 @@ needs the raw chain proof. Select `--consensus-algorithm mldsa44` explicitly
 for the v17 ML-DSA-44 isolation run. The default isolated diagnostic uses v16.
 
 For transaction workload runs, preserve `results.json` and use the
-preregistered run ID. Place all reports in the collector reports directory
+preregistered run ID. The single timed stage must send the scheduled count
+across warmup and measurement, cover the steady interval through the last
+scheduled attempt, and reconcile executed and unaccounted transfers. A
+shortfall in executed transfers is a measurement result. The intake checks
+that every validator agrees on each block ID in the contiguous measured
+range (at least two blocks). Repeating that range under a new ID or with
+different metadata is rejected. This check does not verify block proofs.
+
+Place all reports in the collector reports directory
 as `<sha256>.json`, named by the digest of each original file.
 
 An independent evidence reviewer supplies an index with `schema_version` set

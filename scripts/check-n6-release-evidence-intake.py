@@ -4,6 +4,8 @@
 import argparse
 import hashlib
 import json
+import math
+import re
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Any
@@ -150,8 +152,83 @@ def collector_fingerprint(value: Any) -> str:
     ).hexdigest()
 
 
+def check_workload_completion(
+    stage: dict[str, Any], settings: dict[str, Any], validators: dict[str, str]
+) -> str:
+    # Same interval and attempt rules as n6_workload_contract, without loading
+    # the chain decoder in this standard-library-only intake command.
+    rate = settings["target_transactions_per_second"]
+    seconds = settings["measurement_duration_seconds"]
+    attempts = rate * (settings["warmup_duration_seconds"] + seconds)
+    window = stage.get("workload_head_evidence")
+    sample = stage.get("workload_persisted_finality")
+    error = "incomplete workload observations"
+    if not isinstance(window, dict) or not isinstance(sample, dict):
+        raise ManifestError(error)
+    start = window.get("steady_start_monotonic_ns")
+    end = window.get("send_end_monotonic_ns")
+    interval = (1_000_000_000 + rate - 1) // rate
+    if (
+        stage.get("workload") != "quantum"
+        or any(
+            type(stage.get(k)) is not int
+            for k in (
+                "messages_sent",
+                "transfers_planned",
+                "transfers_executed",
+                "transfers_unaccounted",
+                "blocks",
+            )
+        )
+        or stage["messages_sent"] != attempts
+        or stage["transfers_planned"] != attempts
+        or not 0 <= stage["transfers_executed"] <= attempts
+        or stage["transfers_unaccounted"] != attempts - stage["transfers_executed"]
+        or stage["blocks"] <= 0
+        or type(start) is not int
+        or type(end) is not int
+        or not 0 <= start < end
+        or end - start < seconds * 1_000_000_000 - interval
+    ):
+        raise ManifestError(error)
+    rows = sample.get("observations")
+    ids = sample.get("validated_block_ids_by_node")
+    if (
+        not isinstance(rows, list)
+        or len(rows) < 2
+        or sample.get("backfilled_block_range") is not True
+        or sample.get("expected_blocks") != len(rows)
+        or not isinstance(ids, dict)
+        or len(ids) != len(rows)
+        or sample.get("validator_nodes") != sorted(validators)
+    ):
+        raise ManifestError(error)
+    # Fingerprint the agreed block range itself, independent of file paths,
+    # run IDs, clock labels and unrelated stage metadata.
+    blocks = []
+    previous = None
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ManifestError(error)
+        height, block = row.get("height"), row.get("block_id")
+        if (
+            type(height) is not int
+            or height < 0
+            or (previous is not None and height != previous + 1)
+            or not isinstance(block, str)
+            or not re.fullmatch(
+                rf"\(-1,8000000000000000,{height}\):[0-9a-f]{{64}}:[0-9a-f]{{64}}", block
+            )
+            or ids.get(str(height)) != dict.fromkeys(validators, block)
+        ):
+            raise ManifestError(error)
+        blocks.append(block)
+        previous = height
+    return collector_fingerprint(blocks)
+
+
 def check_isolation_completion(
-    result: dict[str, Any], manifest: dict[str, Any], row: dict[str, Any]
+    result: dict[str, Any], manifest: dict[str, Any], row: dict[str, Any], seconds: int
 ) -> str:
     if result.get("run_id") != row["collector_run_id"]:
         raise ManifestError("isolation result describes a different collector run")
@@ -159,6 +236,24 @@ def check_isolation_completion(
         raise ManifestError("isolation result does not bind the original manifest")
     if result.get("backend") != manifest["backend"]:
         raise ManifestError("isolation result describes a different backend")
+
+    plan = manifest.get("sustained_observation")
+    sample = result.get("sustained_observation")
+    if not isinstance(plan, dict) or not isinstance(sample, dict):
+        raise ManifestError("incomplete isolation observation")
+    elapsed = sample.get("elapsed_seconds")
+    if (
+        plan.get("blocks") is not None
+        or plan.get("seconds") != seconds
+        or sample.get("configured_blocks") is not None
+        or sample.get("configured_seconds") != seconds
+        or type(elapsed) not in (int, float)
+        or (type(elapsed) is float and not math.isfinite(elapsed))
+        or elapsed < seconds
+        or type(sample.get("masterchain_blocks_produced")) is not int
+        or sample["masterchain_blocks_produced"] < 2
+    ):
+        raise ManifestError("incomplete isolation observation")
 
     events = result.get("finality_route_events")
     stages = (
@@ -319,10 +414,15 @@ def check_evidence_intake(args: argparse.Namespace) -> dict[str, Any]:
                     result_sha256,
                     "completed isolation result",
                 )
-                fingerprint = check_isolation_completion(completed, report, row)
+                fingerprint = check_isolation_completion(
+                    completed,
+                    report,
+                    row,
+                    workloads[planned["workload"]]["measurement_duration_seconds"],
+                )
             else:
-                fingerprint = collector_fingerprint(
-                    {key: value for key, value in report.items() if key != "run_id"}
+                fingerprint = check_workload_completion(
+                    report["stages"][0], workloads[planned["workload"]], validators
                 )
             if fingerprint in report_contents:
                 raise ManifestError("reused completed collector observations")

@@ -756,6 +756,12 @@ with (
         plan_dir = Path(inventory_dir) / "plan"
         plan_dir.mkdir()
         plans = []
+        domain_ids = {
+            "mldsa44": (-87101, -87201),
+            "mldsa65": (-87105, -87204),
+            "mldsa87": (-87106, -87202),
+            "mixed": (-87127, -87207),
+        }
         for index, case in enumerate(matrix_cases):
             for repetition in range(1, case["repetitions"] + 1):
                 planned = {
@@ -764,7 +770,9 @@ with (
                     "chain": {
                         **collection["chain"],
                         "committee_suite": case["committee_suite"],
-                        "global_id": -9000 - index,
+                        "global_id": domain_ids[case["committee_suite"]][
+                            0 if case["workload"] == "consensus-isolation" else 1
+                        ],
                     },
                     "network": {**collection["network"], "profile_name": case["network_profile"]},
                     "workload": {
@@ -859,6 +867,7 @@ with (
             roster = tuple(suite_ids.values()) * 7 if suite == "mixed" else [suite_ids[suite]] * 21
             if row["workload"] == "consensus-isolation":
                 report["git_commit"] = commit
+                report["sustained_observation"] = {"blocks": None, "seconds": 10.0}
                 if suite == "mixed":
                     report["consensus_algorithm_ids_by_seat"] = roster
                 else:
@@ -877,7 +886,42 @@ with (
                         "drain_duration_seconds",
                     )
                 }
-                report["stages"] = [{"offered_rate": settings["target_transactions_per_second"]}]
+                rate = settings["target_transactions_per_second"]
+                sent_count = rate * (
+                    settings["warmup_duration_seconds"] + settings["measurement_duration_seconds"]
+                )
+                observed_blocks = [
+                    {
+                        "height": height,
+                        "block_id": f"(-1,8000000000000000,{height}):{len(evidence_runs):064x}:{height:064x}",
+                    }
+                    for height in (11, 12)
+                ]
+                report["stages"] = [
+                    {
+                        "workload": "quantum",
+                        "offered_rate": rate,
+                        "transfers_planned": sent_count,
+                        "messages_sent": sent_count,
+                        "transfers_executed": sent_count - 1,
+                        "transfers_unaccounted": 1,
+                        "blocks": 4,
+                        "workload_head_evidence": {
+                            "steady_start_monotonic_ns": 100,
+                            "send_end_monotonic_ns": 10_000_000_100,
+                        },
+                        "workload_persisted_finality": {
+                            "expected_blocks": 2,
+                            "backfilled_block_range": True,
+                            "observations": observed_blocks,
+                            "validator_nodes": sorted(nodes),
+                            "validated_block_ids_by_node": {
+                                str(block["height"]): dict.fromkeys(nodes, block["block_id"])
+                                for block in observed_blocks
+                            },
+                        },
+                    }
+                ]
             raw = (json.dumps(report, sort_keys=True) + "\n").encode()
             sha256 = hashlib.sha256(raw).hexdigest()
             (reports / f"{sha256}.json").write_bytes(raw)
@@ -911,6 +955,12 @@ with (
                     "run_id": report["run_id"],
                     "manifest_sha256": sha256,
                     "backend": report["backend"],
+                    "sustained_observation": {
+                        "configured_seconds": 10.0,
+                        "configured_blocks": None,
+                        "elapsed_seconds": 10.1,
+                        "masterchain_blocks_produced": 24,
+                    },
                     "finality_route_events": events,
                     "live_finality": {
                         "trace_id": "same-block",
@@ -1039,6 +1089,12 @@ with (
             with_completion(manifest_sha256=evidence_runs[1]["report_sha256"]),
             "bind the original manifest",
         )
+        for invalid in (
+            None,
+            {},
+            {**isolation_results[0]["sustained_observation"], "elapsed_seconds": 9.9},
+        ):
+            take(with_completion(sustained_observation=invalid), "incomplete isolation observation")
         take(with_completion(finality_route_events=[]), "lacks the completed finality route events")
         take(with_completion(live_finality={}), "summary does not match")
         take(
@@ -1089,6 +1145,41 @@ with (
             index for index, run in enumerate(result["runs"]) if run["workload"] == "target-load"
         )
         take(with_report(target_run, stages=[{"offered_rate": 0}]), "preregistered load schedule")
+        completed_stage = collector_reports[target_run]["stages"][0]
+        sample = completed_stage["workload_persisted_finality"]
+        incomplete = "incomplete workload observations"
+        take(
+            with_report(target_run, stages=[{"offered_rate": completed_stage["offered_rate"]}]),
+            incomplete,
+        )
+        for bad_stage in (
+            {
+                "workload_head_evidence": {
+                    "steady_start_monotonic_ns": 1,
+                    "send_end_monotonic_ns": 2,
+                }
+            },
+            {"messages_sent": 0},
+            {"messages_sent": True},
+            {"transfers_executed": completed_stage["messages_sent"] + 1},
+            {"transfers_unaccounted": 0},
+            {"transfers_planned": completed_stage["messages_sent"] + 1},
+            {"blocks": 0},
+            {"workload_persisted_finality": None},
+            {"workload_persisted_finality": {**sample, "observations": []}},
+            {"workload_persisted_finality": {**sample, "validated_block_ids_by_node": {}}},
+            {
+                "workload_persisted_finality": {
+                    **sample,
+                    "observations": sample["observations"][::-1],
+                }
+            },
+        ):
+            take(with_report(target_run, stages=[{**completed_stage, **bad_stage}]), incomplete)
+        take(
+            with_report(target_run + 1, stages=[{**completed_stage, "sign_seconds": 1.2}]),
+            "reused completed collector observations",
+        )
         changed_run_id = "unplanned-workload-collector-run"
         changed_index = with_report(target_run, run_id=changed_run_id)
         changed_index["runs"][target_run]["collector_run_id"] = changed_run_id
