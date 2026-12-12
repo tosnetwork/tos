@@ -211,13 +211,20 @@ the separately reviewed release measurement plan.
 
 First run `scripts/check-n6-collection-matrix.py` on every preregistered
 manifest. Preserve its exact JSON output. It includes all 36 case combinations
-and their scheduled repetitions and binds the source tree, engine, criteria,
-test matrix, host inventory and N5 closure. Obtain the approved output's
+and their scheduled repetitions. Every collection manifest declares its
+signed 32-bit chain global ID and global version 17. The plan binds those
+values per run and fixes the source tree, engine, criteria, test matrix, host
+inventory and N5 closure. Obtain the approved output's
 SHA-256 digest from the release owner through a trusted channel before collection.
 
 For every scheduled run, preserve the collector's original JSON bytes. Use
 `manifest.json` from the isolation collector and `results.json` from the
-transaction workload collector. Place them in a directory as
+transaction workload collector. The isolation manifest is produced before
+network startup. The completed isolation run must also supply its live
+result and raw chain proof to independent replay. Select
+`--consensus-algorithm mldsa44` explicitly for the v17 ML-DSA-44 isolation run.
+The default isolated diagnostic uses v16. Place the original reports in a
+directory as
 `<sha256>.json`, named by the digest of each original file. An independent
 evidence reviewer supplies an index with `schema_version` set to 1,
 `approved_plan_sha256` and one `runs` entry per scheduled run. Each entry
@@ -231,8 +238,10 @@ inputs plus `--approved-plan`, `--approved-plan-sha256`, `--evidence-index`,
 `--attested-index-sha256` and `--collector-reports`. The trusted digests must
 come from the two approval channels. Computing them from the delivered bundle
 would only check internal consistency. The intake records whether the approved
-plan and collector reports match, including the declared routed validator seats,
-suite, profile and transaction schedule. A release decision additionally needs
+plan and collector reports match, including the chain identity, version,
+declared routed validator seats, suite order, profile and transaction schedule.
+The mixed committee uses seven repeats of ML-DSA-44, ML-DSA-65 and ML-DSA-87,
+in that seat order. A release decision additionally needs
 independent replay of the host probes, proofs, resource metrics, and transport
 and finality evidence. The intake receipt always sets
 `release_evidence_eligible` to false.

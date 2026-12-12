@@ -69,6 +69,7 @@ def complete_config() -> dict[str, Any]:
         },
         "chain": {
             "global_id": -239,
+            "global_version": 17,
             "node_count": 21,
             "masterchain_committee_count": 21,
             "committee_suite": "mldsa44",
@@ -761,7 +762,11 @@ with (
                 planned = {
                     **collection,
                     "run_id": f"test-case-{index}-repeat-{repetition}",
-                    "chain": {**collection["chain"], "committee_suite": case["committee_suite"]},
+                    "chain": {
+                        **collection["chain"],
+                        "committee_suite": case["committee_suite"],
+                        "global_id": -9000 - index,
+                    },
                     "network": {**collection["network"], "profile_name": case["network_profile"]},
                     "workload": {
                         **collection["workload"],
@@ -829,6 +834,11 @@ with (
         collector_reports = []
         matrix_workloads = {case["workload"]: case for case in matrix_cases}
         suite_ids = {"mldsa44": 1, "mldsa65": 6, "mldsa87": 5}
+        run_global_ids = {
+            manifest["run_id"]: manifest["chain"]["global_id"]
+            for path in plans
+            for manifest in (json.loads(path.read_bytes()),)
+        }
         for row in result["runs"]:
             report = {
                 "run_id": row["run_id"],
@@ -840,6 +850,8 @@ with (
                     "network_profile": row["network_profile"],
                 },
                 "validators": 21,
+                "global_id": run_global_ids[row["run_id"]],
+                "global_version": 17,
                 "fixture_observation_wall_ns": 123456 + len(evidence_runs) * 60_000_000_000,
                 "release_evidence_eligible": False,
             }
@@ -965,6 +977,23 @@ with (
         take(with_report(run_id="unattested-run"), "different collector run")
         take(with_report(git_commit="e" * 40), "different source commit")
         take(with_report(consensus_algorithm_ids_by_seat=[1] * 21), "different committee suite")
+        take(with_report(global_id=-12345), "different global ID")
+        take(with_report(global_version=16), "different global version")
+        take(
+            with_report(consensus_algorithm_ids_by_seat=[1] * 19 + [6, 5]),
+            "different committee suite",
+        )
+        take(
+            with_report(consensus_algorithm_ids_by_seat=[6, 1, 5] * 7), "different committee suite"
+        )
+        explicit_44_run = next(
+            index
+            for index, run in enumerate(result["runs"])
+            if run["workload"] == "consensus-isolation" and run["committee_suite"] == "mldsa44"
+        )
+        default_44 = collector_reports[explicit_44_run].pop("consensus_algorithm_id")
+        take(with_report(explicit_44_run), "different committee suite")
+        collector_reports[explicit_44_run]["consensus_algorithm_id"] = default_44
         target_run = next(
             index for index, run in enumerate(result["runs"]) if run["workload"] == "target-load"
         )
@@ -1004,6 +1033,16 @@ with (
         refuse_collection([*plans, duplicate], "repeats a scheduled case and repetition")
         changed = plan_dir / "changed.json"
         last = json.loads(plans[-1].read_bytes())
+        missing_version = {
+            key: value for key, value in last["chain"].items() if key != "global_version"
+        }
+        for chain, expected in (
+            (missing_version, "explicit global version 17"),
+            ({**last["chain"], "global_version": 16}, "explicit global version 17"),
+            ({**last["chain"], "global_id": 2**31}, "signed 32-bit global ID"),
+        ):
+            changed.write_text(json.dumps({**last, "chain": chain}), encoding="utf-8")
+            refuse_collection([*plans[:-1], changed], expected)
         for mutant, expected in (
             ({"run_id": json.loads(plans[0].read_bytes())["run_id"]}, "repeated collection run ID"),
             ({"git_tree": "a" * 40}, "share the frozen build and inputs"),
