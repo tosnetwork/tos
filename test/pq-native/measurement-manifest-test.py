@@ -895,8 +895,14 @@ with (
                         "height": height,
                         "block_id": f"(-1,8000000000000000,{height}):{len(evidence_runs):064x}:{height:064x}",
                     }
-                    for height in (11, 12)
+                    for height in (11, 12, 13)
                 ]
+                clocks = {
+                    "steady_start_unix_ns": 100,
+                    "send_end_unix_ns": 10_000_000_100,
+                    "steady_start_monotonic_ns": 100,
+                    "send_end_monotonic_ns": 10_000_000_100,
+                }
                 report["stages"] = [
                     {
                         "workload": "quantum",
@@ -907,11 +913,26 @@ with (
                         "transfers_unaccounted": 1,
                         "blocks": 4,
                         "workload_head_evidence": {
-                            "steady_start_monotonic_ns": 100,
-                            "send_end_monotonic_ns": 10_000_000_100,
+                            **clocks,
+                            "observer_node": "node-21",
+                            "observations": [
+                                {
+                                    "head_source": "shard_client",
+                                    "masterchain_block": block["block_id"],
+                                    "started_unix_ns": stamp,
+                                    "observed_unix_ns": stamp + 1,
+                                    "started_monotonic_ns": stamp,
+                                    "observed_monotonic_ns": stamp + 1,
+                                }
+                                for block, stamp in zip(
+                                    observed_blocks[::2], (200, 9_000_000_000), strict=True
+                                )
+                            ],
                         },
                         "workload_persisted_finality": {
-                            "expected_blocks": 2,
+                            **clocks,
+                            "observed_head_heights": [11, 13],
+                            "expected_blocks": 3,
                             "backfilled_block_range": True,
                             "observations": observed_blocks,
                             "validator_nodes": sorted(nodes),
@@ -959,7 +980,22 @@ with (
                         "configured_seconds": 10.0,
                         "configured_blocks": None,
                         "elapsed_seconds": 10.1,
-                        "masterchain_blocks_produced": 24,
+                        "masterchain_blocks_produced": 2,
+                        "start_height": 11,
+                        "final_common_height": 13,
+                        "started_monotonic_ns": 100,
+                        "finished_monotonic_ns": 10_100_000_100,
+                        "per_node_final_height": dict.fromkeys(nodes, 13),
+                        "agreement": {
+                            "same_block_per_height": True,
+                            "checked_through_height": 13,
+                            "block_ids": {
+                                str(
+                                    h
+                                ): f"(-1,8000000000000000,{h}):{len(evidence_runs):064x}:{h:064x}"
+                                for h in range(11, 14)
+                            },
+                        },
                     },
                     "finality_route_events": events,
                     "live_finality": {
@@ -1093,6 +1129,9 @@ with (
             None,
             {},
             {**isolation_results[0]["sustained_observation"], "elapsed_seconds": 9.9},
+            {**isolation_results[0]["sustained_observation"], "agreement": {}},
+            {**isolation_results[0]["sustained_observation"], "finished_monotonic_ns": 110},
+            {**isolation_results[0]["sustained_observation"], "per_node_final_height": {}},
         ):
             take(with_completion(sustained_observation=invalid), "incomplete isolation observation")
         take(with_completion(finality_route_events=[]), "lacks the completed finality route events")
@@ -1152,7 +1191,22 @@ with (
             with_report(target_run, stages=[{"offered_rate": completed_stage["offered_rate"]}]),
             incomplete,
         )
+        heads = completed_stage["workload_head_evidence"]
         for bad_stage in (
+            {"workload_head_evidence": {**heads, "observations": []}},
+            {"workload_head_evidence": {**heads, "observer_node": "node-2"}},
+            {"workload_persisted_finality": {**sample, "steady_start_monotonic_ns": 1}},
+            {"workload_persisted_finality": {**sample, "observed_head_heights": [11, 12]}},
+            {
+                "workload_persisted_finality": {
+                    **sample,
+                    "expected_blocks": 2,
+                    "observations": sample["observations"][:-1],
+                    "validated_block_ids_by_node": {
+                        k: v for k, v in sample["validated_block_ids_by_node"].items() if k != "13"
+                    },
+                }
+            },
             {
                 "workload_head_evidence": {
                     "steady_start_monotonic_ns": 1,

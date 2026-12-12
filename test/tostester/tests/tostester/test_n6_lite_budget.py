@@ -146,6 +146,7 @@ def test_catch_up_from_a_late_start_stays_inside_each_connection_budget() -> Non
         # Scheduling jitter can only lengthen gaps, so the recorded times are a fair bound.
         assert most_spent_in_any_window(client.sent, budget.window_seconds * 0.95) <= capacity
     assert summary["elapsed_seconds"] > 0
+    assert summary["finished_monotonic_ns"] > summary["started_monotonic_ns"]
     assert summary["lite_query_pacing"]["observer_queries_per_window"] == capacity
     assert summary["lite_query_pacing"]["waited_seconds"] > 0
 

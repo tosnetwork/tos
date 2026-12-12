@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,13 @@ from pq_measurement_manifest import (  # pyright: ignore[reportImplicitRelativeI
     ManifestError,
     audit_collection_matrix,
     is_sha256,
+)
+
+# Use the same stdlib-only scanner and block reconciliation as the collector.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test/tostester/src"))
+from tostester.n6_cluster import (  # noqa: E402
+    reconcile_workload_blocks,
+    workload_steady_masterchain_blocks,
 )
 
 # Version-17 validator descriptor IDs are separate from the CP49 admission bits.
@@ -203,28 +211,34 @@ def check_workload_completion(
         or sample.get("validator_nodes") != sorted(validators)
     ):
         raise ManifestError(error)
-    # Fingerprint the agreed block range itself, independent of file paths,
-    # run IDs, clock labels and unrelated stage metadata.
-    blocks = []
-    previous = None
-    for row in rows:
-        if not isinstance(row, dict):
-            raise ManifestError(error)
-        height, block = row.get("height"), row.get("block_id")
-        if (
-            type(height) is not int
-            or height < 0
-            or (previous is not None and height != previous + 1)
-            or not isinstance(block, str)
-            or not re.fullmatch(
-                rf"\(-1,8000000000000000,{height}\):[0-9a-f]{{64}}:[0-9a-f]{{64}}", block
-            )
-            or ids.get(str(height)) != dict.fromkeys(validators, block)
-        ):
-            raise ManifestError(error)
-        blocks.append(block)
-        previous = height
-    return collector_fingerprint(blocks)
+    if window.get("observer_node") != f"node-{len(validators)}" or any(
+        window.get(clock) != sample.get(clock)
+        for clock in (
+            "steady_start_unix_ns",
+            "send_end_unix_ns",
+            "steady_start_monotonic_ns",
+            "send_end_monotonic_ns",
+        )
+    ):
+        raise ManifestError(error)
+    try:
+        heads = workload_steady_masterchain_blocks(window)
+        blocks = reconcile_workload_blocks(heads, ids, sorted(validators), complete=True)
+    except (ValueError, KeyError, TypeError, OverflowError) as exc:
+        raise ManifestError(error) from exc
+    if (
+        len(heads) < 2
+        or sample.get("observed_head_heights") != [head.height for head in heads]
+        or any(
+            not isinstance(row, dict)
+            or row.get("height") != block.height
+            or row.get("block_id") != block.block_id
+            for row, block in zip(rows, blocks, strict=True)
+        )
+    ):
+        raise ManifestError(error)
+    # Ignore metadata when recognizing another copy of the same observation.
+    return collector_fingerprint([block.block_id for block in blocks])
 
 
 def check_isolation_completion(
@@ -254,6 +268,41 @@ def check_isolation_completion(
         or sample["masterchain_blocks_produced"] < 2
     ):
         raise ManifestError("incomplete isolation observation")
+
+    start = sample.get("started_monotonic_ns")
+    end = sample.get("finished_monotonic_ns")
+    first = sample.get("start_height")
+    last = sample.get("final_common_height")
+    agreement = sample.get("agreement")
+    heights = sample.get("per_node_final_height")
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or start < 0
+        or end - start < seconds * 1_000_000_000
+        or (end - start) / 1_000_000_000 != elapsed
+        or type(first) is not int
+        or type(last) is not int
+        or first < 0
+        or last - first != sample["masterchain_blocks_produced"]
+        or not isinstance(heights, dict)
+        or not all(f"node-{seat}" in heights for seat in range(1, manifest["validators"] + 1))
+        or any(type(h) is not int for h in heights.values())
+        or min(heights.values()) != last
+        or not isinstance(agreement, dict)
+        or agreement.get("same_block_per_height") is not True
+        or agreement.get("checked_through_height") != last
+    ):
+        raise ManifestError("incomplete isolation observation")
+    blocks = agreement.get("block_ids")
+    if not isinstance(blocks, dict) or last - first + 1 > len(blocks):
+        raise ManifestError("incomplete isolation observation")
+    for height in range(first, last + 1):
+        block = blocks.get(str(height))
+        if not isinstance(block, str) or not re.fullmatch(
+            rf"\(-1,8000000000000000,{height}\):[0-9a-f]{{64}}:[0-9a-f]{{64}}", block
+        ):
+            raise ManifestError("incomplete isolation observation")
 
     events = result.get("finality_route_events")
     stages = (

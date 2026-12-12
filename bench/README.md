@@ -225,7 +225,8 @@ and workload IDs use the admission mask.
 
 For isolation use `--scenario sustained-consensus --sustain-seconds N`
 with the approved measurement duration. The completed report must cover
-that duration on the monotonic clock and at least two block intervals.
+that duration between recorded monotonic timestamps and show at least two
+block intervals with per-node heights and consecutive agreed block IDs.
 One successful propagation by itself is insufficient. The receipt does
 not attest separate warmup or drain periods for the isolation collector.
 
@@ -244,7 +245,9 @@ preregistered run ID. The single timed stage must send the scheduled count
 across warmup and measurement, cover the steady interval through the last
 scheduled attempt, and reconcile executed and unaccounted transfers. A
 shortfall in executed transfers is a measurement result. The intake checks
-that every validator agrees on each block ID in the contiguous measured
+that the assigned scanner recorded at least two distinct applied heads in
+the steady window and that every validator agrees on each block ID in the
+contiguous measured
 range (at least two blocks). Repeating that range under a new ID or with
 different metadata is rejected. This check does not verify block proofs.
 

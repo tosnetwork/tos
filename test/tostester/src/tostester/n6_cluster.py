@@ -1970,7 +1970,8 @@ async def observe_sustained_consensus(
     interval_retry_baseline = _lite_transport_retry_total(transport_retry_counts)
     observed = [ObservedBlock(start_height, block_ids[start_height], time.monotonic_ns())]
     next_height = start_height + 1
-    started = time.monotonic()
+    started_ns = time.monotonic_ns()
+    started = started_ns / 1_000_000_000
     expected_seconds = (
         config.blocks * config.target_block_rate_ms / 1000
         if config.blocks is not None
@@ -2010,7 +2011,8 @@ async def observe_sustained_consensus(
             observed.append(ObservedBlock(next_height, block_id, time.monotonic_ns()))
             next_height += 1
 
-        elapsed = time.monotonic() - started
+        finished_ns = time.monotonic_ns()
+        elapsed = (finished_ns - started_ns) / 1_000_000_000
         if config.blocks is not None and observed[-1].height - start_height >= config.blocks:
             break
         if config.seconds is not None and elapsed >= config.seconds:
@@ -2068,6 +2070,8 @@ async def observe_sustained_consensus(
             consensus_by_height,
             shared_monotonic_clock=shared_monotonic_clock,
         )
+    summary["started_monotonic_ns"] = started_ns
+    summary["finished_monotonic_ns"] = finished_ns
     summary["elapsed_seconds"] = elapsed
     summary["lite_query_pacing"] = {
         "window_seconds": pacer.window_seconds,
