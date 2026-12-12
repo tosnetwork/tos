@@ -75,7 +75,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DTOS_ARCH=x86-64 -DTOS_USE_JEMALLOC=ON
           cmake --build build --parallel 4 --target \
             gen_fif create-state toslibjson func fift emulator generate-random-id \
-            tos-pq-consensus-key dht-server lite-client validator-engine-console validator-engine \
+            tos-pq-consensus-key tos-pq-vote dht-server lite-client blockchain-explorer \
+            validator-engine-console validator-engine \
             tos-rpc tos-wallet-index tos-proof-verify slice1_gas_parity_contracts
           build/validator-engine/validator-engine --version > build/retained-v17-evidence/engine-version.txt
           grep -F "Commit: $TOS_REPLAY_SOURCE" build/retained-v17-evidence/engine-version.txt
@@ -95,8 +96,9 @@ jobs:
             -p tosctl --features node-data-sync-native
           cargo build --manifest-path replay-source/tosctl/src/Cargo.toml --locked \
             -p contracts --example pq_pool_stake_order
-          sha256sum build/{crypto/create-state,crypto/func,crypto/fift,crypto/pq/tos-pq-consensus-key} \
+          sha256sum build/{crypto/create-state,crypto/func,crypto/fift,crypto/pq/tos-pq-consensus-key,crypto/tos-pq-vote} \
             build/{dht-server/dht-server,validator-engine/validator-engine,validator-engine-console/validator-engine-console} \
+            build/{utils/generate-random-id,blockchain-explorer/blockchain-explorer} \
             build/{lite-client/lite-client,lite-client/proof-verify/tos-proof-verify,toslib/libtoslibjson.so} \
             build/services/{tos-rpc,tos-wallet-index} \
             build/operator-rust-target/debug/{tosctl,examples/pq_pool_stake_order} \
