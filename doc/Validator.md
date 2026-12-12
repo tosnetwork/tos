@@ -37,9 +37,9 @@ Validators are the verification backbone for AI actor workflows. Agent runners, 
 ## Production Hardware Requirements
 
 The following requirements apply to a normal TOS validator participating in
-consensus. They assume a 64-bit Ubuntu 24.04 host or macOS on Apple silicon,
-a validator binary built with the production configuration, and a node that
-is not also running unrelated workloads.
+consensus. The supported platform is Ubuntu 24.04 on x86-64 or arm64.
+Use a validator binary built with the production configuration and dedicate
+the node to its validator workload.
 
 | Resource | Testnet / development minimum | Recommended production configuration (aligned with mainnet-scale networks) |
 |----------|-----------------------|---------------------------------------|
@@ -49,7 +49,7 @@ is not also running unrelated workloads.
 | Storage | 100 GB NVMe SSD; a SATA SSD is not enough, see [Storage](#storage) | 2 × 1.92 TB enterprise NVMe SSD; target at least 250k read IOPS and 83k write IOPS per device |
 | Network | 200 Mbps symmetric bandwidth and about 70 TB of monthly transfer in and out combined, unmetered preferred; a public IPv4 address is strongly preferred. See [Bandwidth](#bandwidth) | 1 Gbps symmetric bandwidth, unmetered, with at least 200 Mbps of sustained upload, and a fixed public IPv4 address on the host's own interface (no NAT or port forwarding) |
 | Hosting and path | Any host whose ADNL and QUIC UDP ports are reachable from the other validators | Dedicated bare metal in a data center; no shared VPS or residential connection. UDP for ADNL and QUIC must not be filtered, shaped or rate-limited on the path, and the round-trip time to most other validators should be at most about 50-80 ms. See [Hosting and network path](#hosting-and-network-path) |
-| Operating system | Ubuntu 24.04, 64-bit, or macOS on Apple silicon; see [macOS validators](#macos-validators) | Ubuntu 24.04, 64-bit, or macOS on Apple silicon, on a dedicated host |
+| Operating system | Ubuntu 24.04 on x86-64 or arm64 | Ubuntu 24.04 on x86-64 or arm64, on a dedicated host |
 
 ### Bandwidth
 
@@ -226,9 +226,7 @@ Each validator therefore keeps a deployment receipt with:
    `grep -o -w -E 'sha_ni|ssse3|sse4_1|sse4_2' /proc/cpuinfo | sort -u` must
    print all four; on arm64,
    `grep -o -w -E 'aes|pmull|sha1|sha2' /proc/cpuinfo | sort -u` must print all
-   four; on macOS,
-   `sysctl hw.optional.arm.FEAT_AES hw.optional.arm.FEAT_PMULL hw.optional.arm.FEAT_SHA1 hw.optional.arm.FEAT_SHA256`
-   must print `1` for all four.
+   four.
 2. The binary identity: the SHA-256 of the deployed `validator-engine`, the
    source commit, and the backend switch of its build: the `slhdsa_sha256`
    line of a release's build record, or `TOS_SLHDSA_SHA_NI` /
@@ -259,42 +257,19 @@ from a checkout of the release commit, the post-quantum library alone:
 
 Repeat the receipt after every hardware, hypervisor or binary change.
 
-### macOS validators
+### macOS tools and development
 
-A validator can run on macOS on Apple silicon. It is built from source
-([BUILD.md](../BUILD.md), macOS Development Build). CI builds and tests the
-tree on macOS (`.github/workflows/build-tos-macos-15-arm64-shared.yml`), which
-shows the source works there, but only the operator's own build and the
-receipt above are evidence for the deployed binary. Build the two receipt
-programs with the same Apple clang and SDK as the validator. There are no
-container images for macOS. Release binaries for macOS
-(`assembly/native/build-macos-release.sh`) are published only once their build
-workflow has succeeded on a release tag ([tos-release-policy.md](tos-release-policy.md));
-until a release lists them, build from source.
+Use `tosctl`, the lite client, the remote validator console, the wallet and
+SDK, and the contract tools from macOS. See
+[macOS Development Build](../BUILD.md#macos-development-build) for source
+builds and local networks. The Apple silicon tools artifact excludes
+`validator-engine`. Run a supported validator on Ubuntu 24.04.
 
-An Intel Mac is not a validator host. It can build the tree from source and
-run a node and the tools, but CI does not build or test it there, most Intel
-Mac CPUs lack SHA-NI, without which a validator is not allowed
-([CPU instruction set](#cpu-instruction-set)), and no Intel Mac has been
-measured or run as a validator.
-
-What differs from a Linux host:
-
-- The hardware SHA-256 backend is on by default: step 2 of the receipt reads
-  `TOS_SLHDSA_ARMV8_SHA2=ON` from `CMakeCache.txt`, and step 3 shows that it is
-  the backend selected.
-- Durable writes use `fcntl(F_FULLFSYNC)`, which reaches the storage device;
-  plain `fsync` on macOS does not.
-- The consensus key lock accepts only a local APFS or HFS+ volume and refuses
-  network, FUSE and removable filesystems. Keep the database and keys on the
-  internal volume or a locally attached APFS one.
-- The signing ledger binds its directory to the inode and birth time that
-  `stat` reports; copying the directory elsewhere invalidates it, as on Linux.
-- The systemd units, cgroup limits and `scripts/validator_rss_rocksdb_monitor.sh`
-  in this guide are Linux tools. Supervise the process with launchd and watch
-  its memory with the engine's own statistics.
-- Disable system sleep (`sudo pmset -a sleep 0`). A host that sleeps misses its
-  rounds like one that is down.
+If you operate a validator on macOS, plan the move to a supported Ubuntu
+host before your next production rollout. Follow the
+[validator operator guide](validator-operator-guide.md) for identity and
+key handling. Stop the old signing instance before starting the replacement
+with the same validator identity.
 
 ### Windows
 

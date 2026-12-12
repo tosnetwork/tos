@@ -353,9 +353,8 @@ come from the two AppImage workflows (artifacts `tos-x86_64-linux` and
 `tos-arm64-linux`); the `full` set adds the node binaries, built separately
 with the node recipe (artifacts `tos-node-x86_64-linux` and
 `tos-node-arm64-linux`, see [Node binaries](#node-binaries)). There are
-no Windows, Android or WebAssembly release artifacts. macOS on Apple silicon
-has a release build ([macOS binaries](#macos-binaries)) that is not yet in a
-release set.
+no Windows, Android or WebAssembly release artifacts. The [Apple silicon tools artifact](#macos-binaries)
+is separate from these release sets.
 The binaries are built on Ubuntu 24.04 and need glibc 2.39 or newer. The
 node container image is published for the same two architectures, from a
 builder image published for both (`scripts/test_container_platforms.py`).
@@ -540,13 +539,14 @@ the release's `SHA256SUMS` before relying on it.
 uploads `tos-arm64-macos` for Apple silicon. The script builds for the
 architecture of the host it runs on; its Intel branch is kept for building
 from source on an Intel Mac, which CI does not build or test, and no Intel
-artifact is produced. Each artifact holds the node binaries of the
-table above, `tosctl`, the tools of the Linux tool zip (`fift`, `func`, `tol`,
+artifact is produced. The Apple silicon artifact holds `tosctl`, the node
+operator tools from the table above other than `validator-engine`, and the
+tools of the Linux tool zip (`fift`, `func`, `tol`,
 `proxy-liteserver`, `rldp-http-proxy`, `http-proxy`, `storage-daemon`,
 `storage-daemon-cli`, `toslib-cli`, `tos-pq-key`, `tos-pq-vote`,
 `libtoslibjson.dylib`, `libemulator.dylib`), the `smartcont` and `lib`
-directories, and `BUILD-INFO`. The recipe is the macOS build the shared macOS
-workflow tests:
+directories, and `BUILD-INFO`. The recipe uses the same SDK baseline as the
+macOS client and developer tool CI:
 
 - `CMAKE_BUILD_TYPE=Release`, Apple clang with the runner's macOS SDK;
 - on Apple silicon, `TOS_ARCH=apple-m1` (the baseline of every Apple silicon
@@ -563,8 +563,12 @@ workflow tests:
 - `SOURCE_DATE_EPOCH`, no compiler cache, and `tosctl` built with
   `--locked` and the pinned toolchain, as for the Linux node binaries.
 
+The archive uses the default `tosctl` features. CI also tests the optional
+quantum wallet commands. To use those commands, build `tosctl` with
+`pq-wallet` as described in [macOS Development Build](../BUILD.md#macos-development-build).
+
 The script refuses to finish unless the cache holds these values, every
-binary with `-V` reports the tagged commit, `tosctl --version` does too, and
+binary with `-V` reports the build commit, `tosctl --version` does too, and
 every shipped Mach-O file is built for that architecture only, requires
 macOS 15.0 and no later,
 passes `codesign --verify` (the script signs every shipped file ad hoc, on both
@@ -572,17 +576,17 @@ architectures, because the Intel linker does not) and links only
 libraries under `/usr/lib` and `/System/Library`. `BUILD-INFO` records the
 build host's macOS and SDK, the compiler, the flags, each file's libraries and
 SHA-256. `scripts/test_release_artifacts.py` fails if the workflow or the
-script loses a recipe flag or a check. An Intel Mac is not a validator host
-([macOS validators](Validator.md#macos-validators)).
+script loses a recipe flag, a check, or an operator tool. Supported
+[validator hosts](Validator.md#production-hardware-requirements) run Ubuntu 24.04
+on x86-64 or arm64.
 
-The binaries are not notarized. A file downloaded with a browser carries the
-quarantine attribute and Gatekeeper refuses to start it; after checking it
-against `SHA256SUMS`, remove the attribute with
-`xattr -d com.apple.quarantine <file>`.
+Download the ZIP from the Apple silicon workflow run. Check its SHA-256
+against the GitHub Actions artifact digest and the extracted binary hashes
+against `BUILD-INFO`. For a verified file that Gatekeeper quarantines,
+`xattr -d com.apple.quarantine <file>` removes that attribute.
 
-The artifact joins the `full` set, under names of the form
-`<binary>-macos-arm64`, once its workflow has succeeded on a tag, as
-[Cutting a release](#cutting-a-release) requires of every new build input.
+Adding the artifact to a formal release set requires an explicit change to
+`scripts/release-artifacts.json`.
 
 ### Windows client tools
 

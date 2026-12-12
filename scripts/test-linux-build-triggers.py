@@ -371,6 +371,23 @@ class RuleTest(unittest.TestCase):
     def test_the_macos_build_runs_on_every_push_to_main(self) -> None:
         self.check_macos_build_runs_on_every_push_to_main(MACOS_SHARED_BUILD)
 
+    def test_the_macos_ci_exercises_tools_without_a_validator_suite(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github" / "workflows" / MACOS_SHARED_BUILD).read_text()
+        script = (root / "assembly" / "native" / "build-macos-shared.sh").read_text()
+        self.assertIn("bash assembly/native/build-macos-shared.sh -s -c", workflow)
+        self.assertNotIn("all-tests", workflow)
+        self.assertNotIn("ifconfig", workflow)
+        self.assertIn("--no-tests=error", workflow)
+        self.assertIn("--features pq-wallet --lib wallet_self_pay_cmd::tests", workflow)
+        sdk_build = re.search(
+            r'if \[ "\$with_sdk_tests" = true \]; then\n(.*?)\nelif ', script, re.S
+        )
+        self.assertIsNotNone(sdk_build)
+        targets = sdk_build.group(1).split()
+        self.assertTrue({"toslibjson", "emulator", "fift", "func", "tol"} <= set(targets))
+        self.assertFalse({"validator-engine", "all-tests", "install"} & set(targets))
+
     def check_macos_build_runs_on_every_push_to_main(self, name: str) -> None:
         self.assertEqual(problems(name, {"pull_request": None, "push": {"branches": ["main"]}}), [])
         found = problems(name, {"pull_request": None})

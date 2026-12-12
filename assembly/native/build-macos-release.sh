@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the macOS release binaries for the architecture of the build host.
+# Build the macOS client, operator and development tools for the build host.
 #
 #   assembly/native/build-macos-release.sh <output dir> [jobs]
 #
@@ -34,9 +34,8 @@
 #   RUSTFLAGS = -C target-cpu at the same CPU level as the C++ build,
 #   C sources of its dependencies compiled with Apple clang, no compiler wrapper.
 #
-# The output directory receives the node binaries, tosctl, the tools, the two
-# libraries, the smartcont and lib directories the Fift tools read, and
-# BUILD-INFO.
+# The output directory receives tosctl, operator and development tools, the
+# two libraries, the smartcont and lib directories Fift reads, and BUILD-INFO.
 
 set -euo pipefail
 
@@ -47,12 +46,12 @@ OUT=$1
 JOBS=${2:-$(sysctl -n hw.ncpu)}
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || die "jobs must be a positive integer"
 [ "$(uname -s)" = Darwin ] || die "this script builds on macOS only"
-if [ ! -f CMakeLists.txt ] || [ ! -d validator-engine ]; then die "run from the repository root"; fi
+if [ ! -f CMakeLists.txt ] || [ ! -f tosctl/src/Cargo.toml ]; then die "run from the repository root"; fi
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "the checkout has local changes"
 [ ! -e "$OUT" ] || die "$OUT already exists"
 
-# The CPU level of each architecture, and the hardware SHA-256 backend its
-# validators verify with (doc/Validator.md). apple-m1 is the baseline of every
+# The CPU level and hardware SHA-256 backend of each architecture.
+# apple-m1 is the baseline of every
 # Apple silicon CPU; the top-level CMake file selects it on Apple silicon
 # whatever TOS_ARCH says, so it is set here to be what the cache records.
 # x86-64-v2 is the level of the Linux x86-64 release build. RocksDB reads its
@@ -111,10 +110,9 @@ export CCACHE_DISABLE=1
 # names, in the CMake and the Cargo build alike; a release uses the defaults.
 unset TOS_SLHDSA_SHA_NI TOS_SLHDSA_ARMV8_SHA2
 
-# The shipped files, each as "<name>=<path in the build directory>". The node
-# binaries are those of the Linux node recipe.
+# The shipped files, each as "<name>=<path in the build directory>". Operator
+# tools can connect to a Linux validator from macOS.
 NODE_FILES=(
-  validator-engine=validator-engine/validator-engine
   validator-engine-console=validator-engine-console/validator-engine-console
   lite-client=lite-client/lite-client
   generate-random-id=utils/generate-random-id
@@ -138,12 +136,12 @@ TOOL_FILES=(
   libemulator.dylib=emulator/libemulator.dylib
 )
 # The ninja targets behind them; tos-pq-key is a separate CMake project below.
-TARGETS=(validator-engine validator-engine-console lite-client generate-random-id
+TARGETS=(validator-engine-console lite-client generate-random-id
          tos-pq-consensus-key dht-server tos-rpc tos-wallet-index
          fift func tol proxy-liteserver rldp-http-proxy http-proxy storage-daemon
          storage-daemon-cli toslib-cli tos-pq-vote toslibjson emulator)
 # The binaries with a -V option that prints the commit.
-VERSIONED_TARGETS=(validator-engine validator-engine-console lite-client generate-random-id
+VERSIONED_TARGETS=(validator-engine-console lite-client generate-random-id
                    dht-server fift storage-daemon)
 
 BUILD=build-macos-release
@@ -179,9 +177,7 @@ cached() {
 [ "$(cached CMAKE_OSX_ARCHITECTURES)" = "$ARCH" ] || die "CMAKE_OSX_ARCHITECTURES is not $ARCH"
 [ "$(cached CMAKE_CXX_COMPILER)" = "$CXX" ] || die "the C++ compiler is not Apple clang++"
 [ "$(cached TOS_USE_JEMALLOC)" = OFF ] || die "TOS_USE_JEMALLOC is not OFF"
-# The SLH-DSA check is priced for a hardware SHA-256 backend (doc/Validator.md).
-# A node binary built without it would verify with the portable backend on
-# every CPU, so it is not a validator's binary.
+# The client and emulator builds keep the architecture's SHA-256 backend.
 [ "$(cached "$SLHDSA_BACKEND")" = ON ] || die "$SLHDSA_BACKEND is not ON"
 
 # A shipped Mach-O file: this architecture only, no newer macOS than the minimum,
