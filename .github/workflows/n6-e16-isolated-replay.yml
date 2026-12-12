@@ -1,0 +1,87 @@
+name: Isolated v17 ML-DSA-65 Nominator Pool replay
+
+on:
+  push:
+    branches: [ci/n6-e16-current-source-replay]
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  TOS_AUTH_NETWORK_TAG: "4343434343434343434343434343434343434343434343434343434343434343"
+  CARGO_BUILD_JOBS: 4
+  CCACHE_DIR: /root/.ccache
+
+jobs:
+  nominator-pool-replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    container:
+      image: ghcr.io/${{ github.repository }}-builder:ubuntu-24.04
+      credentials:
+        username: ${{ github.repository_owner }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: /root/.ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-branch-pq-chain-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-branch-pq-chain-
+
+      - name: Build the exact source
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21 \
+            -DCMAKE_BUILD_TYPE=Release -DTOS_ARCH=x86-64 -DTOS_USE_JEMALLOC=ON
+          cmake --build build --parallel 4 --target \
+            gen_fif create-state toslibjson func fift generate-random-id \
+            tos-pq-consensus-key dht-server lite-client validator-engine-console validator-engine
+          build/validator-engine/validator-engine --version | tee build/nominator-replay-engine.txt
+          grep -F "Commit: $GITHUB_SHA" build/nominator-replay-engine.txt
+
+      - name: Install the repository Rust toolchain and Python bindings
+        run: |
+          set -euo pipefail
+          scripts/install-rust-toolchain.sh
+          uv sync --frozen --no-dev
+          uv run --frozen test/tostester/generate_tl.py
+
+      - name: Run the disposable fixture with the Nominator Pool and Elector
+        timeout-minutes: 60
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/operator-rust-target
+        run: >-
+          uv run --frozen python -u scripts/nominator-pool-lifecycle-e2e.py
+          --consensus-algorithm mldsa65 --fixture-agents --campaign-run-id ci-mldsa65-nominator
+          --build-dir build --run-dir build/retained-nominator-pool
+
+      - name: Verify archived isolated-chain lifecycle data
+        run: >-
+          uv run --frozen python scripts/verify_retained_chain_evidence.py nominator-pool
+          build/retained-nominator-pool/*/report.json
+
+      - name: Upload only the public report and build identity
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: n6-e16-isolated-replay-${{ github.sha }}
+          path: |
+            build/nominator-replay-engine.txt
+            build/retained-nominator-pool/*/report.json
+          if-no-files-found: warn
+          retention-days: 14
