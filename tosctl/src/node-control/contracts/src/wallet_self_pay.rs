@@ -12,6 +12,7 @@ use chain_block::{
 pub enum Profile {
     MlDsa44,
     MlDsa87,
+    MlDsa65,
 }
 
 impl Profile {
@@ -19,6 +20,7 @@ impl Profile {
         match self {
             Self::MlDsa44 => 1,
             Self::MlDsa87 => 2,
+            Self::MlDsa65 => 3,
         }
     }
 
@@ -26,14 +28,20 @@ impl Profile {
         match self {
             Self::MlDsa44 => 16,
             Self::MlDsa87 => chain_block::MLDSA87_MIN_VERSION,
+            Self::MlDsa65 => chain_block::MLDSA65_MIN_VERSION,
         }
     }
 
-    fn suite(self) -> u8 {
+    pub fn suite(self) -> u8 {
         match self {
             Self::MlDsa44 => 1,
             Self::MlDsa87 => 5,
+            Self::MlDsa65 => 6,
         }
+    }
+
+    pub fn supports_rescue_payment(self) -> bool {
+        matches!(self, Self::MlDsa87 | Self::MlDsa65)
     }
 
     fn key_and_signature_bytes(self) -> (usize, usize) {
@@ -50,6 +58,10 @@ impl Profile {
             Self::MlDsa87 => (
                 include_bytes!("../assets/quantum-self-pay-v2.boc"),
                 "0697b4fb023a0efa378e9338292b23064cfce7c26b98f509d2900e2b831d296b",
+            ),
+            Self::MlDsa65 => (
+                include_bytes!("../assets/quantum-self-pay-v3.boc"),
+                "60894a6976eb5ade062dc8a07a437596016c3d097d5ec2930c1c2969a185fca5",
             ),
         };
         let code = chain_block::read_single_root_boc(bytes)?;

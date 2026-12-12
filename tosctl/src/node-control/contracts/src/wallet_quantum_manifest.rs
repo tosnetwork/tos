@@ -153,7 +153,9 @@ impl InitialRecoveryManifest {
         let (profile, expected) = match role {
             Role::Primary => (self.wire.derivation.primary_seed_profile, &self.wire.primary_key),
             Role::Rescue => (self.wire.derivation.rescue_seed_profile, &self.wire.rescue_key),
-            Role::Primary87 => anyhow::bail!("the legacy Quantum manifest uses ML-DSA-44"),
+            Role::Primary87 | Role::Primary65 => {
+                anyhow::bail!("the legacy Quantum manifest uses ML-DSA-44")
+            }
         };
         anyhow::ensure!(profile == input_profile, "recovery input profile mismatch");
         let context = DerivationContext {
@@ -190,7 +192,9 @@ impl InitialRecoveryManifest {
             let (declared, key) = match role {
                 Role::Primary => (d.primary_seed_profile, &self.wire.primary_key),
                 Role::Rescue => (d.rescue_seed_profile, &self.wire.rescue_key),
-                Role::Primary87 => anyhow::bail!("the legacy Quantum manifest uses ML-DSA-44"),
+                Role::Primary87 | Role::Primary65 => {
+                    anyhow::bail!("the legacy Quantum manifest uses ML-DSA-44")
+                }
             };
             anyhow::ensure!(declared == input_profile, "vault recovery input profile mismatch");
             let context = DerivationContext {

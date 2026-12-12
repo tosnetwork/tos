@@ -20,8 +20,9 @@ tosctl wallet create --name my-quantum-wallet --type quantum --algorithm mldsa44
   --quantum-identity wallet-identity.json --mnemonic-backup-file wallet-words.txt
 ```
 
-`--type quantum` defaults to ML-DSA-44. To create a v2 wallet, select
-`--algorithm mldsa87`. The v2 contract requires global version 17.
+`--type quantum` defaults to ML-DSA-44. Select `--algorithm mldsa87` for a
+v2 wallet or `--algorithm mldsa65` for a v3 wallet. Both require global
+version 17 for external payments.
 Creation derives the address offline. Verify your target chain meets the v17
 payment prerequisites before funding it. The command derives a separate
 SLH-DSA rescue key, prints the public wallet address, and saves both secret
@@ -53,10 +54,16 @@ tosctl wallet self-pay-send --quantum-identity wallet-identity.json \
   --amount-nanotos 1000000000 --output payment.boc
 ```
 
-For v2, PRIMARY payments require CP21 gas credit of at least 32,000 and a
-paid execution limit of at least 34,000. Add `--rescue` to pay with the
-enrolled SLH-DSA key. A rescue payment requires at least 20,000 credit and
-a 24,000 paid execution limit. It uses the current proven authority, epoch
+The CLI checks both CP21 budgets independently before signing.
+
+| Payment | Minimum pre-ACCEPT credit | Minimum paid execution limit |
+| --- | ---: | ---: |
+| v2 ML-DSA-87 PRIMARY | 32,000 | 34,000 |
+| v3 ML-DSA-65 PRIMARY | 26,000 | 29,000 |
+| v2 or v3 SLH-DSA RESCUE | 20,000 | 24,000 |
+
+Add `--rescue` to pay with the enrolled SLH-DSA key. A rescue payment
+uses the current proven authority, epoch
 and rescue nonce, including in rescue-only mode while the enrolled rescue
 key remains installed.
 
@@ -69,8 +76,9 @@ proven checkpoint. Keep the live proof verifier's maximum age below that
 window.
 
 The branch chain CI rehearses this flow on disposable chains for v16 ML-DSA-44
-and v17 ML-DSA-87 at CP21 32,000. A separate v17 run deploys and pays
-through the rescue key at CP21 20,000. Each run creates a
+and v17 ML-DSA-87 and ML-DSA-65 at CP21 32,000. Separate v17 runs deploy and pay
+through each newer profile's rescue key at CP21 20,000. The v3 rescue run also
+checks that the CLI rejects a PRIMARY payment at that credit. Each run creates a
 wallet with the CLI, funds it from the disposable Genesis wallet, and
 broadcasts the first payment with a pin derived from the chain's local
 zerostate. It restores the backup into a second vault before broadcasting the
@@ -270,3 +278,35 @@ signed first payment, and checks that it ran out of gas before acceptance.
 The validators vote to change only the CP21 credit field to 32,000. After
 proving adoption, the rehearsal resubmits the same BOC and verifies the
 committed input, deployed code and recipient balance against chain proofs.
+
+## ML-DSA-65 wallet profile (v17)
+
+The v3 profile has its own StateInit, address and identity schema
+`tos-quantum-self-pay-identity-v3`. It uses state and authority version 3,
+request magic `0x51535033` and local retirement bit 6. The fixed PRIMARY
+suite is 6 with a 1,952-byte public key and a 3,309-byte signature.
+The contexts are `TOS-QSP-MLDSA65-v3` for PRIMARY and
+`TOS-QSP-SLH128S-v3` for RESCUE. The wallet checks the signed network
+domain and requires v17. ConfigParam 49 controls validator admission.
+The v3 code hash is
+`60894a6976eb5ade062dc8a07a437596016c3d097d5ec2930c1c2969a185fca5`.
+
+The sandbox runs the pinned receiver with the v17 tariff. It brackets
+each budget independently and verifies that the transaction sends the
+exact amount and credits the recipient. The single-transfer cases cover
+first payments with StateInit, deployed wallets, both signing roles,
+standard basechain and masterchain destinations, and amounts encoded in
+three, four and eight bytes.
+
+| V3 role | Measured minimum pre-ACCEPT credit | Measured minimum paid limit |
+| --- | ---: | ---: |
+| PRIMARY | 23,103 | 26,545 |
+| RESCUE | 18,594 | 22,036 |
+
+The CLI adds headroom with the separate preflight budgets above. At
+20,000 credit the v3 RESCUE key can deploy and pay if the paid limit
+meets its requirement. At 32,000 credit both roles have sufficient
+credit for the tested single-transfer path. Confirm the paid limit and
+available balance before funding the wallet. To restore, use the
+original v3 identity with the original 24-word backup. The identity
+selects the correct derivation and recreates the same wallet address.

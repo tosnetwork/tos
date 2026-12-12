@@ -32,9 +32,11 @@ fn main() {
         .file(pq.join("wallet-lms-sign-c.cpp"))
         .file(pq.join("wallet-lms-tree-c.cpp"))
         .compile("tos_wallet_pq_signer_ffi");
-    for (algorithm, config) in
-        [("mldsa44", "\"mldsa44-config.h\""), ("mldsa87", "\"mldsa87-config.h\"")]
-    {
+    for (algorithm, config) in [
+        ("mldsa44", "\"mldsa44-config.h\""),
+        ("mldsa65", "\"mldsa65-config.h\""),
+        ("mldsa87", "\"mldsa87-config.h\""),
+    ] {
         cc::Build::new()
             .cpp(true)
             .std("c++17")
@@ -46,8 +48,10 @@ fn main() {
     }
     for (name, config) in [
         ("tos_wallet_mldsa_sign", "\"wallet-signer-config.h\""),
+        ("tos_wallet_mldsa65_sign", "\"wallet-signer65-config.h\""),
         ("tos_wallet_mldsa87_sign", "\"wallet-signer87-config.h\""),
         ("tos_wallet_mldsa_verify", "\"mldsa44-config.h\""),
+        ("tos_wallet_mldsa65_verify", "\"mldsa65-config.h\""),
         ("tos_wallet_mldsa87_verify", "\"mldsa87-config.h\""),
     ] {
         cc::Build::new()

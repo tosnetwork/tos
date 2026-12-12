@@ -262,6 +262,13 @@ fn embedded_v2_bytecode_matches_the_receiver_source() {
 }
 
 #[test]
+fn embedded_v3_bytecode_matches_the_receiver_source() {
+    let embedded = contracts::wallet_self_pay::Profile::MlDsa65.code().unwrap();
+    let compiled = compile("wallet-quantum-self-pay-v3.fc");
+    assert_eq!(embedded.repr_hash(), compiled.repr_hash());
+}
+
+#[test]
 fn self_pay_v2_signed_first_payment_and_pre_accept_envelope() {
     let wallet = Wallet::new(compile("wallet-quantum-self-pay-v2.fc"));
     let mut chain_v17 = chain(17, 32_000);

@@ -1,0 +1,42 @@
+;; Quantum self-pay v3, with a fixed ML-DSA-65 PRIMARY and SLH-DSA rescue.
+#include "wallet-quantum-auth.fc";
+#include "pq.fc";
+#include "pq-bytes.fc";
+
+const int qsp::state_version = 3;
+const int qsp::primary_suite = 6;
+const int qsp::primary_key_bytes = 1952;
+const int qsp::retired_bit = 64;
+const int qsp::request = 0x51535033;
+
+cell qsp_primary_context() asm "<b x{544f532d5153502d4d4c44534136352d7633} s, b> PUSHREF";
+cell qsp_rescue_context() asm "<b x{544f532d5153502d534c48313238532d7633} s, b> PUSHREF";
+
+() qsp_require_version() impure inline {
+  slice version = auth_policy_ordinary(config_param(8));
+  throw_unless(auth::bad_mode, version~load_uint(8) == 0xc4);
+  throw_unless(auth::bad_mode, version~load_uint(32) >= 17);
+}
+
+() qsp_require_primary(int network, int daily) impure inline {
+  throw_unless(auth_policy::invalid, daily == qsp::primary_suite);
+  ;; CP48 v1 binds the network namespace. Its retirement fields name suite 1.
+  var (policy_network, _, _, _) = auth_policy_unpack(config_param(auth_policy::parameter));
+  throw_unless(auth_policy::invalid, network == policy_network);
+}
+
+(int, int, int, cell, int, int) qsp_authority(cell authority) impure inline {
+  slice s = auth_policy_ordinary(authority);
+  throw_unless(auth::bad_module, s~load_uint(8) == qsp::state_version);
+  int global_id = s~load_int(32);
+  int network = s~load_uint(256);
+  int daily = s~load_uint(8);
+  cell primary = s~load_ref();
+  int rescue = s~load_uint(256);
+  int policy = s~load_uint(8);
+  s.end_parse();
+  throw_unless(auth::bad_mode, (daily == qsp::primary_suite) & ((policy == 1) | (policy == 2)));
+  return (global_id, network, daily, primary, rescue, policy);
+}
+
+#include "wallet-quantum-self-pay-receiver.fc";
