@@ -128,7 +128,8 @@ void ValidatorManagerMasterchainReiniter::downloaded_proof_link(td::BufferSlice 
     } else {
       auto P = td::PromiseCreator::lambda([SelfId, handle = R.move_as_ok()](td::Result<td::Unit> R) {
         R.ensure();
-        td::actor::send_closure(SelfId, &ValidatorManagerMasterchainReiniter::try_download_key_blocks, false);
+        td::actor::send_closure(SelfId, &ValidatorManagerMasterchainReiniter::try_download_key_blocks,
+                                KeyBlockDiscovery::Step::Advance);
       });
       td::actor::send_closure(db, &Db::add_key_block_proof_link, proof, std::move(P));
     }
@@ -138,10 +139,10 @@ void ValidatorManagerMasterchainReiniter::downloaded_proof_link(td::BufferSlice 
 }
 
 void ValidatorManagerMasterchainReiniter::downloaded_zero_state() {
-  try_download_key_blocks(false);
+  try_download_key_blocks(KeyBlockDiscovery::Step::Advance);
 }
 
-void ValidatorManagerMasterchainReiniter::try_download_key_blocks(bool try_start) {
+void ValidatorManagerMasterchainReiniter::try_download_key_blocks(KeyBlockDiscovery::Step step) {
   if (opts_->initial_sync_disabled()) {
     download_masterchain_state();
     return;
@@ -160,38 +161,40 @@ void ValidatorManagerMasterchainReiniter::try_download_key_blocks(bool try_start
       choose_masterchain_state();
       return;
     }
-    if (try_start && h->unix_time() + 2 * opts_->key_block_utime_step() > td::Clocks::system()) {
+    if (KeyBlockDiscovery::check_recent_tip(step, opts_->allow_blockchain_init(),
+                                            download_new_key_blocks_until_.in()) &&
+        h->unix_time() + 2 * opts_->key_block_utime_step() > td::Clocks::system()) {
       choose_masterchain_state();
       return;
     }
-    if (try_start && opts_->allow_blockchain_init() && download_new_key_blocks_until_.is_in_past()) {
+    if (step != KeyBlockDiscovery::Step::Advance && opts_->allow_blockchain_init() &&
+        download_new_key_blocks_until_.is_in_past()) {
       choose_masterchain_state();
       return;
     }
   }
 
   auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<std::vector<BlockIdExt>> R) {
-    if (R.is_error()) {
-      LOG(WARNING) << "failed to download key blocks: " << R.move_as_error();
-      td::actor::send_closure(SelfId, &ValidatorManagerMasterchainReiniter::got_next_key_blocks,
-                              std::vector<BlockIdExt>{});
-    } else {
-      td::actor::send_closure(SelfId, &ValidatorManagerMasterchainReiniter::got_next_key_blocks, R.move_as_ok());
-    }
+    td::actor::send_closure(SelfId, &ValidatorManagerMasterchainReiniter::got_next_key_blocks, std::move(R));
   });
   td::actor::send_closure(manager_, &ValidatorManager::send_get_next_key_blocks_request, (*key_blocks_.rbegin())->id(),
                           2, std::move(P));
 }
 
-void ValidatorManagerMasterchainReiniter::got_next_key_blocks(std::vector<BlockIdExt> vec) {
-  if (!vec.size()) {
+void ValidatorManagerMasterchainReiniter::got_next_key_blocks(td::Result<std::vector<BlockIdExt>> reply) {
+  const auto step = discovery_.on_reply(reply);
+  if (step != KeyBlockDiscovery::Step::Advance) {
+    if (reply.is_error()) {
+      LOG(WARNING) << "failed to download key blocks after " << key_blocks_.back()->id() << ": " << reply.error();
+    }
     delay_action(
-        [SelfId = actor_id(this)]() {
-          td::actor::send_closure(SelfId, &ValidatorManagerMasterchainReiniter::try_download_key_blocks, true);
+        [SelfId = actor_id(this), step]() {
+          td::actor::send_closure(SelfId, &ValidatorManagerMasterchainReiniter::try_download_key_blocks, step);
         },
-        td::Timestamp::in(1.0));
+        td::Timestamp::in(KeyBlockDiscovery::continuation_delay));
     return;
   }
+  auto vec = reply.move_as_ok();
   if (download_new_key_blocks_until_) {
     if (opts_->allow_blockchain_init()) {
       download_new_key_blocks_until_ = td::Timestamp::in(60.0);
@@ -226,7 +229,7 @@ void ValidatorManagerMasterchainReiniter::got_key_block_handle(td::uint32 idx, B
   key_blocks_[idx] = std::move(handle);
   CHECK(pending_ > 0);
   if (!--pending_) {
-    try_download_key_blocks(false);
+    try_download_key_blocks(KeyBlockDiscovery::Step::Advance);
   }
 }
 

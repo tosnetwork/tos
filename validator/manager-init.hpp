@@ -26,6 +26,7 @@
 #include "td/actor/actor.h"
 #include "tos/tos-types.h"
 
+#include "key-block-discovery.h"
 #include "manager-init.h"
 #include "shard-client.hpp"
 
@@ -48,8 +49,8 @@ class ValidatorManagerMasterchainReiniter : public td::actor::Actor {
   void downloaded_proof_link(td::BufferSlice data);
   void downloaded_zero_state();
 
-  void try_download_key_blocks(bool try_start);
-  void got_next_key_blocks(std::vector<BlockIdExt> vec);
+  void try_download_key_blocks(KeyBlockDiscovery::Step step);
+  void got_next_key_blocks(td::Result<std::vector<BlockIdExt>> reply);
   void got_key_block_handle(td::uint32 idx, BlockHandle handle);
 
   void choose_masterchain_state();
@@ -67,6 +68,7 @@ class ValidatorManagerMasterchainReiniter : public td::actor::Actor {
   td::Ref<MasterchainState> state_;
   BlockHandle last_key_block_handle_;
 
+  KeyBlockDiscovery discovery_;
   std::vector<BlockHandle> key_blocks_;
   td::Timestamp download_new_key_blocks_until_;
 
