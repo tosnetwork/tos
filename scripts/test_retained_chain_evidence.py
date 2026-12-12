@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Offline controls for the retained observer and explorer CI receipts."""
+"""Offline controls for the retained branch chain receipts."""
 
+import base64
 import copy
+import hashlib
 import json
 import sys
 import tempfile
@@ -13,6 +15,7 @@ from unittest.mock import patch
 from verify_retained_chain_evidence import (
     verify_explorer,
     verify_explorer_restart,
+    verify_nominator_pool,
     verify_observer,
     verify_observer_logs,
 )
@@ -53,6 +56,178 @@ def restart(before, after):
         "index_after": [1, 2],
         "before": json.loads(before["response_body"])["result"],
         "after": json.loads(after["response_body"])["result"],
+    }
+
+
+def _nominator_pool_report():
+    from contract.pq_auth import byte_chain
+    from pytosiq_core import (
+        Address,
+        Builder,
+        CurrencyCollection,
+        HashMap,
+        InternalMsgInfo,
+        MessageAny,
+    )
+    from pytosiq_core.tlb.utils import HashUpdate
+    from tostester.pq_election_fixture import ELECTOR, NEW_STAKE_OP, STAKE_ACCEPTED_OP
+    from x02_config34_proof import derive_key_id
+
+    pool = Address((-1, b"\x44" * 32))
+    wallet = Address((-1, b"\x55" * 32))
+    suite = 6
+    query_id, start = 123, 456
+    adnl, key = b"\x66" * 32, b"\x88" * 1952
+    key_id = derive_key_id(suite, key)
+
+    def pq_bytes(data):
+        return Builder().store_uint(len(data), 32).store_ref(byte_chain(data)).end_cell()
+
+    def transaction(source, lt, body):
+        info = InternalMsgInfo(
+            True, True, False, source, pool, CurrencyCollection(tomis=1), 0, 0, 0, 0
+        )
+        message = MessageAny(info, None, body).serialize()
+        root = (
+            Builder()
+            .store_uint(7, 4)
+            .store_bytes(pool.hash_part)
+            .store_uint(lt, 64)
+            .store_bytes(bytes(32))
+            .store_uint(0, 64)
+            .store_uint(start, 32)
+            .store_uint(0, 15)
+            .store_uint(0b1010, 4)
+            .store_ref(Builder().store_maybe_ref(message).store_bit_int(0).end_cell())
+            .store_cell(CurrencyCollection(tomis=0).serialize())
+            .store_ref(HashUpdate(bytes(32), bytes(32)).serialize())
+            .store_ref(Builder().store_uint(0, 14).end_cell())
+            .end_cell()
+        )
+        boc = root.to_boc()
+        return {
+            "boc_base64": base64.b64encode(boc).decode(),
+            "sha256": hashlib.sha256(boc).hexdigest(),
+            "cell_hash": root.hash.hex(),
+            "lt": str(lt),
+        }
+
+    order = (
+        Builder()
+        .store_uint(NEW_STAKE_OP, 32)
+        .store_uint(query_id, 64)
+        .store_coins(10)
+        .store_uint(suite, 16)
+        .store_ref(pq_bytes(key))
+        .store_uint(start, 32)
+        .store_uint(1 << 16, 32)
+        .store_bytes(adnl)
+        .store_ref(pq_bytes(bytes(3309)))
+        .end_cell()
+    )
+    reply = (
+        Builder()
+        .store_uint(STAKE_ACCEPTED_OP, 32)
+        .store_uint(query_id, 64)
+        .store_uint(0, 32)
+        .end_cell()
+    )
+    member = (
+        Builder()
+        .store_uint(0xB3, 8)
+        .store_bytes(pool.hash_part)
+        .store_uint(suite, 16)
+        .store_bytes(key_id)
+        .store_uint(1, 64)
+        .store_bytes(adnl)
+        .store_ref(pq_bytes(key))
+        .end_cell()
+    )
+    entries = HashMap(16, value_serializer=lambda src, dst: dst.store_cell(src)).set(0, member)
+    config34 = (
+        Builder()
+        .store_uint(0x12, 8)
+        .store_uint(start, 32)
+        .store_uint(start + 60, 32)
+        .store_uint(1, 16)
+        .store_uint(1, 16)
+        .store_uint(1, 64)
+        .store_dict(entries.serialize())
+        .end_cell()
+    )
+    return {
+        "passed": True,
+        "failures": [],
+        "not_exercised": [],
+        "pool_address": pool.to_str(),
+        "agent_nominator_rewards": [
+            {
+                "agent_id": f"agent-{index}",
+                "delegation_wallet": f"0:{index:064x}",
+                "recorded_principal_nanotos": 100,
+                "principal_before_recovery_nanotos": 100,
+                "principal_after_recovery_nanotos": 107,
+                "ledger_reward_delta_nanotos": 7,
+                "election_reward_floor_nanotos": 6,
+            }
+            for index in range(1, 9)
+        ],
+        "post_stake_control": {
+            "delegation_wallet": f"0:{9:064x}",
+            "recorded_principal_nanotos": 100,
+            "principal_before_recovery_nanotos": 100,
+            "principal_after_recovery_nanotos": 100,
+            "ledger_reward_delta_nanotos": 0,
+            "expected_reward_nanotos": 0,
+        },
+        "reward_evidence": {
+            "election_id": start,
+            "stake_amount_sent_nanotos": 1000,
+            "elector_returned_credit_nanotos": 1080,
+            "gross_election_reward_nanotos": 80,
+            "validator_reward_share_bps": 4000,
+            "validator_election_reward_nanotos": 32,
+            "nominator_election_reward_nanotos": 48,
+            "nominator_ledger_reward_nanotos": 56,
+            "agent_election_reward_floor_nanotos": {f"agent-{index}": 6 for index in range(1, 9)},
+        },
+        "events": [
+            {
+                "event": "global_version_read_back",
+                "global_version": 17,
+                "consensus_algorithm_id": suite,
+            },
+            {
+                "event": "pool_stake_order",
+                "label": "pool-stake",
+                "query_id": query_id,
+                "election_id": start,
+            },
+            {
+                "event": "pool_stake_feedback",
+                "label": "pool-stake",
+                "query_id": query_id,
+                "pool_window_complete": True,
+                "pool_pre_order_cursor_lt": "1",
+                "pool_order_transaction_lt": "2",
+                "pool_latest_cursor_lt": "3",
+                "elector_reply": [STAKE_ACCEPTED_OP, 0],
+                "elector_bounce": None,
+                "raw_receipt": {
+                    "order": transaction(wallet, 2, order),
+                    "reply": transaction(ELECTOR, 3, reply),
+                },
+            },
+            {
+                "event": "elected_consensus_suite_read_back",
+                "election_id": start,
+                "consensus_algorithm_id": suite,
+                "validator_count": 1,
+                "pool_key_id": key_id.hex(),
+                "config34_cell_hash": config34.hash.hex(),
+                "config34_boc_base64": base64.b64encode(config34.to_boc()).decode(),
+            },
+        ],
     }
 
 
@@ -200,6 +375,49 @@ class RetainedChainEvidenceTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "verified single genesis validator"):
                 verify_explorer(path)
+
+    def test_nominator_pool_rejects_missing_or_mismatched_raw_provenance(self):
+        report = _nominator_pool_report()
+        verify_nominator_pool(report)
+        for event_i, path, value, error in (
+            (2, ("raw_receipt",), None, "missing the raw first-stake receipt"),
+            (2, ("raw_receipt", "reply", "sha256"), "00" * 32, "BOC digest differs"),
+            (2, ("raw_receipt", "reply", "cell_hash"), "00" * 32, "cell hash differs"),
+            (2, ("query_id",), 456, "acceptance do not match"),
+            (3, ("config34_cell_hash",), "00" * 32, "Config34 does not match"),
+            (3, ("pool_key_id",), "00" * 32, "Config34 does not match"),
+        ):
+            wrong = copy.deepcopy(report)
+            record = wrong["events"][event_i]
+            for key in path[:-1]:
+                record = record[key]
+            record[path[-1]] = value
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, error):
+                verify_nominator_pool(wrong)
+
+    def test_nominator_pool_rejects_inconsistent_reward_reports(self):
+        report = _nominator_pool_report()
+        verify_nominator_pool(report)
+        for path, value, error in (
+            (("reward_evidence", "elector_returned_credit_nanotos"), 1081, "Elector credit"),
+            (("reward_evidence", "election_id"), 99, "Elector credit"),
+            (
+                ("agent_nominator_rewards", 0, "delegation_wallet"),
+                f"0:{2:064x}",
+                "distinct agents",
+            ),
+            (("agent_nominator_rewards", 0, "ledger_reward_delta_nanotos"), 8, "reconcile for"),
+            (("agent_nominator_rewards", 0, "election_reward_floor_nanotos"), 7, "reconcile for"),
+            (("reward_evidence", "nominator_ledger_reward_nanotos"), 57, "ledger total"),
+            (("post_stake_control", "principal_after_recovery_nanotos"), 101, "late control"),
+        ):
+            wrong = copy.deepcopy(report)
+            record = wrong
+            for key in path[:-1]:
+                record = record[key]
+            record[path[-1]] = value
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, error):
+                verify_nominator_pool(wrong)
 
 
 if __name__ == "__main__":

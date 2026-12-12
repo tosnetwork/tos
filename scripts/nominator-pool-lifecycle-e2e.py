@@ -54,6 +54,7 @@ from typing import Any, Awaitable, Callable, TypeVar
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "test/tostester/src"))
+sys.path.insert(0, str(REPO / "scripts"))
 
 from contract import WalletV1, WalletV1Blueprint  # noqa: E402
 from pytosiq_core import (  # noqa: E402
@@ -70,10 +71,14 @@ from pytosiq_core import (  # noqa: E402
 from pytosiq_core.boc.deserialize import BocError  # noqa: E402
 from pytosiq_core.tlb.tlb import TlbError  # noqa: E402
 from pytosiq_core.tlb.config import ConfigParam8  # noqa: E402
+from x02_config34_proof import decode_validator_set  # noqa: E402
 from tostester.install import Install  # noqa: E402
 from tostester.key import Key  # noqa: E402
 from tostester.network import FullNode, Network, StartOptions  # noqa: E402
 from tostester.pq_initial_validator import (  # noqa: E402
+    CONSENSUS_SUITE_BITS,
+    MLDSA44,
+    MLDSA65,
     make_deterministic_pq_initial_validator,
     make_deterministic_pq_spare_validator,
 )
@@ -119,6 +124,7 @@ POOL_STAKE_VALUE = NETWORK_MIN_STAKE + ELECTOR_CONFIRMATION_ALLOWANCE
 # validator has to have posted at least that before pool.fc will stake.
 VALIDATOR_OWN_DEPOSIT = 5_100 * NANO
 NOMINATOR_DEPOSIT = 1_000 * NANO
+CONSENSUS_ALGORITHMS = {"mldsa44": MLDSA44, "mldsa65": MLDSA65}
 OPENFOX_AGENT_COUNT = 8
 CONTROL_NOMINATOR_COUNT = 1
 NOMINATOR_COUNT = OPENFOX_AGENT_COUNT + CONTROL_NOMINATOR_COUNT
@@ -207,7 +213,7 @@ def _decoded_transaction(raw_transaction: Any) -> Transaction:
     return Transaction.deserialize(Cell.one_from_boc(raw_transaction.data).begin_parse())
 
 
-def _pool_order_transaction_lt(transactions: list[Any], query_id: int) -> str | None:
+def _pool_order_transaction(transactions: list[Any], query_id: int) -> Any | None:
     for raw_transaction in transactions:
         transaction = _decoded_transaction(raw_transaction)
         message = transaction.in_msg
@@ -216,8 +222,18 @@ def _pool_order_transaction_lt(transactions: list[Any], query_id: int) -> str | 
         body = message.body.begin_parse()
         if body.remaining_bits >= 96 and body.load_uint(32) == 0x4E73744B:
             if body.load_uint(64) == query_id:
-                return str(transaction.lt)
+                return raw_transaction
     return None
+
+
+def _raw_transaction_receipt(transaction: Any) -> dict[str, str]:
+    identity = transaction.transaction_id
+    return {
+        "lt": str(identity.lt),
+        "cell_hash": identity.hash.hex(),
+        "boc_base64": base64.b64encode(transaction.data).decode(),
+        "sha256": hashlib.sha256(transaction.data).hexdigest(),
+    }
 
 
 def _queued_stake_refusal(transactions: list[Any], query_id: int) -> dict[str, Any] | None:
@@ -1745,6 +1761,7 @@ class PoolLifecycle:
         campaign_run_id: str,
         agent_bindings: list[AgentBinding] | None = None,
         agent_manifest_digest: str = "",
+        consensus_algorithm: int = MLDSA44,
         evidence_out: Path | None = None,
         evidence_attempt: EvidenceAttempt | None = None,
         integrated_source_config: Path | None = None,
@@ -1764,6 +1781,9 @@ class PoolLifecycle:
         if len(self.agent_bindings) != OPENFOX_AGENT_COUNT:
             raise ValueError(f"exactly {OPENFOX_AGENT_COUNT} Agent bindings are required")
         self.agent_manifest_digest = agent_manifest_digest
+        if consensus_algorithm not in CONSENSUS_ALGORITHMS.values():
+            raise ValueError("unknown Nominator Pool rehearsal consensus algorithm")
+        self.consensus_algorithm = consensus_algorithm
         self.evidence_out = evidence_out
         self.evidence_attempt = evidence_attempt
         if (self.evidence_out is None) != (self.evidence_attempt is None):
@@ -1885,10 +1905,11 @@ class PoolLifecycle:
 
     # ----- plumbing -------------------------------------------------------
 
-    def event(self, name: str, **details: Any) -> None:
+    def event(self, name: str, **details: Any) -> dict[str, Any]:
         record = {"at": utc_now(), "event": name, **details}
         self.report.events.append(record)
         print(f"[{record['at']}] {name} {json.dumps(details, default=str)}", flush=True)
+        return record
 
     def check(self, name: str, passed: bool, **details: Any) -> bool:
         self.report.checks.append({"at": utc_now(), "check": name, "passed": passed, **details})
@@ -2249,6 +2270,27 @@ class PoolLifecycle:
             ),
             interval=5,
         )
+        if self.consensus_algorithm != MLDSA44:
+            assert self.client is not None
+            held = self.nodes[0].pq_initial_validator
+            assert held is not None
+            config34 = await self.client.get_config_param(34)
+            active = decode_validator_set(config34)
+            members = active["validators"]
+            primary = [row for row in members if row["controller_id_hex"] == validator_id]
+            if (
+                active["utime_since"] != election_id or len(members) != selection.total
+                or any(row["algorithm_id"] != self.consensus_algorithm for row in members)
+                or len(primary) != 1 or primary[0]["adnl_id_hex"] != adnl_id
+                or primary[0]["consensus_key_id_hex"] != held.key_id.hex()
+            ):
+                raise AssertionError("elected Config34 does not bind the pool to its held suite and key")
+            event = self.event(
+                "elected_consensus_suite_read_back", election_id=election_id,
+                consensus_algorithm_id=self.consensus_algorithm, validator_count=len(members),
+                config34_cell_hash=active["cell_hash"], pool_key_id=held.key_id.hex(),
+            )
+            event["config34_boc_base64"] = base64.b64encode(config34.to_boc()).decode()
         index = selection.validator_adnl_pairs.index((validator_id, adnl_id))
         selected_weight = selection.weights[index] if index < len(selection.weights) else None
         self.pool_validator_selection = {
@@ -2616,7 +2658,12 @@ class PoolLifecycle:
                 "cannot build production PQ pool order bridge: " + builder.stderr[-4000:]
             )
         build = subprocess.run(
-            [str(REPO / "scripts/build-nominator-pool-v1.sh")],
+            [str(REPO / "scripts/build-nominator-pool-v1.sh"), str(self.artifacts_dir / "nominator-pool-v1.boc")],
+            env={
+                **os.environ,
+                "FUNC_BIN": str((self.install.build_dir / "crypto/func").resolve()),
+                "FIFT_BIN": str((self.install.build_dir / "crypto/fift").resolve()),
+            },
             capture_output=True,
             text=True,
             check=True,
@@ -2702,18 +2749,22 @@ class PoolLifecycle:
         # 600-second elected period instead.
         network.config.bootstrap_validator_set_valid_for = 1200
         network.config.validator_election_stage_a_elected_for = 600
-        network.config.global_version = 16
+        network.config.global_version = 16 if self.consensus_algorithm == MLDSA44 else 17
+        if self.consensus_algorithm != MLDSA44:
+            network.config.pq_consensus_suites = CONSENSUS_SUITE_BITS[self.consensus_algorithm]
 
         dht = network.create_dht_node()
         for validator_index, staking_account in enumerate(self.staking_accounts):
             node = network.create_full_node()
             if validator_index < 4:
                 make_deterministic_pq_initial_validator(
-                    node, validator_index, validator_id=staking_account.hash_part
+                    node, validator_index, validator_id=staking_account.hash_part,
+                    algorithm_id=self.consensus_algorithm,
                 )
             else:
                 make_deterministic_pq_spare_validator(
-                    node, validator_index, validator_id=staking_account.hash_part
+                    node, validator_index, validator_id=staking_account.hash_part,
+                    algorithm_id=self.consensus_algorithm,
                 )
             assert_staking_identity(node, staking_account, index=validator_index + 1)
             node.announce_to(dht)
@@ -2743,6 +2794,11 @@ class PoolLifecycle:
         self.event(
             "network_ready",
             validators=len(self.nodes),
+            agent_binding_source=(
+                "companion-manifest"
+                if all(binding.campaign_account_address for binding in self.agent_bindings)
+                else "built-in-fixture"
+            ),
             rpc_process_views=len(self.rpc_readiness),
             operator_scope="same-host-single-operator" if self.integrated_mode else None,
             network_domain=self.network_domain,
@@ -2761,9 +2817,19 @@ class PoolLifecycle:
         if self.client is None:
             raise AssertionError("global version read-back lacks a client")
         version = ConfigParam8.deserialize((await self.client.get_config_param(8)).begin_parse())
-        if version.version != 16:
-            raise AssertionError(f"live PQ fixture version {version.version}, expected 16")
-        self.event("global_version_read_back", global_version=version.version)
+        expected = 16 if self.consensus_algorithm == MLDSA44 else 17
+        if version.version != expected:
+            raise AssertionError(f"live PQ fixture version {version.version}, expected {expected}")
+        if self.consensus_algorithm != MLDSA44:
+            policy = (await self.client.get_config_param(49)).begin_parse()
+            expected_policy = 0xA200 | CONSENSUS_SUITE_BITS[self.consensus_algorithm]
+            if policy.load_uint(16) != expected_policy or policy.remaining_bits or policy.remaining_refs:
+                raise AssertionError("live Nominator Pool fixture CP49 does not match its suite")
+        self.event(
+            "global_version_read_back",
+            global_version=version.version,
+            consensus_algorithm_id=self.consensus_algorithm,
+        )
 
     async def deploy_integrated_agent_accounts(self, faucet: WalletV1) -> None:
         """Deploy manifest Agent Accounts with existing vault keys and IDs."""
@@ -3744,10 +3810,11 @@ class PoolLifecycle:
             raise AssertionError(f"validator {index + 1} authorized an account other than its pool")
         if auth.key_id != held.key_id:
             raise AssertionError(f"validator {index + 1} authorized the wrong consensus key")
-        if auth.algorithm_id != 1 or auth.public_key != held.public_key:
+        if auth.algorithm_id != held.algorithm_id or auth.public_key != held.public_key:
             raise AssertionError(f"validator {index + 1} authorization differs from its held key")
         body = build_production_pool_stake_order(
-            REPO / "tosctl/src/target/debug/examples/pq_pool_stake_order",
+            REPO / os.environ.get("CARGO_TARGET_DIR", "tosctl/src/target")
+            / "debug/examples/pq_pool_stake_order",
             query_id=self.next_query_id() if query_id is None else query_id,
             stake_amount=POOL_STAKE_VALUE,
             stake_at=election_id, max_factor=MAX_FACTOR,
@@ -3755,8 +3822,10 @@ class PoolLifecycle:
             public_key=auth.public_key, signature=auth.signature,
         )
         order = parse_stake_order(body, with_amount=True)
-        if (order.stake_at, order.adnl_addr, order.signature) != (
-            election_id, node.validator_key.id, auth.signature
+        if (
+            order.algorithm_id, order.public_key, order.stake_at, order.adnl_addr, order.signature
+        ) != (
+            auth.algorithm_id, auth.public_key, election_id, node.validator_key.id, auth.signature
         ):
             raise AssertionError(f"validator {index + 1} pool order differs from its authorization")
         return body
@@ -3830,6 +3899,7 @@ class PoolLifecycle:
             "pool_latest_cursor_lt": None,
             "collection_errors": {},
         }
+        raw_receipt = None
         try:
             pool_transactions, pages, complete, latest = await _transactions_since(
                 self.client, self.pool_address, pool_baseline
@@ -3838,11 +3908,21 @@ class PoolLifecycle:
             details["pool_pages_scanned"] = pages
             details["pool_window_complete"] = complete
             details["pool_latest_cursor_lt"] = str(latest.lt)
-            details["pool_order_transaction_lt"] = _pool_order_transaction_lt(
-                pool_transactions, query_id
-            )
+            order = _pool_order_transaction(pool_transactions, query_id)
+            if order is not None:
+                details["pool_order_transaction_lt"] = str(order.transaction_id.lt)
             details["elector_reply"] = elector_reply(pool_transactions, query_id)
             details["elector_bounce"] = pool_elector_bounce(pool_transactions, query_id)
+            if label == "pool-stake" and complete and order is not None:
+                reply = next(
+                    (item for item in pool_transactions if elector_reply([item], query_id)),
+                    None,
+                )
+                if reply is not None:
+                    raw_receipt = {
+                        "order": _raw_transaction_receipt(order),
+                        "reply": _raw_transaction_receipt(reply),
+                    }
         except Exception as error:  # noqa: BLE001 - preserve the original stake timeout
             details["collection_errors"]["pool"] = repr(error)
         details["classification"] = (
@@ -3852,7 +3932,9 @@ class PoolLifecycle:
             else "ELECTOR_BOUNCE_OBSERVED" if details["elector_bounce"] is not None
             else "INCONCLUSIVE"
         )
-        self.event("pool_stake_feedback", **details)
+        event = self.event("pool_stake_feedback", **details)
+        if raw_receipt is not None:
+            event["raw_receipt"] = raw_receipt
 
     async def nominator_components(self, nominator: Nominator) -> tuple[int, int]:
         assert self.pool_address is not None
@@ -4658,11 +4740,22 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="exact bounded identifier shared with the companion OpenFox campaign",
     )
-    parser.add_argument(
+    agents = parser.add_mutually_exclusive_group(required=True)
+    agents.add_argument(
         "--agent-manifest",
         type=Path,
-        required=True,
         help="public eight-Agent OpenFox manifest used to bind sidecar wallets",
+    )
+    agents.add_argument(
+        "--fixture-agents",
+        action="store_true",
+        help="use eight built-in test Agents in the isolated sidecar only",
+    )
+    parser.add_argument(
+        "--consensus-algorithm",
+        choices=tuple(CONSENSUS_ALGORITHMS),
+        default="mldsa44",
+        help="consensus algorithm for the disposable lifecycle chain",
     )
     parser.add_argument(
         "--evidence-out",
@@ -4699,6 +4792,8 @@ def parse_args() -> argparse.Namespace:
         help="optional absent stop-file path; keep the live network up until it appears",
     )
     args = parser.parse_args()
+    if args.fixture_agents and args.integrated_source_config is not None:
+        parser.error("integrated mode requires a companion --agent-manifest")
     integrated_options = (args.tosctl, args.ready_out, args.hold_until)
     if args.integrated_source_config is None and any(
         option is not None for option in integrated_options
@@ -4730,6 +4825,7 @@ async def async_main() -> int:
         campaign_run_id=args.campaign_run_id,
         agent_bindings=agent_bindings,
         agent_manifest_digest=manifest_digest,
+        consensus_algorithm=CONSENSUS_ALGORITHMS[args.consensus_algorithm],
         evidence_out=args.evidence_out,
         evidence_attempt=evidence_attempt,
         integrated_source_config=args.integrated_source_config,
