@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -69,7 +70,7 @@ class CliReceiptTests(unittest.TestCase):
                 )
 
         self.assertEqual(asyncio.run(verify(False)), account)
-        with self.assertRaisesRegex(AssertionError, "proof"):
+        with self.assertRaisesRegex(ValueError, "proof"):
             asyncio.run(verify(True))
 
     def test_balance_proof_waits_for_the_shard_client_to_apply_the_observed_block(self):
@@ -98,16 +99,78 @@ class CliReceiptTests(unittest.TestCase):
         transaction = Builder().store_ref(inbound).end_cell()
         recipient = Address("0:" + "d7" * 32)
         info = SimpleNamespace(dest=recipient, value=SimpleNamespace(tomis=cli.TOS))
-        decoded = SimpleNamespace(
-            description=SimpleNamespace(aborted=False), out_msgs=[SimpleNamespace(info=info)]
+        description = SimpleNamespace(
+            aborted=False,
+            compute_ph=SimpleNamespace(type_="vm", success=True),
+            action=SimpleNamespace(valid=True, success=True),
         )
+        decoded = SimpleNamespace(description=description, out_msgs=[SimpleNamespace(info=info)])
         with patch.object(Transaction, "deserialize", return_value=decoded):
             cli.check_committed_payment(transaction, transaction.hash, other.hash, recipient)
-            with self.assertRaisesRegex(AssertionError, "different input was committed"):
+            with self.assertRaisesRegex(ValueError, "different input was committed"):
                 cli.check_committed_payment(transaction, transaction.hash, sent.hash, recipient)
 
 
 class PackagedPaymentEvidenceTests(unittest.TestCase):
+    def test_transaction_rejections_survive_optimized_python(self):
+        script = """
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from pytosiq_core import Address, Builder, Transaction
+from quantum_self_pay_receipts import TOS, check_committed_payment
+
+signed = Builder().store_uint(1, 8).end_cell()
+inbound = Builder().store_bit(1).store_ref(signed).end_cell()
+transaction = Builder().store_ref(inbound).end_cell()
+recipient = Address("0:" + "d7" * 32)
+other_recipient = Address("0:" + "d8" * 32)
+tests = {
+    "changed transaction hash": ("account proof did not authenticate transaction", bytes(32), signed.hash),
+    "different inbound message": ("different input was committed", transaction.hash, bytes(32)),
+    "aborted transaction": ("payment transaction was aborted", transaction.hash, signed.hash),
+    "failed compute": ("payment VM execution failed", transaction.hash, signed.hash),
+    "failed actions": ("payment action phase failed", transaction.hash, signed.hash),
+    "different recipient": ("different payment was committed", transaction.hash, signed.hash),
+    "different amount": ("different payment was committed", transaction.hash, signed.hash),
+}
+for problem, (error, tx_hash, message_hash) in tests.items():
+    description = SimpleNamespace(
+        aborted=problem == "aborted transaction",
+        compute_ph=SimpleNamespace(type_="vm", success=problem != "failed compute"),
+        action=SimpleNamespace(valid=True, success=problem != "failed actions"),
+    )
+    info = SimpleNamespace(
+        dest=other_recipient if problem == "different recipient" else recipient,
+        value=SimpleNamespace(tomis=TOS - 1 if problem == "different amount" else TOS),
+    )
+    decoded = SimpleNamespace(description=description, out_msgs=[SimpleNamespace(info=info)])
+    with patch.object(Transaction, "deserialize", return_value=decoded):
+        try:
+            check_committed_payment(transaction, tx_hash, message_hash, recipient)
+        except ValueError as exc:
+            if str(exc) != error:
+                raise
+        else:
+            raise RuntimeError(f"optimized interpreter accepted {problem}")
+    description.aborted = False
+    description.compute_ph.success = True
+    description.action.success = True
+    info.dest = recipient
+    info.value.tomis = TOS
+    with patch.object(Transaction, "deserialize", return_value=decoded):
+        check_committed_payment(transaction, transaction.hash, signed.hash, recipient)
+"""
+        result = subprocess.run(
+            [sys.executable, "-O", "-c", script],
+            cwd=Path(__file__).parent,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     @staticmethod
     def config(version, credit, paid):
         protocol = Builder().store_uint(0xC4, 8).store_uint(version, 32).store_uint(0, 64)

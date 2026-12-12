@@ -14,7 +14,13 @@ from pathlib import Path
 from contract.pq_auth import transfer_message
 from pytosiq_core import Account, Address, Cell, MessageAny, WalletMessage
 from pytosiq_core.tlb.config import ConfigParam21
-from quantum_self_pay_receipts import TOS, check_committed_payment, file_sha256, payment_recipient
+from quantum_self_pay_receipts import (
+    TOS,
+    check_committed_payment,
+    file_sha256,
+    payment_recipient,
+    require,
+)
 from tosapi.toslib_api import Internal_transactionId
 from tostester.install import Install
 from tostester.network import Network, StartOptions
@@ -74,11 +80,14 @@ async def account_at(verifier, anchor, lite, out, label, address, head, *, prove
     )
     (out / f"{label}-result.json").write_text(result.stdout)
     (out / f"{label}-verifier.log").write_text(result.stderr)
-    assert result.returncode == 0, (label, result.stdout, result.stderr)
+    require(result.returncode == 0, f"{label} proof verifier failed")
     proof = json.loads(result.stdout)
-    assert proof["status"] == "verified", label
-    assert all(proof["target"][key] == value for key, value in target.items()), label
-    assert proof["account"]["address"] == raw_address, label
+    require(proof["status"] == "verified", f"{label} proof was refused")
+    require(
+        all(proof["target"][key] == value for key, value in target.items()),
+        f"{label} proof used another checkpoint",
+    )
+    require(proof["account"]["address"] == raw_address, f"{label} proof used another account")
     return proof["account"]
 
 
@@ -96,13 +105,19 @@ async def wait_for_balance(client, address, balance):
                 break
             await asyncio.sleep(0.5)
         observed = state.block_id
-        assert observed is not None and observed.workchain == -1
+        require(
+            observed is not None and observed.workchain == -1,
+            "balance read lacks a masterchain checkpoint",
+        )
         # Mode 1 describes applied shard state, which can lag the advertised
         # masterchain head used by the account query. Keep its exact checkpoint.
         while True:
             applied = (await client.get_masterchain_info_ext(mode=1)).last
             if applied is not None and applied.seqno >= observed.seqno:
-                assert applied.seqno != observed.seqno or applied == observed
+                require(
+                    applied.seqno != observed.seqno or applied == observed,
+                    "applied checkpoint differs from balance read",
+                )
                 return observed
             await asyncio.sleep(0.5)
 
@@ -110,7 +125,7 @@ async def wait_for_balance(client, address, balance):
 def account_state(proof):
     cell = Cell.one_from_boc(base64.b64decode(proof["state_boc"], validate=True))
     account = Account.deserialize(cell.begin_parse())
-    assert account is not None
+    require(account is not None, "proof has no account state")
     return account.storage.state
 
 
@@ -159,9 +174,9 @@ async def exercise(
         config,
         env=create_env,
     )
-    assert words.stat().st_mode & 0o777 == 0o600
+    require(words.stat().st_mode & 0o777 == 0o600, "wallet backup is not private")
     wallet = Address(json.loads(identity.read_text())["address"])
-    assert wallet.wc == 0
+    require(wallet.wc == 0, "wallet is outside basechain")
 
     anchor, lite = out / "anchor.json", out / "lite.json"
     proof_config, pin_file = out / "proof-config.json", out / "network-pin.json"
@@ -206,7 +221,7 @@ async def exercise(
         )
         client = await node.toslib_client()
         live_gas = ConfigParam21.deserialize((await client.get_config_param(21)).begin_parse())
-        assert live_gas.other.gas_credit == credit
+        require(live_gas.other.gas_credit == credit, "fixture CP21 credit differs")
         write_json(
             out / "payment-profile.json",
             {"algorithm": algorithm, "version": version, "gas_credit": credit},
@@ -217,7 +232,10 @@ async def exercise(
         )
         funded = await wait_for_balance(client, wallet, 5 * TOS)
         before = await account_at(verifier, anchor, lite, out, "funded", wallet, funded)
-        assert before["balance"] == str(5 * TOS) and account_state(before).type_ == "account_uninit"
+        require(
+            before["balance"] == str(5 * TOS) and account_state(before).type_ == "account_uninit",
+            "wallet is not funded and uninitialized",
+        )
 
         if algorithm == "mldsa65" and rescue_at_default_credit:
             primary_boc = out / "insufficient-primary-credit.boc"
@@ -239,8 +257,11 @@ async def exercise(
                 config,
                 env=create_env,
             )
-            assert primary.returncode != 0 and "gas credit" in primary.stderr, primary.stderr
-            assert not primary_boc.exists()
+            require(
+                primary.returncode != 0 and "gas credit" in primary.stderr,
+                "PRIMARY was not refused for gas credit",
+            )
+            require(not primary_boc.exists(), "refused PRIMARY produced signed output")
             if package_evidence:
                 await prove_cli_checkpoint(verifier, anchor, lite, out, "primary-refusal", wallet)
             write_json(
@@ -268,11 +289,11 @@ async def exercise(
             config,
             env=create_env,
         )
-        assert low_balance.returncode != 0 and "for payment and fees" in low_balance.stderr, (
-            low_balance.returncode,
-            low_balance.stderr,
+        require(
+            low_balance.returncode != 0 and "for payment and fees" in low_balance.stderr,
+            "payment was not refused for insufficient fees",
         )
-        assert not low_balance_boc.exists()
+        require(not low_balance_boc.exists(), "refused low-balance payment produced signed output")
         code_hash = None
         payments = (
             (create_env, restored_env, restored_env)
@@ -320,15 +341,27 @@ async def exercise(
             )
             root = Cell.one_from_boc(payment.read_bytes())
             message = MessageAny.deserialize(root.begin_parse())
-            assert message.info.dest == wallet and (message.init is not None) == (number == 1)
+            require(
+                message.info.dest == wallet and (message.init is not None) == (number == 1),
+                f"{label} has the wrong wallet or StateInit",
+            )
             if message.init is not None:
-                assert message.init.serialize().hash == wallet.hash_part
+                require(
+                    message.init.serialize().hash == wallet.hash_part,
+                    f"{label} StateInit has another address",
+                )
                 code_hash = message.init.code.hash.hex()
-            assert f"message_hash {root.hash.hex()}" in stdout.splitlines()
+            require(
+                f"message_hash {root.hash.hex()}" in stdout.splitlines(),
+                f"{label} CLI reported another message hash",
+            )
             receipt = json.loads(stdout.splitlines()[-1])
-            assert receipt["status"] == "accepted"
-            assert receipt["cell_hash"] == f"tvm-cell-sha256:{root.hash.hex()}"
-            assert receipt["network_domain"] == pin
+            require(
+                receipt["status"] == "accepted"
+                and receipt["cell_hash"] == f"tvm-cell-sha256:{root.hash.hex()}"
+                and receipt["network_domain"] == pin,
+                f"{label} relay receipt does not bind the signed payment",
+            )
             write_json(out / f"{label}-receipt.json", receipt)
             if package_evidence:
                 await prove_cli_checkpoint(
@@ -349,8 +382,11 @@ async def exercise(
                 ),
                 account_at(verifier, anchor, lite, out, f"{label}-recipient", recipient, head),
             )
-            assert proven_recipient["balance"] == str(TOS)
-            assert proven_wallet["active"] and proven_wallet["code_hash"] == code_hash
+            require(proven_recipient["balance"] == str(TOS), f"{label} recipient was not credited")
+            require(
+                proven_wallet["active"] and proven_wallet["code_hash"] == code_hash,
+                f"{label} wallet does not have the enrolled code",
+            )
             cursor = Internal_transactionId(
                 proven_wallet["last_trans_lt"], bytes.fromhex(proven_wallet["last_trans_hash"])
             )
@@ -409,7 +445,7 @@ def main():
         )
     if invoked is not None:
         for name, path in binaries.items():
-            assert file_sha256(path) == invoked[name]["sha256"], f"{name} changed during the run"
+            require(file_sha256(path) == invoked[name]["sha256"], f"{name} changed during the run")
         write_json(out / "invoked-binaries.json", invoked)
 
 

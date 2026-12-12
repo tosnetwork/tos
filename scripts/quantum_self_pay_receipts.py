@@ -30,14 +30,26 @@ def payment_recipient(number):
 
 
 def check_committed_payment(transaction, receipt_hash, message_hash, recipient):
-    assert transaction.hash == receipt_hash, "account proof did not authenticate transaction"
+    require(transaction.hash == receipt_hash, "account proof did not authenticate transaction")
     message = transaction.begin_parse().load_ref().begin_parse().load_maybe_ref()
-    assert message is not None and message.hash == message_hash, "different input was committed"
+    require(message is not None and message.hash == message_hash, "different input was committed")
     parsed = Transaction.deserialize(transaction.begin_parse())
-    assert not parsed.description.aborted and len(parsed.out_msgs) == 1
+    description = parsed.description
+    require(not description.aborted, "payment transaction was aborted")
+    compute = description.compute_ph
+    require(
+        compute is not None and compute.type_ == "vm" and compute.success,
+        "payment VM execution failed",
+    )
+    action = description.action
+    require(
+        action is not None and action.valid and action.success and len(parsed.out_msgs) == 1,
+        "payment action phase failed",
+    )
     outgoing = parsed.out_msgs[0].info
-    assert outgoing.dest == recipient and outgoing.value.tomis == TOS, (
-        "different payment was committed"
+    require(
+        outgoing.dest == recipient and outgoing.value.tomis == TOS,
+        "different payment was committed",
     )
     return parsed
 
