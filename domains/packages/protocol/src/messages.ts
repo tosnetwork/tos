@@ -67,16 +67,31 @@ export function changeRecordBody(
 /** Standard NFT transfer (owner only; refused while an auction is active). */
 export function transferBody(
   newOwner: RawAddress,
-  responseTo: RawAddress,
+  responseTo: RawAddress | null,
   forwardAmount: bigint = 0n,
   queryId: bigint = 0n,
 ): Cell {
+  if (newOwner.workchain !== 0) throw new Error('New owner must be on workchain 0');
+  if (responseTo !== null && responseTo.workchain !== 0) {
+    throw new Error('Transfer response must be on workchain 0');
+  }
   const b = new Builder().storeUint(OP_TRANSFER, 32).storeUint(queryId, 64);
   storeAddress(b, newOwner);
-  storeAddress(b, responseTo);
+  if (responseTo === null) b.storeUint(0, 2); // addr_none
+  else storeAddress(b, responseTo);
   b.storeBit(0); // no custom payload
   b.storeCoins(forwardAmount);
   return b.endCell();
+}
+
+/** Forward excess to a basechain sender only. Otherwise the item keeps it. */
+export function ownerTransferBody(
+  newOwner: RawAddress,
+  sender: RawAddress,
+  forwardAmount: bigint = 0n,
+  queryId: bigint = 0n,
+): Cell {
+  return transferBody(newOwner, sender.workchain === 0 ? sender : null, forwardAmount, queryId);
 }
 
 /**
