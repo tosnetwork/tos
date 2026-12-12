@@ -116,7 +116,7 @@ jobs:
           ccache --zero-stats
           cmake --build build --parallel 4 --target \
             gen_fif create-state toslibjson func fift emulator \
-            generate-random-id tos-pq-consensus-key \
+            generate-random-id tos-pq-consensus-key tos-pq-vote blockchain-explorer slice1_gas_parity_contracts \
             dht-server lite-client validator-engine-console validator-engine tos-rpc tos-wallet-index tos-wallet-index-snapshot tos-wallet-index-dump wallet-index-source-fixture test-node-store-fixture \
             create-hardfork test-tos-collator test-apply-block-readback-latency \
             test-pq-lite-forward-proof test-pending-finality-cache test-c04-real-state-proof \
@@ -208,6 +208,7 @@ jobs:
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' build/node-status-compatibility.log
           cargo build --manifest-path tosctl/src/Cargo.toml --locked -p node-data-sync --features native --examples --bin node-data-sync-worker
           cargo build --manifest-path tosctl/src/Cargo.toml --locked -p tosctl --features node-data-sync-native
+          cargo build --manifest-path tosctl/src/Cargo.toml --locked -p contracts --example pq_pool_stake_order
 
       - name: Verify Rust operator reads against the actual engine
         # The job runs in a container: the default sh has no pipefail, and the
@@ -950,6 +951,79 @@ jobs:
         run: >-
           uv run python test/integration/test_pq_consensus_key_rotation.py
           --build-dir build --artifact-dir test/integration/.pq-consensus-key-rotation-ci
+
+      - name: Replay ten application routes
+        timeout-minutes: 60
+        env:
+          TOS_E2E_CONSENSUS_ALGORITHM: mldsa65
+          TOS_BUILD_DIR: ${{ github.workspace }}/build
+          TOSCTL: ${{ github.workspace }}/build/operator-rust-target/debug/tosctl
+        run: |
+          set -euo pipefail
+          mkdir -p build/retained-v17-evidence
+          git rev-parse HEAD > build/retained-v17-evidence/source-commit.txt
+          test "$(cat build/retained-v17-evidence/source-commit.txt)" = "$GITHUB_SHA"
+          sha256sum build/{crypto/create-state,crypto/func,crypto/fift,crypto/pq/tos-pq-consensus-key,crypto/tos-pq-vote} \
+            build/{dht-server/dht-server,validator-engine/validator-engine,validator-engine-console/validator-engine-console} \
+            build/{utils/generate-random-id,blockchain-explorer/blockchain-explorer} \
+            build/{lite-client/lite-client,lite-client/proof-verify/tos-proof-verify,toslib/libtoslibjson.so} \
+            build/services/{tos-rpc,tos-wallet-index} \
+            build/operator-rust-target/debug/{tosctl,examples/pq_pool_stake_order} \
+            > build/retained-v17-evidence/binaries.sha256
+          for route in agent-wallet-account agent-query-api agent-chain-index agent-task-escrow \
+            proof-attestation capability-registry agent-economy-composed dispute service-actor wc0-token-index; do
+            uv run --frozen python -u "scripts/${route}-e2e.py"
+          done
+
+      - name: Replay the three Stage A elections
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          uv run --frozen python -u scripts/validator-election-stage-a.py \
+            --mode pq-launch-gate --stage a --consensus-algorithm mldsa65 \
+            --build-dir build --output-root build/retained-stage-a \
+            --pq-pool-stake-order-binary build/operator-rust-target/debug/examples/pq_pool_stake_order
+          uv run --frozen python scripts/verify-retained-v17-replay.py \
+            --harness-commit "$GITHUB_SHA" \
+            --validator-sha256 "$(sha256sum build/validator-engine/validator-engine | cut -d' ' -f1)"
+          sha256sum --check build/retained-v17-evidence/binaries.sha256
+
+      - name: Retain public receipts, stake orders and exact binary identities
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: retained-v17-e04-e14-${{ github.sha }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            build/retained-v17-evidence/
+            test/integration/.agent-wallet-account-e2e/process-map.json
+            test/integration/.agent-wallet-account-e2e/consensus-receipt.json
+            test/integration/.task-escrow-e2e/process-map.json
+            test/integration/.task-escrow-e2e/consensus-receipt.json
+            test/integration/.task-escrow-e2e/e07-premature-timeout-receipts.json
+            test/integration/.agent-economy-composed-e2e/manifest.json
+            test/integration/.agent-economy-composed-e2e/process-map.json
+            test/integration/.agent-economy-composed-e2e/consensus-receipt.json
+            test/integration/.agent-economy-composed-e2e/chain-evidence.jsonl
+            test/integration/.agent-query-api-e2e/manifest.json
+            test/integration/.agent-query-api-e2e/consensus-receipt.json
+            test/integration/.agent-chain-index-e2e/manifest.json
+            test/integration/.agent-chain-index-e2e/consensus-receipt.json
+            test/integration/.proof-attestation-e2e/manifest.json
+            test/integration/.proof-attestation-e2e/consensus-receipt.json
+            test/integration/.capability-registry-e2e/manifest.json
+            test/integration/.capability-registry-e2e/consensus-receipt.json
+            test/integration/.dispute-e2e/manifest.json
+            test/integration/.dispute-e2e/consensus-receipt.json
+            test/integration/.service-actor-e2e/provenance.json
+            test/integration/.service-actor-e2e/consensus-receipt.json
+            test/integration/.wc0-token-index-e2e/provenance.json
+            test/integration/.wc0-token-index-e2e/consensus-receipt.json
+            build/retained-stage-a/*/report.json
+            build/retained-stage-a/*/artifacts/f01-finality/capture-manifest.json
+            build/retained-stage-a/*/artifacts/pq-round-*-validator-*-elector-input-transaction.boc
+            build/retained-stage-a/*/artifacts/pq-round-*-validator-*-pool-order.boc
 
       - name: Build the Quantum wallet CLI
         env:
