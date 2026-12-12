@@ -16,7 +16,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PATH = Path(os.environ.get("N6_CLUSTER_PATH", ROOT / "test/tostester/src/tostester/n6_cluster.py"))
-spec = importlib.util.spec_from_file_location("n6_cluster_under_test", PATH)
+# Load alternate source files in the same package context as the production runner.
+sys.path.insert(0, str(ROOT / "test/tostester/src"))
+spec = importlib.util.spec_from_file_location("tostester.n6_cluster_under_test", PATH)
 n6 = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = n6
 spec.loader.exec_module(n6)

@@ -29,7 +29,7 @@ They are workflow artifacts, not release assets. An instance of the `funcfiftlib
 module compiles once: the compiler keeps its state in globals, so create a new
 instance for each compilation.
 
-Supported validator hosts run Ubuntu 24.04 on x86-64 or arm64.
+Supported validator hosts run Ubuntu 24.04 or 26.04 LTS on x86-64 or arm64.
 On macOS, use the wallet, CLI, SDK and developer tools to work with TOS, or
 build a local development network from source.
 [macOS Development Build](#macos-development-build) covers Apple silicon and Intel.
@@ -48,9 +48,11 @@ wallets with Apple's toolchain.
 
 ## Linux Prerequisites
 
-Ubuntu 24.04 is the build and release baseline. CI, the builder image, the
-node container image and the release binaries are all built on 24.04, so the
-released binaries need glibc 2.39 or newer and do not run on Ubuntu 22.04.
+The shared Linux workflows build and test the validator in parallel on
+Ubuntu 24.04 and 26.04 LTS for both x86-64 and arm64. The release workflow
+checks each packaged node on both operating systems. The builder image,
+node container and release binaries retain the Ubuntu 24.04 baseline.
+Released binaries require glibc 2.39 or newer and do not run on Ubuntu 22.04.
 
 ```bash
 sudo apt update
@@ -77,13 +79,12 @@ sudo apt install -y \
   wget \
   curl \
   lsb-release \
-  software-properties-common \
   gnupg
 ```
 
-Install `clang-21` if it is not already available. The installer checks the
-apt.llvm.org signing key committed in this repository instead of running a
-downloaded script:
+On 26.04, install Clang with `sudo apt install clang-21 lld-21`. On 24.04,
+use the repository installer below. It verifies the committed apt.llvm.org
+signing key.
 
 ```bash
 sudo scripts/install-llvm-toolchain.sh 21
@@ -102,7 +103,7 @@ cmake -S . -B build-clang21 \
 ```
 
 This is a development configuration. Node binaries for a running network are
-built with `assembly/native/build-node-binaries.sh`, which adds
+built on Ubuntu 24.04 with `assembly/native/build-node-binaries.sh`, which adds
 `-DTOS_USE_JEMALLOC=ON` and a fixed CPU level; add `-DTOS_USE_JEMALLOC=ON` here
 too when the build is used to measure performance.
 
