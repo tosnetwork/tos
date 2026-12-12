@@ -321,12 +321,13 @@ td::Ref<vm::Cell> with_consensus_set(td::Ref<vm::Cell> config, int param, Consen
   return with_consensus_set(std::move(config), param, std::vector<std::optional<ConsensusSuite>>{suite});
 }
 
-vm::AugmentedDictionary elector_accounts(unsigned algorithm) {
+vm::AugmentedDictionary elector_accounts(ConsensusSuite algorithm) {
   vm::Dictionary candidates{256};
   vm::CellBuilder member;
   CHECK(member.store_long_bool(0, 4) && member.store_long_bool(0, 64));
   member.store_zeroes(512);
-  CHECK(member.store_long_bool(algorithm, 16) && member.store_ref_bool(vm::CellBuilder{}.finalize()));
+  CHECK(member.store_long_bool(static_cast<td::uint16>(algorithm), 16) &&
+        member.store_ref_bool(vm::CellBuilder{}.finalize()));
   CHECK(candidates.set_builder(td::Bits256::zero(), member));
 
   vm::CellBuilder election;
@@ -360,7 +361,7 @@ TEST(ConfigTransition, pq_consensus_retirement_checks_live_candidates) {
   auto freeze = consensus_config(3, 1, 1, false);
   auto acknowledged = consensus_config(3, 1, 1, true);
   auto retired = consensus_config(2, 1, 1, true);
-  auto pending87 = elector_accounts(5);
+  auto pending87 = elector_accounts(ConsensusSuite::mldsa87);
 
   expect_ok(block::valid_config_transition(mixed, freeze));
   expect_ok(block::valid_config_transition(freeze, acknowledged, &pending87));
@@ -368,28 +369,28 @@ TEST(ConfigTransition, pq_consensus_retirement_checks_live_candidates) {
 }
 
 TEST(ConfigTransition, pq_retirement_cannot_start_acknowledged) {
-  auto accounts = elector_accounts(5);
+  auto accounts = elector_accounts(ConsensusSuite::mldsa87);
   ASSERT_TRUE(
       block::valid_config_transition(consensus_config(3, 0, 0, false), consensus_config(3, 1, 1, true), &accounts)
           .is_error());
 }
 
 TEST(ConfigTransition, pq_retirement_cannot_acknowledge_pending_candidate) {
-  auto accounts = elector_accounts(1);
+  auto accounts = elector_accounts(ConsensusSuite::mldsa44);
   ASSERT_TRUE(
       block::valid_config_transition(consensus_config(3, 1, 1, false), consensus_config(3, 1, 1, true), &accounts)
           .is_error());
 }
 
 TEST(ConfigTransition, pq_retirement_cannot_remove_pending_candidate) {
-  auto accounts = elector_accounts(1);
+  auto accounts = elector_accounts(ConsensusSuite::mldsa44);
   ASSERT_TRUE(
       block::valid_config_transition(consensus_config(3, 1, 1, true), consensus_config(2, 1, 1, true), &accounts)
           .is_error());
 }
 
 TEST(ConfigTransition, pq_retirement_requires_committed_acknowledgement) {
-  auto accounts = elector_accounts(5);
+  auto accounts = elector_accounts(ConsensusSuite::mldsa87);
   ASSERT_TRUE(
       block::valid_config_transition(consensus_config(3, 1, 1, false), consensus_config(2, 1, 1, true), &accounts)
           .is_error());
@@ -454,8 +455,8 @@ TEST(ConfigTransition, pq_mldsa65_admission_and_retirement) {
   const auto freeze = consensus_config(7, 1, 4, false);
   const auto acknowledged = consensus_config(7, 1, 4, true);
   const auto retired = consensus_config(3, 1, 4, true);
-  auto pending65 = elector_accounts(6);
-  auto pending87 = elector_accounts(5);
+  auto pending65 = elector_accounts(ConsensusSuite::mldsa65);
+  auto pending87 = elector_accounts(ConsensusSuite::mldsa87);
   expect_ok(block::valid_config_transition(mixed, freeze));
   ASSERT_TRUE(block::valid_config_transition(freeze, acknowledged, &pending65).is_error());
   ASSERT_TRUE(block::valid_config_transition(acknowledged, retired, &pending65).is_error());
@@ -478,7 +479,7 @@ TEST(ConfigTransition, pq_mldsa65_cannot_freeze_in_admission_block) {
 }
 
 TEST(ConfigTransition, pq_policy_cannot_retire_current_or_next_suite) {
-  auto accounts = elector_accounts(5);
+  auto accounts = elector_accounts(ConsensusSuite::mldsa87);
   auto acknowledged = consensus_config(3, 1, 1, true);
   auto retired = consensus_config(2, 1, 1, true);
   for (int param : {34, 35, 36, 37}) {
@@ -497,7 +498,7 @@ TEST(ConfigTransition, pq_cached_mixed_set_rechecks_new_policy) {
   auto mixed = with_consensus_set(consensus_config(3, 1, 2, true), 34, suites);
   auto proposed = with_consensus_set(consensus_config(1, 1, 2, true), 34, suites);
   expect_ok(block::valid_config_transition(mixed, mixed));
-  auto accounts = elector_accounts(1);
+  auto accounts = elector_accounts(ConsensusSuite::mldsa44);
   auto status = block::valid_config_transition(mixed, proposed, &accounts);
   ASSERT_TRUE(status.is_error() && status.message() == "ConfigParam 34 has a disallowed consensus signature suite");
 }
