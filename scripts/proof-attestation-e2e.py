@@ -44,7 +44,8 @@ from pathlib import Path
 
 from tostester.install import Install
 from tostester.network import Network, StartOptions
-from tostester.pq_initial_validator import make_deterministic_pq_initial_validator
+from tostester.pq_initial_validator import MLDSA65, make_deterministic_pq_initial_validator
+from tostester.retained_consensus import capture_single_mldsa65_receipt, configure_retained_consensus
 from pytosiq_core import Address, Cell, InternalMsgInfo, MessageAny, WalletMessage
 
 REPO = Path(__file__).resolve().parents[1]
@@ -546,7 +547,10 @@ async def main() -> int:
     async with Network(install, WORKDIR / "net", base_port=23700) as network:
         dht = network.create_dht_node()
         node = network.create_full_node()
-        make_deterministic_pq_initial_validator(node, 0)
+        algorithm = configure_retained_consensus(
+            network.config, os.environ.get("TOS_E2E_CONSENSUS_ALGORITHM", "mldsa44")
+        )
+        make_deterministic_pq_initial_validator(node, 0, algorithm_id=algorithm)
         node.announce_to(dht)
 
         dht_task = asyncio.create_task(dht.run())
@@ -556,6 +560,12 @@ async def main() -> int:
             client = await node.toslib_client()
             faucet = network.zerostate.main_wallet(client)
             await run_checks(faucet)
+            if algorithm == MLDSA65:
+                held = node.pq_initial_validator
+                assert held is not None
+                await capture_single_mldsa65_receipt(
+                    rpc_call, RPC, held, WORKDIR / "consensus-receipt.json"
+                )
         finally:
             for t in (node_task, dht_task):
                 t.cancel()

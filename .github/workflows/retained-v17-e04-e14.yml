@@ -1,0 +1,176 @@
+name: Retained v17 ML-DSA-65 application and election replay
+
+on:
+  push:
+    branches: [test/retained-v17-e04-e14-main]
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  TOS_REPLAY_SOURCE: 43572950d353cdd1471832c131b3e2787b6ee9de
+  TOS_AUTH_NETWORK_TAG: "4343434343434343434343434343434343434343434343434343434343434343"
+  TOS_E2E_CONSENSUS_ALGORITHM: mldsa65
+  CCACHE_DIR: /root/.ccache
+
+jobs:
+  retained-routes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    container:
+      image: ghcr.io/${{ github.repository }}-builder:ubuntu-24.04
+      credentials:
+        username: ${{ github.repository_owner }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out replay harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check out the exact main source for all binaries
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.TOS_REPLAY_SOURCE }}
+          path: replay-source
+          persist-credentials: false
+
+      - name: Record both source trees
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/replay-source"
+          printf '/replay-source/\n' >> "$(git rev-parse --git-path info/exclude)"
+          test "$(git -C replay-source rev-parse HEAD)" = "$TOS_REPLAY_SOURCE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p build/retained-v17-evidence
+          {
+            printf 'engine_commit=%s\n' "$TOS_REPLAY_SOURCE"
+            printf 'engine_tree=%s\n' "$(git -C replay-source rev-parse HEAD^{tree})"
+            printf 'harness_commit=%s\n' "$GITHUB_SHA"
+            printf 'harness_tree=%s\n' "$(git rev-parse HEAD^{tree})"
+          } > build/retained-v17-evidence/provenance.txt
+
+      - name: Set up repository Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+
+      - name: Restore cached native build objects
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: /root/.ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-branch-pq-chain-${{ env.TOS_REPLAY_SOURCE }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-branch-pq-chain-
+
+      - name: Build runtime and fixture tools from the exact main source
+        run: |
+          set -euo pipefail
+          cmake -S replay-source -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21 \
+            -DCMAKE_BUILD_TYPE=Release -DTOS_ARCH=x86-64 -DTOS_USE_JEMALLOC=ON
+          cmake --build build --parallel 4 --target \
+            gen_fif create-state toslibjson func fift emulator generate-random-id \
+            tos-pq-consensus-key dht-server lite-client validator-engine-console validator-engine \
+            tos-rpc tos-wallet-index tos-proof-verify slice1_gas_parity_contracts
+          build/validator-engine/validator-engine --version > build/retained-v17-evidence/engine-version.txt
+          grep -F "Commit: $TOS_REPLAY_SOURCE" build/retained-v17-evidence/engine-version.txt
+
+      - name: Install the exact main Rust toolchain
+        working-directory: replay-source
+        run: scripts/install-rust-toolchain.sh
+
+      - name: Build the exact operator CLI and Pool stake order example
+        env:
+          CARGO_BUILD_JOBS: 4
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/operator-rust-target
+          NODE_STORE_NATIVE_DIR: ${{ github.workspace }}/build/third-party/rocksdb
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path replay-source/tosctl/src/Cargo.toml --locked \
+            -p tosctl --features node-data-sync-native
+          cargo build --manifest-path replay-source/tosctl/src/Cargo.toml --locked \
+            -p contracts --example pq_pool_stake_order
+          sha256sum build/{crypto/create-state,crypto/func,crypto/fift,crypto/pq/tos-pq-consensus-key} \
+            build/{dht-server/dht-server,validator-engine/validator-engine,validator-engine-console/validator-engine-console} \
+            build/{lite-client/lite-client,lite-client/proof-verify/tos-proof-verify,toslib/libtoslibjson.so} \
+            build/services/{tos-rpc,tos-wallet-index} \
+            build/operator-rust-target/debug/{tosctl,examples/pq_pool_stake_order} \
+            > build/retained-v17-evidence/binaries.sha256
+
+      - name: Prepare fixture bindings and check replay inputs
+        run: |
+          set -euo pipefail
+          uv sync --frozen --no-dev
+          uv run --frozen test/tostester/generate_tl.py
+          uv run --frozen pytest -q \
+            test/tostester/tests/tostester/test_retained_consensus_receipt.py \
+            test/tostester/tests/tostester/test_validator_election_experiment.py \
+            test/pq-native/test_e14_wc0_index_evidence.py
+
+      - name: Replay ten application routes
+        timeout-minutes: 60
+        env:
+          TOS_BUILD_DIR: ${{ github.workspace }}/build
+          TOSCTL: ${{ github.workspace }}/build/operator-rust-target/debug/tosctl
+        run: |
+          set -euo pipefail
+          for route in agent-wallet-account agent-query-api agent-chain-index agent-task-escrow \
+            proof-attestation capability-registry agent-economy-composed dispute service-actor wc0-token-index; do
+            uv run --frozen python -u "scripts/${route}-e2e.py"
+          done
+
+      - name: Replay the three Stage A elections
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          uv run --frozen python -u scripts/validator-election-stage-a.py \
+            --mode pq-launch-gate --stage a --consensus-algorithm mldsa65 \
+            --build-dir build --output-root build/retained-stage-a \
+            --pq-pool-stake-order-binary build/operator-rust-target/debug/examples/pq_pool_stake_order
+          uv run --frozen python scripts/verify-retained-v17-replay.py \
+            --harness-commit "$GITHUB_SHA" \
+            --validator-sha256 "$(sha256sum build/validator-engine/validator-engine | cut -d' ' -f1)"
+          sha256sum --check build/retained-v17-evidence/binaries.sha256
+
+      - name: Retain public receipts, stake orders and exact binary identities
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: retained-v17-e04-e14-${{ github.sha }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            build/retained-v17-evidence/
+            test/integration/.agent-wallet-account-e2e/process-map.json
+            test/integration/.agent-wallet-account-e2e/consensus-receipt.json
+            test/integration/.task-escrow-e2e/process-map.json
+            test/integration/.task-escrow-e2e/consensus-receipt.json
+            test/integration/.task-escrow-e2e/e07-premature-timeout-receipts.json
+            test/integration/.agent-economy-composed-e2e/manifest.json
+            test/integration/.agent-economy-composed-e2e/process-map.json
+            test/integration/.agent-economy-composed-e2e/consensus-receipt.json
+            test/integration/.agent-economy-composed-e2e/chain-evidence.jsonl
+            test/integration/.agent-query-api-e2e/manifest.json
+            test/integration/.agent-query-api-e2e/consensus-receipt.json
+            test/integration/.agent-chain-index-e2e/manifest.json
+            test/integration/.agent-chain-index-e2e/consensus-receipt.json
+            test/integration/.proof-attestation-e2e/manifest.json
+            test/integration/.proof-attestation-e2e/consensus-receipt.json
+            test/integration/.capability-registry-e2e/manifest.json
+            test/integration/.capability-registry-e2e/consensus-receipt.json
+            test/integration/.dispute-e2e/manifest.json
+            test/integration/.dispute-e2e/consensus-receipt.json
+            test/integration/.service-actor-e2e/provenance.json
+            test/integration/.service-actor-e2e/consensus-receipt.json
+            test/integration/.wc0-token-index-e2e/provenance.json
+            test/integration/.wc0-token-index-e2e/consensus-receipt.json
+            build/retained-stage-a/*/report.json
+            build/retained-stage-a/*/artifacts/f01-finality/capture-manifest.json
+            build/retained-stage-a/*/artifacts/pq-round-*-validator-*-elector-input-transaction.boc
+            build/retained-stage-a/*/artifacts/pq-round-*-validator-*-pool-order.boc

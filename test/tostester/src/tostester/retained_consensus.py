@@ -1,0 +1,144 @@
+"""Capture the public consensus evidence from a retained ML-DSA-65 test chain."""
+
+import asyncio
+import base64
+import json
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+from pytosiq_core import Cell
+from pytosiq_core.tlb.config import ConfigParam8
+
+from .pq_initial_validator import CONSENSUS_SUITE_BITS, CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA65
+from .zerostate import NetworkConfig, PqInitialValidator
+
+BLOCK_ID_FIELDS = ("workchain", "shard", "seqno", "root_hash", "file_hash")
+
+
+def configure_retained_consensus(config: NetworkConfig, suite: str) -> int:
+    if suite == "mldsa44":
+        return MLDSA44
+    if suite != "mldsa65":
+        raise ValueError(f"unknown retained consensus suite {suite!r}")
+    config.global_version = 17
+    config.pq_consensus_suites = CONSENSUS_SUITE_BITS[MLDSA65]
+    return MLDSA65
+
+
+async def capture_single_mldsa65_receipt(
+    rpc_call: Callable[..., dict[str, Any]],
+    endpoint: str,
+    held: PqInitialValidator,
+    output: Path,
+) -> None:
+    def call(method: str, *, endpoint: str, **params: Any) -> dict[str, Any]:
+        del endpoint
+        return rpc_call(method, **params)
+
+    await capture_mldsa65_receipt(call, (endpoint,), held, output, expected_views=1)
+
+
+def block_identity(block: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(block[field] for field in BLOCK_ID_FIELDS)
+
+
+async def capture_mldsa65_receipt(
+    rpc_call: Callable[..., dict[str, Any]],
+    endpoints: Sequence[str],
+    held: PqInitialValidator,
+    output: Path,
+    *,
+    expected_views: Literal[1, 3] = 3,
+) -> None:
+    """Read the policy, roster and finality from the requested live nodes."""
+    if (
+        len(endpoints) != expected_views
+        or len(set(endpoints)) != expected_views
+        or held.algorithm_id != MLDSA65
+    ):
+        raise ValueError("ML-DSA-65 receipt requires the requested independent live nodes")
+
+    async def read(endpoint: str, method: str, **params: Any) -> dict[str, Any]:
+        response = await asyncio.to_thread(rpc_call, method, endpoint=endpoint, **params)
+        result = response.get("result")
+        if not isinstance(result, dict) or "error" in response:
+            raise ValueError(f"ML-DSA-65 receipt: {method} failed on {endpoint}")
+        return result
+
+    heads = [await read(endpoint, "getMasterchainInfo") for endpoint in endpoints]
+    target = min((head["last"] for head in heads), key=lambda block: block["seqno"])
+    identity = block_identity(target)
+    if target["workchain"] != -1 or target["seqno"] < 1:
+        raise ValueError("ML-DSA-65 receipt requires a finalized masterchain block")
+    primary = endpoints[0]
+    config = {
+        number: await read(
+            primary,
+            "getConfigParam",
+            block_id=target,
+            param=number,
+            include_decoded=True,
+            with_proof=True,
+        )
+        for number in (8, 34, 49)
+    }
+    for number, row in config.items():
+        if (
+            block_identity(row["block_id"]) != identity
+            or not row.get("state_proof")
+            or not row.get("config_proof")
+        ):
+            raise ValueError(
+                f"ML-DSA-65 receipt: CP{number} is not anchored at the witnessed block"
+            )
+    version = Cell.one_from_boc(base64.b64decode(config[8]["config"]["bytes"], validate=True))
+    policy = Cell.one_from_boc(
+        base64.b64decode(config[49]["config"]["bytes"], validate=True)
+    ).begin_parse()
+    if (
+        ConfigParam8.deserialize(version.begin_parse()).version != 17
+        or policy.load_uint(16) != (0xA200 | CONSENSUS_SUITE_BITS[MLDSA65])
+        or policy.remaining_bits
+        or policy.remaining_refs
+    ):
+        raise ValueError("ML-DSA-65 receipt did not observe v17 and exclusive ML-DSA-65 admission")
+    members = config[34]["validator_set"]["validators"]
+    if (
+        len(members) != 1
+        or members[0]["algorithm_id"] != MLDSA65
+        or base64.b64decode(members[0]["validator_id"], validate=True) != held.validator_id
+        or base64.b64decode(members[0]["key_id"], validate=True) != held.key_id
+    ):
+        raise ValueError("ML-DSA-65 receipt: CP34 does not identify the fixture validator")
+
+    finality = {
+        endpoint: await read(
+            endpoint, "getMasterchainBlockSignatures", block_id=target, with_proof=True
+        )
+        for endpoint in endpoints
+    }
+    for endpoint, row in finality.items():
+        verification = row["verification"]
+        signatures = row["signatures"]
+        if (
+            row["@type"] != "blocks.blockSignatures.simplexPq"
+            or block_identity(row["id"]) != identity
+            or block_identity(row["proof"]["to"]) != identity
+            or verification["status"] != "node_verified"
+            or verification["scope"] != "anchored_finality"
+            or verification["expected_session_id"] != row["session_id"]
+            or row["session_id"] != finality[primary]["session_id"]
+            or int(verification["verified_weight"]) != int(members[0]["weight"])
+            or int(verification["total_weight"]) != int(members[0]["weight"])
+            or len(signatures) != 1
+            or signatures[0]["algorithm_id"] != MLDSA65
+            or base64.b64decode(signatures[0]["validator_id"], validate=True) != held.validator_id
+            or len(base64.b64decode(signatures[0]["signature"], validate=True))
+            != CONSENSUS_SUITE_LENGTHS[MLDSA65][1]
+            or signatures != finality[primary]["signatures"]
+        ):
+            raise ValueError(f"ML-DSA-65 receipt: finality differs on {endpoint}")
+    output.write_text(
+        json.dumps({"block_id": target, "config": config, "finality": finality}, indent=2) + "\n"
+    )

@@ -30,6 +30,7 @@ stubs = {
         "tostester.install",
         "tostester.network",
         "tostester.pq_initial_validator",
+        "tostester.retained_consensus",
         "pytosiq_core",
         "contract",
     )
@@ -37,7 +38,10 @@ stubs = {
 stubs["tostester.install"].Install = object
 stubs["tostester.network"].Network = object
 stubs["tostester.network"].StartOptions = object
+stubs["tostester.pq_initial_validator"].MLDSA65 = 6
 stubs["tostester.pq_initial_validator"].make_deterministic_pq_initial_validator = object
+stubs["tostester.retained_consensus"].capture_single_mldsa65_receipt = object
+stubs["tostester.retained_consensus"].configure_retained_consensus = object
 stubs["contract"].tos = object
 for name in (
     "Address",
@@ -177,12 +181,13 @@ class Wc0EvidenceTests(unittest.TestCase):
             path = Path(directory) / "rpc.jsonl"
             with (
                 patch.object(e14, "RPC_TRANSCRIPT", path),
-                patch.object(e14.urllib.request, "urlopen", side_effect=error),
+                patch.object(e14.urllib.request, "urlopen", side_effect=error) as opened,
             ):
                 with self.assertRaises(urllib.error.HTTPError):
                     e14.rpc_call("getAccountTokens", address="victim")
             row = json.loads(path.read_text().splitlines()[0])
         error.close()
+        self.assertEqual(opened.call_args.args[0].full_url, "http://127.0.0.1:18546/jsonRPC")
         self.assertEqual(row["status"], 503)
         self.assertEqual(base64.b64decode(row["response_base64"]), raw)
 
@@ -211,8 +216,10 @@ class Wc0EvidenceTests(unittest.TestCase):
             manifest = json.loads((Path(directory) / "provenance.json").read_text())
             build_report = json.loads((Path(directory) / "boc-build.json").read_text())
         self.assertEqual(manifest["source_head"], "fixed-head")
-        self.assertEqual(len(manifest["sha256"]), 9)
-        self.assertEqual(hashed.call_count, 9)
+        self.assertEqual(len(manifest["sha256"]), 11)
+        self.assertEqual(hashed.call_count, 11)
+        for path in ("build/services/tos-rpc", "build/services/tos-wallet-index"):
+            self.assertEqual(manifest["sha256"][path], "a" * 64)
         built.assert_called_once()
         self.assertEqual(manifest["build_command"][-1], "slice1_gas_parity_contracts")
         self.assertEqual(build_report["exit_code"], 0)

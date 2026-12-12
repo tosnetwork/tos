@@ -43,7 +43,8 @@ from pathlib import Path
 
 from tostester.install import Install
 from tostester.network import Network, StartOptions
-from tostester.pq_initial_validator import make_deterministic_pq_initial_validator
+from tostester.pq_initial_validator import MLDSA65, make_deterministic_pq_initial_validator
+from tostester.retained_consensus import capture_single_mldsa65_receipt, configure_retained_consensus
 from pytosiq_core import Address, Cell, InternalMsgInfo, MessageAny, WalletMessage
 
 REPO = Path(__file__).resolve().parents[1]
@@ -363,12 +364,23 @@ async def run_checks(faucet) -> None:
     print("\n=== start config-b's tosctld HTTP daemon (never ran agent task create) ===")
     env = dict(os.environ)
     env["VAULT_URL"] = f"file://{CONFIG_B.parent}/e2e-vault-b.json?master_key={MASTER_KEY}"
-    service_proc = await asyncio.create_subprocess_exec(
-        TOSCTL, "service", "-c", str(CONFIG_B),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
-    )
+    daemon_config = json.loads(CONFIG_B.read_text())
+    wallet_template = json.loads(CONFIG_A.read_text())["wallets"]["creator"]
+    daemon_config["master_wallet"] = {
+        **wallet_template,
+        "key": {"type_id": 0, "pvt_key": base64.b64encode(os.urandom(32)).decode()},
+    }
+    CONFIG_B.write_text(json.dumps(daemon_config, indent=2))
+    with (WORKDIR / "tosctld-service.log").open("wb") as service_log:
+        service_proc = await asyncio.create_subprocess_exec(
+            TOSCTL, "service", "-c", str(CONFIG_B),
+            stdout=service_log, stderr=asyncio.subprocess.STDOUT, env=env,
+        )
     try:
-        check("config-b tosctld health endpoint ready", await wait_http_ready())
+        ready = await wait_http_ready()
+        check("config-b tosctld health endpoint ready", ready, "see tosctld-service.log")
+        if not ready:
+            return
         check("config-b tosctld process remains alive", service_proc.returncode is None,
               f"returncode={service_proc.returncode}")
 
@@ -438,11 +450,13 @@ async def run_checks(faucet) -> None:
         check("list_disputes total is zero", body.get("total") == 0, str(body))
 
     finally:
-        service_proc.terminate()
-        try:
-            await asyncio.wait_for(service_proc.wait(), timeout=10)
-        except TimeoutError:
-            service_proc.kill()
+        if service_proc.returncode is None:
+            service_proc.terminate()
+            try:
+                await asyncio.wait_for(service_proc.wait(), timeout=10)
+            except TimeoutError:
+                service_proc.kill()
+                await service_proc.wait()
 
 
 async def main() -> int:
@@ -465,7 +479,10 @@ async def main() -> int:
     async with Network(install, WORKDIR / "net", base_port=23900) as network:
         dht = network.create_dht_node()
         node = network.create_full_node()
-        make_deterministic_pq_initial_validator(node, 0)
+        algorithm = configure_retained_consensus(
+            network.config, os.environ.get("TOS_E2E_CONSENSUS_ALGORITHM", "mldsa44")
+        )
+        make_deterministic_pq_initial_validator(node, 0, algorithm_id=algorithm)
         node.announce_to(dht)
 
         dht_task = asyncio.create_task(dht.run())
@@ -475,6 +492,12 @@ async def main() -> int:
             client = await node.toslib_client()
             faucet = network.zerostate.main_wallet(client)
             await run_checks(faucet)
+            if algorithm == MLDSA65:
+                held = node.pq_initial_validator
+                assert held is not None
+                await capture_single_mldsa65_receipt(
+                    rpc_call, RPC, held, WORKDIR / "consensus-receipt.json"
+                )
         finally:
             for t in (node_task, dht_task):
                 t.cancel()
