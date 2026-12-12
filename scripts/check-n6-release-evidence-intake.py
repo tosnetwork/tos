@@ -142,6 +142,83 @@ def check_collector_report(
             raise ManifestError("collector report includes a non-routable backend IPv4")
 
 
+def collector_fingerprint(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def check_isolation_completion(
+    result: dict[str, Any], manifest: dict[str, Any], row: dict[str, Any]
+) -> str:
+    if result.get("run_id") != row["collector_run_id"]:
+        raise ManifestError("isolation result describes a different collector run")
+    if result.get("manifest_sha256") != row["report_sha256"]:
+        raise ManifestError("isolation result does not bind the original manifest")
+    if result.get("backend") != manifest["backend"]:
+        raise ManifestError("isolation result describes a different backend")
+
+    events = result.get("finality_route_events")
+    stages = (
+        "finality_broadcast_sent",
+        "peer_finality_broadcast_received",
+        "peer_finality_verification_started",
+        "peer_finality_broadcast_verified",
+    )
+    if (
+        not isinstance(events, list)
+        or len(events) != len(stages)
+        or any(
+            not isinstance(event, dict)
+            or event.get("kind") != "trace"
+            or event.get("stage") != stage
+            or not isinstance(event.get("trace_id"), str)
+            or not event["trace_id"]
+            or event.get("node_id") not in manifest["backend"]["nodes"]
+            or any(
+                type(event.get(clock)) is not int or event[clock] < 0
+                for clock in ("monotonic_ns", "wall_unix_ns")
+            )
+            for event, stage in zip(events, stages, strict=True)
+        )
+    ):
+        raise ManifestError("isolation result lacks the completed finality route events")
+    sent, received, started, verified = events
+    trace_id = sent["trace_id"]
+    verifier = received["node_id"]
+    payload_bytes = sent.get("exact_bytes")
+    queueing_ns = started["monotonic_ns"] - received["monotonic_ns"]
+    verification_ns = verified["monotonic_ns"] - started["monotonic_ns"]
+    if (
+        any(event["trace_id"] != trace_id for event in events)
+        or sent["node_id"] == verifier
+        or verifier != started["node_id"]
+        or verifier != verified["node_id"]
+        or type(payload_bytes) is not int
+        or payload_bytes <= 0
+        or received.get("exact_bytes") != payload_bytes
+        or queueing_ns < 0
+        or verification_ns < 0
+        or result.get("live_finality")
+        != {
+            "trace_id": trace_id,
+            "sender_node": sent["node_id"],
+            "verifier_node": verifier,
+            "payload_bytes": payload_bytes,
+            "propagation_ns": None,
+            "queueing_ns": queueing_ns,
+            "verification_ns": verification_ns,
+        }
+    ):
+        raise ManifestError("isolation finality summary does not match the completed route events")
+    # Compare the recorded observations independently of the run IDs, archive
+    # paths and other metadata that can change when a result is copied.
+    fields = ("trace_id", "stage", "node_id", "monotonic_ns", "wall_unix_ns", "exact_bytes")
+    return collector_fingerprint(
+        [{field: event.get(field) for field in fields} for event in events]
+    )
+
+
 def check_evidence_intake(args: argparse.Namespace) -> dict[str, Any]:
     approved = read_pinned(args.approved_plan, args.approved_plan_sha256, "approved plan")
     attested = read_pinned(
@@ -204,6 +281,15 @@ def check_evidence_intake(args: argparse.Namespace) -> dict[str, Any]:
         if report_sha256 in report_digests:
             raise ManifestError(f"{run_id}: reused collector report")
         report_digests.add(report_sha256)
+        if planned["workload"] == "consensus-isolation":
+            result_sha256 = row.get("result_sha256")
+            if not isinstance(result_sha256, str) or not is_sha256(result_sha256):
+                raise ManifestError(
+                    f"{run_id}: isolation evidence requires a completed result digest"
+                )
+            if result_sha256 in report_digests:
+                raise ManifestError(f"{run_id}: reused collector report")
+            report_digests.add(result_sha256)
 
     report_contents: set[str] = set()
     for row in rows:
@@ -215,13 +301,6 @@ def check_evidence_intake(args: argparse.Namespace) -> dict[str, Any]:
                 report_sha256,
                 "collector report",
             )
-            payload = {key: value for key, value in report.items() if key != "run_id"}
-            fingerprint = hashlib.sha256(
-                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
-            if fingerprint in report_contents:
-                raise ManifestError("reused collector report contents")
-            report_contents.add(fingerprint)
             planned = planned_runs[run_id]
             check_collector_report(
                 report,
@@ -231,6 +310,21 @@ def check_evidence_intake(args: argparse.Namespace) -> dict[str, Any]:
                 validators,
                 workloads[planned["workload"]],
             )
+            if planned["workload"] == "consensus-isolation":
+                result_sha256 = row["result_sha256"]
+                completed = read_pinned(
+                    args.collector_reports / f"{result_sha256}.json",
+                    result_sha256,
+                    "completed isolation result",
+                )
+                fingerprint = check_isolation_completion(completed, report, row)
+            else:
+                fingerprint = collector_fingerprint(
+                    {key: value for key, value in report.items() if key != "run_id"}
+                )
+            if fingerprint in report_contents:
+                raise ManifestError("reused completed collector observations")
+            report_contents.add(fingerprint)
         except ManifestError as error:
             raise ManifestError(f"{run_id}: {error}") from error
 

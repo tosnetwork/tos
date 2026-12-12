@@ -1281,7 +1281,9 @@ async def check_initial_manifest_chain_identity(root: Path) -> None:
         (None, None, 16, 3, None),
         (1, None, 17, -87101, None),
         (None, (1, 6, 5), 17, -87127, [1, 6, 5] * 7),
+        (None, (1, 6, 5), 17, -87127, [1, 6, 5] * 7),
     )
+    mixed_manifests = []
     with patch.dict(sys.modules, {"tostester.network": network_module}):
         for index, (algorithm, mix, version, global_id, roster) in enumerate(choices):
             archive = root / f"initial-chain-identity-{index}"
@@ -1316,6 +1318,11 @@ async def check_initial_manifest_chain_identity(root: Path) -> None:
                 and not (archive / "result.json").exists(),
                 "initial isolation manifest claimed a completed or release-eligible run",
             )
+            if mix:
+                mixed_manifests.append(manifest)
+    left, right = mixed_manifests
+    require(left.pop("run_id") != right.pop("run_id"), "isolation run IDs were reused")
+    require(left == right, "isolation producer changed configuration between identical repetitions")
 
 
 def check_latency_profile_binding() -> None:
@@ -3093,7 +3100,18 @@ def main() -> int:
             == (10, 20, 30),
             "consensus milestones are not distinct and ordered",
         )
-        remote = analyze_live_finality([first, second], wall_clocks_comparable=False)
+        matched = []
+        remote = analyze_live_finality(
+            [first, second], wall_clocks_comparable=False, matched_events=matched
+        )
+        require(
+            matched
+            == [
+                json.loads(first.read_text().splitlines()[0]),
+                *map(json.loads, second.read_text().splitlines()[:3]),
+            ],
+            "finality archive did not retain the four actual trace records",
+        )
         require(
             (remote.propagation_ns, remote.queueing_ns, remote.verification_ns) == (None, 7, 12),
             "remote transfer reported unqualified propagation or lost local timing",

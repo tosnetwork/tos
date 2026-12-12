@@ -217,21 +217,27 @@ values per run and fixes the source tree, engine, criteria, test matrix, host
 inventory and N5 closure. Obtain the approved output's
 SHA-256 digest from the release owner through a trusted channel before collection.
 
-For every scheduled run, preserve the collector's original JSON bytes. Use
-`manifest.json` from the isolation collector and `results.json` from the
-transaction workload collector. The isolation manifest is produced before
-network startup. The completed isolation run must also supply its live
-result and raw chain proof to independent replay. Select
-`--consensus-algorithm mldsa44` explicitly for the v17 ML-DSA-44 isolation run.
-The default isolated diagnostic uses v16. Place the original reports in a
-directory as
-`<sha256>.json`, named by the digest of each original file. An independent
-evidence reviewer supplies an index with `schema_version` set to 1,
-`approved_plan_sha256` and one `runs` entry per scheduled run. Each entry
+Preserve the collector's original JSON bytes for each run. For isolation,
+retain the pre-start `manifest.json` and the completed `result.json`. The
+result carries the original manifest digest, the same observed run ID, and
+the four recorded finality transport events for broadcast, receipt, verification
+start and verification success. Identical pre-start configurations are expected
+across repetitions. Intake detects replay by comparing the completed event
+records, independent of archive paths and run IDs. Independent replay still
+needs the raw chain proof. Select `--consensus-algorithm mldsa44` explicitly
+for the v17 ML-DSA-44 isolation run. The default isolated diagnostic uses v16.
+
+For transaction workload runs, preserve `results.json` and use the
+preregistered run ID. Place all reports in the collector reports directory
+as `<sha256>.json`, named by the digest of each original file.
+
+An independent evidence reviewer supplies an index with `schema_version` set
+to 1, `approved_plan_sha256` and one `runs` entry per scheduled run. Each entry
 carries `run_id` and `manifest_sha256` from the approved plan, the archive's
-`collector_run_id` and `report_sha256`. The isolation collector generates its
-own observed run ID. The workload collector must use its preregistered run ID.
-Obtain the index SHA-256 through the independent reviewer's trusted channel.
+`collector_run_id` and `report_sha256`. For isolation the latter is the digest
+of the pre-start manifest, and the entry must also include the completed
+`result_sha256`. Obtain the index SHA-256 through the independent reviewer's
+trusted channel.
 
 Run `scripts/check-n6-release-evidence-intake.py` with the same manifests and
 inputs plus `--approved-plan`, `--approved-plan-sha256`, `--evidence-index`,
