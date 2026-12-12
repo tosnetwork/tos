@@ -2318,16 +2318,34 @@ def macos_release_problems(name: str, workflow: str, script: str) -> list[str]:
         problems.append("the macOS build script uses the build host's CPU or a compiler cache")
     node_files = re.search(r"\nNODE_FILES=\(\n((?:  [a-z-]+=\S+\n)*)\)\n", script)
     found = dict(re.findall(r"  ([a-z-]+)=(\S+)\n", node_files.group(1))) if node_files else None
-    if found != NodeBinaryReleaseTest.PATHS:
+    expected_tools = {
+        name: path
+        for name, path in NodeBinaryReleaseTest.PATHS.items()
+        if name != "validator-engine"
+    }
+    if found != expected_tools:
         problems.append(
-            "the macOS build script does not ship the node binaries from their build paths"
+            "the macOS build script must ship the operator tools without the validator engine"
         )
-    versioned = re.search(r"\nVERSIONED_TARGETS=\(([^)]*)\)\n", script)
-    if versioned is None or not set(NodeBinaryReleaseTest.VERSIONED_BINARIES) <= set(
-        versioned.group(1).split()
-    ):
+    targets = re.search(r"\nTARGETS=\(([^)]*)\)", script)
+    if targets is None or "validator-engine" in targets.group(1).split():
+        problems.append("the macOS package must not build the validator engine")
+    tool_files = re.search(r"\nTOOL_FILES=\(([^)]*)\)", script)
+    required_tools = {
+        "fift=crypto/fift",
+        "func=crypto/func",
+        "tol=tol/tol",
+        "toslib-cli=toslib/toslib-cli",
+        "libtoslibjson.dylib=toslib/libtoslibjson.0.5.dylib",
+        "libemulator.dylib=emulator/libemulator.dylib",
+    }
+    if tool_files is None or not required_tools <= set(tool_files.group(1).split()):
+        problems.append("the macOS package lost a client or development tool")
+    versioned = re.search(r"\nVERSIONED_TARGETS=\(([^)]*)\)", script)
+    expected_versioned = set(NodeBinaryReleaseTest.VERSIONED_BINARIES) - {"validator-engine"}
+    if versioned is None or not expected_versioned <= set(versioned.group(1).split()):
         problems.append(
-            "the macOS build script does not check the commit of every node binary with -V"
+            "the macOS build script does not check the commit of every operator tool with -V"
         )
     return problems
 
@@ -2369,6 +2387,9 @@ class MacosReleaseTest(unittest.TestCase):
             '"$BUILD/$path" -V | grep -q "Commit: $REV" || die ': "true || die ",
             "export CCACHE_DISABLE=1\n": "",
             "  dht-server=dht-server/dht-server\n": "",
+            "NODE_FILES=(\n": "NODE_FILES=(\n  validator-engine=validator-engine/validator-engine\n",
+            "TARGETS=(validator-engine-console": "TARGETS=(validator-engine validator-engine-console",
+            "  libtoslibjson.dylib=toslib/libtoslibjson.0.5.dylib\n": "",
             'cargo build --release --locked -p tosctl -j "$JOBS"': 'cargo build --release -p tosctl -j "$JOBS"',
             '[ "$(cached "$SLHDSA_BACKEND")" = ON ] || die ': "true || die ",
         }
