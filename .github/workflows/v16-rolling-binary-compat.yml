@@ -1,0 +1,101 @@
+name: v16 rolling validator binary compatibility
+
+on:
+  push:
+    branches: [ci/v16-rolling-binary-compat]
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: v16-rolling-binary-compat-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rolling-validators:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    container:
+      image: ghcr.io/${{ github.repository }}-builder:ubuntu-24.04
+      credentials:
+        username: ${{ github.repository_owner }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out the diagnostic
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check out the original v16 validator and genesis sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: dbbe385b5d8db79ad3556521f1ff17571505c22b
+          path: baseline-source
+          persist-credentials: false
+      - name: Check out the exact integrated candidate source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4a565ebe99e947a863ee3c850e91e714d2b3f567
+          path: candidate-source
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14'
+      - name: Prepare the diagnostic and check its evidence controls
+        env:
+          PYTHONPATH: .
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/baseline-source"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/candidate-source"
+          test "$(git -C baseline-source rev-parse HEAD)" = dbbe385b5d8db79ad3556521f1ff17571505c22b
+          test "$(git -C candidate-source rev-parse HEAD)" = 4a565ebe99e947a863ee3c850e91e714d2b3f567
+          uv sync --frozen --no-dev
+          uv run --frozen --no-dev python test/tostester/generate_tl.py
+          uv run --frozen --no-dev pytest -q test/integration/test_pq_v16_rolling_binary_compat.py
+      - name: Restore native compiler cache
+        uses: ./.github/actions/native-cache
+        with:
+          profile: v16-rolling-binary-compat
+      - name: Build the original validator, genesis tools and native verifier
+        run: |
+          cmake -S baseline-source -B baseline-build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
+            -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
+          cmake --build baseline-build --parallel 4 --target validator-engine dht-server \
+            generate-random-id tos-pq-consensus-key create-state toslibjson tos-proof-verify \
+            gen_fif_smartcont_auto_config_code gen_fif_smartcont_auto_elector_code
+      - name: Build the candidate validator and native verifier
+        run: |
+          cmake -S candidate-source -B candidate-build -G Ninja -DCMAKE_C_COMPILER=clang-21 \
+            -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_BUILD_TYPE=Release
+          cmake --build candidate-build --parallel 4 --target validator-engine tos-proof-verify
+      - name: Verify the executable revision stamps
+        run: |
+          baseline=$(baseline-build/validator-engine/validator-engine -V)
+          candidate=$(candidate-build/validator-engine/validator-engine -V)
+          printf '%s\n' "$baseline" "$candidate"
+          grep -Fq 'Commit: dbbe385b5d8db79ad3556521f1ff17571505c22b,' <<< "$baseline"
+          grep -Fq 'Commit: 4a565ebe99e947a863ee3c850e91e714d2b3f567,' <<< "$candidate"
+      - name: Reopen each validator database on the isolated v16 chain
+        id: rehearsal
+        timeout-minutes: 30
+        env:
+          PYTHONPATH: .
+        run: |
+          uv run --frozen --no-dev python test/integration/pq_v16_rolling_binary_compat.py \
+            --baseline baseline-build baseline-source --candidate-build candidate-build \
+            --out diagnostic-output
+          test -s diagnostic-output/receipts/result.json
+      - name: Retain public proof material and rollout receipts
+        if: ${{ always() && steps.rehearsal.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: v16-rolling-compat-${{ github.sha }}
+          path: diagnostic-output/receipts/
+          if-no-files-found: warn
+          retention-days: 14
