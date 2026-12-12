@@ -50,6 +50,21 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+def require_same_configuration(initial, current):
+    for index in (8, 34):
+        require(
+            current.get(index) == initial[index],
+            f"ConfigParam {index} changed from its initial proven cell",
+        )
+
+
+def require_stopped_seat_quorum(certificate, members, stopped):
+    require(
+        set(certificate["signers"]) == members.keys() - {stopped},
+        "certificate during the stop must contain exactly the three continuing seats",
+    )
+
+
 def verifier(install):
     return install.build_dir / "lite-client/proof-verify/tos-proof-verify"
 
@@ -242,18 +257,35 @@ async def head_at(client, height):
     return await eventually(f"lite server at masterchain height {height}", usable, 120)
 
 
-def node_process(node, install):
+def node_process(node, install, identity, block):
     pid = node.process_id
     require(pid is not None, f"{node.name} has no validator process")
+    executable = Path(f"/proc/{pid}/exe")
     require(
-        Path(f"/proc/{pid}/exe").samefile(install.validator_engine_exe),
-        f"{node.name} is running a different binary",
+        executable.samefile(install.validator_engine_exe), f"{node.name} has a different binary"
+    )
+    executable_hash = digest(executable)
+    require(
+        executable_hash == identity["validator_sha256"],
+        f"{node.name} executable differs from its pinned build",
     )
     database = node.directory.stat()
-    return {"pid": pid, "db_device": database.st_dev, "db_inode": database.st_ino}
+    key = node.pq_initial_validator
+    require(key is not None, f"{node.name} has no genesis key")
+    return {
+        "pid": pid,
+        "db_device": database.st_dev,
+        "db_inode": database.st_ino,
+        "revision": identity["revision"],
+        "validator_sha256": executable_hash,
+        "controller_id": key.validator_id.hex(),
+        "key_id": key.key_id.hex(),
+        "adnl_id": key.adnl_id.hex(),
+        "observed_block": target_identity(block),
+    }
 
 
-async def witness(nodes, installs, versions, members, out, stage):
+async def witness(nodes, installs, builds, versions, members, out, stage, *, initial_config=None):
     clients = [await node.toslib_client() for node in nodes]
     heads = await asyncio.gather(*(head_at(client, 4) for client in clients))
     # Pick a genuinely later target after all restarted processes answer.
@@ -271,27 +303,79 @@ async def witness(nodes, installs, versions, members, out, stage):
     for seat, (node, client, version) in enumerate(zip(nodes, clients, versions, strict=True)):
         observed = await client.lookup_block(block.workchain, block.shard, seqno=block.seqno)
         require(target_identity(observed) == target, f"{node.name} serves a different block")
-        processes[seat] = {"cohort": version, **node_process(node, installs[version])}
+        processes[seat] = {
+            "cohort": version,
+            **node_process(node, installs[version], builds[version], observed),
+        }
         if version not in providers:
             lite = stage_dir / f"{version}-lite.json"
             lite.write_text(node.liteserver_config.to_json())
             providers[version] = await collect_proof(
                 installs[version], installs, stage_dir / version, target, lite, members, cohorts
             )
-    require(
-        all(
-            row["config_hashes"] == next(iter(providers.values()))["config_hashes"]
-            for row in providers.values()
-        ),
-        "old and new lite servers serve different configuration",
-    )
-    result = {"target": target, "providers": providers, "processes": processes}
+    config_hashes = next(iter(providers.values()))["config_hashes"]
+    for proof in providers.values():
+        require_same_configuration(config_hashes, proof["config_hashes"])
+    if initial_config is not None:
+        require_same_configuration(initial_config, config_hashes)
+    result = {
+        "target": target,
+        "config_hashes": config_hashes,
+        "providers": providers,
+        "processes": processes,
+    }
     write_json(stage_dir / "witness.json", result)
     print(f"stage {stage} verified on all four v16 validators at height {block.seqno}", flush=True)
     return result
 
 
-async def run(installs, out, base_port):
+async def prove_during_stop(nodes, installs, builds, versions, members, out, seat, previous):
+    survivor_index = (seat + 1) % SEATS
+    survivor = nodes[survivor_index]
+    version = versions[survivor_index]
+    client = await survivor.toslib_client()
+    initial = await head_at(client, previous["target"]["seqno"])
+    directory = out / f"outage-{seat}"
+    directory.mkdir()
+    write_json(directory / "first_head_after_stop.json", target_identity(initial))
+
+    advanced = await head_at(client, initial.seqno + 4)
+    target = target_identity(advanced)
+    observed = await client.lookup_block(advanced.workchain, advanced.shard, seqno=advanced.seqno)
+    require(target_identity(observed) == target, "continuing validator did not read back its block")
+    lite = directory / "lite.json"
+    lite.write_text(survivor.liteserver_config.to_json())
+    cohorts = {
+        process["controller_id"]: process["cohort"] for process in previous["processes"].values()
+    }
+    proof = await collect_proof(
+        installs[version], installs, directory / "proof", target, lite, members, cohorts
+    )
+    require_same_configuration(previous["config_hashes"], proof["config_hashes"])
+    stopped = previous["processes"][seat]["controller_id"]
+    require_stopped_seat_quorum(proof["certificate"], members, stopped)
+    require(nodes[seat].process_id is None, "stopped validator came back before the outage proof")
+    require(
+        all(
+            nodes[other].process_id == previous["processes"][other]["pid"]
+            for other in range(SEATS)
+            if other != seat
+        ),
+        "a continuing validator changed process during the stop",
+    )
+    write_json(
+        directory / "witness.json",
+        {
+            "stopped_controller": stopped,
+            "target": target,
+            "provider": node_process(survivor, installs[version], builds[version], observed),
+            **proof,
+        },
+    )
+    return target
+
+
+async def run(installs, builds, out, base_port):
     legacy = installs["baseline"]
     async with Network(legacy, out.parent / "network", base_port=base_port) as net:
         net.config.global_id = GLOBAL_ID
@@ -320,17 +404,26 @@ async def run(installs, out, base_port):
             )
         )
         versions = ["baseline"] * SEATS
-        current = await witness(nodes, installs, versions, members, out, 0)
+        current = await witness(nodes, installs, builds, versions, members, out, 0)
+        initial_config = current["config_hashes"]
         for seat, node in enumerate(nodes):
             previous = current
             await node.stop()
-            survivor = nodes[(seat + 1) % SEATS]
-            during_restart = await head_at(
-                await survivor.toslib_client(), previous["target"]["seqno"] + 4
+            during_restart = await prove_during_stop(
+                nodes, installs, builds, versions, members, out, seat, previous
             )
             await node.run(StartOptions(install=installs["candidate"], threads=1, verbosity=2))
             versions[seat] = "candidate"
-            current = await witness(nodes, installs, versions, members, out, seat + 1)
+            current = await witness(
+                nodes,
+                installs,
+                builds,
+                versions,
+                members,
+                out,
+                seat + 1,
+                initial_config=initial_config,
+            )
             old_process, new_process = previous["processes"][seat], current["processes"][seat]
             require(
                 new_process["pid"] != old_process["pid"]
@@ -357,7 +450,7 @@ async def run(installs, out, base_port):
                     "seat": seat,
                     "before": old_process,
                     "after": new_process,
-                    "production_during_stop": target_identity(during_restart),
+                    "production_during_stop": during_restart,
                     "earlier_block_from_reopened_database": target_identity(retained),
                 },
             )
@@ -405,7 +498,7 @@ def main():
     reports = args.out / "receipts"
     reports.mkdir()
     write_json(reports / "builds.json", identities)
-    asyncio.run(run(installs, reports, args.base_port))
+    asyncio.run(run(installs, identities, reports, args.base_port))
     write_json(reports / "result.json", {"status": "pass", "global_version": 16, "stages": 5})
 
 
