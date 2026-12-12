@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Bind the complete N6 plan and its collector reports to out-of-band approvals."""
+
+import argparse
+import hashlib
+import json
+from ipaddress import IPv4Address, IPv4Network
+from pathlib import Path
+from typing import Any
+
+from pq_measurement_manifest import ManifestError, audit_collection_matrix, is_sha256
+
+# Consensus-suite IDs in the version-17 validator descriptor.
+SUITE_IDS = {"mldsa44": 1, "mldsa65": 6, "mldsa87": 5}
+NON_ROUTABLE_ZERO_NETWORK = IPv4Network("0.0.0.0/8")
+
+
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ManifestError(f"duplicate JSON member {key!r}")
+        result[key] = value
+    return result
+
+
+def read_pinned(path: Path, expected: str, label: str) -> dict[str, Any]:
+    if not is_sha256(expected):
+        raise ManifestError(f"{label} requires a valid trusted SHA-256 digest")
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise ManifestError(f"{label} is unreadable: {error}") from error
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ManifestError(f"{label} differs from its trusted digest")
+    document = json.loads(raw, object_pairs_hook=unique_object)
+    if not isinstance(document, dict):
+        raise ManifestError(f"{label} must be a JSON object")
+    return document
+
+
+def check_collector_report(
+    report: dict[str, Any],
+    row: dict[str, Any],
+    planned: dict[str, Any],
+    commit: str,
+    validators: dict[str, str],
+    workload_settings: dict[str, Any],
+) -> None:
+    if report.get("run_id") != row["collector_run_id"]:
+        raise ManifestError("collector report describes a different collector run")
+    isolation = planned["workload"] == "consensus-isolation"
+    if not isolation and report["run_id"] != planned["run_id"]:
+        raise ManifestError("workload report differs from its preregistered run ID")
+    if report.get("git_commit" if isolation else "source_commit") != commit:
+        raise ManifestError("collector report describes a different source commit")
+    if report.get("validators") != len(validators):
+        raise ManifestError("collector report has a different validator count")
+
+    suite = planned["committee_suite"]
+    expected_suites = set(SUITE_IDS.values()) if suite == "mixed" else {SUITE_IDS[suite]}
+    roster = report.get("consensus_algorithm_ids_by_seat")
+    if isolation and roster is None:
+        roster = [report.get("consensus_algorithm_id", SUITE_IDS["mldsa44"])] * len(validators)
+    if (
+        not isinstance(roster, list)
+        or len(roster) != len(validators)
+        or any(type(value) is not int for value in roster)
+        or set(roster) != expected_suites
+        or (not isolation and report.get("consensus_profile") != suite)
+    ):
+        raise ManifestError("collector report describes a different committee suite")
+
+    if not isolation:
+        schedule = {
+            field: workload_settings[field]
+            for field in (
+                "warmup_duration_seconds",
+                "measurement_duration_seconds",
+                "drain_duration_seconds",
+            )
+        }
+        stages = report.get("stages")
+        if (
+            report.get("workload_schedule") != schedule
+            or not isinstance(stages, list)
+            or len(stages) != 1
+            or not isinstance(stages[0], dict)
+            or stages[0].get("offered_rate") != workload_settings["target_transactions_per_second"]
+        ):
+            raise ManifestError("workload report differs from its preregistered load schedule")
+
+    backend = report.get("backend")
+    if (
+        not isinstance(backend, dict)
+        or backend.get("kind") != "remote-command"
+        or backend.get("provisioning") != "external"
+    ):
+        raise ManifestError("collector report requires an externally routed backend")
+    if backend.get("network_profile") != planned["network_profile"]:
+        raise ManifestError("collector report describes a different network profile")
+    nodes = backend.get("nodes")
+    addresses = backend.get("node_ipv4")
+    if (
+        not isinstance(nodes, list)
+        or not all(isinstance(name, str) for name in nodes)
+        or not isinstance(addresses, dict)
+        or sorted(nodes) != sorted(addresses)
+    ):
+        raise ManifestError("collector report lacks validator route information")
+    for name, approved_address in validators.items():
+        if name not in nodes or addresses.get(name) != approved_address:
+            raise ManifestError(
+                f"collector report differs from approved validator address for {name}"
+            )
+    for value in addresses.values():
+        try:
+            address = IPv4Address(value) if isinstance(value, str) else None
+        except ValueError:
+            address = None
+        if (
+            address is None
+            or address.is_loopback
+            or address in NON_ROUTABLE_ZERO_NETWORK
+            or address.is_link_local
+            or address.is_multicast
+            or address.is_reserved
+        ):
+            raise ManifestError("collector report includes a non-routable backend IPv4")
+
+
+def check_evidence_intake(args: argparse.Namespace) -> dict[str, Any]:
+    approved = read_pinned(args.approved_plan, args.approved_plan_sha256, "approved plan")
+    attested = read_pinned(
+        args.evidence_index, args.attested_index_sha256, "attested evidence index"
+    )
+    plan = audit_collection_matrix(
+        args.manifests,
+        args.acceptance_criteria,
+        args.test_matrix,
+        args.host_inventory,
+        args.n5_closure,
+    )
+    if approved != plan:
+        raise ManifestError("collection does not match the externally approved plan")
+    if type(attested.get("schema_version")) is not int or attested["schema_version"] != 1:
+        raise ManifestError("evidence index requires schema version 1")
+    if attested.get("approved_plan_sha256") != args.approved_plan_sha256:
+        raise ManifestError("evidence index refers to a different approved plan")
+    rows = attested.get("runs")
+    if not isinstance(rows, list) or len(rows) != plan["run_count"]:
+        raise ManifestError("evidence index must cover every planned run")
+    inventory = read_pinned(
+        args.host_inventory, plan["inputs"]["host_inventory_sha256"], "approved host inventory"
+    )
+    validators = {f"node-{host['slot']}": host["node_ipv4"] for host in inventory["hosts"]}
+    planned_runs = {run["run_id"]: run for run in plan["runs"]}
+    remaining = set(planned_runs)
+    matrix = read_pinned(
+        args.test_matrix, plan["inputs"]["test_matrix_sha256"], "approved test matrix"
+    )
+    workloads = {case["workload"]: case for case in matrix["cases"]}
+    collector_ids: set[str] = set()
+    report_digests: set[str] = set()
+
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ManifestError("evidence index run must be an object")
+        run_id = row.get("run_id")
+        if not isinstance(run_id, str) or run_id not in remaining:
+            raise ManifestError("evidence index has an unknown or repeated planned run")
+        remaining.remove(run_id)
+        planned = planned_runs[run_id]
+        if row.get("manifest_sha256") != planned["manifest_sha256"]:
+            raise ManifestError(
+                f"{run_id}: evidence index refers to a different collection manifest"
+            )
+        collector_id = row.get("collector_run_id")
+        if (
+            not isinstance(collector_id, str)
+            or not collector_id
+            or collector_id != collector_id.strip()
+        ):
+            raise ManifestError(f"{run_id}: invalid collector run ID")
+        if collector_id in collector_ids:
+            raise ManifestError(f"{run_id}: reused collector run ID")
+        collector_ids.add(collector_id)
+        report_sha256 = row.get("report_sha256")
+        if not is_sha256(report_sha256):
+            raise ManifestError(f"{run_id}: invalid collector report digest")
+        if report_sha256 in report_digests:
+            raise ManifestError(f"{run_id}: reused collector report")
+        report_digests.add(report_sha256)
+
+    report_contents: set[str] = set()
+    for row in rows:
+        run_id = row["run_id"]
+        report_sha256 = row["report_sha256"]
+        try:
+            report = read_pinned(
+                args.collector_reports / f"{report_sha256}.json",
+                report_sha256,
+                "collector report",
+            )
+            payload = {key: value for key, value in report.items() if key != "run_id"}
+            fingerprint = hashlib.sha256(
+                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            if fingerprint in report_contents:
+                raise ManifestError("reused collector report contents")
+            report_contents.add(fingerprint)
+            planned = planned_runs[run_id]
+            check_collector_report(
+                report,
+                row,
+                planned,
+                plan["inputs"]["git_commit"],
+                validators,
+                workloads[planned["workload"]],
+            )
+        except ManifestError as error:
+            raise ManifestError(f"{run_id}: {error}") from error
+
+    return {
+        "schema_version": 1,
+        "kind": "n6-release-evidence-intake",
+        "approved_plan_sha256": args.approved_plan_sha256,
+        "attested_index_sha256": args.attested_index_sha256,
+        "case_count": plan["case_count"],
+        "run_count": plan["run_count"],
+        "git_commit": plan["inputs"]["git_commit"],
+        "release_evidence_eligible": False,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--acceptance-criteria", type=Path, required=True)
+    parser.add_argument("--test-matrix", type=Path, required=True)
+    parser.add_argument("--host-inventory", type=Path, required=True)
+    parser.add_argument("--n5-closure", type=Path, required=True)
+    parser.add_argument("--approved-plan", type=Path, required=True)
+    parser.add_argument(
+        "--approved-plan-sha256", required=True, help="Owner approval via a trusted channel"
+    )
+    parser.add_argument("--evidence-index", type=Path, required=True)
+    parser.add_argument(
+        "--attested-index-sha256",
+        required=True,
+        help="Independent attestation via a trusted channel",
+    )
+    parser.add_argument(
+        "--collector-reports",
+        type=Path,
+        required=True,
+        help="Directory of SHA-256-named JSON reports",
+    )
+    parser.add_argument("manifests", type=Path, nargs="+")
+    try:
+        receipt = check_evidence_intake(parser.parse_args())
+    except (ManifestError, OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise SystemExit(f"N6_RELEASE_EVIDENCE_INTAKE_FAILURE: {error}") from error
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

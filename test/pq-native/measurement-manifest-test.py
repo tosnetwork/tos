@@ -811,6 +811,181 @@ with (
         if json.loads(cli_output) != result:
             fail("collection matrix CLI returned a different preregistration receipt")
 
+        approved_plan = plan_dir / "approved-plan.json"
+        official_index = plan_dir / "evidence-index.json"
+        reports = plan_dir / "collector-reports"
+        reports.mkdir()
+
+        def write_json(path, value):
+            raw = (json.dumps(value, sort_keys=True) + "\n").encode()
+            path.write_bytes(raw)
+            return hashlib.sha256(raw).hexdigest()
+
+        plan_sha256 = write_json(approved_plan, result)
+        nodes = {
+            f"node-{host['slot']}": host["node_ipv4"] for host in json.loads(raw_inventory)["hosts"]
+        }
+        evidence_runs = []
+        collector_reports = []
+        matrix_workloads = {case["workload"]: case for case in matrix_cases}
+        suite_ids = {"mldsa44": 1, "mldsa65": 6, "mldsa87": 5}
+        for row in result["runs"]:
+            report = {
+                "run_id": row["run_id"],
+                "backend": {
+                    "kind": "remote-command",
+                    "provisioning": "external",
+                    "nodes": list(nodes),
+                    "node_ipv4": nodes,
+                    "network_profile": row["network_profile"],
+                },
+                "validators": 21,
+                "fixture_observation_wall_ns": 123456 + len(evidence_runs) * 60_000_000_000,
+                "release_evidence_eligible": False,
+            }
+            suite = row["committee_suite"]
+            roster = tuple(suite_ids.values()) * 7 if suite == "mixed" else [suite_ids[suite]] * 21
+            if row["workload"] == "consensus-isolation":
+                report["git_commit"] = commit
+                if suite == "mixed":
+                    report["consensus_algorithm_ids_by_seat"] = roster
+                else:
+                    report["consensus_algorithm_id"] = suite_ids[suite]
+            else:
+                report["source_commit"] = commit
+                report["consensus_profile"] = suite
+                report["consensus_algorithm_ids_by_seat"] = roster
+                settings = matrix_workloads[row["workload"]]
+                report["workload_schedule"] = {
+                    field: settings[field]
+                    for field in (
+                        "warmup_duration_seconds",
+                        "measurement_duration_seconds",
+                        "drain_duration_seconds",
+                    )
+                }
+                report["stages"] = [{"offered_rate": settings["target_transactions_per_second"]}]
+            raw = (json.dumps(report, sort_keys=True) + "\n").encode()
+            sha256 = hashlib.sha256(raw).hexdigest()
+            (reports / f"{sha256}.json").write_bytes(raw)
+            evidence_runs.append(
+                {
+                    "run_id": row["run_id"],
+                    "manifest_sha256": row["manifest_sha256"],
+                    "collector_run_id": report["run_id"],
+                    "report_sha256": sha256,
+                }
+            )
+            collector_reports.append(report)
+        evidence_index = {
+            "schema_version": 1,
+            "approved_plan_sha256": plan_sha256,
+            "runs": evidence_runs,
+        }
+        intake = [
+            cli[0],
+            str(repo_root / "scripts/check-n6-release-evidence-intake.py"),
+            *cli[2:],
+            "--approved-plan",
+            str(approved_plan),
+            "--evidence-index",
+            str(official_index),
+            "--collector-reports",
+            str(reports),
+        ]
+
+        def take(index, expected=None, *, plan_pin=plan_sha256, evidence_pin=None, paths=plans):
+            actual_pin = write_json(official_index, index)
+            outcome = subprocess.run(
+                [
+                    *intake,
+                    "--approved-plan-sha256",
+                    plan_pin,
+                    "--attested-index-sha256",
+                    evidence_pin or actual_pin,
+                    *map(str, paths),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if expected is not None:
+                if outcome.returncode == 0 or expected not in outcome.stderr:
+                    fail(f"release intake did not refuse {expected}: {outcome.stderr}")
+            elif outcome.returncode:
+                fail(f"release intake rejected the sealed fixture matrix: {outcome.stderr}")
+            else:
+                receipt = json.loads(outcome.stdout)
+                if (
+                    receipt["case_count"] != 36
+                    or receipt["run_count"] != 72
+                    or receipt["release_evidence_eligible"] is not False
+                ):
+                    fail(f"release intake emitted an invalid receipt: {receipt}")
+
+        take(evidence_index)
+        take(evidence_index, "approved plan differs from its trusted digest", plan_pin="b" * 64)
+        take(
+            evidence_index, "evidence index differs from its trusted digest", evidence_pin="c" * 64
+        )
+        take(evidence_index, "scheduled repetitions", paths=plans[:-1])
+        take({**evidence_index, "approved_plan_sha256": "d" * 64}, "different approved plan")
+        take({**evidence_index, "runs": evidence_runs[:-1]}, "cover every planned run")
+
+        def with_first_run(**changes):
+            return {**evidence_index, "runs": [{**evidence_runs[0], **changes}, *evidence_runs[1:]]}
+
+        take(with_first_run(run_id="unplanned"), "unknown or repeated planned run")
+        take(
+            {**evidence_index, "runs": [evidence_runs[1], *evidence_runs[1:]]},
+            "unknown or repeated planned run",
+        )
+        take(with_first_run(manifest_sha256="e" * 64), "different collection manifest")
+        take(
+            with_first_run(collector_run_id=evidence_runs[1]["collector_run_id"]),
+            "reused collector run ID",
+        )
+        take(
+            with_first_run(report_sha256=evidence_runs[1]["report_sha256"]),
+            "reused collector report",
+        )
+        take(with_first_run(report_sha256="f" * 64), "collector report")
+
+        first_report = collector_reports[0]
+
+        def with_report(position=0, **changes):
+            temp = plan_dir / "modified-report.json"
+            sha256 = write_json(temp, {**collector_reports[position], **changes})
+            temp.replace(reports / f"{sha256}.json")
+            rows = list(evidence_runs)
+            rows[position] = {**rows[position], "report_sha256": sha256}
+            return {**evidence_index, "runs": rows}
+
+        repeated_payload = {**collector_reports[0], "run_id": collector_reports[1]["run_id"]}
+        take(with_report(1, **repeated_payload), "reused collector report contents")
+        take(with_report(run_id="unattested-run"), "different collector run")
+        take(with_report(git_commit="e" * 40), "different source commit")
+        take(with_report(consensus_algorithm_ids_by_seat=[1] * 21), "different committee suite")
+        target_run = next(
+            index for index, run in enumerate(result["runs"]) if run["workload"] == "target-load"
+        )
+        take(with_report(target_run, stages=[{"offered_rate": 0}]), "preregistered load schedule")
+        changed_run_id = "unplanned-workload-collector-run"
+        changed_index = with_report(target_run, run_id=changed_run_id)
+        changed_index["runs"][target_run]["collector_run_id"] = changed_run_id
+        take(changed_index, "workload report differs from its preregistered run ID")
+        take(with_report(backend={"kind": "local-process"}), "externally routed backend")
+        take(
+            with_report(backend={**first_report["backend"], "network_profile": "degraded"}),
+            "different network profile",
+        )
+        address_map = {**nodes, "node-1": "127.0.0.1"}
+        take(
+            with_report(backend={**first_report["backend"], "node_ipv4": address_map}),
+            "approved validator address",
+        )
+        (reports / f"{evidence_runs[0]['report_sha256']}.json").write_text("{}")
+        take(evidence_index, "collector report differs from its trusted digest")
+
         def refuse_collection(paths, expected):
             try:
                 audit(paths)

@@ -207,6 +207,36 @@ CPU and affinity data as controller metadata and record the remote builds
 and hosts as unverified. Fleet provisioning and production acceptance use
 the separately reviewed release measurement plan.
 
+## N6 release collection intake
+
+First run `scripts/check-n6-collection-matrix.py` on every preregistered
+manifest. Preserve its exact JSON output. It includes all 36 case combinations
+and their scheduled repetitions and binds the source tree, engine, criteria,
+test matrix, host inventory and N5 closure. Obtain the approved output's
+SHA-256 digest from the release owner through a trusted channel before collection.
+
+For every scheduled run, preserve the collector's original JSON bytes. Use
+`manifest.json` from the isolation collector and `results.json` from the
+transaction workload collector. Place them in a directory as
+`<sha256>.json`, named by the digest of each original file. An independent
+evidence reviewer supplies an index with `schema_version` set to 1,
+`approved_plan_sha256` and one `runs` entry per scheduled run. Each entry
+carries `run_id` and `manifest_sha256` from the approved plan, the archive's
+`collector_run_id` and `report_sha256`. The isolation collector generates its
+own observed run ID. The workload collector must use its preregistered run ID.
+Obtain the index SHA-256 through the independent reviewer's trusted channel.
+
+Run `scripts/check-n6-release-evidence-intake.py` with the same manifests and
+inputs plus `--approved-plan`, `--approved-plan-sha256`, `--evidence-index`,
+`--attested-index-sha256` and `--collector-reports`. The trusted digests must
+come from the two approval channels. Computing them from the delivered bundle
+would only check internal consistency. The intake records whether the approved
+plan and collector reports match, including the declared routed validator seats,
+suite, profile and transaction schedule. A release decision additionally needs
+independent replay of the host probes, proofs, resource metrics, and transport
+and finality evidence. The intake receipt always sets
+`release_evidence_eligible` to false.
+
 ## Limits the bench respects
 
 * Liteserver admission: each connection admits 64 queries/s with 32 in flight,
