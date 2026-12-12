@@ -7,7 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from pytosiq_core import Address, Cell
+from pytosiq_core import Address, Cell, InternalMsgInfo
 from pytosiq_core.tlb.config import ConfigParam8
 from pytosiq_core.tlb.transaction import Transaction
 from tostester.pq_election_fixture import (
@@ -19,6 +19,9 @@ from tostester.pq_election_fixture import (
 from tostester.pq_initial_validator import CONSENSUS_SUITE_LENGTHS, MLDSA65
 from tostester.retained_consensus import block_identity, check_finality_carrier
 from x02_config34_proof import decode_validator_set, derive_key_id
+
+NANO = 1_000_000_000
+STAGE_A_ORDER = 11_000 * NANO
 
 ROUTES = {
     "E04": ("agent-wallet-account", 3),
@@ -139,7 +142,10 @@ def verify_stage_a(root, harness_commit, validator_sha256):
     accepted = stage_records(report, "pq_candidate_accepted")
     observed = stage_records(report, "pq_candidate_elector_input_observed")
     directory = report_path.parent / "artifacts"
+    assert report["profile"]["stake_message_value"] == STAGE_A_ORDER
     verified = []
+    transactions = set()
+    seats = {i: set() for i in range(1, 4)}
     for (round_no, seat), observation in sorted(observed.items()):
         admission = accepted[round_no, seat]
         assert admission["stake_accepted"] is True
@@ -153,17 +159,34 @@ def verify_stage_a(root, harness_commit, validator_sha256):
         assert transaction.lt == observation["elector_input_lt"]
         assert transaction.now == observation["elector_input_utime"] < observation["elect_close"]
         assert (
-            not transaction.description.aborted
+            transaction.account_addr == ELECTOR.hash_part
+            and not transaction.description.aborted
+            and transaction.description.compute_ph.type_ == "vm"
+            and transaction.description.compute_ph.success
             and transaction.description.compute_ph.exit_code == 0
+            and transaction.description.action is not None
+            and transaction.description.action.valid
+            and transaction.description.action.success
+            and transaction.description.action.result_code == 0
         )
         pool = Address(admission["pool"])
         incoming = transaction.in_msg
+        assert isinstance(incoming.info, InternalMsgInfo) and not incoming.info.bounced
         assert incoming.info.src == pool and incoming.info.dest == ELECTOR
         order_bytes = (directory / f"{stem}-pool-order.boc").read_bytes()
-        order_body = elector_body_from_pool_order(Cell.one_from_boc(order_bytes))
-        assert order_body.hash == incoming.body.hash
-        order = parse_stake_order(incoming.body, with_amount=False)
+        original = Cell.one_from_boc(order_bytes)
+        order = parse_stake_order(original, with_amount=True)
+        assert order.stake_amount == STAGE_A_ORDER, "wrong Stage A order amount"
+        assert elector_body_from_pool_order(original).hash == incoming.body.hash
+        # The single-nominator pool adds the remainder of the two-TOS wallet
+        # message. The Elector reserves one TOS from the actual inbound value.
+        value = incoming.info.value.tomis
+        assert STAGE_A_ORDER <= value <= STAGE_A_ORDER + 2 * NANO
+        assert value - NANO == admission["effective_stake"], "wrong effective stake"
+        assert order.query_id == (round_no - 1) * 1000 + seat, "seat query ID mismatch"
         assert order.query_id == observation["query_id"] == admission["query_id"]
+        assert cell.hash not in transactions, "duplicate Elector transaction"
+        transactions.add(cell.hash)
         assert order.stake_at == observation["election_id"] == admission["election_id"]
         assert (
             order.algorithm_id == MLDSA65
@@ -175,8 +198,9 @@ def verify_stage_a(root, harness_commit, validator_sha256):
         committee = report[f"{phase}_config34"]
         assert committee["utime_since"] == report[f"{phase}_election_id"] == order.stake_at
         assert committee["total"] == committee["main"] == 4
-        elected = [pool.hash_part.hex().upper(), order.adnl_addr.hex().upper()]
-        assert elected in committee["validator_adnl_pairs"]
+        elected = (pool.hash_part.hex().upper(), order.adnl_addr.hex().upper())
+        assert elected not in seats[round_no], "duplicate elected identity"
+        seats[round_no].add(elected)
         replies = []
         for message in transaction.out_msgs:
             body = message.body.begin_parse()
@@ -184,6 +208,11 @@ def verify_stage_a(root, harness_commit, validator_sha256):
                 replies.append((body.load_uint(32), body.load_uint(64), body.load_uint(32)))
         assert replies == [(STAKE_ACCEPTED_OP, order.query_id, 0)]
         verified.append({"round": round_no, "seat": seat, "transaction": cell.hash.hex()})
+    for round_no, phase in enumerate(("first", "second", "rollover"), start=1):
+        pairs = report[f"{phase}_config34"]["validator_adnl_pairs"]
+        assert len(pairs) == 4 and seats[round_no] == {tuple(pair) for pair in pairs}, (
+            "Stage A seats differ from CP34"
+        )
     return {
         "source_commit": report["source_commit"],
         "sha256": sha256(report_bytes),

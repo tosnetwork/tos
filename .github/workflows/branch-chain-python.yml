@@ -953,6 +953,7 @@ jobs:
           --build-dir build --artifact-dir test/integration/.pq-consensus-key-rotation-ci
 
       - name: Replay ten application routes
+        shell: bash
         timeout-minutes: 60
         env:
           TOS_E2E_CONSENSUS_ALGORITHM: mldsa65
@@ -976,6 +977,7 @@ jobs:
           done
 
       - name: Replay the three Stage A elections
+        shell: bash
         timeout-minutes: 45
         run: |
           set -euo pipefail
@@ -987,6 +989,7 @@ jobs:
             --harness-commit "$GITHUB_SHA" \
             --validator-sha256 "$(sha256sum build/validator-engine/validator-engine | cut -d' ' -f1)"
           sha256sum --check build/retained-v17-evidence/binaries.sha256
+          uv run --frozen pytest -q scripts/test_retained_stage_a_replay.py
 
       - name: Retain public receipts, stake orders and exact binary identities
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
