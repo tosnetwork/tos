@@ -583,3 +583,13 @@ TEST(KeyBlockDiscovery, EmptyListAndProtocolErrorsKeepTipChecks) {
   ASSERT_TRUE(discovery.on_reply(td::Status::Error(ErrorCode::protoviolation, "not a key block")) ==
               KeyBlockDiscovery::Step::CheckTip);
 }
+
+TEST(KeyBlockDiscovery, RecentTipReservesTimeForRequestAndContinuation) {
+  using Step = KeyBlockDiscovery::Step;
+  ASSERT_TRUE(KeyBlockDiscovery::check_recent_tip(Step::Retry, true, 0.1));
+  ASSERT_TRUE(KeyBlockDiscovery::check_recent_tip(Step::Retry, true, 11.0));
+  ASSERT_TRUE(!KeyBlockDiscovery::check_recent_tip(Step::Retry, true, 11.1));
+  ASSERT_TRUE(!KeyBlockDiscovery::check_recent_tip(Step::Retry, false, 0.1));
+  ASSERT_TRUE(!KeyBlockDiscovery::check_recent_tip(Step::Advance, true, 0.1));
+  ASSERT_TRUE(KeyBlockDiscovery::check_recent_tip(Step::CheckTip, false, 600.0));
+}

@@ -81,6 +81,7 @@
 #include "get-next-key-blocks.h"
 #include "import-db-slice-local.hpp"
 #include "import-db-slice.hpp"
+#include "key-block-discovery.h"
 #include "manager.h"
 #include "manager.hpp"
 #include "node-consensus-status.h"
@@ -2569,7 +2570,7 @@ void ValidatorManagerImpl::send_get_block_proof_link_request(BlockIdExt block_id
 
 void ValidatorManagerImpl::send_get_next_key_blocks_request(BlockIdExt block_id, td::uint32 priority,
                                                             td::Promise<std::vector<BlockIdExt>> promise) {
-  callback_->get_next_key_blocks(block_id, td::Timestamp::in(10.0), std::move(promise));
+  callback_->get_next_key_blocks(block_id, td::Timestamp::in(KeyBlockDiscovery::request_timeout), std::move(promise));
 }
 
 void ValidatorManagerImpl::send_ihr_message(td::Ref<IhrMessage> message) {

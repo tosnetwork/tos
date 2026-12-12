@@ -17,6 +17,16 @@ class KeyBlockDiscovery {
  public:
   enum class Step { Advance, Retry, CheckTip };
 
+  static constexpr double request_timeout = 10.0;
+  static constexpr double continuation_delay = 1.0;
+
+  // The initialization cutoff is checked between requests. Do not defer an
+  // otherwise eligible recent tip unless both scheduled waits fit.
+  static bool check_recent_tip(Step step, bool allow_init, double remaining) {
+    return step == Step::CheckTip ||
+           (step == Step::Retry && allow_init && remaining <= request_timeout + continuation_delay);
+  }
+
   Step on_reply(const td::Result<std::vector<BlockIdExt>> &reply) {
     if (reply.is_ok()) {
       if (reply.ok().empty()) {
@@ -28,7 +38,7 @@ class KeyBlockDiscovery {
     }
     // A capacity refusal can arrive as a missing proof or a silent timeout.
     // Allow one fresh peer selection at this cursor before considering a
-    // recent key block the tip. Never extend the initialization deadline.
+    // recent key block the tip. Only progress resets the cutoff.
     const auto code = reply.error().code();
     if (!retried_ && (code == ErrorCode::notready || code == ErrorCode::timeout)) {
       retried_ = true;

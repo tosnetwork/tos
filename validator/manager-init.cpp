@@ -161,7 +161,8 @@ void ValidatorManagerMasterchainReiniter::try_download_key_blocks(KeyBlockDiscov
       choose_masterchain_state();
       return;
     }
-    if (step == KeyBlockDiscovery::Step::CheckTip &&
+    if (KeyBlockDiscovery::check_recent_tip(step, opts_->allow_blockchain_init(),
+                                            download_new_key_blocks_until_.in()) &&
         h->unix_time() + 2 * opts_->key_block_utime_step() > td::Clocks::system()) {
       choose_masterchain_state();
       return;
@@ -190,7 +191,7 @@ void ValidatorManagerMasterchainReiniter::got_next_key_blocks(td::Result<std::ve
         [SelfId = actor_id(this), step]() {
           td::actor::send_closure(SelfId, &ValidatorManagerMasterchainReiniter::try_download_key_blocks, step);
         },
-        td::Timestamp::in(1.0));
+        td::Timestamp::in(KeyBlockDiscovery::continuation_delay));
     return;
   }
   auto vec = reply.move_as_ok();
