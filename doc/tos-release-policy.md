@@ -500,6 +500,11 @@ package, the `libgsl-dev` version (`gsl_package`), the build OS, each binary's d
 `scripts/test_release_artifacts.py` fails if an asset above comes from any
 other build, or if the script loses a recipe flag or a check.
 
+The node workflow downloads each architecture’s release artifact onto
+Ubuntu 24.04 and 26.04 runners in parallel. Each runner checks the host
+version, architecture, commit and binary checksums, then starts the
+validator and companion tools in version-reporting mode.
+
 The binaries are dynamically linked. Like the other release binaries they
 are built on Ubuntu 24.04 and need glibc 2.39 or newer. Beyond the C and C++
 runtimes, the build links what the build host has installed, so the
@@ -578,7 +583,7 @@ build host's macOS and SDK, the compiler, the flags, each file's libraries and
 SHA-256. `scripts/test_release_artifacts.py` fails if the workflow or the
 script loses a recipe flag, a check, or an operator tool. Supported
 [validator hosts](Validator.md#production-hardware-requirements) run Ubuntu 24.04
-on x86-64 or arm64.
+or 26.04 LTS on x86-64 or arm64.
 
 Download the ZIP from the Apple silicon workflow run. Check its SHA-256
 against the GitHub Actions artifact digest and the extracted binary hashes

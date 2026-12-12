@@ -123,3 +123,46 @@ jobs:
         path: node-binaries
         if-no-files-found: error
         retention-days: 14
+
+  # Run each release artifact on both supported hosts. Building on the older
+  # distribution keeps one ABI floor and one pinned GSL source per architecture.
+  validator-runtime:
+    name: Validator runtime (${{ matrix.runner }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+          - runner: ubuntu-26.04
+            arch: x86_64
+          - runner: ubuntu-26.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tos-node-${{ matrix.arch }}-linux
+      - name: Verify the release validator on the native host
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          test "$ID" = ubuntu
+          test "${RUNNER_LABEL%-arm}" = "ubuntu-$VERSION_ID"
+          sudo apt-get update
+          sudo apt-get install -y libjemalloc2 libblas3 libreadline8t64 libatomic1 libssl3t64
+          grep -Fx "tos_revision $GITHUB_SHA" BUILD-INFO
+          grep -Fx "architecture $(uname -m)" BUILD-INFO
+          sed -n 's/^sha256 //p' BUILD-INFO | sha256sum --check --strict
+          chmod +x validator-engine validator-engine-console lite-client dht-server tosctl
+          ./validator-engine -V | grep -F "Commit: $GITHUB_SHA"
+          for tool in validator-engine-console lite-client dht-server; do
+            "./$tool" -V | grep -F "Commit: $GITHUB_SHA"
+          done
+          ./tosctl --version | grep -Fx "COMMIT_ID: $GITHUB_SHA"

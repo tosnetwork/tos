@@ -179,6 +179,20 @@ def tree_problems(workflows: Path = WORKFLOWS) -> list[str]:
 
 
 class TreeTest(unittest.TestCase):
+    def test_native_validator_platforms(self) -> None:
+        for filename, suffix in zip(SHARED_BUILDS, ("", "-arm"), strict=True):
+            with self.subTest(filename=filename):
+                job = (WORKFLOWS / filename).read_text().split("\njobs:\n")[1]
+                self.assertIn(f"        os: [ubuntu-24.04{suffix}, ubuntu-26.04{suffix}]\n", job)
+                self.assertIn("    runs-on: ${{ matrix.os }}\n", job)
+                self.assertIn("      fail-fast: false\n", job)
+                self.assertNotRegex(
+                    job, r"(?m)^\s*(?:continue-on-error|exclude|max-parallel|container):"
+                )
+                self.assertIn("./build-ubuntu-shared.sh -t -c", job)
+                self.assertIn("scripts/ci-ctest.py", job)
+                self.assertIn("clang-21", job)
+
     def test_every_linux_build_can_run(self) -> None:
         self.assertEqual(tree_problems(), [])
 

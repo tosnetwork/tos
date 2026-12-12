@@ -1363,8 +1363,8 @@ def node_workflow_leg_problems(workflow: str) -> list[str]:
     elif sorted(legs, key=str) != sorted(expected, key=str):
         problems.append(f"{workflow_name} legs are {legs}, expected {expected}")
     jobs = workflow.split("\njobs:\n", 1)[-1]
-    if re.findall(r"(?m)^  [A-Za-z0-9_-]+:$", jobs) != ["  build:"]:
-        problems.append(f"{workflow_name} must have exactly the one build job")
+    if re.findall(r"(?m)^  [A-Za-z0-9_-]+:$", jobs) != ["  build:", "  validator-runtime:"]:
+        problems.append(f"{workflow_name} must have exactly the build and validator-runtime jobs")
     # A condition, an exclusion or a tolerated failure would let a leg be
     # skipped, or fail, while the run still succeeds.
     for pattern, why in (
@@ -1797,6 +1797,28 @@ class NodeBinaryReleaseTest(unittest.TestCase):
         found = node_release_problems(config, swapped, script)
         self.assertEqual(len(found), 1, found)
         self.assertIn("legs are", found[0])
+
+    def test_release_runs_on_both_supported_ubuntu_versions(self) -> None:
+        _, workflow, _ = self.inputs()
+        _, sep, runtime = workflow.partition("\n  validator-runtime:\n")
+        self.assertTrue(sep)
+        expected = [
+            {"runner": f"ubuntu-{version}{suffix}", "arch": arch}
+            for version in ("24.04", "26.04")
+            for suffix, arch in (("", "x86_64"), ("-arm", "arm64"))
+        ]
+        self.assertEqual(node_workflow_legs(runtime), expected)
+        for line in (
+            "    needs: build",
+            "      fail-fast: false",
+            "    runs-on: ${{ matrix.runner }}",
+            "          name: tos-node-${{ matrix.arch }}-linux",
+            '          grep -Fx "tos_revision $GITHUB_SHA" BUILD-INFO',
+            '          grep -Fx "architecture $(uname -m)" BUILD-INFO',
+            '          ./validator-engine -V | grep -F "Commit: $GITHUB_SHA"',
+        ):
+            self.assertIn(line + "\n", runtime)
+        self.assertNotRegex(runtime, r"(?m)^\s*(?:max-parallel|container):")
 
     def test_a_skipped_leg_is_refused(self) -> None:
         config, workflow, script = self.inputs()
