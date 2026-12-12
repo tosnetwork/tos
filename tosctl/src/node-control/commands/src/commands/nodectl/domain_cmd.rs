@@ -732,7 +732,11 @@ impl DomainReleaseCmd {
 // ─── transfer ──────────────────────────────────────────────────────────────
 
 #[derive(clap::Args, Clone)]
-#[command(about = "Transfer an owned name")]
+#[command(
+    about = "Transfer an owned name",
+    after_help = "For a workchain 0 sender the item refunds excess value to the sender. \
+                  For other senders (including masterchain wallets) the item retains the excess."
+)]
 pub struct DomainTransferCmd {
     #[arg(help = "Second-level name, e.g. alice.tos")]
     name: String,
@@ -740,7 +744,7 @@ pub struct DomainTransferCmd {
     locator: ItemLocator,
     #[arg(long, help = "Signing wallet name or master_wallet (must own the name)")]
     from: String,
-    #[arg(long, allow_hyphen_values = true, help = "New owner address")]
+    #[arg(long, allow_hyphen_values = true, help = "New owner address on workchain 0")]
     new_owner: String,
     #[arg(long, default_value_t = 0.05, help = "Message value, in TOS")]
     amount: f64,
@@ -772,6 +776,9 @@ impl DomainTransferCmd {
             display_tos(forward_amount),
             display_tos(amount)
         );
+        let new_owner =
+            self.new_owner.parse::<MsgAddressInt>().context("invalid --new-owner address")?;
+        ensure!(new_owner.workchain_id() == 0, "--new-owner must be on workchain 0");
         let rpc_client = connect_rpc(config_path)?;
         let provider = contract_provider!(rpc_client);
         let label = dns::second_level_label(&self.name)?;
@@ -779,11 +786,10 @@ impl DomainTransferCmd {
         if let Ok(Some(_)) = read_auction_info(provider.as_ref(), &item).await {
             bail!("an auction is running on {}; the contract refuses transfers", self.name);
         }
-        let new_owner =
-            self.new_owner.parse::<MsgAddressInt>().context("invalid --new-owner address")?;
         let (wallet, owner_address, seqno, rpc_client) =
             load_signer(config_path, &self.from, self.build_only).await?;
-        let body = dns::transfer_body(&new_owner, &owner_address, forward_amount, self.query_id)?;
+        let body =
+            dns::owner_transfer_body(&new_owner, &owner_address, forward_amount, self.query_id)?;
         if !self.yes
             && !confirm(&format!("Transfer '{}' to {new_owner}? This is irreversible.", self.name))?
         {
@@ -1897,6 +1903,28 @@ mod domain_cli_tests {
         assert!(running.contains("an auction is running"), "{running}");
         let ended = renew_refused_by_auction("alice.tos", &auction, 1_001);
         assert!(ended.contains("domain finish") && ended.contains("1000"), "{ended}");
+    }
+
+    #[tokio::test]
+    async fn domain_transfer_rejects_masterchain_owner_before_rpc_or_signing() {
+        let command = DomainTransferCmd::augment_args(Command::new("transfer"));
+        let matches = command
+            .try_get_matches_from([
+                "transfer",
+                "alice.tos",
+                "--collection",
+                "0:cec242160fa821bc402586947649f25d4a0c1b02808d1dce93c893e98061bb8a",
+                "--from",
+                "master_wallet",
+                "--new-owner",
+                "-1:1111111111111111111111111111111111111111111111111111111111111111",
+                "--build-only",
+                "--yes",
+            ])
+            .expect("transfer flags must parse");
+        let command = DomainTransferCmd::from_arg_matches(&matches).unwrap();
+        let err = command.run("/dev/null/not-a-config").await.unwrap_err();
+        assert!(err.to_string().contains("--new-owner must be on workchain 0"), "{err:#}");
     }
 
     #[test]
