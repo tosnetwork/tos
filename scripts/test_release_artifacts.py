@@ -2630,27 +2630,35 @@ class QuantumWalletToolsArchiveTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wallet package hashes differ"):
             self.wallet.unpack(self.archive("tampered.tar.gz"), self.root / "wrong-hash")
 
-    def test_payment_receipt_requires_the_requested_credit_and_binds_the_tools(self):
+    def test_payment_receipt_requires_the_archived_tool_bytes(self):
         commit = "a" * 40
         (self.staging / "BUILD-INFO").write_text(f"tos_revision {commit}\n")
         evidence = self.root / "proof"
         evidence.mkdir()
-        mode = evidence / "payment-profile.json"
-        profile = {"algorithm": "mldsa65", "version": 17, "gas_credit": 32_000}
-        mode.write_text(json.dumps(profile))
-        for index in range(1, 4):
-            (evidence / f"payment-{index}-transaction.json").write_text("{}")
+        (self.staging / "SHA256SUMS").write_text(self.wallet.checksums(self.staging))
         archive = self.archive()
-        args = (evidence, archive, self.staging, "linux-x86_64", commit)
-        with self.assertRaisesRegex(ValueError, "another profile or credit"):
-            self.wallet.write_payment_receipt(*args, "rescue")
-        self.wallet.write_payment_receipt(*args, "primary")
-        receipt = json.loads((evidence / "package-receipt.json").read_text())
-        self.assertEqual(
-            receipt["archive_sha256"], hashlib.sha256(archive.read_bytes()).hexdigest()
+        invoked = {
+            name: {
+                "path": str(self.staging / name),
+                "sha256": self.wallet.digest(self.staging / name),
+            }
+            for name in self.wallet.BINARIES
+        }
+        (evidence / "invoked-binaries.json").write_text(json.dumps(invoked))
+        (evidence / "proof-config.json").write_text(
+            json.dumps({"executable": str(self.staging / "bin/tos-proof-verify")})
         )
-        self.assertEqual(receipt["profile"], profile)
-        self.assertEqual(set(receipt["binaries"]), {"bin/tosctl", "bin/tos-proof-verify"})
+        args = (evidence, archive, self.staging, commit)
+        self.assertEqual(
+            self.wallet.validate_archive_execution(*args),
+            {name: entry["sha256"] for name, entry in invoked.items()},
+        )
+        cli = self.staging / "bin/tosctl"
+        cli.write_text("substituted CLI")
+        with self.assertRaisesRegex(
+            ValueError, "invoked tool bytes differ from the original archive"
+        ):
+            self.wallet.validate_archive_execution(*args)
 
 
 if __name__ == "__main__":

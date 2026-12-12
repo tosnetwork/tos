@@ -560,8 +560,12 @@ links OpenSSL statically from the same native build and verifies the
 architecture, macOS 15.0 deployment target, system library set and code
 signatures on both binaries. Ubuntu packaging rehearses signed v17
 payments with the extracted pair of executables on an isolated chain.
-The public acceptance artifacts include the CP21 mode, archive and
-binary digests, and the verifier material for each committed payment.
+The public acceptance artifacts include the archive and executable digests
+and a SHA-256 index of the proof files. The packaged verifier replays
+CP8 and CP21 at the CLI's live preflight checkpoint and the finalized
+wallet and recipient checkpoint. The receipt binds each raw transaction
+to the authenticated wallet cursor, signed inbound BOC and recipient
+credit.
 
 ### macOS binaries
 
