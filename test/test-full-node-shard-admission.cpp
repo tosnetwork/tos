@@ -22,16 +22,20 @@
 #include "td/utils/tests.h"
 #include "tl-utils/common-utils.hpp"
 #include "validator/full-node-shard-admission.h"
+#include "validator/key-block-discovery.h"
 
 namespace {
 
 using namespace tos;
+using tos::validator::KeyBlockDiscovery;
 using tos::validator::fullnode::capacity_refusal_answer;
 using tos::validator::fullnode::check_full_node_rate_limits;
 using tos::validator::fullnode::default_refusal_answer_limits;
 using tos::validator::fullnode::full_node_rate_limits;
 using tos::validator::fullnode::FullNodeRateLimiter;
 using tos::validator::fullnode::k_default_ratelimit_global;
+using tos::validator::fullnode::k_default_ratelimit_heavy;
+using tos::validator::fullnode::k_default_ratelimit_medium;
 using tos::validator::fullnode::k_default_ratelimit_window_size;
 using tos::validator::fullnode::k_refusal_answer_lifetime;
 using tos::validator::fullnode::make_full_node_rate_limiter;
@@ -538,4 +542,44 @@ TEST(RefusalAnswerBudget, LooserAdmissionDoesNotLoosenTheBudget) {
     }
   }
   ASSERT_EQ(96u, answered);
+}
+
+TEST(KeyBlockDiscovery, CapacityRefusalDoesNotEndDiscovery) {
+  auto shared = limiter(k_default_ratelimit_global, k_default_ratelimit_heavy, k_default_ratelimit_medium);
+  ShardQueryAdmission admission(shared, k_master_shard);
+  admission.start();
+  auto prepare = create_serialize_tl_object<tos_api::tosNode_prepareKeyBlockProof>(block(masterchainId), false);
+  auto download = create_serialize_tl_object<tos_api::tosNode_downloadKeyBlockProof>(block(masterchainId));
+  auto peer = source(1);
+  for (size_t i = 0; i < k_default_ratelimit_medium / 8; ++i) {
+    ASSERT_TRUE(admission.admit(peer, prepare.clone(), t0).is_admitted());
+    ASSERT_TRUE(admission.admit(peer, download.clone(), t0).is_admitted());
+  }
+  auto refused = admission.admit(peer, prepare.clone(), t0);
+  ASSERT_TRUE(refused_for_capacity(refused));
+  KeyBlockDiscovery discovery;
+  ASSERT_TRUE(discovery.on_reply(td::Status::Error(ErrorCode::notready, "proof not found")) ==
+              KeyBlockDiscovery::Step::Retry);
+  ASSERT_TRUE(admission.admit(peer, prepare.clone(), at(1.01)).is_admitted());
+  ASSERT_TRUE(discovery.on_reply(std::vector<BlockIdExt>(1)) == KeyBlockDiscovery::Step::Advance);
+  ASSERT_TRUE(discovery.on_reply(td::Status::Error(ErrorCode::notready, "proof not found")) ==
+              KeyBlockDiscovery::Step::Retry);
+}
+
+TEST(KeyBlockDiscovery, BoundedUntilVerifiedProgress) {
+  KeyBlockDiscovery discovery;
+  ASSERT_TRUE(discovery.on_reply(td::Status::Error(ErrorCode::timeout, "timeout")) == KeyBlockDiscovery::Step::Retry);
+  ASSERT_TRUE(discovery.on_reply(td::Status::Error(ErrorCode::notready, "not ready")) ==
+              KeyBlockDiscovery::Step::CheckTip);
+  ASSERT_TRUE(discovery.on_reply(td::Status::Error(ErrorCode::timeout, "timeout")) ==
+              KeyBlockDiscovery::Step::CheckTip);
+  ASSERT_TRUE(discovery.on_reply(std::vector<BlockIdExt>(1)) == KeyBlockDiscovery::Step::Advance);
+  ASSERT_TRUE(discovery.on_reply(td::Status::Error(ErrorCode::timeout, "timeout")) == KeyBlockDiscovery::Step::Retry);
+}
+
+TEST(KeyBlockDiscovery, EmptyListAndProtocolErrorsKeepTipChecks) {
+  KeyBlockDiscovery discovery;
+  ASSERT_TRUE(discovery.on_reply(std::vector<BlockIdExt>{}) == KeyBlockDiscovery::Step::CheckTip);
+  ASSERT_TRUE(discovery.on_reply(td::Status::Error(ErrorCode::protoviolation, "not a key block")) ==
+              KeyBlockDiscovery::Step::CheckTip);
 }

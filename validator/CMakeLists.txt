@@ -67,6 +67,7 @@ set(VALIDATOR_HEADERS
   collator-node/utils.hpp
   manager-disk.h
   manager-disk.hpp
+  key-block-discovery.h
   manager-init.h
   manager-init.hpp
   manager.h
