@@ -267,11 +267,16 @@ class FakeExtClient : public adnl::AdnlExtClient {
 
 class FakeOverlays : public overlay::Overlays {
  public:
-  explicit FakeOverlays(std::shared_ptr<Server> server) : server_(std::move(server)) {
+  explicit FakeOverlays(std::shared_ptr<Server> server, std::shared_ptr<Server> alternate = {})
+      : server_(std::move(server)), alternate_(std::move(alternate)) {
   }
   void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id,
                   std::string name, td::Promise<td::BufferSlice> promise, td::Timestamp timeout,
                   td::BufferSlice query) override {
+    if (alternate_ && dst == node_id(0x33)) {
+      alternate_->serve(std::move(query), timeout, Path::overlay, std::move(promise));
+      return;
+    }
     require(dst == k_server, "overlay query to an unexpected peer");
     server_->serve(std::move(query), timeout, Path::overlay, std::move(promise));
   }
@@ -357,6 +362,7 @@ class FakeOverlays : public overlay::Overlays {
 
  private:
   std::shared_ptr<Server> server_;
+  std::shared_ptr<Server> alternate_;
 };
 
 // The production manager with its start-up suppressed. It answers the calls
@@ -483,11 +489,11 @@ class Harness {
   // A transport to `server` on `path`: the overlay to use and the external
   // client to use, one of them empty.
   std::pair<td::actor::ActorId<overlay::Overlays>, td::actor::ActorId<adnl::AdnlExtClient>> transport(
-      std::shared_ptr<Server> server, Path path) {
+      std::shared_ptr<Server> server, Path path, std::shared_ptr<Server> alternate = {}) {
     std::pair<td::actor::ActorId<overlay::Overlays>, td::actor::ActorId<adnl::AdnlExtClient>> result;
     scheduler_->run_in_context([&] {
       if (path == Path::overlay) {
-        overlays_.push_back(td::actor::create_actor<FakeOverlays>("overlays", server));
+        overlays_.push_back(td::actor::create_actor<FakeOverlays>("overlays", server, alternate));
         result.first = overlays_.back().get();
       } else {
         clients_.push_back(td::actor::create_actor<FakeExtClient>("client", server));
@@ -655,6 +661,52 @@ void download_next_blocks(Harness &h, Path path, bool allow_many) {
   require_ok(*retried->result, what + ": retry failed");
   require(retried->result->ok()->id() == next, what + ": retry downloaded another block");
   std::printf("  ok: %s\n", what.c_str());
+}
+
+// Use the production shard actor and downloader with two fixed neighbours.
+// Disable periodic discovery and pings so neither can change their rank.
+class ArchiveShard final : public FullNodeShardImpl {
+ public:
+  ArchiveShard(td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<ValidatorManagerInterface> manager)
+      : FullNodeShardImpl(ShardIdFull{masterchainId}, {}, k_local, {}, {}, nullptr, nullptr, {}, {}, {}, {}, overlays,
+                          manager, {}, {}, false, false) {
+  }
+
+  void start_up() override {
+    const auto alternate = node_id(0x33);
+    got_neighbours({k_server, alternate});
+    // Only k_server can win the normal weighted draw, even on the second
+    // call: a notready answer is a transport success, not a rank penalty.
+    for (int i = 0; i < 100; ++i) {
+      update_neighbour_stats(alternate, 0, false);
+    }
+  }
+};
+
+void archive_retry_round_trip(Harness &h) {
+  auto first = std::make_shared<Server>();
+  auto second = std::make_shared<Server>();
+  for (const auto &peer : {first, second}) {
+    peer->answer(tos_api::tosNode_getArchiveInfo::ID, create_serialize_tl_object<tos_api::tosNode_archiveNotFound>());
+  }
+  auto overlays = h.transport(first, Path::overlay, second).first;
+  td::actor::ActorOwn<ArchiveShard> shard;
+  h.run([&] { shard = td::actor::create_actor<ArchiveShard>("archive-shard", overlays, h.manager()); });
+  auto request = [&] {
+    auto outcome = std::make_shared<Outcome<std::string>>();
+    auto start = td::Timestamp::now();
+    h.run([&] {
+      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100, ShardIdFull{masterchainId},
+                              h.root(), td::Timestamp::in(10), outcome->promise(outcome));
+    });
+    require_refusal_is_retryable(h, outcome, start, 10, "archive round trip");
+  };
+  request();
+  require(first->sent().size() == 1 && second->sent().empty(), "unexpected initial archive peer");
+  request();
+  require(first->sent().size() == 1 && second->sent().size() == 1,
+          "shard retried the peer reporting a missing archive");
+  h.run([&] { shard.reset(); });
 }
 
 // The legacy archive importer can return partial progress and repeat the
@@ -1366,6 +1418,7 @@ int main() {
   next_blocks_request_size();
   late_capabilities_reply();
   Harness harness;
+  archive_retry_round_trip(harness);
   next_blocks_from_external_master(harness);
   next_blocks_from_old_peer(harness, false);
   next_blocks_from_old_peer(harness, true);
