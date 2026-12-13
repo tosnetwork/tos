@@ -13,7 +13,7 @@ import pytest
 from contract.pq_auth import byte_chain as stage_a_byte_chain
 from pytosiq_core import Builder
 from tostester.pq_election_fixture import parse_stake_order
-from tostester.pq_initial_validator import CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA87
+from tostester.pq_initial_validator import CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA65, MLDSA87
 
 REPO = Path(__file__).resolve().parents[4]
 SCRIPT = REPO / "scripts/validator-election-stage-a.py"
@@ -40,6 +40,37 @@ def test_default_cli_selects_complete_pq_launch_gate_profile():
     assert args.base_port == 26_000
     assert args.output_root is None
     assert stage_a.parse_args(["--mode", "pq-launch-gate"]).mode == "pq-launch-gate"
+
+
+def test_full_mldsa65_rehearsal_dispatches_with_pq_election(monkeypatch, tmp_path):
+    async def execute(rehearsal):
+        assert rehearsal.pq_full and rehearsal.pq_election
+        rehearsal.pools = [object()] * 4
+        config = stage_a.NetworkConfig()
+        rehearsal.configure_network_profile(config)
+        assert (config.global_version, config.pq_consensus_suites) == (17, 4)
+        assert config.global_id != stage_a.NetworkConfig().global_id
+        assert config.validator_election_experiment_faucet_balance_nanotos == (
+            stage_a.PQ_FULL_GENESIS_FAUCET_FUNDING
+        )
+        rehearsal.event("pq_full_launch_gate_passed")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT),
+            "--mode",
+            "pq-launch-gate",
+            "--consensus-algorithm",
+            "mldsa65",
+            "--output-root",
+            str(tmp_path),
+        ],
+    )
+    monkeypatch.setattr(stage_a.ValidatorElectionRehearsal, "execute", execute)
+
+    assert asyncio.run(stage_a.async_main()) == 0
 
 
 def test_pq_followup_requires_the_pq_election_fixture(tmp_path):
@@ -200,7 +231,7 @@ def test_pq_stake_reply_queries_are_distinct_across_elections(tmp_path, monkeypa
     assert len({call[1] for call in calls if call[0] == "send"}) == 3
 
 
-@pytest.mark.parametrize("algorithm_id", [MLDSA44, MLDSA87])
+@pytest.mark.parametrize("algorithm_id", [MLDSA44, MLDSA65, MLDSA87])
 def test_shared_pq_pool_order_binds_node_authorization_to_the_pool(
     tmp_path, monkeypatch, algorithm_id
 ):

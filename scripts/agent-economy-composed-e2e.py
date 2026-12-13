@@ -801,6 +801,9 @@ async def run_checks(faucet) -> None:
 
 
 async def main() -> int:
+    from tostester.pq_initial_validator import MLDSA65
+    from tostester.retained_consensus import configure_retained_consensus
+
     if not Path(TOSCTL).exists():
         print(f"FATAL: tosctl binary not found at {TOSCTL} "
               f"(build with: cargo build --manifest-path tosctl/src/Cargo.toml -p tosctl)",
@@ -818,7 +821,10 @@ async def main() -> int:
         dht = network.create_dht_node()
         node = network.create_full_node()
         observers = [network.create_full_node() for _ in OBSERVER_RPCS]
-        make_deterministic_pq_initial_validator(node, 0)
+        algorithm = configure_retained_consensus(
+            network.config, os.environ.get("TOS_E2E_CONSENSUS_ALGORITHM", "mldsa44")
+        )
+        make_deterministic_pq_initial_validator(node, 0, algorithm_id=algorithm)
         node.announce_to(dht)
         for observer in observers:
             observer.announce_to(dht)
@@ -847,6 +853,14 @@ async def main() -> int:
             client = await node.toslib_client()
             faucet = network.zerostate.main_wallet(client)
             await run_checks(faucet)
+            if algorithm == MLDSA65:
+                from tostester.retained_consensus import capture_mldsa65_receipt
+
+                held = node.pq_initial_validator
+                assert held is not None
+                await capture_mldsa65_receipt(
+                    rpc_call, (RPC, *OBSERVER_RPCS), held, WORKDIR / "consensus-receipt.json"
+                )
         finally:
             for t in (node_task, dht_task, *observer_tasks):
                 t.cancel()
