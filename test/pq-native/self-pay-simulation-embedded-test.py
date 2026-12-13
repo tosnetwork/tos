@@ -335,26 +335,96 @@ version_arguments = dict(
     items=load(version_root / "material"),
     now=int((version_root / "clock.txt").read_text()),
 )
-code, future, _ = call(msg=(version_root / "message.boc").read_bytes(), **version_arguments)
+code, unfunded_v17, _ = call(msg=(version_root / "message.boc").read_bytes(), **version_arguments)
 check(
-    "future-version-before-context",
+    "v17-v1-unfunded-import",
     code == 0
-    and future["status"] == "unsupported"
-    and future["reason"] == "unsupported_profile"
-    and "context" not in future
-    and "seed" not in future
-    and "transaction" not in future,
+    and unfunded_v17["status"] == "import_rejected"
+    and unfunded_v17["account"]["exists"] is False
+    and "context" in unfunded_v17
+    and "seed" in unfunded_v17
+    and "transaction" not in unfunded_v17,
 )
-check("future-version-does-not-mask-bad-message", call(msg=b"bad", **version_arguments)[0] == -1)
+check("v17-does-not-mask-bad-message", call(msg=b"bad", **version_arguments)[0] == -1)
 mixed_arguments = dict(version_arguments)
 mixed_arguments["items"] = [
     (k, next(value for kind, value in parts if kind == 6) if k == 6 else v)
     for k, v in version_arguments["items"]
 ]
 check(
-    "future-version-still-binds-config",
+    "v17-still-binds-config",
     call(msg=(version_root / "message.boc").read_bytes(), **mixed_arguments)[0] == -2,
 )
+
+funded = ROOT / "test/pq-native/data/self-pay-simulation-funded-v17"
+manifest = json.loads((funded / "manifest.json").read_text())
+assets = ROOT / "tosctl/src/node-control/contracts/assets"
+funded_results = []
+for relative, digest in manifest["files"].items():
+    assert hashlib.sha256((funded / relative).read_bytes()).hexdigest() == digest, relative
+
+for wallet in (1, 2, 3):
+    directory = funded / f"v{wallet}"
+    a = (directory / "anchor.json").read_bytes()
+    r = (directory / "request.json").read_bytes()
+    args = dict(
+        a=a,
+        r=r,
+        s=json.dumps({"interface": "tos-proof-verify-state/1", "anchor": json.loads(a)}).encode(),
+        items=load(directory / "material"),
+        now=int((directory / "clock.txt").read_text()),
+    )
+    for role in ((1,) if wallet == 1 else (1, 2)):
+        name = "message.boc" if role == 1 else "rescue-message.boc"
+        label = f"v17-wallet-{wallet}-role-{role}"
+        msg = (directory / name).read_bytes()
+        root_cell = from_boc(msg)
+        code_cell, data_cell, request_cell, signature_cell = root_cell.refs
+        expected_code = from_boc((assets / f"quantum-self-pay-v{wallet}.boc").read_bytes())
+        assert code_cell.hash == expected_code.hash
+        assert int(request_cell.bits[:32], 2) == 0x51535030 + wallet
+        assert int(request_cell.bits[843:851], 2) == role
+        code, estimate, _ = call(msg=msg, **args)
+        check(label + "-execute", code == 0 and estimate["status"] == "executed")
+        funded_results.append(estimate)
+        tx = estimate["transaction"]
+        codec = tx["codec"]
+        expected = manifest["estimates"][f"v{wallet}/{name}"]
+        check(
+            label + "-payment",
+            estimate["target"] == json.loads(r)["target"]
+            and estimate["account"]["address"] == json.loads(r)["account"]
+            and estimate["account"]["observed_balance"] == "5000000000"
+            and not codec["aborted"]
+            and codec["compute"]["success"]
+            and codec["action"]["success"]
+            and len(codec["out_msgs"]) == 1
+            and codec["out_msgs"][0]["value"] == "1000000000"
+            and codec["out_msgs"][0]["destination"] == "0:" + "12" * 32
+            and codec["hash"] == expected["transaction_hash"]
+            and codec["fees"] == expected["fees"]
+            and tx["expected_balance"] == expected["balance_after"]
+            and tx["expected_state_hash"] == expected["state_after"],
+        )
+        bad_signature = Cell(str(1 - int(signature_cell.bits[0])) + signature_cell.bits[1:], signature_cell.refs)
+        bad_msg = Cell(root_cell.bits, [code_cell, data_cell, request_cell, bad_signature]).boc()
+        code, rejected, _ = call(msg=bad_msg, **args)
+        check(label + "-signature", code == 0 and rejected["status"] == "not_accepted"
+              and rejected["vm_exit_code"] == 1808 and "transaction" not in rejected)
+    for index, replacement in ((0, Cell()), (1, Cell())):
+        refs = list(root_cell.refs)
+        refs[index] = replacement
+        code, rejected, _ = call(msg=Cell(root_cell.bits, refs).boc(), **args)
+        check(f"v17-wallet-{wallet}-init-{index}", code == 0 and rejected["status"] == "unsupported"
+              and "seed" not in rejected and "transaction" not in rejected)
+
+supports = library.tos_proof_supports_self_pay_simulation
+supports.argtypes = [c.c_uint32, c.c_uint32]
+supports.restype = c.c_int
+pairs = {(16, 1), (17, 1), (17, 2), (17, 3)}
+for vm in (0, 15, 16, 17, 18, 0xFFFFFFFF):
+    for wallet in (0, 1, 2, 3, 4, 0xFFFFFFFF):
+        check(f"capability-{vm}-{wallet}", supports(vm, wallet) == int((vm, wallet) in pairs))
 
 if len(sys.argv) == 6:
     import copy
@@ -363,7 +433,7 @@ if len(sys.argv) == 6:
 
     validator = Draft202012Validator(json.loads(Path(sys.argv[5]).read_text()))
     validator.check_schema(validator.schema)
-    for value in (good, refused, unsupported, imported, future):
+    for value in (good, refused, unsupported, imported, unfunded_v17, *funded_results):
         validator.validate(value)
     mutations = []
     value = copy.deepcopy(good)

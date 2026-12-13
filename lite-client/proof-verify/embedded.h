@@ -42,6 +42,10 @@ int tos_proof_verify_embedded(const char *anchor, size_t anchor_size, const char
 int tos_proof_verify_wallet_transaction(int32_t workchain, const uint8_t *account_hash, uint64_t logical_time,
                                         const uint8_t *transaction_hash, const uint8_t *boc, size_t boc_size,
                                         char *result, size_t result_capacity, size_t *result_size);
+/* Local binary capability. Returns 1 for a supported CP8 / wallet version pair, otherwise 0.
+ * Signing callers must still authenticate configuration, wallet identity and account state. */
+int tos_proof_supports_self_pay_simulation(uint32_t global_version, uint32_t wallet_version);
+
 /* Local self-pay estimate, not a receipt or signing capability. All pointer
  * ranges, including length slots, are valid and disjoint from each other and
  * every borrowed input. Outputs are cleared on failures after output validation.

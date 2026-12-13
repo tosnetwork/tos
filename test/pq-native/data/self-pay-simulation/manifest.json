@@ -35,7 +35,7 @@
     "crypto/smartcont/wallet-quantum-self-pay-receiver.fc": "e44f2ae38cb0bc96a06229c1b673f436e982d7e056c692daa56d84e3f98470ec",
     "crypto/smartcont/wallet-quantum-self-pay.fc": "45290c7b38708033ed507ec559fe97c531d27e18732c429488885a94e3847072",
     "crypto/smartcont/wallet-v5-action-list.fc": "8f8a60733c2233cad1b3e3c2364f652aaabc99debb02c1ef40a612618e92ddba",
-    "crypto/smc-envelope/QuantumSelfPayCode.h": "908198c64cfb5499ece6ebc778623e002b374c985b833347116d249d90d4d270",
+    "crypto/smc-envelope/QuantumSelfPayCode.h": "6601238c7092e0a926efaebcc8991c536601480db6c634b3c98b32f0ccf7c2ca",
     "scripts/update-self-pay-simulation-fixtures.py": "dc142ede16a664f9a7bb730f7874c5fa0c2e4940391da5db35a82755e35be274",
     "test/auth-extensions/cells.py": "81b937c31175302516a2624dcfd53e43525431e208a541970f2bc045482dc281",
     "test/auth-extensions/native.py": "02cda13ee97cb6bf3076f2bd81d31edc504c2a510384a85c571d88e7d73456bc",
