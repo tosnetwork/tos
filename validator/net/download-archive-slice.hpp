@@ -19,6 +19,8 @@
 */
 #pragma once
 
+#include <functional>
+
 #include "adnl/adnl-ext-client.h"
 #include "overlay/overlays.h"
 #include "td/utils/port/FileFd.h"
@@ -39,7 +41,8 @@ class DownloadArchiveSlice : public td::actor::Actor {
                        td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                        td::actor::ActorId<adnl::AdnlSenderInterface> rldp,
                        td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::Adnl> adnl,
-                       td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<std::string> promise);
+                       td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<std::string> promise,
+                       std::function<void()> on_missing = {});
 
   void abort_query(td::Status reason);
   void alarm() override;
@@ -75,6 +78,7 @@ class DownloadArchiveSlice : public td::actor::Actor {
   td::actor::ActorId<adnl::Adnl> adnl_;
   td::actor::ActorId<adnl::AdnlExtClient> client_;
   td::Promise<std::string> promise_;
+  std::function<void()> on_missing_;
 
   td::uint64 prev_logged_sum_ = 0;
   td::Timer prev_logged_timer_;

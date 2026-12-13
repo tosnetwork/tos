@@ -36,7 +36,7 @@ DownloadArchiveSlice::DownloadArchiveSlice(
     overlay::OverlayIdShort overlay_id, adnl::AdnlNodeIdShort download_from, td::Timestamp timeout,
     td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlSenderInterface> rldp,
     td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::Adnl> adnl,
-    td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<std::string> promise)
+    td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<std::string> promise, std::function<void()> on_missing)
     : masterchain_seqno_(masterchain_seqno)
     , shard_prefix_(shard_prefix)
     , tmp_dir_(std::move(tmp_dir))
@@ -49,7 +49,8 @@ DownloadArchiveSlice::DownloadArchiveSlice(
     , overlays_(overlays)
     , adnl_(adnl)
     , client_(client)
-    , promise_(std::move(promise)) {
+    , promise_(std::move(promise))
+    , on_missing_(std::move(on_missing)) {
 }
 
 void DownloadArchiveSlice::abort_query(td::Status reason) {
@@ -155,6 +156,9 @@ void DownloadArchiveSlice::got_archive_info(td::BufferSlice data) {
   bool fail = false;
   tos_api::downcast_call(*f.get(), td::overloaded(
                                        [&](const tos_api::tosNode_archiveNotFound &obj) {
+                                         if (client_.empty() && on_missing_) {
+                                           on_missing_();
+                                         }
                                          abort_query(td::Status::Error(ErrorCode::notready, "remote db not found"));
                                          fail = true;
                                        },
