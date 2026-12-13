@@ -16,6 +16,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import runpy
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -829,6 +830,17 @@ async def test_second_stake_feedback_records_exact_elector_reason(tmp_path, monk
     assert event["pool_order_transaction_lt"] == "70"
     assert event["classification"] == "ELECTOR_REPLY_OBSERVED"
 
+    await runner.record_pool_stake_feedback(query_id, label="pool-stake")
+    raw_receipt = runner.report.events[-1]["raw_receipt"]
+    for kind, expected in (("order", order_transaction), ("reply", elector_transaction)):
+        assert raw_receipt[kind] == {
+            "lt": str(expected.transaction_id.lt),
+            "cell_hash": expected.transaction_id.hash.hex(),
+            "boc_base64": base64.b64encode(expected.data).decode(),
+            "sha256": hashlib.sha256(expected.data).hexdigest(),
+        }
+    assert "raw_receipt" not in event
+
     class MissingOrder(FakeClient):
         async def raw_get_transactions(self, address, cursor):
             if address == pool and cursor is pool_second_page:
@@ -856,6 +868,75 @@ async def test_second_stake_feedback_records_exact_elector_reason(tmp_path, monk
     assert partial["classification"] == "INCONCLUSIVE"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "algorithm,label,required",
+    [(5, "pool-stake", True), (1, "pool-stake", False), (5, "pool-stake-after-drain", False)],
+)
+async def test_first_stake_history_unavailable(tmp_path, monkeypatch, algorithm, label, required):
+    runner = lifecycle.PoolLifecycle(
+        None, tmp_path, 0, campaign_run_id="history-timeout", consensus_algorithm=algorithm
+    )
+    runner.pool_address = Address((-1, bytes([0x51]) * 32))
+    runner.client = object()
+    runner.stake_feedback_baselines[7] = SimpleNamespace(lt=40, hash=bytes(32))
+
+    async def timeout(*args):
+        raise TimeoutError("history unavailable")
+
+    monkeypatch.setattr(lifecycle, "_transactions_since", timeout)
+    await runner.record_pool_stake_feedback(7, label=label)
+    event = runner.report.events[-1]
+    assert event["classification"] == "INCONCLUSIVE" and "raw_receipt" not in event
+    assert bool(runner.failures) is required
+    if required:
+        assert runner.report.checks[-1]["passed"] is False
+        runner.client = None
+        runner.write_report()
+        report = json.loads((tmp_path / "report.json").read_text())
+        assert not report["passed"] and lifecycle.FIRST_STAKE_CHECK in report["failures"]
+        assert lifecycle.FIRST_STAKE_CHECK not in report["not_exercised"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, "original-skipped", "wrong-amount"])
+async def test_first_stake_live_and_offline_checks_agree(tmp_path, monkeypatch, fault):
+    fixture = runpy.run_path(str(REPO / "scripts/test_retained_chain_evidence.py"))
+
+    report = fixture["_nominator_pool_report"](fault=fault)
+    feedback = report["events"][2]
+    runner = lifecycle.PoolLifecycle(
+        None, tmp_path, 0, campaign_run_id="history-replay", consensus_algorithm=lifecycle.MLDSA65
+    )
+    runner.pool_address = Address(report["pool_address"])
+    runner.client = object()
+    runner.stake_feedback_baselines[123] = SimpleNamespace(lt=1, hash=bytes(32))
+    transactions = []
+    for name in ("reply", "order"):
+        witness = feedback["raw_receipt"][name]
+        data = base64.b64decode(witness["boc_base64"])
+        tx = lifecycle.Transaction.deserialize(Cell.one_from_boc(data).begin_parse())
+        transactions.append(
+            SimpleNamespace(
+                data=data,
+                transaction_id=SimpleNamespace(lt=tx.lt, hash=bytes.fromhex(witness["cell_hash"])),
+                in_msg=SimpleNamespace(
+                    source=toslib_api.AccountAddress(tx.in_msg.info.src.to_str()),
+                    msg_data=toslib_api.Msg_dataRaw(body=tx.in_msg.body.to_boc(), init_state=b""),
+                ),
+            )
+        )
+
+    async def collect(*args):
+        return transactions, 1, True, transactions[0].transaction_id
+
+    monkeypatch.setattr(lifecycle, "_transactions_since", collect)
+    await runner.record_pool_stake_feedback(123, label="pool-stake")
+    assert runner.report.events[-1]["raw_receipt"] == feedback["raw_receipt"]
+    assert runner.report.checks[-1]["passed"] is (fault is None)
+    assert bool(runner.failures) is (fault is not None)
+
+
 def test_config34_pq_identity_and_adnl_stay_in_one_record():
     validator_a = "11" * 32
     validator_b = "22" * 32
@@ -879,16 +960,21 @@ def _pq_bytes(data):
     return Builder().store_uint(len(data), 32).store_ref(byte_chain(data)).end_cell()
 
 
-def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypatch):
+@pytest.mark.parametrize(
+    ("algorithm_id", "key_length", "signature_length"), [(1, 1312, 2420), (5, 1952, 3309)]
+)
+def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(
+    monkeypatch, algorithm_id, key_length, signature_length
+):
     pool_address = Address((-1, bytes([0x22]) * 32))
     adnl = bytes([0x33]) * 32
     key_id = bytes([0x44]) * 32
-    public_key = bytes([0x55]) * 1312
-    signature = bytes([0x66]) * 2420
+    public_key = bytes([0x55]) * key_length
+    signature = bytes([0x66]) * signature_length
     authorization = SimpleNamespace(
         validator_id=pool_address.hash_part,
         key_id=key_id,
-        algorithm_id=1,
+        algorithm_id=algorithm_id,
         public_key=public_key,
         signature=signature,
     )
@@ -912,7 +998,7 @@ def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypat
             .store_uint(0x4E73744B, 32)
             .store_uint(kwargs["query_id"], 64)
             .store_coins(kwargs["stake_amount"])
-            .store_uint(1, 16)
+            .store_uint(kwargs["algorithm_id"], 16)
             .store_ref(_pq_bytes(kwargs["public_key"]))
             .store_uint(kwargs["stake_at"], 32)
             .store_uint(kwargs["max_factor"], 32)
@@ -931,7 +1017,9 @@ def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypat
         SimpleNamespace(
             validator_key=SimpleNamespace(id=adnl),
             engine_console=SimpleNamespace(request=request),
-            pq_initial_validator=SimpleNamespace(key_id=key_id, public_key=public_key),
+            pq_initial_validator=SimpleNamespace(
+                key_id=key_id, public_key=public_key, algorithm_id=algorithm_id
+            ),
         )
     ]
     body = asyncio.run(subject.authorized_pool_order(0, 1_700_000_000, pool_address))
@@ -943,16 +1031,22 @@ def test_multi_nominator_stake_order_is_authorized_for_the_pool_itself(monkeypat
         "src_addr": pool_address.hash_part,
     }
     assert "witness" not in seen["builder"]
+    assert seen["builder"]["algorithm_id"] == algorithm_id
     assert seen["builder"]["public_key"] == public_key
     assert seen["builder"]["signature"] == signature
     assert seen["builder"]["adnl_addr"] == adnl
     assert seen["builder"]["stake_amount"] == lifecycle.POOL_STAKE_VALUE
     assert body.begin_parse().load_uint(32) == 0x4E73744B
 
-    seen["sign_as"] = bytes([0x67]) * 2420
+    seen["sign_as"] = bytes([0x67]) * signature_length
     with pytest.raises(AssertionError, match="pool order differs from its authorization"):
         asyncio.run(subject.authorized_pool_order(0, 1_700_000_000, pool_address))
     del seen["sign_as"]
+
+    authorization.algorithm_id = 5 if algorithm_id == 1 else 6
+    with pytest.raises(AssertionError, match="authorization differs from its held key"):
+        asyncio.run(subject.authorized_pool_order(0, 1_700_000_000, pool_address))
+    authorization.algorithm_id = algorithm_id
 
     authorization.validator_id = bytes([0x77]) * 32
     with pytest.raises(AssertionError, match="account other than its pool"):
@@ -2099,3 +2193,27 @@ def test_integrated_claim_limits_name_scripted_custody_and_single_host(tmp_path)
         == 30 * lifecycle.NANO
     )
     assert report["agent_nominator_rewards"][0]["wallet_funding_nanotos"] == (29 * lifecycle.NANO)
+
+
+def test_relative_run_dir_passes_absolute_pool_artifact_to_compiler(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    runner = lifecycle.PoolLifecycle(
+        SimpleNamespace(build_dir=tmp_path / "build"),
+        Path("runs"),
+        0,
+        campaign_run_id="relative-output",
+    )
+
+    class CompilerReached(Exception):
+        pass
+
+    def capture(argv, **kwargs):
+        if argv[0] == "cargo":
+            return SimpleNamespace(returncode=0)
+        assert Path(argv[0]).name == "build-nominator-pool-v1.sh"
+        assert Path(argv[1]) == tmp_path / "runs/artifacts/nominator-pool-v1.boc"
+        raise CompilerReached
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", capture)
+    with pytest.raises(CompilerReached):
+        runner.prepare_pq_election_fixture()

@@ -24,7 +24,7 @@ from tostester.pq_election_fixture import (
     participant_ids_from_runmethod,
     require_pq_stake_authorization_binding,
 )
-from tostester.pq_initial_validator import CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA87
+from tostester.pq_initial_validator import CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA65, MLDSA87
 
 ROOT = Path(__file__).resolve().parents[4]
 STAKE_ORDER_BUILDER = Path(
@@ -168,7 +168,7 @@ def test_stake_order_reader_follows_the_pool_and_elector_parser_order():
     reason="production pool order builder not built "
     "(cargo build -p contracts --example pq_pool_stake_order)",
 )
-@pytest.mark.parametrize("algorithm_id", [MLDSA44, MLDSA87])
+@pytest.mark.parametrize("algorithm_id", [MLDSA44, MLDSA65, MLDSA87])
 def test_production_builder_writes_the_pool_parser_order(algorithm_id):
     fields = _order_fields(23)
     public_bytes, signature_bytes = CONSENSUS_SUITE_LENGTHS[algorithm_id]

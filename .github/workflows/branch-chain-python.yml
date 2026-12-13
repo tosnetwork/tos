@@ -492,6 +492,39 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Exercise the isolated v17 ML-DSA-65 Nominator Pool lifecycle
+        shell: bash
+        timeout-minutes: 60
+        env:
+          CARGO_BUILD_JOBS: 4
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/operator-rust-target
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          build/validator-engine/validator-engine --version | tee build/nominator-replay-engine.txt
+          grep -F "Commit: $GITHUB_SHA" build/nominator-replay-engine.txt
+          scripts/build-nominator-pool-v1.sh
+          cargo build --manifest-path tosctl/src/Cargo.toml --locked -p contracts --example pq_pool_stake_order
+          export TOS_PQ_POOL_STAKE_ORDER="$CARGO_TARGET_DIR/debug/examples/pq_pool_stake_order"
+          test -x "$TOS_PQ_POOL_STAKE_ORDER"
+          uv run --frozen pytest -q test/tostester/tests/tostester/test_nominator_pool_encoding.py \
+            test/tostester/tests/tostester/test_pq_election_fixture.py
+          uv run --frozen python -u scripts/nominator-pool-lifecycle-e2e.py \
+            --consensus-algorithm mldsa65 --fixture-agents --campaign-run-id ci-mldsa65-nominator \
+            --build-dir build --run-dir build/retained-nominator-pool
+          uv run --frozen python scripts/verify_retained_chain_evidence.py nominator-pool \
+            build/retained-nominator-pool/*/report.json
+
+      - name: Retain public isolated pool evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: n6-e16-isolated-replay-${{ github.sha }}
+          path: |
+            build/nominator-replay-engine.txt
+            build/retained-nominator-pool/*/report.json
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Exercise local bench signing and delivery on four validators
         timeout-minutes: 12
         run: |

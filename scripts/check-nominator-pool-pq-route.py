@@ -156,6 +156,7 @@ def validate(source: str, root: Path) -> None:
     order_text = ast.unparse(order)
     require("auth.validator_id != pool_address.hash_part" in order_text
             and "auth.key_id != held.key_id" in order_text
+            and "auth.algorithm_id != held.algorithm_id" in order_text
             and "auth.public_key != held.public_key" in order_text,
             "authorization is not checked against the pool and the node's held key")
     builder = one_call(order, "build_production_pool_stake_order")
@@ -181,7 +182,10 @@ def validate(source: str, root: Path) -> None:
     require("let body = new_stake(&NewStakeParams {" in bridge and "witness" not in bridge,
             "the pool order bridge no longer calls the production nominator::new_stake builder")
     require(bool(calls(order, "parse_stake_order"))
-            and "(election_id, node.validator_key.id, auth.signature)" in order_text,
+            and "(order.algorithm_id, order.public_key, order.stake_at, order.adnl_addr, order.signature)"
+            in order_text
+            and "(auth.algorithm_id, auth.public_key, election_id, node.validator_key.id, auth.signature)"
+            in order_text,
             "the built order is not read back against the authorization")
     require(bool(calls(support, "authorized_pool_order")) and bool(calls(primary, "authorized_pool_order")),
             "a pool stake route bypasses the shared node-authorized order")
@@ -200,9 +204,11 @@ def validate(source: str, root: Path) -> None:
             and "previous_transaction_id" in ast.unparse(history)
             and "cursor = previous" in ast.unparse(history),
             "second-stake feedback no longer pages raw transactions to the pre-order cursor")
-    require(all(calls(feedback, name) for name in (
-        "elector_reply", "pool_elector_bounce", "_pool_order_transaction_lt",
-    )), "second-stake feedback no longer reads the Elector reply and bounce")
+    require("details['elector_reply'] = elector_reply(pool_transactions, query_id)" in feedback_text
+            and "details['elector_bounce'] = pool_elector_bounce(pool_transactions, query_id)"
+            in feedback_text
+            and bool(calls(feedback, "_pool_order_transaction")),
+            "second-stake feedback no longer reads the Elector reply and bounce")
     require("INCONCLUSIVE" in ast.unparse(feedback)
             and "pool_order_transaction_lt" in ast.unparse(feedback)
             and "pool_window_complete" in ast.unparse(feedback),
@@ -339,8 +345,13 @@ def self_test(source: str, root: Path) -> None:
         "wrong key source": ("public_key=auth.public_key", "public_key=held.public_key"),
         "authorized account unchecked": ("auth.validator_id != pool_address.hash_part", "False"),
         "order not read back": ("order = parse_stake_order(body, with_amount=True)", "order = body"),
-        "validator id not the pool": ("validator_id=staking_account.hash_part\n                )\n            else",
-                                      "validator_id=bytes(32)\n                )\n            else"),
+        "validator id not the pool": (
+            "validator_id=staking_account.hash_part,\n"
+            "                    algorithm_id=self.consensus_algorithm,\n                )\n            else",
+            "validator_id=bytes(32),\n"
+            "                    algorithm_id=self.consensus_algorithm,\n                )\n            else",
+        ),
+        "wrong authorization suite": ("auth.algorithm_id != held.algorithm_id", "False"),
         "identity assertion removed": ("assert_staking_identity(node, staking_account, index=validator_index + 1)",
                                        "node.pq_initial_validator"),
         "support pool owned by a stranger": ("make_pool_fixture(self.single_pool_code, wallet_address, wallet_address)",
