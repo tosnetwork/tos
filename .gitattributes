@@ -55,3 +55,6 @@ third-party/lms-reference/* -text -whitespace
 
 # Chain fixture bytes must survive every checkout unchanged.
 test/rel02/corpus/**/*.boc binary
+
+# Serialized proof replies in the VM17 payment corpora contain arbitrary bytes.
+test/pq-native/data/self-pay-simulation-*-v17/v*/material/*.tl binary
