@@ -19,6 +19,8 @@
 */
 #pragma once
 
+#include <map>
+#include <optional>
 #include <set>
 
 #include "auto/tl/tos_api.h"
@@ -67,6 +69,18 @@ struct Neighbour {
   double roundtrip_relax_at = 0;
   double roundtrip_weight = 0;
   double unreliability = 0;
+
+  // A legacy partial import can ask for the same archive again after a
+  // sibling download failed. Keep one short-lived hint per neighbour.
+  struct ArchiveMiss {
+    ShardIdFull shard;
+    BlockSeqno first;
+    td::Timestamp until;
+    bool covers(ShardIdFull prefix, BlockSeqno seqno, td::Timestamp now) const {
+      return prefix == shard && seqno >= first && seqno - first < 4096 && now.at() < until.at();
+    }
+  };
+  std::optional<ArchiveMiss> archive_miss;
 
   explicit Neighbour(adnl::AdnlNodeIdShort adnl_id) : adnl_id(std::move(adnl_id)) {
   }
@@ -122,6 +136,15 @@ class FullNodeShardImpl : public FullNodeShard {
   static constexpr double fail_unreliability() {
     return 10.0;
   }
+
+  struct ArchiveRequest {
+    ShardIdFull shard;
+    BlockSeqno seqno;
+    td::Timestamp now;
+  };
+  static const Neighbour &select_neighbour(const std::map<adnl::AdnlNodeIdShort, Neighbour> &peers,
+                                           td::uint32 required_version_major, td::uint32 required_version_minor,
+                                           const ArchiveRequest *archive);
 
   void create_overlay();
   void update_adnl_id(adnl::AdnlNodeIdShort adnl_id, td::Promise<td::Unit> promise) override;
@@ -271,6 +294,7 @@ class FullNodeShardImpl : public FullNodeShard {
   void ping_neighbours();
   void reload_neighbours();
   void got_neighbours(std::vector<adnl::AdnlNodeIdShort> res);
+  void note_missing_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno);
   void update_neighbour_stats(adnl::AdnlNodeIdShort adnl_id, double t, bool success);
   void got_neighbour_capabilities(adnl::AdnlNodeIdShort adnl_id, double t, td::BufferSlice data);
   void got_next_blocks_reply(adnl::AdnlNodeIdShort adnl_id, bool requested_many, NextBlocksReply reply);

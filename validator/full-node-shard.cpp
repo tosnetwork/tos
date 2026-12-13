@@ -17,6 +17,7 @@
     Copyright 2017-2020 Telegram Systems LLP
     Copyright 2025-2026 TOS Blockchain Teams
 */
+#include <algorithm>
 #include <type_traits>
 
 #include "adnl/utils.hpp"
@@ -1212,10 +1213,15 @@ void FullNodeShardImpl::get_next_key_blocks(BlockIdExt block_id, td::Timestamp t
 
 void FullNodeShardImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
                                          td::Timestamp timeout, td::Promise<std::string> promise) {
-  auto &b = choose_neighbour();
-  td::actor::create_actor<DownloadArchiveSlice>(
-      "archive", masterchain_seqno, shard_prefix, std::move(tmp_dir), adnl_id_, overlay_id_, b.adnl_id, timeout,
-      validator_manager_, rldp2_, overlays_, adnl_, client_, create_neighbour_promise(b, std::move(promise)))
+  ArchiveRequest request{shard_prefix, masterchain_seqno, td::Timestamp::now()};
+  const auto &b = select_neighbour(neighbours_, 0, 0, &request);
+  auto missing = [self = actor_id(this), id = b.adnl_id, shard_prefix, masterchain_seqno] {
+    td::actor::send_closure(self, &FullNodeShardImpl::note_missing_archive, id, shard_prefix, masterchain_seqno);
+  };
+  td::actor::create_actor<DownloadArchiveSlice>("archive", masterchain_seqno, shard_prefix, std::move(tmp_dir),
+                                                adnl_id_, overlay_id_, b.adnl_id, timeout, validator_manager_, rldp2_,
+                                                overlays_, adnl_, client_,
+                                                create_neighbour_promise(b, std::move(promise)), std::move(missing))
       .release();
 }
 
@@ -1589,16 +1595,41 @@ void FullNodeShardImpl::got_neighbours(std::vector<adnl::AdnlNodeIdShort> vec) {
 
 const Neighbour &FullNodeShardImpl::choose_neighbour(td::uint32 required_version_major,
                                                      td::uint32 required_version_minor) const {
-  if (neighbours_.size() == 0) {
+  return select_neighbour(neighbours_, required_version_major, required_version_minor, nullptr);
+}
+
+void FullNodeShardImpl::note_missing_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno) {
+  if (id.is_zero()) {
+    return;
+  }
+  auto it = neighbours_.find(id);
+  if (it != neighbours_.end()) {
+    it->second.archive_miss = Neighbour::ArchiveMiss{shard, seqno, td::Timestamp::in(30.0)};
+  }
+}
+
+const Neighbour &FullNodeShardImpl::select_neighbour(const std::map<adnl::AdnlNodeIdShort, Neighbour> &peers,
+                                                     td::uint32 required_version_major,
+                                                     td::uint32 required_version_minor, const ArchiveRequest *archive) {
+  if (peers.size() == 0) {
     return Neighbour::zero;
   }
-  auto is_eligible = [&](const Neighbour &n) {
+  auto supports = [&](const Neighbour &n) {
     return n.version_major > required_version_major ||
            (n.version_major == required_version_major && n.version_minor >= required_version_minor);
   };
+  auto missed = [&](const Neighbour &n) {
+    return archive && n.archive_miss && n.archive_miss->covers(archive->shard, archive->seqno, archive->now);
+  };
+  // A miss can also mean a package has not yet been published. Never
+  // exclude the last eligible peer or alter selection for other queries.
+  const bool prefer_alternatives = archive && std::any_of(peers.begin(), peers.end(), [&](const auto &item) {
+                                     return supports(item.second) && !missed(item.second);
+                                   });
+  auto is_eligible = [&](const Neighbour &n) { return supports(n) && !(prefer_alternatives && missed(n)); };
 
   double min_unreliability = 1e9;
-  for (auto &[_, x] : neighbours_) {
+  for (auto &[_, x] : peers) {
     if (!is_eligible(x)) {
       continue;
     }
@@ -1607,7 +1638,7 @@ const Neighbour &FullNodeShardImpl::choose_neighbour(td::uint32 required_version
   const Neighbour *best = nullptr;
   td::uint32 sum = 0;
 
-  for (auto &[_, x] : neighbours_) {
+  for (auto &[_, x] : peers) {
     if (!is_eligible(x)) {
       continue;
     }

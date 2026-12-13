@@ -657,6 +657,58 @@ void download_next_blocks(Harness &h, Path path, bool allow_many) {
   std::printf("  ok: %s\n", what.c_str());
 }
 
+// The legacy archive importer can return partial progress and repeat the
+// masterchain request after a shard is missing. Exercise the actual chooser.
+void archive_retry_selection() {
+  const auto other = node_id(0x33);
+  std::map<adnl::AdnlNodeIdShort, Neighbour> peers;
+  auto &short_lived = peers.try_emplace(k_server, k_server).first->second;
+  auto &archive = peers.try_emplace(other, other).first->second;
+  const auto now = td::Timestamp::now();
+  const auto until = td::Timestamp::in(30.0, now);
+  const ShardIdFull shard{masterchainId};
+  short_lived.archive_miss = Neighbour::ArchiveMiss{shard, 100, until};
+  // Give the archive peer low rank, so the normal weighted chooser
+  // deterministically selects the peer that just reported the gap.
+  archive.unreliability = 100;
+  auto pick = [&](BlockSeqno seq, ShardIdFull prefix, td::Timestamp when) {
+    FullNodeShardImpl::ArchiveRequest request{prefix, seq, when};
+    return FullNodeShardImpl::select_neighbour(peers, 0, 0, &request).adnl_id;
+  };
+  require(pick(100, shard, now) == other, "archive retry chose the peer reporting a missing package");
+  require(pick(101, shard, now) == other, "next legacy slice forgot the recent retention gap");
+  require(pick(99, shard, now) == k_server, "earlier ranges are independent");
+  require(pick(4196, shard, now) == k_server, "distant archives must be selectable");
+  require(pick(100, ShardIdFull{0}, now) == k_server, "unrelated shard suppressed");
+  require(pick(100, shard, until) == k_server, "expired gap still suppressed");
+  require(FullNodeShardImpl::select_neighbour(peers, 0, 0, nullptr).adnl_id == k_server,
+          "archive miss affects live traffic");
+  archive.archive_miss = short_lived.archive_miss;
+  require(pick(100, shard, now) == k_server, "all-missing fallback lost the normal peer set");
+  peers.erase(other);
+  require(pick(100, shard, now) == k_server, "single archive source suppressed");
+  peers.clear();
+  require(pick(100, shard, now).is_zero(), "empty neighbour set lost discovery fallback");
+}
+
+void archive_not_found(Harness &h, Path path) {
+  auto server = std::make_shared<Server>();
+  server->answer(tos_api::tosNode_getArchiveInfo::ID, create_serialize_tl_object<tos_api::tosNode_archiveNotFound>());
+  auto [overlays, client] = h.transport(server, path);
+  auto outcome = std::make_shared<Outcome<std::string>>();
+  auto misses = std::make_shared<std::atomic<int>>(0);
+  auto start = td::Timestamp::now();
+  h.run([&] {
+    td::actor::create_actor<DownloadArchiveSlice>(
+        "archive", 100, ShardIdFull{masterchainId}, h.root(), k_local, k_overlay, peer_for(path), td::Timestamp::in(10),
+        h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays, td::actor::ActorId<adnl::Adnl>{},
+        client, outcome->promise(outcome), [misses] { ++*misses; })
+        .release();
+  });
+  require_refusal_is_retryable(h, outcome, start, 10, "missing archive");
+  require(misses->load() == (path == Path::overlay ? 1 : 0), "archive miss did not match the queried overlay peer");
+}
+
 // The next-blocks query a neighbour gets, by what this node knows of it. Nothing
 // of its version is known until a capabilities reply arrives.
 void next_blocks_request_size() {
@@ -1310,6 +1362,7 @@ void deadline_rule() {
 int main() {
   SET_VERBOSITY_LEVEL(VERBOSITY_NAME(ERROR));
   deadline_rule();
+  archive_retry_selection();
   next_blocks_request_size();
   late_capabilities_reply();
   Harness harness;
@@ -1317,6 +1370,7 @@ int main() {
   next_blocks_from_old_peer(harness, false);
   next_blocks_from_old_peer(harness, true);
   for (auto path : {Path::overlay, Path::ext_client}) {
+    archive_not_found(harness, path);
     download_block_full(harness, path);
     download_next_blocks(harness, path, false);
     download_next_blocks(harness, path, true);
