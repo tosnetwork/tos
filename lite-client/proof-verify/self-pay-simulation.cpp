@@ -30,14 +30,16 @@ constexpr SelfPayProfile profiles[] = {
 
 bool supports_self_pay_simulation_version(td::uint32 global_version) {
   for (const auto& profile : profiles) {
-    if (profile.global_version == global_version) return true;
+    if (profile.global_version == global_version)
+      return true;
   }
   return false;
 }
 
 bool supports_self_pay_simulation(td::uint32 global_version, td::uint32 wallet_version) {
   for (const auto& profile : profiles) {
-    if (profile.global_version == global_version && profile.wallet_version == wallet_version) return true;
+    if (profile.global_version == global_version && profile.wallet_version == wallet_version)
+      return true;
   }
   return false;
 }
@@ -49,10 +51,12 @@ td::Status invalid() {
 }
 
 bool supported_code(td::uint32 global_version, const td::Ref<vm::Cell>& code) {
-  if (code.is_null()) return false;
+  if (code.is_null())
+    return false;
   const auto hash = td::hex_encode(code->get_hash().as_slice());
   for (const auto& profile : profiles) {
-    if (profile.global_version == global_version && hash == profile.code_hash) return true;
+    if (profile.global_version == global_version && hash == profile.code_hash)
+      return true;
   }
   return false;
 }

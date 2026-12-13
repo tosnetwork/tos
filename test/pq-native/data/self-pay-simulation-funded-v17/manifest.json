@@ -27,30 +27,40 @@
   },
   "estimates": {
     "v1/message.boc": {
+      "balance_before": "5000000000",
+      "state_before": "d50e8a6465c49a5bbd8f5531551c1ce76c945927f4f86b46e41033fc15753daf",
       "transaction_hash": "76962048aa872d3edee5ac45faa7e048f0c33086a767fbcdb02c50928280d675",
       "fees": "3604817",
       "balance_after": "3996350737",
       "state_after": "b0b5850db24286a1a042d6f76c8d2e1e7e8e549753de0db9c4e3c6af0df3e3d4"
     },
     "v2/message.boc": {
+      "balance_before": "5000000000",
+      "state_before": "3f4afb83911de65c934c772c9e3d2ffaa5bc61bd6597dce470ed605b9885f083",
       "transaction_hash": "e6b6a3ede687d1742c0d93fb124678f19d9d5e1eb4767ae7f867a063aa2ea74b",
       "fees": "5772324",
       "balance_after": "3994183230",
       "state_after": "9c1698fea4e9a225529b15cd127f653d285d74a0ed1af7251a185bdc1b98a4e0"
     },
     "v2/rescue-message.boc": {
+      "balance_before": "5000000000",
+      "state_before": "3f4afb83911de65c934c772c9e3d2ffaa5bc61bd6597dce470ed605b9885f083",
       "transaction_hash": "93d74c81168a612b7254b453bf8ec3dccc754aa71895c4c564a49cdfab651882",
       "fees": "7593731",
       "balance_after": "3992361823",
       "state_after": "5103a2a3f0a9117227c0547c583852caecab0ad549f0d4a9aa88d045d54004b5"
     },
     "v3/message.boc": {
+      "balance_before": "5000000000",
+      "state_before": "5c562ad579d2dfed932c88dd787925f9f022e79dfaf00b2dcfba6aa6794c18c6",
       "transaction_hash": "74b903341bb70c1d79f0869e733a90eb66705bf95ffb3768004c1fbf07d5bd35",
       "fees": "4591390",
       "balance_after": "3995364164",
       "state_after": "0f61025285211ce22dd299d355b98ab340fe2f68b092d3c6abd22480984e69d9"
     },
     "v3/rescue-message.boc": {
+      "balance_before": "5000000000",
+      "state_before": "5c562ad579d2dfed932c88dd787925f9f022e79dfaf00b2dcfba6aa6794c18c6",
       "transaction_hash": "40f9f7d6667c57ead5642d7f4f6ea2dd4485d1d05e2674185a3d1dffaec14f26",
       "fees": "7219065",
       "balance_after": "3992736489",
