@@ -130,18 +130,20 @@ int main(int argc, char** argv) {
       failures += !same;
     }
     if (columns[0] == "primary") {
-      auto repeat = [&](const tos::BlockIdExt& selected_target, td::Slice selected_message, bool unknown_code = false) {
+      auto repeat = [&](const tos::BlockIdExt& selected_target, td::Slice selected_message,
+                        td::Ref<vm::Cell> replacement_code = {},
+                        std::shared_ptr<block::Config> selected_config = nullptr) {
         block::Account input{address.workchain, address.addr.bits()};
         if (!input.unpack(vm::load_cell_slice_ref(wrapped), time, false)) {
           std::exit(2);
         }
         input.block_lt = context.estimated_block_start_lt;
-        if (unknown_code) {
+        if (replacement_code.not_null()) {
           // Fault input for this internal interface, not a proof-bound read.
-          input.code = vm::CellBuilder().store_long(0, 1).finalize();
+          input.code = std::move(replacement_code);
         }
         return detail::execute_prepared_self_pay(
-            selected_target, config, vm::make_tuple_ref(),
+            selected_target, selected_config ? selected_config : config, vm::make_tuple_ref(),
             detail::PreparedSimulationAccount{std::move(input), context, td::Bits256{entry.account->get_hash().bits()},
                                               true},
             selected_message);
@@ -172,10 +174,63 @@ int main(int argc, char** argv) {
                   changed_wire.ok().message_root_hash == result.ok().message_root_hash &&
                   changed_wire.ok().message_bytes_hash != result.ok().message_bytes_hash &&
                   changed_wire.ok().simulation_seed != result.ok().simulation_seed);
-        auto unsupported = repeat(tos::BlockIdExt{}, message, true);
+        auto unsupported = repeat(tos::BlockIdExt{}, message, vm::CellBuilder().store_long(0, 1).finalize());
         check("unsupported-execution-code", unsupported.is_ok() &&
                                                 unsupported.ok().outcome == pv::SimulationOutcome::Unsupported &&
                                                 !unsupported.ok().transaction);
+        // Isolate CP8 from the workchain and code checks using the same supported basechain V1 account.
+        vm::Dictionary future_params{config->get_root_cell(), 32};
+        auto cp8 = vm::CellBuilder()
+                       .store_long(0xc4, 8)
+                       .store_long(18, 32)
+                       .store_long(config->get_capabilities(), 64)
+                       .finalize();
+        if (!future_params.set_ref(td::BitArray<32>{8}, cp8))
+          return 2;
+        td::Bits256 config_address;
+        if (!vm::load_cell_slice(config_root).fetch_bits_to(config_address)) {
+          return 2;
+        }
+        std::shared_ptr<block::Config> future_config = must(block::Config::unpack_config(
+            future_params.get_root_cell(), config_address,
+            block::Config::needCapabilities | block::Config::needWorkchainInfo | block::Config::needSpecialSmc));
+        if (future_config->get_global_version() != 18)
+          return 2;
+        auto future = repeat(tos::BlockIdExt{}, message, {}, future_config);
+        check("vm18-basechain-refused-before-context",
+              future.is_ok() && future.ok().outcome == pv::SimulationOutcome::Unsupported && !future.ok().context &&
+                  future.ok().simulation_seed.is_zero() && !future.ok().transaction);
+        for (int wallet : {2, 3}) {
+          const auto fixture =
+              directory + "/../self-pay-simulation-funded-v17/v" + std::to_string(wallet) + "/message.boc";
+          auto deployment_bytes = must(pv::read_bounded_file(fixture, 1u << 20));
+          auto deployment = must(vm::std_boc_deserialize(deployment_bytes));
+          // The funded corpus uses an inline StateInit with its code as the first reference.
+          auto versioned_code = vm::load_cell_slice(deployment).prefetch_ref();
+          auto denied = repeat(tos::BlockIdExt{}, message, std::move(versioned_code));
+          check(wallet == 2 ? "vm16-refuses-active-v2" : "vm16-refuses-active-v3",
+                denied.is_ok() && denied.ok().outcome == pv::SimulationOutcome::Unsupported &&
+                    denied.ok().simulation_seed.is_zero() && !denied.ok().transaction);
+
+          block::gen::Message::Record record;
+          block::gen::CommonMsgInfo::Record_ext_in_msg_info external;
+          block::StdAddress destination;
+          if (!block::gen::t_Message_Any.cell_unpack(deployment, record) || !tlb::csr_unpack(record.info, external) ||
+              !block::tlb::t_MsgAddressInt.extract_std_address(external.dest, destination)) {
+            return 2;
+          }
+          block::Account empty{destination.workchain, destination.addr.bits()};
+          if (!empty.init_new(time))
+            return 2;
+          empty.block_lt = context.estimated_block_start_lt;
+          auto init_denied = detail::execute_prepared_self_pay(
+              tos::BlockIdExt{}, config, vm::make_tuple_ref(),
+              detail::PreparedSimulationAccount{std::move(empty), context, td::Bits256::zero(), false},
+              deployment_bytes);
+          check(wallet == 2 ? "vm16-refuses-genuine-v2-init" : "vm16-refuses-genuine-v3-init",
+                init_denied.is_ok() && init_denied.ok().outcome == pv::SimulationOutcome::Unsupported &&
+                    init_denied.ok().simulation_seed.is_zero() && !init_denied.ok().transaction);
+        }
       }
       block::gen::AccountStorage::Record storage;
       if (!tlb::csr_unpack(account_cell.storage, storage)) {

@@ -12,14 +12,53 @@
 #include "simulation-config.h"
 #include "wallet-transaction.h"
 
-namespace tos::proofverify::detail {
+namespace tos::proofverify {
+namespace {
+struct SelfPayProfile {
+  td::uint32 global_version;
+  td::uint32 wallet_version;
+  const char* code_hash;
+};
+
+constexpr SelfPayProfile profiles[] = {
+    {16, 1, tos::kQuantumSelfPayV1CodeHash},
+    {17, 1, tos::kQuantumSelfPayV1CodeHash},
+    {17, 2, tos::kQuantumSelfPayV2CodeHash},
+    {17, 3, tos::kQuantumSelfPayV3CodeHash},
+};
+}  // namespace
+
+bool supports_self_pay_simulation_version(td::uint32 global_version) {
+  for (const auto& profile : profiles) {
+    if (profile.global_version == global_version)
+      return true;
+  }
+  return false;
+}
+
+bool supports_self_pay_simulation(td::uint32 global_version, td::uint32 wallet_version) {
+  for (const auto& profile : profiles) {
+    if (profile.global_version == global_version && profile.wallet_version == wallet_version)
+      return true;
+  }
+  return false;
+}
+
+namespace detail {
 namespace {
 td::Status invalid() {
   return self_pay_simulation_error(SelfPaySimulationError::Input);
 }
 
-bool supported_code(const td::Ref<vm::Cell>& code) {
-  return code.not_null() && td::hex_encode(code->get_hash().as_slice()) == tos::kQuantumSelfPayV1CodeHash;
+bool supported_code(td::uint32 global_version, const td::Ref<vm::Cell>& code) {
+  if (code.is_null())
+    return false;
+  const auto hash = td::hex_encode(code->get_hash().as_slice());
+  for (const auto& profile : profiles) {
+    if (profile.global_version == global_version && hash == profile.code_hash)
+      return true;
+  }
+  return false;
 }
 
 td::Result<td::Ref<vm::Cell>> message_init(td::Ref<vm::CellSlice> field) {
@@ -98,7 +137,7 @@ td::Result<SelfPaySimulation> execute_prepared_self_pay(const tos::BlockIdExt& t
     result.message_bytes_hash = bound.bytes_hash;
     result.message_root_hash = bound.root_hash;
     result.config_root_hash = td::Bits256{config->get_root_cell()->get_hash().bits()};
-    if (config->get_global_version() != kSelfPaySimulationGlobalVersion || prepared.account.workchain != 0 ||
+    if (!supports_self_pay_simulation_version(config->get_global_version()) || prepared.account.workchain != 0 ||
         prepared.account.library.not_null()) {
       result.context.reset();
       return result;
@@ -115,7 +154,7 @@ td::Result<SelfPaySimulation> execute_prepared_self_pay(const tos::BlockIdExt& t
       if (!tlb::unpack_cell(init, state) || state.fixed_prefix_length->prefetch_ulong(1) != 0 ||
           state.special->prefetch_ulong(1) != 0 || state.library->prefetch_ulong(1) != 0 ||
           state.code->prefetch_ulong(1) != 1 || state.data->prefetch_ulong(1) != 1 ||
-          !supported_code(state.code->prefetch_ref())) {
+          !supported_code(config->get_global_version(), state.code->prefetch_ref())) {
         return result;
       }
       const auto expected_hash =
@@ -125,7 +164,7 @@ td::Result<SelfPaySimulation> execute_prepared_self_pay(const tos::BlockIdExt& t
       }
     }
     if (prepared.account.status == block::Account::acc_active) {
-      if (!supported_code(prepared.account.code)) {
+      if (!supported_code(config->get_global_version(), prepared.account.code)) {
         return result;
       }
     } else if (init.is_null()) {
@@ -202,4 +241,5 @@ td::Result<SelfPaySimulation> execute_prepared_self_pay(const tos::BlockIdExt& t
   }
 }
 
-}  // namespace tos::proofverify::detail
+}  // namespace detail
+}  // namespace tos::proofverify

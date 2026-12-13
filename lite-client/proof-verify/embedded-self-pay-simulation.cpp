@@ -7,6 +7,10 @@
 #include "simulation-config.h"
 #include "wallet-transaction.h"
 
+extern "C" int tos_proof_supports_self_pay_simulation(uint32_t global_version, uint32_t wallet_version) {
+  return tos::proofverify::supports_self_pay_simulation(global_version, wallet_version) ? 1 : 0;
+}
+
 extern "C" int tos_proof_simulate_self_pay_embedded(const char* anchor, size_t anchor_size, const char* request,
                                                     size_t request_size, const char* state, size_t state_size,
                                                     int64_t local_now, const tos_proof_material* parts, size_t count,

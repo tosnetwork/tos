@@ -6,8 +6,8 @@
 
 namespace tos::proofverify {
 
-// The recorded Quantum Self-Pay V1 deployment and execution profile uses v16.
-inline constexpr int kSelfPaySimulationGlobalVersion = 16;
+bool supports_self_pay_simulation_version(td::uint32 global_version);
+bool supports_self_pay_simulation(td::uint32 global_version, td::uint32 wallet_version);
 
 inline constexpr std::size_t kMaxSelfPaySimulationResultBytes = 2u << 20;
 inline constexpr std::size_t kMaxSelfPaySimulationStateBytes = 1u << 20;

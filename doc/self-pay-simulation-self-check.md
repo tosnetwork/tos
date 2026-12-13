@@ -25,8 +25,8 @@ must be persisted before using its estimate; broadcasting additionally requires
 an independently persisted outbox containing the exact signed BOC. This function
 neither persists nor broadcasts, so it cannot release a pending authorization.
 
-Only the fixed source-bound self-pay code profile, basechain and supported VM16
-are modeled. A supplied frozen StateInit must match the authenticated current
+The basechain execution profiles are V1 on VM16 and V1, V2 and V3 on VM17.
+The simulator admits exact code hashes for each authenticated protocol version. A supplied frozen StateInit must match the authenticated current
 frozen state hash; it need not match the birth address after data changes.
 Active code must match the profile, and account-local or endpoint-supplied
 libraries are refused. All signatures use the real native verifier. Explicit
