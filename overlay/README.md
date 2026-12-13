@@ -22,6 +22,28 @@ Public original senders and nodes without a Plumtree receiver advertise flag
 can grant a larger QUIC receive budget for its upstream sender regardless of
 that sender's own receive policy. The default 1,024-byte budget is unchanged.
 
+## Block propagation
+
+With consensus protocol version 2, validators publish the compressed block
+candidate through Plumtree FEC (30 source parts, 45 encoded parts by default)
+and publish the finality certificate separately. Public and fast-sync overlays
+use QUIC streams for both messages. The candidate relay also handles recent
+finalizations in case it missed the candidate event. The block accepter requests
+no additional full-block broadcast on any overlay, including custom overlays.
+Custom overlays retain their own candidate and finality transports.
+
+This is the consensus protocol version, independent of the global VM version.
+Protocols 0 and 1 still use the original block route. Inbound full-block
+decoding, peer block queries, proof verification, and ordinary synchronization
+remain available. Old peers can still originate full blocks, so a mixed
+deployment can still see and forward those messages.
+
+Before rollout, verify QUIC connectivity between publishers and observers.
+An observer can advance by fetching missing blocks. Check candidate and
+finality deliveries separately from chain height, and compare both masterchain
+and shard hashes after recovery. A node without a working Plumtree receiver
+cannot rely on a second full-block broadcast from a version 2 publisher.
+
 ## Development upgrade
 
 This wire format replaces the unreleased node description formats. Upgrade all
@@ -33,6 +55,7 @@ not require deleting chain databases, keys or Genesis state.
 
 | Boundary | Check |
 | --- | --- |
+| Finalization routes for protocol versions 0, 1 and 2 | `test-block-accepter` |
 | Signed flags, serialization, freshness and old-format rejection | `test-overlay-peer-cleanup` |
 | Two public publishers and one observer, Simple/FEC/repair, ordinary broadcasts, shared receive budgets and invalid cache startup | `test-overlay-plumtree-policy` |
 | Public DHT signature validation and updates | `test-dht` and Rust `test_dht::dht_session` |
