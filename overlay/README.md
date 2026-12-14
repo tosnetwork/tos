@@ -55,7 +55,7 @@ not require deleting chain databases, keys or Genesis state.
 
 | Boundary | Check |
 | --- | --- |
-| Finalization routes for protocol versions 0, 1 and 2 | `test-block-accepter` |
+| Finalization routes of leaders and non-leaders for protocol versions 0, 1 and 2 | `test-block-accepter` |
 | Signed flags, serialization, freshness and old-format rejection | `test-overlay-peer-cleanup` |
 | Two public publishers and one observer, Simple/FEC/repair, ordinary broadcasts, shared receive budgets and invalid cache startup | `test-overlay-plumtree-policy` |
 | Public DHT signature validation and updates | `test-dht` and Rust `test_dht::dht_session` |
