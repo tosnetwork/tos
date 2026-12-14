@@ -1,8 +1,8 @@
 // Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: LGPL-2.0-or-later
 // net harness, overlay broadcasts: the node's own overlay manager and overlay actors (simple, FEC and
 // two-step broadcasts) for a fixed-member overlay whose members all run in-process on one single-threaded
-// scheduler. The only stand-ins are at the network edge: an ADNL that records what an overlay sends and
-// hands it to the subscribed overlay manager of its destination, and the two-step sender. The node's
+// scheduler. The only stand-ins are at the network edge: a common sender records outbound messages,
+// and ADNL dispatches them to the subscribed overlay manager of the destination. The node's
 // wall clock is fixed at the context's `now` (net-node.h), so dates, broadcast ids and signatures are
 // functions of the context.
 #include <cstring>
@@ -169,8 +169,8 @@ class EdgeAdnl final : public adnl::Adnl {
   std::map<adnl::AdnlNodeIdShort, std::vector<std::pair<std::string, std::unique_ptr<Callback>>>> subscribers_;
 };
 
-// The transport a two-step broadcast is sent through (an RLDP-style sender in a node): recorded the same
-// way, and delivered through the destination's ADNL subscription like every other message.
+// All outbound overlay messages use this stand-in for the validator QUIC sender.
+// Delivery uses the destination overlay manager subscription.
 class EdgeSender final : public adnl::AdnlSenderEx {
  public:
   explicit EdgeSender(std::shared_ptr<Record> record) : record_(std::move(record)) {
@@ -447,7 +447,7 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
       sender = td::actor::create_actor<EdgeSender>("edge-sender", record);
       manager = td::actor::create_actor<overlay::OverlayManager>("overlays", "", keyring.get(),
                                                                  td::actor::actor_dynamic_cast<adnl::Adnl>(edge.get()),
-                                                                 td::actor::ActorId<tos::dht::Dht>{});
+                                                                 sender.get(), td::actor::ActorId<tos::dht::Dht>{});
       for (std::size_t i = 0; i < members.size(); ++i) {
         td::actor::send_closure(keyring, &tos::keyring::Keyring::add_key, members[i].key, true,
                                 [&](td::Result<td::Unit> added) {
@@ -457,18 +457,17 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
                                 });
         overlay::OverlayOptions options;
         if (mode == "twostep") {
-          options.twostep_broadcast_sender_ = sender.get();
           options.send_twostep_broadcast_ = true;
         }
         if (mode == "plumtree") {
           options.enable_plumtree_broadcast_ = true;
-          options.plumtree_broadcast_sender_ = sender.get();
         }
         auto actor = td::actor::create_actor<overlay::OverlayImpl>(
-            "overlay", keyring.get(), td::actor::actor_dynamic_cast<adnl::Adnl>(edge.get()), manager.get(),
-            td::actor::ActorId<tos::dht::Dht>{}, members[i].id, overlay::OverlayIdFull{overlay_full.clone()},
-            overlay::OverlayType::FixedMemberList, ids, std::vector<tos::PublicKeyHash>{},
-            overlay::OverlayMemberCertificate{}, std::make_unique<MemberCallback>(record, i),
+            "overlay", keyring.get(), td::actor::actor_dynamic_cast<adnl::Adnl>(edge.get()), sender.get(),
+            manager.get(), td::actor::ActorId<tos::dht::Dht>{}, members[i].id,
+            overlay::OverlayIdFull{overlay_full.clone()}, overlay::OverlayType::FixedMemberList, ids,
+            std::vector<tos::PublicKeyHash>{}, overlay::OverlayMemberCertificate{},
+            std::make_unique<MemberCallback>(record, i),
             overlay::OverlayPrivacyRules{max_unauth_size, rule_flags, authorized}, "conformance", std::move(options));
         td::actor::send_closure(manager, &overlay::OverlayManager::register_overlay, members[i].id, overlay_id,
                                 overlay::OverlayMemberCertificate{}, std::move(actor));

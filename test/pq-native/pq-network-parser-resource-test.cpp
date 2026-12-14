@@ -206,33 +206,18 @@ void check_noncanonical_candidate_chain() {
       static_cast<unsigned long long>(calls));
 }
 
-void check_compressed_ordering() {
+void check_finality_ordering() {
   auto invalid = node_set(1, tos::pq::mldsa44_signature_bytes - 1, algorithm_id);
-  vm::CellBuilder data_builder;
-  data_builder.store_long(0x42, 8);
-  auto compressed = vm::boc_compress({data_builder.finalize_novm()}, vm::CompressionAlgorithm::ImprovedStructureLZ4);
-  if (compressed.is_error()) {
-    fail("COMPRESSED_ORDER_FIXTURE message=" + compressed.error().message().str());
-  }
-  auto id = tos::create_tl_object<tos::tos_api::tosNode_blockIdExt>(
-      -1, static_cast<td::int64>(0x8000000000000000ULL), 42, hash_of("compressed-root"), hash_of("compressed-file"));
-  auto broadcast = tos::create_tl_object<tos::tos_api::tosNode_blockBroadcastCompressedV2>(
-      std::move(id), std::move(invalid), 0, td::BufferSlice("proof"), compressed.move_as_ok());
-  tos::validator::fullnode::BlockBroadcastParseStats stats;
+  auto finality = tos::create_tl_object<tos::tos_api::tosNode_blockFinalityBroadcast>(
+      tos::create_tl_object<tos::tos_api::tosNode_blockIdExt>(-1, static_cast<td::int64>(0x8000000000000000ULL), 42,
+                                                              hash_of("root"), hash_of("file")),
+      std::move(invalid));
   tos::pq::reset_mldsa44_verification_calls_for_test();
-  auto result = tos::validator::fullnode::deserialize_block_broadcast(*broadcast, 1 << 20, "resource-gate", {}, &stats);
-  const auto calls = tos::pq::mldsa44_verification_calls_for_test();
-  if (result.is_ok() || reason_code(result.error()) != "signature_length") {
-    fail("COMPRESSED_ORDER_REASON");
+  auto result = tos::validator::fullnode::deserialize_block_finality_broadcast(*finality);
+  if (result.is_ok() || reason_code(result.error()) != "signature_length" ||
+      tos::pq::mldsa44_verification_calls_for_test() != 0) {
+    fail("FINALITY_ADMISSION_ORDER");
   }
-  if (stats.decompression_attempts != 0) {
-    fail("COMPRESSED_ORDER_DECOMPRESSION expected=0 actual=" + std::to_string(stats.decompression_attempts));
-  }
-  if (calls != 0) {
-    fail("COMPRESSED_ORDER_CRYPTO_CALLS expected=0 actual=" + std::to_string(calls));
-  }
-  std::printf("COMPRESSED_ORDER reason=signature_length decompression_attempts=%zu crypto_calls=%llu\n",
-              stats.decompression_attempts, static_cast<unsigned long long>(calls));
 }
 
 void check_signature_volume() {
@@ -303,7 +288,7 @@ int main() {
                      lite_set(1, tos::pq::mldsa44_signature_bytes, algorithm_id, false, std::move(with_trailing)));
 
   check_noncanonical_candidate_chain();
-  check_compressed_ordering();
+  check_finality_ordering();
   check_signature_volume();
   return 0;
 }

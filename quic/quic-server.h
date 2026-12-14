@@ -255,6 +255,7 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   void shutdown_stream(QuicConnectionId cid, QuicStreamID sid);
   void close_connection(QuicConnectionId cid);
   void on_connection_closed(QuicConnectionId cid);
+  void get_conn_ip_str(QuicConnectionId cid, td::Promise<td::string> promise);
   void log_stats(std::string reason = "stats");
 
   void set_default_mtu(adnl::AdnlNodeIdShort local_id, td::uint64 mtu);

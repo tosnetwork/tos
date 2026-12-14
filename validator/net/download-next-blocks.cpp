@@ -48,7 +48,6 @@ td::Status validate_next_blocks_full(const std::vector<tl_object_ptr<tos_api::to
 DownloadNextBlocks::DownloadNextBlocks(adnl::AdnlNodeIdShort local_id, overlay::OverlayIdShort overlay_id,
                                        BlockHandle handle, adnl::AdnlNodeIdShort download_from, td::uint32 priority,
                                        bool allow_many, td::actor::ActorId<ValidatorManagerInterface> validator_manager,
-                                       td::actor::ActorId<adnl::AdnlSenderInterface> rldp,
                                        td::actor::ActorId<overlay::Overlays> overlays,
                                        td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<BlockHandle> promise,
                                        td::Promise<NextBlocksReply> reply)
@@ -60,7 +59,6 @@ DownloadNextBlocks::DownloadNextBlocks(adnl::AdnlNodeIdShort local_id, overlay::
     , priority_(priority)
     , allow_many_(allow_many)
     , validator_manager_(validator_manager)
-    , rldp_(rldp)
     , overlays_(overlays)
     , client_(client)
     , promise_(std::move(promise))
@@ -142,9 +140,8 @@ td::actor::Task<> DownloadNextBlocks::run() {
   }
   auto [task, promise] = td::actor::StartedTask<td::BufferSlice>::make_bridge();
   if (client_.empty()) {
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_, overlay_id_,
-                            "get_next_blocks", std::move(promise), td::Timestamp::in(5.0), std::move(query), max_size,
-                            rldp_);
+    td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
+                            "get_next_blocks", std::move(promise), td::Timestamp::in(5.0), std::move(query), max_size);
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_next_blocks",
                             create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(query)),

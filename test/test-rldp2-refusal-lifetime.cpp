@@ -168,7 +168,7 @@ namespace tos::validator {
 class LifetimeTestManager : public ValidatorManagerImpl {
  public:
   explicit LifetimeTestManager(std::shared_ptr<std::atomic<int>> live_tokens)
-      : ValidatorManagerImpl(ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}), "", {}, {}, {}, {}, {})
+      : ValidatorManagerImpl(ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}), "", {}, {}, {}, {})
       , live_tokens_(std::move(live_tokens)) {
   }
   void start_up() override {
@@ -304,7 +304,7 @@ class Harness {
         td::actor::send_closure(net_, &adnl::TestLoopbackNetworkManager::add_node_id, id, true, true);
         dht_ = dht::Dht::create(id, root_, std::move(config), keyring_.get(), adnl_.get()).move_as_ok();
       }
-      overlays_ = overlay::Overlays::create(root_, keyring_.get(), adnl_.get(), dht_.get(),
+      overlays_ = overlay::Overlays::create(root_, keyring_.get(), adnl_.get(), rldp_.get(), dht_.get(),
                                             overlay::OverlayManagerBufferLimits{64, 1 << 20});
       requester_manager_ = td::actor::create_actor<LifetimeTestManager>("requester manager", requester_tokens_);
       server_manager_ = td::actor::create_actor<LifetimeTestManager>("server manager", server_tokens_);
@@ -609,8 +609,7 @@ void production_path(Harness &h) {
   h.run([&] {
     h.shard_ =
         FullNodeShard::create(shard, h.full_node_key_, h.full_node_, zero_state_file_hash, FullNodeOptions{}, limiter,
-                              budget, h.keyring_.get(), h.adnl_.get(), h.rldp_.get(),
-                              td::actor::ActorId<quic::QuicSender>{}, h.overlays_.get(), h.server_manager_.get(),
+                              budget, h.keyring_.get(), h.adnl_.get(), h.overlays_.get(), h.server_manager_.get(),
                               td::actor::ActorId<adnl::AdnlExtClient>{}, td::actor::ActorId<FullNode>{}, true, false);
   });
   h.run_for(0.3);
@@ -631,8 +630,7 @@ void production_path(Harness &h) {
     h.run([&] {
       td::actor::create_actor<DownloadBlockNew>(
           "download", block, h.requester_, overlay_id, h.full_node_, 1, td::Timestamp::in(timeout),
-          h.requester_manager_.get(), td::actor::ActorId<adnl::AdnlSenderInterface>(h.rldp_.get()), h.overlays_.get(),
-          h.adnl_.get(), td::actor::ActorId<adnl::AdnlExtClient>{},
+          h.requester_manager_.get(), h.overlays_.get(), h.adnl_.get(), td::actor::ActorId<adnl::AdnlExtClient>{},
           [outcome](td::Result<ReceivedBlock> R) { *outcome = std::move(R); })
           .release();
     });

@@ -39,7 +39,7 @@ CollatorNodeSession::CollatorNodeSession(ShardIdFull shard, std::vector<BlockIdE
                                          Ref<MasterchainState> state, adnl::AdnlNodeIdShort local_id,
                                          td::Ref<ValidatorManagerOptions> opts,
                                          td::actor::ActorId<ValidatorManager> manager,
-                                         td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<rldp2::Rldp> rldp)
+                                         td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<quic::QuicSender> quic)
     : shard_(shard)
     , prev_(std::move(prev))
     , validator_set_(validator_set)
@@ -49,7 +49,7 @@ CollatorNodeSession::CollatorNodeSession(ShardIdFull shard, std::vector<BlockIdE
     , opts_(opts)
     , manager_(manager)
     , adnl_(adnl)
-    , rldp_(rldp)
+    , quic_(quic)
     , next_block_seqno_(get_next_block_seqno(prev_)) {
   // Every set member may legitimately coalesce onto one block, plus this
   // session's internal request and a margin for retries.

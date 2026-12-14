@@ -40,60 +40,9 @@ constexpr const char *k_called_from_fast_sync = "fast-sync";
 
 }  // namespace
 
-void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosNode_blockBroadcast &query) {
-  process_block_broadcast(src, query);
-}
-
-void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosNode_blockBroadcastCompressed &query) {
-  process_block_broadcast(src, query);
-}
-
-void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosNode_blockBroadcastCompressedV2 &query) {
-  auto R_block_wo_data = get_block_broadcast_without_data(query);
-  if (R_block_wo_data.is_error()) {
-    LOG(DEBUG) << "Dropped V2 broadcast because of malformed signatures: " << R_block_wo_data.move_as_error();
-    return;
-  }
-  auto R_requires_state = need_state_for_decompression(query);
-  if (R_requires_state.is_error()) {
-    LOG(DEBUG) << "Failed to check if state is required for broadcast: " << R_requires_state.move_as_error();
-    return;
-  }
-
-  if (R_requires_state.move_as_ok()) {
-    auto block_wo_data = R_block_wo_data.move_as_ok();
-    auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), src,
-                                         query = std::move(query)](td::Result<td::Unit> R) mutable {
-      if (R.is_error()) {
-        LOG(DEBUG) << "Dropped V2 broadcast because of signatures validation error: " << R.move_as_error();
-        return;
-      }
-
-      td::actor::send_closure(SelfId, &FullNodeFastSyncOverlay::obtain_state_for_decompression, src, std::move(query));
-    });
-    td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::validate_block_broadcast_signatures,
-                            std::move(block_wo_data), std::move(P));
-    return;
-  }
-
-  process_block_broadcast(src, query);
-}
-
 void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosNode_blockFinalityBroadcast &query,
                                                 std::size_t received_bytes) {
   process_block_finality_broadcast(src, query, received_bytes);
-}
-
-void FullNodeFastSyncOverlay::process_block_broadcast(PublicKeyHash src, tos_api::tosNode_Broadcast &query) {
-  auto B = deserialize_block_broadcast(query, overlay::Overlays::max_fec_broadcast_size(), k_called_from_fast_sync);
-  if (B.is_error()) {
-    LOG(DEBUG) << "dropped broadcast: " << B.move_as_error();
-    return;
-  }
-  VLOG(FULL_NODE_DEBUG) << "Received block broadcast " << (B.ok().sig_set->is_final() ? "" : "(approve signatures) ")
-                        << "in fast sync overlay from " << src << ": " << B.ok().block_id.to_str();
-  td::actor::send_closure(full_node_, &FullNode::process_block_broadcast, B.move_as_ok(), false,
-                          BroadcastSource::fast_sync_overlay, true);
 }
 
 void FullNodeFastSyncOverlay::process_block_finality_broadcast(PublicKeyHash src,
@@ -111,44 +60,6 @@ void FullNodeFastSyncOverlay::process_block_finality_broadcast(PublicKeyHash src
   VLOG(FULL_NODE_DEBUG) << "Received blockFinalityBroadcast in fast sync overlay from " << src << ": "
                         << parsed_finality.block_id.to_str();
   td::actor::send_closure(full_node_, &FullNode::process_block_finality_broadcast, std::move(parsed_finality), src,
-                          BroadcastSource::fast_sync_overlay, true);
-}
-
-void FullNodeFastSyncOverlay::obtain_state_for_decompression(PublicKeyHash src,
-                                                             tos_api::tosNode_blockBroadcastCompressedV2 query) {
-  auto id = create_block_id(query.id_);
-  auto R_prev = extract_prev_blocks_from_proof(query.proof_.as_slice(), id);
-  if (R_prev.is_error()) {
-    LOG(DEBUG) << "Failed to extract prev blocks for V2 broadcast: " << R_prev.move_as_error();
-    return;
-  }
-  auto prev_blocks = R_prev.move_as_ok();
-  auto P_state = td::PromiseCreator::lambda(
-      [SelfId = actor_id(this), src, query = std::move(query)](td::Result<td::Ref<ShardState>> R_state) mutable {
-        if (R_state.is_error()) {
-          LOG(DEBUG) << "Failed to get state for V2 broadcast: " << R_state.move_as_error();
-          return;
-        }
-        td::actor::send_closure(SelfId, &FullNodeFastSyncOverlay::process_block_broadcast_with_state, src,
-                                std::move(query), R_state.move_as_ok());
-      });
-  td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::wait_state_by_prev_blocks, id,
-                          std::move(prev_blocks), std::move(P_state));
-}
-
-void FullNodeFastSyncOverlay::process_block_broadcast_with_state(PublicKeyHash src,
-                                                                 tos_api::tosNode_blockBroadcastCompressedV2 query,
-                                                                 td::Ref<ShardState> state) {
-  auto B = deserialize_block_broadcast(query, overlay::Overlays::max_fec_broadcast_size(), k_called_from_fast_sync,
-                                       state->root_cell());
-  if (B.is_error()) {
-    LOG(DEBUG) << "Failed to deserialize V2 broadcast: " << B.move_as_error();
-    return;
-  }
-
-  VLOG(FULL_NODE_DEBUG) << "Received V2 block broadcast in fast sync overlay from " << src << ": "
-                        << B.ok().block_id.to_str();
-  td::actor::send_closure(full_node_, &FullNode::process_block_broadcast, B.move_as_ok(), true,
                           BroadcastSource::fast_sync_overlay, true);
 }
 
@@ -182,14 +93,6 @@ void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosN
             << ", msgs=" << proof->msg_count_ << ", size=" << tl_proof->queue_proofs_.size();
   td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::add_out_msg_queue_proof, shard_id,
                           std::move(proof));*/
-}
-
-void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosNode_newShardBlockBroadcast &query) {
-  BlockIdExt block_id = create_block_id(query.block_->block_);
-  VLOG(FULL_NODE_DEBUG) << "Received newShardBlockBroadcast in fast sync overlay from " << src << ": "
-                        << block_id.to_str();
-  td::actor::send_closure(full_node_, &FullNode::process_shard_block_info_broadcast, block_id, query.block_->cc_seqno_,
-                          std::move(query.block_->data_));
 }
 
 void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosNode_newBlockCandidateBroadcast &query) {
@@ -305,36 +208,27 @@ void FullNodeFastSyncOverlay::receive_broadcast(PublicKeyHash src, td::BufferSli
   });
 }
 
-void FullNodeFastSyncOverlay::send_shard_block_info(BlockIdExt block_id, CatchainSeqno cc_seqno, td::BufferSlice data) {
-  if (!inited_) {
-    return;
-  }
-  VLOG(FULL_NODE_DEBUG) << "Sending newShardBlockBroadcast in fast sync overlay: " << block_id.to_str();
-  auto B = create_serialize_tl_object<tos_api::tosNode_newShardBlockBroadcast>(
-      create_tl_object<tos_api::tosNode_newShardBlock>(create_tl_block_id(block_id), cc_seqno, std::move(data)));
-  if (B.size() <= overlay::Overlays::max_simple_broadcast_size()) {
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_ex, local_id_, overlay_id_,
-                            local_id_.pubkey_hash(), overlay::Overlays::BroadcastFlagNoTwostep(), std::move(B));
-  } else {
-    td::actor::send_closure(
-        overlays_, &overlay::Overlays::send_broadcast_fec_ex, local_id_, overlay_id_, local_id_.pubkey_hash(),
-        overlay::Overlays::BroadcastFlagAnySender() | overlay::Overlays::BroadcastFlagNoTwostep(), std::move(B));
+void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosNode_externalMessageBroadcast &query) {
+  if (src != local_id_.pubkey_hash()) {
+    td::actor::send_closure(full_node_, &FullNode::receive_fast_sync_external, src, std::move(query.message_->data_));
   }
 }
 
-void FullNodeFastSyncOverlay::send_broadcast(BlockBroadcast broadcast) {
+void FullNodeFastSyncOverlay::send_external_message(td::BufferSlice data) {
   if (!inited_) {
     return;
   }
-  VLOG(FULL_NODE_DEBUG) << "Sending block broadcast in fast sync overlay (with compression): "
-                        << broadcast.block_id.to_str();
-  auto B = serialize_block_broadcast(broadcast, k_called_from_fast_sync);
-  if (B.is_error()) {
-    VLOG(FULL_NODE_WARNING) << "failed to serialize block broadcast: " << B.move_as_error();
-    return;
+  auto bytes = create_serialize_tl_object<tos_api::tosNode_externalMessageBroadcast>(
+      create_tl_object<tos_api::tosNode_externalMessage>(std::move(data)));
+  if (bytes.size() <= overlay::Overlays::max_simple_broadcast_size()) {
+    td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_ex, local_id_, overlay_id_,
+                            local_id_.pubkey_hash(), 0, std::move(bytes));
+  } else {
+    td::actor::send_closure(
+        overlays_, &overlay::Overlays::send_broadcast_fec_ex, local_id_, overlay_id_, local_id_.pubkey_hash(),
+        overlay::Overlays::BroadcastFlagFixedNeighbours() | overlay::Overlays::BroadcastFlagNoTwostep(),
+        std::move(bytes));
   }
-  td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_fec_ex, local_id_, overlay_id_,
-                          local_id_.pubkey_hash(), overlay::Overlays::BroadcastFlagAnySender(), B.move_as_ok());
 }
 
 void FullNodeFastSyncOverlay::send_block_finality_broadcast(BlockFinalityBroadcast finality) {
@@ -446,6 +340,10 @@ void FullNodeFastSyncOverlay::init() {
     }
     void receive_query(adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id, td::BufferSlice data,
                        td::Promise<td::BufferSlice> promise) override {
+      if (fetch_tl_object<tos_api::tosNode_getCapabilities>(std::move(data), true).is_ok()) {
+        promise.set_value(create_serialize_tl_object<tos_api::tosNode_capabilities>(3, 2, 0));
+        return;
+      }
       // Match custom overlays: return an explicit unsupported-query error.
       promise.set_error(td::Status::Error("fast-sync overlay does not support queries"));
     }
@@ -465,10 +363,6 @@ void FullNodeFastSyncOverlay::init() {
     td::actor::ActorId<FullNodeFastSyncOverlay> node_;
   };
 
-  td::actor::send_closure(adnl_sender_, &adnl::AdnlSenderEx::add_id, local_id_);
-  // Enable quic server even if use_quic is not set
-  td::actor::send_closure(quic_, &quic::QuicSender::add_id, local_id_);
-
   std::map<PublicKeyHash, td::uint32> authorized_keys;
   // FIXME: allow broadcasts from non-validators when needed
   for (auto id : current_validators_adnl_) {
@@ -487,12 +381,9 @@ void FullNodeFastSyncOverlay::init() {
   options.local_overlay_member_flags_ = receive_broadcasts_ ? 0 : overlay::OverlayMemberFlags::DoNotReceiveBroadcasts;
   options.max_slaves_in_semiprivate_overlay_ = FullNode::MAX_FAST_SYNC_OVERLAY_CLIENTS;
   options.broadcast_speed_multiplier_ = broadcast_speed_multiplier_;
-  options.twostep_broadcast_sender_ = adnl_sender_;
   options.send_twostep_broadcast_ = send_twostep_broadcasts_;
   options.enable_plumtree_broadcast_ = enable_plumtree_broadcast_;
   options.is_original_sender_ = is_original_sender;
-  options.plumtree_broadcast_sender_ = enable_plumtree_broadcast_ ? td::actor::ActorId<adnl::AdnlSenderEx>{quic_}
-                                                                  : td::actor::ActorId<adnl::AdnlSenderEx>{};
   td::actor::send_closure(overlays_, &overlay::Overlays::create_semiprivate_overlay, local_id_,
                           overlay_id_full_.clone(), current_validators_adnl_, root_public_keys_, member_certificate_,
                           std::make_unique<Callback>(actor_id(this)), rules, std::move(scope), options);
@@ -540,16 +431,14 @@ void FullNodeFastSyncOverlay::set_member_certificate(overlay::OverlayMemberCerti
 }
 
 void FullNodeFastSyncOverlay::set_params(bool receive_broadcasts, bool send_twostep_broadcasts,
-                                         bool enable_plumtree_broadcast,
-                                         td::actor::ActorId<adnl::AdnlSenderEx> adnl_sender) {
+                                         bool enable_plumtree_broadcast) {
   if (receive_broadcasts == receive_broadcasts_ && send_twostep_broadcasts == send_twostep_broadcasts_ &&
-      enable_plumtree_broadcast == enable_plumtree_broadcast_ && adnl_sender == adnl_sender_) {
+      enable_plumtree_broadcast == enable_plumtree_broadcast_) {
     return;
   }
   receive_broadcasts_ = receive_broadcasts;
   send_twostep_broadcasts_ = send_twostep_broadcasts;
   enable_plumtree_broadcast_ = enable_plumtree_broadcast;
-  adnl_sender_ = adnl_sender;
   if (inited_) {
     td::actor::send_closure(overlays_, &overlay::Overlays::delete_overlay, local_id_, overlay_id_);
     init();
@@ -604,14 +493,15 @@ td::actor::ActorId<FullNodeFastSyncOverlay> FullNodeFastSyncOverlays::get_master
   return it2->second.get();
 }
 
-void FullNodeFastSyncOverlays::update_overlays(
-    td::Ref<MasterchainState> state, std::set<adnl::AdnlNodeIdShort> my_adnl_ids,
-    std::set<ShardIdFull> monitoring_shards, const FileHash &zero_state_file_hash, double broadcast_speed_multiplier,
-    const td::actor::ActorId<keyring::Keyring> &keyring, const td::actor::ActorId<adnl::Adnl> &adnl,
-    const td::actor::ActorId<rldp2::Rldp> &rldp2, const td::actor::ActorId<quic::QuicSender> &quic,
-    const td::actor::ActorId<overlay::Overlays> &overlays,
-    const td::actor::ActorId<ValidatorManagerInterface> &validator_manager,
-    const td::actor::ActorId<FullNode> &full_node) {
+void FullNodeFastSyncOverlays::update_overlays(td::Ref<MasterchainState> state,
+                                               std::set<adnl::AdnlNodeIdShort> my_adnl_ids,
+                                               std::set<ShardIdFull> monitoring_shards,
+                                               const FileHash &zero_state_file_hash, double broadcast_speed_multiplier,
+                                               const td::actor::ActorId<keyring::Keyring> &keyring,
+                                               const td::actor::ActorId<adnl::Adnl> &adnl,
+                                               const td::actor::ActorId<overlay::Overlays> &overlays,
+                                               const td::actor::ActorId<ValidatorManagerInterface> &validator_manager,
+                                               const td::actor::ActorId<FullNode> &full_node) {
   monitoring_shards.insert(ShardIdFull{masterchainId});
   std::set<ShardIdFull> all_shards;
   all_shards.insert(ShardIdFull{masterchainId});
@@ -725,7 +615,7 @@ void FullNodeFastSyncOverlays::update_overlays(
       // Enable twostep broadcasts by ConfigParam 30
       auto new_consensus_config = state->get_new_consensus_config(shard.workchain);
       bool send_twostep_broadcasts = (bool)new_consensus_config;
-      bool enable_plumtree_broadcast = new_consensus_config && new_consensus_config.value().enable_plumtree_broadcast();
+      bool enable_plumtree_broadcast = true;
       bool receive_broadcasts = enable_plumtree_broadcast
                                     ? !overlays_info.is_validator_ && monitoring_shards.contains(shard)
                                     : monitoring_shards.contains(shard);
@@ -734,11 +624,11 @@ void FullNodeFastSyncOverlays::update_overlays(
         overlay = td::actor::create_actor<FullNodeFastSyncOverlay>(
             PSTRING() << "FastSyncOv" << shard.to_str(), local_id, shard, zero_state_file_hash, root_public_keys_,
             current_validators_adnl_, overlays_info.current_certificate_, receive_broadcasts, send_twostep_broadcasts,
-            enable_plumtree_broadcast, broadcast_speed_multiplier, keyring, adnl, quic, quic, overlays,
-            validator_manager, full_node);
+            enable_plumtree_broadcast, broadcast_speed_multiplier, keyring, adnl, overlays, validator_manager,
+            full_node);
       } else {
         td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_params, receive_broadcasts,
-                                send_twostep_broadcasts, enable_plumtree_broadcast, quic);
+                                send_twostep_broadcasts, enable_plumtree_broadcast);
         if (changed_certificate) {
           td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_member_certificate,
                                   overlays_info.current_certificate_);

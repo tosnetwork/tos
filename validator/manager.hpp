@@ -18,7 +18,6 @@
     Copyright 2025-2026 TOS Blockchain Teams
 */
 #pragma once
-
 #include <list>
 #include <map>
 #include <optional>
@@ -39,7 +38,7 @@
 #include "interfaces/db.h"
 #include "interfaces/validator-manager.h"
 #include "metrics/ext-message-collation-metrics.h"
-#include "rldp2/rldp.h"
+#include "quic/quic-sender.h"
 #include "td/actor/ActorStats.h"
 #include "td/actor/PromiseFuture.h"
 #include "td/actor/coro_task.h"
@@ -820,7 +819,6 @@ class ValidatorManagerImpl : public ValidatorManager {
                                         td::Promise<std::vector<BlockIdExt>> promise) override;
   void send_ihr_message(td::Ref<IhrMessage> message) override;
   void send_top_shard_block_description(td::Ref<ShardTopBlockDescription> desc) override;
-  void send_block_broadcast(BlockBroadcast broadcast, int mode) override;
   void send_block_finality_broadcast(BlockFinalityBroadcast finality, int mode) override;
   void send_get_out_msg_queue_proof_request(ShardIdFull dst_shard, std::vector<BlockIdExt> blocks,
                                             block::ImportedMsgQueueLimits limits,
@@ -929,15 +927,8 @@ class ValidatorManagerImpl : public ValidatorManager {
 
   ValidatorManagerImpl(td::Ref<ValidatorManagerOptions> opts, std::string db_root,
                        td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
-                       td::actor::ActorId<rldp2::Rldp> rldp2, td::actor::ActorId<quic::QuicSender> quic,
-                       td::actor::ActorId<overlay::Overlays> overlays)
-      : opts_(std::move(opts))
-      , db_root_(db_root)
-      , keyring_(keyring)
-      , adnl_(adnl)
-      , rldp2_(rldp2)
-      , quic_(quic)
-      , overlays_(overlays) {
+                       td::actor::ActorId<quic::QuicSender> quic, td::actor::ActorId<overlay::Overlays> overlays)
+      : opts_(std::move(opts)), db_root_(db_root), keyring_(keyring), adnl_(adnl), quic_(quic), overlays_(overlays) {
   }
 
  public:
@@ -1026,13 +1017,11 @@ class ValidatorManagerImpl : public ValidatorManager {
   }
 
  private:
-  td::Timestamp resend_shard_blocks_at_;
   td::Timestamp check_waiters_at_;
   td::Timestamp health_statvfs_at_;
   td::Timestamp check_shard_clients_;
   td::Timestamp log_status_at_;
   void alarm() override;
-  std::map<ShardTopBlockDescriptionId, td::Ref<ShardTopBlockDescription>> out_shard_blocks_;
 
  private:
   td::actor::ActorOwn<TokenManager> token_manager_;
@@ -1072,7 +1061,6 @@ class ValidatorManagerImpl : public ValidatorManager {
   std::string db_root_;
   td::actor::ActorId<keyring::Keyring> keyring_;
   td::actor::ActorId<adnl::Adnl> adnl_;
-  td::actor::ActorId<rldp2::Rldp> rldp2_;
   td::actor::ActorId<quic::QuicSender> quic_;
   td::actor::ActorId<overlay::Overlays> overlays_;
 

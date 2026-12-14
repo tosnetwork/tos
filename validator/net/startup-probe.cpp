@@ -36,7 +36,6 @@ ProbeNextMasterchainBlock::ProbeNextMasterchainBlock(adnl::AdnlNodeIdShort local
                                                      BlockIdExt prev, adnl::AdnlNodeIdShort peer,
                                                      td::Timestamp deadline,
                                                      td::actor::ActorId<ValidatorManagerInterface> manager,
-                                                     td::actor::ActorId<adnl::AdnlSenderInterface> rldp,
                                                      td::actor::ActorId<overlay::Overlays> overlays,
                                                      td::Promise<ProbeAnswer> promise)
     : local_id_(local_id)
@@ -45,7 +44,6 @@ ProbeNextMasterchainBlock::ProbeNextMasterchainBlock(adnl::AdnlNodeIdShort local
     , peer_(peer)
     , deadline_(deadline)
     , manager_(manager)
-    , rldp_(rldp)
     , overlays_(overlays)
     , promise_(std::move(promise)) {
 }
@@ -68,8 +66,8 @@ std::optional<td::Timestamp> ProbeNextMasterchainBlock::bounded_timeout(double c
 
 void ProbeNextMasterchainBlock::send_query(td::BufferSlice query, size_t max_size, td::Timestamp timeout,
                                            td::Promise<td::BufferSlice> promise) {
-  td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, peer_, local_id_, overlay_id_,
-                          "startup_probe_next_block", std::move(promise), timeout, std::move(query), max_size, rldp_);
+  td::actor::send_closure(overlays_, &overlay::Overlays::send_query, peer_, local_id_, overlay_id_,
+                          "startup_probe_next_block", std::move(promise), timeout, std::move(query), max_size);
 }
 
 void ProbeNextMasterchainBlock::wait_prev_state(td::Timestamp timeout, td::Promise<td::Ref<ShardState>> promise) {

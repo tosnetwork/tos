@@ -221,9 +221,7 @@ void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std
     bool active = new_active.contains(shard);
     bool overlay_exists = !shards_[shard].actor.empty();
     if (active || join_all_overlays || overlay_exists) {
-      auto consensus_config = state->get_new_consensus_config(shard.workchain);
-      bool enable_plumtree_broadcast =
-          consensus_config && consensus_config.value().enable_plumtree_broadcast();
+      const bool enable_plumtree_broadcast = true;
       update_shard_actor(shard, active, enable_plumtree_broadcast);
     }
   }
@@ -249,7 +247,7 @@ void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std
   }
   fast_sync_overlays_.update_overlays(state, std::move(my_adnl_ids), std::move(monitoring_shards),
                                       zero_state_file_hash_, opts_.fast_sync_broadcast_speed_multiplier_, keyring_,
-                                      adnl_, rldp2_, quic_, overlays_, validator_manager_, actor_id(this));
+                                      adnl_, overlays_, validator_manager_, actor_id(this));
   update_validator_telemetry_collector();
 }
 
@@ -263,8 +261,8 @@ void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enabl
                               [](td::Result<>) {});
     }
     info.actor = FullNodeShard::create(shard, info.local_id, adnl_id_, zero_state_file_hash_, opts_, limiter_,
-                                       refusal_answers_, keyring_, adnl_, rldp2_, quic_, overlays_, validator_manager_,
-                                       client_, actor_id(this), active, enable_plumtree_broadcast);
+                                       refusal_answers_, keyring_, adnl_, overlays_, validator_manager_, client_,
+                                       actor_id(this), active, enable_plumtree_broadcast);
     if (!validator_transport_roots_.empty()) {
       td::actor::send_closure(info.actor, &FullNodeShard::update_validators, validator_transport_roots_, sign_cert_by_);
     }
@@ -287,6 +285,24 @@ void FullNodeImpl::send_ihr_message(AccountIdPrefixFull dst, td::BufferSlice dat
     return;
   }
   td::actor::send_closure(shard, &FullNodeShard::send_ihr_message, std::move(data));
+}
+
+void FullNodeImpl::relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) {
+  if (!opts_.public_rebroadcast_enabled_ || opts_.config_.ext_messages_broadcast_disabled_) {
+    return;
+  }
+  auto target = fast_sync_overlays_.choose_overlay(shard).first;
+  if (!target.empty()) {
+    td::actor::send_closure(target, &FullNodeFastSyncOverlay::send_external_message, std::move(data));
+  }
+}
+
+void FullNodeImpl::receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) {
+  if (!opts_.config_.ext_messages_broadcast_disabled_) {
+    td::actor::ask(validator_manager_, &ValidatorManagerInterface::new_external_message_broadcast, std::move(data), 0,
+                   td::optional<PublicKeyHash>{src})
+        .detach();
+  }
 }
 
 void FullNodeImpl::send_ext_message(AccountIdPrefixFull dst, td::BufferSlice data) {
@@ -312,22 +328,6 @@ void FullNodeImpl::send_ext_message(AccountIdPrefixFull dst, td::BufferSlice dat
     }
     td::actor::send_closure(shard, &FullNodeShard::send_external_message, std::move(data));
   }
-}
-
-void FullNodeImpl::send_shard_block_info(BlockIdExt block_id, CatchainSeqno cc_seqno, td::BufferSlice data) {
-  custom_overlays_relay_.offer_shard_block_info(block_id, cc_seqno, data,
-                                                CustomOverlayRelay::ShardBlockInfoOrigin::ProducedLocally);
-  auto shard = get_shard(ShardIdFull{masterchainId});
-  if (shard.empty()) {
-    VLOG(FULL_NODE_WARNING) << "dropping OUT shard block info message to unknown shard";
-    return;
-  }
-  auto fast_sync_overlay = fast_sync_overlays_.choose_overlay(ShardIdFull(masterchainId)).first;
-  if (!fast_sync_overlay.empty()) {
-    td::actor::send_closure(fast_sync_overlay, &FullNodeFastSyncOverlay::send_shard_block_info, block_id, cc_seqno,
-                            data.clone());
-  }
-  td::actor::send_closure(shard, &FullNodeShard::send_shard_block_info, block_id, cc_seqno, std::move(data));
 }
 
 void FullNodeImpl::send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
@@ -358,27 +358,6 @@ void FullNodeImpl::send_out_msg_queue_proof_broadcast(td::Ref<OutMsgQueueProofBr
   if (!fast_sync_overlay.empty()) {
     td::actor::send_closure(fast_sync_overlay, &FullNodeFastSyncOverlay::send_out_msg_queue_proof_broadcast,
                             std::move(broadcast));
-  }
-}
-
-void FullNodeImpl::send_broadcast(BlockBroadcast broadcast, int mode) {
-  if (mode & broadcast_mode_custom) {
-    // A broadcast this node made carries signatures it checked itself.
-    custom_overlays_relay_.offer_block(broadcast.clone(), true);
-  }
-  if (mode & broadcast_mode_fast_sync) {
-    auto fast_sync_overlay = fast_sync_overlays_.choose_overlay(broadcast.block_id.shard_full()).first;
-    if (!fast_sync_overlay.empty()) {
-      td::actor::send_closure(fast_sync_overlay, &FullNodeFastSyncOverlay::send_broadcast, broadcast.clone());
-    }
-  }
-  if (mode & broadcast_mode_public) {
-    auto shard = get_shard(broadcast.block_id.shard_full());
-    if (shard.empty()) {
-      VLOG(FULL_NODE_WARNING) << "dropping OUT broadcast to unknown shard";
-      return;
-    }
-    td::actor::send_closure(shard, &FullNodeShard::send_broadcast, std::move(broadcast));
   }
 }
 
@@ -601,23 +580,6 @@ void FullNodeImpl::new_key_block(BlockHandle handle) {
   }
 }
 
-void FullNodeImpl::process_block_broadcast(BlockBroadcast broadcast, bool signatures_checked, BroadcastSource source,
-                                           bool send_to_custom) {
-  if (send_to_custom) {
-    custom_overlays_relay_.offer_block(broadcast.clone(), signatures_checked);
-  }
-  td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::new_block_broadcast, std::move(broadcast),
-                          signatures_checked, source, [](td::Result<td::Unit> R) {
-                            if (R.is_error()) {
-                              if (R.error().code() == ErrorCode::notready) {
-                                LOG(DEBUG) << "dropped broadcast: " << R.move_as_error();
-                              } else {
-                                LOG(INFO) << "dropped broadcast: " << R.move_as_error();
-                              }
-                            }
-                          });
-}
-
 void FullNodeImpl::process_block_finality_broadcast(BlockFinalityBroadcast finality, PublicKeyHash source_peer,
                                                     BroadcastSource source, bool send_to_custom) {
   if (finality.sig_set.is_null()) {
@@ -638,20 +600,16 @@ void FullNodeImpl::process_block_finality_broadcast(BlockFinalityBroadcast final
 void FullNodeImpl::process_block_candidate_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno,
                                                      td::uint32 validator_set_hash, td::BufferSlice data,
                                                      BroadcastSource source, bool send_to_custom) {
+  if (opts_.public_rebroadcast_enabled_ &&
+      (source == BroadcastSource::fast_sync_overlay || source == BroadcastSource::custom_overlay)) {
+    public_relay_.offer_candidate(block_id, cc_seqno, validator_set_hash, data);
+  }
   if (send_to_custom) {
     custom_overlays_relay_.offer_candidate(block_id, cc_seqno, validator_set_hash, data);
   }
   std::move(td::actor::ask(validator_manager_, &ValidatorManagerInterface::new_block_candidate_broadcast, block_id,
                            cc_seqno, std::move(data), source))
       .detach("full-node candidate broadcast");
-}
-
-void FullNodeImpl::process_shard_block_info_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno,
-                                                      td::BufferSlice data) {
-  custom_overlays_relay_.offer_shard_block_info(block_id, cc_seqno, data,
-                                                CustomOverlayRelay::ShardBlockInfoOrigin::Received);
-  td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::new_shard_block_description_broadcast,
-                          block_id, cc_seqno, std::move(data));
 }
 
 void FullNodeImpl::get_out_msg_queue_query_token(td::Promise<std::unique_ptr<ActionToken>> promise) {
@@ -681,23 +639,18 @@ void FullNodeImpl::update_validator_telemetry_collector() {
 }
 
 void FullNodeImpl::start_up() {
-  custom_overlays_relay_.set_hooks(CustomOverlayRelay::Hooks{
-      .verify_block_signatures =
-          [this](BlockBroadcast broadcast) {
-            auto P = td::PromiseCreator::lambda(
-                [SelfId = actor_id(this), verified = broadcast.clone()](td::Result<td::Unit> R) mutable {
-                  if (R.is_error()) {
-                    VLOG(FULL_NODE_DEBUG) << "not relaying block broadcast " << verified.block_id.to_str()
-                                          << " to custom overlays: " << R.move_as_error();
-                    return;
-                  }
-                  td::actor::send_closure(SelfId, &FullNodeImpl::custom_relay_block_signatures_verified,
-                                          std::move(verified));
-                });
-            td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::validate_block_broadcast_signatures,
-                                    std::move(broadcast), std::move(P));
+  public_relay_.set_hooks(CustomOverlayRelay::Hooks{
+      .send_candidate =
+          [this](const BlockIdExt &id, CatchainSeqno cc, td::uint32 hash, const td::BufferSlice &data) {
+            send_block_candidate(id, cc, hash, data.clone(), broadcast_mode_public);
           },
-      .send_block = [this](const BlockBroadcast &broadcast) { send_block_broadcast_to_custom_overlays(broadcast); },
+      .send_finality =
+          [this](const BlockFinalityBroadcast &finality) {
+            send_block_finality_broadcast(finality.clone(), broadcast_mode_public);
+          },
+      .has_targets = [this]() { return opts_.public_rebroadcast_enabled_; },
+  });
+  custom_overlays_relay_.set_hooks(CustomOverlayRelay::Hooks{
       .send_candidate =
           [this](const BlockIdExt &block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
                  const td::BufferSlice &data) {
@@ -706,10 +659,6 @@ void FullNodeImpl::start_up() {
       .send_finality =
           [this](const BlockFinalityBroadcast &finality) {
             send_block_finality_broadcast_to_custom_overlays(finality);
-          },
-      .send_shard_block_info =
-          [this](const BlockIdExt &block_id, CatchainSeqno cc_seqno, const td::BufferSlice &data) {
-            send_shard_block_info_to_custom_overlays(block_id, cc_seqno, data);
           },
       .has_targets = [this]() { return !custom_overlays_.empty(); },
   });
@@ -729,9 +678,6 @@ void FullNodeImpl::start_up() {
     void send_ext_message(AccountIdPrefixFull dst, td::BufferSlice data) override {
       td::actor::send_closure(id_, &FullNodeImpl::send_ext_message, dst, std::move(data));
     }
-    void send_shard_block_info(BlockIdExt block_id, CatchainSeqno cc_seqno, td::BufferSlice data) override {
-      td::actor::send_closure(id_, &FullNodeImpl::send_shard_block_info, block_id, cc_seqno, std::move(data));
-    }
     void send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
                               td::BufferSlice data, int mode) override {
       td::actor::send_closure(id_, &FullNodeImpl::send_block_candidate, block_id, cc_seqno, validator_set_hash,
@@ -740,8 +686,10 @@ void FullNodeImpl::start_up() {
     void send_out_msg_queue_proof_broadcast(td::Ref<OutMsgQueueProofBroadcast> broadcast) override {
       td::actor::send_closure(id_, &FullNodeImpl::send_out_msg_queue_proof_broadcast, std::move(broadcast));
     }
-    void send_broadcast(BlockBroadcast broadcast, int mode) override {
-      td::actor::send_closure(id_, &FullNodeImpl::send_broadcast, std::move(broadcast), mode);
+    void relay_verified_finality(const BlockFinalityBroadcast &finality, BroadcastSource source) override {
+      if (relay_ && (source == BroadcastSource::fast_sync_overlay || source == BroadcastSource::custom_overlay)) {
+        td::actor::send_closure(id_, &FullNodeImpl::relay_verified_finality, finality.clone());
+      }
     }
     void send_block_finality_broadcast(BlockFinalityBroadcast finality, int mode) override {
       td::actor::send_closure(id_, &FullNodeImpl::send_block_finality_broadcast, std::move(finality), mode);
@@ -805,15 +753,17 @@ void FullNodeImpl::start_up() {
       td::actor::send_closure(id_, &FullNodeImpl::new_key_block, std::move(handle));
     }
 
-    explicit Callback(td::actor::ActorId<FullNodeImpl> id) : id_(id) {
+    Callback(td::actor::ActorId<FullNodeImpl> id, bool relay) : id_(id), relay_(relay) {
     }
 
    private:
     td::actor::ActorId<FullNodeImpl> id_;
+    bool relay_;
   };
 
   td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::install_callback,
-                          std::make_unique<Callback>(actor_id(this)), std::move(started_promise_));
+                          std::make_unique<Callback>(actor_id(this), opts_.public_rebroadcast_enabled_),
+                          std::move(started_promise_));
 }
 
 void FullNodeImpl::update_private_overlays() {
@@ -838,9 +788,8 @@ void FullNodeImpl::update_custom_overlay(CustomOverlayInfo &overlay) {
         overlay.actors_[local_id] = std::move(it->second);
         old_actors.erase(it);
       } else {
-        auto adnl_sender = params.use_quic_ ? td::actor::ActorId<adnl::AdnlSenderEx>{quic_} : rldp2_;
         overlay.actors_[local_id] = td::actor::create_actor<FullNodeCustomOverlay>(
-            "CustomOverlay", local_id, params, zero_state_file_hash_, opts_, keyring_, adnl_, adnl_sender, overlays_,
+            "CustomOverlay", local_id, params, zero_state_file_hash_, opts_, keyring_, adnl_, overlays_,
             validator_manager_, actor_id(this));
       }
     }
@@ -848,22 +797,6 @@ void FullNodeImpl::update_custom_overlay(CustomOverlayInfo &overlay) {
   try_local_id(adnl_id_);
   for (const auto &[local_id, _] : local_validator_adnl_ids_) {
     try_local_id(local_id);
-  }
-}
-
-void FullNodeImpl::custom_relay_block_signatures_verified(BlockBroadcast broadcast) {
-  custom_overlays_relay_.block_signatures_verified(broadcast);
-}
-
-void FullNodeImpl::send_block_broadcast_to_custom_overlays(const BlockBroadcast &broadcast) {
-  for (auto &[_, private_overlay] : custom_overlays_) {
-    if (private_overlay.params_.send_shard(broadcast.block_id.shard_full())) {
-      for (auto &[local_id, actor] : private_overlay.actors_) {
-        if (private_overlay.params_.block_senders_.contains(local_id)) {
-          td::actor::send_closure(actor, &FullNodeCustomOverlay::send_broadcast, broadcast.clone());
-        }
-      }
-    }
   }
 }
 
@@ -894,25 +827,9 @@ void FullNodeImpl::send_block_candidate_broadcast_to_custom_overlays(const Block
   }
 }
 
-void FullNodeImpl::send_shard_block_info_to_custom_overlays(BlockIdExt block_id, CatchainSeqno cc_seqno,
-                                                            const td::BufferSlice &data) {
-  for (auto &[_, private_overlay] : custom_overlays_) {
-    if (private_overlay.params_.send_shard(block_id.shard_full())) {
-      for (auto &[local_id, actor] : private_overlay.actors_) {
-        if (private_overlay.params_.block_senders_.contains(local_id)) {
-          td::actor::send_closure(actor, &FullNodeCustomOverlay::send_shard_block_info, block_id, cc_seqno,
-                                  data.clone());
-        }
-      }
-    }
-  }
-}
-
 FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash, FullNodeOptions opts,
                            td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
-                           td::actor::ActorId<rldp2::Rldp> rldp2,
-                           td::actor::ActorId<quic::QuicSender> quic, td::actor::ActorId<dht::Dht> dht,
-                           td::actor::ActorId<overlay::Overlays> overlays,
+                           td::actor::ActorId<dht::Dht> dht, td::actor::ActorId<overlay::Overlays> overlays,
                            td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                            td::actor::ActorId<adnl::AdnlExtClient> client, std::string db_root,
                            td::Promise<td::Unit> started_promise)
@@ -920,8 +837,6 @@ FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_fi
     , zero_state_file_hash_(zero_state_file_hash)
     , keyring_(keyring)
     , adnl_(adnl)
-    , rldp2_(rldp2)
-    , quic_(quic)
     , dht_(dht)
     , overlays_(overlays)
     , validator_manager_(validator_manager)
@@ -932,14 +847,15 @@ FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_fi
     , limiter_(make_limiter(opts)) {
 }
 
-td::actor::ActorOwn<FullNode> FullNode::create(
-    adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash, FullNodeOptions opts,
-    td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
-    td::actor::ActorId<rldp2::Rldp> rldp2, td::actor::ActorId<quic::QuicSender> quic, td::actor::ActorId<dht::Dht> dht,
-    td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<ValidatorManagerInterface> validator_manager,
-    td::actor::ActorId<adnl::AdnlExtClient> client, std::string db_root, td::Promise<td::Unit> started_promise) {
-  return td::actor::create_actor<FullNodeImpl>("fullnode", adnl_id, zero_state_file_hash, opts, keyring, adnl,
-                                               rldp2, quic, dht, overlays, validator_manager, client, db_root,
+td::actor::ActorOwn<FullNode> FullNode::create(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash,
+                                               FullNodeOptions opts, td::actor::ActorId<keyring::Keyring> keyring,
+                                               td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<dht::Dht> dht,
+                                               td::actor::ActorId<overlay::Overlays> overlays,
+                                               td::actor::ActorId<ValidatorManagerInterface> validator_manager,
+                                               td::actor::ActorId<adnl::AdnlExtClient> client, std::string db_root,
+                                               td::Promise<td::Unit> started_promise) {
+  return td::actor::create_actor<FullNodeImpl>("fullnode", adnl_id, zero_state_file_hash, opts, keyring, adnl, dht,
+                                               overlays, validator_manager, client, db_root,
                                                std::move(started_promise));
 }
 
@@ -973,7 +889,6 @@ CustomOverlayParams CustomOverlayParams::fetch(const tos_api::engine_validator_c
     c.sender_shards_.push_back(create_shard_id(shard));
   }
   c.skip_public_msg_send_ = f.skip_public_msg_send_;
-  c.use_quic_ = f.use_quic_;
   return c;
 }
 

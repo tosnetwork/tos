@@ -165,7 +165,7 @@ GeneratedStates generated_states(const char* code_filename = "checker-gas-probe.
 class ExtMessagePriorityTestHarness final : public ValidatorManagerImpl {
  public:
   explicit ExtMessagePriorityTestHarness(td::Ref<ValidatorManagerOptions> options)
-      : ValidatorManagerImpl(std::move(options), "", {}, {}, {}, {}, {}) {
+      : ValidatorManagerImpl(std::move(options), "", {}, {}, {}, {}) {
   }
   void start_up() override {
   }
@@ -362,7 +362,7 @@ TEST(GeneratedExternalChecker, AdmissionAcceptsComputeButExecutionRejectsInvalid
 class GeneratedCheckerManager final : public ValidatorManagerImpl {
  public:
   explicit GeneratedCheckerManager(td::Ref<ShardState> basechain)
-      : ValidatorManagerImpl(ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}), "", {}, {}, {}, {}, {})
+      : ValidatorManagerImpl(ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}), "", {}, {}, {}, {})
       , basechain_(std::move(basechain)) {
   }
   void start_up() override {

@@ -492,9 +492,6 @@ class OfflineManager final : public ValidatorManager {
   void send_top_shard_block_description(td::Ref<ShardTopBlockDescription> desc) override {
     note_unserved("send_top_shard_block_description");
   }
-  void send_block_broadcast(BlockBroadcast broadcast, int mode) override {
-    note_unserved("send_block_broadcast");
-  }
   void send_block_finality_broadcast(BlockFinalityBroadcast finality, int mode) override {
     note_unserved("send_block_finality_broadcast");
   }

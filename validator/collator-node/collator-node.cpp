@@ -32,12 +32,12 @@ namespace tos::validator {
 
 CollatorNode::CollatorNode(adnl::AdnlNodeIdShort local_id, td::Ref<ValidatorManagerOptions> opts,
                            td::actor::ActorId<ValidatorManager> manager, td::actor::ActorId<adnl::Adnl> adnl,
-                           td::actor::ActorId<rldp2::Rldp> rldp)
+                           td::actor::ActorId<quic::QuicSender> quic)
     : local_id_(local_id)
     , opts_(std::move(opts))
     , manager_(std::move(manager))
     , adnl_(std::move(adnl))
-    , rldp_(std::move(rldp)) {
+    , quic_(std::move(quic)) {
 }
 
 void CollatorNode::start_up() {
@@ -61,7 +61,7 @@ void CollatorNode::start_up() {
   td::actor::send_closure(adnl_, &adnl::Adnl::subscribe, local_id_,
                           adnl::Adnl::int_to_bytestring(tos_api::collatorNode_ping::ID),
                           std::make_unique<Cb>(actor_id(this)));
-  td::actor::send_closure(rldp_, &rldp2::Rldp::add_id, adnl::AdnlNodeIdShort(local_id_));
+  td::actor::send_closure(quic_, &quic::QuicSender::add_id, adnl::AdnlNodeIdShort(local_id_));
 }
 
 void CollatorNode::tear_down() {
@@ -86,7 +86,7 @@ void CollatorNode::add_shard(ShardIdFull shard) {
       validator_group.actor = td::actor::create_actor<CollatorNodeSession>(
           PSTRING() << "collatornode" << shard.to_str(), shard, validator_group.prev,
           last_masterchain_state_->get_validator_set(group_shard), last_masterchain_state_->get_block_id(),
-          can_generate(), last_masterchain_state_, local_id_, opts_, manager_, adnl_, rldp_);
+          can_generate(), last_masterchain_state_, local_id_, opts_, manager_, adnl_, quic_);
     }
   }
 }
@@ -180,7 +180,7 @@ void CollatorNode::new_masterchain_block_notification(td::Ref<MasterchainState> 
         it->second.actor = td::actor::create_actor<CollatorNodeSession>(
             PSTRING() << "collatornode" << shard.to_str(), shard, it->second.prev, validator_set,
             last_masterchain_state_->get_block_id(), can_generate(), last_masterchain_state_, local_id_, opts_,
-            manager_, adnl_, rldp_);
+            manager_, adnl_, quic_);
       }
     } else if (!it->second.actor.empty() && prev.size() == 1) {
       td::actor::send_closure(it->second.actor, &CollatorNodeSession::new_shard_block_accepted, prev[0],

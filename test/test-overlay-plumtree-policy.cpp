@@ -132,7 +132,7 @@ TEST(Overlay, PublicPlumtreeSourcesAndObserver) {
           create_hash_tl_object<tos_api::overlay_db_key_nodes>(ids[0].bits256_value(), overlay_id.bits256_value());
       cache.set(cache_key.as_slice(), "obsolete overlay discovery cache").ensure();
     }
-    manager = td::actor::create_actor<OverlayManager>("policy overlays", db, keyring.get(), adnl.get(),
+    manager = td::actor::create_actor<OverlayManager>("policy overlays", db, keyring.get(), adnl.get(), sender.get(),
                                                       td::actor::ActorId<dht::Dht>{});
     network->overlay_manager = manager.get();
     std::map<PublicKeyHash, td::uint32> authorized;
@@ -142,12 +142,11 @@ TEST(Overlay, PublicPlumtreeSourcesAndObserver) {
     for (size_t i = 0; i < 3; ++i) {
       OverlayOptions opts;
       opts.enable_plumtree_broadcast_ = true;
-      opts.plumtree_broadcast_sender_ = sender.get();
       opts.is_original_sender_ = i < 2;
       opts.max_neighbours_ = 2;
       auto own = td::actor::create_actor<PolicyOverlay>(
-          "policy overlay", keyring.get(), adnl.get(), manager.get(), td::actor::ActorId<dht::Dht>{}, ids[i],
-          OverlayIdFull{full.clone()}, OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{},
+          "policy overlay", keyring.get(), adnl.get(), sender.get(), manager.get(), td::actor::ActorId<dht::Dht>{},
+          ids[i], OverlayIdFull{full.clone()}, OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{},
           std::vector<PublicKeyHash>{}, OverlayMemberCertificate{}, std::make_unique<DeliveryCallback>(delivery, i),
           rules, "policy-test", opts);
       actors.push_back(own.get());

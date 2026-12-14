@@ -20,7 +20,7 @@
 #include <optional>
 
 #include "interfaces/validator-manager.h"
-#include "rldp2/rldp.h"
+#include "quic/quic-sender.h"
 
 namespace tos::validator {
 
@@ -32,7 +32,7 @@ class CollatorNodeSession : public td::actor::Actor {
                       BlockIdExt min_masterchain_block_id, bool can_generate, td::Ref<MasterchainState> state,
                       adnl::AdnlNodeIdShort local_id, td::Ref<ValidatorManagerOptions> opts,
                       td::actor::ActorId<ValidatorManager> manager, td::actor::ActorId<adnl::Adnl> adnl,
-                      td::actor::ActorId<rldp2::Rldp> rldp);
+                      td::actor::ActorId<quic::QuicSender> quic);
 
   void start_up() override;
   void tear_down() override;
@@ -57,7 +57,7 @@ class CollatorNodeSession : public td::actor::Actor {
   td::Ref<ValidatorManagerOptions> opts_;
   td::actor::ActorId<ValidatorManager> manager_;
   td::actor::ActorId<adnl::Adnl> adnl_;
-  td::actor::ActorId<rldp2::Rldp> rldp_;
+  td::actor::ActorId<quic::QuicSender> quic_;
 
   struct CacheEntry {
     bool started = false;

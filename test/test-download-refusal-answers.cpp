@@ -271,19 +271,12 @@ class FakeOverlays : public overlay::Overlays {
       : server_(std::move(server)), alternate_(std::move(alternate)) {
   }
   void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id,
-                  std::string name, td::Promise<td::BufferSlice> promise, td::Timestamp timeout,
-                  td::BufferSlice query) override {
+                  std::string name, td::Promise<td::BufferSlice> promise, td::Timestamp timeout, td::BufferSlice query,
+                  td::uint64) override {
     if (alternate_ && dst == node_id(0x33)) {
       alternate_->serve(std::move(query), timeout, Path::overlay, std::move(promise));
       return;
     }
-    require(dst == k_server, "overlay query to an unexpected peer");
-    server_->serve(std::move(query), timeout, Path::overlay, std::move(promise));
-  }
-  void send_query_via(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id,
-                      std::string name, td::Promise<td::BufferSlice> promise, td::Timestamp timeout,
-                      td::BufferSlice query, td::uint64 max_answer_size,
-                      td::actor::ActorId<adnl::AdnlSenderInterface> via) override {
     require(dst == k_server, "overlay query to an unexpected peer");
     server_->serve(std::move(query), timeout, Path::overlay, std::move(promise));
   }
@@ -315,9 +308,6 @@ class FakeOverlays : public overlay::Overlays {
   void delete_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdShort) override {
   }
   void send_message(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::BufferSlice) override {
-  }
-  void send_message_via(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::BufferSlice,
-                        td::actor::ActorId<adnl::AdnlSenderInterface>) override {
   }
   void send_broadcast(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::BufferSlice) override {
   }
@@ -370,7 +360,7 @@ class FakeOverlays : public overlay::Overlays {
 class Manager : public ValidatorManagerImpl {
  public:
   Manager(BlockIdExt zero_id, std::string root, std::shared_ptr<std::atomic<int>> live_tokens)
-      : ValidatorManagerImpl(ValidatorManagerOptions::create(zero_id, zero_id), std::move(root), {}, {}, {}, {}, {})
+      : ValidatorManagerImpl(ValidatorManagerOptions::create(zero_id, zero_id), std::move(root), {}, {}, {}, {})
       , live_tokens_(std::move(live_tokens)) {
   }
 
@@ -584,8 +574,7 @@ void download_block_full(Harness &h, Path path) {
   auto started = td::Timestamp::now();
   h.run([&] {
     td::actor::create_actor<DownloadBlockNew>("download", id, k_local, k_overlay, peer_for(path), 1,
-                                              td::Timestamp::in(timeout), h.manager(),
-                                              td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                                              td::Timestamp::in(timeout), h.manager(), overlays,
                                               td::actor::ActorId<adnl::Adnl>{}, client, refused->promise(refused))
         .release();
   });
@@ -597,8 +586,7 @@ void download_block_full(Harness &h, Path path) {
   auto retried = std::make_shared<Outcome<ReceivedBlock>>();
   h.run([&] {
     td::actor::create_actor<DownloadBlockNew>("download", id, k_local, k_overlay, peer_for(path), 1,
-                                              td::Timestamp::in(timeout), h.manager(),
-                                              td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                                              td::Timestamp::in(timeout), h.manager(), overlays,
                                               td::actor::ActorId<adnl::Adnl>{}, client, retried->promise(retried))
         .release();
   });
@@ -640,9 +628,9 @@ void download_next_blocks(Harness &h, Path path, bool allow_many) {
   auto refused = std::make_shared<Outcome<BlockHandle>>();
   auto started = td::Timestamp::now();
   h.run([&] {
-    td::actor::create_actor<DownloadNextBlocks>(
-        "next", k_local, k_overlay, create_empty_block_handle(prev), peer_for(path), 1, allow_many, h.manager(),
-        td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays, client, refused->promise(refused))
+    td::actor::create_actor<DownloadNextBlocks>("next", k_local, k_overlay, create_empty_block_handle(prev),
+                                                peer_for(path), 1, allow_many, h.manager(), overlays, client,
+                                                refused->promise(refused))
         .release();
   });
   // This download has no deadline of its own; its query is bounded at 5 s.
@@ -652,9 +640,9 @@ void download_next_blocks(Harness &h, Path path, bool allow_many) {
   server->next_window();
   auto retried = std::make_shared<Outcome<BlockHandle>>();
   h.run([&] {
-    td::actor::create_actor<DownloadNextBlocks>(
-        "next", k_local, k_overlay, create_empty_block_handle(prev), peer_for(path), 1, allow_many, h.manager(),
-        td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays, client, retried->promise(retried))
+    td::actor::create_actor<DownloadNextBlocks>("next", k_local, k_overlay, create_empty_block_handle(prev),
+                                                peer_for(path), 1, allow_many, h.manager(), overlays, client,
+                                                retried->promise(retried))
         .release();
   });
   h.wait_until([&] { return retried->done(); }, what + ": retry has no result");
@@ -668,8 +656,8 @@ void download_next_blocks(Harness &h, Path path, bool allow_many) {
 class ArchiveShard final : public FullNodeShardImpl {
  public:
   ArchiveShard(td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<ValidatorManagerInterface> manager)
-      : FullNodeShardImpl(ShardIdFull{masterchainId}, {}, k_local, {}, {}, nullptr, nullptr, {}, {}, {}, {}, overlays,
-                          manager, {}, {}, false, false) {
+      : FullNodeShardImpl(ShardIdFull{masterchainId}, {}, k_local, {}, {}, nullptr, nullptr, {}, {}, overlays, manager,
+                          {}, {}, false, false) {
   }
 
   void start_up() override {
@@ -751,10 +739,10 @@ void archive_not_found(Harness &h, Path path) {
   auto misses = std::make_shared<std::atomic<int>>(0);
   auto start = td::Timestamp::now();
   h.run([&] {
-    td::actor::create_actor<DownloadArchiveSlice>(
-        "archive", 100, ShardIdFull{masterchainId}, h.root(), k_local, k_overlay, peer_for(path), td::Timestamp::in(10),
-        h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays, td::actor::ActorId<adnl::Adnl>{},
-        client, outcome->promise(outcome), [misses] { ++*misses; })
+    td::actor::create_actor<DownloadArchiveSlice>("archive", 100, ShardIdFull{masterchainId}, h.root(), k_local,
+                                                  k_overlay, peer_for(path), td::Timestamp::in(10), h.manager(),
+                                                  overlays, td::actor::ActorId<adnl::Adnl>{}, client,
+                                                  outcome->promise(outcome), [misses] { ++*misses; })
         .release();
   });
   require_refusal_is_retryable(h, outcome, start, 10, "missing archive");
@@ -843,8 +831,7 @@ void next_blocks_from_external_master(Harness &h) {
   td::actor::ActorOwn<FullNodeShard> shard;
   h.run([&] {
     shard = FullNodeShard::create(ShardIdFull{masterchainId, shardIdAll}, PublicKeyHash::zero(), k_local, fill(0),
-                                  FullNodeOptions{}, {}, {}, {}, {}, {}, {}, overlays, h.manager(), client, {}, true,
-                                  false);
+                                  FullNodeOptions{}, {}, {}, {}, {}, overlays, h.manager(), client, {}, true, false);
     auto impl = td::actor::actor_dynamic_cast<FullNodeShardImpl>(shard.get());
     td::actor::send_closure(impl, &FullNodeShardImpl::download_next_blocks, create_empty_block_handle(prev),
                             downloaded->promise(downloaded));
@@ -932,8 +919,8 @@ void next_blocks_from_old_peer(Harness &h, bool knows_batch) {
     auto reply = std::make_shared<Outcome<NextBlocksReply>>();
     h.run([&] {
       td::actor::create_actor<DownloadNextBlocks>("next", k_local, k_overlay, create_empty_block_handle(prev), k_server,
-                                                  1, many, h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{},
-                                                  overlays, client, outcome->promise(outcome), reply->promise(reply))
+                                                  1, many, h.manager(), overlays, client, outcome->promise(outcome),
+                                                  reply->promise(reply))
           .release();
     });
     h.wait_until([&] { return outcome->done() && reply->done(); }, what + ": a download has no result");
@@ -999,8 +986,7 @@ void download_proof(Harness &h, Path path, bool key_block) {
   auto start = [&](std::shared_ptr<Outcome<td::BufferSlice>> outcome) {
     h.run([&] {
       td::actor::create_actor<DownloadProof>("proof", id, false, key_block, k_local, k_overlay, peer_for(path), 1,
-                                             td::Timestamp::in(timeout), h.manager(),
-                                             td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                                             td::Timestamp::in(timeout), h.manager(), overlays,
                                              td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
           .release();
     });
@@ -1053,11 +1039,11 @@ void download_state(Harness &h, Path path, bool zero_state) {
   td::actor::ActorId<DownloadState> active;
   auto start = [&](std::shared_ptr<Outcome<DownloadedPersistentState>> outcome) {
     h.run([&] {
-      active = td::actor::create_actor<DownloadState>(
-                   "state", id, masterchain_id, UnsplitStateType{}, k_local, k_overlay, peer_for(path), 1,
-                   td::Timestamp::in(timeout), h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
-                   td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
-                   .release();
+      active =
+          td::actor::create_actor<DownloadState>("state", id, masterchain_id, UnsplitStateType{}, k_local, k_overlay,
+                                                 peer_for(path), 1, td::Timestamp::in(timeout), h.manager(), overlays,
+                                                 td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
+              .release();
     });
   };
   start(refused);
@@ -1167,8 +1153,7 @@ void refused_listed_key(Harness &h, Path path, bool has_verified_prefix) {
   auto outcome = std::make_shared<Outcome<std::vector<BlockIdExt>>>();
   h.run([&] {
     td::actor::create_actor<GetNextKeyBlocks>("key blocks", from, 8, k_local, k_overlay, peer_for(path), 1,
-                                              td::Timestamp::in(2.5), h.manager(),
-                                              td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                                              td::Timestamp::in(2.5), h.manager(), overlays,
                                               td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
         .release();
   });
@@ -1208,8 +1193,8 @@ void query_deadlines(Harness &h, Path path) {
     h.run([&] {
       deadline = td::Timestamp::in(1.0);
       td::actor::create_actor<DownloadBlockNew>("download", id, k_local, k_overlay, peer_for(path), 1, deadline,
-                                                h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
-                                                td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
+                                                h.manager(), overlays, td::actor::ActorId<adnl::Adnl>{}, client,
+                                                outcome->promise(outcome))
           .release();
     });
     h.wait_until([&] { return server->held() == 1; }, "block query was not sent" + where);
@@ -1239,8 +1224,8 @@ void query_deadlines(Harness &h, Path path) {
     h.run([&] {
       deadline = td::Timestamp::in(download_timeout);
       td::actor::create_actor<DownloadProof>("proof", id, false, false, k_local, k_overlay, peer_for(path), 1, deadline,
-                                             h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
-                                             td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
+                                             h.manager(), overlays, td::actor::ActorId<adnl::Adnl>{}, client,
+                                             outcome->promise(outcome))
           .release();
     });
     require_phase_held(h, *server, outcome, deadline,
@@ -1260,8 +1245,7 @@ void query_deadlines(Harness &h, Path path) {
     h.run([&] {
       deadline = td::Timestamp::in(download_timeout);
       td::actor::create_actor<DownloadState>("state", id, BlockIdExt{}, UnsplitStateType{}, k_local, k_overlay,
-                                             peer_for(path), 1, deadline, h.manager(),
-                                             td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                                             peer_for(path), 1, deadline, h.manager(), overlays,
                                              td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
           .release();
     });
@@ -1281,8 +1265,7 @@ void query_deadlines(Harness &h, Path path) {
     h.run([&] {
       deadline = td::Timestamp::in(download_timeout);
       td::actor::create_actor<DownloadArchiveSlice>("archive", 100, ShardIdFull{masterchainId}, h.root(), k_local,
-                                                    k_overlay, peer_for(path), deadline, h.manager(),
-                                                    td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                                                    k_overlay, peer_for(path), deadline, h.manager(), overlays,
                                                     td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
           .release();
     });
@@ -1310,8 +1293,8 @@ void query_deadlines(Harness &h, Path path) {
     h.run([&] {
       deadline = td::Timestamp::in(download_timeout);
       td::actor::create_actor<GetNextKeyBlocks>("key blocks", from, 8, k_local, k_overlay, peer_for(path), 1, deadline,
-                                                h.manager(), td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
-                                                td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
+                                                h.manager(), overlays, td::actor::ActorId<adnl::Adnl>{}, client,
+                                                outcome->promise(outcome))
           .release();
     });
     require_phase_held(h, *server, outcome, deadline,
@@ -1329,8 +1312,7 @@ void query_deadlines(Harness &h, Path path) {
     h.run([&] {
       deadline = td::Timestamp::in(download_timeout);
       td::actor::create_actor<DownloadState>("state", persistent_id, persistent_mc_id, UnsplitStateType{}, k_local,
-                                             k_overlay, peer_for(path), 1, deadline, h.manager(),
-                                             td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                                             k_overlay, peer_for(path), 1, deadline, h.manager(), overlays,
                                              td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
           .release();
     });
@@ -1376,8 +1358,7 @@ void query_deadlines(Harness &h, Path path) {
     auto outcome = std::make_shared<Outcome<ReceivedBlock>>();
     h.run([&] {
       td::actor::create_actor<DownloadBlockNew>("download", id, k_local, k_overlay, peer_for(path), 1,
-                                                td::Timestamp::in(-1.0), h.manager(),
-                                                td::actor::ActorId<adnl::AdnlSenderInterface>{}, overlays,
+                                                td::Timestamp::in(-1.0), h.manager(), overlays,
                                                 td::actor::ActorId<adnl::Adnl>{}, client, outcome->promise(outcome))
           .release();
     });

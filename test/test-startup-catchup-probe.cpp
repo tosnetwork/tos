@@ -67,7 +67,7 @@ class TestProbe : public ProbeNextMasterchainBlock {
  public:
   TestProbe(Script script, std::shared_ptr<Seen> seen, td::Timestamp deadline, td::Promise<ProbeAnswer> promise)
       : ProbeNextMasterchainBlock(adnl::AdnlNodeIdShort::zero(), overlay::OverlayIdShort{}, kPrev,
-                                  adnl::AdnlNodeIdShort::zero(), deadline, {}, {}, {}, std::move(promise))
+                                  adnl::AdnlNodeIdShort::zero(), deadline, {}, {}, std::move(promise))
       , script_(std::move(script))
       , seen_(std::move(seen)) {
   }

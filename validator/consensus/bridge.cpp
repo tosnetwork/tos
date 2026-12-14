@@ -196,23 +196,21 @@ class ManagerFacadeImpl : public ManagerFacade {
 
   td::actor::Task<> accept_block(BlockIdExt id, td::Ref<BlockData> data, size_t creator_idx,
                                  td::Ref<block::BlockSignatureSet> signatures, ValidatorSessionId expected_session_id,
-                                 int block_broadcast_mode, int finality_broadcast_mode, bool send_shard_block_desc,
-                                 bool apply) override {
+                                 int finality_broadcast_mode, bool send_shard_block_desc, bool apply) override {
     // Only a transient failure is retried. A cancellation or a permanent
     // error is returned, so the caller never reports the block accepted.
     auto result = co_await accept_with_retries(
                       [&]() {
                         auto [task, promise] = td::actor::StartedTask<>::make_bridge();
                         run_accept_block_query(id, data, {}, validator_set_, signatures, expected_session_id,
-                                               block_broadcast_mode, finality_broadcast_mode, send_shard_block_desc,
-                                               apply, manager_, std::move(promise));
+                                               finality_broadcast_mode, send_shard_block_desc, apply, manager_,
+                                               std::move(promise));
                         return std::move(task);
                       },
                       [&](const td::Status& error, td::uint32 delay) {
                         LOG(WARNING) << "Failed to accept finalized block " << id.to_str() << ", retrying in " << delay
                                      << " s : " << error;
                         // Later attempts do not broadcast again.
-                        block_broadcast_mode = 0;
                         finality_broadcast_mode = 0;
                       })
                       .wrap();
@@ -365,17 +363,11 @@ class CandidateBroadcastRelayImpl : public td::actor::SpawnsWith<Bus>, public td
 
   template <>
   void handle(BusHandle bus, std::shared_ptr<const CandidateReceived> event) {
-    if (!bus->config.enable_plumtree_broadcast()) {
-      return;
-    }
     send_candidate(*bus, event->candidate);
   }
 
   template <>
   void handle(BusHandle bus, std::shared_ptr<const FinalizeBlock> event) {
-    if (!bus->config.enable_plumtree_broadcast()) {
-      return;
-    }
     // A candidate may be finalized without its CandidateReceived event reaching
     // this relay. Re-broadcast recent non-empty candidates as a bounded
     // recovery path; older candidates are already covered by normal sync.

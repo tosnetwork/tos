@@ -65,7 +65,7 @@ TEST(Overlay, InactiveEagerPeerThatRefusesPlumtreeIsPruned) {
   options.max_neighbours_ = 0;
   options.enable_plumtree_broadcast_ = false;
   // Not public: a public overlay also requires a fresh node version, which these bare peers lack.
-  tos::overlay::OverlayImpl overlay({}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
+  tos::overlay::OverlayImpl overlay({}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
                                     tos::overlay::OverlayIdFull{td::BufferSlice{"eager-prune-test"}},
                                     tos::overlay::OverlayType::FixedMemberList, {}, {}, {},
                                     std::make_unique<tos::overlay::Overlays::Callback>(),
@@ -100,7 +100,7 @@ TEST(Overlay, DelPeerCleansPlumtreeState) {
   options.max_neighbours_ = 0;
   options.enable_plumtree_broadcast_ = false;
   tos::overlay::OverlayImpl overlay(
-      {}, {}, {}, {}, local_id, tos::overlay::OverlayIdFull{td::BufferSlice{"peer-cleanup-test"}},
+      {}, {}, {}, {}, {}, local_id, tos::overlay::OverlayIdFull{td::BufferSlice{"peer-cleanup-test"}},
       tos::overlay::OverlayType::Public, {}, {}, {}, std::make_unique<tos::overlay::Overlays::Callback>(),
       tos::overlay::OverlayPrivacyRules{}, "peer-cleanup-test", std::move(options));
 
@@ -199,7 +199,7 @@ TEST(Overlay, PublicPeerPolicyAdmission) {
   options.enable_plumtree_broadcast_ = false;
   tos::overlay::OverlayIdFull full{td::BufferSlice{"public-policy-test"}};
   auto short_id = full.compute_short_id();
-  tos::overlay::OverlayImpl overlay({}, {}, {}, {}, tos::adnl::AdnlNodeIdShort::zero(), std::move(full),
+  tos::overlay::OverlayImpl overlay({}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort::zero(), std::move(full),
                                     tos::overlay::OverlayType::Public, {}, {}, {},
                                     std::make_unique<tos::overlay::Overlays::Callback>(),
                                     tos::overlay::OverlayPrivacyRules{}, "public-policy-test", std::move(options));
@@ -257,4 +257,18 @@ TEST(Overlay, DescriptorFreshnessBoundaries) {
   constexpr auto upper = std::numeric_limits<std::int32_t>::max();
   ASSERT_TRUE(tos::overlay::overlay_node_version_is_fresh(upper, upper));
   ASSERT_TRUE(!tos::overlay::overlay_node_version_is_fresh(upper - 601, upper));
+}
+
+TEST(Overlay, QuicAdmission) {
+  using namespace tos;
+  auto reply = [](int major, int minor) {
+    return create_serialize_tl_object<tos_api::tosNode_capabilities>(major, minor, 0);
+  };
+  ASSERT_TRUE(!overlay::accept_peer_probe(td::BufferSlice("bad"), true));
+  ASSERT_TRUE(!overlay::accept_peer_probe(reply(3, 1), true));
+  ASSERT_TRUE(!overlay::accept_peer_probe(reply(3, -1), true));
+  ASSERT_TRUE(!overlay::accept_peer_probe(create_serialize_tl_object<tos_api::overlay_pong>(), true));
+  ASSERT_TRUE(overlay::accept_peer_probe(reply(3, 2), true));
+  ASSERT_TRUE(overlay::accept_peer_probe(reply(3, 3), true));
+  ASSERT_TRUE(overlay::accept_peer_probe(create_serialize_tl_object<tos_api::overlay_pong>(), false));
 }

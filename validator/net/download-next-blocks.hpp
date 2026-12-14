@@ -53,9 +53,8 @@ class DownloadNextBlocks : public td::actor::Actor {
   DownloadNextBlocks(adnl::AdnlNodeIdShort local_id, overlay::OverlayIdShort overlay_id, BlockHandle handle,
                      adnl::AdnlNodeIdShort download_from, td::uint32 priority, bool allow_many,
                      td::actor::ActorId<ValidatorManagerInterface> validator_manager,
-                     td::actor::ActorId<adnl::AdnlSenderInterface> rldp, td::actor::ActorId<overlay::Overlays> overlays,
-                     td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<BlockHandle> promise,
-                     td::Promise<NextBlocksReply> reply = {});
+                     td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::AdnlExtClient> client,
+                     td::Promise<BlockHandle> promise, td::Promise<NextBlocksReply> reply = {});
 
   void start_up() override;
   td::actor::Task<> run();
@@ -76,7 +75,6 @@ class DownloadNextBlocks : public td::actor::Actor {
 
   bool allow_many_;
   td::actor::ActorId<ValidatorManagerInterface> validator_manager_;
-  td::actor::ActorId<adnl::AdnlSenderInterface> rldp_;
   td::actor::ActorId<overlay::Overlays> overlays_;
   td::actor::ActorId<adnl::AdnlExtClient> client_;
   td::Promise<BlockHandle> promise_;

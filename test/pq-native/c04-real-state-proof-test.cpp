@@ -100,7 +100,7 @@ class PendingFinalityManagerActorProbe final : public ValidatorManagerImpl {
   PendingFinalityManagerActorProbe(BlockIdExt zero_id, std::string root,
                                    std::shared_ptr<std::atomic<bool>> cut2_gate = {},
                                    std::optional<BlockIdExt> cut2_target = std::nullopt)
-      : ValidatorManagerImpl(ValidatorManagerOptions::create(zero_id, zero_id), std::move(root), {}, {}, {}, {}, {})
+      : ValidatorManagerImpl(ValidatorManagerOptions::create(zero_id, zero_id), std::move(root), {}, {}, {}, {})
       , cut2_gate_(std::move(cut2_gate))
       , cut2_target_(std::move(cut2_target)) {
   }
@@ -801,13 +801,13 @@ class N5AcceptFacade final : public consensus::ManagerFacade {
 
   td::actor::Task<> accept_block(BlockIdExt id, td::Ref<BlockData> data, size_t,
                                  td::Ref<block::BlockSignatureSet> signatures, ValidatorSessionId session,
-                                 int block_mode, int finality_mode, bool send_desc, bool apply) override {
+                                 int finality_mode, bool send_desc, bool apply) override {
     if (accept_calls_) {
       accept_calls_->fetch_add(1, std::memory_order_relaxed);
     }
     auto [task, promise] = td::actor::StartedTask<>::make_bridge();
-    run_accept_block_query(id, data, {}, set_, signatures, session, block_mode, finality_mode, send_desc, apply,
-                           manager_, std::move(promise));
+    run_accept_block_query(id, data, {}, set_, signatures, session, finality_mode, send_desc, apply, manager_,
+                           std::move(promise));
     co_await std::move(task);
     if (cut3_gate_ && cut3_target_ && id == *cut3_target_) {
       if (cut3_cancelled_) {
@@ -3285,7 +3285,7 @@ int main(int argc, char **argv) {
     result.reset();
     scheduler.run_in_context([&] {
       run_accept_block_query(
-          id1, parsed_block, {id0}, vset, good, context.expected_session_id, 0, 0, false, true, manager.get(),
+          id1, parsed_block, {id0}, vset, good, context.expected_session_id, 0, false, true, manager.get(),
           td::PromiseCreator::lambda([&](td::Result<td::Unit> outcome) { result.emplace(std::move(outcome)); }));
     });
     if (!wait_result()) {

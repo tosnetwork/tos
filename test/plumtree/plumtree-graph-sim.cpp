@@ -427,8 +427,8 @@ int main(int argc, char **argv) {
     network_manager = td::actor::create_actor<tos::adnl::TestLoopbackNetworkManager>("plumtree sim net");
     adnl = tos::adnl::Adnl::create(db_root, keyring.get());
     plumtree_sender = td::actor::create_actor<SimulatedSender>("plumtree sim sender", network);
-    overlay_manager =
-        tos::overlay::Overlays::create(db_root, keyring.get(), adnl.get(), td::actor::ActorId<tos::dht::Dht>{});
+    overlay_manager = tos::overlay::Overlays::create(db_root, keyring.get(), adnl.get(), plumtree_sender.get(),
+                                                     td::actor::ActorId<tos::dht::Dht>{});
     network->overlay_manager = td::actor::actor_dynamic_cast<tos::overlay::OverlayManager>(overlay_manager.get());
     td::actor::send_closure(adnl, &tos::adnl::Adnl::register_network_manager, network_manager.get());
   });
@@ -456,7 +456,6 @@ int main(int argc, char **argv) {
 
   tos::overlay::OverlayOptions opts;
   opts.enable_plumtree_broadcast_ = true;
-  opts.plumtree_broadcast_sender_ = plumtree_sender.get();
   opts.max_neighbours_ = 5;
 
   scheduler.run_in_context([&] {

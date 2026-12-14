@@ -31,7 +31,7 @@ namespace tos::validator {
 class ShardClientStateManagerProbe final : public ValidatorManagerImpl {
  public:
   explicit ShardClientStateManagerProbe(td::Ref<ValidatorManagerOptions> options)
-      : ValidatorManagerImpl(std::move(options), "", {}, {}, {}, {}, {}) {
+      : ValidatorManagerImpl(std::move(options), "", {}, {}, {}, {}) {
   }
   void start_up() override {
   }

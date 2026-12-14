@@ -14,7 +14,6 @@
 #include "overlay/overlay-manager.h"
 #include "overlay/overlay.h"
 #include "quic/quic-sender.h"
-#include "rldp2/rldp.h"
 #include "td/utils/filesystem.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
@@ -267,9 +266,9 @@ struct Observation {
 class ObservedOverlays : public overlay::OverlayManager {
  public:
   ObservedOverlays(std::string root, td::actor::ActorId<keyring::Keyring> keys, td::actor::ActorId<adnl::Adnl> adnl,
-                   std::vector<Observation>& observations, const std::vector<BusHandle>& buses,
-                   std::vector<ReceivedCandidate>& received)
-      : OverlayManager(root, keys, adnl, {}), observations_(observations), buses_(buses), received_(received) {
+                   td::actor::ActorId<quic::QuicSender> sender, std::vector<Observation>& observations,
+                   const std::vector<BusHandle>& buses, std::vector<ReceivedCandidate>& received)
+      : OverlayManager(root, keys, adnl, sender, {}), observations_(observations), buses_(buses), received_(received) {
   }
   void create_private_overlay_ex(adnl::AdnlNodeIdShort local, overlay::OverlayIdFull id,
                                  std::vector<adnl::AdnlNodeIdShort> members, std::unique_ptr<Callback> callback,
@@ -298,10 +297,9 @@ class ObservedOverlays : public overlay::OverlayManager {
 class TwostepManagerProbe : public ValidatorManagerImpl {
  public:
   TwostepManagerProbe(std::string root, td::actor::ActorId<keyring::Keyring> keys, td::actor::ActorId<adnl::Adnl> adnl,
-                      td::actor::ActorId<quic::QuicSender> sender, td::actor::ActorId<rldp2::Rldp> rldp,
-                      td::actor::ActorId<overlay::Overlays> overlays)
-      : ValidatorManagerImpl(ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}), root, keys, adnl, rldp,
-                             sender, overlays) {
+                      td::actor::ActorId<quic::QuicSender> sender, td::actor::ActorId<overlay::Overlays> overlays)
+      : ValidatorManagerImpl(ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}), root, keys, adnl, sender,
+                             overlays) {
   }
   void start_up() override {
     db_ = create_db_actor(actor_id(this), db_root_, opts_);
@@ -414,13 +412,13 @@ class Fixture {
       net_ = td::actor::create_actor<adnl::TestLoopbackNetworkManager>("wiring network");
       adnl_ = adnl::Adnl::create(root_, keys_.get());
       td::actor::send_closure(adnl_, &adnl::Adnl::register_network_manager, net_.get());
-      rldp_ = rldp2::Rldp::create(adnl_.get());
       sender_ = td::actor::create_actor<FixtureQuicSender>("wiring sender", td::actor::ActorId<adnl::AdnlPeerTable>{},
                                                            keys_.get(), network_);
-      overlays_ = td::actor::create_actor<ObservedOverlays>("observed overlays", root_, keys_.get(), adnl_.get(),
-                                                            observed_overlays_, observed_buses_, observed_received_);
+      overlays_ =
+          td::actor::create_actor<ObservedOverlays>("observed overlays", root_, keys_.get(), adnl_.get(), sender_.get(),
+                                                    observed_overlays_, observed_buses_, observed_received_);
       manager_ = td::actor::create_actor<TwostepManagerProbe>("relay manager", root_, keys_.get(), adnl_.get(),
-                                                              sender_.get(), rldp_.get(), overlays_.get());
+                                                              sender_.get(), overlays_.get());
       auto address = adnl::TestLoopbackNetworkManager::generate_dummy_addr_list();
       for (const auto* epoch : {&old, &current, &next})
         for (size_t i = 0; i < epoch->members.size(); ++i) {
@@ -461,7 +459,6 @@ class Fixture {
       manager_.reset();
       overlays_.reset();
       sender_.reset();
-      rldp_.reset();
       adnl_.reset();
       net_.reset();
       keys_.reset();
@@ -703,7 +700,6 @@ class Fixture {
   td::actor::ActorOwn<keyring::Keyring> keys_;
   td::actor::ActorOwn<adnl::TestLoopbackNetworkManager> net_;
   td::actor::ActorOwn<adnl::Adnl> adnl_;
-  td::actor::ActorOwn<rldp2::Rldp> rldp_;
   td::actor::ActorOwn<FixtureQuicSender> sender_;
   td::actor::ActorOwn<ObservedOverlays> overlays_;
   td::actor::ActorOwn<TwostepManagerProbe> manager_;

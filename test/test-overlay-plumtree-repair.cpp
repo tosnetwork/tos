@@ -27,13 +27,14 @@ class RepairDeliveryCallback : public Overlays::Callback {
 };
 class RepairManager : public OverlayManager {
  public:
-  explicit RepairManager(std::shared_ptr<RepairTestState> state) : OverlayManager("", {}, {}, {}), state_(state) {
+  RepairManager(std::shared_ptr<RepairTestState> state, td::actor::ActorId<adnl::AdnlSenderEx> sender)
+      : OverlayManager("", {}, {}, sender, {}), state_(state) {
   }
   void start_up() override {
   }
-  void send_query_via(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort, OverlayIdShort, std::string,
-                      td::Promise<td::BufferSlice> promise, td::Timestamp, td::BufferSlice, td::uint64 max_answer_size,
-                      td::actor::ActorId<adnl::AdnlSenderInterface>) override {
+  void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort, OverlayIdShort, std::string,
+                  td::Promise<td::BufferSlice> promise, td::Timestamp, td::BufferSlice,
+                  td::uint64 max_answer_size) override {
     state_->requests.emplace_back(dst, max_answer_size);
     promise.set_error(td::Status::Error("test transport has no part"));
   }
@@ -214,11 +215,10 @@ static void run_repair_fixture(bool benchmark) {
   td::actor::ActorOwn<plumtree_sim::SimulatedSender> sender;
   td::actor::ActorOwn<RepairOverlay> overlay;
   scheduler.run_in_context([&] {
-    manager = td::actor::create_actor<RepairManager>("repair recorder", state);
-    sender = td::actor::create_actor<plumtree_sim::SimulatedSender>("unused repair transport", network);
+    sender = td::actor::create_actor<plumtree_sim::SimulatedSender>("repair transport", network);
+    manager = td::actor::create_actor<RepairManager>("repair recorder", state, sender.get());
     OverlayOptions opts;
     opts.enable_plumtree_broadcast_ = true;
-    opts.plumtree_broadcast_sender_ = sender.get();
     opts.plumtree_fec_options_.max_repair_targets_ = 1000000;
     auto key = PrivateKey{privkeys::Ed25519::random()};
     auto local = adnl::AdnlNodeIdShort{PrivateKey{privkeys::Ed25519::random()}.compute_public_key().compute_short_id()};
@@ -227,8 +227,8 @@ static void run_repair_fixture(bool benchmark) {
                               CertificateFlags::AllowFec,
                               {{key.compute_short_id(), Overlays::max_fec_broadcast_size()}}};
     overlay = td::actor::create_actor<RepairOverlay>(
-        "repair overlay", td::actor::ActorId<keyring::Keyring>{}, td::actor::ActorId<adnl::Adnl>{}, manager.get(),
-        td::actor::ActorId<dht::Dht>{}, local, OverlayIdFull{std::move(full)}, OverlayType::Public,
+        "repair overlay", td::actor::ActorId<keyring::Keyring>{}, td::actor::ActorId<adnl::Adnl>{}, sender.get(),
+        manager.get(), td::actor::ActorId<dht::Dht>{}, local, OverlayIdFull{std::move(full)}, OverlayType::Public,
         std::vector<adnl::AdnlNodeIdShort>{}, std::vector<PublicKeyHash>{}, OverlayMemberCertificate{},
         std::make_unique<RepairDeliveryCallback>(state), rules, "repair-test", opts);
     td::actor::send_closure(overlay, &RepairOverlay::run_checks, std::move(key), state, benchmark);

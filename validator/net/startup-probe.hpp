@@ -51,7 +51,6 @@ class ProbeNextMasterchainBlock : public td::actor::Actor {
   ProbeNextMasterchainBlock(adnl::AdnlNodeIdShort local_id, overlay::OverlayIdShort overlay_id, BlockIdExt prev,
                             adnl::AdnlNodeIdShort peer, td::Timestamp deadline,
                             td::actor::ActorId<ValidatorManagerInterface> manager,
-                            td::actor::ActorId<adnl::AdnlSenderInterface> rldp,
                             td::actor::ActorId<overlay::Overlays> overlays,
                             td::Promise<startup_catchup::ProbeAnswer> promise);
 
@@ -86,7 +85,6 @@ class ProbeNextMasterchainBlock : public td::actor::Actor {
   adnl::AdnlNodeIdShort peer_;
   td::Timestamp deadline_;
   td::actor::ActorId<ValidatorManagerInterface> manager_;
-  td::actor::ActorId<adnl::AdnlSenderInterface> rldp_;
   td::actor::ActorId<overlay::Overlays> overlays_;
   td::Promise<startup_catchup::ProbeAnswer> promise_;
 };

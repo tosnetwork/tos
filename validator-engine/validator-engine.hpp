@@ -40,7 +40,6 @@
 #include "dht/dht.h"
 #include "metrics/prometheus-exporter.h"
 #include "quic/quic-sender.h"
-#include "rldp2/rldp.h"
 #include "td/actor/MultiPromise.h"
 #include "td/actor/PromiseFuture.h"
 #include "td/utils/port/FileFd.h"
@@ -195,7 +194,6 @@ class ValidatorEngine : public td::actor::Actor {
   td::actor::ActorOwn<tos::keyring::Keyring> keyring_;
   td::actor::ActorOwn<tos::adnl::AdnlNetworkManager> adnl_network_manager_;
   td::actor::ActorOwn<tos::adnl::Adnl> adnl_;
-  td::actor::ActorOwn<tos::rldp2::Rldp> rldp2_;
   td::actor::ActorOwn<tos::quic::QuicSender> quic_;
   std::map<tos::PublicKeyHash, td::actor::ActorOwn<tos::dht::Dht>> dht_nodes_;
   tos::PublicKeyHash default_dht_node_ = tos::PublicKeyHash::zero();
@@ -546,6 +544,12 @@ class ValidatorEngine : public td::actor::Actor {
     LOG(INFO) << "configured accepting shard overlay certificates from adnl=" << id;
     accept_shard_overlay_certificates_from_.insert(id);
   }
+  void enable_public_rebroadcast() {
+    full_node_options_.public_rebroadcast_enabled_ = true;
+  }
+  void set_public_rebroadcast_fanout(td::uint32 fanout) {
+    full_node_options_.public_rebroadcast_fanout_ = fanout;
+  }
   void set_quic_options(tos::quic::QuicServer::Options options) {
     quic_options_ = std::move(options);
   }
@@ -578,8 +582,8 @@ class ValidatorEngine : public td::actor::Actor {
   void add_dht(tos::PublicKeyHash id);
   void started_dht();
 
-  void start_rldp();
-  void started_rldp();
+  void start_quic();
+  void started_quic();
 
   void start_overlays();
   void started_overlays();

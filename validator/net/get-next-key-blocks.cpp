@@ -38,7 +38,6 @@ GetNextKeyBlocks::GetNextKeyBlocks(BlockIdExt block_id, td::uint32 limit, adnl::
                                    overlay::OverlayIdShort overlay_id, adnl::AdnlNodeIdShort download_from,
                                    td::uint32 priority, td::Timestamp timeout,
                                    td::actor::ActorId<ValidatorManagerInterface> validator_manager,
-                                   td::actor::ActorId<adnl::AdnlSenderInterface> rldp,
                                    td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::Adnl> adnl,
                                    td::actor::ActorId<adnl::AdnlExtClient> client,
                                    td::Promise<std::vector<BlockIdExt>> promise)
@@ -50,7 +49,6 @@ GetNextKeyBlocks::GetNextKeyBlocks(BlockIdExt block_id, td::uint32 limit, adnl::
     , priority_(priority)
     , timeout_(timeout)
     , validator_manager_(validator_manager)
-    , rldp_(rldp)
     , overlays_(overlays)
     , adnl_(adnl)
     , client_(client)
@@ -144,7 +142,8 @@ void GetNextKeyBlocks::got_node_to_download(adnl::AdnlNodeIdShort node) {
   auto query = create_serialize_tl_object<tos_api::tosNode_getNextKeyBlockIds>(create_tl_block_id(block_id_), limit_);
   if (client_.empty()) {
     td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
-                            "get_prepare", std::move(P), deadline.ok(), std::move(query));
+                            "get_prepare", std::move(P), deadline.ok(), std::move(query),
+                            adnl::Adnl::huge_packet_max_size());
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_prepare",
                             create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(query)), deadline.ok(),
@@ -188,8 +187,8 @@ void GetNextKeyBlocks::download_next_proof() {
   });
 
   td::actor::create_actor<DownloadProof>("downloadproofreq", block_id, false, true, local_id_, overlay_id_,
-                                         download_from_, priority_, timeout_, validator_manager_, rldp_, overlays_,
-                                         adnl_, client_, std::move(P))
+                                         download_from_, priority_, timeout_, validator_manager_, overlays_, adnl_,
+                                         client_, std::move(P))
       .release();
 }
 

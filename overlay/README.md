@@ -22,27 +22,67 @@ Public original senders and nodes without a Plumtree receiver advertise flag
 can grant a larger QUIC receive budget for its upstream sender regardless of
 that sender's own receive policy. The default 1,024-byte budget is unchanged.
 
-## Block propagation
+## Validator transport and block propagation
 
-With consensus protocol version 2, validators publish the compressed block
-candidate through Plumtree FEC (30 source parts, 45 encoded parts by default)
-and publish the finality certificate separately. Public and fast-sync overlays
-use QUIC streams for both messages. The candidate relay also handles recent
-finalizations in case it missed the candidate event. The block accepter requests
-no additional full-block broadcast on any overlay, including custom overlays.
-Custom overlays retain their own candidate and finality transports.
+The validator engine opens QUIC streams for outbound Overlay messages and
+queries, including peer exchange, block downloads, archives, proofs, snapshots,
+and repair requests. ADNL still supplies identities, addresses and discovery.
+The engine no longer starts an RLDP2 sender. Standalone storage still injects
+its own transport. The custom overlay configuration keeps the old `use_quic`
+field for decoding existing files. Its value no longer selects a transport.
 
-This is the consensus protocol version, independent of the global VM version.
-Protocols 0 and 1 still use the original block route. Inbound full-block
-decoding, peer block queries, proof verification, and ordinary synchronization
-remain available. Old peers can still originate full blocks, so a mixed
-deployment can still see and forward those messages.
+Dynamic peers must pass the existing signature, freshness and membership
+checks, then answer a QUIC capabilities probe with protocol 3.2 or newer.
+The probe has a 1,024-byte answer limit and up to three five-second attempts
+on transport errors. A malformed reply or unsupported version ends that probe.
+Pinned private members keep their configured membership. The storage service
+uses a typed ping/pong exchange because it does not implement node queries.
 
-Before rollout, verify QUIC connectivity between publishers and observers.
-An observer can advance by fetching missing blocks. Check candidate and
-finality deliveries separately from chain height, and compare both masterchain
-and shard hashes after recovery. A node without a working Plumtree receiver
-cannot rely on a second full-block broadcast from a version 2 publisher.
+Validators publish candidates via Plumtree FEC (30 source parts, 45 encoded
+parts) and publish finality evidence separately on public and fast-sync overlays.
+Finalization can supply the candidate if the earlier event was missed.
+This applies across session versions independently of the global VM version.
+Full block and shard description broadcast constructors have been retired.
+Nodes can still fetch complete blocks, reconstruct proofs and process local
+shard descriptions. Custom overlays keep their sender allowlists.
+
+## Optional public relay
+
+Default nodes continue to publish their own candidates and certificates.
+An operator with fast-sync membership or an authorized custom feed may run
+`tos-validator-engine --public-rebroadcast --public-rebroadcast-fanout 4`
+alongside the usual node arguments. The role is off by default. Fanout accepts
+1 through 50 and defaults to 50 when enabled. It controls the public eager
+limit and active neighbour sample. Available neighbours and receive policies
+still limit delivery. Relays advertise the original sender flag, so ensure
+they have a working source feed before enabling this role.
+
+Candidates must match their file hash. Public relay of incoming finality waits
+for signature verification, including the proof-dependent PQ check. Public
+input is excluded from this route. A separate pair of bounded caches remembers
+candidate metadata and certificate evidence. Public external messages enter
+fast-sync only after local admission succeeds and only when enabled.
+
+## Isolated acceptance
+
+Use a Linux host with user namespaces, iproute2, the test Python environment
+and the validator integration binaries. Each invocation creates a fresh
+loopback-only namespace and requires an unused output path.
+
+```sh
+export PYTHONPATH=.:test/tostester/src:test/integration
+python test/integration/quic_overlay_rehearsal.py build /tmp/quic-v16
+python test/integration/quic_overlay_rehearsal.py build /tmp/quic-v17 --mixed
+```
+
+Each run starts four validators and eleven observers. A twelfth observer joins
+from an empty database after height 200. The harness compares masterchain and
+shard hashes, measures public Overlay payload rates and block progress under
+normal conditions and with 8 ms delay and 0.5% loss, then suspends the late
+observer for 25 seconds and checks recovery. The mixed run uses ML-DSA-44,
+65 and 87 with a relay on the first validator. Reported rates exclude transport
+framing and retransmission. This young-chain test does not exercise mature
+persistent snapshot download or prove compatibility with an older binary.
 
 ## Development upgrade
 

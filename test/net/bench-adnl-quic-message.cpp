@@ -364,23 +364,6 @@ class BenchmarkRunner final : public td::actor::Actor {
     }
   }
 
-  td::actor::Task<td::Unit> wait_for_quic_connection(td::actor::ActorId<tos::adnl::AdnlSenderInterface> sender,
-                                                     tos::adnl::AdnlNodeIdShort local_id,
-                                                     tos::adnl::AdnlNodeIdShort peer_id) {
-    auto deadline = td::Timestamp::in(10.0);
-    while (true) {
-      auto [task, promise] = td::actor::StartedTask<std::string>::make_bridge();
-      td::actor::send_closure(sender, &tos::adnl::AdnlSenderInterface::get_conn_ip_str, local_id, peer_id,
-                              std::move(promise));
-      auto result = co_await std::move(task).wrap();
-      if (result.is_ok()) {
-        co_return td::Unit{};
-      }
-      LOG_CHECK(!deadline.is_in_past()) << "QUIC connection did not become ready: " << result.error();
-      co_await td::actor::coro_sleep(td::Timestamp::in(0.01));
-    }
-  }
-
   td::actor::Task<td::Unit> run() {
     auto server = co_await create_node("server", config_.server_port, 1, server_scheduler_);
     auto client = co_await create_node("client", config_.client_port, 2, td::actor::SchedulerId{0});
@@ -393,10 +376,6 @@ class BenchmarkRunner final : public td::actor::Actor {
     co_await td::actor::Yield{};
 
     auto sender = client.sender;
-    if (config_.protocol == Protocol::quic) {
-      co_await wait_for_quic_connection(sender, client.id, server.id);
-    }
-
     auto payload = make_payload();
 
     // Establish the ADNL channel or QUIC connection outside the measurement.

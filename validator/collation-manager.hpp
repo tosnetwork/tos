@@ -19,7 +19,7 @@
 #include <map>
 
 #include "interfaces/validator-manager.h"
-#include "rldp2/rldp.h"
+#include "quic/quic-sender.h"
 
 namespace tos::validator {
 
@@ -29,8 +29,8 @@ class CollationManager : public td::actor::Actor {
  public:
   CollationManager(adnl::AdnlNodeIdShort local_id, td::Ref<ValidatorManagerOptions> opts,
                    td::actor::ActorId<ValidatorManager> manager, td::actor::ActorId<adnl::Adnl> adnl,
-                   td::actor::ActorId<rldp2::Rldp> rldp)
-      : local_id_(local_id), opts_(opts), manager_(manager), adnl_(adnl), rldp_(rldp) {
+                   td::actor::ActorId<quic::QuicSender> quic)
+      : local_id_(local_id), opts_(opts), manager_(manager), adnl_(adnl), quic_(quic) {
   }
 
   void start_up() override;
@@ -55,7 +55,7 @@ class CollationManager : public td::actor::Actor {
   td::Ref<ValidatorManagerOptions> opts_;
   td::actor::ActorId<ValidatorManager> manager_;
   td::actor::ActorId<adnl::Adnl> adnl_;
-  td::actor::ActorId<rldp2::Rldp> rldp_;
+  td::actor::ActorId<quic::QuicSender> quic_;
 
   void collate_shard_block(ShardIdFull shard, BlockIdExt min_masterchain_block_id, std::vector<BlockIdExt> prev,
                            ValidatorId creator, BlockCandidatePriority priority,

@@ -25,15 +25,7 @@ namespace tos::validator::fullnode {
 
 class FullNodeCustomOverlay : public td::actor::Actor {
  public:
-  void process_broadcast(PublicKeyHash src, tos_api::tosNode_blockBroadcast &query);
-  void process_broadcast(PublicKeyHash src, tos_api::tosNode_blockBroadcastCompressed &query);
-  void process_broadcast(PublicKeyHash src, tos_api::tosNode_blockBroadcastCompressedV2 &query);
   void process_broadcast(PublicKeyHash src, tos_api::tosNode_blockFinalityBroadcast &query, std::size_t received_bytes);
-  void process_block_broadcast(PublicKeyHash src, tos_api::tosNode_Broadcast &query);
-
-  void obtain_state_for_decompression(PublicKeyHash src, tos_api::tosNode_blockBroadcastCompressedV2 query);
-  void process_block_broadcast_with_state(PublicKeyHash src, tos_api::tosNode_blockBroadcastCompressedV2 query,
-                                          td::Ref<ShardState> state);
 
   void process_broadcast(PublicKeyHash src, tos_api::tosNode_externalMessageBroadcast &query);
 
@@ -41,7 +33,6 @@ class FullNodeCustomOverlay : public td::actor::Actor {
   void process_broadcast(PublicKeyHash src, tos_api::tosNode_newBlockCandidateBroadcastCompressed &query);
   void process_broadcast(PublicKeyHash src, tos_api::tosNode_newBlockCandidateBroadcastCompressedV2 &query);
   void process_block_candidate_broadcast(PublicKeyHash src, tos_api::tosNode_Broadcast &query);
-  void process_broadcast(PublicKeyHash src, tos_api::tosNode_newShardBlockBroadcast &query);
 
   template <class T>
   void process_broadcast(PublicKeyHash, T &) {
@@ -50,11 +41,9 @@ class FullNodeCustomOverlay : public td::actor::Actor {
   void receive_broadcast(PublicKeyHash src, td::BufferSlice query);
 
   void send_external_message(td::BufferSlice data);
-  void send_broadcast(BlockBroadcast broadcast);
   void send_block_finality_broadcast(BlockFinalityBroadcast finality);
   void send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
                             td::BufferSlice data);
-  void send_shard_block_info(BlockIdExt block_id, CatchainSeqno cc_seqno, td::BufferSlice data);
 
   void set_config(FullNodeConfig config) {
     opts_.config_ = std::move(config);
@@ -65,8 +54,7 @@ class FullNodeCustomOverlay : public td::actor::Actor {
 
   FullNodeCustomOverlay(adnl::AdnlNodeIdShort local_id, CustomOverlayParams params, FileHash zero_state_file_hash,
                         FullNodeOptions opts, td::actor::ActorId<keyring::Keyring> keyring,
-                        td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<adnl::AdnlSenderEx> adnl_sender,
-                        td::actor::ActorId<overlay::Overlays> overlays,
+                        td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
                         td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                         td::actor::ActorId<FullNode> full_node)
       : local_id_(local_id)
@@ -78,7 +66,6 @@ class FullNodeCustomOverlay : public td::actor::Actor {
       , opts_(opts)
       , keyring_(keyring)
       , adnl_(adnl)
-      , adnl_sender_(adnl_sender)
       , overlays_(overlays)
       , validator_manager_(validator_manager)
       , full_node_(full_node) {
@@ -95,7 +82,6 @@ class FullNodeCustomOverlay : public td::actor::Actor {
 
   td::actor::ActorId<keyring::Keyring> keyring_;
   td::actor::ActorId<adnl::Adnl> adnl_;
-  td::actor::ActorId<adnl::AdnlSenderEx> adnl_sender_;
   td::actor::ActorId<overlay::Overlays> overlays_;
   td::actor::ActorId<ValidatorManagerInterface> validator_manager_;
   td::actor::ActorId<FullNode> full_node_;

@@ -38,7 +38,6 @@ DownloadBlockNew::DownloadBlockNew(BlockIdExt block_id, adnl::AdnlNodeIdShort lo
                                    overlay::OverlayIdShort overlay_id, adnl::AdnlNodeIdShort download_from,
                                    td::uint32 priority, td::Timestamp timeout,
                                    td::actor::ActorId<ValidatorManagerInterface> validator_manager,
-                                   td::actor::ActorId<adnl::AdnlSenderInterface> rldp,
                                    td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::Adnl> adnl,
                                    td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<ReceivedBlock> promise)
     : block_id_(block_id)
@@ -48,7 +47,6 @@ DownloadBlockNew::DownloadBlockNew(BlockIdExt block_id, adnl::AdnlNodeIdShort lo
     , priority_(priority)
     , timeout_(timeout)
     , validator_manager_(validator_manager)
-    , rldp_(rldp)
     , overlays_(overlays)
     , adnl_(adnl)
     , client_(client)
@@ -175,9 +173,9 @@ void DownloadBlockNew::got_node_to_download(adnl::AdnlNodeIdShort node) {
 
   td::BufferSlice q = create_serialize_tl_object<tos_api::tosNode_downloadBlockFull>(create_tl_block_id(block_id_));
   if (client_.empty()) {
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_, overlay_id_,
+    td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
                             "get_block_full", std::move(P), deadline.ok(), std::move(q),
-                            FullNode::max_proof_size() + FullNode::max_block_size() + 128, rldp_);
+                            FullNode::max_proof_size() + FullNode::max_block_size() + 128);
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_block_full",
                             create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(q)), deadline.ok(),

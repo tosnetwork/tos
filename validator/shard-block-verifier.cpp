@@ -46,7 +46,7 @@ void ShardBlockVerifier::start_up() {
   td::actor::send_closure(adnl_, &adnl::Adnl::subscribe, local_id_,
                           adnl::Adnl::int_to_bytestring(tos_api::shardBlockVerifier_confirmBlocks::ID),
                           std::make_unique<Callback>(actor_id(this)));
-  td::actor::send_closure(rldp_, &rldp2::Rldp::add_id, local_id_);
+  td::actor::send_closure(quic_, &quic::QuicSender::add_id, local_id_);
 }
 
 void ShardBlockVerifier::tear_down() {
@@ -97,7 +97,7 @@ void ShardBlockVerifier::alarm() {
       td::Promise<td::BufferSlice> P = [SelfId = actor_id(this), key = out.key](td::Result<td::BufferSlice> R) {
         td::actor::send_closure(SelfId, &ShardBlockVerifier::subscription_answered, key, std::move(R));
       };
-      td::actor::send_closure(rldp_, &rldp2::Rldp::send_query, local_id_, out.key.first, "subscribe", std::move(P),
+      td::actor::send_closure(quic_, &quic::QuicSender::send_query, local_id_, out.key.first, "subscribe", std::move(P),
                               td::Timestamp::in(3.0), std::move(out.request));
     }
     for (const auto& key : subscriptions_.recovery().take_newly_unsupported()) {

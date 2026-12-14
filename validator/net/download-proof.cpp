@@ -37,7 +37,6 @@ DownloadProof::DownloadProof(BlockIdExt block_id, bool allow_partial_proof, bool
                              adnl::AdnlNodeIdShort local_id, overlay::OverlayIdShort overlay_id,
                              adnl::AdnlNodeIdShort download_from, td::uint32 priority, td::Timestamp timeout,
                              td::actor::ActorId<ValidatorManagerInterface> validator_manager,
-                             td::actor::ActorId<adnl::AdnlSenderInterface> rldp,
                              td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::Adnl> adnl,
                              td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<td::BufferSlice> promise)
     : block_id_(block_id)
@@ -49,7 +48,6 @@ DownloadProof::DownloadProof(BlockIdExt block_id, bool allow_partial_proof, bool
     , priority_(priority)
     , timeout_(timeout)
     , validator_manager_(validator_manager)
-    , rldp_(rldp)
     , overlays_(overlays)
     , adnl_(adnl)
     , client_(client)
@@ -175,7 +173,8 @@ void DownloadProof::got_node_to_download(adnl::AdnlNodeIdShort node) {
 
   if (client_.empty()) {
     td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
-                            "get_prepare", std::move(P), deadline.ok(), std::move(query));
+                            "get_prepare", std::move(P), deadline.ok(), std::move(query),
+                            adnl::Adnl::huge_packet_max_size());
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_prepare",
                             create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(query)), deadline.ok(),
@@ -217,9 +216,9 @@ void DownloadProof::got_block_proof_description(td::BufferSlice proof_descriptio
               query = create_serialize_tl_object<tos_api::tosNode_downloadKeyBlockProof>(create_tl_block_id(block_id_));
             }
             if (client_.empty()) {
-              td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_,
-                                      overlay_id_, "download block proof", std::move(P), deadline.ok(),
-                                      std::move(query), FullNode::max_proof_size(), rldp_);
+              td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
+                                      "download block proof", std::move(P), deadline.ok(), std::move(query),
+                                      FullNode::max_proof_size());
             } else {
               td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_prepare",
                                       create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(query)),
@@ -248,9 +247,9 @@ void DownloadProof::got_block_proof_description(td::BufferSlice proof_descriptio
                   create_serialize_tl_object<tos_api::tosNode_downloadKeyBlockProofLink>(create_tl_block_id(block_id_));
             }
             if (client_.empty()) {
-              td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_,
-                                      overlay_id_, "download block proof link", std::move(P), deadline.ok(),
-                                      std::move(query), FullNode::max_proof_size(), rldp_);
+              td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
+                                      "download block proof link", std::move(P), deadline.ok(), std::move(query),
+                                      FullNode::max_proof_size());
             } else {
               td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "download block proof link",
                                       create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(query)),

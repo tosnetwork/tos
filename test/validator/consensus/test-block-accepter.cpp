@@ -243,22 +243,14 @@ class ScriptedManager : public ManagerFacade {
   }
 
   td::actor::Task<> accept_block(BlockIdExt, td::Ref<BlockData>, size_t, td::Ref<block::BlockSignatureSet>,
-                                 ValidatorSessionId, int block_mode, int finality_mode, bool shard_desc,
-                                 bool apply) override {
+                                 ValidatorSessionId, int finality_mode, bool shard_desc, bool apply) override {
     using Node = fullnode::FullNode;
     constexpr int all = Node::broadcast_mode_public | Node::broadcast_mode_fast_sync | Node::broadcast_mode_custom;
     if (!apply) {
       fail("finalization must apply the block");
     }
-    if (version_ == 2) {
-      if (block_mode != 0) {
-        fail(PSTRING() << "Plumtree emitted a redundant full block, mode=" << block_mode);
-      }
-      if (finality_mode != all || shard_desc) {
-        fail("Plumtree must publish finality on all routes without a shard descriptor");
-      }
-    } else if (block_mode != all || finality_mode != 0 || !shard_desc) {
-      fail("legacy leader must retain the full block and shard descriptor");
+    if (finality_mode != all || shard_desc != (version_ < 2)) {
+      fail("All versions must publish finality and preserve local descriptor policy");
     }
     {
       std::scoped_lock lock(observations.mutex);

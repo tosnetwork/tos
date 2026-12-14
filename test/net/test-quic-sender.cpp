@@ -1343,6 +1343,11 @@ TEST(QuicSender, BasicQuery) {
     auto resp1 = co_await t.send_query(a, b, "a-to-b");
     ASSERT_EQ(resp1.as_slice(), td::Slice("Qa-to-b"));
 
+    auto outbound = co_await td::actor::ask(a.quic_sender, &tos::quic::QuicSender::get_conn_ip_str, a.id, b.id);
+    ASSERT_EQ(outbound, PSTRING() << b.ip << ":" << b.port + kQuicPortOffset);
+    auto inbound = co_await td::actor::ask(b.quic_sender, &tos::quic::QuicSender::get_conn_ip_str, b.id, a.id);
+    ASSERT_EQ(inbound, PSTRING() << a.ip << ":" << a.port + kQuicPortOffset);
+
     auto resp2 = co_await t.send_query(b, a, "b-to-a");
     ASSERT_EQ(resp2.as_slice(), td::Slice("Qb-to-a"));
 
@@ -2713,12 +2718,12 @@ TEST(QuicSender, ConnectionWaiterHandshakeTimeout) {
     peer.id = tos::adnl::AdnlNodeIdShort{peer.key.compute_public_key().compute_short_id()};
     t.add_peer(a, peer);
 
-    // A caller without a deadline is released by the handshake timeout (5 s), not by the
-    // connection's idle timeout (15 s).
+    // A stats lookup is passive. An actual query with a longer deadline
+    // must still be released by the handshake timeout.
+    auto before = co_await td::actor::ask(a.quic_sender, &tos::quic::QuicSender::get_conn_ip_str, a.id, peer.id);
+    ASSERT_EQ(before, "undefined");
     td::Timer timer;
-    auto [future, promise] = td::actor::StartedTask<std::string>::make_bridge();
-    td::actor::send_closure(a.quic_sender, &tos::quic::QuicSender::get_conn_ip_str, a.id, peer.id, std::move(promise));
-    auto result = co_await std::move(future).wrap();
+    auto result = co_await t.send_query_ex(a, peer, "handshake", 30.0, 1024).wrap();
     ASSERT_TRUE(result.is_error());
     ASSERT_TRUE(timer.elapsed() >= 4.0);
     ASSERT_TRUE(timer.elapsed() < 10.0);

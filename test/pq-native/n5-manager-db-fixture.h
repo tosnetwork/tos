@@ -18,7 +18,7 @@ namespace tos::validator {
 class N5ManagerDbFixture : public ValidatorManagerImpl {
  public:
   N5ManagerDbFixture(BlockIdExt zero_id, std::string root)
-      : ValidatorManagerImpl(ValidatorManagerOptions::create(zero_id, zero_id), std::move(root), {}, {}, {}, {}, {}) {
+      : ValidatorManagerImpl(ValidatorManagerOptions::create(zero_id, zero_id), std::move(root), {}, {}, {}, {}) {
   }
 
   void start_up() override {

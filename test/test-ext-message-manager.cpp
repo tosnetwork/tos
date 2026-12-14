@@ -22,7 +22,7 @@ namespace tos::validator {
 class ExtMessageManagerTestHarness final : public ValidatorManagerImpl {
  public:
   explicit ExtMessageManagerTestHarness(td::Ref<ValidatorManagerOptions> options)
-      : ValidatorManagerImpl(std::move(options), "", {}, {}, {}, {}, {}) {
+      : ValidatorManagerImpl(std::move(options), "", {}, {}, {}, {}) {
   }
   void start_up() override {
   }

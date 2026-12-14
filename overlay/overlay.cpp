@@ -28,7 +28,6 @@
 #include "common/delay.h"
 #include "dht/dht.h"
 #include "keys/encryptor.h"
-#include "rldp2/rldp-inbound-budget.h"
 #include "td/utils/Random.h"
 #include "td/utils/Status.h"
 #include "td/utils/StringBuilder.h"
@@ -57,36 +56,26 @@ static constexpr td::uint64 plumtree_payload_mtu() {
   return static_cast<td::uint64>(Overlays::max_fec_broadcast_size()) + 4096;
 }
 
-// Overlays with the fixed broadcast limit may carry it over RLDP2, which
-// charges each peer identity's unsolicited transfers to a fixed share of its
-// inbound budget. The largest transfer at that limit must fit the share, or
-// RLDP2 would refuse the allowance. Limits derived from network configuration
-// are checked by RLDP2 when the allowance is installed.
-static_assert(rldp2::rldp_transfer_allowance_fits(static_cast<td::uint64>(Overlays::max_fec_broadcast_size()) +
-                                                  OverlayOptions::peer_mtu_envelope()));
-static_assert(rldp2::rldp_transfer_allowance_fits(plumtree_payload_mtu()));
-
-td::actor::ActorOwn<Overlay> Overlay::create_public(td::actor::ActorId<keyring::Keyring> keyring,
-                                                    td::actor::ActorId<adnl::Adnl> adnl,
-                                                    td::actor::ActorId<OverlayManager> manager,
-                                                    td::actor::ActorId<dht::Dht> dht_node,
-                                                    adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
-                                                    std::unique_ptr<Overlays::Callback> callback,
-                                                    OverlayPrivacyRules rules, td::string scope, OverlayOptions opts) {
+td::actor::ActorOwn<Overlay> Overlay::create_public(
+    td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
+    td::actor::ActorId<adnl::AdnlSenderEx> quic, td::actor::ActorId<OverlayManager> manager,
+    td::actor::ActorId<dht::Dht> dht_node, adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
+    std::unique_ptr<Overlays::Callback> callback, OverlayPrivacyRules rules, td::string scope, OverlayOptions opts) {
   std::string actor_name = overlay_actor_name(overlay_id, opts);
   return td::actor::create_actor<OverlayImpl>(
-      std::move(actor_name), keyring, adnl, manager, dht_node, local_id, std::move(overlay_id), OverlayType::Public,
-      std::vector<adnl::AdnlNodeIdShort>(), std::vector<PublicKeyHash>(), OverlayMemberCertificate{},
-      std::move(callback), std::move(rules), std::move(scope), std::move(opts));
+      std::move(actor_name), keyring, adnl, quic, manager, dht_node, local_id, std::move(overlay_id),
+      OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>(), std::vector<PublicKeyHash>(),
+      OverlayMemberCertificate{}, std::move(callback), std::move(rules), std::move(scope), std::move(opts));
 }
 
 td::actor::ActorOwn<Overlay> Overlay::create_private(
     td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
-    td::actor::ActorId<OverlayManager> manager, td::actor::ActorId<dht::Dht> dht_node, adnl::AdnlNodeIdShort local_id,
-    OverlayIdFull overlay_id, std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Overlays::Callback> callback,
-    OverlayPrivacyRules rules, std::string scope, OverlayOptions opts) {
+    td::actor::ActorId<adnl::AdnlSenderEx> quic, td::actor::ActorId<OverlayManager> manager,
+    td::actor::ActorId<dht::Dht> dht_node, adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
+    std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Overlays::Callback> callback, OverlayPrivacyRules rules,
+    std::string scope, OverlayOptions opts) {
   std::string actor_name = overlay_actor_name(overlay_id, opts);
-  return td::actor::create_actor<OverlayImpl>(std::move(actor_name), keyring, adnl, manager, dht_node, local_id,
+  return td::actor::create_actor<OverlayImpl>(std::move(actor_name), keyring, adnl, quic, manager, dht_node, local_id,
                                               std::move(overlay_id), OverlayType::FixedMemberList, std::move(nodes),
                                               std::vector<PublicKeyHash>(), OverlayMemberCertificate{},
                                               std::move(callback), std::move(rules), std::move(scope), std::move(opts));
@@ -94,25 +83,28 @@ td::actor::ActorOwn<Overlay> Overlay::create_private(
 
 td::actor::ActorOwn<Overlay> Overlay::create_semiprivate(
     td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
-    td::actor::ActorId<OverlayManager> manager, td::actor::ActorId<dht::Dht> dht_node, adnl::AdnlNodeIdShort local_id,
-    OverlayIdFull overlay_id, std::vector<adnl::AdnlNodeIdShort> nodes, std::vector<PublicKeyHash> root_public_keys,
+    td::actor::ActorId<adnl::AdnlSenderEx> quic, td::actor::ActorId<OverlayManager> manager,
+    td::actor::ActorId<dht::Dht> dht_node, adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
+    std::vector<adnl::AdnlNodeIdShort> nodes, std::vector<PublicKeyHash> root_public_keys,
     OverlayMemberCertificate cert, std::unique_ptr<Overlays::Callback> callback, OverlayPrivacyRules rules,
     std::string scope, OverlayOptions opts) {
   std::string actor_name = overlay_actor_name(overlay_id, opts);
-  return td::actor::create_actor<OverlayImpl>(std::move(actor_name), keyring, adnl, manager, dht_node, local_id,
+  return td::actor::create_actor<OverlayImpl>(std::move(actor_name), keyring, adnl, quic, manager, dht_node, local_id,
                                               std::move(overlay_id), OverlayType::CertificatedMembers, std::move(nodes),
                                               std::move(root_public_keys), std::move(cert), std::move(callback),
                                               std::move(rules), std::move(scope), std::move(opts));
 }
 
 OverlayImpl::OverlayImpl(td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
-                         td::actor::ActorId<OverlayManager> manager, td::actor::ActorId<dht::Dht> dht_node,
-                         adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id, OverlayType overlay_type,
-                         std::vector<adnl::AdnlNodeIdShort> nodes, std::vector<PublicKeyHash> root_public_keys,
-                         OverlayMemberCertificate cert, std::unique_ptr<Overlays::Callback> callback,
-                         OverlayPrivacyRules rules, td::string scope, OverlayOptions opts)
+                         td::actor::ActorId<adnl::AdnlSenderEx> quic, td::actor::ActorId<OverlayManager> manager,
+                         td::actor::ActorId<dht::Dht> dht_node, adnl::AdnlNodeIdShort local_id,
+                         OverlayIdFull overlay_id, OverlayType overlay_type, std::vector<adnl::AdnlNodeIdShort> nodes,
+                         std::vector<PublicKeyHash> root_public_keys, OverlayMemberCertificate cert,
+                         std::unique_ptr<Overlays::Callback> callback, OverlayPrivacyRules rules, td::string scope,
+                         OverlayOptions opts)
     : keyring_(keyring)
     , adnl_(adnl)
+    , quic_(quic)
     , manager_(manager)
     , dht_node_(dht_node)
     , local_id_(local_id)
@@ -135,18 +127,9 @@ OverlayImpl::OverlayImpl(td::actor::ActorId<keyring::Keyring> keyring, td::actor
   OverlayImpl::update_root_member_list(std::move(nodes), std::move(root_public_keys), std::move(cert));
   update_neighbours(nodes_size);
 
-  if (overlay_type_ == OverlayType::Public &&
-      (!opts_.twostep_broadcast_sender_.empty() || opts_.send_twostep_broadcast_)) {
+  if (overlay_type_ == OverlayType::Public && opts_.send_twostep_broadcast_) {
     VLOG(OVERLAY_WARNING) << "Cannot enable twostep broadcasts in public overlay";
-    opts_.twostep_broadcast_sender_ = {};
     opts_.send_twostep_broadcast_ = false;
-  }
-  if (!opts_.enable_plumtree_broadcast_) {
-    opts_.plumtree_broadcast_sender_ = {};
-  }
-  if (opts_.enable_plumtree_broadcast_ && opts_.plumtree_broadcast_sender_.empty()) {
-    VLOG(OVERLAY_WARNING) << "Plumtree broadcast sender is not set";
-    opts_.enable_plumtree_broadcast_ = false;
   }
   if (overlay_type_ == OverlayType::Public) {
     opts_.local_overlay_member_flags_ = OverlayMemberFlags::public_flags(
@@ -154,17 +137,6 @@ OverlayImpl::OverlayImpl(td::actor::ActorId<keyring::Keyring> keyring, td::actor
     CHECK(OverlayMemberFlags::valid(opts_.local_overlay_member_flags_));
     peer_list_.local_member_flags_ = opts_.local_overlay_member_flags_;
   }
-  if (opts_.send_twostep_broadcast_ && opts_.twostep_broadcast_sender_.empty()) {
-    VLOG(OVERLAY_WARNING) << "Twostep broadcast sender is not set";
-    opts_.send_twostep_broadcast_ = false;
-  }
-  if (!opts_.twostep_broadcast_sender_.empty()) {
-    broadcasts_twostep_.init_sender(opts_.twostep_broadcast_sender_);
-  }
-  if (!opts_.plumtree_broadcast_sender_.empty()) {
-    broadcasts_plumtree_.init_sender(opts_.plumtree_broadcast_sender_);
-  }
-
   receive_peers_rate_limiter_ = td::RateLimiterWindow{10.0, 10 * opts_.nodes_to_send_ * 2 * 10};
   unauthorized_broadcasts_limiter_.broadcast_rate_limiter_ = td::RateLimiterWindow{opts_.unauth_broadcast_rate_limit_};
   unauthorized_broadcasts_limiter_.broadcast_size_rate_limiter_ =
@@ -303,7 +275,7 @@ td::actor::Task<> OverlayImpl::process_broadcast(adnl::AdnlNodeIdShort message_f
 
 td::actor::Task<> OverlayImpl::process_broadcast(adnl::AdnlNodeIdShort message_from,
                                                  tl_object_ptr<tos_api::overlay_broadcastTwostepSimple> bcast) {
-  if (opts_.twostep_broadcast_sender_.empty()) {
+  if (!opts_.send_twostep_broadcast_) {
     co_return td::Status::Error("twostep broadcasts are not enabled");
   }
   co_await broadcasts_twostep_.process_broadcast(this, message_from, std::move(bcast));
@@ -312,7 +284,7 @@ td::actor::Task<> OverlayImpl::process_broadcast(adnl::AdnlNodeIdShort message_f
 
 td::actor::Task<> OverlayImpl::process_broadcast(adnl::AdnlNodeIdShort message_from,
                                                  tl_object_ptr<tos_api::overlay_broadcastTwostepFec> bcast) {
-  if (opts_.twostep_broadcast_sender_.empty()) {
+  if (!opts_.send_twostep_broadcast_) {
     co_return td::Status::Error("twostep broadcasts are not enabled");
   }
   co_await broadcasts_twostep_.process_broadcast(this, message_from, std::move(bcast));
@@ -420,7 +392,9 @@ void OverlayImpl::receive_message(adnl::AdnlNodeIdShort src, tl_object_ptr<tos_a
 
 void OverlayImpl::alarm() {
   bcast_gc();
-  broadcasts_plumtree_.alarm(this);
+  if (opts_.enable_plumtree_broadcast_) {
+    broadcasts_plumtree_.alarm(this);
+  }
 
   if (update_throughput_at_.is_in_past()) {
     double t_elapsed = td::Time::now() - last_throughput_update_.at();
@@ -448,7 +422,7 @@ void OverlayImpl::alarm() {
         }
       });
 
-      td::actor::send_closure(adnl_, &adnl::AdnlSenderInterface::get_conn_ip_str, local_id_, key, std::move(P));
+      td::actor::send_closure(quic_, &adnl::AdnlSenderInterface::get_conn_ip_str, local_id_, key, std::move(P));
     });
     total_traffic = total_traffic_ctr;
     total_traffic.normalize(t_elapsed);
@@ -528,7 +502,9 @@ void OverlayImpl::alarm() {
     alarm_timestamp().relax(update_neighbours_at_);
     alarm_timestamp().relax(update_throughput_at_);
   }
-  alarm_timestamp().relax(broadcasts_plumtree_.next_alarm_at());
+  if (opts_.enable_plumtree_broadcast_) {
+    alarm_timestamp().relax(broadcasts_plumtree_.next_alarm_at());
+  }
 }
 
 void OverlayImpl::start_up() {
@@ -540,12 +516,7 @@ void OverlayImpl::start_up() {
   }
   alarm_timestamp() = td::Timestamp::in(1);
 
-  if (!opts_.twostep_broadcast_sender_.empty()) {
-    td::actor::send_closure(opts_.twostep_broadcast_sender_, &adnl::AdnlSenderEx::add_id, local_id_);
-  }
-  if (opts_.enable_plumtree_broadcast_ && !opts_.plumtree_broadcast_sender_.empty()) {
-    td::actor::send_closure(opts_.plumtree_broadcast_sender_, &adnl::AdnlSenderEx::add_id, local_id_);
-  }
+  td::actor::send_closure(quic_, &adnl::AdnlSenderEx::add_id, local_id_);
   update_peers_mtu();
 }
 
@@ -560,9 +531,7 @@ void OverlayImpl::collect_metrics(td::Promise<td::Unit> done) {
 }
 
 void OverlayImpl::update_peers_mtu() {
-  auto sender =
-      !opts_.twostep_broadcast_sender_.empty() ? opts_.twostep_broadcast_sender_ : opts_.plumtree_broadcast_sender_;
-  if (!sender.empty()) {
+  if (opts_.send_twostep_broadcast_ || opts_.enable_plumtree_broadcast_) {
     td::uint64 mtu = opts_.peer_mtu_for_broadcast_limit(rules_.max_broadcast_size());
     std::vector<adnl::AdnlNodeIdShort> peers;
     iterate_all_peers([&](const adnl::AdnlNodeIdShort &peer_id, const OverlayPeer &peer) {
@@ -570,12 +539,12 @@ void OverlayImpl::update_peers_mtu() {
         peers.push_back(peer_id);
       }
     });
-    peers_mtu_guard_ = adnl::PeersMtuGuard{sender, local_id_, std::move(peers), mtu};
+    peers_mtu_guard_ = adnl::PeersMtuGuard{quic_, local_id_, std::move(peers), mtu};
   }
 }
 
 void OverlayImpl::set_plumtree_eager_mtu_peers(std::vector<adnl::AdnlNodeIdShort> peers) {
-  if (!opts_.enable_plumtree_broadcast_ || opts_.plumtree_broadcast_sender_.empty()) {
+  if (!opts_.enable_plumtree_broadcast_) {
     plumtree_eager_mtu_guard_ = {};
     return;
   }
@@ -588,8 +557,7 @@ void OverlayImpl::set_plumtree_eager_mtu_peers(std::vector<adnl::AdnlNodeIdShort
       peers.end());
   std::sort(peers.begin(), peers.end());
   peers.erase(std::unique(peers.begin(), peers.end()), peers.end());
-  plumtree_eager_mtu_guard_ =
-      adnl::PeersMtuGuard{opts_.plumtree_broadcast_sender_, local_id_, std::move(peers), plumtree_payload_mtu()};
+  plumtree_eager_mtu_guard_ = adnl::PeersMtuGuard{quic_, local_id_, std::move(peers), plumtree_payload_mtu()};
 }
 
 void OverlayImpl::set_test_plumtree_neighbours(std::vector<adnl::AdnlNodeIdShort> neighbours) {
@@ -761,10 +729,6 @@ bool OverlayImpl::can_send_broadcast_plumtree(PublicKeyHash send_as, size_t data
     return false;
   }
   if (!opts_.enable_plumtree_broadcast_) {
-    return false;
-  }
-  if (opts_.plumtree_broadcast_sender_.empty()) {
-    VLOG(OVERLAY_WARNING) << "Plumtree broadcast sender is not set";
     return false;
   }
   if (data_size > Overlays::max_fec_broadcast_size()) {
