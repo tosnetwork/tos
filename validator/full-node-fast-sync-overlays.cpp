@@ -28,6 +28,7 @@
 #include "tos/tos-tl.hpp"
 
 #include "checksum.h"
+#include "fast-sync-broadcast-policy.h"
 #include "full-node-fast-sync-overlays.hpp"
 #include "full-node-serializer.hpp"
 #include "full-node-shard.hpp"
@@ -379,15 +380,12 @@ void FullNodeFastSyncOverlay::init() {
   // Older fast-sync callbacks reject node queries. The overlay itself answers ping on the QUIC stream.
   options.probe_node_capabilities_ = false;
   options.name_ = "fast-sync" + shard_.to_str();
-  if (enable_plumtree_broadcast_ || !shard_.is_masterchain()) {
-    options.default_permanent_members_flags_ = overlay::OverlayMemberFlags::DoNotReceiveBroadcasts;
-  }
-  options.local_overlay_member_flags_ = receive_broadcasts_ ? 0 : overlay::OverlayMemberFlags::DoNotReceiveBroadcasts;
   options.max_slaves_in_semiprivate_overlay_ = FullNode::MAX_FAST_SYNC_OVERLAY_CLIENTS;
   options.broadcast_speed_multiplier_ = broadcast_speed_multiplier_;
   options.send_twostep_broadcast_ = send_twostep_broadcasts_;
   options.enable_plumtree_broadcast_ = enable_plumtree_broadcast_;
   options.is_original_sender_ = is_original_sender;
+  set_fast_sync_broadcast_policy(options, receive_broadcasts_);
   td::actor::send_closure(overlays_, &overlay::Overlays::create_semiprivate_overlay, local_id_,
                           overlay_id_full_.clone(), current_validators_adnl_, root_public_keys_, member_certificate_,
                           std::make_unique<Callback>(actor_id(this)), rules, std::move(scope), options);
@@ -466,8 +464,12 @@ void FullNodeFastSyncOverlay::get_stats_extra(td::Promise<std::string> promise) 
 }
 
 std::pair<td::actor::ActorId<FullNodeFastSyncOverlay>, adnl::AdnlNodeIdShort> FullNodeFastSyncOverlays::choose_overlay(
-    ShardIdFull shard) {
+    ShardIdFull shard, bool require_validator) {
   for (auto &p : id_to_overlays_) {
+    // Membership allows listening. Only current validator IDs can publish here.
+    if (require_validator && !p.second.is_validator_) {
+      continue;
+    }
     auto &overlays = p.second.overlays_;
     ShardIdFull cur_shard = shard;
     while (true) {
