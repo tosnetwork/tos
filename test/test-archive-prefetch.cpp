@@ -71,7 +71,9 @@ TEST(ArchivePrefetch, PendingPrefetchServesRequestOnCompletion) {
   auto p = c.promise();
   ASSERT_TRUE(f.slot.take(201, p));
   ASSERT_TRUE(!c.value.has_value());
+  ASSERT_EQ(0u, f.slot.hits());
   f.slot.complete(*gen, std::string("/tmp/b.pack"));
+  ASSERT_EQ(1u, f.slot.hits());
   ASSERT_TRUE(c.value.has_value());
   ASSERT_EQ(std::string("/tmp/b.pack"), c.value->ok());
   ASSERT_TRUE(f.slot.empty());
@@ -121,8 +123,7 @@ TEST(ArchivePrefetch, FailedPrefetchFallsBackToDownload) {
   ASSERT_TRUE(f.unlinked.empty());
 }
 
-// A failed prefetch with a waiting request hands the error to it (the attempt then
-// fails and the manager retries as it would after its own failed download).
+// A raw waiter without a download fallback still receives the original failure.
 TEST(ArchivePrefetch, FailedPendingPrefetchReportsToWaiter) {
   Fixture f;
   auto gen = f.slot.begin(551);
@@ -132,6 +133,7 @@ TEST(ArchivePrefetch, FailedPendingPrefetchReportsToWaiter) {
   f.slot.complete(*gen, td::Status::Error("remote db not found"));
   ASSERT_TRUE(c.value.has_value());
   ASSERT_TRUE(c.value->is_error());
+  ASSERT_EQ(0u, f.slot.hits());
   ASSERT_TRUE(f.slot.empty());
 }
 
@@ -184,4 +186,58 @@ TEST(ArchivePrefetch, ClearLeavesNoFile) {
     scoped.complete(*g, std::string("/tmp/g.pack"));
   }
   ASSERT_EQ(1u, removed.size());
+}
+
+TEST(ArchivePrefetch, SecondWaiterDoesNotReplaceFirst) {
+  Fixture f;
+  auto gen = f.slot.begin(42);
+  Captured first, second;
+  auto p = first.promise();
+  auto q = second.promise();
+  ASSERT_TRUE(f.slot.take(42, p));
+  ASSERT_TRUE(!f.slot.take(42, q));
+  ASSERT_TRUE(q);
+  ASSERT_TRUE(!first.value);
+  q.set_value(std::string("ordinary"));
+  f.slot.complete(*gen, std::string("prefetched"));
+  ASSERT_EQ(std::string("prefetched"), first.value->ok());
+  ASSERT_EQ(std::string("ordinary"), second.value->ok());
+  ASSERT_EQ(1u, f.slot.hits());
+}
+
+TEST(ArchivePrefetch, FailedFallbackDoesNotRetryAgain) {
+  Fixture f;
+  auto gen = f.slot.begin(42);
+  Captured out;
+  int attempts = 0;
+  auto timeout = td::Timestamp::in(60);
+  f.slot.request(42, timeout, out.promise(), [&](td::Timestamp deadline, td::Promise<std::string> p) {
+    ++attempts;
+    ASSERT_EQ(timeout.at(), deadline.at());
+    ASSERT_TRUE(f.slot.empty());
+    p.set_error(td::Status::Error("ordinary download failed"));
+  });
+  f.slot.complete(*gen, td::Status::Error("prefetch failed"));
+  ASSERT_EQ(1, attempts);
+  ASSERT_TRUE(out.value && out.value->is_error());
+  ASSERT_EQ(std::string("ordinary download failed"), out.value->error().message().str());
+  ASSERT_EQ(0u, f.slot.hits());
+}
+
+TEST(ArchivePrefetch, CancelledAndExpiredRequestsDoNotRestart) {
+  for (bool cancel : {true, false}) {
+    Fixture f;
+    auto gen = f.slot.begin(42);
+    Captured out;
+    int attempts = 0;
+    f.slot.request(42, td::Timestamp::in(cancel ? 60 : -1), out.promise(),
+                   [&](td::Timestamp, td::Promise<std::string>) { ++attempts; });
+    if (cancel) {
+      f.slot.clear();
+    }
+    f.slot.complete(*gen, td::Status::Error("prefetch failed"));
+    ASSERT_TRUE(out.value && out.value->is_error());
+    ASSERT_EQ(0, attempts);
+    ASSERT_EQ(0u, f.slot.hits());
+  }
 }

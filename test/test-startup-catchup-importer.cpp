@@ -33,6 +33,7 @@
 #include "td/utils/filesystem.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
+#include "validator/archive-prefetch.h"
 #include "validator/db/fileref.hpp"
 #include "validator/db/package.hpp"
 #include "validator/fabric.h"
@@ -1132,6 +1133,40 @@ TEST(StartupCatchupImporter, LegacyParseFailureIsNotRetried) {
   ASSERT_EQ(1, t.world->mc_archive_requests);
   ASSERT_EQ(1, t.world->shard_archive_requests);
   ASSERT_EQ(0, t.world->inflight);
+}
+
+TEST(StartupCatchupImporter, PendingPrefetchFailureKeepsAttempt) {
+  Harness t;
+  int downloads = 0;
+  t.world->on_archive = [w = t.world.get(), &downloads](ShardIdFull prefix, td::Promise<std::string> p) {
+    WorldLock lock(w->mu);
+    if (!prefix.is_masterchain()) {
+      p.set_value(w->make_package(prefix));
+      return;
+    }
+    ArchivePrefetchSlot slot([](const std::string&) { UNREACHABLE(); });
+    auto generation = slot.begin(kLocal + 1);
+    auto timeout = td::Timestamp::in(60);
+    slot.request(kLocal + 1, timeout, std::move(p), [&](td::Timestamp deadline, td::Promise<std::string> fallback) {
+      ++downloads;
+      ASSERT_EQ(timeout.at(), deadline.at());
+      fallback.set_value(w->make_package(prefix));
+    });
+    ASSERT_EQ(0, downloads);
+    slot.complete(*generation, td::Status::Error("pending prefetch timed out"));
+  };
+  LegacyResult result;
+  t.start_legacy(result.sink(), kLocal, 0, true);
+  ASSERT_TRUE(t.wait([&] { return result.ready(); }, 15.0));
+  ASSERT_TRUE(result.value->is_ok());
+  ASSERT_EQ(kTop, result.value->ok().first);
+  ASSERT_EQ(kTop, result.value->ok().second);
+  WorldLock lock(t.world->mu);
+  ASSERT_EQ(1, downloads);
+  ASSERT_EQ(1, t.world->mc_archive_requests);
+  ASSERT_EQ(1, t.world->shard_archive_requests);
+  ASSERT_EQ(0, t.world->inflight);
+  ASSERT_TRUE(t.tmp_empty());
 }
 
 // With prefetch enabled, a legacy attempt hints the seqno after its masterchain

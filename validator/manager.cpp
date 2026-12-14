@@ -2608,12 +2608,17 @@ void ValidatorManagerImpl::send_download_archive_request(BlockSeqno mc_seqno, Sh
 
 void ValidatorManagerImpl::request_import_archive(BlockSeqno mc_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
                                                   td::Timestamp timeout, td::Promise<std::string> promise) {
-  if (shard_prefix.is_masterchain() && archive_prefetch_.take(mc_seqno, promise)) {
-    LOG(INFO) << "archive import: masterchain archive #" << mc_seqno << " served by prefetch (hits "
-              << archive_prefetch_.hits() << ")";
+  if (!shard_prefix.is_masterchain() || archive_prefetch_.empty()) {
+    send_download_archive_request(mc_seqno, shard_prefix, std::move(tmp_dir), timeout, std::move(promise));
     return;
   }
-  send_download_archive_request(mc_seqno, shard_prefix, std::move(tmp_dir), timeout, std::move(promise));
+  archive_prefetch_.request(mc_seqno, timeout, std::move(promise),
+                            [SelfId = actor_id(this), mc_seqno, shard_prefix, tmp_dir = std::move(tmp_dir)](
+                                td::Timestamp deadline, td::Promise<std::string> p) mutable {
+                              td::actor::send_closure(SelfId, &ValidatorManagerImpl::send_download_archive_request,
+                                                      mc_seqno, shard_prefix, std::move(tmp_dir), deadline,
+                                                      std::move(p));
+                            });
 }
 
 void ValidatorManagerImpl::prefetch_import_archive(BlockSeqno mc_seqno, std::string tmp_dir) {

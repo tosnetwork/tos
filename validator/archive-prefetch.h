@@ -24,7 +24,9 @@
 
 #include "td/actor/PromiseFuture.h"
 #include "td/utils/Status.h"
+#include "td/utils/Time.h"
 #include "td/utils/int_types.h"
+#include "td/utils/logging.h"
 
 namespace tos {
 
@@ -45,6 +47,7 @@ namespace validator {
 // The class is single-threaded: the owner (the manager actor) calls every method.
 class ArchivePrefetchSlot {
  public:
+  using Download = std::function<void(td::Timestamp, td::Promise<std::string>)>;
   using Unlink = std::function<void(const std::string& path)>;
 
   explicit ArchivePrefetchSlot(Unlink unlink) : unlink_(std::move(unlink)) {
@@ -64,7 +67,9 @@ class ArchivePrefetchSlot {
     }
     clear();
     ++generation_;
-    slot_ = Slot{seqno, generation_, false, {}, {}};
+    slot_.emplace();
+    slot_->seqno = seqno;
+    slot_->generation = generation_;
     return generation_;
   }
 
@@ -78,21 +83,26 @@ class ArchivePrefetchSlot {
       return;
     }
     if (slot_->waiter) {
-      auto waiter = std::move(slot_->waiter);
+      auto pending = std::move(*slot_);
       slot_.reset();
-      waiter.set_result(std::move(result));
+      if (result.is_ok()) {
+        deliver(pending.seqno, std::move(pending.waiter), result.move_as_ok());
+      } else if (pending.fallback && !pending.deadline.is_in_past()) {
+        // Only an actual failed transfer may start an ordinary download.
+        // The slot is already empty, so a failure cannot loop back here.
+        pending.fallback(pending.deadline, std::move(pending.waiter));
+      } else {
+        pending.waiter.set_error(result.move_as_error());
+      }
       return;
     }
     slot_->done = true;
     slot_->result = std::move(result);
   }
 
-  // An import attempt asks for the masterchain archive at seqno. Returns true when
-  // the slot serves the request: promise receives the prefetched file now, or when
-  // its download finishes. Returns false (promise untouched) when the caller must
-  // download: there is no prefetch for this seqno, or the prefetch failed. The slot
-  // is empty afterwards in every case except a pending download for another seqno.
-  bool take(td::uint32 seqno, td::Promise<std::string>& promise) {
+  // Only the first waiter can claim a pending file. On a miss the caller
+  // retains its promise and can download independently.
+  bool take(td::uint32 seqno, td::Promise<std::string>& promise, td::Timestamp deadline = {}, Download fallback = {}) {
     if (!slot_) {
       return false;
     }
@@ -101,8 +111,12 @@ class ArchivePrefetchSlot {
       return false;
     }
     if (!slot_->done) {
+      if (slot_->waiter) {
+        return false;
+      }
       slot_->waiter = std::move(promise);
-      ++hits_;
+      slot_->deadline = deadline;
+      slot_->fallback = std::move(fallback);
       return true;
     }
     if (slot_->result.is_error()) {
@@ -111,9 +125,16 @@ class ArchivePrefetchSlot {
     }
     auto path = slot_->result.move_as_ok();
     slot_.reset();
-    ++hits_;
-    promise.set_value(std::move(path));
+    deliver(seqno, std::move(promise), std::move(path));
     return true;
+  }
+
+  // A pending failure gets the same ordinary download and absolute deadline
+  // as a prefetch that had already failed at the time of the request.
+  void request(td::uint32 seqno, td::Timestamp deadline, td::Promise<std::string> promise, Download download) {
+    if (!take(seqno, promise, deadline, download)) {
+      download(deadline, std::move(promise));
+    }
   }
 
   // Drops the slot. A finished file is removed now; a running download is
@@ -125,10 +146,11 @@ class ArchivePrefetchSlot {
     if (slot_->done && slot_->result.is_ok()) {
       unlink_(slot_->result.ok());
     }
-    if (slot_->waiter) {
-      slot_->waiter.set_error(td::Status::Error("archive prefetch discarded"));
-    }
+    auto waiter = std::move(slot_->waiter);
     slot_.reset();
+    if (waiter) {
+      waiter.set_error(td::Status::Error("archive prefetch discarded"));
+    }
   }
 
   bool empty() const {
@@ -139,12 +161,20 @@ class ArchivePrefetchSlot {
   }
 
  private:
+  void deliver(td::uint32 seqno, td::Promise<std::string> promise, std::string path) {
+    ++hits_;
+    LOG(INFO) << "archive import: masterchain archive #" << seqno << " served by prefetch (hits " << hits_ << ")";
+    promise.set_value(std::move(path));
+  }
+
   struct Slot {
     td::uint32 seqno = 0;
     td::uint64 generation = 0;
     bool done = false;
     td::Result<std::string> result;
     td::Promise<std::string> waiter;
+    td::Timestamp deadline;
+    Download fallback;
   };
 
   Unlink unlink_;
