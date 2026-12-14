@@ -89,7 +89,10 @@ Candidates must match their file hash. Public relay of incoming finality waits
 for signature verification, including the proof-dependent PQ check. Public
 input is excluded from this route. A separate pair of bounded caches remembers
 candidate metadata and certificate evidence. Public external messages enter
-fast-sync only after local admission succeeds and only when enabled.
+fast-sync only after local admission succeeds, when enabled and sent by an
+authorized fast-sync validator. Validators accept ordinary simple and FEC
+messages on that overlay while opting out of incoming Plumtree broadcasts.
+A public shard certificate does not grant fast-sync publishing rights.
 
 ## Isolated acceptance
 

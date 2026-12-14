@@ -5,6 +5,7 @@
 #include "overlay/overlay-node-version.h"
 #include "overlay/overlay.hpp"
 #include "td/utils/tests.h"
+#include "validator/fast-sync-broadcast-policy.h"
 
 namespace tos::overlay {
 
@@ -14,6 +15,13 @@ class OverlayImplPeerCleanupTest {
     CHECK(!overlay.peer_list_.peers_.exists(peer_id));
     overlay.peer_list_.peers_.insert(peer_id, OverlayPeer{OverlayNode{peer_id, overlay.overlay_id_, 0}});
     overlay.broadcasts_plumtree_.add_peer_state_for_test(peer_id);
+  }
+
+  static void add_permanent_peer(OverlayImpl &overlay, adnl::AdnlNodeIdShort id) {
+    OverlayPeer peer{OverlayNode{id, overlay.overlay_id_, overlay.opts_.default_permanent_members_flags_}};
+    peer.set_permanent(true);
+    overlay.peer_list_.peers_.insert(id, std::move(peer));
+    overlay.update_neighbours(0, false);
   }
 
   static void admit(OverlayImpl &overlay, OverlayNode node) {
@@ -173,6 +181,38 @@ TEST(Overlay, ReceivePolicyChangesNeedNewerSignedDescription) {
   node.update(signed_overlay_node(key, overlay, 0, 102));
   ASSERT_EQ(node.flags(), 0u);
   node.check_signature().ensure();
+}
+
+TEST(Overlay, FastSyncExternalMessageNeighbours) {
+  using namespace tos::overlay;
+  using tos::validator::fullnode::set_fast_sync_broadcast_policy;
+  td::Bits256 local_bits, peer_bits;
+  local_bits.as_slice().fill('l');
+  peer_bits.as_slice().fill('p');
+  tos::adnl::AdnlNodeIdShort peer{peer_bits};
+  OverlayOptions opts;
+  opts.enable_plumtree_broadcast_ = true;
+  opts.is_original_sender_ = true;
+  set_fast_sync_broadcast_policy(opts, false);
+  OverlayImpl overlay({}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
+                      OverlayIdFull{td::BufferSlice{"fast-sync-policy"}}, OverlayType::CertificatedMembers, {}, {}, {},
+                      std::make_unique<Overlays::Callback>(), OverlayPrivacyRules{}, "fast-sync-policy",
+                      std::move(opts));
+  OverlayImplPeerCleanupTest::add_permanent_peer(overlay, peer);
+  // Both simple and fixed-neighbour FEC broadcasts draw from the ordinary list.
+  const auto neighbours = overlay.get_neighbours(5);
+  ASSERT_EQ(neighbours.size(), 1u);
+  ASSERT_TRUE(neighbours.front() == peer);
+  ASSERT_TRUE(!overlay.peer_receives_plumtree_broadcasts(peer));
+  auto local = OverlayImplPeerCleanupTest::local_flags(overlay);
+  ASSERT_TRUE(OverlayMemberFlags::receives_regular(local));
+  ASSERT_TRUE(!OverlayMemberFlags::receives_plumtree(local));
+
+  OverlayOptions observer;
+  set_fast_sync_broadcast_policy(observer, true);
+  ASSERT_EQ(observer.local_overlay_member_flags_, 0u);
+  set_fast_sync_broadcast_policy(observer, false);
+  ASSERT_TRUE(!OverlayMemberFlags::receives_regular(observer.local_overlay_member_flags_));
 }
 
 TEST(Overlay, PlumtreePolicyPreservesOrdinaryBroadcasts) {
