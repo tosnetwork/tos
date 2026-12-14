@@ -36,9 +36,14 @@ namespace validator {
 // needs) and applies its blocks.
 //
 // Two modes share the code:
-// - legacy: each required shard archive is requested once per slice, with a
-//   3600-second download timeout. After downloads settle, the manager receives
-//   the applied frontiers or a download error and decides whether to retry;
+// - legacy: each required shard archive is requested with a 3600-second download
+//   timeout. A failed download is retried at once for that shard prefix (each
+//   download picks a random peer), while the attempt's retry budget (ValidatorManagerOptions::
+//   get_archive_shard_retries, shared by all prefixes) lasts. A package that fails
+//   to parse is not retried. After downloads settle, the manager receives the
+//   applied frontiers or a download error and decides whether to retry. With
+//   archive prefetch enabled, the importer tells the manager where the next
+//   attempt is expected to start once the masterchain package is read;
 // - bounded (the startup catch-up mode): every network and compute child is
 //   bounded by the attempt deadline, the first error or the deadline makes the
 //   importer drain (no new work, no retries, late downloads unlinked), and the
@@ -122,6 +127,8 @@ class ArchiveImporter : public td::actor::Actor {
   virtual void request_masterchain_state(BlockHandle handle, td::Promise<td::Ref<ShardState>> promise);
   virtual void request_masterchain_state_short(BlockIdExt block_id, td::Promise<td::Ref<ShardState>> promise);
   virtual void request_block_handle(BlockIdExt block_id, bool force, td::Promise<BlockHandle> promise);
+  // A hint for the manager: the next import is expected to start at this seqno.
+  virtual void request_prefetch(BlockSeqno masterchain_seqno);
 
   // The clock the attempt deadline is compared with.
   virtual double clock_now() const;
@@ -140,6 +147,10 @@ class ArchiveImporter : public td::actor::Actor {
   // attempt deadline, and never runs past it.
   std::optional<td::Timestamp> check_timeout(double cap_seconds) const;
   bool deadline_passed() const;
+  // Records the time since the previous phase boundary into slot (once) and
+  // starts the next phase.
+  void mark_phase(double& slot);
+  void log_attempt_summary(const td::Status* error) const;
   void settled(Child child);
   void fail(td::Status error);
   void maybe_publish();
@@ -184,6 +195,19 @@ class ArchiveImporter : public td::actor::Actor {
   td::Ref<MasterchainState> start_state_;
   size_t pending_shard_archives_ = 0;
   td::Status legacy_shard_download_error_;
+  td::uint32 legacy_shard_retries_used_ = 0;
+  // The error a legacy attempt with partial progress ended on, for its summary.
+  td::Status attempt_error_;
+
+  // Elapsed seconds per phase of one attempt, for the attempt summary.
+  struct PhaseTimings {
+    double mc_download = 0;
+    double mc_process = 0;
+    double shard_download = 0;
+    double shard_process = 0;
+  };
+  PhaseTimings timings_;
+  double phase_started_at_ = 0;
 
   bool imported_any_ = false;
   bool have_shard_blocks_ = false;

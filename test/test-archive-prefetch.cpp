@@ -1,0 +1,187 @@
+/*
+    This file is part of TOS Blockchain source code.
+
+    TOS Blockchain is free software; you can redistribute it and/or
+    modify it under the terms of the GNU General Public License
+    as published by the Free Software Foundation; either version 2
+    of the License, or (at your option) any later version.
+
+    TOS Blockchain is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    Copyright 2025-2026 TOS Blockchain Teams
+*/
+
+// The single prefetched masterchain archive of a network archive import: which
+// request it serves, and that every file it does not hand over is removed.
+
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "td/utils/tests.h"
+#include "validator/archive-prefetch.h"
+
+using tos::validator::ArchivePrefetchSlot;
+
+namespace {
+
+struct Fixture {
+  std::vector<std::string> unlinked;
+  ArchivePrefetchSlot slot{[this](const std::string& path) { unlinked.push_back(path); }};
+};
+
+struct Captured {
+  std::optional<td::Result<std::string>> value;
+  td::Promise<std::string> promise() {
+    return [this](td::Result<std::string> R) { value.emplace(std::move(R)); };
+  }
+};
+
+}  // namespace
+
+// A finished prefetch serves the request for its seqno, once.
+TEST(ArchivePrefetch, FinishedPrefetchServesMatchingRequest) {
+  Fixture f;
+  auto gen = f.slot.begin(101);
+  ASSERT_TRUE(gen.has_value());
+  f.slot.complete(*gen, std::string("/tmp/a.pack"));
+  Captured c;
+  auto p = c.promise();
+  ASSERT_TRUE(f.slot.take(101, p));
+  ASSERT_TRUE(c.value.has_value());
+  ASSERT_TRUE(c.value->is_ok());
+  ASSERT_EQ(std::string("/tmp/a.pack"), c.value->ok());
+  ASSERT_TRUE(f.slot.empty());
+  ASSERT_TRUE(f.unlinked.empty());
+  Captured again;
+  auto p2 = again.promise();
+  ASSERT_TRUE(!f.slot.take(101, p2));
+  ASSERT_EQ(1u, f.slot.hits());
+}
+
+// A request that arrives while the prefetch is still downloading waits for it.
+TEST(ArchivePrefetch, PendingPrefetchServesRequestOnCompletion) {
+  Fixture f;
+  auto gen = f.slot.begin(201);
+  ASSERT_TRUE(gen.has_value());
+  Captured c;
+  auto p = c.promise();
+  ASSERT_TRUE(f.slot.take(201, p));
+  ASSERT_TRUE(!c.value.has_value());
+  f.slot.complete(*gen, std::string("/tmp/b.pack"));
+  ASSERT_TRUE(c.value.has_value());
+  ASSERT_EQ(std::string("/tmp/b.pack"), c.value->ok());
+  ASSERT_TRUE(f.slot.empty());
+  ASSERT_TRUE(f.unlinked.empty());
+}
+
+// A request for another seqno is not served; the unusable file is removed and the
+// caller downloads itself.
+TEST(ArchivePrefetch, MismatchedSeqnoDiscardsFile) {
+  Fixture f;
+  auto gen = f.slot.begin(301);
+  f.slot.complete(*gen, std::string("/tmp/c.pack"));
+  Captured c;
+  auto p = c.promise();
+  ASSERT_TRUE(!f.slot.take(250, p));
+  ASSERT_TRUE(!c.value.has_value());
+  ASSERT_TRUE(f.slot.empty());
+  ASSERT_EQ(1u, f.unlinked.size());
+  ASSERT_EQ(std::string("/tmp/c.pack"), f.unlinked[0]);
+}
+
+// A mismatched request while the prefetch still downloads drops it; the file that
+// arrives later belongs to nobody and is removed.
+TEST(ArchivePrefetch, LateFileOfDiscardedPrefetchIsRemoved) {
+  Fixture f;
+  auto gen = f.slot.begin(401);
+  Captured c;
+  auto p = c.promise();
+  ASSERT_TRUE(!f.slot.take(399, p));
+  ASSERT_TRUE(f.slot.empty());
+  f.slot.complete(*gen, std::string("/tmp/d.pack"));
+  ASSERT_EQ(1u, f.unlinked.size());
+  ASSERT_EQ(std::string("/tmp/d.pack"), f.unlinked[0]);
+  ASSERT_TRUE(f.slot.empty());
+}
+
+// A failed prefetch does not serve the request: the caller downloads itself.
+TEST(ArchivePrefetch, FailedPrefetchFallsBackToDownload) {
+  Fixture f;
+  auto gen = f.slot.begin(501);
+  f.slot.complete(*gen, td::Status::Error("timeout for adnl query get_archive_info"));
+  Captured c;
+  auto p = c.promise();
+  ASSERT_TRUE(!f.slot.take(501, p));
+  ASSERT_TRUE(!c.value.has_value());
+  ASSERT_TRUE(f.slot.empty());
+  ASSERT_TRUE(f.unlinked.empty());
+}
+
+// A failed prefetch with a waiting request hands the error to it (the attempt then
+// fails and the manager retries as it would after its own failed download).
+TEST(ArchivePrefetch, FailedPendingPrefetchReportsToWaiter) {
+  Fixture f;
+  auto gen = f.slot.begin(551);
+  Captured c;
+  auto p = c.promise();
+  ASSERT_TRUE(f.slot.take(551, p));
+  f.slot.complete(*gen, td::Status::Error("remote db not found"));
+  ASSERT_TRUE(c.value.has_value());
+  ASSERT_TRUE(c.value->is_error());
+  ASSERT_TRUE(f.slot.empty());
+}
+
+// Hinting the same seqno twice starts one download; a new seqno replaces the old
+// prefetch, whose file is removed when it arrives.
+TEST(ArchivePrefetch, OnePrefetchAtATime) {
+  Fixture f;
+  auto first = f.slot.begin(601);
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(!f.slot.begin(601).has_value());
+  auto second = f.slot.begin(701);
+  ASSERT_TRUE(second.has_value());
+  ASSERT_TRUE(*second != *first);
+  f.slot.complete(*first, std::string("/tmp/old.pack"));
+  ASSERT_EQ(1u, f.unlinked.size());
+  ASSERT_EQ(std::string("/tmp/old.pack"), f.unlinked[0]);
+  f.slot.complete(*second, std::string("/tmp/new.pack"));
+  Captured c;
+  auto p = c.promise();
+  ASSERT_TRUE(f.slot.take(701, p));
+  ASSERT_EQ(std::string("/tmp/new.pack"), c.value->ok());
+  ASSERT_EQ(1u, f.unlinked.size());
+}
+
+// Clearing removes a finished file and fails a waiting request; a running download
+// is removed when it completes. The destructor clears too.
+TEST(ArchivePrefetch, ClearLeavesNoFile) {
+  Fixture f;
+  auto gen = f.slot.begin(801);
+  f.slot.complete(*gen, std::string("/tmp/e.pack"));
+  f.slot.clear();
+  ASSERT_EQ(1u, f.unlinked.size());
+  ASSERT_TRUE(f.slot.empty());
+
+  auto gen2 = f.slot.begin(802);
+  Captured c;
+  auto p = c.promise();
+  ASSERT_TRUE(f.slot.take(802, p));
+  f.slot.clear();
+  ASSERT_TRUE(c.value.has_value());
+  ASSERT_TRUE(c.value->is_error());
+  f.slot.complete(*gen2, std::string("/tmp/f.pack"));
+  ASSERT_EQ(2u, f.unlinked.size());
+  ASSERT_EQ(std::string("/tmp/f.pack"), f.unlinked[1]);
+
+  std::vector<std::string> removed;
+  {
+    ArchivePrefetchSlot scoped{[&](const std::string& path) { removed.push_back(path); }};
+    auto g = scoped.begin(900);
+    scoped.complete(*g, std::string("/tmp/g.pack"));
+  }
+  ASSERT_EQ(1u, removed.size());
+}

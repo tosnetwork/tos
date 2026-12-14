@@ -1764,6 +1764,8 @@ td::Status ValidatorEngine::load_global_config() {
   validator_options_.write().set_celldb_disable_bloom_filter(celldb_disable_bloom_filter_);
   validator_options_.write().set_unsynced_liteserver(unsynced_liteserver_);
   validator_options_.write().set_max_open_archive_files(max_open_archive_files_);
+  validator_options_.write().set_archive_shard_retries(archive_shard_retries_);
+  validator_options_.write().set_archive_prefetch(archive_prefetch_);
   validator_options_.write().set_archive_preload_period(archive_preload_period_);
   validator_options_.write().set_disable_rocksdb_stats(disable_rocksdb_stats_);
   validator_options_.write().set_nonfinal_ls_queries_enabled(nonfinal_ls_queries_enabled_);
@@ -6892,6 +6894,35 @@ int main(int argc, char *argv[]) {
       [&](td::Slice s) -> td::Status {
         TRY_RESULT(v, td::to_integer_safe<size_t>(s));
         acts.push_back([&x, v]() { td::actor::send_closure(x, &ValidatorEngine::set_max_open_archive_files, v); });
+        return td::Status::OK();
+      });
+  p.add_checked_option(
+      '\0', "archive-shard-retries",
+      PSTRING() << "during network archive import, retry a failed shard archive download for that shard only, "
+                   "up to this many times, before restarting the import from the coherent frontier (default: "
+                << tos::validator::ValidatorManagerOptions::default_archive_shard_retries() << "; 0 disables; at most "
+                << tos::validator::ValidatorManagerOptions::max_archive_shard_retries() << ")",
+      [&](td::Slice s) -> td::Status {
+        TRY_RESULT(v, td::to_integer_safe<td::uint32>(s));
+        if (v > tos::validator::ValidatorManagerOptions::max_archive_shard_retries()) {
+          return td::Status::Error(PSTRING() << "archive-shard-retries must be at most "
+                                             << tos::validator::ValidatorManagerOptions::max_archive_shard_retries());
+        }
+        acts.push_back([&x, v]() { td::actor::send_closure(x, &ValidatorEngine::set_archive_shard_retries, v); });
+        return td::Status::OK();
+      });
+  p.add_checked_option(
+      '\0', "archive-prefetch",
+      "during network archive import, download the next masterchain archive while the current one is applied "
+      "(0 or 1; default: 0)",
+      [&](td::Slice s) -> td::Status {
+        TRY_RESULT(v, td::to_integer_safe<int>(s));
+        if (v != 0 && v != 1) {
+          return td::Status::Error("archive-prefetch must be 0 or 1");
+        }
+        bool enabled = v == 1;
+        acts.push_back(
+            [&x, enabled]() { td::actor::send_closure(x, &ValidatorEngine::set_archive_prefetch, enabled); });
         return td::Status::OK();
       });
   p.add_checked_option(

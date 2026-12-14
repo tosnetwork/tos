@@ -2606,6 +2606,39 @@ void ValidatorManagerImpl::send_download_archive_request(BlockSeqno mc_seqno, Sh
   callback_->download_archive(mc_seqno, shard_prefix, std::move(tmp_dir), timeout, std::move(promise));
 }
 
+void ValidatorManagerImpl::request_import_archive(BlockSeqno mc_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
+                                                  td::Timestamp timeout, td::Promise<std::string> promise) {
+  if (shard_prefix.is_masterchain() && archive_prefetch_.take(mc_seqno, promise)) {
+    LOG(INFO) << "archive import: masterchain archive #" << mc_seqno << " served by prefetch (hits "
+              << archive_prefetch_.hits() << ")";
+    return;
+  }
+  send_download_archive_request(mc_seqno, shard_prefix, std::move(tmp_dir), timeout, std::move(promise));
+}
+
+void ValidatorManagerImpl::prefetch_import_archive(BlockSeqno mc_seqno, std::string tmp_dir) {
+  if (!opts_->get_archive_prefetch() || !out_of_sync() || prestart_completion_started_) {
+    return;
+  }
+  auto generation = archive_prefetch_.begin(mc_seqno);
+  if (!generation) {
+    return;
+  }
+  LOG(INFO) << "archive import: prefetching masterchain archive #" << mc_seqno;
+  send_download_archive_request(mc_seqno, ShardIdFull{masterchainId}, std::move(tmp_dir), td::Timestamp::in(3600.0),
+                                [SelfId = actor_id(this), generation = *generation](td::Result<std::string> R) {
+                                  td::actor::send_closure(SelfId, &ValidatorManagerImpl::got_prefetched_import_archive,
+                                                          generation, std::move(R));
+                                });
+}
+
+void ValidatorManagerImpl::got_prefetched_import_archive(td::uint64 generation, td::Result<std::string> R) {
+  if (R.is_error()) {
+    LOG(INFO) << "archive import: prefetch failed: " << R.error();
+  }
+  archive_prefetch_.complete(generation, std::move(R));
+}
+
 void ValidatorManagerImpl::get_block_proof_link_from_import(BlockIdExt block_id, BlockIdExt masterchain_block_id,
                                                             td::Promise<td::BufferSlice> promise) {
   auto it = to_import_all_.upper_bound(masterchain_block_id.seqno() + 1);
@@ -3543,6 +3576,7 @@ void ValidatorManagerImpl::checked_archive_slice(BlockSeqno new_last_mc_seqno, B
 
 void ValidatorManagerImpl::finish_prestart_sync() {
   to_import_.clear();
+  archive_prefetch_.clear();
   completed_prestart_sync();
 }
 
