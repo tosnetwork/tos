@@ -52,8 +52,8 @@ class PeerManager : public td::actor::Actor {
   void send_query(tos::PeerId src, tos::PeerId dst, td::BufferSlice query, td::Promise<td::BufferSlice> promise) {
     TRY_RESULT_PROMISE(promise, src_id, peer_to_andl(src));
     TRY_RESULT_PROMISE(promise, dst_id, peer_to_andl(dst));
-    send_closure(overlays_, &tos::overlay::Overlays::send_query_via, dst_id, src_id, overlay_id_.compute_short_id(), "",
-                 std::move(promise), td::Timestamp::in(10), std::move(query), 1 << 25, rldp_);
+    send_closure(overlays_, &tos::overlay::Overlays::send_query, dst_id, src_id, overlay_id_.compute_short_id(), "",
+                 std::move(promise), td::Timestamp::in(10), std::move(query), 1 << 25);
   }
 
   void execute_query(tos::adnl::AdnlNodeIdShort src, tos::adnl::AdnlNodeIdShort dst, td::BufferSlice data,
@@ -147,6 +147,7 @@ class PeerManager : public td::actor::Actor {
       };
       tos::overlay::OverlayOptions opts;
       opts.announce_self_ = !client_mode_;
+      opts.probe_node_capabilities_ = false;
       opts.frequent_dht_lookup_ = true;
       send_closure(overlays_, &tos::overlay::Overlays::create_public_overlay_ex, src_id, overlay_id_.clone(),
                    std::make_unique<Callback>(actor_id(this), src_id), rules, R"({ "type": "storage" })", opts);

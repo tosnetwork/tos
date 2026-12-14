@@ -18,7 +18,7 @@
 #include <map>
 
 #include "interfaces/validator-manager.h"
-#include "rldp2/rldp.h"
+#include "quic/quic-sender.h"
 #include "validator/shard-block-confirmations.h"
 #include "validator/shard-block-subscription.h"
 
@@ -28,13 +28,13 @@ class ShardBlockVerifier : public td::actor::Actor {
  public:
   ShardBlockVerifier(adnl::AdnlNodeIdShort local_id, td::Ref<MasterchainState> last_masterchain_state,
                      td::Ref<ValidatorManagerOptions> opts, td::actor::ActorId<ValidatorManager> manager,
-                     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<rldp2::Rldp> rldp)
+                     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<quic::QuicSender> quic)
       : local_id_(local_id)
       , last_masterchain_state_(last_masterchain_state)
       , opts_(std::move(opts))
       , manager_(std::move(manager))
       , adnl_(std::move(adnl))
-      , rldp_(std::move(rldp))
+      , quic_(std::move(quic))
       , confirmations_([this](const BlockIdExt& block_id) { return registered_seqno(block_id); }) {
   }
 
@@ -58,7 +58,7 @@ class ShardBlockVerifier : public td::actor::Actor {
   td::Ref<ValidatorManagerOptions> opts_;
   td::actor::ActorId<ValidatorManager> manager_;
   td::actor::ActorId<adnl::Adnl> adnl_;
-  td::actor::ActorId<rldp2::Rldp> rldp_;
+  td::actor::ActorId<quic::QuicSender> quic_;
 
   td::Ref<ShardBlockVerifierConfig> config_;
   std::set<adnl::AdnlNodeIdShort> all_trusted_nodes_;

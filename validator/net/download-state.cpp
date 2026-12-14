@@ -46,7 +46,6 @@ DownloadState::DownloadState(BlockIdExt block_id, BlockIdExt masterchain_block_i
                              adnl::AdnlNodeIdShort local_id, overlay::OverlayIdShort overlay_id,
                              adnl::AdnlNodeIdShort download_from, td::uint32 priority, td::Timestamp timeout,
                              td::actor::ActorId<ValidatorManagerInterface> validator_manager,
-                             td::actor::ActorId<adnl::AdnlSenderInterface> rldp,
                              td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::Adnl> adnl,
                              td::actor::ActorId<adnl::AdnlExtClient> client,
                              td::Promise<DownloadedPersistentState> promise)
@@ -60,7 +59,6 @@ DownloadState::DownloadState(BlockIdExt block_id, BlockIdExt masterchain_block_i
     , priority_(priority)
     , timeout_(timeout)
     , validator_manager_(validator_manager)
-    , rldp_(rldp)
     , overlays_(overlays)
     , adnl_(adnl)
     , client_(client)
@@ -396,7 +394,8 @@ void DownloadState::got_node_to_download(adnl::AdnlNodeIdShort node) {
 
   if (client_.empty()) {
     td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
-                            "get_prepare", std::move(P), deadline.ok(), std::move(query));
+                            "get_prepare", std::move(P), deadline.ok(), std::move(query),
+                            adnl::Adnl::huge_packet_max_size());
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_prepare",
                             create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(query)), deadline.ok(),
@@ -442,9 +441,9 @@ void DownloadState::got_block_state_description(td::BufferSlice data) {
             td::BufferSlice query =
                 create_serialize_tl_object<tos_api::tosNode_downloadZeroState>(create_tl_block_id(block_id_));
             if (client_.empty()) {
-              td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_,
-                                      overlay_id_, "download state", std::move(P), deadline.ok(), std::move(query),
-                                      FullNode::max_zerostate_size(), rldp_);
+              td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
+                                      "download state", std::move(P), deadline.ok(), std::move(query),
+                                      FullNode::max_zerostate_size());
             } else {
               td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "download state",
                                       create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(query)),
@@ -500,8 +499,8 @@ void DownloadState::request_total_size() {
       create_tl_object<tos_api::tosNode_persistentStateIdV2>(
           create_tl_block_id(block_id_), create_tl_block_id(masterchain_block_id_), effective_shard_));
   if (client_.empty()) {
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_, overlay_id_,
-                            "get size", std::move(P), deadline.ok(), std::move(query), 1024, rldp_);
+    td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
+                            "get size", std::move(P), deadline.ok(), std::move(query), 1024);
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get size",
                             create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(query)), deadline.ok(),
@@ -614,7 +613,7 @@ void DownloadState::got_block_state_part(td::BufferSlice data, td::uint32 reques
 }
 
 void DownloadState::slice_failed(td::Status error) {
-  // RLDP2 may time out when the serving peer temporarily exhausts its heavy
+  // A query may time out when the serving peer temporarily exhausts its heavy
   // request window. Only a validated reply advances sum_ or writes the file.
   if (error.code() != ErrorCode::timeout || slice_retries_ >= 2) {
     abort_query(std::move(error));
@@ -652,8 +651,8 @@ void DownloadState::request_state_slice() {
           create_tl_block_id(block_id_), create_tl_block_id(masterchain_block_id_), effective_shard_),
       sum_, part_size);
   if (client_.empty()) {
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_, overlay_id_,
-                            "download state", std::move(P), deadline.ok(), std::move(query), part_size + 1024, rldp_);
+    td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
+                            "download state", std::move(P), deadline.ok(), std::move(query), part_size + 1024);
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "download state",
                             create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(query)), deadline.ok(),

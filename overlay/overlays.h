@@ -310,6 +310,7 @@ struct OverlayOptions {
 
   std::string name_ = "";
   bool announce_self_ = true;
+  bool probe_node_capabilities_ = true;  // Fast-sync and storage use overlay.ping.
   bool frequent_dht_lookup_ = false;
   td::uint32 local_overlay_member_flags_ = 0;
   td::int32 max_slaves_in_semiprivate_overlay_ = 5;
@@ -324,7 +325,6 @@ struct OverlayOptions {
 
   // Empty: all permanent peers. Non-empty: restrict to these permanent peers.
   std::set<adnl::AdnlNodeIdShort> twostep_intermediate_nodes_ = {};
-  td::actor::ActorId<adnl::AdnlSenderEx> twostep_broadcast_sender_ = {};
   bool send_twostep_broadcast_ = false;
   bool allow_old_broadcasts_ = true;  // non-twostep broadcasts
 
@@ -332,7 +332,7 @@ struct OverlayOptions {
     td::uint32 k_ = 30;
     td::uint32 parts_ = 45;
     td::uint32 tree_slots_ = parts_ + 1;
-    td::uint32 validator_eager_limit_ = 1;
+    td::uint32 original_sender_eager_limit_ = 1;
     td::uint32 eager_limit_ = 4;  // 1 incoming, so fanout is practically 3
     td::uint32 active_neighbours_ = 5;
     td::uint32 repair_timeout_ms_ = 200;
@@ -343,7 +343,6 @@ struct OverlayOptions {
 
   bool enable_plumtree_broadcast_ = false;
   bool is_original_sender_ = false;
-  td::actor::ActorId<adnl::AdnlSenderEx> plumtree_broadcast_sender_ = {};
   PlumtreeFecOptions plumtree_fec_options_;
 
   td::RateLimiterWindow::Params auth_broadcast_rate_limit_ = {};
@@ -424,7 +423,9 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
   }
 
   static td::actor::ActorOwn<Overlays> create(std::string db_root, td::actor::ActorId<keyring::Keyring> keyring,
-                                              td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<dht::Dht> dht,
+                                              td::actor::ActorId<adnl::Adnl> adnl,
+                                              td::actor::ActorId<adnl::AdnlSenderEx> quic,
+                                              td::actor::ActorId<dht::Dht> dht,
                                               OverlayManagerBufferLimits buffer_limits = {});
 
   virtual void update_dht_node(td::actor::ActorId<dht::Dht> dht) = 0;
@@ -450,11 +451,7 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
 
   virtual void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id,
                           std::string name, td::Promise<td::BufferSlice> promise, td::Timestamp timeout,
-                          td::BufferSlice query) = 0;
-  virtual void send_query_via(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id,
-                              std::string name, td::Promise<td::BufferSlice> promise, td::Timestamp timeout,
-                              td::BufferSlice query, td::uint64 max_answer_size,
-                              td::actor::ActorId<adnl::AdnlSenderInterface> via) = 0;
+                          td::BufferSlice query, td::uint64 max_answer_size) = 0;
   void send_multiple_messages(std::vector<adnl::AdnlNodeIdShort> dst, adnl::AdnlNodeIdShort src,
                               OverlayIdShort overlay_id, td::BufferSlice object) {
     for (auto &n : dst) {
@@ -464,8 +461,6 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
 
   virtual void send_message(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id,
                             td::BufferSlice object) = 0;
-  virtual void send_message_via(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id,
-                                td::BufferSlice object, td::actor::ActorId<adnl::AdnlSenderInterface> via) = 0;
 
   virtual void send_broadcast(adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id, td::BufferSlice object) = 0;
   virtual void send_broadcast_ex(adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id, PublicKeyHash send_as,

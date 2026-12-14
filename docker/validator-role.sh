@@ -213,6 +213,7 @@ LONG_OPTIONS_WITH_ARGUMENT="
   json-rpc-cache-ttl
   json-rpc-trusted-proxy
   json-rpc-source-budget
+  public-rebroadcast-fanout
   quic-flood-control
   persistent-state-download-cap
   persistent-state-processing-cap
@@ -256,6 +257,7 @@ LONG_OPTIONS_WITHOUT_ARGUMENT="
   json-rpc-without-wallet-index
   json-rpc-expose-consensus-status
   json-rpc-trust-proxy-headers
+  public-rebroadcast
   persistent-state-allow-oversize-single-file
   dht-server
 "

@@ -295,4 +295,4 @@ target_link_libraries(validator-hardfork PUBLIC tos_pq_consensus_signer tos_pq_c
 
 target_link_libraries(full-node PUBLIC validator-state-download-budget)
 target_link_libraries(full-node PUBLIC validator-measurement)
-target_link_libraries(full-node PRIVATE tdactor adnl rldp2 tl_api dht tdfec overlay tos_db)
+target_link_libraries(full-node PRIVATE tdactor adnl tl_api dht tdfec overlay tos_db)

@@ -140,7 +140,7 @@ class WithholdingManager : public ValidatorManagerImpl {
  public:
   WithholdingManager(std::string root, td::actor::ActorId<keyring::Keyring> keys, td::actor::ActorId<adnl::Adnl> adnl,
                      td::actor::ActorId<rldp2::Rldp> rldp, td::actor::ActorId<overlay::Overlays> overlays)
-      : ValidatorManagerImpl(ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}), root, keys, adnl, rldp,
+      : ValidatorManagerImpl(ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}), root, keys, adnl,
                              td::actor::ActorId<quic::QuicSender>{}, overlays) {
   }
   // The group only asks for waits and reports its database closed, so none of
@@ -200,7 +200,8 @@ class Fixture {
       adnl_ = adnl::Adnl::create(root_, keys_.get());
       td::actor::send_closure(adnl_, &adnl::Adnl::register_network_manager, net_.get());
       rldp_ = rldp2::Rldp::create(adnl_.get());
-      overlays_ = overlay::Overlays::create(root_, keys_.get(), adnl_.get(), td::actor::ActorId<dht::Dht>{});
+      overlays_ =
+          overlay::Overlays::create(root_, keys_.get(), adnl_.get(), rldp_.get(), td::actor::ActorId<dht::Dht>{});
       manager_ = td::actor::create_actor<WithholdingManager>("retirement manager", root_, keys_.get(), adnl_.get(),
                                                              rldp_.get(), overlays_.get());
       auto address = adnl::TestLoopbackNetworkManager::generate_dummy_addr_list();

@@ -24,19 +24,10 @@ namespace tos::validator::fullnode {
 
 class FullNodeFastSyncOverlay : public td::actor::Actor {
  public:
-  void process_broadcast(PublicKeyHash src, tos_api::tosNode_blockBroadcast& query);
-  void process_broadcast(PublicKeyHash src, tos_api::tosNode_blockBroadcastCompressed& query);
-  void process_broadcast(PublicKeyHash src, tos_api::tosNode_blockBroadcastCompressedV2& query);
   void process_broadcast(PublicKeyHash src, tos_api::tosNode_blockFinalityBroadcast& query, std::size_t received_bytes);
   void process_broadcast(PublicKeyHash src, tos_api::tosNode_outMsgQueueProofBroadcast& query);
-  void process_block_broadcast(PublicKeyHash src, tos_api::tosNode_Broadcast& query);
   void process_block_finality_broadcast(PublicKeyHash src, tos_api::tosNode_blockFinalityBroadcast& query,
                                         std::size_t received_bytes);
-  void obtain_state_for_decompression(PublicKeyHash src, tos_api::tosNode_blockBroadcastCompressedV2 query);
-  void process_block_broadcast_with_state(PublicKeyHash src, tos_api::tosNode_blockBroadcastCompressedV2 query,
-                                          td::Ref<ShardState> state);
-
-  void process_broadcast(PublicKeyHash src, tos_api::tosNode_newShardBlockBroadcast& query);
 
   void process_broadcast(PublicKeyHash src, tos_api::tosNode_newBlockCandidateBroadcast& query);
   void process_broadcast(PublicKeyHash src, tos_api::tosNode_newBlockCandidateBroadcastCompressed& query);
@@ -52,8 +43,8 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
   }
   void receive_broadcast(PublicKeyHash src, td::BufferSlice query);
 
-  void send_shard_block_info(BlockIdExt block_id, CatchainSeqno cc_seqno, td::BufferSlice data);
-  void send_broadcast(BlockBroadcast broadcast);
+  void send_external_message(td::BufferSlice data);
+  void process_broadcast(PublicKeyHash src, tos_api::tosNode_externalMessageBroadcast& query);
   void send_block_finality_broadcast(BlockFinalityBroadcast finality);
   void send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
                             td::BufferSlice data);
@@ -68,8 +59,7 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
   void set_validators(std::vector<PublicKeyHash> root_public_keys,
                       std::vector<adnl::AdnlNodeIdShort> current_validators_adnl);
   void set_member_certificate(overlay::OverlayMemberCertificate member_certificate);
-  void set_params(bool receive_broadcasts, bool send_twostep_broadcasts, bool enable_plumtree_broadcast,
-                  td::actor::ActorId<adnl::AdnlSenderEx> adnl_sender);
+  void set_params(bool receive_broadcasts, bool send_twostep_broadcasts, bool enable_plumtree_broadcast);
 
   FullNodeFastSyncOverlay(adnl::AdnlNodeIdShort local_id, ShardIdFull shard, FileHash zero_state_file_hash,
                           std::vector<PublicKeyHash> root_public_keys,
@@ -77,8 +67,7 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
                           overlay::OverlayMemberCertificate member_certificate, bool receive_broadcasts,
                           bool send_twostep_broadcasts, bool enable_plumtree_broadcast,
                           double broadcast_speed_multiplier, td::actor::ActorId<keyring::Keyring> keyring,
-                          td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<adnl::AdnlSenderEx> adnl_sender,
-                          td::actor::ActorId<quic::QuicSender> quic, td::actor::ActorId<overlay::Overlays> overlays,
+                          td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
                           td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                           td::actor::ActorId<FullNode> full_node)
       : local_id_(local_id)
@@ -93,8 +82,6 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
       , zero_state_file_hash_(zero_state_file_hash)
       , keyring_(keyring)
       , adnl_(adnl)
-      , adnl_sender_(adnl_sender)
-      , quic_(quic)
       , overlays_(overlays)
       , validator_manager_(validator_manager)
       , full_node_(full_node) {
@@ -114,8 +101,6 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
 
   td::actor::ActorId<keyring::Keyring> keyring_;
   td::actor::ActorId<adnl::Adnl> adnl_;
-  td::actor::ActorId<adnl::AdnlSenderEx> adnl_sender_;
-  td::actor::ActorId<quic::QuicSender> quic_;
   td::actor::ActorId<overlay::Overlays> overlays_;
   td::actor::ActorId<ValidatorManagerInterface> validator_manager_;
   td::actor::ActorId<FullNode> full_node_;
@@ -146,14 +131,16 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
 };
 
 class FullNodeFastSyncOverlays {
+  friend struct FastSyncSelectionTest;
+
  public:
-  std::pair<td::actor::ActorId<FullNodeFastSyncOverlay>, adnl::AdnlNodeIdShort> choose_overlay(ShardIdFull shard);
+  std::pair<td::actor::ActorId<FullNodeFastSyncOverlay>, adnl::AdnlNodeIdShort> choose_overlay(
+      ShardIdFull shard, bool require_validator = true);
   td::actor::ActorId<FullNodeFastSyncOverlay> get_masterchain_overlay_for(adnl::AdnlNodeIdShort adnl_id);
   void update_overlays(td::Ref<MasterchainState> state, std::set<adnl::AdnlNodeIdShort> my_adnl_ids,
                        std::set<ShardIdFull> monitoring_shards, const FileHash& zero_state_file_hash,
                        double broadcast_speed_multiplier, const td::actor::ActorId<keyring::Keyring>& keyring,
-                       const td::actor::ActorId<adnl::Adnl>& adnl, const td::actor::ActorId<rldp2::Rldp>& rldp2,
-                       const td::actor::ActorId<quic::QuicSender>& quic,
+                       const td::actor::ActorId<adnl::Adnl>& adnl,
                        const td::actor::ActorId<overlay::Overlays>& overlays,
                        const td::actor::ActorId<ValidatorManagerInterface>& validator_manager,
                        const td::actor::ActorId<FullNode>& full_node);

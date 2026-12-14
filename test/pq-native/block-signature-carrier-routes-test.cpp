@@ -196,7 +196,7 @@ int main() {
     }
   }
 
-  if (capacities.size() != 3 || expected_minima.size() != 3 || layers != 10 || !saw_lite_transport_note) {
+  if (capacities.size() != 2 || expected_minima.size() != 2 || layers != 7 || !saw_lite_transport_note) {
     fail("ROUTE_INVENTORY_INCOMPLETE");
   }
   for (const auto& [route, capacity] : capacities) {
@@ -223,12 +223,10 @@ int main() {
 
     std::string expected_kind;
     std::size_t expected_bytes = 0;
-    bool has_bytes = true;
     if (verdict.object == "persisted-#13-boc") {
       expected_kind = "measured";
       expected_bytes = measured->second.boc;
-    } else if (verdict.object == "tosNode.signatureSet.simplexPq" &&
-               (verdict.route == "finality-broadcast" || verdict.route == "v2-broadcast")) {
+    } else if (verdict.object == "tosNode.signatureSet.simplexPq" && verdict.route == "finality-broadcast") {
       expected_kind = "measured";
       expected_bytes = measured->second.node_tl;
     } else if (verdict.object == "liteServer.signatureSet.simplexPq" && verdict.route == "lite-forward-proof") {
@@ -242,18 +240,11 @@ int main() {
         fail("ROUTE_VERDICT_BAD_COMPLETE_SIZE: object=" + verdict.object);
       }
       expected_bytes = number(verdict.serialized_bytes.substr(separator + 1), "complete object serialized bytes");
-    } else if (verdict.object == "complete-tosNode.blockBroadcastCompressedV2" && verdict.route == "v2-broadcast") {
-      if (verdict.serialized_bytes.rfind("measured:", 0) == 0) {
-        expected_kind = "measured";
-        expected_bytes = number(verdict.serialized_bytes.substr(9), "complete V2 serialized bytes");
-      } else {
-        has_bytes = false;
-      }
     } else {
       fail("ROUTE_VERDICT_UNEXPECTED_SUBJECT: object=" + verdict.object + " route=" + verdict.route);
     }
 
-    if (has_bytes) {
+    {
       const auto separator = verdict.serialized_bytes.find(':');
       if (separator == std::string::npos || verdict.serialized_bytes.substr(0, separator) != expected_kind) {
         fail("ROUTE_VERDICT_BAD_SIZE_KIND: object=" + verdict.object + " signers=" + std::to_string(verdict.signers));
@@ -275,10 +266,6 @@ int main() {
       if (verdict.result != expected_result) {
         fail("ROUTE_VERDICT_RESULT_MISMATCH: object=" + verdict.object + " signers=" + std::to_string(verdict.signers));
       }
-    } else if (verdict.serialized_bytes != "unknown" || verdict.headroom != "unknown" ||
-               verdict.result != "UNKNOWN UNTIL N5.3") {
-      fail("ROUTE_COMPLETE_OBJECT_NOT_UNKNOWN: object=" + verdict.object +
-           " signers=" + std::to_string(verdict.signers));
     }
     if (!seen.emplace(verdict.object, verdict.route, verdict.signers).second) {
       fail("ROUTE_VERDICT_DUPLICATE");
@@ -286,7 +273,6 @@ int main() {
   }
   const std::map<std::string, std::pair<std::string, std::string>> route_objects{
       {"finality-broadcast", {"tosNode.signatureSet.simplexPq", "complete-tosNode.blockFinalityBroadcast"}},
-      {"v2-broadcast", {"tosNode.signatureSet.simplexPq", "complete-tosNode.blockBroadcastCompressedV2"}},
       {"lite-forward-proof", {"liteServer.signatureSet.simplexPq", "complete-lite-answer"}},
   };
   for (const auto& [route, objects] : route_objects) {
@@ -298,12 +284,11 @@ int main() {
       }
     }
   }
-  if (seen.size() != 36) {
+  if (seen.size() != 24) {
     fail("ROUTE_VERDICT_UNEXPECTED_COUNT");
   }
 
-  std::printf("BLOCK_SIGNATURE_CARRIER_ROUTES_OK finality=%zu v2=%zu lite=%zu verdicts=%zu\n",
-              capacities.at("finality-broadcast"), capacities.at("v2-broadcast"), capacities.at("lite-forward-proof"),
-              verdicts.size());
+  std::printf("BLOCK_SIGNATURE_CARRIER_ROUTES_OK finality=%zu lite=%zu verdicts=%zu\n",
+              capacities.at("finality-broadcast"), capacities.at("lite-forward-proof"), verdicts.size());
   return 0;
 }

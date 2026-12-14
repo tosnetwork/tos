@@ -26,8 +26,6 @@
 #include "adnl/adnl.h"
 #include "dht/dht.h"
 #include "overlay/overlays.h"
-#include "quic/quic-sender.h"
-#include "rldp2/rldp.h"
 #include "td/actor/actor.h"
 #include "tos/tos-types.h"
 #include "validator/validator.h"
@@ -61,6 +59,8 @@ struct FullNodeConfig {
 
 struct FullNodeOptions {
   FullNodeConfig config_;
+  bool public_rebroadcast_enabled_ = false;
+  td::uint32 public_rebroadcast_fanout_ = 50;
   double public_broadcast_speed_multiplier_ = 1.0;
   double private_broadcast_speed_multiplier_ = 1.0;
   double fast_sync_broadcast_speed_multiplier_ = 1.0;
@@ -77,7 +77,6 @@ struct CustomOverlayParams {
   std::set<adnl::AdnlNodeIdShort> block_senders_;
   std::vector<ShardIdFull> sender_shards_;
   bool skip_public_msg_send_ = false;
-  bool use_quic_ = false;
 
   bool send_shard(const ShardIdFull& shard) const;
   static CustomOverlayParams fetch(const tos_api::engine_validator_customOverlay& f);
@@ -106,17 +105,15 @@ class FullNode : public td::actor::Actor {
   virtual void add_custom_overlay(CustomOverlayParams params, td::Promise<td::Unit> promise) = 0;
   virtual void del_custom_overlay(std::string name, td::Promise<td::Unit> promise) = 0;
 
-  virtual void process_block_broadcast(BlockBroadcast broadcast, bool signatures_checked, BroadcastSource source,
-                                       bool send_to_custom) = 0;
   virtual void process_block_finality_broadcast(BlockFinalityBroadcast finality, PublicKeyHash source_peer,
                                                 BroadcastSource source, bool send_to_custom) = 0;
   virtual void process_block_candidate_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno,
                                                  td::uint32 validator_set_hash, td::BufferSlice data,
                                                  BroadcastSource source, bool send_to_custom) = 0;
-  virtual void process_shard_block_info_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno,
-                                                  td::BufferSlice data) = 0;
   virtual void get_out_msg_queue_query_token(td::Promise<std::unique_ptr<ActionToken>> promise) = 0;
 
+  virtual void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) = 0;
+  virtual void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) = 0;
   virtual void set_validator_telemetry_filename(std::string value) = 0;
 
   virtual void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
@@ -139,13 +136,13 @@ class FullNode : public td::actor::Actor {
 
   static constexpr td::int32 MAX_FAST_SYNC_OVERLAY_CLIENTS = 5;
 
-  static td::actor::ActorOwn<FullNode> create(
-      adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash, FullNodeOptions opts,
-      td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
-      td::actor::ActorId<rldp2::Rldp> rldp2, td::actor::ActorId<quic::QuicSender> quic,
-      td::actor::ActorId<dht::Dht> dht, td::actor::ActorId<overlay::Overlays> overlays,
-      td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlExtClient> client,
-      std::string db_root, td::Promise<td::Unit> started_promise);
+  static td::actor::ActorOwn<FullNode> create(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash,
+                                              FullNodeOptions opts, td::actor::ActorId<keyring::Keyring> keyring,
+                                              td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<dht::Dht> dht,
+                                              td::actor::ActorId<overlay::Overlays> overlays,
+                                              td::actor::ActorId<ValidatorManagerInterface> validator_manager,
+                                              td::actor::ActorId<adnl::AdnlExtClient> client, std::string db_root,
+                                              td::Promise<td::Unit> started_promise);
 };
 
 }  // namespace fullnode

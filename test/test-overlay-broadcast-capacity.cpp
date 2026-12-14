@@ -71,7 +71,7 @@ TEST(OverlayBroadcastCapacity, FecSenderCheckFollowsTheSelectedPath) {
   tos::overlay::OverlayOptions options;
   options.max_neighbours_ = 0;
   options.enable_plumtree_broadcast_ = false;
-  OverlayImpl overlay({}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
+  OverlayImpl overlay({}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
                       tos::overlay::OverlayIdFull{td::BufferSlice{"fec-sender-check-test"}},
                       tos::overlay::OverlayType::Public, {}, {}, {},
                       std::make_unique<tos::overlay::Overlays::Callback>(),
@@ -101,7 +101,7 @@ TEST(OverlayBroadcastCapacity, FecShortPartSeqnoIsBounded) {
   // Trusted unauthorized sources are Allowed, so the broadcast is delivered without an
   // application check; with no neighbours nothing is forwarded.
   tos::overlay::OverlayImpl overlay(
-      {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
+      {}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
       tos::overlay::OverlayIdFull{td::BufferSlice{"fec-short-part-test"}}, tos::overlay::OverlayType::Public, {}, {},
       {}, std::make_unique<tos::overlay::Overlays::Callback>(),
       tos::overlay::OverlayPrivacyRules{

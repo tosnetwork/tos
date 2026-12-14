@@ -165,7 +165,7 @@ PendingFinalityProbeBlock make_pending_finality_probe_block(CatchainSeqno catcha
 class PendingFinalityManagerActorProbe final : public ValidatorManagerImpl {
  public:
   PendingFinalityManagerActorProbe()
-      : ValidatorManagerImpl(ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}), "", {}, {}, {}, {}, {}) {
+      : ValidatorManagerImpl(ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}), "", {}, {}, {}, {}) {
   }
 
   void start_up() override {
@@ -192,9 +192,23 @@ class PendingFinalityManagerActorProbe final : public ValidatorManagerImpl {
     promise.set_value(td::Unit{});
   }
 
+  struct RelayProbe final : Callback {
+    explicit RelayProbe(PendingFinalityManagerActorProbe &owner) : owner_(owner) {
+    }
+    void relay_verified_finality(const BlockFinalityBroadcast &finality, BroadcastSource source) override {
+      ++owner_.relay_calls_;
+      owner_.correct_relay_ = owner_.reached_valid_proof_ && source == BroadcastSource::fast_sync_overlay &&
+                              finality.sig_set.get() == owner_.expected_good_.get() &&
+                              finality.block_id == owner_.expected_id_;
+    }
+    PendingFinalityManagerActorProbe &owner_;
+  };
+
   void check_real_proof_queue(PendingFinalityProbeBlock block, td::Ref<block::BlockSignatureSet> bad,
                               td::Ref<block::BlockSignatureSet> good, td::Ref<block::ValidatorSet> set,
                               td::Bits256 session, td::Ref<MasterchainState> state, td::Promise<bool> promise) {
+    callback_ = std::make_unique<RelayProbe>(*this);
+    expected_id_ = block.id;
     expected_good_ = good;
     expected_set_ = set;
     expected_session_ = session;
@@ -204,11 +218,11 @@ class PendingFinalityManagerActorProbe final : public ValidatorManagerImpl {
     const auto expires_at = td::Time::now() + 10;
     auto first = pending_block_finality_.admit(
         id, PendingBlockFinalitySender::remote(PublicKeyHash{pq_block_signature_test::hash_of("bad-proof-peer")}),
-        PendingBlockFinalityCandidate{std::move(bad), BroadcastSource::consensus_overlay}, 4096,
+        PendingBlockFinalityCandidate{std::move(bad), BroadcastSource::fast_sync_overlay}, 4096,
         PendingFinalityCapacity::Shared, false, true, expires_at);
     auto second = pending_block_finality_.admit(
         id, PendingBlockFinalitySender::remote(PublicKeyHash{pq_block_signature_test::hash_of("good-proof-peer")}),
-        PendingBlockFinalityCandidate{std::move(good), BroadcastSource::consensus_overlay}, 4096,
+        PendingBlockFinalityCandidate{std::move(good), BroadcastSource::fast_sync_overlay}, 4096,
         PendingFinalityCapacity::Shared, false, true, expires_at);
     if (!first.admitted() || !second.admitted()) {
       promise.set_value(false);
@@ -227,7 +241,7 @@ class PendingFinalityManagerActorProbe final : public ValidatorManagerImpl {
     // The manager retires final evidence and candidate bytes only after the
     // real signature check and the probe's successful broadcast callback.
     // The probe does not run AcceptBlock or persist a block.
-    promise.set_value(reached_valid_proof_ && applied_valid_proof_ &&
+    promise.set_value(reached_valid_proof_ && applied_valid_proof_ && relay_calls_ == 1 && correct_relay_ &&
                       pending_block_finality_.get_if_exists(id) == nullptr &&
                       !cached_masterchain_block_candidates_.contains(id));
   }
@@ -401,6 +415,9 @@ class PendingFinalityManagerActorProbe final : public ValidatorManagerImpl {
   td::Ref<block::BlockSignatureSet> expected_good_;
   td::Ref<block::ValidatorSet> expected_set_;
   td::Bits256 expected_session_;
+  BlockIdExt expected_id_;
+  unsigned relay_calls_{0};
+  bool correct_relay_{false};
   bool reached_valid_proof_{false};
   bool applied_valid_proof_{false};
   bool saw_stale_context_{false};

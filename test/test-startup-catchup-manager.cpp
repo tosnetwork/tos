@@ -29,13 +29,13 @@
 #include <thread>
 #include <vector>
 
+#include "adnl/adnl-peer-table.h"
 #include "adnl/adnl.h"
 #include "auto/tl/lite_api.h"
 #include "block/validator-session-id.h"
 #include "common/checksum.h"
 #include "keyring/keyring.h"
 #include "quic/quic-sender.h"
-#include "rldp2/rldp.h"
 #include "td/actor/TestScheduler.h"
 #include "td/utils/filesystem.h"
 #include "td/utils/port/path.h"
@@ -427,8 +427,8 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
  public:
   StartupCatchupManagerProbe(std::string root, std::shared_ptr<Journal> journal,
                              td::actor::ActorId<keyring::Keyring> keys, td::actor::ActorId<adnl::Adnl> adnl,
-                             td::actor::ActorId<rldp2::Rldp> rldp, BlockIdExt zero_state = BlockIdExt{})
-      : ValidatorManagerImpl(options(zero_state), std::move(root), keys, adnl, rldp, {}, {})
+                             td::actor::ActorId<quic::QuicSender> sender, BlockIdExt zero_state = BlockIdExt{})
+      : ValidatorManagerImpl(options(zero_state), std::move(root), keys, adnl, sender, {})
       , journal_(std::move(journal)) {
   }
   // The options as the engine builds them: nothing about the own-decision log, which every
@@ -844,7 +844,8 @@ class Fixture {
     scheduler_.step([&] {
       keys_ = keyring::Keyring::create(root_);
       adnl_ = adnl::Adnl::create(root_, keys_.get());
-      rldp_ = rldp2::Rldp::create(adnl_.get());
+      sender_ = td::actor::create_actor<quic::QuicSender>(
+          "catchup transport", td::actor::actor_dynamic_cast<adnl::AdnlPeerTable>(adnl_.get()), keys_.get());
       // The validators' transport identities, for the local consumers of a group's ADNL id.
       for (const auto* epoch : {&old, &current, &next}) {
         for (auto& key : epoch->transport) {
@@ -854,7 +855,7 @@ class Fixture {
         }
       }
       manager_ = td::actor::create_actor<StartupCatchupManagerProbe>("catchup manager", root_, journal, keys_.get(),
-                                                                     adnl_.get(), rldp_.get(), zero_state);
+                                                                     adnl_.get(), sender_.get(), zero_state);
     });
   }
   ~Fixture() {
@@ -864,7 +865,7 @@ class Fixture {
     run_for(0.2);
     scheduler_.step([&] {
       manager_.reset();
-      rldp_.reset();
+      sender_.reset();
       adnl_.reset();
       keys_.reset();
     });
@@ -1128,7 +1129,7 @@ class Fixture {
   td::actor::TestScheduler scheduler_;
   td::actor::ActorOwn<keyring::Keyring> keys_;
   td::actor::ActorOwn<adnl::Adnl> adnl_;
-  td::actor::ActorOwn<rldp2::Rldp> rldp_;
+  td::actor::ActorOwn<quic::QuicSender> sender_;
   td::actor::ActorOwn<StartupCatchupManagerProbe> manager_;
 };
 

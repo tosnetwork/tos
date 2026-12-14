@@ -140,7 +140,6 @@
  "overlay/broadcast-plumtree.cpp": 23.4,
  "overlay/broadcast-simple.cpp": 77.91,
  "overlay/broadcast-twostep.cpp": 82.8,
- "overlay/broadcast-twostep.hpp": 100.0,
  "overlay/overlay-id.hpp": 67.44,
  "overlay/overlay-manager.cpp": 28.64,
  "overlay/overlay-manager.h": 55.88,

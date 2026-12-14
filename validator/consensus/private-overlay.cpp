@@ -88,7 +88,6 @@ class PrivateOverlayImpl : public td::actor::SpawnsWith<Bus>, public td::actor::
     options.name_ = PSTRING() << "valgroup" << bus.shard.to_str() << "." << bus.cc_seqno;
     options.broadcast_speed_multiplier_ = bus.validator_opts->get_catchain_broadcast_speed_multiplier();
     options.private_ping_peers_ = true;
-    options.twostep_broadcast_sender_ = adnl_sender_;
     // Direct votes and certificates share the transport with broadcasts, whose limit comes from CP29.
     options.min_peer_mtu_ = simplex::simplex_carrier_peer_mtu_bytes;
     options.send_twostep_broadcast_ = true;
@@ -118,8 +117,8 @@ class PrivateOverlayImpl : public td::actor::SpawnsWith<Bus>, public td::actor::
       if (adnl_id == local_adnl_id_) {
         return;
       }
-      td::actor::send_closure(overlays_, &overlay::Overlays::send_message_via, adnl_id, local_adnl_id_, overlay_id_,
-                              message->message.data.clone(), adnl_sender_);
+      td::actor::send_closure(overlays_, &overlay::Overlays::send_message, adnl_id, local_adnl_id_, overlay_id_,
+                              message->message.data.clone());
     };
 
     auto broadcast_fn = [&](const OutgoingProtocolMessage::BroadcastToAll&) {
@@ -164,9 +163,9 @@ class PrivateOverlayImpl : public td::actor::SpawnsWith<Bus>, public td::actor::
     if (max_response_size_wide > std::numeric_limits<td::uint32>::max()) {
       co_return td::Status::Error("Configured consensus response limit overflows uint32");
     }
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, dst, local_adnl_id_, overlay_id_, "",
+    td::actor::send_closure(overlays_, &overlay::Overlays::send_query, dst, local_adnl_id_, overlay_id_, "",
                             std::move(promise), message->timeout, std::move(message->request.data),
-                            static_cast<td::uint32>(max_response_size_wide), adnl_sender_);
+                            static_cast<td::uint32>(max_response_size_wide));
     auto response = co_await std::move(awaiter);
     if (fetch_tl_object<tl::requestError>(response, true).is_ok()) {
       co_return td::Status::Error("Peer returned an error");

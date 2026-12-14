@@ -445,21 +445,11 @@ tosNode.data data:bytes = tosNode.Data;
 tosNode.ihrMessage data:bytes = tosNode.IhrMessage;
 tosNode.externalMessage data:bytes = tosNode.ExternalMessage;
 
-tosNode.newShardBlock block:tosNode.blockIdExt cc_seqno:int data:bytes = tosNode.NewShardBlock;
 
-tosNode.blockBroadcastCompressed.data signatures:(vector tosNode.blockSignature) proof_data:bytes = tosNode.blockBroadcaseCompressed.Data;
-
-tosNode.blockBroadcast id:tosNode.blockIdExt catchain_seqno:int validator_set_hash:int
-              signatures:(vector tosNode.blockSignature)
-              proof:bytes data:bytes = tosNode.Broadcast;
-tosNode.blockBroadcastCompressed id:tosNode.blockIdExt catchain_seqno:int validator_set_hash:int
-              flags:# compressed:bytes = tosNode.Broadcast;
-tosNode.blockBroadcastCompressedV2 id:tosNode.blockIdExt signature_set:tosNode.SignatureSet flags:# proof:bytes data_compressed:bytes = tosNode.Broadcast;
 tosNode.finalityBroadcastId id:tosNode.blockIdExt = tosNode.FinalityBroadcastId;
 tosNode.blockFinalityBroadcast id:tosNode.blockIdExt signature_set:tosNode.SignatureSet = tosNode.Broadcast;
 tosNode.ihrMessageBroadcast message:tosNode.ihrMessage = tosNode.Broadcast;
 tosNode.externalMessageBroadcast message:tosNode.externalMessage = tosNode.Broadcast;
-tosNode.newShardBlockBroadcast block:tosNode.newShardBlock = tosNode.Broadcast;
 // signature may be empty, at least for now
 tosNode.newBlockCandidateBroadcast id:tosNode.blockIdExt catchain_seqno:int validator_set_hash:int
               collator_signature:tosNode.blockSignature data:bytes = tosNode.Broadcast;

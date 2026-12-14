@@ -79,7 +79,8 @@ def measure(build: Path, source: Path, out: Path) -> None:
     replay = build / "emulator/test-epoch-replay"
     lib = build / "test/conformance/libconformance-ref.so"
     celldb = build / "test-celldb-actor-restart"
-    for p in (ref, replay, lib, celldb):
+    overlay_tests = [build / "test-overlay-peer-cleanup", build / "test-overlay-plumtree-policy"]
+    for p in (ref, replay, lib, celldb, *overlay_tests):
         if not p.exists():
             raise SystemExit(f"{p} not built")
     profdata_tool, cov_tool = (
@@ -106,7 +107,9 @@ def measure(build: Path, source: Path, out: Path) -> None:
         ops = sorted(str(p.relative_to(source)) for p in (source / "crypto/vm").glob("*ops.cpp"))
         functions = run([cov_tool, "report", *objects, f"-instr-profile={merged}", "-show-functions", *ops],
                         cwd=source).stdout  # fmt: skip
-        summary = run([cov_tool, "report", *objects, f"-instr-profile={merged}"], cwd=source).stdout
+        summary = run(
+            [cov_tool, "report", *objects, f"-instr-profile={merged}", str(source)], cwd=source
+        ).stdout
         # The reference and replay binaries may not retain the compact-only
         # mappings after section collection. Include the test binary for BoC
         # without widening the report scope for the other files.
@@ -115,6 +118,20 @@ def measure(build: Path, source: Path, out: Path) -> None:
             [cov_tool, "report", *objects, "-object", str(celldb),
              f"-instr-profile={merged}", boc_path], cwd=source
         ).stdout  # fmt: skip
+        # Only peer management and overlay dispatch include the actor tests.
+        # Keep the original profile for all other source files.
+        overlay_paths = ("overlay/overlay-peers.cpp", "overlay/overlay.cpp")
+        actor_env = {**os.environ, "LLVM_PROFILE_FILE": str(work / "actors" / "%p-%m.profraw")}
+        for binary in overlay_tests:
+            run([str(binary)], env=actor_env, cwd=work)
+        actor_profiles = sorted(str(p) for p in (work / "actors").glob("*.profraw"))
+        if not actor_profiles:
+            raise SystemExit("no overlay actor profiles were written")
+        combined = work / "overlay.profdata"
+        run([profdata_tool, "merge", "-sparse", str(merged), *actor_profiles, "-o", str(combined)])
+        overlay_summary = run(
+            [cov_tool, "report", *objects, f"-instr-profile={combined}", str(source)], cwd=source
+        ).stdout
     handlers: dict[str, bool] = {}
     current = ""
     for line in functions.splitlines():
@@ -136,6 +153,11 @@ def measure(build: Path, source: Path, out: Path) -> None:
     if boc_coverage is None:
         raise SystemExit("no BoC line coverage found in the compact decoder report")
     files[boc_path] = boc_coverage
+    actor_files = file_lines(overlay_summary)
+    for path in overlay_paths:
+        if path not in actor_files:
+            raise SystemExit(f"no actor line coverage found for {path}")
+        files[path] = actor_files[path]
     components = {f: percent(t, m) for f, (t, m) in sorted(files.items()) if t}
     totals = {
         c: percent(sum(t for f, (t, _) in files.items() if f.startswith(c)),

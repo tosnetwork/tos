@@ -1343,8 +1343,20 @@ TEST(QuicSender, BasicQuery) {
     auto resp1 = co_await t.send_query(a, b, "a-to-b");
     ASSERT_EQ(resp1.as_slice(), td::Slice("Qa-to-b"));
 
+    auto outbound = co_await td::actor::ask(a.quic_sender, &tos::quic::QuicSender::get_conn_ip_str, a.id, b.id);
+    ASSERT_EQ(outbound, PSTRING() << b.ip << ":" << b.port + kQuicPortOffset);
+    auto inbound = co_await td::actor::ask(b.quic_sender, &tos::quic::QuicSender::get_conn_ip_str, b.id, a.id);
+    ASSERT_EQ(inbound, PSTRING() << a.ip << ":" << a.port + kQuicPortOffset);
+
     auto resp2 = co_await t.send_query(b, a, "b-to-a");
     ASSERT_EQ(resp2.as_slice(), td::Slice("Qb-to-a"));
+
+    // The pool election order uses 1104-byte QUIC streams for its public FEC parts.
+    // Account for the test message tag and the TL constructor and bytes header.
+    const std::string part(1104 - 1 - 8, 'p');
+    t.send_message(a, b, part);
+    co_await t.wait_until([&] { return !b.received_messages->empty(); }, 3.0);
+    ASSERT_EQ(b.received_messages->front().as_slice(), td::Slice("M" + part));
 
     co_return td::Unit{};
   });
@@ -2713,12 +2725,12 @@ TEST(QuicSender, ConnectionWaiterHandshakeTimeout) {
     peer.id = tos::adnl::AdnlNodeIdShort{peer.key.compute_public_key().compute_short_id()};
     t.add_peer(a, peer);
 
-    // A caller without a deadline is released by the handshake timeout (5 s), not by the
-    // connection's idle timeout (15 s).
+    // A stats lookup is passive. An actual query with a longer deadline
+    // must still be released by the handshake timeout.
+    auto before = co_await td::actor::ask(a.quic_sender, &tos::quic::QuicSender::get_conn_ip_str, a.id, peer.id);
+    ASSERT_EQ(before, "undefined");
     td::Timer timer;
-    auto [future, promise] = td::actor::StartedTask<std::string>::make_bridge();
-    td::actor::send_closure(a.quic_sender, &tos::quic::QuicSender::get_conn_ip_str, a.id, peer.id, std::move(promise));
-    auto result = co_await std::move(future).wrap();
+    auto result = co_await t.send_query_ex(a, peer, "handshake", 30.0, 1024).wrap();
     ASSERT_TRUE(result.is_error());
     ASSERT_TRUE(timer.elapsed() >= 4.0);
     ASSERT_TRUE(timer.elapsed() < 10.0);
@@ -3118,7 +3130,7 @@ TEST(QuicInboundBudget, StreamsAreBoundedAcrossConnections) {
 TEST(QuicInboundBudget, BufferedBytesAreBoundedAcrossConnections) {
   run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
     constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
-    constexpr size_t kChunk = 400;         // under the 1024-byte default peer MTU
+    constexpr size_t kChunk = 400;         // under the default peer MTU
     auto budget = global_stream_budget(100, 2 * kChunk + 200);
     auto options = quic_test_options();
     options.inbound_stream_timeout = 3.0;
@@ -4240,7 +4252,7 @@ TEST(QuicSourceShare, StreamSlotsOfOneSourceLeaveOthersTheirs) {
 TEST(QuicSourceShare, BufferedBytesOfOneSourceLeaveOthersTheirs) {
   run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
     constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
-    constexpr size_t kChunk = 400;         // under the 1024-byte default peer MTU
+    constexpr size_t kChunk = 400;         // under the default peer MTU
     auto budget = std::make_shared<tos::quic::QuicInboundStreamBudget>(100, 2 * kChunk + 200, 100, kChunk + 100);
     auto unrelated = std::make_shared<UnrelatedPorts>();
     auto options = quic_test_options();

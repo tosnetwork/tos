@@ -1177,6 +1177,10 @@ void ValidatorManagerImpl::try_process_pending_block_finality(BlockIdExt block_i
         });
     return;
   }
+  // Only promote evidence after the proof-dependent signature check.
+  if (callback_) {
+    callback_->relay_verified_finality({block_id, broadcast.sig_set}, finality_source);
+  }
   new_block_broadcast(
       std::move(broadcast), signatures_checked, finality_source,
       [SelfId = actor_id(this), block_id, was_final, attempt_token](td::Result<td::Unit> result) mutable {
@@ -1279,6 +1283,10 @@ void ValidatorManagerImpl::checked_pending_block_finality(BlockIdExt block_id, B
   measurement::record_trace_lazy(
       [&] { return fullnode::block_finality_broadcast_trace_id(BlockFinalityBroadcast{block_id, broadcast.sig_set}); },
       measurement::TraceStage::peer_finality_broadcast_verified);
+  // Only promote evidence after the proof-dependent signature check.
+  if (callback_) {
+    callback_->relay_verified_finality({block_id, broadcast.sig_set}, source);
+  }
   new_block_broadcast(
       std::move(broadcast), true, source,
       [SelfId = actor_id(this), block_id, was_final, attempt_token](td::Result<td::Unit> apply_result) mutable {
@@ -2577,22 +2585,7 @@ void ValidatorManagerImpl::send_ihr_message(td::Ref<IhrMessage> message) {
 }
 
 void ValidatorManagerImpl::send_top_shard_block_description(td::Ref<ShardTopBlockDescription> desc) {
-  if (!resend_shard_blocks_at_) {
-    resend_shard_blocks_at_ = td::Timestamp::in(td::Random::fast(0, 100) * 0.01 + 2.0);
-    alarm_timestamp().relax(resend_shard_blocks_at_);
-  }
-  auto it = out_shard_blocks_.find(ShardTopBlockDescriptionId{desc->block_id().shard_full(), desc->catchain_seqno()});
-  if (it != out_shard_blocks_.end() && desc->block_id().id.seqno <= it->second->block_id().id.seqno) {
-    VLOG(VALIDATOR_DEBUG) << "dropping duplicate top block description";
-  } else {
-    out_shard_blocks_[ShardTopBlockDescriptionId{desc->block_id().shard_full(), desc->catchain_seqno()}] = desc;
-    callback_->send_shard_block_info(desc->block_id(), desc->catchain_seqno(), desc->serialize());
-    add_shard_block_description(desc);
-  }
-}
-
-void ValidatorManagerImpl::send_block_broadcast(BlockBroadcast broadcast, int mode) {
-  callback_->send_broadcast(std::move(broadcast), mode);
+  add_shard_block_description(std::move(desc));
 }
 
 void ValidatorManagerImpl::send_block_finality_broadcast(BlockFinalityBroadcast finality, int mode) {
@@ -4214,16 +4207,6 @@ void ValidatorManagerImpl::update_shard_blocks() {
     }
     ++it;
   }
-
-  for (auto it = out_shard_blocks_.begin(); it != out_shard_blocks_.end();) {
-    auto &B = it->second;
-    if (!B->may_be_valid(last_masterchain_block_handle_, last_masterchain_state_)) {
-      auto it2 = it++;
-      out_shard_blocks_.erase(it2);
-    } else {
-      ++it;
-    }
-  }
 }
 
 void ValidatorManagerImpl::updated_init_block(BlockIdExt last_rotate_block_id,
@@ -4819,7 +4802,7 @@ std::vector<adnl::AdnlNodeIdShort> ValidatorManagerImpl::get_all_validator_adnl_
 td::actor::ActorId<CollationManager> ValidatorManagerImpl::get_collation_manager(adnl::AdnlNodeIdShort adnl_id) {
   auto &actor = collation_managers_[adnl_id];
   if (actor.empty()) {
-    actor = td::actor::create_actor<CollationManager>("collation", adnl_id, opts_, actor_id(this), adnl_, rldp2_);
+    actor = td::actor::create_actor<CollationManager>("collation", adnl_id, opts_, actor_id(this), adnl_, quic_);
   }
   return actor.get();
 }
@@ -5113,16 +5096,6 @@ void ValidatorManagerImpl::alarm() {
   }
   alarm_timestamp().relax(log_status_at_);
   check_masterchain_lag();
-  if (resend_shard_blocks_at_ && resend_shard_blocks_at_.is_in_past()) {
-    resend_shard_blocks_at_ = td::Timestamp::never();
-    for (auto &B : out_shard_blocks_) {
-      callback_->send_shard_block_info(B.second->block_id(), B.second->catchain_seqno(), B.second->serialize());
-    }
-    if (out_shard_blocks_.size() > 0) {
-      resend_shard_blocks_at_ = td::Timestamp::in(td::Random::fast(0, 100) * 0.01 + 2);
-    }
-  }
-  alarm_timestamp().relax(resend_shard_blocks_at_);
   if (check_waiters_at_.is_in_past()) {
     check_waiters_at_ = td::Timestamp::in(1.0);
     // The health sample is taken inside the timer sweep's own pass over each
@@ -5847,7 +5820,7 @@ void ValidatorManagerImpl::add_collator(adnl::AdnlNodeIdShort id, ShardIdFull sh
   auto it = collator_nodes_.find(id);
   if (it == collator_nodes_.end()) {
     it = collator_nodes_.emplace(id, Collator()).first;
-    it->second.actor = td::actor::create_actor<CollatorNode>("collatornode", id, opts_, actor_id(this), adnl_, rldp2_);
+    it->second.actor = td::actor::create_actor<CollatorNode>("collatornode", id, opts_, actor_id(this), adnl_, quic_);
     if (last_masterchain_state_.not_null()) {
       td::actor::send_closure(it->second.actor, &CollatorNode::new_masterchain_block_notification,
                               last_masterchain_state_);
@@ -5994,10 +5967,10 @@ td::Ref<PersistentStateDescription> ValidatorManagerImpl::get_block_persistent_s
 
 td::actor::ActorOwn<ValidatorManagerInterface> ValidatorManagerFactory::create(
     td::Ref<ValidatorManagerOptions> opts, std::string db_root, td::actor::ActorId<keyring::Keyring> keyring,
-    td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<rldp2::Rldp> rldp2,
-    td::actor::ActorId<quic::QuicSender> quic, td::actor::ActorId<overlay::Overlays> overlays) {
+    td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<quic::QuicSender> quic,
+    td::actor::ActorId<overlay::Overlays> overlays) {
   return td::actor::create_actor<validator::ValidatorManagerImpl>("manager", std::move(opts), db_root, keyring, adnl,
-                                                                  rldp2, quic, overlays);
+                                                                  quic, overlays);
 }
 
 void ValidatorManagerImpl::log_collate_query_stats(CollationStats stats) {
@@ -6090,7 +6063,7 @@ void ValidatorManagerImpl::init_shard_block_verifier(adnl::AdnlNodeIdShort local
       shard_block_verifier_ = {};
     } else {
       shard_block_verifier_ = td::actor::create_actor<ShardBlockVerifier>(
-          "shardblockverifier", local_id, last_masterchain_state_, opts_, actor_id(this), adnl_, rldp2_);
+          "shardblockverifier", local_id, last_masterchain_state_, opts_, actor_id(this), adnl_, quic_);
     }
   }
 }
@@ -6106,7 +6079,7 @@ void ValidatorManagerImpl::wait_verify_shard_blocks(std::vector<BlockIdExt> bloc
 
 void ValidatorManagerImpl::add_shard_block_retainer(adnl::AdnlNodeIdShort id) {
   shard_block_retainers_[id] = td::actor::create_actor<ShardBlockRetainer>(
-      "shardblockretainer", id, last_masterchain_state_, opts_, actor_id(this), adnl_, rldp2_);
+      "shardblockretainer", id, last_masterchain_state_, opts_, actor_id(this), adnl_, quic_);
 }
 
 void ValidatorManagerImpl::iterate_temp_block_handles(std::function<void(const BlockHandleInterface &)> f) {

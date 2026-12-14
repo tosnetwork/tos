@@ -31,12 +31,14 @@ namespace validator {
 
 namespace fullnode {
 
-DownloadArchiveSlice::DownloadArchiveSlice(
-    BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir, adnl::AdnlNodeIdShort local_id,
-    overlay::OverlayIdShort overlay_id, adnl::AdnlNodeIdShort download_from, td::Timestamp timeout,
-    td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlSenderInterface> rldp,
-    td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::Adnl> adnl,
-    td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<std::string> promise, std::function<void()> on_missing)
+DownloadArchiveSlice::DownloadArchiveSlice(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
+                                           adnl::AdnlNodeIdShort local_id, overlay::OverlayIdShort overlay_id,
+                                           adnl::AdnlNodeIdShort download_from, td::Timestamp timeout,
+                                           td::actor::ActorId<ValidatorManagerInterface> validator_manager,
+                                           td::actor::ActorId<overlay::Overlays> overlays,
+                                           td::actor::ActorId<adnl::Adnl> adnl,
+                                           td::actor::ActorId<adnl::AdnlExtClient> client,
+                                           td::Promise<std::string> promise, std::function<void()> on_missing)
     : masterchain_seqno_(masterchain_seqno)
     , shard_prefix_(shard_prefix)
     , tmp_dir_(std::move(tmp_dir))
@@ -45,7 +47,6 @@ DownloadArchiveSlice::DownloadArchiveSlice(
     , download_from_(download_from)
     , timeout_(timeout)
     , validator_manager_(validator_manager)
-    , rldp_(rldp)
     , overlays_(overlays)
     , adnl_(adnl)
     , client_(client)
@@ -137,7 +138,8 @@ void DownloadArchiveSlice::got_node_to_download(adnl::AdnlNodeIdShort download_f
   }
   if (client_.empty()) {
     td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
-                            "get_archive_info", std::move(P), deadline.ok(), std::move(q));
+                            "get_archive_info", std::move(P), deadline.ok(), std::move(q),
+                            adnl::Adnl::huge_packet_max_size());
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_archive_info",
                             create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(q)), deadline.ok(),
@@ -189,8 +191,8 @@ void DownloadArchiveSlice::get_archive_slice() {
 
   auto q = create_serialize_tl_object<tos_api::tosNode_getArchiveSlice>(archive_id_, offset_, slice_size());
   if (client_.empty()) {
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_, overlay_id_,
-                            "get_archive_slice", std::move(P), deadline.ok(), std::move(q), slice_size() + 1024, rldp_);
+    td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
+                            "get_archive_slice", std::move(P), deadline.ok(), std::move(q), slice_size() + 1024);
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_archive_slice",
                             create_serialize_tl_object_suffix<tos_api::tosNode_query>(std::move(q)), deadline.ok(),

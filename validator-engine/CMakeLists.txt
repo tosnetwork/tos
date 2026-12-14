@@ -107,7 +107,7 @@ target_compile_options(validator-engine-json-rpc PRIVATE
 )
 target_include_directories(validator-engine-json-rpc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(validator-engine-json-rpc PUBLIC metrics overlay tdutils tdactor adnl tl_api dht
-  rldp2 quic full-node validator tos_validator validator toshttp
+  quic full-node validator tos_validator validator toshttp
   fift-lib smc-envelope json-rpc-parse json-rpc-account-model json-rpc-storage json-rpc-fee json-rpc-explorer control-getter lite-client-common)
 
 add_executable(validator-engine ${VALIDATOR_ENGINE_SOURCE})
@@ -116,7 +116,7 @@ target_compile_options(validator-engine PRIVATE
   $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-deprecated-literal-operator>
 )
 target_link_libraries(validator-engine validator-engine-json-rpc metrics overlay tdutils tdactor adnl tl_api dht
-  rldp2 quic full-node validator tos_validator validator
+  quic full-node validator tos_validator validator
   fift-lib memprof git tos_pq_consensus_signer tos_pq_consensus_key_lock ${JEMALLOC_LIBRARIES})
 
 target_link_libraries(validator-engine smc-envelope json-rpc-parse json-rpc-account-model control-getter)

@@ -71,7 +71,7 @@ validator-engine/json-rpc-explorer-finality.cpp	carrier_io	1	historical	the anch
 validator-engine/json-rpc-server-parse.cpp	cpp_lite_tl	4	reachable	the public API still emits classical history, while a PQ lite carrier is explicitly refused rather than rendered as an empty classical set
 validator/db/rootdb.cpp	*	1	historical	persisted cell parser supports #13; #11/#12 remain for historical and explicitly classical databases
 validator/downloaders/wait-block-data.cpp	*	1	historical	generic persisted serializer carries #13 too; classical output is limited to explicitly classical sets
-validator/full-node-serializer.cpp	carrier_io	3	reachable	carrier_io sites at lines 51 and 191 serialize the selected classical or PQ variant; the new line 197 site is PQ-reachable and hashes that same canonical variant for the evidence-aware transport id
+validator/full-node-serializer.cpp	carrier_io	2	reachable	serialize_block_finality_broadcast encodes the classical or PQ signature set and block_finality_broadcast_transport_id hashes the same canonical variant
 validator/impl/accept-block.cpp	carrier_io	1	historical	generic persistence serialization can emit #13; classical output remains for explicitly classical sets
 validator/impl/accept-block.cpp	verify	2	historical	PQ acceptance uses the trusted-session boundary; these low-level calls remain only for explicitly classical sets
 validator/impl/check-proof.cpp	*	6	historical	proof parsing and verification bind #13 to trusted context; #11/#12 remain for classical history

@@ -1409,11 +1409,11 @@ def node_workflow_leg_problems(workflow: str) -> list[str]:
 def gsl_source_problems(
     config: dict[str, Any], workflow: str, script: str, notices: str
 ) -> list[str]:
-    """Why a release would ship the statically linked GSL without its source.
+    """Why a release would ship GSL without its source.
 
-    GSL is GPL-3.0-or-later and linked into the node binaries, so the release
+    GSL is GPL-3.0-or-later and bundled in the AppImages, so the release
     carries the licence texts and the Ubuntu source package of the exact
-    libgsl-dev the build linked, through the same artifact as the binaries.
+    libgsl-dev the build pinned, through the same artifact as the binaries.
     """
     problems: list[str] = []
     workflow_name = NodeBinaryReleaseTest.WORKFLOW
@@ -1614,8 +1614,8 @@ def node_release_problems(config: dict[str, Any], workflow: str, script: str) ->
         "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)\nexport SOURCE_DATE_EPOCH\n",
         "export CCACHE_DISABLE=1\n",
         '[ "$(cached TOS_USE_JEMALLOC)" = ON ]',
-        # GSL is linked from its archive, whose soname would tie the binaries
-        # to one Ubuntu release, and the GSL code path is still compiled in.
+        # A shared GSL dependency would tie the binaries
+        # to one Ubuntu release. The validator no longer uses RLDP2.
         '\n[ "$(cached TOS_STATIC_GSL)" = ON ] || die "TOS_STATIC_GSL is not ON"\n',
         '\nfor t in "${TARGETS[@]}"; do\n'
         '  bin="$BUILD/${PATHS[$t]}"\n'
@@ -1623,9 +1623,9 @@ def node_release_problems(config: dict[str, Any], workflow: str, script: str) ->
         "  if readelf -d \"$bin\" | grep 'NEEDED.*\\[libgsl' >/dev/null; "
         'then die "$t needs the GSL shared library"; fi\n'
         "done\n",
-        '\nnm --defined-only "$BUILD/${PATHS[validator-engine]}" '
-        "| grep -E ' [Tt] gsl_cdf_negative_binomial_P$' >/dev/null \\\n"
-        '  || die "validator-engine does not carry the GSL functions"\n',
+        '\nnm --defined-only "$BUILD/${PATHS[validator-engine]}" |\n'
+        "  awk '$2 ~ /^[Tt]$/ { code = 1 } $3 == \"gsl_cdf_negative_binomial_P\" { old = 1 } END { exit (!code || old) }' \\\n"
+        '  || die "cannot verify validator-engine is free of the RLDP2 loss estimator"\n',
         'TOS_USE_JEMALLOC=ON TOS_STATIC_GSL=ON"\n',
         # ... and with the hardware SHA-256 backend of its architecture, which
         # the build record names.
@@ -2030,7 +2030,8 @@ class NodeBinaryReleaseTest(unittest.TestCase):
                 'then echo "$t needs the GSL shared library"',
             ),
             "symbol check deleted": script.replace(
-                '  || die "validator-engine does not carry the GSL functions"\n', ""
+                '  || die "cannot verify validator-engine is free of the RLDP2 loss estimator"\n',
+                "",
             ),
             "build record drops the flag": script.replace(
                 'TOS_USE_JEMALLOC=ON TOS_STATIC_GSL=ON"', 'TOS_USE_JEMALLOC=ON"'

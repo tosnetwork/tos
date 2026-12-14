@@ -402,10 +402,10 @@ release publishes them once, from the x86-64 artifact, under their own names:
 |---|---|
 | `LICENSE` | the repository's licence (GPL-3.0) |
 | `THIRD_PARTY_NOTICES.md` | the third-party notices, among them the libraries linked into the binaries |
-| `gsl-2.7.1-source.tar` | the corresponding source of the GSL linked into the binaries |
+| `gsl-2.7.1-source.tar` | the corresponding source of the GSL package used for release builds |
 
-GSL is GPL-3.0-or-later and statically linked into `validator-engine`,
-`tos-rpc` and `tos-wallet-index`. Before the build, the node workflow
+GSL is GPL-3.0-or-later and ships in the AppImages. The validator no longer
+uses the RLDP2 loss estimator. Before the build, the node workflow
 requires the installed `libgsl-dev` to be the pinned Ubuntu version
 (`2.7.1+dfsg-6ubuntu2`), downloads that version's Ubuntu source package
 (`.dsc`, `.orig.tar.gz` and `.debian.tar.xz`) from the Ubuntu archive, checks
@@ -441,7 +441,7 @@ recipe, the same one the testnet hosts use when they build on themselves:
 - `CMAKE_BUILD_TYPE=Release`, clang-21 (`scripts/install-llvm-toolchain.sh 21`);
 - `TOS_USE_JEMALLOC=ON`: a validator's memory behaviour depends on jemalloc,
   so a node binary built without it is not the tested product;
-- `TOS_STATIC_GSL=ON`: GSL is linked from `libgsl.a` rather than its shared
+- `TOS_STATIC_GSL=ON`: any GSL dependency uses `libgsl.a` rather than its shared
   library, so the binaries also load on an Ubuntu release that ships another
   GSL soname. The GSL code path itself (`TOS_HAVE_GSL`) is unchanged;
 - `TOS_ARCH` and RocksDB's `PORTABLE` both set to `x86-64-v2` on x86-64 and
@@ -462,8 +462,8 @@ architecture, which must be ON, requires `validator-engine`,
 `dht-server`, `tos-rpc` and `tos-wallet-index` (the binaries whose link line
 carries jemalloc; the two services get it through `tos_db`) to list
 `libjemalloc.so` as a dependency, requires that no binary lists the GSL
-shared library and that `validator-engine` defines
-`gsl_cdf_negative_binomial_P` (the function RLDP's send estimate calls), runs
+shared library, checks that the unstripped `validator-engine` has code symbols
+and omits the RLDP2 estimator dependency `gsl_cdf_negative_binomial_P`, runs
 `validator-engine -V` under `MALLOC_CONF=stats_print:true` and requires
 jemalloc's exit statistics (so jemalloc is the allocator the process
 actually ran with), and requires every binary with `-V` to report the tagged
@@ -513,7 +513,7 @@ workflow's package set links `libjemalloc.so.2` into `validator-engine`,
 `dht-server`, `tos-rpc` and `tos-wallet-index`, `libblas.so.3` into
 `validator-engine`, `tos-rpc` and `tos-wallet-index`, `libreadline.so.8` into
 `validator-engine-console` and `lite-client`, and on arm64 `libatomic.so.1`
-as well. GSL, which RLDP's loss estimate uses, is linked from its static
+as well. Any remaining GSL use must link from the static
 archive (`TOS_STATIC_GSL=ON`, recorded in the `flags` line): its soname
 differs between Ubuntu releases (`libgsl.so.27` on 24.04, `libgsl.so.28` on
 26.04), while the other libraries keep theirs. The host therefore needs

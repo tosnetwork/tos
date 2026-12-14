@@ -60,9 +60,9 @@ timestamp.
 
 `overlay_broadcast` (`ref/net-broadcast.cpp`) runs the node's `OverlayManager` and one `OverlayImpl` per
 member of a fixed-member overlay, all on one single-threaded scheduler with one keyring holding every
-member's key. The stand-ins are at the network edge only: an ADNL that records what an overlay sends and
-hands it to the overlay manager of its destination member through the subscription the manager made (as
-`AdnlLocalId::deliver` does), and the sender two-step and Plumtree broadcasts go through. Member 0 sends
+member's key. A shared sender records outbound messages for all broadcast modes. The simulated ADNL
+delivers each through the destination overlay manager's subscription, as `AdnlLocalId::deliver` does.
+The fixtures exercise routing without opening real QUIC connections. Member 0 sends
 through `send_broadcast_ex` (or `send_broadcast_fec_ex` with `fec`, `send_broadcast_plumtree(_fec)` in
 `plumtree` mode, where the simple broadcast's id is the SHA-256 of its data, the caller's choice); the
 `inbound` messages are handed to their member as from the given ADNL id. Every emitted message is

@@ -15,7 +15,6 @@
 #include "metrics/consensus-health.h"
 #include "overlay/overlays.h"
 #include "quic/quic-sender.h"
-#include "rldp2/rldp.h"
 #include "td/actor/BusRuntime.h"
 #include "td/db/KeyValueAsync.h"
 #include "tos/tos-types.h"

@@ -154,17 +154,16 @@ class Fixture {
                                 address, td::uint8{0});
       }
       manager_ = td::actor::create_actor<OverlayManager>("relay overlays", directory_, keyring_.get(), adnl_.get(),
-                                                         td::actor::ActorId<dht::Dht>{});
+                                                         sender_.get(), td::actor::ActorId<dht::Dht>{});
       for (size_t i = 0; i < online_; ++i) {
         OverlayOptions options;
-        options.twostep_broadcast_sender_ = sender_.get();
         options.send_twostep_broadcast_ = true;
         options.allow_old_broadcasts_ = false;
         if (!(i == 0 ? sender_default : receiver_default))
           options.twostep_intermediate_nodes_ = selected;
         auto actor = td::actor::create_actor<RelayOverlay>(
-            "relay overlay", keyring_.get(), adnl_.get(), manager_.get(), td::actor::ActorId<dht::Dht>{}, ids_[i],
-            OverlayIdFull{full_.clone()}, OverlayType::FixedMemberList, peers, std::vector<PublicKeyHash>{},
+            "relay overlay", keyring_.get(), adnl_.get(), sender_.get(), manager_.get(), td::actor::ActorId<dht::Dht>{},
+            ids_[i], OverlayIdFull{full_.clone()}, OverlayType::FixedMemberList, peers, std::vector<PublicKeyHash>{},
             OverlayMemberCertificate{}, std::make_unique<Callback>(received_, i),
             OverlayPrivacyRules{0, 0,
                                 authorize ? std::map<PublicKeyHash, td::uint32>{{ids_[0].pubkey_hash(), 1 << 20}}

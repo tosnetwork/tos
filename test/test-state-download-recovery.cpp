@@ -308,7 +308,7 @@ class Manager final : public ValidatorManagerImpl {
   Manager(BlockIdExt id, std::string path, td::actor::ActorId<CellDb> cells,
           std::array<td::actor::ActorId<adnl::AdnlExtClient>, 2> sources, std::array<std::shared_ptr<Peer>, 2> peers,
           std::shared_ptr<Evidence> evidence)
-      : ValidatorManagerImpl(ValidatorManagerOptions::create(id, id), std::move(path), {}, {}, {}, {}, {})
+      : ValidatorManagerImpl(ValidatorManagerOptions::create(id, id), std::move(path), {}, {}, {}, {})
       , cells_(cells)
       , sources_(sources)
       , peers_(std::move(peers))
@@ -386,9 +386,8 @@ class Manager final : public ValidatorManagerImpl {
         });
     td::actor::create_actor<budget::DownloadState>(
         "network-download", id, mc, type, adnl::AdnlNodeIdShort{}, overlay::OverlayIdShort{}, adnl::AdnlNodeIdShort{},
-        priority, td::Timestamp::in(120), actor_id(this), td::actor::ActorId<adnl::AdnlSenderInterface>{},
-        td::actor::ActorId<overlay::Overlays>{}, td::actor::ActorId<adnl::Adnl>{},
-        sources_[static_cast<std::size_t>(attempt)], std::move(P))
+        priority, td::Timestamp::in(120), actor_id(this), td::actor::ActorId<overlay::Overlays>{},
+        td::actor::ActorId<adnl::Adnl>{}, sources_[static_cast<std::size_t>(attempt)], std::move(P))
         .release();
   }
   void import_persistent_state_streaming(PersistentStateImportRequest request,
@@ -472,7 +471,7 @@ class Manager final : public ValidatorManagerImpl {
 // retain the newly recovered canonical state; they do not simulate chain TTL.
 class RetentionPolicy final : public ValidatorManagerImpl {
  public:
-  RetentionPolicy() : ValidatorManagerImpl(ValidatorManagerOptions::create({}, {}), "", {}, {}, {}, {}, {}) {
+  RetentionPolicy() : ValidatorManagerImpl(ValidatorManagerOptions::create({}, {}), "", {}, {}, {}, {}) {
   }
   void start_up() override {
   }

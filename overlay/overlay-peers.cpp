@@ -308,22 +308,45 @@ void OverlayImpl::process_pending_peers() {
   }
 }
 
+bool accept_peer_probe(td::BufferSlice reply, bool node) {
+  if (!node) {
+    return fetch_tl_object<tos_api::overlay_pong>(std::move(reply), true).is_ok();
+  }
+  auto caps = fetch_tl_object<tos_api::tosNode_capabilities>(std::move(reply), true);
+  if (caps.is_error()) {
+    return false;
+  }
+  // Deployed nodes advertise 3.2. A successful stream exchange is also required.
+  auto major = caps.ok()->version_major_;
+  auto minor = caps.ok()->version_minor_;
+  return minor >= 0 && (major > 3 || (major == 3 && minor >= 2));
+}
+
 td::actor::Task<> OverlayImpl::process_pending_peer(OverlayNode node) {
-  VLOG(OVERLAY_INFO) << this << ": trying to ping pending peer " << node.adnl_id_short();
+  CHECK(overlay_type_ == OverlayType::Public || overlay_type_ == OverlayType::CertificatedMembers);
+  VLOG(OVERLAY_INFO) << this << ": trying to probe pending peer " << node.adnl_id_short();
   for (size_t attempt = 0; attempt < 3; ++attempt) {
     auto [task, promise] = td::actor::StartedTask<td::BufferSlice>::make_bridge();
     td::actor::send_closure(manager_, &OverlayManager::send_query, node.adnl_id_short(), local_id_, overlay_id_,
-                            "overlay ping", std::move(promise), td::Timestamp::in(5.0),
-                            create_serialize_tl_object<tos_api::overlay_ping>());
+                            "overlay peer probe", std::move(promise), td::Timestamp::in(5.0),
+                            opts_.probe_node_capabilities_
+                                ? create_serialize_tl_object<tos_api::tosNode_getCapabilities>()
+                                : create_serialize_tl_object<tos_api::overlay_ping>(),
+                            1024);
     auto result = co_await std::move(task).wrap();
-    if (result.is_ok() || peer_list_.peers_.exists(node.adnl_id_short())) {
-      VLOG(OVERLAY_INFO) << this << ": adding pending peer " << node.adnl_id_short();
-      processing_pending_peers_.erase(node.adnl_id_short());
-      add_peer(std::move(node), /* verified = */ true, /* checked_signature = */ true);
-      co_return td::Unit{};
+    if (result.is_error()) {
+      continue;
     }
+    if (!accept_peer_probe(result.move_as_ok(), opts_.probe_node_capabilities_)) {
+      VLOG(OVERLAY_INFO) << this << ": invalid or unsupported peer probe reply from " << node.adnl_id_short();
+      break;
+    }
+    VLOG(OVERLAY_INFO) << this << ": adding pending peer " << node.adnl_id_short();
+    processing_pending_peers_.erase(node.adnl_id_short());
+    add_peer(std::move(node), /* verified = */ true, /* checked_signature = */ true);
+    co_return td::Unit{};
   }
-  VLOG(OVERLAY_INFO) << this << ": dropping pending node " << node.adnl_id_short() << " - does not respond";
+  VLOG(OVERLAY_INFO) << this << ": dropping pending node " << node.adnl_id_short() << " - probe failed";
   processing_pending_peers_.erase(node.adnl_id_short());
   co_return td::Unit{};
 }
@@ -421,7 +444,8 @@ void OverlayImpl::send_random_peers_cont(adnl::AdnlNodeIdShort src, OverlayNode 
         create_tl_object<tos_api::overlay_getRandomPeers>(create_tl_object<tos_api::overlay_nodes>(std::move(vec)));
     td::actor::send_closure(manager_, &OverlayManager::send_query, src, local_id_, overlay_id_,
                             "overlay getRandomPeers", std::move(P),
-                            td::Timestamp::in(5.0 + td::Random::fast(0, 50) * 0.1), serialize_tl_object(Q, true));
+                            td::Timestamp::in(5.0 + td::Random::fast(0, 50) * 0.1), serialize_tl_object(Q, true),
+                            adnl::Adnl::huge_packet_max_size());
   }
 }
 
@@ -450,7 +474,8 @@ void OverlayImpl::ping_random_peers() {
           td::actor::send_closure(SelfId, &OverlayImpl::receive_pong, peer, timer.elapsed());
         });
     td::actor::send_closure(manager_, &OverlayManager::send_query, peer, local_id_, overlay_id_, "overlay ping",
-                            std::move(P), td::Timestamp::in(5.0), create_serialize_tl_object<tos_api::overlay_ping>());
+                            std::move(P), td::Timestamp::in(5.0), create_serialize_tl_object<tos_api::overlay_ping>(),
+                            1024);
   }
 }
 
@@ -627,7 +652,6 @@ size_t OverlayImpl::persistent_node_count() {
 bool OverlayImpl::check_src_peer(const adnl::AdnlNodeIdShort &src,
                                  const tos_api::overlay_MemberCertificate *certificate) {
   if (overlay_type_ == OverlayType::Public) {
-    on_ping_result(src, true);
     return true;
   } else if (overlay_type_ == OverlayType::FixedMemberList) {
     return peer_list_.peers_.get(src);

@@ -328,7 +328,7 @@ class RecordingManager : public ManagerFacade {
   }
 
   td::actor::Task<> accept_block(BlockIdExt id, td::Ref<BlockData>, size_t, td::Ref<block::BlockSignatureSet>,
-                                 ValidatorSessionId, int, int, bool, bool) override {
+                                 ValidatorSessionId, int, bool, bool) override {
     emit(PSTRING() << "LATE_ACCEPT_BLOCK " << id.to_str());
     std::scoped_lock lock(observations.mutex);
     observations.accepted.push_back(id);

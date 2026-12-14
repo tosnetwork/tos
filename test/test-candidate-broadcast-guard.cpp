@@ -79,7 +79,7 @@ class CandidateBroadcastGuardProbe final : public ValidatorManagerImpl {
   CandidateBroadcastGuardProbe(td::Ref<ValidatorManagerOptions> options, td::Ref<MasterchainState> state,
                                BlockHandle masterchain_handle, BlockHandle shard_client_handle,
                                std::shared_ptr<ProbeState> probe)
-      : ValidatorManagerImpl(std::move(options), "", {}, {}, {}, {}, {}), probe_(std::move(probe)) {
+      : ValidatorManagerImpl(std::move(options), "", {}, {}, {}, {}), probe_(std::move(probe)) {
     last_masterchain_state_ = std::move(state);
     last_masterchain_block_handle_ = std::move(masterchain_handle);
     shard_client_handle_ = std::move(shard_client_handle);

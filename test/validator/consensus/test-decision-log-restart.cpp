@@ -462,7 +462,7 @@ class CollatingManager : public ManagerFacade {
     co_return CandidateAccept{};
   }
   td::actor::Task<> accept_block(BlockIdExt, td::Ref<BlockData>, size_t, td::Ref<block::BlockSignatureSet>,
-                                 ValidatorSessionId, int, int, bool, bool) override {
+                                 ValidatorSessionId, int, bool, bool) override {
     co_return td::Unit{};
   }
   td::actor::Task<td::Ref<vm::Cell>> wait_block_state_root(BlockIdExt block_id, td::Timestamp,

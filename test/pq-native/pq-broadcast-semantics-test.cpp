@@ -3,8 +3,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,7 +23,6 @@
 namespace {
 
 using namespace block_signature_carrier_test;
-using tos::validator::BlockBroadcast;
 using tos::validator::BlockFinalityBroadcast;
 
 [[noreturn]] void fail(const std::string& message) {
@@ -106,27 +103,6 @@ td::BufferSlice tiny_boc(unsigned value) {
   return require_ok(vm::std_boc_serialize(builder.finalize_novm(), 31), "serialize-test-cell");
 }
 
-std::size_t recorded_v2_size(std::size_t signers) {
-  std::ifstream input(ROUTES_FILE);
-  if (!input) {
-    fail("PQ_BROADCAST_ROUTE_TABLE_MISSING");
-  }
-  const auto subject =
-      "verdict\tcomplete-tosNode.blockBroadcastCompressedV2/" + std::to_string(signers) + "\tmeasured:";
-  std::string line;
-  while (std::getline(input, line)) {
-    if (line.rfind(subject, 0) != 0) {
-      continue;
-    }
-    const auto end = line.find('\t', subject.size());
-    if (end == std::string::npos) {
-      break;
-    }
-    return std::stoull(line.substr(subject.size(), end - subject.size()));
-  }
-  fail("PQ_BROADCAST_ROUTE_ROW_MISSING signers=" + std::to_string(signers));
-}
-
 void accept_received(const Fixture& fixture, const td::Ref<block::BlockSignatureSet>& signatures,
                      std::string_view route, std::size_t expected_calls) {
   tos::pq::reset_mldsa44_verification_calls_for_test();
@@ -144,23 +120,21 @@ void accept_received(const Fixture& fixture, const td::Ref<block::BlockSignature
 
 void run_semantic_round_trip(std::size_t count) {
   Fixture fixture(count);
-  BlockBroadcast outgoing{block_id(), fixture.signature_set, tiny_boc(0x51), tiny_boc(0x52)};
-  auto block_payload = require_ok(
-      tos::validator::fullnode::serialize_block_broadcast(outgoing, "pq-broadcast-semantics"), "serialize-block");
-  const auto recorded_block_bytes = recorded_v2_size(count);
-  if (block_payload.size() != recorded_block_bytes) {
-    fail("PQ_BROADCAST_RECORDED_SIZE signers=" + std::to_string(count) +
-         " recorded=" + std::to_string(recorded_block_bytes) + " actual=" + std::to_string(block_payload.size()));
+  auto data = tiny_boc(0x51);
+  auto block_payload = require_ok(tos::validator::fullnode::serialize_block_candidate_broadcast(
+                                      block_id(), 7, 11, data.as_slice(), true, "pq-broadcast-semantics"),
+                                  "serialize-candidate");
+  auto candidate =
+      require_ok(tos::fetch_tl_object<tos::tos_api::tosNode_Broadcast>(block_payload.clone(), true), "parse-candidate");
+  tos::BlockIdExt id;
+  tos::CatchainSeqno cc;
+  td::uint32 hash;
+  td::BufferSlice decoded;
+  auto status = tos::validator::fullnode::deserialize_block_candidate_broadcast(
+      *candidate, id, cc, hash, decoded, tos::overlay::Overlays::max_fec_broadcast_size(), "pq-broadcast-semantics");
+  if (status.is_error() || id != block_id() || cc != 7 || hash != 11 || data.as_slice() != decoded.as_slice()) {
+    fail("PQ_BROADCAST_CANDIDATE_ROUND_TRIP");
   }
-  auto block_tl =
-      require_ok(tos::fetch_tl_object<tos::tos_api::tosNode_Broadcast>(block_payload.clone(), true), "parse-block-tl");
-  if (block_tl->get_id() != tos::tos_api::tosNode_blockBroadcastCompressedV2::ID) {
-    fail("PQ_BROADCAST_WRONG_BLOCK_VARIANT");
-  }
-  auto received = require_ok(tos::validator::fullnode::deserialize_block_broadcast(
-                                 *block_tl, tos::overlay::Overlays::max_fec_broadcast_size(), "pq-broadcast-semantics"),
-                             "deserialize-block");
-  accept_received(fixture, received.sig_set, "compressed-v2", count);
 
   BlockFinalityBroadcast finality{block_id(), fixture.signature_set};
   auto finality_payload = tos::validator::fullnode::serialize_block_finality_broadcast(finality);
@@ -179,35 +153,22 @@ void run_semantic_round_trip(std::size_t count) {
   accept_received(fixture, received_finality.sig_set, "plumtree-simple", count);
 
   std::printf(
-      "PQ_BROADCAST_ROUND_TRIP signers=%zu block_variant=compressed-v2 block_bytes=%zu "
+      "PQ_BROADCAST_ROUND_TRIP signers=%zu block_variant=candidate-fec block_bytes=%zu "
       "finality_route=plumtree-simple finality_bytes=%zu consumer=accept-block crypto_calls_per_route=%zu\n",
       count, block_payload.size(), finality_payload.size(), count);
 }
 
-void run_structural_v2_round_trip(std::size_t count) {
+void run_structural_finality_round_trip(std::size_t count) {
   auto signatures = make_signatures(count, false);
   auto parsed = require_ok(block::BlockSignatureSet::fetch_node_checked(node_signature_set(signatures)),
                            "structural-signature-set");
-  BlockBroadcast outgoing{block_id(), std::move(parsed), tiny_boc(0x51), tiny_boc(0x52)};
-  auto payload = require_ok(tos::validator::fullnode::serialize_block_broadcast(outgoing, "pq-broadcast-size"),
-                            "serialize-size-block");
-  const auto recorded = recorded_v2_size(count);
-  if (payload.size() != recorded) {
-    fail("PQ_BROADCAST_RECORDED_SIZE signers=" + std::to_string(count) + " recorded=" + std::to_string(recorded) +
-         " actual=" + std::to_string(payload.size()));
+  auto bytes = tos::validator::fullnode::serialize_block_finality_broadcast({block_id(), parsed});
+  auto outer = require_ok(tos::fetch_tl_object<tos::tos_api::tosNode_blockFinalityBroadcast>(std::move(bytes), true),
+                          "structural-finality");
+  auto result = require_ok(tos::validator::fullnode::deserialize_block_finality_broadcast(*outer), "finality");
+  if (result.sig_set->get_size() != count) {
+    fail("PQ_BROADCAST_SIGNER_COUNT");
   }
-  auto object =
-      require_ok(tos::fetch_tl_object<tos::tos_api::tosNode_Broadcast>(payload.clone(), true), "parse-size-block");
-  auto received = require_ok(tos::validator::fullnode::deserialize_block_broadcast(
-                                 *object, tos::overlay::Overlays::max_fec_broadcast_size(), "pq-broadcast-size"),
-                             "deserialize-size-block");
-  auto actual = require_ok(received.sig_set->export_pq_signatures(), "export-size-signatures");
-  if (actual.size() != count) {
-    fail("PQ_BROADCAST_SIZE_SIGNER_COUNT expected=" + std::to_string(count) +
-         " actual=" + std::to_string(actual.size()));
-  }
-  std::printf("PQ_BROADCAST_STRUCTURAL_ROUND_TRIP signers=%zu block_variant=compressed-v2 block_bytes=%zu\n", count,
-              payload.size());
 }
 
 tos::tos_api::tosNode_signatureSet_simplexPq& pq_set(tos::tos_api::tosNode_blockFinalityBroadcast& finality) {
@@ -266,10 +227,10 @@ void run_tamper_matrix() {
 }  // namespace
 
 int main() {
-  run_structural_v2_round_trip(1);
+  run_structural_finality_round_trip(1);
   run_semantic_round_trip(21);
   run_semantic_round_trip(100);
-  run_structural_v2_round_trip(400);
+  run_structural_finality_round_trip(400);
   run_tamper_matrix();
   std::printf(
       "PQ_BROADCAST_SCOPE deliverability_and_trusted_signature_consumer=1 live_overlay_peer_graph=0 "
