@@ -137,17 +137,18 @@ TEST(ArchivePrefetch, FailedPendingPrefetchReportsToWaiter) {
   ASSERT_TRUE(f.slot.empty());
 }
 
-// Hinting the same seqno twice starts one download; a new seqno replaces the old
-// prefetch, whose file is removed when it arrives.
+// Repeated hints cannot start a second transfer while a discarded file is in flight.
 TEST(ArchivePrefetch, OnePrefetchAtATime) {
   Fixture f;
   auto first = f.slot.begin(601);
   ASSERT_TRUE(first.has_value());
   ASSERT_TRUE(!f.slot.begin(601).has_value());
+  ASSERT_TRUE(!f.slot.begin(701));
+  ASSERT_TRUE(!f.slot.begin(702));
+  f.slot.complete(*first, std::string("/tmp/old.pack"));
   auto second = f.slot.begin(701);
   ASSERT_TRUE(second.has_value());
   ASSERT_TRUE(*second != *first);
-  f.slot.complete(*first, std::string("/tmp/old.pack"));
   ASSERT_EQ(1u, f.unlinked.size());
   ASSERT_EQ(std::string("/tmp/old.pack"), f.unlinked[0]);
   f.slot.complete(*second, std::string("/tmp/new.pack"));
@@ -240,4 +241,37 @@ TEST(ArchivePrefetch, CancelledAndExpiredRequestsDoNotRestart) {
     ASSERT_EQ(0, attempts);
     ASSERT_EQ(0u, f.slot.hits());
   }
+}
+
+TEST(ArchivePrefetch, RetryMismatchKeepsTransferCharged) {
+  Fixture f;
+  auto slow = f.slot.begin(101);
+  int ordinary = 0;
+  for (int retry = 0; retry != 32; ++retry) {
+    Captured out;
+    f.slot.request(51, td::Timestamp::in(60), out.promise(), [&](td::Timestamp, td::Promise<std::string> p) {
+      ++ordinary;
+      p.set_value("/tmp/ordinary.pack");
+    });
+    ASSERT_TRUE(out.value && out.value->is_ok());
+    ASSERT_TRUE(!f.slot.begin(101));
+    ASSERT_TRUE(!f.slot.begin(201));
+  }
+  ASSERT_EQ(32, ordinary);
+  f.slot.complete(*slow, td::Status::Error("discarded prefetch timed out"));
+  ASSERT_TRUE(f.slot.begin(201).has_value());
+  ASSERT_EQ(0u, f.slot.hits());
+  ASSERT_TRUE(f.unlinked.empty());
+}
+
+TEST(ArchivePrefetch, OnlyMatchingCompletionReleasesDiscardedTransfer) {
+  Fixture f;
+  auto old = f.slot.begin(42);
+  f.slot.clear();
+  f.slot.clear();
+  f.slot.complete(*old + 1, td::Status::Error("unrelated callback"));
+  ASSERT_TRUE(!f.slot.begin(43));
+  f.slot.complete(*old, std::string("/tmp/late.pack"));
+  ASSERT_EQ(1u, f.unlinked.size());
+  ASSERT_TRUE(f.slot.begin(43).has_value());
 }

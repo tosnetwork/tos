@@ -59,13 +59,16 @@ class ArchivePrefetchSlot {
   ArchivePrefetchSlot& operator=(const ArchivePrefetchSlot&) = delete;
 
   // Starts a prefetch for seqno. Returns the generation to pass to complete() if
-  // the caller must start the download, or nothing when a prefetch for the same
-  // seqno already exists. A prefetch for another seqno is discarded first.
+  // the caller must start the download. Drop hints while a discarded transfer
+  // still owns the budget. A completed file can be replaced immediately.
   std::optional<td::uint64> begin(td::uint32 seqno) {
     if (slot_ && slot_->seqno == seqno) {
       return std::nullopt;
     }
     clear();
+    if (draining_generation_) {
+      return std::nullopt;
+    }
     ++generation_;
     slot_.emplace(seqno, generation_);
     return generation_;
@@ -77,6 +80,9 @@ class ArchivePrefetchSlot {
     if (!slot_ || slot_->generation != generation) {
       if (result.is_ok()) {
         unlink_(result.ok());
+      }
+      if (draining_generation_ == generation) {
+        draining_generation_.reset();
       }
       return;
     }
@@ -141,7 +147,11 @@ class ArchivePrefetchSlot {
     if (!slot_) {
       return;
     }
-    if (slot_->done && slot_->result.is_ok()) {
+    // Discarding interest does not cancel the download actor. Keep its charge
+    // before notifying a waiter, which may synchronously submit another hint.
+    if (!slot_->done) {
+      draining_generation_ = slot_->generation;
+    } else if (slot_->result.is_ok()) {
       unlink_(slot_->result.ok());
     }
     auto waiter = std::move(slot_->waiter);
@@ -151,6 +161,7 @@ class ArchivePrefetchSlot {
     }
   }
 
+  // No usable prefetch. Ordinary requests proceed even while a transfer drains.
   bool empty() const {
     return !slot_.has_value();
   }
@@ -180,6 +191,7 @@ class ArchivePrefetchSlot {
 
   Unlink unlink_;
   std::optional<Slot> slot_;
+  std::optional<td::uint64> draining_generation_;
   td::uint64 generation_ = 0;
   td::uint64 hits_ = 0;
 };
