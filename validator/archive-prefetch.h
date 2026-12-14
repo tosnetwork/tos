@@ -67,9 +67,7 @@ class ArchivePrefetchSlot {
     }
     clear();
     ++generation_;
-    slot_.emplace();
-    slot_->seqno = seqno;
-    slot_->generation = generation_;
+    slot_.emplace(seqno, generation_);
     return generation_;
   }
 
@@ -168,8 +166,11 @@ class ArchivePrefetchSlot {
   }
 
   struct Slot {
-    td::uint32 seqno = 0;
-    td::uint64 generation = 0;
+    Slot(td::uint32 start, td::uint64 id) : seqno(start), generation(id) {
+    }
+
+    td::uint32 seqno;
+    td::uint64 generation;
     bool done = false;
     td::Result<std::string> result;
     td::Promise<std::string> waiter;
