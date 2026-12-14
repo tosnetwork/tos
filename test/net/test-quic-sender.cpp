@@ -1351,6 +1351,13 @@ TEST(QuicSender, BasicQuery) {
     auto resp2 = co_await t.send_query(b, a, "b-to-a");
     ASSERT_EQ(resp2.as_slice(), td::Slice("Qb-to-a"));
 
+    // The pool election order uses 1104-byte QUIC streams for its public FEC parts.
+    // Account for the test message tag and the TL constructor and bytes header.
+    const std::string part(1104 - 1 - 8, 'p');
+    t.send_message(a, b, part);
+    co_await t.wait_until([&] { return !b.received_messages->empty(); }, 3.0);
+    ASSERT_EQ(b.received_messages->front().as_slice(), td::Slice("M" + part));
+
     co_return td::Unit{};
   });
 }
@@ -3123,7 +3130,7 @@ TEST(QuicInboundBudget, StreamsAreBoundedAcrossConnections) {
 TEST(QuicInboundBudget, BufferedBytesAreBoundedAcrossConnections) {
   run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
     constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
-    constexpr size_t kChunk = 400;         // under the 1024-byte default peer MTU
+    constexpr size_t kChunk = 400;         // under the default peer MTU
     auto budget = global_stream_budget(100, 2 * kChunk + 200);
     auto options = quic_test_options();
     options.inbound_stream_timeout = 3.0;
@@ -4245,7 +4252,7 @@ TEST(QuicSourceShare, StreamSlotsOfOneSourceLeaveOthersTheirs) {
 TEST(QuicSourceShare, BufferedBytesOfOneSourceLeaveOthersTheirs) {
   run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
     constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
-    constexpr size_t kChunk = 400;         // under the 1024-byte default peer MTU
+    constexpr size_t kChunk = 400;         // under the default peer MTU
     auto budget = std::make_shared<tos::quic::QuicInboundStreamBudget>(100, 2 * kChunk + 200, 100, kChunk + 100);
     auto unrelated = std::make_shared<UnrelatedPorts>();
     auto options = quic_test_options();
