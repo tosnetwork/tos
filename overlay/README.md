@@ -84,18 +84,24 @@ observer for 25 seconds and checks recovery. The mixed run uses ML-DSA-44,
 framing and retransmission. This young-chain test does not exercise mature
 persistent snapshot download or prove compatibility with an older binary.
 
-## Development upgrade
+## Node description compatibility
 
-This wire format replaces the unreleased node description formats. Upgrade all
-development nodes together; mixed old/new nodes are not supported. Invalid
-overlay discovery-cache entries are ignored and rediscovered. This change does
-not require deleting chain databases, keys or Genesis state.
+Peers must support the signed `overlay.node` format described above, including
+the flags field in the signed preimage. Development networks still using the
+earlier, incompatible node descriptions must upgrade those nodes together.
+Sharing the node description format alone does not establish compatibility
+with the QUIC migration. Before upgrading a fleet, check bidirectional QUIC
+connectivity, peer admission and block recovery with the exact binaries.
+The removal of legacy broadcast constructors applies to all session versions.
+
+Nodes ignore invalid discovery-cache entries and rediscover peers. Keep the
+chain database, keys and genesis state.
 
 ## Regression boundaries
 
 | Boundary | Check |
 | --- | --- |
-| Finalization routes for protocol versions 0, 1 and 2 | `test-block-accepter` |
+| Finalization routes of leaders and non-leaders for protocol versions 0, 1 and 2 | `test-block-accepter` |
 | Signed flags, serialization, freshness and old-format rejection | `test-overlay-peer-cleanup` |
 | Two public publishers and one observer, Simple/FEC/repair, ordinary broadcasts, shared receive budgets and invalid cache startup | `test-overlay-plumtree-policy` |
 | Public DHT signature validation and updates | `test-dht` and Rust `test_dht::dht_session` |

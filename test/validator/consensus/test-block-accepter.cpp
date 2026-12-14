@@ -156,10 +156,16 @@ BlockCandidate make_block(BlockSeqno seqno) {
       td::sha256_bits256(collated_data), block_data.clone(), collated_data.clone());
 }
 
-CandidateRef make_candidate(td::uint32 slot) {
+// The local validator is index 0; a candidate led by another index is finalized
+// by a non-leader.
+constexpr td::uint32 LOCAL_IDX = 0;
+constexpr td::uint32 OTHER_LEADER = 1;
+
+CandidateRef make_candidate(td::uint32 slot, td::uint32 leader = LOCAL_IDX) {
   auto block = make_block(slot + 1);
   auto id = CandidateHashData::create_full(block, std::nullopt).build_id_with(slot);
-  return td::make_ref<Candidate>(id, std::nullopt, PeerValidatorId{0}, std::move(block), td::BufferSlice("unsigned"));
+  return td::make_ref<Candidate>(id, std::nullopt, PeerValidatorId{leader}, std::move(block),
+                                 td::BufferSlice("unsigned"));
 }
 
 // ===== What the test observes =====
@@ -242,7 +248,7 @@ class ScriptedManager : public ManagerFacade {
     co_return td::Status::Error("this manager does not validate");
   }
 
-  td::actor::Task<> accept_block(BlockIdExt, td::Ref<BlockData>, size_t, td::Ref<block::BlockSignatureSet>,
+  td::actor::Task<> accept_block(BlockIdExt, td::Ref<BlockData>, size_t leader, td::Ref<block::BlockSignatureSet>,
                                  ValidatorSessionId, int finality_mode, bool shard_desc, bool apply) override {
     using Node = fullnode::FullNode;
     constexpr int all = Node::broadcast_mode_public | Node::broadcast_mode_fast_sync | Node::broadcast_mode_custom;
@@ -250,7 +256,8 @@ class ScriptedManager : public ManagerFacade {
       fail("finalization must apply the block");
     }
     if (finality_mode != all || shard_desc != (version_ < 2)) {
-      fail("All versions must publish finality and preserve local descriptor policy");
+      fail(PSTRING() << "Expected finality on all routes and local descriptor policy for version " << version_
+                     << (leader == LOCAL_IDX ? " (leader)" : " (non-leader)"));
     }
     {
       std::scoped_lock lock(observations.mutex);
@@ -401,6 +408,7 @@ class Driver : public td::actor::Actor {
     for (td::uint32 version : {0u, 1u}) {
       start_bus(version);
       co_await finalize(make_candidate(10 + version), Reply::accept, 0, "legacy leader");
+      co_await finalize(make_candidate(20 + version, OTHER_LEADER), Reply::accept, 0, "legacy non-leader");
       bus_.publish<StopRequested>();
       co_await drain();
     }
@@ -418,6 +426,11 @@ class Driver : public td::actor::Actor {
       fail(PSTRING() << "success: " << accepted_events(accepted) << " BlockAccepted events, not one");
     }
     std::printf("  ok: an accepted block is reported accepted once\n");
+
+    // A non-leader finalizing under Plumtree requests no full block either.
+    co_await finalize(make_candidate(5, OTHER_LEADER), Reply::accept, 0, "Plumtree non-leader");
+    co_await drain();
+    std::printf("  ok: a non-leader publishes only finality under Plumtree\n");
 
     auto cancelled = make_candidate(2);
     co_await finalize(cancelled, Reply::cancelled, ErrorCode::cancelled, "cancelled");
