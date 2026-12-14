@@ -44,12 +44,17 @@ finality deliveries separately from chain height, and compare both masterchain
 and shard hashes after recovery. A node without a working Plumtree receiver
 cannot rely on a second full-block broadcast from a version 2 publisher.
 
-## Development upgrade
+## Node description compatibility
 
-This wire format replaces the unreleased node description formats. Upgrade all
-development nodes together; mixed old/new nodes are not supported. Invalid
-overlay discovery-cache entries are ignored and rediscovered. This change does
-not require deleting chain databases, keys or Genesis state.
+Peers must support the signed `overlay.node` format described above, including
+the flags field in the signed preimage. Development networks still using the
+earlier, incompatible node descriptions must upgrade those nodes together.
+Nodes that already share the current format can roll out the protocol 2
+publication change incrementally, provided receivers can obtain candidates
+and finality over Plumtree or recover missing blocks through ordinary queries.
+
+Nodes ignore invalid discovery-cache entries and rediscover peers. Keep the
+chain database, keys and genesis state.
 
 ## Regression boundaries
 
