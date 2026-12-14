@@ -46,6 +46,7 @@
 #include "td/utils/logging.h"
 #include "validator/consensus/bus.h"
 #include "validator/consensus/stats.h"
+#include "validator/full-node.h"
 #include "vm/boc.h"
 
 #include "block-auto.h"
@@ -155,10 +156,16 @@ BlockCandidate make_block(BlockSeqno seqno) {
       td::sha256_bits256(collated_data), block_data.clone(), collated_data.clone());
 }
 
-CandidateRef make_candidate(td::uint32 slot) {
+// The local validator is index 0; a candidate led by another index is finalized
+// by a non-leader.
+constexpr td::uint32 LOCAL_IDX = 0;
+constexpr td::uint32 OTHER_LEADER = 1;
+
+CandidateRef make_candidate(td::uint32 slot, td::uint32 leader = LOCAL_IDX) {
   auto block = make_block(slot + 1);
   auto id = CandidateHashData::create_full(block, std::nullopt).build_id_with(slot);
-  return td::make_ref<Candidate>(id, std::nullopt, PeerValidatorId{0}, std::move(block), td::BufferSlice("unsigned"));
+  return td::make_ref<Candidate>(id, std::nullopt, PeerValidatorId{leader}, std::move(block),
+                                 td::BufferSlice("unsigned"));
 }
 
 // ===== What the test observes =====
@@ -211,6 +218,9 @@ enum class Reply { accept, cancelled, permanent, hold };
 // The manager: answers each acceptance as the test scripted it.
 class ScriptedManager : public ManagerFacade {
  public:
+  explicit ScriptedManager(td::uint32 version) : version_(version) {
+  }
+
   void set_reply(Reply reply) {
     reply_ = reply;
   }
@@ -238,8 +248,31 @@ class ScriptedManager : public ManagerFacade {
     co_return td::Status::Error("this manager does not validate");
   }
 
-  td::actor::Task<> accept_block(BlockIdExt, td::Ref<BlockData>, size_t, td::Ref<block::BlockSignatureSet>,
-                                 ValidatorSessionId, int, int, bool, bool) override {
+  td::actor::Task<> accept_block(BlockIdExt, td::Ref<BlockData>, size_t leader, td::Ref<block::BlockSignatureSet>,
+                                 ValidatorSessionId, int block_mode, int finality_mode, bool shard_desc,
+                                 bool apply) override {
+    using Node = fullnode::FullNode;
+    constexpr int all = Node::broadcast_mode_public | Node::broadcast_mode_fast_sync | Node::broadcast_mode_custom;
+    if (!apply) {
+      fail("finalization must apply the block");
+    }
+    bool is_leader = leader == LOCAL_IDX;
+    if (version_ == 2) {
+      // Leader or not, the candidate relay carries the block bytes.
+      if (block_mode != 0) {
+        fail(PSTRING() << "Plumtree emitted a redundant full block, mode=" << block_mode
+                       << (is_leader ? " (leader)" : " (non-leader)"));
+      }
+      if (finality_mode != all || shard_desc) {
+        fail("Plumtree must publish finality on all routes without a shard descriptor");
+      }
+    } else if (is_leader) {
+      if (block_mode != all || finality_mode != 0 || !shard_desc) {
+        fail("legacy leader must retain the full block and shard descriptor");
+      }
+    } else if (block_mode != Node::broadcast_mode_custom || finality_mode != 0 || !shard_desc) {
+      fail(PSTRING() << "legacy non-leader must send the full block to custom overlays only, mode=" << block_mode);
+    }
     {
       std::scoped_lock lock(observations.mutex);
       ++observations.accept_calls;
@@ -273,6 +306,7 @@ class ScriptedManager : public ManagerFacade {
   }
 
  private:
+  td::uint32 version_;
   Reply reply_ = Reply::accept;
 };
 
@@ -291,12 +325,14 @@ class Driver : public td::actor::Actor {
   td::actor::ActorOwn<ScriptedManager> manager_;
   BusHandle bus_;
 
-  void start_bus() {
+  void start_bus(td::uint32 version) {
+    runtime_ = td::actor::Runtime{};
     runtime_.register_actor<AcceptedObserver>("AcceptedObserver");
     BlockAccepter::register_in(runtime_);
 
-    manager_ = td::actor::create_actor<ScriptedManager>("ScriptedManager");
+    manager_ = td::actor::create_actor<ScriptedManager>("ScriptedManager", version);
     auto bus = std::make_shared<Bus>();
+    bus->config.protocol_version = version;
     bus->shard = SHARD;
     bus->manager = manager_.get();
     PeerValidator local{.validator_id = ValidatorId{fill(0x70)},
@@ -383,7 +419,14 @@ class Driver : public td::actor::Actor {
   }
 
   td::actor::Task<> run_inner() {
-    start_bus();
+    for (td::uint32 version : {0u, 1u}) {
+      start_bus(version);
+      co_await finalize(make_candidate(10 + version), Reply::accept, 0, "legacy leader");
+      co_await finalize(make_candidate(20 + version, OTHER_LEADER), Reply::accept, 0, "legacy non-leader");
+      bus_.publish<StopRequested>();
+      co_await drain();
+    }
+    start_bus(2);
 
     // Success: exactly one BlockAccepted, counted after delivery has drained,
     // so a duplicate delivered late is seen.
@@ -397,6 +440,11 @@ class Driver : public td::actor::Actor {
       fail(PSTRING() << "success: " << accepted_events(accepted) << " BlockAccepted events, not one");
     }
     std::printf("  ok: an accepted block is reported accepted once\n");
+
+    // A non-leader finalizing under Plumtree requests no full block either.
+    co_await finalize(make_candidate(5, OTHER_LEADER), Reply::accept, 0, "Plumtree non-leader");
+    co_await drain();
+    std::printf("  ok: a non-leader publishes only finality under Plumtree\n");
 
     auto cancelled = make_candidate(2);
     co_await finalize(cancelled, Reply::cancelled, ErrorCode::cancelled, "cancelled");

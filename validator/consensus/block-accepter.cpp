@@ -31,21 +31,19 @@ class BlockAccepterImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
     const auto& block = std::get<BlockCandidate>(event->candidate->block);
     auto block_data = create_block(block.id, block.data.clone()).move_as_ok();
 
-    bool is_leader = owning_bus()->is_validator() && event->candidate->leader == owning_bus()->local_id->idx;
-
-    int block_broadcast_mode = fullnode::FullNode::broadcast_mode_custom;
+    int block_broadcast_mode = 0;
     int finality_broadcast_mode = 0;
     bool send_shard_block_desc = true;
     if (owning_bus()->config.enable_plumtree_broadcast()) {
+      // The candidate relay supplies the block bytes, including a retry at finalization
+      // when the candidate event was missed. Publish only the certificate here.
       finality_broadcast_mode = fullnode::FullNode::broadcast_mode_custom |
                                 fullnode::FullNode::broadcast_mode_fast_sync |
                                 fullnode::FullNode::broadcast_mode_public;
-      if (is_leader) {
-        block_broadcast_mode |= fullnode::FullNode::broadcast_mode_public;
-      }
       send_shard_block_desc = false;
     } else {
-      if (is_leader) {
+      block_broadcast_mode = fullnode::FullNode::broadcast_mode_custom;
+      if (owning_bus()->is_validator() && event->candidate->leader == owning_bus()->local_id->idx) {
         block_broadcast_mode |=
             fullnode::FullNode::broadcast_mode_public | fullnode::FullNode::broadcast_mode_fast_sync;
       }
