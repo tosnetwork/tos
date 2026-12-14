@@ -23,26 +23,36 @@ from tostester.pq_initial_validator import (
 )
 from tostester.process_backend import LocalProcessBackend
 
+from toslib import ToslibClient
 
-async def height(client):
+
+async def height(client: ToslibClient) -> tuple[int, int] | None:
     try:
         async with asyncio.timeout(5):
             head = (await client.get_masterchain_info()).last
+            if head is None:
+                return None
             return head.seqno, (await client.get_shards(head)).shards[0].seqno
     except Exception as error:
         print("height unavailable", type(error).__name__, flush=True)
         return None
 
 
-async def checkpoint(clients, minimum, timeout):
+async def checkpoint(clients: list[ToslibClient], minimum: int, timeout: float) -> int:
     start = time.monotonic()
     consecutive = 0
+    samples: list[tuple[int, int] | None] = []
     while time.monotonic() - start < timeout:
-        heights = await asyncio.gather(*(height(c) for c in clients))
-        if all(heights) and all(
-            min(h[i] for h in heights) >= minimum
-            and max(h[i] for h in heights) - min(h[i] for h in heights) <= 1
-            for i in (0, 1)
+        samples = await asyncio.gather(*(height(c) for c in clients))
+        heights = [sample for sample in samples if sample is not None]
+        if (
+            heights
+            and len(heights) == len(clients)
+            and all(
+                min(h[i] for h in heights) >= minimum
+                and max(h[i] for h in heights) - min(h[i] for h in heights) <= 1
+                for i in (0, 1)
+            )
         ):
             consecutive += 1
             if consecutive == 4:
@@ -51,7 +61,7 @@ async def checkpoint(clients, minimum, timeout):
             consecutive = 0
         await asyncio.sleep(1)
     else:
-        raise TimeoutError(f"nodes did not converge, last sample {heights}")
+        raise TimeoutError(f"nodes did not converge, last sample {samples}")
     for wc in (-1, 0):
         seqno = min(h[wc + 1] for h in heights) - 5
         async with asyncio.timeout(15):
@@ -77,11 +87,12 @@ def traffic(root, start, end):
                         continue
                     import datetime
 
-                    timestamp = re.search(r"\[(\d{4}-\d+-\d+ \d+:\d+:\d+\.\d+)", line)[1]
-                    stop = datetime.datetime.fromisoformat(timestamp + "+00:00").timestamp()
-                    duration, sent = re.search(
-                        r"duration_sec=([0-9.]+) out_bytes=(\d+)", line
-                    ).groups()
+                    timestamp = re.search(r"\[(\d{4}-\d+-\d+ \d+:\d+:\d+\.\d+)", line)
+                    counters = re.search(r"duration_sec=([0-9.]+) out_bytes=(\d+)", line)
+                    if timestamp is None or counters is None:
+                        raise ValueError(f"malformed traffic record on node {index} chain {chain}")
+                    stop = datetime.datetime.fromisoformat(timestamp[1] + "+00:00").timestamp()
+                    duration, sent = counters.groups()
                     if start <= stop - float(duration) and stop <= end:
                         windows.append(int(sent) * 8 / float(duration) / 1e6)
             if not windows:
@@ -185,7 +196,10 @@ async def main(build, root, mixed):
                 or os.readlink(f"/proc/{pid}/ns/net") != os.readlink("/proc/self/ns/net")
             ):
                 raise RuntimeError("unexpected observer process")
-            head = (await height(clients[-1]))[0]
+            sample = await height(clients[-1])
+            if sample is None:
+                raise RuntimeError("cannot read observer height before pause")
+            head = sample[0]
             print("pausing observer for 25 seconds", flush=True)
             os.kill(pid, signal.SIGSTOP)
             try:
