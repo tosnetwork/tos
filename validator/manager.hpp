@@ -47,7 +47,9 @@
 #include "td/utils/buffer.h"
 #include "td/utils/port/Poll.h"
 #include "td/utils/port/StdStreams.h"
+#include "td/utils/port/path.h"
 
+#include "archive-prefetch.h"
 #include "candidate-data-cache.h"
 #include "finality-cache-policy.h"
 #include "manager-init.h"
@@ -497,7 +499,9 @@ class ValidatorManagerImpl : public ValidatorManager {
   void checked_archive_slice(BlockSeqno new_last_mc_seqno, BlockSeqno new_shard_client_seqno,
                              td::Promise<td::Unit> promise);
   void finish_prestart_sync();
+  void got_prefetched_import_archive(td::uint64 generation, td::Result<std::string> R);
   startup_catchup::LegacyArchiveLoop legacy_archive_loop_;
+  ArchivePrefetchSlot archive_prefetch_{[](const std::string &path) { td::unlink(path).ignore(); }};
   // After a stalled archive import, next-block sync starts immediately. The
   // initial-sync timer alone cannot open LiteServer queries on the stale tip.
   bool liteserver_waiting_after_archive_stall_ = false;
@@ -825,6 +829,9 @@ class ValidatorManagerImpl : public ValidatorManager {
                                             td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise) override;
   void send_download_archive_request(BlockSeqno mc_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
                                      td::Timestamp timeout, td::Promise<std::string> promise) override;
+  void request_import_archive(BlockSeqno mc_seqno, ShardIdFull shard_prefix, std::string tmp_dir, td::Timestamp timeout,
+                              td::Promise<std::string> promise) override;
+  void prefetch_import_archive(BlockSeqno mc_seqno, std::string tmp_dir) override;
 
   void get_block_proof_link_from_import(BlockIdExt block_id, BlockIdExt masterchain_block_id,
                                         td::Promise<td::BufferSlice> promise) override;

@@ -223,6 +223,12 @@ add_library(validator-common OBJECT
 target_link_libraries(validator-common PUBLIC validator-db validator-state-download-budget)
 
 add_library(validator STATIC ${VALIDATOR_SOURCE})
+
+# Test builds only: deterministic archive download faults for import benchmarks.
+option(TOS_ARCHIVE_IMPORT_FAULT_INJECTION "Inject archive import faults (test builds only)" OFF)
+if (TOS_ARCHIVE_IMPORT_FAULT_INJECTION)
+  set_source_files_properties(import-db-slice.cpp PROPERTIES COMPILE_DEFINITIONS TOS_ARCHIVE_IMPORT_FAULT_INJECTION)
+endif()
 add_library(validator-disk STATIC ${DISK_VALIDATOR_SOURCE})
 add_library(validator-hardfork STATIC ${HARDFORK_VALIDATOR_SOURCE})
 add_library(full-node STATIC ${FULL_NODE_SOURCE})

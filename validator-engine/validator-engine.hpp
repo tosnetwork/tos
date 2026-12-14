@@ -321,6 +321,8 @@ class ValidatorEngine : public td::actor::Actor {
   td::uint32 celldb_compress_depth_ = 0;
   size_t max_open_archive_files_ =
       tos::validator::ValidatorManagerOptions::default_max_open_archive_files();
+  td::uint32 archive_shard_retries_ = tos::validator::ValidatorManagerOptions::default_archive_shard_retries();
+  bool archive_prefetch_ = false;
   double archive_preload_period_ = 0.0;
   bool disable_rocksdb_stats_ = false;
   bool nonfinal_ls_queries_enabled_ = false;
@@ -424,6 +426,12 @@ class ValidatorEngine : public td::actor::Actor {
   }
   void set_max_open_archive_files(size_t value) {
     max_open_archive_files_ = value;
+  }
+  void set_archive_shard_retries(td::uint32 value) {
+    archive_shard_retries_ = value;
+  }
+  void set_archive_prefetch(bool value) {
+    archive_prefetch_ = value;
   }
   void set_archive_preload_period(double value) {
     archive_preload_period_ = value;

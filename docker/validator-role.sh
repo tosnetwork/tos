@@ -179,6 +179,8 @@ LONG_OPTIONS_WITH_ARGUMENT="
   shutdown-at
   celldb-compress-depth
   max-archive-fd
+  archive-prefetch
+  archive-shard-retries
   archive-preload-period
   celldb-cache-size
   celldb-cache-min-size

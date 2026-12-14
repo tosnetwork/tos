@@ -502,6 +502,16 @@ class ValidatorManager : public ValidatorManagerInterface {
                                                     td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise) = 0;
   virtual void send_download_archive_request(BlockSeqno mc_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
                                              td::Timestamp timeout, td::Promise<std::string> promise) = 0;
+  // The archive download used by a network archive import. A manager that keeps a
+  // prefetched masterchain archive hands it over here; the default downloads.
+  virtual void request_import_archive(BlockSeqno mc_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
+                                      td::Timestamp timeout, td::Promise<std::string> promise) {
+    send_download_archive_request(mc_seqno, shard_prefix, std::move(tmp_dir), timeout, std::move(promise));
+  }
+  // A hint from a network archive import: the next import is expected to start at
+  // mc_seqno. The default ignores it.
+  virtual void prefetch_import_archive(BlockSeqno mc_seqno, std::string tmp_dir) {
+  }
 
   virtual void get_block_proof_link_from_import(BlockIdExt block_id, BlockIdExt masterchain_block_id,
                                                 td::Promise<td::BufferSlice> promise) {

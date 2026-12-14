@@ -33,6 +33,7 @@
 #include "td/utils/filesystem.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
+#include "validator/archive-prefetch.h"
 #include "validator/db/fileref.hpp"
 #include "validator/db/package.hpp"
 #include "validator/fabric.h"
@@ -159,6 +160,9 @@ struct World {
   std::vector<double> mc_check_timeout_seconds;
   std::vector<std::string> delivered_files;
   double clock_offset = 0;
+  int mc_archive_requests = 0;
+  int shard_archive_requests = 0;
+  std::vector<BlockSeqno> prefetch_hints;
 
   // Behaviours; the defaults succeed at once.
   std::function<void(ShardIdFull, td::Promise<std::string>)> on_archive;
@@ -251,12 +255,21 @@ class TestImporter : public ArchiveImporter {
     WorldLock lock(world_->mu);
     return td::Time::now() + world_->clock_offset;
   }
+  void request_prefetch(BlockSeqno masterchain_seqno) override {
+    WorldLock lock(world_->mu);
+    world_->prefetch_hints.push_back(masterchain_seqno);
+  }
   void request_archive(BlockSeqno, ShardIdFull prefix, td::Timestamp, td::Promise<std::string> promise) override {
     auto p = tracked(world_, std::move(promise));
     std::function<void(ShardIdFull, td::Promise<std::string>)> behaviour;
     {
       WorldLock lock(world_->mu);
       behaviour = world_->on_archive;
+      if (prefix.is_masterchain()) {
+        world_->mc_archive_requests++;
+      } else {
+        world_->shard_archive_requests++;
+      }
     }
     if (behaviour) {
       behaviour(prefix, std::move(p));
@@ -428,9 +441,11 @@ class Harness {
   }
 
   void start_legacy(std::function<void(td::Result<std::pair<BlockSeqno, BlockSeqno>>)> done,
-                    BlockSeqno mc_start = kLocal) {
+                    BlockSeqno mc_start = kLocal, td::uint32 shard_retries = 0, bool prefetch = false) {
     scheduler_.run_in_context([&] {
       auto opts = ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{});
+      opts.write().set_archive_shard_retries(shard_retries);
+      opts.write().set_archive_prefetch(prefetch);
       importer_ = td::actor::create_actor<TestImporter>(
           "legacy-import", world, world->tmp,
           td::Ref<MasterchainState>{td::make_ref<FakeMcState>(mc_start, world->layout)}, kLocal, opts,
@@ -1023,4 +1038,157 @@ TEST(StartupCatchupImporter, LastMergePredecessorLookupPublishes) {
   ASSERT_TRUE(p.error);
   ASSERT_EQ(kLocal, p.coherent);
   ASSERT_EQ(0, t.world->inflight_at_publish);
+}
+
+namespace {
+
+struct LegacyResult {
+  std::mutex mu;
+  std::optional<td::Result<std::pair<BlockSeqno, BlockSeqno>>> value;
+
+  std::function<void(td::Result<std::pair<BlockSeqno, BlockSeqno>>)> sink() {
+    return [this](td::Result<std::pair<BlockSeqno, BlockSeqno>> R) {
+      std::lock_guard<std::mutex> lock(mu);
+      value.emplace(std::move(R));
+    };
+  }
+  bool ready() {
+    std::lock_guard<std::mutex> lock(mu);
+    return value.has_value();
+  }
+};
+
+}  // namespace
+
+// Legacy mode with a retry budget: a shard archive download that fails once is
+// fetched again for that prefix only. The masterchain archive is downloaded once
+// and the attempt reaches the full frontier.
+TEST(StartupCatchupImporter, LegacyShardRetryRecoversWithoutMasterchainRefetch) {
+  Harness t;
+  t.world->on_archive = [w = t.world.get()](ShardIdFull prefix, td::Promise<std::string> p) {
+    WorldLock lock(w->mu);
+    if (!prefix.is_masterchain() && w->shard_archive_requests == 1) {
+      p.set_error(td::Status::Error(ErrorCode::timeout, "timeout for adnl query get_archive_info"));
+      return;
+    }
+    p.set_value(w->make_package(prefix));
+  };
+  LegacyResult result;
+  t.start_legacy(result.sink(), kLocal, 3);
+  ASSERT_TRUE(t.wait([&] { return result.ready(); }, 15.0));
+  ASSERT_TRUE(result.value->is_ok());
+  ASSERT_EQ(kTop, result.value->ok().first);
+  ASSERT_EQ(kTop, result.value->ok().second);
+  WorldLock lock(t.world->mu);
+  ASSERT_EQ(1, t.world->mc_archive_requests);
+  ASSERT_EQ(2, t.world->shard_archive_requests);
+  ASSERT_EQ(0, t.world->inflight);
+  ASSERT_TRUE(t.tmp_empty());
+}
+
+// The retry budget is finite: a shard prefix that never downloads is requested
+// 1 + budget times, then the attempt returns to the manager with the applied
+// masterchain frontier and the unchanged coherent shard-client frontier.
+TEST(StartupCatchupImporter, LegacyShardRetryBudgetEnds) {
+  Harness t;
+  t.world->on_archive = [w = t.world.get()](ShardIdFull prefix, td::Promise<std::string> p) {
+    WorldLock lock(w->mu);
+    if (!prefix.is_masterchain()) {
+      p.set_error(td::Status::Error(ErrorCode::notready, "remote db not found"));
+      return;
+    }
+    p.set_value(w->make_package(prefix));
+  };
+  LegacyResult result;
+  t.start_legacy(result.sink(), kLocal, 2);
+  ASSERT_TRUE(t.wait([&] { return result.ready(); }, 20.0));
+  ASSERT_TRUE(result.value->is_ok());
+  ASSERT_EQ(kTop, result.value->ok().first);
+  ASSERT_EQ(kLocal, result.value->ok().second);
+  WorldLock lock(t.world->mu);
+  ASSERT_EQ(1, t.world->mc_archive_requests);
+  ASSERT_EQ(3, t.world->shard_archive_requests);
+  ASSERT_EQ(0, t.world->inflight);
+  ASSERT_TRUE(t.tmp_empty());
+}
+
+// A shard archive that downloads but does not parse is not retried in the same
+// attempt, whatever the budget: parsing may already have indexed part of it.
+TEST(StartupCatchupImporter, LegacyParseFailureIsNotRetried) {
+  Harness t;
+  t.world->on_archive = [w = t.world.get()](ShardIdFull prefix, td::Promise<std::string> p) {
+    WorldLock lock(w->mu);
+    if (!prefix.is_masterchain()) {
+      auto path = PSTRING() << w->tmp << "/malformed-" << td::Random::fast_uint32() << ".pack";
+      td::write_file(path, "this is not a package").ensure();
+      p.set_value(std::move(path));
+      return;
+    }
+    p.set_value(w->make_package(prefix));
+  };
+  LegacyResult result;
+  t.start_legacy(result.sink(), kLocal, 3);
+  ASSERT_TRUE(t.wait([&] { return result.ready(); }, 15.0));
+  WorldLock lock(t.world->mu);
+  ASSERT_EQ(1, t.world->mc_archive_requests);
+  ASSERT_EQ(1, t.world->shard_archive_requests);
+  ASSERT_EQ(0, t.world->inflight);
+}
+
+TEST(StartupCatchupImporter, PendingPrefetchFailureKeepsAttempt) {
+  Harness t;
+  int downloads = 0;
+  t.world->on_archive = [w = t.world.get(), &downloads](ShardIdFull prefix, td::Promise<std::string> p) {
+    WorldLock lock(w->mu);
+    if (!prefix.is_masterchain()) {
+      p.set_value(w->make_package(prefix));
+      return;
+    }
+    ArchivePrefetchSlot slot([](const std::string&) { UNREACHABLE(); });
+    auto generation = slot.begin(kLocal + 1);
+    auto timeout = td::Timestamp::in(60);
+    slot.request(kLocal + 1, timeout, std::move(p), [&](td::Timestamp deadline, td::Promise<std::string> fallback) {
+      ++downloads;
+      ASSERT_EQ(timeout.at(), deadline.at());
+      fallback.set_value(w->make_package(prefix));
+    });
+    ASSERT_EQ(0, downloads);
+    slot.complete(*generation, td::Status::Error("pending prefetch timed out"));
+  };
+  LegacyResult result;
+  t.start_legacy(result.sink(), kLocal, 0, true);
+  ASSERT_TRUE(t.wait([&] { return result.ready(); }, 15.0));
+  ASSERT_TRUE(result.value->is_ok());
+  ASSERT_EQ(kTop, result.value->ok().first);
+  ASSERT_EQ(kTop, result.value->ok().second);
+  WorldLock lock(t.world->mu);
+  ASSERT_EQ(1, downloads);
+  ASSERT_EQ(1, t.world->mc_archive_requests);
+  ASSERT_EQ(1, t.world->shard_archive_requests);
+  ASSERT_EQ(0, t.world->inflight);
+  ASSERT_TRUE(t.tmp_empty());
+}
+
+// With prefetch enabled, a legacy attempt hints the seqno after its masterchain
+// package once the package is read; without it, or in bounded mode, it does not.
+TEST(StartupCatchupImporter, LegacyPrefetchHint) {
+  for (bool prefetch : {false, true}) {
+    Harness t;
+    LegacyResult result;
+    t.start_legacy(result.sink(), kLocal, 0, prefetch);
+    ASSERT_TRUE(t.wait([&] { return result.ready(); }, 15.0));
+    ASSERT_TRUE(result.value->is_ok());
+    WorldLock lock(t.world->mu);
+    if (prefetch) {
+      ASSERT_EQ(1u, t.world->prefetch_hints.size());
+      ASSERT_EQ(kTop + 1, t.world->prefetch_hints[0]);
+    } else {
+      ASSERT_TRUE(t.world->prefetch_hints.empty());
+    }
+  }
+  Harness t;
+  t.start_bounded(60.0);
+  ASSERT_TRUE(t.wait_published(20.0));
+  WorldLock lock(t.world->mu);
+  ASSERT_TRUE(t.world->prefetch_hints.empty());
 }

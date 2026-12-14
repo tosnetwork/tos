@@ -163,6 +163,17 @@ struct ValidatorManagerOptions : public td::CntObject {
   static constexpr size_t default_max_open_archive_files() {
     return 512;
   }
+  // A shard archive download that fails during a network archive import is
+  // retried for that shard prefix only, up to this many times, before the
+  // import returns to the manager (which restarts it from the coherent frontier).
+  static constexpr td::uint32 default_archive_shard_retries() {
+    return 3;
+  }
+  // Upper bound for the retry budget; keeps a misconfiguration from turning the
+  // bounded retry into an unbounded loop.
+  static constexpr td::uint32 max_archive_shard_retries() {
+    return 16;
+  }
 
   virtual BlockIdExt zero_block_id() const = 0;
   virtual BlockIdExt init_block_id() const = 0;
@@ -193,6 +204,8 @@ struct ValidatorManagerOptions : public td::CntObject {
   virtual bool get_celldb_in_memory() const = 0;
   virtual bool get_celldb_v2() const = 0;
   virtual size_t get_max_open_archive_files() const = 0;
+  virtual td::uint32 get_archive_shard_retries() const = 0;
+  virtual bool get_archive_prefetch() const = 0;
   virtual double get_archive_preload_period() const = 0;
   virtual bool get_disable_rocksdb_stats() const = 0;
   // Deletion of retired validator consensus-DB directories. Default TRUE: every
@@ -258,6 +271,8 @@ struct ValidatorManagerOptions : public td::CntObject {
   virtual void set_session_logs_file(std::string f) = 0;
   virtual void set_celldb_compress_depth(td::uint32 value) = 0;
   virtual void set_max_open_archive_files(size_t value) = 0;
+  virtual void set_archive_shard_retries(td::uint32 value) = 0;
+  virtual void set_archive_prefetch(bool value) = 0;
   virtual void set_archive_preload_period(double value) = 0;
   virtual void set_disable_rocksdb_stats(bool value) = 0;
   virtual void set_validator_consensus_cleanup_enabled(bool value) = 0;

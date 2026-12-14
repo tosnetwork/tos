@@ -17,7 +17,11 @@
     Copyright 2019-2020 Telegram Systems LLP
     Copyright 2025-2026 TOS Blockchain Teams
 */
+#include <cstdio>
+#include <cstdlib>
 #include <delay.h>
+#include <limits>
+#include <set>
 
 #include "common/checksum.h"
 #include "downloaders/download-state.hpp"
@@ -167,8 +171,63 @@ void ArchiveImporter::alarm() {
 
 void ArchiveImporter::request_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, td::Timestamp timeout,
                                       td::Promise<std::string> promise) {
-  td::actor::send_closure(manager_, &ValidatorManager::send_download_archive_request, masterchain_seqno, shard_prefix,
+#ifdef TOS_ARCHIVE_IMPORT_FAULT_INJECTION
+  // Test builds only: for a chosen share of start seqnos, fail the first shard
+  // archive request made for that seqno in this process after 3 s, the way a peer
+  // that does not answer the archive info query fails it. Every later request for
+  // the seqno succeeds, so every compared configuration meets the same faults, once.
+  if (!shard_prefix.is_masterchain()) {
+    static const td::uint32 percent = [] {
+      const char *value = std::getenv("TOS_TEST_ARCHIVE_SHARD_FAIL_PERCENT");
+      return value == nullptr ? 0u : static_cast<td::uint32>(std::strtoul(value, nullptr, 10));
+    }();
+    static std::set<BlockSeqno> faulted;
+    if ((start_import_seqno_ * 2654435761u) % 100 < percent && faulted.insert(start_import_seqno_).second) {
+      LOG(WARNING) << "test fault: failing shard archive request #" << start_import_seqno_ << " "
+                   << shard_prefix.to_str();
+      delay_action(
+          [promise = std::move(promise)]() mutable {
+            promise.set_error(td::Status::Error(ErrorCode::timeout, "test fault: archive info timeout"));
+          },
+          td::Timestamp::in(3.0));
+      return;
+    }
+  }
+#endif
+  if (bounded_) {
+    td::actor::send_closure(manager_, &ValidatorManager::send_download_archive_request, masterchain_seqno, shard_prefix,
+                            db_root_ + "/tmp/", timeout, std::move(promise));
+    return;
+  }
+  td::actor::send_closure(manager_, &ValidatorManager::request_import_archive, masterchain_seqno, shard_prefix,
                           db_root_ + "/tmp/", timeout, std::move(promise));
+}
+
+void ArchiveImporter::request_prefetch(BlockSeqno masterchain_seqno) {
+  td::actor::send_closure(manager_, &ValidatorManager::prefetch_import_archive, masterchain_seqno, db_root_ + "/tmp/");
+}
+
+void ArchiveImporter::mark_phase(double &slot) {
+  double now = td::Time::now();
+  if (phase_started_at_ > 0 && slot == 0) {
+    slot = std::max(0.0, now - phase_started_at_);
+  }
+  phase_started_at_ = now;
+}
+
+void ArchiveImporter::log_attempt_summary(const td::Status *error) const {
+  auto seconds = [](double value) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.3f", value);
+    return std::string(buf);
+  };
+  LOG(INFO) << "archive import attempt summary: mode=" << (bounded_ ? "bounded" : "legacy")
+            << " start=" << start_import_seqno_ << " mc_top=" << last_masterchain_state_->get_seqno()
+            << " shard_client=" << shard_client_seqno_ << " mc_download=" << seconds(timings_.mc_download)
+            << " mc_process=" << seconds(timings_.mc_process) << " shard_download=" << seconds(timings_.shard_download)
+            << " shard_process=" << seconds(timings_.shard_process) << " total=" << seconds(perf_timer_.elapsed())
+            << " shard_retries=" << legacy_shard_retries_used_
+            << " error=" << (error != nullptr ? error->to_string() : std::string("none"));
 }
 
 td::Result<td::Ref<Proof>> ArchiveImporter::parse_proof(BlockIdExt block_id, td::BufferSlice data) {
@@ -236,6 +295,7 @@ void ArchiveImporter::start_up() {
   }
   LOG(INFO) << "Importing archive for masterchain seqno #" << start_import_seqno_ << " from net"
             << (bounded_ ? " (bounded startup catch-up attempt)" : "");
+  phase_started_at_ = td::Time::now();
   if (bounded_) {
     alarm_timestamp() = attempt_deadline_;
     settlement_.begin(Child::MasterchainArchive);
@@ -263,10 +323,21 @@ void ArchiveImporter::got_mc_archive(td::Result<std::string> R) {
 }
 
 void ArchiveImporter::downloaded_mc_archive(std::string path) {
+  mark_phase(timings_.mc_download);
   td::Status S = process_package(path, true);
   if (S.is_error()) {
     abort_query(std::move(S));
     return;
+  }
+  // The next attempt starts right after this package's last masterchain block when
+  // the attempt applies everything; let the manager fetch that archive meanwhile.
+  // The prefetched file is only a download: the next attempt checks and applies it
+  // exactly as one it downloads itself.
+  if (!bounded_ && !use_imported_files_ && opts_->get_archive_prefetch() && !masterchain_blocks_.empty()) {
+    BlockSeqno last = masterchain_blocks_.rbegin()->first;
+    if (last < std::numeric_limits<BlockSeqno>::max()) {
+      request_prefetch(last + 1);
+    }
   }
   processed_mc_archive();
 }
@@ -615,6 +686,7 @@ static bool have_new_shards(td::Ref<MasterchainState> new_state, td::Ref<Masterc
 }
 
 void ArchiveImporter::download_shard_archives(td::Ref<MasterchainState> start_state) {
+  mark_phase(timings_.mc_process);
   start_state_ = start_state;
   td::uint32 monitor_min_split = start_state->monitor_min_split_depth(basechainId);
   LOG(DEBUG) << "Monitor min split = " << monitor_min_split
@@ -638,6 +710,7 @@ void ArchiveImporter::download_shard_archives(td::Ref<MasterchainState> start_st
     LOG(INFO) << "Skip downloading shard archives";
   }
   if (pending_shard_archives_ == 0) {
+    mark_phase(timings_.shard_download);
     check_next_shard_client_seqno(shard_client_seqno_ + 1);
   }
 }
@@ -674,6 +747,18 @@ void ArchiveImporter::got_shard_archive(ShardIdFull shard_prefix, td::Result<std
             td::actor::send_closure(SelfId, &ArchiveImporter::retry_shard_archive, shard_prefix);
           },
           td::Timestamp::in(2.0));
+      return;
+    }
+    // A download failure has not touched the block index, so this prefix can be
+    // fetched again within a bounded budget, keeping the masterchain progress of
+    // this attempt. Parse failures are not retried here.
+    if (legacy_shard_retries_used_ < opts_->get_archive_shard_retries() && legacy_shard_download_error_.is_ok()) {
+      ++legacy_shard_retries_used_;
+      LOG(INFO) << "Retrying shard archive #" << start_import_seqno_ << " " << shard_prefix.to_str() << " ("
+                << legacy_shard_retries_used_ << "/" << opts_->get_archive_shard_retries() << ") after: " << R.error();
+      // Re-enter the QUIC archive selector immediately. A recent explicit miss
+      // favors another eligible peer but does not exclude the last source.
+      download_shard_archive(shard_prefix);
       return;
     }
     // The manager retries the slice from the durable frontier. Let every sibling
@@ -724,6 +809,7 @@ void ArchiveImporter::finished_shard_archive_download() {
   if (--pending_shard_archives_ != 0) {
     return;
   }
+  mark_phase(timings_.shard_download);
   if (legacy_shard_download_error_.is_error()) {
     abort_query(std::move(legacy_shard_download_error_));
     return;
@@ -1110,11 +1196,13 @@ void ArchiveImporter::abort_query(td::Status error) {
     for (const std::string &f : files_to_cleanup_) {
       td::unlink(f).ignore();
     }
+    log_attempt_summary(&error);
     promise_.set_error(std::move(error));
     stop();
     return;
   }
   LOG(INFO) << "Archive import: " << error;
+  attempt_error_ = error.clone();
   finish_query();
 }
 
@@ -1129,6 +1217,8 @@ void ArchiveImporter::finish_query() {
   }
   if (promise_) {
     LOG(INFO) << "Imported archive in " << perf_timer_.elapsed();
+    mark_phase(timings_.shard_process);
+    log_attempt_summary(attempt_error_.is_error() ? &attempt_error_ : nullptr);
     promise_.set_value({last_masterchain_state_->get_seqno(),
                         std::min<BlockSeqno>(last_masterchain_state_->get_seqno(), shard_client_seqno_)});
   }
