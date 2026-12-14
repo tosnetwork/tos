@@ -107,7 +107,9 @@ def measure(build: Path, source: Path, out: Path) -> None:
         ops = sorted(str(p.relative_to(source)) for p in (source / "crypto/vm").glob("*ops.cpp"))
         functions = run([cov_tool, "report", *objects, f"-instr-profile={merged}", "-show-functions", *ops],
                         cwd=source).stdout  # fmt: skip
-        summary = run([cov_tool, "report", *objects, f"-instr-profile={merged}"], cwd=source).stdout
+        summary = run(
+            [cov_tool, "report", *objects, f"-instr-profile={merged}", str(source)], cwd=source
+        ).stdout
         # The reference and replay binaries may not retain the compact-only
         # mappings after section collection. Include the test binary for BoC
         # without widening the report scope for the other files.
@@ -128,7 +130,7 @@ def measure(build: Path, source: Path, out: Path) -> None:
         combined = work / "overlay.profdata"
         run([profdata_tool, "merge", "-sparse", str(merged), *actor_profiles, "-o", str(combined)])
         overlay_summary = run(
-            [cov_tool, "report", *objects, f"-instr-profile={combined}"], cwd=source
+            [cov_tool, "report", *objects, f"-instr-profile={combined}", str(source)], cwd=source
         ).stdout
     handlers: dict[str, bool] = {}
     current = ""
