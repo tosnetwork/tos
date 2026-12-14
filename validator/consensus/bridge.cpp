@@ -349,10 +349,7 @@ class CandidateBroadcastRelayImpl : public td::actor::SpawnsWith<Bus>, public td
   TOS_RUNTIME_DEFINE_EVENT_HANDLER();
 
   static bool should_be_spawned(const Bus& bus) {
-    // Keep the relay actor available for validators and private-overlay
-    // observers, matching the consensus actor lifecycle.  Plumtree remains a
-    // per-event transport gate below, so disabling it does not cause an
-    // unnecessary candidate broadcast.
+    // Validators and private-overlay observers relay candidates for every session version.
     return bus.is_validator() || bus.config.observers_in_private_overlay();
   }
 

@@ -2,7 +2,9 @@
 
 import argparse
 import asyncio
+import base64
 import hashlib
+import json
 import os
 import re
 import signal
@@ -14,7 +16,7 @@ import time
 from pathlib import Path
 
 from tostester.install import Install
-from tostester.network import Network, StartOptions
+from tostester.network import FullNode, Network, StartOptions
 from tostester.pq_initial_validator import (
     MLDSA44,
     MLDSA65,
@@ -119,7 +121,144 @@ async def measure(clients, root):
     traffic(root, start, end)
 
 
-async def main(build, root, mixed):
+def delay_direct_publishers(nodes: list[FullNode]):
+    # Give the relay a head start. Direct publications otherwise win the
+    # duplicate race and cannot prove that the observers used the relay.
+    def tc(*args: str):
+        subprocess.run(["tc", *args], check=True)
+
+    tc("qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", "3")
+    tc("qdisc", "add", "dev", "lo", "parent", "1:3", "handle", "30:", "netem", "delay", "850ms")
+    # QuicSender::NODE_PORT_OFFSET in this isolated network.
+    for target in (6, 7):
+        receiver = nodes[target].transport_ports[0] + 1000
+        for i, node in enumerate(nodes):
+            if i in (4, target):
+                continue
+            source = node.transport_ports[0] + 1000
+            tc(
+                "filter",
+                "add",
+                "dev",
+                "lo",
+                "protocol",
+                "ip",
+                "parent",
+                "1:",
+                "prio",
+                "1",
+                "u32",
+                "match",
+                "ip",
+                "protocol",
+                "17",
+                "0xff",
+                "match",
+                "ip",
+                "sport",
+                str(source),
+                "0xffff",
+                "match",
+                "ip",
+                "dport",
+                str(receiver),
+                "0xffff",
+                "flowid",
+                "1:3",
+            )
+
+
+def check_relay(root: Path, relay_id: str, control_id: str) -> None:
+    # Match full block IDs, including the root and file hashes, across the
+    # authorized custom feed and the public receiver's decoded messages.
+    receipt = re.compile(
+        r'Received (newBlockCandidate|blockFinalityBroadcast)( in custom overlay "relay-test"| in public overlay)?'
+        r" from (\S+): (\((-1|0),[0-9a-fA-F]+,\d+\):[0-9A-Fa-f]{64}:[0-9A-Fa-f]{64})"
+    )
+    feeds: list[set[tuple[str, str]]] = []
+    for index, identity in ((5, relay_id), (6, control_id)):
+        certificates = set()
+        feed: set[tuple[str, str]] = set()
+        with (root / f"node{index}" / "log").open(errors="replace") as log:
+            for line in log:
+                if "shard overlay cert imported" in line and f"signed_key={identity}" in line:
+                    for chain in ("-1", "0"):
+                        if f" shard=({chain}," in line:
+                            certificates.add(chain)
+                if index == 6 and (
+                    "Sending Plumtree" in line
+                    or "Plumtree START sender" in line
+                    or "Plumtree SIMPLE_SEND sender" in line
+                ):
+                    raise RuntimeError("disabled control attempted public rebroadcast")
+                match = receipt.search(line)
+                if match and match[2] and "custom" in match[2] and match[5] in certificates:
+                    feed.add((match[1], match[4]))
+        if len(certificates) != 2 or not feed:
+            raise RuntimeError(f"missing certificate or authorized input on node {index}")
+        feeds.append(feed)
+    shared = feeds[0] & feeds[1]
+    delivered: set[tuple[str, str]] = set()
+    for receiver in (7, 8):
+        with (root / f"node{receiver}" / "log").open(errors="replace") as log:
+            for line in log:
+                match = receipt.search(line)
+                if not match or (match[2] and "custom" in match[2]):
+                    continue
+                if match[3] == control_id:
+                    raise RuntimeError(
+                        "public receiver saw a publication from the disabled control"
+                    )
+                if match[3] == relay_id:
+                    delivered.add((match[1], match[4]))
+    confirmed = shared & delivered
+    for chain in ("-1", "0"):
+        candidates = {
+            block
+            for kind, block in confirmed
+            if kind == "newBlockCandidate" and block.startswith(f"({chain},")
+        }
+        certificates_seen = {block for kind, block in confirmed if kind == "blockFinalityBroadcast"}
+        pairs = len(candidates & certificates_seen)
+        print("relay matched pairs", chain, pairs, flush=True)
+        if not pairs:
+            raise RuntimeError(f"no matching candidate and finality via relay for chain {chain}")
+
+
+def configure_relay(nodes: list[FullNode]):
+    members = [
+        dict(
+            adnl_id=base64.b64encode(nodes[i]._fullnode_key.id).decode(),
+            msg_sender=False,
+            msg_sender_priority=0,
+            block_sender=i == 0,
+        )
+        for i in (0, 4, 5)
+    ]
+    feed = dict(
+        name="relay-test",
+        nodes=members,
+        sender_shards=[],
+        skip_public_msg_send=False,
+        use_quic=True,
+    )
+    for i in (0, 4, 5):
+        (nodes[i].directory / "custom-overlays.json").write_text(json.dumps(dict(overlays=[feed])))
+
+
+def relay_args(nodes: list[FullNode], i: int) -> list[str]:
+    args = []
+    if i == 0:
+        for target in (4, 5):
+            args.extend(["--auto-sign", nodes[target]._fullnode_key.id.hex()])
+    if i in (4, 5):
+        args.extend(["--accept-certs-from", nodes[0].adnl_identity.hex()])
+    if i == 4:
+        args.extend(["--public-rebroadcast", "--public-rebroadcast-fanout", "4"])
+    return args
+
+
+async def main(build, root, mixed, relay_test):
     if {name for _, name in socket.if_nameindex()} != {"lo"} or os.readlink(
         "/proc/self/ns/net"
     ) == os.environ["TOS_REHEARSAL_PARENT_NET"]:
@@ -141,7 +280,7 @@ async def main(build, root, mixed):
         print("version and genesis committee", net.config.global_version, suites, flush=True)
         dht = net.create_dht_node()
         nodes = []
-        for i in range(1, 17):
+        for i in range(1, 9 if relay_test else 17):
             node = net.create_full_node()
             if i <= 4:
                 node.make_initial_pq_validator(
@@ -153,15 +292,40 @@ async def main(build, root, mixed):
                 node._local_config.validators = []
             node.announce_to(dht)
             nodes.append(node)
+        if relay_test:
+            configure_relay(nodes)
         await dht.run(StartOptions(threads=1, verbosity=1))
 
         async def start_node(i):
             args = ["--celldb-cache-size", "67108864", "--celldb-cache-min-size", "67108864"]
-            if i == 0 and mixed:
+            if relay_test:
+                args.extend(relay_args(nodes, i))
+            elif i == 0 and mixed:
                 args.extend(["--public-rebroadcast", "--public-rebroadcast-fanout", "4"])
-            await nodes[i].run(StartOptions(threads=3 if i < 4 else 2, verbosity=2, args=args))
+            await nodes[i].run(
+                StartOptions(
+                    threads=3 if i < 4 else 2,
+                    verbosity=4 if relay_test and i >= 4 else 2,
+                    args=args,
+                )
+            )
             return await nodes[i].toslib_client()
 
+        if relay_test:
+            clients = [await start_node(i) for i in range(8)]
+            height_before = await checkpoint(clients, 185, 160)
+            delay_direct_publishers(nodes)
+            try:
+                await asyncio.sleep(80)
+            finally:
+                subprocess.run(["tc", "qdisc", "del", "dev", "lo", "root"], check=True)
+            await checkpoint(clients, height_before + 60, 90)
+            check_relay(
+                root / "network",
+                base64.b64encode(nodes[4]._fullnode_key.id).decode(),
+                base64.b64encode(nodes[5]._fullnode_key.id).decode(),
+            )
+            return
         clients = [await start_node(i) for i in range(15)]
         await checkpoint(clients, 200, 180)
         print("starting empty observer", flush=True)
@@ -216,9 +380,10 @@ if __name__ == "__main__":
     parser.add_argument("build", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--mixed", action="store_true")
+    parser.add_argument("--relay-test", action="store_true")
     args = parser.parse_args()
     if "TOS_REHEARSAL_PARENT_NET" not in os.environ:
         os.environ["TOS_REHEARSAL_PARENT_NET"] = os.readlink("/proc/self/ns/net")
         os.environ["TZ"] = "UTC"
         os.execvp("unshare", ["unshare", "-rn", sys.executable, *sys.argv])
-    asyncio.run(main(args.build.resolve(), args.output.resolve(), args.mixed))
+    asyncio.run(main(args.build.resolve(), args.output.resolve(), args.mixed, args.relay_test))

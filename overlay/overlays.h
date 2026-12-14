@@ -310,7 +310,7 @@ struct OverlayOptions {
 
   std::string name_ = "";
   bool announce_self_ = true;
-  bool probe_node_capabilities_ = true;  // Standalone storage speaks overlay.ping only.
+  bool probe_node_capabilities_ = true;  // Fast-sync and storage use overlay.ping.
   bool frequent_dht_lookup_ = false;
   td::uint32 local_overlay_member_flags_ = 0;
   td::int32 max_slaves_in_semiprivate_overlay_ = 5;

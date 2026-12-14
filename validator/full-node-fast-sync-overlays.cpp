@@ -30,6 +30,7 @@
 #include "checksum.h"
 #include "full-node-fast-sync-overlays.hpp"
 #include "full-node-serializer.hpp"
+#include "full-node-shard.hpp"
 #include "validator-transport-authority.h"
 
 namespace tos::validator::fullnode {
@@ -341,7 +342,8 @@ void FullNodeFastSyncOverlay::init() {
     void receive_query(adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id, td::BufferSlice data,
                        td::Promise<td::BufferSlice> promise) override {
       if (fetch_tl_object<tos_api::tosNode_getCapabilities>(std::move(data), true).is_ok()) {
-        promise.set_value(create_serialize_tl_object<tos_api::tosNode_capabilities>(3, 2, 0));
+        promise.set_value(create_serialize_tl_object<tos_api::tosNode_capabilities>(
+            FullNodeShardImpl::proto_version_major(), FullNodeShardImpl::proto_version_minor(), 0));
         return;
       }
       // Match custom overlays: return an explicit unsupported-query error.
@@ -374,6 +376,8 @@ void FullNodeFastSyncOverlay::init() {
   auto local_validator_it = std::find(current_validators_adnl_.begin(), current_validators_adnl_.end(), local_id_);
   bool is_original_sender = local_validator_it != current_validators_adnl_.end();
   overlay::OverlayOptions options;
+  // Older fast-sync callbacks reject node queries. The overlay itself answers ping on the QUIC stream.
+  options.probe_node_capabilities_ = false;
   options.name_ = "fast-sync" + shard_.to_str();
   if (enable_plumtree_broadcast_ || !shard_.is_masterchain()) {
     options.default_permanent_members_flags_ = overlay::OverlayMemberFlags::DoNotReceiveBroadcasts;

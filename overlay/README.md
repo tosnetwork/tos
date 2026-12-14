@@ -24,6 +24,13 @@ that sender's own receive policy. The default 1,024-byte budget is unchanged.
 
 ## Validator transport and block propagation
 
+**Breaking transport upgrade. Upgrade validators, full nodes and observers
+together. A rolling deployment on the current public testnet is unsupported.**
+Nodes running `dbbe385b5d8` use RLDP2 for block, proof, state and archive
+downloads and for the startup probe. An upgraded engine has no inbound RLDP2
+receiver to answer those requests. Schedule a coordinated cutover and verify
+QUIC reachability, peer admission and recovery before resuming service.
+
 The validator engine opens QUIC streams for outbound Overlay messages and
 queries, including peer exchange, block downloads, archives, proofs, snapshots,
 and repair requests. ADNL still supplies identities, addresses and discovery.
@@ -32,7 +39,11 @@ its own transport. The custom overlay configuration keeps the old `use_quic`
 field for decoding existing files. Its value no longer selects a transport.
 
 Dynamic peers must pass the existing signature, freshness and membership
-checks, then answer a QUIC capabilities probe with protocol 3.2 or newer.
+checks. Public shard overlays require a QUIC capabilities response advertising
+protocol 3.2 or newer. Fast-sync overlays instead require a typed
+`overlay.pong` over QUIC. The overlay layer in `dbbe385b5d8` handles
+`overlay.ping` even though its fast-sync application rejects all queries.
+A successful probe proves stream reachability only.
 The probe has a 1,024-byte answer limit and up to three five-second attempts
 on transport errors. A malformed reply or unsupported version ends that probe.
 Pinned private members keep their configured membership. The storage service
@@ -56,6 +67,23 @@ alongside the usual node arguments. The role is off by default. Fanout accepts
 limit and active neighbour sample. Available neighbours and receive policies
 still limit delivery. Relays advertise the original sender flag, so ensure
 they have a working source feed before enabling this role.
+
+### Authorize a dedicated non-validator relay
+
+Fast-sync membership or a custom feed authorizes input. Publishing to a
+public shard also requires an authorized sender key or a valid certificate
+from an authorized issuer for **each** target shard, including the masterchain.
+An unlisted relay without that certificate cannot publish candidates or
+finality, even with `AnySender` set.
+
+1. On an authorized validator, add `--auto-sign <relay-full-node-adnl-id-hex>`.
+2. On the relay, add `--accept-certs-from <issuer-validator-adnl-id-hex>`.
+   Use the issuer's validator transport ID and the relay's full-node ID.
+   Keep both options configured for certificate renewal.
+3. Confirm `shard overlay cert imported` for every target shard and check the
+   signed key against the relay identity. Enable `--public-rebroadcast` and
+   confirm that an independent public receiver sees both message types from
+   the relay. Recheck certificates after restart and validator rotation.
 
 Candidates must match their file hash. Public relay of incoming finality waits
 for signature verification, including the proof-dependent PQ check. Public
@@ -83,6 +111,16 @@ observer for 25 seconds and checks recovery. The mixed run uses ML-DSA-44,
 65 and 87 with a relay on the first validator. Reported rates exclude transport
 framing and retransmission. This young-chain test does not exercise mature
 persistent snapshot download or prove compatibility with an older binary.
+
+For a dedicated relay and an otherwise identical relay-off control, run
+`python test/integration/quic_overlay_rehearsal.py build /tmp/quic-relay --mixed --relay-test`.
+This separate eight-node run gives two non-validators the same custom feed and
+shard certificates. Only one enables public rebroadcast. Two public observers record the
+origin of candidates and finality while other QUIC paths to those observers
+are delayed by 850 ms for 80 seconds in the isolated namespace. The test
+matches both messages by full block ID against the common feed for both
+masterchain and shard, rejects publications by the disabled control and
+checks convergence across all eight nodes after removing the delay.
 
 ## Node description compatibility
 

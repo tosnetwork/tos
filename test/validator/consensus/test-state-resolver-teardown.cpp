@@ -288,7 +288,7 @@ class ControlledManager : public ManagerFacade {
   }
 
   td::actor::Task<> accept_block(BlockIdExt id, td::Ref<BlockData>, size_t, td::Ref<block::BlockSignatureSet>,
-                                 ValidatorSessionId, int, int, bool, bool) override {
+                                 ValidatorSessionId, int, bool, bool) override {
     note_manager_request("accept_block", id);
     co_return td::Unit{};
   }

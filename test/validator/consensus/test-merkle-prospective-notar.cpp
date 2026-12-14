@@ -541,7 +541,7 @@ class StaticManager : public ManagerFacade {
   }
 
   td::actor::Task<> accept_block(BlockIdExt, td::Ref<BlockData>, size_t, td::Ref<block::BlockSignatureSet>,
-                                 ValidatorSessionId, int, int, bool, bool) override {
+                                 ValidatorSessionId, int, bool, bool) override {
     co_return td::Status::Error("this node does not accept blocks");
   }
 
