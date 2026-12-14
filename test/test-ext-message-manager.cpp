@@ -8,6 +8,7 @@
 #include "td/utils/filesystem.h"
 #include "td/utils/tests.h"
 #include "tl-utils/lite-utils.hpp"
+#include "validator/full-node-fast-sync-overlays.hpp"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
 #include "validator/impl/ext-message-pool.hpp"
 #include "validator/impl/liteserver-cache.hpp"
@@ -17,6 +18,35 @@
 #include "vm/boc.h"
 
 namespace tos::validator {
+
+namespace fullnode {
+struct FastSyncSelectionTest {
+  static void check() {
+    td::Bits256 low, high;
+    low.as_slice().fill('a');
+    high.as_slice().fill('z');
+    adnl::AdnlNodeIdShort first{low}, second{high};
+    ShardIdFull shard{masterchainId};
+    FullNodeFastSyncOverlays routes;
+    // Empty actor handles suffice because the selected local ID identifies the route.
+    auto& a = routes.id_to_overlays_[first];
+    auto& b = routes.id_to_overlays_[second];
+    a.overlays_.try_emplace(shard);
+    b.overlays_.try_emplace(shard);
+    b.is_validator_ = true;
+    ASSERT_TRUE(routes.choose_overlay(shard).second == second);
+    b.is_validator_ = false;
+    ASSERT_TRUE(routes.choose_overlay(shard).second.is_zero());
+    ASSERT_TRUE(routes.choose_overlay(shard, /*require_validator=*/false).second == first);
+    a.is_validator_ = true;
+    ASSERT_TRUE(routes.choose_overlay(shard).second == first);
+  }
+};
+}  // namespace fullnode
+
+TEST(ExtMessageManager, FastSyncPublishingRequiresValidatorIdentity) {
+  fullnode::FastSyncSelectionTest::check();
+}
 
 // Exercise production manager handlers without starting databases or networking.
 class ExtMessageManagerTestHarness final : public ValidatorManagerImpl {

@@ -464,8 +464,12 @@ void FullNodeFastSyncOverlay::get_stats_extra(td::Promise<std::string> promise) 
 }
 
 std::pair<td::actor::ActorId<FullNodeFastSyncOverlay>, adnl::AdnlNodeIdShort> FullNodeFastSyncOverlays::choose_overlay(
-    ShardIdFull shard) {
+    ShardIdFull shard, bool require_validator) {
   for (auto &p : id_to_overlays_) {
+    // Membership allows listening. Only current validator IDs can publish here.
+    if (require_validator && !p.second.is_validator_) {
+      continue;
+    }
     auto &overlays = p.second.overlays_;
     ShardIdFull cur_shard = shard;
     while (true) {

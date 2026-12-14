@@ -629,7 +629,7 @@ void FullNodeImpl::update_validator_telemetry_collector() {
   }
   if (fast_sync_overlays_.get_masterchain_overlay_for(adnl::AdnlNodeIdShort{validator_telemetry_collector_key_})
           .empty()) {
-    auto [actor, adnl_id] = fast_sync_overlays_.choose_overlay(ShardIdFull{masterchainId});
+    auto [actor, adnl_id] = fast_sync_overlays_.choose_overlay(ShardIdFull{masterchainId}, /*require_validator=*/false);
     validator_telemetry_collector_key_ = adnl_id.pubkey_hash();
     if (!actor.empty()) {
       td::actor::send_closure(actor, &FullNodeFastSyncOverlay::collect_validator_telemetry,
