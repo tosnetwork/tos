@@ -14,7 +14,7 @@
 # without it is not the tested product. The fixed CPU level, rather than
 # -march=native, keeps a binary from stopping with SIGILL on an older CPU; the
 # fixed SOURCE_DATE_EPOCH keeps third-party build timestamps from varying.
-# GSL is linked from its static archive: its soname differs between Ubuntu
+# Use only static GSL if needed: its soname differs between Ubuntu
 # releases (libgsl.so.27 on 24.04, libgsl.so.28 on 26.04), and every other
 # library the binaries need keeps its soname across them. The release
 # publishes the corresponding source of exactly one libgsl-dev version
@@ -23,7 +23,7 @@
 # The script refuses to finish unless the recipe is in effect: the configured
 # cache holds these values, the binaries that link jemalloc load it,
 # validator-engine allocates through it, no binary needs the GSL shared
-# library while validator-engine carries the GSL functions RLDP uses, and every
+# library, validator-engine omits the RLDP2 loss estimator, and every
 # binary with -V reports the commit it was built from.
 #
 # tosctl, the Rust tool an operator drives the node with, is built from the
@@ -140,18 +140,17 @@ for t in "${JEMALLOC_TARGETS[@]}"; do
   bin="$BUILD/${PATHS[$t]}"
   readelf -d "$bin" | grep -q 'NEEDED.*\[libjemalloc\.so' || die "$t does not link jemalloc"
 done
-# GSL is in the binaries, not a dependency of them: RLDP's loss estimate is
-# compiled with it (TOS_HAVE_GSL), and the archive's functions are linked in.
+# No node binary may require the release-specific GSL soname.
 for t in "${TARGETS[@]}"; do
   bin="$BUILD/${PATHS[$t]}"
   readelf -d "$bin" >/dev/null || die "readelf cannot read $t"
   if readelf -d "$bin" | grep 'NEEDED.*\[libgsl' >/dev/null; then die "$t needs the GSL shared library"; fi
 done
-# The function RLDP's send estimate calls; --exclude-libs makes the archive's
-# symbols local (t). grep reads all of nm's output, so a pipefail cannot come
-# from nm's SIGPIPE.
-nm --defined-only "$BUILD/${PATHS[validator-engine]}" | grep -E ' [Tt] gsl_cdf_negative_binomial_P$' >/dev/null \
-  || die "validator-engine does not carry the GSL functions"
+# Public Overlay queries now use QUIC. Reject the old RLDP2 loss estimator
+# and fail closed if nm cannot provide a usable symbol table before stripping.
+nm --defined-only "$BUILD/${PATHS[validator-engine]}" |
+  awk '$2 ~ /^[Tt]$/ { code = 1 } $3 == "gsl_cdf_negative_binomial_P" { old = 1 } END { exit (!code || old) }' \
+  || die "cannot verify validator-engine is free of the RLDP2 loss estimator"
 # Linked is not the same as used: jemalloc prints its statistics at exit only
 # when it is the allocator the process ran with.
 MALLOC_CONF=stats_print:true "$BUILD/${PATHS[validator-engine]}" -V >"$BUILD/jemalloc-stats.txt" 2>&1 \
