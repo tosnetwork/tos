@@ -44,16 +44,18 @@ alternative exists. Other errors do not establish missing history.
 On a retry at the same height, prefer eligible providers without a recent
 explicit missing answer. Within each group try unused providers first,
 then the least recently tried. Stable peer IDs break ties. Track the last
-16 distinct attempts separately for masterchain and whole-basechain
+16 distinct providers separately for masterchain and whole-basechain
 demand. Moving to another height resets that lane. Whole-basechain
 predictions share the demand history, while masterchain predictions
 leave it untouched.
 
 Record the primary when issuing the request. Count the second provider
 if it takes over or both metadata probes fail. A transport timeout alone
-never means the provider lacks history. Late results cannot reorder a
-newer attempt. Keep the existing importer retry policy, deadlines and
-lease limits. Other block, state and proof queries do not use this ranking.
+never means the provider lacks history. Late probe callbacks cannot rewrite
+the retry history of a newer attempt. Explicit availability replies can
+still update the separate range hints. The importer retry policy, deadlines
+and lease limits stay unchanged. Other block, state and proof queries do
+not use this ranking.
 
 With at least three eligible neighbours and a window of three or four,
 spread separate files across providers. For smaller pools or windows, the
