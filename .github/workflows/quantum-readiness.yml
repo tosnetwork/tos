@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - 'scripts/ci-snapshot.py'
       - 'scripts/test_ci_snapshot.py'
       - '.github/workflows/quantum-readiness.yml'

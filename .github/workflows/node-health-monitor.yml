@@ -4,6 +4,9 @@ on:
     branches: [node-health-monitor]
   pull_request:
     paths:
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - 'tools/node-health-monitor/**'
       - 'metrics/**'
       - 'quic/**'

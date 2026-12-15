@@ -21,6 +21,9 @@ on:
     branches: [master, testnet, main]
     types: [opened, reopened, synchronize, ready_for_review]
     paths:
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - 'validator-engine/json-rpc-*'
       - 'test/test-json-rpc-*'
       - 'test/json-rpc/**'

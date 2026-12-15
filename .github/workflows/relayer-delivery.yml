@@ -3,6 +3,9 @@ name: Relayer delivery integration
 on:
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - '.github/workflows/relayer-delivery.yml'
     types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:

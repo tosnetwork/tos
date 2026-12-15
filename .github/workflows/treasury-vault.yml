@@ -4,6 +4,9 @@ on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
     paths:
+      - '.github/scripts/clang-21.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - 'crypto/smartcont/treasury-vault-code.fc'
       - 'crypto/smartcont/stdlib.fc'
       - 'crypto/smartcont/token-wallet.tol'

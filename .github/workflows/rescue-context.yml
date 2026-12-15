@@ -5,6 +5,10 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - "tl/generate/scheme/**"
       - "tosctl/src/tl/**"
       - "scripts/check-tl-single-source.py"

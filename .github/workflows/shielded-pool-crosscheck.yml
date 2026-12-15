@@ -24,6 +24,10 @@ name: Shielded pool cross-check
 on:
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - "tl/generate/scheme/**"
       - "tosctl/src/tl/**"
       - "scripts/check-tl-single-source.py"
@@ -50,6 +54,10 @@ on:
   push:
     branches: [main, master, testnet]
     paths:
+      - '.github/scripts/clang-21.sh'
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - "tl/generate/scheme/**"
       - "tosctl/src/tl/**"
       - "scripts/check-tl-single-source.py"

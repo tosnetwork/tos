@@ -4,6 +4,9 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - scripts/*token*.py
       - .github/workflows/token-rename-workbench.yml
       - crypto/func/**

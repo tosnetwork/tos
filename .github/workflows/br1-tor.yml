@@ -3,6 +3,7 @@ name: BR1 Tor privacy transport
 on:
   pull_request:
     paths:
+      - '.github/scripts/ubuntu-install.sh'
       - 'tools/bonded-relayer/**'
       - 'test/bonded-relayer/**'
       - 'doc/br1-tor-transport.md'

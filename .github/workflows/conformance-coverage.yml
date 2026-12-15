@@ -6,6 +6,9 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - "crypto/vm/**"
       - "crypto/block/**"
       - "crypto/pq/**"

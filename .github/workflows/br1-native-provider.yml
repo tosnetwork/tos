@@ -3,6 +3,7 @@ name: BR1 native provider validation
 on:
   pull_request:
     paths:
+      - '.github/scripts/ubuntu-install.sh'
       - '.github/workflows/br1-native-provider.yml'
       - 'tools/bonded-relayer/**'
       - 'test/bonded-relayer/native_client_smoke.py'

@@ -3,6 +3,10 @@ name: Bonded relayer validation
 on:
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - 'crypto/smartcont/relayer-bond-code.fc'
       - 'crypto/smartcont/pq*.fc'
       - 'tools/bonded-relayer/**'

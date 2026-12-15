@@ -2,6 +2,10 @@ name: Post-quantum quorum and high-volume wallet
 on:
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - 'crypto/smartcont/**'
       - 'crypto/block/**'
       - 'crypto/common/**'

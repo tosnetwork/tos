@@ -6,11 +6,17 @@ on:
   push:
     branches: [main, master, testnet]
     paths:
+      - '.github/scripts/clang-21.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - "crypto/smartcont/dns/**"
       - "domains/packages/protocol/test/vectors.json"
       - ".github/workflows/dns-contract-parity.yml"
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - "crypto/smartcont/dns/**"
       - "domains/packages/protocol/test/vectors.json"
       - ".github/workflows/dns-contract-parity.yml"

@@ -2,6 +2,9 @@ name: Quantum mobile native crypto
 on:
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - 'sdk/native/quantum/**'
       - 'tosctl/src/lms-fee-state/**'
       - 'tosctl/src/node-control/contracts/src/lms_fee_journal.rs'
