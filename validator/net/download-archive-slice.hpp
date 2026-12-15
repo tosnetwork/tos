@@ -50,7 +50,7 @@ class DownloadArchiveSlice : public td::actor::Actor {
     std::function<void(adnl::AdnlNodeIdShort)> record_probe;
   };
 
-  DownloadArchiveSlice(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
+  DownloadArchiveSlice(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, ArchiveDownloadDir tmp_dir,
                        adnl::AdnlNodeIdShort local_id, overlay::OverlayIdShort overlay_id,
                        adnl::AdnlNodeIdShort download_from, td::Timestamp timeout,
                        td::actor::ActorId<ValidatorManagerInterface> validator_manager,
@@ -80,7 +80,7 @@ class DownloadArchiveSlice : public td::actor::Actor {
   size_t pending_ = 0;
   BlockSeqno masterchain_seqno_;
   ShardIdFull shard_prefix_;
-  std::string tmp_dir_;
+  ArchiveDownloadDir tmp_dir_;
   std::string tmp_name_;
   td::FileFd fd_;
   adnl::AdnlNodeIdShort local_id_;

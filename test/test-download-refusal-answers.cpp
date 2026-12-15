@@ -32,6 +32,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -195,6 +196,9 @@ class Server {
     fail_after_first_ = fail_after_first;
     archive_ = std::move(bytes);
   }
+  void hold_archive_tail() {
+    hold_tail_ = true;
+  }
   void answer_archive_info() {
     std::unique_lock lock(mutex_);
     held_.at(0).set_value(create_serialize_tl_object<tos_api::tosNode_archiveInfo>(123));
@@ -216,7 +220,9 @@ class Server {
     }
     if (!archive_.empty() && function->get_id() == tos_api::tosNode_getArchiveSlice::ID) {
       const auto &req = static_cast<const tos_api::tosNode_getArchiveSlice &>(*function);
-      if (expected_id_ && req.archive_id_ != expected_id_) {
+      if (hold_tail_ && req.offset_ != 0) {
+        held_.push_back(std::move(promise));
+      } else if (expected_id_ && req.archive_id_ != expected_id_) {
         promise.set_error(td::Status::Error("incorrect provider-local archive ID"));
       } else if (fail_after_first_ && req.offset_ != 0) {
         promise.set_error(td::Status::Error(ErrorCode::timeout, "interrupted archive"));
@@ -267,6 +273,7 @@ class Server {
   std::vector<td::Promise<td::BufferSlice>> held_;
   std::vector<Sent> sent_;
   std::string archive_;
+  bool hold_tail_ = false;
   bool fail_after_first_ = false;
   td::int64 expected_id_ = 0;
 };
@@ -814,9 +821,49 @@ void retry_archive_provider(Harness &h, bool unreadable, bool predicted = false)
   h.run([&] { shard.reset(); });
 }
 
-// Two timed-out metadata probes must not cost a third timeout when a
-// different supplier is available. No peer reported missing history.
-void exhausted_archive_probes(Harness &h, bool base) {
+#if defined(__linux__)
+void live_archive_shutdown(Harness &h) {
+  namespace fs = std::filesystem;
+  auto server = std::make_shared<Server>();
+  server->answer(tos_api::tosNode_getArchiveInfo::ID, create_serialize_tl_object<tos_api::tosNode_archiveInfo>(321));
+  server->archive_bytes(std::string(DownloadArchiveSlice::slice_size(), 'x'), false, 321);
+  server->hold_archive_tail();
+  auto overlays = h.transport(server, Path::overlay).first;
+  auto owner = std::make_shared<ArchiveSession>();
+  require(owner->start(h.root(), true), "session did not start");
+  const auto path = owner->path();
+  auto result = std::make_shared<Outcome<std::string>>();
+  td::actor::ActorOwn<ColdArchiveShard> shard;
+  h.run([&] {
+    shard = td::actor::create_actor<ColdArchiveShard>("live-archive", overlays, h.manager());
+    td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 200, ShardIdFull{masterchainId},
+                            ArchiveDownloadDir{path, owner}, td::Timestamp::in(10), 4u, true, result->promise(result));
+  });
+  h.wait_until([&] { return server->held() == 1; }, "did not hold second archive read");
+  require(!fs::is_empty(path), "first write missing");
+  auto file = fs::directory_iterator(path)->path();
+  require(fs::file_size(file) == DownloadArchiveSlice::slice_size(), "first write incomplete");
+  const auto orphan = fs::path(path) / (file.filename() == "tmpXXXXzz1234" ? "tmpXXXXzz1235" : "tmpXXXXzz1234");
+  std::ofstream(orphan) << "orphan";
+  require(fs::exists(orphan), "orphan marker missing");
+  owner.reset();
+  require(fs::exists(file), "manager shutdown swept an active download");
+  ArchiveSession contender;
+  require(!contender.start(h.root(), true), "manager shutdown released a live directory lock");
+  h.run([&] { server->release_held(); });
+  h.wait_until([&] { return result->done(); }, "live transfer did not settle");
+  require(result->result->is_error(), "held timeout should abort");
+  // Check teardown before a new session's startup sweep can hide a leak.
+  h.wait_until([&] { return fs::is_empty(path); }, "last writer did not release the workspace");
+  require(contender.start(h.root(), true), "session not released after abort");
+  require(fs::is_empty(path), "leftover after abort");
+  h.run([&] { shard.reset(); });
+}
+#endif
+
+// Try an unused supplier after the backup probe times out and the primary
+// fails during either metadata lookup or transfer. Neither reported missing history.
+void exhausted_archive_probes(Harness &h, bool base, bool primary_responds = false) {
   auto first = std::make_shared<Server>();
   auto second = std::make_shared<Server>();
   auto third = std::make_shared<Server>();
@@ -844,10 +891,15 @@ void exhausted_archive_probes(Harness &h, bool base) {
   h.wait_until([&] { return first->held() && second->held(); }, "two probes not dispatched");
   h.run([&] {
     second->release_held();
-    first->release_held();
+    if (primary_responds) {
+      first->answer_archive_info();
+    } else {
+      first->release_held();
+    }
   });
-  h.wait_until([&] { return initial->done(); }, "two timeouts did not settle");
-  require(initial->result->is_error(), "timeouts should fail the first attempt");
+  h.wait_until([&] { return initial->done(); }, "first archive attempt did not settle");
+  require(initial->result->is_error(), "first attempt should fail");
+  require(first->sent().size() == (primary_responds ? 2u : 1u), "unexpected primary data attempt");
   auto retry = request(200, false);
   h.wait_until([&] { return first->held() || second->held() || retry->done(); }, "retry stalled");
   require(!first->held() && !second->held(), "retry repeated a timed-out probe before trying third peer");
@@ -1710,6 +1762,11 @@ int main() {
   late_capabilities_reply();
   Harness harness;
   archive_retry_round_trip(harness);
+  exhausted_archive_probes(harness, true, true);
+  exhausted_archive_probes(harness, false, true);
+#if defined(__linux__)
+  live_archive_shutdown(harness);
+#endif
   exhausted_archive_probes(harness, true);
   exhausted_archive_probes(harness, false);
   promoted_archive_provider(harness, false);

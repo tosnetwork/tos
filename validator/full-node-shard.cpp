@@ -1091,9 +1091,9 @@ void FullNodeShardImpl::get_next_key_blocks(BlockIdExt block_id, td::Timestamp t
       .release();
 }
 
-void FullNodeShardImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
-                                         td::Timestamp timeout, td::uint32 window, bool speculative,
-                                         td::Promise<std::string> promise) {
+void FullNodeShardImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix,
+                                         ArchiveDownloadDir tmp_dir, td::Timestamp timeout, td::uint32 window,
+                                         bool speculative, td::Promise<std::string> promise) {
   ArchiveRequest request{shard_prefix, masterchain_seqno, td::Timestamp::now()};
   // Split prefixes fan out concurrently. Keep them on the original demand
   // path so sibling downloads cannot exhaust the speculative plan's leases.
@@ -1131,7 +1131,7 @@ void FullNodeShardImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFu
 }
 
 void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix,
-                                                  std::string tmp_dir, td::Timestamp timeout, td::uint32 window,
+                                                  ArchiveDownloadDir tmp_dir, td::Timestamp timeout, td::uint32 window,
                                                   bool speculative, td::Promise<std::string> promise,
                                                   std::vector<adnl::AdnlNodeIdShort> discovered) {
   ArchiveRequest request{shard_prefix, masterchain_seqno, td::Timestamp::now()};

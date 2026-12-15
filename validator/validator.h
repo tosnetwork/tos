@@ -50,6 +50,18 @@ namespace tos {
 
 namespace validator {
 
+class ArchiveSession;
+
+// Keep the private workspace locked through peer discovery and the last
+// writer's destruction. Ordinary downloads use an unowned directory.
+struct ArchiveDownloadDir {
+  ArchiveDownloadDir(std::string location, std::shared_ptr<const ArchiveSession> owner = {})
+      : path(std::move(location)), session(std::move(owner)) {
+  }
+  std::string path;
+  std::shared_ptr<const ArchiveSession> session;
+};
+
 class ActionToken {
  public:
   virtual ~ActionToken() = default;
@@ -385,7 +397,7 @@ class ValidatorManagerInterface : public td::actor::Actor, public metrics::Async
     virtual void get_next_key_blocks(BlockIdExt block_id, td::Timestamp timeout,
                                      td::Promise<std::vector<BlockIdExt>> promise) {
     }
-    virtual void download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
+    virtual void download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, ArchiveDownloadDir tmp_dir,
                                   td::Timestamp timeout, td::uint32 window, bool speculative,
                                   td::Promise<std::string> promise) {
     }

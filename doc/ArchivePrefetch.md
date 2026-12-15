@@ -50,7 +50,8 @@ predictions share the demand history, while masterchain predictions
 leave it untouched.
 
 Record the primary when issuing the request. Count the second provider
-if it takes over or both metadata probes fail. A transport timeout alone
+if it takes over or its own metadata probe fails, even when the primary
+returns metadata. An unused healthy backup stays eligible. A timeout alone
 never means the provider lacks history. Late probe callbacks cannot rewrite
 the retry history of a newer attempt. Explicit availability replies can
 still update the separate range hints. The importer retry policy, deadlines
@@ -78,8 +79,10 @@ measurements of the other traffic sharing the link.
 ## Temporary files on Linux
 
 With prefetch enabled, unbounded network archive imports and predictions
-share a private directory under `<db>/tmp/archive-download/`. A manager
-holds an exclusive, nonblocking lock on that directory until teardown.
+share a private directory under `<db>/tmp/archive-download/`. The manager and
+its outstanding downloads share an exclusive, nonblocking directory lock.
+If the manager shuts down during a transfer, the final sweep and unlock
+wait until the last downloader closes its file and releases the session.
 If the directory cannot be secured, the node logs a warning and uses
 ordinary demand downloads. Bounded sync retains its own path.
 

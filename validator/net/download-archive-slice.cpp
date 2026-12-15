@@ -32,7 +32,7 @@ namespace validator {
 namespace fullnode {
 
 DownloadArchiveSlice::DownloadArchiveSlice(
-    BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir, adnl::AdnlNodeIdShort local_id,
+    BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, ArchiveDownloadDir tmp_dir, adnl::AdnlNodeIdShort local_id,
     overlay::OverlayIdShort overlay_id, adnl::AdnlNodeIdShort download_from, td::Timestamp timeout,
     td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<overlay::Overlays> overlays,
     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<adnl::AdnlExtClient> client,
@@ -208,20 +208,18 @@ void DownloadArchiveSlice::source_info(size_t i, td::Result<td::BufferSlice> dat
     return;
   }
   auto &sources = plan_.sources;
+  // The primary was recorded at dispatch. Count the backup if its probe
+  // failed or it must take over. Keep an unused, healthy backup eligible.
+  // Only an explicit archiveNotFound above changes the missing-range hint.
+  if (plan_.record_probe && sources.size() == 2 && (!sources.front().archive || !sources.back().archive)) {
+    plan_.record_probe(sources.back().id);
+  }
   if (!sources.front().archive && sources.size() == 2) {
     std::swap(sources.front(), sources.back());
   }
   if (!sources.front().archive) {
-    // After the swap the front is the second failed probe. Only update
-    // the retry order, never infer missing history from a transport error.
-    if (plan_.record_probe && sources.size() == 2) {
-      plan_.record_probe(sources.front().id);
-    }
     abort_query(td::Status::Error(ErrorCode::notready, "no selected peer supplied archive info"));
     return;
-  }
-  if (plan_.record_probe && download_from_ != sources.front().id) {
-    plan_.record_probe(sources.front().id);
   }
   download_from_ = sources.front().id;
   archive_id_ = *sources.front().archive;
@@ -290,7 +288,7 @@ void DownloadArchiveSlice::got_archive_slice(td::BufferSlice data) {
     plan_.sources.resize(1);
   }
   if (fd_.empty()) {
-    auto R = td::mkstemp(tmp_dir_);
+    auto R = td::mkstemp(tmp_dir_.path);
     if (R.is_error()) {
       abort_query(R.move_as_error_prefix("failed to open temp file: "));
       return;
