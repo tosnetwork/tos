@@ -34,6 +34,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Select Clang 21 for native Linux builds
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/clang-21.sh
       - name: Build fixed-profile native API and run assertions
         run: |
           cmake -S sdk/native/quantum -B "$RUNNER_TEMP/quantum-native" -DCMAKE_BUILD_TYPE=Release

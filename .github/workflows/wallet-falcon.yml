@@ -68,6 +68,8 @@ jobs:
         run: |
           python test/tostester/generate_tl.py
           PYTHONPATH="$PWD/test/tostester/src" python -m unittest discover -s scripts -p test_localnet_auth_namespace.py -v
+      - name: Select Clang 21 for native Linux builds
+        run: bash .github/scripts/clang-21.sh
       - name: Build both VMs and offline signer
         run: |
           if [ '${{ matrix.arch }}' = x86_64 ]; then

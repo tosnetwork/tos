@@ -112,6 +112,8 @@ jobs:
         run: |
           python scripts/check-rescue-context-ci.py
           python scripts/test_rescue_context_ci.py
+      - name: Select Clang 21 for native Linux builds
+        run: bash .github/scripts/clang-21.sh
       - name: Reuse compatible native objects
         uses: ./.github/actions/native-cache
         with:

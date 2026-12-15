@@ -20,8 +20,7 @@ runs:
       shell: bash
       run: |
         if ! command -v ccache >/dev/null 2>&1; then
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ccache
+          bash "$GITHUB_WORKSPACE/.github/scripts/ubuntu-install.sh" --no-install-recommends ccache
         fi
     - name: Identify compatible native objects
       id: prepare

@@ -40,8 +40,7 @@ jobs:
 
     - name: Install system libraries
       run: |
-        sudo apt-get update
-        sudo apt-get install -y build-essential git cmake ninja-build autoconf automake libtool \
+        bash .github/scripts/ubuntu-install.sh build-essential git cmake ninja-build autoconf automake libtool \
           texinfo pkg-config python3 libgflags-dev libreadline-dev libgsl-dev libblas-dev \
           libgslcblas0 libgmp-dev gperf libssl-dev openjdk-17-jdk-headless
 

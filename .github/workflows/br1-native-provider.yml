@@ -36,8 +36,7 @@ jobs:
           persist-credentials: false
       - name: Install native TLS build dependencies and repository toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev
+          bash .github/scripts/ubuntu-install.sh pkg-config libssl-dev
           scripts/install-rust-toolchain.sh
       - name: Check the shared pure Bond codec and assertion controls
         run: |

@@ -47,9 +47,10 @@ jobs:
           persist-credentials: false
       - name: Install the Tor dependency of the full acceptance suite
         run: |
-          sudo apt-get update
-          sudo apt-get install -y tor
+          bash .github/scripts/ubuntu-install.sh tor
           tor --version
+      - name: Select Clang 21 for native Linux builds
+        run: bash .github/scripts/clang-21.sh
       - name: Build native contract tools and isolated TEST ONLY signer
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

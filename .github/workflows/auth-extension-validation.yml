@@ -46,6 +46,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-snapshot.py --job 'authentication'
+      - name: Select Clang 21 for native Linux builds
+        if: steps.snapshot.outputs.run-tests == 'true'
+        run: bash .github/scripts/clang-21.sh
       - name: Configure and build native contract tools
         if: steps.snapshot.outputs.run-tests == 'true'
         run: |

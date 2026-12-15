@@ -74,8 +74,7 @@ jobs:
 
     - name: Install system libraries
       run: |
-        sudo apt-get update
-        sudo apt-get install -y build-essential git cmake ninja-build
+        bash .github/scripts/ubuntu-install.sh build-essential git cmake ninja-build
 
     - name: Install Clang 21
       run: |

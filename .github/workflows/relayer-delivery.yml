@@ -83,6 +83,8 @@ jobs:
           persist-credentials: false
       - name: Install repository-pinned Rust for the native bridge
         run: scripts/install-rust-toolchain.sh
+      - name: Select Clang 21 for native Linux builds
+        run: bash .github/scripts/clang-21.sh
       - name: Build production native integration tools
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

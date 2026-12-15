@@ -3,11 +3,13 @@ on:
   pull_request:
     paths:
       - '.github/actions/native-cache/**'
+      - '.github/scripts/**'
       - '.github/workflows/**'
   push:
     branches: [main, master, testnet]
     paths:
       - '.github/actions/native-cache/**'
+      - '.github/scripts/**'
       - '.github/workflows/**'
   workflow_dispatch:
 permissions:
@@ -20,6 +22,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify Ubuntu package isolation and compiler selection
+        run: |
+          python3 .github/actions/native-cache/test_apt.py
+          python3 .github/scripts/test_clang_21.py
       - name: Prepare the cache exactly as consuming jobs do
         uses: ./.github/actions/native-cache
         with:
