@@ -380,6 +380,26 @@ TEST(ArchivePrefetch, SpreadWholeFilesWhenWindowFits) {
 }
 
 #if defined(__linux__)
+TEST(ArchivePrefetch, RejectUnusablePrivateDirectory) {
+  namespace fs = std::filesystem;
+  auto root = td::mkdtemp(td::get_temporary_dir(), "archive-mode-").move_as_ok();
+  auto dir = root + "/archive-download";
+  fs::create_directory(dir);
+  auto stale = dir + "/tmpXXXXold123";
+  std::ofstream(stale) << "old";
+  for (auto permissions :
+       {fs::perms::owner_read | fs::perms::owner_exec, fs::perms::owner_read | fs::perms::owner_write}) {
+    fs::permissions(dir, permissions);
+    tos::validator::ArchiveSession session;
+    bool started = session.start(root, true);
+    fs::permissions(dir, fs::perms::owner_all);
+    ASSERT_TRUE(!started);
+    ASSERT_TRUE(session.path().empty());
+    ASSERT_TRUE(fs::exists(stale));
+  }
+  fs::remove_all(root);
+}
+
 TEST(ArchivePrefetch, RejectLinkedSessionDirectory) {
   namespace fs = std::filesystem;
   auto root = td::mkdtemp(td::get_temporary_dir(), "archive-link-").move_as_ok();

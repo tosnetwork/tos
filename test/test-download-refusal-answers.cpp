@@ -190,7 +190,8 @@ class Server {
     held_types_.insert(query);
   }
 
-  void archive_bytes(std::string bytes, bool fail_after_first = false) {
+  void archive_bytes(std::string bytes, bool fail_after_first = false, td::int64 expected_id = 0) {
+    expected_id_ = expected_id;
     fail_after_first_ = fail_after_first;
     archive_ = std::move(bytes);
   }
@@ -215,7 +216,9 @@ class Server {
     }
     if (!archive_.empty() && function->get_id() == tos_api::tosNode_getArchiveSlice::ID) {
       const auto &req = static_cast<const tos_api::tosNode_getArchiveSlice &>(*function);
-      if (fail_after_first_ && req.offset_ != 0) {
+      if (expected_id_ && req.archive_id_ != expected_id_) {
+        promise.set_error(td::Status::Error("incorrect provider-local archive ID"));
+      } else if (fail_after_first_ && req.offset_ != 0) {
         promise.set_error(td::Status::Error(ErrorCode::timeout, "interrupted archive"));
       } else {
         promise.set_value(td::BufferSlice(archive_.substr(req.offset_, req.max_size_)));
@@ -265,6 +268,7 @@ class Server {
   std::vector<Sent> sent_;
   std::string archive_;
   bool fail_after_first_ = false;
+  td::int64 expected_id_ = 0;
 };
 
 class FakeExtClient : public adnl::AdnlExtClient {
@@ -719,10 +723,12 @@ void parallel_archive(Harness &h, bool all_missing, bool failed_primary, bool di
                       bool interrupted = false) {
   auto first = std::make_shared<Server>();
   auto second = std::make_shared<Server>();
+  const auto backup_id = failed_primary ? 456 : 123;
   for (const auto &peer : {first, second}) {
     peer->answer(tos_api::tosNode_getArchiveInfo::ID,
-                 all_missing ? create_serialize_tl_object<tos_api::tosNode_archiveNotFound>()
-                             : create_serialize_tl_object<tos_api::tosNode_archiveInfo>(123));
+                 all_missing
+                     ? create_serialize_tl_object<tos_api::tosNode_archiveNotFound>()
+                     : create_serialize_tl_object<tos_api::tosNode_archiveInfo>(peer == second ? backup_id : 123));
   }
   std::string bytes(interrupted ? DownloadArchiveSlice::slice_size() : 512 << 10, 'x');
   bytes += "suffix";
@@ -738,7 +744,7 @@ void parallel_archive(Harness &h, bool all_missing, bool failed_primary, bool di
     other.front() = 'y';
     other.back() = 'z';
   }
-  second->archive_bytes(other);
+  second->archive_bytes(other, false, backup_id);
   auto overlays = h.transport(first, Path::overlay, second).first;
   td::actor::ActorOwn<ColdArchiveShard> shard;
   auto outcome = std::make_shared<Outcome<std::string>>();

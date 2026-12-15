@@ -54,7 +54,8 @@ class ArchiveSession {
       return !enabled && error == ENOENT;
     }
     struct stat st{};
-    if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0077) || flock(fd, LOCK_EX | LOCK_NB)) {
+    if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0777) != 0700 ||
+        faccessat(fd, ".", W_OK | X_OK, AT_EACCESS) || flock(fd, LOCK_EX | LOCK_NB)) {
       close(fd);
       return false;
     }
