@@ -81,7 +81,6 @@ struct Neighbour {
     }
   };
   std::optional<ArchiveMiss> archive_miss;
-  std::optional<ArchiveMiss> archive_hit;
 
   explicit Neighbour(adnl::AdnlNodeIdShort adnl_id) : adnl_id(std::move(adnl_id)) {
   }
@@ -289,7 +288,7 @@ class FullNodeShardImpl : public FullNodeShard {
   void download_parallel_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
                                  td::Timestamp timeout, td::uint32 window, bool speculative,
                                  td::Promise<std::string> promise, std::vector<adnl::AdnlNodeIdShort> discovered);
-  void note_served_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno);
+  void note_parallel_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno, bool served);
   void note_missing_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno);
   void update_neighbour_stats(adnl::AdnlNodeIdShort adnl_id, double t, bool success);
   void got_neighbour_capabilities(adnl::AdnlNodeIdShort adnl_id, double t, td::BufferSlice data);
@@ -348,6 +347,13 @@ class FullNodeShardImpl : public FullNodeShard {
   overlay::OverlayPrivacyRules rules_;
 
   std::map<adnl::AdnlNodeIdShort, Neighbour> neighbours_;
+  // Only ranks candidates supplied by the live table or the current overlay lookup.
+  struct ArchiveHint {
+    adnl::AdnlNodeIdShort id;
+    Neighbour::ArchiveMiss range;
+    bool served;
+  };
+  std::vector<ArchiveHint> archive_hints_;
   td::Timestamp reload_neighbours_at_;
   td::Timestamp ping_neighbours_at_;
   adnl::AdnlNodeIdShort last_pinged_neighbour_ = adnl::AdnlNodeIdShort::zero();

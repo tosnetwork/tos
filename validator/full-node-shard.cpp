@@ -1140,10 +1140,19 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
     double penalty;
   };
   std::vector<Candidate> choices;
+  auto add = [&](Id id, double penalty) {
+    bool miss = false, hit = false;
+    for (const auto &hint : archive_hints_) {
+      if (hint.id == id && hint.range.covers(shard_prefix, masterchain_seqno, request.now)) {
+        hit = hint.served;
+        miss = !hit;
+        break;
+      }
+    }
+    choices.push_back({id, miss, hit, opts_.archive_budget.load(id), penalty});
+  };
   for (const auto &[id, peer] : neighbours_) {
-    auto covers = [&](const auto &hint) { return hint && hint->covers(shard_prefix, masterchain_seqno, request.now); };
-    choices.push_back({id, covers(peer.archive_miss), covers(peer.archive_hit), opts_.archive_budget.load(id),
-                       peer.unreliability + peer.roundtrip});
+    add(id, peer.unreliability + peer.roundtrip);
   }
   // Cold startup can have admitted overlay peers before the first
   // periodic full-node neighbour refresh. Do not change the live peer table.
@@ -1151,7 +1160,7 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
     std::set<Id> seen;
     for (auto id : discovered) {
       if (!id.is_zero() && id != adnl_id_ && seen.insert(id).second) {
-        choices.push_back({id, false, false, opts_.archive_budget.load(id), 0.0});
+        add(id, 0.0);
       }
     }
   }
@@ -1185,9 +1194,8 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
     return;
   }
   plan.feedback = [self = actor_id(this), shard_prefix, masterchain_seqno](Id id, bool served) {
-    td::actor::send_closure(self,
-                            served ? &FullNodeShardImpl::note_served_archive : &FullNodeShardImpl::note_missing_archive,
-                            id, shard_prefix, masterchain_seqno);
+    td::actor::send_closure(self, &FullNodeShardImpl::note_parallel_archive, id, shard_prefix, masterchain_seqno,
+                            served);
   };
   auto primary = plan.sources.front().id;
   td::actor::create_actor<DownloadArchiveSlice>("archive", masterchain_seqno, shard_prefix, std::move(tmp_dir),
@@ -1567,11 +1575,19 @@ const Neighbour &FullNodeShardImpl::choose_neighbour(td::uint32 required_version
   return select_neighbour(neighbours_, required_version_major, required_version_minor, nullptr);
 }
 
-void FullNodeShardImpl::note_served_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno) {
-  if (auto it = neighbours_.find(id); it != neighbours_.end()) {
-    it->second.archive_hit = Neighbour::ArchiveMiss{shard, seqno, td::Timestamp::in(30.0)};
-    it->second.archive_miss.reset();
+void FullNodeShardImpl::note_parallel_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno,
+                                              bool served) {
+  // A peer may supply masterchain history but lack the requested shard, or vice versa.
+  // Keep feedback through cold discovery without admitting or retaining a peer.
+  const auto now = td::Timestamp::now();
+  auto stale = [&](const ArchiveHint &hint) {
+    return hint.range.until.at() <= now.at() || (hint.id == id && hint.range.shard == shard);
+  };
+  archive_hints_.erase(std::remove_if(archive_hints_.begin(), archive_hints_.end(), stale), archive_hints_.end());
+  if (archive_hints_.size() >= 32) {
+    archive_hints_.erase(archive_hints_.begin());
   }
+  archive_hints_.push_back({id, {shard, seqno, td::Timestamp::in(30.0)}, served});
 }
 
 void FullNodeShardImpl::note_missing_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno) {

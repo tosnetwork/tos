@@ -23,6 +23,9 @@ that arrive after the window moves are unlinked. A discarded transfer keeps
 its slot until its callback returns.
 
 Parallel mode gives recent archive providers preference for nearby heights.
+It keeps up to 32 hints per shard actor, keyed by peer and requested shard,
+for 30 seconds and up to 4096 heights. Cold discovery uses the same history.
+Only peers returned by the current lookup or live neighbour table are ranked.
 A missing-package answer suppresses a source for that range when an
 alternative exists. Other errors do not establish missing history. No
 archive-specific score is used by ordinary block, state or proof downloads.

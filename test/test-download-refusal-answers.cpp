@@ -751,6 +751,40 @@ void parallel_archive(Harness &h, bool all_missing, bool failed_tail, bool bad_j
   h.run([&] { shard.reset(); });
 }
 
+void cold_archive_history(Harness &h) {
+  auto first = std::make_shared<Server>();
+  auto second = std::make_shared<Server>();
+  first->answer(tos_api::tosNode_getArchiveInfo::ID, create_serialize_tl_object<tos_api::tosNode_archiveNotFound>());
+  second->answer(tos_api::tosNode_getArchiveInfo::ID, create_serialize_tl_object<tos_api::tosNode_archiveInfo>(123));
+  first->answer(tos_api::tosNode_getShardArchiveInfo::ID,
+                create_serialize_tl_object<tos_api::tosNode_archiveInfo>(456));
+  second->answer(tos_api::tosNode_getShardArchiveInfo::ID,
+                 create_serialize_tl_object<tos_api::tosNode_archiveNotFound>());
+  first->archive_bytes("base");
+  second->archive_bytes("master");
+  auto overlays = h.transport(first, Path::overlay, second).first;
+  td::actor::ActorOwn<ColdArchiveShard> shard;
+  h.run([&] { shard = td::actor::create_actor<ColdArchiveShard>("cold-history", overlays, h.manager()); });
+  auto request = [&](BlockSeqno seqno, ShardIdFull prefix) {
+    first->next_window();
+    second->next_window();
+    auto result = std::make_shared<Outcome<std::string>>();
+    h.run([&] {
+      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, seqno, prefix, h.root(),
+                              td::Timestamp::in(10), 4u, false, result->promise(result));
+    });
+    h.wait_until([&] { return result->done(); }, "cold archive request stalled");
+    std::unique_lock lock(result->mutex);
+    require(result->result->is_ok(), "cold archive not delivered");
+  };
+  for (BlockSeqno seqno : {100, 200}) {
+    request(seqno, ShardIdFull{masterchainId});
+    request(seqno, ShardIdFull{basechainId, shardIdAll});
+  }
+  require(first->sent().size() == 5 && second->sent().size() == 5, "cold peer feedback lost between chains");
+  h.run([&] { shard.reset(); });
+}
+
 void archive_retry_round_trip(Harness &h) {
   auto first = std::make_shared<Server>();
   auto second = std::make_shared<Server>();
@@ -1481,6 +1515,7 @@ int main() {
   late_capabilities_reply();
   Harness harness;
   archive_retry_round_trip(harness);
+  cold_archive_history(harness);
   parallel_archive(harness, true, false, false);
   parallel_archive(harness, false, false, false);
   parallel_archive(harness, false, true, false);
