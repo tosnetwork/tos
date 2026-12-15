@@ -253,7 +253,8 @@ class FullNodeShardImpl : public FullNodeShard {
   void get_next_key_blocks(BlockIdExt block_id, td::Timestamp timeout,
                            td::Promise<std::vector<BlockIdExt>> promise) override;
   void download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
-                        td::Timestamp timeout, td::Promise<std::string> promise) override;
+                        td::Timestamp timeout, td::uint32 window, bool speculative,
+                        td::Promise<std::string> promise) override;
   void probe_next_masterchain_block(BlockIdExt prev, td::Timestamp deadline, td::uint32 probe_budget,
                                     td::Promise<startup_catchup::RoundResult> promise) override;
   void download_out_msg_queue_proof(ShardIdFull dst_shard, std::vector<BlockIdExt> blocks,
@@ -284,6 +285,11 @@ class FullNodeShardImpl : public FullNodeShard {
   void ping_neighbours();
   void reload_neighbours();
   void got_neighbours(std::vector<adnl::AdnlNodeIdShort> res);
+  void download_parallel_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
+                                 td::Timestamp timeout, td::uint32 window, bool speculative,
+                                 td::Promise<std::string> promise, std::vector<adnl::AdnlNodeIdShort> discovered);
+  void archive_provider_promoted(bool master, td::uint64 generation, adnl::AdnlNodeIdShort id);
+  void note_parallel_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno, bool served);
   void note_missing_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno);
   void update_neighbour_stats(adnl::AdnlNodeIdShort adnl_id, double t, bool success);
   void got_neighbour_capabilities(adnl::AdnlNodeIdShort adnl_id, double t, td::BufferSlice data);
@@ -342,6 +348,19 @@ class FullNodeShardImpl : public FullNodeShard {
   overlay::OverlayPrivacyRules rules_;
 
   std::map<adnl::AdnlNodeIdShort, Neighbour> neighbours_;
+  // Only ranks candidates supplied by the live table or the current overlay lookup.
+  struct ArchiveHint {
+    adnl::AdnlNodeIdShort id;
+    Neighbour::ArchiveMiss range;
+    bool served;
+  };
+  std::vector<ArchiveHint> archive_hints_;
+  struct ArchiveAttempt {
+    td::uint64 generation;
+    BlockSeqno height;
+    adnl::AdnlNodeIdShort primary;
+  };
+  std::optional<ArchiveAttempt> mc_attempt_, base_attempt_;
   td::Timestamp reload_neighbours_at_;
   td::Timestamp ping_neighbours_at_;
   adnl::AdnlNodeIdShort last_pinged_neighbour_ = adnl::AdnlNodeIdShort::zero();

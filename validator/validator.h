@@ -205,7 +205,7 @@ struct ValidatorManagerOptions : public td::CntObject {
   virtual bool get_celldb_v2() const = 0;
   virtual size_t get_max_open_archive_files() const = 0;
   virtual td::uint32 get_archive_shard_retries() const = 0;
-  virtual bool get_archive_prefetch() const = 0;
+  virtual td::uint32 get_archive_prefetch() const = 0;
   virtual double get_archive_preload_period() const = 0;
   virtual bool get_disable_rocksdb_stats() const = 0;
   // Deletion of retired validator consensus-DB directories. Default TRUE: every
@@ -272,7 +272,7 @@ struct ValidatorManagerOptions : public td::CntObject {
   virtual void set_celldb_compress_depth(td::uint32 value) = 0;
   virtual void set_max_open_archive_files(size_t value) = 0;
   virtual void set_archive_shard_retries(td::uint32 value) = 0;
-  virtual void set_archive_prefetch(bool value) = 0;
+  virtual void set_archive_prefetch(td::uint32 value) = 0;
   virtual void set_archive_preload_period(double value) = 0;
   virtual void set_disable_rocksdb_stats(bool value) = 0;
   virtual void set_validator_consensus_cleanup_enabled(bool value) = 0;
@@ -386,7 +386,8 @@ class ValidatorManagerInterface : public td::actor::Actor, public metrics::Async
                                      td::Promise<std::vector<BlockIdExt>> promise) {
     }
     virtual void download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
-                                  td::Timestamp timeout, td::Promise<std::string> promise) {
+                                  td::Timestamp timeout, td::uint32 window, bool speculative,
+                                  td::Promise<std::string> promise) {
     }
     // One startup catch-up discovery round: probe distinct masterchain peers for a
     // verified successor of the exact block `prev`, within `deadline` and at most

@@ -2390,6 +2390,10 @@ void ValidatorEngine::start_after_config_checks() {
     validator_options_.write().set_ext_message_pool_options(
         tos::validator::ExtMessagePoolOptions::unpack(*config_.ext_message_pool_config).ensure().move_as_ok());
   }
+  if (!config_.full_node_slaves.empty() && archive_prefetch_ > 1) {
+    LOG(WARNING) << "parallel archive prefetch needs an overlay, using single-file prefetch on the external client";
+    validator_options_.write().set_archive_prefetch(1);
+  }
   read_config_ = true;
   td::actor::send_closure(exporter_.get(), &tos::PrometheusExporter::register_collector<tos::PrometheusExporter>,
                           "exporter", exporter_.get());
@@ -6913,16 +6917,15 @@ int main(int argc, char *argv[]) {
       });
   p.add_checked_option(
       '\0', "archive-prefetch",
-      "during network archive import, download the next masterchain archive while the current one is applied "
-      "(0 or 1; default: 0)",
+      "during network archive import, prefetch up to four archive files while applying blocks "
+      "(0 off, 1 legacy, 2-4 parallel; default: 0)",
       [&](td::Slice s) -> td::Status {
         TRY_RESULT(v, td::to_integer_safe<int>(s));
-        if (v != 0 && v != 1) {
-          return td::Status::Error("archive-prefetch must be 0 or 1");
+        if (v < 0 || v > 4) {
+          return td::Status::Error("archive-prefetch must be between 0 and 4");
         }
-        bool enabled = v == 1;
-        acts.push_back(
-            [&x, enabled]() { td::actor::send_closure(x, &ValidatorEngine::set_archive_prefetch, enabled); });
+        auto window = static_cast<td::uint32>(v);
+        acts.push_back([&x, window]() { td::actor::send_closure(x, &ValidatorEngine::set_archive_prefetch, window); });
         return td::Status::OK();
       });
   p.add_checked_option(

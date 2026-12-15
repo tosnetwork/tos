@@ -18,9 +18,13 @@
 */
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "td/actor/PromiseFuture.h"
 #include "td/utils/Status.h"
@@ -42,15 +46,14 @@ namespace validator {
 // like any archive it fetched itself, so prefetching changes timing, never the
 // imported blocks.
 //
-// At most one prefetch exists at a time, which bounds the extra request load on
-// serving peers to one archive download and the disk use to one temporary file.
+// Each slot owns one transfer or file. ArchivePrefetchWindow bounds the total.
 // The class is single-threaded: the owner (the manager actor) calls every method.
 class ArchivePrefetchSlot {
  public:
   using Download = std::function<void(td::Timestamp, td::Promise<std::string>)>;
   using Unlink = std::function<void(const std::string& path)>;
 
-  explicit ArchivePrefetchSlot(Unlink unlink) : unlink_(std::move(unlink)) {
+  explicit ArchivePrefetchSlot(Unlink unlink, bool shard = false) : unlink_(std::move(unlink)), shard_(shard) {
   }
   ~ArchivePrefetchSlot() {
     clear();
@@ -162,6 +165,12 @@ class ArchivePrefetchSlot {
   }
 
   // No usable prefetch. Ordinary requests proceed even while a transfer drains.
+  bool failed() const {
+    return slot_ && slot_->done && slot_->result.is_error();
+  }
+  std::optional<td::uint32> key() const {
+    return slot_ ? std::optional<td::uint32>(slot_->seqno) : std::nullopt;
+  }
   bool empty() const {
     return !slot_.has_value();
   }
@@ -172,7 +181,8 @@ class ArchivePrefetchSlot {
  private:
   void deliver(td::uint32 seqno, td::Promise<std::string> promise, std::string path) {
     ++hits_;
-    LOG(INFO) << "archive import: masterchain archive #" << seqno << " served by prefetch (hits " << hits_ << ")";
+    LOG(INFO) << "archive import: " << (shard_ ? "basechain" : "masterchain") << " archive #" << seqno
+              << " served by prefetch (hits " << hits_ << ")";
     promise.set_value(std::move(path));
   }
 
@@ -190,10 +200,118 @@ class ArchivePrefetchSlot {
   };
 
   Unlink unlink_;
+  bool shard_;
   std::optional<Slot> slot_;
   std::optional<td::uint64> draining_generation_;
   td::uint64 generation_ = 0;
   td::uint64 hits_ = 0;
+};
+
+// Reserve one lane within a parallel window for the current package's
+// whole-basechain file. Only predict after observing real demand for it.
+// Split prefixes, local imports and bounded sync must not consume this file.
+class ArchiveShardHint {
+ public:
+  void observe(bool whole_basechain) {
+    requested_ = whole_basechain;
+  }
+  bool next(td::uint32 width) {
+    return std::exchange(requested_, false) && width > 1;
+  }
+
+ private:
+  bool requested_ = false;
+};
+
+// Each slot retains its charge until its last callback, including after a
+// discontinuity. Only exact requests consume files. The on-disk default stride
+// (ArchiveSlice::open_files) is a hint: key blocks can cut a package short.
+class ArchivePrefetchWindow {
+ public:
+  explicit ArchivePrefetchWindow(ArchivePrefetchSlot::Unlink unlink)
+      : slots_{ArchivePrefetchSlot(unlink), ArchivePrefetchSlot(unlink), ArchivePrefetchSlot(unlink),
+               ArchivePrefetchSlot(unlink)} {
+  }
+  template <class Start>
+  void fill(td::uint32 first, td::uint32 width, Start start) {
+    width = std::min(width, 4u);
+    // After a discontinuity, earn back one extra prediction per full package.
+    // Never assume that a package near a key block is exactly 100 blocks.
+    if (last_hint_ && first != *last_hint_) {
+      depth_ = first > *last_hint_ && first - *last_hint_ == 100 ? std::min(4u, depth_ + 1) : 1u;
+    }
+    last_hint_ = first;
+    auto depth = std::min(depth_, width);
+    auto wanted = [&](td::uint32 seqno) {
+      return seqno >= first && (seqno - first) % 100 == 0 && (seqno - first) / 100 < depth;
+    };
+    for (auto& slot : slots_) {
+      if (slot.key() && !wanted(*slot.key())) {
+        slot.clear();
+      }
+    }
+    for (td::uint32 k = 0; k < depth; ++k) {
+      if (first > std::numeric_limits<td::uint32>::max() - k * 100) {
+        break;
+      }
+      auto seqno = first + k * 100;
+      if (auto* existing = find(seqno)) {
+        // A deep hint may have missed the budget. Give it one chance at
+        // the front of the window before the importer has to wait.
+        if (k != 0 || width == 1 || !existing->failed()) {
+          continue;
+        }
+        existing->clear();
+      }
+      for (td::uint32 i = 0; i < width; ++i) {
+        if (slots_[i].empty()) {
+          if (auto gen = slots_[i].begin(seqno)) {
+            start(seqno, *gen * 4 + i);
+            break;
+          }
+        }
+      }
+    }
+  }
+  void request(td::uint32 seqno, td::Timestamp deadline, td::Promise<std::string> promise,
+               ArchivePrefetchSlot::Download download) {
+    if (auto* slot = find(seqno)) {
+      slot->request(seqno, deadline, std::move(promise), std::move(download));
+    } else {
+      // Do not throw away useful later files if one prediction was skipped.
+      // The next fill prunes everything outside its exact new range.
+      for (auto& slot : slots_) {
+        if (auto key = slot.key(); key && (*key < seqno || (*key - seqno) % 100 != 0)) {
+          slot.clear();
+        }
+      }
+      download(deadline, std::move(promise));
+    }
+  }
+  void complete(td::uint64 token, td::Result<std::string> result) {
+    slots_[token % 4].complete(token / 4, std::move(result));
+  }
+  void clear() {
+    for (auto& slot : slots_) {
+      slot.clear();
+    }
+  }
+  bool empty() const {
+    return std::all_of(slots_.begin(), slots_.end(), [](auto& slot) { return slot.empty(); });
+  }
+
+ private:
+  ArchivePrefetchSlot* find(td::uint32 seqno) {
+    for (auto& slot : slots_) {
+      if (slot.key() == seqno) {
+        return &slot;
+      }
+    }
+    return nullptr;
+  }
+  std::optional<td::uint32> last_hint_;
+  td::uint32 depth_ = 4;
+  std::array<ArchivePrefetchSlot, 4> slots_;
 };
 
 }  // namespace validator

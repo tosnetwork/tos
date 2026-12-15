@@ -25,6 +25,7 @@
 #include "adnl/adnl-ext-client.h"
 #include "adnl/adnl.h"
 #include "dht/dht.h"
+#include "net/archive-parallel.h"
 #include "overlay/overlays.h"
 #include "td/actor/actor.h"
 #include "tos/tos-types.h"
@@ -58,6 +59,7 @@ struct FullNodeConfig {
 };
 
 struct FullNodeOptions {
+  ArchiveBudget<adnl::AdnlNodeIdShort> archive_budget{};
   FullNodeConfig config_;
   bool public_rebroadcast_enabled_ = false;
   td::uint32 public_rebroadcast_fanout_ = 50;

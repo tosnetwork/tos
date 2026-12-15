@@ -89,7 +89,7 @@ class FullNodeImpl : public FullNode {
                                  td::Promise<td::BufferSlice> promise);
   void get_next_key_blocks(BlockIdExt block_id, td::Timestamp timeout, td::Promise<std::vector<BlockIdExt>> promise);
   void download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
-                        td::Timestamp timeout, td::Promise<std::string> promise);
+                        td::Timestamp timeout, td::uint32 window, bool speculative, td::Promise<std::string> promise);
   void probe_next_masterchain_block(BlockIdExt prev, td::Timestamp deadline, td::uint32 probe_budget,
                                     td::Promise<startup_catchup::RoundResult> promise);
   void download_out_msg_queue_proof(ShardIdFull dst_shard, std::vector<BlockIdExt> blocks,
