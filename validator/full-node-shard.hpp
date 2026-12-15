@@ -81,6 +81,7 @@ struct Neighbour {
     }
   };
   std::optional<ArchiveMiss> archive_miss;
+  std::optional<ArchiveMiss> archive_hit;
 
   explicit Neighbour(adnl::AdnlNodeIdShort adnl_id) : adnl_id(std::move(adnl_id)) {
   }
@@ -253,7 +254,8 @@ class FullNodeShardImpl : public FullNodeShard {
   void get_next_key_blocks(BlockIdExt block_id, td::Timestamp timeout,
                            td::Promise<std::vector<BlockIdExt>> promise) override;
   void download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
-                        td::Timestamp timeout, td::Promise<std::string> promise) override;
+                        td::Timestamp timeout, td::uint32 window, bool speculative,
+                        td::Promise<std::string> promise) override;
   void probe_next_masterchain_block(BlockIdExt prev, td::Timestamp deadline, td::uint32 probe_budget,
                                     td::Promise<startup_catchup::RoundResult> promise) override;
   void download_out_msg_queue_proof(ShardIdFull dst_shard, std::vector<BlockIdExt> blocks,
@@ -284,6 +286,10 @@ class FullNodeShardImpl : public FullNodeShard {
   void ping_neighbours();
   void reload_neighbours();
   void got_neighbours(std::vector<adnl::AdnlNodeIdShort> res);
+  void download_parallel_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
+                                 td::Timestamp timeout, td::uint32 window, bool speculative,
+                                 td::Promise<std::string> promise, std::vector<adnl::AdnlNodeIdShort> discovered);
+  void note_served_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno);
   void note_missing_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno);
   void update_neighbour_stats(adnl::AdnlNodeIdShort adnl_id, double t, bool success);
   void got_neighbour_capabilities(adnl::AdnlNodeIdShort adnl_id, double t, td::BufferSlice data);

@@ -456,7 +456,8 @@ void FullNodeImpl::get_next_key_blocks(BlockIdExt block_id, td::Timestamp timeou
 }
 
 void FullNodeImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
-                                    td::Timestamp timeout, td::Promise<std::string> promise) {
+                                    td::Timestamp timeout, td::uint32 window, bool speculative,
+                                    td::Promise<std::string> promise) {
   auto shard = get_shard(shard_prefix, /* historical = */ true);
   if (shard.empty()) {
     VLOG(FULL_NODE_WARNING) << "dropping download archive query to unknown shard";
@@ -465,7 +466,7 @@ void FullNodeImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFull sh
   }
   CHECK(!shard.empty());
   td::actor::send_closure(shard, &FullNodeShard::download_archive, masterchain_seqno, shard_prefix, std::move(tmp_dir),
-                          timeout, std::move(promise));
+                          timeout, window, speculative, std::move(promise));
 }
 
 void FullNodeImpl::probe_next_masterchain_block(BlockIdExt prev, td::Timestamp deadline, td::uint32 probe_budget,
@@ -733,9 +734,10 @@ void FullNodeImpl::start_up() {
       td::actor::send_closure(id_, &FullNodeImpl::get_next_key_blocks, block_id, timeout, std::move(promise));
     }
     void download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
-                          td::Timestamp timeout, td::Promise<std::string> promise) override {
+                          td::Timestamp timeout, td::uint32 window, bool speculative,
+                          td::Promise<std::string> promise) override {
       td::actor::send_closure(id_, &FullNodeImpl::download_archive, masterchain_seqno, shard_prefix, std::move(tmp_dir),
-                              timeout, std::move(promise));
+                              timeout, window, speculative, std::move(promise));
     }
     void probe_next_masterchain_block(BlockIdExt prev, td::Timestamp deadline, td::uint32 probe_budget,
                                       td::Promise<startup_catchup::RoundResult> promise) override {

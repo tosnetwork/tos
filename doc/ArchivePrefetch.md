@@ -1,0 +1,59 @@
+# Archive catch-up experiments
+
+The validator engine defaults to `--archive-prefetch 0`. This option belongs to
+the observer downloading history. An archive server needs no change.
+
+| Value | Behaviour |
+| --- | --- |
+| 0 | Demand downloads only. |
+| 1 | Original single masterchain lookahead. |
+| 2–4 | Experimental parallel archive window and archive-specific source selection. |
+
+One slot in parallel mode is reserved for the current whole-basechain file
+after the previous import requested one. The remaining slots look ahead on
+the masterchain. Split shards continue to download on demand. An external
+full-node client uses the single-file mode. Bounded sync bypasses prediction.
+
+The masterchain window starts with the next height reported by the archive importer and
+uses the usual 100-block spacing for later predictions. A shorter key-block
+package can invalidate predictions. At a discontinuity the window shrinks
+to one masterchain prediction and regains one slot per regular package. An exact height match is required before
+delivery. The importer verifies and applies each package in order. Results
+that arrive after the window moves are unlinked. A discarded transfer keeps
+its slot until its callback returns.
+
+Parallel mode gives recent archive providers preference for nearby heights.
+A missing-package answer suppresses a source for that range when an
+alternative exists. Other errors do not establish missing history. No
+archive-specific score is used by ordinary block, state or proof downloads.
+
+With at least three eligible neighbours and a window of three or four,
+prefer to distribute different files across providers. With fewer sources
+or a smaller window, two neighbours can supply different ranges of a
+single speculative masterchain archive. The first range covers 512 KiB.
+The second ends at the usual 2 MiB request boundary. The primary supplies
+any remaining bytes. Two peers must
+independently report the same package ID. The ID is a local index, so the
+client checks a 4 KiB overlap at the join. A mismatch or missing part causes
+a fresh single-source request within the deadline. Overlap checks detect
+some layout differences but cannot authenticate the file. The ordinary
+proof and state checks remain mandatory. A failed speculative file is not
+reused on a subsequent demand request.
+
+The parallel mode reserves two of eight archive source slots for demand
+and allows at most two speculative transfers per peer, three including
+demand. Speculative masterchain and basechain transfers have 30-second
+and 15-second deadlines respectively and a 64 MiB file cap. These bounds limit parallel work. They do not reserve link
+bandwidth. Leave prefetch disabled on bandwidth-constrained nodes pending
+measurements of the other traffic sharing the link.
+
+## Measuring a deployment
+
+Start independent empty observers from the same checkpoint. Alternate the
+order of 0, 1, 2 and 4 with identical shard retry settings. Record discovery,
+snapshot download and archive import separately. Compare the first import
+attempt to the same completed masterchain and shard-client frontier. Count
+prefetch hits, failed hints, retries, joined ranges and single-source
+fallbacks. Check masterchain and shard block hashes and the state root at a
+common height. Record QUIC throughput, block intervals, missed proposals,
+query latency and peak disk use. Do not infer WAN performance from loopback.

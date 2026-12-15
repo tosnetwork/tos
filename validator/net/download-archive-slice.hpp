@@ -20,12 +20,15 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 
 #include "adnl/adnl-ext-client.h"
 #include "overlay/overlays.h"
 #include "td/utils/port/FileFd.h"
 #include "tos/tos-types.h"
 #include "validator/validator.h"
+
+#include "archive-parallel.h"
 
 namespace tos {
 
@@ -35,13 +38,25 @@ namespace fullnode {
 
 class DownloadArchiveSlice : public td::actor::Actor {
  public:
+  struct Source {
+    adnl::AdnlNodeIdShort id;
+    std::shared_ptr<void> lease;
+    std::optional<td::uint64> archive{};
+    std::optional<td::BufferSlice> part{};
+  };
+  struct Plan {
+    std::vector<Source> sources;
+    bool speculative = false;
+    std::function<void(adnl::AdnlNodeIdShort, bool)> feedback;
+  };
+
   DownloadArchiveSlice(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
                        adnl::AdnlNodeIdShort local_id, overlay::OverlayIdShort overlay_id,
                        adnl::AdnlNodeIdShort download_from, td::Timestamp timeout,
                        td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                        td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::Adnl> adnl,
                        td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<std::string> promise,
-                       std::function<void()> on_missing = {});
+                       std::function<void()> on_missing, Plan plan);
 
   void abort_query(td::Status reason);
   void alarm() override;
@@ -58,6 +73,11 @@ class DownloadArchiveSlice : public td::actor::Actor {
   }
 
  private:
+  void probe_sources();
+  void source_info(size_t i, td::Result<td::BufferSlice> data);
+  void source_part(size_t i, td::Result<td::BufferSlice> data);
+  Plan plan_;
+  size_t pending_ = 0;
   BlockSeqno masterchain_seqno_;
   ShardIdFull shard_prefix_;
   std::string tmp_dir_;

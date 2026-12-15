@@ -128,7 +128,7 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   td::uint32 get_archive_shard_retries() const override {
     return archive_shard_retries_;
   }
-  bool get_archive_prefetch() const override {
+  td::uint32 get_archive_prefetch() const override {
     return archive_prefetch_;
   }
   double get_archive_preload_period() const override {
@@ -284,7 +284,7 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   void set_archive_shard_retries(td::uint32 value) override {
     archive_shard_retries_ = std::min(value, ValidatorManagerOptions::max_archive_shard_retries());
   }
-  void set_archive_prefetch(bool value) override {
+  void set_archive_prefetch(td::uint32 value) override {
     archive_prefetch_ = value;
   }
   void set_archive_preload_period(double value) override {
@@ -428,7 +428,7 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   td::uint32 celldb_compress_depth_{0};
   size_t max_open_archive_files_ = ValidatorManagerOptions::default_max_open_archive_files();
   td::uint32 archive_shard_retries_ = ValidatorManagerOptions::default_archive_shard_retries();
-  bool archive_prefetch_ = false;
+  td::uint32 archive_prefetch_ = 0;
   double archive_preload_period_ = 0.0;
   bool disable_rocksdb_stats_;
   // On by default; see ValidatorManagerOptions::get_validator_consensus_cleanup_enabled.

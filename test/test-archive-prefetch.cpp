@@ -23,6 +23,7 @@
 
 #include "td/utils/tests.h"
 #include "validator/archive-prefetch.h"
+#include "validator/net/archive-parallel.h"
 
 using tos::validator::ArchivePrefetchSlot;
 
@@ -274,4 +275,102 @@ TEST(ArchivePrefetch, OnlyMatchingCompletionReleasesDiscardedTransfer) {
   f.slot.complete(*old, std::string("/tmp/late.pack"));
   ASSERT_EQ(1u, f.unlinked.size());
   ASSERT_TRUE(f.slot.begin(43).has_value());
+}
+
+TEST(ArchivePrefetch, WindowKeepsExactFilesAndChargesDiscardedTransfers) {
+  std::vector<std::string> removed;
+  tos::validator::ArchivePrefetchWindow window([&](auto& file) { removed.push_back(file); });
+  std::vector<td::uint64> ids;
+  auto start = [&](auto, auto id) { ids.push_back(id); };
+  window.fill(101, 4, start);
+  window.fill(101, 4, start);
+  ASSERT_EQ(4u, ids.size());
+  window.complete(ids[2], std::string("301"));
+  window.complete(ids[0], std::string("101"));
+  Captured c;
+  window.request(101, {}, c.promise(), [](auto, auto) { UNREACHABLE(); });
+  ASSERT_EQ("101", c.value->ok());
+  window.fill(201, 4, start);
+  ASSERT_EQ(5u, ids.size());
+  window.fill(250, 4, start);
+  ASSERT_EQ(6u, ids.size());
+  ASSERT_EQ("301", removed.at(0));
+  window.complete(ids[1], std::string("late"));
+  ASSERT_EQ("late", removed.at(1));
+  window.clear();
+  window.complete(ids[5], std::string("late2"));
+  ASSERT_EQ("late2", removed.at(2));
+  window.fill(0xffffffffu, 4, start);
+  ASSERT_EQ(7u, ids.size());
+}
+
+TEST(ArchivePrefetch, NodeAndPeerCapsIncludeOutstandingCallbacks) {
+  tos::validator::fullnode::ArchiveBudget<int> budget;
+  auto other_shard = budget;
+  auto first = budget.acquire(1, true);
+  auto callback = first;
+  auto second = other_shard.acquire(1, true);
+  first.reset();
+  ASSERT_TRUE(!budget.acquire(1, true));
+  auto demand = budget.acquire(1, false);
+  ASSERT_TRUE(demand && !budget.acquire(1, false));
+  callback.reset();
+  ASSERT_EQ(2u, budget.load(1));
+  std::vector<std::shared_ptr<void>> transfers;
+  for (int i = 2; i <= 5; ++i) {
+    transfers.push_back(other_shard.acquire(i, true));
+    ASSERT_TRUE(transfers.back() != nullptr);
+  }
+  ASSERT_TRUE(!budget.acquire(6, true));
+  auto reserved = budget.acquire(6, false);
+  auto last = other_shard.acquire(7, false);
+  ASSERT_TRUE(reserved && last && !budget.acquire(8, false));
+  transfers.clear();
+  ASSERT_TRUE(budget.acquire(6, true) != nullptr);
+}
+
+TEST(ArchivePrefetch, RetryFailedPredictionWhenItBecomesNext) {
+  std::vector<td::uint64> ids;
+  tos::validator::ArchivePrefetchWindow window([](auto&) {});
+  auto start = [&](auto, auto id) { ids.push_back(id); };
+  window.fill(100, 2, start);
+  window.complete(ids.at(0), std::string("100"));
+  window.complete(ids.at(1), td::Status::Error("busy"));
+  Captured result;
+  window.request(100, {}, result.promise(), [](auto, auto) { UNREACHABLE(); });
+  window.fill(200, 2, start);
+  ASSERT_EQ(4u, ids.size());
+}
+
+TEST(ArchivePrefetch, ReduceLookaheadAfterShortPackage) {
+  tos::validator::ArchivePrefetchWindow window([](auto&) {});
+  unsigned started = 0;
+  auto start = [&](auto, auto id) {
+    ++started;
+    window.complete(id, std::string("package"));
+  };
+  window.fill(100, 4, start);
+  window.fill(150, 4, start);
+  ASSERT_EQ(5u, started);
+  window.fill(250, 4, start);
+  ASSERT_EQ(7u, started);
+}
+
+TEST(ArchivePrefetch, ShardLaneNeedsPreviousWholeShardDemand) {
+  tos::validator::ArchiveShardHint hint;
+  ASSERT_TRUE(!hint.next(4));
+  hint.observe(true);
+  ASSERT_TRUE(!hint.next(1));
+  hint.observe(false);
+  ASSERT_TRUE(!hint.next(2));
+  hint.observe(true);
+  ASSERT_TRUE(hint.next(2));
+  ASSERT_TRUE(!hint.next(2));
+}
+
+TEST(ArchivePrefetch, SpreadWholeFilesBeforeSplittingWhenWindowFits) {
+  using tos::validator::fullnode::ArchiveJoin;
+  ASSERT_TRUE(ArchiveJoin::distribute(4, 4));
+  ASSERT_TRUE(!ArchiveJoin::distribute(4, 2));
+  ASSERT_TRUE(!ArchiveJoin::distribute(2, 4));
 }

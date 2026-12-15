@@ -1092,16 +1092,107 @@ void FullNodeShardImpl::get_next_key_blocks(BlockIdExt block_id, td::Timestamp t
 }
 
 void FullNodeShardImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
-                                         td::Timestamp timeout, td::Promise<std::string> promise) {
+                                         td::Timestamp timeout, td::uint32 window, bool speculative,
+                                         td::Promise<std::string> promise) {
   ArchiveRequest request{shard_prefix, masterchain_seqno, td::Timestamp::now()};
+  if (window > 1 && client_.empty()) {
+    if (!neighbours_.empty()) {
+      download_parallel_archive(masterchain_seqno, shard_prefix, std::move(tmp_dir), timeout, window, speculative,
+                                std::move(promise), {});
+      return;
+    }
+    auto on_peers = [self = actor_id(this), masterchain_seqno, shard_prefix, tmp_dir = std::move(tmp_dir), timeout,
+                     window, speculative,
+                     promise = std::move(promise)](td::Result<std::vector<adnl::AdnlNodeIdShort>> result) mutable {
+      if (result.is_error()) {
+        promise.set_error(result.move_as_error());
+        return;
+      }
+      td::actor::send_closure(self, &FullNodeShardImpl::download_parallel_archive, masterchain_seqno, shard_prefix,
+                              std::move(tmp_dir), timeout, window, speculative, std::move(promise),
+                              result.move_as_ok());
+    };
+    td::actor::send_closure(overlays_, &overlay::Overlays::get_overlay_random_peers, adnl_id_, overlay_id_, 4,
+                            td::PromiseCreator::lambda(std::move(on_peers)));
+    return;
+  }
   const auto &b = select_neighbour(neighbours_, 0, 0, &request);
   auto missing = [self = actor_id(this), id = b.adnl_id, shard_prefix, masterchain_seqno] {
     td::actor::send_closure(self, &FullNodeShardImpl::note_missing_archive, id, shard_prefix, masterchain_seqno);
   };
+  td::actor::create_actor<DownloadArchiveSlice>(
+      "archive", masterchain_seqno, shard_prefix, std::move(tmp_dir), adnl_id_, overlay_id_, b.adnl_id, timeout,
+      validator_manager_, overlays_, adnl_, client_, create_neighbour_promise(b, std::move(promise)),
+      std::move(missing), DownloadArchiveSlice::Plan{})
+      .release();
+}
+
+void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix,
+                                                  std::string tmp_dir, td::Timestamp timeout, td::uint32 window,
+                                                  bool speculative, td::Promise<std::string> promise,
+                                                  std::vector<adnl::AdnlNodeIdShort> discovered) {
+  ArchiveRequest request{shard_prefix, masterchain_seqno, td::Timestamp::now()};
+  using Id = adnl::AdnlNodeIdShort;
+  struct Candidate {
+    Id id;
+    bool miss, hit;
+    unsigned load;
+    double penalty;
+  };
+  std::vector<Candidate> choices;
+  for (const auto &[id, peer] : neighbours_) {
+    auto covers = [&](const auto &hint) { return hint && hint->covers(shard_prefix, masterchain_seqno, request.now); };
+    choices.push_back({id, covers(peer.archive_miss), covers(peer.archive_hit), opts_.archive_budget.load(id),
+                       peer.unreliability + peer.roundtrip});
+  }
+  // Cold startup can have admitted overlay peers before the first
+  // periodic full-node neighbour refresh. Do not change the live peer table.
+  if (choices.empty()) {
+    std::set<Id> seen;
+    for (auto id : discovered) {
+      if (!id.is_zero() && id != adnl_id_ && seen.insert(id).second) {
+        choices.push_back({id, false, false, opts_.archive_budget.load(id), 0.0});
+      }
+    }
+  }
+  std::sort(choices.begin(), choices.end(), [](const auto &a, const auto &b) {
+    auto rank = [](const auto &c) { return std::make_tuple(c.miss, c.load, !c.hit, c.penalty, c.id); };
+    return rank(a) < rank(b);
+  });
+  if (choices.empty()) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "no archive peers"));
+    return;
+  }
+  DownloadArchiveSlice::Plan plan;
+  plan.speculative = speculative;
+  // A deep window can keep multiple providers busy with independent files.
+  // Avoid making two transfers contend on every link in that case.
+  const auto eligible = std::count_if(choices.begin(), choices.end(), [](const Candidate &c) { return !c.miss; });
+  const bool distribute = speculative && shard_prefix.is_masterchain() && ArchiveJoin::distribute(window, eligible);
+  for (const auto &candidate : choices) {
+    if (!plan.sources.empty() && (candidate.miss || (!speculative && choices.front().hit))) {
+      break;
+    }
+    if (auto lease = opts_.archive_budget.acquire(candidate.id, speculative || !plan.sources.empty())) {
+      plan.sources.push_back({candidate.id, std::move(lease)});
+      if (distribute || plan.sources.size() == 2) {
+        break;
+      }
+    }
+  }
+  if (plan.sources.empty()) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "archive peer budget busy"));
+    return;
+  }
+  plan.feedback = [self = actor_id(this), shard_prefix, masterchain_seqno](Id id, bool served) {
+    td::actor::send_closure(self,
+                            served ? &FullNodeShardImpl::note_served_archive : &FullNodeShardImpl::note_missing_archive,
+                            id, shard_prefix, masterchain_seqno);
+  };
+  auto primary = plan.sources.front().id;
   td::actor::create_actor<DownloadArchiveSlice>("archive", masterchain_seqno, shard_prefix, std::move(tmp_dir),
-                                                adnl_id_, overlay_id_, b.adnl_id, timeout, validator_manager_,
-                                                overlays_, adnl_, client_,
-                                                create_neighbour_promise(b, std::move(promise)), std::move(missing))
+                                                adnl_id_, overlay_id_, primary, timeout, validator_manager_, overlays_,
+                                                adnl_, client_, std::move(promise), nullptr, std::move(plan))
       .release();
 }
 
@@ -1474,6 +1565,13 @@ void FullNodeShardImpl::got_neighbours(std::vector<adnl::AdnlNodeIdShort> vec) {
 const Neighbour &FullNodeShardImpl::choose_neighbour(td::uint32 required_version_major,
                                                      td::uint32 required_version_minor) const {
   return select_neighbour(neighbours_, required_version_major, required_version_minor, nullptr);
+}
+
+void FullNodeShardImpl::note_served_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno) {
+  if (auto it = neighbours_.find(id); it != neighbours_.end()) {
+    it->second.archive_hit = Neighbour::ArchiveMiss{shard, seqno, td::Timestamp::in(30.0)};
+    it->second.archive_miss.reset();
+  }
 }
 
 void FullNodeShardImpl::note_missing_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno) {
