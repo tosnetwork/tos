@@ -32,6 +32,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -190,20 +191,19 @@ class Server {
     held_types_.insert(query);
   }
 
-  void archive_bytes(std::string bytes) {
+  void archive_bytes(std::string bytes, bool fail_after_first = false, td::int64 expected_id = 0) {
+    expected_id_ = expected_id;
+    fail_after_first_ = fail_after_first;
     archive_ = std::move(bytes);
+  }
+  void hold_archive_tail() {
+    hold_tail_ = true;
   }
   void answer_archive_info() {
     std::unique_lock lock(mutex_);
     held_.at(0).set_value(create_serialize_tl_object<tos_api::tosNode_archiveInfo>(123));
     held_.erase(held_.begin());
   }
-  void answer_prefix() {
-    std::unique_lock lock(mutex_);
-    held_.at(0).set_value(td::BufferSlice(archive_.substr(0, ArchiveJoin::prefix)));
-    held_.clear();
-  }
-
   void serve(td::BufferSlice query, td::Timestamp deadline, Path path, td::Promise<td::BufferSlice> plain) {
     std::unique_lock lock(mutex_);
     sent_.push_back(Sent{query_id(query), deadline, path});
@@ -220,8 +220,12 @@ class Server {
     }
     if (!archive_.empty() && function->get_id() == tos_api::tosNode_getArchiveSlice::ID) {
       const auto &req = static_cast<const tos_api::tosNode_getArchiveSlice &>(*function);
-      if (req.offset_ == 0 && req.max_size_ == ArchiveJoin::prefix) {
+      if (hold_tail_ && req.offset_ != 0) {
         held_.push_back(std::move(promise));
+      } else if (expected_id_ && req.archive_id_ != expected_id_) {
+        promise.set_error(td::Status::Error("incorrect provider-local archive ID"));
+      } else if (fail_after_first_ && req.offset_ != 0) {
+        promise.set_error(td::Status::Error(ErrorCode::timeout, "interrupted archive"));
       } else {
         promise.set_value(td::BufferSlice(archive_.substr(req.offset_, req.max_size_)));
       }
@@ -269,6 +273,9 @@ class Server {
   std::vector<td::Promise<td::BufferSlice>> held_;
   std::vector<Sent> sent_;
   std::string archive_;
+  bool hold_tail_ = false;
+  bool fail_after_first_ = false;
+  td::int64 expected_id_ = 0;
 };
 
 class FakeExtClient : public adnl::AdnlExtClient {
@@ -718,26 +725,33 @@ class ColdArchiveShard final : public ArchiveShard {
 };
 
 // Exercise the archive actor via overlay query dispatch with two deterministic server
-// doubles. Hold the prefix so the later range always finishes first.
-void parallel_archive(Harness &h, bool all_missing, bool failed_tail, bool bad_join) {
+// doubles. Let the backup finish the metadata probe first.
+void parallel_archive(Harness &h, bool all_missing, bool failed_primary, bool different_layout,
+                      bool interrupted = false) {
   auto first = std::make_shared<Server>();
   auto second = std::make_shared<Server>();
+  const auto backup_id = failed_primary ? 456 : 123;
   for (const auto &peer : {first, second}) {
     peer->answer(tos_api::tosNode_getArchiveInfo::ID,
-                 all_missing ? create_serialize_tl_object<tos_api::tosNode_archiveNotFound>()
-                             : create_serialize_tl_object<tos_api::tosNode_archiveInfo>(123));
+                 all_missing
+                     ? create_serialize_tl_object<tos_api::tosNode_archiveNotFound>()
+                     : create_serialize_tl_object<tos_api::tosNode_archiveInfo>(peer == second ? backup_id : 123));
   }
-  std::string bytes(ArchiveJoin::prefix, 'x');
+  std::string bytes(interrupted ? DownloadArchiveSlice::slice_size() : 512 << 10, 'x');
   bytes += "suffix";
-  first->archive_bytes(bytes);
-  if (!failed_tail) {
-    auto other = bytes;
-    if (bad_join) {
-      other[ArchiveJoin::prefix - 1] = 'y';
-      other.back() = 'z';
-    }
-    second->archive_bytes(other);
+  if (!all_missing) {
+    first->hold(tos_api::tosNode_getArchiveInfo::ID);
   }
+  if (!failed_primary) {
+    first->archive_bytes(bytes, interrupted);
+  }
+  auto other = bytes;
+  if (different_layout) {
+    // Same ID, length and 4 KiB seam. A join would match neither source.
+    other.front() = 'y';
+    other.back() = 'z';
+  }
+  second->archive_bytes(other, false, backup_id);
   auto overlays = h.transport(first, Path::overlay, second).first;
   td::actor::ActorOwn<ColdArchiveShard> shard;
   auto outcome = std::make_shared<Outcome<std::string>>();
@@ -751,17 +765,21 @@ void parallel_archive(Harness &h, bool all_missing, bool failed_tail, bool bad_j
     require_refusal_is_retryable(h, outcome, start, 10, "both archive peers missing");
     require(first->sent().size() == 1 && second->sent().size() == 1, "did not probe both peers");
   } else {
-    h.wait_until([&] { return first->held() == 1 && second->sent().size() >= 2; }, "parallel ranges not dispatched", 2);
-    h.settle(0.03);
-    require(!outcome->done(), "delivered tail without prefix");
-    h.run([&] { first->answer_prefix(); });
+    h.wait_until([&] { return first->held() == 1 && second->sent().size() == 1; }, "missing metadata probes", 2);
+    h.run([&] { first->answer_archive_info(); });
     h.wait_until([&] { return outcome->done(); }, "parallel transfer did not finish");
     std::unique_lock lock(outcome->mutex);
-    require(outcome->result->is_ok(), "single-source recovery failed");
-    std::ifstream in(outcome->result->ok(), std::ios::binary);
-    std::string file((std::istreambuf_iterator<char>(in)), {});
-    require(file == bytes, "incorrect archive after out-of-order transfer");
-    require(first->sent().size() == (failed_tail || bad_join ? 3u : 2u), "unexpected full-file fallback count");
+    if (interrupted) {
+      require(outcome->result->is_error() && first->sent().size() == 3 && second->sent().size() == 1,
+              "resumed a partial download from another package");
+    } else {
+      require(outcome->result->is_ok(), "single-source recovery failed");
+      std::ifstream in(outcome->result->ok(), std::ios::binary);
+      std::string file((std::istreambuf_iterator<char>(in)), {});
+      require(file == (failed_primary ? other : bytes), "incorrect archive after out-of-order transfer");
+      require(first->sent().size() == 2 && second->sent().size() == (failed_primary ? 2u : 1u),
+              "unexpected archive provider switch");
+    }
   }
   h.run([&] { shard.reset(); });
 }
@@ -800,6 +818,98 @@ void retry_archive_provider(Harness &h, bool unreadable, bool predicted = false)
     std::string file((std::istreambuf_iterator<char>(in)), {});
     require(file == (i ? "healthy" : "broken"), "retry repeated unreadable archive");
   }
+  h.run([&] { shard.reset(); });
+}
+
+#if defined(__linux__)
+void live_archive_shutdown(Harness &h) {
+  namespace fs = std::filesystem;
+  auto server = std::make_shared<Server>();
+  server->answer(tos_api::tosNode_getArchiveInfo::ID, create_serialize_tl_object<tos_api::tosNode_archiveInfo>(321));
+  server->archive_bytes(std::string(DownloadArchiveSlice::slice_size(), 'x'), false, 321);
+  server->hold_archive_tail();
+  auto overlays = h.transport(server, Path::overlay).first;
+  auto owner = std::make_shared<ArchiveSession>();
+  require(owner->start(h.root(), true), "session did not start");
+  const auto path = owner->path();
+  auto result = std::make_shared<Outcome<std::string>>();
+  td::actor::ActorOwn<ColdArchiveShard> shard;
+  h.run([&] {
+    shard = td::actor::create_actor<ColdArchiveShard>("live-archive", overlays, h.manager());
+    td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 200, ShardIdFull{masterchainId},
+                            ArchiveDownloadDir{path, owner}, td::Timestamp::in(10), 4u, true, result->promise(result));
+  });
+  h.wait_until([&] { return server->held() == 1; }, "did not hold second archive read");
+  require(!fs::is_empty(path), "first write missing");
+  auto file = fs::directory_iterator(path)->path();
+  require(fs::file_size(file) == DownloadArchiveSlice::slice_size(), "first write incomplete");
+  const auto orphan = fs::path(path) / (file.filename() == "tmpXXXXzz1234" ? "tmpXXXXzz1235" : "tmpXXXXzz1234");
+  std::ofstream(orphan) << "orphan";
+  require(fs::exists(orphan), "orphan marker missing");
+  owner.reset();
+  require(fs::exists(file), "manager shutdown swept an active download");
+  ArchiveSession contender;
+  require(!contender.start(h.root(), true), "manager shutdown released a live directory lock");
+  h.run([&] { server->release_held(); });
+  h.wait_until([&] { return result->done(); }, "live transfer did not settle");
+  require(result->result->is_error(), "held timeout should abort");
+  // Check teardown before a new session's startup sweep can hide a leak.
+  h.wait_until([&] { return fs::is_empty(path); }, "last writer did not release the workspace");
+  h.wait_until([&] { return contender.start(h.root(), true); }, "session not released after abort");
+  require(fs::is_empty(path), "leftover after abort");
+  h.run([&] { shard.reset(); });
+}
+#endif
+
+// Try an unused supplier after the backup probe times out and the primary
+// fails during either metadata lookup or transfer. Neither reported missing history.
+void exhausted_archive_probes(Harness &h, bool base, bool primary_responds = false) {
+  auto first = std::make_shared<Server>();
+  auto second = std::make_shared<Server>();
+  auto third = std::make_shared<Server>();
+  const auto query = base ? tos_api::tosNode_getShardArchiveInfo::ID : tos_api::tosNode_getArchiveInfo::ID;
+  first->hold(query);
+  second->hold(query);
+  third->answer(query, create_serialize_tl_object<tos_api::tosNode_archiveInfo>(321));
+  third->archive_bytes("available", false, 321);
+  auto overlays = h.transport(first, Path::overlay, second, third).first;
+  td::actor::ActorOwn<ColdArchiveShard> shard;
+  h.run([&] { shard = td::actor::create_actor<ColdArchiveShard>("probe-retry", overlays, h.manager()); });
+  auto request = [&](BlockSeqno height, bool speculative) {
+    for (auto &peer : {first, second, third}) {
+      peer->next_window();
+    }
+    auto result = std::make_shared<Outcome<std::string>>();
+    h.run([&] {
+      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, height,
+                              base ? ShardIdFull{basechainId, shardIdAll} : ShardIdFull{masterchainId}, h.root(),
+                              td::Timestamp::in(10), 4u, speculative, result->promise(result));
+    });
+    return result;
+  };
+  auto initial = request(200, base);
+  h.wait_until([&] { return first->held() && second->held(); }, "two probes not dispatched");
+  h.run([&] {
+    second->release_held();
+    if (primary_responds) {
+      first->answer_archive_info();
+    } else {
+      first->release_held();
+    }
+  });
+  h.wait_until([&] { return initial->done(); }, "first archive attempt did not settle");
+  require(initial->result->is_error(), "first attempt should fail");
+  require(first->sent().size() == (primary_responds ? 2u : 1u), "unexpected primary data attempt");
+  auto retry = request(200, false);
+  h.wait_until([&] { return first->held() || second->held() || retry->done(); }, "retry stalled");
+  require(!first->held() && !second->held(), "retry repeated a timed-out probe before trying third peer");
+  require(retry->result->is_ok() && third->sent().size() == 2, "unused archive peer did not deliver");
+  // All three have had a turn. Existing providers remain eligible.
+  auto next = request(200, false);
+  h.wait_until([&] { return first->held() || second->held() || next->done(); }, "no retry after exhaustion");
+  require(first->held() == 1 && !second->held(), "exhaustion did not rotate back to first peer");
+  h.run([&] { first->release_held(); });
+  h.wait_until([&] { return next->done(); }, "final timeout did not settle");
   h.run([&] { shard.reset(); });
 }
 
@@ -849,6 +959,10 @@ void promoted_archive_provider(Harness &h, bool late) {
     require(first->held() == 1, "late promotion overwrote a newer cursor");
     h.run([&] { first->release_held(); });
     expect(retry, false);
+    // If the old promotion had refreshed the second peer, the third would
+    // wrongly be oldest now. Verify both positions in the rotation.
+    expect(request(), false);
+    require(second->sent().size() == 6, "late promotion reordered newer attempts");
   } else {
     expect(retry, true);
     require(third->sent().size() == 2, "third provider was not used");
@@ -1648,6 +1762,13 @@ int main() {
   late_capabilities_reply();
   Harness harness;
   archive_retry_round_trip(harness);
+  exhausted_archive_probes(harness, true, true);
+  exhausted_archive_probes(harness, false, true);
+#if defined(__linux__)
+  live_archive_shutdown(harness);
+#endif
+  exhausted_archive_probes(harness, true);
+  exhausted_archive_probes(harness, false);
   promoted_archive_provider(harness, false);
   promoted_archive_provider(harness, true);
   retry_archive_provider(harness, true, true);
@@ -1655,9 +1776,10 @@ int main() {
   retry_archive_provider(harness, true);
   four_split_archives(harness);
   cold_archive_history(harness);
+  parallel_archive(harness, false, false, true, true);
   parallel_archive(harness, true, false, false);
   parallel_archive(harness, false, false, false);
-  parallel_archive(harness, false, true, false);
+  parallel_archive(harness, false, true, true);
   parallel_archive(harness, false, false, true);
   next_blocks_from_external_master(harness);
   next_blocks_from_old_peer(harness, false);

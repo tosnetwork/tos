@@ -32,7 +32,7 @@ namespace validator {
 namespace fullnode {
 
 DownloadArchiveSlice::DownloadArchiveSlice(
-    BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir, adnl::AdnlNodeIdShort local_id,
+    BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, ArchiveDownloadDir tmp_dir, adnl::AdnlNodeIdShort local_id,
     overlay::OverlayIdShort overlay_id, adnl::AdnlNodeIdShort download_from, td::Timestamp timeout,
     td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<overlay::Overlays> overlays,
     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<adnl::AdnlExtClient> client,
@@ -81,15 +81,6 @@ void DownloadArchiveSlice::finish_query() {
 
 void DownloadArchiveSlice::start_up() {
   alarm_timestamp() = timeout_;
-
-  auto R = td::mkstemp(tmp_dir_);
-  if (R.is_error()) {
-    abort_query(R.move_as_error_prefix("failed to open temp file: "));
-    return;
-  }
-  auto r = R.move_as_ok();
-  fd_ = std::move(r.first);
-  tmp_name_ = std::move(r.second);
 
   if (!plan_.sources.empty()) {
     probe_sources();
@@ -217,6 +208,12 @@ void DownloadArchiveSlice::source_info(size_t i, td::Result<td::BufferSlice> dat
     return;
   }
   auto &sources = plan_.sources;
+  // The primary was recorded at dispatch. Count the backup if its probe
+  // failed or it must take over. Keep an unused, healthy backup eligible.
+  // Only an explicit archiveNotFound above changes the missing-range hint.
+  if (plan_.record_probe && sources.size() == 2 && (!sources.front().archive || !sources.back().archive)) {
+    plan_.record_probe(sources.back().id);
+  }
   if (!sources.front().archive && sources.size() == 2) {
     std::swap(sources.front(), sources.back());
   }
@@ -224,77 +221,35 @@ void DownloadArchiveSlice::source_info(size_t i, td::Result<td::BufferSlice> dat
     abort_query(td::Status::Error(ErrorCode::notready, "no selected peer supplied archive info"));
     return;
   }
-  if (plan_.promoted && download_from_ != sources.front().id) {
-    plan_.promoted(sources.front().id);
-  }
   download_from_ = sources.front().id;
   archive_id_ = *sources.front().archive;
   prev_logged_timer_ = td::Timer();
   LOG(INFO) << "downloading archive slice #" << masterchain_seqno_ << " " << shard_prefix_.to_str() << " from "
             << download_from_;
-  if (!plan_.speculative || !shard_prefix_.is_masterchain() || sources.size() != 2 ||
-      sources.back().archive != archive_id_) {
+  // Package IDs are peer-local. Even matching bytes at a range boundary
+  // cannot establish that the rest of two packages is identical.
+  if (!plan_.speculative || !shard_prefix_.is_masterchain() || !sources.back().archive) {
     sources.resize(1);
-    get_archive_slice();
-    return;
   }
-
-  auto deadline = download_query_deadline(timeout_, 15.0);
-  if (deadline.is_error()) {
-    abort_query(deadline.move_as_error());
-    return;
-  }
-  pending_ = 2;
-  for (size_t n = 0; n < 2; ++n) {
-    auto &peer = sources[n];
-    auto reply = [self = actor_id(this), n, lease = peer.lease](td::Result<td::BufferSlice> part) {
-      td::actor::send_closure(self, &DownloadArchiveSlice::source_part, n, std::move(part));
-    };
-    auto offset = n ? ArchiveJoin::prefix - ArchiveJoin::overlap : 0;
-    auto size = n ? slice_size() - offset : ArchiveJoin::prefix;
-    auto q = create_serialize_tl_object<tos_api::tosNode_getArchiveSlice>(archive_id_, offset, size);
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_query, peer.id, local_id_, overlay_id_,
-                            "get_archive_slice", td::PromiseCreator::lambda(std::move(reply)), deadline.ok(),
-                            std::move(q), size + 1024);
-  }
+  get_archive_slice();
 }
 
-void DownloadArchiveSlice::source_part(size_t i, td::Result<td::BufferSlice> data) {
-  if (data.is_ok()) {
-    plan_.sources[i].part = data.move_as_ok();
-  }
-  if (--pending_) {
+void DownloadArchiveSlice::slice_failed(td::Status reason) {
+  auto &sources = plan_.sources;
+  if (offset_ != 0 || sources.size() != 2) {
+    abort_query(std::move(reason));
     return;
   }
-  auto &first = plan_.sources.front();
-  auto &second = plan_.sources.back();
-  // A short first reply is already the entire archive on the primary.
-  if (first.part && first.part->size() < ArchiveJoin::prefix) {
-    plan_.sources.resize(1);
-    got_archive_slice(std::move(*first.part));
-    return;
+  // Both metadata probes succeeded. Only switch before any bytes were
+  // written, using the backup's own ID and the original deadline.
+  sources.erase(sources.begin());
+  download_from_ = sources.front().id;
+  archive_id_ = *sources.front().archive;
+  if (plan_.record_probe) {
+    plan_.record_probe(download_from_);
   }
-  // A failed part or incompatible seam discards both ranges before writing.
-  // Retry the whole file on one peer. No repeat split or new time budget.
-  if (!first.part || !second.part || !ArchiveJoin::compatible(first.part->as_slice(), second.part->as_slice()) ||
-      second.part->size() > slice_size() - ArchiveJoin::prefix + ArchiveJoin::overlap) {
-    if (!first.part && second.part) {
-      std::swap(first, second);
-      download_from_ = first.id;
-    }
-    first.part.reset();
-    plan_.sources.resize(1);
-    LOG(INFO) << "archive import: single-source fallback #" << masterchain_seqno_;
-    get_archive_slice();
-    return;
-  }
-  td::BufferSlice joined(ArchiveJoin::prefix + second.part->size() - ArchiveJoin::overlap);
-  joined.as_slice().copy_from(first.part->as_slice());
-  joined.as_slice().substr(ArchiveJoin::prefix).copy_from(second.part->as_slice().substr(ArchiveJoin::overlap));
-  LOG(INFO) << "archive import: joined two sources #" << masterchain_seqno_ << " " << first.id << " " << second.id;
-  first.part.reset();
-  plan_.sources.resize(1);
-  got_archive_slice(std::move(joined));
+  LOG(INFO) << "archive import: backup provider #" << masterchain_seqno_;
+  get_archive_slice();
 }
 
 void DownloadArchiveSlice::get_archive_slice() {
@@ -307,7 +262,7 @@ void DownloadArchiveSlice::get_archive_slice() {
       [SelfId = actor_id(this),
        lease = plan_.sources.empty() ? nullptr : plan_.sources.front().lease](td::Result<td::BufferSlice> R) {
         if (R.is_error()) {
-          td::actor::send_closure(SelfId, &DownloadArchiveSlice::abort_query, R.move_as_error());
+          td::actor::send_closure(SelfId, &DownloadArchiveSlice::slice_failed, R.move_as_error());
         } else {
           td::actor::send_closure(SelfId, &DownloadArchiveSlice::got_archive_slice, R.move_as_ok());
         }
@@ -328,6 +283,19 @@ void DownloadArchiveSlice::got_archive_slice(td::BufferSlice data) {
   if (plan_.speculative && (data.size() > slice_size() || offset_ + data.size() > (64u << 20))) {
     abort_query(td::Status::Error(ErrorCode::notready, "prefetch size limit"));
     return;
+  }
+  if (plan_.sources.size() > 1) {
+    plan_.sources.resize(1);
+  }
+  if (fd_.empty()) {
+    auto R = td::mkstemp(tmp_dir_.path);
+    if (R.is_error()) {
+      abort_query(R.move_as_error_prefix("failed to open temp file: "));
+      return;
+    }
+    auto r = R.move_as_ok();
+    fd_ = std::move(r.first);
+    tmp_name_ = std::move(r.second);
   }
   auto R = fd_.write(data.as_slice());
   if (R.is_error()) {
