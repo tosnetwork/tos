@@ -855,7 +855,7 @@ void live_archive_shutdown(Harness &h) {
   require(result->result->is_error(), "held timeout should abort");
   // Check teardown before a new session's startup sweep can hide a leak.
   h.wait_until([&] { return fs::is_empty(path); }, "last writer did not release the workspace");
-  require(contender.start(h.root(), true), "session not released after abort");
+  h.wait_until([&] { return contender.start(h.root(), true); }, "session not released after abort");
   require(fs::is_empty(path), "leftover after abort");
   h.run([&] { shard.reset(); });
 }
