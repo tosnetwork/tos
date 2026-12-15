@@ -50,6 +50,7 @@
 #include "td/utils/port/path.h"
 
 #include "archive-prefetch.h"
+#include "archive-session.h"
 #include "candidate-data-cache.h"
 #include "finality-cache-policy.h"
 #include "manager-init.h"
@@ -501,6 +502,7 @@ class ValidatorManagerImpl : public ValidatorManager {
   void finish_prestart_sync();
   void got_prefetched_import_archive(bool shard, td::uint64 generation, td::Result<std::string> R);
   startup_catchup::LegacyArchiveLoop legacy_archive_loop_;
+  ArchiveSession archive_session_;
   ArchiveShardHint archive_shard_hint_;
   ArchivePrefetchSlot shard_prefetch_{[](const std::string &path) { td::unlink(path).ignore(); }, true};
   ArchivePrefetchWindow archive_prefetch_{[](const std::string &path) { td::unlink(path).ignore(); }};

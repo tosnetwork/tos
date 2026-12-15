@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LGPL-2.0-or-later
 #pragma once
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <mutex>
-
-#include "td/utils/Slice.h"
 
 namespace tos::validator::fullnode {
 
@@ -44,17 +43,8 @@ class ArchiveBudget {
   }
 };
 
-// Archive IDs are local indices. Reject different layouts at the join.
-// This is only a compatibility check. Import must still verify every block.
-struct ArchiveJoin {
-  static bool distribute(unsigned window, size_t eligible) {
-    return window >= 3 && eligible >= 3;
-  }
-  static constexpr unsigned prefix = 512 << 10;
-  static constexpr unsigned overlap = 4096;
-  static bool compatible(td::Slice first, td::Slice second) {
-    return first.size() == prefix && second.size() >= overlap &&
-           first.substr(prefix - overlap) == second.substr(0, overlap);
-  }
-};
+// Deep windows can keep multiple suppliers busy with independent files.
+inline bool distribute_archive_files(unsigned window, size_t eligible) {
+  return window >= 3 && eligible >= 3;
+}
 }  // namespace tos::validator::fullnode

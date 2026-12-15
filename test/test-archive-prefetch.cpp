@@ -17,12 +17,16 @@
 // The single prefetched masterchain archive of a network archive import: which
 // request it serves, and that every file it does not hand over is removed.
 
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "td/utils/port/path.h"
 #include "td/utils/tests.h"
 #include "validator/archive-prefetch.h"
+#include "validator/archive-session.h"
 #include "validator/net/archive-parallel.h"
 
 using tos::validator::ArchivePrefetchSlot;
@@ -368,9 +372,65 @@ TEST(ArchivePrefetch, ShardLaneNeedsPreviousWholeShardDemand) {
   ASSERT_TRUE(!hint.next(2));
 }
 
-TEST(ArchivePrefetch, SpreadWholeFilesBeforeSplittingWhenWindowFits) {
-  using tos::validator::fullnode::ArchiveJoin;
-  ASSERT_TRUE(ArchiveJoin::distribute(4, 4));
-  ASSERT_TRUE(!ArchiveJoin::distribute(4, 2));
-  ASSERT_TRUE(!ArchiveJoin::distribute(2, 4));
+TEST(ArchivePrefetch, SpreadWholeFilesWhenWindowFits) {
+  using tos::validator::fullnode::distribute_archive_files;
+  ASSERT_TRUE(distribute_archive_files(4, 4));
+  ASSERT_TRUE(!distribute_archive_files(4, 2));
+  ASSERT_TRUE(!distribute_archive_files(2, 4));
 }
+
+#if defined(__linux__)
+TEST(ArchivePrefetch, RejectLinkedSessionDirectory) {
+  namespace fs = std::filesystem;
+  auto root = td::mkdtemp(td::get_temporary_dir(), "archive-link-").move_as_ok();
+  fs::create_directory_symlink(root, root + "/archive-download");
+  tos::validator::ArchiveSession session;
+  ASSERT_TRUE(!session.start(root, true));
+  fs::remove_all(root);
+}
+
+TEST(ArchivePrefetch, SessionReclaimsOnlyPrivateFiles) {
+  namespace fs = std::filesystem;
+  auto root = td::mkdtemp(td::get_temporary_dir(), "archive-session-").move_as_ok();
+  auto dir = root + "/archive-download";
+  auto active = dir + "/tmpXXXXabc123";
+  auto sentinel = root + "/tmpXXXXabc123";
+  std::ofstream(sentinel) << "shared";
+  {
+    tos::validator::ArchiveSession off;
+    ASSERT_TRUE(off.start(root, false));
+    ASSERT_TRUE(!fs::exists(dir));
+  }
+  fs::create_directory(dir);
+  fs::permissions(dir, fs::perms::owner_all);
+  std::ofstream(active) << "old";
+  std::ofstream(dir + "/keep") << "unrelated";
+  fs::create_hard_link(sentinel, dir + "/tmpXXXXhard00");
+  fs::create_symlink(sentinel, dir + "/tmpXXXXlink00");
+  fs::create_directory(dir + "/tmpXXXXsubdir");
+  {
+    tos::validator::ArchiveSession owner;
+    ASSERT_TRUE(owner.start(root, true));
+    ASSERT_TRUE(!fs::exists(active));
+    ASSERT_TRUE(owner.path() == dir + "/");
+    std::ofstream(active) << "new";
+    tos::validator::ArchiveSession contender;
+    ASSERT_TRUE(!contender.start(root, true));
+    ASSERT_TRUE(fs::file_size(active) == 3);
+  }
+  ASSERT_TRUE(!fs::exists(active));
+  std::ofstream(active) << "interrupted";
+  {
+    tos::validator::ArchiveSession off;
+    ASSERT_TRUE(off.start(root, false));
+    ASSERT_TRUE(!fs::exists(active));
+  }
+  ASSERT_TRUE(fs::file_size(sentinel) == 6);
+  ASSERT_TRUE(fs::equivalent(sentinel, dir + "/tmpXXXXhard00"));
+  ASSERT_TRUE(fs::is_symlink(dir + "/tmpXXXXlink00"));
+  ASSERT_TRUE(fs::is_directory(dir + "/tmpXXXXsubdir"));
+  ASSERT_TRUE(fs::exists(dir + "/keep"));
+  fs::remove_all(root);
+}
+
+#endif

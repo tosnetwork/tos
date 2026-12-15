@@ -53,17 +53,15 @@ retains its existing retry policy. No archive-specific score is used by
 ordinary block, state or proof downloads.
 
 With at least three eligible neighbours and a window of three or four,
-prefer to distribute different files across providers. With fewer sources
-or a smaller window, two neighbours can supply different ranges of a
-single speculative masterchain archive. The first range covers 512 KiB.
-The second ends at the usual 2 MiB request boundary. The primary supplies
-any remaining bytes. Two peers must
-independently report the same package ID. The ID is a local index, so the
-client checks a 4 KiB overlap at the join. A mismatch or missing part causes
-a fresh single-source request within the deadline. Overlap checks detect
-some layout differences but cannot authenticate the file. The ordinary
-proof and state checks remain mandatory. A failed speculative file is not
-reused on a subsequent demand request.
+spread separate files across providers. For smaller pools or windows, the
+downloader may probe two providers in parallel. Each file uses a single
+provider for all its bytes. Package IDs are local to the server. Equal IDs,
+lengths and a matching range at a join do not establish byte equality.
+If the first data request for a speculative masterchain file fails, a
+second provider that answered the probe can take over from offset zero
+using its own package ID and the original deadline. Once bytes arrive,
+a transfer failure discards the temporary file. All proof and state
+checks still run on import.
 
 For whole-chain requests the parallel mode reserves two of eight archive source slots for demand
 and allows at most two speculative transfers per peer, three including
@@ -72,13 +70,28 @@ and 15-second deadlines respectively and a 64 MiB file cap. These bounds limit p
 bandwidth. Leave prefetch disabled on bandwidth-constrained nodes pending
 measurements of the other traffic sharing the link.
 
+## Temporary files on Linux
+
+With prefetch enabled, unbounded network archive imports and predictions
+share a private directory under `<db>/tmp/archive-download/`. A manager
+holds an exclusive, nonblocking lock on that directory until teardown.
+If the directory cannot be secured, the node logs a warning and uses
+ordinary demand downloads. Bounded sync retains its own path.
+
+The session removes abandoned regular download files on startup and
+orderly teardown. Abrupt exits can leave files until the next startup,
+including a restart with prefetch off. Only matching, singly linked files
+owned by the current user inside the locked directory qualify. Shared
+`tmp/` files from older builds, local import packages, symlinks and
+subdirectories remain untouched. The node never resumes a partial file.
+
 ## Measuring a deployment
 
 Start independent empty observers from the same checkpoint. Alternate the
 order of 0, 1, 2 and 4 with identical shard retry settings. Record discovery,
 snapshot download and archive import separately. Compare the first import
 attempt to the same completed masterchain and shard-client frontier. Count
-prefetch hits, failed hints, retries, joined ranges and single-source
-fallbacks. Check masterchain and shard block hashes and the state root at a
+prefetch hits, failed hints, retries, backup provider switches and
+failed transfers. Check masterchain and shard block hashes and the state root at a
 common height. Record QUIC throughput, block intervals, missed proposals,
 query latency and peak disk use. Do not infer WAN performance from loopback.

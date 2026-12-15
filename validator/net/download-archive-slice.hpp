@@ -42,7 +42,6 @@ class DownloadArchiveSlice : public td::actor::Actor {
     adnl::AdnlNodeIdShort id;
     std::shared_ptr<void> lease;
     std::optional<td::uint64> archive{};
-    std::optional<td::BufferSlice> part{};
   };
   struct Plan {
     std::vector<Source> sources;
@@ -76,7 +75,7 @@ class DownloadArchiveSlice : public td::actor::Actor {
  private:
   void probe_sources();
   void source_info(size_t i, td::Result<td::BufferSlice> data);
-  void source_part(size_t i, td::Result<td::BufferSlice> data);
+  void slice_failed(td::Status reason);
   Plan plan_;
   size_t pending_ = 0;
   BlockSeqno masterchain_seqno_;

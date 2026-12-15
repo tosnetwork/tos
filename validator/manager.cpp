@@ -2615,6 +2615,11 @@ void ValidatorManagerImpl::download_import_archive(BlockSeqno mc_seqno, ShardIdF
 
 void ValidatorManagerImpl::request_import_archive(BlockSeqno mc_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
                                                   td::Timestamp timeout, td::Promise<std::string> promise) {
+  if (archive_session_.path().empty()) {
+    send_download_archive_request(mc_seqno, shard_prefix, std::move(tmp_dir), timeout, std::move(promise));
+    return;
+  }
+  tmp_dir = archive_session_.path();
   auto width = opts_->get_archive_prefetch();
   const ShardIdFull base{basechainId, shardIdAll};
   if (width > 1 && !prestart_completion_started_) {
@@ -2653,10 +2658,12 @@ void ValidatorManagerImpl::request_import_archive(BlockSeqno mc_seqno, ShardIdFu
 }
 
 void ValidatorManagerImpl::prefetch_import_archive(BlockSeqno mc_seqno, std::string tmp_dir) {
-  if (!opts_->get_archive_prefetch() || !out_of_sync() || prestart_completion_started_) {
+  if (archive_session_.path().empty() || !opts_->get_archive_prefetch() || !out_of_sync() ||
+      prestart_completion_started_) {
     return;
   }
   auto width = opts_->get_archive_prefetch();
+  tmp_dir = archive_session_.path();
   archive_prefetch_.fill(mc_seqno, width > 1 ? width - 1 : width, [&](BlockSeqno seqno, td::uint64 generation) {
     LOG(INFO) << "archive import: prefetching masterchain archive #" << seqno;
     callback_->download_archive(seqno, ShardIdFull{masterchainId}, tmp_dir,
@@ -2785,6 +2792,9 @@ void ValidatorManagerImpl::start_up() {
   applied_ext_message_cleanup_actor_ = td::actor::create_actor<AppliedExtMessageCleanupActor>(
       "extmessagecleanup", ext_message_pool_.get(), actor_id(this));
   td::mkdir(db_root_ + "/tmp/").ensure();
+  if (!archive_session_.start(db_root_ + "/tmp", opts_->get_archive_prefetch() != 0)) {
+    LOG(WARNING) << "Archive workspace unavailable, skipping cleanup and using demand downloads only";
+  }
   td::mkdir(db_root_ + "/catchains/").ensure();
 
   // Register the tempfile root for the streaming persistent-state

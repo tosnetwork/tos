@@ -1193,7 +1193,7 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
   // A deep window can keep multiple providers busy with independent files.
   // Avoid making two transfers contend on every link in that case.
   const auto eligible = std::count_if(choices.begin(), choices.end(), [](const Candidate &c) { return !c.miss; });
-  const bool distribute = speculative && shard_prefix.is_masterchain() && ArchiveJoin::distribute(window, eligible);
+  const bool distribute = speculative && shard_prefix.is_masterchain() && distribute_archive_files(window, eligible);
   for (const auto &candidate : choices) {
     if (!plan.sources.empty() && (candidate.miss || (!speculative && choices.front().hit))) {
       break;
