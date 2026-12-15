@@ -1095,7 +1095,10 @@ void FullNodeShardImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFu
                                          td::Timestamp timeout, td::uint32 window, bool speculative,
                                          td::Promise<std::string> promise) {
   ArchiveRequest request{shard_prefix, masterchain_seqno, td::Timestamp::now()};
-  if (window > 1 && client_.empty()) {
+  // Split prefixes fan out concurrently. Keep them on the original demand
+  // path so sibling downloads cannot exhaust the speculative plan's leases.
+  const bool whole = shard_prefix == ShardIdFull{masterchainId} || shard_prefix == ShardIdFull{basechainId, shardIdAll};
+  if (window > 1 && client_.empty() && whole) {
     if (!neighbours_.empty()) {
       download_parallel_archive(masterchain_seqno, shard_prefix, std::move(tmp_dir), timeout, window, speculative,
                                 std::move(promise), {});
@@ -1164,7 +1167,16 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
       }
     }
   }
-  std::sort(choices.begin(), choices.end(), [](const auto &a, const auto &b) {
+  // The importer can request the same height again after a failed read or
+  // rejection of a delivered file. Rotate the primary even after transport
+  // success. Use stable ID order on retries so changing load cannot pin a peer.
+  auto &attempt = shard_prefix.is_masterchain() ? mc_attempt_ : base_attempt_;
+  const bool retry = !speculative && attempt && attempt->height == masterchain_seqno;
+  std::sort(choices.begin(), choices.end(), [&](const auto &a, const auto &b) {
+    if (retry) {
+      auto order = [&](const auto &c) { return std::make_tuple(c.miss, !(attempt->primary < c.id), c.id); };
+      return order(a) < order(b);
+    }
     auto rank = [](const auto &c) { return std::make_tuple(c.miss, c.load, !c.hit, c.penalty, c.id); };
     return rank(a) < rank(b);
   });
@@ -1184,7 +1196,7 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
     }
     if (auto lease = opts_.archive_budget.acquire(candidate.id, speculative || !plan.sources.empty())) {
       plan.sources.push_back({candidate.id, std::move(lease)});
-      if (distribute || plan.sources.size() == 2) {
+      if (retry || distribute || plan.sources.size() == 2) {
         break;
       }
     }
@@ -1198,6 +1210,9 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
                             served);
   };
   auto primary = plan.sources.front().id;
+  if (!speculative) {
+    attempt = ArchiveAttempt{masterchain_seqno, primary};
+  }
   td::actor::create_actor<DownloadArchiveSlice>("archive", masterchain_seqno, shard_prefix, std::move(tmp_dir),
                                                 adnl_id_, overlay_id_, primary, timeout, validator_manager_, overlays_,
                                                 adnl_, client_, std::move(promise), nullptr, std::move(plan))

@@ -354,6 +354,11 @@ class FullNodeShardImpl : public FullNodeShard {
     bool served;
   };
   std::vector<ArchiveHint> archive_hints_;
+  struct ArchiveAttempt {
+    BlockSeqno height;
+    adnl::AdnlNodeIdShort primary;
+  };
+  std::optional<ArchiveAttempt> mc_attempt_, base_attempt_;
   td::Timestamp reload_neighbours_at_;
   td::Timestamp ping_neighbours_at_;
   adnl::AdnlNodeIdShort last_pinged_neighbour_ = adnl::AdnlNodeIdShort::zero();

@@ -11,7 +11,9 @@ the observer downloading history. An archive server needs no change.
 
 One slot in parallel mode is reserved for the current whole-basechain file
 after the previous import requested one. The remaining slots look ahead on
-the masterchain. Split shards continue to download on demand. An external
+the masterchain. Split prefixes use the original on-demand path. They do not consume
+parallel archive leases, so concurrent siblings cannot exhaust each
+other's retries through the new budget. An external
 full-node client uses the single-file mode. Bounded sync bypasses prediction.
 
 The masterchain window starts with the next height reported by the archive importer and
@@ -27,8 +29,14 @@ It keeps up to 32 hints per shard actor, keyed by peer and requested shard,
 for 30 seconds and up to 4096 heights. Cold discovery uses the same history.
 Only peers returned by the current lookup or live neighbour table are ranked.
 A missing-package answer suppresses a source for that range when an
-alternative exists. Other errors do not establish missing history. No
-archive-specific score is used by ordinary block, state or proof downloads.
+alternative exists. Other errors do not establish missing history.
+
+A repeated demand for the same height rotates through currently eligible
+providers in stable ID order, even when a previous transfer completed but
+the importer rejected its contents. Masterchain and whole-basechain demand
+keep separate cursors. Speculative work never advances them. The importer
+retains its existing retry policy. No archive-specific score is used by
+ordinary block, state or proof downloads.
 
 With at least three eligible neighbours and a window of three or four,
 prefer to distribute different files across providers. With fewer sources
@@ -43,7 +51,7 @@ some layout differences but cannot authenticate the file. The ordinary
 proof and state checks remain mandatory. A failed speculative file is not
 reused on a subsequent demand request.
 
-The parallel mode reserves two of eight archive source slots for demand
+For whole-chain requests the parallel mode reserves two of eight archive source slots for demand
 and allows at most two speculative transfers per peer, three including
 demand. Speculative masterchain and basechain transfers have 30-second
 and 15-second deadlines respectively and a 64 MiB file cap. These bounds limit parallel work. They do not reserve link

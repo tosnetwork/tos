@@ -193,6 +193,11 @@ class Server {
   void archive_bytes(std::string bytes) {
     archive_ = std::move(bytes);
   }
+  void answer_archive_info() {
+    std::unique_lock lock(mutex_);
+    held_.at(0).set_value(create_serialize_tl_object<tos_api::tosNode_archiveInfo>(123));
+    held_.erase(held_.begin());
+  }
   void answer_prefix() {
     std::unique_lock lock(mutex_);
     held_.at(0).set_value(td::BufferSlice(archive_.substr(0, ArchiveJoin::prefix)));
@@ -747,6 +752,69 @@ void parallel_archive(Harness &h, bool all_missing, bool failed_tail, bool bad_j
     std::string file((std::istreambuf_iterator<char>(in)), {});
     require(file == bytes, "incorrect archive after out-of-order transfer");
     require(first->sent().size() == (failed_tail || bad_join ? 3u : 2u), "unexpected full-file fallback count");
+  }
+  h.run([&] { shard.reset(); });
+}
+
+void retry_archive_provider(Harness &h, bool unreadable) {
+  auto first = std::make_shared<Server>();
+  auto second = std::make_shared<Server>();
+  for (auto &peer : {first, second}) {
+    peer->answer(tos_api::tosNode_getArchiveInfo::ID, create_serialize_tl_object<tos_api::tosNode_archiveInfo>(123));
+  }
+  if (unreadable) {
+    first->archive_bytes("broken");
+  }
+  second->archive_bytes("healthy");
+  auto overlays = h.transport(first, Path::overlay, second).first;
+  td::actor::ActorOwn<ArchiveShard> shard;
+  h.run([&] { shard = td::actor::create_actor<ArchiveShard>("retry-source", overlays, h.manager()); });
+  for (int i = 0; i < 2; i++) {
+    first->next_window();
+    second->next_window();
+    auto result = std::make_shared<Outcome<std::string>>();
+    h.run([&] {
+      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100, ShardIdFull{masterchainId},
+                              h.root(), td::Timestamp::in(10), 4u, false, result->promise(result));
+    });
+    h.wait_until([&] { return result->done(); }, "archive demand stalled");
+    std::unique_lock lock(result->mutex);
+    if (!i && !unreadable) {
+      require(result->result->is_error() && first->sent().size() == 2, "expected first slice to fail");
+      continue;
+    }
+    require(result->result->is_ok(), "retry kept failing archive provider");
+    std::ifstream in(result->result->ok(), std::ios::binary);
+    std::string file((std::istreambuf_iterator<char>(in)), {});
+    require(file == (i ? "healthy" : "broken"), "retry repeated unreadable archive");
+  }
+  h.run([&] { shard.reset(); });
+}
+
+void four_split_archives(Harness &h) {
+  auto server = std::make_shared<Server>();
+  server->hold(tos_api::tosNode_getShardArchiveInfo::ID);
+  server->archive_bytes("shard");
+  auto overlays = h.transport(server, Path::overlay).first;
+  td::actor::ActorOwn<ColdArchiveShard> shard;
+  h.run([&] { shard = td::actor::create_actor<ColdArchiveShard>("split-demand", overlays, h.manager()); });
+  std::vector<std::shared_ptr<Outcome<std::string>>> results;
+  for (unsigned i = 0; i < 4; ++i) {
+    server->next_window();
+    auto result = results.emplace_back(std::make_shared<Outcome<std::string>>());
+    h.run([&] {
+      auto prefix = ShardIdFull{basechainId, (2ULL * i + 1) << 61};
+      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100, prefix, h.root(),
+                              td::Timestamp::in(10), 4u, false, result->promise(result));
+    });
+    h.wait_until([&] { return server->held() > i || result->done(); }, "missing split probe");
+    require(!result->done(), "parallel lease rejected split demand");
+  }
+  for (auto &result : results) {
+    server->next_window();
+    h.run([&] { server->answer_archive_info(); });
+    h.wait_until([&] { return result->done(); }, "split archive stalled");
+    require_ok(*result->result, "split archive not delivered");
   }
   h.run([&] { shard.reset(); });
 }
@@ -1515,6 +1583,9 @@ int main() {
   late_capabilities_reply();
   Harness harness;
   archive_retry_round_trip(harness);
+  retry_archive_provider(harness, false);
+  retry_archive_provider(harness, true);
+  four_split_archives(harness);
   cold_archive_history(harness);
   parallel_archive(harness, true, false, false);
   parallel_archive(harness, false, false, false);
