@@ -24,6 +24,7 @@
 #include <set>
 
 #include "auto/tl/tos_api.h"
+#include "net/archive-parallel.h"
 #include "net/download-next-blocks.hpp"
 #include "td/actor/PromiseFuture.h"
 #include "td/utils/port/Poll.h"
@@ -288,7 +289,7 @@ class FullNodeShardImpl : public FullNodeShard {
   void download_parallel_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
                                  td::Timestamp timeout, td::uint32 window, bool speculative,
                                  td::Promise<std::string> promise, std::vector<adnl::AdnlNodeIdShort> discovered);
-  void archive_provider_promoted(bool master, td::uint64 generation, adnl::AdnlNodeIdShort id);
+  void record_archive_probe(bool master, td::uint64 generation, adnl::AdnlNodeIdShort id);
   void note_parallel_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno, bool served);
   void note_missing_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno);
   void update_neighbour_stats(adnl::AdnlNodeIdShort adnl_id, double t, bool success);
@@ -358,7 +359,7 @@ class FullNodeShardImpl : public FullNodeShard {
   struct ArchiveAttempt {
     td::uint64 generation;
     BlockSeqno height;
-    adnl::AdnlNodeIdShort primary;
+    ArchiveRetryOrder<adnl::AdnlNodeIdShort> tried;
   };
   std::optional<ArchiveAttempt> mc_attempt_, base_attempt_;
   td::Timestamp reload_neighbours_at_;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-2.0-or-later
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -41,6 +43,33 @@ class ArchiveBudget {
       }
     });
   }
+};
+
+// One height on one demand lane. Rank zero means untried, then oldest
+// first. Churn can evict an old ID but cannot grow the history.
+template <class Peer>
+class ArchiveRetryOrder {
+ public:
+  static constexpr size_t capacity = 16;
+  size_t rank(const Peer& peer) const {
+    auto end = peers_.begin() + size_;
+    auto it = std::find(peers_.begin(), end, peer);
+    return it == end ? 0 : static_cast<size_t>(it - peers_.begin()) + 1;
+  }
+  void record(const Peer& peer) {
+    auto old = rank(peer);
+    if (old || size_ == capacity) {
+      auto start = peers_.begin() + (old ? old - 1 : 0);
+      std::move(start + 1, peers_.begin() + size_, start);
+    } else {
+      ++size_;
+    }
+    peers_[size_ - 1] = peer;
+  }
+
+ private:
+  std::array<Peer, capacity> peers_{};
+  size_t size_ = 0;
 };
 
 // Deep windows can keep multiple suppliers busy with independent files.

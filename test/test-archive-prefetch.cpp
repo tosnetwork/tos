@@ -454,3 +454,21 @@ TEST(ArchivePrefetch, SessionReclaimsOnlyPrivateFiles) {
 }
 
 #endif
+
+TEST(ArchivePrefetch, RetryOrderBoundedUnderChurn) {
+  using Order = tos::validator::fullnode::ArchiveRetryOrder<unsigned>;
+  Order order;
+  for (unsigned n = 1; n <= 4096; ++n) {
+    ASSERT_TRUE(order.rank(n) == 0);
+    order.record(n);
+    order.record(n);
+    if (n > Order::capacity) {
+      ASSERT_TRUE(order.rank(n - Order::capacity) == 0);
+      ASSERT_TRUE(order.rank(n - Order::capacity + 1) == 1);
+      ASSERT_TRUE(order.rank(n) == Order::capacity);
+    }
+  }
+  order.record(4095);
+  ASSERT_TRUE(order.rank(4095) == Order::capacity);
+  ASSERT_TRUE(order.rank(4096) == Order::capacity - 1);
+}

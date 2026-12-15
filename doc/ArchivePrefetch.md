@@ -41,16 +41,19 @@ Only peers returned by the current lookup or live neighbour table are ranked.
 A missing-package answer suppresses a source for that range when an
 alternative exists. Other errors do not establish missing history.
 
-A repeated demand for the same height rotates through currently eligible
-providers in stable ID order, even when a previous transfer completed but
-the importer rejected its contents. Masterchain and whole-basechain demand
-keep separate cursors. Whole-basechain predictions share their cursor with
-demand so a repeated prediction also rotates. Masterchain predictions
-leave the demand cursor untouched. If a backup takes over after a failed
-metadata probe, the cursor tracks the actual data provider. A late promotion
-from an older request cannot change a newer cursor. The importer
-retains its existing retry policy. No archive-specific score is used by
-ordinary block, state or proof downloads.
+On a retry at the same height, prefer eligible providers without a recent
+explicit missing answer. Within each group try unused providers first,
+then the least recently tried. Stable peer IDs break ties. Track the last
+16 distinct attempts separately for masterchain and whole-basechain
+demand. Moving to another height resets that lane. Whole-basechain
+predictions share the demand history, while masterchain predictions
+leave it untouched.
+
+Record the primary when issuing the request. Count the second provider
+if it takes over or both metadata probes fail. A transport timeout alone
+never means the provider lacks history. Late results cannot reorder a
+newer attempt. Keep the existing importer retry policy, deadlines and
+lease limits. Other block, state and proof queries do not use this ranking.
 
 With at least three eligible neighbours and a window of three or four,
 spread separate files across providers. For smaller pools or windows, the

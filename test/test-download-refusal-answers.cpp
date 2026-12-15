@@ -814,6 +814,53 @@ void retry_archive_provider(Harness &h, bool unreadable, bool predicted = false)
   h.run([&] { shard.reset(); });
 }
 
+// Two timed-out metadata probes must not cost a third timeout when a
+// different supplier is available. No peer reported missing history.
+void exhausted_archive_probes(Harness &h, bool base) {
+  auto first = std::make_shared<Server>();
+  auto second = std::make_shared<Server>();
+  auto third = std::make_shared<Server>();
+  const auto query = base ? tos_api::tosNode_getShardArchiveInfo::ID : tos_api::tosNode_getArchiveInfo::ID;
+  first->hold(query);
+  second->hold(query);
+  third->answer(query, create_serialize_tl_object<tos_api::tosNode_archiveInfo>(321));
+  third->archive_bytes("available", false, 321);
+  auto overlays = h.transport(first, Path::overlay, second, third).first;
+  td::actor::ActorOwn<ColdArchiveShard> shard;
+  h.run([&] { shard = td::actor::create_actor<ColdArchiveShard>("probe-retry", overlays, h.manager()); });
+  auto request = [&](BlockSeqno height, bool speculative) {
+    for (auto &peer : {first, second, third}) {
+      peer->next_window();
+    }
+    auto result = std::make_shared<Outcome<std::string>>();
+    h.run([&] {
+      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, height,
+                              base ? ShardIdFull{basechainId, shardIdAll} : ShardIdFull{masterchainId}, h.root(),
+                              td::Timestamp::in(10), 4u, speculative, result->promise(result));
+    });
+    return result;
+  };
+  auto initial = request(200, base);
+  h.wait_until([&] { return first->held() && second->held(); }, "two probes not dispatched");
+  h.run([&] {
+    second->release_held();
+    first->release_held();
+  });
+  h.wait_until([&] { return initial->done(); }, "two timeouts did not settle");
+  require(initial->result->is_error(), "timeouts should fail the first attempt");
+  auto retry = request(200, false);
+  h.wait_until([&] { return first->held() || second->held() || retry->done(); }, "retry stalled");
+  require(!first->held() && !second->held(), "retry repeated a timed-out probe before trying third peer");
+  require(retry->result->is_ok() && third->sent().size() == 2, "unused archive peer did not deliver");
+  // All three have had a turn. Existing providers remain eligible.
+  auto next = request(200, false);
+  h.wait_until([&] { return first->held() || second->held() || next->done(); }, "no retry after exhaustion");
+  require(first->held() == 1 && !second->held(), "exhaustion did not rotate back to first peer");
+  h.run([&] { first->release_held(); });
+  h.wait_until([&] { return next->done(); }, "final timeout did not settle");
+  h.run([&] { shard.reset(); });
+}
+
 void promoted_archive_provider(Harness &h, bool late) {
   auto first = std::make_shared<Server>();
   auto second = std::make_shared<Server>();
@@ -860,6 +907,10 @@ void promoted_archive_provider(Harness &h, bool late) {
     require(first->held() == 1, "late promotion overwrote a newer cursor");
     h.run([&] { first->release_held(); });
     expect(retry, false);
+    // If the old promotion had refreshed the second peer, the third would
+    // wrongly be oldest now. Verify both positions in the rotation.
+    expect(request(), false);
+    require(second->sent().size() == 6, "late promotion reordered newer attempts");
   } else {
     expect(retry, true);
     require(third->sent().size() == 2, "third provider was not used");
@@ -1659,6 +1710,8 @@ int main() {
   late_capabilities_reply();
   Harness harness;
   archive_retry_round_trip(harness);
+  exhausted_archive_probes(harness, true);
+  exhausted_archive_probes(harness, false);
   promoted_archive_provider(harness, false);
   promoted_archive_provider(harness, true);
   retry_archive_provider(harness, true, true);

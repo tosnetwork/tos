@@ -1168,8 +1168,9 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
     }
   }
   // The importer can request the same height again after a failed read or
-  // rejection of a delivered file. Rotate the primary even after transport
-  // success. Use stable ID order on retries so changing load cannot pin a peer.
+  // rejection of a delivered file. Prefer untried providers, then rotate
+  // least recently tried first. Explicit missing-history hints still win.
+  static_assert(ArchiveRetryOrder<Id>::capacity >= max_neighbours());
   auto &attempt = shard_prefix.is_masterchain() ? mc_attempt_ : base_attempt_;
   // Only whole-basechain predictions share a lane with demand. A failed
   // import can reissue that prediction at the same height. Masterchain
@@ -1178,7 +1179,7 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
   const bool retry = track && attempt && attempt->height == masterchain_seqno;
   std::sort(choices.begin(), choices.end(), [&](const auto &a, const auto &b) {
     if (retry) {
-      auto order = [&](const auto &c) { return std::make_tuple(c.miss, !(attempt->primary < c.id), c.id); };
+      auto order = [&](const auto &c) { return std::make_tuple(c.miss, attempt->tried.rank(c.id), c.id); };
       return order(a) < order(b);
     }
     auto rank = [](const auto &c) { return std::make_tuple(c.miss, c.load, !c.hit, c.penalty, c.id); };
@@ -1216,10 +1217,15 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
   auto primary = plan.sources.front().id;
   if (track) {
     const td::uint64 generation = attempt ? attempt->generation + 1 : 1;
-    attempt = ArchiveAttempt{generation, masterchain_seqno, primary};
+    if (!retry) {
+      attempt.emplace();
+      attempt->height = masterchain_seqno;
+    }
+    attempt->generation = generation;
+    attempt->tried.record(primary);
     if (plan.sources.size() > 1) {
-      plan.promoted = [self = actor_id(this), master = shard_prefix.is_masterchain(), generation](Id id) {
-        td::actor::send_closure(self, &FullNodeShardImpl::archive_provider_promoted, master, generation, id);
+      plan.record_probe = [self = actor_id(this), master = shard_prefix.is_masterchain(), generation](Id id) {
+        td::actor::send_closure(self, &FullNodeShardImpl::record_archive_probe, master, generation, id);
       };
     }
   }
@@ -1600,10 +1606,10 @@ const Neighbour &FullNodeShardImpl::choose_neighbour(td::uint32 required_version
   return select_neighbour(neighbours_, required_version_major, required_version_minor, nullptr);
 }
 
-void FullNodeShardImpl::archive_provider_promoted(bool master, td::uint64 generation, adnl::AdnlNodeIdShort id) {
+void FullNodeShardImpl::record_archive_probe(bool master, td::uint64 generation, adnl::AdnlNodeIdShort id) {
   auto &attempt = master ? mc_attempt_ : base_attempt_;
   if (attempt && attempt->generation == generation) {
-    attempt->primary = id;
+    attempt->tried.record(id);
   }
 }
 

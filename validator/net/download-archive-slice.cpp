@@ -212,11 +212,16 @@ void DownloadArchiveSlice::source_info(size_t i, td::Result<td::BufferSlice> dat
     std::swap(sources.front(), sources.back());
   }
   if (!sources.front().archive) {
+    // After the swap the front is the second failed probe. Only update
+    // the retry order, never infer missing history from a transport error.
+    if (plan_.record_probe && sources.size() == 2) {
+      plan_.record_probe(sources.front().id);
+    }
     abort_query(td::Status::Error(ErrorCode::notready, "no selected peer supplied archive info"));
     return;
   }
-  if (plan_.promoted && download_from_ != sources.front().id) {
-    plan_.promoted(sources.front().id);
+  if (plan_.record_probe && download_from_ != sources.front().id) {
+    plan_.record_probe(sources.front().id);
   }
   download_from_ = sources.front().id;
   archive_id_ = *sources.front().archive;
@@ -242,8 +247,8 @@ void DownloadArchiveSlice::slice_failed(td::Status reason) {
   sources.erase(sources.begin());
   download_from_ = sources.front().id;
   archive_id_ = *sources.front().archive;
-  if (plan_.promoted) {
-    plan_.promoted(download_from_);
+  if (plan_.record_probe) {
+    plan_.record_probe(download_from_);
   }
   LOG(INFO) << "archive import: backup provider #" << masterchain_seqno_;
   get_archive_slice();
