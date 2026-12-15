@@ -9,12 +9,22 @@ the observer downloading history. An archive server needs no change.
 | 1 | Original single masterchain lookahead. |
 | 2–4 | Experimental parallel archive window and archive-specific source selection. |
 
-One slot in parallel mode is reserved for the current whole-basechain file
-after the previous import requested one. The remaining slots look ahead on
-the masterchain. Split prefixes use the original on-demand path. They do not consume
-parallel archive leases, so concurrent siblings cannot exhaust each
-other's retries through the new budget. An external
-full-node client uses the single-file mode. Bounded sync bypasses prediction.
+In modes 2–4 one slot is always reserved for whole-basechain history.
+The slot is used only after the previous import requested a whole-basechain
+file. Otherwise it stays idle. The masterchain window is capped at the
+configured width minus one, even when the reserved slot is idle.
+
+| Parallel mode | Maximum masterchain files | Reserved whole-basechain slots |
+| --- | ---: | ---: |
+| 2 | 1 | 1 |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+
+For example, mode 2 prefetches at most one masterchain file when there is
+no basechain demand. Split prefixes use the original on-demand path. They
+do not consume parallel archive leases, so concurrent siblings cannot
+exhaust each other's retries through the new budget. An external full-node
+client uses the single-file mode. Bounded sync bypasses prediction.
 
 The masterchain window starts with the next height reported by the archive importer and
 uses the usual 100-block spacing for later predictions. A shorter key-block
@@ -34,7 +44,11 @@ alternative exists. Other errors do not establish missing history.
 A repeated demand for the same height rotates through currently eligible
 providers in stable ID order, even when a previous transfer completed but
 the importer rejected its contents. Masterchain and whole-basechain demand
-keep separate cursors. Speculative work never advances them. The importer
+keep separate cursors. Whole-basechain predictions share their cursor with
+demand so a repeated prediction also rotates. Masterchain predictions
+leave the demand cursor untouched. If a backup takes over after a failed
+metadata probe, the cursor tracks the actual data provider. A late promotion
+from an older request cannot change a newer cursor. The importer
 retains its existing retry policy. No archive-specific score is used by
 ordinary block, state or proof downloads.
 

@@ -48,6 +48,7 @@ class DownloadArchiveSlice : public td::actor::Actor {
     std::vector<Source> sources;
     bool speculative = false;
     std::function<void(adnl::AdnlNodeIdShort, bool)> feedback;
+    std::function<void(adnl::AdnlNodeIdShort)> promoted;
   };
 
   DownloadArchiveSlice(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,

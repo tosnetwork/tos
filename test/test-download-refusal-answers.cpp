@@ -292,12 +292,17 @@ class FakeExtClient : public adnl::AdnlExtClient {
 
 class FakeOverlays : public overlay::Overlays {
  public:
-  explicit FakeOverlays(std::shared_ptr<Server> server, std::shared_ptr<Server> alternate = {})
-      : server_(std::move(server)), alternate_(std::move(alternate)) {
+  explicit FakeOverlays(std::shared_ptr<Server> server, std::shared_ptr<Server> alternate = {},
+                        std::shared_ptr<Server> third = {})
+      : server_(std::move(server)), alternate_(std::move(alternate)), third_(std::move(third)) {
   }
   void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id,
                   std::string name, td::Promise<td::BufferSlice> promise, td::Timestamp timeout, td::BufferSlice query,
                   td::uint64) override {
+    if (third_ && dst == node_id(0x55)) {
+      third_->serve(std::move(query), timeout, Path::overlay, std::move(promise));
+      return;
+    }
     if (alternate_ && dst == node_id(0x33)) {
       alternate_->serve(std::move(query), timeout, Path::overlay, std::move(promise));
       return;
@@ -307,6 +312,10 @@ class FakeOverlays : public overlay::Overlays {
   }
   void get_overlay_random_peers(adnl::AdnlNodeIdShort local_id, overlay::OverlayIdShort overlay, td::uint32 max_peers,
                                 td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) override {
+    if (max_peers >= 3 && third_) {
+      promise.set_value({k_server, node_id(0x33), node_id(0x55)});
+      return;
+    }
     if (max_peers >= 2 && alternate_) {
       promise.set_value({k_server, k_server, node_id(0x33)});
       return;
@@ -381,7 +390,7 @@ class FakeOverlays : public overlay::Overlays {
 
  private:
   std::shared_ptr<Server> server_;
-  std::shared_ptr<Server> alternate_;
+  std::shared_ptr<Server> alternate_, third_;
 };
 
 // The production manager with its start-up suppressed. It answers the calls
@@ -508,11 +517,12 @@ class Harness {
   // A transport to `server` on `path`: the overlay to use and the external
   // client to use, one of them empty.
   std::pair<td::actor::ActorId<overlay::Overlays>, td::actor::ActorId<adnl::AdnlExtClient>> transport(
-      std::shared_ptr<Server> server, Path path, std::shared_ptr<Server> alternate = {}) {
+      std::shared_ptr<Server> server, Path path, std::shared_ptr<Server> alternate = {},
+      std::shared_ptr<Server> third = {}) {
     std::pair<td::actor::ActorId<overlay::Overlays>, td::actor::ActorId<adnl::AdnlExtClient>> result;
     scheduler_->run_in_context([&] {
       if (path == Path::overlay) {
-        overlays_.push_back(td::actor::create_actor<FakeOverlays>("overlays", server, alternate));
+        overlays_.push_back(td::actor::create_actor<FakeOverlays>("overlays", server, alternate, third));
         result.first = overlays_.back().get();
       } else {
         clients_.push_back(td::actor::create_actor<FakeExtClient>("client", server));
@@ -756,11 +766,12 @@ void parallel_archive(Harness &h, bool all_missing, bool failed_tail, bool bad_j
   h.run([&] { shard.reset(); });
 }
 
-void retry_archive_provider(Harness &h, bool unreadable) {
+void retry_archive_provider(Harness &h, bool unreadable, bool predicted = false) {
   auto first = std::make_shared<Server>();
   auto second = std::make_shared<Server>();
   for (auto &peer : {first, second}) {
-    peer->answer(tos_api::tosNode_getArchiveInfo::ID, create_serialize_tl_object<tos_api::tosNode_archiveInfo>(123));
+    peer->answer(predicted ? tos_api::tosNode_getShardArchiveInfo::ID : tos_api::tosNode_getArchiveInfo::ID,
+                 create_serialize_tl_object<tos_api::tosNode_archiveInfo>(123));
   }
   if (unreadable) {
     first->archive_bytes("broken");
@@ -774,8 +785,9 @@ void retry_archive_provider(Harness &h, bool unreadable) {
     second->next_window();
     auto result = std::make_shared<Outcome<std::string>>();
     h.run([&] {
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100, ShardIdFull{masterchainId},
-                              h.root(), td::Timestamp::in(10), 4u, false, result->promise(result));
+      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100,
+                              predicted ? ShardIdFull{basechainId, shardIdAll} : ShardIdFull{masterchainId}, h.root(),
+                              td::Timestamp::in(10), 4u, predicted, result->promise(result));
     });
     h.wait_until([&] { return result->done(); }, "archive demand stalled");
     std::unique_lock lock(result->mutex);
@@ -787,6 +799,59 @@ void retry_archive_provider(Harness &h, bool unreadable) {
     std::ifstream in(result->result->ok(), std::ios::binary);
     std::string file((std::istreambuf_iterator<char>(in)), {});
     require(file == (i ? "healthy" : "broken"), "retry repeated unreadable archive");
+  }
+  h.run([&] { shard.reset(); });
+}
+
+void promoted_archive_provider(Harness &h, bool late) {
+  auto first = std::make_shared<Server>();
+  auto second = std::make_shared<Server>();
+  auto third = std::make_shared<Server>();
+  first->hold(tos_api::tosNode_getShardArchiveInfo::ID);
+  for (auto &peer : {second, third}) {
+    peer->answer(tos_api::tosNode_getShardArchiveInfo::ID,
+                 create_serialize_tl_object<tos_api::tosNode_archiveInfo>(123));
+  }
+  third->archive_bytes("healthy");
+  auto overlays = h.transport(first, Path::overlay, second, third).first;
+  td::actor::ActorOwn<ColdArchiveShard> shard;
+  h.run([&] { shard = td::actor::create_actor<ColdArchiveShard>("promoted-source", overlays, h.manager()); });
+  auto request = [&] {
+    for (auto &peer : {first, second, third}) {
+      peer->next_window();
+    }
+    auto result = std::make_shared<Outcome<std::string>>();
+    h.run([&] {
+      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100,
+                              ShardIdFull{basechainId, shardIdAll}, h.root(), td::Timestamp::in(10), 4u, false,
+                              result->promise(result));
+    });
+    return result;
+  };
+  auto old = request();
+  h.wait_until([&] { return first->held() == 1 && second->sent().size() == 1; }, "metadata probe missing");
+  auto expect = [&](auto result, bool success) {
+    h.wait_until([&] { return result->done(); }, "promoted source stalled");
+    std::unique_lock lock(result->mutex);
+    require(result->result->is_ok() == success, "retry failed to advance past promoted source");
+  };
+  if (late) {
+    expect(request(), false);
+    expect(request(), true);
+    second->next_window();
+  }
+  h.run([&] { first->release_held(); });
+  expect(old, false);
+  require(second->sent().size() == (late ? 4u : 2u), "promoted provider never attempted its slice");
+  auto retry = request();
+  if (late) {
+    h.wait_until([&] { return first->held() || retry->done(); }, "no retry after stale promotion");
+    require(first->held() == 1, "late promotion overwrote a newer cursor");
+    h.run([&] { first->release_held(); });
+    expect(retry, false);
+  } else {
+    expect(retry, true);
+    require(third->sent().size() == 2, "third provider was not used");
   }
   h.run([&] { shard.reset(); });
 }
@@ -1583,6 +1648,9 @@ int main() {
   late_capabilities_reply();
   Harness harness;
   archive_retry_round_trip(harness);
+  promoted_archive_provider(harness, false);
+  promoted_archive_provider(harness, true);
+  retry_archive_provider(harness, true, true);
   retry_archive_provider(harness, false);
   retry_archive_provider(harness, true);
   four_split_archives(harness);

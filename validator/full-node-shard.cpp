@@ -1171,7 +1171,11 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
   // rejection of a delivered file. Rotate the primary even after transport
   // success. Use stable ID order on retries so changing load cannot pin a peer.
   auto &attempt = shard_prefix.is_masterchain() ? mc_attempt_ : base_attempt_;
-  const bool retry = !speculative && attempt && attempt->height == masterchain_seqno;
+  // Only whole-basechain predictions share a lane with demand. A failed
+  // import can reissue that prediction at the same height. Masterchain
+  // lookahead spans several heights and must not displace demand history.
+  const bool track = !speculative || !shard_prefix.is_masterchain();
+  const bool retry = track && attempt && attempt->height == masterchain_seqno;
   std::sort(choices.begin(), choices.end(), [&](const auto &a, const auto &b) {
     if (retry) {
       auto order = [&](const auto &c) { return std::make_tuple(c.miss, !(attempt->primary < c.id), c.id); };
@@ -1210,8 +1214,14 @@ void FullNodeShardImpl::download_parallel_archive(BlockSeqno masterchain_seqno, 
                             served);
   };
   auto primary = plan.sources.front().id;
-  if (!speculative) {
-    attempt = ArchiveAttempt{masterchain_seqno, primary};
+  if (track) {
+    const td::uint64 generation = attempt ? attempt->generation + 1 : 1;
+    attempt = ArchiveAttempt{generation, masterchain_seqno, primary};
+    if (plan.sources.size() > 1) {
+      plan.promoted = [self = actor_id(this), master = shard_prefix.is_masterchain(), generation](Id id) {
+        td::actor::send_closure(self, &FullNodeShardImpl::archive_provider_promoted, master, generation, id);
+      };
+    }
   }
   td::actor::create_actor<DownloadArchiveSlice>("archive", masterchain_seqno, shard_prefix, std::move(tmp_dir),
                                                 adnl_id_, overlay_id_, primary, timeout, validator_manager_, overlays_,
@@ -1588,6 +1598,13 @@ void FullNodeShardImpl::got_neighbours(std::vector<adnl::AdnlNodeIdShort> vec) {
 const Neighbour &FullNodeShardImpl::choose_neighbour(td::uint32 required_version_major,
                                                      td::uint32 required_version_minor) const {
   return select_neighbour(neighbours_, required_version_major, required_version_minor, nullptr);
+}
+
+void FullNodeShardImpl::archive_provider_promoted(bool master, td::uint64 generation, adnl::AdnlNodeIdShort id) {
+  auto &attempt = master ? mc_attempt_ : base_attempt_;
+  if (attempt && attempt->generation == generation) {
+    attempt->primary = id;
+  }
 }
 
 void FullNodeShardImpl::note_parallel_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno,

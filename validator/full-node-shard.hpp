@@ -288,6 +288,7 @@ class FullNodeShardImpl : public FullNodeShard {
   void download_parallel_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, std::string tmp_dir,
                                  td::Timestamp timeout, td::uint32 window, bool speculative,
                                  td::Promise<std::string> promise, std::vector<adnl::AdnlNodeIdShort> discovered);
+  void archive_provider_promoted(bool master, td::uint64 generation, adnl::AdnlNodeIdShort id);
   void note_parallel_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno, bool served);
   void note_missing_archive(adnl::AdnlNodeIdShort id, ShardIdFull shard, BlockSeqno seqno);
   void update_neighbour_stats(adnl::AdnlNodeIdShort adnl_id, double t, bool success);
@@ -355,6 +356,7 @@ class FullNodeShardImpl : public FullNodeShard {
   };
   std::vector<ArchiveHint> archive_hints_;
   struct ArchiveAttempt {
+    td::uint64 generation;
     BlockSeqno height;
     adnl::AdnlNodeIdShort primary;
   };

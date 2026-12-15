@@ -224,6 +224,9 @@ void DownloadArchiveSlice::source_info(size_t i, td::Result<td::BufferSlice> dat
     abort_query(td::Status::Error(ErrorCode::notready, "no selected peer supplied archive info"));
     return;
   }
+  if (plan_.promoted && download_from_ != sources.front().id) {
+    plan_.promoted(sources.front().id);
+  }
   download_from_ = sources.front().id;
   archive_id_ = *sources.front().archive;
   prev_logged_timer_ = td::Timer();
