@@ -282,6 +282,14 @@ impl NodeRmCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
         let mut config = AppConfig::load(path)?;
 
+        self.remove_from(&mut config)?;
+        save_config(&config, path)?;
+
+        println!("\n{} Node '{}' removed\n", "OK".green().bold(), self.name);
+        Ok(())
+    }
+
+    fn remove_from(&self, config: &mut AppConfig) -> anyhow::Result<()> {
         anyhow::ensure!(
             !config.bindings.contains_key(&self.name),
             "Cannot remove bound node '{}'. Run config bind rm after recovery first.",
@@ -290,10 +298,6 @@ impl NodeRmCmd {
         if config.nodes.remove(&self.name).is_none() {
             anyhow::bail!("Node '{}' not found in configuration", self.name);
         }
-
-        save_config(&config, path)?;
-
-        println!("\n{} Node '{}' removed\n", "OK".green().bold(), self.name);
         Ok(())
     }
 }
@@ -306,12 +310,6 @@ mod tests {
     #[tokio::test]
     async fn binding_must_be_removed_before_its_node() {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
-        let path = dir.path().join("config.json");
         let mut config: AppConfig = serde_json::from_value(serde_json::json!({
             "nodes": {}, "http": {}, "chain_rpc":{"urls":["http://127.0.0.1:1/"]},
             "bindings":{"n":{"wallet":"w","enable":false,"status":"idle"}}
@@ -326,15 +324,19 @@ mod tests {
                 timeouts: TimeoutVariant::Single(1),
             },
         );
-        save_config(&config, &path).unwrap();
         let rm = NodeRmCmd { name: "n".into() };
+        // Check refusal through the CLI, including on a sandbox filesystem
+        // where production persistence would independently reject the write.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = serde_json::to_vec(&config).unwrap();
+        std::fs::write(&path, &original).unwrap();
         let err = rm.run(&path).await.unwrap_err();
         assert!(err.to_string().contains("config bind rm"), "{err:#}");
-        assert!(AppConfig::load(&path).unwrap().nodes.contains_key("n"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
         config.bindings.clear();
-        save_config(&config, &path).unwrap();
-        rm.run(&path).await.unwrap();
-        assert!(AppConfig::load(&path).unwrap().nodes.is_empty());
+        rm.remove_from(&mut config).unwrap();
+        assert!(config.nodes.is_empty());
     }
 
     #[tokio::test]

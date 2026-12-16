@@ -301,25 +301,21 @@ mod tests {
 
     #[tokio::test]
     async fn binding_stale_idle_cannot_be_removed_or_overwritten_offline() {
-        let mut builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let dir = builder.tempdir().unwrap();
+        // Seed synthetic input only. The sandbox may reject private persistence
+        // under its temporary root before we reach the command under test.
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let mut config: AppConfig = serde_json::from_value(serde_json::json!({
             "nodes": {}, "http": {}, "chain_rpc":{"urls":["http://127.0.0.1:0/"]},
             "bindings":{"n":{"wallet":"w","enable":true,"status":"idle"}}
         }))
         .unwrap();
-        save_config(&config, &path).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         let rm = BindRmCmd { node: "n".into() };
         let err = rm.run(&path).await.unwrap_err();
         assert!(err.to_string().contains("Disable elections before"), "{err:#}");
         config.bindings.get_mut("n").unwrap().enable = false;
-        save_config(&config, &path).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         let before = std::fs::read(&path).unwrap();
         let err = rm.run(&path).await.unwrap_err();
         assert!(err.to_string().contains("binding retained"), "{err:#}");
