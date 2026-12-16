@@ -192,7 +192,7 @@ tosctl config node ls --format json
 
 ##### `config node rm`
 
-Remove a node from the configuration.
+Remove an unbound node from the configuration. Complete stake recovery and run `config bind rm` first if the node has a binding.
 
 | Flag | Short form | Description |
 |------|------------|-------------|
