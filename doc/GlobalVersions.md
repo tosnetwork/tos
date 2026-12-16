@@ -609,11 +609,15 @@ on a disposable local version 17 chain and with a paired VM calibration
 harness. At 2,500 gas, suite 3 used about 1.84 times (median) to 2.1 times
 (p99) the CPU per unit of gas of paid ML-DSA-44 checks. Blocks filled with
 suite 3 checks raised the p99 basechain validation time from 266 ms to
-375 ms against a 400 ms block cadence. At 4,500 gas the same ratios were
-about 1.06 (median) and 1.18 (p99), within the p99 acceptance bound of
-1.25. Suites 5 and 6 measured 0.84 and 0.95 and keep their charges.
-Before v17 activation, measure verification cost and sustained admission
-capacity on the minimum supported validator hardware.
+375 ms against a 400 ms block cadence. Suites 5 and 6 measured 0.84 and
+0.95 and keep their charges.
+
+The 4,500 charge restores the version 16 tariff. It has not passed the
+calibration bound of a p99 ratio of 1.25: adding 2,000 gas to the measured
+checks projects ratios of about 1.5 (median) and 1.7 (p99), and that
+projection is arithmetic, not a measurement. Before v17 activation, measure
+verification cost and sustained admission capacity on the minimum supported
+validator hardware, and set the suite 3 charge from that measurement.
 
 ConfigParam 49 encodes the validator signature policy as
 `pq_consensus_policy_v1#a2 suites:uint8`. An absent parameter admits ML-DSA-44
