@@ -137,10 +137,11 @@ const MLDSA87_MIN_PAYMENT_GAS_LIMIT: u64 = 34_000;
 // limit. Reserve headroom in both separate budgets.
 const MLDSA65_MIN_GAS_CREDIT: u64 = 26_000;
 const MLDSA65_MIN_PAYMENT_GAS_LIMIT: u64 = 29_000;
-// A v17 SLH-DSA single transfer fits CP21's existing 20,000 credit,
-// but still needs a separate paid budget for the action.
-const V17_RESCUE_MIN_GAS_CREDIT: u64 = 20_000;
-const V17_RESCUE_MIN_PAYMENT_GAS_LIMIT: u64 = 24_000;
+// A v17 SLH-DSA single transfer requires 20,594 credit and a 24,036 paid
+// limit; the costliest measured RESCUE operation, configure with StateInit,
+// requires 20,916 credit. Reserve headroom in both separate budgets.
+const V17_RESCUE_MIN_GAS_CREDIT: u64 = 21_000;
+const V17_RESCUE_MIN_PAYMENT_GAS_LIMIT: u64 = 26_000;
 
 fn identity_schema(profile: Profile) -> &'static str {
     match profile {
@@ -829,15 +830,25 @@ mod tests {
     }
 
     #[test]
-    fn mldsa87_rescue_payment_fits_twenty_thousand_credit() {
-        let gas = chain_block::GasLimitsPrices {
-            gas_credit: 20_000,
-            gas_limit: 24_000,
-            ..Default::default()
+    fn mldsa87_rescue_payment_requires_its_own_budget() {
+        use chain_block::GasLimitsPrices;
+        for (credit, limit, error) in [
+            (20_000, 2_000_000, Some("gas credit")),
+            (20_999, 2_000_000, Some("gas credit")),
+            (21_000, 25_999, Some("paid gas limit")),
+            (21_000, 26_000, None),
+        ] {
+            let gas =
+                GasLimitsPrices { gas_credit: credit, gas_limit: limit, ..Default::default() }
+                    .serialize()
+                    .unwrap();
+            let outcome = check_payment_gas(&gas, Profile::MlDsa87, PaymentRole::Rescue);
+            if let Some(expected) = error {
+                assert!(outcome.unwrap_err().to_string().contains(expected));
+            } else {
+                outcome.unwrap();
+            }
         }
-        .serialize()
-        .unwrap();
-        check_payment_gas(&gas, Profile::MlDsa87, PaymentRole::Rescue).unwrap();
     }
 
     #[test]
@@ -912,7 +923,7 @@ mod tests {
     fn mldsa65_payment_requires_credit_and_paid_gas_independently() {
         use chain_block::GasLimitsPrices;
         for (role, exact_credit, exact_limit) in
-            [(PaymentRole::Primary, 26_000, 29_000), (PaymentRole::Rescue, 20_000, 24_000)]
+            [(PaymentRole::Primary, 26_000, 29_000), (PaymentRole::Rescue, 21_000, 26_000)]
         {
             for (credit, limit, error) in [
                 (exact_credit - 1, 2_000_000, Some("gas credit")),

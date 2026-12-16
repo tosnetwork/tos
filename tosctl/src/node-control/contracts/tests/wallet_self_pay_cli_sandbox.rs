@@ -13,6 +13,9 @@ use wallet_pq_signer::{
 };
 
 const TOS: u64 = 1_000_000_000;
+// The wallet CLI's minimum v17 RESCUE budgets.
+const RESCUE_CREDIT: u64 = 21_000;
+const RESCUE_PAID_LIMIT: u64 = 26_000;
 
 #[test]
 fn restored_mldsa44_mnemonic_signs_first_and_subsequent_self_pay_payments() {
@@ -30,8 +33,8 @@ fn restored_mldsa65_mnemonic_signs_first_subsequent_and_rescue_self_payments() {
 }
 
 #[test]
-fn restored_mldsa65_mnemonic_deploys_and_pays_with_rescue_at_default_credit() {
-    exercise(Profile::MlDsa65, Role::Primary65, 20_000, true);
+fn restored_mldsa65_mnemonic_deploys_and_pays_with_rescue_at_rescue_credit() {
+    exercise(Profile::MlDsa65, Role::Primary65, RESCUE_CREDIT, true);
 }
 
 fn min_sufficient(mut delivers: impl FnMut(u64) -> bool) -> u64 {
@@ -318,19 +321,20 @@ fn exercise(profile: Profile, primary_role: Role, credit: u64, rescue_only: bool
                 minimum_credit,
                 minimum_paid,
             ));
-            assert_eq!(
-                delivered_with_limits(
-                    &mut chain,
-                    &external,
-                    recipient.address(),
-                    amount,
-                    20_000,
-                    40_000
-                ),
-                role == PaymentRole::Rescue
-            );
-            let (credit, limit) =
-                if role == PaymentRole::Rescue { (20_000, 24_000) } else { (26_000, 29_000) };
+            // An unadjusted 20,000 credit admits neither role.
+            assert!(!delivered_with_limits(
+                &mut chain,
+                &external,
+                recipient.address(),
+                amount,
+                20_000,
+                40_000
+            ));
+            let (credit, limit) = if role == PaymentRole::Rescue {
+                (RESCUE_CREDIT, RESCUE_PAID_LIMIT)
+            } else {
+                (26_000, 29_000)
+            };
             assert!(delivered_with_limits(
                 &mut chain,
                 &external,

@@ -346,6 +346,10 @@ fn self_pay_v2_signed_first_payment_and_pre_accept_envelope() {
     );
 }
 
+// The wallet CLI's minimum v17 RESCUE budgets.
+const RESCUE_CREDIT: u64 = 21_000;
+const RESCUE_PAID_LIMIT: u64 = 26_000;
+
 fn rescue_signature(tool: &std::ffi::OsStr, key: &str, request: &Cell) -> Vec<u8> {
     let directory = tempfile::tempdir().unwrap();
     let digest = directory.path().join("digest");
@@ -376,7 +380,7 @@ fn self_pay_v2_rescue_can_retire_primary_and_still_pay() {
     let (public, secret) = fixture_rescue_keys(&tool, "33");
     let wallet = Wallet::with_rescue_key(compile("wallet-quantum-self-pay-v2.fc"), &public);
 
-    let mut chain_v17 = chain(17, 20_000);
+    let mut chain_v17 = chain(17, RESCUE_CREDIT);
     let recipient = chain_v17.treasury("qsp-v2-rescue-recipient", TOS).unwrap();
     let deadline = chain_v17.now() + 120;
     let mut lock_payload = BuilderData::new();
@@ -397,6 +401,18 @@ fn self_pay_v2_rescue_can_retire_primary_and_still_pay() {
     let error =
         chain_v17.send_message(primary).err().expect("retired primary accepted").to_string();
     assert!(error.contains("exit code: 1813"), "{error}");
+    // At an unadjusted 20,000 credit the RESCUE payment runs out of gas before ACCEPT: no
+    // transaction is committed, so the wallet state and its replay guard are unchanged.
+    let wallet_before = chain_v17.get_account(&wallet.address).unwrap().clone();
+    chain_v17.set_config(chain(17, 20_000).config_params().clone()).unwrap();
+    let error = chain_v17
+        .send_message(payment.clone())
+        .err()
+        .expect("accepted at 20,000 credit")
+        .to_string();
+    assert!(error.contains("exit code: -14"), "{error}");
+    assert_eq!(*chain_v17.get_account(&wallet.address).unwrap(), wallet_before);
+    chain_v17.set_config(chain(17, RESCUE_CREDIT).config_params().clone()).unwrap();
     chain_v17.send_message(payment.clone()).unwrap().expect_success().expect_out_msgs(1);
     let error =
         chain_v17.send_message(payment.clone()).err().expect("rescue replay accepted").to_string();
@@ -408,16 +424,19 @@ fn self_pay_v2_rescue_can_retire_primary_and_still_pay() {
         sandbox.send_message(lock.clone())
     };
     let payment_admitted = |credit| {
-        let mut sandbox = chain(17, 20_000);
+        let mut sandbox = chain(17, RESCUE_CREDIT);
         wallet.prefund(&mut sandbox);
         sandbox.send_message(lock.clone()).unwrap().expect_success();
         sandbox.set_config(chain(17, credit).config_params().clone()).unwrap();
         sandbox.send_message(payment.clone())
     };
     for (name, attempt, expected) in [
-        ("rescue lock", &lock_admitted as &dyn Fn(u64) -> _, 18_864),
-        ("rescue payment after lock", &payment_admitted, 18_594),
+        ("rescue lock", &lock_admitted as &dyn Fn(u64) -> _, 20_864),
+        ("rescue payment after lock", &payment_admitted, 20_594),
     ] {
+        assert!(expected < RESCUE_CREDIT, "{name}: {expected}");
+        let old_default = attempt(20_000).err().expect("accepted at 20,000 credit");
+        assert!(old_default.to_string().contains("exit code: -14"), "{name}: {old_default}");
         let below = attempt(expected - 1).err().expect("unexpected acceptance below the boundary");
         assert!(below.to_string().contains("exit code: -14"), "{name}: {below}");
         attempt(expected).unwrap().expect_success();
@@ -432,7 +451,7 @@ fn self_pay_v2_rescue_configures_and_replaces_both_keys() {
     let (public, secret) = fixture_rescue_keys(&tool, "33");
     let (next_rescue, next_rescue_secret) = fixture_rescue_keys(&tool, "44");
     let mut wallet = Wallet::with_rescue_key(compile("wallet-quantum-self-pay-v2.fc"), &public);
-    let mut sandbox = chain(17, 20_000);
+    let mut sandbox = chain(17, RESCUE_CREDIT);
     let recipient = sandbox.treasury("qsp-v2-migration-recipient", TOS).unwrap();
     let deadline = sandbox.now() + 120;
     wallet.prefund(&mut sandbox);
@@ -445,7 +464,7 @@ fn self_pay_v2_rescue_configures_and_replaces_both_keys() {
     let configure = wallet.external(configure, &signature, true);
     assert_eq!(
         measure_admission_credit(&mut sandbox, &configure, "RESCUE configure with StateInit"),
-        18_916
+        20_916
     );
     sandbox.send_message(configure).unwrap().expect_success().expect_out_msgs(0);
     let original_public = ml_dsa_87::KG::keygen_from_seed(&[7; 32]).0;
@@ -460,7 +479,7 @@ fn self_pay_v2_rescue_configures_and_replaces_both_keys() {
     let original_config = sandbox.config_params().clone();
     let mut rescue_config = original_config.clone();
     let mut prices = rescue_config.gas_prices(false).unwrap();
-    prices.gas_limit = 24_000;
+    prices.gas_limit = RESCUE_PAID_LIMIT;
     rescue_config.set_config(ConfigParamEnum::ConfigParam21(prices)).unwrap();
     sandbox.set_config(rescue_config).unwrap();
     let before =
@@ -488,7 +507,7 @@ fn self_pay_v2_rescue_configures_and_replaces_both_keys() {
     let migrate = wallet.request(2, 4, 1, deadline, migrate_payload.into_cell().unwrap());
     let signature = rescue_signature(&tool, &secret, &migrate);
     let migrate = wallet.external(migrate, &signature, false);
-    assert_eq!(measure_admission_credit(&mut sandbox, &migrate, "RESCUE migrate"), 18_846);
+    assert_eq!(measure_admission_credit(&mut sandbox, &migrate, "RESCUE migrate"), 20_846);
     sandbox.send_message(migrate).unwrap().expect_success().expect_out_msgs(0);
     wallet.authority = successor;
 
