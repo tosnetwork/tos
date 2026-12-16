@@ -50,7 +50,8 @@ const WALLET_COMPUTE_FEE: u64 = 200_000_000;
 /// Reserved minimum balance on the wallet (or pool) for stake calculations.
 const MIN_NANOTOS_FOR_STORAGE: u64 = 1_000_000_000;
 
-type OnStatusChange = Arc<dyn Fn(HashMap<String, BindingStatus>) + Send + Sync>;
+pub(crate) type OnStatusChange =
+    Arc<dyn Fn(&HashMap<String, BindingStatus>) -> anyhow::Result<()> + Send + Sync>;
 
 /// Record of a single stake submission (internal).
 #[derive(Clone, Debug)]
@@ -322,6 +323,9 @@ impl ElectionRunner {
                         Ok(snapshot) => snapshot,
                         Err(error) => {
                             tracing::error!("runner elector snapshot error: {error:#}");
+                            // Publish operator uncertainty even before the first accepted tick.
+                            // Do not replace the accepted chain snapshot or participation state.
+                            self.report_binding_statuses(&on_status_change, false);
                             if error.downcast_ref::<control_client::UnsupportedControlQuery>().is_some() {
                                 return Err(error);
                             }
@@ -347,13 +351,7 @@ impl ElectionRunner {
                     // Publish snapshot after each tick (also computes binding statuses).
                     self.publish_snapshot(&store).await;
 
-                    // Report binding status changes if callback provided.
-                    if let Some(callback) = &on_status_change {
-                        let statuses = self.take_binding_status_changes();
-                        if !statuses.is_empty() {
-                            callback(statuses);
-                        }
-                    }
+                    self.report_binding_statuses(&on_status_change, true);
 
                     tracing::info!("SLEEP");
                 }
@@ -1504,20 +1502,31 @@ impl ElectionRunner {
         }
     }
 
-    /// Returns a map of node_id → new BindingStatus for nodes whose status
-    /// changed during the last tick. Called after `publish_snapshot`.
-    pub(crate) fn take_binding_status_changes(&mut self) -> HashMap<String, BindingStatus> {
+    fn report_binding_statuses(&mut self, callback: &Option<OnStatusChange>, available: bool) {
+        let Some(callback) = callback else { return };
+        let last = &mut self.snapshot_cache.last_binding_statuses;
         let mut changes = HashMap::new();
-        let last_binding_statuses = &mut self.snapshot_cache.last_binding_statuses;
-        for (node_id, node) in self.nodes.iter() {
-            let last_status = last_binding_statuses
-                .insert(node_id.clone(), node.binding_status.clone())
-                .unwrap_or(BindingStatus::Idle);
-            if node.binding_status != last_status {
-                changes.insert(node_id.clone(), node.binding_status.clone());
+        for (id, node) in &self.nodes {
+            let status = match (available, node.binding_status) {
+                (false, BindingStatus::Idle) => BindingStatus::Draining,
+                (_, status) => status,
+            };
+            if last.get(id) != Some(&status) {
+                changes.insert(id.clone(), status);
             }
         }
-        changes
+        if !changes.is_empty() {
+            match callback(&changes) {
+                Ok(()) => last.extend(changes),
+                Err(error) => {
+                    // A rename may have succeeded even if sync failed. Reconcile on the next tick.
+                    for id in changes.keys() {
+                        last.remove(id);
+                    }
+                    tracing::error!("could not persist binding status: {error:#}");
+                }
+            }
+        }
     }
 }
 

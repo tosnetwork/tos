@@ -3048,7 +3048,14 @@ async fn binding_pool_uses_pool_account_and_persists_first_idle_after_restart() 
     runner.snapshot_cache.last_validator_set = Some(binding_set([0xaa; 32], 1));
     runner.run().await.unwrap();
     runner.build_validators_snapshot().await;
-    assert_eq!(runner.take_binding_status_changes()["n"], BindingStatus::Idle);
+    runner.report_binding_statuses(
+        &Some(Arc::new(|changes| {
+            assert_eq!(changes["n"], BindingStatus::Idle);
+            Ok(())
+        })),
+        true,
+    );
+    assert_eq!(runner.snapshot_cache.last_binding_statuses["n"], BindingStatus::Idle);
     runner.snapshot_cache.last_validator_set = Some(binding_set(POOL_ADDR, 6));
     runner.build_validators_snapshot().await;
     assert!(runner.nodes["n"].is_validator);
@@ -3087,4 +3094,58 @@ async fn binding_unavailable_sets_cannot_establish_idle() {
     runner.snapshot_cache.next_set_read_failed = true;
     runner.build_validators_snapshot().await;
     assert_eq!(runner.nodes["n"].binding_status, common::app_config::BindingStatus::Draining);
+}
+
+#[tokio::test]
+async fn binding_failed_first_read_reports_draining_without_publishing_chain_state()
+-> anyhow::Result<()> {
+    use common::app_config::BindingStatus;
+    let mut h = TestHarness::new();
+    setup_wallet(&mut h.wallet_mock);
+    h.elector_mock.expect_address().returning(elector_address);
+    h.bindings.insert("n".into(), default_binding(false));
+    let mut stop = CancellationCtx::new();
+    let cancellation = stop.clone();
+    h.provider_mock.expect_elector_snapshot().once().returning(move |_| {
+        stop.cancel(CancellationReason::GracefullyShutdown());
+        anyhow::bail!("Elector unavailable")
+    });
+    h.provider_mock.expect_shutdown().returning(|| Ok(()));
+    let mut runner = h.build("n");
+    let saved = Arc::new(std::sync::Mutex::new(BindingStatus::Idle));
+    let output = saved.clone();
+    let store = Arc::new(SnapshotStore::new());
+    let before = store.get().generated_at;
+    let _network_time = crate::tick_clock::testing::freeze_network_time().await;
+    let clock = crate::tick_clock::testing::FakeClock::default();
+    within_backstop(clock.timeout(
+        Duration::from_secs(10),
+        runner.run_loop_with_clock(
+            Duration::from_secs(600),
+            cancellation,
+            store.clone(),
+            Some(Arc::new(move |changes| {
+                *output.lock().unwrap() = changes["n"];
+                Ok(())
+            })),
+            &clock,
+        ),
+    ))
+    .await???;
+    assert_eq!(*saved.lock().unwrap(), BindingStatus::Draining);
+    assert_eq!(store.get().generated_at, before);
+    assert_eq!(runner.nodes["n"].binding_status, BindingStatus::Idle);
+    // A later complete clean read must be able to persist idle again.
+    runner.report_binding_statuses(&Some(Arc::new(|_| anyhow::bail!("write failed"))), true);
+    let output = saved.clone();
+    runner.report_binding_statuses(
+        &Some(Arc::new(move |changes| {
+            *output.lock().unwrap() = changes["n"];
+            Ok(())
+        })),
+        true,
+    );
+    assert_eq!(*saved.lock().unwrap(), BindingStatus::Idle);
+    assert!(runner.snapshot_cache.last_elections.is_none());
+    Ok(())
 }

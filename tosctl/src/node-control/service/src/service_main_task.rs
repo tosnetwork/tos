@@ -140,16 +140,8 @@ async fn run_with_profile(
     // Status callback: when the elections runner detects binding status changes,
     // update the runtime config and save to file.
     let cfg = runtime_cfg.clone();
-    let on_status_change: BindingStatusCallback = Arc::new(move |statuses| {
-        let _ = cfg.update_with(|app_cfg| {
-            for (node_id, new_status) in &statuses {
-                if let Some(binding) = app_cfg.bindings.get_mut(node_id) {
-                    binding.status = *new_status;
-                }
-            }
-        });
-        cfg.save_to_file();
-    });
+    let on_status_change: BindingStatusCallback =
+        Arc::new(move |source, statuses| cfg.persist_binding_statuses(source, statuses));
 
     let mut tasks = HashMap::new();
     tasks.insert(

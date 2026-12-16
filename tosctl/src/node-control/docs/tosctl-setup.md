@@ -656,7 +656,10 @@ node is online or signing.
 1. Run `tosctl config elections disable node1`. Keep the node and elections
    service running through the last scheduled term and all recoveries.
 2. Check `tosctl config elections show`. This reads saved status, which can
-   lag the chain. A first recovery can leave another term frozen. Verify the
+   lag the chain. If an Elector read fails, the running service reports an
+   otherwise idle binding as `draining` until a successful check. It preserves
+   the last accepted chain snapshot. A stopped service or a failed config
+   write can leave stale status on disk. A first recovery can leave another term frozen. Verify the
    recovery transactions and actual pool or wallet credits before stopping.
 3. Run `tosctl config bind rm --node node1` with wallet access, node control
    and chain RPC available. The command checks current and next membership,

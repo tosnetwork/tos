@@ -64,9 +64,25 @@ impl BindCmd {
     }
 }
 
+fn binding_config(path: &Path) -> anyhow::Result<(Vec<u8>, AppConfig)> {
+    let original = std::fs::read(path)?;
+    let format = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+    let config = AppConfig::load_bytes(&original, format, &path.display().to_string())?;
+    Ok((original, config))
+}
+
+fn save_binding_change(config: &AppConfig, path: &Path, original: &[u8]) -> anyhow::Result<()> {
+    let _lock = AppConfig::lock_for_update(path)?;
+    anyhow::ensure!(
+        std::fs::read(path)? == original,
+        "configuration changed during verification; retry binding change"
+    );
+    save_config(config, path)
+}
+
 impl BindAddCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
-        let mut config = AppConfig::load(path)?;
+        let (original, mut config) = binding_config(path)?;
 
         anyhow::ensure!(
             !config.bindings.contains_key(&self.node),
@@ -103,7 +119,7 @@ impl BindAddCmd {
             status: Default::default(),
         };
         config.bindings.insert(self.node.clone(), binding);
-        save_config(&config, path)?;
+        save_binding_change(&config, path, &original)?;
 
         let pool_info = self.pool.as_deref().map(|p| format!(", pool='{}'", p)).unwrap_or_default();
         println!(
@@ -188,9 +204,7 @@ async fn verify_removal(
 
 impl BindRmCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
-        let original = std::fs::read(path)?;
-        let format = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
-        let mut config = AppConfig::load_bytes(&original, format, &path.display().to_string())?;
+        let (original, mut config) = binding_config(path)?;
 
         let binding = config
             .bindings
@@ -210,12 +224,8 @@ impl BindRmCmd {
         verify_removal(&config, &self.node, binding)
             .await
             .context("cannot confirm stake recovery; binding retained")?;
-        anyhow::ensure!(
-            std::fs::read(path)? == original,
-            "configuration changed during verification; retry removal"
-        );
         config.bindings.remove(&self.node);
-        save_config(&config, path)?;
+        save_binding_change(&config, path, &original)?;
 
         println!("\n{} Binding {} removed\n", "OK".green().bold(), self.node);
         Ok(())

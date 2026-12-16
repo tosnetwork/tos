@@ -10,7 +10,7 @@ use anyhow::Context;
 use chain_block::{Cell, MsgAddressInt, StateInit};
 use chain_rpc_client::v2::client_json_rpc::ClientJsonRpc;
 use common::{
-    app_config::{AppConfig, KeyConfig, PoolConfig, WalletConfig},
+    app_config::{AppConfig, BindingStatus, KeyConfig, PoolConfig, WalletConfig},
     time_format,
     vault_signer::VaultSigner,
 };
@@ -277,7 +277,11 @@ impl RuntimeConfigStore {
     /// can exercise [`Self::save_to_file`].
     #[cfg(test)]
     pub fn from_app_config_at_path(app_config: Arc<AppConfig>, config_path: String) -> Self {
-        Self { config_path, ..Self::from_app_config(app_config) }
+        Self {
+            last_file_hash: Mutex::new(Self::hash_file(Path::new(&config_path))),
+            config_path,
+            ..Self::from_app_config(app_config)
+        }
     }
 
     /// Like [`Self::from_app_config`], but with a caller-supplied
@@ -354,14 +358,18 @@ impl RuntimeConfigStore {
     /// which is fsynced and then renamed over the target, so a crash mid-write
     /// leaves either the old or the new content, never a truncated mix.
     pub fn save_to_file(&self) {
-        // One save at a time, and the lock covers the snapshot as well as
-        // the write and the hash update: with a narrower lock, a save that
-        // snapshotted an older configuration could overwrite a newer file
-        // and then stamp the stale content as current.
-        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let path = Path::new(&self.config_path);
+        let _lock = match AppConfig::lock_for_update(path) {
+            Ok(lock) => lock,
+            Err(error) => {
+                tracing::error!("cannot lock config: {error:#}");
+                return;
+            }
+        };
+        if Self::hash_file(path) != *self.last_file_hash.lock().expect("last_file_hash lock") {
+            tracing::warn!("config changed on disk, refusing stale full save before reload");
+            return;
+        }
         let config = self.get();
         let json = match serde_json::to_string_pretty(&*config) {
             Ok(json) => json,
@@ -383,6 +391,50 @@ impl RuntimeConfigStore {
             // Update the file hash so we don't treat our own write as an external change.
             *self.last_file_hash.lock().expect("last_file_hash lock") = Some(current_hash);
         }
+    }
+
+    /// A runner can outlive an operator edit. Apply its delta to the current file
+    /// only where the node still has the binding that produced the observation.
+    pub(crate) fn persist_binding_statuses(
+        &self,
+        source: &AppConfig,
+        statuses: &HashMap<String, BindingStatus>,
+    ) -> anyhow::Result<()> {
+        let path = Path::new(&self.config_path);
+        let _lock = AppConfig::lock_for_update(path)?;
+        let original = secrets_vault::private_file::read_regular(path)?;
+        let format = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+        let mut disk = AppConfig::load_bytes(original.as_bytes(), format, &self.config_path)?;
+        let apply = |config: &mut AppConfig| {
+            let mut changed = false;
+            for (id, status) in statuses {
+                if let (Some(expected), Some(binding)) =
+                    (source.bindings.get(id), config.bindings.get_mut(id))
+                {
+                    if binding.wallet == expected.wallet
+                        && binding.pool == expected.pool
+                        && binding.enable == expected.enable
+                        && binding.status != *status
+                    {
+                        binding.status = *status;
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        };
+        if apply(&mut disk) {
+            let json = serde_json::to_vec_pretty(&disk)?;
+            Self::write_private_atomic(path, &json)?;
+            let mut last = self.last_file_hash.lock().expect("last_file_hash lock");
+            // Keep external edits visible to reload_from_file, including removals.
+            if *last == Some(Self::hash_bytes(original.as_bytes())) {
+                *last = Some(Self::hash_bytes(&json));
+            }
+        }
+        self.update_with(|cfg| {
+            apply(cfg);
+        })
     }
 
     /// Writes `data` to `path` through the shared private writer: mode 0600,
@@ -788,6 +840,50 @@ mod tests {
         let data = std::fs::read_to_string(path).expect("read saved config");
         let value: serde_json::Value = serde_json::from_str(&data).expect("saved config is JSON");
         assert!(value.is_object());
+    }
+
+    #[test]
+    fn binding_status_save_preserves_external_removal_and_reload() {
+        use common::app_config::{BindingStatus, NodeBinding};
+        let dir = private_tempdir();
+        let path = dir.path().join("config.json");
+        let mut app = (*test_app_config()).clone();
+        for name in ["gone", "live", "rebound"] {
+            app.bindings.insert(
+                name.into(),
+                NodeBinding {
+                    wallet: name.into(),
+                    pool: None,
+                    enable: false,
+                    status: BindingStatus::Idle,
+                },
+            );
+        }
+        let store = RuntimeConfigStore::from_app_config_at_path(
+            Arc::new(app.clone()),
+            path.display().to_string(),
+        );
+        store.save_to_file();
+        let mut disk = app.clone();
+        disk.bindings.remove("gone");
+        disk.bindings.get_mut("rebound").unwrap().wallet = "different".into();
+        disk.tick_interval = 77;
+        RuntimeConfigStore::write_private_atomic(&path, &serde_json::to_vec(&disk).unwrap())
+            .unwrap();
+        let changes = HashMap::from([
+            ("live".to_string(), BindingStatus::Draining),
+            ("rebound".to_string(), BindingStatus::Validating),
+        ]);
+        store.persist_binding_statuses(&app, &changes).unwrap();
+        // Even an unrelated full save before reload must not undo the edit.
+        store.save_to_file();
+        let after = AppConfig::load(&path).unwrap();
+        assert!(!after.bindings.contains_key("gone"));
+        assert_eq!(after.bindings["live"].status, BindingStatus::Draining);
+        assert_eq!(after.bindings["rebound"].wallet, "different");
+        assert_eq!(after.bindings["rebound"].status, BindingStatus::Idle);
+        assert_eq!(after.tick_interval, 77);
+        assert_ne!(*store.last_file_hash.lock().unwrap(), RuntimeConfigStore::hash_file(&path));
     }
 
     #[test]

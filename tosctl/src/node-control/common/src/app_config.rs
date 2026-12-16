@@ -1340,6 +1340,15 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    /// Serialize cooperating writers across atomic config replacements. The parent
+    /// directory keeps its identity across rename. Drop the handle before any RPC.
+    pub fn lock_for_update(path: &Path) -> anyhow::Result<fs::File> {
+        let parent = secrets_vault::private_file::prepare_parent(path)?;
+        let lock = fs::File::open(parent)?;
+        lock.lock().context("lock configuration directory")?;
+        Ok(lock)
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
             anyhow::bail!(
