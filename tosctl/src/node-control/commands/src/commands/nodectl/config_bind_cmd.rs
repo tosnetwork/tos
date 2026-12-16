@@ -98,7 +98,7 @@ pub struct AttachPoolCmd {
 }
 
 impl AttachPoolCmd {
-    fn prepare(&self, config: &AppConfig) -> anyhow::Result<AppConfig> {
+    fn prepare<'a>(&self, config: &'a AppConfig) -> anyhow::Result<(&'a NodeBinding, AppConfig)> {
         let binding = config.bindings.get(&self.node).context("missing direct binding")?;
         anyhow::ensure!(
             binding.wallet == self.wallet
@@ -123,15 +123,16 @@ impl AttachPoolCmd {
         }
         let mut updated = config.clone();
         updated.pools.insert(self.pool.clone(), pool);
-        updated.bindings.get_mut(&self.node).unwrap().pool = Some(self.pool.clone());
-        Ok(updated)
+        updated.bindings.get_mut(&self.node).context("missing direct binding")?.pool =
+            Some(self.pool.clone());
+        Ok((binding, updated))
     }
 
     async fn run(&self, path: &Path) -> anyhow::Result<()> {
         let (original, config) = binding_config(path)?;
-        let updated = self.prepare(&config)?;
+        let (direct, updated) = self.prepare(&config)?;
         // Check the old wallet, never the prospective pool. Commit both changes together.
-        verify_removal(&config, &self.node, &config.bindings[&self.node])
+        verify_removal(&config, &self.node, direct)
             .await
             .context("cannot confirm direct stake recovery; binding retained")?;
         save_binding_change(&updated, path, &original)
@@ -382,7 +383,8 @@ mod tests {
             address: format!("-1:{}", "11".repeat(32)),
             owner: None,
         };
-        let staged = cmd.prepare(&cfg).unwrap();
+        let (direct, staged) = cmd.prepare(&cfg).unwrap();
+        assert!(direct.pool.is_none());
         assert_eq!(staged.bindings["n"].pool.as_deref(), Some("p"));
         assert!(!staged.bindings["n"].enable);
         assert!(cfg.pools.is_empty() && cfg.bindings["n"].pool.is_none());
