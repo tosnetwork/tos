@@ -2,6 +2,9 @@ name: SLH-DSA SHA-256 backends
 on:
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - 'crypto/pq/slhdsa*'
       - 'crypto/pq/CMakeLists.txt'
       - 'third-party/slhdsa-c/**'
@@ -95,6 +98,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Select Clang 21 for native Linux builds
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/clang-21.sh
       - name: Configure the PQ library alone
         run: |
           if [ -n '${{ matrix.switch }}' ]; then export '${{ matrix.switch }}'; fi

@@ -3,6 +3,9 @@ name: Relayer delivery integration
 on:
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - '.github/workflows/relayer-delivery.yml'
     types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
@@ -83,6 +86,8 @@ jobs:
           persist-credentials: false
       - name: Install repository-pinned Rust for the native bridge
         run: scripts/install-rust-toolchain.sh
+      - name: Select Clang 21 for native Linux builds
+        run: bash .github/scripts/clang-21.sh
       - name: Build production native integration tools
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

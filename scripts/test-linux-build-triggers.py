@@ -243,6 +243,7 @@ class TreeTest(unittest.TestCase):
                         "tosctl/src/node-control/contracts/assets/quantum-self-pay-*.boc",
                         "scripts/release-artifacts.json",
                         "test/pq-mldsa44/consensus_key_tool_test.py",
+                        ".github/scripts/ubuntu-install.sh",
                         "scripts/install-llvm-toolchain.sh",
                         "scripts/keys/apt-llvm-org.asc",
                         "CMake/Findjemalloc.cmake",

@@ -33,6 +33,8 @@ jobs:
           # The Service Actor release check compares the contract source with
           # each manifest's tos_commit, so that commit must be in history.
           fetch-depth: 0
+      - name: Select Clang 21 for native Linux builds
+        run: bash .github/scripts/clang-21.sh
       - name: Configure compiler toolchain
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: Build FunC and Fift

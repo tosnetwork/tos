@@ -28,9 +28,10 @@ jobs:
 
       - name: Install build tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
+          bash .github/scripts/ubuntu-install.sh ninja-build
 
+      - name: Select Clang 21 for native Linux builds
+        run: bash .github/scripts/clang-21.sh
       - name: Restore native compiler cache
         id: native-cache
         uses: ./.github/actions/native-cache

@@ -46,6 +46,7 @@ on:
       - 'tosctl/src/node-control/contracts/assets/quantum-self-pay-*.boc'
       - 'scripts/release-artifacts.json'
       - 'test/pq-mldsa44/consensus_key_tool_test.py'
+      - '.github/scripts/ubuntu-install.sh'
       - 'scripts/install-llvm-toolchain.sh'
       - 'scripts/keys/apt-llvm-org.asc'
       - 'CMake/Findjemalloc.cmake'
@@ -91,8 +92,7 @@ jobs:
 
     - name: Install system libraries
       run: |
-        sudo apt-get update
-        sudo apt-get install -y build-essential git cmake ninja-build autoconf automake libtool \
+        bash .github/scripts/ubuntu-install.sh build-essential git cmake ninja-build autoconf automake libtool \
           texinfo pkg-config python3 libgflags-dev libreadline-dev libgsl-dev libblas-dev \
           libgslcblas0 libjemalloc-dev libgmp-dev gperf libssl-dev
 
@@ -245,8 +245,10 @@ jobs:
           . /etc/os-release
           test "$ID" = ubuntu
           test "${RUNNER_LABEL%-arm}" = "ubuntu-$VERSION_ID"
-          sudo apt-get update
-          sudo apt-get install -y libjemalloc2 libblas3 libreadline8t64 libatomic1 libssl3t64
+          # This clean-host check deliberately has no checkout.
+          apt_options=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y libjemalloc2 libblas3 libreadline8t64 libatomic1 libssl3t64
           grep -Fx "tos_revision $GITHUB_SHA" BUILD-INFO
           grep -Fx "architecture $(uname -m)" BUILD-INFO
           sed -n 's/^sha256 //p' BUILD-INFO | sha256sum --check --strict

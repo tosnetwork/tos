@@ -5,6 +5,10 @@ on:
   push:
     branches: [main]
     paths:
+      - '.github/scripts/clang-21.sh'
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - "tl/generate/scheme/**"
       - "tosctl/src/tl/**"
       - "scripts/check-tl-single-source.py"
@@ -22,6 +26,10 @@ on:
       - ".github/workflows/tosctl-service.yml"
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - "tl/generate/scheme/**"
       - "tosctl/src/tl/**"
       - "scripts/check-tl-single-source.py"
@@ -185,8 +193,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build libjemalloc-dev ccache
+          bash .github/scripts/ubuntu-install.sh build-essential cmake ninja-build libjemalloc-dev ccache
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
           toolchain: stable
@@ -217,6 +224,8 @@ jobs:
           uv python install 3.14
           uv sync --no-dev
           uv run test/tostester/generate_tl.py
+      - name: Select Clang 21 for native Linux builds
+        run: bash .github/scripts/clang-21.sh
       - name: Build native localnet and JSON-RPC
         env:
           CCACHE_DIR: ~/.cache/ccache

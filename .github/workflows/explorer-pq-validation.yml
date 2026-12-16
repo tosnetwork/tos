@@ -22,8 +22,7 @@ jobs:
           fetch-depth: 0
       - name: Install native analysis dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build build-essential python3-venv libjemalloc-dev
+          bash .github/scripts/ubuntu-install.sh cmake ninja-build build-essential python3-venv libjemalloc-dev
           sudo scripts/install-llvm-toolchain.sh 21 all
           python3 -m venv /tmp/explorer-codechecker
           /tmp/explorer-codechecker/bin/pip install CodeChecker==6.29.1

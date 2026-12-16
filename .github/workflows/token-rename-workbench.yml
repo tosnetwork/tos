@@ -4,6 +4,9 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - scripts/*token*.py
       - .github/workflows/token-rename-workbench.yml
       - crypto/func/**
@@ -50,8 +53,7 @@ jobs:
           python3 scripts/migrate-token-naming.py --check
       - name: Install compiler prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential git cmake ninja-build libjemalloc-dev ccache
+          bash .github/scripts/ubuntu-install.sh build-essential git cmake ninja-build libjemalloc-dev ccache
           sudo scripts/install-llvm-toolchain.sh 21 all
       - name: Restore native compilation cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830

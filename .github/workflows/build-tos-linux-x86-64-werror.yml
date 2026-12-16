@@ -62,8 +62,7 @@ jobs:
     - name: Install system libraries
       if: steps.snapshot.outputs.run-tests == 'true'
       run: |
-        sudo apt-get update
-        sudo apt-get install -y build-essential git cmake ninja-build libjemalloc-dev ccache
+        bash .github/scripts/ubuntu-install.sh build-essential git cmake ninja-build libjemalloc-dev ccache
 
     - name: Check and prepare LLVM repository DNS
       if: steps.snapshot.outputs.run-tests == 'true'

@@ -5,6 +5,9 @@ name: PredictionMarket release-scale sandbox
 on:
   pull_request:
     paths:
+      - '.github/scripts/clang-21.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - "tl/generate/scheme/**"
       - "tosctl/src/tl/**"
       - "scripts/check-tl-single-source.py"
@@ -34,6 +37,8 @@ jobs:
       - name: Install repository-pinned Rust toolchain
         run: scripts/install-rust-toolchain.sh
 
+      - name: Select Clang 21 for native Linux builds
+        run: bash .github/scripts/clang-21.sh
       - name: Configure compiler toolchain
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 

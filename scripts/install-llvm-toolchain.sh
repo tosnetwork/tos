@@ -65,15 +65,22 @@ install -m 0644 "$workdir/keyring.gpg" "$KEYRING"
 echo "deb [signed-by=$KEYRING] https://apt.llvm.org/$codename/ llvm-toolchain-$codename-$version main" \
   >/etc/apt/sources.list.d/apt-llvm-org.list
 
-packages=("clang-$version" "lldb-$version" "lld-$version" "clangd-$version")
+packages=("libclang-rt-$version-dev" "clang-$version" "lldb-$version" "lld-$version" "clangd-$version")
 if [ "$extended" = "all" ]; then
   packages+=(
     "clang-tidy-$version" "clang-format-$version" "clang-tools-$version" "llvm-$version-dev"
     "llvm-$version-tools" "libomp-$version-dev" "libc++-$version-dev" "libc++abi-$version-dev"
     "libclang-common-$version-dev" "libclang-$version-dev" "libclang-cpp$version-dev"
-    "liblldb-$version-dev" "libunwind-$version-dev" "libclang-rt-$version-dev" "libpolly-$version-dev"
+    "liblldb-$version-dev" "libunwind-$version-dev" "libpolly-$version-dev"
   )
 fi
 
-apt-get update
-apt-get install -y "${packages[@]}"
+# Only consult the distribution and the fingerprint-checked LLVM source.
+# Preserve list files needed by unrelated steps on the same runner.
+sources=/etc/apt/sources.list.d/ubuntu.sources
+if [[ ! -s "$sources" ]]; then sources=/etc/apt/sources.list; fi
+mkdir "$workdir/sources"
+cp /etc/apt/sources.list.d/apt-llvm-org.list "$workdir/sources/"
+options=(-o "Dir::Etc::sourcelist=$sources" -o "Dir::Etc::sourceparts=$workdir/sources")
+apt-get "${options[@]}" update --no-list-cleanup
+apt-get "${options[@]}" install -y "${packages[@]}"

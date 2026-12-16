@@ -38,8 +38,7 @@ jobs:
 
       - name: Install configure-time tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build ripgrep
+          bash .github/scripts/ubuntu-install.sh ninja-build ripgrep
 
       - name: Verify CI snapshot reuse and complete test scheduling
         run: |
@@ -49,6 +48,8 @@ jobs:
           python3 scripts/test_clean_closed_pr_caches.py
           python3 scripts/test_check_ext_message_stop_accept.py
 
+      - name: Select Clang 21 for native Linux builds
+        run: bash .github/scripts/clang-21.sh
       - name: Configure the CTest registry
         run: cmake -S . -B build-source-guards -G Ninja -DCMAKE_BUILD_TYPE=Release
 
@@ -107,6 +108,8 @@ jobs:
       - name: Check routed N6 config without starting nodes
         run: uv run --frozen pytest -q -p no:cacheprovider test/pq-native/test_n6_routed_config.py
 
+      - name: Select Clang 21 for native Linux builds
+        run: bash .github/scripts/clang-21.sh
       - name: Build the TEST ONLY post-quantum signer
         run: |
           cmake -S test/pq-contracts -B build-pq-signer -G Ninja -DCMAKE_BUILD_TYPE=Release

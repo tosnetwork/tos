@@ -3,6 +3,7 @@ name: BR1 Tor privacy transport
 on:
   pull_request:
     paths:
+      - '.github/scripts/ubuntu-install.sh'
       - 'tools/bonded-relayer/**'
       - 'test/bonded-relayer/**'
       - 'doc/br1-tor-transport.md'
@@ -29,8 +30,7 @@ jobs:
           python-version: '3.14'
       - name: Install Tor and the pinned Python checker
         run: |
-          sudo apt-get update
-          sudo apt-get install -y tor
+          bash .github/scripts/ubuntu-install.sh tor
           python -m pip install ruff==0.15.2
           tor --version
       - name: Check transport and tests

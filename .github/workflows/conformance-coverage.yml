@@ -6,6 +6,9 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - '.github/scripts/ubuntu-install.sh'
+      - 'scripts/install-llvm-toolchain.sh'
+      - 'scripts/keys/apt-llvm-org.asc'
       - "crypto/vm/**"
       - "crypto/block/**"
       - "crypto/pq/**"
@@ -47,8 +50,7 @@ jobs:
           sudo python3 scripts/ensure-llvm-dns.py --ephemeral-runner
       - name: Install the release toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build pkg-config autoconf automake libtool libjemalloc-dev libgmp-dev libssl-dev gperf
+          bash .github/scripts/ubuntu-install.sh build-essential cmake ninja-build pkg-config autoconf automake libtool libjemalloc-dev libgmp-dev libssl-dev gperf
           sudo scripts/install-llvm-toolchain.sh 21
           clang++-21 --version
       - uses: ./.github/actions/native-cache

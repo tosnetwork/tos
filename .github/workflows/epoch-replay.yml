@@ -54,8 +54,7 @@ jobs:
 
       - name: Install the release toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build pkg-config autoconf automake libtool libjemalloc-dev libgmp-dev libssl-dev gperf
+          bash .github/scripts/ubuntu-install.sh build-essential cmake ninja-build pkg-config autoconf automake libtool libjemalloc-dev libgmp-dev libssl-dev gperf
           sudo scripts/install-llvm-toolchain.sh 21
           uname -m
           clang-21 --version
