@@ -178,7 +178,7 @@ jobs:
         (cd "$tools" && sha256sum --check --strict SHA256SUMS)
         for mode in primary rescue; do
           extra=()
-          if [ "$mode" = rescue ]; then extra=(--rescue-at-default-credit); fi
+          if [ "$mode" = rescue ]; then extra=(--rescue-at-minimum-credit); fi
           evidence="$RUNNER_TEMP/wallet-proof-$mode"
           uv run --frozen python scripts/quantum-self-pay-cli-e2e.py \
             --build-dir build-node --tosctl "$tools/bin/tosctl" \

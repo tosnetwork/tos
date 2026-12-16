@@ -27,6 +27,8 @@ from tostester.network import Network, StartOptions
 from tostester.pq_initial_validator import make_deterministic_pq_initial_validator
 
 ROOT = Path(__file__).resolve().parents[1]
+# The wallet CLI's minimum v17 RESCUE credit (V17_RESCUE_MIN_GAS_CREDIT).
+RESCUE_MIN_CREDIT = 21_000
 
 
 def write_json(path, value):
@@ -130,11 +132,14 @@ def account_state(proof):
 
 
 async def exercise(
-    build, tosctl, verifier, out, private, algorithm, rescue_at_default_credit, package_evidence
+    build, tosctl, verifier, out, private, algorithm, rescue_at_minimum_credit, package_evidence
 ):
     parameter_set = algorithm.removeprefix("mldsa")
     version = 16 if parameter_set == "44" else 17
-    credit = 32_000 if version == 17 and not rescue_at_default_credit else 20_000
+    if version == 16:
+        credit = 20_000
+    else:
+        credit = RESCUE_MIN_CREDIT if rescue_at_minimum_credit else 32_000
     global_id = -5274100 - int(parameter_set)
     namespace = bytes.fromhex(parameter_set * 32)
     rpc = "127.0.0.1:38547"
@@ -186,6 +191,7 @@ async def exercise(
         network.config.auth_network_tag = namespace
         network.config.deployment_fee_schedule = True
         network.config.quantum_v17_cli_credit = credit == 32_000
+        network.config.quantum_v17_rescue_credit = credit == RESCUE_MIN_CREDIT
         dht = network.create_dht_node()
         node = network.create_full_node()
         make_deterministic_pq_initial_validator(node, 0)
@@ -237,7 +243,7 @@ async def exercise(
             "wallet is not funded and uninitialized",
         )
 
-        if algorithm == "mldsa65" and rescue_at_default_credit:
+        if algorithm == "mldsa65" and rescue_at_minimum_credit:
             primary_boc = out / "insufficient-primary-credit.boc"
             primary = await run(
                 tosctl,
@@ -284,7 +290,7 @@ async def exercise(
             str(5 * TOS - 1),
             "--output",
             low_balance_boc,
-            *(("--rescue",) if rescue_at_default_credit else ()),
+            *(("--rescue",) if rescue_at_minimum_credit else ()),
             "-c",
             config,
             env=create_env,
@@ -297,7 +303,7 @@ async def exercise(
         code_hash = None
         payments = (
             (create_env, restored_env, restored_env)
-            if version == 17 and not rescue_at_default_credit
+            if version == 17 and not rescue_at_minimum_credit
             else (create_env, restored_env)
         )
         for number, env in enumerate(payments, start=1):
@@ -331,7 +337,7 @@ async def exercise(
                 str(TOS),
                 "--output",
                 payment,
-                *(("--rescue",) if rescue_at_default_credit or number == 3 else ()),
+                *(("--rescue",) if rescue_at_minimum_credit or number == 3 else ()),
                 "--broadcast",
                 "--network-pin",
                 pin_file,
@@ -412,14 +418,14 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--algorithm", choices=("mldsa44", "mldsa65", "mldsa87"), default="mldsa44")
     parser.add_argument(
-        "--rescue-at-default-credit",
+        "--rescue-at-minimum-credit",
         action="store_true",
-        help="Pay with the v2 or v3 rescue key at CP21 credit 20,000",
+        help="Pay with the v2 or v3 rescue key at the CLI's minimum RESCUE credit of 21,000",
     )
     args = parser.parse_args()
     verifier = args.proof_verifier or args.build_dir / "lite-client/proof-verify/tos-proof-verify"
-    if args.rescue_at_default_credit and args.algorithm == "mldsa44":
-        parser.error("--rescue-at-default-credit requires --algorithm mldsa65 or mldsa87")
+    if args.rescue_at_minimum_credit and args.algorithm == "mldsa44":
+        parser.error("--rescue-at-minimum-credit requires --algorithm mldsa65 or mldsa87")
     if args.package_evidence and args.algorithm != "mldsa65":
         parser.error("--package-evidence requires --algorithm mldsa65")
     out = args.out.resolve()
@@ -439,7 +445,7 @@ def main():
                 out,
                 Path(private),
                 args.algorithm,
-                args.rescue_at_default_credit,
+                args.rescue_at_minimum_credit,
                 args.package_evidence,
             )
         )

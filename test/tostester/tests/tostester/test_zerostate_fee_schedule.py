@@ -79,6 +79,34 @@ def test_v17_quantum_cli_fixture_changes_only_basechain_credit() -> None:
         )
 
 
+def test_v17_quantum_rescue_fixture_changes_only_basechain_credit() -> None:
+    standard = fee_schedule_for(NetworkConfig(global_version=17, deployment_fee_schedule=True))
+    fixture = fee_schedule_for(
+        NetworkConfig(
+            global_version=17, deployment_fee_schedule=True, quantum_v17_rescue_credit=True
+        )
+    )
+    assert fixture == {
+        **standard,
+        "gas_prices": standard["gas_prices"].replace(" 20000 ", " 21000 "),
+    }
+    with pytest.raises(ValueError, match="requires version 17"):
+        fee_schedule_for(
+            NetworkConfig(
+                global_version=16, deployment_fee_schedule=True, quantum_v17_rescue_credit=True
+            )
+        )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        fee_schedule_for(
+            NetworkConfig(
+                global_version=17,
+                deployment_fee_schedule=True,
+                quantum_v17_cli_credit=True,
+                quantum_v17_rescue_credit=True,
+            )
+        )
+
+
 def test_masterchain_prices_are_reduced_without_changing_resource_or_debt_limits() -> None:
     schedule = fee_schedule_for(NetworkConfig(deployment_fee_schedule=True))
     assert normalise(schedule["mc_gas_prices"]) == (
