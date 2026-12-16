@@ -316,6 +316,19 @@ tosctl config pool ls
 tosctl config pool ls --format json
 ```
 
+##### `config pool repair-moved`
+
+For a single-nominator pool moved to another operator wallet, stop the
+elections task and independently verify the deployed code, pool address,
+owner and current validator role on chain first. The local command checks
+the supplied values against a single matching idle binding and removes
+only the deployment owner hint. It keeps the pool address, wallet, binding
+and election setting. It performs no chain verification or transaction.
+
+```bash
+tosctl config pool repair-moved --name pool0 --node node0 --wallet op0 --address "$POOL" --owner "$OWNER"
+```
+
 ##### `config pool rm`
 
 Remove a pool from the configuration.
@@ -370,6 +383,7 @@ tosctl config bind ls --format json
 ##### `config bind rm`
 
 Disable elections and wait until the service reports `idle` before removing a binding.
+After verifying all recovery receipts, stop the service if it holds an exclusive file vault.
 The command opens the configured wallet to resolve the staking account and needs
 node control and chain RPC access. It checks the Elector, current and next sets
 at a recent masterchain checkpoint. An unavailable check leaves the binding in
@@ -1124,6 +1138,11 @@ Get current elections snapshot. Requires: `nominator` or `operator` role.
 #### `POST /v1/elections/exclude`
 
 Exclude nodes from elections participation.
+
+Exclude, include and stake strategy changes are saved to the private config
+file before success is returned. If another writer changed the file, wait
+for reload and retry. The elections task restarts asynchronously. Check
+its logs before relying on the change.
 
 **Request:**
 

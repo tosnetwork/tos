@@ -584,7 +584,7 @@ With `"path": "/tosctl/logs/tosctl.log"` (Step 12), logs are written to
 
 Once started, the service:
 
-1. **Hot-reloads configuration** — checks the config file every **10 seconds** and applies changes without restart. You can edit the config or use `tosctl config` commands while the service is running.
+1. **Hot-reloads configuration** — checks the config file every **10 seconds** and applies changes without restart. The service reuses its vault handle. Config-only changes such as `config elections disable` do not need a second vault connection. Commands that open an exclusive file vault require the service to release it first.
 
 2. **Auto-deploys contracts** — automatically deploys validator wallets and nominator pools that are configured but not yet deployed on-chain. Deployment is funded from the master wallet.
 
@@ -637,7 +637,7 @@ Each binding has a `status` field that the service manages automatically. The fo
 **Status transitions** (managed automatically by the service):
 
 ```
-idle -> participating    (elections enabled, elections round is open)
+idle -> participating    (enabled, Elector entry or next-set membership confirmed)
 participating -> validating  (node enters the validator set)
 validating -> draining       (current term ends with pending stake or duties)
 draining -> idle             (no pending duties, frozen stake or Elector credit)
@@ -655,13 +655,24 @@ node is online or signing.
 
 1. Run `tosctl config elections disable node1`. Keep the node and elections
    service running through the last scheduled term and all recoveries.
+   Verify the reload and elections task restart in the service logs. A saved
+   disable does not prove that the running task has applied it or cancel
+   an already submitted stake. A local attempt alone does not count as
+   `participating` without Elector confirmation or next-set membership.
 2. Check `tosctl config elections show`. This reads saved status, which can
    lag the chain. If an Elector read fails, the running service reports an
    otherwise idle binding as `draining` until a successful check. It preserves
    the last accepted chain snapshot. A stopped service or a failed config
-   write can leave stale status on disk. A first recovery can leave another term frozen. Verify the
+   write can leave stale status on disk. A first recovery can leave another
+   term frozen. The task sends recovery requests only during an open election.
+   After unfreezing, `draining` can therefore last until the next open round.
+   Verify the
    recovery transactions and actual pool or wallet credits before stopping.
-3. Run `tosctl config bind rm --node node1` with wallet access, node control
+3. After all duties have ended, all recoveries have arrived and the binding
+   is `idle`, stop the tosctl service if it holds an exclusive file vault.
+   Keep validator control and chain RPC available. If other nodes share the
+   service, coordinate the interruption and restart it promptly afterward.
+4. Run `tosctl config bind rm --node node1` with wallet access, node control
    and chain RPC available. The command checks current and next membership,
    election participation, every frozen term and returned stake awaiting
    collection, including between elections. It requires a matching checkpoint

@@ -3149,3 +3149,17 @@ async fn binding_failed_first_read_reports_draining_without_publishing_chain_sta
     assert!(runner.snapshot_cache.last_elections.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn binding_local_stake_attempt_is_not_elector_participation() {
+    use common::app_config::BindingStatus;
+    let mut runner = binding_runner(true);
+    let node = runner.nodes.get_mut("n").unwrap();
+    node.participant = Some(Participant::with_wallet_addr(vec![0xaa; 32]));
+    node.obligations.frozen = true;
+    runner.build_validators_snapshot().await;
+    assert_eq!(runner.nodes["n"].binding_status, BindingStatus::Draining);
+    runner.nodes.get_mut("n").unwrap().obligations.submitted = true;
+    runner.build_validators_snapshot().await;
+    assert_eq!(runner.nodes["n"].binding_status, BindingStatus::Participating);
+}

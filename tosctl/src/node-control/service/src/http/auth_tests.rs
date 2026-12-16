@@ -505,7 +505,9 @@ async fn nominator_forbidden_on_operator_route() {
 
 #[tokio::test]
 async fn operator_allowed_on_operator_route() {
-    let st = state_with_auth().await;
+    let mut st = state_with_auth().await;
+    let (_dir, runtime) = RuntimeConfigStore::persisted_runtime(st.runtime_cfg.get());
+    st.runtime_cfg = runtime;
     let tok = st.jwt_auth.generate("op", Role::Operator, 3600).unwrap().0;
     let body = StakePolicyRequest { policy: StakePolicy::Fixed(100), node: None };
     let resp = app(st).oneshot(post_bearer("/v1/stake_strategy", &body, &tok)).await.unwrap();
@@ -751,7 +753,9 @@ async fn auth_disabled_all_routes_open() {
 
 #[tokio::test]
 async fn auth_disabled_operator_routes_open() {
-    let st = state_no_auth().await;
+    let mut st = state_no_auth().await;
+    let (_dir, runtime) = RuntimeConfigStore::persisted_runtime(st.runtime_cfg.get());
+    st.runtime_cfg = runtime;
     let body = StakePolicyRequest { policy: StakePolicy::Fixed(100), node: None };
     let resp = app(st).oneshot(post_json("/v1/stake_strategy", &body)).await.unwrap();
     assert_eq!(resp.status(), 200);

@@ -694,12 +694,13 @@ pub async fn v1_elections_exclude_handler(
     let to_exclude = req.nodes.clone();
     state
         .runtime_cfg
-        .update_with(|cfg| {
+        .update_elections(|cfg| {
             for node_id in &to_exclude {
                 if let Some(binding) = cfg.bindings.get_mut(node_id) {
                     binding.enable = false;
                 }
             }
+            Ok(())
         })
         .map_err(|e| AppError::internal(e.to_string()))?;
 
@@ -745,12 +746,13 @@ pub async fn v1_elections_include_handler(
     let to_include = req.nodes.clone();
     state
         .runtime_cfg
-        .update_with(|cfg| {
+        .update_elections(|cfg| {
             for node_id in &to_include {
                 if let Some(binding) = cfg.bindings.get_mut(node_id) {
                     binding.enable = true;
                 }
             }
+            Ok(())
         })
         .map_err(|e| AppError::internal(e.to_string()))?;
 
@@ -822,31 +824,31 @@ pub async fn v1_stake_strategy_handler(
     //
     // The ceiling is enforced INSIDE the update closure, which runs under the
     // config write lock, so the capacity check and the insert are one atomic
-    // step. A check performed before update_with (outside the lock) let two
+    // step. A check performed before update_elections (outside the lock) let two
     // concurrent requests both observe len == MAX - 1, both pass, and each
     // insert, overshooting the ceiling.
     let mut rejected_over_capacity = false;
-    state
-        .runtime_cfg
-        .update_with(|cfg| {
-            if let Some(elections) = &mut cfg.elections {
-                if let Some(node_id) = node_id {
-                    if !elections.policy_overrides.contains_key(&node_id)
-                        && elections.policy_overrides.len() >= MAX_POLICY_OVERRIDES
-                    {
-                        rejected_over_capacity = true;
-                    } else {
-                        elections.policy_overrides.insert(node_id, policy);
-                    }
+    let result = state.runtime_cfg.update_elections(|cfg| {
+        if let Some(elections) = &mut cfg.elections {
+            if let Some(node_id) = node_id {
+                if !elections.policy_overrides.contains_key(&node_id)
+                    && elections.policy_overrides.len() >= MAX_POLICY_OVERRIDES
+                {
+                    rejected_over_capacity = true;
+                    anyhow::bail!("too many stake-policy overrides configured");
                 } else {
-                    elections.policy = policy;
+                    elections.policy_overrides.insert(node_id, policy);
                 }
+            } else {
+                elections.policy = policy;
             }
-        })
-        .map_err(|e| AppError::internal(e.to_string()))?;
+        }
+        Ok(())
+    });
     if rejected_over_capacity {
         return Err(AppError::bad_request("too many stake-policy overrides configured"));
     }
+    result.map_err(|e| AppError::internal(e.to_string()))?;
 
     let task = state.elections_task.clone();
     tokio::spawn(async move {
@@ -1528,10 +1530,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stake_policy_conflict_does_not_publish_or_overwrite() {
+        let (dir, runtime) =
+            RuntimeConfigStore::persisted_runtime(test_app_config(StakePolicy::Minimum));
+        let app = routes(
+            false,
+            test_state(Arc::new(SnapshotStore::new()), runtime.clone(), test_elections_task())
+                .await,
+        );
+        let path = dir.path().join("config.json");
+        let external = serde_json::to_vec(&*test_app_config(StakePolicy::Fixed(321))).unwrap();
+        std::fs::write(&path, &external).unwrap();
+        let response = app
+            .oneshot(post_json(
+                "/v1/stake_strategy",
+                &StakePolicyRequest { policy: StakePolicy::Fixed(500), node: None },
+            ))
+            .await
+            .unwrap();
+        assert!(response.status().is_server_error() || response.status().as_u16() == 409);
+        assert!(matches!(runtime.get().elections.as_ref().unwrap().policy, StakePolicy::Minimum));
+        assert_eq!(std::fs::read(path).unwrap(), external);
+    }
+
+    #[tokio::test]
     async fn stake_policy_valid_fixed_returns_200() {
         let store = Arc::new(SnapshotStore::new());
-        let runtime_cfg =
-            Arc::new(RuntimeConfigStore::from_app_config(test_app_config(StakePolicy::Minimum)));
+        let (dir, runtime_cfg) =
+            RuntimeConfigStore::persisted_runtime(test_app_config(StakePolicy::Minimum));
         let elections_task = test_elections_task();
 
         let app = routes(false, test_state(store, runtime_cfg, elections_task).await);
@@ -1549,13 +1575,15 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["result"]["policy"]["fixed"], 123);
         assert!(v["result"]["applied_at"].as_u64().unwrap_or(0) > 0);
+        let saved = AppConfig::load(&dir.path().join("config.json")).unwrap();
+        assert!(matches!(saved.elections.unwrap().policy, StakePolicy::Fixed(123)));
     }
 
     #[tokio::test]
     async fn stake_policy_per_node_override_returns_200() {
         let store = Arc::new(SnapshotStore::new());
-        let runtime_cfg =
-            Arc::new(RuntimeConfigStore::from_app_config(test_app_config(StakePolicy::Minimum)));
+        let (dir, runtime_cfg) =
+            RuntimeConfigStore::persisted_runtime(test_app_config(StakePolicy::Minimum));
         let elections_task = test_elections_task();
 
         let state = test_state(store, runtime_cfg.clone(), elections_task).await;
@@ -1582,6 +1610,11 @@ mod tests {
         let elections = cfg.elections.as_ref().unwrap();
         assert!(matches!(elections.policy, StakePolicy::Minimum));
         assert!(matches!(elections.policy_overrides.get("node1"), Some(StakePolicy::Fixed(500))));
+        let saved = AppConfig::load(&dir.path().join("config.json")).unwrap();
+        assert!(matches!(
+            saved.elections.unwrap().policy_overrides.get("node1"),
+            Some(StakePolicy::Fixed(500))
+        ));
     }
 
     #[tokio::test]
@@ -1935,9 +1968,9 @@ mod tests {
         );
 
         let store = Arc::new(SnapshotStore::new());
-        let runtime_cfg = Arc::new(RuntimeConfigStore::from_app_config(
+        let (dir, runtime_cfg) = RuntimeConfigStore::persisted_runtime(
             test_app_config_with_bindings(StakePolicy::Minimum, bindings),
-        ));
+        );
         let elections_task = test_elections_task();
 
         let app = routes(false, test_state(store, runtime_cfg.clone(), elections_task).await);
@@ -1961,6 +1994,8 @@ mod tests {
         let cfg = runtime_cfg.get();
         assert!(!cfg.bindings["node-a"].enable);
         assert!(cfg.bindings["node-b"].enable);
+        let saved = AppConfig::load(&dir.path().join("config.json")).unwrap();
+        assert!(!saved.bindings["node-a"].enable);
     }
 
     #[tokio::test]
@@ -2008,9 +2043,9 @@ mod tests {
         );
 
         let store = Arc::new(SnapshotStore::new());
-        let runtime_cfg = Arc::new(RuntimeConfigStore::from_app_config(
+        let (dir, runtime_cfg) = RuntimeConfigStore::persisted_runtime(
             test_app_config_with_bindings(StakePolicy::Minimum, bindings),
-        ));
+        );
         let elections_task = test_elections_task();
 
         let app = routes(false, test_state(store, runtime_cfg.clone(), elections_task).await);
@@ -2035,6 +2070,8 @@ mod tests {
         let cfg = runtime_cfg.get();
         assert!(cfg.bindings["node-a"].enable);
         assert!(!cfg.bindings["node-b"].enable);
+        let saved = AppConfig::load(&dir.path().join("config.json")).unwrap();
+        assert!(saved.bindings["node-a"].enable);
     }
 
     #[tokio::test]

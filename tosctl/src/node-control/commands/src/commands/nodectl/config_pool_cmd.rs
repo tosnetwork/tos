@@ -38,6 +38,8 @@ pub enum PoolAction {
     Ls(PoolLsCmd),
     /// Remove a pool from the configuration
     Rm(PoolRmCmd),
+    /// Drop only the deployment owner hint after independently verifying a moved pool on chain
+    RepairMoved(PoolRepairMovedCmd),
 }
 
 #[derive(clap::Args, Clone)]
@@ -81,7 +83,58 @@ impl PoolCmd {
             PoolAction::Add(cmd) => cmd.run(path).await,
             PoolAction::Ls(cmd) => cmd.run(path).await,
             PoolAction::Rm(cmd) => cmd.run(path).await,
+            PoolAction::RepairMoved(cmd) => {
+                let _lock = AppConfig::lock_for_update(path)?;
+                let mut cfg = AppConfig::load(path)?;
+                cmd.apply(&mut cfg)?;
+                save_config(&cfg, path)
+            }
         }
+    }
+}
+
+#[derive(clap::Args, Clone)]
+pub struct PoolRepairMovedCmd {
+    #[arg(long)]
+    name: String,
+    #[arg(long)]
+    node: String,
+    #[arg(long)]
+    wallet: String,
+    #[arg(long, allow_hyphen_values = true, value_parser = super::utils::address_arg)]
+    address: String,
+    #[arg(long, allow_hyphen_values = true, value_parser = super::utils::address_arg)]
+    owner: String,
+}
+
+impl PoolRepairMovedCmd {
+    fn apply(&self, cfg: &mut AppConfig) -> anyhow::Result<()> {
+        let b = cfg.bindings.get(&self.node).ok_or_else(|| anyhow::anyhow!("missing binding"))?;
+        anyhow::ensure!(
+            b.wallet == self.wallet
+                && b.pool.as_ref() == Some(&self.name)
+                && b.status == common::app_config::BindingStatus::Idle
+                && cfg
+                    .bindings
+                    .values()
+                    .filter(|other| other.pool.as_ref() == Some(&self.name))
+                    .count()
+                    == 1,
+            "expected a single matching idle binding"
+        );
+        let Some(PoolConfig::SNP { address: Some(address), owner }) = cfg.pools.get_mut(&self.name)
+        else {
+            anyhow::bail!("expected a single-nominator pool with a fixed address")
+        };
+        let previous =
+            owner.as_deref().ok_or_else(|| anyhow::anyhow!("missing configured owner"))?;
+        anyhow::ensure!(
+            MsgAddressInt::from_str(address)? == MsgAddressInt::from_str(&self.address)?
+                && MsgAddressInt::from_str(previous)? == MsgAddressInt::from_str(&self.owner)?,
+            "moved pool address or owner changed"
+        );
+        *owner = None;
+        Ok(())
     }
 }
 
@@ -464,6 +517,53 @@ mod tests {
         },
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn repair_moved_changes_only_the_matched_idle_pool_owner_hint() {
+        let cmd = PoolRepairMovedCmd {
+            name: "p".into(),
+            node: "n".into(),
+            wallet: "w".into(),
+            address: format!("-1:{}", "11".repeat(32)),
+            owner: format!("-1:{}", "22".repeat(32)),
+        };
+        let mut cfg = minimal_config();
+        cfg.pools.insert(
+            cmd.name.clone(),
+            PoolConfig::SNP { address: Some(cmd.address.clone()), owner: Some(cmd.owner.clone()) },
+        );
+        let binding = NodeBinding {
+            wallet: cmd.wallet.clone(),
+            pool: Some(cmd.name.clone()),
+            status: BindingStatus::Idle,
+            enable: true,
+        };
+        cfg.bindings.insert(cmd.node.clone(), binding.clone());
+        for case in 0..6 {
+            let mut changed = cfg.clone();
+            let mut requested = cmd.clone();
+            match case {
+                0 => requested.owner = cmd.address.clone(),
+                1 => requested.address = cmd.owner.clone(),
+                2 => requested.wallet = "another".into(),
+                3 => requested.node = "another".into(),
+                4 => changed.bindings.get_mut("n").unwrap().status = BindingStatus::Draining,
+                _ => {
+                    changed.bindings.insert("extra".into(), binding.clone());
+                }
+            }
+            let before = serde_json::to_value(&changed).unwrap();
+            assert!(requested.apply(&mut changed).is_err(), "case {case}");
+            assert_eq!(before, serde_json::to_value(&changed).unwrap());
+        }
+        let mut expected = cfg.clone();
+        expected.pools.insert(
+            cmd.name.clone(),
+            PoolConfig::SNP { address: Some(cmd.address.clone()), owner: None },
+        );
+        cmd.apply(&mut cfg).unwrap();
+        assert_eq!(serde_json::to_value(expected).unwrap(), serde_json::to_value(cfg).unwrap());
+    }
 
     fn minimal_config() -> AppConfig {
         AppConfig {

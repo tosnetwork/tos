@@ -1300,12 +1300,12 @@ impl ElectionRunner {
             let weight = validator_entry.as_ref().map(|(_, entry)| entry.weight);
 
             // Compute and update binding status
-            let is_participating = node.participant.is_some();
+            // The local attempt exists before submission. Only chain evidence confirms it.
             let new_status = Self::compute_node_status(
                 node.excluded,
                 is_validator,
                 node.obligations.pending() || is_next_validator || unknown,
-                is_participating || node.obligations.submitted || is_next_validator,
+                node.obligations.submitted || is_next_validator,
             );
             if new_status != node.binding_status {
                 tracing::info!(

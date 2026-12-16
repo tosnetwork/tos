@@ -201,6 +201,18 @@ impl RuntimeConfigStore {
     }
 
     async fn reload(&self, new_config: AppConfig) -> anyhow::Result<()> {
+        // A disable must take effect even when the RPC or wallet backend is offline.
+        let mut controls = (*self.get()).clone();
+        controls.elections = new_config.elections.clone();
+        for (id, binding) in &mut controls.bindings {
+            if let Some(new) = new_config.bindings.get(id) {
+                binding.enable = new.enable;
+                binding.status = new.status;
+            }
+        }
+        if serde_json::to_value(&controls)? == serde_json::to_value(&new_config)? {
+            return self.update_with(|cfg| *cfg = new_config);
+        }
         if self.explorer_only {
             let rpc_client = Self::load_rpc_client(&new_config).await?;
             let chain_provider: Arc<dyn ChainProvider> =
@@ -220,7 +232,7 @@ impl RuntimeConfigStore {
             return Ok(());
         }
 
-        let vault = SecretVaultBuilder::from_env().await.context("failed to reopen vault")?;
+        let vault = self.vault().context("missing runtime vault")?;
         let rpc_client = Self::load_rpc_client(&new_config).await?;
         let chain_provider: Arc<dyn ChainProvider> =
             Arc::new(DefaultChainProvider::new(rpc_client.clone()));
@@ -242,6 +254,26 @@ impl RuntimeConfigStore {
         *self.state.write().map_err(|e| anyhow::anyhow!("state lock poisoned: {e}"))? = new_state;
         self.updated_at.store(time_format::now(), Ordering::Relaxed);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn persisted_runtime(
+        config: Arc<AppConfig>,
+    ) -> (tempfile::TempDir, Arc<RuntimeConfigStore>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("config.json");
+        secrets_vault::private_file::write_private_atomic(
+            &path,
+            &serde_json::to_vec(&*config).unwrap(),
+        )
+        .unwrap();
+        let runtime =
+            RuntimeConfigStore::from_app_config_at_path(config, path.display().to_string());
+        (dir, Arc::new(runtime))
     }
 
     #[cfg(test)]
@@ -330,11 +362,42 @@ impl RuntimeConfigStore {
     where
         F: FnOnce(&mut AppConfig),
     {
+        self.try_update_with(|cfg| {
+            f(cfg);
+            Ok(())
+        })
+    }
+
+    /// Serialize HTTP policy changes with CLI edits and publish only after durable write.
+    pub(crate) fn update_elections(
+        &self,
+        f: impl FnOnce(&mut AppConfig) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let path = Path::new(&self.config_path);
+        let _lock = AppConfig::lock_for_update(path)?;
+        self.try_update_with(|cfg| {
+            f(cfg)?;
+            let mut last = self.last_file_hash.lock().expect("last_file_hash lock");
+            anyhow::ensure!(
+                last.is_some() && Self::hash_file(path) == *last,
+                "configuration changed or unavailable, retry after reload"
+            );
+            let json = serde_json::to_vec_pretty(cfg)?;
+            Self::write_private_atomic(path, &json)?;
+            *last = Some(Self::hash_bytes(&json));
+            Ok(())
+        })
+    }
+
+    fn try_update_with(
+        &self,
+        f: impl FnOnce(&mut AppConfig) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let mut guard =
             self.state.write().map_err(|e| anyhow::anyhow!("state lock poisoned: {e}"))?;
         let old = Arc::clone(&guard);
         let mut cfg = (*old.config).clone();
-        f(&mut cfg);
+        f(&mut cfg)?;
         *guard = Arc::new(RuntimeState {
             config: Arc::new(cfg),
             vault: old.vault.clone(),
@@ -840,6 +903,47 @@ mod tests {
         let data = std::fs::read_to_string(path).expect("read saved config");
         let value: serde_json::Value = serde_json::from_str(&data).expect("saved config is JSON");
         assert!(value.is_object());
+    }
+
+    #[tokio::test]
+    async fn file_vault_reload_applies_disable_and_keeps_the_live_handle() {
+        let dir = private_tempdir();
+        let url = format!(
+            "file://{}?master_key={}",
+            dir.path().join("vault.json").display(),
+            "11".repeat(32)
+        );
+        let vault = SecretVaultBuilder::from_url(&url).await.unwrap();
+        assert!(SecretVaultBuilder::from_url(&url).await.is_err());
+        let path = dir.path().join("config.json");
+        let mut cfg = (*test_app_config()).clone();
+        cfg.bindings.insert(
+            "n".into(),
+            common::app_config::NodeBinding {
+                wallet: "w".into(),
+                pool: None,
+                enable: true,
+                status: BindingStatus::Validating,
+            },
+        );
+        let write = |cfg: &AppConfig| {
+            RuntimeConfigStore::write_private_atomic(&path, &serde_json::to_vec(cfg).unwrap())
+                .unwrap()
+        };
+        write(&cfg);
+        let mut store = RuntimeConfigStore::from_app_config_at_path(
+            Arc::new(AppConfig::load(&path).unwrap()),
+            path.display().to_string(),
+        );
+        store.explorer_only = false;
+        Arc::get_mut(store.state.get_mut().unwrap()).unwrap().vault = Some(vault.clone());
+        for enable in [false, true, false] {
+            cfg.bindings.get_mut("n").unwrap().enable = enable;
+            write(&cfg);
+            assert!(store.reload_from_file().await);
+            assert_eq!(store.get().bindings["n"].enable, enable);
+            assert!(Arc::ptr_eq(&vault, &store.vault().unwrap()));
+        }
     }
 
     #[test]
