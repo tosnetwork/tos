@@ -46,6 +46,7 @@ def main():
     add("out-of-gas-reading-key", "E-14", gas=12_300)
     rows.append("\t".join(pre_activation))
     legacy = (HERE / "suite-scenarios.tsv").read_text()
+    # Suite 3 rerun at version 17 must charge exactly what version 16 charges.
     for line in legacy.splitlines():
         row = line.split("\t")
         if row[0] in {"s3-valid", "s3-bitflip", "p-two-calls", "p-child-isolated-then-parent"}:

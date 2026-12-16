@@ -596,15 +596,24 @@ requires minimum-hardware calibration before public activation.
 Existing suites keep their version gates. Consensus membership
 and election policy are governed separately from VM availability.
 
-Starting at version 17, suite 3 (SLH-DSA-SHA2-128s) charges 2,500 base gas.
-Version 16 retains the 4,500 base charge. The operand cell charges and the
-single-attempt limit shared with child VMs continue to apply. The complete
-stack-prepared check is 9,039 gas (row `s3-valid-v17` in
+Version 17 keeps the version 16 suite 3 (SLH-DSA-SHA2-128s) tariff of
+4,500 base gas. The operand cell charges and the single-attempt limit shared
+with child VMs are also unchanged. The complete stack-prepared check is
+11,039 gas at both versions (rows `s3-valid` in
+`test/rescue-fee-gate/suite-expected.tsv` and `s3-valid-v17` in
 `test/rescue-fee-gate/mldsa87-expected.tsv`). This VM tariff applies to
 all three quantum wallet recovery profiles. ConfigParam 21 is independent.
-The v16 reference-hardware calibration predates this tariff. Before v17
-activation, measure verification cost and sustained admission capacity on
-the minimum supported validator hardware.
+
+A reduced charge of 2,500 base gas was measured and rejected. It was measured
+on a disposable local version 17 chain and with a paired VM calibration
+harness. At 2,500 gas, suite 3 used about 1.84 times (median) to 2.1 times
+(p99) the CPU per unit of gas of paid ML-DSA-44 checks. Blocks filled with
+suite 3 checks raised the p99 basechain validation time from 266 ms to
+375 ms against a 400 ms block cadence. At 4,500 gas the same ratios were
+about 1.06 (median) and 1.18 (p99), within the p99 acceptance bound of
+1.25. Suites 5 and 6 measured 0.84 and 0.95 and keep their charges.
+Before v17 activation, measure verification cost and sustained admission
+capacity on the minimum supported validator hardware.
 
 ConfigParam 49 encodes the validator signature policy as
 `pq_consensus_policy_v1#a2 suites:uint8`. An absent parameter admits ML-DSA-44
@@ -653,7 +662,7 @@ Keep CP8 at version 16 while installing the release and its matching Config
 and Elector code. CP8 version 17 enables TVM suites 5 (ML-DSA-65) and
 6 (ML-DSA-87) even when CP49 admits only ML-DSA-44. Earlier experimental
 v17 builds assigned 5 to ML-DSA-87 and either rejected 6 or assigned it
-to ML-DSA-65. Some also charged 4,500 for suite 3 instead of 2,500.
+to ML-DSA-65. Some also charged 2,500 for suite 3 instead of 4,500.
 Mixing these builds can change transaction results, gas and state hashes.
 
 This rollout starts from v16. A chain already using the draft v17 numbering
