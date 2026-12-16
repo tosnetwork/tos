@@ -14,3 +14,4 @@ mod tick_clock;
 
 /// Registration deadline covering a postponed election and its full duty.
 pub use registration::pending_until as pending_registration_until;
+pub use runner::ensure_binding_clear;

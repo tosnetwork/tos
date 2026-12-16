@@ -562,6 +562,32 @@ impl RuntimeConfig for RuntimeConfigStore {
     }
 }
 
+/// Resolve the same staking address as the elections service, without creating
+/// missing keys or opening unrelated wallets.
+pub async fn binding_account(
+    config: &AppConfig,
+    binding: &common::app_config::NodeBinding,
+    rpc: Arc<ClientJsonRpc>,
+    vault: Arc<SecretVault>,
+) -> anyhow::Result<[u8; 32]> {
+    let wallet = config.wallets.get(&binding.wallet).context("binding wallet missing")?;
+    let address = open_wallet(wallet, rpc.clone(), Some(vault), false).await?.address();
+    let address = match &binding.pool {
+        Some(name) => open_nominator_pool(
+            config.pools.get(name).context("binding pool missing")?,
+            rpc,
+            &address,
+        )?
+        .address(),
+        None => address,
+    };
+    address
+        .address()
+        .get_bytestring(0)
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid staking address"))
+}
+
 async fn open_wallet(
     wallet_config: &WalletConfig,
     rpc_client: Arc<ClientJsonRpc>,

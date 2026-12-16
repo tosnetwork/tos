@@ -7,6 +7,7 @@
  * This software is provided "AS IS", WITHOUT WARRANTY OF ANY KIND.
  */
 use crate::commands::nodectl::{output_format::OutputFormat, utils::save_config};
+use anyhow::Context;
 use colored::Colorize;
 use common::app_config::{AppConfig, BindingStatus, NodeBinding};
 use std::path::Path;
@@ -67,6 +68,11 @@ impl BindAddCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
         let mut config = AppConfig::load(path)?;
 
+        anyhow::ensure!(
+            !config.bindings.contains_key(&self.node),
+            "Binding already exists for '{}'. Use config bind rm before replacing it.",
+            self.node
+        );
         if !config.nodes.contains_key(&self.node) {
             anyhow::bail!("Node '{}' not found in configuration", self.node);
         }
@@ -111,15 +117,87 @@ impl BindAddCmd {
     }
 }
 
+async fn verify_removal(
+    config: &AppConfig,
+    node: &str,
+    binding: &NodeBinding,
+) -> anyhow::Result<()> {
+    use chain_block::ConfigParamEnum;
+    use elections::providers::{DefaultElectionsProvider, ElectionsProvider};
+    use std::sync::Arc;
+    let rpc = super::utils::try_create_rpc_client(config).await?;
+    let vault = secrets_vault::vault_builder::SecretVaultBuilder::from_env().await?;
+    let account =
+        service::runtime_config::binding_account(config, binding, rpc.clone(), vault.clone())
+            .await?;
+    let adnl = super::utils::node_adnl_config(
+        config.nodes.get(node).context("binding node missing")?,
+        Some(vault),
+    )
+    .await?;
+    let mut provider = DefaultElectionsProvider::new(
+        adnl,
+        Arc::new(contracts::DefaultChainProvider::new(rpc.clone())),
+    );
+    let check = async {
+        let snapshot = provider.elector_snapshot(&[account]).await?;
+        let block = &snapshot.block;
+        let seqno = block.seq_no;
+        let same_block = |id: &chain_rpc_client::v2::data_models::BlockIdExt| {
+            id.workchain == -1
+                && id.shard == i64::MIN
+                && id.seqno == seqno
+                && id.root_hash == block.root_hash.as_slice()
+                && id.file_hash == block.file_hash.as_slice()
+        };
+        let (param, id) = rpc.get_config_param_at(34, seqno).await?;
+        anyhow::ensure!(same_block(&id), "CP34 and Elector checkpoints differ");
+        let ConfigParamEnum::ConfigParam34(current) = param else { anyhow::bail!("invalid CP34") };
+        let next = match rpc.get_optional_config_param_cell_at(36, seqno).await? {
+            Some((cell, id)) => {
+                anyhow::ensure!(same_block(&id), "CP36 and Elector checkpoints differ");
+                let ConfigParamEnum::ConfigParam36(value) =
+                    ConfigParamEnum::construct_from_cell_and_number(cell, 36)?
+                else {
+                    anyhow::bail!("invalid CP36")
+                };
+                Some(value.next_validators)
+            }
+            None => None,
+        };
+        elections::ensure_binding_clear(
+            &mut provider,
+            account,
+            &snapshot,
+            &current.cur_validators,
+            next.as_ref(),
+        )
+        .await?;
+        let header = rpc.get_block_header(-1, &i64::MIN.to_string(), seqno).await?;
+        anyhow::ensure!(
+            header.id.as_ref().is_some_and(same_block)
+                && common::time_format::now().abs_diff(u64::from(header.gen_utime)) <= 60,
+            "binding checkpoint is stale or inconsistent"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let _ = provider.shutdown().await;
+    check
+}
+
 impl BindRmCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
-        let mut config = AppConfig::load(path)?;
+        let original = std::fs::read(path)?;
+        let format = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+        let mut config = AppConfig::load_bytes(&original, format, &path.display().to_string())?;
 
         let binding = config
             .bindings
             .get(&self.node)
             .ok_or_else(|| anyhow::anyhow!("Binding for node '{}' not found", self.node))?;
 
+        anyhow::ensure!(!binding.enable, "Disable elections before removing the binding");
         if binding.status != BindingStatus::Idle {
             anyhow::bail!(
                 "Cannot remove binding for node '{}': status is '{}', must be 'idle'. \
@@ -129,6 +207,13 @@ impl BindRmCmd {
             );
         }
 
+        verify_removal(&config, &self.node, binding)
+            .await
+            .context("cannot confirm stake recovery; binding retained")?;
+        anyhow::ensure!(
+            std::fs::read(path)? == original,
+            "configuration changed during verification; retry removal"
+        );
         config.bindings.remove(&self.node);
         save_config(&config, path)?;
 
@@ -208,4 +293,39 @@ fn print_bindings_table(views: &[BindingView]) {
         );
     }
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn binding_stale_idle_cannot_be_removed_or_overwritten_offline() {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config: AppConfig = serde_json::from_value(serde_json::json!({
+            "nodes": {}, "http": {}, "chain_rpc":{"urls":["http://127.0.0.1:0/"]},
+            "bindings":{"n":{"wallet":"w","enable":true,"status":"idle"}}
+        }))
+        .unwrap();
+        save_config(&config, &path).unwrap();
+        let rm = BindRmCmd { node: "n".into() };
+        let err = rm.run(&path).await.unwrap_err();
+        assert!(err.to_string().contains("Disable elections before"), "{err:#}");
+        config.bindings.get_mut("n").unwrap().enable = false;
+        save_config(&config, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let err = rm.run(&path).await.unwrap_err();
+        assert!(err.to_string().contains("binding retained"), "{err:#}");
+        let add = BindAddCmd { node: "n".into(), wallet: "other".into(), pool: None };
+        let err = add.run(&path).await.unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
 }

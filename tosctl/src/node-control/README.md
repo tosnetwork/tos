@@ -369,7 +369,12 @@ tosctl config bind ls --format json
 
 ##### `config bind rm`
 
-Remove a node binding.
+Disable elections and wait until the service reports `idle` before removing a binding.
+The command opens the configured wallet to resolve the staking account and needs
+node control and chain RPC access. It checks the Elector, current and next sets
+at a recent masterchain checkpoint. An unavailable check leaves the binding in
+place. Use this command before reusing a node name with `config bind add`.
+See [binding lifecycle](docs/tosctl-setup.md#154-binding-statuses) for exit checks.
 
 | Flag | Short form | Description |
 |------|------------|-------------|

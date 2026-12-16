@@ -629,22 +629,42 @@ Each binding has a `status` field that the service manages automatically. The fo
 
 | Status | Description |
 |--------|-------------|
-| **`idle`** | Default state. Elections are disabled or no activity. |
-| **`participating`** | Elections are enabled, stake has been submitted, waiting for validator set. |
-| **`validating`** | Node is in the current validator set. |
-| **`draining`** | Elections were disabled or node left the validator set; waiting for recovery stake to be returned. |
+| **`idle`** | Initial state or no outstanding duties or stake observed at the last successful check. |
+| **`participating`** | Enabled and participating in an election or selected for the next set. |
+| **`validating`** | The binding is in the current validator set, even if future elections are disabled. |
+| **`draining`** | Pending duties or stake remain, or the service cannot confirm that they have cleared. |
 
 **Status transitions** (managed automatically by the service):
 
 ```
 idle -> participating    (elections enabled, elections round is open)
 participating -> validating  (node enters the validator set)
-validating -> draining       (elections disabled, or node leaves the validator set with pending recovery)
-draining -> idle             (recovery stake fully returned)
+validating -> draining       (current term ends with pending stake or duties)
+draining -> idle             (no pending duties, frozen stake or Elector credit)
 validating -> idle           (node leaves the validator set, no pending recovery)
 ```
 
 The service updates binding statuses in the config file automatically. You can observe them via `tosctl config elections show` or by inspecting the config file directly.
+
+For ML-DSA-44, ML-DSA-65 and ML-DSA-87, membership follows the staking
+account (the pool when configured, otherwise the wallet). Rotating the consensus
+key does not change this identity. Membership alone does not prove that the
+node is online or signing.
+
+**Leaving safely**
+
+1. Run `tosctl config elections disable node1`. Keep the node and elections
+   service running through the last scheduled term and all recoveries.
+2. Check `tosctl config elections show`. This reads saved status, which can
+   lag the chain. A first recovery can leave another term frozen. Verify the
+   recovery transactions and actual pool or wallet credits before stopping.
+3. Run `tosctl config bind rm --node node1` with wallet access, node control
+   and chain RPC available. The command checks current and next membership,
+   election participation, every frozen term and returned stake awaiting
+   collection, including between elections. It requires a matching checkpoint
+   within 60 seconds of local time. If verification fails, check clock and
+   synchronization, then retry. It sends no transactions. A successful check
+   cannot confirm delivery of a transfer still in flight.
 
 ### 15.5 Configure Stake Policy
 

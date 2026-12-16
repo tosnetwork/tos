@@ -493,8 +493,8 @@ async fn distinct_wire_credits_drive_recovery_from_one_snapshot() -> anyhow::Res
     node.api = wire_provider(&fixture).await?;
     runner.nodes.insert("node-2".into(), node);
     runner.run().await?;
-    assert_eq!(runner.nodes["node-1"].last_recover_amount, 11);
-    assert_eq!(runner.nodes["node-2"].last_recover_amount, 22);
+    assert_eq!(runner.nodes["node-1"].obligations.credit, 11);
+    assert_eq!(runner.nodes["node-2"].obligations.credit, 22);
     for node in runner.nodes.values() {
         assert!(
             node.last_error.as_deref().is_some_and(|e| e.contains("low wallet balance")),
@@ -527,7 +527,7 @@ async fn late_wire_overflow_preserves_populated_decision_state() -> anyhow::Resu
         runner.run().await?;
         let snapshot = serde_json::to_value(&runner.snapshot_cache.last_elections)?;
         let status = runner.snapshot_cache.last_elections_status.clone();
-        assert_eq!(runner.nodes["node-1"].last_recover_amount, 11);
+        assert_eq!(runner.nodes["node-1"].obligations.credit, 11);
         let bad = elector_fixture::Fixture::new(elector_fixture::Reply {
             frozen_overflow,
             credits: HashMap::from([(
@@ -554,7 +554,7 @@ async fn late_wire_overflow_preserves_populated_decision_state() -> anyhow::Resu
         assert_eq!(runner.past_elections[0].total_stake, 11);
         assert!(runner.nodes["node-1"].stake_accepted);
         assert_eq!(runner.nodes["node-1"].accepted_stake_amount, Some(123));
-        assert_eq!(runner.nodes["node-1"].last_recover_amount, 11);
+        assert_eq!(runner.nodes["node-1"].obligations.credit, 11);
         assert_eq!(good.counts.control.load(Ordering::SeqCst), 1);
         assert_eq!(bad.counts.control.load(Ordering::SeqCst), 1);
         good.no_public_elector()?;
@@ -2940,4 +2940,151 @@ async fn failed_config_read_never_becomes_missing_keys_or_new_signing() {
         assert!(node.participant.is_none() && node.stake_submissions.is_empty());
         assert_eq!(node.validator_config.keys.len(), usize::from(cached));
     }
+}
+
+fn binding_set(account: [u8; 32], algorithm_id: u16) -> ValidatorSet {
+    use chain_block::validators::{
+        PqConsensusKey, consensus_suite_lengths, derive_consensus_key_id,
+    };
+    let public_key = vec![7; consensus_suite_lengths(algorithm_id).unwrap().0];
+    let key_id = derive_consensus_key_id(algorithm_id, &public_key);
+    let key = PqConsensusKey { algorithm_id, key_id, public_key };
+    ValidatorSet::new(
+        1,
+        100,
+        1,
+        vec![chain_block::ValidatorDescr::with_pq_params(account.into(), key, 42, [9; 32].into())],
+    )
+    .unwrap()
+}
+
+fn binding_runner(enabled: bool) -> ElectionRunner {
+    let mut h = TestHarness::new();
+    setup_default_elector(&mut h.elector_mock, 0, 0);
+    setup_default_provider(&mut h.provider_mock, WALLET_BALANCE, None);
+    setup_wallet(&mut h.wallet_mock);
+    h.bindings.insert("n".into(), default_binding(enabled));
+    let mut runner = h.build("n");
+    runner.snapshot_cache.last_validator_set = Some(binding_set([3; 32], 1));
+    runner
+}
+
+#[tokio::test]
+async fn binding_pq_membership_survives_key_rotation_without_local_election_keys() {
+    for (now, next) in [(1, 5), (5, 6), (6, 1)] {
+        let mut runner = binding_runner(true);
+        runner.snapshot_cache.last_validator_set = Some(binding_set([0xaa; 32], now));
+        runner.snapshot_cache.last_next_validator_set = Some(binding_set([0xaa; 32], next));
+        let snapshot = runner.build_validators_snapshot().await;
+        let node = &runner.nodes["n"];
+        assert!(node.is_validator && node.is_next_validator);
+        assert_eq!(snapshot.controlled_nodes[0].weight, Some(42));
+        assert_eq!(node.binding_status, common::app_config::BindingStatus::Validating);
+    }
+}
+
+#[tokio::test]
+async fn binding_disabled_stays_draining_across_terms() {
+    use common::app_config::BindingStatus::*;
+    let mut runner = binding_runner(false);
+    // A recovered first term must not hide a second frozen term.
+    for stage in [0, 3, 1, 2, 4, 5] {
+        let mut s = runner.read_elector_snapshot().await.unwrap();
+        s.elections.finished = stage == 4;
+        if stage == 4 {
+            s.elections.election_id = ELECTION_ID;
+        }
+        s.returned[0].1 = if stage == 3 || stage == 4 { 123 } else { 0 };
+        if stage == 1 {
+            s.past_elections.push(PastElections {
+                election_id: 1,
+                unfreeze_at: 2,
+                stake_held: 1,
+                vset_hash: vec![],
+                frozen_map: HashMap::from([(
+                    [0xaa; 32],
+                    FrozenParticipant {
+                        wallet_addr: [0xaa; 32],
+                        weight: 1,
+                        stake: 100,
+                        banned: false,
+                    },
+                )]),
+                total_stake: 100,
+                bonuses: 0,
+            });
+        }
+        runner.snapshot_cache.last_next_validator_set =
+            (stage == 2).then(|| binding_set([0xaa; 32], 5));
+        if stage == 1 || stage == 3 || stage == 4 {
+            let api = runner.nodes.get_mut("n").unwrap().api.as_mut();
+            let err = ensure_binding_clear(api, [0xaa; 32], &s, &binding_set([3; 32], 1), None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("stake remains"));
+        }
+        runner.run_with_snapshot(s).await.unwrap();
+        runner.build_validators_snapshot().await;
+        assert_eq!(
+            runner.nodes["n"].binding_status,
+            if stage == 0 || stage == 5 { Idle } else { Draining },
+            "stage {stage}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn binding_pool_uses_pool_account_and_persists_first_idle_after_restart() {
+    use common::app_config::BindingStatus;
+    let mut h = TestHarness::new().with_pool();
+    setup_default_elector(&mut h.elector_mock, 0, 0);
+    setup_default_provider(&mut h.provider_mock, WALLET_BALANCE, Some(POOL_BALANCE));
+    setup_wallet(&mut h.wallet_mock);
+    setup_pool(h.pool_mock.as_mut().unwrap());
+    let mut binding = default_binding(false);
+    binding.status = BindingStatus::Draining;
+    h.bindings.insert("n".into(), binding);
+    let mut runner = h.build("n");
+    runner.snapshot_cache.last_validator_set = Some(binding_set([0xaa; 32], 1));
+    runner.run().await.unwrap();
+    runner.build_validators_snapshot().await;
+    assert_eq!(runner.take_binding_status_changes()["n"], BindingStatus::Idle);
+    runner.snapshot_cache.last_validator_set = Some(binding_set(POOL_ADDR, 6));
+    runner.build_validators_snapshot().await;
+    assert!(runner.nodes["n"].is_validator);
+}
+
+#[tokio::test]
+async fn binding_removal_requires_complete_and_clear_elector_and_both_sets() {
+    let mut runner = binding_runner(false);
+    let mut s = runner.read_elector_snapshot().await.unwrap();
+    let account = [0xaa; 32];
+    let other = binding_set([3; 32], 1);
+    let ours = binding_set(account, 5);
+    let api = runner.nodes.get_mut("n").unwrap().api.as_mut();
+    ensure_binding_clear(api, account, &s, &other, None).await.unwrap();
+    for (current, next) in [(&ours, None), (&other, Some(&ours))] {
+        let err = ensure_binding_clear(api, account, &s, current, next).await.unwrap_err();
+        assert!(err.to_string().contains("validator set"));
+    }
+    s.elections.election_id = ELECTION_ID;
+    s.elections.participants.push(Participant::with_wallet_addr(account.to_vec()));
+    let err = ensure_binding_clear(api, account, &s, &other, None).await.unwrap_err();
+    assert!(err.to_string().contains("stake remains"));
+    s.elections.participants.clear();
+    s.returned.clear();
+    let err = ensure_binding_clear(api, account, &s, &other, None).await.unwrap_err();
+    assert!(err.to_string().contains("missing returned stake"));
+}
+
+#[tokio::test]
+async fn binding_unavailable_sets_cannot_establish_idle() {
+    let mut runner = binding_runner(false);
+    runner.snapshot_cache.last_validator_set = None;
+    runner.build_validators_snapshot().await;
+    assert_eq!(runner.nodes["n"].binding_status, common::app_config::BindingStatus::Draining);
+    runner.snapshot_cache.last_validator_set = Some(binding_set([3; 32], 1));
+    runner.snapshot_cache.next_set_read_failed = true;
+    runner.build_validators_snapshot().await;
+    assert_eq!(runner.nodes["n"].binding_status, common::app_config::BindingStatus::Draining);
 }
