@@ -380,6 +380,24 @@ tosctl config bind ls
 tosctl config bind ls --format json
 ```
 
+##### `config bind attach-pool`
+
+For a direct wallet binding, disable elections and complete the exit checks
+in [§15.4](docs/tosctl-setup.md#154-binding-statuses) before changing the staking
+account. Stop the elections service and keep node control and RPC available.
+Verify the pool code, address, owner and validator role independently first.
+
+```bash
+tosctl config bind attach-pool --node node0 --wallet op0 --pool pool0 --address "$POOL" --owner "$OWNER"
+```
+
+The binding must match the named wallet, have no pool, be disabled and be
+idle. The command checks the original wallet using the same live checks as
+`bind rm`. It saves the new pool and binding together only if the file is
+unchanged. A matching unbound pool entry from a previous attempt is reusable.
+Omit `--owner` for an independently verified moved pool registered by address.
+The operation keeps elections disabled and sends no transaction.
+
 ##### `config bind rm`
 
 Disable elections and wait until the service reports `idle` before removing a binding.

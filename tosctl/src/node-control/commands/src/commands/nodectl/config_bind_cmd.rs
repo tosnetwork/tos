@@ -9,7 +9,7 @@
 use crate::commands::nodectl::{output_format::OutputFormat, utils::save_config};
 use anyhow::Context;
 use colored::Colorize;
-use common::app_config::{AppConfig, BindingStatus, NodeBinding};
+use common::app_config::{AppConfig, BindingStatus, NodeBinding, PoolConfig};
 use std::path::Path;
 
 #[derive(clap::Args, Clone)]
@@ -23,6 +23,8 @@ pub struct BindCmd {
 pub enum BindAction {
     /// Bind a wallet (and optionally a pool) to a node
     Add(BindAddCmd),
+    /// Convert an idle direct binding to a single-nominator pool after checking the old account
+    AttachPool(AttachPoolCmd),
     /// Remove a node binding (only allowed when binding is in idle state)
     Rm(BindRmCmd),
     /// List all node bindings
@@ -57,6 +59,7 @@ pub struct BindLsCmd {
 impl BindCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
         match &self.action {
+            BindAction::AttachPool(cmd) => cmd.run(path).await,
             BindAction::Add(cmd) => cmd.run(path).await,
             BindAction::Rm(cmd) => cmd.run(path).await,
             BindAction::Ls(cmd) => cmd.run(path).await,
@@ -78,6 +81,61 @@ fn save_binding_change(config: &AppConfig, path: &Path, original: &[u8]) -> anyh
         "configuration changed during verification; retry binding change"
     );
     save_config(config, path)
+}
+
+#[derive(clap::Args, Clone)]
+pub struct AttachPoolCmd {
+    #[arg(long)]
+    node: String,
+    #[arg(long)]
+    wallet: String,
+    #[arg(long)]
+    pool: String,
+    #[arg(long, allow_hyphen_values = true, value_parser = super::utils::address_arg)]
+    address: String,
+    #[arg(long, allow_hyphen_values = true, value_parser = super::utils::address_arg)]
+    owner: Option<String>,
+}
+
+impl AttachPoolCmd {
+    fn prepare(&self, config: &AppConfig) -> anyhow::Result<AppConfig> {
+        let binding = config.bindings.get(&self.node).context("missing direct binding")?;
+        anyhow::ensure!(
+            binding.wallet == self.wallet
+                && binding.pool.is_none()
+                && !binding.enable
+                && binding.status == BindingStatus::Idle,
+            "expected a disabled, idle direct binding for the specified wallet"
+        );
+        anyhow::ensure!(
+            config.nodes.contains_key(&self.node) && config.wallets.contains_key(&self.wallet),
+            "missing node or wallet"
+        );
+        anyhow::ensure!(
+            !self.pool.trim().is_empty()
+                && !config.bindings.values().any(|b| b.pool.as_ref() == Some(&self.pool)),
+            "missing pool name or pool already bound"
+        );
+        let pool =
+            PoolConfig::SNP { address: Some(self.address.clone()), owner: self.owner.clone() };
+        if let Some(existing) = config.pools.get(&self.pool) {
+            anyhow::ensure!(existing == &pool, "existing pool registration differs");
+        }
+        let mut updated = config.clone();
+        updated.pools.insert(self.pool.clone(), pool);
+        updated.bindings.get_mut(&self.node).unwrap().pool = Some(self.pool.clone());
+        Ok(updated)
+    }
+
+    async fn run(&self, path: &Path) -> anyhow::Result<()> {
+        let (original, config) = binding_config(path)?;
+        let updated = self.prepare(&config)?;
+        // Check the old wallet, never the prospective pool. Commit both changes together.
+        verify_removal(&config, &self.node, &config.bindings[&self.node])
+            .await
+            .context("cannot confirm direct stake recovery; binding retained")?;
+        save_binding_change(&updated, path, &original)
+    }
 }
 
 impl BindAddCmd {
@@ -308,6 +366,54 @@ fn print_bindings_table(views: &[BindingView]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn attach_pool_requires_clear_direct_stake_and_matching_configuration() {
+        let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+            "nodes":{"n":{"server_address":"127.0.0.1:1","server_key":{"name":"fixture"},"client_key":{"name":"fixture"},"timeouts":1}},
+            "wallets":{"w":{"key":{"name":"fixture"},"version":"V4R2","subwallet_id":42}},
+            "http": {}, "chain_rpc":{"urls":["http://127.0.0.1:0/"]},
+            "bindings":{"n":{"wallet":"w"}}
+        })).unwrap();
+        let cmd = AttachPoolCmd {
+            node: "n".into(),
+            wallet: "w".into(),
+            pool: "p".into(),
+            address: format!("-1:{}", "11".repeat(32)),
+            owner: None,
+        };
+        let staged = cmd.prepare(&cfg).unwrap();
+        assert_eq!(staged.bindings["n"].pool.as_deref(), Some("p"));
+        assert!(!staged.bindings["n"].enable);
+        assert!(cfg.pools.is_empty() && cfg.bindings["n"].pool.is_none());
+        let mut partial = cfg.clone();
+        partial.pools = staged.pools.clone();
+        assert!(cmd.prepare(&partial).is_ok());
+        for case in 0..6 {
+            let mut changed = partial.clone();
+            match case {
+                0 => changed.bindings.get_mut("n").unwrap().enable = true,
+                1 => changed.bindings.get_mut("n").unwrap().status = BindingStatus::Draining,
+                2 => changed.bindings.get_mut("n").unwrap().pool = Some("other".into()),
+                3 => changed.bindings.get_mut("n").unwrap().wallet = "other".into(),
+                4 => {
+                    changed.bindings.insert("other".into(), staged.bindings["n"].clone());
+                }
+                _ => {
+                    changed
+                        .pools
+                        .insert("p".into(), PoolConfig::SNP { address: None, owner: None });
+                }
+            }
+            assert!(cmd.prepare(&changed).is_err(), "case {case}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = serde_json::to_vec(&cfg).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        assert!(cmd.run(&path).await.unwrap_err().to_string().contains("binding retained"));
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
 
     #[tokio::test]
     async fn binding_stale_idle_cannot_be_removed_or_overwritten_offline() {
