@@ -272,7 +272,9 @@ macro_rules! legacy_batch {
     ($name:ident, $len:ident, $affine:ident, $decode:ident, $mult:ident, $compress:ident) => {
         fn $name(points: &[&[u8; $len]], scalars: &[&[u8; BLS_SCALAR_LEN]]) -> Result<[u8; $len]> {
             let n = points.len();
-            assert!((2..32).contains(&n) && n == scalars.len());
+            if !(2..32).contains(&n) || n != scalars.len() {
+                fail!(ExceptionCode::UnknownError);
+            }
             const WINDOW: usize = 4;
             const ROW: usize = 1 << (WINDOW - 1);
             let mut table = vec![blst::$affine::default(); n * ROW];
