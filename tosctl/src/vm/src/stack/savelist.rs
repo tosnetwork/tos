@@ -85,8 +85,8 @@ impl SaveList {
 impl fmt::Display for SaveList {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         writeln!(f, "--- Control registers ------------------")?;
-        for i in 0..Self::NUMREGS {
-            if let Some(item) = &self.storage[i] {
+        for (i, slot) in self.storage.iter().enumerate() {
+            if let Some(item) = slot {
                 writeln!(f, "{}: {}", i, item)?
             }
         }

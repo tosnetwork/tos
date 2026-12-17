@@ -404,3 +404,21 @@ impl fmt::Debug for InstructionExt {
         write!(f, "{}", self.proto.name)
     }
 }
+
+#[test]
+fn missing_decoded_operands_return_errors() {
+    let mut cmd = InstructionExt::default();
+    assert!(cmd.cell().is_err());
+    assert!(cmd.creg().is_err());
+    assert!(cmd.biginteger_mut().is_err());
+    assert!(cmd.division_mode().is_err());
+    assert!(cmd.integer().is_err());
+    assert!(cmd.length().is_err());
+    assert!(cmd.slice().is_err());
+    assert!(cmd.sreg().is_err());
+    assert!(cmd.sregs().is_err());
+    assert!(cmd.sregs3().is_err());
+    assert!(cmd.length_and_index().is_err());
+    assert!(cmd.var(0).is_err());
+    assert!(cmd.var_mut(0).is_err());
+}

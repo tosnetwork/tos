@@ -79,11 +79,13 @@ enum Handler {
 pub struct Handlers {
     directs: [Option<Handler>; 256],
     subsets: Vec<Handlers>,
+    // Preserve the first registration conflict across chained and nested builders.
+    conflict: Option<u8>,
 }
 
 impl Default for Handlers {
     fn default() -> Self {
-        Handlers { directs: [None; 256], subsets: Vec::new() }
+        Handlers { directs: [None; 256], subsets: Vec::new(), conflict: None }
     }
 }
 
@@ -91,7 +93,7 @@ impl Handlers {
     fn new() -> Self {
         Self::default()
     }
-    pub(super) fn new_code_page_0() -> Handlers {
+    pub(super) fn new_code_page_0() -> std::result::Result<Handlers, u8> {
         let mut handlers = Handlers::new();
         handlers
             .add_code_page_0_part_stack()
@@ -115,7 +117,10 @@ impl Handlers {
                     .set_range(0xF1..0xFF, execute_setcp)
                     .set(0xFF, execute_setcp),
             );
-        handlers
+        match handlers.conflict {
+            Some(code) => Err(code),
+            None => Ok(handlers),
+        }
     }
 
     fn add_code_page_0_part_stack(&mut self) -> &mut Handlers {
@@ -1052,37 +1057,31 @@ impl Handlers {
     }
 
     fn add_subset(&mut self, code: u8, subset: &mut Handlers) -> &mut Handlers {
-        match self.directs[code as usize] {
-            Some(Handler::Direct(_)) => {
-                panic!("Slot for subset {:02x} is already occupied", code)
-            }
-            None => {
-                self.directs[code as usize] = Some(Handler::Subset(self.subsets.len()));
-                self.subsets.push(std::mem::take(subset))
-            }
-            _ => panic!("Subset {:02x} is already registered", code),
+        self.conflict = self.conflict.or(subset.conflict);
+        if self.register_handler(code, Handler::Subset(self.subsets.len())) {
+            self.subsets.push(std::mem::take(subset));
         }
         self
     }
 
-    fn register_handler(&mut self, code: u8, handler: ExecuteHandler) {
-        match self.directs[code as usize] {
-            None => self.directs[code as usize] = Some(Handler::Direct(handler)),
-            Some(Handler::Direct(_)) => {
-                panic!("Code {:02x} is already registered", code)
-            }
-            _ => panic!("Slot for code {:02x} is already occupied", code),
+    fn register_handler(&mut self, code: u8, handler: Handler) -> bool {
+        let slot = &mut self.directs[code as usize];
+        if slot.is_some() {
+            self.conflict.get_or_insert(code);
+            return false;
         }
+        *slot = Some(handler);
+        true
     }
 
     fn set(&mut self, code: u8, handler: ExecuteHandler) -> &mut Handlers {
-        self.register_handler(code, handler);
+        self.register_handler(code, Handler::Direct(handler));
         self
     }
 
     fn set_range(&mut self, codes: Range<u8>, handler: ExecuteHandler) -> &mut Handlers {
         for code in codes {
-            self.register_handler(code, handler);
+            self.register_handler(code, Handler::Direct(handler));
         }
         self
     }
@@ -1108,4 +1107,14 @@ impl fmt::Debug for Handlers {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         print_handlers(self, f, String::new())
     }
+}
+
+#[test]
+fn nested_opcode_conflicts_reach_root() {
+    let mut child = Handlers::new();
+    child.set(1, execute_nop).set_range(1..3, execute_nop);
+    let mut root = Handlers::new();
+    root.add_subset(0xfe, &mut child);
+    assert_eq!(root.conflict, Some(1));
+    assert!(Handlers::new_code_page_0().is_ok());
 }

@@ -79,7 +79,7 @@ fn store_var(engine: &mut Engine, name: &'static str, max_bits: usize, sign: boo
     x.append_raw(&vec, bytes * 8)?;
     if b.can_append(&x) {
         let mut b = engine.cmd.var_mut(1)?.as_builder_mut()?;
-        b.append_builder(&x).expect("free space was checked before");
+        b.append_builder(&x)?;
         engine.cc.stack.push_builder(b);
         Ok(())
     } else {

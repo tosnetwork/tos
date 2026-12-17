@@ -67,9 +67,8 @@ impl IntegerData {
     pub fn mask(bits: usize) -> Self {
         IntegerData::one()
             .shl::<Quiet>(bits)
-            .unwrap()
-            .sub::<Quiet>(&IntegerData::one())
-            .unwrap_or_default()
+            .and_then(|shifted| shifted.sub::<Quiet>(&IntegerData::one()))
+            .unwrap_or_else(|_| Self::nan())
     }
 
     /// Clears value (sets to 0).

@@ -16,7 +16,7 @@ use crate::{
     },
     stack::{integer::IntegerData, StackItem},
 };
-use chain_block::{SliceData, Status};
+use chain_block::{Result, SliceData, Status};
 
 fn unary<F>(engine: &mut Engine, name: &'static str, operation: F) -> Status
 where
@@ -45,14 +45,14 @@ where
 
 fn common_prefix<F>(engine: &mut Engine, name: &'static str, operation: F) -> Status
 where
-    F: Fn(Option<SliceData>, Option<SliceData>) -> StackItem,
+    F: Fn(Option<SliceData>, Option<SliceData>) -> Result<StackItem>,
 {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
     let s0 = engine.cmd.var(0)?.as_slice()?;
     let s1 = engine.cmd.var(1)?.as_slice()?;
     let (_, r_s1, r_s0) = SliceData::common_prefix(s1, s0);
-    let r = operation(r_s1, r_s0);
+    let r = operation(r_s1, r_s0)?;
     engine.cc.stack.push(r);
     Ok(())
 }
@@ -86,48 +86,48 @@ pub(super) fn execute_sdfirst(engine: &mut Engine) -> Status {
 /// with the data of s′, returning −1, 0, or 1 depending on the result. s > s` => 1
 pub(super) fn execute_sdlexcmp(engine: &mut Engine) -> Status {
     common_prefix(engine, "SDLEXCMP", |r_s1, r_s0| {
-        int!(if r_s0.is_none() && r_s1.is_none() {
-            0
-        } else if r_s0.is_some() && r_s1.is_some() {
-            if r_s1.unwrap().get_next_bit().unwrap() {
-                1
-            } else {
-                -1
+        let cmp = match (r_s1, r_s0) {
+            (None, None) => 0,
+            (Some(_), None) => 1,
+            (None, Some(_)) => -1,
+            (Some(mut left), Some(_)) => {
+                if left.get_next_bit()? {
+                    1
+                } else {
+                    -1
+                }
             }
-        } else if r_s1.is_some() {
-            1
-        } else {
-            -1
-        })
+        };
+        Ok(int!(cmp))
     })
 }
 
 /// SDEQ(s s′ – s ≈ s′), checks whether the data parts of s and s′ coincide,
 /// equivalent to SDLEXCMP; ISZERO.
 pub(super) fn execute_sdeq(engine: &mut Engine) -> Status {
-    common_prefix(engine, "SDEQ", |r_s1, r_s0| boolean!(r_s0.is_none() && r_s1.is_none()))
+    common_prefix(engine, "SDEQ", |r_s1, r_s0| Ok(boolean!(r_s0.is_none() && r_s1.is_none())))
 }
 
 /// SDPFX (s s′ – ?), checks whether s is a prefix of s′.
 pub(super) fn execute_sdpfx(engine: &mut Engine) -> Status {
-    common_prefix(engine, "SDPFX", |r_s1, _| boolean!(r_s1.is_none()))
+    common_prefix(engine, "SDPFX", |r_s1, _| Ok(boolean!(r_s1.is_none())))
 }
 
 /// SDPFXREV (s s′ – ?), checks whether s′ is a prefix of s, equivalent
 /// to SWAP; SDPFX.
 pub(super) fn execute_sdpfxrev(engine: &mut Engine) -> Status {
-    common_prefix(engine, "SDPFXREV", |_, r_s0| boolean!(r_s0.is_none()))
+    common_prefix(engine, "SDPFXREV", |_, r_s0| Ok(boolean!(r_s0.is_none())))
 }
 
 /// SDPPFX (s s′ – ?), checks whether s is a proper prefix of s′
 /// (i.e., prefix distinct from s′).
 pub(super) fn execute_sdppfx(engine: &mut Engine) -> Status {
-    common_prefix(engine, "SDPPFX", |r_s1, r_s0| boolean!(r_s0.is_some() && r_s1.is_none()))
+    common_prefix(engine, "SDPPFX", |r_s1, r_s0| Ok(boolean!(r_s0.is_some() && r_s1.is_none())))
 }
 
 /// SDPPFXREV (s s′ – ?), checks whether s′ is a proper prefix of s.
 pub(super) fn execute_sdppfxrev(engine: &mut Engine) -> Status {
-    common_prefix(engine, "SDPPFXREV", |r_s1, r_s0| boolean!(r_s0.is_none() && r_s1.is_some()))
+    common_prefix(engine, "SDPPFXREV", |r_s1, r_s0| Ok(boolean!(r_s0.is_none() && r_s1.is_some())))
 }
 
 /// SDSFX(s s′ – ?), checks whether s is a suffix of s′.

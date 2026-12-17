@@ -74,7 +74,7 @@ pub(super) fn execute_poseidon2_hash7(engine: &mut Engine) -> Status {
     // The domain constant sits in lane 0 and the result is lane 0: no capacity
     // element and no padding rule beyond that.
     let result = permute_stack_state(engine, "POSEIDON2_HASH7")?;
-    engine.cc.stack.push(StackItem::int(IntegerData::from_unsigned_bytes_be(&result[0])));
+    engine.cc.stack.push(StackItem::int(IntegerData::from_unsigned_bytes_be(result[0])));
     Ok(())
 }
 
@@ -97,7 +97,7 @@ fn path_depth(value: &IntegerData) -> Result<usize> {
     let bytes = value.as_u256()?;
     let depth =
         if bytes[..31].iter().any(|byte| *byte != 0) { usize::MAX } else { usize::from(bytes[31]) };
-    if depth < 1 || depth > PATH7_MAX_DEPTH {
+    if !(1..=PATH7_MAX_DEPTH).contains(&depth) {
         fail!(
             ExceptionCode::RangeCheckError,
             "Poseidon2 path depth is outside the permitted range"
@@ -216,6 +216,6 @@ pub(super) fn execute_poseidon2_path7(engine: &mut Engine) -> Status {
     if node.is_some() {
         fail!(ExceptionCode::CellUnderflow, "Poseidon2 path is longer than its depth");
     }
-    engine.cc.stack.push(StackItem::int(IntegerData::from_unsigned_bytes_be(&carry)));
+    engine.cc.stack.push(StackItem::int(IntegerData::from_unsigned_bytes_be(carry)));
     Ok(())
 }

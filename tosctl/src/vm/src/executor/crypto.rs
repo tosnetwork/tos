@@ -345,12 +345,13 @@ pub(super) fn execute_ristretto_255_validate<T: OperationBehavior>(engine: &mut 
 }
 
 // 2 ^ 252 + 27742317777372353535851937790883648493
+// 7237005577332262213973186563042994240857116359379907606001950938285454250989 in big-endian order.
 static RISTRETTO_255_L: LazyLock<Arc<IntegerData>> = LazyLock::new(|| {
-    Arc::new(
-        "7237005577332262213973186563042994240857116359379907606001950938285454250989"
-            .parse()
-            .unwrap(),
-    )
+    Arc::new(IntegerData::from_unsigned_bytes_be([
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x14, 0xde, 0xf9, 0xde, 0xa2, 0xf7, 0x9c, 0xd6, 0x58, 0x12, 0x63, 0x1a, 0x5c, 0xf5,
+        0xd3, 0xed,
+    ]))
 });
 
 /// RIST255_ADD (x y – x+y)

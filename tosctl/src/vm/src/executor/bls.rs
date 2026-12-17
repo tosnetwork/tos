@@ -27,10 +27,7 @@ use chain_block::{
     ExceptionCode, Result, SliceData, Status, BLS_G1_LEN, BLS_G2_LEN, BLS_PUBLIC_KEY_LEN,
     BLS_SCALAR_LEN, BLS_SIG_LEN,
 };
-use std::{
-    str::FromStr,
-    sync::{Arc, LazyLock},
-};
+use std::sync::{Arc, LazyLock};
 
 // G1-points and public keys: 48-byte slice.
 // G2-points and signatures: 96-byte slice.
@@ -42,13 +39,13 @@ use std::{
 // Utils
 //
 
+// 52435875175126190479447740508185965837690552500527637822603658699938581184513 in big-endian order.
 static R: LazyLock<Arc<IntegerData>> = LazyLock::new(|| {
-    Arc::new(
-        IntegerData::from_str(
-            "52435875175126190479447740508185965837690552500527637822603658699938581184513",
-        )
-        .expect("Wrong blst R value string"),
-    )
+    Arc::new(IntegerData::from_unsigned_bytes_be([
+        0x73, 0xed, 0xa7, 0x53, 0x29, 0x9d, 0x7d, 0x48, 0x33, 0x39, 0xd8, 0x08, 0x09, 0xa1, 0xd8,
+        0x05, 0x53, 0xbd, 0xa4, 0x02, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00,
+        0x00, 0x01,
+    ]))
 });
 
 fn slice_to_msg(slice: &SliceData) -> Result<Vec<u8>> {
