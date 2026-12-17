@@ -84,7 +84,6 @@ impl PoolCmd {
             PoolAction::Ls(cmd) => cmd.run(path).await,
             PoolAction::Rm(cmd) => cmd.run(path).await,
             PoolAction::RepairMoved(cmd) => {
-                let _lock = AppConfig::lock_for_update(path)?;
                 let mut cfg = AppConfig::load(path)?;
                 cmd.apply(&mut cfg)?;
                 save_config(&cfg, path)
@@ -567,6 +566,7 @@ mod tests {
 
     fn minimal_config() -> AppConfig {
         AppConfig {
+            source_digest: None,
             nodes: HashMap::new(),
             wallets: HashMap::new(),
             agent_wallets: HashMap::new(),

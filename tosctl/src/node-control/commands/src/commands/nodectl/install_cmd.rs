@@ -166,6 +166,7 @@ impl InstallWizardCmd {
             // Nodes require ADNL key configuration which must be set up
             // after the validator-engine is running. Start with an empty map.
             let config = AppConfig {
+                source_digest: None,
                 nodes: HashMap::new(),
                 wallets,
                 agent_wallets: HashMap::new(),

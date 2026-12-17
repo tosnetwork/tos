@@ -682,11 +682,27 @@ impl RuntimeConfig for RuntimeConfigStore {
 pub async fn binding_account(
     config: &AppConfig,
     binding: &common::app_config::NodeBinding,
+    target: Option<&PoolConfig>,
     rpc: Arc<ClientJsonRpc>,
     vault: Arc<SecretVault>,
 ) -> anyhow::Result<[u8; 32]> {
     let wallet = config.wallets.get(&binding.wallet).context("binding wallet missing")?;
     let address = open_wallet(wallet, rpc.clone(), Some(vault), false).await?.address();
+    resolve_binding_account(config, binding, target, rpc, address)
+}
+
+fn resolve_binding_account(
+    config: &AppConfig,
+    binding: &common::app_config::NodeBinding,
+    target: Option<&PoolConfig>,
+    rpc: Arc<ClientJsonRpc>,
+    address: MsgAddressInt,
+) -> anyhow::Result<[u8; 32]> {
+    // Validate the staged pool exactly as load_pools does. Its address must
+    // never replace the old account for the Elector recovery check.
+    if let Some(pool) = target {
+        open_nominator_pool(pool, rpc.clone(), &address).context("invalid target pool")?;
+    }
     let address = match &binding.pool {
         Some(name) => open_nominator_pool(
             config.pools.get(name).context("binding pool missing")?,
@@ -860,8 +876,37 @@ mod tests {
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
 
+    #[tokio::test]
+    async fn attach_validates_target_but_checks_obligations_on_direct_wallet() {
+        let config = test_app_config();
+        let binding = serde_json::from_str(r#"{"wallet":"w"}"#).unwrap();
+        let rpc = Arc::new(
+            ClientJsonRpc::connect_many(vec![("http://127.0.0.1:1/".into(), None)], None).unwrap(),
+        );
+        let addr =
+            |byte: &str| MsgAddressInt::from_str(&format!("-1:{}", byte.repeat(32))).unwrap();
+        let validator = addr("11");
+        let owner = addr("22");
+        let pool = NominatorWrapperImpl::calculate_address(-1, &owner, &validator).unwrap();
+        let check = |address: MsgAddressInt, owner: Option<String>| {
+            let target = PoolConfig::SNP { address: Some(address.to_string()), owner };
+            resolve_binding_account(
+                &config,
+                &binding,
+                Some(&target),
+                rpc.clone(),
+                validator.clone(),
+            )
+        };
+        assert_eq!(check(pool, Some(owner.to_string())).unwrap(), [0x11; 32]);
+        assert_eq!(check(addr("33"), None).unwrap(), [0x11; 32]);
+        let error = check(addr("33"), Some(owner.to_string())).unwrap_err();
+        assert!(format!("{error:#}").contains("calculated pool address"));
+    }
+
     fn test_app_config() -> Arc<AppConfig> {
         Arc::new(AppConfig {
+            source_digest: None,
             nodes: HashMap::new(),
             wallets: HashMap::new(),
             pools: HashMap::new(),

@@ -224,6 +224,10 @@ impl RemoveUserCmd {
             .ok_or_else(|| anyhow::anyhow!("user '{}' not found in config", self.username))?
             .clone();
 
+        // A rejected config edit must leave the referenced secret intact.
+        auth.users.retain(|u| u.username != self.username);
+        save_config(&config, config_path)?;
+
         if let Some(ref secret_name) = entry.password_name {
             match SecretVaultBuilder::from_env().await {
                 Ok(vault) => {
@@ -241,9 +245,6 @@ impl RemoveUserCmd {
                 }
             }
         }
-
-        auth.users.retain(|u| u.username != self.username);
-        save_config(&config, config_path)?;
 
         println!("{} user '{}'", "Removed".red().bold(), self.username);
         Ok(())

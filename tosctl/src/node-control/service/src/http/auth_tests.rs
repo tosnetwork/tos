@@ -50,6 +50,7 @@ fn app_cfg_with_auth_and_proxies(
     trusted_proxies: Vec<std::net::IpAddr>,
 ) -> Arc<common::app_config::AppConfig> {
     Arc::new(common::app_config::AppConfig {
+        source_digest: None,
         nodes: HashMap::new(),
         wallets: HashMap::new(),
         pools: HashMap::new(),
@@ -82,6 +83,7 @@ fn app_cfg_with_auth_and_proxies(
 
 fn app_cfg_no_auth() -> Arc<common::app_config::AppConfig> {
     Arc::new(common::app_config::AppConfig {
+        source_digest: None,
         nodes: HashMap::new(),
         wallets: HashMap::new(),
         pools: HashMap::new(),

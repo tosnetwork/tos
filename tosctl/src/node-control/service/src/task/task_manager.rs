@@ -365,6 +365,7 @@ mod tests {
     fn runtime_config() -> Arc<dyn RuntimeConfig> {
         Arc::new(NoopRuntimeConfig {
             app_config: Arc::new(AppConfig {
+                source_digest: None,
                 nodes: HashMap::new(),
                 wallets: HashMap::new(),
                 pools: HashMap::new(),

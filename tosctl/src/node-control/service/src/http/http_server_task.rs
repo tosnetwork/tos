@@ -1326,6 +1326,7 @@ mod tests {
         bindings: HashMap<String, NodeBinding>,
     ) -> Arc<AppConfig> {
         Arc::new(AppConfig {
+            source_digest: None,
             nodes: HashMap::new(),
             wallets: HashMap::new(),
             pools: HashMap::new(),
@@ -1354,6 +1355,7 @@ mod tests {
 
     fn test_app_config_no_elections() -> Arc<AppConfig> {
         Arc::new(AppConfig {
+            source_digest: None,
             nodes: HashMap::new(),
             wallets: HashMap::new(),
             pools: HashMap::new(),

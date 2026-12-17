@@ -435,6 +435,7 @@ mod tests {
 
     fn test_app_config(auth: AuthConfig) -> AppConfig {
         AppConfig {
+            source_digest: None,
             nodes: HashMap::new(),
             wallets: HashMap::new(),
             pools: HashMap::new(),

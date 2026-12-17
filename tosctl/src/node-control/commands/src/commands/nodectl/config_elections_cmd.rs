@@ -141,7 +141,6 @@ impl ShowCmd {
 
 impl StakePolicySetCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
-        let _lock = AppConfig::lock_for_update(path)?;
         let mut config = AppConfig::load(path)?;
 
         if self.reset {
@@ -201,7 +200,6 @@ impl StakePolicySetCmd {
 
 impl TickIntervalCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
-        let _lock = AppConfig::lock_for_update(path)?;
         let mut config = AppConfig::load(path)?;
         config
             .elections
@@ -217,7 +215,6 @@ impl TickIntervalCmd {
 impl MaxFactorCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
         validate_max_factor(self.value)?;
-        let _lock = AppConfig::lock_for_update(path)?;
         let mut config = AppConfig::load(path)?;
         config
             .elections
@@ -232,7 +229,6 @@ impl MaxFactorCmd {
 
 impl EnableCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
-        let _lock = AppConfig::lock_for_update(path)?;
         let mut config = AppConfig::load(path)?;
 
         for node_id in &self.nodes {
@@ -250,7 +246,6 @@ impl EnableCmd {
 
 impl DisableCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
-        let _lock = AppConfig::lock_for_update(path)?;
         let mut config = AppConfig::load(path)?;
 
         for node_id in &self.nodes {

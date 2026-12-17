@@ -392,11 +392,16 @@ tosctl config bind attach-pool --node node0 --wallet op0 --pool pool0 --address 
 ```
 
 The binding must match the named wallet, have no pool, be disabled and be
-idle. The command checks the original wallet using the same live checks as
+idle. With `--owner`, the service and CLI both require the pool address derived
+from the owner and validator wallet. The CLI checks the original wallet using the same live checks as
 `bind rm`. It saves the new pool and binding together only if the file is
 unchanged. A matching unbound pool entry from a previous attempt is reusable.
 Omit `--owner` for an independently verified moved pool registered by address.
 The operation keeps elections disabled and sends no transaction.
+
+CLI configuration updates check the file revision under the same directory
+lock as the service. If another writer changed the file, inspect the latest
+configuration and any completed operations before retrying the edit.
 
 ##### `config bind rm`
 

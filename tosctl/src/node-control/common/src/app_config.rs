@@ -1281,6 +1281,9 @@ impl ProofVerifierConfig {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct AppConfig {
+    /// Exact input revision for optimistic CLI updates. None means create-only.
+    #[serde(skip)]
+    pub source_digest: Option<[u8; 32]>,
     pub nodes: HashMap<String, AdnlConfig>,
     #[serde(default)]
     pub wallets: HashMap<String, WalletConfig>,
@@ -1401,6 +1404,7 @@ impl AppConfig {
             other => anyhow::bail!("Unsupported config extension: {other}"),
         };
 
+        config.source_digest = Some(chain_block::sha256_digest(data));
         config.chain_rpc.normalize();
         config.validate()?;
 

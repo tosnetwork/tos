@@ -67,22 +67,6 @@ impl BindCmd {
     }
 }
 
-fn binding_config(path: &Path) -> anyhow::Result<(Vec<u8>, AppConfig)> {
-    let original = std::fs::read(path)?;
-    let format = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
-    let config = AppConfig::load_bytes(&original, format, &path.display().to_string())?;
-    Ok((original, config))
-}
-
-fn save_binding_change(config: &AppConfig, path: &Path, original: &[u8]) -> anyhow::Result<()> {
-    let _lock = AppConfig::lock_for_update(path)?;
-    anyhow::ensure!(
-        std::fs::read(path)? == original,
-        "configuration changed during verification; retry binding change"
-    );
-    save_config(config, path)
-}
-
 #[derive(clap::Args, Clone)]
 pub struct AttachPoolCmd {
     #[arg(long)]
@@ -129,19 +113,24 @@ impl AttachPoolCmd {
     }
 
     async fn run(&self, path: &Path) -> anyhow::Result<()> {
-        let (original, config) = binding_config(path)?;
+        let config = AppConfig::load(path)?;
         let (direct, updated) = self.prepare(&config)?;
         // Check the old wallet, never the prospective pool. Commit both changes together.
-        verify_removal(&config, &self.node, direct)
-            .await
-            .context("cannot confirm direct stake recovery; binding retained")?;
-        save_binding_change(&updated, path, &original)
+        verify_removal(
+            &config,
+            &self.node,
+            direct,
+            Some(updated.pools.get(&self.pool).context("missing staged pool")?),
+        )
+        .await
+        .context("cannot confirm direct stake recovery; binding retained")?;
+        save_config(&updated, path)
     }
 }
 
 impl BindAddCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
-        let (original, mut config) = binding_config(path)?;
+        let mut config = AppConfig::load(path)?;
 
         anyhow::ensure!(
             !config.bindings.contains_key(&self.node),
@@ -178,7 +167,7 @@ impl BindAddCmd {
             status: Default::default(),
         };
         config.bindings.insert(self.node.clone(), binding);
-        save_binding_change(&config, path, &original)?;
+        save_config(&config, path)?;
 
         let pool_info = self.pool.as_deref().map(|p| format!(", pool='{}'", p)).unwrap_or_default();
         println!(
@@ -196,15 +185,21 @@ async fn verify_removal(
     config: &AppConfig,
     node: &str,
     binding: &NodeBinding,
+    target: Option<&PoolConfig>,
 ) -> anyhow::Result<()> {
     use chain_block::ConfigParamEnum;
     use elections::providers::{DefaultElectionsProvider, ElectionsProvider};
     use std::sync::Arc;
     let rpc = super::utils::try_create_rpc_client(config).await?;
     let vault = secrets_vault::vault_builder::SecretVaultBuilder::from_env().await?;
-    let account =
-        service::runtime_config::binding_account(config, binding, rpc.clone(), vault.clone())
-            .await?;
+    let account = service::runtime_config::binding_account(
+        config,
+        binding,
+        target,
+        rpc.clone(),
+        vault.clone(),
+    )
+    .await?;
     let adnl = super::utils::node_adnl_config(
         config.nodes.get(node).context("binding node missing")?,
         Some(vault),
@@ -263,7 +258,7 @@ async fn verify_removal(
 
 impl BindRmCmd {
     pub async fn run(&self, path: &Path) -> anyhow::Result<()> {
-        let (original, mut config) = binding_config(path)?;
+        let mut config = AppConfig::load(path)?;
 
         let binding = config
             .bindings
@@ -280,11 +275,11 @@ impl BindRmCmd {
             );
         }
 
-        verify_removal(&config, &self.node, binding)
+        verify_removal(&config, &self.node, binding, None)
             .await
             .context("cannot confirm stake recovery; binding retained")?;
         config.bindings.remove(&self.node);
-        save_binding_change(&config, path, &original)?;
+        save_config(&config, path)?;
 
         println!("\n{} Binding {} removed\n", "OK".green().bold(), self.node);
         Ok(())
