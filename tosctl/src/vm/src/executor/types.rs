@@ -407,18 +407,24 @@ impl fmt::Debug for InstructionExt {
 
 #[test]
 fn missing_decoded_operands_return_errors() {
+    fn check<T>(result: Result<T>) {
+        assert_eq!(
+            result.err().as_ref().and_then(crate::error::tvm_exception_code),
+            Some(ExceptionCode::InvalidOpcode)
+        );
+    }
     let mut cmd = InstructionExt::default();
-    assert!(cmd.cell().is_err());
-    assert!(cmd.creg().is_err());
-    assert!(cmd.biginteger_mut().is_err());
-    assert!(cmd.division_mode().is_err());
-    assert!(cmd.integer().is_err());
-    assert!(cmd.length().is_err());
-    assert!(cmd.slice().is_err());
-    assert!(cmd.sreg().is_err());
-    assert!(cmd.sregs().is_err());
-    assert!(cmd.sregs3().is_err());
-    assert!(cmd.length_and_index().is_err());
-    assert!(cmd.var(0).is_err());
-    assert!(cmd.var_mut(0).is_err());
+    check(cmd.cell());
+    check(cmd.creg());
+    check(cmd.biginteger_mut());
+    check(cmd.division_mode());
+    check(cmd.integer());
+    check(cmd.length());
+    check(cmd.slice());
+    check(cmd.sreg());
+    check(cmd.sregs());
+    check(cmd.sregs3());
+    check(cmd.length_and_index());
+    check(cmd.var(0));
+    check(cmd.var_mut(0));
 }
