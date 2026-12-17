@@ -604,9 +604,10 @@ cell charges and the single-attempt limit shared with child VMs are the same
 at both versions. The complete stack-prepared check is 11,039 gas at
 version 16 and 15,539 gas at version 17 (rows `s3-valid` and `s3-v17-valid`
 in `test/rescue-fee-gate/suite-expected.tsv`, and `s3-valid-v17` in
-`test/rescue-fee-gate/mldsa87-expected.tsv`). At version 17 a budget that
-ends anywhere before 34 + 9,000 gas runs out at the base charge (rows
-`s3-v17-out-of-gas-v16-base` and `s3-v17-out-of-gas-base-last`). The
+`test/rescue-fee-gate/mldsa87-expected.tsv`). At version 17 a gas limit
+from 34 through 9,033 runs out at the base charge (rows
+`s3-v17-out-of-gas-v16-base` and `s3-v17-out-of-gas-base-last`); a limit
+below 34 runs out earlier, at opcode dispatch. The
 version 17 tariff covers about 575 µs of verification at 37 ns per gas. This
 VM tariff applies to all three quantum wallet recovery profiles.
 ConfigParam 21 is independent.
