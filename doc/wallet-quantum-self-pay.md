@@ -109,12 +109,13 @@ The CLI checks both CP21 budgets independently before signing.
 | --- | ---: | ---: |
 | v2 ML-DSA-87 PRIMARY | 32,000 | 34,000 |
 | v3 ML-DSA-65 PRIMARY | 26,000 | 29,000 |
-| v2 or v3 SLH-DSA RESCUE | 21,000 | 26,000 |
+| v2 or v3 SLH-DSA RESCUE | 25,500 | 30,500 |
 
 At an unadjusted CP21 credit of 20,000, neither PRIMARY nor RESCUE payments
 work for v2 or v3 wallets. A chain that serves these wallets must raise the
 basechain CP21 credit to at least the PRIMARY figure of the profile it
-supports; that credit also covers RESCUE.
+supports; that credit also covers RESCUE. The paid execution limit must meet
+the RESCUE figure as well, which is the higher one for v3.
 
 Add `--rescue` to pay with the enrolled SLH-DSA key. A rescue payment
 uses the current proven authority, epoch
@@ -131,7 +132,7 @@ window.
 
 The branch chain CI rehearses this flow on disposable chains for v16 ML-DSA-44
 and v17 ML-DSA-87 and ML-DSA-65 at CP21 32,000. Separate v17 runs deploy and pay
-through each newer profile's rescue key at CP21 21,000. The v3 rescue run also
+through each newer profile's rescue key at CP21 25,500. The v3 rescue run also
 checks that the CLI rejects a PRIMARY payment at that credit. Each run creates a
 wallet with the CLI, funds it from the disposable Genesis wallet, and
 broadcasts the first payment with a pin derived from the chain's local
@@ -287,6 +288,15 @@ costs more than admission credit because successor validation is paid after
 acceptance. The remaining admission margin is small and must remain a release
 gate. Fixture configuration is v16; live-genesis acceptance is still pending.
 
+Nothing changes for this wallet at version 16: the SLH-DSA check keeps its
+4,500 gas base charge there, and the figures above stand. From version 17 the
+base charge is 9,000. The native emulator, run with the same configuration at
+version 17, measures 24,046 gas before acceptance for a v1 RESCUE payment
+(19,546 at version 16), with PRIMARY unchanged at 13,269. A v1 wallet used on
+a version 17 chain therefore cannot use RESCUE at a CP21 credit of 20,000,
+where the request runs out of gas before acceptance and no transaction is
+committed. It can at a credit of 32,000.
+
 
 ## ML-DSA-87 wallet profile (v17)
 
@@ -300,7 +310,7 @@ lock for suite 6. The receiver requires global version 17 for external
 messages. The v1 bytecode hash remains
 `4f4d4d55622992eeee9b4db05c2b447ca05d9c49e6ad5d027c7f9b16d759b93b`.
 
-With the v17 base charges of 12,000 gas for suite 6 and 4,500 gas for
+With the v17 base charges of 12,000 gas for suite 6 and 9,000 gas for
 SLH-DSA, the sandbox measured the following minimum initial credits for
 these transaction shapes.
 
@@ -308,16 +318,16 @@ these transaction shapes.
 | --- | ---: |
 | PRIMARY first payment with StateInit | 28,603 |
 | PRIMARY subsequent payment | 28,603 |
-| SLH-DSA RESCUE configure with StateInit | 20,916 |
-| SLH-DSA RESCUE lock with StateInit | 20,864 |
-| SLH-DSA RESCUE payment after lock | 20,594 |
-| SLH-DSA RESCUE migrate on a deployed wallet | 20,846 |
+| SLH-DSA RESCUE configure with StateInit | 25,416 |
+| SLH-DSA RESCUE lock with StateInit | 25,364 |
+| SLH-DSA RESCUE payment after lock | 25,094 |
+| SLH-DSA RESCUE migrate on a deployed wallet | 25,346 |
 
 No tested recovery operation fits in the unadjusted 20,000 basechain gas
-credit: at 20,000 a RESCUE payment runs out of gas before acceptance, so no
-transaction is committed and the replay guard is unchanged. All of them fit
-in the CLI's 21,000 RESCUE credit, and PRIMARY payments require the sandbox's
-higher test credit. The
+credit: at 20,000, and at 25,093, a RESCUE payment runs out of gas before
+acceptance, so no transaction is committed and the replay guard is unchanged;
+at 25,094 the same message pays. All of them fit in the CLI's 25,500 RESCUE
+credit, and PRIMARY payments require the sandbox's higher test credit. The
 sandbox verifies that configure puts the account in rescue-only mode and a
 subsequent migration authorizes both new keys at the original address. It also
 verifies that a paid out-of-gas first payment keeps the replay guard and emits
@@ -325,7 +335,7 @@ no transfer. For the CLI, wallet creation, restoration from the original
 identity and mnemonic, first payment with StateInit, and subsequent payment
 from the restored vault are one release check. Enable 32,000 basechain gas
 credit through governance on the target chain for v2 PRIMARY payments;
-that credit also covers the v2 rescue command, which needs at least 21,000.
+that credit also covers the v2 rescue command, which needs at least 25,500.
 The wallet contract does not change network fee parameters.
 
 The hosted PQ election workflow includes a separate four-validator wallet
@@ -358,10 +368,10 @@ three, four and eight bytes.
 | V3 role | Measured minimum pre-ACCEPT credit | Measured minimum paid limit |
 | --- | ---: | ---: |
 | PRIMARY | 23,103 | 26,545 |
-| RESCUE | 20,594 | 24,036 |
+| RESCUE | 25,094 | 28,536 |
 
 The CLI adds headroom with the separate preflight budgets above. At
-20,000 credit neither v3 role can deploy or pay. At 21,000 credit the v3
+20,000 credit neither v3 role can deploy or pay. At 25,500 credit the v3
 RESCUE key can deploy and pay if the paid limit meets its requirement; at
 26,000 credit PRIMARY can as well. At 32,000 credit both roles have sufficient
 credit for the tested single-transfer path. Confirm the paid limit and
