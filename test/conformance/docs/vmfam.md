@@ -19,7 +19,7 @@ test does.
 | `vm-closure-fuzz` | 2,000 | `vm_closure_fuzz.py`, the frozen seed set 1..5 × 400 (also the `fuzz` family of `vm_family_scenarios.py`) | `test-vm-endstate` |
 | `vm-varuint` | 28 | `vm_varuint_scenarios.py --write` | `test-vm-endstate`; `--check` authored rules |
 | `vm-library` | 10 | `vm_library_scenarios.py`, with its library collection | `test-vm-endstate` with the collection; `--check-native` authored effects |
-| `pq-suite-parity` | 143 | `suite-scenarios.tsv` | `test-pq-suite-parity`, `suite-expected.tsv` |
+| `pq-suite-parity` | 147 | `suite-scenarios.tsv` | `test-pq-suite-parity`, `suite-expected.tsv` |
 | `pq-version` | 80 | `version_scenarios.py` | `test-pq-suite-parity` |
 | `pq-v16-parity` | 330 | `test/pq-readiness/scenarios.py` on `test/pq-mldsa44/prepare_vectors.py` vectors, with the func and tol bindings | `test-pq-v16-parity` |
 | `pq-falcon512-parity` | 161 | `test/pq-falcon512/prepare.py`, `compile_probes.py`, `exotic.py` | `test-pq-falcon512-parity` |
@@ -99,7 +99,8 @@ dictionary is no collection.
 255 and `rtos-pq-chksig` 5 rows, all in the gas of PQ signature verification, which the current C++ VM
 charges less than the build that filled those files (a valid ML-DSA-44 suite-1 check: 57,127 recorded,
 3,339 now; an opcode-gates ML-DSA-44 row: 50,156 recorded, 156 now; an SLH-DSA suite-3 check in
-`rtos-pq-chksig`: 764,488 recorded, 11,039 now).
+`rtos-pq-chksig`: 764,488 recorded, 15,539 now; these run at version 19, and suite 3 charges 9,000
+base gas from version 17).
 
 ## Reproducing
 

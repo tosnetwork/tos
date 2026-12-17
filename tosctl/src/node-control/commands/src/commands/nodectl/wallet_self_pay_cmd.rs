@@ -137,11 +137,11 @@ const MLDSA87_MIN_PAYMENT_GAS_LIMIT: u64 = 34_000;
 // limit. Reserve headroom in both separate budgets.
 const MLDSA65_MIN_GAS_CREDIT: u64 = 26_000;
 const MLDSA65_MIN_PAYMENT_GAS_LIMIT: u64 = 29_000;
-// A v17 SLH-DSA single transfer requires 20,594 credit and a 24,036 paid
+// A v17 SLH-DSA single transfer requires 25,094 credit and a 28,536 paid
 // limit; the costliest measured RESCUE operation, configure with StateInit,
-// requires 20,916 credit. Reserve headroom in both separate budgets.
-const V17_RESCUE_MIN_GAS_CREDIT: u64 = 21_000;
-const V17_RESCUE_MIN_PAYMENT_GAS_LIMIT: u64 = 26_000;
+// requires 25,416 credit. Reserve headroom in both separate budgets.
+const V17_RESCUE_MIN_GAS_CREDIT: u64 = 25_500;
+const V17_RESCUE_MIN_PAYMENT_GAS_LIMIT: u64 = 30_500;
 
 fn identity_schema(profile: Profile) -> &'static str {
     match profile {
@@ -834,9 +834,9 @@ mod tests {
         use chain_block::GasLimitsPrices;
         for (credit, limit, error) in [
             (20_000, 2_000_000, Some("gas credit")),
-            (20_999, 2_000_000, Some("gas credit")),
-            (21_000, 25_999, Some("paid gas limit")),
-            (21_000, 26_000, None),
+            (25_499, 2_000_000, Some("gas credit")),
+            (25_500, 30_499, Some("paid gas limit")),
+            (25_500, 30_500, None),
         ] {
             let gas =
                 GasLimitsPrices { gas_credit: credit, gas_limit: limit, ..Default::default() }
@@ -923,7 +923,7 @@ mod tests {
     fn mldsa65_payment_requires_credit_and_paid_gas_independently() {
         use chain_block::GasLimitsPrices;
         for (role, exact_credit, exact_limit) in
-            [(PaymentRole::Primary, 26_000, 29_000), (PaymentRole::Rescue, 21_000, 26_000)]
+            [(PaymentRole::Primary, 26_000, 29_000), (PaymentRole::Rescue, 25_500, 30_500)]
         {
             for (credit, limit, error) in [
                 (exact_credit - 1, 2_000_000, Some("gas credit")),

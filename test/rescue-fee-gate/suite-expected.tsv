@@ -17,6 +17,10 @@ s3-out-of-gas-dispatch	-14	34	99	2
 s3-out-of-gas-base	-14	4534	99	2
 s3-out-of-gas-base-last	-14	4534	99	2
 s3-out-of-gas-first-load	-14	4634	99	2
+s3-v17-valid	0	15539	-1	2
+s3-v17-out-of-gas-v16-base	-14	9034	99	2
+s3-v17-out-of-gas-base-last	-14	9034	99	2
+s3-v17-out-of-gas-first-load	-14	9134	99	2
 s4-h20w4-valid	0	6340	-1	2
 s4-h20w4-bitflip	0	6340	0	2
 s4-h20w4-other-message	0	6340	0	2

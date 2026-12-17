@@ -169,13 +169,14 @@ SHA-256 backend. That means one of:
 A validator on the portable backend is not allowed, on either architecture.
 
 The reason is the price of the SLH-DSA rescue check (TVM `PQCHECKSIG_SUITE`
-suite 3): 4,500 base gas at versions 16 and 17, plus cell loads. The price
-was calibrated for validators that verify with SHA-NI: one verification of
+suite 3): 4,500 base gas at version 16 and 9,000 from version 17, plus cell
+loads. The price assumes validators that verify with SHA-NI: one verification of
 an adversarially chosen signature was put at 210-360 µs
 (`crypto/vm/pqops.h`), the upper figure being the testnet VPS class. This
-establishes the reference class for the price. Version 17 still needs
-verification and sustained admission measurements on the minimum supported
-validator hardware. Where
+establishes the reference class for the price. The version 17 charge was
+set after measurement; its acceptance calibration, and the verification and
+sustained admission measurements on the minimum supported validator
+hardware, are still to be run. Where
 `crypto/vm/pqops.h` and [GlobalVersions.md](GlobalVersions.md) say SHA-NI,
 read: the hardware backend of the architecture.
 

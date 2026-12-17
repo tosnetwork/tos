@@ -593,7 +593,7 @@ def fee_schedule_for(config: "NetworkConfig") -> dict[str, str]:
         if config.quantum_v17_cli_credit:
             credit = 32000
         elif config.quantum_v17_rescue_credit:
-            credit = 21000
+            credit = 25500
         else:
             credit = 20000
         return {

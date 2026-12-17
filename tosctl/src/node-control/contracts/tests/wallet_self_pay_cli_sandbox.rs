@@ -14,8 +14,8 @@ use wallet_pq_signer::{
 
 const TOS: u64 = 1_000_000_000;
 // The wallet CLI's minimum v17 RESCUE budgets.
-const RESCUE_CREDIT: u64 = 21_000;
-const RESCUE_PAID_LIMIT: u64 = 26_000;
+const RESCUE_CREDIT: u64 = 25_500;
+const RESCUE_PAID_LIMIT: u64 = 30_500;
 
 #[test]
 fn restored_mldsa44_mnemonic_signs_first_and_subsequent_self_pay_payments() {
