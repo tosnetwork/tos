@@ -33,6 +33,13 @@ use std::{
     },
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReloadScope {
+    None,
+    Elections,
+    All,
+}
+
 pub struct RuntimeConfigStore {
     /// Combined config + dynamic state, swapped atomically on updates.
     state: RwLock<Arc<RuntimeState>>,
@@ -41,7 +48,7 @@ pub struct RuntimeConfigStore {
     /// Path to the config file on disk, used for save/reload.
     config_path: String,
     /// Hash of the last config file content we loaded, to detect external changes.
-    last_file_hash: Mutex<Option<u64>>,
+    last_file_hash: Mutex<Option<[u8; 32]>>,
     /// Read-only explorer mode never opens a vault or operator wallets.
     explorer_only: bool,
 }
@@ -141,7 +148,7 @@ impl RuntimeConfigStore {
     /// Creates an rpc client, opens vault and loads the master wallet.
     /// If any operation fails, returns an error.
     pub async fn initialize(app_cfg: Arc<AppConfig>, config_path: String) -> anyhow::Result<Self> {
-        let hash = Self::hash_file(&Path::new(&config_path));
+        let hash = app_cfg.source_digest;
 
         let vault = Some(SecretVaultBuilder::from_env().await?);
         let rpc_client = Self::load_rpc_client(&app_cfg).await?;
@@ -178,7 +185,7 @@ impl RuntimeConfigStore {
         app_cfg: Arc<AppConfig>,
         config_path: String,
     ) -> anyhow::Result<Self> {
-        let hash = Self::hash_file(Path::new(&config_path));
+        let hash = app_cfg.source_digest;
         let rpc_client = Self::load_rpc_client(&app_cfg).await?;
         let chain_provider: Arc<dyn ChainProvider> =
             Arc::new(DefaultChainProvider::new(rpc_client.clone()));
@@ -200,7 +207,18 @@ impl RuntimeConfigStore {
         })
     }
 
-    async fn reload(&self, new_config: AppConfig) -> anyhow::Result<()> {
+    // Loading RPC clients and wallets can take longer than a config edit.
+    // Never publish an obsolete enable after an operator has saved a stop.
+    fn check_reload_revision(&self, config: &AppConfig) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            config.source_digest.is_some()
+                && Self::hash_file(Path::new(&self.config_path)) == config.source_digest,
+            "configuration changed during reload; retrying on next poll"
+        );
+        Ok(())
+    }
+
+    async fn reload(&self, new_config: AppConfig) -> anyhow::Result<ReloadScope> {
         // A disable must take effect even when the RPC or wallet backend is offline.
         let mut controls = (*self.get()).clone();
         controls.elections = new_config.elections.clone();
@@ -211,7 +229,24 @@ impl RuntimeConfigStore {
             }
         }
         if serde_json::to_value(&controls)? == serde_json::to_value(&new_config)? {
-            return self.update_with(|cfg| *cfg = new_config);
+            self.check_reload_revision(&new_config)?;
+            self.update_with(|cfg| *cfg = new_config)?;
+            return Ok(ReloadScope::All);
+        }
+        // A mixed edit may need slow or unavailable dependencies. Stop bidding
+        // before attempting that rebuild. Never partially apply an enable.
+        let disable = |id: &String| new_config.bindings.get(id).is_some_and(|b| !b.enable);
+        if !self.explorer_only && self.get().bindings.iter().any(|(id, b)| b.enable && disable(id))
+        {
+            self.update_with(|cfg| {
+                for (id, binding) in &mut cfg.bindings {
+                    if disable(id) {
+                        binding.enable = false;
+                    }
+                }
+            })?;
+            tracing::warn!("applied election disables; remaining configuration pending reload");
+            return Ok(ReloadScope::Elections);
         }
         if self.explorer_only {
             let rpc_client = Self::load_rpc_client(&new_config).await?;
@@ -226,10 +261,11 @@ impl RuntimeConfigStore {
                 chain_provider,
                 master_wallet: Arc::new(ReadOnlyWallet),
             });
+            self.check_reload_revision(&new_state.config)?;
             *self.state.write().map_err(|e| anyhow::anyhow!("state lock poisoned: {e}"))? =
                 new_state;
             self.updated_at.store(time_format::now(), Ordering::Relaxed);
-            return Ok(());
+            return Ok(ReloadScope::All);
         }
 
         let vault = self.vault().context("missing runtime vault")?;
@@ -251,9 +287,10 @@ impl RuntimeConfigStore {
             chain_provider,
             master_wallet,
         });
+        self.check_reload_revision(&new_state.config)?;
         *self.state.write().map_err(|e| anyhow::anyhow!("state lock poisoned: {e}"))? = new_state;
         self.updated_at.store(time_format::now(), Ordering::Relaxed);
-        Ok(())
+        Ok(ReloadScope::All)
     }
 
     #[cfg(test)]
@@ -310,7 +347,9 @@ impl RuntimeConfigStore {
     #[cfg(test)]
     pub fn from_app_config_at_path(app_config: Arc<AppConfig>, config_path: String) -> Self {
         Self {
-            last_file_hash: Mutex::new(Self::hash_file(Path::new(&config_path))),
+            last_file_hash: Mutex::new(
+                app_config.source_digest.or_else(|| Self::hash_file(Path::new(&config_path))),
+            ),
             config_path,
             ..Self::from_app_config(app_config)
         }
@@ -507,42 +546,62 @@ impl RuntimeConfigStore {
         secrets_vault::private_file::write_private_atomic(path, data)
     }
 
+    pub(crate) fn verify_startup_revision(&self) -> anyhow::Result<()> {
+        let loaded = *self.last_file_hash.lock().expect("last_file_hash lock");
+        if let Some(expected) = loaded {
+            anyhow::ensure!(
+                Self::hash_file(Path::new(&self.config_path)) == Some(expected),
+                "configuration changed during startup; restart with the latest file"
+            );
+        }
+        Ok(())
+    }
+
     /// Reload config from the file if it has changed externally.
     pub async fn reload_from_file(&self) -> bool {
-        let current_hash = Self::hash_file(&Path::new(&self.config_path));
-        let last_hash = *self.last_file_hash.lock().expect("last_file_hash lock");
-        if current_hash == last_hash {
-            return false;
-        }
+        self.reload_scope_from_file().await != ReloadScope::None
+    }
 
-        tracing::info!("config changed, reloading from '{}'", self.config_path);
-        match AppConfig::load(Path::new(&self.config_path)) {
-            Ok(file_cfg) => match self.reload(file_cfg).await {
-                Ok(()) => {
-                    *self.last_file_hash.lock().expect("last_file_hash lock") = current_hash;
-                    true
-                }
-                Err(e) => {
-                    tracing::error!("reload config error: {:#}", e);
-                    false
-                }
-            },
+    pub(crate) async fn reload_scope_from_file(&self) -> ReloadScope {
+        let path = Path::new(&self.config_path);
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
             Err(e) => {
                 tracing::error!("reload config error: path='{}' error={:#}", self.config_path, e);
-                false
+                return ReloadScope::None;
+            }
+        };
+        let current_hash = Self::hash_bytes(&bytes);
+        if *self.last_file_hash.lock().expect("last_file_hash lock") == Some(current_hash) {
+            return ReloadScope::None;
+        }
+        tracing::info!("config changed, reloading from '{}'", self.config_path);
+        let format = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+        let result = match AppConfig::load_bytes(&bytes, format, &self.config_path) {
+            Ok(cfg) => self.reload(cfg).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(scope) => {
+                // A partial update matches neither revision. Retry the full file
+                // next tick, even if the operator restores the previous bytes.
+                *self.last_file_hash.lock().expect("last_file_hash lock") =
+                    (scope == ReloadScope::All).then_some(current_hash);
+                scope
+            }
+            Err(e) => {
+                tracing::error!("reload config error: {:#}", e);
+                ReloadScope::None
             }
         }
     }
 
-    fn hash_file(path: &Path) -> Option<u64> {
+    fn hash_file(path: &Path) -> Option<[u8; 32]> {
         std::fs::read(path).ok().map(|data| Self::hash_bytes(&data))
     }
 
-    fn hash_bytes(data: &[u8]) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        data.hash(&mut hasher);
-        hasher.finish()
+    fn hash_bytes(data: &[u8]) -> [u8; 32] {
+        chain_block::sha256_digest(data)
     }
 
     async fn load_rpc_client(app_cfg: &AppConfig) -> anyhow::Result<Arc<ClientJsonRpc>> {
@@ -948,6 +1007,64 @@ mod tests {
         let data = std::fs::read_to_string(path).expect("read saved config");
         let value: serde_json::Value = serde_json::from_str(&data).expect("saved config is JSON");
         assert!(value.is_object());
+    }
+
+    #[tokio::test]
+    async fn startup_tracks_loaded_bytes_even_if_disable_arrives_before_initialize() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = (*test_app_config()).clone();
+        cfg.bindings
+            .insert("n".into(), serde_json::from_str(r#"{"wallet":"w","enable":true}"#).unwrap());
+        std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let loaded = Arc::new(AppConfig::load(&path).unwrap());
+        cfg.bindings.get_mut("n").unwrap().enable = false;
+        std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let store = RuntimeConfigStore::from_app_config_at_path(loaded, path.display().to_string());
+        assert!(
+            store
+                .verify_startup_revision()
+                .unwrap_err()
+                .to_string()
+                .contains("configuration changed during startup")
+        );
+        let stale = (*store.get()).clone();
+        assert_eq!(store.reload_scope_from_file().await, ReloadScope::All);
+        assert!(!store.get().bindings["n"].enable);
+        assert!(
+            store.reload(stale).await.unwrap_err().to_string().contains("changed during reload")
+        );
+        assert!(!store.get().bindings["n"].enable);
+        store.verify_startup_revision().unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_disable_survives_failed_reload_without_enabling_other_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = (*test_app_config()).clone();
+        cfg.bindings
+            .insert("n".into(), serde_json::from_str(r#"{"wallet":"w","enable":true}"#).unwrap());
+        cfg.bindings.insert("other".into(), serde_json::from_str(r#"{"wallet":"x"}"#).unwrap());
+        let original = serde_json::to_vec(&cfg).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let mut store = RuntimeConfigStore::from_app_config_at_path(
+            Arc::new(AppConfig::load(&path).unwrap()),
+            path.display().to_string(),
+        );
+        store.explorer_only = false; // No vault: a full rebuild must fail.
+        cfg.bindings.get_mut("n").unwrap().enable = false;
+        cfg.bindings.get_mut("n").unwrap().pool = Some("missing".into());
+        cfg.bindings.get_mut("other").unwrap().enable = true;
+        std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(store.reload_scope_from_file().await, ReloadScope::Elections);
+        assert_eq!(store.reload_scope_from_file().await, ReloadScope::None);
+        assert!(!store.get().bindings["n"].enable);
+        assert!(!store.get().bindings["other"].enable);
+        assert!(store.get().bindings["n"].pool.is_none());
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(store.reload_scope_from_file().await, ReloadScope::All);
+        assert!(store.get().bindings["n"].enable);
     }
 
     #[tokio::test]

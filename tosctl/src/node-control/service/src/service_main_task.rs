@@ -9,7 +9,7 @@
 use crate::{
     http::http_server_task,
     indexer::IndexerStore,
-    runtime_config::RuntimeConfigStore,
+    runtime_config::{ReloadScope, RuntimeConfigStore},
     task::{
         ContractsTask, ElectionsTask, IndexerTask, VotingTask,
         task_manager::{TaskController, shutdown_tasks},
@@ -182,6 +182,10 @@ async fn run_with_profile(
         );
     }
 
+    // Do not start elections with an obsolete snapshot after opening the vault.
+    if startup.contains(&"elections") {
+        runtime_cfg.verify_startup_revision()?;
+    }
     for name in &startup {
         let task =
             tasks.get(name).with_context(|| format!("startup task '{name}' is not registered"))?;
@@ -207,12 +211,19 @@ async fn run_with_profile(
         tokio::select! {
             _ = &mut timeout => {
                 // Reload config from file if changed
-                if runtime_cfg.reload_from_file().await {
-                    if profile == ServiceProfile::Explorer {
+                match runtime_cfg.reload_scope_from_file().await {
+                    ReloadScope::None => {}
+                    ReloadScope::Elections => {
+                        if let Some(task) = tasks.get("elections") {
+                            let _ = task.restart().await;
+                        }
+                    }
+                    ReloadScope::All if profile == ServiceProfile::Explorer => {
                         if let Some(task) = tasks.get("indexer") {
                             let _ = task.restart().await;
                         }
-                    } else {
+                    }
+                    ReloadScope::All => {
                         for task in tasks.values() {
                             let _ = task.restart().await;
                         }

@@ -655,7 +655,20 @@ node is online or signing.
 
 1. Run `tosctl config elections disable node1`. Keep the node and elections
    service running through the last scheduled term and all recoveries.
-   Verify the reload and elections task restart in the service logs. A saved
+   Check the service journal from the time you saved the change. For a normal
+   reload look for `config changed, reloading from` followed by
+   `elections task restarted after stop` with no intervening `reload config error`.
+   For a mixed edit, `applied election disables; remaining configuration pending reload`
+   means only the stops were applied first. Confirm the elections task restart.
+   Resolve any remaining reload error. Without a confirmed restart, treat a
+   failed reload as potentially still bidding. Correct the file and restart
+   the elections service before the next round. Older file-vault builds
+   require a service restart after disabling.
+
+   Between elections expect `no active elections` or `elections are finished`.
+   Confirm the binding shows enabled **no** and check for vault or reload errors
+   since restart. During an open round look for
+   `node [node1] skip elections: excluded=true`. A saved
    disable does not prove that the running task has applied it or cancel
    an already submitted stake. A local attempt alone does not count as
    `participating` without Elector confirmation or next-set membership.
@@ -666,8 +679,12 @@ node is online or signing.
    write can leave stale status on disk. A first recovery can leave another
    term frozen. The task sends recovery requests only during an open election.
    After unfreezing, `draining` can therefore last until the next open round.
-   Verify the
-   recovery transactions and actual pool or wallet credits before stopping.
+   The log `send recover stake` records a request only. Check the receiving
+   account's transaction history in the explorer for the successful incoming
+   recovery from the Elector. Record its transaction hash, amount and term.
+   Cross-check the credited balance with `tosctl config pool ls` or, for a
+   direct binding, `tosctl config wallet ls`. A balance alone cannot identify
+   a receipt. Repeat for every outstanding stake before stopping.
 3. After all duties have ended, all recoveries have arrived and the binding
    is `idle`, stop the tosctl service if it holds an exclusive file vault.
    Keep validator control and chain RPC available. If other nodes share the
