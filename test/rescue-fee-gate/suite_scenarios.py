@@ -236,6 +236,43 @@ def main(out, *, include_mldsa87=False):
     add("s3-out-of-gas-base", "E-14", "int:3", msg, CTX_AUTH, ssig, spk, budget=4_000)
     add("s3-out-of-gas-base-last", "E-14", "int:3", msg, CTX_AUTH, ssig, spk, budget=4_533)
     add("s3-out-of-gas-first-load", "E-14", "int:3", msg, CTX_AUTH, ssig, spk, budget=4_534)
+    # From version 17 the flat charge is 9,000. The budget that passes the base charge at
+    # version 16 runs out at it (consumed 9,034), as does 9,033; 9,034 passes it and runs out
+    # at the first operand cell load.
+    add("s3-v17-valid", "V", "int:3", msg, CTX_AUTH, ssig, spk, version=17)
+    add(
+        "s3-v17-out-of-gas-v16-base",
+        "E-14",
+        "int:3",
+        msg,
+        CTX_AUTH,
+        ssig,
+        spk,
+        budget=4_534,
+        version=17,
+    )
+    add(
+        "s3-v17-out-of-gas-base-last",
+        "E-14",
+        "int:3",
+        msg,
+        CTX_AUTH,
+        ssig,
+        spk,
+        budget=9_033,
+        version=17,
+    )
+    add(
+        "s3-v17-out-of-gas-first-load",
+        "E-14",
+        "int:3",
+        msg,
+        CTX_AUTH,
+        ssig,
+        spk,
+        budget=9_034,
+        version=17,
+    )
 
     # Suite 4: the fee profile H20/W4, from a key derived like a wallet's.
     seed, ident = fee_key.derive_fee_seed(bytes(32), bytes(32), 42, 0, 0, bytes(32))
