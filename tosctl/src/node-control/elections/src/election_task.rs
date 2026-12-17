@@ -23,7 +23,8 @@ use secrets_vault::vault::SecretVault;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 /// Callback invoked after each tick with updated binding statuses.
-pub type BindingStatusCallback = Arc<dyn Fn(HashMap<String, BindingStatus>) + Send + Sync>;
+pub type BindingStatusCallback =
+    Arc<dyn Fn(&AppConfig, &HashMap<String, BindingStatus>) -> anyhow::Result<()> + Send + Sync>;
 
 pub async fn run(
     cancellation_ctx: CancellationCtx,
@@ -80,6 +81,12 @@ pub async fn run(
 
     let mut runner =
         ElectionRunner::new(config, &app_config.bindings, elector, providers, wallets, pools);
+    let on_status_change = on_status_change.map(|callback| {
+        let source = app_config.clone();
+        let report: crate::runner::OnStatusChange =
+            Arc::new(move |changes| callback(&source, changes));
+        report
+    });
     runner
         .run_loop(
             Duration::from_secs(config.tick_interval),

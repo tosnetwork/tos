@@ -69,8 +69,31 @@ pub fn warn_chain_rpc_unavailable(error: &anyhow::Error, note: &str) {
 }
 
 pub fn save_config(config: &AppConfig, path: &Path) -> anyhow::Result<()> {
+    write_config(config, path).map(|_| ())
+}
+
+/// Carry exactly the bytes we wrote into a subsequent save. Re-reading here
+/// could accidentally adopt another writer's revision with our stale fields.
+pub fn save_config_stage(config: &mut AppConfig, path: &Path) -> anyhow::Result<()> {
+    config.source_digest = Some(chain_block::sha256_digest(write_config(config, path)?));
+    Ok(())
+}
+
+fn write_config(config: &AppConfig, path: &Path) -> anyhow::Result<String> {
+    // Serialize only the compare-and-replace, never RPCs or vault operations.
     let json = serde_json::to_string_pretty(config)?;
+    let _lock = AppConfig::lock_for_update(path)?;
+    check_revision(config, path)?;
     secrets_vault::private_file::write_private_atomic(path, json.as_bytes())?;
+    Ok(json)
+}
+
+fn check_revision(config: &AppConfig, path: &Path) -> anyhow::Result<()> {
+    let unchanged = match config.source_digest {
+        Some(expected) => chain_block::sha256_digest(std::fs::read(path)?) == expected,
+        None => !path.try_exists()?,
+    };
+    anyhow::ensure!(unchanged, "configuration changed; reload before saving");
     Ok(())
 }
 
@@ -483,6 +506,7 @@ mod tests {
 
     fn minimal_config() -> AppConfig {
         AppConfig {
+            source_digest: None,
             nodes: HashMap::new(),
             wallets: HashMap::new(),
             agent_wallets: HashMap::new(),
@@ -509,6 +533,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stale_node_removal_cannot_erase_a_concurrent_binding() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("config.json");
+        let mut initial = minimal_config();
+        initial.nodes.insert("keep".into(), vault_node("keep"));
+        initial.nodes.insert("remove".into(), vault_node("remove"));
+        std::fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+        let mut removal = AppConfig::load(&path).unwrap();
+        removal.nodes.remove("remove").unwrap();
+        let mut add = AppConfig::load(&path).unwrap();
+        add.bindings.insert("keep".into(), serde_json::from_str(r#"{"wallet":"w"}"#).unwrap());
+        super::check_revision(&add, &path).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&add).unwrap()).unwrap();
+        let committed = std::fs::read(&path).unwrap();
+        let error = super::check_revision(&removal, &path).unwrap_err();
+        assert!(error.to_string().contains("configuration changed"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        let mut retry = AppConfig::load(&path).unwrap();
+        retry.nodes.remove("remove").unwrap();
+        super::check_revision(&retry, &path).unwrap();
+        assert_eq!(retry.bindings["keep"].wallet, "w");
+    }
+
     /// Configuration may hold inline keys, so it is saved owner-only and never
     /// through a link planted at the target.
     #[test]
@@ -519,6 +570,17 @@ mod tests {
             .expect("tempdir");
         let path = dir.path().join("tosctl-config.json");
         save_config(&minimal_config(), &path).expect("save config");
+        let mut staged = AppConfig::load(&path).unwrap();
+        staged.tick_interval += 1;
+        super::save_config_stage(&mut staged, &path).unwrap();
+        let stale = staged.clone();
+        staged.tick_interval += 1;
+        save_config(&staged, &path).expect("second write after deployment");
+        let committed = std::fs::read(&path).unwrap();
+        assert!(
+            save_config(&stale, &path).unwrap_err().to_string().contains("configuration changed")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
         let meta = std::fs::symlink_metadata(&path).expect("config metadata");
         assert!(meta.is_file());
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);

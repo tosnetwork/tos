@@ -120,6 +120,11 @@ impl GenerateCmd {
 
         // Create default config
         let config = AppConfig {
+            source_digest: if self.force && path.exists() {
+                Some(chain_block::sha256_digest(std::fs::read(path)?))
+            } else {
+                None
+            },
             nodes: HashMap::new(),
             wallets: HashMap::new(),
             agent_wallets: HashMap::new(),

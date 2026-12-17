@@ -4155,7 +4155,7 @@ impl AgentAccountDeployCmd {
         if self.new_generation {
             profile.agent_account_address = None;
         }
-        save_config(&config, path)?;
+        super::utils::save_config_stage(&mut config, path)?;
         rpc_client.send_boc(&write_boc(&msg)?).await?;
         wait_for_deploy(
             rpc_client,

@@ -192,7 +192,7 @@ tosctl config node ls --format json
 
 ##### `config node rm`
 
-Remove a node from the configuration.
+Remove an unbound node from the configuration. Complete stake recovery and run `config bind rm` first if the node has a binding.
 
 | Flag | Short form | Description |
 |------|------------|-------------|
@@ -316,6 +316,19 @@ tosctl config pool ls
 tosctl config pool ls --format json
 ```
 
+##### `config pool repair-moved`
+
+For a single-nominator pool moved to another operator wallet, stop the
+elections task and independently verify the deployed code, pool address,
+owner and current validator role on chain first. The local command checks
+the supplied values against a single matching idle binding and removes
+only the deployment owner hint. It keeps the pool address, wallet, binding
+and election setting. It performs no chain verification or transaction.
+
+```bash
+tosctl config pool repair-moved --name pool0 --node node0 --wallet op0 --address "$POOL" --owner "$OWNER"
+```
+
 ##### `config pool rm`
 
 Remove a pool from the configuration.
@@ -367,9 +380,38 @@ tosctl config bind ls
 tosctl config bind ls --format json
 ```
 
+##### `config bind attach-pool`
+
+For a direct wallet binding, disable elections and complete the exit checks
+in [§15.4](docs/tosctl-setup.md#154-binding-statuses) before changing the staking
+account. Stop the elections service and keep node control and RPC available.
+Verify the pool code, address, owner and validator role independently first.
+
+```bash
+tosctl config bind attach-pool --node node0 --wallet op0 --pool pool0 --address "$POOL" --owner "$OWNER"
+```
+
+The binding must match the named wallet, have no pool, be disabled and be
+idle. With `--owner`, the service and CLI both require the pool address derived
+from the owner and validator wallet. The CLI checks the original wallet using the same live checks as
+`bind rm`. It saves the new pool and binding together only if the file is
+unchanged. A matching unbound pool entry from a previous attempt is reusable.
+Omit `--owner` for an independently verified moved pool registered by address.
+The operation keeps elections disabled and sends no transaction.
+
+CLI configuration updates check the file revision under the same directory
+lock as the service. If another writer changed the file, inspect the latest
+configuration and any completed operations before retrying the edit.
+
 ##### `config bind rm`
 
-Remove a node binding.
+Disable elections and wait until the service reports `idle` before removing a binding.
+After verifying all recovery receipts, stop the service if it holds an exclusive file vault.
+The command opens the configured wallet to resolve the staking account and needs
+node control and chain RPC access. It checks the Elector, current and next sets
+at a recent masterchain checkpoint. An unavailable check leaves the binding in
+place. Use this command before reusing a node name with `config bind add`.
+See [binding lifecycle](docs/tosctl-setup.md#154-binding-statuses) for exit checks.
 
 | Flag | Short form | Description |
 |------|------------|-------------|
@@ -1119,6 +1161,11 @@ Get current elections snapshot. Requires: `nominator` or `operator` role.
 #### `POST /v1/elections/exclude`
 
 Exclude nodes from elections participation.
+
+Exclude, include and stake strategy changes are saved to the private config
+file before success is returned. If another writer changed the file, wait
+for reload and retry. The elections task restarts asynchronously. Check
+its logs before relying on the change.
 
 **Request:**
 

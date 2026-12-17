@@ -999,6 +999,7 @@ mod tests {
 
     fn test_app_config() -> Arc<AppConfig> {
         Arc::new(AppConfig {
+            source_digest: None,
             nodes: Default::default(),
             wallets: Default::default(),
             agent_wallets: Default::default(),

@@ -50,7 +50,8 @@ const WALLET_COMPUTE_FEE: u64 = 200_000_000;
 /// Reserved minimum balance on the wallet (or pool) for stake calculations.
 const MIN_NANOTOS_FOR_STORAGE: u64 = 1_000_000_000;
 
-type OnStatusChange = Arc<dyn Fn(HashMap<String, BindingStatus>) + Send + Sync>;
+pub(crate) type OnStatusChange =
+    Arc<dyn Fn(&HashMap<String, BindingStatus>) -> anyhow::Result<()> + Send + Sync>;
 
 /// Record of a single stake submission (internal).
 #[derive(Clone, Debug)]
@@ -103,8 +104,8 @@ struct Node {
     validator_config_read_failed: bool,
     /// Current binding lifecycle status, computed each tick.
     binding_status: BindingStatus,
-    /// Amount to recover from elector, computed each tick.
-    last_recover_amount: u64,
+    /// Read from the same Elector snapshot on every tick, including closed elections.
+    obligations: StakeObligations,
 }
 
 impl Node {
@@ -117,6 +118,9 @@ impl Node {
             .clone()
             .storage()
             .to_vec()
+    }
+    fn staking_account(&self) -> anyhow::Result<[u8; 32]> {
+        self.wallet_addr().try_into().map_err(|_| anyhow::anyhow!("invalid staking account"))
     }
     fn elections_addr(&self) -> MsgAddressInt {
         self.elections_address.clone()
@@ -185,6 +189,7 @@ struct SnapshotCache {
     last_validator_set: Option<ValidatorSet>,
     // Next validator set (config param 36), if exists.
     last_next_validator_set: Option<ValidatorSet>,
+    next_set_read_failed: bool,
     /// Last binding statuses, cached for comparison in run_loop().
     last_binding_statuses: HashMap<String, BindingStatus>,
 }
@@ -262,12 +267,18 @@ impl ElectionRunner {
                             validator_config: ValidatorConfig::new(),
                             validator_config_read_failed: false,
                             binding_status,
-                            last_recover_amount: 0,
+                            obligations: StakeObligations::default(),
                         },
                     ))
                 })
                 .collect::<HashMap<String, Node>>(),
-            snapshot_cache: SnapshotCache::default(),
+            snapshot_cache: SnapshotCache {
+                last_binding_statuses: bindings
+                    .iter()
+                    .map(|(id, b)| (id.clone(), b.status))
+                    .collect(),
+                ..Default::default()
+            },
             past_elections: vec![],
         }
     }
@@ -312,6 +323,9 @@ impl ElectionRunner {
                         Ok(snapshot) => snapshot,
                         Err(error) => {
                             tracing::error!("runner elector snapshot error: {error:#}");
+                            // Publish operator uncertainty even before the first accepted tick.
+                            // Do not replace the accepted chain snapshot or participation state.
+                            self.report_binding_statuses(&on_status_change, false);
                             if error.downcast_ref::<control_client::UnsupportedControlQuery>().is_some() {
                                 return Err(error);
                             }
@@ -337,13 +351,7 @@ impl ElectionRunner {
                     // Publish snapshot after each tick (also computes binding statuses).
                     self.publish_snapshot(&store).await;
 
-                    // Report binding status changes if callback provided.
-                    if let Some(callback) = &on_status_change {
-                        let statuses = self.take_binding_status_changes();
-                        if !statuses.is_empty() {
-                            callback(statuses);
-                        }
-                    }
+                    self.report_binding_statuses(&on_status_change, true);
 
                     tracing::info!("SLEEP");
                 }
@@ -417,6 +425,12 @@ impl ElectionRunner {
     }
 
     async fn run_with_snapshot(&mut self, snapshot: ElectorSnapshot) -> anyhow::Result<()> {
+        // Refresh even when the election is closed, finished or registration fails.
+        // This is read-only. Recovery sends retain their existing schedule.
+        for node in self.nodes.values_mut() {
+            let account = node.staking_account()?;
+            node.obligations = stake_obligations(&snapshot, account)?;
+        }
         let elections_info = snapshot.elections;
         let returned = snapshot.returned.into_iter().collect::<HashMap<_, _>>();
         let election_id = elections_info.election_id;
@@ -975,7 +989,7 @@ impl ElectionRunner {
             .map_err(|_| anyhow::anyhow!("recovery wallet is not 256 bits"))?;
         let amount =
             *returned.get(&wallet).context("recovery wallet absent from elector snapshot")?;
-        node.last_recover_amount = amount;
+
         if amount > 0 {
             tracing::info!(
                 "node [{}] send recover stake: amount={} TOS",
@@ -1140,14 +1154,16 @@ impl ElectionRunner {
 
     async fn refresh_next_validator_set(&mut self) {
         tracing::trace!("fetch next validator set (p36)");
+        self.snapshot_cache.next_set_read_failed = true;
         for (_node_id, node) in self.nodes.iter_mut() {
             match node.api.get_next_vset().await {
                 Ok(Some(vset)) => {
+                    self.snapshot_cache.next_set_read_failed = false;
                     self.snapshot_cache.last_next_validator_set = Some(vset);
                     return;
                 }
                 Ok(None) => {
-                    // Node returned no next validator set, try other nodes.
+                    self.snapshot_cache.next_set_read_failed = false;
                     tracing::trace!("get next vset: node returned no next validator set (None)");
                 }
                 Err(e) => {
@@ -1188,8 +1204,11 @@ impl ElectionRunner {
             let current_cycle_key =
                 current_election_id.and_then(|election_id| node.validator_config.find(election_id));
 
-            let (validator_entry, is_next_validator) = find_validator_entries(
-                node,
+            let account = node.wallet_addr();
+            let membership = find_validator_entries(
+                node.api.as_mut(),
+                &node.validator_config,
+                &account,
                 self.snapshot_cache.last_validator_set.as_ref(),
                 self.snapshot_cache.last_next_validator_set.as_ref(),
             )
@@ -1199,8 +1218,12 @@ impl ElectionRunner {
                     anyhow::anyhow!("node [{}] find validator entry error: {:#}", node_id, e);
                 tracing::error!("{:#}", error);
                 node.last_error = Some(format!("{:#}", error))
-            })
-            .unwrap_or((None, false));
+            });
+            let unknown = membership.is_err()
+                || self.snapshot_cache.last_validator_set.is_none()
+                || self.snapshot_cache.next_set_read_failed
+                || node.validator_config_read_failed;
+            let (validator_entry, is_next_validator) = membership.unwrap_or((None, false));
 
             let is_validator = validator_entry.is_some();
             node.is_validator = is_validator;
@@ -1277,12 +1300,12 @@ impl ElectionRunner {
             let weight = validator_entry.as_ref().map(|(_, entry)| entry.weight);
 
             // Compute and update binding status
-            let is_participating = node.participant.is_some();
+            // The local attempt exists before submission. Only chain evidence confirms it.
             let new_status = Self::compute_node_status(
                 node.excluded,
                 is_validator,
-                node.last_recover_amount > 0,
-                is_participating,
+                node.obligations.pending() || is_next_validator || unknown,
+                node.obligations.submitted || is_next_validator,
             );
             if new_status != node.binding_status {
                 tracing::info!(
@@ -1461,7 +1484,7 @@ impl ElectionRunner {
     pub(crate) fn compute_node_status(
         excluded: bool,
         is_validator: bool,
-        has_recover: bool,
+        pending: bool,
         is_participating: bool,
     ) -> BindingStatus {
         if is_validator {
@@ -1469,85 +1492,114 @@ impl ElectionRunner {
         }
 
         if excluded {
-            if has_recover { BindingStatus::Draining } else { BindingStatus::Idle }
+            if pending { BindingStatus::Draining } else { BindingStatus::Idle }
         } else if is_participating {
             BindingStatus::Participating
-        } else if has_recover {
+        } else if pending {
             BindingStatus::Draining
         } else {
             BindingStatus::Idle
         }
     }
 
-    /// Returns a map of node_id → new BindingStatus for nodes whose status
-    /// changed during the last tick. Called after `publish_snapshot`.
-    pub(crate) fn take_binding_status_changes(&mut self) -> HashMap<String, BindingStatus> {
+    fn report_binding_statuses(&mut self, callback: &Option<OnStatusChange>, available: bool) {
+        let Some(callback) = callback else { return };
+        let last = &mut self.snapshot_cache.last_binding_statuses;
         let mut changes = HashMap::new();
-        let last_binding_statuses = &mut self.snapshot_cache.last_binding_statuses;
-        for (node_id, node) in self.nodes.iter() {
-            let last_status = last_binding_statuses
-                .insert(node_id.clone(), node.binding_status.clone())
-                .unwrap_or(BindingStatus::Idle);
-            if node.binding_status != last_status {
-                changes.insert(node_id.clone(), node.binding_status.clone());
+        for (id, node) in &self.nodes {
+            let status = match (available, node.binding_status) {
+                (false, BindingStatus::Idle) => BindingStatus::Draining,
+                (_, status) => status,
+            };
+            if last.get(id) != Some(&status) {
+                changes.insert(id.clone(), status);
             }
         }
-        changes
+        if !changes.is_empty() {
+            match callback(&changes) {
+                Ok(()) => last.extend(changes),
+                Err(error) => {
+                    // A rename may have succeeded even if sync failed. Reconcile on the next tick.
+                    for id in changes.keys() {
+                        last.remove(id);
+                    }
+                    tracing::error!("could not persist binding status: {error:#}");
+                }
+            }
+        }
     }
 }
 
+#[derive(Default)]
+struct StakeObligations {
+    credit: u64,
+    frozen: bool,
+    submitted: bool,
+}
+
+impl StakeObligations {
+    fn pending(&self) -> bool {
+        self.credit > 0 || self.frozen || self.submitted
+    }
+}
+
+fn stake_obligations(
+    snapshot: &ElectorSnapshot,
+    account: [u8; 32],
+) -> anyhow::Result<StakeObligations> {
+    let credit = snapshot
+        .returned
+        .iter()
+        .find(|(id, _)| *id == account)
+        .context("missing returned stake for binding")?
+        .1;
+    let submitted = snapshot.elections.participants.iter().any(|p| p.wallet_addr == account);
+    let frozen = snapshot.past_elections.iter().any(|term| {
+        term.frozen_map
+            .iter()
+            .any(|(id, f)| (*id == account || f.wallet_addr == account) && f.stake > 0)
+    });
+    Ok(StakeObligations { credit, submitted, frozen })
+}
+
 async fn find_validator_entries(
-    node: &mut Node,
+    api: &mut dyn ElectionsProvider,
+    config: &ValidatorConfig,
+    account: &[u8],
     current_vset: Option<&ValidatorSet>,
     next_vset: Option<&ValidatorSet>,
 ) -> anyhow::Result<(Option<(u16, ValidatorDescr)>, bool)> {
-    let config = &node.validator_config;
-
-    let mut election_ids = config.keys.keys().cloned().collect::<Vec<_>>();
-    election_ids.sort();
-
-    let mut current_entry: Option<(u16, ValidatorDescr)> = None;
-    let mut is_in_next = false;
-
-    for election_id in &election_ids[election_ids.len().saturating_sub(3)..] {
-        let entry = config
-            .keys
-            .get(election_id)
-            .ok_or_else(|| anyhow::anyhow!("validator entry not found"))?;
-
-        let public_key = node.api.export_public_key(&entry.key_id).await?;
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&public_key);
-
-        if current_entry.is_none() {
-            if let Some(vset) = current_vset {
-                if let Some(idx) = vset
-                    .list()
-                    .iter()
-                    .position(|item| item.public_key().is_ok_and(|pk| pk.as_slice() == &key))
-                {
-                    current_entry = Some((u16::try_from(idx)?, vset.list()[idx].clone()));
-                }
-            }
-        }
-
-        if !is_in_next {
-            if let Some(vset) = next_vset {
-                if vset
-                    .list()
-                    .iter()
-                    .any(|item| item.public_key().is_ok_and(|pk| pk.as_slice() == &key))
-                {
-                    is_in_next = true;
-                }
-            }
-        }
-
-        if current_entry.is_some() && is_in_next {
-            break;
+    // A PQ validator keeps its staking identity across consensus key changes.
+    // The legacy registration key need not exist on a newly restored node.
+    let mut legacy = Vec::new();
+    if current_vset
+        .into_iter()
+        .chain(next_vset)
+        .any(|set| set.list().iter().any(|d| d.pq_key().is_none()))
+    {
+        let mut entries = config.keys.iter().collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(term, _)| **term);
+        for (_, entry) in entries.into_iter().rev().take(3) {
+            let key = api.export_public_key(&entry.key_id).await?;
+            anyhow::ensure!(key.len() == 32, "invalid election public key");
+            legacy.push(key);
         }
     }
-
+    let matches = |item: &ValidatorDescr| {
+        if item.pq_key().is_some() {
+            item.validator_id().is_ok_and(|id| id.as_slice() == account)
+        } else {
+            item.public_key()
+                .is_ok_and(|pk| legacy.iter().any(|key| pk.as_slice() == key.as_slice()))
+        }
+    };
+    let current_entry = match current_vset
+        .and_then(|set| set.list().iter().enumerate().find(|(_, d)| matches(d)))
+    {
+        Some((index, entry)) => Some((u16::try_from(index)?, entry.clone())),
+        None => None,
+    };
+    let is_in_next = next_vset.is_some_and(|set| set.list().iter().any(matches));
     Ok((current_entry, is_in_next))
 }
 
@@ -1565,4 +1617,25 @@ fn fee_runway_warning(balance: u64) -> anyhow::Result<Option<String>> {
     Ok((balance < warning).then(|| format!(
         "ELECTION_FEE_RUNWAY_LOW: balance_nanotos={balance}, next_stake_fee_nanotos={minimum}, warning_threshold_nanotos={warning}, advisory_stake_cycles=3; maintenance and recovery cost extra"
     )))
+}
+
+/// Read-only removal gate. The caller must pin the validator sets to the Elector block.
+pub async fn ensure_binding_clear(
+    api: &mut dyn ElectionsProvider,
+    account: [u8; 32],
+    snapshot: &ElectorSnapshot,
+    current: &ValidatorSet,
+    next: Option<&ValidatorSet>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(snapshot.block.shard().is_masterchain(), "expected masterchain Elector state");
+    let stake = stake_obligations(snapshot, account)?;
+    anyhow::ensure!(!stake.pending(), "submitted, frozen or returned stake remains in the Elector");
+    let config = api.validator_config().await?;
+    let (active, upcoming) =
+        find_validator_entries(api, &config, &account, Some(current), next).await?;
+    anyhow::ensure!(
+        active.is_none() && !upcoming,
+        "binding is in the current or next validator set"
+    );
+    Ok(())
 }
