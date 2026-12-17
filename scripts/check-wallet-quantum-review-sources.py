@@ -53,14 +53,25 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "41a94fd4f12d32ced3df944786b4405955da00ae4410eabb7ab38478d598ac5e",
         },
     ),
+    # Registration now reports duplicates through Result. The opcode table is unchanged.
+    "repository/tosctl/src/vm/src/executor/engine/handlers.rs": (
+        {
+            "bytes": 48350,
+            "sha256": "e0b252bd86255b0bc7d1d6e02e6af1bf73620a9c8c6edd59a0e18ef7d1d779b3",
+        },
+        {
+            "bytes": 48590,
+            "sha256": "562362b1f5ac5512799db1198b31a1c45f9baa10e9d43e2cf713a6b14751a724",
+        },
+    ),
     "repository/tosctl/src/vm/src/executor/pq.rs": (
         {
             "bytes": 16471,
             "sha256": "c1a6a2ba318fc9ed106f0c0f208ce1c64b8eb02c060a8a2f25e17a47982bf6ab",
         },
         {
-            "bytes": 20311,
-            "sha256": "7e1d4cf609d29ad17370a3bf5e5395df05cfbba090120570df9520d5ee97506c",
+            "bytes": 20327,
+            "sha256": "23ac58039357b0b26408884fde59c5fc9346e4697b43b65c38b383b10d7c57d4",
         },
     ),
     "repository/crypto/vm/pqops.cpp": (
