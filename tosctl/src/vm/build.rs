@@ -1,15 +1,15 @@
 // Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
 mod metadata {
     include!("../common/build/build.rs");
-    pub fn emit() {
-        main();
+    pub fn emit() -> Result<(), String> {
+        main()
     }
 }
 include!("../common/build/slhdsa_sha256.rs");
-fn main() {
-    metadata::emit();
+fn main() -> Result<(), String> {
+    metadata::emit()?;
     let root = std::path::PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"),
+        std::env::var_os("CARGO_MANIFEST_DIR").ok_or("missing Cargo manifest directory")?,
     );
     let backend = root.join("../../../third-party/mldsa-native/mldsa");
     println!("cargo:rerun-if-changed={}", backend.display());
@@ -70,7 +70,7 @@ fn main() {
     let slh = root.join("../../../third-party/slhdsa-c");
     println!("cargo:rerun-if-changed={}", slh.display());
     println!("cargo:rerun-if-changed=slh-shim.c");
-    let sha256 = slhdsa_sha256(&root.join("../../.."));
+    let sha256 = slhdsa_sha256(&root.join("../../.."))?;
     let mut build = cc::Build::new();
     for source in ["slh_dsa.c", "slh_sha2.c", "sha2_512.c"] {
         build.file(slh.join(source));
@@ -85,4 +85,5 @@ fn main() {
         .warnings(false)
         .compile("tos_rust_slhdsa128s");
     sha256.compile_hardware("tos_rust_slhdsa128s");
+    Ok(())
 }

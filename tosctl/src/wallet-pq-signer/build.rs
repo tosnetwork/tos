@@ -3,8 +3,9 @@ use std::{env, path::PathBuf};
 
 include!("../common/build/slhdsa_sha256.rs");
 
-fn main() {
-    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
+fn main() -> Result<(), String> {
+    let manifest =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing Cargo manifest directory")?);
     let root = manifest.join("../../..");
     let pq = root.join("crypto/pq");
     let ml = root.join("third-party/mldsa-native/mldsa");
@@ -14,8 +15,9 @@ fn main() {
     }
     let lms = root.join("third-party/lms-reference");
     println!("cargo:rerun-if-changed={}", lms.display());
-    let sha256 = slhdsa_sha256(&root);
-    let openssl = env::var_os("DEP_OPENSSL_INCLUDE").expect("OpenSSL dependency include path");
+    let sha256 = slhdsa_sha256(&root)?;
+    let openssl =
+        env::var_os("DEP_OPENSSL_INCLUDE").ok_or("missing OpenSSL dependency include path")?;
     let mut signing = cc::Build::new();
     signing.cpp(true).std("c++17").include(&pq).include(&ml).include(&slh).include(&lms);
     sha256.define(&mut signing);
@@ -92,4 +94,5 @@ fn main() {
         .warnings(false)
         .compile("tos_wallet_slh");
     sha256.compile_hardware("tos_wallet_slh");
+    Ok(())
 }
