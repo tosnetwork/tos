@@ -27,7 +27,7 @@ fn convert_any(engine: &mut Engine, x: u16, to: u16, from: u16) -> Status {
     let data = match address_tag!(x) {
         VAR => match from {
             BUILDER => {
-                let var = engine.cmd.var_mut(storage_index!(x));
+                let var = engine.cmd.var_mut(storage_index!(x))?;
                 let builder = var.as_builder_mut()?;
                 match to {
                     CELL => {
@@ -46,7 +46,7 @@ fn convert_any(engine: &mut Engine, x: u16, to: u16, from: u16) -> Status {
                 }
             }
             CELL => {
-                let var = engine.cmd.var(storage_index!(x));
+                let var = engine.cmd.var(storage_index!(x))?;
                 let cell = var.as_cell()?.clone();
                 let slice = engine.load_cell(cell)?;
                 match to {
@@ -56,7 +56,7 @@ fn convert_any(engine: &mut Engine, x: u16, to: u16, from: u16) -> Status {
                 }
             }
             SLICE => {
-                let var = engine.cmd.var(storage_index!(x));
+                let var = engine.cmd.var(storage_index!(x))?;
                 let slice = var.as_slice()?.clone();
                 match to {
                     CONTINUATION => StackItem::continuation(ContinuationData::with_code(slice)),
@@ -70,7 +70,7 @@ fn convert_any(engine: &mut Engine, x: u16, to: u16, from: u16) -> Status {
     if data.is_null() {
         fail!("cannot convert_any x: {:X}, to: {:X}, from: {:X}", x, to, from)
     } else {
-        *engine.cmd.var_mut(storage_index!(x)) = data;
+        *engine.cmd.var_mut(storage_index!(x))? = data;
     }
     Ok(())
 }

@@ -22,7 +22,7 @@ use chain_block::{fail, BuilderData, ExceptionCode, IBitstring, Status};
 fn load_var(engine: &mut Engine, name: &'static str, max_bytes: u8, sign: bool) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 1)?;
-    let mut slice = engine.cmd.var(0).as_slice()?.clone();
+    let mut slice = engine.cmd.var(0)?.as_slice()?.clone();
     let len = 8 - (max_bytes - 1).leading_zeros() as usize;
     let bytes = slice.get_next_int(len)? as usize;
     let vec = slice.get_next_bytes(bytes)?;
@@ -52,11 +52,11 @@ pub(super) fn execute_ldvarint32(engine: &mut Engine) -> Status {
 fn store_var(engine: &mut Engine, name: &'static str, max_bits: usize, sign: bool) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    let x = engine.cmd.var(0).as_integer()?;
+    let x = engine.cmd.var(0)?.as_integer()?;
     if x.is_nan() {
         fail!(ExceptionCode::RangeCheckError);
     }
-    let b = engine.cmd.var(1).as_builder()?;
+    let b = engine.cmd.var(1)?.as_builder()?;
     let (bits, vec) = match sign {
         false => {
             x.check_neg()?;
@@ -78,7 +78,7 @@ fn store_var(engine: &mut Engine, name: &'static str, max_bits: usize, sign: boo
     x.append_bits(bytes, len as usize)?;
     x.append_raw(&vec, bytes * 8)?;
     if b.can_append(&x) {
-        let mut b = engine.cmd.var_mut(1).as_builder_mut()?;
+        let mut b = engine.cmd.var_mut(1)?.as_builder_mut()?;
         b.append_builder(&x).expect("free space was checked before");
         engine.cc.stack.push_builder(b);
         Ok(())

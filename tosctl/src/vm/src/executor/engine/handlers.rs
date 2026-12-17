@@ -49,14 +49,14 @@ fn execute_setcp(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("SETCP").set_opts(InstructionOptions::Integer(-15..240)),
     )?;
-    let code_page = engine.cmd.integer();
+    let code_page = engine.cmd.integer()?;
     set_code_page(engine, code_page)
 }
 
 fn execute_setcpx(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("SETCPX"))?;
     fetch_stack(engine, 1)?;
-    let code_page = engine.cmd.var(0).as_integer_value(i16::MIN as isize..=i16::MAX as isize)?;
+    let code_page = engine.cmd.var(0)?.as_integer_value(i16::MIN as isize..=i16::MAX as isize)?;
     set_code_page(engine, code_page)
 }
 

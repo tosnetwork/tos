@@ -57,7 +57,7 @@ fn permute_stack_state(
     let mut state = [[0u8; 32]; STATE_WIDTH];
     for index in 0..STATE_WIDTH {
         // var(0) is the top of the stack, which is the last lane of the state.
-        state[STATE_WIDTH - 1 - index] = field_bytes(engine.cmd.var(index).as_integer()?)?;
+        state[STATE_WIDTH - 1 - index] = field_bytes(engine.cmd.var(index)?.as_integer()?)?;
     }
     Ok(poseidon2::permute(&state))
 }
@@ -182,11 +182,11 @@ pub(super) fn execute_poseidon2_path7(engine: &mut Engine) -> Status {
     fetch_stack(engine, 5)?;
 
     // var(0) is the top of the stack: (leaf domain path index depth - root).
-    let depth = path_depth(engine.cmd.var(0).as_integer()?)?;
-    let digits = base7_digits(engine.cmd.var(1).as_integer()?, depth)?;
-    let path = engine.cmd.var(2).as_cell()?.clone();
-    let domain = field_bytes(engine.cmd.var(3).as_integer()?)?;
-    let mut carry = field_bytes(engine.cmd.var(4).as_integer()?)?;
+    let depth = path_depth(engine.cmd.var(0)?.as_integer()?)?;
+    let digits = base7_digits(engine.cmd.var(1)?.as_integer()?, depth)?;
+    let path = engine.cmd.var(2)?.as_cell()?.clone();
+    let domain = field_bytes(engine.cmd.var(3)?.as_integer()?)?;
+    let mut carry = field_bytes(engine.cmd.var(4)?.as_integer()?)?;
 
     let mut node = Some(path);
     for (level, digit) in digits.iter().enumerate() {

@@ -143,7 +143,7 @@ pub(crate) fn execute_dump_stack(engine: &mut Engine) -> Status {
 /// dumps al least top 1..15 registers
 pub(crate) fn execute_dump_stack_top(engine: &mut Engine) -> Status {
     internal_dump(engine, "DUMPSTKTOP", FLUSH | DEPTH, |engine| {
-        let depth = cmp::min(engine.cc.stack.depth(), engine.cmd.integer() as usize);
+        let depth = cmp::min(engine.cc.stack.depth(), engine.cmd.integer()? as usize);
         dump_stack(engine, depth, false)
     })
 }
@@ -227,7 +227,7 @@ pub(crate) fn execute_debug_nop(engine: &mut Engine) -> Status {
 /// dumps s(n)
 pub(crate) fn execute_dump_var(engine: &mut Engine) -> Status {
     internal_dump(engine, "DUMP", FLUSH | INDEX, |engine| {
-        let index = engine.cmd.integer() as usize;
+        let index = engine.cmd.integer()? as usize;
         if index < engine.cc.stack.depth() {
             let dump = format!("{}\n", engine.cc.stack.get(index)?);
             engine.dump(&dump);
@@ -238,7 +238,7 @@ pub(crate) fn execute_dump_var(engine: &mut Engine) -> Status {
 /// prints s(n)
 pub(crate) fn execute_print_var(engine: &mut Engine) -> Status {
     internal_dump(engine, "PRINT", INDEX, |engine| {
-        let index = engine.cmd.integer() as usize;
+        let index = engine.cmd.integer()? as usize;
         if index < engine.cc.stack.depth() {
             let dump = format!("{}\n", engine.cc.stack.get(index)?);
             engine.dump(&dump);
@@ -254,7 +254,7 @@ pub(crate) fn execute_dump_string(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("DEBUGSTR").set_opts(InstructionOptions::Bytestring(12, 0, 4, 1)),
     )?;
-    let data = engine.cmd.slice().get_bytestring(0);
+    let data = engine.cmd.slice()?.get_bytestring(0);
     let Some((&mode, text)) = data.split_first() else {
         return Ok(());
     };

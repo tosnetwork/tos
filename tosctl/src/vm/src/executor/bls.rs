@@ -75,9 +75,9 @@ pub(super) fn execute_bls_verify(engine: &mut Engine) -> Status {
 
     engine.try_use_gas(Gas::bls_verify_gas_price())?;
 
-    let sgn = engine.cmd.var(0).as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;
-    let msg = slice_to_msg(engine.cmd.var(1).as_slice()?)?;
-    let pk = engine.cmd.var(2).as_slice()?.clone().get_next_bytes(BLS_PUBLIC_KEY_LEN)?;
+    let sgn = engine.cmd.var(0)?.as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;
+    let msg = slice_to_msg(engine.cmd.var(1)?.as_slice()?)?;
+    let pk = engine.cmd.var(2)?.as_slice()?.clone().get_next_bytes(BLS_PUBLIC_KEY_LEN)?;
 
     let res = verify(sgn.as_slice().try_into()?, &msg, pk.as_slice().try_into()?);
 
@@ -93,7 +93,7 @@ pub(super) fn execute_bls_aggregate(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("BLS_AGGREGATE"))?;
 
     fetch_stack(engine, 1)?;
-    let n = engine.cmd.var(0).as_stack_index()?;
+    let n = engine.cmd.var(0)?.as_stack_index()?;
     if n == 0 || n > engine.stack().depth() {
         fail!(ExceptionCode::RangeCheckError);
     }
@@ -102,7 +102,7 @@ pub(super) fn execute_bls_aggregate(engine: &mut Engine) -> Status {
     fetch_stack(engine, n)?;
     let mut signs = Vec::with_capacity(n);
     for i in 1..=n {
-        signs.push(engine.cmd.var(i).as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?)
+        signs.push(engine.cmd.var(i)?.as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?)
     }
     let mut signs_refs = Vec::<&[u8; BLS_SIG_LEN]>::with_capacity(n);
     for sign in &signs {
@@ -128,9 +128,9 @@ pub(super) fn execute_bls_fast_aggregate_verify(engine: &mut Engine) -> Status {
     // checked and charged, the keys are decoded, and the message and signature are decoded last,
     // also when there are no keys.
     fetch_stack(engine, 3)?;
-    engine.cmd.var(0).as_slice()?;
-    engine.cmd.var(1).as_slice()?;
-    let n = engine.cmd.var(2).as_stack_index()?;
+    engine.cmd.var(0)?.as_slice()?;
+    engine.cmd.var(1)?.as_slice()?;
+    let n = engine.cmd.var(2)?.as_stack_index()?;
     if n > engine.stack().depth() {
         fail!(ExceptionCode::RangeCheckError);
     }
@@ -138,10 +138,10 @@ pub(super) fn execute_bls_fast_aggregate_verify(engine: &mut Engine) -> Status {
     fetch_stack(engine, n)?;
     let mut pks = Vec::with_capacity(n);
     for i in 3..n + 3 {
-        pks.push(engine.cmd.var(i).as_slice()?.clone().get_next_bytes(BLS_PUBLIC_KEY_LEN)?)
+        pks.push(engine.cmd.var(i)?.as_slice()?.clone().get_next_bytes(BLS_PUBLIC_KEY_LEN)?)
     }
-    let msg = slice_to_msg(engine.cmd.var(1).as_slice()?)?;
-    let sgn = engine.cmd.var(0).as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;
+    let msg = slice_to_msg(engine.cmd.var(1)?.as_slice()?)?;
+    let sgn = engine.cmd.var(0)?.as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;
     let res = if n == 0 {
         false
     } else {
@@ -168,8 +168,8 @@ pub(super) fn execute_bls_aggregate_verify(engine: &mut Engine) -> Status {
     // charged, each message and key is decoded, and the signature is decoded last, also when
     // there are no pairs.
     fetch_stack(engine, 2)?;
-    engine.cmd.var(0).as_slice()?;
-    let n = engine.cmd.var(1).as_stack_index()?;
+    engine.cmd.var(0)?.as_slice()?;
+    let n = engine.cmd.var(1)?.as_stack_index()?;
     if n * 2 > engine.stack().depth() {
         fail!(ExceptionCode::RangeCheckError);
     }
@@ -178,10 +178,12 @@ pub(super) fn execute_bls_aggregate_verify(engine: &mut Engine) -> Status {
     let mut pks = Vec::with_capacity(n);
     let mut msgs = Vec::with_capacity(n);
     for i in 0..n {
-        msgs.push(slice_to_msg(engine.cmd.var(2 + i * 2).as_slice()?)?);
-        pks.push(engine.cmd.var(3 + i * 2).as_slice()?.clone().get_next_bytes(BLS_PUBLIC_KEY_LEN)?);
+        msgs.push(slice_to_msg(engine.cmd.var(2 + i * 2)?.as_slice()?)?);
+        pks.push(
+            engine.cmd.var(3 + i * 2)?.as_slice()?.clone().get_next_bytes(BLS_PUBLIC_KEY_LEN)?,
+        );
     }
-    let sgn = engine.cmd.var(0).as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;
+    let sgn = engine.cmd.var(0)?.as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;
     let res = if n == 0 {
         false
     } else {
@@ -218,8 +220,8 @@ where
     fetch_stack(engine, 2)?;
     engine.try_use_gas(gas)?;
 
-    let y = engine.cmd.var(0).as_slice()?.clone().get_next_bytes(L)?;
-    let x = engine.cmd.var(1).as_slice()?.clone().get_next_bytes(L)?;
+    let y = engine.cmd.var(0)?.as_slice()?.clone().get_next_bytes(L)?;
+    let x = engine.cmd.var(1)?.as_slice()?.clone().get_next_bytes(L)?;
 
     let res = op(x.as_slice().try_into()?, y.as_slice().try_into()?)
         .map_err(|err| error!(ExceptionCode::UnknownError, "{}", err))?;
@@ -243,11 +245,11 @@ where
     fetch_stack(engine, 2)?;
     engine.try_use_gas(gas)?;
 
-    let s = engine.cmd.var(0).as_integer()?;
+    let s = engine.cmd.var(0)?.as_integer()?;
     if s.is_nan() {
         fail!(ExceptionCode::IntegerOverflow)
     }
-    let x = engine.cmd.var(1).as_slice()?.clone().get_next_bytes(L)?;
+    let x = engine.cmd.var(1)?.as_slice()?.clone().get_next_bytes(L)?;
 
     // Using FloorToNegativeInfinity we got positive remainder anyway,
     // it is what we need because blst scalar is always positive
@@ -278,7 +280,7 @@ where
 
     fetch_stack(engine, 1)?;
 
-    let n = engine.cmd.var(0).as_stack_index()?;
+    let n = engine.cmd.var(0)?.as_stack_index()?;
     if n * 2 > engine.stack().depth() {
         fail!(ExceptionCode::RangeCheckError);
     }
@@ -289,11 +291,11 @@ where
     let mut points = Vec::with_capacity(n);
     let mut scalars = Vec::<Vec<u8>>::with_capacity(n);
     for i in 0..n {
-        let s = engine.cmd.var(1 + i * 2).as_integer()?;
+        let s = engine.cmd.var(1 + i * 2)?.as_integer()?;
         let (_, s) = s.div::<Signaling>(&R, Round::FloorToNegativeInfinity)?;
         scalars.push(s.as_vec(BLS_SCALAR_LEN * 8, false, false)?);
 
-        points.push(engine.cmd.var(2 + i * 2).as_slice()?.clone().get_next_bytes(L)?);
+        points.push(engine.cmd.var(2 + i * 2)?.as_slice()?.clone().get_next_bytes(L)?);
     }
     let mut points_refs = Vec::<&[u8; L]>::with_capacity(n);
     for point in &points {
@@ -325,7 +327,7 @@ where
     engine.try_use_gas(gas)?;
 
     fetch_stack(engine, 1)?;
-    let x = engine.cmd.var(0).as_slice()?.clone().get_next_bytes(L)?;
+    let x = engine.cmd.var(0)?.as_slice()?.clone().get_next_bytes(L)?;
 
     let res = op(x.as_slice().try_into()?)
         .map_err(|err| error!(ExceptionCode::UnknownError, "{}", err))?;
@@ -346,7 +348,7 @@ where
     engine.load_instruction(Instruction::new(instruction))?;
 
     fetch_stack(engine, 1)?;
-    let x = engine.cmd.var(0).as_slice()?.clone().get_next_bytes(L)?;
+    let x = engine.cmd.var(0)?.as_slice()?.clone().get_next_bytes(L)?;
     let zero = op();
 
     engine.cc.stack.push(boolean!(x == zero));
@@ -367,7 +369,7 @@ where
     engine.try_use_gas(gas)?;
 
     fetch_stack(engine, 1)?;
-    let x = engine.cmd.var(0).as_slice()?.clone().get_next_bytes(L)?;
+    let x = engine.cmd.var(0)?.as_slice()?.clone().get_next_bytes(L)?;
     let res = op(x.as_slice().try_into()?);
 
     engine.cc.stack.push(boolean!(res));
@@ -511,7 +513,7 @@ pub(super) fn execute_bls_pairing(engine: &mut Engine) -> Status {
 
     fetch_stack(engine, 1)?;
 
-    let n = engine.cmd.var(0).as_stack_index()?;
+    let n = engine.cmd.var(0)?.as_stack_index()?;
     if n * 2 > engine.stack().depth() {
         fail!(ExceptionCode::RangeCheckError);
     }
@@ -525,8 +527,8 @@ pub(super) fn execute_bls_pairing(engine: &mut Engine) -> Status {
         let mut g1_x = Vec::with_capacity(n);
         let mut g2_y = Vec::with_capacity(n);
         for i in 0..n {
-            g2_y.push(engine.cmd.var(1 + i * 2).as_slice()?.clone().get_next_bytes(BLS_G2_LEN)?);
-            g1_x.push(engine.cmd.var(2 + i * 2).as_slice()?.clone().get_next_bytes(BLS_G1_LEN)?);
+            g2_y.push(engine.cmd.var(1 + i * 2)?.as_slice()?.clone().get_next_bytes(BLS_G2_LEN)?);
+            g1_x.push(engine.cmd.var(2 + i * 2)?.as_slice()?.clone().get_next_bytes(BLS_G1_LEN)?);
         }
         let mut g1_x_refs = Vec::<&[u8; BLS_G1_LEN]>::with_capacity(n);
         for point in &g1_x {

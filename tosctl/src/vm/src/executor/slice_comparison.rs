@@ -24,7 +24,7 @@ where
 {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 1)?;
-    let slice = engine.cmd.var(0).as_slice()?.clone();
+    let slice = engine.cmd.var(0)?.as_slice()?.clone();
     let r = operation(&slice);
     engine.cc.stack.push(r);
     Ok(())
@@ -36,8 +36,8 @@ where
 {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    let s0 = engine.cmd.var(0).as_slice()?.clone();
-    let s1 = engine.cmd.var(1).as_slice()?.clone();
+    let s0 = engine.cmd.var(0)?.as_slice()?.clone();
+    let s1 = engine.cmd.var(1)?.as_slice()?.clone();
     let r = operation(s1, s0);
     engine.cc.stack.push(r);
     Ok(())
@@ -49,8 +49,8 @@ where
 {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    let s0 = engine.cmd.var(0).as_slice()?;
-    let s1 = engine.cmd.var(1).as_slice()?;
+    let s0 = engine.cmd.var(0)?.as_slice()?;
+    let s1 = engine.cmd.var(1)?.as_slice()?;
     let (_, r_s1, r_s0) = SliceData::common_prefix(s1, s0);
     let r = operation(r_s1, r_s0);
     engine.cc.stack.push(r);

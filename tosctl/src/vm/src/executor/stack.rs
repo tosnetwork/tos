@@ -36,7 +36,7 @@ pub(super) fn execute_blkdrop(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("BLKDROP").set_opts(InstructionOptions::Length(0..16)),
     )?;
-    engine.cc.stack.drop_range(0..engine.cmd.length())?;
+    engine.cc.stack.drop_range(0..engine.cmd.length()?)?;
     Ok(())
 }
 
@@ -44,8 +44,8 @@ pub(super) fn execute_blkdrop2(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("BLKDROP2").set_opts(InstructionOptions::LengthAndIndex),
     )?;
-    let length = engine.cmd.length_and_index().length;
-    let index = engine.cmd.length_and_index().index;
+    let length = engine.cmd.length_and_index()?.length;
+    let index = engine.cmd.length_and_index()?.index;
     engine.cc.stack.drop_range(index..index + length)?;
     Ok(())
 }
@@ -55,8 +55,8 @@ pub(super) fn execute_blkpush(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("BLKPUSH").set_opts(InstructionOptions::LengthAndIndex),
     )?;
-    let length = engine.cmd.length_and_index().length;
-    let index = engine.cmd.length_and_index().index;
+    let length = engine.cmd.length_and_index()?.length;
+    let index = engine.cmd.length_and_index()?.index;
     if engine.cc.stack.depth() <= index {
         fail!(ExceptionCode::StackUnderflow)
     } else {
@@ -74,8 +74,8 @@ pub(super) fn execute_blkswap(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("BLKSWAP").set_opts(InstructionOptions::LengthMinusOneAndIndexMinusOne),
     )?;
-    let i = engine.cmd.length_and_index().length;
-    let j = engine.cmd.length_and_index().index;
+    let i = engine.cmd.length_and_index()?.length;
+    let j = engine.cmd.length_and_index()?.index;
     engine.cc.stack.block_swap(i, j)?;
     Ok(())
 }
@@ -84,8 +84,8 @@ pub(super) fn execute_blkswap(engine: &mut Engine) -> Status {
 pub(super) fn execute_blkswx(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("BLKSWX"))?;
     fetch_stack(engine, 2)?;
-    let j = engine.cmd.var(0).as_stack_index()?;
-    let i = engine.cmd.var(1).as_stack_index()?;
+    let j = engine.cmd.var(0)?.as_stack_index()?;
+    let i = engine.cmd.var(1)?.as_stack_index()?;
     if i > 0 && j > 0 {
         engine.use_gas((i + j).saturating_sub(255) as i64);
     }
@@ -97,7 +97,7 @@ pub(super) fn execute_blkswx(engine: &mut Engine) -> Status {
 pub(super) fn execute_chkdepth(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("CHKDEPTH"))?;
     fetch_stack(engine, 1)?;
-    let i = engine.cmd.var(0).as_stack_index()?;
+    let i = engine.cmd.var(0)?.as_stack_index()?;
     if engine.cc.stack.depth() < i {
         fail!(ExceptionCode::StackUnderflow)
     }
@@ -116,7 +116,7 @@ pub(super) fn execute_depth(engine: &mut Engine) -> Status {
 pub(super) fn execute_dropx(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("DROPX"))?;
     fetch_stack(engine, 1)?;
-    let i = engine.cmd.var(0).as_stack_index()?;
+    let i = engine.cmd.var(0)?.as_stack_index()?;
     if engine.cc.stack.depth() < i {
         fail!(ExceptionCode::StackUnderflow)
     }
@@ -149,7 +149,7 @@ pub(super) fn execute_dup2(engine: &mut Engine) -> Status {
 pub(super) fn execute_onlytopx(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("ONLYTOPX"))?;
     fetch_stack(engine, 1)?;
-    let i = engine.cmd.var(0).as_stack_index()?;
+    let i = engine.cmd.var(0)?.as_stack_index()?;
     let depth = engine.cc.stack.depth();
     if depth < i {
         fail!(ExceptionCode::StackUnderflow)
@@ -165,7 +165,7 @@ pub(super) fn execute_onlytopx(engine: &mut Engine) -> Status {
 pub(super) fn execute_onlyx(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("ONLYX"))?;
     fetch_stack(engine, 1)?;
-    let i = engine.cmd.var(0).as_stack_index()?;
+    let i = engine.cmd.var(0)?.as_stack_index()?;
     let depth = engine.cc.stack.depth();
     if depth < i {
         fail!(ExceptionCode::StackUnderflow)
@@ -189,7 +189,7 @@ pub(super) fn execute_over2(engine: &mut Engine) -> Status {
 pub(super) fn execute_pick(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("PICK"))?;
     fetch_stack(engine, 1)?;
-    let i = engine.cmd.var(0).as_stack_index()?;
+    let i = engine.cmd.var(0)?.as_stack_index()?;
     if engine.cc.stack.depth() <= i {
         fail!(ExceptionCode::StackUnderflow)
     } else {
@@ -211,7 +211,7 @@ pub(super) fn execute_pop(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("POP").set_opts(InstructionOptions::StackRegister(range)),
     )?;
-    engine.cc.stack.swap(0, engine.cmd.sreg())?;
+    engine.cc.stack.swap(0, engine.cmd.sreg()?)?;
     engine.cc.stack.drop(0)?;
     Ok(())
 }
@@ -221,7 +221,7 @@ pub(super) fn execute_popctr(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("POPCTR").set_opts(InstructionOptions::ControlRegister),
     )?;
-    let creg = engine.cmd.creg();
+    let creg = engine.cmd.creg()?;
     let value = engine.cc.stack.drop(0)?;
     engine.set_c(creg, value)
 }
@@ -249,7 +249,7 @@ pub(super) fn execute_popsave(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("POPSAVE").set_opts(InstructionOptions::ControlRegister),
     )?;
-    let creg = engine.cmd.creg();
+    let creg = engine.cmd.creg()?;
     let value = engine.cc.stack.drop(0)?;
     let mut c0 = engine.get_cont(0)?;
     if creg == 0 && value.as_continuation().is_err() {
@@ -273,9 +273,9 @@ pub(super) fn execute_pu2xc(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("PU2XC").set_opts(
         InstructionOptions::StackRegisterTrio(WhereToGetParams::GetFromNextByteMinusOneMinusTwo),
     ))?;
-    let ra = engine.cmd.sregs3().ra;
-    let rb = engine.cmd.sregs3().rb;
-    let rc = engine.cmd.sregs3().rc;
+    let ra = engine.cmd.sregs3()?.ra;
+    let rb = engine.cmd.sregs3()?.rb;
+    let rc = engine.cmd.sregs3()?.rc;
     if engine.cc.stack.depth() + 1 < rc.max(cmp::max(ra + 2, rb + 1)) {
         fail!(ExceptionCode::StackUnderflow)
     }
@@ -300,7 +300,7 @@ pub(super) fn execute_push(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("PUSH").set_opts(InstructionOptions::StackRegister(range)),
     )?;
-    let ra = engine.cmd.sreg();
+    let ra = engine.cmd.sreg()?;
     if engine.cc.stack.depth() <= ra {
         fail!(ExceptionCode::StackUnderflow)
     }
@@ -314,8 +314,8 @@ pub(super) fn execute_push2(engine: &mut Engine) -> Status {
         Instruction::new("PUSH2")
             .set_opts(InstructionOptions::StackRegisterPair(WhereToGetParams::GetFromNextByte)),
     )?;
-    let ra = engine.cmd.sregs().ra;
-    let rb = engine.cmd.sregs().rb;
+    let ra = engine.cmd.sregs()?.ra;
+    let rb = engine.cmd.sregs()?.rb;
     if engine.cc.stack.depth() <= cmp::max(ra, rb) {
         fail!(ExceptionCode::StackUnderflow)
     } else {
@@ -331,9 +331,9 @@ pub(super) fn execute_push3(engine: &mut Engine) -> Status {
         Instruction::new("PUSH3")
             .set_opts(InstructionOptions::StackRegisterTrio(WhereToGetParams::GetFromNextByte)),
     )?;
-    let ra = engine.cmd.sregs3().ra;
-    let rb = engine.cmd.sregs3().rb;
-    let rc = engine.cmd.sregs3().rc;
+    let ra = engine.cmd.sregs3()?.ra;
+    let rb = engine.cmd.sregs3()?.rb;
+    let rc = engine.cmd.sregs3()?.rc;
     if engine.cc.stack.depth() <= cmp::max(cmp::max(ra, rb), rc) {
         fail!(ExceptionCode::StackUnderflow)
     } else {
@@ -346,7 +346,7 @@ pub(super) fn execute_push3(engine: &mut Engine) -> Status {
 
 fn execute_pushcont(engine: &mut Engine, opts: InstructionOptions) -> Status {
     engine.load_instruction(Instruction::new("PUSHCONT").set_opts(opts))?;
-    let slice = engine.cmd.slice().clone();
+    let slice = engine.cmd.slice()?.clone();
     engine.cc.stack.push_cont(ContinuationData::with_code(slice));
     Ok(())
 }
@@ -366,7 +366,7 @@ pub(super) fn execute_pushctr(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("PUSHCTR").set_opts(InstructionOptions::ControlRegister),
     )?;
-    let creg = engine.cmd.creg();
+    let creg = engine.cmd.creg()?;
     let value = engine.get_c(creg);
     engine.cc.stack.push(value);
     Ok(())
@@ -399,7 +399,7 @@ pub(super) fn execute_pushint(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("PUSHINT").set_opts(InstructionOptions::Integer(range)),
     )?;
-    let num = engine.cmd.integer();
+    let num = engine.cmd.integer()?;
     engine.cc.stack.push(int!(num));
     Ok(())
 }
@@ -408,7 +408,7 @@ pub(super) fn execute_pushint(engine: &mut Engine) -> Status {
 pub(super) fn execute_pushint_big(engine: &mut Engine) -> Status {
     engine
         .load_instruction(Instruction::new("PUSHINT").set_opts(InstructionOptions::BigInteger))?;
-    let num = engine.cmd.biginteger_mut();
+    let num = engine.cmd.biginteger_mut()?;
     engine.cc.stack.push(StackItem::int(num.withdraw()));
     Ok(())
 }
@@ -425,7 +425,7 @@ pub(super) fn execute_pushnegpow2(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("PUSHNEGPOW2").set_opts(InstructionOptions::LengthMinusOne(0..256)),
     )?;
-    let power = engine.cmd.length();
+    let power = engine.cmd.length()?;
     engine.cc.stack.push(StackItem::int(IntegerData::minus_one().shl::<Signaling>(power)?));
     Ok(())
 }
@@ -443,7 +443,7 @@ pub(super) fn execute_pushpow2dec(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("PUSHPOW2DEC").set_opts(InstructionOptions::LengthMinusOne(0..256)),
     )?;
-    let power = engine.cmd.length();
+    let power = engine.cmd.length()?;
     engine.cc.stack.push(StackItem::int(
         IntegerData::one()
             .shl::<Signaling>(power - 1)?
@@ -481,7 +481,7 @@ pub(super) fn execute_pushrefslice(engine: &mut Engine) -> Status {
 
 fn execute_pushslice(engine: &mut Engine, opts: InstructionOptions) -> Status {
     engine.load_instruction(Instruction::new("PUSHSLICE").set_opts(opts))?;
-    let slice = engine.cmd.slice().clone();
+    let slice = engine.cmd.slice()?.clone();
     engine.cc.stack.push(StackItem::Slice(slice));
     Ok(())
 }
@@ -508,8 +508,8 @@ pub(super) fn execute_puxc(engine: &mut Engine) -> Status {
         Instruction::new("PUXC")
             .set_opts(InstructionOptions::StackRegisterPair(WhereToGetParams::GetFromNextByte)),
     )?;
-    let ra = engine.cmd.sregs().ra;
-    let rb = engine.cmd.sregs().rb;
+    let ra = engine.cmd.sregs()?.ra;
+    let rb = engine.cmd.sregs()?.rb;
     if engine.cc.stack.depth() < cmp::max(ra + 1, rb) {
         fail!(ExceptionCode::StackUnderflow)
     }
@@ -525,9 +525,9 @@ pub(super) fn execute_puxc2(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("PUXC2").set_opts(
         InstructionOptions::StackRegisterTrio(WhereToGetParams::GetFromNextByteMinusOneMinusOne),
     ))?;
-    let ra = engine.cmd.sregs3().ra;
-    let rb = engine.cmd.sregs3().rb;
-    let rc = engine.cmd.sregs3().rc;
+    let ra = engine.cmd.sregs3()?.ra;
+    let rb = engine.cmd.sregs3()?.rb;
+    let rc = engine.cmd.sregs3()?.rc;
     if engine.cc.stack.depth() < cmp::max(2, cmp::max(cmp::max(ra + 1, rb), rc)) {
         fail!(ExceptionCode::StackUnderflow)
     }
@@ -544,9 +544,9 @@ pub(super) fn execute_puxcpu(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("PUXCPU").set_opts(
         InstructionOptions::StackRegisterTrio(WhereToGetParams::GetFromNextByteMinusOneMinusOne),
     ))?;
-    let ra = engine.cmd.sregs3().ra;
-    let rb = engine.cmd.sregs3().rb;
-    let rc = engine.cmd.sregs3().rc;
+    let ra = engine.cmd.sregs3()?.ra;
+    let rb = engine.cmd.sregs3()?.rb;
+    let rc = engine.cmd.sregs3()?.rc;
     if engine.cc.stack.depth() < cmp::max(rc, cmp::max(ra + 1, rb)) {
         fail!(ExceptionCode::StackUnderflow)
     }
@@ -562,8 +562,8 @@ pub(super) fn execute_reverse(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("REVERSE").set_opts(InstructionOptions::LengthMinusTwoAndIndex),
     )?;
-    let i = engine.cmd.length_and_index().length;
-    let j = engine.cmd.length_and_index().index;
+    let i = engine.cmd.length_and_index()?.length;
+    let j = engine.cmd.length_and_index()?.index;
     engine.cc.stack.reverse_range(j..j + i)?;
     Ok(())
 }
@@ -572,8 +572,8 @@ pub(super) fn execute_reverse(engine: &mut Engine) -> Status {
 pub(super) fn execute_revx(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("REVX"))?;
     fetch_stack(engine, 2)?;
-    let j = engine.cmd.var(0).as_stack_index()?;
-    let i = engine.cmd.var(1).as_stack_index()?;
+    let j = engine.cmd.var(0)?.as_stack_index()?;
+    let i = engine.cmd.var(1)?.as_stack_index()?;
     engine.use_gas(i.saturating_sub(255) as i64);
     engine.cc.stack.reverse_range(j..j + i)?;
     Ok(())
@@ -583,7 +583,7 @@ pub(super) fn execute_revx(engine: &mut Engine) -> Status {
 pub(super) fn execute_roll(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("ROLLX"))?;
     fetch_stack(engine, 1)?;
-    let i = engine.cmd.var(0).as_stack_index()?;
+    let i = engine.cmd.var(0)?.as_stack_index()?;
     engine.use_gas(i.saturating_sub(255) as i64);
     let x = engine.cc.stack.drop(i)?;
     engine.cc.stack.push(x);
@@ -594,7 +594,7 @@ pub(super) fn execute_roll(engine: &mut Engine) -> Status {
 pub(super) fn execute_rollrev(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("ROLLREVX"))?;
     fetch_stack(engine, 1)?;
-    let i = engine.cmd.var(0).as_stack_index()?;
+    let i = engine.cmd.var(0)?.as_stack_index()?;
     engine.use_gas(i.saturating_sub(255) as i64);
     if engine.cc.stack.depth() <= i {
         fail!(ExceptionCode::StackUnderflow)
@@ -653,9 +653,9 @@ pub(super) fn execute_xc2pu(engine: &mut Engine) -> Status {
         Instruction::new("XC2PU")
             .set_opts(InstructionOptions::StackRegisterTrio(WhereToGetParams::GetFromNextByte)),
     )?;
-    let ra = engine.cmd.sregs3().ra;
-    let rb = engine.cmd.sregs3().rb;
-    let rc = engine.cmd.sregs3().rc;
+    let ra = engine.cmd.sregs3()?.ra;
+    let rb = engine.cmd.sregs3()?.rb;
+    let rc = engine.cmd.sregs3()?.rc;
     if engine.cc.stack.depth() <= cmp::max(1, cmp::max(ra, cmp::max(rb, rc))) {
         fail!(ExceptionCode::StackUnderflow)
     } else {
@@ -673,8 +673,8 @@ pub(super) fn execute_xchg(
     opts: InstructionOptions,
 ) -> Status {
     engine.load_instruction(Instruction::new(name).set_opts(opts))?;
-    let ra = engine.cmd.sregs().ra;
-    let rb = engine.cmd.sregs().rb;
+    let ra = engine.cmd.sregs()?.ra;
+    let rb = engine.cmd.sregs()?.rb;
     engine.cc.stack.swap(ra, rb)?;
     Ok(())
 }
@@ -704,8 +704,8 @@ pub(super) fn execute_xchg_std(engine: &mut Engine) -> Status {
         Instruction::new("XCHG")
             .set_opts(InstructionOptions::StackRegisterPair(WhereToGetParams::GetFromNextByte)),
     )?;
-    let ra = engine.cmd.sregs().ra;
-    let rb = engine.cmd.sregs().rb;
+    let ra = engine.cmd.sregs()?.ra;
+    let rb = engine.cmd.sregs()?.rb;
     if ra == 0 || ra >= rb {
         fail!(ExceptionCode::InvalidOpcode, "invalid XCHG arguments")
     }
@@ -729,8 +729,8 @@ pub(super) fn execute_xchg2(engine: &mut Engine) -> Status {
         Instruction::new("XCHG2")
             .set_opts(InstructionOptions::StackRegisterPair(WhereToGetParams::GetFromNextByte)),
     )?;
-    let ra = engine.cmd.sregs().ra;
-    let rb = engine.cmd.sregs().rb;
+    let ra = engine.cmd.sregs()?.ra;
+    let rb = engine.cmd.sregs()?.rb;
     if engine.cc.stack.depth() <= cmp::max(1, cmp::max(ra, rb)) {
         fail!(ExceptionCode::StackUnderflow)
     } else {
@@ -747,9 +747,9 @@ pub(super) fn execute_xchg3(engine: &mut Engine) -> Status {
         Instruction::new("XCHG3")
             .set_opts(InstructionOptions::StackRegisterTrio(WhereToGetParams::GetFromNextByte)),
     )?;
-    let ra = engine.cmd.sregs3().ra;
-    let rb = engine.cmd.sregs3().rb;
-    let rc = engine.cmd.sregs3().rc;
+    let ra = engine.cmd.sregs3()?.ra;
+    let rb = engine.cmd.sregs3()?.rb;
+    let rc = engine.cmd.sregs3()?.rc;
     if engine.cc.stack.depth() <= cmp::max(2, cmp::max(rc, cmp::max(ra, rb))) {
         fail!(ExceptionCode::StackUnderflow)
     } else {
@@ -764,7 +764,7 @@ pub(super) fn execute_xchg3(engine: &mut Engine) -> Status {
 pub(super) fn execute_xchgx(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("XCHGX"))?;
     fetch_stack(engine, 1)?;
-    let i = engine.cmd.var(0).as_stack_index()?;
+    let i = engine.cmd.var(0)?.as_stack_index()?;
     engine.cc.stack.swap(0, i)?;
     Ok(())
 }
@@ -776,8 +776,8 @@ pub(super) fn execute_xcpu(engine: &mut Engine) -> Status {
         Instruction::new("XCPU")
             .set_opts(InstructionOptions::StackRegisterPair(WhereToGetParams::GetFromNextByte)),
     )?;
-    let ra = engine.cmd.sregs().ra;
-    let rb = engine.cmd.sregs().rb;
+    let ra = engine.cmd.sregs()?.ra;
+    let rb = engine.cmd.sregs()?.rb;
     if engine.cc.stack.depth() <= cmp::max(ra, rb) {
         fail!(ExceptionCode::StackUnderflow)
     } else {
@@ -794,9 +794,9 @@ pub(super) fn execute_xcpu2(engine: &mut Engine) -> Status {
         Instruction::new("XCPU2")
             .set_opts(InstructionOptions::StackRegisterTrio(WhereToGetParams::GetFromNextByte)),
     )?;
-    let ra = engine.cmd.sregs3().ra;
-    let rb = engine.cmd.sregs3().rb;
-    let rc = engine.cmd.sregs3().rc;
+    let ra = engine.cmd.sregs3()?.ra;
+    let rb = engine.cmd.sregs3()?.rb;
+    let rc = engine.cmd.sregs3()?.rc;
     if engine.cc.stack.depth() <= cmp::max(1, cmp::max(ra, cmp::max(rb, rc))) {
         fail!(ExceptionCode::StackUnderflow);
     }
@@ -812,9 +812,9 @@ pub(super) fn execute_xcpuxc(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("XCPUXC").set_opts(
         InstructionOptions::StackRegisterTrio(WhereToGetParams::GetFromNextByteMinusOne),
     ))?;
-    let ra = engine.cmd.sregs3().ra;
-    let rb = engine.cmd.sregs3().rb;
-    let rc = engine.cmd.sregs3().rc;
+    let ra = engine.cmd.sregs3()?.ra;
+    let rb = engine.cmd.sregs3()?.rb;
+    let rc = engine.cmd.sregs3()?.rc;
     if engine.cc.stack.depth() < cmp::max(2, cmp::max(rc, cmp::max(ra, rb) + 1)) {
         fail!(ExceptionCode::StackUnderflow)
     }

@@ -39,9 +39,9 @@ fn load_slice(engine: &mut Engine, name: &'static str, len: &mut usize, how: u8)
     engine.load_instruction(instruction)?;
     fetch_stack(engine, params)?;
     if how.bit(STACK) {
-        *len = engine.cmd.var(0).as_integer_value(0..=*len)?
+        *len = engine.cmd.var(0)?.as_integer_value(0..=*len)?
     } else if how.bit(CMD) {
-        *len = engine.cmd.length();
+        *len = engine.cmd.length()?;
     }
     Ok(())
 }
@@ -162,7 +162,7 @@ pub fn execute_ctos(engine: &mut Engine) -> Status {
 pub fn execute_xctos(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("XCTOS"))?;
     fetch_stack(engine, 1)?;
-    let cell = engine.cmd.var(0).as_cell()?.clone();
+    let cell = engine.cmd.var(0)?.as_cell()?.clone();
     let special = cell.cell_type() != CellType::Ordinary;
     let slice = engine.load_hashed_cell(cell, false)?;
     engine.cc.stack.push(StackItem::Slice(slice));
@@ -175,7 +175,7 @@ pub fn execute_xload(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("XLOAD"))?;
     fetch_stack(engine, 1)?;
     // now it does nothing as Durov's code
-    let cell = engine.cmd.var(0).as_cell()?.clone();
+    let cell = engine.cmd.var(0)?.as_cell()?.clone();
     let slice = engine.load_cell(cell)?;
     let cell = slice.into_cell()?;
     engine.cc.stack.push(StackItem::Cell(cell));
@@ -187,7 +187,7 @@ pub fn execute_xloadq(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("XLOADQ"))?;
     fetch_stack(engine, 1)?;
     // now it does nothing as Durov's code
-    let cell = engine.cmd.var(0).as_cell()?.clone();
+    let cell = engine.cmd.var(0)?.as_cell()?.clone();
     if let Ok(slice) = engine.load_cell(cell.clone()) {
         let cell = slice.into_cell()?;
         engine.cc.stack.push(StackItem::Cell(cell));
@@ -203,7 +203,7 @@ pub fn execute_xloadq(engine: &mut Engine) -> Status {
 pub fn execute_ends(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("ENDS"))?;
     fetch_stack(engine, 1)?;
-    let slice = engine.cmd.var(0).as_slice()?;
+    let slice = engine.cmd.var(0)?.as_slice()?;
     let is_empty = slice.remaining_bits() == 0 && slice.remaining_references() == 0;
     if !is_empty {
         fail!(ExceptionCode::CellUnderflow)
@@ -308,8 +308,8 @@ pub fn execute_plduz(engine: &mut Engine) -> Status {
         Instruction::new("PLDUZ").set_opts(InstructionOptions::LengthMinusOne(0..8)),
     )?;
     fetch_stack(engine, 1)?;
-    let len = 32 * engine.cmd.length();
-    let slice = engine.cmd.var(0).as_slice()?.clone();
+    let len = 32 * engine.cmd.length()?;
+    let slice = engine.cmd.var(0)?.as_slice()?.clone();
     let n = slice.remaining_bits();
     let mut data = slice.clone().get_next_slice(n.min(len))?.get_bytestring(0);
     if n < len {
@@ -333,13 +333,13 @@ fn sdbegins(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(inst)?;
     fetch_stack(engine, params)?;
     let prefix = if how.bit(CMD) {
-        engine.cmd.slice()
+        engine.cmd.slice()?
     } else if how.bit(STACK) {
-        engine.cmd.var(0).as_slice()?
+        engine.cmd.var(0)?.as_slice()?
     } else {
         fail!(ExceptionCode::FatalError)
     };
-    let mut tested = engine.cmd.var(params - 1).as_slice()?.clone();
+    let mut tested = engine.cmd.var(params - 1)?.as_slice()?.clone();
     let len = prefix.remaining_bits();
     if len > tested.remaining_bits() {
         if how.bit(QUIET) {
@@ -395,24 +395,24 @@ fn sdcut(engine: &mut Engine, bits: u8, refs: u8) -> Status {
     let mut i = 0;
     let r1 = if (refs & SIZE) == SIZE {
         i += 1;
-        engine.cmd.var(i - 1).as_integer_value(0..=4)?
+        engine.cmd.var(i - 1)?.as_integer_value(0..=4)?
     } else {
         0
     };
     let l1 = if (bits & SIZE) == SIZE {
         i += 1;
-        engine.cmd.var(i - 1).as_integer_value(0..=1023)?
+        engine.cmd.var(i - 1)?.as_integer_value(0..=1023)?
     } else {
         0
     };
     let r0 = if (refs & (FROM | LAST | UPTO)) != 0 {
         i += 1;
-        engine.cmd.var(i - 1).as_integer_value(0..=4)?
+        engine.cmd.var(i - 1)?.as_integer_value(0..=4)?
     } else {
         0
     };
-    let l0 = engine.cmd.var(i).as_integer_value(0..=1023)?;
-    let mut slice = engine.cmd.var(i + 1).as_slice()?.clone();
+    let l0 = engine.cmd.var(i)?.as_integer_value(0..=1023)?;
+    let mut slice = engine.cmd.var(i + 1)?.as_slice()?.clone();
     let data_len = slice.remaining_bits();
     let refs_count = slice.remaining_references();
     if (l0 + l1 > data_len) || (r0 + r1 > refs_count) {
@@ -515,7 +515,7 @@ enum Target {
 fn sbitrefs(engine: &mut Engine, name: &'static str, target: Target) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 1)?;
-    let s = engine.cmd.var(0).as_slice()?.clone();
+    let s = engine.cmd.var(0)?.as_slice()?.clone();
     if (target == Target::Bits) || (target == Target::BitRefs) {
         let l = s.remaining_bits();
         engine.cc.stack.push(int!(l));
@@ -530,8 +530,8 @@ fn sbitrefs(engine: &mut Engine, name: &'static str, target: Target) -> Status {
 fn schkbits(engine: &mut Engine, name: &'static str, limit: usize, quiet: bool) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    let l = engine.cmd.var(0).as_integer_value(0..=limit)?;
-    let s = engine.cmd.var(1).as_slice()?;
+    let l = engine.cmd.var(0)?.as_integer_value(0..=limit)?;
+    let s = engine.cmd.var(1)?.as_slice()?;
     if quiet {
         engine.cc.stack.push(boolean!(s.remaining_bits() >= l));
     } else if s.remaining_bits() < l {
@@ -543,8 +543,8 @@ fn schkbits(engine: &mut Engine, name: &'static str, limit: usize, quiet: bool) 
 fn schkrefs(engine: &mut Engine, name: &'static str, quiet: bool) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    let r = engine.cmd.var(0).as_integer_value(0..=4)?;
-    let s = engine.cmd.var(1).as_slice()?;
+    let r = engine.cmd.var(0)?.as_integer_value(0..=4)?;
+    let s = engine.cmd.var(1)?.as_slice()?;
     let refs_count = s.remaining_references();
     if quiet {
         engine.cc.stack.push(boolean!(refs_count >= r));
@@ -557,9 +557,9 @@ fn schkrefs(engine: &mut Engine, name: &'static str, quiet: bool) -> Status {
 fn schkbitrefs(engine: &mut Engine, name: &'static str, quiet: bool) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 3)?;
-    let r = engine.cmd.var(0).as_integer_value(0..=4)?;
-    let l = engine.cmd.var(1).as_integer_value(0..=1023)?;
-    let s = engine.cmd.var(2).as_slice()?;
+    let r = engine.cmd.var(0)?.as_integer_value(0..=4)?;
+    let l = engine.cmd.var(1)?.as_integer_value(0..=1023)?;
+    let s = engine.cmd.var(2)?.as_slice()?;
     let data_len = s.remaining_bits();
     let refs_count = s.remaining_references();
     let status = l <= data_len && r <= refs_count;
@@ -606,9 +606,9 @@ fn pldref(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(inst)?;
     fetch_stack(engine, params)?;
     let n = if how.bit(STACK) {
-        engine.cmd.var(0).as_integer_value(0..=3)?
+        engine.cmd.var(0)?.as_integer_value(0..=3)?
     } else if how.bit(CMD) {
-        engine.cmd.length()
+        engine.cmd.length()?
     } else {
         0
     };
@@ -736,7 +736,7 @@ fn trim_leading_bits(slice: &mut SliceData, bit: u8) -> usize {
 fn ldbit(engine: &mut Engine, name: &'static str, bit: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 1)?;
-    let mut slice = engine.cmd.var(0).as_slice()?.clone();
+    let mut slice = engine.cmd.var(0)?.as_slice()?.clone();
     let skipped = trim_leading_bits(&mut slice, bit);
     engine.cc.stack.push(int!(skipped));
     engine.cc.stack.push(StackItem::Slice(slice));
@@ -754,8 +754,8 @@ pub fn execute_ldones(engine: &mut Engine) -> Status {
 pub fn execute_ldsame(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("LDSAME"))?;
     fetch_stack(engine, 2)?;
-    let x = engine.cmd.var(0).as_integer_value(0..=1)?;
-    let mut slice = engine.cmd.var(1).as_slice()?.clone();
+    let x = engine.cmd.var(0)?.as_integer_value(0..=1)?;
+    let mut slice = engine.cmd.var(1)?.as_slice()?.clone();
     let skipped = trim_leading_bits(&mut slice, x as u8);
     engine.cc.stack.push(int!(skipped));
     engine.cc.stack.push(StackItem::Slice(slice));
@@ -765,9 +765,9 @@ pub fn execute_ldsame(engine: &mut Engine) -> Status {
 fn split(engine: &mut Engine, name: &'static str, quiet: bool) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 3)?;
-    let r = engine.cmd.var(0).as_integer_value(0..=4)?;
-    let l = engine.cmd.var(1).as_integer_value(0..=1023)?;
-    let mut slice = engine.cmd.var(2).as_slice()?.clone();
+    let r = engine.cmd.var(0)?.as_integer_value(0..=4)?;
+    let l = engine.cmd.var(1)?.as_integer_value(0..=1023)?;
+    let mut slice = engine.cmd.var(2)?.as_slice()?.clone();
     let data_len = slice.remaining_bits();
     let refs_count = slice.remaining_references();
     if (l > data_len) || (r > refs_count) {
@@ -804,13 +804,13 @@ fn datasize(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
     // first check types of variables
-    engine.cmd.var(0).as_integer()?;
+    engine.cmd.var(0)?.as_integer()?;
     if !how.bit(CEL) {
-        engine.cmd.var(1).as_slice()?;
-    } else if !engine.cmd.var(1).is_null() {
-        engine.cmd.var(1).as_cell()?;
+        engine.cmd.var(1)?.as_slice()?;
+    } else if !engine.cmd.var(1)?.is_null() {
+        engine.cmd.var(1)?.as_cell()?;
     }
-    let x = engine.cmd.var(0).as_integer()?;
+    let x = engine.cmd.var(0)?.as_integer()?;
     x.check_neg()?;
     let max = x.as_integer_value(0..=i64::MAX).unwrap_or(i64::MAX) as usize;
     let mut cells = 0;
@@ -821,7 +821,7 @@ fn datasize(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     // so this LIFO walk preserves that order, including which cells become
     // warm when a bound or gas exhaustion stops the scan early.
     let mut cell_stack = Vec::new();
-    if let Ok(slice) = engine.cmd.var(1).as_slice() {
+    if let Ok(slice) = engine.cmd.var(1)?.as_slice() {
         refs = slice.remaining_references();
         bits = slice.remaining_bits();
         for i in (0..slice.remaining_references()).rev() {
@@ -829,7 +829,7 @@ fn datasize(engine: &mut Engine, name: &'static str, how: u8) -> Status {
                 cell_stack.push(cell);
             }
         }
-    } else if let Ok(cell) = engine.cmd.var(1).as_cell() {
+    } else if let Ok(cell) = engine.cmd.var(1)?.as_cell() {
         cell_stack.push(cell.clone());
     }
     let result = loop {

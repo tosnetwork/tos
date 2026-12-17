@@ -85,9 +85,9 @@ fn dict(
     let ret = how.bit(INV);
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, params)?;
-    let nbits = engine.cmd.var(0).as_integer_value(0..=1023)?;
-    let mut dict = HashmapE::with_hashmap(nbits, engine.cmd.var(1).as_dict()?.cloned());
-    let key = keyreader(engine.cmd.var(2), nbits, how)?;
+    let nbits = engine.cmd.var(0)?.as_integer_value(0..=1023)?;
+    let mut dict = HashmapE::with_hashmap(nbits, engine.cmd.var(1)?.as_dict()?.cloned());
+    let key = keyreader(engine.cmd.var(2)?, nbits, how)?;
     if let Some(key) = key {
         let val = handler(engine, &mut dict, key)?;
         if how.any(SET | DEL) {
@@ -119,9 +119,9 @@ fn dict(
 fn dictcont(engine: &mut Engine, name: &'static str, signed: bool, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 3)?;
-    let nbits = engine.cmd.var(0).as_integer_value(0..=1023)?;
-    let dict = HashmapE::with_hashmap(nbits, engine.cmd.var(1).as_dict()?.cloned());
-    let key = engine.cmd.var(2).as_integer()?;
+    let nbits = engine.cmd.var(0)?.as_integer_value(0..=1023)?;
+    let dict = HashmapE::with_hashmap(nbits, engine.cmd.var(1)?.as_dict()?.cloned());
+    let key = engine.cmd.var(2)?.as_integer()?;
     if key.is_nan() {
         fail!(ExceptionCode::IntegerOverflow);
     }
@@ -162,9 +162,9 @@ fn key_bits_range(how: u8) -> std::ops::RangeInclusive<usize> {
 fn dictiter(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 3)?;
-    let nbits = engine.cmd.var(0).as_integer_value(key_bits_range(how))?;
-    let dict = HashmapE::with_hashmap(nbits, engine.cmd.var(1).as_dict()?.cloned());
-    let result = match read_key(engine.cmd.var(2), nbits, how)? {
+    let nbits = engine.cmd.var(0)?.as_integer_value(key_bits_range(how))?;
+    let dict = HashmapE::with_hashmap(nbits, engine.cmd.var(1)?.as_dict()?.cloned());
+    let result = match read_key(engine.cmd.var(2)?, nbits, how)? {
         (Some(key), _) => iter_reader(engine, &dict, key, how)?,
         (None, neg) if !neg ^ how.bit(MIN) => finder(engine, &dict, how)?,
         _ => None,
@@ -184,8 +184,8 @@ fn dictiter(engine: &mut Engine, name: &'static str, how: u8) -> Status {
 fn find(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    let nbits = engine.cmd.var(0).as_integer_value(key_bits_range(how))?;
-    let mut dict = HashmapE::with_hashmap(nbits, engine.cmd.var(1).as_dict()?.cloned());
+    let nbits = engine.cmd.var(0)?.as_integer_value(key_bits_range(how))?;
+    let mut dict = HashmapE::with_hashmap(nbits, engine.cmd.var(1)?.as_dict()?.cloned());
     // The value is read as a reference only after the removal, as the reference
     // does: a REF form on a value that is not one fails after removing it.
     if let Some((key, mut value)) = finder(engine, &dict, how & !REF)? {
@@ -221,16 +221,16 @@ fn pfxdictset(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     let params = if how.bit(DEL) { 3 } else { 4 };
     let depth = engine.cc.stack.depth().min(params);
     fetch_stack(engine, depth)?;
-    let nbits = engine.cmd.var(0).as_integer_value(0..=1023)?;
-    let mut dict = PfxHashmapE::with_hashmap(nbits, engine.cmd.var(1).as_dict()?.cloned());
-    let key = engine.cmd.var(2).as_slice()?.clone();
+    let nbits = engine.cmd.var(0)?.as_integer_value(0..=1023)?;
+    let mut dict = PfxHashmapE::with_hashmap(nbits, engine.cmd.var(1)?.as_dict()?.cloned());
+    let key = engine.cmd.var(2)?.as_slice()?.clone();
     let key_valid = if how.bit(DEL) {
         convert_dict_error(dict.lookup_delete_with_gas(&key, engine))?
     } else {
         if engine.cmd.var_count() < 4 {
             fail!(ExceptionCode::StackUnderflow)
         }
-        let value = engine.cmd.var(3).as_slice()?.as_builder()?;
+        let value = engine.cmd.var(3)?.as_slice()?.as_builder()?;
         let mode = if how.bit(INV) {
             ADD
         } else if how.bit(GET) {
@@ -256,13 +256,13 @@ fn pfxdictget(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     fetch_stack(engine, if how.bit(CMD) { 1 } else { 3 })?;
     let (nbits, dict, mut key);
     if how.bit(CMD) {
-        nbits = engine.cmd.length();
-        dict = PfxHashmapE::with_hashmap(nbits, Some(engine.cmd.cell().clone()));
-        key = engine.cmd.var(0).as_slice()?.clone();
+        nbits = engine.cmd.length()?;
+        dict = PfxHashmapE::with_hashmap(nbits, Some(engine.cmd.cell()?.clone()));
+        key = engine.cmd.var(0)?.as_slice()?.clone();
     } else {
-        nbits = engine.cmd.var(0).as_integer_value(0..=1023)?;
-        dict = PfxHashmapE::with_hashmap(nbits, engine.cmd.var(1).as_dict()?.cloned());
-        key = engine.cmd.var(2).as_slice()?.clone();
+        nbits = engine.cmd.var(0)?.as_integer_value(0..=1023)?;
+        dict = PfxHashmapE::with_hashmap(nbits, engine.cmd.var(1)?.as_dict()?.cloned());
+        key = engine.cmd.var(2)?.as_slice()?.clone();
     }
     if let Some((value, prefix_len)) =
         convert_dict_error(dict.lookup_prefix_with_gas(&key, engine))?
@@ -393,7 +393,7 @@ fn valwriter_add_slice(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let new_val = engine.cmd.var_mut(3).withdraw();
+    let new_val = engine.cmd.var_mut(3)?.withdraw();
     match convert_dict_error(dict.add_with_gas(key, new_val.as_slice()?, engine))? {
         Some(val) => Ok(Some(StackItem::Slice(val))),
         None => Ok(None),
@@ -405,7 +405,7 @@ fn valwriter_add_builder(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let new_val = engine.cmd.var_mut(3).withdraw();
+    let new_val = engine.cmd.var_mut(3)?.withdraw();
     match convert_dict_error(dict.add_builder_with_gas(key, new_val.as_builder()?, engine))? {
         Some(val) => Ok(Some(StackItem::Slice(val))),
         None => Ok(None),
@@ -417,7 +417,7 @@ fn valwriter_add_ref(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let value = engine.cmd.var(3).as_cell()?.clone();
+    let value = engine.cmd.var(3)?.as_cell()?.clone();
     match convert_dict_error(dict.addref_with_gas(key, value, engine))? {
         Some(val) => Ok(Some(try_unref_leaf(val)?)),
         None => Ok(None),
@@ -432,7 +432,7 @@ fn valwriter_add_ref_without_unref(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let value = engine.cmd.var(3).as_cell()?.clone();
+    let value = engine.cmd.var(3)?.as_cell()?.clone();
     Ok(convert_dict_error(dict.addref_with_gas(key, value, engine))?.map(StackItem::Slice))
 }
 
@@ -441,7 +441,7 @@ fn valwriter_replace_ref_without_unref(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let value = engine.cmd.var(3).as_cell()?.clone();
+    let value = engine.cmd.var(3)?.as_cell()?.clone();
     Ok(convert_dict_error(dict.replaceref_with_gas(key, value, engine))?.map(StackItem::Slice))
 }
 
@@ -450,7 +450,7 @@ fn valwriter_to_ref_without_unref(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let value = engine.cmd.var(3).as_cell()?.clone();
+    let value = engine.cmd.var(3)?.as_cell()?.clone();
     Ok(convert_dict_error(dict.setref_with_gas(key, value, engine))?.map(StackItem::Slice))
 }
 
@@ -459,7 +459,7 @@ fn valwriter_add_or_remove_refopt(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let old_value = match engine.cmd.var(3).as_dict()? {
+    let old_value = match engine.cmd.var(3)?.as_dict()? {
         Some(new_val) => convert_dict_error(dict.setref_with_gas(key, new_val.clone(), engine))?,
         None => convert_dict_error(dict.remove_with_gas(key, engine))?,
     };
@@ -487,7 +487,7 @@ fn valwriter_replace_slice(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let val = engine.cmd.var_mut(3).withdraw();
+    let val = engine.cmd.var_mut(3)?.withdraw();
     match convert_dict_error(dict.replace_with_gas(key, val.as_slice()?, engine))? {
         Some(val) => Ok(Some(StackItem::Slice(val))),
         None => Ok(None),
@@ -499,7 +499,7 @@ fn valwriter_replace_builder(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let val = engine.cmd.var_mut(3).withdraw();
+    let val = engine.cmd.var_mut(3)?.withdraw();
     match convert_dict_error(dict.replace_builder_with_gas(key, val.as_builder()?, engine))? {
         Some(val) => Ok(Some(StackItem::Slice(val))),
         None => Ok(None),
@@ -511,7 +511,7 @@ fn valwriter_replace_ref(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let value = engine.cmd.var(3).as_cell()?.clone();
+    let value = engine.cmd.var(3)?.as_cell()?.clone();
     match convert_dict_error(dict.replaceref_with_gas(key, value, engine))? {
         Some(val) => Some(try_unref_leaf(val)).transpose(),
         None => Ok(None),
@@ -523,7 +523,7 @@ fn valwriter_to_slice(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let val = engine.cmd.var_mut(3).withdraw();
+    let val = engine.cmd.var_mut(3)?.withdraw();
     Ok(convert_dict_error(dict.set_with_gas(key, val.as_slice()?, engine))?.map(StackItem::Slice))
 }
 
@@ -532,7 +532,7 @@ fn valwriter_to_builder(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let val = engine.cmd.var_mut(3).withdraw();
+    let val = engine.cmd.var_mut(3)?.withdraw();
     Ok(convert_dict_error(dict.set_builder_with_gas(key, val.as_builder()?, engine))?
         .map(StackItem::Slice))
 }
@@ -542,7 +542,7 @@ fn valwriter_to_ref(
     dict: &mut HashmapE,
     key: SliceData,
 ) -> Result<Option<StackItem>> {
-    let value = engine.cmd.var(3).as_cell()?.clone();
+    let value = engine.cmd.var(3)?.as_cell()?.clone();
     convert_dict_error(dict.setref_with_gas(key, value, engine))?.map(try_unref_leaf).transpose()
 }
 
@@ -1176,9 +1176,9 @@ pub(super) fn execute_dictpushconst(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("DICTPUSHCONST").set_opts(InstructionOptions::Dictionary(13, 10)),
     )?;
-    let cell = engine.cmd.cell().clone();
+    let cell = engine.cmd.cell()?.clone();
     engine.cc.stack.push(StackItem::Cell(cell));
-    let key = engine.cmd.length();
+    let key = engine.cmd.length()?;
     engine.cc.stack.push(int!(key));
     Ok(())
 }
@@ -1276,7 +1276,7 @@ const REST: u8 = 0x08; // remainder
 fn load_dict(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 1)?;
-    let mut slice = engine.cmd.var(0).as_slice()?.clone();
+    let mut slice = engine.cmd.var(0)?.as_slice()?.clone();
     let empty = if let Some(dict) = slice.get_dictionary_opt() {
         if how.bit(SLC) {
             engine.cc.stack.push(StackItem::Slice(dict));
@@ -1289,7 +1289,7 @@ fn load_dict(engine: &mut Engine, name: &'static str, how: u8) -> Status {
         }
         false
     } else {
-        slice = engine.cmd.var(0).as_slice()?.clone();
+        slice = engine.cmd.var(0)?.as_slice()?.clone();
         true
     };
     if how.bit(REST) {
@@ -1350,13 +1350,13 @@ fn subdict(
 ) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 4)?;
-    let nbits = engine.cmd.var(0).as_integer_value(0..=1023)?;
-    let dict = engine.cmd.var(1).as_dict()?.cloned();
+    let nbits = engine.cmd.var(0)?.as_integer_value(0..=1023)?;
+    let dict = engine.cmd.var(1)?.as_dict()?.cloned();
     let dict = HashmapE::with_hashmap(nbits, dict);
     // range checked before the prefix is read and the dictionary looked at
-    let lbits = engine.cmd.var(2).as_integer_value(0..=max_prefix_bits.min(nbits))?;
+    let lbits = engine.cmd.var(2)?.as_integer_value(0..=max_prefix_bits.min(nbits))?;
     // an integer prefix that does not fit is reported like a short slice prefix
-    let Some(key) = keyreader(engine.cmd.var(3), lbits, 0)? else {
+    let Some(key) = keyreader(engine.cmd.var(3)?, lbits, 0)? else {
         fail!(ExceptionCode::CellUnderflow, "not enough bits for a dictionary key prefix")
     };
     // a pruned node is a cell underflow here too, as in the other dictionary operations

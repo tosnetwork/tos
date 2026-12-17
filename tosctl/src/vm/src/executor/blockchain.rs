@@ -64,11 +64,11 @@ fn add_action(
 pub(super) fn execute_changelib(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("CHANGELIB"))?;
     fetch_stack(engine, 2)?;
-    let x = engine.cmd.var(0).as_integer_value(0..=CHANGE_SET_LIB_VALID_MODES)?;
+    let x = engine.cmd.var(0)?.as_integer_value(0..=CHANGE_SET_LIB_VALID_MODES)?;
     if x & !CHANGE_SET_LIB_VALID_MODES != 0 {
         fail!(ExceptionCode::RangeCheckError, "invalid setlibcode mode {x}");
     }
-    let hash = engine.cmd.var(1).as_integer()?.as_u256()?;
+    let hash = engine.cmd.var(1)?.as_integer()?.as_u256()?;
     let mut suffix = BuilderData::with_raw(vec![x * 2], 8)?;
     suffix.append_raw(&hash, 256)?;
     add_action(engine, ACTION_CHANGE_LIB, None, suffix)
@@ -99,14 +99,14 @@ fn calc_storage_used_short(
 pub(super) fn execute_send_msg(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("SENDMSG"))?;
     fetch_stack(engine, 2)?;
-    let mut x = engine.cmd.var(0).as_integer_value(0..=0x4FF)?;
+    let mut x = engine.cmd.var(0)?.as_integer_value(0..=0x4FF)?;
     let send = (x & 1024) == 0;
     x &= !1024;
     if x >= 256 {
         fail!(ExceptionCode::RangeCheckError);
     }
     let x = x as u8;
-    let cell = engine.cmd.var(1).as_cell()?.clone();
+    let cell = engine.cmd.var(1)?.as_cell()?.clone();
     // println!("msg: {}", chain_block::base64_encode(chain_block::write_boc(&cell)?));
     let mut msg = Message::construct_with_gas_consumer(cell.clone(), engine)?;
     let my_addr = engine.smci_param(8)?.as_slice()?;
@@ -150,8 +150,8 @@ pub(super) fn execute_send_msg(engine: &mut Engine) -> Status {
 pub(super) fn execute_sendrawmsg(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("SENDRAWMSG"))?;
     fetch_stack(engine, 2)?;
-    let x = engine.cmd.var(0).as_integer_value(0..=255)?;
-    let cell = engine.cmd.var(1).as_cell()?.clone();
+    let x = engine.cmd.var(0)?.as_integer_value(0..=255)?;
+    let cell = engine.cmd.var(1)?.as_cell()?.clone();
     let suffix = BuilderData::with_raw(vec![x], 8)?;
     add_action(engine, ACTION_SEND_MSG, Some(cell), suffix)
 }
@@ -160,7 +160,7 @@ pub(super) fn execute_sendrawmsg(engine: &mut Engine) -> Status {
 pub(super) fn execute_setcode(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("SETCODE"))?;
     fetch_stack(engine, 1)?;
-    let cell = engine.cmd.var(0).as_cell()?.clone();
+    let cell = engine.cmd.var(0)?.as_cell()?.clone();
     add_action(engine, ACTION_SET_CODE, Some(cell), BuilderData::new())
 }
 
@@ -168,11 +168,11 @@ pub(super) fn execute_setcode(engine: &mut Engine) -> Status {
 pub(super) fn execute_setlibcode(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("SETLIBCODE"))?;
     fetch_stack(engine, 2)?;
-    let x = engine.cmd.var(0).as_integer_value(0..=CHANGE_SET_LIB_VALID_MODES)?;
+    let x = engine.cmd.var(0)?.as_integer_value(0..=CHANGE_SET_LIB_VALID_MODES)?;
     if x & !CHANGE_SET_LIB_VALID_MODES != 0 {
         fail!(ExceptionCode::RangeCheckError, "invalid setlibcode mode {x}");
     }
-    let cell = engine.cmd.var(1).as_cell()?.clone();
+    let cell = engine.cmd.var(1)?.as_cell()?.clone();
     let suffix = BuilderData::with_raw(vec![x * 2 + 1], 8)?;
     add_action(engine, ACTION_CHANGE_LIB, Some(cell), suffix)
 }
@@ -181,9 +181,9 @@ pub(super) fn execute_setlibcode(engine: &mut Engine) -> Status {
 pub(super) fn execute_rawreserve(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("RAWRESERVE"))?;
     fetch_stack(engine, 2)?;
-    let y = engine.cmd.var(0).as_integer_value(0..=0b0001_1111)?;
+    let y = engine.cmd.var(0)?.as_integer_value(0..=0b0001_1111)?;
     let mut suffix = BuilderData::with_raw(vec![y], 8)?;
-    let x = engine.cmd.var(1).as_coins()?;
+    let x = engine.cmd.var(1)?.as_coins()?;
     suffix.append_builder(&serialize_currency_collection(x, None)?)?;
     add_action(engine, ACTION_RESERVE, None, suffix)
 }
@@ -192,10 +192,10 @@ pub(super) fn execute_rawreserve(engine: &mut Engine) -> Status {
 pub(super) fn execute_rawreservex(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("RAWRESERVEX"))?;
     fetch_stack(engine, 3)?;
-    let y = engine.cmd.var(0).as_integer_value(0..=0b0001_1111)?;
+    let y = engine.cmd.var(0)?.as_integer_value(0..=0b0001_1111)?;
     let mut suffix = BuilderData::with_raw(vec![y], 8)?;
-    let other = engine.cmd.var(1).as_dict()?;
-    let x = engine.cmd.var(2).as_coins()?;
+    let other = engine.cmd.var(1)?.as_dict()?;
+    let x = engine.cmd.var(2)?.as_coins()?;
     suffix.append_builder(&serialize_currency_collection(x, other.cloned())?)?;
     add_action(engine, ACTION_RESERVE, None, suffix)
 }
@@ -207,7 +207,7 @@ pub(super) fn execute_ldmsgaddr<T: OperationBehavior>(engine: &mut Engine) -> St
         "LDMSGADDR"
     }))?;
     fetch_stack(engine, 1)?;
-    let mut slice = engine.cmd.var(0).as_slice()?.clone();
+    let mut slice = engine.cmd.var(0)?.as_slice()?.clone();
     let mut remainder = slice.clone();
     if parse_address(&mut remainder).is_ok() {
         slice.shrink_by_remainder(&remainder);
@@ -229,7 +229,7 @@ pub(super) fn execute_ldmsgaddr<T: OperationBehavior>(engine: &mut Engine) -> St
 
 fn ldoptstdaddr(engine: &mut Engine, quiet: bool, none_allowed: bool) -> Status {
     fetch_stack(engine, 1)?;
-    let mut slice = engine.cmd.var(0).as_slice()?.clone();
+    let mut slice = engine.cmd.var(0)?.as_slice()?.clone();
     match parse_opt_std_address(&mut slice, none_allowed) {
         Ok(result) => {
             engine.cc.stack.push(result);
@@ -240,7 +240,7 @@ fn ldoptstdaddr(engine: &mut Engine, quiet: bool, none_allowed: bool) -> Status 
         }
         Err(err) => {
             if quiet {
-                engine.cc.stack.push(engine.cmd.var_mut(0).withdraw());
+                engine.cc.stack.push(engine.cmd.var_mut(0)?.withdraw());
                 engine.cc.stack.push_bool(false);
             } else {
                 return Err(err);
@@ -269,7 +269,7 @@ where
 {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 1)?;
-    let mut slice = engine.cmd.var(0).as_slice()?.clone();
+    let mut slice = engine.cmd.var(0)?.as_slice()?.clone();
     let result = match parse_address(&mut slice) {
         Ok(addr) => match op(addr, engine) {
             Ok(mut stack) => {
