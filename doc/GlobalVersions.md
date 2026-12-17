@@ -641,8 +641,8 @@ historical proof verification.
 From version 17, `BLS_G1_MULTIEXP` and `BLS_G2_MULTIEXP` skip operands
 whose point is the point at infinity before the batch is computed. Up to
 version 16, a batch of 2 to 31 operands that contained the point at infinity
-returned an incorrect result. The other operands were dropped, and the
-result was usually the point at infinity. A verifier with an identity
+could return an incorrect result. Only the first entry of each precomputed
+row survived the shared inversion. A verifier with an identity
 commitment in its fixed key could therefore accept a false proof.
 Single-operand calls and batches of 32 or more operands were not affected.
 

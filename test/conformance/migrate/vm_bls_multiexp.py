@@ -5,7 +5,7 @@
     vm_bls_multiexp.py contexts <contexts.jsonl>
 
 Every context runs one MULTIEXP instruction at global version 16 and at 17. Version 17 drops the point at
-infinity before a batch of fewer than 32 operands is formed; version 16 keeps the result it always gave.
+infinity before forming any multi-operand batch; version 16 keeps the result it always gave.
 The operands are subgroup points, the point at infinity, a decodable point outside the prime-order
 subgroup, an invalid encoding, and on G1 a point of order 3. Expected effects come only from the C++
 reference (create); the same fixtures then compare any other VM.

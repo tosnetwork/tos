@@ -215,8 +215,8 @@ static P generic_multiexp(const std::vector<std::pair<P, td::RefInt256>> &ps) {
 // For fewer than 32 operands the batched routine precomputes 1*P .. 8*P for
 // every operand and converts all of them to affine form with one shared field
 // inversion. An operand that is the point at infinity yields rows whose Z
-// coordinate is zero, the shared inverse collapses to zero, and every other
-// operand in the batch is replaced by infinity as well. The point at infinity
+// coordinate is zero, the shared inverse collapses to zero, and only the first
+// entry of each row survives because it was copied directly. The point at infinity
 // contributes nothing to the sum, so it is removed before the batch is formed.
 //
 // No other decodable operand has this effect. A row is infinity only when the
