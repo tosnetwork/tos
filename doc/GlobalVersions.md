@@ -646,12 +646,19 @@ result was usually the point at infinity. A verifier with an identity
 commitment in its fixed key could therefore accept a false proof.
 Single-operand calls and batches of 32 or more operands were not affected.
 
-From version 17, every remaining encoding is still checked. A batch that is
-left with one operand checks that operand's encoding before the
-single-point multiplication runs, even when its scalar is zero. Gas is
-unchanged and is charged for the full operand count. Version 16 execution is
-unchanged, so earlier blocks replay with their recorded results.
-`crypto/test/fift/bls_multiexp_exceptional.fif` checks both versions.
+From version 17, a call with two or more operands decodes every operand,
+as before, and multiplies the remaining operands with the batched routine,
+even when only one remains. That routine is exact for every decodable point,
+including points outside the prime-order subgroup, for which the
+single-point multiplication of `BLS_G1_MUL` and `BLS_G2_MUL` gives a
+different result. A call with one operand keeps its earlier behavior: with a
+zero scalar its point is not decoded. Gas is unchanged and is charged for the
+full operand count. Version 16 execution is unchanged, so earlier blocks
+replay with their recorded results.
+
+`crypto/test/fift/bls_multiexp_exceptional.fif` checks both versions. The
+conformance family `vm/bls-multiexp-infinity` pins the C++ results at
+versions 16 and 17, and the same fixtures compare the tosctl VM.
 
 ## Rollout plan
 
@@ -673,8 +680,15 @@ and raising it activates nothing. The safe sequence:
 
 ### Version 17 activation build
 
-Pin one release with ML-DSA-44, ML-DSA-65, ML-DSA-87 and the version 17
-suite 3 tariff. Record the release and per-platform binary digests for the
+Pin one release with ML-DSA-44, ML-DSA-65, ML-DSA-87, the version 17
+suite 3 tariff and the version 17 BLS multi-scalar multiplication described
+above. A build without that change still runs version 17, but it computes
+different `BLS_G1_MULTIEXP` and `BLS_G2_MULTIEXP` results, so mixing it with
+the pinned release can fork the chain after CP8 activates. Before the vote,
+confirm that the pinned revision contains the change: `test-fift` passes
+`bls_multiexp_exceptional.fif`, and the release's conformance reference
+matches `vm/bls-multiexp-infinity`. The recorded binary digests must come from
+that revision. Record the release and per-platform binary digests for the
 entire validator committee and check the matching releases on participating
 archive nodes, lite servers and proof consumers. Confirm committee
 acknowledgments before submitting the CP8 vote.

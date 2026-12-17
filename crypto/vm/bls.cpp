@@ -224,33 +224,47 @@ static P generic_multiexp(const std::vector<std::pair<P, td::RefInt256>> &ps) {
 // points of order 3, (0, 2) and (0, -2), and deserialization rejects both. On
 // G2 the cofactor is coprime to every integer from 2 to 8.
 //
-// The remaining operands are validated exactly as before: a single operand
-// goes through the same single-point multiplication as a one-element call,
-// after its encoding is checked, and two or more go to the batched routine,
-// which checks every encoding.
+// A call with fewer than two operands keeps the original dispatch. Otherwise
+// every operand is decoded, exactly as the batched routine always did, and the
+// operands that remain are multiplied by the batched routine even when only
+// one remains. That routine uses plain windowed arithmetic, which is exact
+// for every decodable point; the single-point multiplication used for one
+// operand assumes subgroup membership.
 template <typename P, typename blst_P, typename blst_P_Affine, typename blst_P_Affines>
 static P generic_multiexp_skip_zero(const std::vector<std::pair<P, td::RefInt256>> &ps) {
+  if (ps.size() < 2) {
+    return generic_multiexp<P, blst_P, blst_P_Affine, blst_P_Affines>(ps);
+  }
   const P zero = generic_zero<P, blst_P>();
-  std::vector<std::pair<P, td::RefInt256>> rest;
-  rest.reserve(ps.size());
-  for (const auto &term : ps) {
-    CHECK(term.second.not_null() && term.second->is_valid());
-    if (term.first != zero) {
-      rest.push_back(term);
+  try {
+    std::vector<blst_P_Affine> points;
+    std::vector<td::Bits256> scalars;
+    points.reserve(ps.size());
+    scalars.reserve(ps.size());
+    for (const auto &term : ps) {
+      blst_P_Affine point(term.first.data(), term.first.size() / 8);
+      CHECK(term.second.not_null() && term.second->is_valid());
+      if (term.first == zero) {
+        continue;
+      }
+      points.push_back(point);
+      scalars.emplace_back();
+      CHECK((term.second % get_r())->export_bytes_lsb(scalars.back().data(), 32));
     }
-  }
-  if (rest.empty()) {
-    return zero;
-  }
-  if (rest.size() == 1) {
-    try {
-      blst_P_Affine check(rest[0].first.data(), rest[0].first.size() / 8);
-    } catch (BLST_ERROR e) {
-      throw VmError{Excno::unknown, PSTRING() << "blst error " << e};
+    if (points.empty()) {
+      return zero;
     }
-    return generic_mul<P, blst_P>(rest[0].first, rest[0].second);
+    std::vector<const byte *> scalar_ptrs(scalars.size());
+    for (size_t i = 0; i < scalars.size(); ++i) {
+      scalar_ptrs[i] = (const byte *)&scalars[i];
+    }
+    blst_P sum = blst_P_Affines::mult_pippenger(points.data(), points.size(), scalar_ptrs.data(), 256);
+    P result;
+    sum.compress(result.data());
+    return result;
+  } catch (BLST_ERROR e) {
+    throw VmError{Excno::unknown, PSTRING() << "blst error " << e};
   }
-  return generic_multiexp<P, blst_P, blst_P_Affine, blst_P_Affines>(rest);
 }
 
 template <typename P, typename blst_P>
