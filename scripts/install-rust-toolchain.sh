@@ -61,14 +61,30 @@ install_pinned() {
   rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt
 }
 
+# Every tool later steps run must start from the pinned toolchain.
+toolchain_complete() {
+  local tool
+  for tool in rustc cargo cargo-clippy rustfmt; do
+    if ! rustup run "$channel" "$tool" --version >/dev/null 2>&1; then
+      echo "$tool does not run from the $channel toolchain" >&2
+      return 1
+    fi
+  done
+}
+
 # A runner image can carry a partially installed copy of the pinned toolchain.
-# rustup then repairs it in place and stops on a file the broken copy left behind
-# (for example `bin/cargo-clippy`). Remove that copy and install once more from
-# scratch; a second failure is reported as a real failure.
-if ! install_pinned; then
-  echo "installing $channel failed; removing the existing copy and installing it again" >&2
+# rustup then either stops on a file the broken copy left behind (for example
+# `bin/cargo-clippy`), or reports success while a component such as rustc is
+# still missing. Either way, remove that copy and install once more from
+# scratch; a toolchain that is still incomplete after that is a real failure.
+if ! install_pinned || ! toolchain_complete; then
+  echo "installing $channel failed or left it incomplete; removing the existing copy and installing it again" >&2
   rustup toolchain uninstall "$channel"
   install_pinned
+  if ! toolchain_complete; then
+    echo "ERROR: $channel is still incomplete after a clean install" >&2
+    exit 1
+  fi
 fi
 cd "$repo_root"
 rustc --version
