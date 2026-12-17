@@ -636,6 +636,23 @@ acknowledgement committed under ConfigParam 50 and a check of the pending
 election in the new masterchain state. Previous sets remain available for
 historical proof verification.
 
+### BLS multi-scalar multiplication
+
+From version 17, `BLS_G1_MULTIEXP` and `BLS_G2_MULTIEXP` skip operands
+whose point is the point at infinity before the batch is computed. Up to
+version 16, a batch of 2 to 31 operands that contained the point at infinity
+returned an incorrect result. The other operands were dropped, and the
+result was usually the point at infinity. A verifier with an identity
+commitment in its fixed key could therefore accept a false proof.
+Single-operand calls and batches of 32 or more operands were not affected.
+
+From version 17, every remaining encoding is still checked. A batch that is
+left with one operand checks that operand's encoding before the
+single-point multiplication runs, even when its scalar is zero. Gas is
+unchanged and is charged for the full operand count. Version 16 execution is
+unchanged, so earlier blocks replay with their recorded results.
+`crypto/test/fift/bls_multiexp_exceptional.fif` checks both versions.
+
 ## Rollout plan
 
 Raising the active version on a live TOS network is a consensus-level change and must not be

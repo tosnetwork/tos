@@ -210,6 +210,49 @@ static P generic_multiexp(const std::vector<std::pair<P, td::RefInt256>> &ps) {
   }
 }
 
+// Multi-scalar multiplication that is not disturbed by the point at infinity.
+//
+// For fewer than 32 operands the batched routine precomputes 1*P .. 8*P for
+// every operand and converts all of them to affine form with one shared field
+// inversion. An operand that is the point at infinity yields rows whose Z
+// coordinate is zero, the shared inverse collapses to zero, and every other
+// operand in the batch is replaced by infinity as well. The point at infinity
+// contributes nothing to the sum, so it is removed before the batch is formed.
+//
+// No other decodable operand has this effect. A row is infinity only when the
+// operand's order is at most 8. On G1 the only such nonzero points are the two
+// points of order 3, (0, 2) and (0, -2), and deserialization rejects both. On
+// G2 the cofactor is coprime to every integer from 2 to 8.
+//
+// The remaining operands are validated exactly as before: a single operand
+// goes through the same single-point multiplication as a one-element call,
+// after its encoding is checked, and two or more go to the batched routine,
+// which checks every encoding.
+template <typename P, typename blst_P, typename blst_P_Affine, typename blst_P_Affines>
+static P generic_multiexp_skip_zero(const std::vector<std::pair<P, td::RefInt256>> &ps) {
+  const P zero = generic_zero<P, blst_P>();
+  std::vector<std::pair<P, td::RefInt256>> rest;
+  rest.reserve(ps.size());
+  for (const auto &term : ps) {
+    CHECK(term.second.not_null() && term.second->is_valid());
+    if (term.first != zero) {
+      rest.push_back(term);
+    }
+  }
+  if (rest.empty()) {
+    return zero;
+  }
+  if (rest.size() == 1) {
+    try {
+      blst_P_Affine check(rest[0].first.data(), rest[0].first.size() / 8);
+    } catch (BLST_ERROR e) {
+      throw VmError{Excno::unknown, PSTRING() << "blst error " << e};
+    }
+    return generic_mul<P, blst_P>(rest[0].first, rest[0].second);
+  }
+  return generic_multiexp<P, blst_P, blst_P_Affine, blst_P_Affines>(rest);
+}
+
 template <typename P, typename blst_P>
 static bool generic_in_group(const P &a) {
   try {
@@ -243,6 +286,10 @@ P1 g1_mul(const P1 &p, const td::RefInt256 &x) {
 
 P1 g1_multiexp(const std::vector<std::pair<P1, td::RefInt256>> &ps) {
   return generic_multiexp<P1, blst::P1, blst::P1_Affine, blst::P1_Affines>(ps);
+}
+
+P1 g1_multiexp_skip_zero(const std::vector<std::pair<P1, td::RefInt256>> &ps) {
+  return generic_multiexp_skip_zero<P1, blst::P1, blst::P1_Affine, blst::P1_Affines>(ps);
 }
 
 P1 g1_zero() {
@@ -285,6 +332,10 @@ P2 g2_mul(const P2 &p, const td::RefInt256 &x) {
 
 P2 g2_multiexp(const std::vector<std::pair<P2, td::RefInt256>> &ps) {
   return generic_multiexp<P2, blst::P2, blst::P2_Affine, blst::P2_Affines>(ps);
+}
+
+P2 g2_multiexp_skip_zero(const std::vector<std::pair<P2, td::RefInt256>> &ps) {
+  return generic_multiexp_skip_zero<P2, blst::P2, blst::P2_Affine, blst::P2_Affines>(ps);
 }
 
 P2 g2_zero() {

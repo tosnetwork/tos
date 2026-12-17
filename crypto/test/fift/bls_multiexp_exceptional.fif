@@ -1,0 +1,84 @@
+"Asm.fif" include
+
+// BLS_G1_MULTIEXP and BLS_G2_MULTIEXP with the point at infinity inside a
+// batch of fewer than 32 operands, where the batched precomputation divides by
+// zero. From global version 17 every other operand must still contribute.
+// Version 16 keeps its recorded behavior. The version 16 controls below show
+// that it loses those contributions, so this file fails if the version 17
+// path ever falls back to the old routine.
+
+{ 17 1024 runvmx abort"Exitcode != 0" } : run17
+{ 16 1024 runvmx abort"Exitcode != 0" } : run16
+// Every point below is a canonical compressed encoding, so two points are
+// equal exactly when their encodings are equal.
+<{ SDEQ }>s constant eq-code
+{ eq-code run17 } : g1=
+{ eq-code run17 } : g2=
+
+x{7abd13983c76661a98659da83066c71bd6581baf20c82c825b007bf8057a258dc53f7a6d44fb6fdecb63d9586e845d92}
+<{ BLS_MAP_TO_G1 }>s run17 constant a1
+x{7a6990b38d5a7bfc47b38c5adeec60680637e8a5030dddd796e7befbec3585c54c378472daadd7756ce7a52adbea507c}
+<{ BLS_MAP_TO_G1 }>s run17 constant a2
+x{4e51f1317a8d7981f7bb061488b6e6528978209226ded49b02fd45fcb9b5ff8d33c360cd6db9661143a77edb34aac125}
+<{ BLS_MAP_TO_G1 }>s run17 constant a3
+<{ BLS_G1_ZERO }>s run17 constant inf1
+// (0, 2) and (0, -2): the two points of order 3.
+x{800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000} constant o3
+x{a00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000} constant o3n
+// x >= p: not a valid encoding.
+x{9fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff} constant bad1
+
+<{
+  a1 SLICE 111 INT BLS_G1_MUL
+  a2 SLICE 222 INT BLS_G1_MUL
+  a3 SLICE -333 INT BLS_G1_MUL
+  BLS_G1_ADD BLS_G1_ADD
+}>s run17 constant sum3
+
+."G1 control: version 16 loses the batch when infinity is present" cr
+a1 111 a2 222 inf1 5 a3 -333 4 <{ BLS_G1_MULTIEXP }>s run16
+sum3 g1= abort"version 16 unexpectedly correct: the regression control no longer exercises the defect"
+
+."G1 infinity inside a small batch" cr
+a1 111 a2 222 inf1 5 a3 -333 4 <{ BLS_G1_MULTIEXP }>s run17 sum3 g1= not abort"infinity dropped other terms"
+inf1 7 a1 111 a2 222 a3 -333 4 <{ BLS_G1_MULTIEXP }>s run17 sum3 g1= not abort"leading infinity dropped other terms"
+
+."G1 batches without regular terms or with one" cr
+inf1 3 inf1 4 2 <{ BLS_G1_MULTIEXP }>s run17 <{ BLS_G1_ISZERO }>s run17 not abort"only infinity"
+a1 5 inf1 1 2 <{ BLS_G1_MULTIEXP }>s run17 a1 5 <{ BLS_G1_MUL }>s run17 g1= not abort"one regular term"
+
+."G1 batch sizes 31 and 32" cr
+a1 30 <{ BLS_G1_MUL }>s run17 constant a1x30
+{ a1 1 } 15 times inf1 9 { a1 1 } 15 times 31 <{ BLS_G1_MULTIEXP }>s run17 a1x30 g1= not abort"31 terms with infinity"
+{ a1 1 } 15 times inf1 9 a2 0 { a1 1 } 15 times 32 <{ BLS_G1_MULTIEXP }>s run17 a1x30 g1= not abort"32 terms"
+
+."G1 invalid encodings are still rejected" cr
+a1 1 bad1 1 inf1 1 3 <{ BLS_G1_MULTIEXP }>s 17 1024 runvmx 0= abort"invalid point accepted"
+// Removing infinity leaves one operand; its encoding must still be checked
+// even though a zero scalar lets the single-point path skip decoding.
+bad1 0 inf1 1 2 <{ BLS_G1_MULTIEXP }>s 17 1024 runvmx 0= abort"invalid point with zero scalar accepted"
+bad1 0 inf1 1 2 <{ BLS_G1_MULTIEXP }>s 16 1024 runvmx 0= abort"version 16 control: invalid point accepted"
+// Deserialization rejects the points of order 3, so they never reach the batch.
+a1 1 o3 1 2 <{ BLS_G1_MULTIEXP }>s 17 1024 runvmx 0= abort"(0, 2) accepted"
+a1 1 o3n 0 inf1 1 3 <{ BLS_G1_MULTIEXP }>s 17 1024 runvmx 0= abort"(0, -2) accepted"
+
+x{cce34c6322b8f3b455617a975aff8b6eaedf04fbae74a8890db6bc3fab0475b94cd8fbde0e1182ce6993afd56ed6e71919cae59c891923b4014ed9e42d9f0e1a779d9a7edb64f5e2fd600012805fc773b5092af5d2f0c6c0946ee9ad8394bf19}
+<{ BLS_MAP_TO_G2 }>s run17 constant b1
+x{2faa65f3431da8f04b8d029f7699b6426eb31feb06b3429b13b99fde35d5c0ab17e67943802313a96b2252a69dfdcc6e56f5671d905984940f4b9ce3b410042457dff7ae5fd4be6a0b73cad5d0390ed379d658cb24e11973d80f98bd7ff64f19}
+<{ BLS_MAP_TO_G2 }>s run17 constant b2
+<{ BLS_G2_ZERO }>s run17 constant inf2
+<{
+  b1 SLICE 111 INT BLS_G2_MUL
+  b2 SLICE 222 INT BLS_G2_MUL
+  BLS_G2_ADD
+}>s run17 constant sum2
+
+."G2 control: version 16 loses the batch when infinity is present" cr
+b1 111 inf2 5 b2 222 3 <{ BLS_G2_MULTIEXP }>s run16
+sum2 g2= abort"version 16 unexpectedly correct: the regression control no longer exercises the defect"
+
+."G2 infinity inside a small batch" cr
+b1 111 inf2 5 b2 222 3 <{ BLS_G2_MULTIEXP }>s run17 sum2 g2= not abort"G2 infinity dropped other terms"
+inf2 5 inf2 1 2 <{ BLS_G2_MULTIEXP }>s run17 <{ BLS_G2_ISZERO }>s run17 not abort"G2 only infinity"
+
+."ok" cr
