@@ -1320,7 +1320,10 @@ int exec_bls_g1_multiexp(VmState* st) {
     ps[i].second = stack.pop_int_finite();
     ps[i].first = slice_to_bls_p1(*stack.pop_cellslice());
   }
-  stack.push_cellslice(bls_to_slice(bls::g1_multiexp(ps).as_slice()));
+  // From version 17 the point at infinity no longer cancels the other
+  // operands of a small batch; see generic_multiexp_skip_zero in bls.cpp.
+  stack.push_cellslice(bls_to_slice(
+      (st->get_global_version() >= 17 ? bls::g1_multiexp_skip_zero(ps) : bls::g1_multiexp(ps)).as_slice()));
   return 0;
 }
 
@@ -1411,7 +1414,10 @@ int exec_bls_g2_multiexp(VmState* st) {
     ps[i].second = stack.pop_int_finite();
     ps[i].first = slice_to_bls_p2(*stack.pop_cellslice());
   }
-  stack.push_cellslice(bls_to_slice(bls::g2_multiexp(ps).as_slice()));
+  // From version 17 the point at infinity no longer cancels the other
+  // operands of a small batch; see generic_multiexp_skip_zero in bls.cpp.
+  stack.push_cellslice(bls_to_slice(
+      (st->get_global_version() >= 17 ? bls::g2_multiexp_skip_zero(ps) : bls::g2_multiexp(ps)).as_slice()));
   return 0;
 }
 
