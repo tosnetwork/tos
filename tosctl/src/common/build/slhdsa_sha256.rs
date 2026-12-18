@@ -68,14 +68,16 @@ impl SlhdsaSha256 {
 }
 
 /// One switch: the environment variable when set, otherwise the platform default.
-fn slhdsa_sha256_switch(name: &str, platform_default: bool) -> bool {
+fn slhdsa_sha256_switch(name: &str, platform_default: bool) -> Result<bool, String> {
     println!("cargo:rerun-if-env-changed={name}");
     let on = match std::env::var(name) {
         Ok(value) => match value.to_ascii_uppercase().as_str() {
             "1" | "ON" | "TRUE" | "YES" => true,
             "0" | "OFF" | "FALSE" | "NO" => false,
             other => {
-                panic!("{name} must be 1/0, ON/OFF, TRUE/FALSE or YES/NO, not {other:?}")
+                return Err(format!(
+                    "{name} must be 1/0, ON/OFF, TRUE/FALSE or YES/NO, not {other:?}"
+                ));
             }
         },
         Err(_) => platform_default,
@@ -83,11 +85,11 @@ fn slhdsa_sha256_switch(name: &str, platform_default: bool) -> bool {
     if on != platform_default {
         println!("cargo:warning=SLH-DSA SHA-256 backend: {name}={}", u8::from(on));
     }
-    on
+    Ok(on)
 }
 
 /// `root` is the repository root. Emits the rerun lines for everything the choice depends on.
-pub fn slhdsa_sha256(root: &std::path::Path) -> SlhdsaSha256 {
+pub fn slhdsa_sha256(root: &std::path::Path) -> Result<SlhdsaSha256, String> {
     let replacement = root.join("crypto/pq/slhdsa-sha256.c");
     println!("cargo:rerun-if-changed={}", replacement.display());
     println!("cargo:rerun-if-changed={}", root.join("crypto/pq/slhdsa-sha256.h").display());
@@ -100,20 +102,20 @@ pub fn slhdsa_sha256(root: &std::path::Path) -> SlhdsaSha256 {
     let endian = std::env::var("CARGO_CFG_TARGET_ENDIAN").unwrap_or_default();
     let armv8_target = (os == "linux" || os == "macos") && arch == "aarch64" && endian == "little";
     let sha_ni_target = (os == "linux" || os == "macos") && arch == "x86_64";
-    let sha_ni = slhdsa_sha256_switch("TOS_SLHDSA_SHA_NI", sha_ni_target);
-    let armv8_sha2 = slhdsa_sha256_switch("TOS_SLHDSA_ARMV8_SHA2", armv8_target);
+    let sha_ni = slhdsa_sha256_switch("TOS_SLHDSA_SHA_NI", sha_ni_target)?;
+    let armv8_sha2 = slhdsa_sha256_switch("TOS_SLHDSA_ARMV8_SHA2", armv8_target)?;
     if sha_ni && arch != "x86_64" {
-        panic!("TOS_SLHDSA_SHA_NI needs an x86-64 target, not {arch}");
+        return Err(format!("TOS_SLHDSA_SHA_NI needs an x86-64 target, not {arch}"));
     }
     if armv8_sha2 && !armv8_target {
-        panic!(
+        return Err(format!(
             "TOS_SLHDSA_ARMV8_SHA2 needs a little-endian aarch64 Linux or macOS target, not {os} {arch}"
-        );
+        ));
     }
     let source = if sha_ni || armv8_sha2 {
         replacement
     } else {
         root.join("third-party/slhdsa-c/sha2_256.c")
     };
-    SlhdsaSha256 { source, sha_ni, armv8_sha2, root: root.to_path_buf() }
+    Ok(SlhdsaSha256 { source, sha_ni, armv8_sha2, root: root.to_path_buf() })
 }
