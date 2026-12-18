@@ -45,10 +45,10 @@
     "v2/rescue-message.boc": {
       "balance_before": "3994183230",
       "state_before": "2c6c076817f399aadcafbcab4cfdcfc0fcd23a0df9b7666821e733595f57d2fc",
-      "transaction_hash": "b72f94bb56f3046583f395264ee073e8996e09de4c0fdb0782a81112561f6f13",
-      "fees": "5005798",
-      "balance_after": "2989132986",
-      "state_after": "b6941c4cd7864b856bf9961f51843a55d73ba9268f4f7fb6af89e6905c98de30"
+      "transaction_hash": "ea0a5632621e59b402253f06d11221a5648d0ce3eebab08a879957354ba9bb8e",
+      "fees": "5035798",
+      "balance_after": "2989102986",
+      "state_after": "abe43f6db360a92328dc116cb913f4ebeb9c4d9462f3a0582fa4ef166aabeb54"
     },
     "v3/message.boc": {
       "balance_before": "3995364164",
@@ -61,10 +61,10 @@
     "v3/rescue-message.boc": {
       "balance_before": "3995364164",
       "state_before": "b86cc40c306d890fd98f0cfdda3ab073373e525210800ef429e8ac85463b5d44",
-      "transaction_hash": "55659c55979e0aa42b0a5ad0120591016b1f01475084464b96bb5a21637dfdc6",
-      "fees": "5005798",
-      "balance_after": "2990313920",
-      "state_after": "ab9fc06651bb5f88bb38968f238673d081f839448cbf53e7c86598242d94d331"
+      "transaction_hash": "91b1314586af23b9091a5015e00b7b45d0ae2e7110727c920947577c6f58dea7",
+      "fees": "5035798",
+      "balance_after": "2990283920",
+      "state_after": "f365c5cf433c45d396cfc503fb6810c83c2ab437d1142f1d80c588c3e731d4a7"
     }
   }
 }

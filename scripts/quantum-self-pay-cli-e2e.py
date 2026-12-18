@@ -28,7 +28,7 @@ from tostester.pq_initial_validator import make_deterministic_pq_initial_validat
 
 ROOT = Path(__file__).resolve().parents[1]
 # The wallet CLI's minimum v17 RESCUE credit (V17_RESCUE_MIN_GAS_CREDIT).
-RESCUE_MIN_CREDIT = 21_000
+RESCUE_MIN_CREDIT = 25_500
 
 
 def write_json(path, value):
@@ -420,7 +420,7 @@ def main():
     parser.add_argument(
         "--rescue-at-minimum-credit",
         action="store_true",
-        help="Pay with the v2 or v3 rescue key at the CLI's minimum RESCUE credit of 21,000",
+        help="Pay with the v2 or v3 rescue key at the CLI's minimum RESCUE credit of 25,500",
     )
     args = parser.parse_args()
     verifier = args.proof_verifier or args.build_dir / "lite-client/proof-verify/tos-proof-verify"

@@ -503,6 +503,8 @@ PATH7 adds no separate transaction-engine change.
   409 µs of verification at 37 ns per gas. If the adversarial worst case measured
   on release hardware exceeds that, the base charge must be raised, up to 7,145,
   which keeps the minimal rescue wallet under a credit of 18,000 gas.
+  These figures are the version 16 tariff. From version 17 the base charge is
+  9,000; see the version 17 section.
 - `LMSCHECKFEEHASH` (`F93103`, `hash leaf signature public_key - valid`) is the
   fixed H20/W4 fee-admission profile. See [tvm-lms-fee-hash.md](tvm-lms-fee-hash.md).
 
@@ -596,13 +598,19 @@ requires minimum-hardware calibration before public activation.
 Existing suites keep their version gates. Consensus membership
 and election policy are governed separately from VM availability.
 
-Version 17 keeps the version 16 suite 3 (SLH-DSA-SHA2-128s) tariff of
-4,500 base gas. The operand cell charges and the single-attempt limit shared
-with child VMs are also unchanged. The complete stack-prepared check is
-11,039 gas at both versions (rows `s3-valid` in
-`test/rescue-fee-gate/suite-expected.tsv` and `s3-valid-v17` in
-`test/rescue-fee-gate/mldsa87-expected.tsv`). This VM tariff applies to
-all three quantum wallet recovery profiles. ConfigParam 21 is independent.
+From version 17, suite 3 (SLH-DSA-SHA2-128s) charges 9,000 base gas.
+Versions below 17 keep 4,500, so no version 16 result changes. The operand
+cell charges and the single-attempt limit shared with child VMs are the same
+at both versions. The complete stack-prepared check is 11,039 gas at
+version 16 and 15,539 gas at version 17 (rows `s3-valid` and `s3-v17-valid`
+in `test/rescue-fee-gate/suite-expected.tsv`, and `s3-valid-v17` in
+`test/rescue-fee-gate/mldsa87-expected.tsv`). At version 17 a gas limit
+from 34 through 9,033 runs out at the base charge (rows
+`s3-v17-out-of-gas-v16-base` and `s3-v17-out-of-gas-base-last`); a limit
+below 34 runs out earlier, at opcode dispatch. The
+version 17 tariff covers about 575 µs of verification at 37 ns per gas. This
+VM tariff applies to all three quantum wallet recovery profiles.
+ConfigParam 21 is independent.
 
 A reduced charge of 2,500 base gas was measured and rejected. It was measured
 on a disposable local version 17 chain and with a paired VM calibration
@@ -612,12 +620,14 @@ suite 3 checks raised the p99 basechain validation time from 266 ms to
 375 ms against a 400 ms block cadence. Suites 5 and 6 measured 0.84 and
 0.95 and keep their charges.
 
-The 4,500 charge restores the version 16 tariff. It has not passed the
-calibration bound of a p99 ratio of 1.25: adding 2,000 gas to the measured
-checks projects ratios of about 1.5 (median) and 1.7 (p99), and that
-projection is arithmetic, not a measurement. Before v17 activation, measure
-verification cost and sustained admission capacity on the minimum supported
-validator hardware, and set the suite 3 charge from that measurement.
+The version 17 charge of 9,000 follows measurement: on two hosts a suite 3
+check charged 4,500 used about 1.2 to 1.5 times the CPU per charged gas of
+the paid ML-DSA-44 (suite 1) baseline, and a base charge of about 9,000
+aligns the two. Calibration has not been accepted: every run so far ended in
+review, and the acceptance calibration at 9,000 is still to be run. Before
+v17 activation, measure verification cost and sustained admission capacity
+on the minimum supported validator hardware, and confirm the suite 3 charge
+from that measurement.
 
 ConfigParam 49 encodes the validator signature policy as
 `pq_consensus_policy_v1#a2 suites:uint8`. An absent parameter admits ML-DSA-44
@@ -666,7 +676,8 @@ Keep CP8 at version 16 while installing the release and its matching Config
 and Elector code. CP8 version 17 enables TVM suites 5 (ML-DSA-65) and
 6 (ML-DSA-87) even when CP49 admits only ML-DSA-44. Earlier experimental
 v17 builds assigned 5 to ML-DSA-87 and either rejected 6 or assigned it
-to ML-DSA-65. Some also charged 2,500 for suite 3 instead of 4,500.
+to ML-DSA-65. Some also charged 2,500 or 4,500 for suite 3 at version 17
+instead of 9,000.
 Mixing these builds can change transaction results, gas and state hashes.
 
 This rollout starts from v16. A chain already using the draft v17 numbering

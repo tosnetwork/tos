@@ -19,6 +19,7 @@ SPEC.loader.exec_module(bundle)
 # validator suites. Its wallet checks stay pinned to the reviewed artifacts;
 # record compatible dispatcher sources separately.
 # The suite 5 tariff of 8,000 gas updates the compatible dispatcher identities.
+# The suite 3 base charge of 9,000 gas from version 17 updates them again, with the parity rows.
 # The separate v3 wallet adds a new role and derivation domain while the reviewed
 # bundle continues to exercise its v1 ABI and vectors.
 # These pairs are exact identities, not a rule that accepts later edits.
@@ -59,8 +60,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "c1a6a2ba318fc9ed106f0c0f208ce1c64b8eb02c060a8a2f25e17a47982bf6ab",
         },
         {
-            "bytes": 20311,
-            "sha256": "7e1d4cf609d29ad17370a3bf5e5395df05cfbba090120570df9520d5ee97506c",
+            "bytes": 20743,
+            "sha256": "dd0f9c406d484ca62e8b2dda125df0b2951cf33e0d59a46a05b40b9ba2610a22",
         },
     ),
     "repository/crypto/vm/pqops.cpp": (
@@ -69,8 +70,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "de67838ae0d8f588227edb12a256a6652d70f6b82f1191aa0b91471f34894ef5",
         },
         {
-            "bytes": 12959,
-            "sha256": "64f2b91dc89a74c9770230acfe135e6e9479fb4baba414b1c7c89b328b8d5c28",
+            "bytes": 13132,
+            "sha256": "f6e35ea9f2b0658d9586ab6d6270b76d0bfd8c5d68b62da8f7d6883a874d8228",
         },
     ),
     "repository/crypto/vm/pqops.h": (
@@ -79,8 +80,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "bcf3fbe94c6c621d8dea86fd2eca84c42d3ccb932c37498d696f844e776e864e",
         },
         {
-            "bytes": 4136,
-            "sha256": "98bf72263b64a82d09d0430a6f2b391a1b67197f4a2699b63a449de0155809fe",
+            "bytes": 4470,
+            "sha256": "32de75f2bb0bf3c3b3e488f84ee162a1d38f24a7da08c2eb06a106b6c2a770b4",
         },
     ),
     "repository/test/rescue-fee-gate/suite-scenarios.tsv": (
@@ -89,8 +90,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "02e373d72b4ccf0418821dc861adeebf19558a14670f20ac1e81f0cb1b1296f5",
         },
         {
-            "bytes": 1191533,
-            "sha256": "861dc4b3d24efdd2966839d0e271720af5950e898fbfed5ad13245307a563136",
+            "bytes": 1257202,
+            "sha256": "52cbefa7ad95fda316cc66b712d8a818aa3bc0d8fba07c1fe900d55b742cd7ac",
         },
     ),
     "repository/test/rescue-fee-gate/suite-expected.tsv": (
@@ -99,8 +100,8 @@ COMPATIBLE_SOURCE_UPDATES = {
             "sha256": "c4fbcf35d5b5171160098f8805845141fef9c2f4770e6d3536d3439a439bb33a",
         },
         {
-            "bytes": 5234,
-            "sha256": "29de09da7fb1281f93579038360c263a9fad41e8e61d0c8add63e9a756f3ba6c",
+            "bytes": 5386,
+            "sha256": "179459ac5fe8ada7b052a3bca2b7ad0193211873074245232e4fa8d9613a3151",
         },
     ),
 }

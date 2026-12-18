@@ -292,7 +292,7 @@ def write_payment_receipt(evidence, archive, extracted, platform, commit, role):
     from quantum_self_pay_receipts import audit_payments, proof_index
 
     binaries = validate_archive_execution(evidence, archive, extracted, commit)
-    credit, payments = (32_000, 3) if role == "primary" else (21_000, 2)
+    credit, payments = (32_000, 3) if role == "primary" else (25_500, 2)
     profile = json.loads((evidence / "payment-profile.json").read_bytes())
     require(
         profile == {"algorithm": "mldsa65", "version": 17, "gas_credit": credit},
