@@ -9,6 +9,7 @@ version = '2.2.26'
 cc = "1.2"
 
 [dependencies]
+blst = "0.3.16"
 anyhow = '1.0'
 hex = '0.4'
 log = '0.4'
