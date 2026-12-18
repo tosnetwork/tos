@@ -17,6 +17,7 @@ on:
       - 'tosctl/src/lockfree/**'
       - 'tosctl/src/common/**'
       - 'scripts/build-shielded-mobile.py'
+      - 'scripts/install-rust-toolchain.sh'
       - '.github/workflows/shielded-mobile.yml'
   workflow_dispatch:
 permissions:
@@ -30,7 +31,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust
-        run: rustup toolchain install 1.100.0 --profile minimal --component clippy
+        run: scripts/install-rust-toolchain.sh
       - name: Lint and test payment staging with proving enabled
         working-directory: tools/shielded-pool-mobile
         run: |
@@ -44,7 +45,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust
-        run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+        run: scripts/install-rust-toolchain.sh
       - name: Check build and sensitivity scripts
         run: |
           python3 -m pip install ruff==0.15.2

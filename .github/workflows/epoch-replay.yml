@@ -80,6 +80,12 @@ jobs:
             test/rel02/corpus/account-preimages/-1-53209.boc result/witness-copy.boc
       - name: Build continuous Rust replay
         run: cargo build --manifest-path tosctl/src/Cargo.toml --locked --release -p tos_executor --example rel02-replay
+      - name: Check BLS MULTIEXP against the pinned v16 and v17 VM results
+        run: |
+          cargo build --manifest-path tosctl/src/Cargo.toml --locked --release -p tos_executor --example conformance-target
+          python3 -B test/conformance/runner/conformance.py run \
+            --target tosctl/src/target/release/examples/conformance-target \
+            test/conformance/vectors/vm/fixtures/bls-multiexp-infinity.jsonl
       - name: Replay and check the on-chain oracle
         run: |
           mkdir -p result
