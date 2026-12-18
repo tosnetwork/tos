@@ -606,8 +606,8 @@ MUTATIONS = {
         STACK,
         [
             (
-                "    let rb = engine.cmd.sregs().rb;\n    engine.cc.stack.swap(ra, rb)?;\n    Ok(())",
-                "    let rb = engine.cmd.sregs().rb;\n    if ra == 0 || ra >= rb {\n        fail!(ExceptionCode::InvalidOpcode)\n    }\n    engine.cc.stack.swap(ra, rb)?;\n    Ok(())",
+                "    let rb = engine.cmd.sregs()?.rb;\n    engine.cc.stack.swap(ra, rb)?;\n    Ok(())",
+                "    let rb = engine.cmd.sregs()?.rb;\n    if ra == 0 || ra >= rb {\n        fail!(ExceptionCode::InvalidOpcode)\n    }\n    engine.cc.stack.swap(ra, rb)?;\n    Ok(())",
             )
         ],
         (),
@@ -619,8 +619,8 @@ MUTATIONS = {
         CRYPTO,
         [
             (
-                "    let mut id = engine.cmd.length();\n",
-                "    let mut id = engine.cmd.length();\n    if id > 4 && id != 255 {\n"
+                "    let mut id = engine.cmd.length()?;\n",
+                "    let mut id = engine.cmd.length()?;\n    if id > 4 && id != 255 {\n"
                 "        fail!(ExceptionCode::InvalidOpcode)\n    }\n",
             )
         ],
@@ -651,8 +651,8 @@ MUTATIONS = {
         CRYPTO,
         [
             (
-                "        id = engine.cmd.var(0).as_integer_value(0..=254)?;",
-                "        id = engine.cmd.var(0).as_integer_value(0..=254).map(|_| 0)?;",
+                "        id = engine.cmd.var(0)?.as_integer_value(0..=254)?;",
+                "        id = engine.cmd.var(0)?.as_integer_value(0..=254).map(|_| 0)?;",
             )
         ],
         (),
@@ -703,11 +703,11 @@ MUTATIONS = {
         BLS,
         [
             (
-                "    let s = engine.cmd.var(0).as_integer()?;\n    if s.is_nan() {\n"
+                "    let s = engine.cmd.var(0)?.as_integer()?;\n    if s.is_nan() {\n"
                 "        fail!(ExceptionCode::IntegerOverflow)\n    }\n"
-                "    let x = engine.cmd.var(1).as_slice()?.clone().get_next_bytes(L)?;\n",
-                "    let x = engine.cmd.var(1).as_slice()?.clone().get_next_bytes(L)?;\n"
-                "    let s = engine.cmd.var(0).as_integer()?;\n    if s.is_nan() {\n"
+                "    let x = engine.cmd.var(1)?.as_slice()?.clone().get_next_bytes(L)?;\n",
+                "    let x = engine.cmd.var(1)?.as_slice()?.clone().get_next_bytes(L)?;\n"
+                "    let s = engine.cmd.var(0)?.as_integer()?;\n    if s.is_nan() {\n"
                 "        fail!(ExceptionCode::IntegerOverflow)\n    }\n",
             )
         ],
@@ -719,9 +719,9 @@ MUTATIONS = {
         BLS,
         [
             (
-                "    fetch_stack(engine, 3)?;\n    engine.cmd.var(0).as_slice()?;\n",
+                "    fetch_stack(engine, 3)?;\n    engine.cmd.var(0)?.as_slice()?;\n",
                 "    fetch_stack(engine, 3)?;\n"
-                "    engine.cmd.var(0).as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;\n",
+                "    engine.cmd.var(0)?.as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;\n",
             )
         ],
         (),
@@ -732,10 +732,10 @@ MUTATIONS = {
         BLS,
         [
             (
-                "    let sgn = engine.cmd.var(0).as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;\n"
+                "    let sgn = engine.cmd.var(0)?.as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;\n"
                 "    let res = if n == 0 {\n        false\n    } else {\n        let msgs_refs",
                 "    let res = if n == 0 {\n        false\n    } else {\n"
-                "        let sgn = engine.cmd.var(0).as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;\n"
+                "        let sgn = engine.cmd.var(0)?.as_slice()?.clone().get_next_bytes(BLS_SIG_LEN)?;\n"
                 "        let msgs_refs",
             )
         ],
@@ -960,8 +960,8 @@ MUTATIONS = {
         CONT,
         [
             (
-                "    let index = engine.cmd.creg();\n    let mut c0 = engine.get_cont(0)?;\n    let mut c1 = engine.get_cont(1)?;\n",
-                "    let index = engine.cmd.creg();\n    fail!(ExceptionCode::TypeCheckError);\n    #[allow(unreachable_code)]\n    let mut c0 = engine.get_cont(0)?;\n    let mut c1 = engine.get_cont(1)?;\n",
+                "    let index = engine.cmd.creg()?;\n    let mut c0 = engine.get_cont(0)?;\n    let mut c1 = engine.get_cont(1)?;\n",
+                "    let index = engine.cmd.creg()?;\n    fail!(ExceptionCode::TypeCheckError);\n    #[allow(unreachable_code)]\n    let mut c0 = engine.get_cont(0)?;\n    let mut c1 = engine.get_cont(1)?;\n",
             )
         ],
         (),
@@ -984,8 +984,8 @@ MUTATIONS = {
         CONT,
         [
             (
-                '    let mask = engine.cmd.length() as i64;\n    if mask & (1 << 6) != 0 {\n        fail!(ExceptionCode::RangeCheckError, "no control register c6")\n    }\n    let cont = pop_cont(engine)?;\n',
-                '    let mask = engine.cmd.length() as i64;\n    let cont = pop_cont(engine)?;\n    if mask & (1 << 6) != 0 {\n        fail!(ExceptionCode::RangeCheckError, "no control register c6")\n    }\n',
+                '    let mask = engine.cmd.length()? as i64;\n    if mask & (1 << 6) != 0 {\n        fail!(ExceptionCode::RangeCheckError, "no control register c6")\n    }\n    let cont = pop_cont(engine)?;\n',
+                '    let mask = engine.cmd.length()? as i64;\n    let cont = pop_cont(engine)?;\n    if mask & (1 << 6) != 0 {\n        fail!(ExceptionCode::RangeCheckError, "no control register c6")\n    }\n',
             )
         ],
         (),
