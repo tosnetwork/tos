@@ -13,7 +13,7 @@ use crate::{
     executor::math::DivMode,
     stack::{integer::IntegerData, StackItem},
 };
-use chain_block::{error, Cell, Result, SliceData};
+use chain_block::{error, Cell, ExceptionCode, Result, SliceData};
 use std::{fmt, ops::Range};
 
 macro_rules! param {
@@ -214,26 +214,34 @@ impl InstructionExt {
     pub(super) fn length_and_index_raw(&self) -> Option<&LengthAndIndex> {
         param_ref!(self, LengthAndIndex)
     }
-    pub(super) fn cell(&self) -> &Cell {
-        self.cell_raw().unwrap()
+    pub(super) fn cell(&self) -> Result<&Cell> {
+        self.cell_raw()
+            .ok_or_else(|| error!(ExceptionCode::InvalidOpcode, "missing instruction cell"))
     }
-    pub(super) fn creg(&self) -> usize {
-        self.creg_raw().unwrap()
+    pub(super) fn creg(&self) -> Result<usize> {
+        self.creg_raw()
+            .ok_or_else(|| error!(ExceptionCode::InvalidOpcode, "missing instruction creg"))
     }
-    pub(super) fn biginteger_mut(&mut self) -> &mut IntegerData {
-        self.biginteger_mut_raw().unwrap()
+    pub(super) fn biginteger_mut(&mut self) -> Result<&mut IntegerData> {
+        self.biginteger_mut_raw().ok_or_else(|| {
+            error!(ExceptionCode::InvalidOpcode, "missing instruction biginteger_mut")
+        })
     }
-    pub(super) fn division_mode(&self) -> &DivMode {
-        self.division_mode_raw().unwrap()
+    pub(super) fn division_mode(&self) -> Result<&DivMode> {
+        self.division_mode_raw().ok_or_else(|| {
+            error!(ExceptionCode::InvalidOpcode, "missing instruction division_mode")
+        })
     }
     pub(super) fn has_length(&self) -> bool {
         self.length_raw().is_some()
     }
-    pub(super) fn integer(&self) -> isize {
-        self.integer_raw().unwrap()
+    pub(super) fn integer(&self) -> Result<isize> {
+        self.integer_raw()
+            .ok_or_else(|| error!(ExceptionCode::InvalidOpcode, "missing instruction integer"))
     }
-    pub(super) fn length(&self) -> usize {
-        self.length_raw().unwrap()
+    pub(super) fn length(&self) -> Result<usize> {
+        self.length_raw()
+            .ok_or_else(|| error!(ExceptionCode::InvalidOpcode, "missing instruction length"))
     }
     pub(super) fn nargs(&self) -> isize {
         self.nargs_raw().unwrap_or(-1)
@@ -247,29 +255,39 @@ impl InstructionExt {
     pub(super) fn rargs(&self) -> usize {
         self.rargs_raw().unwrap_or(0)
     }
-    pub(super) fn slice(&self) -> &SliceData {
-        self.slice_raw().unwrap()
+    pub(super) fn slice(&self) -> Result<&SliceData> {
+        self.slice_raw()
+            .ok_or_else(|| error!(ExceptionCode::InvalidOpcode, "missing instruction slice"))
     }
-    pub(super) fn sreg(&self) -> usize {
-        self.sreg_raw().unwrap()
+    pub(super) fn sreg(&self) -> Result<usize> {
+        self.sreg_raw()
+            .ok_or_else(|| error!(ExceptionCode::InvalidOpcode, "missing instruction sreg"))
     }
-    pub(super) fn sregs(&self) -> &RegisterPair {
-        self.sregs_raw().unwrap()
+    pub(super) fn sregs(&self) -> Result<&RegisterPair> {
+        self.sregs_raw()
+            .ok_or_else(|| error!(ExceptionCode::InvalidOpcode, "missing instruction sregs"))
     }
-    pub(super) fn sregs3(&self) -> &RegisterTrio {
-        self.sregs3_raw().unwrap()
+    pub(super) fn sregs3(&self) -> Result<&RegisterTrio> {
+        self.sregs3_raw()
+            .ok_or_else(|| error!(ExceptionCode::InvalidOpcode, "missing instruction sregs3"))
     }
-    pub(super) fn length_and_index(&self) -> &LengthAndIndex {
-        self.length_and_index_raw().unwrap()
+    pub(super) fn length_and_index(&self) -> Result<&LengthAndIndex> {
+        self.length_and_index_raw().ok_or_else(|| {
+            error!(ExceptionCode::InvalidOpcode, "missing instruction length_and_index")
+        })
     }
-    pub(super) fn var(&self, index: usize) -> &StackItem {
-        self.vars.get(index).unwrap()
+    pub(super) fn var(&self, index: usize) -> Result<&StackItem> {
+        self.vars
+            .get(index)
+            .ok_or_else(|| error!(ExceptionCode::InvalidOpcode, "missing instruction var"))
     }
     pub(super) fn var_count(&self) -> usize {
         self.vars.len()
     }
-    pub(super) fn var_mut(&mut self, index: usize) -> &mut StackItem {
-        self.vars.get_mut(index).unwrap()
+    pub(super) fn var_mut(&mut self, index: usize) -> Result<&mut StackItem> {
+        self.vars
+            .get_mut(index)
+            .ok_or_else(|| error!(ExceptionCode::InvalidOpcode, "missing instruction var_mut"))
     }
     pub(super) fn last_var(&self) -> Result<&StackItem> {
         self.vars.last().ok_or_else(|| error!("no vars for {}", self.name()))
@@ -300,9 +318,9 @@ impl InstructionExt {
             Some(InstructionOptions::BigInteger) => format!(" {}", self.biginteger_raw()?), // TODO: it is zero because execution withdraws it
             Some(InstructionOptions::ControlRegister) => format!(" c{}", self.creg_raw()?),
             Some(InstructionOptions::DivisionMode) => {
-                let mode = self.division_mode();
+                let mode = self.division_mode_raw()?;
                 if mode.shift_parameter() {
-                    format!(" {}", self.length())
+                    format!(" {}", self.length_raw()?)
                 } else {
                     String::new()
                 }
@@ -385,4 +403,28 @@ impl fmt::Debug for InstructionExt {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.proto.name)
     }
+}
+
+#[test]
+fn missing_decoded_operands_return_errors() {
+    fn check<T>(result: Result<T>) {
+        assert_eq!(
+            result.err().as_ref().and_then(crate::error::tvm_exception_code),
+            Some(ExceptionCode::InvalidOpcode)
+        );
+    }
+    let mut cmd = InstructionExt::default();
+    check(cmd.cell());
+    check(cmd.creg());
+    check(cmd.biginteger_mut());
+    check(cmd.division_mode());
+    check(cmd.integer());
+    check(cmd.length());
+    check(cmd.slice());
+    check(cmd.sreg());
+    check(cmd.sregs());
+    check(cmd.sregs3());
+    check(cmd.length_and_index());
+    check(cmd.var(0));
+    check(cmd.var_mut(0));
 }

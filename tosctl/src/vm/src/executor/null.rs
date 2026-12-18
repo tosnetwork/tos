@@ -27,7 +27,7 @@ pub(super) fn execute_null(engine: &mut Engine) -> Status {
 pub(super) fn execute_isnull(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("ISNULL"))?;
     fetch_stack(engine, 1)?;
-    let result = engine.cmd.var(0).is_null();
+    let result = engine.cmd.var(0)?.is_null();
     engine.cc.stack.push(boolean!(result));
     Ok(())
 }
@@ -43,7 +43,7 @@ fn nullzeroswapif(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, args as usize)?;
     let new_element = if how.bit(ZERO) { int!(0) } else { StackItem::None };
-    if engine.cmd.var(0).as_bool()? ^ how.bit(INV) {
+    if engine.cmd.var(0)?.as_bool()? ^ how.bit(INV) {
         if how.bit(DBL) {
             engine.cc.stack.push(new_element.clone());
         }

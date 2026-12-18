@@ -57,12 +57,12 @@ fn do_throw(
     value_index: Option<usize>,
 ) -> Status {
     let number = if let Some(number_index) = number_index {
-        engine.cmd.var(number_index).as_integer_value(0..=0xFFFFi32)?
+        engine.cmd.var(number_index)?.as_integer_value(0..=0xFFFFi32)?
     } else {
-        engine.cmd.integer() as i32
+        engine.cmd.integer()? as i32
     };
     let value = if let Some(value_index) = value_index {
-        engine.cmd.var(value_index).clone()
+        engine.cmd.var(value_index)?.clone()
     } else {
         StackItem::int(0)
     };
@@ -99,7 +99,7 @@ fn execute_throwif_throwifnot(
             .set_opts(InstructionOptions::Integer(range)),
     )?;
     fetch_stack(engine, 1)?;
-    if reverse_condition ^ engine.cmd.var(0).as_bool()? {
+    if reverse_condition ^ engine.cmd.var(0)?.as_bool()? {
         do_throw(engine, None, None)
     } else {
         Ok(())
@@ -130,7 +130,7 @@ fn execute_throwanyif_throwanyifnot(engine: &mut Engine, reverse_condition: bool
         "THROWANYIF"
     }))?;
     fetch_stack(engine, 2)?;
-    if reverse_condition ^ engine.cmd.var(0).as_bool()? {
+    if reverse_condition ^ engine.cmd.var(0)?.as_bool()? {
         do_throw(engine, Some(1), None)
     } else {
         Ok(())
@@ -178,7 +178,7 @@ fn execute_throwarganyif_throwarganyifnot(engine: &mut Engine, reverse_condition
         "THROWARGANYIF"
     }))?;
     fetch_stack(engine, 3)?;
-    if reverse_condition ^ engine.cmd.var(0).as_bool()? {
+    if reverse_condition ^ engine.cmd.var(0)?.as_bool()? {
         do_throw(engine, Some(1), Some(2))
     } else {
         Ok(())
@@ -202,7 +202,7 @@ fn execute_throwargif_throwargifnot(engine: &mut Engine, reverse_condition: bool
             .set_opts(InstructionOptions::Integer(0..2048)),
     )?;
     fetch_stack(engine, 2)?;
-    if reverse_condition ^ engine.cmd.var(0).as_bool()? {
+    if reverse_condition ^ engine.cmd.var(0)?.as_bool()? {
         do_throw(engine, None, Some(1))
     } else {
         Ok(())

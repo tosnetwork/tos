@@ -26,10 +26,10 @@ fn tuple(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     }
     engine.load_instruction(inst)?;
     let params = if how.bit(CMD) {
-        engine.cmd.length()
+        engine.cmd.length()?
     } else {
         fetch_stack(engine, 1)?;
-        engine.cmd.var(0).as_integer_value(0..=255)?
+        engine.cmd.var(0)?.as_integer_value(0..=255)?
     };
     fetch_stack(engine, params)?;
     let vars = engine.cmd.var_count();
@@ -65,29 +65,29 @@ fn tuple_index(engine: &mut Engine, how: u8) -> Status {
         _ => fail!("unreachabe tuple_index"),
     })?;
     fetch_stack(engine, params)?;
-    let n = if index == 0 { engine.cmd.var(0).as_integer_value(0..=254)? } else { 0 };
-    if engine.cmd.var(params - 1).is_null() && how.bit(QUIET) {
+    let n = if index == 0 { engine.cmd.var(0)?.as_integer_value(0..=254)? } else { 0 };
+    if engine.cmd.var(params - 1)?.is_null() && how.bit(QUIET) {
         engine.cc.stack.push(StackItem::None);
         return Ok(());
     }
     let value = match index & 3 {
-        0 => engine.cmd.var(1).tuple_item(n, how.bit(QUIET))?,
+        0 => engine.cmd.var(1)?.tuple_item(n, how.bit(QUIET))?,
         1 => {
-            let n = engine.cmd.length();
-            engine.cmd.var_mut(0).tuple_item(n, how.bit(QUIET))?
+            let n = engine.cmd.length()?;
+            engine.cmd.var_mut(0)?.tuple_item(n, how.bit(QUIET))?
         }
         2 => {
-            let n = engine.cmd.sregs().ra;
-            let value = engine.cmd.var(0).tuple_item(n, false)?;
-            let n = engine.cmd.sregs().rb;
+            let n = engine.cmd.sregs()?.ra;
+            let value = engine.cmd.var(0)?.tuple_item(n, false)?;
+            let n = engine.cmd.sregs()?.rb;
             value.tuple_item(n, false)?
         }
         3 => {
-            let n = engine.cmd.sregs3().ra;
-            let value = engine.cmd.var(0).tuple_item(n, false)?;
-            let n = engine.cmd.sregs3().rb;
+            let n = engine.cmd.sregs3()?.ra;
+            let value = engine.cmd.var(0)?.tuple_item(n, false)?;
+            let n = engine.cmd.sregs3()?.rb;
             let value = value.tuple_item(n, false)?;
-            let n = engine.cmd.sregs3().rc;
+            let n = engine.cmd.sregs3()?.rc;
             value.tuple_item(n, false)?
         }
         _ => fail!("unreachabe tuple_index"),
@@ -150,13 +150,13 @@ fn untuple(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(inst)?;
     fetch_stack(engine, params)?;
     let mut n = if how.bit(CMD) {
-        engine.cmd.length()
+        engine.cmd.length()?
     } else if how.bit(STACK) {
-        engine.cmd.var(0).as_integer_value(0..=255)?
+        engine.cmd.var(0)?.as_integer_value(0..=255)?
     } else {
         0
     };
-    let tuple = engine.cmd.var(params - 1).as_tuple()?;
+    let tuple = engine.cmd.var(params - 1)?.as_tuple()?;
     let len = tuple.len();
     let mask = how.mask(CMP);
     if ((mask == EXACT) && (len != n))
@@ -169,7 +169,7 @@ fn untuple(engine: &mut Engine, name: &'static str, how: u8) -> Status {
         n = len;
     }
     engine.use_gas(Gas::tuple_gas_price(n));
-    let mut vars = engine.cmd.var_mut(params - 1).withdraw_tuple_part(n)?;
+    let mut vars = engine.cmd.var_mut(params - 1)?.withdraw_tuple_part(n)?;
     vars.drain(..).for_each(|v| {
         engine.cc.stack.push(v);
     });
@@ -183,7 +183,7 @@ fn untuple(engine: &mut Engine, name: &'static str, how: u8) -> Status {
 pub(super) fn execute_istuple(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("ISTUPLE"))?;
     fetch_stack(engine, 1)?;
-    let tuple = engine.cmd.var(0).as_tuple().is_ok();
+    let tuple = engine.cmd.var(0)?.as_tuple().is_ok();
     engine.cc.stack.push(boolean!(tuple));
     Ok(())
 }
@@ -231,18 +231,18 @@ fn set_index(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(inst)?;
     fetch_stack(engine, params)?;
     let n = if how.bit(CMD) {
-        engine.cmd.length()
+        engine.cmd.length()?
     } else if how.bit(STACK) {
-        engine.cmd.var(0).as_integer_value(0..=254)?
+        engine.cmd.var(0)?.as_integer_value(0..=254)?
     } else {
         unreachable!("internal error in set_index, how = {}", how)
     };
-    let mut tuple = if how.bit(QUIET) && engine.cmd.var(params - 1).is_null() {
+    let mut tuple = if how.bit(QUIET) && engine.cmd.var(params - 1)?.is_null() {
         vec![]
     } else {
-        engine.cmd.var_mut(params - 1).as_tuple_mut()?
+        engine.cmd.var_mut(params - 1)?.as_tuple_mut()?
     };
-    let var = engine.cmd.var_mut(params - 2).withdraw();
+    let var = engine.cmd.var_mut(params - 2)?.withdraw();
     let len = tuple.len();
     if n < len {
         tuple[n] = var;
@@ -283,7 +283,7 @@ pub(super) fn execute_tuple_setindexvar_quiet(engine: &mut Engine) -> Status {
 fn tuple_length(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 1)?;
-    let _ = match engine.cmd.var(0).as_tuple() {
+    let _ = match engine.cmd.var(0)?.as_tuple() {
         Ok(tuple) => engine.cc.stack.push(int!(tuple.len())),
         Err(_) if how.bit(QUIET) => engine.cc.stack.push(int!(-1)),
         Err(err) => return Err(err),
@@ -305,7 +305,7 @@ pub(super) fn execute_tuple_len_quiet(engine: &mut Engine) -> Status {
 pub(super) fn execute_tuple_last(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("LAST"))?;
     fetch_stack(engine, 1)?;
-    match engine.cmd.var(0).as_tuple()?.last() {
+    match engine.cmd.var(0)?.as_tuple()?.last() {
         Some(var) => {
             engine.cc.stack.push(var.clone());
             Ok(())
@@ -318,12 +318,12 @@ pub(super) fn execute_tuple_last(engine: &mut Engine) -> Status {
 pub(super) fn execute_tuple_push(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("TPUSH"))?;
     fetch_stack(engine, 2)?;
-    let len = engine.cmd.var(1).as_tuple()?.len();
+    let len = engine.cmd.var(1)?.as_tuple()?.len();
     if len >= 255 {
         fail!(ExceptionCode::TypeCheckError);
     }
-    let mut tuple = engine.cmd.var_mut(1).as_tuple_mut()?;
-    let value = engine.cmd.var(0).clone();
+    let mut tuple = engine.cmd.var_mut(1)?.as_tuple_mut()?;
+    let value = engine.cmd.var(0)?.clone();
     tuple.push(value);
     engine.use_gas(Gas::tuple_gas_price(tuple.len()));
     engine.cc.stack.push_tuple(tuple);
@@ -334,7 +334,7 @@ pub(super) fn execute_tuple_push(engine: &mut Engine) -> Status {
 pub(super) fn execute_tuple_pop(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("TPOP"))?;
     fetch_stack(engine, 1)?;
-    let mut tuple = engine.cmd.var_mut(0).as_tuple_mut()?;
+    let mut tuple = engine.cmd.var_mut(0)?.as_tuple_mut()?;
     let value = tuple.pop().ok_or(ExceptionCode::TypeCheckError)?;
     engine.use_gas(Gas::tuple_gas_price(tuple.len()));
     engine.cc.stack.push_tuple(tuple);

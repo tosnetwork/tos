@@ -179,7 +179,8 @@ impl GasConsumer for Engine {
     }
 }
 
-static HANDLERS_CP0: LazyLock<Handlers> = LazyLock::new(Handlers::new_code_page_0);
+static HANDLERS_CP0: LazyLock<std::result::Result<Handlers, u8>> =
+    LazyLock::new(Handlers::new_code_page_0);
 
 impl Engine {
     pub const TRACE_NONE: u8 = 0x00;
@@ -644,6 +645,9 @@ impl Engine {
     }
 
     fn run_to_end(&mut self) -> Result<i32> {
+        let handlers = HANDLERS_CP0.as_ref().map_err(|code| {
+            error!(ExceptionCode::UnknownError, "duplicate opcode registration at {code:02x}")
+        })?;
         self.trace_info(EngineTraceInfoType::Start, 0, None);
         let result = loop {
             if let Some(result) = self.seek_next_cmd()? {
@@ -656,7 +660,7 @@ impl Engine {
             self.step += 1;
             let execution_result = match self.check_prefix() {
                 Err(err) => Some(err),
-                Ok(width) => match HANDLERS_CP0.get_handler(self) {
+                Ok(width) => match handlers.get_handler(self) {
                     // The prefix is complete, so the code ends inside the instruction's data:
                     // the C++ VM charges the prefix and the instruction finds its data short.
                     Err(err) => match self.consume_gas(Gas::basic_gas_price(width, 0)) {

@@ -41,7 +41,7 @@ fn hash_to_uint(bits: impl AsRef<[u8]>) -> IntegerData {
 pub(super) fn execute_hashbu(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("HASHBU"))?;
     fetch_stack(engine, 1)?;
-    let cell = engine.cmd.var_mut(0).as_builder_mut()?.into_cell()?;
+    let cell = engine.cmd.var_mut(0)?.as_builder_mut()?.into_cell()?;
     let hash_int = hash_to_uint(cell.repr_hash());
     engine.cc.stack.push(StackItem::integer(hash_int));
     Ok(())
@@ -52,7 +52,7 @@ pub(super) fn execute_hashbu(engine: &mut Engine) -> Status {
 pub(super) fn execute_hashcu(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("HASHCU"))?;
     fetch_stack(engine, 1)?;
-    let hash_int = hash_to_uint(engine.cmd.var(0).as_cell()?.repr_hash());
+    let hash_int = hash_to_uint(engine.cmd.var(0)?.as_cell()?.repr_hash());
     engine.cc.stack.push(StackItem::integer(hash_int));
     Ok(())
 }
@@ -63,7 +63,7 @@ pub(super) fn execute_hashcu(engine: &mut Engine) -> Status {
 pub(super) fn execute_hashsu(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("HASHSU"))?;
     fetch_stack(engine, 1)?;
-    let builder = engine.cmd.var(0).as_slice()?.as_builder()?;
+    let builder = engine.cmd.var(0)?.as_slice()?.as_builder()?;
     let cell = engine.finalize_cell(builder)?;
     let hash_int = hash_to_uint(cell.repr_hash());
     engine.cc.stack.push(StackItem::integer(hash_int));
@@ -77,7 +77,7 @@ pub(super) fn execute_hashsu(engine: &mut Engine) -> Status {
 pub(super) fn execute_sha256u(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("SHA256U"))?;
     fetch_stack(engine, 1)?;
-    let slice = engine.cmd.var(0).as_slice()?;
+    let slice = engine.cmd.var(0)?.as_slice()?;
     if slice.remaining_bits() % 8 == 0 {
         let hash = UInt256::calc_file_hash(&slice.get_bytestring(0));
         let hash_int = hash_to_uint(hash);
@@ -97,7 +97,7 @@ pub(super) fn execute_sha256c(engine: &mut Engine) -> Status {
         fail!(ExceptionCode::InvalidOpcode)
     }
     fetch_stack(engine, 1)?;
-    let mut cell = engine.cmd.var(0).as_cell()?.clone();
+    let mut cell = engine.cmd.var(0)?.as_cell()?.clone();
     let mut bytes = Vec::new();
     let mut cells = 0usize;
 
@@ -131,30 +131,30 @@ fn check_signature(engine: &mut Engine, name: &'static str, hash: bool) -> Statu
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 3)?;
     let pub_key =
-        engine.cmd.var(0).as_integer()?.as_vec(ED25519_PUBLIC_KEY_LENGTH * 8, false, true)?;
-    let signature = engine.cmd.var(1).as_slice()?;
+        engine.cmd.var(0)?.as_integer()?.as_vec(ED25519_PUBLIC_KEY_LENGTH * 8, false, true)?;
+    let signature = engine.cmd.var(1)?.as_slice()?;
     if hash {
-        engine.cmd.var(2).as_integer()?;
+        engine.cmd.var(2)?.as_integer()?;
     } else {
-        engine.cmd.var(2).as_slice()?;
+        engine.cmd.var(2)?.as_slice()?;
     }
     if signature.remaining_bits() < ED25519_SIGNATURE_LENGTH * 8 {
         fail!(ExceptionCode::CellUnderflow)
     }
     let data = if hash {
-        engine.cmd.var(2).as_integer()?.as_u256()?
+        engine.cmd.var(2)?.as_integer()?.as_u256()?
     } else {
-        if engine.cmd.var(2).as_slice()?.remaining_bits() % 8 != 0 {
+        if engine.cmd.var(2)?.as_slice()?.remaining_bits() % 8 != 0 {
             fail!(ExceptionCode::CellUnderflow)
         }
-        engine.cmd.var(2).as_slice()?.get_bytestring(0)
+        engine.cmd.var(2)?.as_slice()?.get_bytestring(0)
     };
     engine.register_chksgn_call()?;
     let Ok(pub_key) = Ed25519PublicKey::from_bytes(pub_key.as_slice().try_into()?) else {
         engine.cc.stack.push(boolean!(false));
         return Ok(());
     };
-    let signature = engine.cmd.var(1).as_slice()?.get_bytestring(0);
+    let signature = engine.cmd.var(1)?.as_slice()?.get_bytestring(0);
     if signature.len() < ED25519_SIGNATURE_LENGTH {
         engine.cc.stack.push(boolean!(false));
         return Ok(());
@@ -184,18 +184,18 @@ pub(super) fn execute_chksignu(engine: &mut Engine) -> Status {
 fn check_p256_signature(engine: &mut Engine, name: &'static str, hash: bool) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 3)?;
-    let pub_key = engine.cmd.var(0).as_slice()?;
-    let signature = engine.cmd.var(1).as_slice()?;
+    let pub_key = engine.cmd.var(0)?.as_slice()?;
+    let signature = engine.cmd.var(1)?.as_slice()?;
     let data = if hash {
-        engine.cmd.var(2).as_integer()?.as_u256()?
+        engine.cmd.var(2)?.as_integer()?.as_u256()?
     } else {
-        if engine.cmd.var(2).as_slice()?.remaining_bits() % 8 != 0 {
+        if engine.cmd.var(2)?.as_slice()?.remaining_bits() % 8 != 0 {
             fail!(
                 ExceptionCode::CellUnderflow,
                 "Slice does not consist of an integer number of bytes"
             )
         }
-        engine.cmd.var(2).as_slice()?.get_bytestring(0)
+        engine.cmd.var(2)?.as_slice()?.get_bytestring(0)
     };
     if signature.remaining_bits() < P256_SIGNATURE_LENGTH * 8 {
         fail!(ExceptionCode::CellUnderflow, "P256 signature must contain at least 512 data bits")
@@ -264,10 +264,10 @@ fn serialize_uncompresed_public_key(
 pub(super) fn execute_ec_recover(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("ECRECOVER"))?;
     fetch_stack(engine, 4)?;
-    let s = engine.cmd.var(0).as_integer()?;
-    let r = engine.cmd.var(1).as_integer()?;
-    let v = engine.cmd.var(2).as_integer()?;
-    let hash = engine.cmd.var(3).as_integer()?;
+    let s = engine.cmd.var(0)?.as_integer()?;
+    let r = engine.cmd.var(1)?.as_integer()?;
+    let v = engine.cmd.var(2)?.as_integer()?;
+    let hash = engine.cmd.var(3)?.as_integer()?;
     let mut signature = r.as_u256()?;
     signature.extend_from_slice(&s.as_u256()?);
     let recovery_id = v.as_integer_value(0..=255)?;
@@ -285,8 +285,8 @@ pub(super) fn execute_ec_recover(engine: &mut Engine) -> Status {
 pub(super) fn execute_secp256k1_xonly_pubkey_tweak_add(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("SECP256K1_XONLY_PUBKEY_TWEAK_ADD"))?;
     fetch_stack(engine, 2)?;
-    let tweak = engine.cmd.var(0).as_integer()?;
-    let key = engine.cmd.var(1).as_integer()?;
+    let tweak = engine.cmd.var(0)?.as_integer()?;
+    let key = engine.cmd.var(1)?.as_integer()?;
     let tweak = tweak.as_u256()?;
     let key = key.as_u256()?;
     engine.try_use_gas(Gas::secp256k1_xonly_pubkey_tweak_add_price())?;
@@ -303,11 +303,11 @@ pub(super) fn execute_secp256k1_xonly_pubkey_tweak_add(engine: &mut Engine) -> S
 pub(super) fn execute_ristretto_255_from_hash(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("RIST255_FROMHASH"))?;
     fetch_stack(engine, 2)?;
-    engine.cmd.var(0).as_integer()?;
-    engine.cmd.var(1).as_integer()?;
+    engine.cmd.var(0)?.as_integer()?;
+    engine.cmd.var(1)?.as_integer()?;
     engine.try_use_gas(Gas::ristretto_255_fromhash_gas_price())?;
-    let h1 = engine.cmd.var(1).as_integer()?;
-    let h2 = engine.cmd.var(0).as_integer()?;
+    let h1 = engine.cmd.var(1)?.as_integer()?;
+    let h2 = engine.cmd.var(0)?.as_integer()?;
     let mut h1 = h1.as_u256()?;
     let h2 = h2.as_u256()?;
     h1.extend_from_slice(&h2);
@@ -324,10 +324,10 @@ pub(super) fn execute_ristretto_255_validate<T: OperationBehavior>(engine: &mut 
     let name = if T::quiet() { "RIST255_QVALIDATE" } else { "RIST255_VALIDATE" };
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 1)?;
-    engine.cmd.var(0).as_integer()?;
+    engine.cmd.var(0)?.as_integer()?;
     engine.try_use_gas(Gas::ristretto_255_validate_gas_price())?;
 
-    let x = engine.cmd.var(0).as_integer()?;
+    let x = engine.cmd.var(0)?.as_integer()?;
     if let Ok(x) = x.as_u256() {
         if chain_block::ristretto_255_from_compressed(x.as_slice().try_into()?).is_some() {
             if T::quiet() {
@@ -345,12 +345,13 @@ pub(super) fn execute_ristretto_255_validate<T: OperationBehavior>(engine: &mut 
 }
 
 // 2 ^ 252 + 27742317777372353535851937790883648493
+// 7237005577332262213973186563042994240857116359379907606001950938285454250989 in big-endian order.
 static RISTRETTO_255_L: LazyLock<Arc<IntegerData>> = LazyLock::new(|| {
-    Arc::new(
-        "7237005577332262213973186563042994240857116359379907606001950938285454250989"
-            .parse()
-            .unwrap(),
-    )
+    Arc::new(IntegerData::from_unsigned_bytes_be([
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x14, 0xde, 0xf9, 0xde, 0xa2, 0xf7, 0x9c, 0xd6, 0x58, 0x12, 0x63, 0x1a, 0x5c, 0xf5,
+        0xd3, 0xed,
+    ]))
 });
 
 /// RIST255_ADD (x y – x+y)
@@ -360,12 +361,12 @@ pub(super) fn execute_ristretto_255_add<T: OperationBehavior>(engine: &mut Engin
     let name = if T::quiet() { "RIST255_QADD" } else { "RIST255_ADD" };
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    engine.cmd.var(0).as_integer()?;
-    engine.cmd.var(1).as_integer()?;
+    engine.cmd.var(0)?.as_integer()?;
+    engine.cmd.var(1)?.as_integer()?;
     engine.try_use_gas(Gas::ristretto_255_add_gas_price())?;
 
-    let y = engine.cmd.var(0).as_integer()?;
-    let x = engine.cmd.var(1).as_integer()?;
+    let y = engine.cmd.var(0)?.as_integer()?;
+    let x = engine.cmd.var(1)?.as_integer()?;
     if let Ok(x) = x.as_u256() {
         if let Ok(y) = y.as_u256() {
             if let Some(r) =
@@ -395,12 +396,12 @@ pub(super) fn execute_ristretto_255_sub<T: OperationBehavior>(engine: &mut Engin
     let name = if T::quiet() { "RIST255_QSUB" } else { "RIST255_SUB" };
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    engine.cmd.var(0).as_integer()?;
-    engine.cmd.var(1).as_integer()?;
+    engine.cmd.var(0)?.as_integer()?;
+    engine.cmd.var(1)?.as_integer()?;
     engine.try_use_gas(Gas::ristretto_255_add_gas_price())?;
 
-    let y = engine.cmd.var(0).as_integer()?;
-    let x = engine.cmd.var(1).as_integer()?;
+    let y = engine.cmd.var(0)?.as_integer()?;
+    let x = engine.cmd.var(1)?.as_integer()?;
     if let Ok(x) = x.as_u256() {
         if let Ok(y) = y.as_u256() {
             if let Some(r) =
@@ -430,13 +431,13 @@ pub(super) fn execute_ristretto_255_mul<T: OperationBehavior>(engine: &mut Engin
     let name = if T::quiet() { "RIST255_QMUL" } else { "RIST255_MUL" };
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    engine.cmd.var(0).as_integer()?;
-    engine.cmd.var(1).as_integer()?;
+    engine.cmd.var(0)?.as_integer()?;
+    engine.cmd.var(1)?.as_integer()?;
     engine.try_use_gas(Gas::ristretto_255_mul_gas_price())?;
 
     let (_y, n) =
-        engine.cmd.var(0).as_integer()?.div::<Quiet>(&RISTRETTO_255_L, Round::FloorToZero)?;
-    let x = engine.cmd.var(1).as_integer()?;
+        engine.cmd.var(0)?.as_integer()?.div::<Quiet>(&RISTRETTO_255_L, Round::FloorToZero)?;
+    let x = engine.cmd.var(1)?.as_integer()?;
     if let Ok(x) = x.as_u256() {
         if let Ok(n) = n.as_vec(256, true, false) {
             if let Some(r) =
@@ -466,11 +467,11 @@ pub(super) fn execute_ristretto_255_mulbase<T: OperationBehavior>(engine: &mut E
     let name = if T::quiet() { "RIST255_QMULBASE" } else { "RIST255_MULBASE" };
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 1)?;
-    engine.cmd.var(0).as_integer()?;
+    engine.cmd.var(0)?.as_integer()?;
     engine.try_use_gas(Gas::ristretto_255_mulbase_gas_price())?;
 
     let (_, n) =
-        engine.cmd.var(0).as_integer()?.div::<Quiet>(&RISTRETTO_255_L, Round::FloorToZero)?;
+        engine.cmd.var(0)?.as_integer()?.div::<Quiet>(&RISTRETTO_255_L, Round::FloorToZero)?;
     if let Ok(n) = n.as_vec(256, true, false) {
         let r = chain_block::ristretto_255_mulbase(n.as_slice().try_into()?);
         let r = IntegerData::from_unsigned_bytes_be(r);
@@ -542,14 +543,14 @@ impl Hasher {
 // a range check error of the running instruction, not an invalid opcode.
 fn calc_hash_ext(engine: &mut Engine, name: &'static str, add: bool, rev: bool) -> Status {
     engine.load_instruction(Instruction::new(name).set_opts(InstructionOptions::Length(0..256)))?;
-    let mut id = engine.cmd.length();
+    let mut id = engine.cmd.length()?;
     let mut base = 1;
     if id == 255 {
         if engine.block_version() >= 9 && engine.stack().depth() < 2 {
             fail!(ExceptionCode::StackUnderflow)
         }
         fetch_stack(engine, 1)?;
-        id = engine.cmd.var(0).as_integer_value(0..=254)?;
+        id = engine.cmd.var(0)?.as_integer_value(0..=254)?;
         base = 2;
     }
     fetch_stack(engine, 1)?;
@@ -557,7 +558,7 @@ fn calc_hash_ext(engine: &mut Engine, name: &'static str, add: bool, rev: bool) 
     // a range check error, not a smaller stack.
     let below = engine.stack().depth() as isize;
     let max = if add && engine.block_version() >= 9 { below - 1 } else { below };
-    let num = engine.cmd.var(base - 1).as_integer_value(0..=max)? as usize;
+    let num = engine.cmd.var(base - 1)?.as_integer_value(0..=max)? as usize;
     let hasher = Hasher::from_id(id)?;
     fetch_stack(engine, num)?;
     let mut total_bits = 0;
@@ -565,10 +566,10 @@ fn calc_hash_ext(engine: &mut Engine, name: &'static str, add: bool, rev: bool) 
     let mut buffer = Bitstring::default();
     for i in 0..num {
         let index = base + if rev { i } else { num - 1 - i };
-        if let Ok(slice) = engine.cmd.var(index).as_slice() {
+        if let Ok(slice) = engine.cmd.var(index)?.as_slice() {
             total_bits += slice.remaining_bits();
             buffer.append_raw(&slice.get_bytestring(0), slice.remaining_bits())?;
-        } else if let Ok(builder) = engine.cmd.var(index).as_builder() {
+        } else if let Ok(builder) = engine.cmd.var(index)?.as_builder() {
             total_bits += builder.length_in_bits();
             buffer.append_raw(builder.data(), builder.length_in_bits())?;
         } else {

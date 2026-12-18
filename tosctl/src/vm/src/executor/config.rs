@@ -27,7 +27,7 @@ use chain_block::{
 fn execute_config_param(engine: &mut Engine, name: &'static str, opt: bool) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 1)?;
-    let index: i32 = engine.cmd.var(0).as_integer_value(i32::MIN..=i32::MAX)?;
+    let index: i32 = engine.cmd.var(0)?.as_integer_value(i32::MIN..=i32::MAX)?;
     if let Some(value) = engine.get_config_param(index)? {
         engine.cc.stack.push(StackItem::Cell(value));
         if !opt {
@@ -52,7 +52,7 @@ pub(super) fn execute_balance(engine: &mut Engine) -> Status {
 pub(super) fn execute_extra_balance(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("GETEXTRABALANCE"))?;
     fetch_stack(engine, 1)?;
-    let index = engine.cmd.var(0).as_integer_value(0..=u32::MAX)?;
+    let index = engine.cmd.var(0)?.as_integer_value(0..=u32::MAX)?;
     let extra = engine.smci_param(7)?.tuple_item_ref(1)?.as_dict()?;
     let dict = HashmapE::with_hashmap(32, extra.cloned());
     let key = index.write_to_bitstring()?;
@@ -90,7 +90,7 @@ pub(super) fn execute_config_ref_param(engine: &mut Engine) -> Status {
 
 fn extract_config(engine: &mut Engine, name: &'static str) -> Status {
     engine.load_instruction(Instruction::new(name).set_opts(InstructionOptions::Length(0..16)))?;
-    let value = engine.smci_param(engine.cmd.length())?.clone();
+    let value = engine.smci_param(engine.cmd.length()?)?.clone();
     engine.cc.stack.push(value);
     Ok(())
 }
@@ -172,7 +172,7 @@ pub(super) fn execute_getparam_long(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("GETPARAMLONG").set_opts(InstructionOptions::Length(0..256)),
     )?;
-    let index = engine.cmd.length();
+    let index = engine.cmd.length()?;
     let value = engine.smci_param(index)?.clone();
     engine.cc.stack.push(value);
     Ok(())
@@ -183,7 +183,7 @@ pub(super) fn execute_in_msg_param(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("INMSGPARAM").set_opts(InstructionOptions::Length(0..16)),
     )?;
-    let index = engine.cmd.length();
+    let index = engine.cmd.length()?;
     let value = engine.smci_param(17)?.tuple_item_ref(index)?.clone();
     engine.cc.stack.push(value);
     Ok(())
@@ -232,8 +232,8 @@ pub(super) fn execute_get_global_id(engine: &mut Engine) -> Status {
 fn calc_gas_fee(engine: &mut Engine, name: &'static str, simple: bool) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    let is_masterchain = engine.cmd.var(0).as_bool()?;
-    let gas = engine.cmd.var(1).as_integer_value(0..=u64::MAX / 2)?;
+    let is_masterchain = engine.cmd.var(0)?.as_bool()?;
+    let gas = engine.cmd.var(1)?.as_integer_value(0..=u64::MAX / 2)?;
     let index = if is_masterchain { 2 } else { 3 };
     let slice = engine.smci_extra_param(14, index)?.as_slice()?;
     let prices = GasLimitsPrices::construct_from(&mut slice.clone())?;
@@ -257,10 +257,10 @@ pub(super) fn execute_calc_gas_fee_simple(engine: &mut Engine) -> Status {
 pub(super) fn execute_calc_storage_fee(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("GETSTORAGEFEE"))?;
     fetch_stack(engine, 4)?;
-    let is_masterchain = engine.cmd.var(0).as_bool()?;
-    let delta = engine.cmd.var(1).as_integer_value(0..=u64::MAX / 2)?;
-    let bits = engine.cmd.var(2).as_integer_value(0..=u64::MAX / 2)?;
-    let cells = engine.cmd.var(3).as_integer_value(0..=u64::MAX / 2)?;
+    let is_masterchain = engine.cmd.var(0)?.as_bool()?;
+    let delta = engine.cmd.var(1)?.as_integer_value(0..=u64::MAX / 2)?;
+    let bits = engine.cmd.var(2)?.as_integer_value(0..=u64::MAX / 2)?;
+    let cells = engine.cmd.var(3)?.as_integer_value(0..=u64::MAX / 2)?;
     let slice = engine.smci_extra_param(14, 0)?.as_slice()?;
     if slice.is_empty_cell() {
         engine.cc.stack.push(StackItem::int(0));
@@ -279,9 +279,9 @@ pub(super) fn execute_calc_storage_fee(engine: &mut Engine) -> Status {
 fn calc_forward_prices(engine: &mut Engine, name: &'static str, simple: bool) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 3)?;
-    let is_masterchain = engine.cmd.var(0).as_bool()?;
-    let bits = engine.cmd.var(1).as_integer_value(0..=u64::MAX / 2)?;
-    let cells = engine.cmd.var(2).as_integer_value(0..=u64::MAX / 2)?;
+    let is_masterchain = engine.cmd.var(0)?.as_bool()?;
+    let bits = engine.cmd.var(1)?.as_integer_value(0..=u64::MAX / 2)?;
+    let cells = engine.cmd.var(2)?.as_integer_value(0..=u64::MAX / 2)?;
     let index = if is_masterchain { 4 } else { 5 };
     let slice = engine.smci_extra_param(14, index)?.as_slice()?;
     let prices = MsgForwardPrices::construct_from(&mut slice.clone())?;
@@ -308,8 +308,8 @@ pub(super) fn execute_calc_forward_fee_simple(engine: &mut Engine) -> Status {
 pub(super) fn execute_get_original_forward_fee(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("GETORIGINALFWDFEE"))?;
     fetch_stack(engine, 2)?;
-    let is_masterchain = engine.cmd.var(0).as_bool()?;
-    let fwd_fee = engine.cmd.var(1).as_integer()?;
+    let is_masterchain = engine.cmd.var(0)?.as_bool()?;
+    let fwd_fee = engine.cmd.var(1)?.as_integer()?;
     if fwd_fee.is_neg() {
         fail!(ExceptionCode::RangeCheckError, "fwd_fee is negative");
     }

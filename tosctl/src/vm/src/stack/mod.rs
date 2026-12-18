@@ -458,7 +458,9 @@ impl StackItem {
                 };
                 bytes.push(l);
                 bytes.extend_from_slice(data.data());
-                *bytes.last_mut().unwrap() |= tag; // safe because vector always not empty
+                if let Some(last) = bytes.last_mut() {
+                    *last |= tag;
+                }
                 format!("BC{{{}}}", hex::encode(bytes))
             }
             StackItem::Slice(data) => {

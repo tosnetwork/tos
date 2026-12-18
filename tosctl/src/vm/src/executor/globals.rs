@@ -38,13 +38,13 @@ fn execute_setget_globalvar(engine: &mut Engine, name: &'static str, how: u8) ->
     engine.load_instruction(inst)?;
     fetch_stack(engine, params)?;
     let k = if how.bit(STACK) {
-        engine.cmd.var(0).as_integer_value(0..=254)?
+        engine.cmd.var(0)?.as_integer_value(0..=254)?
     } else {
-        engine.cmd.length()
+        engine.cmd.length()?
     };
     if how.bit(SET) {
         let mut c7 = engine.ctrl_mut(7)?.as_tuple_mut()?;
-        let x = engine.cmd.var_mut(params - 1).withdraw();
+        let x = engine.cmd.var_mut(params - 1)?.withdraw();
         let len = if k < c7.len() {
             c7[k] = x;
             c7.len()

@@ -85,7 +85,7 @@ where
     if engine.cc.stack.depth() < 1 {
         fail!(ExceptionCode::StackUnderflow)
     }
-    let v0 = engine.cmd.integer();
+    let v0 = engine.cmd.integer()?;
     let v1 = engine.cc.stack.get_mut(0).as_integer_mut()?;
     *v1 = handler(v0, v1)?;
     Ok(())
@@ -100,8 +100,8 @@ where
 {
     engine.load_instruction(Instruction::new(name).set_name_prefix(T::name_prefix()))?;
     fetch_stack(engine, 2)?;
-    let mut x = engine.cmd.var(0).clone();
-    let mut y = engine.cmd.var(1).clone();
+    let mut x = engine.cmd.var(0)?.clone();
+    let mut y = engine.cmd.var(1)?.clone();
     match x.as_integer()?.compare::<T>(y.as_integer()?)? {
         None => {
             on_nan_parameter!(T)?;
@@ -174,7 +174,7 @@ where
         fail!(ExceptionCode::StackUnderflow)
     }
     let v0 = engine.cc.stack.get_mut(0).as_integer_mut()?;
-    *v0 = handler(v0, engine.cmd.length())?;
+    *v0 = handler(v0, engine.cmd.length()?)?;
     Ok(())
 }
 
@@ -402,7 +402,7 @@ where
 {
     engine.load_instruction(Instruction::new("ABS").set_name_prefix(T::name_prefix()))?;
     fetch_stack(engine, 1)?;
-    let var = engine.cmd.var(0).clone();
+    let var = engine.cmd.var(0)?.clone();
     if var.as_integer()?.is_nan() {
         on_nan_parameter!(T)?;
         engine.cc.stack.push(var);
@@ -493,14 +493,14 @@ fn get_var<'a>(engine: &'a Engine, index: &mut isize) -> Result<&'a IntegerData>
     if *index < 0 {
         fail!(ExceptionCode::StackUnderflow);
     }
-    let result = engine.cmd.var(*index as usize).as_integer();
+    let result = engine.cmd.var(*index as usize)?.as_integer();
     *index -= 1;
     result
 }
 
 fn get_shift(engine: &Engine, index: &mut isize) -> Result<usize> {
     if engine.cmd.has_length() {
-        Ok(engine.cmd.length())
+        Ok(engine.cmd.length()?)
     } else {
         Ok(get_var(engine, index)?.as_integer_value(0..=256)?)
     }
@@ -516,7 +516,7 @@ where
             .set_name_prefix(T::name_prefix())
             .set_opts(InstructionOptions::DivisionMode),
     )?;
-    let mode = engine.cmd.division_mode().clone();
+    let mode = engine.cmd.division_mode()?.clone();
     if !mode.is_valid() {
         fail!(ExceptionCode::InvalidOpcode);
     }
@@ -534,7 +534,7 @@ where
 
     fetch_stack(engine, n)?;
     for i in 0..n {
-        engine.cmd.var(i).as_integer()?;
+        engine.cmd.var(i)?.as_integer()?;
     }
 
     let mut index = n as isize - 1;
@@ -641,7 +641,7 @@ where
             .set_name_prefix(T::name_prefix())
             .set_opts(InstructionOptions::LengthMinusOne(0..256)),
     )?;
-    let length = engine.cmd.length();
+    let length = engine.cmd.length()?;
     fits_in::<T>(engine, length, IntegerData::fits_in)
 }
 
@@ -652,7 +652,7 @@ where
 {
     engine.load_instruction(Instruction::new("FITSX").set_name_prefix(T::name_prefix()))?;
     fetch_stack(engine, 1)?;
-    let length = engine.cmd.var(0).as_integer_value(0..=1023)?;
+    let length = engine.cmd.var(0)?.as_integer_value(0..=1023)?;
     fits_in::<T>(engine, length, IntegerData::fits_in)
 }
 
@@ -700,7 +700,7 @@ where
 pub(super) fn execute_isnan(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("ISNAN"))?;
     fetch_stack(engine, 1)?;
-    let is_nan = engine.cmd.var(0).as_integer()?.is_nan();
+    let is_nan = engine.cmd.var(0)?.as_integer()?.is_nan();
     engine.cc.stack.push(boolean!(is_nan));
     Ok(())
 }
@@ -915,7 +915,7 @@ where
             .set_name_prefix(T::name_prefix())
             .set_opts(InstructionOptions::LengthMinusOne(0..256)),
     )?;
-    let length = engine.cmd.length();
+    let length = engine.cmd.length()?;
     fits_in::<T>(engine, length, IntegerData::ufits_in)
 }
 
@@ -926,7 +926,7 @@ where
 {
     engine.load_instruction(Instruction::new("UFITSX").set_name_prefix(T::name_prefix()))?;
     fetch_stack(engine, 1)?;
-    let length = engine.cmd.var(0).as_integer_value(0..=1023)?;
+    let length = engine.cmd.var(0)?.as_integer_value(0..=1023)?;
     fits_in::<T>(engine, length, IntegerData::ufits_in)
 }
 

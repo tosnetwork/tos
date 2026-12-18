@@ -443,7 +443,7 @@ fn test_bit(engine: &mut Engine, bit: u32) -> Result<bool> {
 // IFBITJMP and IFNBITJMP: exec_if_bit_jmp
 fn ifbitjmp(engine: &mut Engine, name: &'static str, negate: bool) -> Status {
     engine.load_instruction(Instruction::new(name).set_opts(InstructionOptions::Integer(0..32)))?;
-    let bit = engine.cmd.integer() as u32;
+    let bit = engine.cmd.integer()? as u32;
     check_underflow(engine, 2)?;
     let cont = pop_cont(engine)?;
     if test_bit(engine, bit)? ^ negate {
@@ -464,7 +464,7 @@ pub(super) fn execute_ifnbitjmp(engine: &mut Engine) -> Status {
 // IFBITJMPREF and IFNBITJMPREF: exec_if_bit_jmpref
 fn ifbitjmpref(engine: &mut Engine, name: &'static str, negate: bool) -> Status {
     engine.load_instruction(Instruction::new(name).set_opts(InstructionOptions::Integer(0..32)))?;
-    let bit = engine.cmd.integer() as u32;
+    let bit = engine.cmd.integer()? as u32;
     let cell = fetch_ref(engine)?;
     if test_bit(engine, bit)? ^ negate {
         let cont = ref_to_cont(engine, cell)?;
@@ -643,7 +643,7 @@ pub(super) fn execute_againend_break(engine: &mut Engine) -> Status {
 pub(super) fn execute_condsel(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("CONDSEL"))?;
     fetch_stack(engine, 3)?;
-    if !engine.cmd.var(2).as_bool()? {
+    if !engine.cmd.var(2)?.as_bool()? {
         engine.cc.stack.push(engine.cmd.vars.remove(0));
     } else {
         engine.cc.stack.push(engine.cmd.vars.remove(1));
@@ -655,10 +655,10 @@ pub(super) fn execute_condsel(engine: &mut Engine) -> Status {
 pub(super) fn execute_condselchk(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("CONDSELCHK"))?;
     fetch_stack(engine, 3)?;
-    if mem::discriminant(engine.cmd.var(0)) != mem::discriminant(engine.cmd.var(1)) {
+    if mem::discriminant(engine.cmd.var(0)?) != mem::discriminant(engine.cmd.var(1)?) {
         fail!(ExceptionCode::TypeCheckError)
     }
-    if !engine.cmd.var(2).as_bool()? {
+    if !engine.cmd.var(2)?.as_bool()? {
         engine.cc.stack.push(engine.cmd.vars.remove(0));
     } else {
         engine.cc.stack.push(engine.cmd.vars.remove(1));
@@ -827,7 +827,7 @@ pub(super) fn execute_setcontctr(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("SETCONTCTR").set_opts(InstructionOptions::ControlRegister),
     )?;
-    let index = engine.cmd.creg();
+    let index = engine.cmd.creg()?;
     check_underflow(engine, 2)?;
     let mut cont = pop_cont(engine)?;
     let silent = silent_if_set(engine);
@@ -842,7 +842,7 @@ pub(super) fn execute_setretctr(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("SETRETCTR").set_opts(InstructionOptions::ControlRegister),
     )?;
-    let index = engine.cmd.creg();
+    let index = engine.cmd.creg()?;
     let mut cont = engine.get_cont(0)?;
     let silent = silent_if_set(engine);
     let value = pop(engine)?;
@@ -856,7 +856,7 @@ pub(super) fn execute_setaltctr(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("SETALTCTR").set_opts(InstructionOptions::ControlRegister),
     )?;
-    let index = engine.cmd.creg();
+    let index = engine.cmd.creg()?;
     let mut cont = engine.get_cont(1)?;
     let silent = silent_if_set(engine);
     let value = pop(engine)?;
@@ -869,7 +869,7 @@ pub(super) fn execute_setaltctr(engine: &mut Engine) -> Status {
 fn save_ctr(engine: &mut Engine, name: &'static str, target: usize) -> Status {
     engine
         .load_instruction(Instruction::new(name).set_opts(InstructionOptions::ControlRegister))?;
-    let index = engine.cmd.creg();
+    let index = engine.cmd.creg()?;
     let mut cont = engine.get_cont(target)?;
     let silent = silent_if_set(engine);
     let value = engine.get_c(index);
@@ -894,7 +894,7 @@ pub(super) fn execute_saveboth(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("SAVEBOTH").set_opts(InstructionOptions::ControlRegister),
     )?;
-    let index = engine.cmd.creg();
+    let index = engine.cmd.creg()?;
     let mut c0 = engine.get_cont(0)?;
     let mut c1 = engine.get_cont(1)?;
     let value = engine.get_c(index);
@@ -969,7 +969,7 @@ pub(super) fn execute_setcontctrmany(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("SETCONTCTRMANY").set_opts(InstructionOptions::Length(0..256)),
     )?;
-    let mask = engine.cmd.length() as i64;
+    let mask = engine.cmd.length()? as i64;
     if mask & (1 << 6) != 0 {
         fail!(ExceptionCode::RangeCheckError, "no control register c6")
     }
@@ -1105,7 +1105,7 @@ pub(super) fn execute_booleval(engine: &mut Engine) -> Status {
 // CALLDICT n: exec_calldict_short, exec_calldict
 fn calldict(engine: &mut Engine, name: &'static str, range: std::ops::Range<isize>) -> Status {
     engine.load_instruction(Instruction::new(name).set_opts(InstructionOptions::Integer(range)))?;
-    let n = engine.cmd.integer();
+    let n = engine.cmd.integer()?;
     engine.cc.stack.push(int!(n));
     let c3 = engine.get_cont(3)?;
     engine.call(c3)
@@ -1124,7 +1124,7 @@ pub(super) fn execute_jmp(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("JMP").set_opts(InstructionOptions::Integer(0..16384)),
     )?;
-    let n = engine.cmd.integer();
+    let n = engine.cmd.integer()?;
     engine.cc.stack.push(int!(n));
     let c3 = engine.get_cont(3)?;
     engine.jump(c3)
@@ -1135,7 +1135,7 @@ pub(super) fn execute_prepare(engine: &mut Engine) -> Status {
     engine.load_instruction(
         Instruction::new("PREPARE").set_opts(InstructionOptions::Integer(0..16384)),
     )?;
-    let n = engine.cmd.integer();
+    let n = engine.cmd.integer()?;
     engine.cc.stack.push(int!(n));
     let c3 = engine.get_c(3);
     engine.cc.stack.push(c3);
@@ -1202,7 +1202,7 @@ fn run_vm(engine: &mut Engine, mode: isize) -> Status {
 pub(super) fn execute_runvm(engine: &mut Engine) -> Status {
     let opts = InstructionOptions::Integer(0..0x1000);
     engine.load_instruction(Instruction::new("RUNVM").set_opts(opts))?;
-    let mode = engine.cmd.integer();
+    let mode = engine.cmd.integer()?;
     run_vm(engine, mode)
 }
 

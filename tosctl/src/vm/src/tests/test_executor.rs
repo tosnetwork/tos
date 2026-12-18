@@ -231,7 +231,7 @@ fn test_slice(offset: usize, r: usize, x: usize) -> Status {
         Instruction::new("PUSHCTR").set_opts(InstructionOptions::Bitstring(offset, r, x, 0)),
     )?;
 
-    let slice = engine.cmd.slice().clone();
+    let slice = engine.cmd.slice()?.clone();
     assert_eq!(engine.seek_next_cmd().unwrap(), None);
 
     let mut remainder = code.clone();

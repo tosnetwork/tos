@@ -45,7 +45,7 @@ const BE: u8 = 0x80; // big-endian integer
 fn size_b(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 1)?;
-    match engine.cmd.var(0).as_builder()? {
+    match engine.cmd.var(0)?.as_builder()? {
         b if how.bit(INV) => {
             if how.bit(BITS) {
                 engine.cc.stack.push_int(b.bits_free());
@@ -109,8 +109,8 @@ pub fn execute_endc(engine: &mut Engine) -> Status {
 pub fn execute_endxc(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("ENDXC"))?;
     fetch_stack(engine, 2)?;
-    let special = engine.cmd.var(0).as_bool()?;
-    let mut b = engine.cmd.var_mut(1).as_builder_mut()?;
+    let special = engine.cmd.var(0)?.as_bool()?;
+    let mut b = engine.cmd.var_mut(1)?.as_builder_mut()?;
     if special {
         if b.length_in_bits() < 8 {
             engine.use_gas(Gas::finalize_price());
@@ -159,9 +159,9 @@ fn store_data(
 ) -> Status {
     let result = match x {
         Ok(x) => {
-            let b = engine.cmd.var(var).as_builder()?;
+            let b = engine.cmd.var(var)?.as_builder()?;
             if b.can_append(&x) {
-                let mut b = engine.cmd.var_mut(var).as_builder_mut()?;
+                let mut b = engine.cmd.var_mut(var)?.as_builder_mut()?;
                 b.append_builder(&x)?;
                 if finalize {
                     engine.try_use_gas(Gas::finalize_price())?;
@@ -179,8 +179,8 @@ fn store_data(
     };
     if result != 0 {
         let len = engine.cmd.var_count();
-        engine.cc.stack.push(engine.cmd.var(len - 1).clone());
-        engine.cc.stack.push(engine.cmd.var(len - 2).clone());
+        engine.cc.stack.push(engine.cmd.var(len - 1)?.clone());
+        engine.cc.stack.push(engine.cmd.var(len - 2)?.clone());
         engine.cc.stack.push_int(result);
     } else if quiet {
         engine.cc.stack.push_bool(false);
@@ -194,12 +194,12 @@ fn store_b(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     fetch_stack(engine, 2)?;
     let x;
     let b = if how.bit(INV) {
-        x = engine.cmd.var(0).as_builder()?;
-        engine.cmd.var(1).as_builder()?;
+        x = engine.cmd.var(0)?.as_builder()?;
+        engine.cmd.var(1)?.as_builder()?;
         1
     } else {
-        engine.cmd.var(0).as_builder()?;
-        x = engine.cmd.var(1).as_builder()?;
+        engine.cmd.var(0)?.as_builder()?;
+        x = engine.cmd.var(1)?.as_builder()?;
         0
     };
     let x = Ok(x.clone());
@@ -232,12 +232,12 @@ fn store_r(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     fetch_stack(engine, 2)?;
     let x;
     let b = if how.bit(INV) {
-        x = engine.cmd.var(0).as_cell()?;
-        engine.cmd.var(1).as_builder()?;
+        x = engine.cmd.var(0)?.as_cell()?;
+        engine.cmd.var(1)?.as_builder()?;
         1
     } else {
-        engine.cmd.var(0).as_builder()?;
-        x = engine.cmd.var(1).as_cell()?;
+        engine.cmd.var(0)?.as_builder()?;
+        x = engine.cmd.var(1)?.as_cell()?;
         0
     };
     let x = BuilderData::with_raw_and_refs(vec![], 0, vec![x.clone()]);
@@ -270,12 +270,12 @@ fn store_br(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     fetch_stack(engine, 2)?;
     let x;
     let b = if how.bit(INV) {
-        x = engine.cmd.var_mut(0).as_builder_mut()?;
-        engine.cmd.var(1).as_builder()?;
+        x = engine.cmd.var_mut(0)?.as_builder_mut()?;
+        engine.cmd.var(1)?.as_builder()?;
         1
     } else {
-        engine.cmd.var(0).as_builder()?;
-        x = engine.cmd.var_mut(1).as_builder_mut()?;
+        engine.cmd.var(0)?.as_builder()?;
+        x = engine.cmd.var_mut(1)?.as_builder_mut()?;
         0
     };
     let x = BuilderData::with_raw_and_refs(vec![], 0, vec![x.into_cell()?]);
@@ -307,12 +307,12 @@ fn store_s(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     fetch_stack(engine, 2)?;
     let x;
     let b = if how.bit(INV) {
-        x = engine.cmd.var(0).as_slice()?;
-        engine.cmd.var(1).as_builder()?;
+        x = engine.cmd.var(0)?.as_slice()?;
+        engine.cmd.var(1)?.as_builder()?;
         1
     } else {
-        engine.cmd.var(0).as_builder()?;
-        x = engine.cmd.var(1).as_slice()?;
+        engine.cmd.var(0)?.as_builder()?;
+        x = engine.cmd.var(1)?.as_slice()?;
         0
     };
     let x = Ok(x.as_builder()?);
@@ -323,8 +323,8 @@ fn store_s(engine: &mut Engine, name: &'static str, how: u8) -> Status {
 pub(crate) fn execute_stdict(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("STDICT"))?;
     fetch_stack(engine, 2)?;
-    engine.cmd.var(0).as_builder()?;
-    let x = match engine.cmd.var(1).as_dict()? {
+    engine.cmd.var(0)?.as_builder()?;
+    let x = match engine.cmd.var(1)?.as_dict()? {
         Some(x) => BuilderData::with_raw_and_refs(vec![0xC0], 1, vec![x.clone()]),
         None => BuilderData::with_raw(vec![0x40], 1),
     };
@@ -380,8 +380,8 @@ fn store_opt_std_addr<T: OperationBehavior>(
 ) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    let mut builder = engine.cmd.var_mut(0).as_builder_mut()?;
-    let var = engine.cmd.var_mut(1).withdraw();
+    let mut builder = engine.cmd.var_mut(0)?.as_builder_mut()?;
+    let var = engine.cmd.var_mut(1)?.withdraw();
     match store_addr(&mut builder, &var, none_allowed) {
         Ok(true) => {
             engine.cc.stack.push_builder(builder);
@@ -441,14 +441,14 @@ fn check_b(engine: &mut Engine, name: &'static str, how: u8) -> Status {
     fetch_stack(engine, params)?;
     // TODO: right order of type check
     let l = if how.bit(CMD) {
-        engine.cmd.length()
+        engine.cmd.length()?
     } else if how.bit(BITS) {
-        engine.cmd.var(params - 2).as_integer_value(0..=1023)?
+        engine.cmd.var(params - 2)?.as_integer_value(0..=1023)?
     } else {
         0
     };
-    let r = if how.bit(REFS) { engine.cmd.var(0).as_integer_value(0..=4)? } else { 0 };
-    let b = engine.cmd.var(params - 1).as_builder()?;
+    let r = if how.bit(REFS) { engine.cmd.var(0)?.as_integer_value(0..=4)? } else { 0 };
+    let b = engine.cmd.var(params - 1)?.as_builder()?;
     let mut status = true;
     if how.bit(BITS) {
         status &= b.check_enough_space(l)
@@ -501,15 +501,15 @@ fn store(engine: &mut Engine, name: &'static str, how: u8) -> Status {
         Instruction::new(name).set_opts(InstructionOptions::LengthMinusOne(0..256)),
     )?;
     fetch_stack(engine, 2)?;
-    let len = engine.cmd.length();
+    let len = engine.cmd.length()?;
     let x;
     let b = if how.bit(INV) {
-        x = engine.cmd.var(0).as_integer()?.as_builder(len, how.bit(SIGNED), how.bit(BE));
-        engine.cmd.var(1).as_builder()?;
+        x = engine.cmd.var(0)?.as_integer()?.as_builder(len, how.bit(SIGNED), how.bit(BE));
+        engine.cmd.var(1)?.as_builder()?;
         1
     } else {
-        engine.cmd.var(0).as_builder()?;
-        x = engine.cmd.var(1).as_integer()?.as_builder(len, how.bit(SIGNED), how.bit(BE));
+        engine.cmd.var(0)?.as_builder()?;
+        x = engine.cmd.var(1)?.as_integer()?.as_builder(len, how.bit(SIGNED), how.bit(BE));
         0
     };
     store_data(engine, b, x, how.bit(QUIET), false)
@@ -558,15 +558,15 @@ pub fn execute_sturq(engine: &mut Engine) -> Status {
 fn store_x(engine: &mut Engine, name: &'static str, how: u8, limit: usize) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 3)?;
-    let len = engine.cmd.var(0).as_integer()?;
+    let len = engine.cmd.var(0)?.as_integer()?;
     let x;
     let b = if how.bit(INV) {
-        x = engine.cmd.var(1).as_integer()?;
-        engine.cmd.var(2).as_builder()?;
+        x = engine.cmd.var(1)?.as_integer()?;
+        engine.cmd.var(2)?.as_builder()?;
         2
     } else {
-        engine.cmd.var(1).as_builder()?;
-        x = engine.cmd.var(2).as_integer()?;
+        engine.cmd.var(1)?.as_builder()?;
+        x = engine.cmd.var(2)?.as_integer()?;
         1
     };
     let len = len.as_integer_value(0..=limit)?;
@@ -618,8 +618,8 @@ pub fn execute_stuxrq(engine: &mut Engine) -> Status {
 fn store_l(engine: &mut Engine, name: &'static str, bits: usize, how: u8) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    engine.cmd.var(0).as_builder()?;
-    let x = engine.cmd.var(1).as_integer()?.as_builder(bits, how.bit(SIGNED), how.bit(BE));
+    engine.cmd.var(0)?.as_builder()?;
+    let x = engine.cmd.var(1)?.as_integer()?.as_builder(bits, how.bit(SIGNED), how.bit(BE));
     store_data(engine, 0, x, false, false)
 }
 
@@ -653,10 +653,10 @@ fn store_bits(mut builder: BuilderData, n: usize, bit: bool) -> Result<BuilderDa
 fn stbits(engine: &mut Engine, name: &'static str, bit: bool) -> Status {
     engine.load_instruction(Instruction::new(name))?;
     fetch_stack(engine, 2)?;
-    let n = engine.cmd.var(0).as_integer()?;
-    engine.cmd.var(1).as_builder()?;
+    let n = engine.cmd.var(0)?.as_integer()?;
+    engine.cmd.var(1)?.as_builder()?;
     let n = n.as_integer_value(0..=1023)?;
-    let b = engine.cmd.var_mut(1).as_builder_mut()?;
+    let b = engine.cmd.var_mut(1)?.as_builder_mut()?;
     engine.cc.stack.push_builder(store_bits(b, n, bit)?);
     Ok(())
 }
@@ -674,12 +674,12 @@ pub fn execute_stones(engine: &mut Engine) -> Status {
 pub fn execute_stsame(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("STSAME"))?;
     fetch_stack(engine, 3)?;
-    let x = engine.cmd.var(0).as_integer()?;
-    let n = engine.cmd.var(1).as_integer()?;
-    engine.cmd.var(2).as_builder()?;
+    let x = engine.cmd.var(0)?.as_integer()?;
+    let n = engine.cmd.var(1)?.as_integer()?;
+    engine.cmd.var(2)?.as_builder()?;
     let x = x.as_integer_value(0..=1)?;
     let n = n.as_integer_value(0..=1023)?;
-    let b = engine.cmd.var_mut(2).as_builder_mut()?;
+    let b = engine.cmd.var_mut(2)?.as_builder_mut()?;
     engine.cc.stack.push_builder(store_bits(b, n, x != 0)?);
     Ok(())
 }
@@ -689,8 +689,8 @@ pub fn execute_stsliceconst(engine: &mut Engine) -> Status {
         Instruction::new("STSLICECONST").set_opts(InstructionOptions::Bitstring(9, 2, 3, 0)),
     )?;
     fetch_stack(engine, 1)?;
-    let mut builder = engine.cmd.var_mut(0).as_builder_mut()?;
-    let slice = engine.cmd.slice();
+    let mut builder = engine.cmd.var_mut(0)?.as_builder_mut()?;
+    let slice = engine.cmd.slice()?;
     builder.checked_append_references_and_data(slice)?;
     engine.cc.stack.push_builder(builder);
     Ok(())
@@ -701,10 +701,10 @@ pub fn execute_strefconst(engine: &mut Engine) -> Status {
     fetch_reference(engine, CC)?;
     fetch_stack(engine, 1)?;
     let mut b = {
-        engine.cmd.var(0).as_cell()?;
-        engine.cmd.var_mut(1).as_builder_mut()?
+        engine.cmd.var(0)?.as_cell()?;
+        engine.cmd.var_mut(1)?.as_builder_mut()?
     };
-    b.checked_append_reference(engine.cmd.var(0).as_cell()?.clone())?;
+    b.checked_append_reference(engine.cmd.var(0)?.as_cell()?.clone())?;
     engine.cc.stack.push_builder(b);
     Ok(())
 }
@@ -715,12 +715,12 @@ pub fn execute_stref2const(engine: &mut Engine) -> Status {
     fetch_reference(engine, CC)?;
     fetch_stack(engine, 1)?;
     let mut b = {
-        engine.cmd.var(0).as_cell()?;
-        engine.cmd.var(1).as_cell()?;
-        engine.cmd.var_mut(2).as_builder_mut()?
+        engine.cmd.var(0)?.as_cell()?;
+        engine.cmd.var(1)?.as_cell()?;
+        engine.cmd.var_mut(2)?.as_builder_mut()?
     };
-    b.checked_append_reference(engine.cmd.var(0).as_cell()?.clone())?;
-    b.checked_append_reference(engine.cmd.var(1).as_cell()?.clone())?;
+    b.checked_append_reference(engine.cmd.var(0)?.as_cell()?.clone())?;
+    b.checked_append_reference(engine.cmd.var(1)?.as_cell()?.clone())?;
     engine.cc.stack.push_builder(b);
     Ok(())
 }
@@ -730,7 +730,7 @@ pub fn execute_bdepth(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("BDEPTH"))?;
     fetch_stack(engine, 1)?;
     let mut depth = 0;
-    let b = engine.cmd.var(0).as_builder()?;
+    let b = engine.cmd.var(0)?.as_builder()?;
     for cell in b.references() {
         depth = std::cmp::max(depth, 1 + cell.depth(MAX_LEVEL));
     }
@@ -742,10 +742,10 @@ pub fn execute_bdepth(engine: &mut Engine) -> Status {
 pub fn execute_cdepth(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("CDEPTH"))?;
     fetch_stack(engine, 1)?;
-    let depth = if engine.cmd.var(0).is_null() {
+    let depth = if engine.cmd.var(0)?.is_null() {
         0
     } else {
-        let c = engine.cmd.var(0).as_cell()?;
+        let c = engine.cmd.var(0)?.as_cell()?;
         if c.references_count() == 0 {
             0
         } else {
@@ -761,8 +761,8 @@ pub fn execute_cdepthi(engine: &mut Engine) -> Status {
     engine
         .load_instruction(Instruction::new("CDEPTHI").set_opts(InstructionOptions::Length(0..4)))?;
     fetch_stack(engine, 1)?;
-    let i = engine.cmd.length();
-    let c = engine.cmd.var(0).as_cell()?;
+    let i = engine.cmd.length()?;
+    let c = engine.cmd.var(0)?.as_cell()?;
     let depth = c.depth(i);
     engine.cc.stack.push_int(depth);
     Ok(())
@@ -772,8 +772,8 @@ pub fn execute_cdepthi(engine: &mut Engine) -> Status {
 pub fn execute_cdepthix(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("CDEPTHIX"))?;
     fetch_stack(engine, 2)?;
-    let i = engine.cmd.var(0).as_integer_value(0..=3)?;
-    let c = engine.cmd.var(1).as_cell()?;
+    let i = engine.cmd.var(0)?.as_integer_value(0..=3)?;
+    let c = engine.cmd.var(1)?.as_cell()?;
     let depth = c.depth(i);
     engine.cc.stack.push_int(depth);
     Ok(())
@@ -784,8 +784,8 @@ pub fn execute_chashi(engine: &mut Engine) -> Status {
     engine
         .load_instruction(Instruction::new("CHASHI").set_opts(InstructionOptions::Length(0..4)))?;
     fetch_stack(engine, 1)?;
-    let i = engine.cmd.length();
-    let c = engine.cmd.var(0).as_cell()?;
+    let i = engine.cmd.length()?;
+    let c = engine.cmd.var(0)?.as_cell()?;
     let hash = c.hash(i);
     let hash_int = IntegerData::from_unsigned_bytes_be(hash.as_slice());
     engine.cc.stack.push_int(hash_int);
@@ -796,8 +796,8 @@ pub fn execute_chashi(engine: &mut Engine) -> Status {
 pub fn execute_chashix(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("CHASHIX"))?;
     fetch_stack(engine, 2)?;
-    let i = engine.cmd.var(0).as_integer_value(0..=3)?;
-    let c = engine.cmd.var(1).as_cell()?;
+    let i = engine.cmd.var(0)?.as_integer_value(0..=3)?;
+    let c = engine.cmd.var(1)?.as_cell()?;
     let hash = c.hash(i);
     let hash_int = IntegerData::from_unsigned_bytes_be(hash.as_slice());
     engine.cc.stack.push_int(hash_int);
@@ -808,7 +808,7 @@ pub fn execute_chashix(engine: &mut Engine) -> Status {
 pub fn execute_clevel(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("CLEVEL"))?;
     fetch_stack(engine, 1)?;
-    let c = engine.cmd.var(0).as_cell()?;
+    let c = engine.cmd.var(0)?.as_cell()?;
     engine.cc.stack.push_int(c.level() as u32);
     Ok(())
 }
@@ -817,7 +817,7 @@ pub fn execute_clevel(engine: &mut Engine) -> Status {
 pub fn execute_clevel_mask(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("CLEVELMASK"))?;
     fetch_stack(engine, 1)?;
-    let c = engine.cmd.var(0).as_cell()?;
+    let c = engine.cmd.var(0)?.as_cell()?;
     engine.cc.stack.push_int(c.level_mask().mask() as u32);
     Ok(())
 }
@@ -827,7 +827,7 @@ pub fn execute_sdepth(engine: &mut Engine) -> Status {
     engine.load_instruction(Instruction::new("SDEPTH"))?;
     fetch_stack(engine, 1)?;
     let mut depth = 0;
-    let s = engine.cmd.var(0).as_slice()?;
+    let s = engine.cmd.var(0)?.as_slice()?;
     let n = s.remaining_references();
     for i in 0..n {
         depth = std::cmp::max(depth, 1 + s.reference(i)?.depth(MAX_LEVEL));

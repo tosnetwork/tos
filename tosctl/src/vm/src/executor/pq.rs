@@ -107,10 +107,10 @@ pub(super) fn execute_pq_mldsa44(engine: &mut Engine) -> Status {
     }
     fetch_stack(engine, 4)?;
     // Type-check all four values before decoding any, in top-to-bottom order.
-    let key = engine.cmd.var(0).as_cell()?.clone();
-    let signature = engine.cmd.var(1).as_cell()?.clone();
-    let context = engine.cmd.var(2).as_cell()?.clone();
-    let message = engine.cmd.var(3).as_cell()?.clone();
+    let key = engine.cmd.var(0)?.as_cell()?.clone();
+    let signature = engine.cmd.var(1)?.as_cell()?.clone();
+    let context = engine.cmd.var(2)?.as_cell()?.clone();
+    let message = engine.cmd.var(3)?.as_cell()?.clone();
     let key = read_bytes(engine, key, PUBLIC_KEY_BYTES)?;
     let signature = read_bytes(engine, signature, SIGNATURE_BYTES)?;
     let context = read_bytes(engine, context, MAX_CONTEXT_BYTES)?;
@@ -168,9 +168,9 @@ pub(super) fn execute_pq_falcon512(engine: &mut Engine) -> Status {
     }
     engine.try_use_gas(20_000)?;
     fetch_stack(engine, 3)?;
-    let key = engine.cmd.var(0).as_cell()?.clone();
-    let signature = engine.cmd.var(1).as_cell()?.clone();
-    let message = engine.cmd.var(2).as_cell()?.clone();
+    let key = engine.cmd.var(0)?.as_cell()?.clone();
+    let signature = engine.cmd.var(1)?.as_cell()?.clone();
+    let message = engine.cmd.var(2)?.as_cell()?.clone();
     let key = read_bytes_priced(engine, key, 897, FALCON512_BYTE_GAS)?;
     let signature = read_bytes_priced(engine, signature, 666, FALCON512_BYTE_GAS)?;
     let message = read_bytes_priced(engine, message, 8192, FALCON512_BYTE_GAS)?;
@@ -268,11 +268,11 @@ pub(super) fn execute_pq_suite(engine: &mut Engine) -> Status {
         fail!(ExceptionCode::StackUnderflow);
     }
     fetch_stack(engine, 5)?;
-    let suite = engine.cmd.var(0).as_integer_value(0..=255)?;
-    let key = engine.cmd.var(1).as_cell()?.clone();
-    let signature = engine.cmd.var(2).as_cell()?.clone();
-    let context = engine.cmd.var(3).as_cell()?.clone();
-    let message = engine.cmd.var(4).as_cell()?.clone();
+    let suite = engine.cmd.var(0)?.as_integer_value(0..=255)?;
+    let key = engine.cmd.var(1)?.as_cell()?.clone();
+    let signature = engine.cmd.var(2)?.as_cell()?.clone();
+    let context = engine.cmd.var(3)?.as_cell()?.clone();
+    let message = engine.cmd.var(4)?.as_cell()?.clone();
     match suite {
         SUITE_MLDSA44 => {
             let key = read_bytes(engine, key, PUBLIC_KEY_BYTES)?;
@@ -463,10 +463,10 @@ pub(super) fn execute_lms_fee_hash(engine: &mut Engine) -> Status {
         fail!(ExceptionCode::StackUnderflow);
     }
     fetch_stack(engine, 4)?;
-    let key = engine.cmd.var(0).as_cell()?.clone();
-    let signature = engine.cmd.var(1).as_cell()?.clone();
-    let leaf = engine.cmd.var(2).as_integer_value(0..=((1 << 20) - 1))? as u32;
-    let message = engine.cmd.var(3).as_integer()?.as_u256()?;
+    let key = engine.cmd.var(0)?.as_cell()?.clone();
+    let signature = engine.cmd.var(1)?.as_cell()?.clone();
+    let leaf = engine.cmd.var(2)?.as_integer_value(0..=((1 << 20) - 1))? as u32;
+    let message = engine.cmd.var(3)?.as_integer()?.as_u256()?;
     let key = read_bytes_priced(engine, key, lms_fee::PUBLIC_KEY_BYTES, 0)?;
     let Some(worst) = lms_fee::worst_compressions(&key, 32) else {
         fail!(ExceptionCode::CellUnderflow, "unsupported LMS fee profile");
