@@ -196,12 +196,12 @@ def audit_payments(verifier, evidence, credit, payments, *, rescue):
         "wallet identity or chain pin differs",
     )
     if rescue:
-        validate_preflight(verifier, evidence, "primary-refusal", wallet_address, credit, 26_000)
+        validate_preflight(verifier, evidence, "primary-refusal", wallet_address, credit, 30_500)
     rows = []
     for number in range(1, payments + 1):
         label = f"payment-{number}"
         role = 2 if rescue or number == 3 else 1
-        paid_minimum = 26_000 if role == 2 else 29_000
+        paid_minimum = 30_500 if role == 2 else 29_000
         tx = transaction_from_archive(evidence / f"{label}-transaction.json")
         preflight, signing_gas = validate_preflight(
             verifier,

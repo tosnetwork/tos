@@ -204,7 +204,7 @@ for problem, (error, tx_hash, message_hash) in tests.items():
             with self.subTest(version=version, credit=credit, paid=paid):
                 with self.assertRaisesRegex(ValueError, "authenticated CP8 or CP21"):
                     validate_gas(self.config(version, credit, paid), 32_000, 29_000)
-        for credit, paid in ((32_000, 29_000), (21_000, 26_000)):
+        for credit, paid in ((32_000, 29_000), (25_500, 30_500)):
             self.assertEqual(
                 validate_gas(self.config(17, credit, paid), credit, paid),
                 {"version": 17, "gas_credit": credit, "gas_limit": paid},

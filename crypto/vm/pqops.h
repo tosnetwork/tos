@@ -48,6 +48,11 @@ inline constexpr long long pq_mldsa65_message_byte_gas = 1;
 // execution and all of its child VMs share at most pq_slhdsa128s_max_per_execution attempts
 // (VmState::register_slh_attempt).
 inline constexpr long long pq_slhdsa128s_base_gas = 4500;
+// From global version 17 the base charge is 9,000, set from measurement against the paid
+// ML-DSA-44 check; the acceptance calibration at this charge is still to be run. Earlier
+// versions keep the charge above.
+inline constexpr int pq_slhdsa128s_v17_min_version = 17;
+inline constexpr long long pq_slhdsa128s_v17_base_gas = 9000;
 inline constexpr long long pq_slhdsa128s_byte_gas = 0;
 inline constexpr unsigned pq_slhdsa128s_max_per_execution = 1;
 // Interpreter-rate pricing: about 0.12-0.14 us per SHA-256 compression with SHA-NI, at about

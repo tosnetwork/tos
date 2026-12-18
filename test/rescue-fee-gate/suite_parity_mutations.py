@@ -92,6 +92,26 @@ MUTATIONS = {
         [("const SLH_BASE_GAS: i64 = 4_500;", "const SLH_BASE_GAS: i64 = 4_499;")],
         ("s3-valid", "s3-out-of-gas-base-last", "p-child-oog-base-value"),
     ),
+    "SLH version 17 base gas 9,000 -> 8,999": Mutation(
+        PQ,
+        [("const SLH_V17_BASE_GAS: i64 = 9_000;", "const SLH_V17_BASE_GAS: i64 = 8_999;")],
+        ("s3-v17-valid", "s3-v17-out-of-gas-base-last"),
+    ),
+    "SLH version 17 charge starts at version 18": Mutation(
+        PQ,
+        [("const SLH_V17_MIN_VERSION: u32 = 17;", "const SLH_V17_MIN_VERSION: u32 = 18;")],
+        ("s3-v17-valid", "s3-v17-out-of-gas-v16-base"),
+    ),
+    "SLH version 17 charge applied below version 17 instead": Mutation(
+        PQ,
+        [
+            (
+                "if engine.block_version() >= SLH_V17_MIN_VERSION {",
+                "if engine.block_version() < SLH_V17_MIN_VERSION {",
+            )
+        ],
+        ("s3-valid", "s3-v17-valid", "p-child-oog-base-value"),
+    ),
     "SLH byte gas 0 -> 1": Mutation(
         PQ,
         [("const SLH_BYTE_GAS: i64 = 0;", "const SLH_BYTE_GAS: i64 = 1;")],
@@ -112,9 +132,9 @@ MUTATIONS = {
         [
             ("            engine.slh_counter = engine.slh_counter.saturating_add(1);\n", ""),
             (
-                "            engine.try_use_gas(SLH_BASE_GAS)?;\n"
+                "            engine.try_use_gas(base_gas)?;\n"
                 "            let key = read_bytes_priced(engine, key, SLH_PUBLIC_KEY_BYTES, SLH_BYTE_GAS)?;\n",
-                "            engine.try_use_gas(SLH_BASE_GAS)?;\n"
+                "            engine.try_use_gas(base_gas)?;\n"
                 "            engine.slh_counter = engine.slh_counter.saturating_add(1);\n"
                 "            let key = read_bytes_priced(engine, key, SLH_PUBLIC_KEY_BYTES, SLH_BYTE_GAS)?;\n",
             ),

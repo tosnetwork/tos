@@ -238,6 +238,10 @@ const MLDSA65_SIGNATURE_BYTES: usize = 3309;
 // cost only reload gas, so one top-level execution and all its child VMs share at most
 // SLH_MAX_PER_EXECUTION attempts, consumed before any SLH gas is charged.
 const SLH_BASE_GAS: i64 = 4_500;
+// The flat charge from block version 17, the same as the C++ VM. Set from measurement against
+// the paid ML-DSA-44 check; the acceptance calibration at this charge is still to be run.
+const SLH_V17_MIN_VERSION: u32 = 17;
+const SLH_V17_BASE_GAS: i64 = 9_000;
 const SLH_BYTE_GAS: i64 = 0;
 const SLH_MAX_PER_EXECUTION: u32 = 1;
 const SLH_PUBLIC_KEY_BYTES: usize = 32;
@@ -392,7 +396,12 @@ pub(super) fn execute_pq_suite(engine: &mut Engine) -> Status {
                 );
             }
             engine.slh_counter = engine.slh_counter.saturating_add(1);
-            engine.try_use_gas(SLH_BASE_GAS)?;
+            let base_gas = if engine.block_version() >= SLH_V17_MIN_VERSION {
+                SLH_V17_BASE_GAS
+            } else {
+                SLH_BASE_GAS
+            };
+            engine.try_use_gas(base_gas)?;
             let key = read_bytes_priced(engine, key, SLH_PUBLIC_KEY_BYTES, SLH_BYTE_GAS)?;
             let signature =
                 read_bytes_priced(engine, signature, SLH_SIGNATURE_BYTES, SLH_BYTE_GAS)?;

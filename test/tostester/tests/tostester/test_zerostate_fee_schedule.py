@@ -88,7 +88,7 @@ def test_v17_quantum_rescue_fixture_changes_only_basechain_credit() -> None:
     )
     assert fixture == {
         **standard,
-        "gas_prices": standard["gas_prices"].replace(" 20000 ", " 21000 "),
+        "gas_prices": standard["gas_prices"].replace(" 20000 ", " 25500 "),
     }
     with pytest.raises(ValueError, match="requires version 17"):
         fee_schedule_for(
