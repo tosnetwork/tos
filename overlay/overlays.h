@@ -504,6 +504,12 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
   }
 };
 
+// A simple broadcast goes to neighbours that raised no MTU for us, so the
+// transport's default allowance must hold the largest one with its framing.
+static_assert(static_cast<td::uint64>(Overlays::max_simple_broadcast_size()) + OverlayOptions::peer_mtu_envelope() <=
+                  adnl::AdnlSenderEx::default_peer_mtu(),
+              "a simple broadcast must fit the default peer MTU");
+
 }  // namespace overlay
 
 }  // namespace tos

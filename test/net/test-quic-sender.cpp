@@ -2044,6 +2044,34 @@ TEST(QuicSender, EmptyMessage) {
   });
 }
 
+// A peer that raised no MTU for the sender still accepts the largest simple
+// overlay broadcast (4096 bytes) with its framing, and still refuses a message
+// above the default allowance.
+TEST(QuicSender, DefaultMtuCarriesLargestSimpleBroadcast) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("dm-a", next_port());
+    auto b = co_await t.create_node("dm-b", next_port());
+
+    t.add_peer(a, b);
+    t.add_peer(b, a);
+
+    std::string broadcast(4096 + 512, 'B');
+    t.send_message(a, b, broadcast);
+    co_await t.wait_until([&] { return !b.received_messages->empty(); }, 5.0);
+    ASSERT_EQ(1u, b.received_messages->size());
+    ASSERT_EQ(b.received_messages->front().size(), 1 + broadcast.size());
+
+    std::string oversized(static_cast<size_t>(tos::adnl::AdnlSenderEx::default_peer_mtu()) + 1024, 'O');
+    t.send_message(a, b, oversized);
+    t.send_message(a, b, "after");
+    co_await t.wait_until([&] { return b.received_messages->size() >= 2; }, 5.0);
+    ASSERT_EQ(2u, b.received_messages->size());
+    ASSERT_EQ(b.received_messages->back().as_slice(), td::Slice("Mafter"));
+
+    co_return td::Unit{};
+  });
+}
+
 TEST(QuicSender, ResponseSizeLimit) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     auto a = co_await t.create_node("lim-a", next_port());
