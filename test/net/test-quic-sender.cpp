@@ -3328,7 +3328,7 @@ TEST(QuicInboundBudget, PayloadsStayChargedUntilConsumed) {
 TEST(QuicSender, DefaultMtuCarriesLargestSimpleBroadcast) {
   run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
     constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
-    const size_t limit = static_cast<size_t>(tos::adnl::AdnlSenderEx::default_quic_peer_mtu());
+    const size_t limit = static_cast<size_t>(tos::adnl::AdnlSenderEx::kDefaultQuicPeerMtu);
     auto wire_of = [](size_t payload, char fill) {
       return tos::serialize_tl_object(
           tos::create_tl_object<tos::tos_api::quic_message>(td::BufferSlice(std::string(payload, fill))), true);

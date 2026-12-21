@@ -30,9 +30,7 @@ class AdnlSenderEx : public AdnlSenderInterface {
   // simple broadcast reaches every neighbour, not only the peers that raised
   // their MTU for us; a smaller allowance makes neighbours drop it without a
   // reply.
-  static constexpr td::uint64 default_quic_peer_mtu() {
-    return 5120;
-  }
+  static constexpr td::uint64 kDefaultQuicPeerMtu = 5120;
 
   AdnlSenderEx() = default;
   explicit AdnlSenderEx(td::uint64 default_mtu) : default_mtu_(default_mtu) {
