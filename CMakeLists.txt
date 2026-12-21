@@ -2527,6 +2527,8 @@ add_test(NAME quic-sender-basic COMMAND test-quic-sender
   -p 3000 -d tmp-dir-test-quic-basic -f Test_QuicSender_BasicQuery)
 add_test(NAME quic-sender-wrong-public-key COMMAND test-quic-sender
   -p 5000 -d tmp-dir-test-quic-wrong-key -f WrongPublicKey)
+add_test(NAME quic-sender-default-mtu COMMAND test-quic-sender
+  -p 15000 -d tmp-dir-test-quic-default-mtu -f DefaultMtuCarriesLargestSimpleBroadcast)
 add_test(NAME quic-sender-tls-key-mismatch COMMAND test-quic-sender
   -p 7000 -d tmp-dir-test-quic-tls-mismatch -f TlsKeyMismatchDoesNotPoisonOutboundPath)
 add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
@@ -2556,6 +2558,7 @@ set_tests_properties(
   quic-retry-first
   quic-sender-basic
   quic-sender-wrong-public-key
+  quic-sender-default-mtu
   quic-sender-tls-key-mismatch
   quic-sender-response-timeouts
   quic-sender-restart

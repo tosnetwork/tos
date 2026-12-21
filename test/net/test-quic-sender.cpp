@@ -3321,6 +3321,62 @@ TEST(QuicInboundBudget, PayloadsStayChargedUntilConsumed) {
   });
 }
 
+// A peer that raised no MTU for the sender accepts a message stream of exactly
+// the default allowance, which holds the largest simple overlay broadcast with
+// its framing, and resets the next larger representable stream without
+// delivering it.
+TEST(QuicSender, DefaultMtuCarriesLargestSimpleBroadcast) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
+    const size_t limit = static_cast<size_t>(tos::adnl::AdnlSenderEx::kDefaultQuicPeerMtu);
+    auto wire_of = [](size_t payload, char fill) {
+      return tos::serialize_tl_object(
+          tos::create_tl_object<tos::tos_api::quic_message>(td::BufferSlice(std::string(payload, fill))), true);
+    };
+    // The largest payload whose serialized stream fits the allowance, and the
+    // smallest one whose stream does not.
+    size_t fit = 0;
+    while (wire_of(fit + 1, 'f').size() <= limit) {
+      fit++;
+    }
+    ASSERT_EQ(limit, wire_of(fit, 'f').size());
+    ASSERT_TRUE(wire_of(fit + 1, 'o').size() > limit);
+
+    // The receiver keeps QuicSender's default MTU; deliveries are captured under
+    // a lock instead of being consumed.
+    auto deliveries = std::make_shared<PausedDeliveries>();
+    auto receiver = co_await t.create_sender_node("default-mtu", next_port(), quic_test_options(), deliveries);
+    auto client = co_await t.create_endpoint(quic_test_options());
+    auto cid = co_await t.connect_raw_to(client, receiver.port + kQuicPortOffset);
+    auto send = [&](td::BufferSlice wire) -> td::actor::Task<tos::quic::QuicStreamID> {
+      auto sid = co_await t.open_stream_with_retry(client, cid);
+      auto sent =
+          co_await td::actor::ask(client.server, &tos::quic::QuicServer::send_stream, cid, sid, std::move(wire), true)
+              .wrap();
+      LOG_CHECK(sent.is_ok()) << sent.error();
+      co_return sid;
+    };
+
+    co_await send(wire_of(fit, 'f'));
+    co_await poll_until([&] { return deliveries->count() == 1; }, 5.0, "a stream of exactly the default MTU delivered");
+
+    auto oversized = co_await send(wire_of(fit + 1, 'o'));
+    co_await t.wait_for_stream_close(client, oversized);
+
+    // The connection still delivers, and the oversized payload never arrived.
+    co_await send(wire_of(16, 'k'));
+    co_await poll_until([&] { return deliveries->count() == 2; }, 5.0, "a later small message delivered");
+    {
+      std::lock_guard lock(deliveries->mutex);
+      for (auto& [data, held] : deliveries->waiting) {
+        ASSERT_TRUE(data.as_slice().str().find("oooo") == std::string::npos);
+      }
+    }
+    deliveries->release_all();
+    co_return td::Unit{};
+  });
+}
+
 // A one-way message's bytes stay charged until the peer table consumes it: with
 // that consumer paused, handed-over messages still count, and the next one that
 // does not fit is refused.

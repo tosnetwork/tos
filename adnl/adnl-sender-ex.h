@@ -24,6 +24,14 @@ namespace tos::adnl {
 
 class AdnlSenderEx : public AdnlSenderInterface {
  public:
+  // QUIC's incoming allowance for a peer whose MTU nothing has raised (the
+  // QuicSender default; this class's own default stays Adnl::get_mtu()). It has
+  // to hold the largest simple overlay broadcast with its framing, because a
+  // simple broadcast reaches every neighbour, not only the peers that raised
+  // their MTU for us; a smaller allowance makes neighbours drop it without a
+  // reply.
+  static constexpr td::uint64 kDefaultQuicPeerMtu = 5120;
+
   AdnlSenderEx() = default;
   explicit AdnlSenderEx(td::uint64 default_mtu) : default_mtu_(default_mtu) {
   }
