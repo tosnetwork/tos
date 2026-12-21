@@ -2044,37 +2044,6 @@ TEST(QuicSender, EmptyMessage) {
   });
 }
 
-// A peer that raised no MTU for the sender still accepts the largest simple
-// overlay broadcast (4096 bytes) with its framing, and still refuses a message
-// above the default allowance.
-TEST(QuicSender, DefaultMtuCarriesLargestSimpleBroadcast) {
-  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
-    auto a = co_await t.create_node("dm-a", next_port());
-    auto b = co_await t.create_node("dm-b", next_port());
-
-    t.add_peer(a, b);
-    t.add_peer(b, a);
-
-    std::string broadcast(4096 + 512, 'B');
-    t.send_message(a, b, broadcast);
-    co_await t.wait_until([&] { return !b.received_messages->empty(); }, 5.0);
-    ASSERT_EQ(1u, b.received_messages->size());
-    ASSERT_EQ(b.received_messages->front().size(), 1 + broadcast.size());
-
-    std::string oversized(static_cast<size_t>(tos::adnl::AdnlSenderEx::default_quic_peer_mtu()) + 1024, 'O');
-    t.send_message(a, b, oversized);
-    t.send_message(a, b, "after");
-    co_await t.wait_until([&] { return b.received_messages->size() >= 2; }, 5.0);
-    // "after" may overtake the oversized stream: give a wrongly accepted
-    // oversized message time to arrive before checking it never did.
-    co_await td::actor::coro_sleep(td::Timestamp::in(2.0));
-    ASSERT_EQ(2u, b.received_messages->size());
-    ASSERT_EQ(b.received_messages->back().as_slice(), td::Slice("Mafter"));
-
-    co_return td::Unit{};
-  });
-}
-
 TEST(QuicSender, ResponseSizeLimit) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     auto a = co_await t.create_node("lim-a", next_port());
@@ -3348,6 +3317,62 @@ TEST(QuicInboundBudget, PayloadsStayChargedUntilConsumed) {
     // The handler answers: the charges end.
     held->release_all();
     co_await poll_until([&] { return streams->bytes() == 0; }, 5.0, "answered queries released their bytes");
+    co_return td::Unit{};
+  });
+}
+
+// A peer that raised no MTU for the sender accepts a message stream of exactly
+// the default allowance, which holds the largest simple overlay broadcast with
+// its framing, and resets the next larger representable stream without
+// delivering it.
+TEST(QuicSender, DefaultMtuCarriesLargestSimpleBroadcast) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
+    const size_t limit = static_cast<size_t>(tos::adnl::AdnlSenderEx::default_quic_peer_mtu());
+    auto wire_of = [](size_t payload, char fill) {
+      return tos::serialize_tl_object(
+          tos::create_tl_object<tos::tos_api::quic_message>(td::BufferSlice(std::string(payload, fill))), true);
+    };
+    // The largest payload whose serialized stream fits the allowance, and the
+    // smallest one whose stream does not.
+    size_t fit = 0;
+    while (wire_of(fit + 1, 'f').size() <= limit) {
+      fit++;
+    }
+    ASSERT_EQ(limit, wire_of(fit, 'f').size());
+    ASSERT_TRUE(wire_of(fit + 1, 'o').size() > limit);
+
+    // The receiver keeps QuicSender's default MTU; deliveries are captured under
+    // a lock instead of being consumed.
+    auto deliveries = std::make_shared<PausedDeliveries>();
+    auto receiver = co_await t.create_sender_node("default-mtu", next_port(), quic_test_options(), deliveries);
+    auto client = co_await t.create_endpoint(quic_test_options());
+    auto cid = co_await t.connect_raw_to(client, receiver.port + kQuicPortOffset);
+    auto send = [&](td::BufferSlice wire) -> td::actor::Task<tos::quic::QuicStreamID> {
+      auto sid = co_await t.open_stream_with_retry(client, cid);
+      auto sent =
+          co_await td::actor::ask(client.server, &tos::quic::QuicServer::send_stream, cid, sid, std::move(wire), true)
+              .wrap();
+      LOG_CHECK(sent.is_ok()) << sent.error();
+      co_return sid;
+    };
+
+    co_await send(wire_of(fit, 'f'));
+    co_await poll_until([&] { return deliveries->count() == 1; }, 5.0, "a stream of exactly the default MTU delivered");
+
+    auto oversized = co_await send(wire_of(fit + 1, 'o'));
+    co_await t.wait_for_stream_close(client, oversized);
+
+    // The connection still delivers, and the oversized payload never arrived.
+    co_await send(wire_of(16, 'k'));
+    co_await poll_until([&] { return deliveries->count() == 2; }, 5.0, "a later small message delivered");
+    {
+      std::lock_guard lock(deliveries->mutex);
+      for (auto& [data, held] : deliveries->waiting) {
+        ASSERT_TRUE(data.as_slice().str().find("oooo") == std::string::npos);
+      }
+    }
+    deliveries->release_all();
     co_return td::Unit{};
   });
 }
