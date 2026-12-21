@@ -2061,10 +2061,13 @@ TEST(QuicSender, DefaultMtuCarriesLargestSimpleBroadcast) {
     ASSERT_EQ(1u, b.received_messages->size());
     ASSERT_EQ(b.received_messages->front().size(), 1 + broadcast.size());
 
-    std::string oversized(static_cast<size_t>(tos::adnl::AdnlSenderEx::default_peer_mtu()) + 1024, 'O');
+    std::string oversized(static_cast<size_t>(tos::adnl::AdnlSenderEx::default_quic_peer_mtu()) + 1024, 'O');
     t.send_message(a, b, oversized);
     t.send_message(a, b, "after");
     co_await t.wait_until([&] { return b.received_messages->size() >= 2; }, 5.0);
+    // "after" may overtake the oversized stream: give a wrongly accepted
+    // oversized message time to arrive before checking it never did.
+    co_await td::actor::coro_sleep(td::Timestamp::in(2.0));
     ASSERT_EQ(2u, b.received_messages->size());
     ASSERT_EQ(b.received_messages->back().as_slice(), td::Slice("Mafter"));
 

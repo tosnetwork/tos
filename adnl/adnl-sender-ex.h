@@ -24,11 +24,13 @@ namespace tos::adnl {
 
 class AdnlSenderEx : public AdnlSenderInterface {
  public:
-  // Incoming allowance for a peer whose MTU nothing has raised. It has to hold
-  // the largest simple overlay broadcast with its framing, because a simple
-  // broadcast reaches every neighbour, not only the peers that raised their MTU
-  // for us; a smaller allowance makes neighbours drop it without a reply.
-  static constexpr td::uint64 default_peer_mtu() {
+  // QUIC's incoming allowance for a peer whose MTU nothing has raised (the
+  // QuicSender default; this class's own default stays Adnl::get_mtu()). It has
+  // to hold the largest simple overlay broadcast with its framing, because a
+  // simple broadcast reaches every neighbour, not only the peers that raised
+  // their MTU for us; a smaller allowance makes neighbours drop it without a
+  // reply.
+  static constexpr td::uint64 default_quic_peer_mtu() {
     return 5120;
   }
 
