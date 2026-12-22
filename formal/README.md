@@ -230,8 +230,10 @@ with a separate calculation starting from validated fixture fields.
 The 192 cases cover both chains at each endpoint, two cell prices,
 modes 0 through 3, inline and retried messages, size errors before and
 after packing, and insufficient funds. Each row starts with fresh state.
-Only ordinary internal messages without StateInit or extra currencies
-are exercised. The fixture supplies expected counts and builds the expected
+These rows exclude StateInit and extra currencies. Twelve additional local
+checks exercise StateInit across all four modes. They retry an inline init
+by reference, share a cell between code and body, and exhaust a one-cell
+budget before reaching the body. They leave the 192-row stream unchanged. The fixture supplies expected counts and builds the expected
 message with CellBuilder. The integrated path runs the production counter
 and serializer through prepare_action_phase.
 Build and run test-plain-probe for a second compilation of transaction.cpp
