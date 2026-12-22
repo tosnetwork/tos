@@ -250,11 +250,18 @@ extern "C" void nothing_wraps_unseen() {
   const Book before = any_book_at_all();
   u64 root = nondet_ulong();
   const Ending end = end_packing(any_limits(), before, e, root);
-  if (end.fits && end.code == Code::sent) {
-    assert(e.fits && end.cells > e.cells && end.bits >= e.bits);
+  if (e.code == Code::sent) {
+    // With the root, and with what was sent before: whether all four sums are what they should be.
+    const Amount cells = e.cells + 1;
+    const Amount bits = e.bits + root;
+    const bool whole = cells != 0 && bits >= e.bits && before.cells + cells >= cells && before.bits + bits >= bits;
+    assert(end.fits == (e.fits && whole) || end.code == Code::too_much);
+    assert(end.code == Code::sent || (e.fits && whole));
+    assert(end.code != Code::sent || (end.cells == cells && end.bits == bits));
   }
+  const bool ignore = nondet_bool();
   Book book = before;
-  if (!finish(book, nondet_bool(), end, book)) {
+  if (!finish(book, ignore, end, book)) {
     assert(book.balance == before.balance && book.fines == before.fines && book.collected == before.collected);
     assert(book.forwarding == before.forwarding && book.reserve == before.reserve && book.cells == before.cells);
     assert(book.bits == before.bits && book.skipped == before.skipped);
@@ -264,8 +271,15 @@ extern "C" void nothing_wraps_unseen() {
   assert(book.collected >= before.collected && book.skipped >= before.skipped);
   assert(book.cells >= before.cells && book.bits >= before.bits && book.reserve >= before.reserve);
   assert(book.forwarding >= before.forwarding);
-  if (end.code == Code::sent) {
-    Amount fee = book.forwarding - before.forwarding;
-    assert(fee >= end.mine && fee - end.mine == end.rest);
-  }
+  // Each change is the one that was asked for.
+  const bool sent = end.code == Code::sent;
+  const Amount fee = book.forwarding - before.forwarding;
+  assert(before.balance - book.balance == (sent ? end.debit : end.fine));
+  assert(book.fines - before.fines == (sent ? 0 : end.fine));
+  assert(book.collected - before.collected == (sent ? end.mine : 0));
+  assert(sent ? fee >= end.mine && fee - end.mine == end.rest : fee == 0);
+  assert(book.reserve - before.reserve == (sent ? end.fine : 0));
+  assert(book.cells - before.cells == (sent ? end.cells : 0));
+  assert(book.bits - before.bits == (sent ? end.bits : 0));
+  assert(book.skipped - before.skipped == (!sent && ignore ? 1 : 0));
 }

@@ -178,6 +178,9 @@ SETTLEMENT_MUTANTS = tuple(
         # An overflow that is forgotten, or a book that is changed in part.
         ("done.fits = e.fits && ", "done.fits = ", "nothing_wraps_unseen"),
         ("cells_fit && bits_fit;", "cells_fit;", "nothing_wraps_unseen"),
+        ("&& checked_add(book.cells, done.cells, all_cells);", "&& (checked_add(book.cells, done.cells, all_cells) || true);",
+         "nothing_wraps_unseen"),
+        ("if (done.fits && (l.all_cells", "if ((l.all_cells", "nothing_wraps_unseen"),
         ("  if (fits) {\n    out = after;\n  }\n", "  out = after;\n", "nothing_wraps_unseen"),
     )
 )  # fmt: skip

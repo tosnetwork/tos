@@ -156,7 +156,8 @@ not call it yet**; `transaction.cpp` still has its own arithmetic.
   not proved; it writes one operator for each constructor.
 - `esbmc/settlement.cpp` proves each function of the header equal to its printed rule, for every price and
   amount in `in_range` and running totals below 2^126. No amount overflows there. For any amounts at
-  all, a book is changed whole and without wrapping or not at all (`nothing_wraps_unseen`).
+  all, a book is changed by exactly what the end says, without wrapping, or not at all
+  (`nothing_wraps_unseen`).
 - `vectors/settlement.txt` and `vectors/attempts.txt` hold the same definitions at 8274 and 2688 points and
   `test-send-settlement` replays them, as a check that does not pass through the printer or the model
   checker.
@@ -174,7 +175,7 @@ The Rust node has the same functions, with its own proofs and a copy of the tabl
   Byzantine one**; four tolerate one.
 - The log's rule is needed: `Journal.forgetting_is_unsafe` signs a conflict when a write whose
   outcome is unknown is treated as not made.
-- The checks can fail: `check.py mutants` breaks the headers 26 ways and plants theorems without
+- The checks can fail: `check.py mutants` breaks the headers 28 ways and plants theorems without
   a proof, and requires each to be refused.
 
 ## Which guarantee rests on what
