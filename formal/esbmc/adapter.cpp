@@ -76,3 +76,22 @@ extern "C" void unsigned_conversion() {
   assert(v.valid == (n.valid && n.fits && n.exports));
   assert(!v.valid || v.value == n.x);
 }
+
+struct Currency {
+  const Integer* tomis;
+};
+struct Storage {
+  std::uint64_t cells, bits;
+};
+
+extern "C" void native_fields() {
+  Integer account{amount(), true, true, true};
+  Integer message{amount(), true, true, true};
+  Funding f = funding(Currency{&account}, Currency{&message});
+  assert(f.balance.valid && f.balance.value == account.x);
+  assert(f.value.valid && f.value.value == message.x);
+  Storage stat{nondet_ulong(), nondet_ulong()};
+  unsigned depth = nondet_uint();
+  Seen s = counts(stat, depth);
+  assert(s.cells == stat.cells && s.bits == stat.bits && s.depth == depth);
+}

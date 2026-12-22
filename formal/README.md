@@ -209,8 +209,10 @@ The Rust node has the same functions, with its own proofs and a copy of the tabl
 
 ### Dispatch of a single internal send
 
-The candidate adapter in crypto/block/send-adapter.h is not wired into
-the transaction handler yet. Run python3 formal/check.py bounded mutants
+The single SendMsg arm now uses crypto/block/send-adapter.h after
+message validation on targets with unsigned 128-bit arithmetic. It
+retains the original mode, raw extra-currency flag and action count.
+Wrapped sends bypass the adapter. A fallback persists across retries. Run python3 formal/check.py bounded mutants
 and the test-send-settlement executable. ESBMC proves the v17 eligibility
 decision in both directions, including the original mode, zero prior
 totals, price selection, full amount widths and translated limits.
@@ -219,8 +221,9 @@ fit and big-endian export queries behave as specified. The native test
 checks the actual class at negative, invalid and single-bit values
 through bit 256. Every attempt row runs with both choices of source and
 destination chain. A deliberately invalid price schedule occupies the
-unused slot. The normalized inputs, including the original list shape,
-still have to be connected to the actual action phase.
+unused slot. The native_fields proof checks the two funding sources
+and cell statistics with arbitrary field values. The traversal, initial
+action decoding and the final writes still rely on native tests.
 
 Run build/crypto/test-plain-dispatch to compare the real action phase
 with a separate calculation starting from validated fixture fields.
@@ -228,7 +231,13 @@ The 192 cases cover both chains at each endpoint, two cell prices,
 modes 0 through 3, inline and retried messages, size errors before and
 after packing, and insufficient funds. Each row starts with fresh state.
 Only ordinary internal messages without StateInit or extra currencies
-are exercised. The candidate uses the actual counter and serializer.
+are exercised. The integrated path uses the actual counter and serializer.
+Build and run test-plain-probe for a second compilation of transaction.cpp
+with test controls. Only this target forces old-path replay and fallback
+before reading each layout or committing the result. Each replay starts
+from a fresh transaction and checks the outcome, published messages,
+balances, counters, time and fee effects. Additional high-bit accounts
+exercise full-width admission and debit on either side of the balance limit.
 
 The ordered SEND fields are ordinal, effective result (1 for skipped),
 remaining balance, fine, action fee excluding fine, forwarding fees,

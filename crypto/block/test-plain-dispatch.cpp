@@ -11,6 +11,12 @@
 #include "block/transaction.h"
 #include "vm/cells/CellBuilder.h"
 
+#ifdef TOS_TEST_PLAIN_SEND
+namespace block::transaction {
+extern thread_local int plain_stop;
+extern thread_local int plain_layout;
+}  // namespace block::transaction
+#endif
 namespace {
 using namespace block::settlement;
 
@@ -146,7 +152,14 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
   }
   Book after{};
   require(trial.code == row.expected && finish(before, d.ignore_errors, trial, after), "expected result");
-  require(tx.prepare_action_phase(cfg) && tx.action_phase, "old action");
+#ifdef TOS_TEST_PLAIN_SEND
+  using block::transaction::plain_layout;
+  using block::transaction::plain_stop;
+  auto actions = tx.compute_phase->actions;
+  plain_stop = -1;
+  plain_layout = -1;
+#endif
+  require(tx.prepare_action_phase(cfg) && tx.action_phase, "action");
   const auto& ap = *tx.action_phase;
   const auto result = answer(trial.code, d.ignore_errors);
   const bool sent = result == Code::sent;
@@ -169,6 +182,70 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
           "publication");
   if (sent)
     require(tx.out_msgs[0]->get_hash() == expected->get_hash(), "message");
+#ifdef TOS_TEST_PLAIN_SEND
+  int layout = row.body && row.balance != 1 ? 2 : 0;
+  require(plain_layout == layout, "unexpected path or layout");
+  for (int stop : {6, 0, 2, 5}) {
+    if (stop == 2 && layout == 0)
+      continue;
+    block::Account copy(from, sender.cbits());
+    require(copy.init_new(100), "copy");
+    copy.balance.tomis = td::make_refint(row.balance);
+    block::transaction::Transaction old(copy, block::transaction::Transaction::tr_ord, 1000, 100);
+    old.compute_phase = std::make_unique<block::ComputePhase>();
+    old.compute_phase->success = true;
+    old.compute_phase->actions = actions;
+    plain_stop = stop;
+    plain_layout = -1;
+    require(old.prepare_action_phase(cfg) && old.action_phase, "fallback action");
+    const auto& saved = *old.action_phase;
+    require(plain_layout == -1, "fallback plain_layout == -1");
+    require(saved.result_code == ap.result_code, "fallback saved.result_code == ap.result_code");
+    require(saved.success == ap.success, "fallback saved.success == ap.success");
+    require(saved.valid == ap.valid, "fallback saved.valid == ap.valid");
+    require(saved.no_funds == ap.no_funds, "fallback saved.no_funds == ap.no_funds");
+    require(saved.bounce == ap.bounce, "fallback saved.bounce == ap.bounce");
+    require(saved.need_bounce_on_fail == ap.need_bounce_on_fail,
+            "fallback saved.need_bounce_on_fail == ap.need_bounce_on_fail");
+    require(saved.skipped_actions == ap.skipped_actions, "fallback saved.skipped_actions == ap.skipped_actions");
+    require(saved.msgs_created == ap.msgs_created, "fallback saved.msgs_created == ap.msgs_created");
+    require(saved.tot_msg_cells == ap.tot_msg_cells, "fallback saved.tot_msg_cells == ap.tot_msg_cells");
+    require(saved.tot_msg_bits == ap.tot_msg_bits, "fallback saved.tot_msg_bits == ap.tot_msg_bits");
+    require(saved.end_lt == ap.end_lt, "fallback saved.end_lt == ap.end_lt");
+    require(old.end_lt == tx.end_lt, "fallback old.end_lt == tx.end_lt");
+    require(td::cmp(saved.action_fine, ap.action_fine) == 0, "fallback saved.action_fine == ap.action_fine");
+    require(td::cmp(saved.fail_action_fine, ap.fail_action_fine) == 0,
+            "fallback saved.fail_action_fine == ap.fail_action_fine");
+    require(td::cmp(saved.total_action_fees, ap.total_action_fees) == 0,
+            "fallback saved.total_action_fees == ap.total_action_fees");
+    require(td::cmp(saved.total_fwd_fees, ap.total_fwd_fees) == 0,
+            "fallback saved.total_fwd_fees == ap.total_fwd_fees");
+    require(td::cmp(saved.remaining_balance.tomis, ap.remaining_balance.tomis) == 0,
+            "fallback saved.remaining_balance.tomis == ap.remaining_balance.tomis");
+    require(td::cmp(old.balance.tomis, tx.balance.tomis) == 0, "fallback old.balance.tomis == tx.balance.tomis");
+    require(old.out_msgs.size() == tx.out_msgs.size(), "fallback old.out_msgs.size() == tx.out_msgs.size()");
+    require((!sent || old.out_msgs[0]->get_hash() == tx.out_msgs[0]->get_hash()),
+            "fallback (!sent || old.out_msgs[0]->get_hash()==tx.out_msgs[0]->get_hash())");
+  }
+  plain_stop = -1;
+  if (index == 0) {
+    for (auto bit : {64, 120, 121, 128}) {
+      block::Account big(from, sender.cbits());
+      require(big.init_new(100), "wide account");
+      big.balance.tomis = td::zero_refint();
+      big.balance.tomis.write().set_pow2(bit);
+      big.balance.tomis += row.balance;
+      block::transaction::Transaction wide(big, block::transaction::Transaction::tr_ord, 1000, 100);
+      wide.compute_phase = std::make_unique<block::ComputePhase>();
+      wide.compute_phase->success = true;
+      wide.compute_phase->actions = actions;
+      plain_layout = -1;
+      require(wide.prepare_action_phase(cfg) && wide.action_phase && wide.action_phase->success, "wide action");
+      require(plain_layout == (bit < 121 ? 0 : -1), "wide route");
+      require(td::cmp(wide.balance.tomis, big.balance.tomis - value) == 0, "wide debit");
+    }
+  }
+#endif
   auto digest = sent ? tx.out_msgs[0]->get_hash().to_hex() : "-";
   for (char& ch : digest)
     ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));

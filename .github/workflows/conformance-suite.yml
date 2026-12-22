@@ -59,7 +59,7 @@ jobs:
             test-vm-endstate test-pq-suite-parity test-vm-opcode-table test-pq-v16-parity test-pq-falcon512-parity \
             test-fee-native-cost pq-bytes-vectors-gen config43-vectors-gen authorisation-preimage-vectors-gen \
             descriptor-verdict-vectors-gen validator-session-vectors-gen test-varuint-codec test-storage-encoding \
-            test-gas-purchase test-tl-cli-fixtures test-fee-table test-send-settlement test-plain-dispatch
+            test-gas-purchase test-tl-cli-fixtures test-fee-table test-send-settlement test-plain-dispatch test-plain-probe
       - name: Run the conformance gate
         run: |
           set -o pipefail
@@ -74,6 +74,7 @@ jobs:
           for test in test-fee-table test-send-settlement; do
             ctest --test-dir build --output-on-failure --no-tests=error -R "^$test\$"
           done
+          build/crypto/test-plain-probe > "$RUNNER_TEMP/probe.log"
           build/crypto/test-plain-dispatch > "$RUNNER_TEMP/dispatch.log"
           grep '^SEND ' "$RUNNER_TEMP/dispatch.log" > "$RUNNER_TEMP/receipts"
           test "$(wc -l < "$RUNNER_TEMP/receipts")" = 192

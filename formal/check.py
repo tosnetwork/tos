@@ -115,7 +115,7 @@ class Source:
 
 QUORUM = Source("quorum.cpp", ROOT, "tos/quorum.h", PATHS, 5)
 SETTLEMENT = Source("settlement.cpp", ROOT / "crypto", "block/send-settlement.h", ((),), 11)
-ADAPTER = Source("adapter.cpp", ROOT / "crypto", "block/send-adapter.h", ((),), 2)
+ADAPTER = Source("adapter.cpp", ROOT / "crypto", "block/send-adapter.h", ((),), 3)
 # Either solver decides every proof in the end; for these the other one takes minutes.
 SOLVERS: dict[str, str] = {
     "reading_ends_by_the_rule": "--bitwuzla",
@@ -188,6 +188,8 @@ SETTLEMENT_MUTANTS = tuple(
 
 
 ADAPTER_MUTANTS = (
+    ("stat.cells, stat.bits", "stat.bits, stat.cells", "native_fields", ()),
+    ("convert(*account.tomis)", "convert(*message.tomis)", "native_fields", ()),
     ("c.from_mc || c.to_mc", "c.from_mc && c.to_mc", "plain_send_domain", ()),
     ("balance.value, value.value", "value.value, value.value", "plain_send_domain", ()),
     ("c.mode & ~3U", "c.mode & ~19U", "plain_send_domain", ()),
