@@ -3,8 +3,8 @@ Copyright (c) 2026, TOS Blockchain Teams
 SPDX-License-Identifier: LGPL-2.0-or-later
 
 What a transfer does on each of its paths. A wallet takes a signed external message and sends one
-message in mode 3: it pays the forwarding fee itself and an amount it does not have is not an
-error. Rent is assumed to be covered by the balance.
+message. In mode 3 it pays the forwarding fee itself and an amount it does not have is not an error;
+in modes 0 and 2 the fee comes out of the amount. Rent is assumed to be covered by the balance.
 -/
 import Transfer.Conservation
 
@@ -20,7 +20,7 @@ def spendable (p : Prices A) (b : Nat) (size : Size) (rent gasUsed : Nat) : Nat 
 def Covers (p : Prices A) (b : Nat) (size : Size) (rent gasUsed : Nat) : Prop :=
   p.msg.forward size + rent + p.gas.fee gasUsed ≤ b
 
-/-- **A transfer that is sent.** The message carries the whole amount asked for. The wallet pays
+/-- **A transfer that is sent**, the wallet paying the forwarding fee. The message carries the whole amount asked for. The wallet pays
 the amount, the forwarding fee and its own fees, and nothing more. -/
 theorem transfer_sent {size : Size} {rent used : Nat} {s : Send A} {bs : Size}
     (hc : Covers p b size rent used) (hm : s.payFees = true)
@@ -44,9 +44,33 @@ theorem transfer_sent {size : Size} {rent used : Nat} {s : Send A} {bs : Size}
   · simp only; omega
   · simp only [Outcome.fees]
 
+/-- **A transfer that is sent, the fee coming out of the amount.** The wallet pays the amount and its
+own fees; the message carries the amount less the whole forwarding fee. -/
+theorem transfer_sent_from_value {size : Size} {rent used : Nat} {s : Send A} {bs : Size}
+    (hc : Covers p b size rent used) (hm : s.payFees = false)
+    (hv : (p.route s.dst).forward s.size ≤ s.value)
+    (hb : s.value ≤ spendable p b size rent used) :
+    ∃ r, run p self b (.external size) ⟨rent, .done used (some s), bs⟩ = some r ∧
+      r.action = .sent ∧
+      r.out = some ⟨self, s.dst, s.value - (p.route s.dst).forward s.size,
+        (p.route s.dst).forward s.size - r.sendFee, s.bounce, false⟩ ∧
+      r.balance = spendable p b size rent used - s.value ∧
+      r.fees = p.msg.forward size + rent + p.gas.fee used +
+        (p.route s.dst).first ((p.route s.dst).forward s.size) := by
+  unfold Covers at hc
+  unfold spendable at *
+  have h1 : ¬ b < p.msg.forward size := by omega
+  have h2 : min rent (b - p.msg.forward size) = rent := by omega
+  have h3 : ¬ b - p.msg.forward size - rent < p.gas.fee used := by omega
+  have h4 : ¬ b - p.msg.forward size - rent - p.gas.fee used < s.value := by omega
+  have h5 : ¬ s.value < (p.route s.dst).forward s.size := by omega
+  refine ⟨_, by simp only [run, fund, h1, h2, h3, send, hm, h4, h5, ite_false, Bool.not_false,
+    Bool.true_and, Bool.false_or, decide_false, Bool.false_eq_true]; rfl, rfl, rfl, rfl, rfl⟩
+
 /-- **A transfer the wallet cannot pay for.** No message is sent. The wallet pays for the import,
-the rent, the gas and a fine for the cells of the message; this
-is a transaction and not a refusal. What happens to the wallet's data is not said here. Without `ignoreErrors` the action phase fails, with the same effect on money. -/
+the rent, the gas and a fine for the cells of the message; this is a transaction and not a refusal.
+What happens to the wallet's data is not said here. Without `ignoreErrors` the action phase fails,
+with the same effect on money. -/
 theorem transfer_unfunded {size : Size} {rent used : Nat} {s : Send A} {bs : Size}
     (hc : Covers p b size rent used) (hm : s.payFees = true)
     (hb : spendable p b size rent used < s.value + (p.route s.dst).forward s.size) :

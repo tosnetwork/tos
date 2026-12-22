@@ -13,7 +13,8 @@ are present to that file, for a checkout where not all of them are built.
 
 Each run also shows that the comparison can fail: with the receiver's expected balance one unit
 off it must report that case, step and field, and nothing else. --control expects that wrong
-balance, so the run itself must fail. --keep DIR keeps both nodes' contexts and records when it does.
+balance, so the run itself must fail. When a run fails, --keep DIR keeps what each node was asked
+and answered, unread, up to that point.
 """
 
 import argparse
@@ -21,9 +22,9 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import NamedTuple
 
 import ledger  # pyright: ignore[reportImplicitRelativeImport]
+import paths  # pyright: ignore[reportImplicitRelativeImport]
 from ledger import (  # pyright: ignore[reportImplicitRelativeImport]
     Client,
     Emulator,
@@ -39,82 +40,6 @@ RULE_FIELDS = (
     "send_fee", "fees", "action", "bounce", "out", "total",
 )  # fmt: skip
 HASH_FIELDS = ("transaction_hash", "account_hash", "shard_account_hash", "out_hash")
-
-ONE_CHAIN = ("basechain", "masterchain")
-ALL_CHAINS = (*ONE_CHAIN, "base-to-master", "master-to-base")
-SENT = "done 0, action 0 sent"
-TAKEN = "done 0, action 0 none"
-
-
-class CasePath(NamedTuple):
-    """What the protocol prescribes for a case: each transaction's phases, the sequence number of
-    the wallet at the end, and whether rent stays unpaid."""
-
-    phases: tuple[str, ...]
-    seqno: int | None = 1
-    owes: bool = False
-    chains: tuple[str, ...] = ONE_CHAIN
-
-
-EXPECTED = {
-    "delivered": CasePath((SENT, TAKEN), chains=ALL_CHAINS),
-    "to-self": CasePath((SENT, TAKEN)),
-    "unfunded-ignored": CasePath(("done 0, action 0 ignored",)),
-    "unfunded-aborted": CasePath(("done 0, action 37 no_funds, aborted",), seqno=0),
-    "failed-and-bounced": CasePath(
-        (SENT, "failed 9, bounce sent, aborted", TAKEN), chains=ALL_CHAINS
-    ),
-    "absent-and-bounced": CasePath((SENT, "skipped no_state, bounce sent, aborted", TAKEN)),
-    "failed-and-kept": CasePath((SENT, "failed 9, aborted")),
-    "absent-and-kept": CasePath((SENT, "skipped no_state, aborted")),
-    "too-small-to-bounce": CasePath((SENT, "failed 9, bounce no_funds, aborted")),
-    "indebted-and-bounced": CasePath((SENT, "failed 9, bounce sent, aborted", TAKEN), owes=True),
-    "fees-from-value": CasePath((SENT, TAKEN)),
-    "fees-from-value-ignoring": CasePath((SENT, TAKEN)),
-    "value-below-fees": CasePath(("done 0, action 0 ignored",)),
-    "value-below-fine": CasePath(("done 0, action 40 no_funds, aborted",), seqno=0),
-    "larger-message": CasePath((SENT, TAKEN), chains=ALL_CHAINS),
-    "value-below-larger-fine": CasePath(
-        ("done 0, action 40 no_funds, aborted",), seqno=0, chains=("basechain",)
-    ),
-    "wrong-sequence-number": CasePath(("refused 33",), seqno=0),
-    "sender-without-code": CasePath(("refused 0",), seqno=None),
-    "sender-too-poor": CasePath(("refused import",), seqno=0),
-}
-WORKCHAINS = {
-    "basechain": (0, 0),
-    "masterchain": (-1, -1),
-    "base-to-master": (0, -1),
-    "master-to-base": (-1, 0),
-}
-
-
-def check_document(document: Json) -> None:
-    """The cases are the ones named here, and are what their names say."""
-    config, cases = load(document["config"]), document["cases"]
-    if config.hash.hex() != document["config_hash"] or ledger.global_version(config) != 17:
-        sys.exit("the configuration is not the one described")
-    wanted = {f"{name}/{chain}" for name, path in EXPECTED.items() for chain in path.chains}
-    present = [case["id"] for case in cases]
-    if len(present) != len(wanted) or set(present) != wanted:
-        sys.exit(f"cases missing or not expected: {sorted(wanted ^ set(present))}")
-    for case in cases:
-        name, chain = case["id"].split("/")
-        for role, address in case["addresses"].items():
-            workchain = WORKCHAINS[chain][role == "receiver"]
-            if not address.startswith(f"{workchain}:"):
-                sys.exit(f"{case['id']}: the {role} is at {address}")
-        code = ledger.code_hash(case["accounts"]["sender"])
-        if code != (None if name == "sender-without-code" else document["wallet_code_hash"]):
-            sys.exit(f"{case['id']}: another wallet code")
-        path = EXPECTED[name]
-        seen = case["observed"]
-        if tuple(s["phases"] for s in seen) != path.phases or seen[-1]["seqno"] != path.seqno:
-            sys.exit(f"{case['id']} does not take its path: {[s['phases'] for s in seen]}")
-        sizes = [s["sent_size"] for s in seen if s["sent_size"]]
-        back = [s["bounce_size"] for s in seen if s["bounce_size"]]
-        if sizes not in ([], [case["send"]["size"]]) or back not in ([], [[0, 0]]):
-            sys.exit(f"{case['id']}: messages of another size: {sizes} {back}")
 
 
 def words(values: list[int]) -> str:
@@ -167,7 +92,9 @@ def expect(rules: str, cases: list[Json], config: str) -> dict[str, list[Json]]:
     return expected
 
 
-def run_client(client: Client, cases: list[Json], config: str) -> dict[str, list[Json]]:
+def run_client(
+    client: Client, cases: list[Json], config: str, history: list[Json]
+) -> dict[str, list[Json]]:
     results: dict[str, list[Json]] = {}
     for case in cases:
         steps: list[Json] = []
@@ -175,7 +102,7 @@ def run_client(client: Client, cases: list[Json], config: str) -> dict[str, list
         def keep(_step: int, entry: Json, raw: Json, steps: list[Json] = steps) -> None:
             steps.append(entry | {k: raw.get(k) for k in HASH_FIELDS if k in raw})
 
-        ledger.run_path(client, case, config, keep)
+        ledger.run_path(client, case, config, keep, history)
         results[case["id"]] = steps
     return results
 
@@ -263,11 +190,13 @@ def compare_hashes(
     return found
 
 
-def keep_failure(directory: str, actual: dict[str, dict[str, list[Json]]]) -> None:
-    """Every context a node was given and what was read from its answer."""
+def keep_failure(directory: str, histories: dict[str, list[Json]], why: str) -> None:
+    """What every node was asked and what it answered, up to the failure."""
     Path(directory).mkdir(parents=True, exist_ok=True)
-    for client, run in actual.items():
-        (Path(directory) / f"{client}.json").write_text(json.dumps(run, indent=1) + "\n")
+    (Path(directory) / "failure.txt").write_text(why + "\n")
+    for client, history in histories.items():
+        lines = "".join(json.dumps(asked) + "\n" for asked in history)
+        (Path(directory) / f"{client}.jsonl").write_text(lines)
 
 
 def check_controls(
@@ -277,14 +206,14 @@ def check_controls(
     reported = compare(cases, one_too_many(rules), actual)
     at = "delivered/basechain step 1 balance:"
     if len(reported) != len(actual) or not all(r.startswith(at) for r in reported):
-        sys.exit(f"TRANSFER_REPLAY_FAILED: one unit too many was not reported: {reported}")
+        raise RuntimeError(f"one unit too many was not reported: {reported}")
     print(f"control: one unit too many is refused ({reported[0]})")
     for broken in ({"outcome": "error"}, {"outcome": "rejected"}, {"outcome": "unknown"}):
         try:
             ledger.record(broken, "sender", {})
         except RuntimeError:
             continue
-        sys.exit(f"TRANSFER_REPLAY_FAILED: {broken} was taken for a refusal")
+        raise RuntimeError(f"{broken} was taken for a refusal")
     print("control: an error inside a node is not taken for a refusal")
 
 
@@ -292,6 +221,47 @@ def one_too_many(rules: dict[str, list[Json]]) -> dict[str, list[Json]]:
     wrong = json.loads(json.dumps(rules))
     wrong["delivered/basechain"][1]["balance"] += 1
     return wrong
+
+
+def replay(given: argparse.Namespace, histories: dict[str, list[Json]]) -> None:
+    document = ledger.read(CASES)
+    config, cases = document["config"], document["cases"]
+    paths.check_document(document)
+    frozen: dict[str, list[Json]] = {} if given.write else ledger.read(RESULTS)
+    rules = expect(given.rules, cases, config) if given.rules else without_hashes(frozen)
+
+    clients: list[Client] = []
+    if given.emulator:
+        clients.append(Emulator(given.emulator, given.reference_cli))
+    if given.executor:
+        clients.append(Executor(given.executor))
+    actual: dict[str, dict[str, list[Json]]] = {}
+    for client in clients:
+        histories[client.name] = []
+        actual[client.name] = run_client(client, cases, config, histories[client.name])
+    wanted = one_too_many(rules) if given.control else rules
+    differences = compare(cases, wanted, actual)
+    if not differences:
+        if given.write:
+            frozen = with_hashes(rules, actual["cpp"])
+        differences = compare_frozen(wanted, without_hashes(frozen))
+        if not differences:
+            differences = compare_hashes(rules, frozen, actual)
+    if differences:
+        raise RuntimeError("\n".join([*differences, f"{len(differences)} differences"]))
+    tried = paths.check_controls(document)
+    print(f"control: no case can stand for another one ({tried} tried)")
+    if actual:
+        check_controls(cases, rules, actual)
+    if given.write:
+        RESULTS.write_text(json.dumps(frozen, indent=1) + "\n")
+    sides = (["rules"] if given.rules else []) + list(actual)
+    steps = [s for case in rules.values() for s in case]
+    refused = sum(s["outcome"] == "refused" for s in steps)
+    print(
+        f"transfer replay: {len(cases)} cases, {len(steps) - refused} transactions and "
+        + f"{refused} refusals; agree: {', '.join(sides)}"
+    )
 
 
 def main() -> None:
@@ -313,49 +283,14 @@ def main() -> None:
     elif not (given.rules and given.emulator and given.executor):
         args.error("the rules and both nodes are required without --partial")
 
-    document = ledger.read(CASES)
-    config, cases = document["config"], document["cases"]
-    check_document(document)
-    frozen: dict[str, list[Json]] = {} if given.write else ledger.read(RESULTS)
-    rules = expect(given.rules, cases, config) if given.rules else without_hashes(frozen)
-    for case in cases:
-        if (
-            any(s.get("owed", 0) for s in rules[case["id"]])
-            != EXPECTED[case["id"].split("/")[0]].owes
-        ):
-            sys.exit(f"{case['id']}: rent is owed, or should be")
-
-    clients: list[Client] = []
-    if given.emulator:
-        clients.append(Emulator(given.emulator, given.reference_cli))
-    if given.executor:
-        clients.append(Executor(given.executor))
-    actual = {client.name: run_client(client, cases, config) for client in clients}
-    wanted = one_too_many(rules) if given.control else rules
-    differences = compare(cases, wanted, actual)
-    if not differences:
-        if given.write:
-            frozen = with_hashes(rules, actual["cpp"])
-        differences = compare_frozen(wanted, without_hashes(frozen))
-        if not differences:
-            differences = compare_hashes(rules, frozen, actual)
-    if differences:
+    histories: dict[str, list[Json]] = {}
+    try:
+        replay(given, histories)
+    except Exception as failure:
+        why = f"{failure or type(failure).__name__}\nTRANSFER_REPLAY_FAILED"
         if given.keep:
-            keep_failure(given.keep, actual)
-        sys.exit(
-            "\n".join(differences) + f"\nTRANSFER_REPLAY_FAILED: {len(differences)} differences"
-        )
-    if given.write:
-        RESULTS.write_text(json.dumps(frozen, indent=1) + "\n")
-    sides = (["rules"] if given.rules else []) + list(actual)
-    steps = [s for case in rules.values() for s in case]
-    refused = sum(s["outcome"] == "refused" for s in steps)
-    print(
-        f"transfer replay: {len(cases)} cases, {len(steps) - refused} transactions and "
-        + f"{refused} refusals; agree: {', '.join(sides)}"
-    )
-    if actual:
-        check_controls(cases, rules, actual)
+            keep_failure(given.keep, histories, why)
+        sys.exit(why)
 
 
 if __name__ == "__main__":

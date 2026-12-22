@@ -14,65 +14,26 @@ size): replay.py requires both nodes to observe the same, and the Lean rules com
 import argparse
 import json
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 import ledger  # pyright: ignore[reportImplicitRelativeImport]
 from ledger import DAY, Emulator, Json, dump, load  # pyright: ignore[reportImplicitRelativeImport]
 from nacl.signing import SigningKey
+from paths import (  # pyright: ignore[reportImplicitRelativeImport]
+    CHAINS,
+    FAILING,
+    ONE,
+    PATHS,
+    POOR,
+    VERSION,
+    check_document,
+)
 from pytosiq_core import Address, Builder, Cell
 from pytosiq_core.tlb.account import ShardAccount
 
-ONE = 1_000_000_000
 NOW = 1_797_712_995
 LT = 2_273_239_000_001
 KEY = SigningKey(b"\x5a" * 32)
-# DROP SDEMPTY 9 THROWIFNOT: takes a message without a body and refuses every other one, so it can
-# be deployed and then fails.
-FAILING = Builder().store_uint(0x30C701F289, 40).end_cell()
-# Deployed with this much above the gas of the deployment, an account cannot pay a day of rent.
-POOR = 20
-CHAINS = {
-    "basechain": (0, 0),
-    "masterchain": (-1, -1),
-    "base-to-master": (0, -1),
-    "master-to-base": (-1, 0),
-}
-ONE_CHAIN = ("basechain", "masterchain")
-
-
-class Transfer(NamedTuple):
-    name: str
-    receiver: str = "wallet"
-    value: int = ONE
-    bounce: bool = True
-    mode: int = 3
-    sender: str = "wallet"
-    seqno: int = 0
-    more_cells: int = 0
-    chains: tuple[str, ...] = ONE_CHAIN
-
-
-TRANSFERS = [
-    Transfer("delivered", chains=tuple(CHAINS)),
-    Transfer("to-self", receiver="self"),
-    Transfer("unfunded-ignored", value=1000 * ONE),
-    Transfer("unfunded-aborted", value=1000 * ONE, mode=1),
-    Transfer("failed-and-bounced", receiver="failing", chains=tuple(CHAINS)),
-    Transfer("absent-and-bounced", receiver="absent"),
-    Transfer("failed-and-kept", receiver="failing", bounce=False),
-    Transfer("absent-and-kept", receiver="absent", bounce=False),
-    Transfer("too-small-to-bounce", receiver="failing", value=60_000),
-    Transfer("indebted-and-bounced", receiver="poor"),
-    Transfer("fees-from-value", mode=0),
-    Transfer("fees-from-value-ignoring", mode=2),
-    Transfer("value-below-fees", value=20_000, mode=2),
-    Transfer("value-below-fine", value=100, mode=0),
-    Transfer("larger-message", more_cells=2, chains=tuple(CHAINS)),
-    Transfer("value-below-larger-fine", value=4_000, mode=0, more_cells=2, chains=("basechain",)),
-    Transfer("wrong-sequence-number", seqno=7),
-    Transfer("sender-without-code", sender="funded"),
-    Transfer("sender-too-poor", sender="poor"),
-]
 
 
 def init(code: Cell, data: Cell) -> Cell:
@@ -149,7 +110,7 @@ def main() -> None:
         return address, result["shard_account"]
 
     cases: list[Json] = []
-    for transfer in TRANSFERS:
+    for name, transfer in PATHS.items():
         for chain in transfer.chains:
             from_chain, to_chain = CHAINS[chain]
             sender, shard = deploy(transfer.sender, from_chain, bytes(KEY.verify_key))
@@ -163,7 +124,7 @@ def main() -> None:
                 body = Builder().store_uint(i, 32).store_bytes(b"more").store_ref(body).end_cell()
             out = internal(None, target, transfer.value, transfer.bounce, body, None)
             case: Json = {
-                "id": f"{transfer.name}/{chain}",
+                "id": f"{name}/{chain}",
                 "now": NOW + DAY,
                 "lt": LT + ledger.LT_STEP,
                 "addresses": {k: ledger.raw(a) for k, a in addresses.items()},
@@ -182,15 +143,16 @@ def main() -> None:
             def observe(_step: int, entry: Json, _raw: Json, case: Json = case) -> None:
                 case["observed"].append({field: entry.get(field) for field in ledger.OBSERVED})
 
-            ledger.run_path(node, case, config, observe)
+            ledger.run_path(node, case, config, observe, [])
             cases.append(case)
     document = {
-        "global_version": 17,
+        "global_version": VERSION,
         "wallet_code_hash": code.hash.hex(),
         "config_hash": load(config).hash.hex(),
         "config": config,
         "cases": cases,
     }
+    check_document(document)
     target_file = Path(__file__).with_name("cases.json")
     target_file.write_text(json.dumps(document, indent=1) + "\n")
     print(f"{len(cases)} cases")

@@ -38,6 +38,7 @@ import Transfer
 #print axioms Transfer.Net.Path.conserves
 #print axioms Transfer.Net.Path.settled
 #print axioms Transfer.transfer_sent
+#print axioms Transfer.transfer_sent_from_value
 #print axioms Transfer.transfer_unfunded
 #print axioms Transfer.refused_import
 #print axioms Transfer.refused_contract

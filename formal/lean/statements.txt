@@ -131,6 +131,25 @@ Simplex.Witness.two_ready_parents : (∀ (i : Fin (Simplex.Witness.equal 4 0).sy
                 r.balance = Transfer.spendable p b size rent used - s.value - (p.route s.dst).forward s.size ∧
                   r.fees =
                     p.msg.forward size + rent + p.gas.fee used + (p.route s.dst).first ((p.route s.dst).forward s.size)
+@Transfer.transfer_sent_from_value : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {b : Nat} {size : Transfer.Size}
+  {rent used : Nat} {s : Transfer.Send A} {bs : Transfer.Size},
+  Transfer.Covers p b size rent used →
+    s.payFees = false →
+      (p.route s.dst).forward s.size ≤ s.value →
+        s.value ≤ Transfer.spendable p b size rent used →
+          ∃ r,
+            Transfer.run p self b (Transfer.Inbound.external size)
+                  { rent := rent, compute := Transfer.Compute.done used (some s), bounceSize := bs } =
+                some r ∧
+              r.action = Transfer.Action.sent ∧
+                r.out =
+                    some
+                      { src := self, dst := s.dst, value := s.value - (p.route s.dst).forward s.size,
+                        fwdFee := (p.route s.dst).forward s.size - r.sendFee, bounce := s.bounce, bounced := false } ∧
+                  r.balance = Transfer.spendable p b size rent used - s.value ∧
+                    r.fees =
+                      p.msg.forward size + rent + p.gas.fee used +
+                        (p.route s.dst).first ((p.route s.dst).forward s.size)
 @Transfer.transfer_unfunded : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {b : Nat} {size : Transfer.Size}
   {rent used : Nat} {s : Transfer.Send A} {bs : Transfer.Size},
   Transfer.Covers p b size rent used →

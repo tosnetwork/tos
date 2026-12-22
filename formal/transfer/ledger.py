@@ -23,7 +23,7 @@ from pytosiq_core.tlb.transaction import Transaction
 
 Json = dict[str, Any]
 # What a node says it did, as far as the rules take it as given or do not speak of it.
-OBSERVED = ("rent", "compute", "phases", "sent_size", "bounce_size", "seqno")
+OBSERVED = ("rent", "compute", "phases", "sent_size", "bounce_size", "owed", "seqno")
 SEED = "2a" * 32
 # The C++ node on an external message it does not take in, for want of money or for its form: it does
 # not say which. The rules show that the money is short in the case that uses this, and the Rust node
@@ -50,6 +50,7 @@ class Emulator:
     harness: `conformance-ref-cli txn` must report the hashes of the same transaction."""
 
     name: str = "cpp"
+    answer: str | None = None
 
     def __init__(self, library: str, reference_cli: str):
         self.lib: Any = ctypes.CDLL(library)
@@ -76,7 +77,8 @@ class Emulator:
                 handle, context["shard_account"].encode(), context["message"].encode()
             )
         )
-        reply = json.loads(ctypes.string_at(raw))  # pyright: ignore[reportArgumentType]
+        self.answer = ctypes.string_at(raw).decode()  # pyright: ignore[reportArgumentType]
+        reply = json.loads(self.answer)
         lib.string_destroy(raw)
         lib.transaction_emulator_destroy(handle)
         if reply["success"]:
@@ -118,6 +120,7 @@ class Executor:
     """The Rust node: `txn_execute` of its transaction executor."""
 
     name: str = "rust"
+    answer: str | None = None
 
     def __init__(self, binary: str):
         self.binary: str = binary
@@ -128,9 +131,12 @@ class Executor:
             input=json.dumps(context) + "\n",
             text=True,
             capture_output=True,
-            check=True,
+            check=False,
         )
-        return json.loads(done.stdout)
+        self.answer = done.stdout
+        if done.returncode != 0:
+            raise RuntimeError(f"the executor stopped with {done.returncode}: {done.stderr}")
+        return json.loads(self.answer)
 
 
 Client = Emulator | Executor
@@ -190,6 +196,10 @@ def balance_of(shard: str) -> int:
 def has_code(shard: str) -> bool:
     account = ShardAccount.deserialize(load(shard).begin_parse()).account
     return account is not None and account.storage.state.type_ == "account_active"
+
+
+def account_of(shard: str) -> Any:
+    return ShardAccount.deserialize(load(shard).begin_parse()).account
 
 
 def code_hash(shard: str) -> str | None:
@@ -337,10 +347,15 @@ def record(result: Json, self_name: str, names: dict[str, str]) -> Json:
 
 
 def run_path(
-    client: Client, case: Json, config: str, check: Callable[[int, Json, Json], None]
+    client: Client,
+    case: Json,
+    config: str,
+    check: Callable[[int, Json, Json], None],
+    history: list[Json],
 ) -> None:
     """Every transaction of a case, each on the client's own earlier output. `check` receives the
-    step, the record and the raw result."""
+    step, the record and the raw result. `history` receives what the client was asked before it is
+    asked, and its answer as it came before anything is read from it."""
     names = {address: name for name, address in case["addresses"].items()}
     shards: dict[str, str] = dict(case["accounts"])
     transit: list[tuple[str, str]] = [(case["external"], "sender")]
@@ -359,10 +374,15 @@ def run_path(
             "lt": case["lt"] + step * LT_STEP,
             "rand_seed": SEED,
         }
-        result = client.run(context)
+        asked: Json = {"case": case["id"], "step": step, "context": context, "answer": None}
+        history.append(asked)
+        client.answer = None
+        try:
+            result = client.run(context)
+        finally:
+            asked["answer"] = client.answer
         entry = record(result, target, names)
         entry["rent"] = rent_basis(shards[target], now)
-        entry["context"] = context
         arrived = message(load(sent), names)["fwd_fee"] if step else 0
         if result["outcome"] == "accepted":
             if entry["in_hash"] != cell_hash(load(sent)):

@@ -75,7 +75,8 @@ balances, rent, gas and message sizes, and any set of different addresses:
   delivery between any accounts. Every fee is counted once; accounts are counted by address, so a
   transfer to oneself is one account. When nothing is in transit the accounts have lost exactly
   the fees (`Net.Path.settled`).
-- **Each path does what it should** (`Transfers.lean`): a sent transfer carries the whole amount; an
+- **Each path does what it should** (`Transfers.lean`): a sent transfer carries the whole amount
+  when the wallet pays the forwarding fee, and the amount less that fee when the fee comes out of it; an
   unfunded one sends nothing and costs only import, rent, gas and a fine per cell of the message; a
   refused message changes nothing; a delivered one gives the receiver the amount less rent and gas;
   a failed one returns what is left after gas and the forwarding fee, and what was returned cannot
@@ -86,14 +87,18 @@ balances, rent, gas and message sizes, and any set of different addresses:
 as it is counted; what each fee is follows from the path theorems and from the replay.
 
 `transfer/replay.py` holds both nodes to these rules in 43 cases, with the configuration (version
-17) and wallet code of the local network, in both workchains and between them. `EXPECTED` there
-lists the cases with what the protocol prescribes for each: exit code, action result, bounce and
+17) and wallet code of the local network, in both workchains and between them. `transfer/paths.py`
+lists the cases with what each asks for and what the protocol prescribes for it: exit code, action result, bounce and
 whether the transaction aborts, in every step, and the wallet's sequence number at the end.
 
 - Each node starts from the same snapshot and continues with its own accounts and messages. As both
   must agree on every hash, each step is also a comparison on equal inputs.
 - Every balance, fee, message and result must equal what the Lean definitions compute.
 - Both nodes must produce the same transaction, account and message hashes.
+- Each case is read back from its signed message and accounts and must be the transfer it is called:
+  receiver, amount, mode, sequence number, size, chains and path. No case can stand for another one;
+  each run tries every pair.
+- When a run fails, `--keep DIR` keeps what each node was asked and its answer as it came.
 - A refusal counts only with its reason. An error inside a node or its driver fails the run. For a
   message whose import is not paid the C++ node says only that it did not take the message in; that
   the money is short follows from the rules, and the Rust node names it.
