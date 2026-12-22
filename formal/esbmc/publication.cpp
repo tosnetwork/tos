@@ -90,8 +90,8 @@ extern "C" void publication() {
                     : nondet_bool() ? Code::unpaid
                                     : Code::too_much;
   const Ending end{
-      true,        true,           code,          arbitrary(), arbitrary(), arbitrary() >> 8, arbitrary() >> 8,
-      arbitrary(), nondet_ulong(), nondet_ulong()};
+      true,        code == Code::sent, code,          arbitrary(), arbitrary(), arbitrary() >> 8, arbitrary() >> 8,
+      arbitrary(), nondet_ulong(),     nondet_ulong()};
   const auto token = nondet_uint();
   const auto outcome = publish(ap, before, d, end, token);
   const bool sent = code == Code::sent;

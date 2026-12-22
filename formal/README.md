@@ -251,7 +251,7 @@ nor the digest proves arbitrary input extraction or production writeback.
 plain-send lambda in crypto/block/transaction.cpp. The driver requires
 unique source boundaries at the last test stop and the lambda end. It
 passes that contiguous source unchanged to ESBMC as a temporary include
-with test hooks off. Seven controls change the reserve, collected fee,
+with test hooks off. Eight controls change the refusal guard, reserve, collected fee,
 size, logical time, output identity, skip result and conversion guard.
 
 The proof starts at finish with an empty action phase, a symbolic balance,
@@ -265,3 +265,27 @@ It checks balances, charges, reserve, size, skips, result, logical time,
 message count and output token. The entry guard, traversal, packing,
 RefInt256 implementation, vector allocation and outer transaction remain
 outside this result. See the native dispatch tests for those boundaries.
+
+### Single-send action completion
+
+The same checker extracts the action loop from the final result check
+through the return from action completion. It also includes the production
+`cap_failed_action_fine` function. Its harness supplies the published
+state described above for a single internal send, with no other actions,
+extra currencies, account deletion, libraries or code updates. It assumes
+v17, enabled action fines, the v2 extra-currency policy, non-null 120-bit
+amounts, a debit or refusal fine within the initial balance, and room for
+two increments of logical time. Initial transaction fees are zero, so
+the proof observes the increment from this phase.
+
+ESBMC checks successful sends, ignored refusals, hard errors 37, 40 and
+47, and a state-limit rollback of each. It checks the result code and
+no-funds flag, the capped charge, the committed balance and message token,
+the data update and logical time. Five controls change the no-funds flag,
+collection of a skip fine, logical time on rollback, message publication
+and final balance. The successful state-limit query is modeled by its
+decision, code 50 and restoration of a data token. The harness trusts
+the projection between the two extracted fragments, amount and collection
+operations, and the absence of a bounce request. It does not establish
+the entry conditions, storage-stat computation, external errors, inbound
+message accounting or subsequent transaction phases.
