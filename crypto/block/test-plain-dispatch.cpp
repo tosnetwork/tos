@@ -37,6 +37,7 @@ void coins(vm::CellBuilder& b, Amount value) {
 struct Row {
   unsigned balance, body, cells, total;
   Code expected;
+  enum Init { absent, retry, shared, exhausted } init = absent;
 };
 
 void exercise(unsigned index, int from, int to, unsigned mode, unsigned long long price, Row row) {
@@ -71,11 +72,29 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
   input.store_long(4, 4).store_zeroes(2);
   addr(input, to, recipient);
   coins(input, value);
-  input.store_zeroes(1 + 4 + 4 + 64 + 32 + 1);
-  if (row.balance == 1 && row.body) {
-    input.store_long(1, 1).store_ref(vm::CellBuilder().store_zeroes(row.body).finalize());
+  input.store_zeroes(1 + 4 + 4 + 64 + 32);
+  const bool retry_init = row.init == Row::retry;
+  auto code = vm::CellBuilder().store_long(1, 8).finalize();
+  auto data = vm::CellBuilder().store_long(2, 8).finalize();
+  auto write_init = [&](vm::CellBuilder& cell) {
+    // No prefix, special flags or library. Code and data are present.
+    cell.store_long(6, 5).store_ref(code).store_ref(data);
+  };
+  if (row.init != Row::absent) {
+    input.store_long(2, 2);
+    write_init(input);
+    if (retry_init) {
+      input.store_zeroes(1 + row.body);
+    } else {
+      input.store_long(1, 1).store_ref(row.init == Row::shared ? code : vm::CellBuilder().store_long(3, 8).finalize());
+    }
   } else {
-    input.store_zeroes(1 + row.body);
+    input.store_zeroes(1);
+    if (row.balance == 1 && row.body) {
+      input.store_long(1, 1).store_ref(vm::CellBuilder().store_zeroes(row.body).finalize());
+    } else {
+      input.store_zeroes(1 + row.body);
+    }
   }
   vm::CellBuilder list;
   list.store_ref(vm::CellBuilder().finalize())
@@ -130,11 +149,24 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
   // The proposed inline body fits before the source is filled in.
   // With two standard addresses the header alone uses at least 649 bits.
   // Only the referenced layout can then carry 580 body bits.
-  if (row.body && row.balance != 1) {
+  if (row.init == Row::absent && row.body && row.balance != 1) {
     auto first = end_reading(d.prices, d.request, d.limits, allowed, {0, 0, 0});
     require(first.fits && first.code == Code::sent && 649 + row.body > 1023, "retry");
   }
   auto trial = end_reading(d.prices, d.request, d.limits, allowed, {unsigned(row.body != 0), row.body, 0});
+  if (row.init != Row::absent) {
+    // Two distinct 8-bit cells. The shared body adds nothing. With a
+    // one-cell limit the second init reference already exceeds the budget.
+    trial = end_reading(d.prices, d.request, d.limits, allowed, {2, 16, 0});
+    if (retry_init) {
+      // 703 header bits + 7 inline init bits + 316 body bits exceed
+      // 1023. A referenced init saves five bits and adds one cell.
+      require(trial.code == Code::sent, "inline init reading");
+      trial = end_reading(d.prices, d.request, d.limits, allowed, {3, 21, 0});
+    }
+    if (row.init == Row::exhausted)
+      require(trial.fine == 25000, "one-cell fine");
+  }
   td::Ref<vm::Cell> expected;
   if (trial.code == Code::sent) {
     vm::CellBuilder out;
@@ -144,9 +176,20 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
     coins(out, trial.net);
     out.store_zeroes(1 + 4);
     coins(out, trial.rest);
-    out.store_long(end_lt, 64).store_long(100, 32).store_zeroes(1).store_long(row.body != 0, 1);
-    if (row.body)
-      out.store_ref(vm::CellBuilder().store_zeroes(row.body).finalize());
+    out.store_long(end_lt, 64).store_long(100, 32);
+    if (retry_init) {
+      vm::CellBuilder init;
+      write_init(init);
+      out.store_long(3, 2).store_ref(init.finalize()).store_zeroes(1 + row.body);
+    } else if (row.init == Row::shared) {
+      out.store_long(2, 2);
+      write_init(out);
+      out.store_long(1, 1).store_ref(code);
+    } else {
+      out.store_zeroes(1).store_long(row.body != 0, 1);
+      if (row.body)
+        out.store_ref(vm::CellBuilder().store_zeroes(row.body).finalize());
+    }
     trial = end_packing(d.limits, before, trial, out.size());
     expected = out.finalize();
   }
@@ -184,10 +227,10 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
   if (sent)
     require(tx.out_msgs[0]->get_hash() == expected->get_hash(), "message");
 #ifdef TOS_TEST_PLAIN_SEND
-  int layout = row.body && row.balance != 1 ? 2 : 0;
+  int layout = retry_init ? 1 : (row.body && row.balance != 1 ? 2 : 0);
   require(plain_layout == layout, "unexpected path or layout");
-  for (int stop : {6, 0, 2, 5}) {
-    if (stop == 2 && layout == 0)
+  for (int stop : {6, 0, 1, 2, 5}) {
+    if ((stop == 1 || stop == 2) && stop != layout)
       continue;
     block::Account copy(from, sender.cbits());
     require(copy.init_new(100), "copy");
@@ -247,6 +290,9 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
     }
   }
 #endif
+  // Keep the cross-client vector stream unchanged.
+  if (row.init != Row::absent)
+    return;
   auto digest = sent ? tx.out_msgs[0]->get_hash().to_hex() : "-";
   for (char& ch : digest)
     ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -276,6 +322,13 @@ int main() {
               return 1;
             }
           }
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    for (auto row :
+         {Row{300000000, 315, 3, 8192, Code::sent, Row::retry}, Row{300000000, 0, 2, 8192, Code::sent, Row::shared},
+          Row{300000000, 0, 1, 8192, Code::too_big, Row::exhausted}}) {
+      exercise(count, 0, 0, mode, 6553600000ULL, row);
+    }
+  }
   std::cout << "plain dispatch rows " << count << "\n";
   return count == 192 ? 0 : 1;
 }

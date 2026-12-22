@@ -4,7 +4,7 @@
 """Checks the proofs in this directory. See README.md for what they claim.
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
-  check.py bounded    model-check quorum, send settlement, admission and publication
+  check.py bounded    check both quorum paths, send settlement, admission, publication and action completion
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
@@ -255,6 +255,7 @@ SETTLEMENT_MUTANTS = tuple(
         ("checked_add(book.forwarding, fee,", "checked_add(book.forwarding, e.rest,", "finishing_is_the_rule"),
         ("checked_add(book.reserve, e.fine,", "checked_add(book.reserve, 0,", "finishing_is_the_rule"),
         # An amount that does not fit is booked.
+        ("bool fits = e.fits;", "bool fits = e.fits && e.packed;", "finishing_is_the_rule"),
         ("bool fits = e.fits;", "bool fits = true;", "an_open_end_is_not_finished"),
         # An overflow that is forgotten, or a book that is changed in part.
         ("done.fits = e.fits && ", "done.fits = ", "nothing_wraps_unseen"),
