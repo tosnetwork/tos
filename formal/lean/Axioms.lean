@@ -51,3 +51,5 @@ import Transfer
 #print axioms Transfer.unread_is_unpaid
 #print axioms Transfer.settle_is_send
 #print axioms Transfer.stopped_reader_decides
+#print axioms Transfer.Printed.settle_is_printed
+#print axioms Transfer.Printed.first_within_fee

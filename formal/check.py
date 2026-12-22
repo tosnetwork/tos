@@ -77,11 +77,13 @@ def theorems(lean: Path = FORMAL / "lean") -> None:
     if statements(lean) != STATEMENTS.read_text():
         fail(f"{STATEMENTS.name} lists the theorems and what each one says")
 
-    for table in TABLES:
-        code, output = run(str(lean / ".lake/build/bin/vectors"), table)
-        if code != 0 or output != (FORMAL / "vectors" / f"{table}.txt").read_text():
-            fail(f"vectors/{table}.txt is what the proved definitions print")
-    print(f"theorems: {claimed} proved, {len(TABLES)} tables current")
+    printed = [(table, FORMAL / "vectors" / f"{table}.txt") for table in TABLES]
+    printed += [(f"rules{kind}", FORMAL / "rules" / f"settlement{kind}") for kind in (".h", ".rs")]
+    for name, file in printed:
+        code, output = run(str(lean / ".lake/build/bin/vectors"), name)
+        if code != 0 or output != file.read_text():
+            fail(f"{file.relative_to(FORMAL)} is what the proved definitions print")
+    print(f"theorems: {claimed} proved, {len(TABLES)} tables and the printed rules current")
 
 
 PATHS: tuple[tuple[str, ...], ...] = ((), ("-DTOS_QUORUM_FORCE_PORTABLE",))
@@ -98,7 +100,7 @@ class Source:
 
     def esbmc(self, harness: str, root: Path, *options: str) -> tuple[int, str]:
         return run(
-            "esbmc", str(FORMAL / "esbmc" / self.proofs), "-I", str(FORMAL / "esbmc/include"), "-I", str(root),
+            "esbmc", str(FORMAL / "esbmc" / self.proofs), "-I", str(FORMAL / "esbmc/include"), "-I", str(FORMAL), "-I", str(root),
             *options, "--function", harness, "--std", "c++20", "--unsigned-overflow-check", "--timeout", "600",
         )  # fmt: skip
 
@@ -111,7 +113,7 @@ class Source:
 
 QUORUM = Source("quorum.cpp", ROOT, "tos/quorum.h", PATHS)
 SETTLEMENT = Source(
-    "settlement.cpp", ROOT / "crypto", "block/send-settlement.h", (("--bitwuzla",),)
+    "settlement.cpp", ROOT / "crypto", "block/send-settlement.h", (("--boolector",),)
 )
 
 

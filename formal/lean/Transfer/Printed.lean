@@ -1,0 +1,211 @@
+/-
+Copyright (c) 2026, TOS Blockchain Teams
+SPDX-License-Identifier: LGPL-2.0-or-later
+
+The steps of `settle` as terms of a small language that is printed in C++ and in Rust. The checkers
+of both nodes' sources compare each function with the printed one, so nobody copies a rule by hand.
+
+`eval` is the meaning of a term on natural numbers. The theorems below say that each rule means the
+definition it is named after, and `settle_is_printed` that the rules together are `settle`. The
+printer is not proved: it writes one operator for each constructor, on 128-bit numbers, and the
+checkers show that no operator overflows or divides by zero on any input they compare.
+-/
+import Transfer.Settle
+
+namespace Transfer.Printed
+
+inductive Term where
+  | arg (index : Nat)
+  | lit (value : Nat)
+  | add (a b : Term)
+  | sub (a b : Term)
+  | mul (a b : Term)
+  | div (a b : Term)
+  /-- `a` when `x < y`, else `b`. -/
+  | ifLt (x y a b : Term)
+  /-- `a` when `x = y`, else `b`. -/
+  | ifEq (x y a b : Term)
+
+structure Rule where
+  name : String
+  /-- What it computes, for the printed comment. -/
+  what : String
+  params : List String
+  body : Term
+
+def Term.eval (args : List Nat) : Term → Nat
+  | .arg i => args.getD i 0
+  | .lit n => n
+  | .add a b => a.eval args + b.eval args
+  | .sub a b => a.eval args - b.eval args
+  | .mul a b => a.eval args * b.eval args
+  | .div a b => a.eval args / b.eval args
+  | .ifLt x y a b => if x.eval args < y.eval args then a.eval args else b.eval args
+  | .ifEq x y a b => if x.eval args = y.eval args then a.eval args else b.eval args
+
+def Rule.apply (r : Rule) (args : List Nat) : Nat := r.body.eval args
+
+/-! ### The rules -/
+
+open Term
+
+def look : Rule :=
+  ⟨"look", "What each cell of a message that is not sent costs.", ["cell"],
+    .div (.div (.arg 0) (.lit 65536)) (.lit 4)⟩
+
+def funds : Rule :=
+  ⟨"funds", "What may be spent on reading.", ["pay_fees", "balance", "value"],
+    .ifEq (.arg 0) (.lit 0) (.ifLt (.arg 1) (.arg 2) (.arg 1) (.arg 2)) (.arg 1)⟩
+
+def share : Rule :=
+  ⟨"share", "The cells that the funds pay for, when a cell costs anything.", ["funds", "look"],
+    .div (.arg 0) (.arg 1)⟩
+
+/-- The share is a parameter, so that a checker which cannot divide can leave it open. -/
+def allowed : Rule :=
+  ⟨"allowed", "The cells that the funds allow to be read.", ["look", "limit", "funds", "share"],
+    .ifEq (.arg 0) (.lit 0) (.arg 1)
+      (.ifLt (.arg 2) (.mul (.arg 1) (.arg 0)) (.arg 3) (.arg 1))⟩
+
+def fine : Rule :=
+  ⟨"fine", "What the cells that were read cost.", ["look", "allowed", "cells"],
+    .mul (.arg 0) (.ifLt (.arg 2) (.arg 1) (.arg 2) (.arg 1))⟩
+
+def forward : Rule :=
+  ⟨"forward", "The forwarding fee.", ["lump", "bit", "cell", "cells", "bits"],
+    .add (.arg 0) (.div (.add (.add (.mul (.arg 1) (.arg 4)) (.mul (.arg 2) (.arg 3)))
+      (.lit 65535)) (.lit 65536))⟩
+
+def first : Rule :=
+  ⟨"first", "The part of the fee that the sending transaction collects.", ["first_frac", "fee"],
+    .div (.mul (.arg 1) (.arg 0)) (.lit 65536)⟩
+
+def debit : Rule :=
+  ⟨"debit", "What leaves the account.", ["pay_fees", "value", "fee"],
+    .ifEq (.arg 0) (.lit 0) (.arg 1) (.add (.arg 1) (.arg 2))⟩
+
+def verdict : Rule :=
+  ⟨"verdict", "0: sent, 1: refused unread, 2: refused unpaid.",
+    ["allowed", "cells", "balance", "debit", "fee"],
+    .ifLt (.arg 0) (.arg 1) (.lit 1)
+      (.ifLt (.arg 3) (.arg 4) (.lit 2) (.ifLt (.arg 2) (.arg 3) (.lit 2) (.lit 0)))⟩
+
+def left : Rule :=
+  ⟨"left", "What remains of the whole; no more than the whole is taken.", ["whole", "taken"],
+    .sub (.arg 0) (.arg 1)⟩
+
+def rules : List Rule :=
+  [look, funds, share, allowed, fine, forward, first, debit, verdict, left]
+
+/-! ### They mean what they are named after -/
+
+theorem look_eq (p : MsgPrices) : look.apply [p.cell] = p.look := rfl
+
+theorem funds_eq (pay : Bool) (balance value : Nat) :
+    funds.apply [pay.toNat, balance, value] = lookFunds pay balance value := by
+  cases pay <;> simp [Rule.apply, funds, eval, lookFunds]
+  split <;> omega
+
+theorem allowed_eq (each limit funds : Nat) :
+    allowed.apply [each, limit, funds, share.apply [funds, each]] = allowance each limit funds := by
+  simp only [Rule.apply, allowed, share, eval, allowance, List.getD_cons_zero, List.getD_cons_succ]
+  split
+  · rfl
+  · split <;> split <;> first | rfl | omega
+
+theorem fine_eq (look allowed cells : Nat) :
+    fine.apply [look, allowed, cells] = look * min allowed cells := by
+  simp only [Rule.apply, fine, eval, List.getD_cons_zero, List.getD_cons_succ]
+  congr 1
+  split <;> omega
+
+theorem forward_eq (p : MsgPrices) (cells bits : Nat) :
+    forward.apply [p.lump, p.bit, p.cell, cells, bits] = p.forward ⟨cells, bits⟩ := rfl
+
+theorem first_eq (p : MsgPrices) (fee : Nat) :
+    first.apply [p.firstFrac, fee] = p.first fee := rfl
+
+/-- The first part is within the fee, so the rest of it is what `left` says. -/
+theorem first_within_fee (firstFrac fee : Nat) (h : firstFrac ≤ 65536) :
+    first.apply [firstFrac, fee] ≤ fee := by
+  show fee * firstFrac / 65536 ≤ fee
+  exact Nat.div_le_of_le_mul (by rw [Nat.mul_comm 65536]; exact Nat.mul_le_mul_left fee h)
+
+/-- The rules put together, in the order in which a checker calls them. -/
+def together (p : MsgPrices) (limit balance value : Nat) (payFees : Bool) (cells bits : Nat) :
+    Trial :=
+  let pay := payFees.toNat
+  let each := look.apply [p.cell]
+  let spend := funds.apply [pay, balance, value]
+  let read := allowed.apply [each, limit, spend, share.apply [spend, each]]
+  let cost := fine.apply [each, read, cells]
+  let fee := forward.apply [p.lump, p.bit, p.cell, cells, bits]
+  let mine := first.apply [p.firstFrac, fee]
+  let whole := debit.apply [pay, value, fee]
+  match verdict.apply [read, cells, balance, whole, fee] with
+  | 0 => .sent whole (left.apply [whole, fee]) mine (left.apply [fee, mine]) cost
+  | 1 => .refused .unread cost
+  | _ => .refused .unpaid cost
+
+/-- The printed rules are `settle`, for every input. -/
+theorem settle_is_printed (p : MsgPrices) (limit balance value : Nat) (payFees : Bool)
+    (cells bits : Nat) :
+    together p limit balance value payFees cells bits =
+      settle p limit balance value payFees cells bits := by
+  unfold together settle
+  simp only [look_eq, funds_eq, allowed_eq, fine_eq, forward_eq, first_eq]
+  generalize allowance p.look limit (lookFunds payFees balance value) = read
+  generalize p.forward ⟨cells, bits⟩ = fee
+  by_cases stopped : read < cells
+  · simp [Rule.apply, verdict, eval, stopped]
+  · cases payFees
+    · by_cases h : value < fee
+      · simp [Rule.apply, verdict, debit, eval, stopped, h]
+      · by_cases h' : balance < value <;>
+          simp [Rule.apply, verdict, debit, left, eval, stopped, h, h']
+    · have covers : ¬ value + fee < fee := by omega
+      by_cases h' : balance < value + fee <;>
+        simp [Rule.apply, verdict, debit, left, eval, stopped, covers, h']
+
+/-! ### Printing -/
+
+/-- The operators that differ between the two languages. -/
+structure Syntax where
+  lit : Nat → String
+  choose : String → String → String → String
+
+def cpp : Syntax :=
+  ⟨fun n => s!"u128\{{n}}", fun c a b => s!"({c} ? {a} : {b})"⟩
+
+def rust : Syntax :=
+  ⟨fun n => s!"{n}", fun c a b => s!"(if {c} \{ {a} } else \{ {b} })"⟩
+
+def Term.show (s : Syntax) (params : List String) : Term → String
+  | .arg i => params.getD i "missing_parameter"
+  | .lit n => s.lit n
+  | .add a b => s!"({a.show s params} + {b.show s params})"
+  | .sub a b => s!"({a.show s params} - {b.show s params})"
+  | .mul a b => s!"({a.show s params} * {b.show s params})"
+  | .div a b => s!"({a.show s params} / {b.show s params})"
+  | .ifLt x y a b =>
+    s.choose s!"{x.show s params} < {y.show s params}" (a.show s params) (b.show s params)
+  | .ifEq x y a b =>
+    s.choose s!"{x.show s params} == {y.show s params}" (a.show s params) (b.show s params)
+
+def cppFile : List String :=
+  ["// Printed by formal/lean from Transfer/Printed.lean; do not edit.",
+   "#pragma once", "", "namespace rules {", "", "using u128 = __uint128_t;"] ++
+  rules.flatMap (fun r =>
+    let params := ", ".intercalate (r.params.map ("u128 " ++ ·))
+    ["", s!"// {r.what}", s!"inline u128 {r.name}({params}) \{",
+     s!"  return {r.body.show cpp r.params};", "}"]) ++
+  ["", "}  // namespace rules"]
+
+def rustFile : List String :=
+  ["// Printed by formal/lean of the reference repository from Transfer/Printed.lean; do not edit."] ++
+  rules.flatMap fun r =>
+    let params := ", ".intercalate (r.params.map (· ++ ": u128"))
+    ["", s!"/// {r.what}", s!"pub fn {r.name}({params}) -> u128 \{",
+     s!"    {r.body.show rust r.params}", "}"]
+
+end Transfer.Printed
