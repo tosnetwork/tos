@@ -285,7 +285,8 @@ the proof observes the increment from this phase.
 ESBMC checks successful sends, ignored refusals, hard errors 37, 40 and
 47, and a state-limit rollback of each. It checks the result code and
 no-funds flag, the capped charge, the committed balance and message token,
-the data update and logical time. Five controls change the no-funds flag,
+the data update and logical time. The initial result code is −1, as in prepare_action_phase.
+Six controls change the success reset, no-funds flag,
 collection of a skip fine, logical time on rollback, message publication
 and final balance. The successful state-limit query is modeled by its
 decision, code 50 and restoration of a data token. The harness trusts

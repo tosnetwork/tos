@@ -165,6 +165,7 @@ def publication(broken: bool) -> None:
 
 
 COMPLETION_MUTANTS = (
+    ("ap.result_code = 0;", ""),
     ("ap.no_funds = true;", "ap.no_funds = false;"),
     ("ap.total_action_fees += ap.action_fine;", "ap.total_action_fees += 0;"),
     ("end_lt = ap.end_lt = start_lt + 1;", "end_lt = ap.end_lt = start_lt;"),

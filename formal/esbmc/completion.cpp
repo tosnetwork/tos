@@ -115,6 +115,7 @@ static Amount coins() {
 
 extern "C" void completion() {
   Context c{};
+  c.ap.result_code = -1;  // prepare_action_phase resets this only on completion.
   Context::Compute compute{1};
   c.compute_phase = &compute;
   c.cfg = {17, true, true};
