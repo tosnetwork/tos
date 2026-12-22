@@ -51,12 +51,15 @@ def sign (S : Y.State) (i : Fin Y.committee.n) (v : Vote H) : Y.State :=
 def Free (S : Y.State) (i : Fin Y.committee.n) (v : Vote H) : Prop :=
   ∀ u, S i u → ¬ Conflict u v
 
+/-- A validator may finalize a candidate it never signed a notarize vote for: a node counts its
+own notarize vote as cast when it hands it over for signing, and that vote may then be withheld or
+its write may fail. What it always has is the certificate. -/
 inductive Step : Y.State → Y.State → Prop
   | byzantine {S i} (v) (hi : Y.byz i) : Step S (sign S i v)
   | notarize {S i c} (hf : Free S i (.notarize c)) (hp : ParentReady S (Y.parentOf c) c.slot) :
       Step S (sign S i (.notarize c))
-  | finalize {S i c} (hf : Free S i (.finalize c)) (hn : S i (.notarize c))
-      (hc : Cert S (.notarize c)) : Step S (sign S i (.finalize c))
+  | finalize {S i c} (hf : Free S i (.finalize c)) (hc : Cert S (.notarize c)) :
+      Step S (sign S i (.finalize c))
   | skip {S i s} (hf : Free S i (.skip s)) : Step S (sign S i (.skip s))
 
 inductive Reachable : Y.State → Prop
@@ -80,8 +83,8 @@ theorem ParentReady.sign {S : Y.State} {p : Option (Cand H)} {slot : Nat}
 structure Honest (S : Y.State) : Prop where
   /-- It never signed two conflicting votes. -/
   consistent : ∀ i, ¬ Y.byz i → ∀ u v, S i u → S i v → ¬ Conflict u v
-  /-- It finalizes only what it notarized. -/
-  finalize_notarized : ∀ i, ¬ Y.byz i → ∀ c, S i (.finalize c) → S i (.notarize c)
+  /-- It finalizes only what is certified as notarized. -/
+  finalize_certified : ∀ i, ¬ Y.byz i → ∀ c, S i (.finalize c) → Cert S (.notarize c)
   /-- It notarized only on a ready parent. -/
   notarize_ready : ∀ i, ¬ Y.byz i → ∀ c, S i (.notarize c) → ParentReady S (Y.parentOf c) c.slot
 
@@ -103,7 +106,7 @@ theorem Reachable.honest {S : Y.State} (h : Reachable S) : Honest S := by
     | @byzantine i v hi =>
       refine ⟨consistent_sign hS fun h => absurd hi h, ?_, ?_⟩
       · rintro j hj c (hc | ⟨rfl, _⟩)
-        · exact .inl (hS.finalize_notarized j hj c hc)
+        · exact (hS.finalize_certified j hj c hc).sign _ _
         · exact absurd hi hj
       · rintro j hj c (hc | ⟨rfl, _⟩)
         · exact (hS.notarize_ready j hj c hc).sign _ _
@@ -111,23 +114,23 @@ theorem Reachable.honest {S : Y.State} (h : Reachable S) : Honest S := by
     | @notarize i c hf hp =>
       refine ⟨consistent_sign hS fun _ => hf, ?_, ?_⟩
       · rintro j hj d (hd | ⟨_, h⟩)
-        · exact .inl (hS.finalize_notarized j hj d hd)
+        · exact (hS.finalize_certified j hj d hd).sign _ _
         · cases h
       · rintro j hj d (hd | ⟨_, h⟩)
         · exact (hS.notarize_ready j hj d hd).sign _ _
         · cases h; exact hp.sign _ _
-    | @finalize i c hf hn _ =>
+    | @finalize i c hf hc =>
       refine ⟨consistent_sign hS fun _ => hf, ?_, ?_⟩
       · rintro j hj d (hd | ⟨rfl, h⟩)
-        · exact .inl (hS.finalize_notarized j hj d hd)
-        · cases h; exact .inl hn
+        · exact (hS.finalize_certified j hj d hd).sign _ _
+        · cases h; exact hc.sign _ _
       · rintro j hj d (hd | ⟨_, h⟩)
         · exact (hS.notarize_ready j hj d hd).sign _ _
         · cases h
     | @skip i s hf =>
       refine ⟨consistent_sign hS fun _ => hf, ?_, ?_⟩
       · rintro j hj d (hd | ⟨_, h⟩)
-        · exact .inl (hS.finalize_notarized j hj d hd)
+        · exact (hS.finalize_certified j hj d hd).sign _ _
         · cases h
       · rintro j hj d (hd | ⟨_, h⟩)
         · exact (hS.notarize_ready j hj d hd).sign _ _
@@ -170,7 +173,7 @@ theorem certified_honest {c : Cand H} (hc : Cert S (.notarize c) ∨ Cert S (.fi
   rcases hc with hc | hc
   · exact hc.honest_member hb
   · obtain ⟨i, hi, h⟩ := hc.honest_member hb
-    exact ⟨i, hi, hS.honest.finalize_notarized i hi c h⟩
+    exact (hS.honest.finalize_certified i hi c h).honest_member hb
 
 /-- Once `a` is finalized, everything an honest validator ever notarizes in a later slot descends
 from `a`. This is the step that carries safety from one slot to the whole chain. -/
@@ -223,43 +226,28 @@ end
 def Settled (S : Y.State) (s : Nat) : Prop :=
   (∃ c : Cand H, c.slot = s ∧ Cert S (.notarize c)) ∨ Cert S (.skip s)
 
-/-- **No slot gets stuck.** Let the live honest validators carry a quorum, and let the skip
-timeout of slot `s` have expired at each of them, so that each has skipped the slot unless it has
-voted to finalize it. Then the slot is settled. No timing assumption beyond that is used: this is
-the statement that the votes nodes hold cannot lock each other out. -/
-theorem slot_settles {S : Y.State} {s : Nat} {live : Fin Y.committee.n → Prop}
-    (hq : Y.committee.Quorum live)
-    (hexp : ∀ i, live i → S i (.skip s) ∨ ∃ c : Cand H, c.slot = s ∧ S i (.finalize c))
-    (hfin : ∀ i, live i → ∀ c, S i (.finalize c) → Cert S (.notarize c)) : Settled S s := by
+/-- An honest validator that has not voted to finalize a slot may always skip it. -/
+theorem can_skip {S : Y.State} {i : Fin Y.committee.n} {s : Nat}
+    (h : ∀ c : Cand H, c.slot = s → ¬ S i (.finalize c)) : Free S i (.skip s) := by
+  intro u hu hc
+  cases u with
+  | finalize c => exact h c hc hu
+  | notarize c => exact hc
+  | skip t => exact hc
+
+/-- **No slot gets stuck.** Let honest validators that carry a quorum be done with slot `s`: each
+has signed a vote to skip it or to finalize a candidate in it, one of which `can_skip` says it can
+always do. Then the slot is settled. The votes nodes hold cannot lock each other out; when they
+sign them is a matter of time, which is not modelled. -/
+theorem slot_settles {S : Y.State} (hS : Reachable S) {s : Nat}
+    {live : Fin Y.committee.n → Prop} (hq : Y.committee.Quorum live)
+    (honest : ∀ i, live i → ¬ Y.byz i)
+    (done : ∀ i, live i → S i (.skip s) ∨ ∃ c : Cand H, c.slot = s ∧ S i (.finalize c)) :
+    Settled S s := by
   by_cases h : ∃ i, live i ∧ ∃ c : Cand H, c.slot = s ∧ S i (.finalize c)
   · obtain ⟨i, hi, c, hc, hf⟩ := h
-    exact .inl ⟨c, hc, hfin i hi c hf⟩
-  · exact .inr (hq.mono fun i hi => (hexp i hi).resolve_right fun hf => h ⟨i, hi, hf⟩)
-
-/-- The hypothesis `hfin` above holds of every honest validator in every reachable state. -/
-theorem finalize_has_notarization {S : Y.State} (hS : Reachable S) :
-    ∀ i, ¬ Y.byz i → ∀ c, S i (.finalize c) → Cert S (.notarize c) := by
-  induction hS with
-  | start => exact fun _ _ _ h => h.elim
-  | step _ hT ih =>
-    intro j hj d hd
-    cases hT with
-    | byzantine v hi =>
-      rcases hd with hd | ⟨rfl, _⟩
-      · exact (ih j hj d hd).sign _ _
-      · exact absurd hi hj
-    | notarize _ _ =>
-      rcases hd with hd | ⟨_, h⟩
-      · exact (ih j hj d hd).sign _ _
-      · cases h
-    | finalize _ _ hc =>
-      rcases hd with hd | ⟨_, h⟩
-      · exact (ih j hj d hd).sign _ _
-      · cases h; exact hc.sign _ _
-    | skip _ =>
-      rcases hd with hd | ⟨_, h⟩
-      · exact (ih j hj d hd).sign _ _
-      · cases h
+    exact .inl ⟨c, hc, hS.honest.finalize_certified i (honest i hi) c hf⟩
+  · exact .inr (hq.mono fun i hi => (done i hi).resolve_right fun hf => h ⟨i, hi, hf⟩)
 
 /-- **There is always something to build on.** When every slot below `s` is settled, some parent
 is ready for slot `s`, so the leader of `s` can propose a candidate that nodes may notarize. -/

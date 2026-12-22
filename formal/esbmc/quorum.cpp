@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
-// Proofs over tos/quorum.h itself, for every 64-bit weight. Run by formal/check.sh, once as
+// Proofs over tos/quorum.h itself, for every 64-bit weight. Run by formal/check.py, once as
 // the header compiles on a 64-bit target and once with TOS_QUORUM_FORCE_PORTABLE.
 #include <cassert>
 #include <cstdint>

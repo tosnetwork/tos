@@ -38,8 +38,8 @@ def fail(what: str, output: str = "") -> None:
 
 def theorems(lean: Path = FORMAL / "lean") -> None:
     code, output = run("lake", "build", cwd=lean)
-    if code != 0:
-        fail("the Lean proofs build", output)
+    if code != 0 or "declaration uses" in output:
+        fail("the Lean proofs build, each with a proof", output)
 
     claimed = (lean / "Axioms.lean").read_text().count("#print axioms ")
     code, output = run("lake", "env", "lean", "Axioms.lean", cwd=lean)
@@ -116,19 +116,25 @@ def mutants() -> None:
         # A mutant must be refuted; one that no longer compiles proves nothing.
         if "VERIFICATION FAILED" not in output:
             fail(f"{harness} refutes `{new}`", output)
-    # A theorem without a proof builds; the audit must refuse it.
+    # A theorem without a proof builds; both the build check and the audit must refuse it.
     lean = BUILD / "lean"
     shutil.copytree(FORMAL / "lean", lean, dirs_exist_ok=True)
-    with (lean / "Axioms.lean").open("a") as claims:
-        claims.write("\ntheorem planted : 1 = 2 := sorry\n#print axioms planted\n")
-    try:
-        theorems(lean)
-    except SystemExit as refused:
-        if "sorryAx" not in str(refused):
-            raise
-    else:
-        fail("the audit refuses a theorem without a proof")
-    print(f"mutants: {len(HEADER_MUTANTS) + 1} refused")
+    planted = "\ntheorem planted : 1 = 2 := sorry\n"
+    for name, text in (
+        ("Simplex/Quorum.lean", planted),
+        ("Axioms.lean", planted + "#print axioms planted\n"),
+    ):
+        path = lean / name
+        path.write_text(path.read_text() + text)
+        try:
+            theorems(lean)
+        except SystemExit as refused:
+            if "sorry" not in str(refused):
+                raise
+        else:
+            fail(f"a theorem without a proof in {name} is refused")
+        shutil.copyfile(FORMAL / "lean" / name, path)
+    print(f"mutants: {len(HEADER_MUTANTS) + 2} refused")
 
 
 def main() -> None:
