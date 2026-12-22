@@ -1,0 +1,55 @@
+name: Formal verification
+
+on:
+  # A branch push beside its pull request would run this twice.
+  push:
+    branches: [main]
+    paths: &paths
+      - formal/**
+      - tos/quorum.h
+      - .github/workflows/formal.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Lean 4.37.1 and ESBMC 8.9 by checksum
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/formal"
+          mkdir -p "$tools/esbmc" "$tools/lean"
+          cd "$tools"
+          curl -fsSLO --retry 5 https://github.com/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1-linux.tar.zst
+          curl -fsSLO --retry 5 https://github.com/esbmc/esbmc/releases/download/v8.9/esbmc-linux.zip
+          sha256sum --check --strict <<'SUMS'
+          dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  lean-4.37.1-linux.tar.zst
+          883c96da91183c53225a1b8d063e9351f8e7049c6add30d2eb6dbfe13add90c3  esbmc-linux.zip
+          SUMS
+          tar --zstd -xf lean-4.37.1-linux.tar.zst -C lean --strip-components=1
+          unzip -q esbmc-linux.zip -d esbmc
+          chmod +x esbmc/release/bin/esbmc
+          echo "$tools/lean/bin" >> "$GITHUB_PATH"
+          echo "$tools/esbmc/release/bin" >> "$GITHUB_PATH"
+
+      - name: Prove the protocol, audit the axioms and compare the tables
+        run: python3 formal/check.py theorems
+
+      - name: Model-check the quorum arithmetic
+        run: python3 formal/check.py bounded
+
+      - name: Require each broken variant to be refused
+        run: python3 formal/check.py mutants

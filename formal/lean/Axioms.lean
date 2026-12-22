@@ -1,0 +1,28 @@
+/-
+Copyright (c) 2026, TOS Blockchain Teams
+SPDX-License-Identifier: LGPL-2.0-or-later
+
+The theorems `formal/README.md` claims. `formal/check.py` runs this file and refuses any axiom
+beyond Lean's three standard ones, `sorry` in particular.
+-/
+import Simplex
+
+#print axioms Simplex.threshold_le_iff
+#print axioms Simplex.Committee.Quorum.honest_member
+#print axioms Simplex.SlotIndex.check_same_iff
+#print axioms Simplex.SlotIndex.check_conflict_iff
+#print axioms Simplex.SlotIndex.Consistent.apply
+#print axioms Simplex.System.agreement
+#print axioms Simplex.System.finalized_unique
+#print axioms Simplex.System.finalized_not_skipped
+#print axioms Simplex.System.notarized_extends
+#print axioms Simplex.System.slot_settles
+#print axioms Simplex.System.parent_exists
+#print axioms Simplex.Journal.never_signs_conflict
+#print axioms Simplex.Journal.signed_is_durable
+#print axioms Simplex.Journal.forgetting_is_unsafe
+#print axioms Simplex.log_admits_free
+#print axioms Simplex.Trace.valid_reachable
+#print axioms Simplex.Witness.finalizes_two_slots
+#print axioms Simplex.Witness.one_third_breaks_safety
+#print axioms Simplex.Witness.two_ready_parents
