@@ -116,8 +116,9 @@ class Source:
 QUORUM = Source("quorum.cpp", ROOT, "tos/quorum.h", PATHS, 5)
 SETTLEMENT = Source("settlement.cpp", ROOT / "crypto", "block/send-settlement.h", ((),), 11)
 ADAPTER = Source("adapter.cpp", ROOT / "crypto", "block/send-adapter.h", ((),), 3)
-# Either solver decides every proof in the end; for these the other one takes minutes.
+# Pick the solver per obligation, including the mixed-width division.
 SOLVERS: dict[str, str] = {
+    "allowance_is_the_rule": "--bitwuzla",
     "reading_ends_by_the_rule": "--bitwuzla",
     "finishing_is_the_rule": "--bitwuzla",
 }
@@ -321,6 +322,7 @@ SETTLEMENT_MUTANTS = tuple(
         # The value alone limits the reader, or a cell that costs nothing is divided by.
         ("r.pay_fees || r.balance < r.value ?", "r.pay_fees ?", "allowance_is_the_rule"),
         ("each == 0 || funds >=", "funds >", "allowance_is_the_rule"),
+        ("static_cast<std::uint64_t>(funds) / each", "static_cast<std::uint32_t>(funds) / each", "allowance_is_the_rule"),
         ("return (p.cell >> 16) / 4;", "return p.cell >> 16;", "allowance_is_the_rule"),
         # Who pays the fee, and an account that just reaches.
         ("r.pay_fees ? fee : 0", "r.pay_fees ? 0 : fee", "ending_is_the_rule"),
