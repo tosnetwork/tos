@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
 // Proofs over crypto/block/send-settlement.h itself, for every price and amount in its range: each
-// function fits its result and is the definition of the same step in lean/Transfer/Settle.lean, written out here with
-// the divisions and roundings of those definitions. Run by formal/check.py.
+// function fits its result and is the rule that Lean printed into ../rules/settlement.h. That those
+// rules are the settlement of the transfer rules is the theorem settle_is_printed. Run by
+// formal/check.py.
 #include <cassert>
 #include <cstdint>
 
 #include "block/send-settlement.h"
+#include "rules/settlement.h"
 
 extern "C" std::uint64_t nondet_ulong();
 extern "C" unsigned nondet_uint();
@@ -41,49 +43,49 @@ static bool same(const Trial& a, const Trial& b) {
          a.fine == b.fine;
 }
 
-// allowance, with lookFunds and MsgPrices.look.
 extern "C" void allowance_is_the_rule() {
   auto [p, r] = in_range_inputs();
-  u128 funds = r.pay_fees ? r.balance : r.balance < r.value ? r.balance : r.value;
-  u128 each = p.cell / 65536 / 4;
-  u128 rule = each == 0 ? r.limit : r.limit * each <= funds ? r.limit : funds / each;
-  assert(look_price(p) == each);
-  assert(allowance(p, r) == rule);
+  u128 look = rules::look(p.cell);
+  assert(look_price(p) == look);
+  u128 funds = rules::funds(r.pay_fees, r.balance, r.value);
+  u128 share = look == 0 ? u128{0} : rules::share(funds, look);
+  assert(allowance(p, r) == rules::allowed(look, r.limit, funds, share));
 }
 
-// MsgPrices.forward.
 extern "C" void forward_fee_is_the_rule() {
   auto [p, r] = in_range_inputs();
   u64 cells = nondet_ulong();
   u64 bits = nondet_ulong();
   __ESBMC_assume(cells <= r.limit && bits <= kMaxBits);
-  u128 rule = p.lump + (u128{p.bit} * bits + u128{p.cell} * cells + 65535) / 65536;
   u64 fee = 0;
   assert(forward_fee(p, cells, bits, fee));
-  assert(fee == rule);
+  assert(fee == rules::forward(p.lump, p.bit, p.cell, cells, bits));
 }
 
-// MsgPrices.first.
 extern "C" void first_part_is_the_rule() {
   auto [p, r] = in_range_inputs();
   u64 fee = nondet_ulong();
-  u128 mine = first_part(p, fee);
-  assert(mine == u128{fee} * p.first_frac / 65536);
-  assert(mine <= fee);
+  assert(first_part(p, fee) == rules::first(p.first_frac, fee));
 }
 
-// The branches of settle after the message was read, for every fee and first part that the proofs
-// above allow, and any fine.
+// The end of a message that was read, for any fine, fee and first part within the fee, as the theorem
+// first_within_fee says it is.
 extern "C" void ending_is_the_rule() {
   auto [p, r] = in_range_inputs();
   u128 fee = nondet_ulong();
   u128 mine = any_amount();
   u128 fine = any_amount();
   __ESBMC_assume(mine <= fee);
-  u128 debit = r.pay_fees ? r.value + fee : r.value;
-  bool refused = (!r.pay_fees && r.value < fee) || r.balance < debit;
-  Trial rule = refused ? Trial{Result::unpaid, 0, 0, 0, 0, fine}
-                       : Trial{Result::sent, debit, debit - fee, mine, fee - mine, fine};
+  u64 allowed = nondet_ulong();
+  u64 cells = nondet_ulong();
+  __ESBMC_assume(cells <= allowed);
+  u128 debit = rules::debit(r.pay_fees, r.value, fee);
+  u128 verdict = rules::verdict(allowed, cells, r.balance, debit, fee);
+  assert(verdict == 0 || verdict == 2);
+  Trial rule{Result::unpaid, 0, 0, 0, 0, fine};
+  if (verdict == 0) {
+    rule = {Result::sent, debit, rules::left(debit, fee), mine, rules::left(fee, mine), fine};
+  }
   assert(same(settle_fee(r, fee, mine, fine), rule));
 }
 
@@ -95,9 +97,12 @@ extern "C" void settle_joins_the_pieces() {
   u64 cells = nondet_ulong();
   u64 bits = nondet_ulong();
   __ESBMC_assume(allowed <= r.limit && bits <= kMaxBits);
-  u128 fine = u128{look_price(p)} * (cells < allowed ? cells : allowed);
+  bool stopped = allowed < cells;
+  // Having stopped comes before every question of money.
+  assert(stopped == (rules::verdict(allowed, cells, r.balance, any_amount(), any_amount()) == 1));
+  u128 fine = rules::fine(look_price(p), allowed, cells);
   Trial rule{Result::unread, 0, 0, 0, 0, fine};
-  if (allowed >= cells) {
+  if (!stopped) {
     u64 fee = 0;
     assert(forward_fee(p, cells, bits, fee));
     rule = settle_fee(r, fee, first_part(p, fee), fine);

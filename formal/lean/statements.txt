@@ -224,3 +224,9 @@ Transfer.stopped_reader_decides : ∀ (p : Transfer.MsgPrices) (limit b value : 
   Transfer.allowance p.look limit (Transfer.lookFunds payFees b value) < cells →
     Transfer.allowance p.look limit (Transfer.lookFunds payFees b value) < cells' →
       Transfer.settle p limit b value payFees cells bits = Transfer.settle p limit b value payFees cells' bits'
+Transfer.Printed.settle_is_printed : ∀ (p : Transfer.MsgPrices) (limit balance value : Nat) (payFees : Bool)
+  (cells bits : Nat),
+  Transfer.Printed.together p limit balance value payFees cells bits =
+    Transfer.settle p limit balance value payFees cells bits
+Transfer.Printed.first_within_fee : ∀ (firstFrac fee : Nat),
+  firstFrac ≤ 65536 → Transfer.Printed.first.apply [firstFrac, fee] ≤ fee

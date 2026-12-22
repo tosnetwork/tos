@@ -25,10 +25,12 @@ around every point where the answer changes and for a reader that has stopped.
 
   LUMP BIT CELL FIRST_FRACTION LIMIT BALANCE VALUE PAY_FEES CELLS BITS :
       ALLOWANCE (sent DEBIT NET MINE REST RESERVE | unread FINE | unpaid FINE)
+
+rules.h, rules.rs: the same definition as source for the checkers (`Transfer/Printed.lean`).
 -/
 import Simplex.Quorum
 import Simplex.Vote
-import Transfer.Settle
+import Transfer.Printed
 
 open Simplex
 
@@ -122,5 +124,7 @@ def main (args : List String) : IO UInt32 := do
   | ["decision-log"] => decisionLines.forM IO.println; return 0
   | ["quorum"] => totals.forM fun t => IO.println s!"{t} {threshold t}"; return 0
   | ["fees"] => (forwardLines ++ gasLines ++ rentLines).forM IO.println; return 0
+  | ["rules.h"] => Transfer.Printed.cppFile.forM IO.println; return 0
+  | ["rules.rs"] => Transfer.Printed.rustFile.forM IO.println; return 0
   | ["settlement"] => settlementLines.forM IO.println; return 0
-  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees | settlement"; return 2
+  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees | settlement | rules.h | rules.rs"; return 2

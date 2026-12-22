@@ -142,10 +142,14 @@ refusal is fined. **The node does not call it yet**; `transaction.cpp` still has
   rules for every price, balance, value, mode 0 to 3 and message within the cell limit
   (`settle_is_send`), and that a reader which stopped decides alike whatever it did not read
   (`stopped_reader_decides`).
-- `esbmc/settlement.cpp` proves each function of the header equal to its definition, for every price and
-  amount in `in_range`. No amount overflows there; outside it an overflow is reported, not carried on. Those definitions are written out by hand there. That they are the ones in Lean
-  is checked by `vectors/settlement.txt`, 8274 rows printed by Lean and replayed by
-  `test-send-settlement`; it is not proved.
+- `lean/Transfer/Printed.lean` writes that definition as terms of a small language, proves that the terms
+  mean it (`settle_is_printed`), and prints them as C++ and Rust into `rules/`. `check.py` refuses files
+  that are not what it prints. The printer itself is not proved; it writes one operator for each
+  constructor.
+- `esbmc/settlement.cpp` proves each function of the header equal to its printed rule, for every price and
+  amount in `in_range`. No amount overflows there; outside it an overflow is reported, not carried on.
+- `vectors/settlement.txt` holds the same definition at 8274 points and `test-send-settlement` replays it,
+  as a check that does not pass through the printer or the model checker.
 - The result is a trial. The limits on a message's bits and depth, packing it again, the total size
   limit and undoing the action phase are left to the caller and are not covered.
 
