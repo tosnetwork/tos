@@ -718,6 +718,8 @@ tos_test(test-fee-table)
 
 # The settlement of a plain send against the table printed by its proved definition.
 add_executable(test-send-settlement block/test-send-settlement.cpp)
+target_link_libraries(test-send-settlement PRIVATE tos_crypto_core)
+target_include_directories(test-send-settlement PRIVATE ${PROJECT_SOURCE_DIR})
 target_include_directories(test-send-settlement PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(test-send-settlement PRIVATE
   SETTLEMENT_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/../formal/vectors/settlement.txt"

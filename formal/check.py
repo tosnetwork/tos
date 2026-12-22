@@ -115,6 +115,7 @@ class Source:
 
 QUORUM = Source("quorum.cpp", ROOT, "tos/quorum.h", PATHS, 5)
 SETTLEMENT = Source("settlement.cpp", ROOT / "crypto", "block/send-settlement.h", ((),), 11)
+ADAPTER = Source("adapter.cpp", ROOT / "crypto", "block/send-adapter.h", ((),), 2)
 # Either solver decides every proof in the end; for these the other one takes minutes.
 SOLVERS: dict[str, str] = {
     "reading_ends_by_the_rule": "--bitwuzla",
@@ -126,7 +127,7 @@ WRAPS = ("nothing_wraps_unseen",)
 
 
 def bounded() -> None:
-    for source in (QUORUM, SETTLEMENT):
+    for source in (QUORUM, SETTLEMENT, ADAPTER):
         for options in source.paths:
             for harness in source.harnesses():
                 code, output = source.esbmc(harness, source.root, *options)
@@ -186,6 +187,15 @@ SETTLEMENT_MUTANTS = tuple(
 )  # fmt: skip
 
 
+ADAPTER_MUTANTS = (
+    ("c.from_mc || c.to_mc", "c.from_mc && c.to_mc", "plain_send_domain", ()),
+    ("balance.value, value.value", "value.value, value.value", "plain_send_domain", ()),
+    ("c.mode & ~3U", "c.mode & ~19U", "plain_send_domain", ()),
+    ("!n.unsigned_fits_bits(128) || ", "", "unsigned_conversion", ()),
+    ("result << 8", "result << 7", "unsigned_conversion", ()),
+)
+
+
 def replace_once(path: Path, old: str, new: str) -> None:
     text = path.read_text()
     if text.count(old) != 1:
@@ -194,12 +204,20 @@ def replace_once(path: Path, old: str, new: str) -> None:
 
 
 def mutants() -> None:
-    headers = ((QUORUM, QUORUM_MUTANTS), (SETTLEMENT, SETTLEMENT_MUTANTS))
+    headers = (
+        (QUORUM, QUORUM_MUTANTS),
+        (SETTLEMENT, SETTLEMENT_MUTANTS),
+        (ADAPTER, ADAPTER_MUTANTS),
+    )
     for source, broken in headers:
         for old, new, harness, options in broken:
             header = BUILD / "mutant" / source.header
             header.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source.root / source.header, header)
+            if source == ADAPTER:
+                shutil.copyfile(
+                    SETTLEMENT.root / SETTLEMENT.header, BUILD / "mutant" / SETTLEMENT.header
+                )
             replace_once(header, old, new)
             _, output = source.esbmc(harness, BUILD / "mutant", *options)
             # A mutant must be refuted; one that no longer compiles proves nothing.

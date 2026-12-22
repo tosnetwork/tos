@@ -16,7 +16,12 @@
 #include <stdexcept>
 #include <string>
 
+#include "block/send-adapter.h"
 #include "block/send-settlement.h"
+#include "common/bigint.hpp"
+#include "common/global-version.h"
+
+static_assert(tos::SUPPORTED_VERSION == 17);
 
 #ifndef SETTLEMENT_TABLE
 #error "SETTLEMENT_TABLE must name the table"
@@ -160,6 +165,32 @@ unsigned check_attempts(const char* path) {
       throw std::runtime_error("out of range: " + line);
     }
     auto got = attempt(prices, request, limits, book, seen, root_bits, ignore_errors);
+    for (unsigned chain = 0; chain < 4; ++chain) {
+      Prices outside{~std::uint64_t{0}, 0, 0, 0};
+      Context c{17,
+                unsigned(pay_fees) + 2U * unsigned(ignore_errors),
+                1,
+                true,
+                true,
+                false,
+                true,
+                true,
+                false,
+                false,
+                bool(chain & 1),
+                bool(chain & 2),
+                chain ? prices : outside,
+                chain ? outside : prices,
+                limit,
+                limits};
+      auto d = dispatch(c, book, {true, book.balance}, {true, value});
+      bool clean = !book.fines && !book.collected && !book.forwarding && !book.reserve && !book.cells && !book.bits &&
+                   !book.skipped;
+      if (d.admitted != clean ||
+          (clean && attempt(d.prices, d.request, d.limits, book, seen, root_bits, d.ignore_errors) != got)) {
+        throw std::runtime_error("adapter disagrees: " + line);
+      }
+    }
     auto colon = line.find(" : ");
     if (colon == std::string::npos) {
       throw std::runtime_error("not a row: " + line);
@@ -274,6 +305,17 @@ unsigned check_overflow() {
 }  // namespace
 
 int main() {
+  td::BigInt256 n;
+  if (convert(n).valid || convert(td::BigInt256(-1)).valid)
+    return EXIT_FAILURE;
+  for (int bit = 0; bit <= 256; ++bit) {
+    n.set_pow2(bit);
+    const auto v = convert(n);
+    if (v.valid != (bit < 128) || (v.valid && v.value != (Amount{1} << bit))) {
+      std::cerr << "wrong conversion at bit " << bit << "\n";
+      return EXIT_FAILURE;
+    }
+  }
   try {
     return check_table(SETTLEMENT_TABLE) + check_attempts(ATTEMPTS_TABLE) + check_range() + check_overflow()
                ? EXIT_FAILURE
