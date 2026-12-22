@@ -55,4 +55,24 @@ inline u128 left(u128 whole, u128 taken) {
   return (whole - taken);
 }
 
+// What two amounts come to.
+inline u128 sum(u128 a, u128 b) {
+  return (a + b);
+}
+
+// 1: one message is above what the funds or a limit allow, 0: it is not.
+inline u128 too_big(u128 allowed, u128 cells, u128 bit_limit, u128 bits, u128 depth_limit, u128 depth) {
+  return (allowed < cells ? u128{1} : (bit_limit < bits ? u128{1} : (depth_limit < depth ? u128{1} : u128{0})));
+}
+
+// 1: with this one, all messages are above a limit, 0: they are not.
+inline u128 too_much(u128 cell_limit, u128 used_cells, u128 cells, u128 bit_limit, u128 used_bits, u128 bits) {
+  return (cell_limit < (used_cells + cells) ? u128{1} : (bit_limit < (used_bits + bits) ? u128{1} : u128{0}));
+}
+
+// 0: sent, 1: refused and skipped, otherwise the result of the refusal.
+inline u128 answer(u128 code, u128 ignore_errors) {
+  return (code == u128{0} ? u128{0} : (ignore_errors == u128{0} ? code : u128{1}));
+}
+
 }  // namespace rules

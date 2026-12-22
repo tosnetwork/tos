@@ -101,6 +101,12 @@ constexpr std::uint64_t allowance(const Prices& p, const Request& r) {
   return static_cast<std::uint64_t>(funds / each);
 }
 
+// What reading `cells` of a message costs when it is not sent. A reader that passed `allowed` has
+// read no more than that for which the funds were there.
+constexpr Amount read_fine(const Prices& p, std::uint64_t allowed, std::uint64_t cells) {
+  return wide_mul(look_price(p), cells < allowed ? cells : allowed);
+}
+
 // The forwarding fee of a message in `out`, and whether it fits. One that does not is not to be used.
 constexpr bool forward_fee(const Prices& p, std::uint64_t cells, std::uint64_t bits, std::uint64_t& out) {
   Amount price = 0;
@@ -136,7 +142,7 @@ constexpr Trial settle_fee(const Request& r, Amount fee, Amount mine, Amount fin
 // `allowed`, the allowance, has stopped there.
 constexpr Trial settle(const Prices& p, const Request& r, std::uint64_t allowed, std::uint64_t cells,
                        std::uint64_t bits) {
-  const Amount fine = wide_mul(look_price(p), cells < allowed ? cells : allowed);
+  const Amount fine = read_fine(p, allowed, cells);
   if (allowed < cells) {
     return {Result::unread, 0, 0, 0, 0, fine};
   }
@@ -145,6 +151,119 @@ constexpr Trial settle(const Prices& p, const Request& r, std::uint64_t allowed,
     return {Result::overflow, 0, 0, 0, 0, 0};
   }
   return settle_fee(r, fee, first_part(p, fee), fine);
+}
+
+// The limits beside `Request::limit`: on one message, and on all messages of an action phase.
+struct Limits {
+  std::uint64_t bits;
+  std::uint64_t depth;
+  std::uint64_t all_cells;
+  std::uint64_t all_bits;
+};
+
+// What a reader counted below the root of the message.
+struct Seen {
+  std::uint64_t cells;
+  std::uint64_t bits;
+  std::uint64_t depth;
+};
+
+// The running amounts of an action phase.
+struct Book {
+  Amount balance;
+  Amount fines;
+  Amount collected;   // fees of this transaction
+  Amount forwarding;  // all forwarding fees, the collected part included
+  Amount reserve;     // due for sent messages if the phase fails later
+  Amount cells;
+  Amount bits;
+  Amount skipped;
+};
+
+// The result codes of the action phase.
+enum class Code : std::uint32_t { sent = 0, skipped = 1, unpaid = 37, too_big = 40, too_much = 47 };
+
+// What an attempt comes to. While `packed` is false and the code is `sent`, the message is still to
+// be packed, and `cells` and `bits` are without its root.
+struct Ending {
+  bool fits;  // whether every amount does; if not, nothing else here is to be used
+  bool packed;
+  Code code;
+  Amount debit;
+  Amount net;
+  Amount mine;
+  Amount rest;
+  Amount fine;
+  Amount cells;
+  Amount bits;
+};
+
+constexpr Ending refusal(Code code, Amount fine) {
+  return {true, false, code, 0, 0, 0, 0, fine, 0, 0};
+}
+
+// Whether one message is above what the funds or a limit allow. This comes before any question of
+// money, and bounds the bits that `settle` is given.
+constexpr bool too_big(const Limits& l, std::uint64_t allowed, const Seen& seen) {
+  return allowed < seen.cells || l.bits < seen.bits || l.depth < seen.depth;
+}
+
+// The attempt up to the point where the message is packed.
+constexpr Ending end_reading(const Prices& p, const Request& r, const Limits& l, std::uint64_t allowed,
+                             const Seen& seen) {
+  if (too_big(l, allowed, seen)) {
+    return refusal(Code::too_big, read_fine(p, allowed, seen.cells));
+  }
+  const Trial t = settle(p, r, allowed, seen.cells, seen.bits);
+  if (t.result == Result::unpaid) {
+    return refusal(Code::unpaid, t.fine);
+  }
+  return {t.result == Result::sent, false, Code::sent, t.debit, t.net, t.mine, t.rest, t.fine, seen.cells, seen.bits};
+}
+
+// The attempt once the message is packed under a root of `root_bits`. A message that does not fit
+// under one is laid out again instead, from the start.
+constexpr Ending end_packing(const Limits& l, const Book& book, const Ending& e, std::uint64_t root_bits) {
+  if (e.code != Code::sent || e.packed) {
+    return e;
+  }
+  Ending done = e;
+  done.packed = true;
+  Amount all_cells = 0;
+  Amount all_bits = 0;
+  const bool cells_fit = checked_add(e.cells, 1, done.cells) && checked_add(book.cells, done.cells, all_cells);
+  const bool bits_fit = checked_add(e.bits, root_bits, done.bits) && checked_add(book.bits, done.bits, all_bits);
+  done.fits = e.fits && cells_fit && bits_fit;
+  if (done.fits && (l.all_cells < all_cells || l.all_bits < all_bits)) {
+    return refusal(Code::too_much, e.fine);
+  }
+  return done;
+}
+
+// What the action phase reports. A refusal that is ignored is skipped; its fine is due all the same.
+constexpr Code answer(Code code, bool ignore_errors) {
+  return code != Code::sent && ignore_errors ? Code::skipped : code;
+}
+
+// The one change of the running amounts, in `out`, and whether it can be made. If not, `out` is
+// untouched, also when it is `book` itself.
+constexpr bool finish(const Book& book, bool ignore_errors, const Ending& e, Book& out) {
+  Book after = book;
+  bool fits = e.fits;
+  if (e.code != Code::sent) {
+    fits = fits && checked_sub(book.balance, e.fine, after.balance) && checked_add(book.fines, e.fine, after.fines) &&
+           checked_add(book.skipped, ignore_errors ? 1 : 0, after.skipped);
+  } else {
+    Amount fee = 0;
+    fits = fits && e.packed && checked_sub(book.balance, e.debit, after.balance) &&
+           checked_add(book.collected, e.mine, after.collected) && checked_add(e.mine, e.rest, fee) &&
+           checked_add(book.forwarding, fee, after.forwarding) && checked_add(book.reserve, e.fine, after.reserve) &&
+           checked_add(book.cells, e.cells, after.cells) && checked_add(book.bits, e.bits, after.bits);
+  }
+  if (fits) {
+    out = after;
+  }
+  return fits;
 }
 
 }  // namespace block::settlement

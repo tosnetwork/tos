@@ -132,28 +132,39 @@ accounts frozen or deleted for debt are outside the rules, and so is the collect
 fees by the block. No model checker has read the nodes' transaction code: a step that both
 nodes get wrong only for a transfer unlike those in the cases would not be seen here.
 
-### The settlement of one send
+### One attempt of a send
 
 `crypto/block/send-settlement.h` computes what a plain send comes to: how many cells of the message the
-funds let the node read, the fee and its first part, and then what is debited, what arrives and what a
-refusal is fined. **The node does not call it yet**; `transaction.cpp` still has its own arithmetic.
+funds let the node read, whether its size is allowed, the fee and its first part, what is debited, what
+arrives, what a refusal is fined, and the running amounts of the action phase after it. **The node does
+not call it yet**; `transaction.cpp` still has its own arithmetic.
 
-- `lean/Transfer/Settle.lean` states the same steps and proves that they are `send` of the transfer
-  rules for every price, balance, value, mode 0 to 3 and message within the cell limit
-  (`settle_is_send`), and that a reader which stopped decides alike whatever it did not read
-  (`stopped_reader_decides`).
-- `lean/Transfer/Printed.lean` writes that definition as terms of a small language, proves that the terms
-  mean it (`settle_is_printed`), and prints them as C++ and Rust into `rules/`. `check.py` refuses files
-  that are not what it prints. The printer itself is not proved; it writes one operator for each
-  constructor.
+- `lean/Transfer/Settle.lean` states the steps that concern money and proves that they are `send` of the
+  transfer rules for every price, balance, value, mode 0 to 3 and message within the cell limit
+  (`settle_is_send`).
+- `lean/Transfer/Attempt.lean` adds what `send` does not have: the limits on the size of one message and
+  of all messages, laying a message out again, and the running amounts. An attempt that meets no limit
+  has the amounts and the message of `send` (`attempt_is_send`), and so has one whose reader stopped for
+  lack of funds, whatever it had counted by then (`stopped_is_send`). A message above a limit on one
+  message is refused before any question of money (`size_comes_first`); the limits on all messages come
+  after it. An end takes no more than the balance and loses nothing (`attempt_sound`,
+  `finish_conserves`), and the first layout that comes to an end decides, be it sent or refused
+  (`firstEnd_is_first`).
+- `lean/Transfer/Printed.lean` writes those definitions as terms of a small language, proves that the
+  terms mean them (`settle_is_printed`, `attempt_is_printed`, `finish_is_printed`), and prints them as
+  C++ and Rust into `rules/`. `check.py` refuses files that are not what it prints. The printer itself is
+  not proved; it writes one operator for each constructor.
 - `esbmc/settlement.cpp` proves each function of the header equal to its printed rule, for every price and
-  amount in `in_range`. No amount overflows there; outside it an overflow is reported, not carried on.
-- `vectors/settlement.txt` holds the same definition at 8274 points and `test-send-settlement` replays it,
-  as a check that does not pass through the printer or the model checker.
-- The result is a trial. The limits on a message's bits and depth, packing it again, the total size
-  limit and undoing the action phase are left to the caller and are not covered.
+  amount in `in_range` and running totals below 2^126. No amount overflows there. For any amounts at
+  all, a book is changed by exactly what the end says, without wrapping, or not at all
+  (`nothing_wraps_unseen`).
+- `vectors/settlement.txt` and `vectors/attempts.txt` hold the same definitions at 8274 and 2688 points and
+  `test-send-settlement` replays them, as a check that does not pass through the printer or the model
+  checker.
+- What a reader counts, whether a message fits a cell, the bits of its root, and the layouts a node tries
+  are inputs. A node that runs out of layouts, and undoing the action phase, are not covered.
 
-The Rust node has the same functions, with its own proofs and a copy of the table.
+The Rust node has the same functions, with its own proofs and a copy of the tables.
 
 ## Why a green result means something
 
@@ -164,7 +175,7 @@ The Rust node has the same functions, with its own proofs and a copy of the tabl
   Byzantine one**; four tolerate one.
 - The log's rule is needed: `Journal.forgetting_is_unsafe` signs a conflict when a write whose
   outcome is unknown is treated as not made.
-- The checks can fail: `check.py mutants` breaks the header five ways and plants theorems without
+- The checks can fail: `check.py mutants` breaks the headers 29 ways and plants theorems without
   a proof, and requires each to be refused.
 
 ## Which guarantee rests on what

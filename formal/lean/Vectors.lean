@@ -26,6 +26,13 @@ around every point where the answer changes and for a reader that has stopped.
   LUMP BIT CELL FIRST_FRACTION LIMIT BALANCE VALUE PAY_FEES CELLS BITS :
       ALLOWANCE (sent DEBIT NET MINE REST RESERVE | unread FINE | unpaid FINE)
 
+attempts: one attempt of a send and the running amounts after it, by `attempt` and `finish`. A BOOK
+is BALANCE FINES COLLECTED FORWARDING RESERVE CELLS BITS SKIPPED, a RESULT 0 for sent, 1 for skipped
+or the code of the refusal, and NET REST what the message carries.
+
+  LUMP BIT CELL FIRST_FRACTION LIMIT BIT_LIMIT DEPTH_LIMIT ALL_CELLS ALL_BITS BOOK VALUE PAY_FEES
+      IGNORE_ERRORS CELLS BITS DEPTH ROOT_BITS : RESULT BOOK NET REST
+
 rules.h, rules.rs: the same definition as source for the checkers (`Transfer/Printed.lean`).
 -/
 import Simplex.Quorum
@@ -119,6 +126,41 @@ def settlementLines : List String :=
               s!"{p.lump} {p.bit} {p.cell} {p.firstFrac} {limit} {balance} {value} {pay.toNat} " ++
                 s!"{s.cells} {s.bits} : {allowed} {showTrial trial}"
 
+def showBook (b : Transfer.Book) : String :=
+  s!"{b.balance} {b.fines} {b.collected} {b.forwarding} {b.reserve} {b.cells} {b.bits} {b.skipped}"
+
+/-- One message of three cells against every limit, from an empty and from a used book. -/
+def attemptLines : List String :=
+  let books : List Transfer.Book := [⟨0, 0, 0, 0, 0, 0, 0, 0⟩, ⟨0, 7, 11, 13, 17, 19, 23, 2⟩]
+  let root := 200
+  (msgPrices.take 3).flatMap fun p =>
+    [(3, 1315, 2), (0, 0, 0)].flatMap fun (cells, bits, depth) =>
+      let fee := p.forward ⟨cells, bits⟩
+      let fine := p.look * cells
+      books.flatMap fun empty =>
+        let exact : Transfer.Limits :=
+          ⟨8192, bits, depth, empty.cells + cells + 1, empty.bits + bits + root⟩
+        let limits := [exact, { exact with cells := 2 }, { exact with bits := bits - 1 },
+          { exact with depth := depth - 1 }, { exact with allCells := empty.cells + cells },
+          { exact with allBits := empty.bits + bits + root - 1 }]
+        limits.eraseDups.flatMap fun l =>
+          [(false, false), (false, true), (true, false), (true, true)].flatMap fun (pay, ignore) =>
+            [fee - 1, fee, fee + 5].eraseDups.flatMap fun value =>
+              let needed := if pay then value + fee else value
+              [0, fine, needed - 1, needed, 2 ^ 121 - 1].eraseDups.map fun balance =>
+                let book := { empty with balance }
+                let given := s!"{p.lump} {p.bit} {p.cell} {p.firstFrac} {l.cells} {l.bits} " ++
+                  s!"{l.depth} {l.allCells} {l.allBits} {showBook book} {value} {pay.toNat} " ++
+                  s!"{ignore.toNat} {cells} {bits} {depth} {root} : "
+                match Transfer.attempt p l book value pay ⟨cells, bits, depth, some root⟩ with
+                | none => given ++ "none"
+                | some e =>
+                  let (after, result) := book.finish ignore e
+                  let carried := match e with
+                    | .sent _ net _ rest _ _ _ => s!"{net} {rest}"
+                    | .refused _ _ => "0 0"
+                  given ++ s!"{Transfer.Printed.Result.number result} {showBook after} {carried}"
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["decision-log"] => decisionLines.forM IO.println; return 0
@@ -126,5 +168,6 @@ def main (args : List String) : IO UInt32 := do
   | ["fees"] => (forwardLines ++ gasLines ++ rentLines).forM IO.println; return 0
   | ["rules.h"] => Transfer.Printed.cppFile.forM IO.println; return 0
   | ["rules.rs"] => Transfer.Printed.rustFile.forM IO.println; return 0
+  | ["attempts"] => attemptLines.forM IO.println; return 0
   | ["settlement"] => settlementLines.forM IO.println; return 0
-  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees | settlement | rules.h | rules.rs"; return 2
+  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees | settlement | attempts | rules.h | rules.rs"; return 2

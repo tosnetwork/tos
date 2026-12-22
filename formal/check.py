@@ -25,7 +25,7 @@ ROOT = FORMAL.parent
 BUILD = FORMAL / "build"
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 STATEMENTS = FORMAL / "lean/statements.txt"
-TABLES = ("decision-log", "quorum", "fees", "settlement")
+TABLES = ("decision-log", "quorum", "fees", "settlement", "attempts")
 HARNESS = re.compile(r'^extern "C" void (\w+)\(\) \{', re.M)
 
 
@@ -97,24 +97,32 @@ class Source:
     root: Path
     header: str
     paths: tuple[tuple[str, ...], ...]
+    count: int
 
     def esbmc(self, harness: str, root: Path, *options: str) -> tuple[int, str]:
         return run(
             "esbmc", str(FORMAL / "esbmc" / self.proofs), "-I", str(FORMAL / "esbmc/include"), "-I", str(FORMAL), "-I", str(root),
-            *options, "--function", harness, "--std", "c++20", "--unsigned-overflow-check", "--timeout", "600",
+            *options, SOLVERS.get(harness, "--boolector"), "--function", harness, "--std", "c++20", "--timeout", "600",
+            *(() if harness in WRAPS else ("--unsigned-overflow-check",)),
         )  # fmt: skip
 
     def harnesses(self) -> list[str]:
         found = HARNESS.findall((FORMAL / "esbmc" / self.proofs).read_text())
-        if len(found) != 5:
-            fail(f"five proofs in {self.proofs}, found {len(found)}")
+        if len(found) != self.count:
+            fail(f"{self.count} proofs in {self.proofs}, found {len(found)}")
         return found
 
 
-QUORUM = Source("quorum.cpp", ROOT, "tos/quorum.h", PATHS)
-SETTLEMENT = Source(
-    "settlement.cpp", ROOT / "crypto", "block/send-settlement.h", (("--boolector",),)
-)
+QUORUM = Source("quorum.cpp", ROOT, "tos/quorum.h", PATHS, 5)
+SETTLEMENT = Source("settlement.cpp", ROOT / "crypto", "block/send-settlement.h", ((),), 11)
+# Either solver decides every proof in the end; for these the other one takes minutes.
+SOLVERS: dict[str, str] = {
+    "reading_ends_by_the_rule": "--bitwuzla",
+    "finishing_is_the_rule": "--bitwuzla",
+}
+# `checked_add` finds an overflow by letting the sum wrap. The other proofs are of amounts whose sums
+# do not, and show it; this one is of the sums that do.
+WRAPS = ("nothing_wraps_unseen",)
 
 
 def bounded() -> None:
@@ -153,6 +161,28 @@ SETTLEMENT_MUTANTS = tuple(
         # A reader that has stopped goes on, or a sent message leaves no fine behind.
         ("if (allowed < cells) {", "if (allowed + 1 < cells) {", "settle_joins_the_pieces"),
         ("debit, net, mine, rest, fine}", "debit, net, mine, rest, 0}", "ending_is_the_rule"),
+        # A limit on one message that is not looked at, or that a message may not reach.
+        (" || l.depth < seen.depth;", ";", "reading_ends_by_the_rule"),
+        ("l.bits < seen.bits", "l.bits <= seen.bits", "reading_ends_by_the_rule"),
+        # The root is not counted, or only this message is.
+        ("checked_add(e.cells, 1, done.cells)", "checked_add(e.cells, 0, done.cells)", "packing_ends_by_the_rule"),
+        ("l.all_bits < all_bits", "l.all_bits < done.bits", "packing_ends_by_the_rule"),
+        # No fine for an ignored refusal, a refusal that is not ignored, or a fee booked in part.
+        ("checked_sub(book.balance, e.fine, after.balance)",
+         "checked_sub(book.balance, ignore_errors ? 0 : e.fine, after.balance)", "finishing_is_the_rule"),
+        ("return code != Code::sent && ignore_errors ?", "return ignore_errors ?", "finishing_is_the_rule"),
+        ("checked_add(book.forwarding, fee,", "checked_add(book.forwarding, e.rest,", "finishing_is_the_rule"),
+        ("checked_add(book.reserve, e.fine,", "checked_add(book.reserve, 0,", "finishing_is_the_rule"),
+        # An amount that does not fit is booked.
+        ("bool fits = e.fits;", "bool fits = e.fits && e.packed;", "finishing_is_the_rule"),
+        ("bool fits = e.fits;", "bool fits = true;", "an_open_end_is_not_finished"),
+        # An overflow that is forgotten, or a book that is changed in part.
+        ("done.fits = e.fits && ", "done.fits = ", "nothing_wraps_unseen"),
+        ("cells_fit && bits_fit;", "cells_fit;", "nothing_wraps_unseen"),
+        ("&& checked_add(book.cells, done.cells, all_cells);", "&& (checked_add(book.cells, done.cells, all_cells) || true);",
+         "nothing_wraps_unseen"),
+        ("if (done.fits && (l.all_cells", "if ((l.all_cells", "nothing_wraps_unseen"),
+        ("  if (fits) {\n    out = after;\n  }\n", "  out = after;\n", "nothing_wraps_unseen"),
     )
 )  # fmt: skip
 
