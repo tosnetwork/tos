@@ -19,10 +19,16 @@ size limits, the flat gas limit.
   forward LUMP BIT CELL FIRST_FRACTION CELLS BITS : FEE FIRST_PART
   gas FLAT_LIMIT FLAT_PRICE PRICE USED : FEE
   rent BIT CELL CELLS BITS SECONDS : DUE
+
+settlement: what one send comes to, by the definition `settle_is_send` is about, for funds on and
+around every point where the answer changes and for a reader that has stopped.
+
+  LUMP BIT CELL FIRST_FRACTION LIMIT BALANCE VALUE PAY_FEES CELLS BITS :
+      ALLOWANCE (sent DEBIT NET MINE REST RESERVE | unread FINE | unpaid FINE)
 -/
 import Simplex.Quorum
 import Simplex.Vote
-import Transfer.Rules
+import Transfer.Settle
 
 open Simplex
 
@@ -87,9 +93,29 @@ def rentLines : List String :=
       [0, 1, 2, 65535, 65536, 86400, 2 ^ 31].map fun t =>
         s!"rent {p.bit} {p.cell} {s.cells} {s.bits} {t} : {p.due s t 0}"
 
+def showTrial : Transfer.Trial → String
+  | .sent debit net mine rest reserve => s!"sent {debit} {net} {mine} {rest} {reserve}"
+  | .refused .unread fine => s!"unread {fine}"
+  | .refused .unpaid fine => s!"unpaid {fine}"
+
+def settlementLines : List String :=
+  msgPrices.flatMap fun p =>
+    [⟨0, 0⟩, ⟨1, 96⟩, ⟨3, 1315⟩, ⟨8192, 2 ^ 21⟩, ⟨8193, 2 ^ 21⟩].flatMap fun (s : Transfer.Size) =>
+      let fee := p.forward s
+      let look := p.look * s.cells
+      [false, true].flatMap fun pay =>
+        (([0, 1000000000, 2 ^ 120 - 1] ++ around look ++ around fee).eraseDups).flatMap fun value =>
+          (([0, 2 ^ 121 - 1] ++ around look ++ around value ++ around (value + fee)).eraseDups).map
+            fun balance =>
+              let allowed := Transfer.allowance p.look 8192 (Transfer.lookFunds pay balance value)
+              let trial := Transfer.settle p 8192 balance value pay s.cells s.bits
+              s!"{p.lump} {p.bit} {p.cell} {p.firstFrac} 8192 {balance} {value} {pay.toNat} " ++
+                s!"{s.cells} {s.bits} : {allowed} {showTrial trial}"
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["decision-log"] => decisionLines.forM IO.println; return 0
   | ["quorum"] => totals.forM fun t => IO.println s!"{t} {threshold t}"; return 0
   | ["fees"] => (forwardLines ++ gasLines ++ rentLines).forM IO.println; return 0
-  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees"; return 2
+  | ["settlement"] => settlementLines.forM IO.println; return 0
+  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees | settlement"; return 2
