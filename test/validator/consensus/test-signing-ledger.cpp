@@ -20,8 +20,10 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -30,6 +32,7 @@
 #include "td/actor/coro_utils.h"
 #include "td/utils/logging.h"
 #include "td/utils/misc.h"
+#include "tos/quorum.h"
 #include "tos/tos-shard.h"
 #include "validator/consensus/signing-ledger.h"
 
@@ -112,6 +115,67 @@ void test_index() {
     require(index.check(c.next) == c.expected, c.what);
   }
   std::printf("index: %zu cases\n", cases.size());
+}
+
+// ===== The conflict rules and the threshold against the proved tables =====
+
+// formal/lean proves the protocol safe under one conflict rule and one threshold, and prints
+// both as tables. The tables are complete: every sequence of one to four votes in one slot, over
+// three candidates, reaches every state of a slot and puts every request to it.
+std::ifstream open_table(const char* name) {
+  std::ifstream table(std::string(TOS_FORMAL_VECTORS_DIR) + "/" + name);
+  require(table.good(), std::string("the proved table ") + name + " opens");
+  return table;
+}
+
+void test_proved_decisions() {
+  auto table = open_table("decision-log.txt");
+  std::string line;
+  std::size_t lines = 0;
+  while (std::getline(table, line)) {
+    const auto split = line.find(" : ");
+    require(split != std::string::npos, "votes : verdicts");
+    std::istringstream votes(line.substr(0, split)), verdicts(line.substr(split + 3));
+    DecisionIndex index;
+    std::string vote, verdict;
+    while (votes >> vote) {
+      require(static_cast<bool>(verdicts >> verdict), "a verdict for each vote: " + line);
+      Decision decision = skip(7);
+      if (vote.size() == 2 && vote[0] == 'N') {
+        decision = notar(7, static_cast<unsigned char>(vote[1]));
+      } else if (vote.size() == 2 && vote[0] == 'F') {
+        decision = final_vote(7, static_cast<unsigned char>(vote[1]));
+      } else {
+        require(vote == "S", "a known vote: " + line);
+      }
+      const Check check = index.check(decision);
+      const char* actual = check == Check::New ? "new" : check == Check::Same ? "same" : "conflict";
+      require(verdict == actual, line + " (" + vote + " is " + actual + ")");
+      if (check == Check::New) {
+        index.apply(decision);
+      }
+    }
+    require(!(verdicts >> verdict), "a vote for each verdict: " + line);
+    ++lines;
+  }
+  require(lines == 7 + 7 * 7 + 7 * 7 * 7 + 7 * 7 * 7 * 7, "the decision table is complete");
+  std::printf("proved decisions: %zu sequences\n", lines);
+}
+
+void test_proved_quorum() {
+  static_assert(std::is_same_v<ValidatorWeight, std::uint64_t>, "formal/esbmc checks 64-bit weights");
+  auto table = open_table("quorum.txt");
+  ValidatorWeight total, threshold;
+  std::size_t lines = 0;
+  while (table >> total >> threshold) {
+    require(quorum_threshold(total) == threshold, "the threshold of " + std::to_string(total));
+    require(quorum_threshold_portable(total) == threshold, "the portable threshold of " + std::to_string(total));
+    require(has_quorum(threshold, total), "the threshold is a quorum of " + std::to_string(total));
+    require(threshold == 0 || !has_quorum(threshold - 1, total), "less is not, of " + std::to_string(total));
+    ++lines;
+  }
+  require(table.eof() && lines == 88, "the quorum table is complete");
+  std::printf("proved quorum: %zu totals\n", lines);
 }
 
 // ===== The unknown-history fence, as a rule =====
@@ -1269,6 +1333,8 @@ int main() {
   td::Time::allow_freezes();  // before the first clock read
   SET_VERBOSITY_LEVEL(verbosity_ERROR);
   test_index();
+  test_proved_decisions();
+  test_proved_quorum();
   test_fence_rule();
   test_fence_block_rule();
   test_capacity_estimate();

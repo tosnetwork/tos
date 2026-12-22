@@ -138,24 +138,24 @@ The protocol targets a fixed block production rate, controlled by the {\tt targe
 %========================================================================
 \mysection{Three-Stage Voting Model}\label{sect:voting}
 
-The core innovation of Simplex is its explicit three-stage voting model. Each slot progresses through up to three independent voting stages, each requiring a supermajority (more than $2/3$ of total validator weight) to form a {\em certificate}.
+The core innovation of Simplex is its explicit three-stage voting model. Each slot progresses through up to three independent voting stages, each requiring a supermajority (at least $2/3$ of total validator weight) to form a {\em certificate}.
 
 \nxpoint\emb{BFT weight threshold}\label{p:threshold}
 Let $W_{\text{total}}$ denote the total weight of all validators in the current validator set. The BFT weight threshold for certificate formation is:
 \begin{equation}\label{eq:threshold}
-  W_{\text{thresh}} = \left\lfloor \frac{2 \cdot W_{\text{total}}}{3} \right\rfloor + 1
+  W_{\text{thresh}} = \left\lceil \frac{2 \cdot W_{\text{total}}}{3} \right\rceil
 \end{equation}
-A certificate is valid if and only if the sum of weights of the signing validators meets or exceeds $W_{\text{thresh}}$. Under the standard BFT assumption $f<n/3$, honest validators always control at least $W_{\text{total}} - W_f > 2W_{\text{total}}/3$ weight, guaranteeing that certificates can always be formed by the honest majority.
+A certificate is valid if and only if the sum of weights of the signing validators meets or exceeds $W_{\text{thresh}}$. Under the standard BFT assumption that Byzantine validators hold weight $W_f < W_{\text{total}}/3$, honest validators always control $W_{\text{total}} - W_f > 2W_{\text{total}}/3$ weight, guaranteeing that certificates can always be formed by the honest majority. Two certificates share at least $2W_{\text{thresh}} - W_{\text{total}} \geq W_{\text{total}}/3 > W_f$ weight, hence an honest validator. The bound is strict: a committee of three validators of equal weight tolerates no Byzantine one. The overlap and the strictness of the bound are proved in {\tt formal/}.
 
 \nxpoint\emb{Stage 1: Notarization}\label{p:notarize}
 The first stage establishes {\em block availability}. When a validator receives a candidate block from the slot's leader and verifies its validity:
 \begin{enumerate}
-\item The validator broadcasts a $\NotarizeVote(\text{candidate\_id})$ signed with its Ed25519 key.
+\item The validator broadcasts a $\NotarizeVote(\text{candidate\_id})$ signed with its ML-DSA-44 consensus key.
 \item The {\tt PoolImpl} aggregates incoming notarize votes per candidate.
 \item When the accumulated weight for a candidate reaches $W_{\text{thresh}}$, a {\em notarization certificate\/} $\NotarCert$ is formed by collecting the individual signatures.
 \end{enumerate}
 
-The notarization certificate proves that at least $2/3+1$ of validator weight has seen and validated the candidate block. This is a necessary prerequisite for finalization.
+The notarization certificate proves that at least $2/3$ of validator weight has seen and validated the candidate block. This is a necessary prerequisite for finalization.
 
 \nxpoint\emb{Stage 2: Skip}\label{p:skip}
 The skip stage provides {\em liveness} when the leader fails. If a validator does not receive a valid candidate block within the configured timeout:
@@ -164,7 +164,7 @@ The skip stage provides {\em liveness} when the leader fails. If a validator doe
 \item When skip votes accumulate to $W_{\text{thresh}}$, a {\em skip certificate\/} $\SkipCert$ is formed.
 \end{enumerate}
 
-The skip certificate proves that at least $2/3+1$ of validator weight has agreed to advance beyond this slot. It does not prove that no candidate for the slot exists: a notarization certificate may also exist before finality. The protocol then advances to the next slot.
+The skip certificate proves that at least $2/3$ of validator weight has agreed to advance beyond this slot. It does not prove that no candidate for the slot exists: a notarization certificate may also exist before finality. The protocol then advances to the next slot.
 
 \nxsubpoint\emb{Timeout mechanism}
 The timeout for producing a skip vote is managed by {\tt ConsensusImpl}:
@@ -198,7 +198,7 @@ The protocol enforces strict per-validator, per-slot voting invariants to preven
 Any violation of these invariants constitutes a {\em misbehavior report} containing the two conflicting signed votes as cryptographic proof of equivocation.
 
 \nxpoint\emb{Safety argument}\label{p:safety}
-Notarization and skip certificates may coexist for one slot: an honest validator may sign both votes before finalization. The safety-critical exclusion is between a finalization certificate and a skip certificate. Their supermajority signer sets intersect in more than one third of total validator weight, whose honest members cannot sign both votes by Invariant~5. Under $f<n/3$, the two certificates cannot coexist.
+Notarization and skip certificates may coexist for one slot: an honest validator may sign both votes before finalization. The safety-critical exclusion is between a finalization certificate and a skip certificate. Their supermajority signer sets intersect in at least one third of total validator weight, whose honest members cannot sign both votes by Invariant~5. Under $f<n/3$, the two certificates cannot coexist.
 
 Two finalization certificates for different candidates in the same slot also cannot coexist under $f<n/3$. A dual-certified notarize/skip slot may cause nodes to construct different pre-finality branches. Once a candidate has signed an exact parent CandidateId, state resolution must follow that explicit chain; local skip evidence cannot erase its ancestor.
 
@@ -211,7 +211,7 @@ A certificate is a pair consisting of a vote and a set of validator signatures:
 \begin{equation}
   \text{Certificate}\langle T \rangle = (v : T,\; \text{sigs} : \{(\text{idx}_i, \sigma_i)\}_{i \in S})
 \end{equation}
-where $T \in \{\NotarizeVote, \FinalizeVote, \SkipVote\}$, $\text{idx}_i$ is the validator index, $\sigma_i$ is an Ed25519 signature over the canonical serialization of $v$ within the session context, and $S$ is a subset of validators with $\sum_{i \in S} w_i \geq W_{\text{thresh}}$.
+where $T \in \{\NotarizeVote, \FinalizeVote, \SkipVote\}$, $\text{idx}_i$ is the validator index, $\sigma_i$ is an ML-DSA-44 signature over the canonical serialization of $v$ within the session context, and $S$ is a subset of validators with $\sum_{i \in S} w_i \geq W_{\text{thresh}}$.
 
 \nxpoint\emb{Signature scope}\label{p:sig.scope}
 Each vote is signed over a canonical byte string that includes:
@@ -226,7 +226,7 @@ This prevents cross-session replay attacks and ensures that a signature for one 
 \nxpoint\emb{Aggregation in PoolImpl}\label{p:pool.agg}
 The {\tt PoolImpl} component maintains per-slot, per-candidate weight accumulators. When a new signed vote arrives:
 \begin{enumerate}
-\item The signature is verified against the validator's Ed25519 public key and the session identifier.
+\item The signature is verified against the validator's ML-DSA-44 public key and the session identifier.
 \item The vote is checked against voting invariants (cf.~\ptref{p:invariants}). If it conflicts with a previously recorded vote from the same validator, a misbehavior report is generated.
 \item The validator's weight is added to the appropriate accumulator.
 \item If the accumulator reaches $W_{\text{thresh}}$, the certificate is formed by collecting all recorded signatures for that vote.
@@ -373,7 +373,7 @@ The following parameters control Simplex consensus behavior. They are set via th
 \hline
 {\tt bad\_signature\_ban\_duration} & 5\,s & Temporary ban for invalid signatures \\
 \hline
-{\tt BFT threshold} & $\lfloor 2W/3 \rfloor + 1$ & Weight required for certificate formation \\
+{\tt BFT threshold} & $\lceil 2W/3 \rceil$ & Weight required for certificate formation \\
 \hline
 \end{tabular}
 \end{center}
@@ -403,7 +403,7 @@ Implementation & $\sim$10K LOC & $\sim$3.3K LOC \\
 \hline
 Byzantine threshold & $f < n/3$ & $f < n/3$ \\
 \hline
-Cryptography & Ed25519 signatures & Ed25519 signatures \\
+Cryptography & Ed25519 signatures & ML-DSA-44 signatures \\
 \hline
 \end{tabular}
 \end{center}

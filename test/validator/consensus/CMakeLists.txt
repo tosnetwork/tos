@@ -46,6 +46,7 @@ target_link_libraries(test-consensus PRIVATE
 add_executable(test-signing-ledger test-signing-ledger.cpp)
 target_include_directories(test-signing-ledger PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(test-signing-ledger PRIVATE validator tdactor tdutils)
+target_compile_definitions(test-signing-ledger PRIVATE TOS_FORMAL_VECTORS_DIR="${CMAKE_SOURCE_DIR}/formal/vectors")
 add_test(NAME signing-ledger COMMAND test-signing-ledger)
 set_tests_properties(signing-ledger PROPERTIES TIMEOUT 120)
 

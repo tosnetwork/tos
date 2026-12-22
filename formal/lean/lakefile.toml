@@ -1,0 +1,9 @@
+name = "simplex-proofs"
+defaultTargets = ["Simplex", "vectors"]
+
+[[lean_lib]]
+name = "Simplex"
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"
