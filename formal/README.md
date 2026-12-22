@@ -228,7 +228,9 @@ The 192 cases cover both chains at each endpoint, two cell prices,
 modes 0 through 3, inline and retried messages, size errors before and
 after packing, and insufficient funds. Each row starts with fresh state.
 Only ordinary internal messages without StateInit or extra currencies
-are exercised. The candidate uses the actual counter and serializer.
+are exercised. The fixture supplies the candidate counts and constructs
+the expected message with CellBuilder. The production side runs the
+counter and serializer through prepare_action_phase.
 
 The ordered SEND fields are ordinal, effective result (1 for skipped),
 remaining balance, fine, action fee excluding fine, forwarding fees,
