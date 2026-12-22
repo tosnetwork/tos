@@ -10,6 +10,8 @@ on:
       - crypto/block/send-settlement.h
       - crypto/block/send-adapter.h
       - crypto/block/transaction.cpp
+      - crypto/block/transaction.h
+      - crypto/block/mc-config.h
       - common/global-version.h
       - .github/workflows/formal.yml
   pull_request:

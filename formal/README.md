@@ -136,8 +136,9 @@ nodes get wrong only for a transfer unlike those in the cases would not be seen 
 
 `crypto/block/send-settlement.h` computes what a plain send comes to: how many cells of the message the
 funds let the node read, whether its size is allowed, the fee and its first part, what is debited, what
-arrives, what a refusal is fined, and the running amounts of the action phase after it. **The node does
-not call it yet**; `transaction.cpp` still has its own arithmetic.
+arrives, what a refusal is fined, and the running amounts of the action phase after it. On targets with
+unsigned 128-bit arithmetic, `transaction.cpp` uses these functions for eligible single v17 sends.
+It retains the previous handler for other sends and for trials that request fallback.
 
 - `lean/Transfer/Settle.lean` states the steps that concern money and proves that they are `send` of the
   transfer rules for every price, balance, value, mode 0 to 3 and message within the cell limit
@@ -175,7 +176,7 @@ The Rust node has the same functions, with its own proofs and a copy of the tabl
   Byzantine one**; four tolerate one.
 - The log's rule is needed: `Journal.forgetting_is_unsafe` signs a conflict when a write whose
   outcome is unknown is treated as not made.
-- `check.py mutants` changes each checked header and plants two unproved Lean declarations.
+- `check.py mutants` changes checked headers and extracted source fragments and plants two unproved Lean declarations.
   Every change must fail its designated check. The command reports the total refused.
 
 ## Which guarantee rests on what
@@ -186,7 +187,7 @@ The Rust node has the same functions, with its own proofs and a copy of the tabl
 | One history | a certificate counts each validator once | certificate assembly and verification | unit and certificate conformance tests | no proof over the source |
 | One history | a candidate's parent is certified and the gap skipped | the parent rule | Kani on the Rust rule; tests of both nodes | the views the rule is given come from node state, covered by tests only |
 | One signature per vote | two durable writes in order | the signing path | write failures and process cuts | no proof over the source |
-| Money is conserved | the rules are what a transaction does | the transaction executor | the 43 cases; the forwarding, gas and rent formulas at their boundaries | no proof over the source |
+| Money is conserved | the rules are what a transaction does | the transaction executor | the 43 cases, boundary checks and single-send source proofs below | no end-to-end source proof of the transaction |
 
 ## What is not proved
 
@@ -222,8 +223,9 @@ checks the actual class at negative, invalid and single-bit values
 through bit 256. Every attempt row runs with both choices of source and
 destination chain. A deliberately invalid price schedule occupies the
 unused slot. The native_fields proof checks the two funding sources
-and cell statistics with arbitrary field values. The traversal, initial
-action decoding and the final writes still rely on native tests.
+and cell statistics with arbitrary field values. The traversal and initial
+action decoding still rely on native tests. See below for the scope of
+the entry and publication proofs.
 
 Run build/crypto/test-plain-dispatch to compare the real action phase
 with a separate calculation starting from validated fixture fields.
@@ -249,6 +251,36 @@ reserve, total cells and bits, and the published message hash or a dash.
 CI pins the same digest as the Rust handler test. Neither this fixture
 nor the digest proves arbitrary input extraction or production writeback.
 
+### Entry to the checked send path
+
+Run `python3 formal/check.py bounded mutants`. The entry harness extracts
+four fragments of `crypto/block/transaction.cpp` in source order. The
+first two capture the mode before bounce masking and the presence of
+extra currencies before normalization. The other two are the condition
+for entering the trial and the release body from unpacking through the
+dispatch decision, before the allowance calculation. The checker pins
+the intervening lambda prologue and test-only hook, requires unique
+boundaries and checks the depth constant against the transaction header.
+
+ESBMC tests both directions of admission against a separate predicate on
+the projected action phase, message and configuration. On admission it
+also checks both monetary inputs, both mode flags, every price field,
+the per-message limits and the aggregate limits. Thirteen negative controls
+alter the captured inputs, retry permission, gates, unpack result, prior
+charges, price selection, amount sources and limits. A control must violate
+the entry harness's result assertions. Compilation failures, solver
+timeouts and unrelated failed properties do not count as evidence.
+
+The raw mode, reference count, action kind, retry enable bit, account and
+destination chain, validation results and normalized currency fields are
+symbolic inputs. The harness trusts the projection of the native types,
+the unpacker, sign and presence queries, and successful unsigned byte
+export. It assumes the intervening validation preserves both captures.
+It proves the decision at this point only. It does not prove that the
+caller supplied a correctly decoded action or that every admitted trial
+will finish. Traversal, packing, layout retries and the mapping between
+this decision and publication remain separate obligations.
+
 ### Action-phase publication
 
 `python3 formal/check.py bounded mutants` includes the final writes of the
@@ -266,9 +298,9 @@ amount or returns null. The message is an opaque token and appending it
 is assumed infallible. The proof checks that publication occurs exactly
 when funds and conversions allow it. Otherwise the phase is unchanged.
 It checks balances, charges, reserve, size, skips, result, logical time,
-message count and output token. The entry guard, traversal, packing,
+message count and output token. The entry guard is checked separately above. Traversal, packing, the
 RefInt256 implementation, vector allocation and outer transaction remain
-outside this result. See the native dispatch tests for those boundaries.
+outside this publication result. See the native dispatch tests for those boundaries.
 
 ### Single-send action completion
 
