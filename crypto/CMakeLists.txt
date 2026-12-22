@@ -709,6 +709,13 @@ target_compile_definitions(test-storage-fee-vectors PRIVATE
   STORAGE_FEE_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/block/storage-fee-vectors.tsv")
 tos_test(test-storage-fee-vectors)
 
+# The node's fee functions against the table printed by the proved transfer rules.
+add_executable(test-fee-table block/test-fee-table.cpp)
+target_link_libraries(test-fee-table PRIVATE tos_crypto)
+target_compile_definitions(test-fee-table PRIVATE
+  FEE_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/../formal/vectors/fees.txt")
+tos_test(test-fee-table)
+
 install(TARGETS fift func create-state tlbc RUNTIME DESTINATION bin BUNDLE DESTINATION bin)
 install(DIRECTORY fift/lib/ DESTINATION lib/fift)
 install(DIRECTORY smartcont DESTINATION share/tos)

@@ -151,7 +151,8 @@ theorem never_signs_conflict (irrefl : ∀ d, ¬ conflict d d)
   obtain ⟨_, g⟩ := h.good irrefl symm
   exact g.known_consistent d e (g.signed_known d hd) (g.signed_known e he)
 
-/-- Every signature is backed by a durable record at the time it exists, and ever after. -/
+/-- Every signature is backed by a durable record of its decision at the time it exists, and ever
+after. That the signature itself is durable before it leaves the node is in `Release.lean`. -/
 theorem signed_is_durable (irrefl : ∀ d, ¬ conflict d d)
     (symm : ∀ d e, conflict d e → conflict e d) {n : Node D} (h : Reachable conflict n) {d : D}
     (hd : n.signed d) : n.disk d := by
