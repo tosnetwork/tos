@@ -173,8 +173,9 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
     return a.valid && a.value == wanted;
   };
   require(same(tx.balance.tomis, after.balance) && same(ap.remaining_balance.tomis, after.balance), "balance");
-  require(same(ap.total_fwd_fees, after.forwarding) && same(ap.total_action_fees, after.collected + after.fines),
-          "fees");
+  Amount total_action_fees{};
+  require(checked_add(after.collected, after.fines, total_action_fees), "total action fee overflow");
+  require(same(ap.total_fwd_fees, after.forwarding) && same(ap.total_action_fees, total_action_fees), "fees");
   require(same(ap.action_fine, after.fines) && same(ap.fail_action_fine, after.reserve), "fines");
   require(ap.tot_msg_bits == after.bits && ap.tot_msg_cells == after.cells && ap.skipped_actions == int(after.skipped),
           "counts");
