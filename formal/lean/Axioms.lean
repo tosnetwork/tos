@@ -16,6 +16,7 @@ import Simplex
 #print axioms Simplex.System.finalized_unique
 #print axioms Simplex.System.finalized_not_skipped
 #print axioms Simplex.System.notarized_extends
+#print axioms Simplex.System.can_skip
 #print axioms Simplex.System.slot_settles
 #print axioms Simplex.System.parent_exists
 #print axioms Simplex.Journal.never_signs_conflict

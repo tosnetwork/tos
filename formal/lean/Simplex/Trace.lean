@@ -103,7 +103,7 @@ def allowed {X : Setting H} (L : Votes X) (i : Fin X.n) (v : Vote H) : Bool :=
   X.byz i || (freeB L i v &&
     match v with
     | .notarize c => readyB L (X.parentOf c) c.slot
-    | .finalize c => decide ((i, .notarize c) ∈ L) && certB L (.notarize c)
+    | .finalize c => certB L (.notarize c)
     | .skip _ => true)
 
 def valid {X : Setting H} : Votes X → Bool
@@ -127,10 +127,7 @@ theorem step_of_allowed {X : Setting H} {L : Votes X} {i : Fin X.n} {v : Vote H}
   · rw [Bool.and_eq_true] at h
     cases v with
     | notarize c => exact .notarize (freeB_free h.1) (readyB_ready h.2)
-    | finalize c =>
-      have h2 := h.2
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at h2
-      exact .finalize (freeB_free h.1) h2.1 ((certB_iff L _).1 h2.2)
+    | finalize c => exact .finalize (freeB_free h.1) ((certB_iff L _).1 h.2)
     | skip s => exact .skip (freeB_free h.1)
 
 /-- **A trace the checker accepts is a run of the protocol.** -/
