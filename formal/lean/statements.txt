@@ -230,3 +230,28 @@ Transfer.Printed.settle_is_printed : ∀ (p : Transfer.MsgPrices) (limit balance
     Transfer.settle p limit balance value payFees cells bits
 Transfer.Printed.first_within_fee : ∀ (firstFrac fee : Nat),
   firstFrac ≤ 65536 → Transfer.Printed.first.apply [firstFrac, fee] ≤ fee
+@Transfer.attempt_is_send : ∀ {A : Type} (p : Transfer.Prices A) (self : A) (l : Transfer.Limits) (book : Transfer.Book)
+  (s : Transfer.Send A) (x : Transfer.Layout) (e : Transfer.End),
+  s.size = { cells := x.cells, bits := x.bits } →
+    x.cells ≤ l.cells →
+      x.bits ≤ l.bits →
+        x.depth ≤ l.depth →
+          Transfer.attempt (p.route s.dst) l book s.value s.payFees x = some e →
+            (∀ (fine : Nat), e ≠ Transfer.End.refused Transfer.Why.tooMuch fine) →
+              Transfer.End.outcome self book.balance s e = Transfer.send p self book.balance s
+Transfer.attempt_sound : ∀ (p : Transfer.MsgPrices),
+  p.firstFrac ≤ 65536 →
+    ∀ (l : Transfer.Limits) (book : Transfer.Book) (value : Nat) (payFees : Bool) (x : Transfer.Layout)
+      (e : Transfer.End), Transfer.attempt p l book value payFees x = some e → Transfer.End.Sound book.balance e
+Transfer.finish_conserves : ∀ (book : Transfer.Book) (ignoreErrors : Bool) (e : Transfer.End),
+  Transfer.End.Sound book.balance e →
+    have after := (book.finish ignoreErrors e).fst;
+    after.balance + after.fines + after.forwarding + e.net = book.balance + book.fines + book.forwarding
+Transfer.firstEnd_is_attempt : ∀ (p : Transfer.MsgPrices) (l : Transfer.Limits) (book : Transfer.Book) (value : Nat)
+  (payFees : Bool) (xs : List Transfer.Layout) (e : Transfer.End),
+  Transfer.firstEnd p l book value payFees xs = some e →
+    ∃ x, x ∈ xs ∧ Transfer.attempt p l book value payFees x = some e
+Transfer.size_comes_first : ∀ (p : Transfer.MsgPrices) (l : Transfer.Limits) (book : Transfer.Book) (value : Nat)
+  (payFees : Bool) (x : Transfer.Layout),
+  l.cells < x.cells ∨ l.bits < x.bits ∨ l.depth < x.depth →
+    ∃ fine, Transfer.attempt p l book value payFees x = some (Transfer.End.refused Transfer.Why.tooBig fine)

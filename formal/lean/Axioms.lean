@@ -53,3 +53,8 @@ import Transfer
 #print axioms Transfer.stopped_reader_decides
 #print axioms Transfer.Printed.settle_is_printed
 #print axioms Transfer.Printed.first_within_fee
+#print axioms Transfer.attempt_is_send
+#print axioms Transfer.attempt_sound
+#print axioms Transfer.finish_conserves
+#print axioms Transfer.firstEnd_is_attempt
+#print axioms Transfer.size_comes_first
