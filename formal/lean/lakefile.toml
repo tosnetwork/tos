@@ -7,3 +7,6 @@ name = "Simplex"
 [[lean_exe]]
 name = "vectors"
 root = "Vectors"
+
+[[lean_lib]]
+name = "Transfer"
