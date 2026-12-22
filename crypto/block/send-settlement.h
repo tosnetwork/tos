@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <concepts>
 #include <cstdint>
 
 // The amounts of one plain send: what the account may spend on reading the message, and what
@@ -35,8 +36,9 @@ struct Request {
 
 enum class Result {
   sent,
-  unread,  // it has more cells than the funds or the limit allow to be read
-  unpaid,  // the funds do not reach for sending it
+  unread,    // it has more cells than the funds or the limit allow to be read
+  unpaid,    // the funds do not reach for sending it
+  overflow,  // an amount does not fit; never in range
 };
 
 struct Trial {
@@ -53,12 +55,34 @@ struct Trial {
 // The most bits a message in range may have.
 inline constexpr std::uint64_t kMaxBits = std::uint64_t{1} << 21;
 
-// Whether the amounts are in the range this header is proved for. A caller must not use the other
-// functions outside it.
+// Whether the amounts are in the range this header is proved for: no amount below then overflows,
+// and every result is that of the transfer rules.
 constexpr bool in_range(const Prices& p, const Request& r) {
   return p.lump < (std::uint64_t{1} << 62) && p.bit < (std::uint64_t{1} << 48) && p.cell < (std::uint64_t{1} << 48) &&
          p.first_frac <= (std::uint32_t{1} << 16) && r.balance < (Amount{1} << 121) && r.value < (Amount{1} << 120) &&
          r.limit <= (std::uint64_t{1} << 13);
+}
+
+// The sum in `out`, and whether it fits. One that does not is not to be used.
+constexpr bool checked_add(Amount a, Amount b, Amount& out) {
+  out = a + b;
+  return out >= a;
+}
+
+// The difference in `out`, or false when it is below zero.
+constexpr bool checked_sub(Amount a, Amount b, Amount& out) {
+  if (a < b) {
+    return false;
+  }
+  out = a - b;
+  return true;
+}
+
+// The product of two numbers of at most 64 bits always fits 128 bits.
+template <std::unsigned_integral Factor>
+  requires(sizeof(Factor) <= sizeof(std::uint64_t))
+constexpr Amount wide_mul(std::uint64_t a, Factor b) {
+  return Amount{a} * b;
 }
 
 // What each cell of a message that is not sent costs.
@@ -70,41 +94,56 @@ constexpr std::uint64_t look_price(const Prices& p) {
 constexpr std::uint64_t allowance(const Prices& p, const Request& r) {
   const Amount funds = r.pay_fees || r.balance < r.value ? r.balance : r.value;
   const std::uint64_t each = look_price(p);
-  if (funds >= r.limit * each) {
+  if (each == 0 || funds >= wide_mul(r.limit, each)) {
     return r.limit;
   }
-  // The price of the whole message is above the funds, so neither factor is zero.
+  // Below the price of `limit` cells, so the quotient is below the limit.
   return static_cast<std::uint64_t>(funds / each);
 }
 
-// The forwarding fee of a message.
-constexpr std::uint64_t forward_fee(const Prices& p, std::uint64_t cells, std::uint64_t bits) {
-  return p.lump + static_cast<std::uint64_t>((Amount{p.bit} * bits + Amount{p.cell} * cells + 0xffff) >> 16);
+// The forwarding fee of a message in `out`, and whether it fits. One that does not is not to be used.
+constexpr bool forward_fee(const Prices& p, std::uint64_t cells, std::uint64_t bits, std::uint64_t& out) {
+  Amount price = 0;
+  Amount rounded = 0;
+  Amount fee = 0;
+  const bool price_fits = checked_add(wide_mul(p.bit, bits), wide_mul(p.cell, cells), price);
+  const bool rounded_fits = checked_add(price, 0xffff, rounded);
+  const bool fee_fits = checked_add(rounded >> 16, p.lump, fee);
+  out = static_cast<std::uint64_t>(fee);
+  return price_fits && rounded_fits && fee_fits && fee >> 64 == 0;
 }
 
 // The part of a forwarding fee that the sending transaction collects.
 constexpr Amount first_part(const Prices& p, std::uint64_t fee) {
-  return (Amount{fee} * p.first_frac) >> 16;
+  return wide_mul(fee, p.first_frac) >> 16;
 }
 
 // The end of a trial, for a message that was read.
 constexpr Trial settle_fee(const Request& r, Amount fee, Amount mine, Amount fine) {
-  const Amount debit = r.pay_fees ? r.value + fee : r.value;
-  if (debit < fee || r.balance < debit) {
+  Amount debit = 0;
+  Amount rest = 0;
+  if (!checked_add(r.value, r.pay_fees ? fee : 0, debit) || !checked_sub(fee, mine, rest)) {
+    return {Result::overflow, 0, 0, 0, 0, 0};
+  }
+  Amount net = 0;
+  if (!checked_sub(debit, fee, net) || r.balance < debit) {
     return {Result::unpaid, 0, 0, 0, 0, fine};
   }
-  return {Result::sent, debit, debit - fee, mine, fee - mine, fine};
+  return {Result::sent, debit, net, mine, rest, fine};
 }
 
 // One trial, for a message in which `cells` and `bits` were counted. A reader that passed
 // `allowed`, the allowance, has stopped there.
 constexpr Trial settle(const Prices& p, const Request& r, std::uint64_t allowed, std::uint64_t cells,
                        std::uint64_t bits) {
-  const Amount fine = look_price(p) * (cells < allowed ? cells : allowed);
+  const Amount fine = wide_mul(look_price(p), cells < allowed ? cells : allowed);
   if (allowed < cells) {
     return {Result::unread, 0, 0, 0, 0, fine};
   }
-  const std::uint64_t fee = forward_fee(p, cells, bits);
+  std::uint64_t fee = 0;
+  if (!forward_fee(p, cells, bits, fee)) {
+    return {Result::overflow, 0, 0, 0, 0, 0};
+  }
   return settle_fee(r, fee, first_part(p, fee), fine);
 }
 

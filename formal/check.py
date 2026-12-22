@@ -138,19 +138,19 @@ SETTLEMENT_MUTANTS = tuple(
     (old, new, proof, SETTLEMENT.paths[0])
     for old, new, proof in (
         # A fee rounded down, or charged for bits as cells.
-        (" + 0xffff) >> 16", ") >> 16", "forward_fee_is_the_rule"),
-        ("Amount{p.bit} * bits + Amount{p.cell} * cells", "Amount{p.bit} * cells + Amount{p.cell} * bits",
+        ("checked_add(price, 0xffff, rounded)", "checked_add(price, 0, rounded)", "forward_fee_is_the_rule"),
+        ("wide_mul(p.bit, bits), wide_mul(p.cell, cells)", "wide_mul(p.bit, cells), wide_mul(p.cell, bits)",
          "forward_fee_is_the_rule"),
-        # The value alone limits the reader, or the limit is passed when the funds just reach it.
+        # The value alone limits the reader, or a cell that costs nothing is divided by.
         ("r.pay_fees || r.balance < r.value ?", "r.pay_fees ?", "allowance_is_the_rule"),
-        ("funds >= r.limit * each", "funds > r.limit * each", "allowance_is_the_rule"),
+        ("each == 0 || funds >=", "funds >", "allowance_is_the_rule"),
         ("return (p.cell >> 16) / 4;", "return p.cell >> 16;", "allowance_is_the_rule"),
         # Who pays the fee, and an account that just reaches.
-        ("r.pay_fees ? r.value + fee : r.value", "r.pay_fees ? r.value : r.value + fee", "ending_is_the_rule"),
+        ("r.pay_fees ? fee : 0", "r.pay_fees ? 0 : fee", "ending_is_the_rule"),
         ("r.balance < debit", "r.balance <= debit", "ending_is_the_rule"),
         # A reader that has stopped goes on, or a sent message leaves no fine behind.
         ("if (allowed < cells) {", "if (allowed + 1 < cells) {", "settle_joins_the_pieces"),
-        ("debit - fee, mine, fee - mine, fine}", "debit - fee, mine, fee - mine, 0}", "ending_is_the_rule"),
+        ("debit, net, mine, rest, fine}", "debit, net, mine, rest, 0}", "ending_is_the_rule"),
     )
 )  # fmt: skip
 

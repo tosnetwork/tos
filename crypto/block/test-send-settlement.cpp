@@ -58,6 +58,8 @@ std::string text(const Trial& trial) {
       return "unread " + text(trial.fine);
     case Result::unpaid:
       return "unpaid " + text(trial.fine);
+    case Result::overflow:
+      return "overflow";
   }
   throw std::logic_error("an unknown result");
 }
@@ -91,7 +93,8 @@ unsigned check_table(const char* path) {
       throw std::runtime_error("out of range: " + line);
     }
     auto allowed = allowance(prices, request);
-    auto got = text(allowed) + " " + text(settle(prices, request, allowed, cells, bits));
+    auto trial = settle(prices, request, allowed, cells, bits);
+    auto got = text(allowed) + " " + text(trial);
     auto colon = line.find(" : ");
     if (colon == std::string::npos) {
       throw std::runtime_error("not a row: " + line);
@@ -133,11 +136,32 @@ unsigned check_range() {
   return wrong;
 }
 
+// An amount that does not fit is reported.
+unsigned check_overflow() {
+  constexpr auto most = ~std::uint64_t{0};
+  constexpr auto largest = ~Amount{0};
+  const Prices high{most, most, most, 1u << 16};
+  const Request request{largest, largest, true, most};
+  unsigned wrong = 0;
+  std::uint64_t fee = 0;
+  wrong += forward_fee(high, most, most, fee);
+  wrong += forward_fee(Prices{most, 1, 0, 0}, 0, 1, fee);
+  wrong += !forward_fee(Prices{most, 0, 0, 0}, 0, 0, fee) || fee != most;
+  wrong += settle(high, request, most, most, most).result != Result::overflow;
+  wrong += settle_fee(request, 1, 0, 0).result != Result::overflow;
+  wrong += settle_fee(request, 1, 2, 0).result != Result::overflow;
+  wrong += settle_fee(request, 0, 0, 0).result != Result::sent;
+  if (wrong) {
+    std::cerr << wrong << " overflows are not refused\n";
+  }
+  return wrong;
+}
+
 }  // namespace
 
 int main() {
   try {
-    return check_table(SETTLEMENT_TABLE) + check_range() ? EXIT_FAILURE : EXIT_SUCCESS;
+    return check_table(SETTLEMENT_TABLE) + check_range() + check_overflow() ? EXIT_FAILURE : EXIT_SUCCESS;
   } catch (const std::exception& error) {
     std::cerr << "settlement: " << error.what() << "\n";
     return EXIT_FAILURE;

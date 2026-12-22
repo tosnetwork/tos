@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
 // Proofs over crypto/block/send-settlement.h itself, for every price and amount in its range: each
-// function is the definition of the same step in lean/Transfer/Settle.lean, written out here with
+// function fits its result and is the definition of the same step in lean/Transfer/Settle.lean, written out here with
 // the divisions and roundings of those definitions. Run by formal/check.py.
 #include <cassert>
 #include <cstdint>
@@ -47,6 +47,7 @@ extern "C" void allowance_is_the_rule() {
   u128 funds = r.pay_fees ? r.balance : r.balance < r.value ? r.balance : r.value;
   u128 each = p.cell / 65536 / 4;
   u128 rule = each == 0 ? r.limit : r.limit * each <= funds ? r.limit : funds / each;
+  assert(look_price(p) == each);
   assert(allowance(p, r) == rule);
 }
 
@@ -57,7 +58,9 @@ extern "C" void forward_fee_is_the_rule() {
   u64 bits = nondet_ulong();
   __ESBMC_assume(cells <= r.limit && bits <= kMaxBits);
   u128 rule = p.lump + (u128{p.bit} * bits + u128{p.cell} * cells + 65535) / 65536;
-  assert(forward_fee(p, cells, bits) == rule);
+  u64 fee = 0;
+  assert(forward_fee(p, cells, bits, fee));
+  assert(fee == rule);
 }
 
 // MsgPrices.first.
@@ -92,10 +95,11 @@ extern "C" void settle_joins_the_pieces() {
   u64 cells = nondet_ulong();
   u64 bits = nondet_ulong();
   __ESBMC_assume(allowed <= r.limit && bits <= kMaxBits);
-  u128 fine = p.cell / 65536 / 4 * (cells < allowed ? cells : allowed);
+  u128 fine = u128{look_price(p)} * (cells < allowed ? cells : allowed);
   Trial rule{Result::unread, 0, 0, 0, 0, fine};
   if (allowed >= cells) {
-    u64 fee = forward_fee(p, cells, bits);
+    u64 fee = 0;
+    assert(forward_fee(p, cells, bits, fee));
     rule = settle_fee(r, fee, first_part(p, fee), fine);
   }
   assert(same(settle(p, r, allowed, cells, bits), rule));
