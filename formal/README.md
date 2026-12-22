@@ -244,3 +244,24 @@ remaining balance, fine, action fee excluding fine, forwarding fees,
 reserve, total cells and bits, and the published message hash or a dash.
 CI pins the same digest as the Rust handler test. Neither this fixture
 nor the digest proves arbitrary input extraction or production writeback.
+
+### Action-phase publication
+
+`python3 formal/check.py bounded mutants` includes the final writes of the
+plain-send lambda in crypto/block/transaction.cpp. The driver requires
+unique source boundaries at the last test stop and the lambda end. It
+passes that contiguous source unchanged to ESBMC as a temporary include
+with test hooks off. Seven controls change the reserve, collected fee,
+size, logical time, output identity, skip result and conversion guard.
+
+The proof starts at finish with an empty action phase, a symbolic balance,
+a packed send or refusal, and the ignore-errors flag. The fee components
+mine and rest are each below 2^120, counts fit u64 and the logical time
+has room for one more message. Integer conversion either preserves the
+amount or returns null. The message is an opaque token and appending it
+is assumed infallible. The proof checks that publication occurs exactly
+when funds and conversions allow it. Otherwise the phase is unchanged.
+It checks balances, charges, reserve, size, skips, result, logical time,
+message count and output token. The entry guard, traversal, packing,
+RefInt256 implementation, vector allocation and outer transaction remain
+outside this result. See the native dispatch tests for those boundaries.

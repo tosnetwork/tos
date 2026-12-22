@@ -4,7 +4,7 @@
 """Checks the proofs in this directory. See README.md for what they claim.
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
-  check.py bounded    model-check tos/quorum.h, on both of its compiled paths, and block/send-settlement.h
+  check.py bounded    model-check quorum, send settlement, admission and publication
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
@@ -126,7 +126,45 @@ SOLVERS: dict[str, str] = {
 WRAPS = ("nothing_wraps_unseen",)
 
 
+PUBLICATION_MUTANTS = (
+    ("std::move(reserve)", "std::move(fines)"),
+    ("std::move(collected)", "std::move(forwarding)"),
+    ("after.bits", "after.cells"),
+    ("++ap.end_lt;", "ap.end_lt += 0;"),
+    ("std::move(packed)", "0u"),
+    ("Code::skipped ? 0", "Code::skipped ? 1"),
+    ("reserve.is_null()", "false"),
+)
+
+
+def publication(broken: bool) -> None:
+    """Check the exact release tail, from the last test stop to the lambda end."""
+    text = (ROOT / "crypto/block/transaction.cpp").read_text()
+    start = "      if (plain_stop == 5)\n        return {};\n#endif\n"
+    stop = "    };\n    if (auto result = attempt())"
+    if text.count(start) != 1 or text.count(stop) != 1 or text.index(start) >= text.index(stop):
+        fail("unique publication boundaries")
+    tail = text.split(start)[1].split(stop)[0]
+    source = Source("publication.cpp", ROOT / "crypto", "block/transaction.cpp", ((),), 1)
+    (harness,) = source.harnesses()
+    with tempfile.TemporaryDirectory() as tmp:
+        include = Path(tmp) / "publication.inc"
+        for old, new in PUBLICATION_MUTANTS if broken else (("", ""),):
+            include.write_text(tail)
+            if broken:
+                replace_once(include, old, new)
+            code, output = source.esbmc(harness, Path(tmp), "-I", str(source.root))
+            if broken:
+                if "VERIFICATION FAILED" not in output:
+                    fail(f"publication refutes {new}", output)
+            elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                fail("production publication", output)
+    if not broken:
+        print("bounded: 1 proof over the publication tail in block/transaction.cpp")
+
+
 def bounded() -> None:
+    publication(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
         for options in source.paths:
             for harness in source.harnesses():
@@ -206,6 +244,7 @@ def replace_once(path: Path, old: str, new: str) -> None:
 
 
 def mutants() -> None:
+    publication(True)
     headers = (
         (QUORUM, QUORUM_MUTANTS),
         (SETTLEMENT, SETTLEMENT_MUTANTS),
@@ -243,7 +282,9 @@ def mutants() -> None:
         else:
             fail(f"a theorem without a proof in {name} is refused")
         shutil.copyfile(FORMAL / "lean" / name, path)
-    print(f"mutants: {sum(len(broken) for _, broken in headers) + 2} refused")
+    print(
+        f"mutants: {sum(len(broken) for _, broken in headers) + len(PUBLICATION_MUTANTS) + 2} refused"
+    )
 
 
 def main() -> None:
