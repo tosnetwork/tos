@@ -175,8 +175,8 @@ The Rust node has the same functions, with its own proofs and a copy of the tabl
   Byzantine one**; four tolerate one.
 - The log's rule is needed: `Journal.forgetting_is_unsafe` signs a conflict when a write whose
   outcome is unknown is treated as not made.
-- The checks can fail: `check.py mutants` breaks the headers 29 ways and plants theorems without
-  a proof, and requires each to be refused.
+- `check.py mutants` changes each checked header and plants two unproved Lean declarations.
+  Every change must fail its designated check. The command reports the total refused.
 
 ## Which guarantee rests on what
 
@@ -206,3 +206,18 @@ The Rust node has the same functions, with its own proofs and a copy of the tabl
   and stay below that total because each validator counts once.
 - The signatures (ML-DSA-44), the virtual machine, the shielded pool and the cell codec. None of
   these has a proof here.
+
+### Dispatch of a single internal send
+
+The candidate adapter in crypto/block/send-adapter.h is not wired into
+the transaction handler yet. Run python3 formal/check.py bounded mutants
+and the test-send-settlement executable. ESBMC proves the v17 eligibility
+decision in both directions, including the original mode, zero prior
+totals, price selection, full amount widths and translated limits.
+A separate proof assumes the arbitrary precision validity, unsigned
+fit and big-endian export queries behave as specified. The native test
+checks the actual class at negative, invalid and single-bit values
+through bit 256. Every attempt row runs with both choices of source and
+destination chain. A deliberately invalid price schedule occupies the
+unused slot. The normalized inputs, including the original list shape,
+still have to be connected to the actual action phase.

@@ -8,6 +8,8 @@ on:
       - formal/**
       - tos/quorum.h
       - crypto/block/send-settlement.h
+      - crypto/block/send-adapter.h
+      - common/global-version.h
       - .github/workflows/formal.yml
   pull_request:
     paths: *paths
