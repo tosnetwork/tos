@@ -716,6 +716,13 @@ target_compile_definitions(test-fee-table PRIVATE
   FEE_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/../formal/vectors/fees.txt")
 tos_test(test-fee-table)
 
+# The settlement of a plain send against the table printed by its proved definition.
+add_executable(test-send-settlement block/test-send-settlement.cpp)
+target_include_directories(test-send-settlement PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(test-send-settlement PRIVATE
+  SETTLEMENT_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/../formal/vectors/settlement.txt")
+tos_test(test-send-settlement)
+
 install(TARGETS fift func create-state tlbc RUNTIME DESTINATION bin BUNDLE DESTINATION bin)
 install(DIRECTORY fift/lib/ DESTINATION lib/fift)
 install(DIRECTORY smartcont DESTINATION share/tos)

@@ -7,6 +7,7 @@ on:
     paths: &paths
       - formal/**
       - tos/quorum.h
+      - crypto/block/send-settlement.h
       - .github/workflows/formal.yml
   pull_request:
     paths: *paths
@@ -53,7 +54,7 @@ jobs:
           python3 -m pip install --quiet uv==0.9.18
           uv run --frozen python formal/transfer/replay.py --partial --rules formal/lean/.lake/build/bin/transfers
 
-      - name: Model-check the quorum arithmetic
+      - name: Model-check the quorum arithmetic and the settlement of a send
         run: python3 formal/check.py bounded
 
       - name: Require each broken variant to be refused

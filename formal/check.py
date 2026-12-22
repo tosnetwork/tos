@@ -4,7 +4,7 @@
 """Checks the proofs in this directory. See README.md for what they claim.
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
-  check.py bounded    model-check tos/quorum.h with ESBMC on both of its compiled paths
+  check.py bounded    model-check tos/quorum.h, on both of its compiled paths, and block/send-settlement.h
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 FORMAL = Path(__file__).resolve().parent
@@ -24,7 +25,7 @@ ROOT = FORMAL.parent
 BUILD = FORMAL / "build"
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 STATEMENTS = FORMAL / "lean/statements.txt"
-TABLES = ("decision-log", "quorum", "fees")
+TABLES = ("decision-log", "quorum", "fees", "settlement")
 HARNESS = re.compile(r'^extern "C" void (\w+)\(\) \{', re.M)
 
 
@@ -83,40 +84,74 @@ def theorems(lean: Path = FORMAL / "lean") -> None:
     print(f"theorems: {claimed} proved, {len(TABLES)} tables current")
 
 
-def esbmc(harness: str, quorum_root: Path, *defines: str) -> tuple[int, str]:
-    return run(
-        "esbmc", str(FORMAL / "esbmc/quorum.cpp"), "-I", str(FORMAL / "esbmc/include"), "-I", str(quorum_root),
-        *defines, "--function", harness, "--std", "c++20", "--unsigned-overflow-check", "--timeout", "600",
-    )  # fmt: skip
-
-
-def harnesses() -> list[str]:
-    found = HARNESS.findall((FORMAL / "esbmc/quorum.cpp").read_text())
-    if len(found) != 5:
-        fail(f"five bounded proofs, found {len(found)}")
-    return found
-
-
 PATHS: tuple[tuple[str, ...], ...] = ((), ("-DTOS_QUORUM_FORCE_PORTABLE",))
 
 
+@dataclass(frozen=True)
+class Source:
+    """A header of the node, the proofs over it and the ways to compile it."""
+
+    proofs: str
+    root: Path
+    header: str
+    paths: tuple[tuple[str, ...], ...]
+
+    def esbmc(self, harness: str, root: Path, *options: str) -> tuple[int, str]:
+        return run(
+            "esbmc", str(FORMAL / "esbmc" / self.proofs), "-I", str(FORMAL / "esbmc/include"), "-I", str(root),
+            *options, "--function", harness, "--std", "c++20", "--unsigned-overflow-check", "--timeout", "600",
+        )  # fmt: skip
+
+    def harnesses(self) -> list[str]:
+        found = HARNESS.findall((FORMAL / "esbmc" / self.proofs).read_text())
+        if len(found) != 5:
+            fail(f"five proofs in {self.proofs}, found {len(found)}")
+        return found
+
+
+QUORUM = Source("quorum.cpp", ROOT, "tos/quorum.h", PATHS)
+SETTLEMENT = Source(
+    "settlement.cpp", ROOT / "crypto", "block/send-settlement.h", (("--bitwuzla",),)
+)
+
+
 def bounded() -> None:
-    for defines in PATHS:
-        for harness in harnesses():
-            code, output = esbmc(harness, ROOT, *defines)
-            if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
-                fail(f"{harness} {' '.join(defines)}", output)
-    print(f"bounded: {len(harnesses()) * len(PATHS)} proofs over tos/quorum.h")
+    for source in (QUORUM, SETTLEMENT):
+        for options in source.paths:
+            for harness in source.harnesses():
+                code, output = source.esbmc(harness, source.root, *options)
+                if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"{harness} {' '.join(options)}", output)
+        print(f"bounded: {len(source.harnesses()) * len(source.paths)} proofs over {source.header}")
 
 
-# One line of the header, what it becomes, and the proof that must then fail.
-HEADER_MUTANTS = (
+# One line of a header, what it becomes, and the proof that must then fail.
+QUORUM_MUTANTS = (
     ("(t * 2 + 2) / 3", "(t * 2) / 3", "threshold_is_least_two_thirds", PATHS[0]),
     ("((total_weight % 3) * 2 + 2) / 3", "((total_weight % 3) * 2) / 3", "threshold_is_least_two_thirds", PATHS[1]),
     ("return lhs >= rhs;", "return lhs > rhs;", "has_quorum_meets_threshold", PATHS[0]),
     ("static_cast<__uint128_t>(signed_weight) * 3", "signed_weight * 3", "has_quorum_meets_threshold", PATHS[0]),
     ("if (w > kMaxTotalValidatorWeight - acc)", "if (acc + w > kMaxTotalValidatorWeight)",
      "weights_add_exactly_or_not_at_all", PATHS[0]),
+)  # fmt: skip
+SETTLEMENT_MUTANTS = tuple(
+    (old, new, proof, SETTLEMENT.paths[0])
+    for old, new, proof in (
+        # A fee rounded down, or charged for bits as cells.
+        ("checked_add(price, 0xffff, rounded)", "checked_add(price, 0, rounded)", "forward_fee_is_the_rule"),
+        ("wide_mul(p.bit, bits), wide_mul(p.cell, cells)", "wide_mul(p.bit, cells), wide_mul(p.cell, bits)",
+         "forward_fee_is_the_rule"),
+        # The value alone limits the reader, or a cell that costs nothing is divided by.
+        ("r.pay_fees || r.balance < r.value ?", "r.pay_fees ?", "allowance_is_the_rule"),
+        ("each == 0 || funds >=", "funds >", "allowance_is_the_rule"),
+        ("return (p.cell >> 16) / 4;", "return p.cell >> 16;", "allowance_is_the_rule"),
+        # Who pays the fee, and an account that just reaches.
+        ("r.pay_fees ? fee : 0", "r.pay_fees ? 0 : fee", "ending_is_the_rule"),
+        ("r.balance < debit", "r.balance <= debit", "ending_is_the_rule"),
+        # A reader that has stopped goes on, or a sent message leaves no fine behind.
+        ("if (allowed < cells) {", "if (allowed + 1 < cells) {", "settle_joins_the_pieces"),
+        ("debit, net, mine, rest, fine}", "debit, net, mine, rest, 0}", "ending_is_the_rule"),
+    )
 )  # fmt: skip
 
 
@@ -128,15 +163,17 @@ def replace_once(path: Path, old: str, new: str) -> None:
 
 
 def mutants() -> None:
-    for old, new, harness, defines in HEADER_MUTANTS:
-        header = BUILD / "mutant/tos/quorum.h"
-        header.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / "tos/quorum.h", header)
-        replace_once(header, old, new)
-        _, output = esbmc(harness, BUILD / "mutant", *defines)
-        # A mutant must be refuted; one that no longer compiles proves nothing.
-        if "VERIFICATION FAILED" not in output:
-            fail(f"{harness} refutes `{new}`", output)
+    headers = ((QUORUM, QUORUM_MUTANTS), (SETTLEMENT, SETTLEMENT_MUTANTS))
+    for source, broken in headers:
+        for old, new, harness, options in broken:
+            header = BUILD / "mutant" / source.header
+            header.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source.root / source.header, header)
+            replace_once(header, old, new)
+            _, output = source.esbmc(harness, BUILD / "mutant", *options)
+            # A mutant must be refuted; one that no longer compiles proves nothing.
+            if "VERIFICATION FAILED" not in output:
+                fail(f"{harness} refutes `{new}`", output)
     # A theorem without a proof builds; both the build check and the audit must refuse it.
     lean = BUILD / "lean"
     shutil.copytree(FORMAL / "lean", lean, dirs_exist_ok=True)
@@ -155,7 +192,7 @@ def mutants() -> None:
         else:
             fail(f"a theorem without a proof in {name} is refused")
         shutil.copyfile(FORMAL / "lean" / name, path)
-    print(f"mutants: {len(HEADER_MUTANTS) + 2} refused")
+    print(f"mutants: {sum(len(broken) for _, broken in headers) + 2} refused")
 
 
 def main() -> None:

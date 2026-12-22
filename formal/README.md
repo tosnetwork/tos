@@ -132,6 +132,25 @@ accounts frozen or deleted for debt are outside the rules, and so is the collect
 fees by the block. No model checker has read the nodes' transaction code: a step that both
 nodes get wrong only for a transfer unlike those in the cases would not be seen here.
 
+### The settlement of one send
+
+`crypto/block/send-settlement.h` computes what a plain send comes to: how many cells of the message the
+funds let the node read, the fee and its first part, and then what is debited, what arrives and what a
+refusal is fined. **The node does not call it yet**; `transaction.cpp` still has its own arithmetic.
+
+- `lean/Transfer/Settle.lean` states the same steps and proves that they are `send` of the transfer
+  rules for every price, balance, value, mode 0 to 3 and message within the cell limit
+  (`settle_is_send`), and that a reader which stopped decides alike whatever it did not read
+  (`stopped_reader_decides`).
+- `esbmc/settlement.cpp` proves each function of the header equal to its definition, for every price and
+  amount in `in_range`. No amount overflows there; outside it an overflow is reported, not carried on. Those definitions are written out by hand there. That they are the ones in Lean
+  is checked by `vectors/settlement.txt`, 8274 rows printed by Lean and replayed by
+  `test-send-settlement`; it is not proved.
+- The result is a trial. The limits on a message's bits and depth, packing it again, the total size
+  limit and undoing the action phase are left to the caller and are not covered.
+
+The Rust node has the same functions, with its own proofs and a copy of the table.
+
 ## Why a green result means something
 
 - The assumptions can hold: `Witness.finalizes_two_slots` is a run, with a Byzantine validator,
