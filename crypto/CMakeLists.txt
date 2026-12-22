@@ -725,6 +725,9 @@ target_compile_definitions(test-send-settlement PRIVATE
   SETTLEMENT_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/../formal/vectors/settlement.txt"
   ATTEMPTS_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/../formal/vectors/attempts.txt")
 tos_test(test-send-settlement)
+add_executable(test-plain-dispatch block/test-plain-dispatch.cpp)
+target_link_libraries(test-plain-dispatch PRIVATE tos_block)
+tos_test(test-plain-dispatch)
 
 install(TARGETS fift func create-state tlbc RUNTIME DESTINATION bin BUNDLE DESTINATION bin)
 install(DIRECTORY fift/lib/ DESTINATION lib/fift)

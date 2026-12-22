@@ -221,3 +221,19 @@ through bit 256. Every attempt row runs with both choices of source and
 destination chain. A deliberately invalid price schedule occupies the
 unused slot. The normalized inputs, including the original list shape,
 still have to be connected to the actual action phase.
+
+Run build/crypto/test-plain-dispatch to compare the real action phase
+with a separate calculation starting from validated fixture fields.
+The 192 cases cover both chains at each endpoint, two cell prices,
+modes 0 through 3, inline and retried messages, size errors before and
+after packing, and insufficient funds. Each row starts with fresh state.
+Only ordinary internal messages without StateInit or extra currencies
+are exercised. The fixture supplies the candidate counts and constructs
+the expected message with CellBuilder. The production side runs the
+counter and serializer through prepare_action_phase.
+
+The ordered SEND fields are ordinal, effective result (1 for skipped),
+remaining balance, fine, action fee excluding fine, forwarding fees,
+reserve, total cells and bits, and the published message hash or a dash.
+CI pins the same digest as the Rust handler test. Neither this fixture
+nor the digest proves arbitrary input extraction or production writeback.
