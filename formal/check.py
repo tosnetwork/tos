@@ -174,6 +174,7 @@ SETTLEMENT_MUTANTS = tuple(
         ("checked_add(book.forwarding, fee,", "checked_add(book.forwarding, e.rest,", "finishing_is_the_rule"),
         ("checked_add(book.reserve, e.fine,", "checked_add(book.reserve, 0,", "finishing_is_the_rule"),
         # An amount that does not fit is booked.
+        ("bool fits = e.fits;", "bool fits = e.fits && e.packed;", "finishing_is_the_rule"),
         ("bool fits = e.fits;", "bool fits = true;", "an_open_end_is_not_finished"),
         # An overflow that is forgotten, or a book that is changed in part.
         ("done.fits = e.fits && ", "done.fits = ", "nothing_wraps_unseen"),

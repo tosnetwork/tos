@@ -175,7 +175,7 @@ The Rust node has the same functions, with its own proofs and a copy of the tabl
   Byzantine one**; four tolerate one.
 - The log's rule is needed: `Journal.forgetting_is_unsafe` signs a conflict when a write whose
   outcome is unknown is treated as not made.
-- The checks can fail: `check.py mutants` breaks the headers 28 ways and plants theorems without
+- The checks can fail: `check.py mutants` breaks the headers 29 ways and plants theorems without
   a proof, and requires each to be refused.
 
 ## Which guarantee rests on what
