@@ -4,7 +4,7 @@
 """Checks the proofs in this directory. See README.md for what they claim.
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
-  check.py bounded    model-check tos/quorum.h, on both of its compiled paths, and block/send-settlement.h
+  check.py bounded    model-check both quorum paths, send settlement and send admission
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
