@@ -190,8 +190,9 @@ extern "C" void finishing_is_the_rule() {
   Book book = any_book();
   bool ignore = nondet_bool();
   Ending e = any_unpacked();
-  e.packed = true;
   unsigned which = nondet_uint();
+  // Production refusals are unpacked. Cover both flags for refusals.
+  e.packed = which == 0 || nondet_bool();
   Book rule = book;
   if (which == 0) {
     __ESBMC_assume(e.debit <= book.balance);
