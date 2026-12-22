@@ -56,5 +56,9 @@ import Transfer
 #print axioms Transfer.attempt_is_send
 #print axioms Transfer.attempt_sound
 #print axioms Transfer.finish_conserves
-#print axioms Transfer.firstEnd_is_attempt
+#print axioms Transfer.firstEnd_is_first
+#print axioms Transfer.reserve_is_the_fine
+#print axioms Transfer.stopped_is_send
 #print axioms Transfer.size_comes_first
+#print axioms Transfer.Printed.attempt_is_printed
+#print axioms Transfer.Printed.finish_is_printed

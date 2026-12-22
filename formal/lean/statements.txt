@@ -247,11 +247,32 @@ Transfer.finish_conserves : ∀ (book : Transfer.Book) (ignoreErrors : Bool) (e 
   Transfer.End.Sound book.balance e →
     have after := (book.finish ignoreErrors e).fst;
     after.balance + after.fines + after.forwarding + e.net = book.balance + book.fines + book.forwarding
-Transfer.firstEnd_is_attempt : ∀ (p : Transfer.MsgPrices) (l : Transfer.Limits) (book : Transfer.Book) (value : Nat)
+Transfer.firstEnd_is_first : ∀ (p : Transfer.MsgPrices) (l : Transfer.Limits) (book : Transfer.Book) (value : Nat)
   (payFees : Bool) (xs : List Transfer.Layout) (e : Transfer.End),
-  Transfer.firstEnd p l book value payFees xs = some e →
-    ∃ x, x ∈ xs ∧ Transfer.attempt p l book value payFees x = some e
+  Transfer.firstEnd p l book value payFees xs = some e ↔
+    ∃ before x after,
+      xs = before ++ x :: after ∧
+        (∀ (y : Transfer.Layout), y ∈ before → Transfer.attempt p l book value payFees y = none) ∧
+          Transfer.attempt p l book value payFees x = some e
+Transfer.reserve_is_the_fine : ∀ (p : Transfer.MsgPrices) (l : Transfer.Limits) (book : Transfer.Book) (value : Nat)
+  (payFees : Bool) (x : Transfer.Layout) {debit net mine rest reserve cells bits : Nat},
+  Transfer.attempt p l book value payFees x = some (Transfer.End.sent debit net mine rest reserve cells bits) →
+    reserve = p.look * x.cells ∧ cells = x.cells + 1 ∧ ∃ root, x.root = some root ∧ bits = x.bits + root
+@Transfer.stopped_is_send : ∀ {A : Type} (p : Transfer.Prices A) (self : A) (l : Transfer.Limits) (book : Transfer.Book)
+  (s : Transfer.Send A) (seen : Transfer.Layout),
+  s.size.cells ≤ l.cells →
+    Transfer.allowance (p.route s.dst).look l.cells (Transfer.lookFunds s.payFees book.balance s.value) < s.size.cells →
+      Transfer.allowance (p.route s.dst).look l.cells (Transfer.lookFunds s.payFees book.balance s.value) < seen.cells →
+        ∃ e,
+          Transfer.attempt (p.route s.dst) l book s.value s.payFees seen = some e ∧
+            Transfer.End.outcome self book.balance s e = Transfer.send p self book.balance s
 Transfer.size_comes_first : ∀ (p : Transfer.MsgPrices) (l : Transfer.Limits) (book : Transfer.Book) (value : Nat)
   (payFees : Bool) (x : Transfer.Layout),
   l.cells < x.cells ∨ l.bits < x.bits ∨ l.depth < x.depth →
     ∃ fine, Transfer.attempt p l book value payFees x = some (Transfer.End.refused Transfer.Why.tooBig fine)
+Transfer.Printed.attempt_is_printed : ∀ (p : Transfer.MsgPrices) (l : Transfer.Limits) (book : Transfer.Book)
+  (value : Nat) (payFees : Bool) (x : Transfer.Layout),
+  Transfer.Printed.attempted p l book value payFees x = Transfer.attempt p l book value payFees x
+Transfer.Printed.finish_is_printed : ∀ (book : Transfer.Book) (ignoreErrors : Bool) (e : Transfer.End),
+  Transfer.Printed.finished book ignoreErrors e =
+    ((book.finish ignoreErrors e).fst, Transfer.Printed.Result.number (book.finish ignoreErrors e).snd)

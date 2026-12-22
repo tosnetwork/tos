@@ -163,11 +163,13 @@ theorem attempt_is_send {A : Type} (p : Prices A) (self : A) (l : Limits) (book 
 
 /-- What an end says it takes is there, and adds up. -/
 def End.Sound (balance : Nat) : End → Prop
-  | .sent debit net mine rest _ _ _ => debit ≤ balance ∧ debit = net + (mine + rest)
+  | .sent debit net mine rest reserve _ _ =>
+    debit ≤ balance ∧ debit = net + (mine + rest) ∧ reserve ≤ balance
   | .refused _ fine => fine ≤ balance
 
 def Trial.Sound (balance : Nat) : Trial → Prop
-  | .sent debit net mine rest _ => debit ≤ balance ∧ debit = net + (mine + rest)
+  | .sent debit net mine rest reserve =>
+    debit ≤ balance ∧ debit = net + (mine + rest) ∧ reserve ≤ balance
   | .refused _ fine => fine ≤ balance
 
 theorem settle_sound (p : MsgPrices) (hp : p.firstFrac ≤ 65536) (limit balance value : Nat)
@@ -242,21 +244,115 @@ theorem finish_conserves (book : Book) (ignoreErrors : Bool) (e : End)
   | sent => simp only [End.Sound, Book.finish, End.net] at sound ⊢; omega
   | refused => cases ignoreErrors <;> simp [End.Sound, Book.finish, End.net] at sound ⊢ <;> omega
 
-/-- The end of a whole send, after any layouts that did not fit, is that of a single attempt from
-the untouched amounts. -/
-theorem firstEnd_is_attempt (p : MsgPrices) (l : Limits) (book : Book) (value : Nat)
-    (payFees : Bool) (xs : List Layout) (e : End)
-    (ends : firstEnd p l book value payFees xs = some e) :
-    ∃ x ∈ xs, attempt p l book value payFees x = some e := by
+/-- The end of a whole send is that of the first layout that ends, from the untouched amounts:
+every layout before it did not fit. -/
+theorem firstEnd_is_first (p : MsgPrices) (l : Limits) (book : Book) (value : Nat)
+    (payFees : Bool) (xs : List Layout) (e : End) :
+    firstEnd p l book value payFees xs = some e ↔
+      ∃ before x after, xs = before ++ x :: after ∧
+        (∀ y ∈ before, attempt p l book value payFees y = none) ∧
+        attempt p l book value payFees x = some e := by
   induction xs with
-  | nil => simp [firstEnd] at ends
+  | nil => simp [firstEnd]
   | cons x rest ih =>
-    unfold firstEnd at ends
-    split at ends
-    · rename_i h
-      exact ⟨x, by simp, by rw [h, ends]⟩
-    · obtain ⟨y, hy, h⟩ := ih ends
-      exact ⟨y, by simp [hy], h⟩
+    unfold firstEnd
+    cases h : attempt p l book value payFees x with
+    | some e' =>
+      constructor
+      · intro same
+        exact ⟨[], x, rest, rfl, by simp, by rw [h]; exact same⟩
+      · rintro ⟨before, y, after, split, none, ends⟩
+        cases before with
+        | nil =>
+          simp only [List.nil_append, List.cons.injEq] at split
+          rw [← split.1, h] at ends
+          exact ends
+        | cons z more =>
+          simp only [List.cons_append, List.cons.injEq] at split
+          have := none z (by simp)
+          rw [← split.1, h] at this
+          cases this
+    | none =>
+      simp only
+      rw [ih]
+      constructor
+      · rintro ⟨before, y, after, split, none, ends⟩
+        refine ⟨x :: before, y, after, by simp [split], ?_, ends⟩
+        intro z hz
+        rcases List.mem_cons.1 hz with rfl | hz
+        · exact h
+        · exact none z hz
+      · rintro ⟨before, y, after, split, none, ends⟩
+        cases before with
+        | nil =>
+          simp only [List.nil_append, List.cons.injEq] at split
+          rw [← split.1, h] at ends
+          cases ends
+        | cons z more =>
+          simp only [List.cons_append, List.cons.injEq] at split
+          exact ⟨more, y, after, split.2, fun w hw => none w (by simp [hw]), ends⟩
+
+theorem settle_reserves (p : MsgPrices) (limit balance value : Nat) (payFees : Bool)
+    (cells bits : Nat) {debit net mine rest reserve : Nat}
+    (h : settle p limit balance value payFees cells bits = .sent debit net mine rest reserve) :
+    reserve = p.look * min (allowance p.look limit (lookFunds payFees balance value)) cells := by
+  unfold settle at h
+  simp only at h
+  generalize (if payFees then value + p.forward ⟨cells, bits⟩ else value) = d at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · simp only [Trial.sent.injEq] at h
+      exact h.2.2.2.2.symm
+
+/-- A sent message reserves what looking at it cost, and its size is that of the layout. -/
+theorem reserve_is_the_fine (p : MsgPrices) (l : Limits) (book : Book) (value : Nat)
+    (payFees : Bool) (x : Layout) {debit net mine rest reserve cells bits : Nat}
+    (ends : attempt p l book value payFees x = some (.sent debit net mine rest reserve cells bits)) :
+    reserve = p.look * x.cells ∧ cells = x.cells + 1 ∧ ∃ root, x.root = some root ∧
+      bits = x.bits + root := by
+  unfold attempt at ends
+  simp only at ends
+  split at ends
+  · simp at ends
+  · rename_i fits
+    have held := @settle_reserves p l.cells book.balance value payFees x.cells x.bits
+    rw [Nat.min_eq_right (by omega)] at held
+    generalize settle p l.cells book.balance value payFees x.cells x.bits = t at ends held
+    cases t with
+    | refused why fine => simp at ends
+    | sent d n m r f =>
+      cases hr : x.root with
+      | none => simp [hr] at ends
+      | some root =>
+        simp only [hr] at ends
+        split at ends
+        · simp at ends
+        · simp only [Option.some.injEq, End.sent.injEq] at ends
+          obtain ⟨_, _, _, _, hf, hc, hb⟩ := ends
+          exact ⟨by rw [← hf]; exact held rfl, hc.symm, root, rfl, hb.symm⟩
+
+/-- A reader that stops for lack of funds has counted only a part of the message, and need not know
+the rest: whatever it reports, the end is that of `send` for the whole message. -/
+theorem stopped_is_send {A : Type} (p : Prices A) (self : A) (l : Limits) (book : Book)
+    (s : Send A) (seen : Layout) (whole : s.size.cells ≤ l.cells)
+    (more : allowance (p.route s.dst).look l.cells (lookFunds s.payFees book.balance s.value) <
+      s.size.cells)
+    (stopped : allowance (p.route s.dst).look l.cells (lookFunds s.payFees book.balance s.value) <
+      seen.cells) :
+    ∃ e, attempt (p.route s.dst) l book s.value s.payFees seen = some e ∧
+      e.outcome self book.balance s = send p self book.balance s := by
+  refine ⟨.refused .tooBig ((p.route s.dst).look * allowance (p.route s.dst).look l.cells
+    (lookFunds s.payFees book.balance s.value)), ?_, ?_⟩
+  · unfold attempt
+    simp only
+    rw [ite_eq_left (Or.inl stopped), Nat.min_eq_left (Nat.le_of_lt stopped)]
+  · rw [← settle_is_send p self book.balance l.cells s whole]
+    unfold settle
+    simp only
+    rw [ite_eq_left more, Nat.min_eq_left (Nat.le_of_lt more)]
+    rfl
 
 /-- A message above a limit is refused as too big even when the funds do not reach either. -/
 theorem size_comes_first (p : MsgPrices) (l : Limits) (book : Book) (value : Nat) (payFees : Bool)

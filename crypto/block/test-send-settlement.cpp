@@ -5,7 +5,7 @@
  */
 
 // Holds block/send-settlement.h to every row of formal/vectors/settlement.txt, which the proved
-// settlement prints, and checks where its range ends. The row format is described in
+// settlement prints, and of formal/vectors/attempts.txt, and checks where its range ends. The row format is described in
 // formal/lean/Vectors.lean.
 
 #include <cstdlib>
@@ -20,6 +20,9 @@
 
 #ifndef SETTLEMENT_TABLE
 #error "SETTLEMENT_TABLE must name the table"
+#endif
+#ifndef ATTEMPTS_TABLE
+#error "ATTEMPTS_TABLE must name the table"
 #endif
 
 namespace {
@@ -112,6 +115,68 @@ unsigned check_table(const char* path) {
   return wrong;
 }
 
+// One attempt from the plan to the book, as the send action is to call it.
+std::string attempt(const Prices& prices, const Request& request, const Limits& limits, const Book& book,
+                    const Seen& seen, std::uint64_t root_bits, bool ignore_errors) {
+  auto ending = end_reading(prices, request, limits, allowance(prices, request), seen);
+  ending = end_packing(limits, book, ending, root_bits);
+  Book after{};
+  if (!finish(book, ignore_errors, ending, after)) {
+    return "overflow";
+  }
+  auto result = text(static_cast<unsigned>(answer(ending.code, ignore_errors)));
+  for (auto amount : {after.balance, after.fines, after.collected, after.forwarding, after.reserve, after.cells,
+                      after.bits, after.skipped, ending.net, ending.rest}) {
+    result += " " + text(amount);
+  }
+  return result;
+}
+
+unsigned check_attempts(const char* path) {
+  std::ifstream file(path);
+  unsigned rows = 0;
+  unsigned wrong = 0;
+  std::string line;
+  while (std::getline(file, line)) {
+    std::istringstream words(line);
+    auto next = [&] {
+      std::string word;
+      words >> word;
+      return number(word);
+    };
+    auto small = [&] { return static_cast<std::uint64_t>(next()); };
+    // The members of a braced list are read in order.
+    const Prices prices{small(), small(), small(), static_cast<std::uint32_t>(small())};
+    const auto limit = small();
+    const Limits limits{small(), small(), small(), small()};
+    const Book book{next(), next(), next(), next(), next(), next(), next(), next()};
+    const auto value = next();
+    const bool pay_fees = small() != 0;
+    const bool ignore_errors = small() != 0;
+    const Request request{book.balance, value, pay_fees, limit};
+    const Seen seen{small(), small(), small()};
+    const auto root_bits = small();
+    if (!in_range(prices, request) || limits.bits > kMaxBits) {
+      throw std::runtime_error("out of range: " + line);
+    }
+    auto got = attempt(prices, request, limits, book, seen, root_bits, ignore_errors);
+    auto colon = line.find(" : ");
+    if (colon == std::string::npos) {
+      throw std::runtime_error("not a row: " + line);
+    }
+    if (got != line.substr(colon + 3)) {
+      std::cerr << line << ", the node: " << got << "\n";
+      ++wrong;
+    }
+    ++rows;
+  }
+  if (rows == 0) {
+    throw std::runtime_error("no rows");
+  }
+  std::cout << "attempts: " << rows << " rows\n";
+  return wrong;
+}
+
 // Each bound is outside the range and the amount below it is inside.
 unsigned check_range() {
   const Prices top{(1ull << 62) - 1, (1ull << 48) - 1, (1ull << 48) - 1, 1u << 16};
@@ -154,6 +219,13 @@ unsigned check_overflow() {
   wrong += settle_fee(request, 1, 0, 0).result != Result::overflow;
   wrong += settle_fee(request, 1, 2, 0).result != Result::overflow;
   wrong += settle_fee(request, 0, 0, 0).result != Result::sent;
+  const Limits limits{most, most, most, most};
+  const Ending open{true, false, Code::sent, 1, 1, 0, 0, 0, largest, 0};
+  wrong += end_packing(limits, Book{}, open, 0).fits;
+  Book after{};
+  wrong += finish(Book{1, 0, largest, 0, 0, 0, 0, 0}, false, {true, true, Code::sent, 1, 0, 1, 0, 0, 0, 0}, after);
+  wrong += finish(Book{0, 0, 0, 0, 0, 0, 0, 0}, false, refusal(Code::unpaid, 1), after);
+  wrong += finish(Book{1, largest, 0, 0, 0, 0, 0, 0}, false, refusal(Code::unpaid, 1), after);
   if (wrong) {
     std::cerr << wrong << " overflows are not refused\n";
   }
@@ -164,7 +236,9 @@ unsigned check_overflow() {
 
 int main() {
   try {
-    return check_table(SETTLEMENT_TABLE) + check_range() + check_overflow() ? EXIT_FAILURE : EXIT_SUCCESS;
+    return check_table(SETTLEMENT_TABLE) + check_attempts(ATTEMPTS_TABLE) + check_range() + check_overflow()
+               ? EXIT_FAILURE
+               : EXIT_SUCCESS;
   } catch (const std::exception& error) {
     std::cerr << "settlement: " << error.what() << "\n";
     return EXIT_FAILURE;

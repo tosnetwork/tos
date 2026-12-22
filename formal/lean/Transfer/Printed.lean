@@ -2,15 +2,16 @@
 Copyright (c) 2026, TOS Blockchain Teams
 SPDX-License-Identifier: LGPL-2.0-or-later
 
-The steps of `settle` as terms of a small language that is printed in C++ and in Rust. The checkers
+The steps of `attempt` and `finish` as terms of a small language that is printed in C++ and in Rust. The checkers
 of both nodes' sources compare each function with the printed one, so nobody copies a rule by hand.
 
 `eval` is the meaning of a term on natural numbers. The theorems below say that each rule means the
-definition it is named after, and `settle_is_printed` that the rules together are `settle`. The
+definition it is named after, and `settle_is_printed`, `attempt_is_printed` and `finish_is_printed`
+that the rules together are those definitions. The
 printer is not proved: it writes one operator for each constructor, on 128-bit numbers, and the
 checkers show that no operator overflows or divides by zero on any input they compare.
 -/
-import Transfer.Settle
+import Transfer.Attempt
 
 namespace Transfer.Printed
 
@@ -94,8 +95,29 @@ def left : Rule :=
   ⟨"left", "What remains of the whole; no more than the whole is taken.", ["whole", "taken"],
     .sub (.arg 0) (.arg 1)⟩
 
+def sum : Rule :=
+  ⟨"sum", "What two amounts come to.", ["a", "b"], .add (.arg 0) (.arg 1)⟩
+
+def tooBig : Rule :=
+  ⟨"too_big", "1: one message is above what the funds or a limit allow, 0: it is not.",
+    ["allowed", "cells", "bit_limit", "bits", "depth_limit", "depth"],
+    .ifLt (.arg 0) (.arg 1) (.lit 1)
+      (.ifLt (.arg 2) (.arg 3) (.lit 1) (.ifLt (.arg 4) (.arg 5) (.lit 1) (.lit 0)))⟩
+
+def tooMuch : Rule :=
+  ⟨"too_much", "1: with this one, all messages are above a limit, 0: they are not.",
+    ["cell_limit", "used_cells", "cells", "bit_limit", "used_bits", "bits"],
+    .ifLt (.arg 0) (.add (.arg 1) (.arg 2)) (.lit 1)
+      (.ifLt (.arg 3) (.add (.arg 4) (.arg 5)) (.lit 1) (.lit 0))⟩
+
+def answer : Rule :=
+  ⟨"answer", "0: sent, 1: refused and skipped, otherwise the result of the refusal.",
+    ["code", "ignore_errors"],
+    .ifEq (.arg 0) (.lit 0) (.lit 0) (.ifEq (.arg 1) (.lit 0) (.arg 0) (.lit 1))⟩
+
 def rules : List Rule :=
-  [look, funds, share, allowed, fine, forward, first, debit, verdict, left]
+  [look, funds, share, allowed, fine, forward, first, debit, verdict, left, sum, tooBig, tooMuch,
+    answer]
 
 /-! ### They mean what they are named after -/
 
@@ -166,6 +188,69 @@ theorem settle_is_printed (p : MsgPrices) (limit balance value : Nat) (payFees :
     · have covers : ¬ value + fee < fee := by omega
       by_cases h' : balance < value + fee <;>
         simp [Rule.apply, verdict, debit, left, eval, stopped, covers, h']
+
+/-- An attempt put together from the printed rules. The root adds one cell and its own bits. -/
+def attempted (p : MsgPrices) (l : Limits) (book : Book) (value : Nat) (payFees : Bool)
+    (x : Layout) : Option End :=
+  let each := look.apply [p.cell]
+  let spend := funds.apply [payFees.toNat, book.balance, value]
+  let read := allowed.apply [each, l.cells, spend, share.apply [spend, each]]
+  let cost := fine.apply [each, read, x.cells]
+  if tooBig.apply [read, x.cells, l.bits, x.bits, l.depth, x.depth] = 1 then
+    some (.refused .tooBig cost)
+  else match together p l.cells book.balance value payFees x.cells x.bits with
+    | .refused _ cost => some (.refused .unpaid cost)
+    | .sent debit net mine rest reserve => match x.root with
+      | none => none
+      | some root =>
+        let cells := sum.apply [x.cells, 1]
+        let bits := sum.apply [x.bits, root]
+        if tooMuch.apply [l.allCells, book.cells, cells, l.allBits, book.bits, bits] = 1 then
+          some (.refused .tooMuch cost)
+        else some (.sent debit net mine rest reserve cells bits)
+
+theorem attempt_is_printed (p : MsgPrices) (l : Limits) (book : Book) (value : Nat)
+    (payFees : Bool) (x : Layout) :
+    attempted p l book value payFees x = attempt p l book value payFees x := by
+  have big (a b c d e f : Nat) : (tooBig.apply [a, b, c, d, e, f] = 1) = (a < b ∨ c < d ∨ e < f) := by
+    simp only [Rule.apply, tooBig, eval, List.getD_cons_zero, List.getD_cons_succ]
+    by_cases h : a < b <;> by_cases h' : c < d <;> by_cases h'' : e < f <;> simp [h, h', h'']
+  have much (a b c d e f : Nat) :
+      (tooMuch.apply [a, b, c, d, e, f] = 1) = (a < b + c ∨ d < e + f) := by
+    simp only [Rule.apply, tooMuch, eval, List.getD_cons_zero, List.getD_cons_succ]
+    by_cases h : a < b + c <;> by_cases h' : d < e + f <;> simp [h, h']
+  unfold attempted attempt
+  simp only [look_eq, funds_eq, allowed_eq, fine_eq, settle_is_printed, big, much]
+  rfl
+
+def Result.number : Result → Nat
+  | .sent => 0
+  | .skipped => 1
+  | .failed code => code
+
+/-- Finishing put together from the printed rules. -/
+def finished (book : Book) (ignoreErrors : Bool) : End → Book × Nat
+  | .sent debit _ mine rest reserve cells bits =>
+    ({ book with
+        balance := left.apply [book.balance, debit]
+        collected := sum.apply [book.collected, mine]
+        forwarding := sum.apply [book.forwarding, sum.apply [mine, rest]]
+        reserve := sum.apply [book.reserve, reserve]
+        cells := sum.apply [book.cells, cells]
+        bits := sum.apply [book.bits, bits] }, answer.apply [0, ignoreErrors.toNat])
+  | .refused why cost =>
+    ({ book with
+        balance := left.apply [book.balance, cost]
+        fines := sum.apply [book.fines, cost]
+        skipped := sum.apply [book.skipped, ignoreErrors.toNat] },
+      answer.apply [why.code, ignoreErrors.toNat])
+
+theorem finish_is_printed (book : Book) (ignoreErrors : Bool) (e : End) :
+    finished book ignoreErrors e =
+      ((book.finish ignoreErrors e).1, Result.number (book.finish ignoreErrors e).2) := by
+  cases e with
+  | sent => rfl
+  | refused why cost => cases ignoreErrors <;> cases why <;> rfl
 
 /-! ### Printing -/
 
