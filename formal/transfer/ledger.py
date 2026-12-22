@@ -1,0 +1,321 @@
+# Copyright (c) 2026, TOS Blockchain Teams
+# SPDX-License-Identifier: LGPL-2.0-or-later
+"""Runs transactions in the two nodes and reads what they did with money.
+
+A `Client` turns a transaction context (test/conformance/schema/harness/txn-v1.schema.json) into
+the transaction and the account the node itself produced. `Path` feeds a client its own accounts
+and messages until nothing is in transit.
+"""
+
+import base64
+import ctypes
+import json
+import subprocess
+from collections.abc import Callable
+from pathlib import Path as File
+from typing import Any
+
+from pytosiq_core import Address, Builder, Cell
+from pytosiq_core.boc import HashMap
+from pytosiq_core.tlb.account import ShardAccount
+from pytosiq_core.tlb.transaction import Transaction
+
+Json = dict[str, Any]
+SEED = "2a" * 32
+DAY = 86400
+LT_STEP = 1_000_000
+
+
+def load(boc: str) -> Cell:
+    return Cell.one_from_boc(base64.b64decode(boc))
+
+
+def dump(cell: Cell) -> str:
+    return base64.b64encode(cell.to_boc()).decode()
+
+
+def cell_hash(cell: Cell) -> str:
+    return cell.hash.hex().upper()
+
+
+class Emulator:
+    """The C++ node through the C interface its conformance harness uses, checked against that
+    harness: `conformance-ref-cli txn` must report the hashes of the same transaction."""
+
+    name: str = "cpp"
+
+    def __init__(self, library: str, reference_cli: str):
+        self.lib: Any = ctypes.CDLL(library)
+        self.lib.transaction_emulator_create.restype = ctypes.c_void_p
+        self.lib.transaction_emulator_emulate_transaction.restype = ctypes.c_void_p
+        self.cli: str = reference_cli
+
+    def run(self, context: Json) -> Json:
+        lib = self.lib
+        lib.transaction_emulator_create.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        handle = ctypes.c_void_p(lib.transaction_emulator_create(context["config"].encode(), 0))
+        if not handle:
+            raise RuntimeError("the emulator refused the configuration")
+        accepted = (
+            lib.transaction_emulator_set_unixtime(handle, ctypes.c_uint32(context["now"]))
+            and lib.transaction_emulator_set_lt(handle, ctypes.c_uint64(context["lt"]))
+            and lib.transaction_emulator_set_rand_seed(handle, context["rand_seed"].encode())
+            and lib.transaction_emulator_set_ignore_chksig(handle, ctypes.c_bool(False))
+        )
+        if not accepted:
+            raise RuntimeError("the emulator refused the context")
+        raw = ctypes.c_void_p(
+            lib.transaction_emulator_emulate_transaction(
+                handle, context["shard_account"].encode(), context["message"].encode()
+            )
+        )
+        reply = json.loads(ctypes.string_at(raw))  # pyright: ignore[reportArgumentType]
+        lib.string_destroy(raw)
+        lib.transaction_emulator_destroy(handle)
+        if reply["success"]:
+            result = {
+                "outcome": "accepted",
+                "transaction": reply["transaction"],
+                "shard_account": reply["shard_account"],
+            }
+            shard = load(result["shard_account"])
+            hashes = {
+                "transaction_hash": cell_hash(load(result["transaction"])),
+                "account_hash": cell_hash(shard.refs[0]),
+                "shard_account_hash": cell_hash(shard),
+            }
+            result |= hashes
+            expected: Json = {"outcome": "accepted"} | hashes
+        elif reply.get("external_not_accepted"):
+            result = {"outcome": "rejected", "vm_exit_code": reply["vm_exit_code"]}
+            expected = result
+        else:
+            raise RuntimeError(f"the emulator failed: {reply}")
+        harness = subprocess.run(
+            [self.cli, "txn"],
+            input=json.dumps(context) + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        if json.loads(harness.stdout) != expected:
+            raise RuntimeError(f"the conformance harness differs: {harness.stdout}")
+        return result
+
+
+class Executor:
+    """The Rust node: `txn_execute` of its transaction executor."""
+
+    name: str = "rust"
+
+    def __init__(self, binary: str):
+        self.binary: str = binary
+
+    def run(self, context: Json) -> Json:
+        done = subprocess.run(
+            [self.binary],
+            input=json.dumps(context) + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        return json.loads(done.stdout)
+
+
+Client = Emulator | Executor
+
+
+def size_below_root(cell: Cell) -> tuple[int, int]:
+    """Distinct cells and their bits below the root: what a message is charged for."""
+    seen: dict[bytes, int] = {}
+
+    def visit(c: Cell) -> None:
+        for ref in c.refs:
+            if ref.hash not in seen:
+                seen[ref.hash] = len(ref.bits)
+                visit(ref)
+
+    visit(cell)
+    return len(seen), sum(seen.values())
+
+
+def prices(config: Cell, masterchain: bool) -> list[int]:
+    """The `prices` command of the Lean calculator."""
+    params: Any = HashMap.parse(config.begin_parse(), 32)
+    msg = params[24 if masterchain else 25].load_ref().begin_parse()
+    assert msg.load_uint(8) == 0xEA
+    lump, bit, cell = (msg.load_uint(64) for _ in range(3))
+    msg.load_uint(32)
+    first = msg.load_uint(16)
+    gas = params[20 if masterchain else 21].load_ref().begin_parse()
+    assert gas.load_uint(8) == 0xD1
+    flat_limit, flat_price = gas.load_uint(64), gas.load_uint(64)
+    assert gas.load_uint(8) == 0xDE
+    gas_price = gas.load_uint(64)
+    periods: Any = HashMap.parse(params[18].load_ref().begin_parse(), 32)
+    assert list(periods) == [0], "one period of rent prices"
+    rent = periods[0]
+    assert rent.load_uint(8) == 0xCC
+    rent.load_uint(32)
+    base = (rent.load_uint(64), rent.load_uint(64))
+    master = (rent.load_uint(64), rent.load_uint(64))
+    return [
+        lump,
+        bit,
+        cell,
+        first,
+        flat_limit,
+        flat_price,
+        gas_price,
+        *(master if masterchain else base),
+    ]
+
+
+def balance_of(shard: str) -> int:
+    account = ShardAccount.deserialize(load(shard).begin_parse()).account
+    return account.storage.balance.tomis if account is not None else 0
+
+
+def rent_basis(shard: str, now: int) -> list[int]:
+    """Cells, bits, seconds and earlier debt: the RENT of the Lean calculator."""
+    account = ShardAccount.deserialize(load(shard).begin_parse()).account
+    if account is None:
+        return [0, 0, 0, 0]
+    info = account.storage_stat
+    return [info.used.cells, info.used.bits, now - info.last_paid, info.due_payment or 0]
+
+
+def message(cell: Cell, names: dict[str, str]) -> Json:
+    info = cell.begin_parse()
+    assert info.load_bit() == 0, "an internal message"
+    info.load_bit()
+    bounce, bounced = info.load_bool(), info.load_bool()
+    src, dst = info.load_address(), info.load_address()
+    assert isinstance(src, Address) and isinstance(dst, Address)
+    value = info.load_coins()
+    assert info.load_maybe_ref() is None and info.load_coins() == 0
+    return {
+        "src": names[raw(src)],
+        "dst": names[raw(dst)],
+        "value": value,
+        "fwd_fee": info.load_coins(),
+        "bounce": bounce,
+        "bounced": bounced,
+    }
+
+
+def raw(address: Address) -> str:
+    return f"{address.wc}:{address.hash_part.hex()}"
+
+
+def record(result: Json, self_name: str, names: dict[str, str]) -> Json:
+    """The same fields the Lean calculator prints, read from the transaction, and the observation
+    it is given."""
+    if result["outcome"] != "accepted":
+        return {
+            "outcome": "refused",
+            "self": self_name,
+            "compute": f"exit {result['vm_exit_code']}",
+        }
+    cell = load(result["transaction"])
+    tx = Transaction.deserialize(cell.begin_parse())
+    ordinary: Any = tx.description
+    storage, compute = ordinary.storage_ph, ordinary.compute_ph
+    action, bounce = ordinary.action, ordinary.bounce
+    ran = compute.type_ == "vm"
+    gas_fee = compute.gas_fees if ran else 0
+    rent_fee = storage.storage_fees_collected
+    state = "skipped" if not ran else ("done" if compute.success else "failed")
+    sent = "none"
+    send_fee = 0
+    if action is not None and action.tot_actions:
+        if action.success:
+            sent = "ignored" if action.skipped_actions else "sent"
+        else:
+            assert action.no_funds, f"action result {action.result_code}"
+            sent = "no_funds"
+        send_fee += action.total_action_fees or 0
+    returned = "none"
+    if bounce is not None:
+        returned = {"ok": "sent", "nofunds": "no_funds"}[bounce.type_]
+        if returned == "sent":
+            send_fee += bounce.msg_fees
+    fees = tx.total_fees.tomis
+    # The one fee a transaction does not list by itself is what an external message pays.
+    import_fee = fees - rent_fee - gas_fee - send_fee
+    outs = cell.refs[0].begin_parse()
+    in_msg = outs.load_maybe_ref()
+    out_dict = outs.load_dict(15)
+    out = [v.load_ref() for v in out_dict.values()] if out_dict else []
+    assert in_msg is not None and len(out) <= 1
+    return {
+        "outcome": "accepted",
+        "self": self_name,
+        "balance": balance_of(result["shard_account"]),
+        "owed": storage.storage_fees_due or 0,
+        "import_fee": import_fee,
+        "rent_fee": rent_fee,
+        "gas_fee": gas_fee,
+        "send_fee": send_fee,
+        "fees": fees,
+        "action": sent,
+        "bounce": returned,
+        "out": message(out[0], names) if out else None,
+        "compute": state if state == "skipped" else f"{state} {compute.gas_used}",
+        "in_hash": cell_hash(in_msg),
+        "out_hash": cell_hash(out[0]) if out else None,
+        "out_boc": dump(out[0]) if out else None,
+    }
+
+
+def run_path(
+    client: Client, case: Json, config: str, check: Callable[[int, Json, Json], None]
+) -> None:
+    """Every transaction of a case, each on the client's own earlier output. `check` receives the
+    step, the record and the raw result."""
+    names = {address: name for name, address in case["addresses"].items()}
+    shards: dict[str, str] = dict(case["accounts"])
+    transit: list[tuple[str, str]] = [(case["external"], "sender")]
+    fees = 0
+    step = 0
+    while transit:
+        if step == 8:
+            raise RuntimeError(f"{case['id']}: the transfer does not settle")
+        sent, target = transit.pop(0)
+        now = case["now"] + step * DAY
+        context = {
+            "config": config,
+            "shard_account": shards[target],
+            "message": sent,
+            "now": now,
+            "lt": case["lt"] + step * LT_STEP,
+            "rand_seed": SEED,
+        }
+        result = client.run(context)
+        entry = record(result, target, names)
+        entry["rent"] = rent_basis(shards[target], now)
+        arrived = message(load(sent), names)["fwd_fee"] if step else 0
+        if result["outcome"] == "accepted":
+            if entry["in_hash"] != cell_hash(load(sent)):
+                raise RuntimeError(f"{case['id']} step {step}: another message was consumed")
+            shards[target] = result["shard_account"]
+            fees += entry["fees"] + arrived
+            if entry["out"]:
+                transit.append((entry["out_boc"], entry["out"]["dst"]))
+        waiting = [message(load(boc), names) for boc, _ in transit]
+        entry["total"] = (
+            sum(balance_of(s) for s in shards.values())
+            + sum(m["value"] + m["fwd_fee"] for m in waiting)
+            + fees
+        )
+        check(step, entry, result)
+        step += 1
+
+
+def empty_shard() -> str:
+    none = Builder().store_uint(0, 1).end_cell()
+    return dump(Builder().store_ref(none).store_uint(0, 320).end_cell())
+
+
+def read(path: File) -> Json:
+    return json.loads(path.read_text())

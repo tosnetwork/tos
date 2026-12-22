@@ -1,5 +1,5 @@
-name = "simplex-proofs"
-defaultTargets = ["Simplex", "vectors"]
+name = "tos-proofs"
+defaultTargets = ["Simplex", "Transfer", "vectors", "transfers"]
 
 [[lean_lib]]
 name = "Simplex"
@@ -10,3 +10,7 @@ root = "Vectors"
 
 [[lean_lib]]
 name = "Transfer"
+
+[[lean_exe]]
+name = "transfers"
+root = "Transfers"

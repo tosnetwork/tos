@@ -52,6 +52,43 @@ Of the source, for every 64-bit weight and on both compiled paths of `tos/quorum
 is exactly the least weight of two thirds, `has_quorum` is the same test, and a weight is added to
 a sum exactly or refused.
 
+## Transfers
+
+`lean/Transfer/Rules.lean` states what one transaction of an account does with money: import of an
+external message, rent, credit, gas, one sent message, and a bounce. For any prices, balances,
+rent, gas and message sizes:
+
+- **Money is conserved** (`run_conserves`, `Net.Step.conserves`, `Net.Path.conserves`): balances,
+  messages in transit and fees add up to the same sum after every transaction, in any order of
+  delivery between any accounts. Every fee is counted once; accounts are counted by address, so a
+  transfer to oneself is one account. When nothing is in transit the accounts have lost exactly
+  the fees (`Net.Path.settled`).
+- **Each path does what it should** (`Transfers.lean`): a sent transfer carries the whole amount; an
+  unfunded one sends nothing and costs only import, rent, gas and a fine
+  per cell of the message; a refused message changes
+  nothing; a delivered one gives the receiver the amount less rent and gas; a failed one returns
+  what is left after gas and the forwarding fee, and what was returned cannot bounce again; a
+  failed one that may not bounce stays with the receiver.
+
+`transfer/replay.py` holds both nodes to these rules. Ten cases in each workchain cover every path
+with the configuration (version 17) and wallet code of the local network. Each node runs a case on
+its own output. Every balance, fee, message and phase result must equal what the Lean definitions
+compute, both nodes must produce the same transaction and account hashes, and an expected balance
+that is one unit off must be reported at its case, step and field. `transfer/results.json` keeps
+the outcome; with `--partial` the sides that are present are held to it, which is how CI checks the
+rules and each node in different jobs. The Rust node keeps a copy of both files.
+
+    uv run python formal/transfer/replay.py --rules formal/lean/.lake/build/bin/transfers \
+        --emulator BUILD/emulator/libemulator.so \
+        --reference-cli BUILD/test/conformance/conformance-ref-cli \
+        --executor RTOS_TARGET/release/examples/txn_execute
+
+The gas used, the rent basis and the size of the message are inputs of the rules. They are frozen
+in `transfer/cases.json`, and both nodes must observe the same. The rules are proved for all
+inputs; that the nodes follow them is shown for these cases only. Extra currencies, special
+accounts, the burn address, several actions in one transaction and accounts frozen or deleted for
+debt are outside the rules, and so is the collection of forwarding fees by the block.
+
 ## Why a green result means something
 
 - The assumptions can hold: `Witness.finalizes_two_slots` is a run, with a Byzantine validator,
@@ -80,5 +117,5 @@ a sum exactly or refused.
 - `checked_add_validator_weight` for a sum already above the cap. The total of a validator set
   starts at zero and grows only through it, so none is; the weights of votes are added without it
   and stay below that total because each validator counts once.
-- The signatures (ML-DSA-44), the virtual machine, transaction and fee accounting, the shielded
-  pool, and the cell codec. None of these has a proof here.
+- The signatures (ML-DSA-44), the virtual machine, the shielded pool and the cell codec. None of
+  these has a proof here.

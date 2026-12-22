@@ -6,6 +6,7 @@ The theorems `formal/README.md` claims. `formal/check.py` runs this file and ref
 beyond Lean's three standard ones, `sorry` in particular.
 -/
 import Simplex
+import Transfer
 
 #print axioms Simplex.threshold_le_iff
 #print axioms Simplex.Committee.Quorum.honest_member
@@ -27,3 +28,14 @@ import Simplex
 #print axioms Simplex.Witness.finalizes_two_slots
 #print axioms Simplex.Witness.one_third_breaks_safety
 #print axioms Simplex.Witness.two_ready_parents
+#print axioms Transfer.run_conserves
+#print axioms Transfer.Net.Step.conserves
+#print axioms Transfer.Net.Path.conserves
+#print axioms Transfer.Net.Path.settled
+#print axioms Transfer.transfer_sent
+#print axioms Transfer.transfer_unfunded
+#print axioms Transfer.refused_import
+#print axioms Transfer.refused_contract
+#print axioms Transfer.transfer_received
+#print axioms Transfer.transfer_bounced
+#print axioms Transfer.transfer_kept

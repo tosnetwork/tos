@@ -34,6 +34,12 @@ structure GasPrices where
   price : Nat
   deriving Repr
 
+/-- Rent for one second (configuration parameter 18), for a single period of prices. -/
+structure RentPrices where
+  bit : Nat
+  cell : Nat
+  deriving Repr
+
 structure Prices where
   msg : MsgPrices
   gas : GasPrices
@@ -56,6 +62,10 @@ def MsgPrices.first (p : MsgPrices) (fee : Nat) : Nat := fee * p.firstFrac / 655
 
 def GasPrices.fee (p : GasPrices) (used : Nat) : Nat :=
   if used ≤ p.flatLimit then p.flatPrice else p.flatPrice + shiftUp (p.price * (used - p.flatLimit))
+
+/-- What an account of size `s` owes after `seconds` when it already owed `owed`. -/
+def RentPrices.due (p : RentPrices) (s : Size) (seconds owed : Nat) : Nat :=
+  shiftUp ((p.bit * s.bits + p.cell * s.cells) * seconds) + owed
 
 /-- An internal message in transit. It carries its value and the rest of its forwarding fee. -/
 structure Msg (A : Type) where
@@ -161,13 +171,21 @@ def fund (p : Prices) (balance rent : Nat) : Inbound A → Option Funded
       let paid := min rent (balance + m.value)
       some ⟨balance + m.value - paid, rent - paid, 0, paid, min m.value (balance + m.value - paid)⟩
 
+/-- What a message that is not sent costs for being looked at: a quarter of the price of each of
+its cells, as far as the funds for it reach. -/
+def MsgPrices.fine (p : MsgPrices) (s : Size) (funds : Nat) : Nat :=
+  let each := p.cell / 65536 / 4
+  each * min s.cells (funds / each)
+
 /-- The action phase for one send, from balance `b`: the balance after it, the fee collected, the
-result and the message. -/
+result and the message. A message within the size limits is not sent only for lack of funds; with
+too few funds even to look at it the node reports result 40 instead of 37. -/
 def send (p : Prices) (self : A) (b : Nat) (s : Send A) : Nat × Nat × Action × Option (Msg A) :=
   let fee := p.msg.forward s.size
   let needed := if s.payFees then s.value + fee else s.value
   if (!s.payFees && s.value < fee) || b < needed then
-    (b, 0, if s.ignoreErrors then .ignored else .noFunds, none)
+    let fine := p.msg.fine s.size (if s.payFees then b else min b s.value)
+    (b - fine, fine, if s.ignoreErrors then .ignored else .noFunds, none)
   else
     let mine := p.msg.first fee
     (b - needed, mine, .sent,

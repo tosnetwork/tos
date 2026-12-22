@@ -69,3 +69,9 @@ jobs:
             echo "::error title=Conformance gate::a conformance test was skipped"
             exit 1
           fi
+      - name: Hold the node to the proved transfer rules
+        run: |
+          python3 -m pip install --quiet --break-system-packages uv==0.9.18
+          uv run --frozen python formal/transfer/replay.py --partial \
+            --emulator build/emulator/libemulator.so \
+            --reference-cli build/test/conformance/conformance-ref-cli

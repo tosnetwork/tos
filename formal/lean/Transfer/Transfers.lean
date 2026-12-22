@@ -44,21 +44,22 @@ theorem transfer_sent {size : Size} {rent used : Nat} {s : Send A} {bs : Size}
   · simp only [Outcome.fees]
 
 /-- **A transfer the wallet cannot pay for.** No message is sent. The wallet pays for the import,
-the rent and the gas; its sequence number still advances, so this is a transaction and not a
+the rent, the gas and a fine for the cells of the message; its sequence number still advances, so this is a transaction and not a
 refusal. Without `ignoreErrors` the action phase fails, with the same effect on money. -/
 theorem transfer_unfunded {size : Size} {rent used : Nat} {s : Send A} {bs : Size}
     (hc : Covers p b size rent used) (hm : s.payFees = true)
     (hb : spendable p b size rent used < s.value + p.msg.forward s.size) :
     ∃ r, run p self b (.external size) ⟨rent, .done used (some s), bs⟩ = some r ∧
       r.action = (if s.ignoreErrors then .ignored else .noFunds) ∧ r.out = none ∧
-      r.balance = spendable p b size rent used := by
+      r.balance = spendable p b size rent used - r.sendFee ∧
+      r.sendFee = p.msg.fine s.size (spendable p b size rent used) := by
   unfold Covers at hc
   unfold spendable at *
   have h1 : ¬ b < p.msg.forward size := by omega
   have h2 : min rent (b - p.msg.forward size) = rent := by omega
   have h3 : ¬ b - p.msg.forward size - rent < p.gas.fee used := by omega
   exact ⟨_, by simp only [run, fund, h1, h2, h3, send, hm, hb, ite_false, ite_true, Bool.not_true,
-    Bool.false_and, Bool.false_or, decide_true]; rfl, rfl, rfl, rfl⟩
+    Bool.false_and, Bool.false_or, decide_true]; rfl, rfl, rfl, rfl, rfl⟩
 
 /-- **A refusal changes nothing**: a wallet that cannot pay for the import of the message, or
 whose contract does not accept it, makes no transaction. -/
@@ -80,11 +81,11 @@ theorem transfer_received {m : Msg A} {rent used : Nat} {bs : Size} (hr : rent �
   cases hb : m.bounce
   · have h2 : min rent (b + m.value) = rent := by omega
     have h3 : ¬ b + m.value - rent < p.gas.fee used := by omega
-    exact ⟨_, by simp only [h2, h3, ite_false, Bool.false_eq_true]; rfl, rfl, by simp only; omega,
+    exact ⟨_, by simp only [hb, h2, h3, ite_false, Bool.false_eq_true]; rfl, rfl, by simp only; omega,
       by simp only [Outcome.fees]; omega⟩
   · have h2 : min rent b = rent := by omega
     have h3 : ¬ b - rent + m.value < p.gas.fee used := by omega
-    exact ⟨_, by simp only [h2, h3, ite_false, ite_true]; rfl, rfl, by simp only; omega,
+    exact ⟨_, by simp only [hb, h2, h3, ite_false, ite_true]; rfl, rfl, by simp only; omega,
       by simp only [Outcome.fees]; omega⟩
 
 /-- The gas of a failed or skipped compute phase. -/

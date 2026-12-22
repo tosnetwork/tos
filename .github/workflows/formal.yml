@@ -48,6 +48,11 @@ jobs:
       - name: Prove the protocol, audit the axioms and compare the tables
         run: python3 formal/check.py theorems
 
+      - name: Compute the transfer results again from the proved rules
+        run: |
+          python3 -m pip install --quiet uv==0.9.18
+          uv run --frozen python formal/transfer/replay.py --partial --rules formal/lean/.lake/build/bin/transfers
+
       - name: Model-check the quorum arithmetic
         run: python3 formal/check.py bounded
 

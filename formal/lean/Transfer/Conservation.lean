@@ -32,6 +32,10 @@ theorem fund_conserves {p : Prices} {b rent : Nat} {m : Inbound A} {f : Funded}
     simp only [Inbound.credit] at *
     split at h <;> cases h <;> simp only <;> omega
 
+theorem fine_le (p : MsgPrices) (s : Size) (funds : Nat) : p.fine s funds ≤ funds := by
+  unfold MsgPrices.fine
+  exact Nat.le_trans (Nat.mul_le_mul_left _ (Nat.min_le_right _ _)) (Nat.mul_div_le _ _)
+
 theorem send_conserves {p : Prices} (hp : p.Sane) (self : A) (b : Nat) (s : Send A) :
     b = (send p self b s).1 + (send p self b s).2.1 + heldBy (send p self b s).2.2.2 := by
   have hf := first_le p hp (p.msg.forward s.size)
@@ -41,7 +45,9 @@ theorem send_conserves {p : Prices} (hp : p.Sane) (self : A) (b : Nat) (s : Send
     Bool.false_eq_true]
   all_goals
     split
-    · simp [heldBy]
+    · have := fine_le p.msg s.size b
+      have := fine_le p.msg s.size (min b s.value)
+      simp only [heldBy]; omega
     · simp only [heldBy, Msg.held]; omega
 
 theorem sendBack_conserves {p : Prices} (hp : p.Sane) (self : A) {b remaining gas : Nat}
