@@ -208,3 +208,19 @@ Simplex.Witness.two_ready_parents : (∀ (i : Fin (Simplex.Witness.equal 4 0).sy
                 { rent := rent, compute := Transfer.failure used, bounceSize := bs } =
               some r ∧
             r.out = none ∧ r.balance + rent + Transfer.failureFee p used = b + m.value
+@Transfer.allowance_unique : ∀ {each limit funds q : Nat},
+  each ≠ 0 → q ≤ limit → q * each ≤ funds → q = limit ∨ funds < (q + 1) * each → q = Transfer.allowance each limit funds
+Transfer.fine_within_funds : ∀ (p : Transfer.MsgPrices) (limit cells funds : Nat),
+  p.look * min (Transfer.allowance p.look limit funds) cells ≤ funds
+Transfer.unread_is_unpaid : ∀ (p : Transfer.MsgPrices) {limit funds : Nat} {s : Transfer.Size},
+  s.cells ≤ limit → Transfer.allowance p.look limit funds < s.cells → funds < p.forward s
+@Transfer.settle_is_send : ∀ {A : Type} (p : Transfer.Prices A) (self : A) (b limit : Nat) (s : Transfer.Send A),
+  s.size.cells ≤ limit →
+    Transfer.Trial.outcome self b s
+        (Transfer.settle (p.route s.dst) limit b s.value s.payFees s.size.cells s.size.bits) =
+      Transfer.send p self b s
+Transfer.stopped_reader_decides : ∀ (p : Transfer.MsgPrices) (limit b value : Nat) (payFees : Bool) {cells cells' : Nat}
+  (bits bits' : Nat),
+  Transfer.allowance p.look limit (Transfer.lookFunds payFees b value) < cells →
+    Transfer.allowance p.look limit (Transfer.lookFunds payFees b value) < cells' →
+      Transfer.settle p limit b value payFees cells bits = Transfer.settle p limit b value payFees cells' bits'

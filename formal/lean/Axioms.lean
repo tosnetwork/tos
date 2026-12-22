@@ -46,3 +46,8 @@ import Transfer
 #print axioms Transfer.transfer_received
 #print axioms Transfer.transfer_bounced
 #print axioms Transfer.transfer_kept
+#print axioms Transfer.allowance_unique
+#print axioms Transfer.fine_within_funds
+#print axioms Transfer.unread_is_unpaid
+#print axioms Transfer.settle_is_send
+#print axioms Transfer.stopped_reader_decides
