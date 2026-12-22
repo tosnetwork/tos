@@ -98,7 +98,8 @@ extern "C" void settle_joins_the_pieces() {
   u64 bits = nondet_ulong();
   __ESBMC_assume(allowed <= r.limit && bits <= kMaxBits);
   bool stopped = allowed < cells;
-  assert(stopped == (rules::verdict(allowed, cells, r.balance, 0, 0) == 1));
+  // Having stopped comes before every question of money.
+  assert(stopped == (rules::verdict(allowed, cells, r.balance, any_amount(), any_amount()) == 1));
   u128 fine = rules::fine(look_price(p), allowed, cells);
   Trial rule{Result::unread, 0, 0, 0, 0, fine};
   if (!stopped) {
