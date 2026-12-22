@@ -7,6 +7,7 @@
   check.py bounded    model-check tos/quorum.h with ESBMC on both of its compiled paths
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
+  check.py statements print the theorems, for lean/statements.txt after a deliberate change
 
 `lake` and `esbmc` are taken from PATH.
 """
@@ -15,12 +16,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 FORMAL = Path(__file__).resolve().parent
 ROOT = FORMAL.parent
 BUILD = FORMAL / "build"
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+STATEMENTS = FORMAL / "lean/statements.txt"
 TABLES = ("decision-log", "quorum")
 HARNESS = re.compile(r'^extern "C" void (\w+)\(\) \{', re.M)
 
@@ -34,6 +37,21 @@ def run(*command: str, cwd: Path = ROOT) -> tuple[int, str]:
 
 def fail(what: str, output: str = "") -> None:
     sys.exit(f"{output[-4000:]}\nFORMAL_CHECK_FAILED: {what}")
+
+
+def statements(lean: Path) -> str:
+    """Every audited theorem as Lean states it. The copy under version control keeps a claim from
+    being dropped or weakened without a change that a reviewer sees."""
+    names = re.findall(r"^#print axioms (\S+)$", (lean / "Axioms.lean").read_text(), re.M)
+    source = "import Simplex\nimport Transfer\nset_option format.width 100\n"
+    source += "".join(f"#check @{name}\n" for name in names)
+    with tempfile.TemporaryDirectory() as scratch:
+        file = Path(scratch) / "Statements.lean"
+        file.write_text(source)
+        code, output = run("lake", "env", "lean", str(file), cwd=lean)
+    if code != 0:
+        fail("every theorem has a statement", output)
+    return output
 
 
 def theorems(lean: Path = FORMAL / "lean") -> None:
@@ -54,6 +72,9 @@ def theorems(lean: Path = FORMAL / "lean") -> None:
     extra = {a for axioms in audited for a in axioms.split(", ") if a} - STANDARD_AXIOMS
     if extra:
         fail(f"no axiom beyond the standard ones: {sorted(extra)}", output)
+
+    if statements(lean) != STATEMENTS.read_text():
+        fail(f"{STATEMENTS.name} lists the theorems and what each one says")
 
     for table in TABLES:
         code, output = run(str(lean / ".lake/build/bin/vectors"), table)
@@ -140,6 +161,9 @@ def mutants() -> None:
 def main() -> None:
     checks = {"theorems": theorems, "bounded": bounded, "mutants": mutants}
     chosen = sys.argv[1:] or list(checks)
+    if chosen == ["statements"]:
+        print(statements(FORMAL / "lean"), end="")
+        return
     for name in chosen:
         if name not in checks:
             sys.exit(__doc__)

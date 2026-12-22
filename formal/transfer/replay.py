@@ -12,15 +12,16 @@ each step. results.json keeps the outcome (--write replaces it); --partial holds
 are present to that file, for a checkout where not all of them are built.
 
 Each run also shows that the comparison can fail: with the receiver's expected balance one unit
-off it must report that case, step and field, and nothing else.
+off it must report that case, step and field, and nothing else. --control expects that wrong
+balance, so the run itself must fail. --keep DIR keeps both nodes' contexts and records when it does.
 """
 
 import argparse
 import json
 import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 import ledger  # pyright: ignore[reportImplicitRelativeImport]
 from ledger import (  # pyright: ignore[reportImplicitRelativeImport]
@@ -37,33 +38,83 @@ RULE_FIELDS = (
     "outcome", "self", "balance", "owed", "import_fee", "rent_fee", "gas_fee",
     "send_fee", "fees", "action", "bounce", "out", "total",
 )  # fmt: skip
-# What the wallet throws for a sequence number that is not its own.
-WRONG_SEQNO = 33
-OBSERVED_FIELDS = ("rent", "compute")
 HASH_FIELDS = ("transaction_hash", "account_hash", "shard_account_hash", "out_hash")
 
-# The path each case must take: what the contract did in each transaction, the action of the first
-# one, the bounce, and whether rent stayed unpaid.
-EXPECTED_SHAPE = {
-    "delivered": (("done", "done"), "sent", "none", False),
-    "to-self": (("done", "done"), "sent", "none", False),
-    "unfunded-ignored": (("done",), "ignored", "none", False),
-    "unfunded-aborted": (("done",), "no_funds", "none", False),
-    "failed-and-bounced": (("done", "failed", "done"), "sent", "sent", False),
-    "absent-and-bounced": (("done", "skipped", "done"), "sent", "sent", False),
-    "failed-and-kept": (("done", "failed"), "sent", "none", False),
-    "absent-and-kept": (("done", "skipped"), "sent", "none", False),
-    "too-small-to-bounce": (("done", "failed"), "sent", "no_funds", False),
-    "indebted-and-bounced": (("done", "failed", "done"), "sent", "sent", True),
-    "fees-from-value": (("done", "done"), "sent", "none", False),
-    "fees-from-value-ignoring": (("done", "done"), "sent", "none", False),
-    "value-below-fees": (("done",), "ignored", "none", False),
-    "value-below-fine": (("done",), "no_funds", "none", False),
-    "wrong-sequence-number": (("exit",), "refused", "none", False),
-    "sender-without-code": (("exit",), "refused", "none", False),
-    "sender-too-poor": (("exit",), "refused", "none", False),
+ONE_CHAIN = ("basechain", "masterchain")
+ALL_CHAINS = (*ONE_CHAIN, "base-to-master", "master-to-base")
+SENT = "done 0, action 0 sent"
+TAKEN = "done 0, action 0 none"
+
+
+class CasePath(NamedTuple):
+    """What the protocol prescribes for a case: each transaction's phases, the sequence number of
+    the wallet at the end, and whether rent stays unpaid."""
+
+    phases: tuple[str, ...]
+    seqno: int | None = 1
+    owes: bool = False
+    chains: tuple[str, ...] = ONE_CHAIN
+
+
+EXPECTED = {
+    "delivered": CasePath((SENT, TAKEN), chains=ALL_CHAINS),
+    "to-self": CasePath((SENT, TAKEN)),
+    "unfunded-ignored": CasePath(("done 0, action 0 ignored",)),
+    "unfunded-aborted": CasePath(("done 0, action 37 no_funds, aborted",), seqno=0),
+    "failed-and-bounced": CasePath(
+        (SENT, "failed 9, bounce sent, aborted", TAKEN), chains=ALL_CHAINS
+    ),
+    "absent-and-bounced": CasePath((SENT, "skipped no_state, bounce sent, aborted", TAKEN)),
+    "failed-and-kept": CasePath((SENT, "failed 9, aborted")),
+    "absent-and-kept": CasePath((SENT, "skipped no_state, aborted")),
+    "too-small-to-bounce": CasePath((SENT, "failed 9, bounce no_funds, aborted")),
+    "indebted-and-bounced": CasePath((SENT, "failed 9, bounce sent, aborted", TAKEN), owes=True),
+    "fees-from-value": CasePath((SENT, TAKEN)),
+    "fees-from-value-ignoring": CasePath((SENT, TAKEN)),
+    "value-below-fees": CasePath(("done 0, action 0 ignored",)),
+    "value-below-fine": CasePath(("done 0, action 40 no_funds, aborted",), seqno=0),
+    "larger-message": CasePath((SENT, TAKEN), chains=ALL_CHAINS),
+    "value-below-larger-fine": CasePath(
+        ("done 0, action 40 no_funds, aborted",), seqno=0, chains=("basechain",)
+    ),
+    "wrong-sequence-number": CasePath(("refused 33",), seqno=0),
+    "sender-without-code": CasePath(("refused 0",), seqno=None),
+    "sender-too-poor": CasePath(("refused import",), seqno=0),
 }
-CHAINS = {name: 4 if name in ("delivered", "failed-and-bounced") else 2 for name in EXPECTED_SHAPE}
+WORKCHAINS = {
+    "basechain": (0, 0),
+    "masterchain": (-1, -1),
+    "base-to-master": (0, -1),
+    "master-to-base": (-1, 0),
+}
+
+
+def check_document(document: Json) -> None:
+    """The cases are the ones named here, and are what their names say."""
+    config, cases = load(document["config"]), document["cases"]
+    if config.hash.hex() != document["config_hash"] or ledger.global_version(config) != 17:
+        sys.exit("the configuration is not the one described")
+    wanted = {f"{name}/{chain}" for name, path in EXPECTED.items() for chain in path.chains}
+    present = [case["id"] for case in cases]
+    if len(present) != len(wanted) or set(present) != wanted:
+        sys.exit(f"cases missing or not expected: {sorted(wanted ^ set(present))}")
+    for case in cases:
+        name, chain = case["id"].split("/")
+        for role, address in case["addresses"].items():
+            workchain = WORKCHAINS[chain][role == "receiver"]
+            if not address.startswith(f"{workchain}:"):
+                sys.exit(f"{case['id']}: the {role} is at {address}")
+        code = ledger.code_hash(case["accounts"]["sender"])
+        if code != (None if name == "sender-without-code" else document["wallet_code_hash"]):
+            sys.exit(f"{case['id']}: another wallet code")
+        path = EXPECTED[name]
+        seen = case["observed"]
+        if tuple(s["phases"] for s in seen) != path.phases or seen[-1]["seqno"] != path.seqno:
+            sys.exit(f"{case['id']} does not take its path: {[s['phases'] for s in seen]}")
+        sizes = [s["sent_size"] for s in seen if s["sent_size"]]
+        back = [s["bounce_size"] for s in seen if s["bounce_size"]]
+        if sizes not in ([], [case["send"]["size"]]) or back not in ([], [[0, 0]]):
+            sys.exit(f"{case['id']}: messages of another size: {sizes} {back}")
 
 
 def words(values: list[int]) -> str:
@@ -86,13 +137,11 @@ def expectation_input(case: Json, config: str) -> str:
             # A bounced message has its body in its root cell, which is not charged for.
             lines.append(f"deliver {words(seen['rent'])} {compute} 0 0")
             continue
-        if compute.startswith("exit"):
-            # The node says only that it refused. The rules must find by themselves that the
-            # import cannot be paid for: they are told of a contract that would accept.
-            if not ledger.has_code(case["accounts"]["sender"]):
-                compute = "skipped"
-            else:
-                compute = "refused" if compute == f"exit {WRONG_SEQNO}" else "done 0"
+        if compute == "refused":
+            # Refused for want of code or of money: the rules must find that by themselves. They
+            # are told that nothing ran, or of a contract that would accept.
+            given = {"refused 0": "skipped", "refused import": "done 0"}
+            compute = given.get(seen["phases"], compute)
         elif compute.startswith("done"):
             flags = [int(send["bounce"]), send["mode"] & 1, (send["mode"] >> 1) & 1]
             compute = f"send {compute.split()[1]} {send['to']} {send['value']} {words(flags)} {words(send['size'])}"
@@ -150,11 +199,11 @@ def compare(
                         found.append(
                             f"{name} step {step} {field}: rules {w.get(field)}, {client} {g.get(field)}"
                         )
-                for field in OBSERVED_FIELDS:
-                    if case["observed"][step][field] != g[field]:
+                for field in ledger.OBSERVED:
+                    if case["observed"][step][field] != g.get(field):
                         found.append(
                             f"{name} step {step} {field}: recorded {case['observed'][step][field]}, "
-                            + f"{client} {g[field]}"
+                            + f"{client} {g.get(field)}"
                         )
     return found
 
@@ -177,11 +226,53 @@ def without_hashes(results: dict[str, list[Json]]) -> dict[str, list[Json]]:
     }
 
 
-def shape(case: Json, steps: list[Json]) -> tuple[tuple[str, ...], str, str, bool]:
-    ran = tuple(seen["compute"].split()[0] for seen in case["observed"])
-    action = steps[0]["action"] if steps[0]["outcome"] == "accepted" else "refused"
-    bounces = [s["bounce"] for s in steps if s.get("bounce", "none") != "none"]
-    return ran, action, bounces[0] if bounces else "none", any(s.get("owed", 0) for s in steps)
+def compare_hashes(
+    rules: dict[str, list[Json]],
+    frozen: dict[str, list[Json]],
+    actual: dict[str, dict[str, list[Json]]],
+) -> list[str]:
+    found: list[str] = []
+    for client, run in actual.items():
+        for name, steps in with_hashes(rules, run).items():
+            for step, (kept, got) in enumerate(zip(frozen[name], steps, strict=True)):
+                for field in HASH_FIELDS:
+                    missing = got["outcome"] == "accepted" and field not in got
+                    if missing or kept.get(field) != got.get(field):
+                        found.append(
+                            f"{name} step {step} {field}: kept {kept.get(field)}, {client} {got.get(field)}"
+                        )
+    return found
+
+
+def keep_failure(directory: str, actual: dict[str, dict[str, list[Json]]]) -> None:
+    """Every context a node was given and what was read from its answer."""
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    for client, run in actual.items():
+        (Path(directory) / f"{client}.json").write_text(json.dumps(run, indent=1) + "\n")
+
+
+def check_controls(
+    cases: list[Json], rules: dict[str, list[Json]], actual: dict[str, dict[str, list[Json]]]
+) -> None:
+    """The comparison can fail."""
+    reported = compare(cases, one_too_many(rules), actual)
+    at = "delivered/basechain step 1 balance:"
+    if len(reported) != len(actual) or not all(r.startswith(at) for r in reported):
+        sys.exit(f"TRANSFER_REPLAY_FAILED: one unit too many was not reported: {reported}")
+    print(f"control: one unit too many is refused ({reported[0]})")
+    for broken in ({"outcome": "error"}, {"outcome": "rejected"}, {"outcome": "unknown"}):
+        try:
+            ledger.record(broken, "sender", {})
+        except RuntimeError:
+            continue
+        sys.exit(f"TRANSFER_REPLAY_FAILED: {broken} was taken for a refusal")
+    print("control: an error inside a node is not taken for a refusal")
+
+
+def one_too_many(rules: dict[str, list[Json]]) -> dict[str, list[Json]]:
+    wrong = json.loads(json.dumps(rules))
+    wrong["delivered/basechain"][1]["balance"] += 1
+    return wrong
 
 
 def main() -> None:
@@ -192,6 +283,8 @@ def main() -> None:
         args.add_argument(name)
     args.add_argument("--partial", action="store_true")
     args.add_argument("--write", action="store_true")
+    args.add_argument("--control", action="store_true")
+    args.add_argument("--keep")
     given = args.parse_args()
     if bool(given.emulator) != bool(given.reference_cli):
         args.error("--emulator and --reference-cli go together")
@@ -203,15 +296,15 @@ def main() -> None:
 
     document = ledger.read(CASES)
     config, cases = document["config"], document["cases"]
-    present = Counter(case["id"].split("/")[0] for case in cases)
-    if present != CHAINS or len({case["id"] for case in cases}) != len(cases):
-        sys.exit(f"these cases are expected: {CHAINS}, present are {dict(present)}")
+    check_document(document)
     frozen: dict[str, list[Json]] = {} if given.write else ledger.read(RESULTS)
     rules = expect(given.rules, cases, config) if given.rules else without_hashes(frozen)
     for case in cases:
-        taken = shape(case, rules[case["id"]])
-        if taken != EXPECTED_SHAPE[case["id"].split("/")[0]]:
-            sys.exit(f"{case['id']} does not take its path: {taken}")
+        if (
+            any(s.get("owed", 0) for s in rules[case["id"]])
+            != EXPECTED[case["id"].split("/")[0]].owes
+        ):
+            sys.exit(f"{case['id']}: rent is owed, or should be")
 
     clients: list[Client] = []
     if given.emulator:
@@ -219,38 +312,32 @@ def main() -> None:
     if given.executor:
         clients.append(Executor(given.executor))
     actual = {client.name: run_client(client, cases, config) for client in clients}
-    differences = compare(cases, rules, actual)
-    if not differences and given.write:
-        frozen = with_hashes(rules, actual["cpp"])
-        RESULTS.write_text(json.dumps(frozen, indent=1) + "\n")
-    if not differences and without_hashes(frozen) != rules:
-        differences.append("results.json is not what the rules compute")
+    wanted = one_too_many(rules) if given.control else rules
+    differences = compare(cases, wanted, actual)
     if not differences:
-        for client, run in actual.items():
-            for name, steps in with_hashes(rules, run).items():
-                for step, (kept, got) in enumerate(zip(frozen[name], steps, strict=True)):
-                    for field in HASH_FIELDS:
-                        missing = got["outcome"] == "accepted" and field not in got
-                        if missing or kept.get(field) != got.get(field):
-                            differences.append(
-                                f"{name} step {step} {field}: kept {kept.get(field)}, {client} {got.get(field)}"
-                            )
+        if given.write:
+            frozen = with_hashes(rules, actual["cpp"])
+        if without_hashes(frozen) != rules:
+            differences.append("results.json is not what the rules compute")
+        else:
+            differences = compare_hashes(rules, frozen, actual)
     if differences:
+        if given.keep:
+            keep_failure(given.keep, actual)
         sys.exit(
             "\n".join(differences) + f"\nTRANSFER_REPLAY_FAILED: {len(differences)} differences"
         )
+    if given.write:
+        RESULTS.write_text(json.dumps(frozen, indent=1) + "\n")
     sides = (["rules"] if given.rules else []) + list(actual)
-    count = sum(len(steps) for steps in rules.values())
-    print(f"transfer replay: {len(cases)} cases, {count} transactions; agree: {', '.join(sides)}")
-
+    steps = [s for case in rules.values() for s in case]
+    refused = sum(s["outcome"] == "refused" for s in steps)
+    print(
+        f"transfer replay: {len(cases)} cases, {len(steps) - refused} transactions and "
+        + f"{refused} refusals; agree: {', '.join(sides)}"
+    )
     if actual:
-        wrong = json.loads(json.dumps(rules))
-        wrong["delivered/basechain"][1]["balance"] += 1
-        reported = compare(cases, wrong, actual)
-        at = "delivered/basechain step 1 balance:"
-        if len(reported) != len(actual) or not all(r.startswith(at) for r in reported):
-            sys.exit(f"TRANSFER_REPLAY_FAILED: one unit too many was not reported: {reported}")
-        print(f"control: one unit too many is refused ({reported[0]})")
+        check_controls(cases, rules, actual)
 
 
 if __name__ == "__main__":

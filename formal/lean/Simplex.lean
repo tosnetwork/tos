@@ -5,3 +5,4 @@ import Simplex.Journal
 import Simplex.Signer
 import Simplex.Trace
 import Simplex.Witness
+import Simplex.Release

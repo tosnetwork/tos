@@ -28,6 +28,10 @@ import Transfer
 #print axioms Simplex.Witness.finalizes_two_slots
 #print axioms Simplex.Witness.one_third_breaks_safety
 #print axioms Simplex.Witness.two_ready_parents
+#print axioms Simplex.Release.released_is_stored
+#print axioms Simplex.Release.released_once
+#print axioms Simplex.Release.released_never_conflict
+#print axioms Simplex.Release.early_release_is_unsafe
 #print axioms Transfer.run_conserves
 #print axioms Transfer.Net.Step.conserves
 #print axioms Transfer.Net.Path.conserves

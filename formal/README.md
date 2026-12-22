@@ -34,29 +34,41 @@ forged. Then in every run (`lean/Simplex/Protocol.lean`):
 
 - **Agreement** (`agreement`): of two finalized candidates one is an ancestor of the other or they
   are the same. A slot finalizes one candidate (`finalized_unique`) and a finalized slot is never
-  skipped (`finalized_not_skipped`).
+  skipped (`finalized_not_skipped`). Candidates and their parents are those of one session with one
+  committee; handing over to the next committee, and the block a candidate stands for, are not in it.
 - **Nothing is lost** (`notarized_extends`): whatever is notarized after a finalized candidate
   descends from it.
 - **No slot gets stuck** (`can_skip`, `slot_settles`, `parent_exists`): an honest validator can
   always skip a slot it has not voted to finalize; once an honest quorum has done one or the other
-  the slot is notarized or skipped; and then there is a parent for the next one. This is the
-  absence of deadlock, not a bound on time.
+  the slot is notarized or skipped; and then there is a parent for the next one. It does not say
+  that a quorum ever votes, nor that anything is finalized: a session that skips every slot
+  satisfies it.
 
-For one validator over any number of crashes (`Journal.lean`, `Signer.lean`):
+For one validator over any number of crashes (`Journal.lean`, `Release.lean`, `Signer.lean`):
 
-- **It never signs two conflicting votes** (`never_signs_conflict`), and every signature it
-  released was durable first (`signed_is_durable`). This is what the protocol proof assumes of an
-  honest validator (`log_admits_free`).
+- **It never signs two conflicting votes** (`never_signs_conflict`): the decision is durable before
+  a signature exists (`signed_is_durable`). This is what the protocol proof assumes of an honest
+  validator (`log_admits_free`).
+- **A signature leaves the node only when it is durable itself** (`released_is_stored`), so a vote
+  leaves with one signature only, over all restarts (`released_once`). A node that releases it
+  earlier can send two (`early_release_is_unsafe`).
+
+These are proofs about a model of the signing path. The nodes are held to the order by tests that
+fail a write or cut the process at each boundary: `test-health-actions signed-failure` here, the
+signing coordinator's tests in the Rust node. Both were seen to fail with a release planted before
+the second write.
 
 Of the source, for every 64-bit weight and on both compiled paths of `tos/quorum.h`: the threshold
 is exactly the least weight of two thirds, `has_quorum` is the same test, and a weight is added to
-a sum exactly or refused.
+a sum exactly or refused. The two nodes define `has_quorum` alike where it is used: for a total that
+is not zero and a signed weight within it.
 
 ## Transfers
 
 `lean/Transfer/Rules.lean` states what one transaction of an account does with money: import of an
 external message, rent, credit, gas, one sent message, and a bounce. Accounts may be on different
-chains, each with its own prices. For any prices, balances, rent, gas and message sizes:
+chains, each with its own prices. For any prices (the first part of a fee being at most the whole),
+balances, rent, gas and message sizes, and any set of different addresses:
 
 - **Money is conserved** (`run_conserves`, `Net.Step.conserves`, `Net.Path.conserves`): balances,
   messages in transit and fees add up to the same sum after every transaction, in any order of
@@ -64,35 +76,44 @@ chains, each with its own prices. For any prices, balances, rent, gas and messag
   transfer to oneself is one account. When nothing is in transit the accounts have lost exactly
   the fees (`Net.Path.settled`).
 - **Each path does what it should** (`Transfers.lean`): a sent transfer carries the whole amount; an
-  unfunded one sends nothing and costs only import, rent, gas and a fine
-  per cell of the message; a refused message changes
-  nothing; a delivered one gives the receiver the amount less rent and gas; a failed one returns
-  what is left after gas and the forwarding fee, and what was returned cannot bounce again; a
-  failed one that may not bounce stays with the receiver.
+  unfunded one sends nothing and costs only import, rent, gas and a fine per cell of the message; a
+  refused message changes nothing; a delivered one gives the receiver the amount less rent and gas;
+  a failed one returns what is left after gas and the forwarding fee, and what was returned cannot
+  bounce again; a failed one that may not bounce stays with the receiver. These theorems assume the
+  balance covers the rent.
 
-`Witness.lean` has a concrete run for each path. Conservation alone would accept a wrong fee as long
+`Witness.lean` follows a transfer to its end on each main path, so the assumptions can be met. Conservation alone would accept a wrong fee as long
 as it is counted; what each fee is follows from the path theorems and from the replay.
 
-`transfer/replay.py` holds both nodes to these rules. It has 38 cases with the configuration
-(version 17) and wallet code of the local network: 17 situations in both workchains, two of them
-also from one workchain to the other. `EXPECTED_SHAPE` lists the situations with the path that each
-must take, down to whether the contract ran, failed or was absent. Each node runs a case on
-its own output. Every balance, fee, message and phase result must equal what the Lean definitions
-compute, both nodes must produce the same transaction and account hashes, and an expected balance
-that is one unit off must be reported at its case, step and field. `transfer/results.json` keeps
-the outcome; with `--partial` the sides that are present are held to it, which is how CI checks the
-rules and each node in different jobs. The Rust node keeps a copy of both files.
+`transfer/replay.py` holds both nodes to these rules in 43 cases, with the configuration (version
+17) and wallet code of the local network, in both workchains and between them. `EXPECTED` there
+lists the cases with what the protocol prescribes for each: exit code, action result, bounce and
+whether the transaction aborts, in every step, and the wallet's sequence number at the end.
+
+- Each node starts from the same snapshot and continues with its own accounts and messages. As both
+  must agree on every hash, each step is also a comparison on equal inputs.
+- Every balance, fee, message and result must equal what the Lean definitions compute.
+- Both nodes must produce the same transaction, account and message hashes.
+- A refusal counts only with its reason. An error inside a node or its driver fails the run.
+- Each run shows that it can fail: an expected balance one unit off must be reported at its case,
+  step and field. `--control` makes the whole run fail that way.
+
+`transfer/results.json` keeps the outcome; with `--partial` the sides that are present are held to
+it, which is how CI checks the rules and each node in different jobs. The Rust node keeps a copy of
+both files.
 
     uv run python formal/transfer/replay.py --rules formal/lean/.lake/build/bin/transfers \
         --emulator BUILD/emulator/libemulator.so \
         --reference-cli BUILD/test/conformance/conformance-ref-cli \
         --executor RTOS_TARGET/release/examples/txn_execute
 
-The gas used, the rent basis and the size of the message are inputs of the rules. They are frozen
+The gas used, the rent basis and the size of the message are inputs of the rules, not results. They are frozen
 in `transfer/cases.json`, and both nodes must observe the same. The rules are proved for all
 inputs; that the nodes follow them is shown for these cases only. Extra currencies, special
-accounts, the burn address, several actions in one transaction and accounts frozen or deleted for
-debt are outside the rules, and so is the collection of forwarding fees by the block.
+accounts, the burn address, several actions in one transaction, messages above the size limits and
+accounts frozen or deleted for debt are outside the rules, and so is the collection of forwarding
+fees by the block. No model checker has read the nodes' transaction code: a wrong fee that both
+nodes charge for a message unlike those in the cases would not be seen here.
 
 ## Why a green result means something
 
@@ -105,6 +126,16 @@ debt are outside the rules, and so is the collection of forwarding fees by the b
   outcome is unknown is treated as not made.
 - The checks can fail: `check.py mutants` breaks the header five ways and plants theorems without
   a proof, and requires each to be refused.
+
+## Which guarantee rests on what
+
+| Claim | The proof assumes | What makes it true in the nodes | What checks that | Open |
+| --- | --- | --- | --- | --- |
+| One history | honest votes do not conflict | the decision log | the complete table of a slot, replayed on both logs | votes of different slots are independent by definition of a conflict |
+| One history | a certificate counts each validator once | certificate assembly and verification | unit and certificate conformance tests | no proof over the source |
+| One history | a candidate's parent is certified and the gap skipped | the parent rule | Kani on the Rust rule; tests of both nodes | the views the rule is given come from node state, covered by tests only |
+| One signature per vote | two durable writes in order | the signing path | write failures and process cuts | no proof over the source |
+| Money is conserved | the rules are what a transaction does | the transaction executor | the 43 cases | no proof over the source |
 
 ## What is not proved
 

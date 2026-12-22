@@ -14,7 +14,9 @@ smallest unit. The rules follow the phases of `crypto/block/transaction.cpp`:
 
 What the virtual machine did, the size of messages and the rent are inputs (`Observed`): the rules
 say what follows from them. Outside the scope are extra currencies, special accounts, the burn
-address, more than one action, and accounts frozen or deleted for debt.
+address, more than one action, accounts frozen or deleted for debt, messages above the size limits
+(the node does not send them, `send` does not know them) and amounts beyond the 120 bits of a coin
+field.
 -/
 
 namespace Transfer

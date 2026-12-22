@@ -45,8 +45,8 @@ theorem transfer_sent {size : Size} {rent used : Nat} {s : Send A} {bs : Size}
   · simp only [Outcome.fees]
 
 /-- **A transfer the wallet cannot pay for.** No message is sent. The wallet pays for the import,
-the rent, the gas and a fine for the cells of the message; its sequence number still advances, so
-this is a transaction and not a refusal. Without `ignoreErrors` the action phase fails, with the same effect on money. -/
+the rent, the gas and a fine for the cells of the message; this
+is a transaction and not a refusal. What happens to the wallet's data is not said here. Without `ignoreErrors` the action phase fails, with the same effect on money. -/
 theorem transfer_unfunded {size : Size} {rent used : Nat} {s : Send A} {bs : Size}
     (hc : Covers p b size rent used) (hm : s.payFees = true)
     (hb : spendable p b size rent used < s.value + (p.route s.dst).forward s.size) :

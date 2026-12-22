@@ -1,0 +1,189 @@
+Simplex.threshold_le_iff : ∀ (signed total : Nat), Simplex.threshold total ≤ signed ↔ 2 * total ≤ 3 * signed
+@Simplex.Committee.Quorum.honest_member : ∀ {C : Simplex.Committee} {byz p : Fin C.n → Prop},
+  C.SafeFaults byz → C.Quorum p → ∃ i, ¬byz i ∧ p i
+@Simplex.SlotIndex.check_same_iff : ∀ {H : Type} [inst : DecidableEq H] (x : Simplex.SlotIndex H)
+  (v : Simplex.SlotVote H), x.check v = Simplex.Verdict.same ↔ x.Has v
+@Simplex.SlotIndex.check_conflict_iff : ∀ {H : Type} [inst : DecidableEq H] (x : Simplex.SlotIndex H) (s : Nat),
+  x.Consistent s →
+    ∀ (v : Simplex.SlotVote H),
+      x.check v = Simplex.Verdict.conflict ↔
+        ∃ u, x.Has u ∧ Simplex.Conflict (Simplex.SlotVote.at s u) (Simplex.SlotVote.at s v)
+@Simplex.SlotIndex.Consistent.apply : ∀ {H : Type} [inst : DecidableEq H] {x : Simplex.SlotIndex H} {s : Nat},
+  x.Consistent s → ∀ {v : Simplex.SlotVote H}, x.check v = Simplex.Verdict.new → (x.apply v).Consistent s
+@Simplex.System.agreement : ∀ {H : Type} {Y : Simplex.System H} {S : Y.State},
+  Y.committee.SafeFaults Y.byz →
+    Simplex.System.Reachable S →
+      ∀ {a b : Simplex.Cand H},
+        Simplex.System.Cert S (Simplex.Vote.finalize a) →
+          Simplex.System.Cert S (Simplex.Vote.finalize b) → a.slot ≤ b.slot → Y.Descends a b
+@Simplex.System.finalized_unique : ∀ {H : Type} {Y : Simplex.System H} {S : Y.State},
+  Y.committee.SafeFaults Y.byz →
+    Simplex.System.Reachable S →
+      ∀ {a b : Simplex.Cand H},
+        Simplex.System.Cert S (Simplex.Vote.finalize a) →
+          Simplex.System.Cert S (Simplex.Vote.finalize b) → a.slot = b.slot → a = b
+@Simplex.System.finalized_not_skipped : ∀ {H : Type} {Y : Simplex.System H} {S : Y.State},
+  Y.committee.SafeFaults Y.byz →
+    Simplex.System.Reachable S →
+      ∀ {c : Simplex.Cand H},
+        Simplex.System.Cert S (Simplex.Vote.finalize c) → ¬Simplex.System.Cert S (Simplex.Vote.skip c.slot)
+@Simplex.System.notarized_extends : ∀ {H : Type} {Y : Simplex.System H} {S : Y.State},
+  Y.committee.SafeFaults Y.byz →
+    Simplex.System.Reachable S →
+      ∀ {a b : Simplex.Cand H},
+        Simplex.System.Cert S (Simplex.Vote.finalize a) →
+          Simplex.System.Cert S (Simplex.Vote.notarize b) → a.slot < b.slot → Y.Descends a b
+@Simplex.System.can_skip : ∀ {H : Type} {Y : Simplex.System H} {S : Y.State} {i : Fin Y.committee.n} {s : Nat},
+  (∀ (c : Simplex.Cand H), c.slot = s → ¬S i (Simplex.Vote.finalize c)) → Simplex.System.Free S i (Simplex.Vote.skip s)
+@Simplex.System.slot_settles : ∀ {H : Type} {Y : Simplex.System H} {S : Y.State},
+  Simplex.System.Reachable S →
+    ∀ {s : Nat} {live : Fin Y.committee.n → Prop},
+      Y.committee.Quorum live →
+        (∀ (i : Fin Y.committee.n), live i → ¬Y.byz i) →
+          (∀ (i : Fin Y.committee.n),
+              live i → S i (Simplex.Vote.skip s) ∨ ∃ c, c.slot = s ∧ S i (Simplex.Vote.finalize c)) →
+            Simplex.System.Settled S s
+@Simplex.System.parent_exists : ∀ {H : Type} {Y : Simplex.System H} {S : Y.State} (s : Nat),
+  (∀ (t : Nat), t < s → Simplex.System.Settled S t) → ∃ p, Simplex.System.ParentReady S p s
+@Simplex.Journal.never_signs_conflict : ∀ {D : Type} {conflict : D → D → Prop},
+  (∀ (d : D), ¬conflict d d) →
+    (∀ (d e : D), conflict d e → conflict e d) →
+      ∀ {n : Simplex.Journal.Node D},
+        Simplex.Journal.Reachable conflict n → ∀ {d e : D}, n.signed d → n.signed e → ¬conflict d e
+@Simplex.Journal.signed_is_durable : ∀ {D : Type} {conflict : D → D → Prop},
+  (∀ (d : D), ¬conflict d d) →
+    (∀ (d e : D), conflict d e → conflict e d) →
+      ∀ {n : Simplex.Journal.Node D}, Simplex.Journal.Reachable conflict n → ∀ {d : D}, n.signed d → n.disk d
+@Simplex.Journal.forgetting_is_unsafe : ∀ {D : Type} (conflict : D → D → Prop) (a b : D),
+  ∃ n, Simplex.Journal.ForgetfulReachable conflict n ∧ n.signed a ∧ n.signed b
+@Simplex.log_admits_free : ∀ {H : Type} {Y : Simplex.System H} {S : Y.State} {i : Fin Y.committee.n}
+  {n : Simplex.Journal.Node (Simplex.Vote H)},
+  Simplex.Journal.Reachable Simplex.Conflict n →
+    (∀ (u : Simplex.Vote H), S i u → n.signed u) →
+      ∀ {v : Simplex.Vote H}, n.stopped = false → n.known v → Simplex.System.Free S i v
+@Simplex.Trace.valid_reachable : ∀ {H : Type} [inst : DecidableEq H] {X : Simplex.Trace.Setting H}
+  (L : Simplex.Trace.Votes X), Simplex.Trace.valid L = true → Simplex.System.Reachable L.state
+Simplex.Witness.finalizes_two_slots : (Simplex.Witness.equal 4 1).system.committee.SafeFaults
+    (Simplex.Witness.equal 4 1).system.byz ∧
+  Simplex.System.Reachable Simplex.Witness.twoSlots.state ∧
+    Simplex.System.Cert Simplex.Witness.twoSlots.state (Simplex.Vote.finalize Simplex.Witness.a) ∧
+      Simplex.System.Cert Simplex.Witness.twoSlots.state (Simplex.Vote.finalize Simplex.Witness.b)
+Simplex.Witness.one_third_breaks_safety : Simplex.System.Reachable Simplex.Witness.split.state ∧
+  Simplex.System.Cert Simplex.Witness.split.state (Simplex.Vote.finalize Simplex.Witness.a) ∧
+    Simplex.System.Cert Simplex.Witness.split.state (Simplex.Vote.finalize Simplex.Witness.a') ∧
+      Simplex.Witness.a.slot = Simplex.Witness.a'.slot ∧ Simplex.Witness.a ≠ Simplex.Witness.a'
+Simplex.Witness.two_ready_parents : (∀ (i : Fin (Simplex.Witness.equal 4 0).system.committee.n),
+    ¬(Simplex.Witness.equal 4 0).system.byz i) ∧
+  Simplex.System.Reachable Simplex.Witness.bothCertified.state ∧
+    Simplex.System.ParentReady Simplex.Witness.bothCertified.state (some Simplex.Witness.a) 2 ∧
+      Simplex.System.ParentReady Simplex.Witness.bothCertified.state (some Simplex.Witness.b) 2
+@Simplex.Release.released_is_stored : ∀ {D S : Type} [inst : DecidableEq D] {conflict : D → D → Prop}
+  {n : Simplex.Release.Signer D S},
+  Simplex.Release.Reachable conflict n → ∀ {d : D} {s : S}, n.released d s → n.stored d = some s
+@Simplex.Release.released_once : ∀ {D S : Type} [inst : DecidableEq D] {conflict : D → D → Prop}
+  {n : Simplex.Release.Signer D S},
+  Simplex.Release.Reachable conflict n → ∀ {d : D} {s t : S}, n.released d s → n.released d t → s = t
+@Simplex.Release.released_never_conflict : ∀ {D S : Type} [inst : DecidableEq D] {conflict : D → D → Prop},
+  (∀ (d : D), ¬conflict d d) →
+    (∀ (d e : D), conflict d e → conflict e d) →
+      ∀ {n : Simplex.Release.Signer D S},
+        Simplex.Release.Reachable conflict n → ∀ {d e : D} {s t : S}, n.released d s → n.released e t → ¬conflict d e
+@Simplex.Release.early_release_is_unsafe : ∀ {D S : Type} [inst : DecidableEq D] (conflict : D → D → Prop) (d : D)
+  (s t : S), ∃ n, Simplex.Release.EarlyReachable conflict n ∧ n.released d s ∧ n.released d t
+@Transfer.run_conserves : ∀ {A : Type} {p : Transfer.Prices A},
+  p.Sane →
+    ∀ {self : A} {b : Nat} {m : Transfer.Inbound A} {o : Transfer.Observed A} {r : Transfer.Outcome A},
+      Transfer.run p self b m o = some r → b + m.credit = r.balance + Transfer.heldBy r.out + r.fees
+@Transfer.Net.Step.conserves : ∀ {A : Type} [inst : DecidableEq A] {p : A → Transfer.Prices A},
+  (∀ (a : A), (p a).Sane) →
+    ∀ {as : List A},
+      as.Nodup →
+        ∀ {m n : Transfer.Net A}, Transfer.Net.Step p as m n → Transfer.Net.total as n = Transfer.Net.total as m
+@Transfer.Net.Path.conserves : ∀ {A : Type} [inst : DecidableEq A] {p : A → Transfer.Prices A},
+  (∀ (a : A), (p a).Sane) →
+    ∀ {as : List A},
+      as.Nodup →
+        ∀ {m n : Transfer.Net A}, Transfer.Net.Path p as m n → Transfer.Net.total as n = Transfer.Net.total as m
+@Transfer.Net.Path.settled : ∀ {A : Type} [inst : DecidableEq A] {p : A → Transfer.Prices A},
+  (∀ (a : A), (p a).Sane) →
+    ∀ {as : List A},
+      as.Nodup →
+        ∀ {m n : Transfer.Net A},
+          Transfer.Net.Path p as m n →
+            m.transit = [] →
+              m.fees = 0 → n.transit = [] → (List.map m.balance as).sum = (List.map n.balance as).sum + n.fees
+@Transfer.transfer_sent : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {b : Nat} {size : Transfer.Size}
+  {rent used : Nat} {s : Transfer.Send A} {bs : Transfer.Size},
+  Transfer.Covers p b size rent used →
+    s.payFees = true →
+      s.value + (p.route s.dst).forward s.size ≤ Transfer.spendable p b size rent used →
+        ∃ r,
+          Transfer.run p self b (Transfer.Inbound.external size)
+                { rent := rent, compute := Transfer.Compute.done used (some s), bounceSize := bs } =
+              some r ∧
+            r.action = Transfer.Action.sent ∧
+              r.out =
+                  some
+                    { src := self, dst := s.dst, value := s.value, fwdFee := (p.route s.dst).forward s.size - r.sendFee,
+                      bounce := s.bounce, bounced := false } ∧
+                r.balance = Transfer.spendable p b size rent used - s.value - (p.route s.dst).forward s.size ∧
+                  r.fees =
+                    p.msg.forward size + rent + p.gas.fee used + (p.route s.dst).first ((p.route s.dst).forward s.size)
+@Transfer.transfer_unfunded : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {b : Nat} {size : Transfer.Size}
+  {rent used : Nat} {s : Transfer.Send A} {bs : Transfer.Size},
+  Transfer.Covers p b size rent used →
+    s.payFees = true →
+      Transfer.spendable p b size rent used < s.value + (p.route s.dst).forward s.size →
+        ∃ r,
+          Transfer.run p self b (Transfer.Inbound.external size)
+                { rent := rent, compute := Transfer.Compute.done used (some s), bounceSize := bs } =
+              some r ∧
+            (r.action = if s.ignoreErrors = true then Transfer.Action.ignored else Transfer.Action.noFunds) ∧
+              r.out = none ∧
+                r.balance = Transfer.spendable p b size rent used - r.sendFee ∧
+                  r.sendFee = (p.route s.dst).fine s.size (Transfer.spendable p b size rent used)
+@Transfer.refused_import : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {b : Nat} {size : Transfer.Size}
+  {o : Transfer.Observed A}, b < p.msg.forward size → Transfer.run p self b (Transfer.Inbound.external size) o = none
+@Transfer.refused_contract : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {b : Nat} {size : Transfer.Size}
+  {rent : Nat} {bs : Transfer.Size},
+  Transfer.run p self b (Transfer.Inbound.external size)
+      { rent := rent, compute := Transfer.Compute.refused, bounceSize := bs } =
+    none
+@Transfer.refused_absent : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {b : Nat} {size : Transfer.Size} {rent : Nat}
+  {bs : Transfer.Size},
+  Transfer.run p self b (Transfer.Inbound.external size)
+      { rent := rent, compute := Transfer.Compute.skipped, bounceSize := bs } =
+    none
+@Transfer.transfer_received : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {b : Nat} {m : Transfer.Msg A}
+  {rent used : Nat} {bs : Transfer.Size},
+  rent ≤ b →
+    p.gas.fee used ≤ b - rent + m.value →
+      ∃ r,
+        Transfer.run p self b (Transfer.Inbound.internal m)
+              { rent := rent, compute := Transfer.Compute.done used none, bounceSize := bs } =
+            some r ∧
+          r.out = none ∧ r.balance + rent + p.gas.fee used = b + m.value ∧ r.fees = rent + p.gas.fee used
+@Transfer.transfer_bounced : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {b : Nat} {m : Transfer.Msg A} {rent : Nat}
+  {used : Option Nat} {bs : Transfer.Size},
+  m.bounce = true →
+    rent ≤ b →
+      Transfer.failureFee p used + (p.route m.src).forward bs ≤ m.value →
+        ∃ r back,
+          Transfer.run p self b (Transfer.Inbound.internal m)
+                { rent := rent, compute := Transfer.failure used, bounceSize := bs } =
+              some r ∧
+            r.out = some back ∧
+              r.balance + rent = b ∧
+                back.dst = m.src ∧
+                  back.bounce = false ∧
+                    back.bounced = true ∧ back.value + Transfer.failureFee p used + (p.route m.src).forward bs = m.value
+@Transfer.transfer_kept : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {b : Nat} {m : Transfer.Msg A} {rent : Nat}
+  {used : Option Nat} {bs : Transfer.Size},
+  m.bounce = false →
+    rent ≤ b →
+      Transfer.failureFee p used ≤ b - rent + m.value →
+        ∃ r,
+          Transfer.run p self b (Transfer.Inbound.internal m)
+                { rent := rent, compute := Transfer.failure used, bounceSize := bs } =
+              some r ∧
+            r.out = none ∧ r.balance + rent + Transfer.failureFee p used = b + m.value
