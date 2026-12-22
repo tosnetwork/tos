@@ -143,7 +143,7 @@ def main() -> None:
             def observe(_step: int, entry: Json, _raw: Json, case: Json = case) -> None:
                 case["observed"].append({field: entry.get(field) for field in ledger.OBSERVED})
 
-            ledger.run_path(node, case, config, observe, [])
+            ledger.run_path(node, case, config, observe, ledger.History())
             cases.append(case)
     document = {
         "global_version": VERSION,

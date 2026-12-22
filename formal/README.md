@@ -98,7 +98,9 @@ whether the transaction aborts, in every step, and the wallet's sequence number 
 - Each case is read back from its signed message and accounts and must be the transfer it is called:
   receiver, amount, mode, sequence number, size, chains and path. No case can stand for another one;
   each run tries every pair.
-- When a run fails, `--keep DIR` keeps what each node was asked and its answer as it came.
+- The configuration and the wallet code are pinned by hash: the two chains have different prices, so a
+  transfer between them shows whose prices are taken.
+- `--keep DIR` keeps what each node is asked, written before it is asked, and its answer as it came.
 - A refusal counts only with its reason. An error inside a node or its driver fails the run. For a
   message whose import is not paid the C++ node says only that it did not take the message in; that
   the money is short follows from the rules, and the Rust node names it.

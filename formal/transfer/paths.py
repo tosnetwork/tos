@@ -15,6 +15,10 @@ from pytosiq_core import Address, Builder
 
 ONE = 1_000_000_000
 VERSION = 17
+# The configuration and the wallet code of the local network. Its two chains have different prices,
+# without which the cases between them would not show whose prices are taken.
+CONFIG = "d716f7a70cbedd9cc5cb88ea2fa3ff32d0a4fe627d75e7d406e06b24a50b7c94"
+WALLET = "babebe93ee699d0f43a5719e5cb5bb379151d7e8bccdca654838a83cabed01ca"
 # DROP SDEMPTY 9 THROWIFNOT: takes a message without a body and refuses every other one, so it can
 # be deployed and then fails.
 FAILING = Builder().store_uint(0x30C701F289, 40).end_cell()
@@ -127,7 +131,7 @@ def order_of(external: str) -> Json:
     }
 
 
-def kind_of(shard: str, address: str, wallet_code: str) -> str:
+def kind_of(shard: str, address: str) -> str:
     account = ledger.account_of(shard)
     if account is None:
         return "absent"
@@ -138,10 +142,10 @@ def kind_of(shard: str, address: str, wallet_code: str) -> str:
         return "poor"
     if code is None:
         return "funded"
-    return {wallet_code: "wallet", FAILING.hash.hex(): "failing"}.get(code, f"code {code}")
+    return {WALLET: "wallet", FAILING.hash.hex(): "failing"}.get(code, f"code {code}")
 
 
-def check_case(name: str, case: Json, wallet_code: str) -> None:
+def check_case(name: str, case: Json) -> None:
     path = PATHS[name.split("/")[0]]
     chains = CHAINS[name.split("/")[1]]
     itself = path.receiver == "self"
@@ -153,10 +157,16 @@ def check_case(name: str, case: Json, wallet_code: str) -> None:
     for role, address in addresses.items():
         chain = int(Address(address).wc)
         require(name, f"the chain of the {role}", chain, chains[role == "receiver"])
-        kind = kind_of(accounts[role], address, wallet_code)
+        kind = kind_of(accounts[role], address)
         require(name, f"the {role}", kind, path.sender if role == "sender" else path.receiver)
     if path.sender != "funded":
-        require(name, "the sender's code", ledger.code_hash(accounts["sender"]), wallet_code)
+        require(name, "the sender's code", ledger.code_hash(accounts["sender"]), WALLET)
+
+    for role, shard in accounts.items():
+        account = ledger.account_of(shard)
+        if account is not None:
+            age = case["now"] - account.storage_stat.last_paid
+            require(name, f"the time since the {role} paid rent", age, ledger.DAY)
 
     order = order_of(case["external"])
     to = "sender" if itself else "receiver"
@@ -164,7 +174,7 @@ def check_case(name: str, case: Json, wallet_code: str) -> None:
     require(name, "the target", order["target"], addresses[to])
     for field in ("value", "bounce", "mode", "seqno"):
         require(name, f"the {field}", order[field], getattr(path, field))
-    require(name, "the size in cells", order["size"][0], 1 + path.more_cells)
+    require(name, "the size", order["size"], [1 + path.more_cells, 96 + 64 * path.more_cells])
     described = {"to": to} | {k: order[k] for k in ("value", "bounce", "mode", "size")}
     require(name, "the description", case["send"], described)
 
@@ -185,14 +195,14 @@ def names() -> list[str]:
 def check_document(document: Json) -> None:
     """The cases are the ones named here, and are what their names say."""
     config, cases = load(document["config"]), document["cases"]
-    require(
-        "cases.json", "the hash of the configuration", document["config_hash"], config.hash.hex()
-    )
+    require("cases.json", "the configuration", config.hash.hex(), CONFIG)
+    require("cases.json", "the configuration described", document["config_hash"], CONFIG)
+    require("cases.json", "the wallet code described", document["wallet_code_hash"], WALLET)
     require("cases.json", "the version described", document["global_version"], VERSION)
     require("cases.json", "the version configured", ledger.global_version(config), VERSION)
     require("cases.json", "the list of cases", [case["id"] for case in cases], names())
     for case in cases:
-        check_case(case["id"], case, document["wallet_code_hash"])
+        check_case(case["id"], case)
 
 
 def check_controls(document: Json) -> int:
@@ -204,7 +214,7 @@ def check_controls(document: Json) -> int:
                 continue
             tried += 1
             try:
-                check_case(name, case, document["wallet_code_hash"])
+                check_case(name, case)
             except Mismatch:
                 continue
             raise Mismatch(f"{case['id']} passes for {name}")

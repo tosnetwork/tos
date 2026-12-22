@@ -346,16 +346,31 @@ def record(result: Json, self_name: str, names: dict[str, str]) -> Json:
     }
 
 
+class History:
+    """What a client is asked, written before it is asked, and its answer as it came. A node that
+    takes the whole process down leaves the question that did it."""
+
+    def __init__(self, file: File | None = None):
+        self.file: File | None = file
+        if file is not None:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("")
+
+    def add(self, line: Json) -> None:
+        if self.file is not None:
+            with self.file.open("a") as out:
+                out.write(json.dumps(line) + "\n")
+
+
 def run_path(
     client: Client,
     case: Json,
     config: str,
     check: Callable[[int, Json, Json], None],
-    history: list[Json],
+    history: History,
 ) -> None:
     """Every transaction of a case, each on the client's own earlier output. `check` receives the
-    step, the record and the raw result. `history` receives what the client was asked before it is
-    asked, and its answer as it came before anything is read from it."""
+    step, the record and the raw result. `history` keeps the questions and the answers."""
     names = {address: name for name, address in case["addresses"].items()}
     shards: dict[str, str] = dict(case["accounts"])
     transit: list[tuple[str, str]] = [(case["external"], "sender")]
@@ -374,13 +389,12 @@ def run_path(
             "lt": case["lt"] + step * LT_STEP,
             "rand_seed": SEED,
         }
-        asked: Json = {"case": case["id"], "step": step, "context": context, "answer": None}
-        history.append(asked)
+        history.add({"case": case["id"], "step": step, "context": context})
         client.answer = None
         try:
             result = client.run(context)
         finally:
-            asked["answer"] = client.answer
+            history.add({"case": case["id"], "step": step, "answer": client.answer})
         entry = record(result, target, names)
         entry["rent"] = rent_basis(shards[target], now)
         arrived = message(load(sent), names)["fwd_fee"] if step else 0

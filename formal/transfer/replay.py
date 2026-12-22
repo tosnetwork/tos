@@ -13,8 +13,8 @@ are present to that file, for a checkout where not all of them are built.
 
 Each run also shows that the comparison can fail: with the receiver's expected balance one unit
 off it must report that case, step and field, and nothing else. --control expects that wrong
-balance, so the run itself must fail. When a run fails, --keep DIR keeps what each node was asked
-and answered, unread, up to that point.
+balance, so the run itself must fail. --keep DIR keeps what each node is asked, written before it is
+asked, and its answer, unread.
 """
 
 import argparse
@@ -93,7 +93,7 @@ def expect(rules: str, cases: list[Json], config: str) -> dict[str, list[Json]]:
 
 
 def run_client(
-    client: Client, cases: list[Json], config: str, history: list[Json]
+    client: Client, cases: list[Json], config: str, history: ledger.History
 ) -> dict[str, list[Json]]:
     results: dict[str, list[Json]] = {}
     for case in cases:
@@ -190,15 +190,6 @@ def compare_hashes(
     return found
 
 
-def keep_failure(directory: str, histories: dict[str, list[Json]], why: str) -> None:
-    """What every node was asked and what it answered, up to the failure."""
-    Path(directory).mkdir(parents=True, exist_ok=True)
-    (Path(directory) / "failure.txt").write_text(why + "\n")
-    for client, history in histories.items():
-        lines = "".join(json.dumps(asked) + "\n" for asked in history)
-        (Path(directory) / f"{client}.jsonl").write_text(lines)
-
-
 def check_controls(
     cases: list[Json], rules: dict[str, list[Json]], actual: dict[str, dict[str, list[Json]]]
 ) -> None:
@@ -223,7 +214,7 @@ def one_too_many(rules: dict[str, list[Json]]) -> dict[str, list[Json]]:
     return wrong
 
 
-def replay(given: argparse.Namespace, histories: dict[str, list[Json]]) -> None:
+def replay(given: argparse.Namespace) -> None:
     document = ledger.read(CASES)
     config, cases = document["config"], document["cases"]
     paths.check_document(document)
@@ -237,8 +228,8 @@ def replay(given: argparse.Namespace, histories: dict[str, list[Json]]) -> None:
         clients.append(Executor(given.executor))
     actual: dict[str, dict[str, list[Json]]] = {}
     for client in clients:
-        histories[client.name] = []
-        actual[client.name] = run_client(client, cases, config, histories[client.name])
+        kept = Path(given.keep) / f"{client.name}.jsonl" if given.keep else None
+        actual[client.name] = run_client(client, cases, config, ledger.History(kept))
     wanted = one_too_many(rules) if given.control else rules
     differences = compare(cases, wanted, actual)
     if not differences:
@@ -283,13 +274,13 @@ def main() -> None:
     elif not (given.rules and given.emulator and given.executor):
         args.error("the rules and both nodes are required without --partial")
 
-    histories: dict[str, list[Json]] = {}
     try:
-        replay(given, histories)
+        replay(given)
     except Exception as failure:
         why = f"{failure or type(failure).__name__}\nTRANSFER_REPLAY_FAILED"
         if given.keep:
-            keep_failure(given.keep, histories, why)
+            Path(given.keep).mkdir(parents=True, exist_ok=True)
+            (Path(given.keep) / "failure.txt").write_text(why + "\n")
         sys.exit(why)
 
 
