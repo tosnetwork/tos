@@ -85,13 +85,13 @@ extern "C" void ending_is_the_rule() {
 }
 
 // settle is made of those pieces: a reader that stopped pays for its allowance, a message that was
-// read goes on to its own fee.
+// read goes on to its own fee. The count may be anything: a reader can pass the limit more than once.
 extern "C" void settle_joins_the_pieces() {
   auto [p, r] = in_range_inputs();
   u64 allowed = nondet_ulong();
   u64 cells = nondet_ulong();
   u64 bits = nondet_ulong();
-  __ESBMC_assume(allowed <= r.limit && cells <= r.limit + 1 && bits <= kMaxBits);
+  __ESBMC_assume(allowed <= r.limit && bits <= kMaxBits);
   u128 fine = p.cell / 65536 / 4 * (cells < allowed ? cells : allowed);
   Trial rule{Result::unread, 0, 0, 0, 0, fine};
   if (allowed >= cells) {

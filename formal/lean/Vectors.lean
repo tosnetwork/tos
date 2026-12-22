@@ -98,18 +98,23 @@ def showTrial : Transfer.Trial → String
   | .refused .unread fine => s!"unread {fine}"
   | .refused .unpaid fine => s!"unpaid {fine}"
 
+/-- Cell limits, each with messages below, at and above it. -/
+def limitedSizes : List (Nat × Transfer.Size) :=
+  ([⟨0, 0⟩, ⟨1, 96⟩, ⟨3, 1315⟩, ⟨8192, 2 ^ 21⟩, ⟨8193, 2 ^ 21⟩].map fun s => (8192, s)) ++
+    [(0, ⟨0, 0⟩), (0, ⟨1, 96⟩), (1, ⟨1, 96⟩), (1, ⟨3, 1315⟩), (100, ⟨100, 4096⟩), (100, ⟨102, 4096⟩)]
+
 def settlementLines : List String :=
   msgPrices.flatMap fun p =>
-    [⟨0, 0⟩, ⟨1, 96⟩, ⟨3, 1315⟩, ⟨8192, 2 ^ 21⟩, ⟨8193, 2 ^ 21⟩].flatMap fun (s : Transfer.Size) =>
+    limitedSizes.flatMap fun (limit, s) =>
       let fee := p.forward s
       let look := p.look * s.cells
       [false, true].flatMap fun pay =>
         (([0, 1000000000, 2 ^ 120 - 1] ++ around look ++ around fee).eraseDups).flatMap fun value =>
           (([0, 2 ^ 121 - 1] ++ around look ++ around value ++ around (value + fee)).eraseDups).map
             fun balance =>
-              let allowed := Transfer.allowance p.look 8192 (Transfer.lookFunds pay balance value)
-              let trial := Transfer.settle p 8192 balance value pay s.cells s.bits
-              s!"{p.lump} {p.bit} {p.cell} {p.firstFrac} 8192 {balance} {value} {pay.toNat} " ++
+              let allowed := Transfer.allowance p.look limit (Transfer.lookFunds pay balance value)
+              let trial := Transfer.settle p limit balance value pay s.cells s.bits
+              s!"{p.lump} {p.bit} {p.cell} {p.firstFrac} {limit} {balance} {value} {pay.toNat} " ++
                 s!"{s.cells} {s.bits} : {allowed} {showTrial trial}"
 
 def main (args : List String) : IO UInt32 := do

@@ -144,10 +144,10 @@ refusal is fined. **The node does not call it yet**; `transaction.cpp` still has
   (`stopped_reader_decides`).
 - `esbmc/settlement.cpp` proves each function of the header equal to its definition, for every price and
   amount in `in_range`. Those definitions are written out by hand there. That they are the ones in Lean
-  is checked by `vectors/settlement.txt`, 3748 rows printed by Lean and replayed by
+  is checked by `vectors/settlement.txt`, 8274 rows printed by Lean and replayed by
   `test-send-settlement`; it is not proved.
-- The result is a trial. Packing the message again, the total size limit and undoing the action phase
-  are left to the caller and are not covered.
+- The result is a trial. The limits on a message's bits and depth, packing it again, the total size
+  limit and undoing the action phase are left to the caller and are not covered.
 
 The Rust node has the same functions, with its own proofs and a copy of the table.
 

@@ -71,7 +71,9 @@ jobs:
           fi
       - name: Hold the node to the proved transfer rules
         run: |
-          ctest --test-dir build --output-on-failure --no-tests=error -R '^(test-fee-table|test-send-settlement)$'
+          for test in test-fee-table test-send-settlement; do
+            ctest --test-dir build --output-on-failure --no-tests=error -R "^$test\$"
+          done
           python3 -m pip install --quiet --break-system-packages uv==0.9.18
           uv run --frozen python formal/transfer/replay.py --partial \
             --emulator build/emulator/libemulator.so \

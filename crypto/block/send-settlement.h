@@ -35,7 +35,7 @@ struct Request {
 
 enum class Result {
   sent,
-  unread,  // the funds do not reach for reading the message
+  unread,  // it has more cells than the funds or the limit allow to be read
   unpaid,  // the funds do not reach for sending it
 };
 
