@@ -89,6 +89,10 @@ class Emulator:
         elif reply.get("external_not_accepted"):
             result = {"outcome": "rejected", "vm_exit_code": reply["vm_exit_code"]}
             expected = result
+        elif "rejected by account" in reply["error"]:
+            # Refused before the contract ran; both conformance harnesses call this an error.
+            result = {"outcome": "error"}
+            expected = result
         else:
             raise RuntimeError(f"the emulator failed: {reply}")
         harness = subprocess.run(
@@ -140,7 +144,7 @@ def size_below_root(cell: Cell) -> tuple[int, int]:
 
 
 def prices(config: Cell, masterchain: bool) -> list[int]:
-    """The `prices` command of the Lean calculator."""
+    """What the `prices` command of the Lean calculator takes for one chain."""
     params: Any = HashMap.parse(config.begin_parse(), 32)
     msg = params[24 if masterchain else 25].load_ref().begin_parse()
     assert msg.load_uint(8) == 0xEA
@@ -174,6 +178,11 @@ def prices(config: Cell, masterchain: bool) -> list[int]:
 def balance_of(shard: str) -> int:
     account = ShardAccount.deserialize(load(shard).begin_parse()).account
     return account.storage.balance.tomis if account is not None else 0
+
+
+def has_code(shard: str) -> bool:
+    account = ShardAccount.deserialize(load(shard).begin_parse()).account
+    return account is not None and account.storage.state.type_ == "account_active"
 
 
 def rent_basis(shard: str, now: int) -> list[int]:
@@ -215,7 +224,7 @@ def record(result: Json, self_name: str, names: dict[str, str]) -> Json:
         return {
             "outcome": "refused",
             "self": self_name,
-            "compute": f"exit {result['vm_exit_code']}",
+            "compute": f"exit {result.get('vm_exit_code', 'early')}",
         }
     cell = load(result["transaction"])
     tx = Transaction.deserialize(cell.begin_parse())
@@ -232,7 +241,8 @@ def record(result: Json, self_name: str, names: dict[str, str]) -> Json:
         if action.success:
             sent = "ignored" if action.skipped_actions else "sent"
         else:
-            assert action.no_funds, f"action result {action.result_code}"
+            # 37: not enough for the message; 40: not even enough to look at its cells.
+            assert action.result_code in (37, 40), f"action result {action.result_code}"
             sent = "no_funds"
         send_fee += action.total_action_fees or 0
     returned = "none"

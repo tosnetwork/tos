@@ -36,6 +36,7 @@ import Transfer
 #print axioms Transfer.transfer_unfunded
 #print axioms Transfer.refused_import
 #print axioms Transfer.refused_contract
+#print axioms Transfer.refused_absent
 #print axioms Transfer.transfer_received
 #print axioms Transfer.transfer_bounced
 #print axioms Transfer.transfer_kept

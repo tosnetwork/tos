@@ -19,6 +19,7 @@ import argparse
 import json
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import ledger  # pyright: ignore[reportImplicitRelativeImport]
@@ -36,22 +37,33 @@ RULE_FIELDS = (
     "outcome", "self", "balance", "owed", "import_fee", "rent_fee", "gas_fee",
     "send_fee", "fees", "action", "bounce", "out", "total",
 )  # fmt: skip
+# What the wallet throws for a sequence number that is not its own.
+WRONG_SEQNO = 33
 OBSERVED_FIELDS = ("rent", "compute")
 HASH_FIELDS = ("transaction_hash", "account_hash", "shard_account_hash", "out_hash")
 
-# The paths the replay must cover, by the last step's shape: transactions, action, bounce.
+# The path each case must take: what the contract did in each transaction, the action of the first
+# one, the bounce, and whether rent stayed unpaid.
 EXPECTED_SHAPE = {
-    "delivered": (2, "sent", "none"),
-    "to-self": (2, "sent", "none"),
-    "unfunded-ignored": (1, "ignored", "none"),
-    "unfunded-aborted": (1, "no_funds", "none"),
-    "failed-and-bounced": (3, "sent", "sent"),
-    "absent-and-bounced": (3, "sent", "sent"),
-    "failed-and-kept": (2, "sent", "none"),
-    "absent-and-kept": (2, "sent", "none"),
-    "too-small-to-bounce": (2, "sent", "no_funds"),
-    "wrong-sequence-number": (1, "refused", "none"),
+    "delivered": (("done", "done"), "sent", "none", False),
+    "to-self": (("done", "done"), "sent", "none", False),
+    "unfunded-ignored": (("done",), "ignored", "none", False),
+    "unfunded-aborted": (("done",), "no_funds", "none", False),
+    "failed-and-bounced": (("done", "failed", "done"), "sent", "sent", False),
+    "absent-and-bounced": (("done", "skipped", "done"), "sent", "sent", False),
+    "failed-and-kept": (("done", "failed"), "sent", "none", False),
+    "absent-and-kept": (("done", "skipped"), "sent", "none", False),
+    "too-small-to-bounce": (("done", "failed"), "sent", "no_funds", False),
+    "indebted-and-bounced": (("done", "failed", "done"), "sent", "sent", True),
+    "fees-from-value": (("done", "done"), "sent", "none", False),
+    "fees-from-value-ignoring": (("done", "done"), "sent", "none", False),
+    "value-below-fees": (("done",), "ignored", "none", False),
+    "value-below-fine": (("done",), "no_funds", "none", False),
+    "wrong-sequence-number": (("exit",), "refused", "none", False),
+    "sender-without-code": (("exit",), "refused", "none", False),
+    "sender-too-poor": (("exit",), "refused", "none", False),
 }
+CHAINS = {name: 4 if name in ("delivered", "failed-and-bounced") else 2 for name in EXPECTED_SHAPE}
 
 
 def words(values: list[int]) -> str:
@@ -60,10 +72,13 @@ def words(values: list[int]) -> str:
 
 def expectation_input(case: Json, config: str) -> str:
     """The case for the Lean calculator: prices, balances, sizes and what the machine did."""
-    masterchain = case["addresses"]["sender"].startswith("-1:")
-    lines = [f"prices {words(ledger.prices(load(config), masterchain))}", "start"]
+    lines = [
+        f"prices {chain} {words(ledger.prices(load(config), bool(chain)))}" for chain in (0, 1)
+    ]
+    lines.append("start")
     for name, shard in case["accounts"].items():
-        lines.append(f"account {name} {ledger.balance_of(shard)}")
+        chain = int(case["addresses"][name].startswith("-1:"))
+        lines.append(f"account {name} {chain} {ledger.balance_of(shard)}")
     send = case["send"]
     for step, seen in enumerate(case["observed"]):
         compute = seen["compute"]
@@ -72,7 +87,12 @@ def expectation_input(case: Json, config: str) -> str:
             lines.append(f"deliver {words(seen['rent'])} {compute} 0 0")
             continue
         if compute.startswith("exit"):
-            compute = "refused"
+            # The node says only that it refused. The rules must find by themselves that the
+            # import cannot be paid for: they are told of a contract that would accept.
+            if not ledger.has_code(case["accounts"]["sender"]):
+                compute = "skipped"
+            else:
+                compute = "refused" if compute == f"exit {WRONG_SEQNO}" else "done 0"
         elif compute.startswith("done"):
             flags = [int(send["bounce"]), send["mode"] & 1, (send["mode"] >> 1) & 1]
             compute = f"send {compute.split()[1]} {send['to']} {send['value']} {words(flags)} {words(send['size'])}"
@@ -157,11 +177,11 @@ def without_hashes(results: dict[str, list[Json]]) -> dict[str, list[Json]]:
     }
 
 
-def shape(steps: list[Json]) -> tuple[int, str, str]:
-    first = steps[0]
-    action = first["action"] if first["outcome"] == "accepted" else "refused"
+def shape(case: Json, steps: list[Json]) -> tuple[tuple[str, ...], str, str, bool]:
+    ran = tuple(seen["compute"].split()[0] for seen in case["observed"])
+    action = steps[0]["action"] if steps[0]["outcome"] == "accepted" else "refused"
     bounces = [s["bounce"] for s in steps if s.get("bounce", "none") != "none"]
-    return len(steps), action, bounces[0] if bounces else "none"
+    return ran, action, bounces[0] if bounces else "none", any(s.get("owed", 0) for s in steps)
 
 
 def main() -> None:
@@ -183,14 +203,15 @@ def main() -> None:
 
     document = ledger.read(CASES)
     config, cases = document["config"], document["cases"]
-    if len(cases) != 2 * len(EXPECTED_SHAPE):
-        sys.exit(f"{2 * len(EXPECTED_SHAPE)} cases expected, {len(cases)} present")
+    present = Counter(case["id"].split("/")[0] for case in cases)
+    if present != CHAINS or len({case["id"] for case in cases}) != len(cases):
+        sys.exit(f"these cases are expected: {CHAINS}, present are {dict(present)}")
     frozen: dict[str, list[Json]] = {} if given.write else ledger.read(RESULTS)
     rules = expect(given.rules, cases, config) if given.rules else without_hashes(frozen)
     for case in cases:
-        wanted = EXPECTED_SHAPE[case["id"].split("/")[0]]
-        if shape(rules[case["id"]]) != wanted:
-            sys.exit(f"{case['id']} does not take its path: {shape(rules[case['id']])}")
+        taken = shape(case, rules[case["id"]])
+        if taken != EXPECTED_SHAPE[case["id"].split("/")[0]]:
+            sys.exit(f"{case['id']} does not take its path: {taken}")
 
     clients: list[Client] = []
     if given.emulator:

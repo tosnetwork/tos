@@ -15,7 +15,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import ledger  # pyright: ignore[reportImplicitRelativeImport]
 from ledger import DAY, Emulator, Json, dump, load  # pyright: ignore[reportImplicitRelativeImport]
@@ -27,22 +27,49 @@ ONE = 1_000_000_000
 NOW = 1_797_712_995
 LT = 2_273_239_000_001
 KEY = SigningKey(b"\x5a" * 32)
-# THROW 9: a contract that refuses everything.
-FAILING = Builder().store_uint(0xF209, 16).end_cell()
+# DROP SEMPTY 9 THROWIFNOT: takes a message without a body and refuses every other one, so it can
+# be deployed and then fails.
+FAILING = Builder().store_uint(0x30C701F289, 40).end_cell()
+# Deployed with this much above the gas of the deployment, an account cannot pay a day of rent.
+POOR = 20
+CHAINS = {
+    "basechain": (0, 0),
+    "masterchain": (-1, -1),
+    "base-to-master": (0, -1),
+    "master-to-base": (-1, 0),
+}
+ONE_CHAIN = ("basechain", "masterchain")
 
-Outcome = tuple[str, bool]
-# name, receiver, amount, bounce, mode
-CASES: list[tuple[str, str, int, bool, int]] = [
-    ("delivered", "wallet", ONE, True, 3),
-    ("to-self", "self", ONE, True, 3),
-    ("unfunded-ignored", "wallet", 1000 * ONE, True, 3),
-    ("unfunded-aborted", "wallet", 1000 * ONE, True, 1),
-    ("failed-and-bounced", "failing", ONE, True, 3),
-    ("absent-and-bounced", "absent", ONE, True, 3),
-    ("failed-and-kept", "failing", ONE, False, 3),
-    ("absent-and-kept", "absent", ONE, False, 3),
-    ("too-small-to-bounce", "failing", 1, True, 3),
-    ("wrong-sequence-number", "wallet", ONE, True, 3),
+
+class Transfer(NamedTuple):
+    name: str
+    receiver: str = "wallet"
+    value: int = ONE
+    bounce: bool = True
+    mode: int = 3
+    sender: str = "wallet"
+    seqno: int = 0
+    chains: tuple[str, ...] = ONE_CHAIN
+
+
+TRANSFERS = [
+    Transfer("delivered", chains=tuple(CHAINS)),
+    Transfer("to-self", receiver="self"),
+    Transfer("unfunded-ignored", value=1000 * ONE),
+    Transfer("unfunded-aborted", value=1000 * ONE, mode=1),
+    Transfer("failed-and-bounced", receiver="failing", chains=tuple(CHAINS)),
+    Transfer("absent-and-bounced", receiver="absent"),
+    Transfer("failed-and-kept", receiver="failing", bounce=False),
+    Transfer("absent-and-kept", receiver="absent", bounce=False),
+    Transfer("too-small-to-bounce", receiver="failing", value=60_000),
+    Transfer("indebted-and-bounced", receiver="poor"),
+    Transfer("fees-from-value", mode=0),
+    Transfer("fees-from-value-ignoring", mode=2),
+    Transfer("value-below-fees", value=20_000, mode=2),
+    Transfer("value-below-fine", value=100, mode=0),
+    Transfer("wrong-sequence-number", seqno=7),
+    Transfer("sender-without-code", sender="funded"),
+    Transfer("sender-too-poor", sender="poor"),
 ]
 
 
@@ -92,9 +119,19 @@ def main() -> None:
     node = Emulator(given.emulator, given.reference_cli)
     comment = Builder().store_uint(0, 32).store_bytes(b"transfer").end_cell()
 
-    def deploy(address: Address, state: Cell, value: int) -> str:
-        faucet = Address((address.wc, b"\x77" * 32))
-        sent = internal(faucet, address, value, False, Builder().end_cell(), state)
+    def deploy(kind: str, wc: int, key: bytes) -> tuple[Address, str]:
+        """An account of a kind, made by the C++ node, and its address."""
+        data = wallet_data(0, key)
+        failing = kind in ("failing", "poor") and key != bytes(KEY.verify_key)
+        state = init(FAILING, Builder().end_cell()) if failing else init(code, data)
+        address = Address((wc, state.hash))
+        if kind == "absent":
+            return address, ledger.empty_shard()
+        flat_price = ledger.prices(load(config), wc != 0)[5]
+        value = flat_price + POOR if kind == "poor" else 50 * ONE
+        faucet = Address((wc, b"\x77" * 32))
+        carried = None if kind == "funded" else state
+        sent = internal(faucet, address, value, False, Builder().end_cell(), carried)
         result = node.run(
             {
                 "config": config,
@@ -105,58 +142,42 @@ def main() -> None:
                 "rand_seed": ledger.SEED,
             }
         )
-        return result["shard_account"]
+        if ledger.has_code(result["shard_account"]) != (kind != "funded"):
+            raise RuntimeError(f"{kind}: the account is not what was asked for")
+        return address, result["shard_account"]
 
     cases: list[Json] = []
-    for wc in (0, -1):
-        for name, to, value, bounce, mode in CASES:
-            sender_init = init(code, wallet_data(0, bytes(KEY.verify_key)))
-            sender = Address((wc, sender_init.hash))
-            accounts = {"sender": deploy(sender, sender_init, 50 * ONE)}
-            addresses = {"sender": sender}
-            if to != "self":
-                receiver_init = {
-                    "wallet": init(code, wallet_data(0, b"\x11" * 32)),
-                    "failing": init(FAILING, Builder().end_cell()),
-                    "absent": init(code, wallet_data(0, b"\x22" * 32)),
-                }[to]
-                receiver = Address((wc, receiver_init.hash))
-                addresses["receiver"] = receiver
-                absent = to == "absent"
-                accounts["receiver"] = (
-                    ledger.empty_shard() if absent else deploy(receiver, receiver_init, 5 * ONE)
-                )
-            target = addresses.get("receiver", sender)
-            seqno = 7 if name == "wrong-sequence-number" else 0
-            external = signed(
-                sender, seqno, mode, internal(None, target, value, bounce, comment, None)
-            )
+    for transfer in TRANSFERS:
+        for chain in transfer.chains:
+            from_chain, to_chain = CHAINS[chain]
+            sender, shard = deploy(transfer.sender, from_chain, bytes(KEY.verify_key))
+            addresses, accounts = {"sender": sender}, {"sender": shard}
+            target = sender
+            if transfer.receiver != "self":
+                target, shard = deploy(transfer.receiver, to_chain, b"\x11" * 32)
+                addresses["receiver"], accounts["receiver"] = target, shard
+            out = internal(None, target, transfer.value, transfer.bounce, comment, None)
             case: Json = {
-                "id": f"{name}/{'masterchain' if wc else 'basechain'}",
+                "id": f"{transfer.name}/{chain}",
                 "now": NOW + DAY,
                 "lt": LT + ledger.LT_STEP,
                 "addresses": {k: ledger.raw(a) for k, a in addresses.items()},
                 "accounts": accounts,
-                "external": dump(external),
+                "external": dump(signed(sender, transfer.seqno, transfer.mode, out)),
                 "send": {
-                    "to": "receiver" if to != "self" else "sender",
-                    "value": value,
-                    "bounce": bounce,
-                    "mode": mode,
-                    "size": list(
-                        ledger.size_below_root(internal(None, target, value, bounce, comment, None))
-                    ),
+                    "to": "sender" if transfer.receiver == "self" else "receiver",
+                    "value": transfer.value,
+                    "bounce": transfer.bounce,
+                    "mode": transfer.mode,
+                    "size": list(ledger.size_below_root(out)),
                 },
                 "observed": [],
             }
-            ledger.run_path(
-                node,
-                case,
-                config,
-                lambda _step, entry, _raw, case=case: case["observed"].append(
-                    {"rent": entry["rent"], "compute": entry["compute"]}
-                ),
-            )
+
+            def observe(_step: int, entry: Json, _raw: Json, case: Json = case) -> None:
+                case["observed"].append({"rent": entry["rent"], "compute": entry["compute"]})
+
+            ledger.run_path(node, case, config, observe)
             cases.append(case)
     document = {
         "global_version": 17,

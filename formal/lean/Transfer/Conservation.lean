@@ -12,13 +12,13 @@ namespace Transfer
 variable {A : Type}
 
 /-- Prices under which a forwarding fee is split into two parts of itself. -/
-def Prices.Sane (p : Prices) : Prop := p.msg.firstFrac ≤ 65536
+def Prices.Sane (p : Prices A) : Prop := ∀ a, (p.route a).firstFrac ≤ 65536
 
-theorem first_le (p : Prices) (hp : p.Sane) (fee : Nat) : p.msg.first fee ≤ fee := by
-  unfold MsgPrices.first Prices.Sane at *
+theorem first_le (p : MsgPrices) (hp : p.firstFrac ≤ 65536) (fee : Nat) : p.first fee ≤ fee := by
+  unfold MsgPrices.first
   exact Nat.div_le_of_le_mul (by rw [Nat.mul_comm 65536]; exact Nat.mul_le_mul_left _ hp)
 
-theorem fund_conserves {p : Prices} {b rent : Nat} {m : Inbound A} {f : Funded}
+theorem fund_conserves {p : Prices A} {b rent : Nat} {m : Inbound A} {f : Funded}
     (h : fund p b rent m = some f) :
     b + m.credit = f.balance + f.importFee + f.rentFee ∧ f.remaining ≤ f.balance := by
   unfold fund at h
@@ -36,25 +36,25 @@ theorem fine_le (p : MsgPrices) (s : Size) (funds : Nat) : p.fine s funds ≤ fu
   unfold MsgPrices.fine
   exact Nat.le_trans (Nat.mul_le_mul_left _ (Nat.min_le_right _ _)) (Nat.mul_div_le _ _)
 
-theorem send_conserves {p : Prices} (hp : p.Sane) (self : A) (b : Nat) (s : Send A) :
+theorem send_conserves {p : Prices A} (hp : p.Sane) (self : A) (b : Nat) (s : Send A) :
     b = (send p self b s).1 + (send p self b s).2.1 + heldBy (send p self b s).2.2.2 := by
-  have hf := first_le p hp (p.msg.forward s.size)
+  have hf := first_le _ (hp s.dst) ((p.route s.dst).forward s.size)
   unfold send
   cases hs : s.payFees <;> simp only [Bool.not_true, Bool.not_false, Bool.false_and,
     Bool.true_and, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq, ite_true, ite_false,
     Bool.false_eq_true]
   all_goals
     split
-    · have := fine_le p.msg s.size b
-      have := fine_le p.msg s.size (min b s.value)
+    · have := fine_le (p.route s.dst) s.size b
+      have := fine_le (p.route s.dst) s.size (min b s.value)
       simp only [heldBy]; omega
     · simp only [heldBy, Msg.held]; omega
 
-theorem sendBack_conserves {p : Prices} (hp : p.Sane) (self : A) {b remaining gas : Nat}
+theorem sendBack_conserves {p : Prices A} (hp : p.Sane) (self : A) {b remaining gas : Nat}
     (hb : remaining ≤ b + gas) (m : Msg A) (size : Size) :
     b = (sendBack p self b remaining gas m size).1 + (sendBack p self b remaining gas m size).2.1 +
       heldBy (sendBack p self b remaining gas m size).2.2.2 := by
-  have hf := first_le p hp (p.msg.forward size)
+  have hf := first_le _ (hp m.src) ((p.route m.src).forward size)
   unfold sendBack
   simp only
   split
@@ -63,7 +63,7 @@ theorem sendBack_conserves {p : Prices} (hp : p.Sane) (self : A) {b remaining ga
 
 /-- **One transaction conserves money.** The balance and the credited value become the new balance,
 the message sent and the fees; each fee is counted once. -/
-theorem run_conserves {p : Prices} (hp : p.Sane) {self : A} {b : Nat} {m : Inbound A}
+theorem run_conserves {p : Prices A} (hp : p.Sane) {self : A} {b : Nat} {m : Inbound A}
     {o : Observed A} {r : Outcome A} (h : run p self b m o = some r) :
     b + m.credit = r.balance + heldBy r.out + r.fees := by
   unfold run at h
@@ -75,16 +75,16 @@ theorem run_conserves {p : Prices} (hp : p.Sane) {self : A} {b : Nat} {m : Inbou
     split at h
     · cases h
     · -- skipped
-      split at h
-      · cases h
-      · split at h
+      cases m with
+      | external size => cases h
+      | internal m =>
+        simp only [Nat.not_lt_zero, ite_false, Nat.sub_zero] at h
+        split at h
+        · cases h
+          have := sendBack_conserves hp self (b := f.balance) (remaining := f.remaining)
+            (gas := 0) (by omega) m o.bounceSize
+          simp only [Outcome.fees]; omega
         · cases h; simp only [heldBy, Outcome.fees]; omega
-        · split at h
-          · cases h
-            have := sendBack_conserves hp self (b := f.balance - 0) (remaining := f.remaining)
-              (gas := 0) (by omega) (by assumption) o.bounceSize
-            simp only [Outcome.fees]; omega
-          · cases h; simp only [heldBy, Outcome.fees]; omega
     · -- failed
       rename_i used _
       split at h
@@ -129,15 +129,16 @@ def Net.apply (n : Net A) (self : A) (r : Outcome A) (rest : List (Msg A)) (arri
   ⟨update n.balance self r.balance, r.out.toList ++ rest, n.fees + arrived + r.fees⟩
 
 /-- One transaction of an account of `as`: on an external message, or on any message in transit,
-in any order. On delivery the rest of the forwarding fee is taken out of transit. -/
-inductive Net.Step (p : Prices) (as : List A) : Net A → Net A → Prop
-  | external {n self size o r} (ha : self ∈ as) (h : run p self (n.balance self) (.external size) o = some r) :
+in any order. Each account has the prices of its own chain. On delivery the rest of the forwarding
+fee is taken out of transit. -/
+inductive Net.Step (p : A → Prices A) (as : List A) : Net A → Net A → Prop
+  | external {n self size o r} (ha : self ∈ as) (h : run (p self) self (n.balance self) (.external size) o = some r) :
       Step p as n (n.apply self r n.transit 0)
   | deliver {n m before after o r} (ha : m.dst ∈ as) (ht : n.transit = before ++ m :: after)
-      (h : run p m.dst (n.balance m.dst) (.internal m) o = some r) :
+      (h : run (p m.dst) m.dst (n.balance m.dst) (.internal m) o = some r) :
       Step p as n (n.apply m.dst r (before ++ after) m.fwdFee)
 
-inductive Net.Path (p : Prices) (as : List A) : Net A → Net A → Prop
+inductive Net.Path (p : A → Prices A) (as : List A) : Net A → Net A → Prop
   | refl (n) : Path p as n n
   | step {l m n} (h : Path p as l m) (s : Step p as m n) : Path p as l n
 
@@ -164,18 +165,18 @@ theorem sum_toList (o : Option (Msg A)) : (o.toList.map Msg.held).sum = heldBy o
   cases o <;> simp [heldBy]
 
 /-- **Every step conserves money.** -/
-theorem Net.Step.conserves {p : Prices} (hp : p.Sane) {as : List A} (hn : as.Nodup) {m n : Net A}
+theorem Net.Step.conserves {p : A → Prices A} (hp : ∀ a, (p a).Sane) {as : List A} (hn : as.Nodup) {m n : Net A}
     (h : Step p as m n) : n.total as = m.total as := by
   cases h with
   | external ha h =>
-    have h1 := run_conserves hp h
+    have h1 := run_conserves (hp _) h
     rename_i self size o r
     have h2 := sum_update (f := m.balance) (x := r.balance) hn ha
     simp only [Net.total, Net.apply, List.map_append, List.sum_append, sum_toList]
     simp only [Inbound.credit] at h1
     omega
   | deliver ha ht h =>
-    have h1 := run_conserves hp h
+    have h1 := run_conserves (hp _) h
     rename_i msg before after o r
     have h2 := sum_update (f := m.balance) (x := r.balance) hn ha
     simp only [Net.total, Net.apply, ht, List.map_append, List.sum_append, sum_toList,
@@ -184,7 +185,7 @@ theorem Net.Step.conserves {p : Prices} (hp : p.Sane) {as : List A} (hn : as.Nod
     omega
 
 /-- **Every run conserves money**, whatever the order of delivery. -/
-theorem Net.Path.conserves {p : Prices} (hp : p.Sane) {as : List A} (hn : as.Nodup) {m n : Net A}
+theorem Net.Path.conserves {p : A → Prices A} (hp : ∀ a, (p a).Sane) {as : List A} (hn : as.Nodup) {m n : Net A}
     (h : Path p as m n) : n.total as = m.total as := by
   induction h with
   | refl => rfl
@@ -192,7 +193,7 @@ theorem Net.Path.conserves {p : Prices} (hp : p.Sane) {as : List A} (hn : as.Nod
 
 /-- When nothing is left in transit, the accounts together have lost exactly the fees. For a
 transfer to oneself `as` is one address: its loss is the fees and nothing else. -/
-theorem Net.Path.settled {p : Prices} (hp : p.Sane) {as : List A} (hn : as.Nodup) {m n : Net A}
+theorem Net.Path.settled {p : A → Prices A} (hp : ∀ a, (p a).Sane) {as : List A} (hn : as.Nodup) {m n : Net A}
     (h : Path p as m n) (hm : m.transit = []) (hm' : m.fees = 0) (ht : n.transit = []) :
     (as.map m.balance).sum = (as.map n.balance).sum + n.fees := by
   have := h.conserves hp hn

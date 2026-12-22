@@ -40,10 +40,12 @@ structure RentPrices where
   cell : Nat
   deriving Repr
 
-structure Prices where
+/-- What one account pays. A message costs what the masterchain charges when either end is there,
+so its price depends on where it goes; an external message is priced by the account's own chain. -/
+structure Prices (A : Type) where
   msg : MsgPrices
+  route : A → MsgPrices
   gas : GasPrices
-  deriving Repr
 
 /-- Cells and bits that are paid for; the root cell of a message is not. -/
 structure Size where
@@ -96,7 +98,7 @@ structure Send (A : Type) where
 inductive Compute (A : Type) where
   /-- An external message the contract did not accept. -/
   | refused
-  /-- No code was run: there is none, or no gas to run it. -/
+  /-- No code was run: there is none, or no gas to run it. An external message is then refused. -/
   | skipped
   | failed (gas : Nat)
   | done (gas : Nat) (send : Option (Send A))
@@ -156,7 +158,7 @@ variable {A : Type}
 
 /-- Import, storage and credit. A message that can bounce is credited after the rent is paid, so
 that rent never touches its value; any other message is credited first. -/
-def fund (p : Prices) (balance rent : Nat) : Inbound A → Option Funded
+def fund (p : Prices A) (balance rent : Nat) : Inbound A → Option Funded
   | .external size =>
     let fee := p.msg.forward size
     if balance < fee then none
@@ -180,32 +182,34 @@ def MsgPrices.fine (p : MsgPrices) (s : Size) (funds : Nat) : Nat :=
 /-- The action phase for one send, from balance `b`: the balance after it, the fee collected, the
 result and the message. A message within the size limits is not sent only for lack of funds; with
 too few funds even to look at it the node reports result 40 instead of 37. -/
-def send (p : Prices) (self : A) (b : Nat) (s : Send A) : Nat × Nat × Action × Option (Msg A) :=
-  let fee := p.msg.forward s.size
+def send (p : Prices A) (self : A) (b : Nat) (s : Send A) : Nat × Nat × Action × Option (Msg A) :=
+  let price := p.route s.dst
+  let fee := price.forward s.size
   let needed := if s.payFees then s.value + fee else s.value
   if (!s.payFees && s.value < fee) || b < needed then
-    let fine := p.msg.fine s.size (if s.payFees then b else min b s.value)
+    let fine := price.fine s.size (if s.payFees then b else min b s.value)
     (b - fine, fine, if s.ignoreErrors then .ignored else .noFunds, none)
   else
-    let mine := p.msg.first fee
+    let mine := price.first fee
     (b - needed, mine, .sent,
       some ⟨self, s.dst, needed - fee, fee - mine, s.bounce, false⟩)
 
 /-- The bounce phase for a failed message `m` with `remaining` of its value, of which `gas` was
 spent, from balance `b`. -/
-def sendBack (p : Prices) (self : A) (b remaining gas : Nat) (m : Msg A) (size : Size) :
+def sendBack (p : Prices A) (self : A) (b remaining gas : Nat) (m : Msg A) (size : Size) :
     Nat × Nat × Bounce × Option (Msg A) :=
-  let fee := p.msg.forward size
+  let price := p.route m.src
+  let fee := price.forward size
   if remaining < gas + fee then (b, 0, .noFunds, none)
   else
-    let mine := p.msg.first fee
+    let mine := price.first fee
     (b - (remaining - gas), mine, .sent,
       some ⟨self, m.src, remaining - gas - fee, fee - mine, false, true⟩)
 
 /-- The transaction of account `self` with balance `balance` on message `msg`. `none`: the message
 is refused and nothing changes. The virtual machine cannot use more gas than the balance pays for;
 an observation that says so is no transaction either. -/
-def run (p : Prices) (self : A) (balance : Nat) (msg : Inbound A) (o : Observed A) :
+def run (p : Prices A) (self : A) (balance : Nat) (msg : Inbound A) (o : Observed A) :
     Option (Outcome A) :=
   match fund p balance o.rent msg with
   | none => none
@@ -222,7 +226,9 @@ def run (p : Prices) (self : A) (balance : Nat) (msg : Inbound A) (o : Observed 
           else some ⟨f.balance - gas, f.owed, f.importFee, f.rentFee, gas, 0, .none, .none, none⟩
     match o.compute with
     | .refused => none
-    | .skipped => fail 0
+    | .skipped => match msg with
+      | .external _ => none
+      | .internal _ => fail 0
     | .failed used => fail (p.gas.fee used)
     | .done used none =>
       let gas := p.gas.fee used

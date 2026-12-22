@@ -55,8 +55,8 @@ a sum exactly or refused.
 ## Transfers
 
 `lean/Transfer/Rules.lean` states what one transaction of an account does with money: import of an
-external message, rent, credit, gas, one sent message, and a bounce. For any prices, balances,
-rent, gas and message sizes:
+external message, rent, credit, gas, one sent message, and a bounce. Accounts may be on different
+chains, each with its own prices. For any prices, balances, rent, gas and message sizes:
 
 - **Money is conserved** (`run_conserves`, `Net.Step.conserves`, `Net.Path.conserves`): balances,
   messages in transit and fees add up to the same sum after every transaction, in any order of
@@ -70,8 +70,13 @@ rent, gas and message sizes:
   what is left after gas and the forwarding fee, and what was returned cannot bounce again; a
   failed one that may not bounce stays with the receiver.
 
-`transfer/replay.py` holds both nodes to these rules. Ten cases in each workchain cover every path
-with the configuration (version 17) and wallet code of the local network. Each node runs a case on
+`Witness.lean` has a concrete run for each path. Conservation alone would accept a wrong fee as long
+as it is counted; what each fee is follows from the path theorems and from the replay.
+
+`transfer/replay.py` holds both nodes to these rules. It has 38 cases with the configuration
+(version 17) and wallet code of the local network: 17 situations in both workchains, two of them
+also from one workchain to the other. `EXPECTED_SHAPE` lists the situations with the path that each
+must take, down to whether the contract ran, failed or was absent. Each node runs a case on
 its own output. Every balance, fee, message and phase result must equal what the Lean definitions
 compute, both nodes must produce the same transaction and account hashes, and an expected balance
 that is one unit off must be reported at its case, step and field. `transfer/results.json` keeps
@@ -112,8 +117,8 @@ debt are outside the rules, and so is the collection of forwarding fees by the b
   reading, and the guards of the vote actor are covered by ordinary tests.
 - That the disk keeps what it has acknowledged. The log is proved over that assumption.
 - Anything about time: how soon a slot settles depends on the network and the timeouts. A
-  validator whose write of a skip vote fails does not sign it before a restart, so until then it is
-  not one of the quorum `slot_settles` speaks of.
+  validator whose write of a skip or finalize vote fails does not sign it before a restart, so until
+  then it is not one of the quorum `slot_settles` speaks of.
 - `checked_add_validator_weight` for a sum already above the cap. The total of a validator set
   starts at zero and grows only through it, so none is; the weights of votes are added without it
   and stay below that total because each validator counts once.

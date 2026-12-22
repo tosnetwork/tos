@@ -10,33 +10,34 @@ import Transfer.Conservation
 
 namespace Transfer
 
-variable {A : Type} {p : Prices} {self : A} {b : Nat}
+variable {A : Type} {p : Prices A} {self : A} {b : Nat}
 
 /-- What the wallet can still spend when its contract has run. -/
-def spendable (p : Prices) (b : Nat) (size : Size) (rent gasUsed : Nat) : Nat :=
+def spendable (p : Prices A) (b : Nat) (size : Size) (rent gasUsed : Nat) : Nat :=
   b - p.msg.forward size - rent - p.gas.fee gasUsed
 
 /-- The wallet covers the import of the message, the rent and the gas. -/
-def Covers (p : Prices) (b : Nat) (size : Size) (rent gasUsed : Nat) : Prop :=
+def Covers (p : Prices A) (b : Nat) (size : Size) (rent gasUsed : Nat) : Prop :=
   p.msg.forward size + rent + p.gas.fee gasUsed ≤ b
 
 /-- **A transfer that is sent.** The message carries the whole amount asked for. The wallet pays
 the amount, the forwarding fee and its own fees, and nothing more. -/
 theorem transfer_sent {size : Size} {rent used : Nat} {s : Send A} {bs : Size}
     (hc : Covers p b size rent used) (hm : s.payFees = true)
-    (hb : s.value + p.msg.forward s.size ≤ spendable p b size rent used) :
+    (hb : s.value + (p.route s.dst).forward s.size ≤ spendable p b size rent used) :
     ∃ r, run p self b (.external size) ⟨rent, .done used (some s), bs⟩ = some r ∧
       r.action = .sent ∧
-      r.out = some ⟨self, s.dst, s.value, p.msg.forward s.size - r.sendFee, s.bounce, false⟩ ∧
-      r.balance = spendable p b size rent used - s.value - p.msg.forward s.size ∧
-      r.fees = p.msg.forward size + rent + p.gas.fee used + p.msg.first (p.msg.forward s.size) := by
+      r.out = some ⟨self, s.dst, s.value, (p.route s.dst).forward s.size - r.sendFee, s.bounce, false⟩ ∧
+      r.balance = spendable p b size rent used - s.value - (p.route s.dst).forward s.size ∧
+      r.fees = p.msg.forward size + rent + p.gas.fee used +
+        (p.route s.dst).first ((p.route s.dst).forward s.size) := by
   unfold Covers at hc
   unfold spendable at *
   have h1 : ¬ b < p.msg.forward size := by omega
   have h2 : min rent (b - p.msg.forward size) = rent := by omega
   have h3 : ¬ b - p.msg.forward size - rent < p.gas.fee used := by omega
   have h4 : ¬ b - p.msg.forward size - rent - p.gas.fee used <
-      s.value + p.msg.forward s.size := by omega
+      s.value + (p.route s.dst).forward s.size := by omega
   refine ⟨_, by simp only [run, fund, h1, h2, h3, send, hm, h4, ite_false, ite_true, Bool.not_true,
     Bool.false_and, Bool.false_or, decide_false, Bool.false_eq_true]; rfl, rfl, ?_, ?_, ?_⟩
   · simp only [Option.some.injEq, Msg.mk.injEq, true_and, and_true]; omega
@@ -44,15 +45,15 @@ theorem transfer_sent {size : Size} {rent used : Nat} {s : Send A} {bs : Size}
   · simp only [Outcome.fees]
 
 /-- **A transfer the wallet cannot pay for.** No message is sent. The wallet pays for the import,
-the rent, the gas and a fine for the cells of the message; its sequence number still advances, so this is a transaction and not a
-refusal. Without `ignoreErrors` the action phase fails, with the same effect on money. -/
+the rent, the gas and a fine for the cells of the message; its sequence number still advances, so
+this is a transaction and not a refusal. Without `ignoreErrors` the action phase fails, with the same effect on money. -/
 theorem transfer_unfunded {size : Size} {rent used : Nat} {s : Send A} {bs : Size}
     (hc : Covers p b size rent used) (hm : s.payFees = true)
-    (hb : spendable p b size rent used < s.value + p.msg.forward s.size) :
+    (hb : spendable p b size rent used < s.value + (p.route s.dst).forward s.size) :
     ∃ r, run p self b (.external size) ⟨rent, .done used (some s), bs⟩ = some r ∧
       r.action = (if s.ignoreErrors then .ignored else .noFunds) ∧ r.out = none ∧
       r.balance = spendable p b size rent used - r.sendFee ∧
-      r.sendFee = p.msg.fine s.size (spendable p b size rent used) := by
+      r.sendFee = (p.route s.dst).fine s.size (spendable p b size rent used) := by
   unfold Covers at hc
   unfold spendable at *
   have h1 : ¬ b < p.msg.forward size := by omega
@@ -61,14 +62,18 @@ theorem transfer_unfunded {size : Size} {rent used : Nat} {s : Send A} {bs : Siz
   exact ⟨_, by simp only [run, fund, h1, h2, h3, send, hm, hb, ite_false, ite_true, Bool.not_true,
     Bool.false_and, Bool.false_or, decide_true]; rfl, rfl, rfl, rfl, rfl⟩
 
-/-- **A refusal changes nothing**: a wallet that cannot pay for the import of the message, or
-whose contract does not accept it, makes no transaction. -/
+/-- **A refusal changes nothing**: a wallet that cannot pay for the import of the message, whose
+contract does not accept it, or that has no contract yet, makes no transaction. -/
 theorem refused_import {size : Size} {o : Observed A} (h : b < p.msg.forward size) :
     run p self b (.external size) o = none := by
   simp [run, fund, h]
 
 theorem refused_contract {size : Size} {rent : Nat} {bs : Size} :
     run p self b (.external size) ⟨rent, .refused, bs⟩ = none := by
+  unfold run; split <;> rfl
+
+theorem refused_absent {size : Size} {rent : Nat} {bs : Size} :
+    run p self b (.external size) ⟨rent, .skipped, bs⟩ = none := by
   unfold run; split <;> rfl
 
 /-- **A transfer that arrives.** The receiver gains the value of the message less its own rent and
@@ -90,27 +95,27 @@ theorem transfer_received {m : Msg A} {rent used : Nat} {bs : Size} (hr : rent �
 
 /-- The gas of a failed or skipped compute phase. -/
 def failure (used : Option Nat) : Compute A := match used with | none => .skipped | some g => .failed g
-def failureFee (p : Prices) : Option Nat → Nat | none => 0 | some g => p.gas.fee g
+def failureFee (p : Prices A) : Option Nat → Nat | none => 0 | some g => p.gas.fee g
 
 /-- **A transfer that fails and bounces.** What is left of the value after the receiver's gas and
 the forwarding fee goes back to the sender; the receiver is left with its balance less its rent.
 The message sent back cannot bounce again. -/
 theorem transfer_bounced {m : Msg A} {rent : Nat} {used : Option Nat} {bs : Size}
-    (hm : m.bounce = true) (hr : rent ≤ b) (hv : failureFee p used + p.msg.forward bs ≤ m.value) :
+    (hm : m.bounce = true) (hr : rent ≤ b) (hv : failureFee p used + (p.route m.src).forward bs ≤ m.value) :
     ∃ r back, run p self b (.internal m) ⟨rent, failure used, bs⟩ = some r ∧ r.out = some back ∧
       r.balance + rent = b ∧ back.dst = m.src ∧ back.bounce = false ∧ back.bounced = true ∧
-      back.value + failureFee p used + p.msg.forward bs = m.value := by
+      back.value + failureFee p used + (p.route m.src).forward bs = m.value := by
   have h2 : min rent b = rent := by omega
   cases used with
   | none =>
     simp only [failureFee] at hv
-    have h4 : ¬ m.value < 0 + p.msg.forward bs := by omega
+    have h4 : ¬ m.value < 0 + (p.route m.src).forward bs := by omega
     refine ⟨_, _, by simp only [run, fund, failure, hm, h2, sendBack, h4, Nat.not_lt_zero, ite_false, ite_true]; rfl, rfl, ?_, rfl, rfl, rfl, ?_⟩
       <;> simp only [failureFee] <;> omega
   | some g =>
     simp only [failureFee] at hv
     have h3 : ¬ b - rent + m.value < p.gas.fee g := by omega
-    have h4 : ¬ m.value < p.gas.fee g + p.msg.forward bs := by omega
+    have h4 : ¬ m.value < p.gas.fee g + (p.route m.src).forward bs := by omega
     refine ⟨_, _, by simp only [run, fund, failure, hm, h2, h3, sendBack, h4, ite_false, ite_true]; rfl, rfl, ?_, rfl, rfl, rfl, ?_⟩
       <;> simp only [failureFee] <;> omega
 
