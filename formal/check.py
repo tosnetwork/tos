@@ -102,7 +102,8 @@ class Source:
     def esbmc(self, harness: str, root: Path, *options: str) -> tuple[int, str]:
         return run(
             "esbmc", str(FORMAL / "esbmc" / self.proofs), "-I", str(FORMAL / "esbmc/include"), "-I", str(FORMAL), "-I", str(root),
-            *options, SOLVERS.get(harness, "--boolector"), "--function", harness, "--std", "c++20", "--unsigned-overflow-check", "--timeout", "600",
+            *options, SOLVERS.get(harness, "--boolector"), "--function", harness, "--std", "c++20", "--timeout", "600",
+            *(() if harness in WRAPS else ("--unsigned-overflow-check",)),
         )  # fmt: skip
 
     def harnesses(self) -> list[str]:
@@ -113,12 +114,15 @@ class Source:
 
 
 QUORUM = Source("quorum.cpp", ROOT, "tos/quorum.h", PATHS, 5)
-SETTLEMENT = Source("settlement.cpp", ROOT / "crypto", "block/send-settlement.h", ((),), 10)
+SETTLEMENT = Source("settlement.cpp", ROOT / "crypto", "block/send-settlement.h", ((),), 11)
 # Either solver decides every proof in the end; for these the other one takes minutes.
 SOLVERS: dict[str, str] = {
     "reading_ends_by_the_rule": "--bitwuzla",
     "finishing_is_the_rule": "--bitwuzla",
 }
+# `checked_add` finds an overflow by letting the sum wrap. The other proofs are of amounts whose sums
+# do not, and show it; this one is of the sums that do.
+WRAPS = ("nothing_wraps_unseen",)
 
 
 def bounded() -> None:
@@ -164,13 +168,17 @@ SETTLEMENT_MUTANTS = tuple(
         ("checked_add(e.cells, 1, done.cells)", "checked_add(e.cells, 0, done.cells)", "packing_ends_by_the_rule"),
         ("l.all_bits < all_bits", "l.all_bits < done.bits", "packing_ends_by_the_rule"),
         # No fine for an ignored refusal, a refusal that is not ignored, or a fee booked in part.
-        ("checked_sub(book.balance, e.fine, out.balance)",
-         "checked_sub(book.balance, ignore_errors ? 0 : e.fine, out.balance)", "finishing_is_the_rule"),
+        ("checked_sub(book.balance, e.fine, after.balance)",
+         "checked_sub(book.balance, ignore_errors ? 0 : e.fine, after.balance)", "finishing_is_the_rule"),
         ("return code != Code::sent && ignore_errors ?", "return ignore_errors ?", "finishing_is_the_rule"),
         ("checked_add(book.forwarding, fee,", "checked_add(book.forwarding, e.rest,", "finishing_is_the_rule"),
         ("checked_add(book.reserve, e.fine,", "checked_add(book.reserve, 0,", "finishing_is_the_rule"),
         # An amount that does not fit is booked.
-        ("  if (!e.fits) {\n    return false;\n  }\n", "", "an_open_end_is_not_finished"),
+        ("bool fits = e.fits;", "bool fits = true;", "an_open_end_is_not_finished"),
+        # An overflow that is forgotten, or a book that is changed in part.
+        ("done.fits = e.fits && ", "done.fits = ", "nothing_wraps_unseen"),
+        ("cells_fit && bits_fit;", "cells_fit;", "nothing_wraps_unseen"),
+        ("  if (fits) {\n    out = after;\n  }\n", "  out = after;\n", "nothing_wraps_unseen"),
     )
 )  # fmt: skip
 

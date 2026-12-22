@@ -219,15 +219,54 @@ unsigned check_overflow() {
   wrong += settle_fee(request, 1, 0, 0).result != Result::overflow;
   wrong += settle_fee(request, 1, 2, 0).result != Result::overflow;
   wrong += settle_fee(request, 0, 0, 0).result != Result::sent;
+  // From reading to the book: a fee that does not fit is never taken for a message that was sent.
   const Limits limits{most, most, most, most};
-  const Ending open{true, false, Code::sent, 1, 1, 0, 0, 0, largest, 0};
-  wrong += end_packing(limits, Book{}, open, 0).fits;
+  const auto end = end_packing(limits, Book{}, end_reading(high, request, limits, most, {most, most, 0}), 0);
   Book after{};
-  wrong += finish(Book{1, 0, largest, 0, 0, 0, 0, 0}, false, {true, true, Code::sent, 1, 0, 1, 0, 0, 0, 0}, after);
-  wrong += finish(Book{0, 0, 0, 0, 0, 0, 0, 0}, false, refusal(Code::unpaid, 1), after);
-  wrong += finish(Book{1, largest, 0, 0, 0, 0, 0, 0}, false, refusal(Code::unpaid, 1), after);
+  wrong += end.fits + finish(Book{largest, 0, 0, 0, 0, 0, 0, 0}, false, end, after);
+  // Each amount alone, first in the message, then in a book that has no room for it.
+  const Ending open{true, false, Code::sent, 1, 0, 1, 0, 1, 1, 1};
+  auto packed = [&](auto change, std::uint64_t root_bits) {
+    auto ending = open;
+    Book book{};
+    change(ending, book);
+    return end_packing(limits, book, ending, root_bits).fits;
+  };
+  wrong += !packed([](Ending&, Book&) {}, 1);
+  wrong += packed([](Ending& e, Book&) { e.fits = false; }, 1);
+  wrong += packed([](Ending& e, Book&) { e.cells = largest; }, 0);
+  wrong += packed([](Ending& e, Book&) { e.bits = largest; }, 1);
+  wrong += packed([](Ending&, Book& b) { b.cells = largest; }, 0);
+  wrong += packed([](Ending&, Book& b) { b.bits = largest; }, 0);
+  // The book is changed in place. If it cannot be, it stays as it was.
+  auto finished = [&](const Ending& ending, auto change) {
+    Book book{1, 0, 0, 0, 0, 0, 0, 0};
+    change(book);
+    const Book before = book;
+    const bool done = finish(book, true, ending, book);
+    const bool same = book.balance == before.balance && book.fines == before.fines &&
+                      book.collected == before.collected && book.forwarding == before.forwarding &&
+                      book.reserve == before.reserve && book.cells == before.cells && book.bits == before.bits &&
+                      book.skipped == before.skipped;
+    wrong += done == same;
+    return done;
+  };
+  auto sent = open;
+  sent.packed = true;
+  wrong += !finished(sent, [](Book&) {});
+  wrong += finished(sent, [](Book& b) { b.balance = 0; });
+  wrong += finished(sent, [](Book& b) { b.collected = largest; });
+  wrong += finished(sent, [](Book& b) { b.forwarding = largest; });
+  wrong += finished(sent, [](Book& b) { b.reserve = largest; });
+  wrong += finished(sent, [](Book& b) { b.cells = largest; });
+  wrong += finished(sent, [](Book& b) { b.bits = largest; });
+  const auto refused = refusal(Code::unpaid, 1);
+  wrong += !finished(refused, [](Book&) {});
+  wrong += finished(refused, [](Book& b) { b.balance = 0; });
+  wrong += finished(refused, [](Book& b) { b.fines = largest; });
+  wrong += finished(refused, [](Book& b) { b.skipped = largest; });
   if (wrong) {
-    std::cerr << wrong << " overflows are not refused\n";
+    std::cerr << wrong << " overflows are not refused, or change the book\n";
   }
   return wrong;
 }

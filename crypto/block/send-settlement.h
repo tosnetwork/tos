@@ -245,22 +245,25 @@ constexpr Code answer(Code code, bool ignore_errors) {
   return code != Code::sent && ignore_errors ? Code::skipped : code;
 }
 
-// The one change of the running amounts, in `out`, and whether it can be made. If not, `out` is not
-// to be used and nothing has happened.
+// The one change of the running amounts, in `out`, and whether it can be made. If not, `out` is
+// untouched, also when it is `book` itself.
 constexpr bool finish(const Book& book, bool ignore_errors, const Ending& e, Book& out) {
-  out = book;
-  if (!e.fits) {
-    return false;
-  }
+  Book after = book;
+  bool fits = e.fits;
   if (e.code != Code::sent) {
-    return checked_sub(book.balance, e.fine, out.balance) && checked_add(book.fines, e.fine, out.fines) &&
-           checked_add(book.skipped, ignore_errors ? 1 : 0, out.skipped);
+    fits = fits && checked_sub(book.balance, e.fine, after.balance) && checked_add(book.fines, e.fine, after.fines) &&
+           checked_add(book.skipped, ignore_errors ? 1 : 0, after.skipped);
+  } else {
+    Amount fee = 0;
+    fits = fits && e.packed && checked_sub(book.balance, e.debit, after.balance) &&
+           checked_add(book.collected, e.mine, after.collected) && checked_add(e.mine, e.rest, fee) &&
+           checked_add(book.forwarding, fee, after.forwarding) && checked_add(book.reserve, e.fine, after.reserve) &&
+           checked_add(book.cells, e.cells, after.cells) && checked_add(book.bits, e.bits, after.bits);
   }
-  Amount fee = 0;
-  return e.packed && checked_sub(book.balance, e.debit, out.balance) &&
-         checked_add(book.collected, e.mine, out.collected) && checked_add(e.mine, e.rest, fee) &&
-         checked_add(book.forwarding, fee, out.forwarding) && checked_add(book.reserve, e.fine, out.reserve) &&
-         checked_add(book.cells, e.cells, out.cells) && checked_add(book.bits, e.bits, out.bits);
+  if (fits) {
+    out = after;
+  }
+  return fits;
 }
 
 }  // namespace block::settlement

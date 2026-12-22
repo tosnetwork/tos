@@ -226,3 +226,46 @@ extern "C" void an_open_end_is_not_finished() {
   Book out{};
   assert(!finish(any_book(), nondet_bool(), e, out));
 }
+
+static Amount any_amount_at_all() {
+  return Amount{nondet_ulong()} << 64 | nondet_ulong();
+}
+
+static Book any_book_at_all() {
+  return {any_amount_at_all(), any_amount_at_all(), any_amount_at_all(), any_amount_at_all(),
+          any_amount_at_all(), any_amount_at_all(), any_amount_at_all(), any_amount_at_all()};
+}
+
+// Outside every range: what is booked did not wrap, and what is not booked left the book alone. The
+// book is changed in place, as a caller may do.
+extern "C" void nothing_wraps_unseen() {
+  Ending e{nondet_bool(),       false,
+           Code::sent,          any_amount_at_all(),
+           any_amount_at_all(), any_amount_at_all(),
+           any_amount_at_all(), any_amount_at_all(),
+           any_amount_at_all(), any_amount_at_all()};
+  if (nondet_bool()) {
+    e.code = Code::unpaid;
+  }
+  const Book before = any_book_at_all();
+  u64 root = nondet_ulong();
+  const Ending end = end_packing(any_limits(), before, e, root);
+  if (end.fits && end.code == Code::sent) {
+    assert(e.fits && end.cells > e.cells && end.bits >= e.bits);
+  }
+  Book book = before;
+  if (!finish(book, nondet_bool(), end, book)) {
+    assert(book.balance == before.balance && book.fines == before.fines && book.collected == before.collected);
+    assert(book.forwarding == before.forwarding && book.reserve == before.reserve && book.cells == before.cells);
+    assert(book.bits == before.bits && book.skipped == before.skipped);
+    return;
+  }
+  assert(end.fits && book.balance <= before.balance && book.fines >= before.fines);
+  assert(book.collected >= before.collected && book.skipped >= before.skipped);
+  assert(book.cells >= before.cells && book.bits >= before.bits && book.reserve >= before.reserve);
+  assert(book.forwarding >= before.forwarding);
+  if (end.code == Code::sent) {
+    Amount fee = book.forwarding - before.forwarding;
+    assert(fee >= end.mine && fee - end.mine == end.rest);
+  }
+}

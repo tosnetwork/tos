@@ -143,7 +143,7 @@ def attemptLines : List String :=
         let limits := [exact, { exact with cells := 2 }, { exact with bits := bits - 1 },
           { exact with depth := depth - 1 }, { exact with allCells := empty.cells + cells },
           { exact with allBits := empty.bits + bits + root - 1 }]
-        limits.flatMap fun l =>
+        limits.eraseDups.flatMap fun l =>
           [(false, false), (false, true), (true, false), (true, true)].flatMap fun (pay, ignore) =>
             [fee - 1, fee, fee + 5].eraseDups.flatMap fun value =>
               let needed := if pay then value + fee else value
