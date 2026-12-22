@@ -213,6 +213,14 @@ unsigned check_range() {
   const Prices top{(1ull << 62) - 1, (1ull << 48) - 1, (1ull << 48) - 1, 1u << 16};
   const Request most{(Amount{1} << 121) - 1, (Amount{1} << 120) - 1, true, 1ull << 13};
   unsigned wrong = !in_range(top, most);
+  // A full-width balance must not wrap before the limit check. A balance
+  // just below the largest read cost still requires more than 32 bits.
+  wrong += allowance(top, most) != most.limit;
+  auto edge = most;
+  edge.balance = wide_mul(most.limit, look_price(top)) - 1;
+  wrong += allowance(top, edge) != most.limit - 1;
+  ++edge.balance;
+  wrong += allowance(top, edge) != most.limit;
   auto outside = [&](auto change) {
     auto prices = top;
     auto request = most;
