@@ -88,6 +88,8 @@ Simplex.Witness.two_ready_parents : (∀ (i : Fin (Simplex.Witness.equal 4 0).sy
     (∀ (d e : D), conflict d e → conflict e d) →
       ∀ {n : Simplex.Release.Signer D S},
         Simplex.Release.Reachable conflict n → ∀ {d e : D} {s t : S}, n.released d s → n.released e t → ¬conflict d e
+@Simplex.Release.release_happens : ∀ {D S : Type} [inst : DecidableEq D] (conflict : D → D → Prop) (d : D) (s t : S),
+  ∃ n, Simplex.Release.Reachable conflict n ∧ n.released d t ∧ (s ≠ t → ¬n.released d s)
 @Simplex.Release.early_release_is_unsafe : ∀ {D S : Type} [inst : DecidableEq D] (conflict : D → D → Prop) (d : D)
   (s t : S), ∃ n, Simplex.Release.EarlyReachable conflict n ∧ n.released d s ∧ n.released d t
 @Transfer.run_conserves : ∀ {A : Type} {p : Transfer.Prices A},

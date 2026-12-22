@@ -34,7 +34,8 @@ def Signer.initial : Signer D S :=
   ⟨Node.initial, fun _ => none, fun _ => none, fun _ => none, fun _ _ => False⟩
 
 inductive Step : Signer D S → Signer D S → Prop
-  /-- The decision log takes a step that signs nothing and does not restart the node. -/
+  /-- The decision log takes a step that signs nothing and forgets no decision it knows. The rest of
+  the node goes on as it was. -/
   | decide {n l} (h : Journal.Step conflict n.log l) (hs : l.signed = n.log.signed)
       (hr : ∀ d, n.log.known d → l.known d) : Step n { n with log := l }
   /-- A known decision without a signature is signed and the signature handed to storage. -/
@@ -163,6 +164,22 @@ theorem released_never_conflict (irrefl : ∀ d, ¬ conflict d d)
   Journal.never_signs_conflict irrefl symm h.good.log
     (h.good.stored_signed d s (released_is_stored h hd))
     (h.good.stored_signed e t (released_is_stored h he))
+
+/-- A sound node does release: it signs, dies before the write, signs again and sends the second
+signature once that one is durable. -/
+theorem release_happens (conflict : D → D → Prop) (d : D) (s t : S) :
+    ∃ n : Signer D S, Reachable conflict n ∧ n.released d t ∧ (s ≠ t → ¬ n.released d s) := by
+  have s0 : Reachable conflict (Signer.initial : Signer D S) := .start
+  have s1 := s0.step (.decide (.submit d rfl rfl fun _ h => h.elim) rfl fun _ h => h)
+  have s2 := s1.step (.decide (.land d (.inr rfl)) rfl fun _ h => h)
+  have s3 := s2.step (.decide (.confirm (d := d) rfl (.inr rfl)) rfl fun _ h => .inl h)
+  have s4 := s3.step (.sign d s rfl (.inr rfl) rfl rfl)
+  have s5 := s4.step (.crash .crash rfl rfl)
+  have s6 := s5.step (.sign d t rfl (.inr rfl) rfl rfl)
+  have s7 := s6.step (.land (d := d) (s := t) (by simp [set]))
+  have s8 := s7.step (.confirm (d := d) (s := t) (by simp [set]) (by simp [set]))
+  have s9 := s8.step (.release (d := d) (s := t) (by simp [set]))
+  exact ⟨_, s9, .inr ⟨rfl, rfl⟩, fun hne hs => hne (released_once s9 hs (.inr ⟨rfl, rfl⟩))⟩
 
 /-! ### The second write is needed
 

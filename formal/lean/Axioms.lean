@@ -31,6 +31,7 @@ import Transfer
 #print axioms Simplex.Release.released_is_stored
 #print axioms Simplex.Release.released_once
 #print axioms Simplex.Release.released_never_conflict
+#print axioms Simplex.Release.release_happens
 #print axioms Simplex.Release.early_release_is_unsafe
 #print axioms Transfer.run_conserves
 #print axioms Transfer.Net.Step.conserves

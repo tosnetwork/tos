@@ -25,7 +25,9 @@ Json = dict[str, Any]
 # What a node says it did, as far as the rules take it as given or do not speak of it.
 OBSERVED = ("rent", "compute", "phases", "sent_size", "bounce_size", "seqno")
 SEED = "2a" * 32
-# The C++ node on an external message its account cannot pay for. Any other error is a failure.
+# The C++ node on an external message it does not take in, for want of money or for its form: it does
+# not say which. The rules show that the money is short in the case that uses this, and the Rust node
+# names that reason. Any other error is a failure.
 NOT_IMPORTED = r": -701 : .*rejected by account [0-9A-F]{64} before smart-contract execution\]$"
 DAY = 86400
 LT_STEP = 1_000_000

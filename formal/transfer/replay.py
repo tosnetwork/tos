@@ -226,6 +226,25 @@ def without_hashes(results: dict[str, list[Json]]) -> dict[str, list[Json]]:
     }
 
 
+def compare_frozen(rules: dict[str, list[Json]], frozen: dict[str, list[Json]]) -> list[str]:
+    if rules.keys() != frozen.keys():
+        return [f"results.json has other cases: {sorted(rules.keys() ^ frozen.keys())}"]
+    found: list[str] = []
+    for name, steps in rules.items():
+        if len(steps) != len(frozen[name]):
+            found.append(
+                f"{name}: results.json has {len(frozen[name])} steps, the rules {len(steps)}"
+            )
+            continue
+        for step, (want, kept) in enumerate(zip(steps, frozen[name], strict=True)):
+            for field in sorted(want.keys() | kept.keys()):
+                if field not in want or field not in kept or want[field] != kept[field]:
+                    found.append(
+                        f"{name} step {step} {field}: rules {want.get(field)}, results.json {kept.get(field)}"
+                    )
+    return found
+
+
 def compare_hashes(
     rules: dict[str, list[Json]],
     frozen: dict[str, list[Json]],
@@ -317,9 +336,8 @@ def main() -> None:
     if not differences:
         if given.write:
             frozen = with_hashes(rules, actual["cpp"])
-        if without_hashes(frozen) != rules:
-            differences.append("results.json is not what the rules compute")
-        else:
+        differences = compare_frozen(wanted, without_hashes(frozen))
+        if not differences:
             differences = compare_hashes(rules, frozen, actual)
     if differences:
         if given.keep:

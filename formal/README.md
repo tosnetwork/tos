@@ -94,7 +94,11 @@ whether the transaction aborts, in every step, and the wallet's sequence number 
   must agree on every hash, each step is also a comparison on equal inputs.
 - Every balance, fee, message and result must equal what the Lean definitions compute.
 - Both nodes must produce the same transaction, account and message hashes.
-- A refusal counts only with its reason. An error inside a node or its driver fails the run.
+- A refusal counts only with its reason. An error inside a node or its driver fails the run. For a
+  message whose import is not paid the C++ node says only that it did not take the message in; that
+  the money is short follows from the rules, and the Rust node names it.
+- Both nodes run without libraries and without previous blocks; the time, logical time and random
+  seed of each step are fixed.
 - Each run shows that it can fail: an expected balance one unit off must be reported at its case,
   step and field. `--control` makes the whole run fail that way.
 
