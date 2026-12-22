@@ -22,7 +22,13 @@ import sys
 from pathlib import Path
 
 import ledger  # pyright: ignore[reportImplicitRelativeImport]
-from ledger import Client, Emulator, Executor, Json, load  # pyright: ignore[reportImplicitRelativeImport]
+from ledger import (  # pyright: ignore[reportImplicitRelativeImport]
+    Client,
+    Emulator,
+    Executor,
+    Json,
+    load,
+)
 
 CASES = Path(__file__).with_name("cases.json")
 RESULTS = Path(__file__).with_name("results.json")
