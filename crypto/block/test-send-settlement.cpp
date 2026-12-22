@@ -145,6 +145,9 @@ unsigned check_overflow() {
   unsigned wrong = 0;
   std::uint64_t fee = 0;
   wrong += forward_fee(high, most, most, fee);
+  // The price is 2^128 and then one less: the sum wraps to nothing, or its rounding does.
+  wrong += forward_fee(Prices{5, most, 145295143558111, 0}, 253921, most, fee);
+  wrong += forward_fee(Prices{5, most, most, 0}, 2, most, fee);
   wrong += forward_fee(Prices{most, 1, 0, 0}, 0, 1, fee);
   wrong += !forward_fee(Prices{most, 0, 0, 0}, 0, 0, fee) || fee != most;
   wrong += settle(high, request, most, most, most).result != Result::overflow;
