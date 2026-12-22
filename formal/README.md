@@ -111,13 +111,18 @@ both files.
         --reference-cli BUILD/test/conformance/conformance-ref-cli \
         --executor RTOS_TARGET/release/examples/txn_execute
 
+`vectors/fees.txt` puts every fee formula at its boundaries: 982 combinations of prices, sizes and
+amounts, printed by the definitions the theorems use. `test-fee-table` here and a test in
+the Rust node's `block` crate hold the functions both nodes charge by to every row, so a cell or a
+bit too few is seen at any of those sizes, not only at the sizes of the 43 cases.
+
 The gas used, the rent basis and the size of the message are inputs of the rules, not results. They are frozen
 in `transfer/cases.json`, and both nodes must observe the same. The rules are proved for all
 inputs; that the nodes follow them is shown for these cases only. Extra currencies, special
 accounts, the burn address, several actions in one transaction, messages above the size limits and
 accounts frozen or deleted for debt are outside the rules, and so is the collection of forwarding
-fees by the block. No model checker has read the nodes' transaction code: a wrong fee that both
-nodes charge for a message unlike those in the cases would not be seen here.
+fees by the block. No model checker has read the nodes' transaction code: a step that both
+nodes get wrong only for a transfer unlike those in the cases would not be seen here.
 
 ## Why a green result means something
 
@@ -139,7 +144,7 @@ nodes charge for a message unlike those in the cases would not be seen here.
 | One history | a certificate counts each validator once | certificate assembly and verification | unit and certificate conformance tests | no proof over the source |
 | One history | a candidate's parent is certified and the gap skipped | the parent rule | Kani on the Rust rule; tests of both nodes | the views the rule is given come from node state, covered by tests only |
 | One signature per vote | two durable writes in order | the signing path | write failures and process cuts | no proof over the source |
-| Money is conserved | the rules are what a transaction does | the transaction executor | the 43 cases | no proof over the source |
+| Money is conserved | the rules are what a transaction does | the transaction executor | the 43 cases; every fee formula at its boundaries | no proof over the source |
 
 ## What is not proved
 

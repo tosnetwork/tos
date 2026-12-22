@@ -59,7 +59,7 @@ jobs:
             test-vm-endstate test-pq-suite-parity test-vm-opcode-table test-pq-v16-parity test-pq-falcon512-parity \
             test-fee-native-cost pq-bytes-vectors-gen config43-vectors-gen authorisation-preimage-vectors-gen \
             descriptor-verdict-vectors-gen validator-session-vectors-gen test-varuint-codec test-storage-encoding \
-            test-gas-purchase test-tl-cli-fixtures
+            test-gas-purchase test-tl-cli-fixtures test-fee-table
       - name: Run the conformance gate
         run: |
           set -o pipefail
@@ -71,6 +71,7 @@ jobs:
           fi
       - name: Hold the node to the proved transfer rules
         run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-fee-table$'
           python3 -m pip install --quiet --break-system-packages uv==0.9.18
           uv run --frozen python formal/transfer/replay.py --partial \
             --emulator build/emulator/libemulator.so \

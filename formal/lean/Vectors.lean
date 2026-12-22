@@ -10,9 +10,19 @@ every state of the index and put every request to it. The index only compares ha
 equality, so three of them stand for any number.
 
 quorum: thresholds at the small totals, around powers of two and at the ends of the weight range.
+
+fees: what a message, the gas and the rent cost, by the definitions the transfer theorems use. The
+prices are those of the replayed configuration for both chains and odd ones that make every rounding
+visible; the amounts lie on and around every boundary: nothing, one more, a full cell, the message
+size limits, the flat gas limit.
+
+  forward LUMP BIT CELL FIRST_FRACTION CELLS BITS : FEE FIRST_PART
+  gas FLAT_LIMIT FLAT_PRICE PRICE USED : FEE
+  rent BIT CELL CELLS BITS SECONDS : DUE
 -/
 import Simplex.Quorum
 import Simplex.Vote
+import Transfer.Rules
 
 open Simplex
 
@@ -46,8 +56,40 @@ def totals : List Nat :=
     ([31, 32, 53, 60, 62].flatMap fun k => [2 ^ k - 1, 2 ^ k, 2 ^ k + 1]) ++
     [maxTotal - 2, maxTotal - 1, maxTotal])
 
+def around (x : Nat) : List Nat := [x - 1, x, x + 1]
+
+def msgPrices : List Transfer.MsgPrices :=
+  [⟨66667, 4369067, 436906667, 21845⟩, ⟨500000, 32768000, 3276800000, 21845⟩,
+   ⟨0, 0, 0, 0⟩, ⟨0, 1, 65535, 65535⟩, ⟨7, 65537, 1, 1⟩, ⟨2 ^ 40 + 1, 2 ^ 33 - 1, 2 ^ 40 - 1, 32768⟩]
+
+def forwardLines : List String :=
+  msgPrices.flatMap fun p =>
+    ([0, 1, 2, 3, 7, 64] ++ around 8192).flatMap fun cells =>
+      ([0, 1, 7, 96, 848] ++ around 1023 ++ [65535, 65536] ++ around (2 ^ 21)).map fun bits =>
+        let fee := p.forward ⟨cells, bits⟩
+        s!"forward {p.lump} {p.bit} {p.cell} {p.firstFrac} {cells} {bits} : {fee} {p.first fee}"
+
+def gasPrices : List Transfer.GasPrices :=
+  [⟨100, 667, 436907⟩, ⟨100, 50000, 32768000⟩, ⟨0, 0, 1⟩, ⟨0, 0, 0⟩, ⟨1000, 5, 65535⟩,
+   ⟨1, 1, 65537⟩, ⟨100, 2 ^ 40, 2 ^ 40 - 1⟩]
+
+def gasLines : List String :=
+  gasPrices.flatMap fun p =>
+    ([0, 1, 2] ++ around 100 ++ around 1000 ++ [2558] ++ around 65536 ++ [1000000, 70000000]).map
+      fun used => s!"gas {p.flatLimit} {p.flatPrice} {p.price} {used} : {p.fee used}"
+
+def rentPrices : List Transfer.RentPrices :=
+  [⟨0, 135⟩, ⟨1000, 500000⟩, ⟨0, 0⟩, ⟨1, 0⟩, ⟨65535, 65537⟩]
+
+def rentLines : List String :=
+  rentPrices.flatMap fun p =>
+    [⟨0, 0⟩, ⟨1, 1⟩, ⟨1, 1023⟩, ⟨3, 1315⟩, ⟨65536, 2 ^ 26⟩].flatMap fun (s : Transfer.Size) =>
+      [0, 1, 2, 65535, 65536, 86400, 2 ^ 31].map fun t =>
+        s!"rent {p.bit} {p.cell} {s.cells} {s.bits} {t} : {p.due s t 0}"
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["decision-log"] => decisionLines.forM IO.println; return 0
   | ["quorum"] => totals.forM fun t => IO.println s!"{t} {threshold t}"; return 0
-  | _ => IO.eprintln "usage: vectors decision-log | quorum"; return 2
+  | ["fees"] => (forwardLines ++ gasLines ++ rentLines).forM IO.println; return 0
+  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees"; return 2

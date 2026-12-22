@@ -24,7 +24,7 @@ ROOT = FORMAL.parent
 BUILD = FORMAL / "build"
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 STATEMENTS = FORMAL / "lean/statements.txt"
-TABLES = ("decision-log", "quorum")
+TABLES = ("decision-log", "quorum", "fees")
 HARNESS = re.compile(r'^extern "C" void (\w+)\(\) \{', re.M)
 
 
