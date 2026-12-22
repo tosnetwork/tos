@@ -231,7 +231,9 @@ The 192 cases cover both chains at each endpoint, two cell prices,
 modes 0 through 3, inline and retried messages, size errors before and
 after packing, and insufficient funds. Each row starts with fresh state.
 Only ordinary internal messages without StateInit or extra currencies
-are exercised. The integrated path uses the actual counter and serializer.
+are exercised. The fixture supplies expected counts and builds the expected
+message with CellBuilder. The integrated path runs the production counter
+and serializer through prepare_action_phase.
 Build and run test-plain-probe for a second compilation of transaction.cpp
 with test controls. Only this target forces old-path replay and fallback
 before reading each layout or committing the result. Each replay starts
