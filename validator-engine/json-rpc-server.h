@@ -39,6 +39,7 @@
 #include "json-rpc-http-policy.h"
 #include "json-rpc-listen-policy.h"
 #include "json-rpc-rate-gate.h"
+#include "json-rpc-server-production.h"
 
 namespace tos {
 
@@ -306,6 +307,9 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
     json_rpc::ServerRole role = json_rpc::ServerRole::node;
     std::string build_commit;
     std::string build_commit_date;
+    // Test seam; every entry point leaves the defaults. The bounds
+    // getBlockProduction applies on this server.
+    block_production::Limits block_production_limits;
   };
 
   // M-01 hardening: pure helper that maps a real TCP peer IP plus
@@ -483,6 +487,23 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
 
   // Method handler — the serving process itself; answered without a query.
   void handle_getVersion(td::JsonObject &params, std::string req_id, td::Promise<HttpReturn> promise);
+
+  // Method handler — block-creation counters of one block's validator set
+  // (json-rpc-server-production.cpp). A request actor fixes the block and
+  // joins that block's computation; both report back through this actor,
+  // which alone touches the results kept between requests.
+  class BlockProductionRequest;
+  class BlockProductionComputation;
+  struct BlockProductionState;
+  void handle_getBlockProduction(td::JsonObject &params, std::string req_id, td::Promise<HttpReturn> promise);
+  // Answers `promise` with the result for `block`: from the finished results,
+  // from the computation already under way for it, or from a new one that
+  // must report by `deadline`.
+  void block_production_join(BlockIdExt block, td::Timestamp deadline,
+                             td::Promise<std::shared_ptr<const std::string>> promise);
+  // A computation's single report. A success is kept and answered to every
+  // waiter; a failure is answered and kept nowhere.
+  void block_production_finished(BlockIdExt block, td::uint64 generation, td::Result<std::string> result);
 
   // Method handlers — block/chain read APIs
   void handle_getMasterchainInfo(td::JsonObject &params, std::string req_id,
@@ -738,6 +759,8 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
   PerIpRateGate ingress_gate_;
   td::uint32 consensus_block_seqno_{0};
   td::int64 consensus_block_timestamp_{0};
+  // Created by the first getBlockProduction request that reaches a block.
+  std::shared_ptr<BlockProductionState> block_production_;
 
   // ── Statistics ───────────────────────────────────────────────────────
   td::Timestamp start_time_;

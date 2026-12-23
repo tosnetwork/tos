@@ -280,11 +280,11 @@ class TestGetVersion:
         assert result["client"] == "tos"
         assert result["commit"] is None or COMMIT.fullmatch(result["commit"]), result
         assert result["commit_date"] is None or COMMIT_DATE.fullmatch(result["commit_date"]), result
-        assert result["rpc_api"] is None
+        assert result["rpc_api"] == 1
         assert result["role"] in ("node", "gateway")
         # The wire form has no whitespace between members.
         assert '"result":{"client":"tos","commit":' in resp.text
-        assert ',"rpc_api":null,"role":"' in resp.text
+        assert ',"rpc_api":1,"role":"' in resp.text
 
     def test_members_of_params_are_ignored(self, endpoint, headers):
         url = endpoint.rstrip("/") + "/jsonRPC"

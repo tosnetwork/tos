@@ -54,6 +54,7 @@ inline constexpr ErrorKind kRateLimited{"RATE_LIMITED", -32005, true};
 inline constexpr ErrorKind kNotFound{"NOT_FOUND", -32004, false};
 inline constexpr ErrorKind kConfigParamAbsent{"CONFIG_PARAM_ABSENT", -32004, false};
 inline constexpr ErrorKind kBlockUnavailable{"BLOCK_UNAVAILABLE", -32004, false};
+inline constexpr ErrorKind kCreatorStatsNotRecorded{"CREATOR_STATS_NOT_RECORDED", -32004, false};
 
 // The request is well formed but the account or contract does not offer it.
 inline constexpr ErrorKind kPermissionSourceUnsupported{"PERMISSION_SOURCE_UNSUPPORTED", -32006, false};
@@ -61,6 +62,7 @@ inline constexpr ErrorKind kPermissionSourceDeferred{"PERMISSION_SOURCE_DEFERRED
 inline constexpr ErrorKind kIndexedStateStale{"INDEXED_STATE_STALE", -32006, false};
 inline constexpr ErrorKind kLifecycleImmutable{"LIFECYCLE_IMMUTABLE", -32006, false};
 inline constexpr ErrorKind kContractKindUnsupported{"CONTRACT_KIND_UNSUPPORTED", -32006, false};
+inline constexpr ErrorKind kCreatorStatsFormatUnsupported{"CREATOR_STATS_FORMAT_UNSUPPORTED", -32006, false};
 
 // The node could not answer now; the same request can succeed later.
 inline constexpr ErrorKind kUpstreamUnavailable{"UPSTREAM_UNAVAILABLE", -32603, true};
@@ -116,13 +118,14 @@ bool is_build_commit(td::Slice value);
 bool is_build_commit_date(td::Slice value);
 
 // The getVersion result, members in this fixed order:
-//   {"client":"tos","commit":...,"commit_date":...,"rpc_api":null,"role":...}
+//   {"client":"tos","commit":...,"commit_date":...,"rpc_api":...,"role":...}
 // `commit` and `commit_date` are what the build recorded. Each is written as
 // a string only when it passes its check above and as null otherwise, so a
 // build without that information (or with anything else in its place) never
-// puts unchecked text on the wire. `rpc_api` is null: this server offers no
-// versioned method set to commit to.
-std::string version_result(td::Slice commit, td::Slice commit_date, ServerRole role);
+// puts unchecked text on the wire. `rpc_api` is the version of the versioned
+// method set (getVersion and getBlockProduction) when the answering server
+// offers all of it, and null on a server that does not.
+std::string version_result(td::Slice commit, td::Slice commit_date, ServerRole role, std::optional<int> rpc_api);
 
 // What the request envelope asks for, once it has been validated.
 struct Envelope {

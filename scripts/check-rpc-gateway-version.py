@@ -111,7 +111,7 @@ def check(service_binary: Path, engine: Path, workdir: Path) -> str:
                 "client": "tos",
                 "commit": commit,
                 "commit_date": date,
-                "rpc_api": None,
+                "rpc_api": 1,
                 "role": "gateway",
             }
             wire = json.dumps(expected, separators=(",", ":"))
