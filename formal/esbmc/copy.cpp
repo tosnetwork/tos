@@ -51,6 +51,13 @@ extern "C" void copy_bits() {
     return;
   }
 
+#ifdef CHECK_SOURCE_END
+  // End the available source immediately after the last byte of the slice.
+  // This includes the one-past pointer for a zero-length slice at offset zero.
+  const unsigned bytes = (from + len + 7) / 8;
+  assert(bytes <= 128);
+  td::bitstring::bits_memcpy(dst, to, src + (128 - bytes), from, len);
+#else
   // Select any physical bit, including padding. Read both expectations before the call.
   const unsigned bit = nondet_uint() % 1024;
   const bool inside = bit >= to && bit < to + len;
@@ -61,4 +68,5 @@ extern "C" void copy_bits() {
   td::bitstring::bits_memcpy(dst, to, src, from, len);
   const bool result = dst[bit / 8] & mask;
   assert(result == (inside ? input : before));
+#endif
 }

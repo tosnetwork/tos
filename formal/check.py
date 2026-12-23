@@ -360,6 +360,20 @@ BUILDER_MUTANTS = {
         ("bits += (unsigned)bit_count", "bits += 0"),
         ("td::BitPtr{data, pos}", "td::BitPtr{data, 0}"),
         ("cs.data_bits(), len", "cs.data_bits(), 0"),
+        ("return bits_en - bits_st;", "return bits_en;"),
+        ("return refs_en - refs_st;", "return refs_en;"),
+        ("return bits_st;", "return 0;"),
+        ("data(), (int)cur_pos()", "data(), 0"),
+        ("ptr(_ptr), offs(_offs)", "ptr(_ptr), offs(0)"),
+        (
+            "to.ptr, to.offs, from.ptr, from.offs",
+            "to.ptr, from.offs, from.ptr, to.offs",
+        ),
+        ("from.offs, bit_count);", "from.offs, 0);"),
+        ("refs_st + offset", "offset"),
+        ("if (offset < size_refs())", "if (offset + 1 < size_refs())"),
+        ("tree_node.create_child(ref_id)", "tree_node.create_child(0)"),
+        ("if (!tree_node.empty())", "if (tree_node.empty())"),
         ("cs.prefetch_ref(i)", "cs.prefetch_ref(0)"),
         ("refs[refs_cnt++] = cs", "refs[refs_cnt] = cs"),
         ("cs_ref.not_null() &&", "false &&"),
@@ -417,7 +431,40 @@ def builder_parts() -> dict[str, str]:
     )
     if len(chains) != 2 or "msg.init" not in chains[0] or "msg.body" not in chains[1]:
         fail("expected the initializer and body builder expressions in that order")
+    ptr = (ROOT / "crypto/common/bitstring.h").read_text()
+    pointer_start = "template <class Pt>\nstruct BitPtrGen {"
+    pointer_end = "  BitPtrGen& operator+=(int _offs) {"
+    if ptr.count(pointer_start) != 1 or ptr.count(pointer_end) != 1:
+        fail("review bit pointer constructors")
+    pointers = ptr[ptr.index(pointer_start) : ptr.index(pointer_end)] + "};\n"
+    for name in ("BitPtr", "ConstBitPtr"):
+        typedef = re.findall(rf"^typedef BitPtrGen<[^>]+> {name};$", ptr, re.M)
+        if len(typedef) != 1:
+            fail(f"review {name} definition")
+        pointers += typedef[0] + "\n"
+    slice_header = (folder / "CellSlice.h").read_text()
+    if slice_header.count("  unsigned bits_st, refs_st;\n  unsigned bits_en, refs_en;") != 1:
+        fail("review the slice endpoints")
     return {
+        "pointers": pointers,
+        "bridge": extract(
+            (ROOT / "crypto/common/bitstring.cpp").read_text(),
+            "void bits_memcpy(BitPtr to, ConstBitPtr from, std::size_t bit_count)",
+        ),
+        "slice_header": "".join(
+            extract(slice_header, sig, "  ")
+            for sig in (
+                "unsigned size() const",
+                "unsigned size_refs() const",
+                "unsigned cur_pos() const",
+                "const unsigned char* data() const",
+                "td::ConstBitPtr data_bits() const",
+            )
+        ),
+        "prefetch": extract(
+            (folder / "CellSlice.cpp").read_text(),
+            "Ref<Cell> CellSlice::prefetch_ref(unsigned offset) const",
+        ),
         "link_init": chains[0] + "\n",
         "link_body": chains[1] + "\n",
         "builder_header": "".join(
@@ -520,6 +567,14 @@ COPY_MUTANTS = (
 
 def copy_groups() -> list[int]:
     """Check coverage of every legal residue and length."""
+    cell = (ROOT / "crypto/vm/cells/DataCell.cpp").read_text()
+    layout = (
+        "auto cell_size = sizeof(DataCell) + level_info_size + (bit_length + 7) / 8;",
+        "auto mutable_data = cell.trailer_ + level_info_size;",
+        "std::memcpy(mutable_data, data.data(), (bit_length + 7) / 8);",
+    )
+    if any(cell.count(line) != 1 for line in layout):
+        fail("review the data cell payload size and source-end checks")
     groups = set()
     for src in range(8):
         for dst in range(8):
@@ -538,7 +593,16 @@ def copy_groups() -> list[int]:
     return sorted(groups)
 
 
-def copy_case(group: int, old: str = "", new: str = "") -> None:
+SOURCE_END_MUTANTS = (
+    (-2, "std::memcpy(to, from, l);", "std::memcpy(to, from + 1, l);"),
+    (-1, "*from & (0xff >> from_offs)", "from[1] & (0xff >> from_offs)"),
+    (0, "*from >> (8 - bit_count)", "from[1] >> (8 - bit_count)"),
+    (1, "as<unsigned>(from)", "as<unsigned>(from + 1)"),
+    (31, "from += 4;", "from += 5;"),
+)
+
+
+def copy_case(group: int, old: str = "", new: str = "", *, source_end: bool = False) -> None:
     source = Source("copy.cpp", ROOT / "tdutils", "bitstring.cpp", ((),), 1)
     if source.harnesses() != ["copy_bits"]:
         fail("review the bit copy harness")
@@ -561,29 +625,43 @@ def copy_case(group: int, old: str = "", new: str = "") -> None:
             "--unwind",
             "129",
             f"-DCOPY_GROUP={group}",
+            *(("-DCHECK_SOURCE_END",) if source_end else ()),
         )
-    assertion = "assertion result == (inside ? input : before)"
+    label = "source end" if source_end else "copy"
+    assertion = (
+        "assertion bytes <= 128" if source_end else "assertion result == (inside ? input : before)"
+    )
     if old:
-        if (
-            code == 0
-            or "VERIFICATION FAILED" not in output
-            or not re.search(
-                r"Violated property:\s+file [^\n]*copy\.cpp [^\n]*function copy_bits\s+"
-                + re.escape(assertion),
-                output,
+        if source_end and group in (1, 31):
+            # The word load reports the inner memcpy and its immediate caller in ConstAs.
+            expected = (
+                r"Violated property:\s+file /esbmc-vfs/libc/library/string\.c [^\n]*function __memcpy_impl\s+"
+                r"called from file [^\n]*/td/utils/as\.h [^\n]*function operator unsigned int\s+"
+                r"dereference failure: array bounds violated"
             )
-        ):
-            fail(f"copy group {group} must refute {old} -> {new} at the bit comparison", output)
-        print(f"copy group {group}: refuted {old!r} -> {new!r}", flush=True)
+        elif source_end:
+            expected = (
+                r"Violated property:\s+file (?:[^\n]*\n\s*called from file )?"
+                r"[^\n]*copy\.inc [^\n]*function bits_memcpy\s+"
+                r"dereference failure: (?:array bounds violated|memcpy length exceeds object bounds)"
+            )
+        else:
+            expected = (
+                r"Violated property:\s+file [^\n]*copy\.cpp [^\n]*function copy_bits\s+"
+                + re.escape(assertion)
+            )
+        if code == 0 or "VERIFICATION FAILED" not in output or not re.search(expected, output):
+            fail(f"unexpected result for {label} group {group} mutation {old} -> {new}", output)
+        print(f"{label} group {group}: refuted {old!r} -> {new!r}", flush=True)
     elif (
         code != 0
         or "VERIFICATION SUCCESSFUL" not in output
         or "VERIFICATION FAILED" in output
         or assertion not in output
     ):
-        fail(f"production copy group {group}", output)
+        fail(f"production {label} group {group}", output)
     else:
-        print(f"copy group {group}: passed", flush=True)
+        print(f"{label} group {group}: passed", flush=True)
 
 
 def copies() -> None:
@@ -593,7 +671,13 @@ def copies() -> None:
         results = [pool.submit(copy_case, *args) for args in COPY_MUTANTS]
         for result in results:
             result.result()
-    print(f"copy: {len(groups)} groups proved, {len(results)} edits refused")
+        bounds = [pool.submit(copy_case, group, source_end=True) for group in groups]
+        bounds.extend(pool.submit(copy_case, *args, source_end=True) for args in SOURCE_END_MUTANTS)
+        for result in bounds:
+            result.result()
+    print(
+        f"copy: {len(groups)} content and source-end groups proved, {len(results) + len(SOURCE_END_MUTANTS)} edits refused"
+    )
 
 
 def check_extracted(
