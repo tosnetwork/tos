@@ -504,7 +504,8 @@ class JsonRpcServer::BlockProductionComputation final : public td::actor::Actor 
   // Counts an answer against the computation's byte budget.
   td::Status charge(std::size_t bytes) {
     if (bytes > limits_.request_byte_budget || bytes_received_ > limits_.request_byte_budget - bytes) {
-      return refusal(Failure::upstream_unavailable, "getBlockProduction: the call's byte budget is spent");
+      // The answers for a fixed block do not shrink on another attempt.
+      return refusal(Failure::resource_limit, "getBlockProduction: the answers for this block exceed the byte budget");
     }
     bytes_received_ += bytes;
     return td::Status::OK();

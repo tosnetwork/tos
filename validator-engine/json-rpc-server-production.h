@@ -77,7 +77,9 @@ inline constexpr std::size_t kAnswerEnvelopeBytes = 256;
 // The answer that fixes the block carries a block id and, for a lookup by
 // height, a header proof.
 inline constexpr std::size_t kMaxResolveAnswerBytes = 64u << 10;
-// Answer bytes one computation may receive in total.
+// Answer bytes one computation may receive in total. The answers for one block
+// are the same on every attempt, so a block that needs more is refused as a
+// resource error and not as something a retry could change.
 inline constexpr std::size_t kRequestByteBudget = 8u << 20;
 // Absolute deadline of one call, from its arrival to its answer. It is
 // separate from the server's per-query timeout, which guards a single query

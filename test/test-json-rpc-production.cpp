@@ -2071,13 +2071,15 @@ TEST(BlockProductionServer, the_byte_budget_ends_the_call_without_a_partial_tabl
   limits.max_lookups_in_flight = 1;
   Fixture fixture(backend, limits);
   auto body = fixture.call(seqno_params(5000));
-  ASSERT_TRUE(has_error(body, "UPSTREAM_UNAVAILABLE", -32603, true));
+  // The block's answers are the same on every attempt, so this is a bound of
+  // the method and not something to try again.
+  ASSERT_TRUE(has_error(body, "RESOURCE_LIMIT", -32603, false));
   ASSERT_TRUE(body.find("validators") == std::string::npos);
   // Dispatch stopped where the budget ran out.
   const int sent = backend->counts().stats;
   ASSERT_TRUE(sent >= 1 && sent < static_cast<int>(chain.spec.cp34.size()));
-  // Nothing was kept.
-  ASSERT_TRUE(has_error(fixture.call(seqno_params(5000)), "UPSTREAM_UNAVAILABLE", -32603, true));
+  // Nothing was kept, and the second attempt ends the same way.
+  ASSERT_TRUE(has_error(fixture.call(seqno_params(5000)), "RESOURCE_LIMIT", -32603, false));
   ASSERT_EQ(backend->counts().config, 2);
 }
 
