@@ -359,7 +359,7 @@ Seen check(const Case& c, std::map<std::string, unsigned>& paths) {
       // The proved consequence: a bounce leaves the account as it was, less the rent.
       is.same("the balance after a bounce", balance, c.balance - paid);
       block::gen::CommonMsgInfo::Record_int_msg_info info;
-      auto cs = vm::load_cell_slice(phase.out_msg);
+      auto cs = vm::load_cell_slice(tx.out_msgs.front());
       block::CurrencyCollection value;
       require(tlb::unpack(cs, info) && value.unpack(info.value) && value.extra.is_null(), "the bounce is read");
       require(!info.bounce && info.bounced, "a bounce does not bounce");
@@ -442,7 +442,8 @@ int main(int argc, char** argv) {
     for (const char* path :
          {"skipped, bounced", "skipped, bounce unpaid", "failed, bounced", "failed, bounce unpaid", "fined, kept",
           "fined, returned, bounced", "fined, returned, bounce unpaid", "more spent than came", "rent stays owed"}) {
-      require(paths[path] >= count / 200, path);
+      // A run too small to take every path shows nothing, so it is refused.
+      require(paths[path] > 0 && paths[path] >= count / 200, path);
     }
     std::cout << "RECEIVE_RULES_OK " << runs << " transactions\n";
     return 0;
