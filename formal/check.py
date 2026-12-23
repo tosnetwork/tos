@@ -421,11 +421,14 @@ RECEIVING_MUTANTS = (
     ("bounce", "td::make_refint(bp.fwd_fees)", "td::make_refint((unsigned)bp.fwd_fees)", "skipped_bounce_collated",
      "--bitwuzla"),
     ("bounce", "sstat.cells, sstat.bits", "sstat.bits, sstat.cells", "skipped_bounce_collated"),
-    ("fine", "ap.total_action_fees = ap.action_fine;", "", "fined_plain_collated"),
+    ("fine", "ap.total_action_fees = ap.action_fine;", "ap.total_action_fees = td::zero_refint();",
+     "fined_plain_collated"),
     ("storage", "total_due > cfg.freeze_due_limit", "total_due > td::zero_refint()", "failed_bounce_collated"),
     ("storage", "res->fees_collected = to_pay;\n    res->fees_due = td::zero_refint();\n    balance -= std::move(to_pay);",
      "res->fees_due = td::zero_refint();\n    balance -= std::move(to_pay);\n    res->fees_collected = to_pay;",
      "skipped_bounce_collated"),
+    ("default", "false", "true", "failed_bounce_collated"),
+    ("default", "false", "true", "failed_bounce_checked"),
     ("collate", "*storage_phase_cfg, true, true", "*storage_phase_cfg, true, false", "failed_plain_collated"),
     ("validate", "|| trs->action_phase->bounce", "", "returned_bounce_checked"),
     ("validate", "true, need_credit_phase", "true, false", "failed_plain_checked"),
@@ -450,11 +453,28 @@ def function(path: str, start: str) -> str:
     return text[start_at : text.index("\n}\n", start_at) + 3]
 
 
+def refuted(output: str, where: str, what: str = "") -> bool:
+    """Whether a rule that `where` asserts fails in what the solver found, and not only a bound or a
+    type on the way to it."""
+    return "VERIFICATION FAILED" in output and bool(
+        re.search(
+            rf"^  FAILED +\[{where}\.assertion\.\d+\] +line +\d+  assertion {re.escape(what)}",
+            output,
+            re.M,
+        )
+    )
+
+
 def receiving(broken: bool) -> None:
     node = "crypto/block/transaction.cpp"
     parts = {
         "cap": between(node, "td::RefInt256 cap_failed_action_fine(", "bool reject_deploy_with_libraries("),
         "storage": function(node, "bool Transaction::prepare_storage_phase("),
+        "default": between(
+            "crypto/block/transaction.h",
+            "bool prepare_storage_phase(const StoragePhaseConfig& cfg, bool force_collect = true, bool adjust_msg_value =",
+            ");\n  bool prepare_credit_phase();",
+        ).rpartition("=")[2],
         "credit": function(node, "bool Transaction::prepare_credit_phase("),
         "fine": between(
             node, '      LOG(DEBUG) << "invalid action " << ap.result_arg << " in action list: error',
@@ -494,13 +514,15 @@ def receiving(broken: bool) -> None:
             _, output = source.esbmc(
                 harness, Path(tmp), "--ir", "-I", str(source.root), "-D", "REACHABLE"
             )
-            if "VERIFICATION FAILED" not in output or "hard_case" not in output:
+            if not refuted(output, "follows", "!hard_case"):
                 fail(f"receiving: {harness} reaches the hard case", output)
         for name, old, new, harness, *options in RECEIVING_MUTANTS:
             replace_once(Path(tmp) / f"{name}.inc", old, new)
             options = options or ["--ir"]
             _, output = source.esbmc(harness, Path(tmp), *options, "-I", str(source.root))
-            if "VERIFICATION FAILED" not in output:
+            if not refuted(output, "follows") and not (
+                "sstat" in old and refuted(output, "compute_fwd_fees", "cells == in.cells")
+            ):
                 fail(f"receiving: {harness} refutes `{new or old}`", output)
             write()
 
@@ -511,7 +533,7 @@ PRICES_MUTANTS = (
     ("prices", "mult(first_frac).shr(16)", "mult(first_frac).shr(15)", "first_part"),
     ("prices", "gas_used <= flat_gas_limit", "gas_used < flat_gas_limit + 2", "gas_price"),
     ("uint128", "mult(uint64 other) const {\n    return uint128(value() * other);",
-     "mult(uint64 other) const {\n    return uint128(ValueT(lo() * other));", "message_price"),
+     "mult(uint64 other) const {\n    return uint128(ValueT(static_cast<uint64>(value() * other)));", "message_price"),
 )  # fmt: skip
 
 
@@ -541,7 +563,7 @@ def prices(broken: bool) -> None:
         for name, old, new, harness in PRICES_MUTANTS:
             replace_once(Path(tmp) / f"{name}.inc", old, new)
             _, output = source.esbmc(harness, Path(tmp))
-            if "VERIFICATION FAILED" not in output:
+            if not refuted(output, harness):
                 fail(f"prices: {harness} refutes `{new or old}`", output)
             (Path(tmp) / f"{name}.inc").write_text(parts[name])
 

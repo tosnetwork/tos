@@ -316,9 +316,12 @@ struct Transaction {
   unsigned sent;
 
 #include <storage.inc>
-  // As block/transaction.h has the default.
+  // The default is the text of block/transaction.h.
   bool prepare_storage_phase(const StoragePhaseConfig& cfg, bool force_collect) {
-    return prepare_storage_phase(cfg, force_collect, false);
+    const bool adjust_msg_value =
+#include <default.inc>
+        ;
+    return prepare_storage_phase(cfg, force_collect, adjust_msg_value);
   }
 #include <credit.inc>
 
