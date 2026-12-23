@@ -155,12 +155,15 @@ namespace Printed
 
 open Term
 
-def inForce : Rule :=
-  ⟨"in_force", "The seconds from start to stop in which a price held, from since till the next one.",
-    ["start", "stop", "since", "till"],
-    let lo : Term := .ifLt (.arg 0) (.arg 2) (.arg 2) (.arg 0)
-    let hi : Term := .ifLt (.arg 1) (.arg 3) (.arg 1) (.arg 3)
-    .ifLt lo hi (.sub hi lo) (.lit 0)⟩
+def later : Rule :=
+  ⟨"later", "The later of two times.", ["a", "b"], .ifLt (.arg 0) (.arg 1) (.arg 1) (.arg 0)⟩
+
+def earlier : Rule :=
+  ⟨"earlier", "The earlier of two times.", ["a", "b"], .ifLt (.arg 0) (.arg 1) (.arg 0) (.arg 1)⟩
+
+def between : Rule :=
+  ⟨"between", "The seconds from start to stop, if there are any.", ["start", "stop"],
+    .ifLt (.arg 0) (.arg 1) (.sub (.arg 1) (.arg 0)) (.lit 0)⟩
 
 def rentFor : Rule :=
   ⟨"rent_for", "What a price comes to in some seconds, in parts of 65536.",
@@ -171,11 +174,16 @@ def roundUp : Rule :=
   ⟨"round_up", "The rent for all prices, rounded once.", ["total"],
     .div (.add (.arg 0) (.lit 65535)) (.lit 65536)⟩
 
-def rentRules : List Rule := [inForce, rentFor, roundUp]
+def rentRules : List Rule := [later, earlier, between, rentFor, roundUp]
+
+/-- The seconds from `start` to `stop` in which a price held, from `since` till the next one. -/
+def inForce (start stop since till : Nat) : Nat :=
+  between.apply [later.apply [start, since], earlier.apply [stop, till]]
 
 theorem inForce_eq (start stop since till : Nat) :
-    inForce.apply [start, stop, since, till] = shared start stop since till := by
-  simp only [Rule.apply, inForce, eval, List.getD_cons_zero, List.getD_cons_succ, shared]
+    inForce start stop since till = shared start stop since till := by
+  simp only [inForce, Rule.apply, between, later, earlier, eval, List.getD_cons_zero,
+    List.getD_cons_succ, shared]
   repeat' split
   all_goals omega
 
@@ -183,9 +191,9 @@ theorem inForce_eq (start stop since till : Nat) :
 def rent (s : Size) (paid now : Nat) : List Period → Nat
   | [] => 0
   | [p] => rentFor.apply [p.price.bit, p.price.cell, s.cells, s.bits,
-      inForce.apply [paid, now, p.since, now]]
+      inForce paid now p.since now]
   | p :: q :: rest => rentFor.apply [p.price.bit, p.price.cell, s.cells, s.bits,
-      inForce.apply [paid, now, p.since, q.since]] + rent s paid now (q :: rest)
+      inForce paid now p.since q.since] + rent s paid now (q :: rest)
 
 theorem rent_is_charged (s : Size) (paid now : Nat) :
     ∀ ps, rent s paid now ps = charged s paid now ps

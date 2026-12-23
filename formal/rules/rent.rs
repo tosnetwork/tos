@@ -1,8 +1,18 @@
 // Printed by formal/lean of the reference repository from Transfer/Rent.lean; do not edit.
 
-/// The seconds from start to stop in which a price held, from since till the next one.
-pub fn in_force(start: u128, stop: u128, since: u128, till: u128) -> u128 {
-    (if (if start < since { since } else { start }) < (if stop < till { stop } else { till }) { ((if stop < till { stop } else { till }) - (if start < since { since } else { start })) } else { 0 })
+/// The later of two times.
+pub fn later(a: u128, b: u128) -> u128 {
+    (if a < b { b } else { a })
+}
+
+/// The earlier of two times.
+pub fn earlier(a: u128, b: u128) -> u128 {
+    (if a < b { a } else { b })
+}
+
+/// The seconds from start to stop, if there are any.
+pub fn between(start: u128, stop: u128) -> u128 {
+    (if start < stop { (stop - start) } else { 0 })
 }
 
 /// What a price comes to in some seconds, in parts of 65536.

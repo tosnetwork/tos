@@ -215,8 +215,9 @@ extern "C" void every_period() {
   const bool owes = paid && !special;
   rent_rules::u128 total = 0;
   for (std::size_t i = 0; i < count; i++) {
+    const auto till = i + 1 < count ? prices.at[i + 1].valid_since : now;
     const auto seconds =
-        rent_rules::in_force(paid, now, prices.at[i].valid_since, i + 1 < count ? prices.at[i + 1].valid_since : now);
+        rent_rules::between(rent_rules::later(paid, prices.at[i].valid_since), rent_rules::earlier(now, till));
     assert(parts.seconds[i] == (owes ? seconds : 0));
     // No seconds cost nothing: rent_for multiplies by them.
     if (owes && seconds) {
