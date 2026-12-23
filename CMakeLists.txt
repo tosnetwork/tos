@@ -1187,6 +1187,15 @@ add_executable(test-json-rpc-parse test/test-td-main.cpp test/test-json-rpc-pars
 target_link_libraries(test-json-rpc-parse PRIVATE json-rpc-parse tos_crypto tdutils)
 add_executable(test-json-rpc-contract test/test-td-main.cpp test/test-json-rpc-contract.cpp)
 target_link_libraries(test-json-rpc-contract PRIVATE json-rpc-parse tdutils)
+# Groundwork for the read-only operator interfaces: verification of creator-statistics and
+# configuration proofs on states built in-process. Test code only.
+add_library(ro-interfaces-test-support STATIC
+  test/ro-interfaces/creator-stats-proof.cpp test/ro-interfaces/creator-stats-proof.h
+  test/ro-interfaces/synthetic-mc-state.cpp test/ro-interfaces/synthetic-mc-state.h)
+target_include_directories(ro-interfaces-test-support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/test)
+target_link_libraries(ro-interfaces-test-support PUBLIC tos_block tos_crypto tdutils)
+add_executable(test-ro-creator-stats-proof test/test-ro-creator-stats-proof.cpp)
+target_link_libraries(test-ro-creator-stats-proof PRIVATE ro-interfaces-test-support)
 add_executable(test-json-rpc-storage test/test-td-main.cpp test/test-json-rpc-storage.cpp)
 target_link_libraries(test-json-rpc-storage PRIVATE validator-engine-json-rpc json-rpc-storage tos_block tos_crypto tdutils)
 add_executable(test-account-model-detection test/test-td-main.cpp test/test-account-model-detection.cpp)
@@ -2264,6 +2273,14 @@ tos_test(test-json-rpc-explorer)
 tos_test(test-json-rpc-parse)
 tos_test(test-json-rpc-contract)
 tos_test(test-json-rpc-storage)
+tos_test(test-ro-creator-stats-proof)
+# Each acceptance rule of the proof verifier, switched off in turn, must turn exactly its own
+# cases red.
+foreach(RO_RULE full-block-id reply-mode header-proof data-root allow-equal key-copy branch-first
+        metadata pruned-is-error stats-flag stats-tag real-complete)
+  add_test(NAME test-ro-creator-stats-proof-control-${RO_RULE}
+           COMMAND test-ro-creator-stats-proof --control ${RO_RULE})
+endforeach()
 tos_test(test-account-model-detection)
 tos_test(test-json-rpc-source-ip)
 tos_test(test-json-rpc-listen-policy)
