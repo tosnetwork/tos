@@ -122,11 +122,12 @@ both files.
 amounts, printed by the definitions the theorems use. `test-fee-table` here and a test in
 the Rust node's `block` crate hold the functions both nodes charge by to every row, so a cell or a
 bit too few is seen at any of those sizes, not only at the sizes of the 43 cases. The fine for a message
-that is not sent, and rent owed from before, are checked by the cases only.
+that is not sent is checked by the cases only.
 
 The gas used, the rent basis and the size of the message are inputs of the rules, not results. They are frozen
 in `transfer/cases.json`, and both nodes must observe the same. The rules are proved for all
-inputs; that the nodes follow them is shown for these cases only. Extra currencies, special
+inputs; that the nodes follow them is shown for these cases, and for receiving also by the random runs
+described below. Extra currencies, special
 accounts, the burn address, several actions in one transaction, messages above the size limits and
 accounts frozen or deleted for debt are outside the rules, and so is the collection of forwarding
 fees by the block. No model checker has read the nodes' transaction code: a step that both
@@ -167,6 +168,37 @@ It retains the previous handler for other sends and for trials that request fall
 
 The Rust node has the same functions, with its own proofs and a copy of the tables.
 
+### Receiving, and what comes back
+
+`lean/Transfer/Receive.lean` states what a message does to the account it reaches, up to the bounce:
+rent, including rent owed from before and rent that stays owed; the credit; how much of the value is
+left to buy gas; the gas; the fine of an action phase that failed; and the value and fee of the message
+that goes back, if what remains pays for it.
+
+- These amounts are those of `run` in the transfer rules, for a contract that fails and for one that
+  never starts (`received_is_run`, `received_is_skipped`), so nothing is lost (`received_conserves`).
+- What goes back is never more than what came (`returned_within_value`).
+- After a bounce the account holds what it held before less the rent (`bounced_restores`). The two nodes
+  get there differently: this one takes each amount off in turn, the Rust node puts the old balance
+  back. The theorem says that both are the same number.
+- The definitions are printed as `rules/receive.h` and `rules/receive.rs`, as for a send
+  (`received_is_printed`).
+
+`test-receive-rules` draws accounts, messages, prices, rent, gas and fines at random, up to the widths a
+block can hold, runs them through the real storage, credit, compute and bounce phases in the order of a
+block producer, and compares every balance, fee, debt and returned value with the printed rules,
+and checks that a bounce goes to the sender. It also sets the balance to where it just pays the rent, and the value of a returned message to the gas and to the least that pays
+for the bounce, each with one unit less and one more. It prints how many
+transactions took each path and fails if one was not taken. The Rust node runs whole transactions
+against the same printed rules. `test-receive-rules CASES SEED` runs a larger sample.
+
+This is a test, not a proof about the source: no model checker has read these phases. The gas used, the
+fine and the size of the message that goes back are taken from the node and not derived. How much of a
+value is left to buy gas after rent has eaten into it is compared here only: the Rust node's test does not
+see it. The return of a message whose account state grew too large, more than one storage price period,
+and writing the account back are not in it. Extra
+currencies, special accounts, and accounts frozen or deleted for their debt are outside of it.
+
 ## Why a green result means something
 
 - The assumptions can hold: `Witness.finalizes_two_slots` is a run, with a Byzantine validator,
@@ -187,7 +219,7 @@ The Rust node has the same functions, with its own proofs and a copy of the tabl
 | One history | a certificate counts each validator once | certificate assembly and verification | unit and certificate conformance tests | no proof over the source |
 | One history | a candidate's parent is certified and the gap skipped | the parent rule | Kani on the Rust rule; tests of both nodes | the views the rule is given come from node state, covered by tests only |
 | One signature per vote | two durable writes in order | the signing path | write failures and process cuts | no proof over the source |
-| Money is conserved | the rules are what a transaction does | the transaction executor | the 43 cases, boundary checks and single-send source proofs below | no end-to-end source proof of the transaction |
+| Money is conserved | the rules are what a transaction does | the transaction executor | the 43 cases, boundary checks, random receiving transactions and the single-send source proofs | no end-to-end source proof of the transaction |
 
 ## What is not proved
 
