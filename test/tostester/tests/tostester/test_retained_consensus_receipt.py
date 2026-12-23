@@ -5,6 +5,7 @@ from typing import Any
 import pytest
 from pytosiq_core import Builder
 from pytosiq_core.tl.generator import TlGenerator
+from tostester import retained_consensus
 from tostester.retained_consensus import capture_mldsa65_receipt, configure_retained_consensus
 from tostester.zerostate import NetworkConfig, PqInitialValidator
 
@@ -165,3 +166,32 @@ async def test_retained_consensus_receipt(tmp_path, control):
             rpc, endpoints, held, path, expected_views=1 if control == "single-validator" else 3
         )
         assert path.is_file()
+
+
+@pytest.mark.asyncio
+async def test_receipt_waits_for_an_observer_still_at_genesis(tmp_path, monkeypatch):
+    held, block, config, certificate = fixture_results()
+    polls = {"observer2": 0}
+
+    def rpc(method, *, endpoint, **params):
+        if method == "getMasterchainInfo":
+            if endpoint == "observer2":
+                polls[endpoint] += 1
+                if polls[endpoint] < 3:
+                    return {"result": {"last": {**block, "seqno": 0}}}
+            return {"result": {"last": block}}
+        if method == "getConfigParam":
+            return {"result": deepcopy(config[params["param"]])}
+        return {"result": deepcopy(certificate)}
+
+    output = tmp_path / "receipt.json"
+    await capture_mldsa65_receipt(rpc, ("primary", "observer1", "observer2"), held, output)
+    assert polls["observer2"] == 3 and output.exists()
+
+    def stuck(method, *, endpoint, **params):
+        assert method == "getMasterchainInfo"
+        return {"result": {"last": {**block, "seqno": 0}}}
+
+    monkeypatch.setattr(retained_consensus, "SYNC_HANG_SECONDS", 0.05)
+    with pytest.raises(ValueError, match="never left genesis"):
+        await capture_mldsa65_receipt(stuck, ("primary",), held, output, expected_views=1)

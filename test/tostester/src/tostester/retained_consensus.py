@@ -13,6 +13,7 @@ from pytosiq_core.tlb.config import ConfigParam8
 from .pq_initial_validator import CONSENSUS_SUITE_BITS, CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA65
 from .zerostate import NetworkConfig, PqInitialValidator
 
+SYNC_HANG_SECONDS = 400
 BLOCK_ID_FIELDS = ("workchain", "shard", "seqno", "root_hash", "file_hash")
 
 
@@ -119,8 +120,20 @@ async def capture_mldsa65_receipt(
             raise ValueError(f"ML-DSA-65 receipt: {method} failed on {endpoint}")
         return result
 
-    heads = [await read(endpoint, "getMasterchainInfo") for endpoint in endpoints]
-    target = min((head["last"] for head in heads), key=lambda block: block["seqno"])
+    async def synced_head(endpoint: str) -> dict[str, Any]:
+        # An observer that looks for peers before any has announced itself looks
+        # again only after 60 to 100 seconds, so it can still be at genesis here.
+        while (last := (await read(endpoint, "getMasterchainInfo"))["last"])["seqno"] < 1:
+            await asyncio.sleep(0.5)
+        return last
+
+    try:
+        # The bound only ends a hang: it covers several rounds of peer lookup.
+        async with asyncio.timeout(SYNC_HANG_SECONDS):
+            heads = [await synced_head(endpoint) for endpoint in endpoints]
+    except TimeoutError:
+        raise ValueError("ML-DSA-65 receipt: a live node never left genesis") from None
+    target = min(heads, key=lambda block: block["seqno"])
     identity = block_identity(target)
     if target["workchain"] != -1 or target["seqno"] < 1:
         raise ValueError("ML-DSA-65 receipt requires a finalized masterchain block")
