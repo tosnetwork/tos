@@ -171,6 +171,14 @@ struct ArchivePruneTestAccess {
     return package.writer.get();
   }
 
+  static void slice_count(td::actor::ActorId<ArchiveSlice> slice, td::Promise<std::string> promise) {
+    td::actor::send_lambda(slice, [slice, promise = std::move(promise)]() mutable {
+      std::string value;
+      slice.get_actor_unsafe().kv_->get("slices", value).ensure();
+      promise.set_value(std::move(value));
+    });
+  }
+
   static void use_budget(td::actor::ActorId<ArchiveManager> manager, ArchiveFileBudget budget) {
     td::actor::send_lambda(manager, [manager, budget] { manager.get_actor_unsafe().archive_budget_ = budget; });
   }
@@ -1223,19 +1231,28 @@ void secondary_missing_layout(const std::string &root) {
       check(reader_repair::catch_up(scheduler, reader.get()).is_ok(), "the secondary catches up with the primary");
       reads_sliced_layout(scheduler, reader.get(), "the secondary reads the layout after it catches up");
     }
-    check(budget->load() == 1, "secondary holds two packages and the index");
-    {
-      auto primary = td::RocksDb::open(index_path(root, kSliced)).move_as_ok();
-      primary.set("slices", "1").ensure();
-      reader_repair::catch_up(scheduler, reader.get()).ensure();
-      check(budget->load() == 1, "a smaller primary index does not close secondary descriptors");
-      primary.set("slices", "2").ensure();
-    }
     reader_repair::close_files(scheduler, reader.get());
     check(budget->load() == 8, "secondary returns all reservations on close");
     auto stats = statistics.to_string_and_reset();
     check(reader_repair::counter(stats, "tos.pack.open") == 2, "repeated catch-up opens each package once");
     check(reader_repair::counter(stats, "tos.pack.close") == 2, "the reader closes as many packages as it opened");
+    // Bind the secondary to the same live primary throughout the shrink.
+    // Publish the layout change through its WAL before forcing catch-up.
+    {
+      auto primary = td::RocksDb::open(index_path(root, kSliced)).move_as_ok();
+      reader_repair::catch_up(scheduler, reader.get()).ensure();
+      check(budget->load() == 1, "secondary holds two packages and the index");
+      primary.set("slices", "1").ensure();
+      primary.flush_wal(true).ensure();
+      reader_repair::catch_up(scheduler, reader.get()).ensure();
+      auto count = request<std::string>(
+          scheduler, [&](auto promise) { ArchivePruneTestAccess::slice_count(reader.get(), std::move(promise)); });
+      check(count.move_as_ok() == "1", "secondary observed the smaller primary index");
+      check(budget->load() == 1, "a smaller primary index does not close secondary descriptors");
+      reader_repair::close_files(scheduler, reader.get());
+      check(budget->load() == 8, "secondary releases the retained descriptors on close");
+      primary.set("slices", "2").ensure();
+    }
     close_slice(scheduler, reader);
   }
   release_handles();
