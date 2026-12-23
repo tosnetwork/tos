@@ -673,13 +673,28 @@ td::Ref<vm::Cell> make_gas_prices(unsigned prefixes, bool extended) {
   return cb.store_long(10000, 64).store_long(2500000, 64).store_long(3, 64).store_long(4, 64).finalize();
 }
 
+struct GasPricesVerdict {
+  bool scheme;         // the check that admits a configuration
+  bool config_reader;  // Config::do_get_gas_limits_prices
+  bool phase_reader;   // ComputePhaseConfig::parse_GasLimitsPrices
+};
+
+GasPricesVerdict read_gas_prices(const td::Ref<vm::Cell>& cell, unsigned param) {
+  block::ComputePhaseConfig compute;
+  td::RefInt256 freeze_due_limit, delete_due_limit;
+  return {block::gen::ConfigParam{param}.validate_ref(1024, cell),
+          block::Config::do_get_gas_limits_prices(vm::load_cell_slice(cell), static_cast<int>(param)).is_ok(),
+          compute.parse_GasLimitsPrices(cell, freeze_due_limit, delete_due_limit)};
+}
+
 }  // namespace
 
 // The configuration check admits every form of the gas prices that the scheme allows, so
 // both readers must take each of them: masterchain prices that one refuses stop every block.
 TEST(GasPrices, readers_take_every_admitted_form) {
   for (unsigned param : {20u, 21u}) {
-    for (unsigned prefixes : {0u, 1u, 2u, 3u}) {
+    // Four prefixes are the most that a cell holds with either form.
+    for (unsigned prefixes : {0u, 1u, 2u, 3u, 4u}) {
       for (bool extended : {false, true}) {
         auto cell = make_gas_prices(prefixes, extended);
         ASSERT_TRUE(block::gen::ConfigParam{param}.validate_ref(1024, cell));
@@ -708,6 +723,70 @@ TEST(GasPrices, readers_take_every_admitted_form) {
         ASSERT_EQ(prices.gas_credit, compute.gas_credit);
         ASSERT_EQ(3, freeze_due_limit->to_long());
         ASSERT_EQ(4, delete_due_limit->to_long());
+      }
+    }
+  }
+}
+
+// A configuration with any of these is refused. Each differs in one place from a form that the test
+// above has both readers take.
+TEST(GasPrices, malformed_forms_are_refused) {
+  auto refused = [](vm::CellBuilder& cb, const std::string& what) {
+    auto cell = cb.finalize();
+    for (unsigned param : {20u, 21u}) {
+      auto verdict = read_gas_prices(cell, param);
+      if (verdict.scheme || verdict.config_reader || verdict.phase_reader) {
+        LOG(FATAL) << what << " in parameter " << param << ": scheme=" << verdict.scheme
+                   << " config_reader=" << verdict.config_reader << " phase_reader=" << verdict.phase_reader;
+      }
+    }
+  };
+  for (unsigned prefixes : {0u, 1u, 2u, 3u, 4u}) {
+    const unsigned prefix_bits = prefixes * (8 + 64 + 64);
+    for (bool extended : {false, true}) {
+      const auto whole = vm::load_cell_slice(make_gas_prices(prefixes, extended));
+      const std::string form = PSTRING() << prefixes << " prefixes, extended=" << extended;
+      // Garbage after the prefixes: the right length under a tag that the scheme does not have.
+      for (int tag : {0x00, 0xdc, 0xdf, 0xff}) {
+        auto prefix = whole, body = whole;
+        vm::CellBuilder cb;
+        ASSERT_TRUE(prefix.only_first(prefix_bits) && body.advance(prefix_bits + 8));
+        ASSERT_TRUE(cb.append_cellslice_bool(prefix) && cb.store_long_bool(tag, 8) && cb.append_cellslice_bool(body));
+        refused(cb, PSTRING() << form << ", tag " << tag);
+      }
+      // Cut in the last field, after the tag, and right after the prefixes.
+      for (unsigned bits : {whole.size() - 1, whole.size() - 64, prefix_bits + 8, prefix_bits}) {
+        auto part = whole;
+        vm::CellBuilder cb;
+        ASSERT_TRUE(part.only_first(bits) && cb.append_cellslice_bool(part));
+        refused(cb, PSTRING() << form << ", only " << bits << " bits");
+      }
+    }
+  }
+}
+
+// The scheme and the reader of the compute phase refuse data after the gas prices; the reader of
+// the configuration ignores it. The two never disagree on a chain, because the scheme check keeps
+// such a parameter out of every configuration.
+TEST(GasPrices, trailing_data_is_not_admitted) {
+  for (unsigned param : {20u, 21u}) {
+    for (unsigned prefixes : {0u, 1u, 2u, 3u, 4u}) {
+      for (bool extended : {false, true}) {
+        const auto whole = vm::load_cell_slice(make_gas_prices(prefixes, extended));
+        for (unsigned bits : {0u, 1u, 8u}) {
+          for (unsigned refs : {0u, 1u}) {
+            vm::CellBuilder cb;
+            ASSERT_TRUE(cb.append_cellslice_bool(whole) && cb.store_zeroes_bool(bits));
+            if (refs) {
+              cb.store_ref(vm::CellBuilder().finalize());
+            }
+            const auto verdict = read_gas_prices(cb.finalize(), param);
+            const bool exact = bits == 0 && refs == 0;
+            ASSERT_EQ(exact, verdict.scheme);
+            ASSERT_EQ(exact, verdict.phase_reader);
+            ASSERT_TRUE(verdict.config_reader);
+          }
+        }
       }
     }
   }
