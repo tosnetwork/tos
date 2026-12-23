@@ -295,6 +295,12 @@ class ArchiveSlice : public td::actor::Actor {
   static const size_t ESTIMATED_DB_OPEN_FILES = 5;
 };
 
+// The open-file limit to apply: the configured one, but at most half of the
+// process descriptor limit, so that the archive cannot use up the descriptors
+// the rest of the node needs. A configured 0 (no limit) stays 0, and a
+// descriptor_limit of 0 means it is not known.
+size_t bounded_open_archive_files(size_t configured, td::uint64 descriptor_limit);
+
 class ArchiveLru : public td::actor::Actor {
  public:
   explicit ArchiveLru(size_t max_total_files) : max_total_files_(max_total_files) {

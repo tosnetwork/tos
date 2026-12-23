@@ -21,6 +21,7 @@
 #include "td/utils/Time.h"
 #include "td/utils/filesystem.h"
 #include "td/utils/port/path.h"
+#include "td/utils/port/rlimit.h"
 #include "validator/block-handle.hpp"
 #include "validator/db/archive-manager.hpp"
 #include "validator/db/archive-slice.hpp"
@@ -1531,6 +1532,220 @@ void reader_write_guards(const std::string &root) {
   std::cout << "PASS: readers write nothing into the node's tree" << std::endl;
 }
 
+namespace slice_reopen {
+
+using namespace reader_guards;
+
+std::vector<std::string> pack_paths(const std::string &directory) {
+  std::vector<std::string> result;
+  for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+    if (entry.path().extension() == ".pack") {
+      result.push_back(entry.path().string());
+    }
+  }
+  return result;
+}
+
+// Count only syncs of this one file; the index next to it syncs on its own.
+void count_file(const Shim &shim, const std::string &path) {
+  check(setenv("TOS_FSYNC_COUNT_PREFIX", path.c_str(), 1) == 0, "scope the fsync count to one package");
+  shim.reset();
+}
+
+void package_syncs_only_changes(const std::string &root, const Shim &shim) {
+  std::filesystem::create_directories(root);
+  const auto path = root + "/one.pack";
+  count_file(shim, path);
+  const auto expect = [&](long count, const char *message) {
+    check(shim.count() == count, message);
+    shim.reset();
+  };
+  td::uint64 full_size = 0;
+  {
+    auto package = tos::Package::open(path, false, true).move_as_ok();
+    package.sync();
+    expect(1, "a new package header is synced");
+    package.sync();
+    expect(0, "a synced package is not synced again");
+    package.append("a", td::Slice("first"), false);
+    package.append("b", td::Slice("second"), false);
+    package.sync();
+    expect(1, "unsynced appends are synced once");
+    package.append("c", td::Slice("third"), true);
+    expect(1, "a synchronous append syncs");
+    package.sync();
+    expect(0, "a synchronous append leaves nothing to sync");
+    full_size = package.size();
+  }
+  {
+    auto package = tos::Package::open(path, false, true).move_as_ok();
+    package.truncate(full_size).ensure();
+    package.sync();
+    expect(0, "opening and truncating to the present size changes nothing");
+    package.truncate(full_size - 1).ensure();
+    package.sync();
+    expect(1, "a real truncation is synced");
+    auto moved = std::move(package);
+    moved.append("d", td::Slice("fourth"), false);
+    auto again = std::move(moved);
+    again.sync();
+    expect(1, "an unsynced change survives a move of the package");
+  }
+}
+
+// The writer is destroyed with an append nobody synced, as when a slice
+// rewrites its packages: closing must still flush it.
+void writer_flushes_on_close(const std::string &root, const Shim &shim) {
+  std::filesystem::create_directories(root);
+  const auto path = root + "/writer.pack";
+  for (bool changed : {true, false}) {
+    auto package = std::make_shared<tos::Package>(tos::Package::open(path, false, true).move_as_ok());
+    package->sync();
+    if (changed) {
+      package->append("x", td::Slice("unsynced"), false);
+    }
+    count_file(shim, path);
+    {
+      td::actor::Scheduler scheduler({2});
+      td::actor::ActorOwn<PackageWriter> writer;
+      scheduler.run_in_context([&] { writer = td::actor::create_actor<PackageWriter>("writer", package); });
+      barrier(scheduler, writer.get());
+      check(shim.count() == 0, "nothing is synced before the writer closes");
+      scheduler.run_in_context([&] { writer.reset(); });
+      if (changed) {
+        pump_until(scheduler, [&] { return shim.count() > 0; }, "closing a writer flushes an unsynced append");
+      }
+    }
+    check(shim.count() == (changed ? 1 : 0), "closing a writer syncs exactly the changed package");
+  }
+}
+
+void read_only_reopen_syncs_nothing(const std::string &root, const Shim &shim) {
+  const auto directory = root + kSliced.path();
+  std::filesystem::create_directories(directory);
+  {
+    td::actor::Scheduler scheduler({2});
+    primary_fills_sliced(scheduler, root);
+  }
+  release_handles();
+  const auto packs = pack_paths(directory);
+  check(packs.size() >= 2, "the slice has a masterchain and a workchain package");
+  for (const auto &path : packs) {
+    count_file(shim, path);
+    {
+      td::actor::Scheduler scheduler({2});
+      auto slice = open_slice_at(scheduler, root, kSliced, td::DbOpenMode::db_primary, kSplitDepth);
+      for (int i = 0; i < 3; i++) {
+        auto mc = fetch(scheduler, slice.get(), mc_handle(kMc), ref(kMc));
+        auto shard = fetch(scheduler, slice.get(), shard_handle(kShard), shard_ref(kShard));
+        check(mc.is_ok() && mc.ok() == payload(kMc) && shard.is_ok() && shard.ok() == payload(kShard),
+              "the primary reads both packages after a reopen");
+        reader_repair::close_files(scheduler, slice.get());
+      }
+      check(shim.count() == 0, "closing a slice that was only read syncs no package");
+      check(put(scheduler, slice.get(), mc_handle(kMc + 1), ref(kMc + 1), payload(kMc + 1)).is_ok(), "append again");
+      check(put(scheduler, slice.get(), shard_handle(kShard + 1), shard_ref(kShard + 1), payload(kShard + 1)).is_ok(),
+            "append again to the workchain package");
+      check(shim.count() == 1, "an append after a reopen is synced once before it is acknowledged");
+      close_slice(scheduler, slice);
+    }
+    check(shim.count() == 1, "closing after an acknowledged append syncs nothing more");
+    release_handles();
+    td::rmrf(root).ensure();
+    std::filesystem::create_directories(directory);
+    td::actor::Scheduler scheduler({2});
+    primary_fills_sliced(scheduler, root);
+  }
+  release_handles();
+}
+
+void lru_keeps_one_slice(const std::string &root) {
+  const std::vector<PackageId> ids{PackageId{0, false, false}, PackageId{20000, false, false},
+                                   PackageId{40000, false, false}, PackageId{60000, false, false}};
+  for (const auto &id : ids) {
+    std::filesystem::create_directories(root + id.path());
+  }
+  const auto run = [&](size_t limit, const std::vector<size_t> &reads, td::uint64 max_opens, size_t max_open_now,
+                       const char *message) {
+    td::actor::Scheduler scheduler({2});
+    td::actor::ActorOwn<ArchiveLru> lru;
+    std::vector<td::actor::ActorOwn<ArchiveSlice>> slices;
+    scheduler.run_in_context([&] {
+      lru = td::actor::create_actor<ArchiveLru>("lru", limit);
+      td::actor::send_closure(lru, &ArchiveLru::set_permanent_slices, std::vector<PackageId>{ids.back()});
+      for (const auto &id : ids) {
+        slices.push_back(
+            td::actor::create_actor<ArchiveSlice>("lru-slice", id.id, false, false, false, 0, root, lru.get()));
+      }
+    });
+    const auto read = [&](size_t index) {
+      const auto seqno = ids[index].id + 1;
+      auto r = fetch(scheduler, slices[index].get(), mc_handle(seqno), ref(seqno));
+      check(r.is_ok() && r.ok() == payload(seqno), "a slice reads its file");
+      // The read reports to the LRU, which may answer with a close.
+      barrier(scheduler, lru.get());
+      for (auto &slice : slices) {
+        barrier(scheduler, slice.get());
+      }
+    };
+    for (size_t i = 0; i < ids.size(); i++) {
+      const auto seqno = ids[i].id + 1;
+      check(put(scheduler, slices[i].get(), mc_handle(seqno), ref(seqno), payload(seqno)).is_ok(), "fill a slice");
+      reader_repair::close_files(scheduler, slices[i].get());
+    }
+    read(ids.size() - 1);
+    const auto before = archive_slice_opens();
+    for (auto index : reads) {
+      read(index);
+    }
+    const auto opens = archive_slice_opens() - before;
+    size_t open_now = 0;
+    for (auto &slice : slices) {
+      auto closed = request<bool>(scheduler, [&](td::Promise<bool> promise) {
+        ArchivePruneTestAccess::index_closed(slice.get(), std::move(promise));
+      });
+      open_now += closed.move_as_ok() ? 0 : 1;
+    }
+    std::cout << "limit " << limit << ": " << reads.size() << " reads, " << opens << " opens, " << open_now
+              << " slices open" << std::endl;
+    check(opens <= max_opens && open_now <= max_open_now, message);
+    scheduler.run_in_context([&] {
+      slices.clear();
+      lru.reset();
+    });
+  };
+  // Every slice is larger than a limit of 1 on its own.
+  run(1, {0, 3, 0, 3, 0, 3, 0}, 1, 2, "reads of one older slice next to the current one open it once");
+  run(1, {0, 1, 2, 0, 1, 2}, 6, 2, "above the limit only one older slice stays open");
+  run(1000, {0, 1, 2, 0, 1, 2}, 3, 4, "slices within the limit are opened once each");
+  release_handles();
+}
+
+void descriptor_share() {
+  check(bounded_open_archive_files(4096, 1048576) == 4096, "a high descriptor limit leaves the configured value");
+  check(bounded_open_archive_files(4096, 1024) == 512, "a low descriptor limit lowers the value to half of it");
+  check(bounded_open_archive_files(128, 1024) == 128, "a value within the share is kept");
+  check(bounded_open_archive_files(0, 1024) == 0, "no limit stays no limit");
+  check(bounded_open_archive_files(4096, 0) == 4096, "an unknown descriptor limit changes nothing");
+  check(bounded_open_archive_files(4096, 1) == 1, "the result never becomes 0, which would mean no limit");
+  auto now = td::get_rlimit(td::RlimitType::nofile);
+  check(now.is_ok() && now.ok() > 0, "the process descriptor limit is readable");
+}
+
+}  // namespace slice_reopen
+
+void archive_slice_reopen(const std::string &root) {
+  using namespace slice_reopen;
+  auto shim = load_shim();
+  package_syncs_only_changes(root + "/package", shim);
+  writer_flushes_on_close(root + "/writer", shim);
+  read_only_reopen_syncs_nothing(root + "/slice", shim);
+  check(unsetenv("TOS_FSYNC_COUNT_PREFIX") == 0, "unscope the fsync count");
+  lru_keeps_one_slice(root + "/lru");
+  descriptor_share();
+  std::cout << "PASS: a slice that was only read closes without syncs and stays open between reads" << std::endl;
+}
+
 namespace reader_open {
 
 using namespace reader_sync;
@@ -2103,6 +2318,11 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::string(argv[1]) == "--reader-write-guards") {
     reader_write_guards(root + "/reader-write-guards");
+    td::rmrf(root).ensure();
+    return 0;
+  }
+  if (argc == 2 && std::string(argv[1]) == "--slice-reopen") {
+    archive_slice_reopen(root + "/slice-reopen");
     td::rmrf(root).ensure();
     return 0;
   }

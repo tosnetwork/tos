@@ -32,6 +32,7 @@ td::Status Package::truncate(td::uint64 size) {
 
   // Only truncate if the size actually differs to avoid updating mtime unnecessarily
   if (current_size != static_cast<td::int64>(target_size)) {
+    dirty_ = true;
     TRY_STATUS(fd_.seek(target_size));
     return fd_.truncate_to_current_position(target_size);
   }
@@ -47,6 +48,7 @@ td::uint64 Package::append(std::string filename, td::Slice data, bool sync) {
   td::uint32 header[2];
   header[0] = entry_header_magic() + (td::narrow_cast<td::uint32>(filename.size()) << 16);
   header[1] = td::narrow_cast<td::uint32>(data.size());
+  dirty_ = true;
   CHECK(fd_.pwrite(td::Slice(reinterpret_cast<const td::uint8*>(header), 8), size).move_as_ok() == 8);
   size += 8;
   CHECK(fd_.pwrite(filename, size).move_as_ok() == filename.size());
@@ -60,13 +62,17 @@ td::uint64 Package::append(std::string filename, td::Slice data, bool sync) {
     data.remove_prefix(x);
   }
   if (sync) {
-    fd_.sync().ensure();
+    this->sync();
   }
   return orig_size - header_size();
 }
 
 void Package::sync() {
+  if (!dirty_) {
+    return;
+  }
   fd_.sync().ensure();
+  dirty_ = false;
 }
 
 td::uint64 Package::size() const {
@@ -143,6 +149,7 @@ td::Result<Package> Package::open(std::string path, bool read_only, bool create)
 
   TRY_RESULT(fd, td::FileFd::open(path, flags));
   TRY_RESULT(size, fd.get_size());
+  bool header_written = false;
 
   if (size < header_size()) {
     if (!create) {
@@ -154,6 +161,7 @@ td::Result<Package> Package::open(std::string path, bool read_only, bool create)
     if (s != header_size()) {
       return td::Status::Error(ErrorCode::notready, "db write is short");
     }
+    header_written = true;
   } else {
     td::uint32 header[1];
     TRY_RESULT(s, fd.pread(td::MutableSlice(reinterpret_cast<td::uint8*>(header), header_size()), 0));
@@ -164,7 +172,9 @@ td::Result<Package> Package::open(std::string path, bool read_only, bool create)
       return td::Status::Error(ErrorCode::notready, "magic mismatch");
     }
   }
-  return Package{std::move(fd)};
+  Package package{std::move(fd)};
+  package.dirty_ = header_written;
+  return std::move(package);
 }
 
 td::Status Package::iterate(std::function<bool(std::string, td::BufferSlice, td::uint64)> func) {

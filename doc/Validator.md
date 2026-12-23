@@ -335,14 +335,20 @@ engine exposes these controls:
 ```text
 --state-ttl <seconds>    state retention; default 86400 seconds
 --archive-ttl <seconds>  archive retention; default 7 * 86400 seconds
---max-archive-fd <N>     maximum open archive package/database handles; default 512
+--max-archive-fd <N>     maximum open archive package/database handles; default 4096
 --permanent-celldb       disable CellDB garbage collection (archival only)
 ```
 
 `--max-archive-fd` bounds the archive manager's open-handle LRU. Archive
 slices keep package files and RocksDB instances open, so an unlimited value can
-make both file-descriptor use and RocksDB memory grow with chain height. The
-default `512` is appropriate for normal validators and for Stage B. A value of
+make both file-descriptor use and RocksDB memory grow with chain height. A full
+slice covers 20,000 masterchain blocks and holds about 400 package files with
+one workchain shard, more with more shards. The default `4096` holds about ten
+such slices. A value that holds only one or two makes reads of older blocks
+(history queries, peers catching up) reopen a whole slice each time. The slices
+being written and the most recently read older slice stay open even above the
+limit. The node lowers the value to half of its file-descriptor limit
+(`RLIMIT_NOFILE`) when that is smaller, and logs a warning. A value of
 `0` disables the limit and should only be used for a measured archival workload
 with deliberately provisioned file-descriptor and memory limits.
 
@@ -739,7 +745,7 @@ These parameters are required for the node to accept external connections (lite-
 ### Optional Parameters
 
 - `-t <N>`: worker threads (default: 7)
-- `--max-archive-fd <N>`: maximum archive handles kept open (default: 512; `0` disables the limit)
+- `--max-archive-fd <N>`: maximum archive handles kept open (default: 4096; `0` disables the limit)
 - `--celldb-cache-size <bytes>`: requested CellDB RocksDB block-cache size
 - `--celldb-cache-min-size <bytes>`: explicit CellDB RocksDB block-cache floor
 - `--celldb-cell-cache-max-size <N>`: maximum V2 Cell-object cache entries (default: 1,000,000)

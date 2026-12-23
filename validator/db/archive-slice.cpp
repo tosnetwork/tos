@@ -1838,6 +1838,14 @@ td::Status ArchiveSlice::repair_pack_files(std::string path_new, std::string pat
   return td::Status::OK();
 }
 
+size_t bounded_open_archive_files(size_t configured, td::uint64 descriptor_limit) {
+  if (configured == 0 || descriptor_limit == 0) {
+    return configured;
+  }
+  const td::uint64 share = std::max<td::uint64>(descriptor_limit / 2, 1);
+  return static_cast<size_t>(std::min<td::uint64>(configured, share));
+}
+
 static std::tuple<td::uint32, bool, bool> to_tuple(const PackageId &id) {
   return {id.id, id.temp, id.key};
 }
@@ -1883,11 +1891,12 @@ void ArchiveLru::set_permanent_slices(std::vector<PackageId> ids) {
 }
 
 void ArchiveLru::enforce_limit() {
-  // Keeping one evictable slice open defeats the configured limit when a
-  // slice contains hundreds of per-shard package files. The currently written
-  // normal/key/temp slices are tracked as permanent and are never present in
-  // lru_, so it is safe to close the last non-permanent slice as well.
-  while (total_files_ > max_total_files_ && !lru_.empty()) {
+  // The most recently used evictable slice stays open even above the limit.
+  // One slice can hold hundreds of package files, so together with the
+  // permanent slices it can exceed the limit alone; closing it would make
+  // every read of an older slice open and close all of its files again. The
+  // overshoot is bounded by the files of that one slice.
+  while (total_files_ > max_total_files_ && lru_.size() > 1) {
     auto it = lru_.begin();
     auto it2 = slices_.find(to_tuple(it->second));
     lru_.erase(it);

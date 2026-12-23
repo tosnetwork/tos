@@ -25,6 +25,7 @@
 #include "td/db/RocksDbSecondary.h"
 #include "td/utils/overloaded.h"
 #include "td/utils/port/path.h"
+#include "td/utils/port/rlimit.h"
 
 #include "archive-gc-floor.h"
 #include "archive-manager.hpp"
@@ -1158,7 +1159,18 @@ void ArchiveManager::start_up() {
     td::mkdir(db_root_ + "/files/packages/").ensure();
   }
   if (opts_->get_max_open_archive_files() > 0) {
-    archive_lru_ = td::actor::create_actor<ArchiveLru>("archive_lru", opts_->get_max_open_archive_files());
+    const size_t configured = opts_->get_max_open_archive_files();
+    td::uint64 descriptor_limit = 0;
+    auto r_limit = td::get_rlimit(td::RlimitType::nofile);
+    if (r_limit.is_ok()) {
+      descriptor_limit = r_limit.ok();
+    }
+    const size_t limit = bounded_open_archive_files(configured, descriptor_limit);
+    if (limit != configured) {
+      LOG(WARNING) << "archive open-file limit lowered from " << configured << " to " << limit
+                   << ": the process may open only " << descriptor_limit << " files";
+    }
+    archive_lru_ = td::actor::create_actor<ArchiveLru>("archive_lru", limit);
   }
   if (!opts_->get_disable_rocksdb_stats()) {
     statistics_.init();
