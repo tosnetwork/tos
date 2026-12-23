@@ -834,6 +834,16 @@ td::Status ArchiveSlice::before_query() {
       do_close();
       return status;
     }
+    if (mode_ == td::DbOpenMode::db_primary && !found_packages_synced_) {
+      // The writers have received nothing yet, so the slice may still use the
+      // packages directly.
+      for (auto &package : packages_) {
+        if (package->package) {
+          package->package->sync_existing();
+        }
+      }
+      found_packages_synced_ = true;
+    }
   }
   status_ = st_open;
   if (!archive_lru_.empty()) {
@@ -1678,6 +1688,8 @@ void ArchiveSlice::truncate(BlockSeqno masterchain_seqno, ConstBlockHandle handl
   for (auto &[shard_prefix, package] : old_packages) {
     auto new_package = new_packages[shard_prefix];
     CHECK(new_package);
+    // The index committed below refers to this data.
+    new_package->sync();
     package->package = new_package;
     package->writer.reset();
     td::unlink(package->path).ensure();
@@ -1894,8 +1906,9 @@ void ArchiveLru::enforce_limit() {
   // The most recently used evictable slice stays open even above the limit.
   // One slice can hold hundreds of package files, so together with the
   // permanent slices it can exceed the limit alone; closing it would make
-  // every read of an older slice open and close all of its files again. The
-  // overshoot is bounded by the files of that one slice.
+  // every read of an older slice open and close all of its files again. This
+  // counts slices, not descriptors: a slice with active queries closes only
+  // when they finish.
   while (total_files_ > max_total_files_ && lru_.size() > 1) {
     auto it = lru_.begin();
     auto it2 = slices_.find(to_tuple(it->second));

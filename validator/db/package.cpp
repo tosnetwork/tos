@@ -75,6 +75,11 @@ void Package::sync() {
   dirty_ = false;
 }
 
+void Package::sync_existing() {
+  dirty_ = true;
+  sync();
+}
+
 td::uint64 Package::size() const {
   return fd_.get_size().move_as_ok() - header_size();
 }

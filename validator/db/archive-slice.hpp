@@ -220,6 +220,9 @@ class ArchiveSlice : public td::actor::Actor {
   // A reader opened this index before it had a layout (no "status" key) and
   // so loaded no packages.
   bool index_status_missing_{false};
+  // Set once the packages found at the first open have been synced. Until
+  // then they may hold writes of an earlier process that never reached disk.
+  bool found_packages_synced_{false};
 
   enum Status { st_closed, st_open, st_want_close } status_ = st_closed;
   size_t active_queries_ = 0;

@@ -1582,6 +1582,10 @@ void package_syncs_only_changes(const std::string &root, const Shim &shim) {
     package.truncate(full_size).ensure();
     package.sync();
     expect(0, "opening and truncating to the present size changes nothing");
+    package.sync_existing();
+    expect(1, "contents of unknown durability can be synced without a change");
+    package.sync();
+    expect(0, "after that the package counts as synced");
     package.truncate(full_size - 1).ensure();
     package.sync();
     expect(1, "a real truncation is synced");
@@ -1642,19 +1646,51 @@ void read_only_reopen_syncs_nothing(const std::string &root, const Shim &shim) {
               "the primary reads both packages after a reopen");
         reader_repair::close_files(scheduler, slice.get());
       }
-      check(shim.count() == 0, "closing a slice that was only read syncs no package");
+      // A new slice actor stands for a restarted node: it cannot know whether
+      // the process that wrote the files lived to sync them.
+      check(shim.count() == 1, "packages found at the first open are synced once, and not by later read-only reopens");
       check(put(scheduler, slice.get(), mc_handle(kMc + 1), ref(kMc + 1), payload(kMc + 1)).is_ok(), "append again");
       check(put(scheduler, slice.get(), shard_handle(kShard + 1), shard_ref(kShard + 1), payload(kShard + 1)).is_ok(),
             "append again to the workchain package");
-      check(shim.count() == 1, "an append after a reopen is synced once before it is acknowledged");
+      check(shim.count() == 2, "an append after a reopen is synced once before it is acknowledged");
       close_slice(scheduler, slice);
     }
-    check(shim.count() == 1, "closing after an acknowledged append syncs nothing more");
+    check(shim.count() == 2, "closing after an acknowledged append syncs nothing more");
     release_handles();
     td::rmrf(root).ensure();
     std::filesystem::create_directories(directory);
     td::actor::Scheduler scheduler({2});
     primary_fills_sliced(scheduler, root);
+  }
+  release_handles();
+}
+
+// Truncating a slice rewrites its packages. The rewritten file must be on
+// disk under its temporary name, before the rename and the index commit.
+void rewrite_syncs_before_rename(const std::string &root, const Shim &shim) {
+  const auto directory = root + kSliced.path();
+  std::filesystem::create_directories(directory);
+  {
+    td::actor::Scheduler scheduler({2});
+    auto slice = open_slice_at(scheduler, root, kSliced, td::DbOpenMode::db_primary, kSplitDepth);
+    for (auto seqno : {kMc, kMc + 1}) {
+      auto block = mc_handle(seqno);
+      check(put(scheduler, slice.get(), block, ref(seqno), payload(seqno)).is_ok(), "write a block to truncate");
+      request<td::Unit>(scheduler, [&](td::Promise<td::Unit> promise) {
+        td::actor::send_closure(slice, &ArchiveSlice::add_handle, block, std::move(promise));
+      }).ensure();
+    }
+    const auto packs = pack_paths(directory);
+    check(packs.size() == 1, "one masterchain package to rewrite");
+    count_file(shim, packs[0] + ".new");
+    request<td::Unit>(scheduler, [&](td::Promise<td::Unit> promise) {
+      td::actor::send_closure(slice, &ArchiveSlice::truncate, kMc, mc_handle(kMc), std::move(promise));
+    }).ensure();
+    check(shim.count() == 1, "a rewritten package is synced before it is renamed");
+    check(!std::filesystem::exists(packs[0] + ".new"), "the rewritten package replaced the old one");
+    auto kept = fetch(scheduler, slice.get(), mc_handle(kMc), ref(kMc));
+    check(kept.is_ok() && kept.ok() == payload(kMc), "the kept block survives the rewrite");
+    close_slice(scheduler, slice);
   }
   release_handles();
 }
@@ -1740,6 +1776,7 @@ void archive_slice_reopen(const std::string &root) {
   package_syncs_only_changes(root + "/package", shim);
   writer_flushes_on_close(root + "/writer", shim);
   read_only_reopen_syncs_nothing(root + "/slice", shim);
+  rewrite_syncs_before_rename(root + "/rewrite", shim);
   check(unsetenv("TOS_FSYNC_COUNT_PREFIX") == 0, "unscope the fsync count");
   lru_keeps_one_slice(root + "/lru");
   descriptor_share();
