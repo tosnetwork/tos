@@ -408,33 +408,60 @@ BIT_PRECISE = [
     (name, "--bitwuzla")
     for name in ("skipped_bounce_collated", "failed_bounce_collated", "failed_plain_collated", "fined_plain_collated")
 ]  # fmt: skip
-# The part, what is broken in it, and the proof that must then fail, with --ir if nothing else is said.
+# Pin a complete property, even when one edit breaks several rules.
+RENT_PAID = ("follows", "amount(t.storage_phase->fees_collected) == paid")
+VALUE_SEEN = (
+    "follows",
+    "amount(t.value_seen.tomis) == (bounce ? amount(value) : receive_rules::lesser(amount(value), funds))",
+)
+RENT_DUE = ("follows", "amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owed")
+FUNDS = ("follows", "amount(t.funds.tomis) == funds")
+SENT = ("follows", "t.sent == goes_back")
+FEES = ("follows", "amount(t.total_fees.tomis) == fees")
+FINE = (
+    "follows",
+    "outcome < fined || (amount(t.action_phase->action_fine) == fine && amount(t.action_phase->total_action_fees) == fine)",
+)
+FWD_FEE = ("follows", "t.bounce_phase->fwd_fees == receive_rules::left(t.in.price, t.in.first)")
+RETURNED_VALUE = ("follows", "amount(t.returned.tomis) == receive_rules::left(back, t.in.price)")
+FWD_INPUT = ("compute_fwd_fees", "cells == in.cells && bits == in.bits")
+STATUS = ("follows", "t.acc_status == status && !t.was_frozen && !t.was_deleted")
+CREDIT = ("follows", "amount(t.credit_phase->credit.tomis) == amount(value)")
+BOUNCE = ("follows", "static_cast<bool>(t.bounce_phase) == returned")
+PRICE = ("message_price", "p.compute_fwd_fees(cells, bits) == rule")
+FIRST = ("first_part", "p.get_first_part(fee) == receive_rules::first(p.first_frac, fee)")
+GAS_PRICE = (
+    "gas_price",
+    "cfg.compute_gas_price(used).n == receive_rules::gas_fee(cfg.flat_gas_limit, cfg.flat_gas_price, price, used)",
+)
+
+# Fragment, edit, harness, required property and optional solver arguments.
 RECEIVING_MUTANTS = (
     ("storage", "compute_storage_fees(now, *(cfg.pricing)) + due_payment", "compute_storage_fees(now, *(cfg.pricing))",
-     "skipped_bounce_collated"),
-    ("storage", "msg_balance_remaining.tomis = balance.tomis;", "", "failed_plain_collated"),
-    ("storage", "due_payment = total_due;", "", "skipped_bounce_collated"),
-    ("credit", "balance += msg_balance_remaining;", "", "skipped_plain_collated"),
-    ("fine", "msg_balance_remaining = msg_balance_remaining_before_actions;", "", "returned_bounce_collated"),
-    ("fine", "total_fees += ap.action_fine;", "", "fined_plain_collated"),
-    ("cap", "action_fine + fail_action_fine, balance", "action_fine, balance", "fined_plain_collated"),
-    ("bounce", "msg_balance.tomis -= compute_phase->gas_fees;", "", "failed_bounce_collated"),
-    ("bounce", "msg_balance.tomis -= action_phase->action_fine;", "", "returned_bounce_collated"),
-    ("bounce", "bp.fwd_fees -= bp.fwd_fees_collected;", "", "skipped_bounce_collated"),
-    ("bounce", "td::make_refint(bp.fwd_fees)", "td::make_refint((unsigned)bp.fwd_fees)", "skipped_bounce_collated",
+     "skipped_bounce_collated", RENT_PAID),
+    ("storage", "msg_balance_remaining.tomis = balance.tomis;", "", "failed_plain_collated", VALUE_SEEN),
+    ("storage", "due_payment = total_due;", "", "skipped_bounce_collated", RENT_DUE),
+    ("credit", "balance += msg_balance_remaining;", "", "skipped_plain_collated", FUNDS),
+    ("fine", "msg_balance_remaining = msg_balance_remaining_before_actions;", "", "returned_bounce_collated", SENT),
+    ("fine", "total_fees += ap.action_fine;", "", "fined_plain_collated", FEES),
+    ("cap", "action_fine + fail_action_fine, balance", "action_fine, balance", "fined_plain_collated", FINE),
+    ("bounce", "msg_balance.tomis -= compute_phase->gas_fees;", "", "failed_bounce_collated", SENT),
+    ("bounce", "msg_balance.tomis -= action_phase->action_fine;", "", "returned_bounce_collated", SENT),
+    ("bounce", "bp.fwd_fees -= bp.fwd_fees_collected;", "", "skipped_bounce_collated", FWD_FEE),
+    ("bounce", "td::make_refint(bp.fwd_fees)", "td::make_refint((unsigned)bp.fwd_fees)", "skipped_bounce_collated", RETURNED_VALUE,
      "--bitwuzla"),
-    ("bounce", "sstat.cells, sstat.bits", "sstat.bits, sstat.cells", "skipped_bounce_collated"),
+    ("bounce", "sstat.cells, sstat.bits", "sstat.bits, sstat.cells", "skipped_bounce_collated", FWD_INPUT),
     ("fine", "ap.total_action_fees = ap.action_fine;", "ap.total_action_fees = td::zero_refint();",
-     "fined_plain_collated"),
-    ("storage", "total_due > cfg.freeze_due_limit", "total_due > td::zero_refint()", "failed_bounce_collated"),
+     "fined_plain_collated", FINE),
+    ("storage", "total_due > cfg.freeze_due_limit", "total_due > td::zero_refint()", "failed_bounce_collated", STATUS),
     ("storage", "res->fees_collected = to_pay;\n    res->fees_due = td::zero_refint();\n    balance -= std::move(to_pay);",
      "res->fees_due = td::zero_refint();\n    balance -= std::move(to_pay);\n    res->fees_collected = to_pay;",
-     "skipped_bounce_collated"),
-    ("default", "false", "true", "failed_bounce_collated"),
-    ("default", "false", "true", "failed_bounce_checked"),
-    ("collate", "*storage_phase_cfg, true, true", "*storage_phase_cfg, true, false", "failed_plain_collated"),
-    ("validate", "|| trs->action_phase->bounce", "", "returned_bounce_checked"),
-    ("validate", "true, need_credit_phase", "true, false", "failed_plain_checked"),
+     "skipped_bounce_collated", FEES),
+    ("default", "false", "true", "failed_bounce_collated", CREDIT),
+    ("default", "false", "true", "failed_bounce_checked", CREDIT),
+    ("collate", "*storage_phase_cfg, true, true", "*storage_phase_cfg, true, false", "failed_plain_collated", VALUE_SEEN),
+    ("validate", "|| trs->action_phase->bounce", "", "returned_bounce_checked", BOUNCE),
+    ("validate", "true, need_credit_phase", "true, false", "failed_plain_checked", VALUE_SEEN),
 )  # fmt: skip
 
 
@@ -456,16 +483,22 @@ def function(path: str, start: str) -> str:
     return text[start_at : text.index("\n}\n", start_at) + 3]
 
 
-def refuted(output: str, where: str, what: str = "") -> bool:
-    """Whether a rule that `where` asserts fails in what the solver found, and not only a bound or a
-    type on the way to it."""
-    return "VERIFICATION FAILED" in output and bool(
-        re.search(
-            rf"^  FAILED +\[{where}\.assertion\.\d+\] +line +\d+  assertion {re.escape(what)}",
-            output,
-            re.M,
-        )
+def refuted(code: int, output: str, source: Source, expected: tuple[str, str]) -> bool:
+    """Require the named assertion in the solver's per-file results for this harness."""
+    if code != 1 or output.count("VERIFICATION FAILED") != 1 or "VERIFICATION SUCCESSFUL" in output:
+        return False
+    function, assertion = expected
+    header = f"{FORMAL / 'esbmc' / source.proofs}, function {function}"
+    failed = re.compile(
+        rf"  FAILED +\[{re.escape(function)}\.assertion\.\d+\] +line +\d+  assertion {re.escape(assertion)}"
     )
+    in_function = False
+    for line in output.splitlines():
+        if line and not line.startswith(" "):
+            in_function = line == header
+        elif in_function and failed.fullmatch(line):
+            return True
+    return False
 
 
 def receiving(broken: bool) -> None:
@@ -514,29 +547,27 @@ def receiving(broken: bool) -> None:
             )
             return
         for harness in RECEIVING:
-            _, output = source.esbmc(
+            code, output = source.esbmc(
                 harness, Path(tmp), "--ir", "-I", str(source.root), "-D", "REACHABLE"
             )
-            if not refuted(output, "follows", "!hard_case"):
+            if not refuted(code, output, source, ("follows", "!hard_case")):
                 fail(f"receiving: {harness} reaches the hard case", output)
-        for name, old, new, harness, *options in RECEIVING_MUTANTS:
+        for name, old, new, harness, expected, *options in RECEIVING_MUTANTS:
             replace_once(Path(tmp) / f"{name}.inc", old, new)
             options = options or ["--ir"]
-            _, output = source.esbmc(harness, Path(tmp), *options, "-I", str(source.root))
-            if not refuted(output, "follows") and not (
-                "sstat" in old and refuted(output, "compute_fwd_fees", "cells == in.cells")
-            ):
+            code, output = source.esbmc(harness, Path(tmp), *options, "-I", str(source.root))
+            if not refuted(code, output, source, expected):
                 fail(f"receiving: {harness} refutes `{new or old}`", output)
             write()
 
 
 PRICES_MUTANTS = (
-    ("prices", ".add(td::uint128(0xffffu))", "", "message_price"),
-    ("prices", "td::uint128(cell_price).mult(cells)", "td::uint128(cell_price).mult(bits)", "message_price"),
-    ("prices", "mult(first_frac).shr(16)", "mult(first_frac).shr(15)", "first_part"),
-    ("prices", "gas_used <= flat_gas_limit", "gas_used < flat_gas_limit + 2", "gas_price"),
+    ("prices", ".add(td::uint128(0xffffu))", "", "message_price", PRICE),
+    ("prices", "td::uint128(cell_price).mult(cells)", "td::uint128(cell_price).mult(bits)", "message_price", PRICE),
+    ("prices", "mult(first_frac).shr(16)", "mult(first_frac).shr(15)", "first_part", FIRST),
+    ("prices", "gas_used <= flat_gas_limit", "gas_used < flat_gas_limit + 2", "gas_price", GAS_PRICE),
     ("uint128", "mult(uint64 other) const {\n    return uint128(value() * other);",
-     "mult(uint64 other) const {\n    return uint128(ValueT(static_cast<uint64>(value() * other)));", "message_price"),
+     "mult(uint64 other) const {\n    return uint128(ValueT(static_cast<uint64>(value() * other)));", "message_price", PRICE),
 )  # fmt: skip
 
 
@@ -563,10 +594,10 @@ def prices(broken: bool) -> None:
                     fail(f"prices: {harness}", output)
             print("bounded: 3 proofs over the prices in block/transaction.cpp")
             return
-        for name, old, new, harness in PRICES_MUTANTS:
+        for name, old, new, harness, expected in PRICES_MUTANTS:
             replace_once(Path(tmp) / f"{name}.inc", old, new)
-            _, output = source.esbmc(harness, Path(tmp))
-            if not refuted(output, harness):
+            code, output = source.esbmc(harness, Path(tmp))
+            if not refuted(code, output, source, expected):
                 fail(f"prices: {harness} refutes `{new or old}`", output)
             (Path(tmp) / f"{name}.inc").write_text(parts[name])
 
