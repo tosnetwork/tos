@@ -2319,6 +2319,13 @@ if (Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-json-rpc-startup-refusal.py
                    --binary $<TARGET_FILE:validator-engine>)
+  # The real standalone service must describe itself in getVersion: role
+  # gateway, with the build values the engine of the same build prints.
+  add_test(NAME rpc-gateway-version
+           COMMAND ${Python3_EXECUTABLE}
+                   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-rpc-gateway-version.py
+                   --binary $<TARGET_FILE:tos-rpc>
+                   --engine $<TARGET_FILE:validator-engine>)
 endif()
 tos_test(test-http-server-limits)
 tos_test(test-json-rpc-transport)
