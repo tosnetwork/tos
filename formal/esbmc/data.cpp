@@ -53,6 +53,13 @@ struct DataCell : Cell {
 #include <construct.inc>
 #include <serialize.inc>
 
+struct Checker {
+  unsigned mask;
+  LevelMask level_mask() const {
+    return LevelMask{mask};
+  }
+};
+
 struct Input {
   unsigned char bytes[128];
   const unsigned char *data() const {
@@ -66,7 +73,10 @@ extern "C" void created_data() {
   const unsigned mask = nondet_uint() % 8;
   const unsigned levels = 1 + (mask > 0) + (mask > 1) + (mask > 3);
   const unsigned skip = sizeof(detail::LevelInfo) * levels;
-  DataCell cell(bit_length, count, Cell::SpecialType::Ordinary, LevelMask{mask}, false, false);
+  const Checker checker{mask};
+#include <offset.inc>
+  assert(level_info_size == skip);
+  DataCell cell(bit_length, count, Cell::SpecialType::Ordinary, checker.level_mask(), false, false);
   Input data;
   Ref<Cell> refs[4];
   for (unsigned i = 0; i < 128; ++i) {
@@ -75,7 +85,6 @@ extern "C" void created_data() {
   for (unsigned i = 0; i < 4; ++i) {
     refs[i].id = nondet_uint();
   }
-  const unsigned level_info_size = sizeof(detail::LevelInfo) * (cell.level_ + 1);
 #include <payload.inc>
 #include <refs.inc>
   assert(cell.get_bits() == unsigned(bit_length) && cell.get_refs_cnt() == count);

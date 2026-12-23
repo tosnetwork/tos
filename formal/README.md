@@ -443,7 +443,7 @@ ordinary creation and the encoding without stored hashes. The default
 command includes this check. CI runs it separately from bit copying.
 The two proofs use Bitwuzla, array flattening, structure scalarization
 and an unwind bound of 131. The control runs use the same bound and
-native solver arrays. Each of 20 edits must fail at an assertion in
+native solver arrays. Each of 21 edits must fail at an assertion in
 the corresponding harness.
 
 * `created_data` uses the constructor, bit fields, payload and reference
@@ -453,7 +453,10 @@ the corresponding harness.
   checker compares the entire stored prefix, the stop bit and cleared
   low bits of a partial final byte, and the reference returned at an
   arbitrary unsigned index. It also checks the data offset against an
-  independent count of the levels. An aligned payload has no stop byte.
+  independent count of the levels. The model supplies the checked mask
+  to the offset declaration extracted from `DataCell::create` and to
+  the constructor. One control removes a level from that declaration.
+  An aligned payload has no stop byte.
 * `wire_data` checks the no-hash path of `DataCell::serialize` with
   arbitrary payload bytes, including every possible result of creation.
   The optional hash branch is replaced by an assertion that it is

@@ -777,6 +777,7 @@ def data_parts() -> dict[str, str]:
         "info": section(h, "struct LevelInfo {", "}  // namespace detail"),
         "mask": section(m, "class LevelMask {", "  LevelMask apply_or(")
         + " private:\n  td::uint32 mask_;\n};\n",
+        "offset": section(c, "  auto level_info_size =", "  auto cell_size = sizeof(DataCell)"),
         "payload": section(
             c, "  auto mutable_data = cell.trailer_", "  auto level_info = new (cell.trailer_)"
         ),
@@ -792,6 +793,7 @@ DATA_MUTANTS = {
         ("refs_cnt_(static_cast<td::uint8>(refs_cnt))", "refs_cnt_(0)"),
         ("level_(static_cast<td::uint8>(level_mask.get_level()))", "level_(0)"),
         ("level_mask_(level_mask.get_mask())", "level_mask_(0)"),
+        ("checker.level_mask().get_level() + 1", "checker.level_mask().get_level() + 0"),
         ("cell.trailer_ + level_info_size", "cell.trailer_ + level_info_size - 1"),
         ("data.data(), (bit_length + 7) / 8", "data.data(), bit_length / 8"),
         ("last_byte |= 1;", "last_byte |= 0;"),
@@ -817,7 +819,7 @@ DATA_MUTANTS = {
 def cell_data() -> None:
     source = Source("data.cpp", ROOT, "DataCell.cpp", ((),), 2)
     parts = data_parts()
-    assertions = {"created_data": 7, "wire_data": 5}
+    assertions = {"created_data": 8, "wire_data": 5}
     if source.harnesses() != list(assertions) or list(DATA_MUTANTS) != list(assertions):
         fail("review data cell proof coverage")
     with tempfile.TemporaryDirectory() as tmp:
