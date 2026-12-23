@@ -78,7 +78,8 @@ def theorems(lean: Path = FORMAL / "lean") -> None:
         fail(f"{STATEMENTS.name} lists the theorems and what each one says")
 
     printed = [(table, FORMAL / "vectors" / f"{table}.txt") for table in TABLES]
-    printed += [(f"rules{kind}", FORMAL / "rules" / f"settlement{kind}") for kind in (".h", ".rs")]
+    for name, file in (("rules", "settlement"), ("receive", "receive")):
+        printed += [(name + kind, FORMAL / "rules" / (file + kind)) for kind in (".h", ".rs")]
     for name, file in printed:
         code, output = run(str(lean / ".lake/build/bin/vectors"), name)
         if code != 0 or output != file.read_text():
