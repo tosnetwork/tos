@@ -291,9 +291,10 @@ the retry calls and the return or fallback after the lambda.
   init and body in order with deduplication and the root mask, passes
   cumulative counts and the maximum successful depth, and distinguishes
   exhaustion from other errors. An empty return requests fallback.
-  Returning an integer, including zero, would instead end the action. Each read supplies arbitrary cumulative
-  counts, depth and error status. The already checked allowance and
-  end_reading calls are projected to inputs and observations.
+  An integer returns a result to the caller. Zero signals success and
+  −2 requests a retry if another layout is available. Each read supplies
+  arbitrary cumulative counts, depth and error status. The already checked
+  allowance and end_reading calls are projected to inputs and observations.
 * Packing starts with a fitting, unpacked result from reading, an empty
   prior size and 64-bit counts. A successful import interprets 16 bytes
   as an unsigned big-endian amount. The proof checks the net amount,
