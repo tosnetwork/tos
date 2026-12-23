@@ -297,6 +297,10 @@ before reading each layout or committing the result. Each replay starts
 from a fresh transaction and checks the outcome, published messages,
 balances, counters, time and fee effects. Additional high-bit accounts
 exercise full-width admission and debit on either side of the balance limit.
+Build and run test-send-paths [seed] [cases] for random sends through both
+paths, with the same test controls. It requires the same outcome in every
+field of the action phase, and a minimum of cases for each layout and result
+that the checked path commits. CI runs it with the fixed default seed.
 
 The ordered SEND fields are ordinal, effective result (1 for skipped),
 remaining balance, fine, action fee excluding fine, forwarding fees,
@@ -365,6 +369,33 @@ The 31 controls must fail a harness assertion. Inputs at the boundaries
 are symbolic. These checks leave the native traversal, codec internals,
 layout construction, error paths in the original handler and composition
 of the projected states to separate evidence.
+
+### Shared subtrees in the send reader
+
+Run `python3 formal/check.py bounded mutants` with a C++20 compiler.
+The storage harness exercises the constructor from `crypto/vm/boc.h`
+and the four single-root `add_used_storage` overloads from `crypto/vm/boc.cpp`.
+The optional initializer references a parent with one leaf. The body
+references both the parent and the leaf in either order. As in the send
+reader, the two roots skip both accounting charges, share one cache and
+stop on the first failure.
+
+ESBMC varies the 64-bit cell limit, each bit length from 0 through 1,023,
+both slice ownership paths, visit order and the ordinary, Merkle proof
+and Merkle update tags. Assertions check success, cumulative cells and
+bits, returned depths and both cache slots, including partial state on
+exhaustion. The bit limit retains its production default. For symbolic
+execution the driver copies the moving-slice and cell overloads at each
+of two child levels and redirects the recursive calls by name. Any call
+past those levels fails an assertion. Loop unwinding assertions remain
+enabled. A native driver also runs the extracted recursive source without
+renaming over 32,400 combinations of flags, tags, lengths and limits.
+Nine source mutations must each violate a storage harness assertion.
+
+The model supplies slice access, fixed identity keys, two map slots and
+error propagation. Tags test the depth rule independently of exotic cell
+validity. Arbitrary graphs, cell parsing, hashing, allocation and the
+composition with the caller remain outside this proof.
 
 ### Action-phase publication
 

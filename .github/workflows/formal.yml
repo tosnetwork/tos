@@ -18,6 +18,8 @@ on:
       - validator/impl/collator.cpp
       - validator/impl/validate-query.cpp
       - tdutils/td/utils/uint128.h
+      - crypto/vm/boc.h
+      - crypto/vm/boc.cpp
       - common/global-version.h
       - .github/workflows/formal.yml
   pull_request:
