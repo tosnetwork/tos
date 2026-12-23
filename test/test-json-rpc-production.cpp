@@ -2303,6 +2303,47 @@ TEST(BlockProductionServer, an_early_failure_leaves_its_slow_queries_counted) {
   ASSERT_EQ(fixture.call(seqno_params(5000)), ok_body("1", chain.expected));
 }
 
+TEST(BlockProductionServer, two_blocks_of_one_height_are_kept_and_computed_apart) {
+  const auto main = main_chain();
+  const auto fork = other_chain(5000);
+  ASSERT_EQ(main.point.id.seqno(), fork.point.id.seqno());
+  ASSERT_TRUE(main.point.id != fork.point.id);
+  ASSERT_TRUE(main.expected != fork.expected);
+  {
+    // One after the other: the result kept for the first block of the height
+    // does not answer for the second.
+    auto backend = std::make_shared<Backend>();
+    backend->add(main.point);
+    Fixture fixture(backend);
+    ASSERT_EQ(fixture.call(seqno_params(5000)), ok_body("1", main.expected));
+    backend->add(fork.point);
+    ASSERT_EQ(fixture.call(seqno_params(5000)), ok_body("1", fork.expected));
+    ASSERT_EQ(backend->counts().config, 2);
+    // And the second block's result is kept under its own id.
+    ASSERT_EQ(fixture.call(seqno_params(5000)), ok_body("1", fork.expected));
+    ASSERT_EQ(backend->counts().config, 2);
+  }
+  {
+    // Both waiting at the same time: two computations, not one shared.
+    auto backend = std::make_shared<Backend>();
+    backend->add(main.point);
+    backend->hold(false, true, false);
+    Fixture fixture(backend);
+    auto first = fixture.start(seqno_params(5000), "\"a\"");
+    ASSERT_TRUE(fixture.pump_until([&] { return backend->counts().held == 1; }, 5));
+    backend->add(fork.point);
+    auto second = fixture.start(seqno_params(5000), "\"b\"");
+    ASSERT_TRUE(fixture.pump_until([&] { return backend->counts().held == 2; }, 5));
+    ASSERT_EQ(backend->counts().config, 2);
+    backend->hold(false, false, false);
+    fixture.deliver(backend->take_held());
+    ASSERT_TRUE(fixture.pump_until([&] { return first->done && second->done; }));
+    ASSERT_EQ(first->answer(), ok_body("\"a\"", main.expected));
+    ASSERT_EQ(second->answer(), ok_body("\"b\"", fork.expected));
+    ASSERT_EQ(backend->counts().stats, static_cast<int>(main.spec.cp34.size() + fork.spec.cp34.size()));
+  }
+}
+
 TEST(BlockProductionServer, get_version_states_the_method_set_on_both_roles) {
   auto backend = std::make_shared<Backend>();
   for (bool gateway : {false, true}) {
