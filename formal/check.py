@@ -7,7 +7,8 @@
   check.py bounded    check both quorum paths, send settlement, admission, storage, trials, publication and action completion
   check.py mutants    break each checked piece and require the check to fail
   check.py copy       prove the cell bit copy and refute its mutations
-  check.py            all four
+  check.py data       verify ordinary cell payloads and no-hash serialization
+  check.py            all five
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
 
 `lake` and `esbmc` are taken from PATH.
@@ -121,6 +122,8 @@ ADAPTER = Source("adapter.cpp", ROOT / "crypto", "block/send-adapter.h", ((),), 
 # Pick the solver per obligation, including the mixed-width division.
 SOLVERS: dict[str, str] = {
     "copy_bits": "--bitwuzla",
+    "created_data": "--bitwuzla",
+    "wire_data": "--bitwuzla",
     "allowance_is_the_rule": "--bitwuzla",
     "reading_ends_by_the_rule": "--bitwuzla",
     "finishing_is_the_rule": "--bitwuzla",
@@ -724,6 +727,122 @@ def builder(broken: bool) -> None:
         print("bounded: 3 proofs over CellBuilder slice, store and link operations")
 
 
+def data_parts() -> dict[str, str]:
+    folder = ROOT / "crypto/vm/cells"
+    h = (folder / "DataCell.h").read_text()
+    c = (folder / "DataCell.cpp").read_text()
+    m = (folder / "LevelMask.h").read_text()
+    traits = (folder / "CellTraits.h").read_text()
+    for pin in ["Ordinary = 0,", "max_level = 3,", "hash_bytes = 32,", "depth_bytes = 2,"]:
+        if traits.count(pin) != 1:
+            fail("review ordinary cell traits")
+
+    def section(text: str, start: str, end: str) -> str:
+        if text.count(start) != 1 or text.count(end) != 1 or text.index(start) >= text.index(end):
+            fail(f"review cell layout between {start} and {end}")
+        return text[text.index(start) : text.index(end)]
+
+    def method(start: str) -> str:
+        if h.count(start) != 1:
+            fail(f"review data accessor {start}")
+        i = h.index(start)
+        return h[i : h.index("\n  }", i) + 4] + "\n"
+
+    accessors = "".join(
+        method(key)
+        for key in [
+            "LevelMask get_level_mask() const override {",
+            "unsigned get_refs_cnt() const {",
+            "unsigned get_bits() const {",
+            "const unsigned char* get_data() const {",
+            "Ref<Cell> get_ref(unsigned idx) const {",
+            "bool is_special() const {",
+            "int get_serialized_size(bool with_hashes = false) const {",
+            "td::uint8 construct_d1(td::uint32 level) const {",
+            "td::uint8 construct_d2() const {",
+        ]
+    ).replace(" const override {", " const {")
+    wire = section(
+        c, "int DataCell::serialize(unsigned char* buff,", "std::string DataCell::serialize()"
+    )
+    # Exclude the optional stored hashes and assert that this branch is unreachable.
+    hashed = section(wire, "  if (with_hashes) {", "  std::memcpy(buff + 2, get_data(), len - 2);")
+    return {
+        "serialize": wire.replace(hashed, "  assert(!with_hashes);\n"),
+        "accessors": accessors,
+        "fields": section(
+            h, "  unsigned bit_length_ : 11;", "  std::array<Ref<Cell>, max_refs> refs_{};"
+        ),
+        "construct": section(c, "DataCell::DataCell(int bit_length,", "\n}  // namespace vm"),
+        "info": section(h, "struct LevelInfo {", "}  // namespace detail"),
+        "mask": section(m, "class LevelMask {", "  LevelMask apply_or(")
+        + " private:\n  td::uint32 mask_;\n};\n",
+        "payload": section(
+            c, "  auto mutable_data = cell.trailer_", "  auto level_info = new (cell.trailer_)"
+        ),
+        "refs": section(
+            c, "  for (int i = 0; i < cell.refs_cnt_; ++i)", "  return Ref{allocated_cell,"
+        ),
+    }
+
+
+DATA_MUTANTS = {
+    "created_data": (
+        ("bit_length_(bit_length)", "bit_length_(0)"),
+        ("refs_cnt_(static_cast<td::uint8>(refs_cnt))", "refs_cnt_(0)"),
+        ("level_(static_cast<td::uint8>(level_mask.get_level()))", "level_(0)"),
+        ("level_mask_(level_mask.get_mask())", "level_mask_(0)"),
+        ("cell.trailer_ + level_info_size", "cell.trailer_ + level_info_size - 1"),
+        ("data.data(), (bit_length + 7) / 8", "data.data(), bit_length / 8"),
+        ("last_byte |= 1;", "last_byte |= 0;"),
+        ("last_byte >>= (7 - bit_length % 8);", "last_byte >>= (8 - bit_length % 8);"),
+        ("cell.refs_[i] = refs[i];", "cell.refs_[i] = refs[0];"),
+        ("return refs_[idx];", "return refs_[0];"),
+        ("if (idx >= refs_cnt_)", "if (idx != 0 || idx >= refs_cnt_)"),
+    ),
+    "wire_data": (
+        ("if (len > buff_size)", "if (len >= buff_size)"),
+        ("return 0;", "return 1;"),
+        ("get_bits() + 23", "get_bits() + 22"),
+        ("construct_d1(max_level)", "construct_d1(0)"),
+        ("get_mask() << 5", "get_mask() << 4"),
+        ("buff[1] = construct_d2();", "buff[1] = 0;"),
+        ("bit_length_ / 8 + (bit_length_ + 7) / 8", "bit_length_ / 8 * 2"),
+        ("buff + 2, get_data()", "buff + 1, get_data()"),
+        ("return len + hs;", "return len - 1;"),
+    ),
+}
+
+
+def cell_data() -> None:
+    source = Source("data.cpp", ROOT, "DataCell.cpp", ((),), 2)
+    parts = data_parts()
+    assertions = {"created_data": 7, "wire_data": 5}
+    if source.harnesses() != list(assertions) or list(DATA_MUTANTS) != list(assertions):
+        fail("review data cell proof coverage")
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, fragment in parts.items():
+            (Path(tmp) / f"{name}.inc").write_text(fragment)
+        for harness, count in assertions.items():
+            code, output = source.esbmc(
+                harness, Path(tmp), "--array-flattener", "--scalarize-structs", "--unwind", "131"
+            )
+            checked = re.findall(
+                rf"PASSED +\[{harness}\.assertion\.\d+\] +line +\d+ +assertion ", output
+            )
+            if (
+                code
+                or "VERIFICATION SUCCESSFUL" not in output
+                or "VERIFICATION FAILED" in output
+                or len(checked) != count
+            ):
+                fail(f"production {harness}", output)
+            print(f"data: {harness} passed {count} assertions", flush=True)
+    # Use native solver arrays to locate counterexamples without expanding all bytes.
+    check_extracted(source, parts, DATA_MUTANTS, 131, True)
+    print(f"data: {sum(map(len, DATA_MUTANTS.values()))} edits refused")
+
+
 PUBLICATION_MUTANTS = (
     ("if (!finish(before,", "if (!end.packed || !finish(before,"),
     ("std::move(reserve)", "std::move(fines)"),
@@ -1105,7 +1224,13 @@ def mutants() -> None:
 
 
 def main() -> None:
-    checks = {"theorems": theorems, "bounded": bounded, "mutants": mutants, "copy": copies}
+    checks = {
+        "theorems": theorems,
+        "bounded": bounded,
+        "mutants": mutants,
+        "copy": copies,
+        "data": cell_data,
+    }
     chosen = sys.argv[1:] or list(checks)
     if chosen == ["statements"]:
         print(statements(FORMAL / "lean"), end="")
