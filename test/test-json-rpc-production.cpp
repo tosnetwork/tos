@@ -282,7 +282,10 @@ class Backend {
 
   void add(const ChainPoint &point) {
     std::lock_guard<std::mutex> guard(mutex_);
+    // The block answered for a height is the one added last; every block
+    // added stays served under its own complete id.
     blocks_[point.id.seqno()] = point;
+    by_id_[point.id] = point;
     head_ = std::max(head_, point.id.seqno());
   }
 
@@ -336,6 +339,38 @@ class Backend {
     std::lock_guard<std::mutex> guard(mutex_);
     zero_head_ = value;
   }
+  // Applied to the block id of the answer that fixes the block, for a lookup
+  // by height and for the head alike.
+  void tamper_resolve(std::function<void(tos::BlockIdExt &)> tamper) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    tamper_resolve_ = std::move(tamper);
+  }
+  // As the fail_* calls above, but the query itself succeeds and its answer
+  // is the serialized error object -- what a node's own refusal looks like
+  // when it arrives.
+  struct WireError {
+    int code;
+    std::string message;
+  };
+  void wire_error_on_resolve(std::optional<WireError> error) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    resolve_wire_error_ = std::move(error);
+  }
+  void wire_error_on_config(std::optional<WireError> error) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    config_wire_error_ = std::move(error);
+  }
+  void wire_error_on_stats_at(int index, WireError error) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    stats_wire_error_index_ = index;
+    stats_wire_error_ = std::move(error);
+  }
+  // A statistics query scripted to fail is answered at once even while
+  // statistics answers are held: one fast failure among slow answers.
+  void failures_skip_the_hold(bool value) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    failures_skip_hold_ = value;
+  }
 
   // ── observations ──
   struct Counts {
@@ -344,6 +379,8 @@ class Backend {
     int stats{0};
     std::size_t held{0};
     std::size_t max_stats_in_flight{0};
+    // The most answers of any kind held at one moment.
+    std::size_t max_held{0};
   };
   Counts counts() {
     std::lock_guard<std::mutex> guard(mutex_);
@@ -411,6 +448,9 @@ class Backend {
           head_ = head_after_first_stats_;
         }
         answer = answer_stats(index, tos::create_block_id(get.id_), get.start_after_);
+        if (failures_skip_hold_ && (index == stats_error_index_ || index == stats_wire_error_index_)) {
+          held = false;
+        }
         if (held) {
           stats_in_flight_++;
           counts_.max_stats_in_flight = std::max(counts_.max_stats_in_flight, stats_in_flight_);
@@ -422,6 +462,7 @@ class Backend {
     }
     if (held) {
       held_.push_back(Held{std::move(promise), std::move(answer)});
+      counts_.max_held = std::max(counts_.max_held, held_.size());
       return;
     }
     promise.set_result(std::move(answer));
@@ -429,13 +470,23 @@ class Backend {
 
  private:
   const ChainPoint *find(const tos::BlockIdExt &id) const {
-    auto it = blocks_.find(id.seqno());
-    return it != blocks_.end() && it->second.id == id ? &it->second : nullptr;
+    auto it = by_id_.find(id);
+    return it != by_id_.end() ? &it->second : nullptr;
+  }
+
+  tos::BlockIdExt resolved_id(tos::BlockIdExt id) const {
+    if (tamper_resolve_) {
+      tamper_resolve_(id);
+    }
+    return id;
   }
 
   td::Result<td::BufferSlice> answer_lookup(td::uint32 seqno) {
     if (resolve_error_) {
       return resolve_error_->clone();
+    }
+    if (resolve_wire_error_) {
+      return lite_error(resolve_wire_error_->code, resolve_wire_error_->message);
     }
     auto redirect = redirects_.find(seqno);
     auto it = blocks_.find(redirect == redirects_.end() ? seqno : redirect->second);
@@ -443,12 +494,15 @@ class Backend {
       return lite_error(tos::ErrorCode::notready, "ltdb: block not found");
     }
     return tos::create_serialize_tl_object<tos::lite_api::liteServer_blockHeader>(
-        tos::create_tl_lite_block_id(it->second.id), 1, td::BufferSlice());
+        tos::create_tl_lite_block_id(resolved_id(it->second.id)), 1, td::BufferSlice());
   }
 
   td::Result<td::BufferSlice> answer_head() {
     if (resolve_error_) {
       return resolve_error_->clone();
+    }
+    if (resolve_wire_error_) {
+      return lite_error(resolve_wire_error_->code, resolve_wire_error_->message);
     }
     tos::BlockIdExt last;
     if (zero_head_) {
@@ -461,7 +515,7 @@ class Backend {
       last = it->second.id;
     }
     return tos::create_serialize_tl_object<tos::lite_api::liteServer_masterchainInfo>(
-        tos::create_tl_lite_block_id(last), td::Bits256::zero(),
+        tos::create_tl_lite_block_id(resolved_id(last)), td::Bits256::zero(),
         tos::create_tl_object<tos::lite_api::tosNode_zeroStateIdExt>(tos::masterchainId, td::Bits256::zero(),
                                                                      td::Bits256::zero()));
   }
@@ -469,6 +523,9 @@ class Backend {
   td::Result<td::BufferSlice> answer_config(const tos::BlockIdExt &id) {
     if (config_error_) {
       return config_error_->clone();
+    }
+    if (config_wire_error_) {
+      return lite_error(config_wire_error_->code, config_wire_error_->message);
     }
     const auto *point = find(id);
     if (point == nullptr) {
@@ -491,6 +548,9 @@ class Backend {
     if (index == stats_error_index_) {
       return stats_error_.clone();
     }
+    if (index == stats_wire_error_index_) {
+      return lite_error(stats_wire_error_.code, stats_wire_error_.message);
+    }
     const auto *point = find(id);
     if (point == nullptr) {
       return lite_error(tos::ErrorCode::notready, "block is not applied");
@@ -510,6 +570,7 @@ class Backend {
 
   std::mutex mutex_;
   std::map<td::uint32, ChainPoint> blocks_;
+  std::map<tos::BlockIdExt, ChainPoint> by_id_;
   td::uint32 head_{0};
   td::uint32 head_after_first_stats_{0};
   bool zero_head_{false};
@@ -521,6 +582,12 @@ class Backend {
   std::optional<td::Status> resolve_error_;
   int stats_error_index_{-1};
   td::Status stats_error_;
+  std::function<void(tos::BlockIdExt &)> tamper_resolve_;
+  std::optional<WireError> resolve_wire_error_;
+  std::optional<WireError> config_wire_error_;
+  int stats_wire_error_index_{-1};
+  WireError stats_wire_error_{0, ""};
+  bool failures_skip_hold_{false};
   std::function<void(ro_verify::ConfigReply &)> tamper_config_;
   int tamper_stats_index_{-1};
   std::function<void(ro_verify::StatsReply &)> tamper_stats_;
@@ -547,11 +614,16 @@ struct Call {
 // `backend` in place of the node. The scheduler is pumped by the test itself.
 class Fixture {
  public:
-  explicit Fixture(std::shared_ptr<Backend> backend, bp::Limits limits = {}, bool gateway = true)
+  // `query_timeout`, when positive, replaces the server's per-query timeout.
+  explicit Fixture(std::shared_ptr<Backend> backend, bp::Limits limits = {}, bool gateway = true,
+                   double query_timeout = 0)
       : backend_(std::move(backend)), scheduler_({2}) {
     tos::JsonRpcServer::Options options;
     options.readonly = true;
     options.block_production_limits = limits;
+    if (query_timeout > 0) {
+      options.request_timeout = query_timeout;
+    }
     if (gateway) {
       options.role = tos::json_rpc::ServerRole::gateway;
     }
@@ -638,6 +710,11 @@ class Fixture {
         one.promise.set_result(std::move(one.answer));
       }
     });
+  }
+
+  // Destroys held answers undelivered, as a backend that gave up on them.
+  void drop(std::vector<Backend::Held> held) {
+    scheduler_.run_in_context([&] { held.clear(); });
   }
 
   Backend &backend() {
