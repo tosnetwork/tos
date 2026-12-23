@@ -2050,6 +2050,63 @@ TEST(BlockProductionServer, the_byte_budget_ends_the_call_without_a_partial_tabl
   ASSERT_EQ(backend->counts().config, 2);
 }
 
+TEST(BlockProductionServer, the_first_answer_must_be_a_complete_block_id) {
+  const auto chain = main_chain();
+  auto refused_twice = [](Fixture &fixture, Backend &backend, const std::string &params) {
+    for (int attempt = 1; attempt <= 2; attempt++) {
+      auto body = fixture.call(params);
+      LOG_IF(ERROR, !has_error(body, "EVIDENCE_INVALID", -32603, false)) << body;
+      ASSERT_TRUE(has_error(body, "EVIDENCE_INVALID", -32603, false));
+      // Nothing was asked under the id, and the second call was not answered
+      // from anything the first one left: it fixed its block again.
+      auto counts = backend.counts();
+      ASSERT_EQ(counts.resolve, attempt);
+      ASSERT_EQ(counts.config, 0);
+      ASSERT_EQ(counts.stats, 0);
+    }
+  };
+  {
+    // A zero file hash in every answer: no proof involves the file hash, so
+    // the backend below is consistent from the first answer to the last.
+    auto point = chain.point;
+    point.id.file_hash.set_zero();
+    auto backend = std::make_shared<Backend>();
+    backend->add(point);
+    Fixture fixture(backend);
+    refused_twice(fixture, *backend, seqno_params(5000));
+  }
+  {
+    // A zero root hash.
+    auto backend = std::make_shared<Backend>();
+    backend->add(chain.point);
+    backend->tamper_resolve([](tos::BlockIdExt &id) { id.root_hash.set_zero(); });
+    Fixture fixture(backend);
+    refused_twice(fixture, *backend, seqno_params(5000));
+    // With an honest first answer the same server reads the block in full.
+    backend->tamper_resolve({});
+    ASSERT_EQ(fixture.call(seqno_params(5000)), ok_body("1", chain.expected));
+    ASSERT_EQ(backend->counts().config, 1);
+  }
+  {
+    // No height asked for, and the head answered at a height no block has.
+    auto backend = std::make_shared<Backend>();
+    backend->add(chain.point);
+    backend->tamper_resolve([](tos::BlockIdExt &id) { id.id.seqno = 0x80000000u; });
+    Fixture fixture(backend);
+    refused_twice(fixture, *backend, "{}");
+  }
+  {
+    // The head with a zero hash, either one.
+    for (bool root : {true, false}) {
+      auto backend = std::make_shared<Backend>();
+      backend->add(chain.point);
+      backend->tamper_resolve([root](tos::BlockIdExt &id) { (root ? id.root_hash : id.file_hash).set_zero(); });
+      Fixture fixture(backend);
+      refused_twice(fixture, *backend, "{}");
+    }
+  }
+}
+
 TEST(BlockProductionServer, get_version_states_the_method_set_on_both_roles) {
   auto backend = std::make_shared<Backend>();
   for (bool gateway : {false, true}) {

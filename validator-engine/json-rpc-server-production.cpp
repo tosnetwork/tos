@@ -671,7 +671,9 @@ class JsonRpcServer::BlockProductionRequest final : public td::actor::Actor {
 
  private:
   // The block every later answer is held to. It is taken from the first
-  // answer only after that answer is checked against what was asked.
+  // answer only after that answer is checked against what was asked and is a
+  // complete block id. Which block of that height it is, is the backend's
+  // word: nothing in the first answer is verified against anything else.
   td::Result<BlockIdExt> fixed_block(td::Result<td::BufferSlice> result) {
     if (result.is_error()) {
       return block_production::upstream_failure(result.error(),
@@ -706,6 +708,12 @@ class JsonRpcServer::BlockProductionRequest final : public td::actor::Actor {
     if (block.id.seqno == 0) {
       // The zero state has no block whose header could prove it.
       return refusal(Failure::block_unavailable, "getBlockProduction: the zero state is not served by this method");
+    }
+    // A height out of range or an all-zero hash names no block. Such an id
+    // would compare equal to itself in every later answer, so it is refused
+    // here, before anything is asked or kept under it.
+    if (!block.is_valid_full()) {
+      return refusal(Failure::evidence_invalid, "getBlockProduction: the block answer is not a complete block id");
     }
     return block;
   }
