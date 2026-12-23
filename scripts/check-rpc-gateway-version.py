@@ -11,14 +11,17 @@ configuration that names a closed loopback port, and requires that:
   * the commit and its date are the ones the engine binary of the same build
     prints for --version, or null where that binary prints nothing of the
     right shape;
-  * the answer is the fixed object, byte for byte, on the JSON-RPC route.
+  * the answer is the fixed object, byte for byte, on the JSON-RPC route;
+  * started again with an API key configured, it gives the same answer to a
+    call with the key and refuses a call without it, and the refusal carries
+    none of the build values.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -28,9 +31,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-COMMIT = re.compile(r"[0-9a-f]{40}")
-COMMIT_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}")
-VERSION_LINE = re.compile(r"\[ Commit: (.*), Date: (.*)\]")
+# The live suite derives the same expectation from the same parser.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test/json-rpc"))
+from build_version import BuildVersionError, recorded_build  # noqa: E402
+
 STARTUP_SECONDS = 60
 # A syntactically valid configuration; nothing listens on the port it names.
 LITESERVERS = {
@@ -56,27 +60,25 @@ def free_loopback_port() -> int:
         return probe.getsockname()[1]
 
 
-def recorded_build(engine: Path) -> tuple[str | None, str | None]:
-    """The commit and date the build recorded, as getVersion must report them."""
-    completed = subprocess.run(
-        [str(engine), "--version"], capture_output=True, text=True, timeout=60, check=False
-    )
-    match = VERSION_LINE.search(completed.stdout)
-    if completed.returncode != 0 or match is None:
-        raise CheckError(f"{engine.name} --version printed no build information")
-    commit, date = match.group(1), match.group(2)
-    return (
-        commit if COMMIT.fullmatch(commit) else None,
-        date if COMMIT_DATE.fullmatch(date) else None,
-    )
-
-
-def fetch(url: str, body: bytes | None = None) -> str:
+def fetch(url: str, body: bytes | None = None, key: str | None = None) -> str:
     request = urllib.request.Request(url, data=body)
     if body is not None:
         request.add_header("Content-Type", "application/json")
+    if key is not None:
+        request.add_header("X-API-Key", key)
     with urllib.request.urlopen(request, timeout=10) as response:
         return response.read().decode()
+
+
+def refused(url: str, body: bytes | None = None) -> str:
+    """The body of the 401 a keyless call must get; any other outcome fails."""
+    try:
+        answer = fetch(url, body)
+    except urllib.error.HTTPError as error:
+        if error.code != 401:
+            raise CheckError(f"{url} without the key answered status {error.code}") from error
+        return error.read().decode()
+    raise CheckError(f"{url} without the key answered {answer!r} instead of refusing")
 
 
 def wait_until_listening(base: str, service: subprocess.Popen) -> None:
@@ -92,36 +94,39 @@ def wait_until_listening(base: str, service: subprocess.Popen) -> None:
     raise CheckError(f"the service did not listen within {STARTUP_SECONDS} s")
 
 
-def check(service_binary: Path, engine: Path, workdir: Path) -> str:
-    commit, date = recorded_build(engine)
+POST_BODY = b'{"jsonrpc":"2.0","id":1,"method":"getVersion"}'
+
+
+def check_once(service_binary: Path, workdir: Path, wire: str, key: str | None) -> None:
+    """Start the service, with an API key configured when `key` is given, and
+    check both routes; with a key, also that a keyless call is refused and
+    that the refusal carries none of the build values."""
     config = workdir / "liteservers.json"
     config.write_text(json.dumps(LITESERVERS))
+    command = [str(service_binary), "-C", str(config), "--readonly"]
+    if key is not None:
+        key_file = workdir / "api-key"
+        key_file.write_text(key + "\n")
+        key_file.chmod(0o600)
+        command += ["--api-key-file", str(key_file)]
     port = free_loopback_port()
     base = f"http://127.0.0.1:{port}"
-    with (workdir / "service.log").open("w") as log:
-        service = subprocess.Popen(
-            [str(service_binary), "-C", str(config), "--listen", f"127.0.0.1:{port}", "--readonly"],
-            cwd=workdir,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
+    command += ["--listen", f"127.0.0.1:{port}"]
+    name = "service-with-key.log" if key is not None else "service.log"
+    with (workdir / name).open("w") as log:
+        service = subprocess.Popen(command, cwd=workdir, stdout=log, stderr=subprocess.STDOUT)
         try:
             wait_until_listening(base, service)
-            expected = {
-                "client": "tos",
-                "commit": commit,
-                "commit_date": date,
-                "rpc_api": 1,
-                "role": "gateway",
-            }
-            wire = json.dumps(expected, separators=(",", ":"))
-            answer = fetch(base + "/jsonRPC", b'{"jsonrpc":"2.0","id":1,"method":"getVersion"}')
+            answer = fetch(base + "/jsonRPC", POST_BODY, key)
             if answer != '{"jsonrpc":"2.0","id":1,"result":' + wire + "}":
                 raise CheckError(f"POST /jsonRPC answered {answer!r}, expected result {wire}")
-            answer = fetch(base + "/getVersion")
+            answer = fetch(base + "/getVersion", None, key)
             if answer != '{"jsonrpc":"2.0","id":null,"result":' + wire + "}":
                 raise CheckError(f"GET /getVersion answered {answer!r}, expected result {wire}")
-            return wire
+            if key is not None:
+                for body in (refused(base + "/jsonRPC", POST_BODY), refused(base + "/getVersion")):
+                    if "UNAUTHORIZED" not in body or "commit" in body:
+                        raise CheckError(f"the keyless refusal is {body!r}")
         finally:
             service.terminate()
             try:
@@ -129,6 +134,22 @@ def check(service_binary: Path, engine: Path, workdir: Path) -> str:
             except subprocess.TimeoutExpired:
                 service.kill()
                 service.wait(timeout=30)
+
+
+def check(service_binary: Path, engine: Path, workdir: Path) -> str:
+    commit, date = recorded_build(engine)
+    expected = {
+        "client": "tos",
+        "commit": commit,
+        "commit_date": date,
+        "rpc_api": 1,
+        "role": "gateway",
+    }
+    wire = json.dumps(expected, separators=(",", ":"))
+    check_once(service_binary, workdir, wire, None)
+    # A disposable key, made here and gone with the working directory.
+    check_once(service_binary, workdir, wire, secrets.token_hex(24))
+    return wire
 
 
 def main() -> int:
@@ -143,7 +164,13 @@ def main() -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="rpc-gateway-version-") as tmp:
             wire = check(args.binary.resolve(), args.engine.resolve(), Path(tmp))
-    except (CheckError, OSError, subprocess.SubprocessError, urllib.error.URLError) as error:
+    except (
+        CheckError,
+        BuildVersionError,
+        OSError,
+        subprocess.SubprocessError,
+        urllib.error.URLError,
+    ) as error:
         print(f"RPC_GATEWAY_VERSION_FAILURE: {error}", file=sys.stderr)
         return 1
     print(f"rpc gateway version: {wire}")
