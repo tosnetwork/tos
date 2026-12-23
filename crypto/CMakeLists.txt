@@ -728,6 +728,10 @@ tos_test(test-send-settlement)
 add_executable(test-plain-dispatch block/test-plain-dispatch.cpp)
 target_link_libraries(test-plain-dispatch PRIVATE tos_block)
 tos_test(test-plain-dispatch)
+# The receiving side of a failed transfer against the rules printed by its proved definitions.
+add_executable(test-receive-rules block/test-receive-rules.cpp)
+target_link_libraries(test-receive-rules PRIVATE tos_block)
+tos_test(test-receive-rules)
 # Compile test controls into this executable only, never the production library.
 add_executable(test-plain-probe EXCLUDE_FROM_ALL block/test-plain-dispatch.cpp block/transaction.cpp)
 target_compile_definitions(test-plain-probe PRIVATE TOS_TEST_PLAIN_SEND)
