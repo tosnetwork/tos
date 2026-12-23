@@ -348,7 +348,9 @@ such slices. A value that holds only one or two makes reads of older blocks
 (history queries, peers catching up) reopen a whole slice each time. The slices
 being written and the most recently read older slice stay open even above the
 limit. The node lowers the value to half of its file-descriptor limit
-(`RLIMIT_NOFILE`) when that is smaller, and logs a warning. A value of
+(`RLIMIT_NOFILE`) when that is smaller, and logs a warning; the older slice is
+closed too when the open files exceed that half. Allow the node at least 65,536
+open files (`LimitNOFILE` in a systemd unit). A value of
 `0` disables the limit and should only be used for a measured archival workload
 with deliberately provisioned file-descriptor and memory limits.
 

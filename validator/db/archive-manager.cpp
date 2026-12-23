@@ -1170,7 +1170,8 @@ void ArchiveManager::start_up() {
       LOG(WARNING) << "archive open-file limit lowered from " << configured << " to " << limit
                    << ": the process may open only " << descriptor_limit << " files";
     }
-    archive_lru_ = td::actor::create_actor<ArchiveLru>("archive_lru", limit);
+    archive_lru_ =
+        td::actor::create_actor<ArchiveLru>("archive_lru", limit, archive_descriptor_share(descriptor_limit));
   }
   if (!opts_->get_disable_rocksdb_stats()) {
     statistics_.init();

@@ -1854,8 +1854,11 @@ size_t bounded_open_archive_files(size_t configured, td::uint64 descriptor_limit
   if (configured == 0 || descriptor_limit == 0) {
     return configured;
   }
-  const td::uint64 share = std::max<td::uint64>(descriptor_limit / 2, 1);
-  return static_cast<size_t>(std::min<td::uint64>(configured, share));
+  return static_cast<size_t>(std::min<td::uint64>(configured, archive_descriptor_share(descriptor_limit)));
+}
+
+td::uint64 archive_descriptor_share(td::uint64 descriptor_limit) {
+  return descriptor_limit == 0 ? 0 : std::max<td::uint64>(descriptor_limit / 2, 1);
 }
 
 static std::tuple<td::uint32, bool, bool> to_tuple(const PackageId &id) {
@@ -1909,7 +1912,12 @@ void ArchiveLru::enforce_limit() {
   // every read of an older slice open and close all of its files again. This
   // counts slices, not descriptors: a slice with active queries closes only
   // when they finish.
-  while (total_files_ > max_total_files_ && lru_.size() > 1) {
+  // It is closed too when the open files exceed the descriptor share: a slice
+  // is opened before the LRU hears of it, so there must be room for one more.
+  const auto must_close = [&] {
+    return lru_.size() > 1 || (descriptor_share_ != 0 && total_files_ > descriptor_share_);
+  };
+  while (total_files_ > max_total_files_ && !lru_.empty() && must_close()) {
     auto it = lru_.begin();
     auto it2 = slices_.find(to_tuple(it->second));
     lru_.erase(it);

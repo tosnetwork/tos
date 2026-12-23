@@ -303,10 +303,15 @@ class ArchiveSlice : public td::actor::Actor {
 // the rest of the node needs. A configured 0 (no limit) stays 0, and a
 // descriptor_limit of 0 means it is not known.
 size_t bounded_open_archive_files(size_t configured, td::uint64 descriptor_limit);
+// Half of the process descriptor limit, at least 1; 0 if the limit is not known.
+td::uint64 archive_descriptor_share(td::uint64 descriptor_limit);
 
 class ArchiveLru : public td::actor::Actor {
  public:
-  explicit ArchiveLru(size_t max_total_files) : max_total_files_(max_total_files) {
+  // Above max_total_files the last evictable slice stays open, but only while
+  // the open files fit in descriptor_share (0: not known, no such check).
+  explicit ArchiveLru(size_t max_total_files, td::uint64 descriptor_share = 0)
+      : max_total_files_(max_total_files), descriptor_share_(descriptor_share) {
     CHECK(max_total_files_ > 0);
   }
   void on_query(td::actor::ActorId<ArchiveSlice> slice, PackageId id, size_t files_count);
@@ -324,6 +329,7 @@ class ArchiveLru : public td::actor::Actor {
   std::map<size_t, PackageId> lru_;
   size_t total_files_ = 0;
   size_t max_total_files_ = 0;
+  td::uint64 descriptor_share_ = 0;
   std::vector<PackageId> permanent_slices_;
 
   void enforce_limit();

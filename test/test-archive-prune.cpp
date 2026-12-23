@@ -1702,12 +1702,12 @@ void lru_keeps_one_slice(const std::string &root) {
     std::filesystem::create_directories(root + id.path());
   }
   const auto run = [&](size_t limit, const std::vector<size_t> &reads, td::uint64 max_opens, size_t max_open_now,
-                       const char *message) {
+                       const char *message, td::uint64 descriptor_share = 0) {
     td::actor::Scheduler scheduler({2});
     td::actor::ActorOwn<ArchiveLru> lru;
     std::vector<td::actor::ActorOwn<ArchiveSlice>> slices;
     scheduler.run_in_context([&] {
-      lru = td::actor::create_actor<ArchiveLru>("lru", limit);
+      lru = td::actor::create_actor<ArchiveLru>("lru", limit, descriptor_share);
       td::actor::send_closure(lru, &ArchiveLru::set_permanent_slices, std::vector<PackageId>{ids.back()});
       for (const auto &id : ids) {
         slices.push_back(
@@ -1754,6 +1754,8 @@ void lru_keeps_one_slice(const std::string &root) {
   run(1, {0, 3, 0, 3, 0, 3, 0}, 1, 2, "reads of one older slice next to the current one open it once");
   run(1, {0, 1, 2, 0, 1, 2}, 6, 2, "above the limit only one older slice stays open");
   run(1000, {0, 1, 2, 0, 1, 2}, 3, 4, "slices within the limit are opened once each");
+  run(1, {0, 1, 2, 0, 1, 2}, 6, 1, "no older slice stays open when the open files exceed the descriptor share", 1);
+  run(1, {0, 3, 0, 3, 0, 3, 0}, 1, 2, "an older slice stays open when the descriptor share has room", 1000);
   release_handles();
 }
 
@@ -1764,6 +1766,8 @@ void descriptor_share() {
   check(bounded_open_archive_files(0, 1024) == 0, "no limit stays no limit");
   check(bounded_open_archive_files(4096, 0) == 4096, "an unknown descriptor limit changes nothing");
   check(bounded_open_archive_files(4096, 1) == 1, "the result never becomes 0, which would mean no limit");
+  check(archive_descriptor_share(1024) == 512 && archive_descriptor_share(1) == 1 && archive_descriptor_share(0) == 0,
+        "the share is half of the limit, never 0 for a known limit");
   auto now = td::get_rlimit(td::RlimitType::nofile);
   check(now.is_ok() && now.ok() > 0, "the process descriptor limit is readable");
 }
