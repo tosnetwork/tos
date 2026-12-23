@@ -618,6 +618,7 @@ RENT_MUTANTS = (
     ("partial", "b.mul_short(delta)", "b.mul_short(delta + 1)", "any_time", AMOUNT),
     ("partial", "  payment += b;", "  payment = b;", "any_time", AMOUNT),
     ("partial", "(long long)storage_used.bits", "(unsigned)storage_used.bits", "any_width", AMOUNT, "--bitwuzla"),
+    ("partial", "  payment += b;", "  payment.n = static_cast<td::uint64>(payment.n) + b.n;", "any_width", AMOUNT, "--bitwuzla"),
     ("sum", "|| !last_paid", "", "every_period", SECONDS),
     ("sum", "|| is_special", "", "every_period", SECONDS),
     ("sum", "valid_since > last_paid", "valid_since > now", "every_period", SECONDS),
@@ -626,6 +627,8 @@ RENT_MUTANTS = (
     ("sum", "std::min(now, pricing[i + 1].valid_since)", "pricing[i + 1].valid_since", "every_period", SECONDS),
     ("sum", "    upto = valid_until;\n", "", "every_period", SECONDS),
     ("sum", "rshift(total, 16, 1)", "rshift(total, 16, -1)", "every_period", ROUNDED),
+    ("sum", "  return td::rshift(", "  if (total.value.n >= (Wide{1} << 68)) {\n    return td::zero_refint();\n  }\n  return td::rshift(",
+     "every_period", ROUNDED),
 )  # fmt: skip
 
 

@@ -17,6 +17,7 @@
 extern "C" std::uint64_t nondet_ulong();
 extern "C" unsigned nondet_uint();
 extern "C" bool nondet_bool();
+extern "C" __int128 nondet_int128();
 #define FAIL_UNLESS(x) assert(x)
 
 using Wide = __int128;
@@ -116,7 +117,7 @@ static struct {
   bool masterchain;
   bool seen[kPrices];
   tos::UnixTime seconds[kPrices];
-  std::uint64_t amount[kPrices];
+  Wide amount[kPrices];
 } parts;
 static bool any_payment(td::BigInt256& payment, tos::UnixTime delta, const StoragePrices& prices,
                         const StorageUsed& storage_used, bool is_mc) {
@@ -134,7 +135,15 @@ static bool any_payment(td::BigInt256& payment, tos::UnixTime delta, const Stora
 }  // namespace block
 using block::parts;
 
-// Every product stays below 2^121. The prices in use have 19 bits.
+// What a price comes to stays below 2^121: two products of 40, 48 and 32 bits. The sum of eight
+// stays below 2^124. The prices in
+// use have 19 bits.
+static Wide below(unsigned width) {
+  const Wide n = nondet_int128();
+  __ESBMC_assume(n >= 0 && n < Wide{1} << width);
+  return n;
+}
+
 static std::uint64_t price() {
   const std::uint64_t n = nondet_ulong();
   __ESBMC_assume(n < std::uint64_t{1} << 40);
@@ -150,7 +159,7 @@ static std::uint64_t used() {
 static void one_period(const StorageUsed& storage, unsigned seconds) {
   const block::StoragePrices p{0, price(), price(), price(), price()};
   const bool masterchain = nondet_bool();
-  const Wide before = nondet_ulong();
+  const Wide before = below(124);
   td::BigInt256 total{before};
   assert(block::add_partial_storage_payment(total, seconds, p, storage, masterchain));
   const auto rule = masterchain
@@ -191,7 +200,7 @@ extern "C" void every_period() {
     __ESBMC_assume(!i || i >= count || prices.at[i - 1].valid_since < prices.at[i].valid_since);
     parts.seen[i] = false;
     parts.seconds[i] = 0;
-    parts.amount[i] = nondet_ulong();
+    parts.amount[i] = below(121);
   }
   const StorageUsed storage{0, 0};
   const tos::UnixTime now = nondet_uint(), paid = nondet_uint();
@@ -215,8 +224,8 @@ extern "C" void every_period() {
     }
   }
 #ifdef REACHABLE
-  const bool hard_case =
-      count == kPrices && paid > prices.at[0].valid_since && now > prices.at[count - 1].valid_since && total > 1;
+  const bool hard_case = count == kPrices && paid > prices.at[0].valid_since &&
+                         now > prices.at[count - 1].valid_since && total > UINT64_MAX && total % 65536;
   assert(!hard_case);
 #endif
   assert(fee.value.n == static_cast<Wide>(rent_rules::round_up(total)));
