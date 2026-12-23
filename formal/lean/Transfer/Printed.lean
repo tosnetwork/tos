@@ -277,20 +277,24 @@ def Term.show (s : Syntax) (params : List String) : Term → String
   | .ifEq x y a b =>
     s.choose s!"{x.show s params} == {y.show s params}" (a.show s params) (b.show s params)
 
-def cppFile : List String :=
-  ["// Printed by formal/lean from Transfer/Printed.lean; do not edit.",
-   "#pragma once", "", "namespace rules {", "", "using u128 = __uint128_t;"] ++
+def cppOf (source space : String) (rules : List Rule) : List String :=
+  [s!"// Printed by formal/lean from Transfer/{source}.lean; do not edit.",
+   "#pragma once", "", s!"namespace {space} \{", "", "using u128 = __uint128_t;"] ++
   rules.flatMap (fun r =>
     let params := ", ".intercalate (r.params.map ("u128 " ++ ·))
     ["", s!"// {r.what}", s!"inline u128 {r.name}({params}) \{",
      s!"  return {r.body.show cpp r.params};", "}"]) ++
-  ["", "}  // namespace rules"]
+  ["", s!"}  // namespace {space}"]
 
-def rustFile : List String :=
-  ["// Printed by formal/lean of the reference repository from Transfer/Printed.lean; do not edit."] ++
+def cppFile : List String := cppOf "Printed" "rules" rules
+
+def rustOf (source : String) (rules : List Rule) : List String :=
+  [s!"// Printed by formal/lean of the reference repository from Transfer/{source}.lean; do not edit."] ++
   rules.flatMap fun r =>
     let params := ", ".intercalate (r.params.map (· ++ ": u128"))
     ["", s!"/// {r.what}", s!"pub fn {r.name}({params}) -> u128 \{",
      s!"    {r.body.show rust r.params}", "}"]
+
+def rustFile : List String := rustOf "Printed" rules
 
 end Transfer.Printed

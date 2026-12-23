@@ -276,3 +276,45 @@ Transfer.Printed.attempt_is_printed : ∀ (p : Transfer.MsgPrices) (l : Transfer
 Transfer.Printed.finish_is_printed : ∀ (book : Transfer.Book) (ignoreErrors : Bool) (e : Transfer.End),
   Transfer.Printed.finished book ignoreErrors e =
     ((book.finish ignoreErrors e).fst, Transfer.Printed.Result.number (book.finish ignoreErrors e).snd)
+@Transfer.received_is_run : ∀ {A : Type} (p : Transfer.Prices A) (self : A) (balance : Nat) (m : Transfer.Msg A)
+  (o : Transfer.Observed A) (used : Nat),
+  o.compute = Transfer.Compute.failed used →
+    Transfer.run p self balance (Transfer.Inbound.internal m) o =
+      Option.map
+        (fun r =>
+          { balance := r.balance, owed := r.owed, importFee := 0, rentFee := r.rentFee, gasFee := r.gasFee,
+            sendFee := r.backFee, action := Transfer.Action.none, bounce := r.bounce, out := r.out })
+        (Transfer.received p self balance o.rent m (p.gas.fee used) 0 true o.bounceSize)
+@Transfer.received_is_skipped : ∀ {A : Type} (p : Transfer.Prices A) (self : A) (balance : Nat) (m : Transfer.Msg A)
+  (o : Transfer.Observed A),
+  o.compute = Transfer.Compute.skipped →
+    Transfer.run p self balance (Transfer.Inbound.internal m) o =
+      Option.map
+        (fun r =>
+          { balance := r.balance, owed := r.owed, importFee := 0, rentFee := r.rentFee, gasFee := r.gasFee,
+            sendFee := r.backFee, action := Transfer.Action.none, bounce := r.bounce, out := r.out })
+        (Transfer.received p self balance o.rent m 0 0 true o.bounceSize)
+@Transfer.received_conserves : ∀ {A : Type} {p : Transfer.Prices A},
+  p.Sane →
+    ∀ {self : A} {balance rent : Nat} {m : Transfer.Msg A} {gas fine : Nat} {returned : Bool} {size : Transfer.Size}
+      {r : Transfer.Received A},
+      Transfer.received p self balance rent m gas fine returned size = some r →
+        balance + m.value = r.balance + Transfer.heldBy r.out + r.fees
+@Transfer.bounced_restores : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {balance rent : Nat} {m : Transfer.Msg A}
+  {gas fine : Nat} {returned : Bool} {size : Transfer.Size} {r : Transfer.Received A},
+  Transfer.received p self balance rent m gas fine returned size = some r →
+    r.bounce = Transfer.Bounce.sent → r.balance = balance - r.rentFee ∧ r.rentFee ≤ balance
+@Transfer.returned_within_value : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {balance rent : Nat}
+  {m x : Transfer.Msg A} {gas fine : Nat} {returned : Bool} {size : Transfer.Size} {r : Transfer.Received A},
+  Transfer.received p self balance rent m gas fine returned size = some r →
+    r.out = some x →
+      x.value + (p.route m.src).forward size + gas + fine = m.value ∧
+        x.dst = m.src ∧ x.src = self ∧ x.bounce = false ∧ x.bounced = true
+@Transfer.Printed.received_is_printed : ∀ {A : Type} (p : Transfer.Prices A) (self : A) (balance rent : Nat)
+  (m : Transfer.Msg A) (gas fine : Nat) (returned : Bool) (size : Transfer.Size),
+  Transfer.Printed.receiving p self balance rent m gas fine returned size =
+    Transfer.received p self balance rent m gas fine returned size
+Transfer.Printed.due_eq : ∀ (p : Transfer.RentPrices) (s : Transfer.Size) (seconds owed : Nat),
+  Transfer.Printed.due.apply [p.bit, p.cell, s.cells, s.bits, seconds, owed] = p.due s seconds owed
+Transfer.Printed.gasFee_eq : ∀ (p : Transfer.GasPrices) (used : Nat),
+  Transfer.Printed.gasFee.apply [p.flatLimit, p.flatPrice, p.price, used] = p.fee used
