@@ -1216,11 +1216,13 @@ td::Status ArchiveSlice::try_catch_up_with_primary_impl(CatchUpMode mode) {
       R2 = kv_->get("slices", value);
       R2.ensure();
       auto tot = td::to_integer<td::uint32>(value);
-      TRY_STATUS(reserve_files(tot));
-      if (tot == packages_.size()) {
+      // A truncated primary may now have fewer packages. This secondary
+      // still owns all of its handles until close, so keep their reservation.
+      if (tot <= packages_.size()) {
         last_catch_up_ = td::Timestamp::now();
         return td::Status::OK();
       }
+      TRY_STATUS(reserve_files(tot));
       R2 = kv_->get("slice_size", value);
       R2.ensure();
       slice_size_ = td::to_integer<td::uint32>(value);
@@ -1249,7 +1251,8 @@ td::Status ArchiveSlice::try_catch_up_with_primary_impl(CatchUpMode mode) {
           shard_prefix = ShardIdFull{masterchainId};
         }
         if (!add_package(seqno, shard_prefix, len, ver)) {
-          break;
+          reserve_files(packages_.size()).ensure();
+          return td::Status::Error(ErrorCode::notready, "archive package is not open yet");
         }
       }
     }
@@ -1498,6 +1501,13 @@ void destroy_db(std::string name, td::uint32 attempt, td::Promise<td::Unit> prom
 }  // namespace
 
 void ArchiveSlice::destroy(td::Promise<td::Unit> promise) {
+  if (active_queries_ != 0) {
+    query_finish_waiters_.push_back([this, promise = std::move(promise)](td::Result<> result) mutable {
+      TRY_STATUS_PROMISE(promise, result.move_as_status());
+      destroy(std::move(promise));
+    });
+    return;
+  }
   commit_transaction_now();
   if (mode_ == td::DbOpenMode::db_primary) {
     TRY_STATUS_PROMISE(promise, before_query());

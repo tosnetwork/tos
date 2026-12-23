@@ -5,6 +5,7 @@
 */
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <filesystem>
@@ -168,6 +169,10 @@ struct ArchivePruneTestAccess {
     auto &package = *self.packages_.at(0);
     package.package.reset();
     return package.writer.get();
+  }
+
+  static void use_budget(td::actor::ActorId<ArchiveManager> manager, ArchiveFileBudget budget) {
+    td::actor::send_lambda(manager, [manager, budget] { manager.get_actor_unsafe().archive_budget_ = budget; });
   }
 
   static void pin_query(td::actor::ActorId<ArchiveSlice> slice, bool pin) {
@@ -1200,7 +1205,13 @@ void secondary_missing_layout(const std::string &root) {
   statistics.init();
   {
     td::actor::Scheduler scheduler({2});
-    auto reader = open_slice_at(scheduler, root, kSliced, td::DbOpenMode::db_secondary, 0, statistics);
+    auto budget = std::make_shared<std::atomic<td::uint64>>(8);
+    td::actor::ActorOwn<ArchiveSlice> reader;
+    scheduler.run_in_context([&] {
+      reader = td::actor::create_actor<ArchiveSlice>("secondary-budget", kSliced.id, false, false, false, 0, root,
+                                                     td::actor::ActorId<ArchiveLru>{}, statistics,
+                                                     td::DbOpenMode::db_secondary, 1.0, budget);
+    });
     not_ready(scheduler, reader.get());
     check(!index_has_status(root, kSliced), "a secondary does not write the layout of an empty index");
     check(snapshot(directory) == before, "a secondary leaves an empty index unchanged");
@@ -1212,7 +1223,16 @@ void secondary_missing_layout(const std::string &root) {
       check(reader_repair::catch_up(scheduler, reader.get()).is_ok(), "the secondary catches up with the primary");
       reads_sliced_layout(scheduler, reader.get(), "the secondary reads the layout after it catches up");
     }
+    check(budget->load() == 1, "secondary holds two packages and the index");
+    {
+      auto primary = td::RocksDb::open(index_path(root, kSliced)).move_as_ok();
+      primary.set("slices", "1").ensure();
+      reader_repair::catch_up(scheduler, reader.get()).ensure();
+      check(budget->load() == 1, "a smaller primary index does not close secondary descriptors");
+      primary.set("slices", "2").ensure();
+    }
     reader_repair::close_files(scheduler, reader.get());
+    check(budget->load() == 8, "secondary returns all reservations on close");
     auto stats = statistics.to_string_and_reset();
     check(reader_repair::counter(stats, "tos.pack.open") == 2, "repeated catch-up opens each package once");
     check(reader_repair::counter(stats, "tos.pack.close") == 2, "the reader closes as many packages as it opened");
@@ -1826,10 +1846,43 @@ void descriptor_admission(const std::string &root) {
     scheduler.run_in_context([&] { ArchivePruneTestAccess::pin_query(a.get(), false); });
     barrier(scheduler, a.get());
     check(budget->load() == 64, "the final query releases the old descriptors");
+    check(reader_repair::counter(stats.to_string_and_reset(), "tos.pack.close") == 24,
+          "the last query closes every package of the retained slice");
+    // Other subsystems can consume more than their share. Leave room for
+    // the index and only part of the batch to force a real EMFILE.
+    std::vector<td::FileFd> held;
+    for (;;) {
+      auto fd = td::FileFd::open("/dev/null", td::FileFd::Read);
+      if (fd.is_error()) {
+        check(fd.error().code() == EMFILE, "reach the soft descriptor limit");
+        break;
+      }
+      held.push_back(fd.move_as_ok());
+    }
+    check(held.size() >= 28, "make room for the index and a partial batch");
+    held.resize(held.size() - 28);
+    require_not_ready(read(b, large), "a partial primary open reports descriptor exhaustion");
+    held.clear();
+    check(budget->load() == 64, "failed package opens release the full reservation");
+    auto partial = stats.to_string_and_reset();
+    auto opened = reader_repair::counter(partial, "tos.pack.open");
+    check(opened > 0 && opened < 36 && opened == reader_repair::counter(partial, "tos.pack.close"),
+          "real descriptor pressure closed every package in the partial batch");
     auto retry = read(b, large);
     check(retry.is_ok() && retry.ok() == payload(large.id + 1), "retry succeeds after actual close");
-    reader_repair::close_files(scheduler, b.get());
-    check(budget->load() == 64, "the retry leaves no reservations");
+    std::atomic<bool> destroyed{false};
+    scheduler.run_in_context([&] {
+      ArchivePruneTestAccess::pin_query(b.get(), true);
+      td::actor::send_closure(b, &ArchiveSlice::destroy, [&](td::Result<> result) {
+        result.ensure();
+        destroyed = true;
+      });
+    });
+    barrier(scheduler, b.get());
+    check(!destroyed && budget->load() == 23, "destroy waits for its outstanding reader");
+    scheduler.run_in_context([&] { ArchivePruneTestAccess::pin_query(b.get(), false); });
+    pump_until(scheduler, [&] { return destroyed.load(); }, "destroy finishes after the reader");
+    check(budget->load() == 64, "destroy releases the budget");
     scheduler.run_in_context([&] {
       a.reset();
       b.reset();
@@ -1837,6 +1890,48 @@ void descriptor_admission(const std::string &root) {
     });
   }
   check(setrlimit(RLIMIT_NOFILE, &original) == 0, "restore descriptor limit");
+  release_handles();
+}
+
+void descriptor_delete_retry(const std::string &root, bool truncate) {
+  const PackageId id{20000, false, false};
+  auto opts = ValidatorManagerOptions::create(block_id(0), block_id(0));
+  auto budget = std::make_shared<std::atomic<td::uint64>>(6);
+  td::actor::Scheduler scheduler({2});
+  td::actor::ActorOwn<ArchiveManager> manager;
+  scheduler.run_in_context([&] {
+    manager = td::actor::create_actor<ArchiveManager>("delete-budget", td::actor::ActorId<RootDb>{}, root, opts);
+    ArchivePruneTestAccess::use_budget(manager.get(), budget);
+  });
+  auto slice = request<td::actor::ActorId<ArchiveSlice>>(scheduler, [&](auto promise) {
+                 ArchivePruneTestAccess::create_package(manager.get(), id, std::move(promise));
+               }).move_as_ok();
+  auto n = id.id + 1;
+  check(put(scheduler, slice, mc_handle(n), ref(n), payload(n)).is_ok(), "fill a package for deletion");
+  reader_repair::close_files(scheduler, slice);
+  auto remove = [&] {
+    return request<td::Unit>(scheduler, [&](td::Promise<td::Unit> promise) {
+      if (truncate) {
+        td::actor::send_closure(manager, &ArchiveManager::truncate, 1U, mc_handle(1), std::move(promise));
+      } else {
+        ArchivePruneTestAccess::prune_package(manager.get(), id, false, std::move(promise));
+      }
+    });
+  };
+  ArchiveFileReservation held(budget);
+  check(held.resize(6), "occupy the descriptor budget");
+  require_not_ready(remove(), "deletion reports descriptor pressure");
+  check(
+      request<bool>(scheduler,
+                    [&](auto promise) { ArchivePruneTestAccess::package_live(manager.get(), id, std::move(promise)); })
+          .move_as_ok(),
+      "a failed deletion is still reachable for retry");
+  check(std::filesystem::exists(index_path(root, id)), "the index still exists after refusal");
+  held.release();
+  remove().ensure();
+  check(!std::filesystem::exists(index_path(root, id)) && pack_paths(root + id.path()).empty(),
+        "retry removes the package and its index");
+  scheduler.run_in_context([&] { manager.reset(); });
   release_handles();
 }
 
@@ -1866,6 +1961,8 @@ void archive_slice_reopen(const std::string &root) {
   lru_keeps_one_slice(root + "/lru");
   descriptor_share();
   descriptor_admission(root + "/budget");
+  descriptor_delete_retry(root + "/budget-gc", false);
+  descriptor_delete_retry(root + "/budget-truncate", true);
   std::cout << "PASS: a slice that was only read closes without syncs and stays open between reads" << std::endl;
 }
 
