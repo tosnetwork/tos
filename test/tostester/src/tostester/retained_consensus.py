@@ -120,19 +120,32 @@ async def capture_mldsa65_receipt(
             raise ValueError(f"ML-DSA-65 receipt: {method} failed on {endpoint}")
         return result
 
-    async def synced_head(endpoint: str) -> dict[str, Any]:
-        # An observer that looks for peers before any has announced itself looks
-        # again only after 60 to 100 seconds, so it can still be at genesis here.
-        while (last := (await read(endpoint, "getMasterchainInfo"))["last"])["seqno"] < 1:
-            await asyncio.sleep(0.5)
-        return last
+    # Share one deadline across all endpoints, including slow peer discovery.
+    deadline = asyncio.get_running_loop().time() + SYNC_HANG_SECONDS
 
-    try:
-        # The bound only ends a hang: it covers several rounds of peer lookup.
-        async with asyncio.timeout(SYNC_HANG_SECONDS):
-            heads = [await synced_head(endpoint) for endpoint in endpoints]
-    except TimeoutError:
-        raise ValueError("ML-DSA-65 receipt: a live node never left genesis") from None
+    async def synced_head(endpoint: str) -> dict[str, Any]:
+        last = None
+        timeout = asyncio.timeout_at(deadline)
+        try:
+            async with timeout:
+                while True:
+                    last = (await read(endpoint, "getMasterchainInfo"))["last"]
+                    if last["seqno"] >= 1:
+                        return last
+                    # A peer may not retry its first discovery for 60 to 100 seconds.
+                    await asyncio.sleep(0.5)
+        except TimeoutError as error:
+            status = "no response" if last is None else f"last seqno={last['seqno']}"
+            if not timeout.expired():
+                raise TimeoutError(
+                    f"ML-DSA-65 receipt: getMasterchainInfo timed out on {endpoint} ({status})"
+                ) from error
+            reason = "no response" if last is None else f"never left genesis ({status})"
+            raise ValueError(
+                f"ML-DSA-65 receipt: deadline expired for {endpoint}: {reason}"
+            ) from error
+
+    heads = [await synced_head(endpoint) for endpoint in endpoints]
     target = min(heads, key=lambda block: block["seqno"])
     identity = block_identity(target)
     if target["workchain"] != -1 or target["seqno"] < 1:

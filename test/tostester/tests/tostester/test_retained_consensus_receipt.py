@@ -195,3 +195,44 @@ async def test_receipt_waits_for_an_observer_still_at_genesis(tmp_path, monkeypa
     monkeypatch.setattr(retained_consensus, "SYNC_HANG_SECONDS", 0.05)
     with pytest.raises(ValueError, match="never left genesis"):
         await capture_mldsa65_receipt(stuck, ("primary",), held, output, expected_views=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seen", [False, True])
+async def test_receipt_reports_rpc_timeout(tmp_path, seen):
+    held, block, _, _ = fixture_results()
+    calls = 0
+
+    def rpc(method, *, endpoint, **params):
+        nonlocal calls
+        assert method == "getMasterchainInfo"
+        if endpoint != "observer2":
+            return {"result": {"last": block}}
+        calls += 1
+        if seen and calls == 1:
+            return {"result": {"last": {**block, "seqno": 0}}}
+        raise TimeoutError("transport timed out")
+
+    path = tmp_path / "receipt.json"
+    status = "last seqno=0" if seen else "no response"
+    with pytest.raises(TimeoutError, match=f"getMasterchainInfo.*observer2.*{status}") as error:
+        await capture_mldsa65_receipt(rpc, ("primary", "observer1", "observer2"), held, path)
+    assert isinstance(error.value.__cause__, TimeoutError)
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_receipt_deadline_without_a_head(tmp_path, monkeypatch):
+    import time
+
+    held, block, _, _ = fixture_results()
+
+    def rpc(method, *, endpoint, **params):
+        time.sleep(0.1)
+        return {"result": {"last": block}}
+
+    monkeypatch.setattr(retained_consensus, "SYNC_HANG_SECONDS", 0.03)
+    with pytest.raises(ValueError, match="primary.*no response"):
+        await capture_mldsa65_receipt(
+            rpc, ("primary",), held, tmp_path / "receipt.json", expected_views=1
+        )
