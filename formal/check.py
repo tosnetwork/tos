@@ -4,7 +4,7 @@
 """Checks the proofs in this directory. See README.md for what they claim.
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
-  check.py bounded    check both quorum paths, send settlement, admission, publication and action completion
+  check.py bounded    check both quorum paths, send settlement, admission, trials, publication and action completion
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
@@ -211,6 +211,102 @@ def entry(broken: bool) -> None:
         print("bounded: 1 proof over the entry guard and field selection in block/transaction.cpp")
 
 
+TRIAL_MUTANTS = {
+    "reading": (
+        ("stat(budget)", "stat(0)"),
+        ("{msg.init, msg.body}", "{msg.body, msg.init}"),
+        ("part, true, 3", "part, false, 3"),
+        ("part, true, 3", "part, true, 1"),
+        ("stat.cells <= budget", "stat.cells < budget"),
+        ("std::max(depth,", "std::min(depth,"),
+        ("counts(stat, depth)", "counts(stat, 0)"),
+        ("budget, counts", "0, counts"),
+        ("!end.fits", "false"),
+    ),
+    "trial": (
+        ("auto header = info;", "auto header = trial.info;"),
+        ("n >>= 8", "n >>= 7"),
+        ("amount(end.net)", "amount(end.rest)"),
+        ("amount(end.rest)", "amount(end.mine)"),
+        ("rest.is_null()", "false"),
+        ("!coins.pack_to(header.value)", "false"),
+        ("!block::tlb::t_Tomis.pack_integer(header.fwd_fee, rest)", "false"),
+        ("!tlb::csr_pack(trial.info, header)", "false"),
+        ("redoing == 2", "redoing == 1"),
+        ("return -2;", "return {};"),
+        ("before, end, cb.size()", "before, end, 0"),
+        ("packed = cb.finalize();", ""),
+        ("!block::tlb::t_Message.validate_ref(packed)", "false"),
+        ("!block::gen::t_Message_Any.validate_ref(packed)", "false"),
+    ),
+    "retry": (
+        ("bool use_plain = true;", "bool use_plain = false;"),
+        ("if (err_code == -2) {\n          err_code", "if (err_code == 37) {\n          err_code"),
+        ("cfg, 1, &use_plain", "cfg, 2, &use_plain"),
+        ("cfg, 2, &use_plain", "cfg, 1, &use_plain"),
+        ("*use_plain = false;", "*use_plain = true;"),
+        ("return *result;", "return 0;"),
+    ),
+}
+
+
+def trials(broken: bool) -> None:
+    """Join the entry and publication boundaries and extract the actual retry decisions."""
+    text = (ROOT / "crypto/block/transaction.cpp").read_text()
+    # Keep the trial body contiguous. A change between adjacent checks must be reviewed.
+    action = "      case block::gen::OutAction::action_send_msg: {\n"
+    reserve = "      }\n      case block::gen::OutAction::action_reserve_currency:"
+    start = "      const auto budget = allowance(d.prices, d.request);"
+    amount = "      auto amount = [](Amount n) -> td::RefInt256 {"
+    stop = "#ifdef TOS_TEST_PLAIN_SEND\n      if (plain_stop == 5)\n        return {};\n#endif\n      Book after{};"
+    closing = "    };\n    if (auto result = attempt())"
+    original = "  }\n#endif\n  // fetch message pricing info"
+    markers = (action, reserve, start, amount, stop, closing, original)
+    if any(text.count(m) != 1 for m in markers):
+        fail("unique trial and retry boundaries")
+    offsets = [text.index(m) for m in markers]
+    if offsets != sorted(offsets):
+        fail("trial and retry order")
+    a, b, c, d, e, f, g = offsets
+    pieces = {
+        "reading": {"reading": text[c:d]},
+        "trial": {"trial": text[d:e]},
+        "retry": {"retry": text[a + len(action) : b], "fallback": text[f + len("    };\n") : g]},
+    }
+    for name, parts in pieces.items():
+        source = Source(f"{name}.cpp", ROOT / "crypto", "block/transaction.cpp", ((),), 1)
+        (harness,) = source.harnesses()
+        if name != harness:
+            fail(f"expected {name} harness")
+        with tempfile.TemporaryDirectory() as tmp:
+            for old, new in TRIAL_MUTANTS[name] if broken else (("", ""),):
+                for file, fragment in parts.items():
+                    (Path(tmp) / f"{file}.inc").write_text(fragment)
+                if broken:
+                    targets = [file for file, fragment in parts.items() if old in fragment]
+                    if len(targets) != 1:
+                        fail(f"ambiguous {name} mutation {old}")
+                    replace_once(Path(tmp) / f"{targets[0]}.inc", old, new)
+                code, output = source.esbmc(harness, Path(tmp), "-I", str(source.root))
+                if broken:
+                    if (
+                        code == 0
+                        or "VERIFICATION FAILED" not in output
+                        or not re.search(
+                            rf"Violated property:\s+file [^\n]*{name}\.cpp [^\n]*function (?:{name}|try_action_send_msg)\s+assertion ",
+                            output,
+                        )
+                    ):
+                        fail(f"{name} assertions must refute {old} -> {new}", output)
+                    print(f"{name}: refuted {old!r} -> {new!r}")
+                elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"production {name}", output)
+    if not broken:
+        print(
+            "bounded: 3 proofs over storage reading, trial packing and retries in block/transaction.cpp"
+        )
+
+
 PUBLICATION_MUTANTS = (
     ("if (!finish(before,", "if (!end.packed || !finish(before,"),
     ("std::move(reserve)", "std::move(fines)"),
@@ -292,6 +388,7 @@ def completion(broken: bool) -> None:
 
 def bounded() -> None:
     entry(False)
+    trials(False)
     completion(False)
     publication(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
@@ -376,6 +473,7 @@ def replace_once(path: Path, old: str, new: str) -> None:
 
 def mutants() -> None:
     entry(True)
+    trials(True)
     completion(True)
     publication(True)
     headers = (
@@ -416,6 +514,7 @@ def mutants() -> None:
             fail(f"a theorem without a proof in {name} is refused")
         shutil.copyfile(FORMAL / "lean" / name, path)
     extracted = len(ENTRY_MUTANTS) + len(PUBLICATION_MUTANTS) + len(COMPLETION_MUTANTS)
+    extracted += sum(map(len, TRIAL_MUTANTS.values()))
     print(f"mutants: {sum(len(broken) for _, broken in headers) + extracted + 2} refused")
 
 
