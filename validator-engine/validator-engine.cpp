@@ -2546,6 +2546,10 @@ void ValidatorEngine::start_validator() {
                           "validator", validator_manager_.get());
 
   if (json_rpc_addr_) {
+    // The embedded server reports this engine's own build, the values --version prints.
+    json_rpc_opts_.role = tos::json_rpc::ServerRole::node;
+    json_rpc_opts_.build_commit = GitMetadata::CommitSHA1();
+    json_rpc_opts_.build_commit_date = GitMetadata::CommitDate();
     json_rpc_server_ = tos::JsonRpcServer::create(validator_manager_.get(), json_rpc_opts_);
     td::actor::send_closure(json_rpc_server_, &tos::JsonRpcServer::listen, json_rpc_addr_.value());
     // Register JSON-RPC server as a Prometheus metrics collector
