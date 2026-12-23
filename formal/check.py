@@ -609,22 +609,23 @@ RENT = (
     ("any_width", "--bitwuzla"),
     ("every_period", "--bitwuzla", "-D", "PRICES=3"),
 )
-# Where each of them asserts the rule.
-RENT_ASSERTS = {"any_time": "one_period", "any_width": "one_period", "every_period": "every_period"}
+AMOUNT = ("one_period", "total.n == before + static_cast<Wide>(rule)")
+SECONDS = ("every_period", "parts.seconds[i] == (owes ? seconds : 0)")
+ROUNDED = ("every_period", "fee.value.n == static_cast<Wide>(rent_rules::round_up(total))")
 RENT_MUTANTS = (
-    ("partial", "c.mul_short(prices.mc_cell_price)", "c.mul_short(prices.cell_price)", "any_time"),
-    ("partial", "b.mul_short(prices.bit_price)", "b.mul_short(prices.cell_price)", "any_time"),
-    ("partial", "b.mul_short(delta)", "b.mul_short(delta + 1)", "any_time"),
-    ("partial", "  payment += b;", "  payment = b;", "any_time"),
-    ("partial", "(long long)storage_used.bits", "(unsigned)storage_used.bits", "any_width", "--bitwuzla"),
-    ("sum", "|| !last_paid", "", "every_period"),
-    ("sum", "|| is_special", "", "every_period"),
-    ("sum", "valid_since > last_paid", "valid_since > now", "every_period"),
-    ("sum", "if (i) {\n    --i;\n  }", "", "every_period"),
-    ("sum", "std::max(last_paid, pricing[0].valid_since)", "last_paid", "every_period"),
-    ("sum", "std::min(now, pricing[i + 1].valid_since)", "pricing[i + 1].valid_since", "every_period"),
-    ("sum", "    upto = valid_until;\n", "", "every_period"),
-    ("sum", "rshift(total, 16, 1)", "rshift(total, 16, -1)", "every_period"),
+    ("partial", "c.mul_short(prices.mc_cell_price)", "c.mul_short(prices.cell_price)", "any_time", AMOUNT),
+    ("partial", "b.mul_short(prices.bit_price)", "b.mul_short(prices.cell_price)", "any_time", AMOUNT),
+    ("partial", "b.mul_short(delta)", "b.mul_short(delta + 1)", "any_time", AMOUNT),
+    ("partial", "  payment += b;", "  payment = b;", "any_time", AMOUNT),
+    ("partial", "(long long)storage_used.bits", "(unsigned)storage_used.bits", "any_width", AMOUNT, "--bitwuzla"),
+    ("sum", "|| !last_paid", "", "every_period", SECONDS),
+    ("sum", "|| is_special", "", "every_period", SECONDS),
+    ("sum", "valid_since > last_paid", "valid_since > now", "every_period", SECONDS),
+    ("sum", "if (i) {\n    --i;\n  }", "", "every_period", SECONDS),
+    ("sum", "std::max(last_paid, pricing[0].valid_since)", "last_paid", "every_period", SECONDS),
+    ("sum", "std::min(now, pricing[i + 1].valid_since)", "pricing[i + 1].valid_since", "every_period", SECONDS),
+    ("sum", "    upto = valid_until;\n", "", "every_period", SECONDS),
+    ("sum", "rshift(total, 16, 1)", "rshift(total, 16, -1)", "every_period", ROUNDED),
 )  # fmt: skip
 
 
@@ -653,13 +654,14 @@ def rent(broken: bool) -> None:
             print(f"bounded: {len(RENT)} proofs over the rent in block/transaction.cpp")
             return
         for harness, *options in RENT:
-            _, output = prove(harness, *options, "-D", "REACHABLE")
-            if not refuted(output, RENT_ASSERTS[harness], "!hard_case"):
+            code, output = prove(harness, *options, "-D", "REACHABLE")
+            where = "every_period" if harness == "every_period" else "one_period"
+            if not refuted(code, output, source, (where, "!hard_case")):
                 fail(f"rent: {harness} reaches the hard case", output)
-        for name, old, new, harness, *options in RENT_MUTANTS:
+        for name, old, new, harness, expected, *options in RENT_MUTANTS:
             replace_once(Path(tmp) / f"{name}.inc", old, new)
-            _, output = prove(harness, *(options or ["--ir"]))
-            if not refuted(output, RENT_ASSERTS[harness]):
+            code, output = prove(harness, *(options or ["--ir"]))
+            if not refuted(code, output, source, expected):
                 fail(f"rent: {harness} refutes `{new or old}`", output)
             (Path(tmp) / f"{name}.inc").write_text(parts[name])
 
