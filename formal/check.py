@@ -4,7 +4,8 @@
 """Checks the proofs in this directory. See README.md for what they claim.
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
-  check.py bounded    check both quorum paths, send settlement, admission, trials, publication and action completion
+  check.py bounded    check both quorum paths, send settlement, admission, trials, publication, action completion,
+                      the receiving side and the prices
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
@@ -117,11 +118,20 @@ class Source:
 QUORUM = Source("quorum.cpp", ROOT, "tos/quorum.h", PATHS, 5)
 SETTLEMENT = Source("settlement.cpp", ROOT / "crypto", "block/send-settlement.h", ((),), 11)
 ADAPTER = Source("adapter.cpp", ROOT / "crypto", "block/send-adapter.h", ((),), 3)
+# How the message ends, whether it is one to bounce, and whose order of the phases runs.
+RECEIVING = [
+    f"{ending}_{flag}_{order}"
+    for ending in ("skipped", "failed", "fined", "returned")
+    for flag in ("bounce", "plain")
+    for order in ("collated", "checked")
+]
 # Pick the solver per obligation, including the mixed-width division.
 SOLVERS: dict[str, str] = {
     "allowance_is_the_rule": "--bitwuzla",
     "reading_ends_by_the_rule": "--bitwuzla",
     "finishing_is_the_rule": "--bitwuzla",
+    # Sums and differences only, which are linear arithmetic of integers.
+    **dict.fromkeys(RECEIVING, "--z3"),
 }
 # `checked_add` finds an overflow by letting the sum wrap. The other proofs are of amounts whose sums
 # do not, and show it; this one is of the sums that do.
@@ -389,11 +399,144 @@ def completion(broken: bool) -> None:
         print("bounded: 1 proof over the action tail in block/transaction.cpp")
 
 
+# The part, what is broken in it, and the proof that must then fail.
+RECEIVING_MUTANTS = (
+    ("storage", "compute_storage_fees(now, *(cfg.pricing)) + due_payment", "compute_storage_fees(now, *(cfg.pricing))",
+     "skipped_bounce_collated"),
+    ("storage", "msg_balance_remaining.tomis = balance.tomis;", "", "failed_plain_collated"),
+    ("storage", "due_payment = total_due;", "", "skipped_bounce_collated"),
+    ("credit", "balance += msg_balance_remaining;", "", "skipped_plain_collated"),
+    ("fine", "msg_balance_remaining = msg_balance_remaining_before_actions;", "", "returned_bounce_collated"),
+    ("fine", "total_fees += ap.action_fine;", "", "fined_plain_collated"),
+    ("cap", "action_fine + fail_action_fine, balance", "action_fine, balance", "fined_plain_collated"),
+    ("bounce", "msg_balance.tomis -= compute_phase->gas_fees;", "", "failed_bounce_collated"),
+    ("bounce", "msg_balance.tomis -= action_phase->action_fine;", "", "returned_bounce_collated"),
+    ("bounce", "bp.fwd_fees -= bp.fwd_fees_collected;", "", "skipped_bounce_collated"),
+    ("collate", "*storage_phase_cfg, true, true", "*storage_phase_cfg, true, false", "failed_plain_collated"),
+    ("validate", "|| trs->action_phase->bounce", "", "returned_bounce_checked"),
+    ("validate", "true, need_credit_phase", "true, false", "failed_plain_checked"),
+)  # fmt: skip
+
+
+def between(path: str, start: str, stop: str) -> str:
+    """The text of the node from the only `start` to the only `stop` after it."""
+    text = (ROOT / path).read_text()
+    if text.count(start) != 1 or text[text.index(start) :].count(stop) != 1:
+        fail(f"unique boundaries in {path}: {start.strip()}")
+    start_at = text.index(start)
+    return text[start_at : text.index(stop, start_at)]
+
+
+def function(path: str, start: str) -> str:
+    """The function of the node with the only head `start`, to its closing brace."""
+    text = (ROOT / path).read_text()
+    if text.count(start) != 1:
+        fail(f"one function in {path}: {start}")
+    start_at = text.index(start)
+    return text[start_at : text.index("\n}\n", start_at) + 3]
+
+
+def receiving(broken: bool) -> None:
+    node = "crypto/block/transaction.cpp"
+    parts = {
+        "cap": between(node, "td::RefInt256 cap_failed_action_fine(", "bool reject_deploy_with_libraries("),
+        "storage": function(node, "bool Transaction::prepare_storage_phase("),
+        "credit": function(node, "bool Transaction::prepare_credit_phase("),
+        "fine": between(
+            node, '      LOG(DEBUG) << "invalid action " << ap.result_arg << " in action list: error',
+            "    }\n  }\n\n  if (cfg.action_fine_enabled) {\n    ap.total_action_fees += ap.action_fine;",
+        ),
+        "bounce": between(
+            node, "  // compute forwarding fees\n  bp.fwd_fees =", "  // serialize outbound message\n"
+        ),
+        "collate": between(
+            "validator/impl/collator.cpp", "    if (trans->bounce_enabled) {\n",
+            "    if (!trans->serialize(*serialize_cfg)) {",
+        ),
+        "validate": between(
+            "validator/impl/validate-query.cpp", "  if (trs->bounce_enabled) {\n",
+            "  if (!trs->serialize(vq_.serialize_cfg_)) {",
+        ),
+    }  # fmt: skip
+    source = Source("receiving.cpp", ROOT / "crypto", node, ((),), 16)
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def write() -> None:
+            for name, text in parts.items():
+                # The bodies stand inside of the model of the class.
+                (Path(tmp) / f"{name}.inc").write_text(text.replace("bool Transaction::", "bool "))
+
+        write()
+        if not broken:
+            for harness in RECEIVING:
+                code, output = source.esbmc(harness, Path(tmp), "--ir", "-I", str(source.root))
+                if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"receiving: {harness}", output)
+            print(
+                f"bounded: {len(RECEIVING)} proofs over the receiving side in block/transaction.cpp"
+            )
+            return
+        for harness in RECEIVING:
+            _, output = source.esbmc(
+                harness, Path(tmp), "--ir", "-I", str(source.root), "-D", "REACHABLE"
+            )
+            if "VERIFICATION FAILED" not in output or "hard_case" not in output:
+                fail(f"receiving: {harness} reaches the hard case", output)
+        for name, old, new, harness in RECEIVING_MUTANTS:
+            replace_once(Path(tmp) / f"{name}.inc", old, new)
+            _, output = source.esbmc(harness, Path(tmp), "--ir", "-I", str(source.root))
+            if "VERIFICATION FAILED" not in output:
+                fail(f"receiving: {harness} refutes `{new or old}`", output)
+            write()
+
+
+PRICES_MUTANTS = (
+    ("prices", ".add(td::uint128(0xffffu))", "", "message_price"),
+    ("prices", "td::uint128(cell_price).mult(cells)", "td::uint128(cell_price).mult(bits)", "message_price"),
+    ("prices", "mult(first_frac).shr(16)", "mult(first_frac).shr(15)", "first_part"),
+    ("prices", "gas_used <= flat_gas_limit", "gas_used < flat_gas_limit + 2", "gas_price"),
+    ("uint128", "return uint128(value() * other);", "return uint128(ValueT(lo() * other));", "message_price"),
+)  # fmt: skip
+
+
+def prices(broken: bool) -> None:
+    node = "crypto/block/transaction.cpp"
+    parts = {
+        "prices": function(node, "td::uint64 MsgPrices::compute_fwd_fees(")
+        + function(node, "td::uint64 MsgPrices::get_first_part(")
+        + function(node, "td::RefInt256 ComputePhaseConfig::compute_gas_price("),
+        "uint128": between(
+            "tdutils/td/utils/uint128.h",
+            "class uint128_intrinsic {",
+            "#endif\n\n#if TD_HAVE_INT128",
+        ),
+    }
+    source = Source("prices.cpp", ROOT / "crypto", node, ((),), 3)
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, text in parts.items():
+            (Path(tmp) / f"{name}.inc").write_text(text)
+        if not broken:
+            for harness in source.harnesses():
+                code, output = source.esbmc(harness, Path(tmp))
+                if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"prices: {harness}", output)
+            print("bounded: 3 proofs over the prices in block/transaction.cpp")
+            return
+        for name, old, new, harness in PRICES_MUTANTS:
+            replace_once(Path(tmp) / f"{name}.inc", old, new)
+            _, output = source.esbmc(harness, Path(tmp))
+            if "VERIFICATION FAILED" not in output:
+                fail(f"prices: {harness} refutes `{new or old}`", output)
+            (Path(tmp) / f"{name}.inc").write_text(parts[name])
+
+
 def bounded() -> None:
     entry(False)
     trials(False)
     completion(False)
     publication(False)
+    receiving(False)
+    prices(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
         for options in source.paths:
             for harness in source.harnesses():
@@ -479,6 +622,8 @@ def mutants() -> None:
     trials(True)
     completion(True)
     publication(True)
+    receiving(True)
+    prices(True)
     headers = (
         (QUORUM, QUORUM_MUTANTS),
         (SETTLEMENT, SETTLEMENT_MUTANTS),
@@ -517,6 +662,7 @@ def mutants() -> None:
             fail(f"a theorem without a proof in {name} is refused")
         shutil.copyfile(FORMAL / "lean" / name, path)
     extracted = len(ENTRY_MUTANTS) + len(PUBLICATION_MUTANTS) + len(COMPLETION_MUTANTS)
+    extracted += len(RECEIVING_MUTANTS) + len(PRICES_MUTANTS)
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
     print(f"mutants: {sum(len(broken) for _, broken in headers) + extracted + 2} refused")
 

@@ -1,0 +1,515 @@
+/*
+ * Copyright (c) 2026, TOS Blockchain Teams
+ *
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+// What a message that fails does to the account it reaches. The phases that move
+// money, and the order in which the collator and the validator run them, are the
+// text of the node; amounts, cells and the compute phase are models.
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+
+using u128 = unsigned __int128;
+#include <rules/receive.h>
+
+extern "C" std::uint64_t nondet_ulong();
+extern "C" bool nondet_bool();
+
+using Int = __int128;
+extern "C" Int nondet_int128();
+
+// Amounts have 120 bits. A shift would leave linear arithmetic.
+constexpr std::uint64_t kHalf = 1152921504606846976;
+constexpr Int kBound = Int{kHalf} * kHalf * 16;
+
+namespace td {
+// A signed amount, or none. Taking the value leaves none, as a reference does.
+struct RefInt256 {
+  Int n = 0;
+  bool there = false;
+  RefInt256() = default;
+  RefInt256(Int n, bool there) : n(n), there(there) {
+  }
+  RefInt256(const RefInt256&) = default;
+  RefInt256& operator=(const RefInt256&) = default;
+  RefInt256(RefInt256&& other) : n(other.n), there(other.there) {
+    other.there = false;
+  }
+  RefInt256& operator=(RefInt256&& other) {
+    n = other.n;
+    there = other.there;
+    if (this != &other) {
+      other.there = false;
+    }
+    return *this;
+  }
+  bool is_null() const {
+    return !there;
+  }
+  bool not_null() const {
+    return there;
+  }
+  // The proofs run in integers without a width, so a sum has to fit one.
+  Int value() const {
+    assert(there && n > -kBound && n < kBound);
+    return n;
+  }
+  const RefInt256* operator->() const {
+    assert(there);
+    return this;
+  }
+  bool signed_fits_bits(int bits) const {
+    assert(bits == 64);
+    return n >= INT64_MIN && n <= INT64_MAX;
+  }
+  long long to_long() const {
+    return static_cast<long long>(n);
+  }
+  RefInt256& operator+=(const RefInt256& other) {
+    n = value() + other.value();
+    return *this;
+  }
+  RefInt256& operator-=(const RefInt256& other) {
+    n = value() - other.value();
+    return *this;
+  }
+};
+inline RefInt256 zero_refint() {
+  return {0, true};
+}
+inline RefInt256 make_refint(unsigned long long n) {
+  return {static_cast<Int>(n), true};
+}
+inline int sgn(const RefInt256& x) {
+  return x.value() < 0 ? -1 : x.value() > 0;
+}
+}  // namespace td
+
+inline td::RefInt256 operator+(const td::RefInt256& a, const td::RefInt256& b) {
+  return {a.value() + b.value(), true};
+}
+inline td::RefInt256 operator-(const td::RefInt256& a, const td::RefInt256& b) {
+  return {a.value() - b.value(), true};
+}
+inline bool operator<=(const td::RefInt256& a, const td::RefInt256& b) {
+  return a.value() <= b.value();
+}
+inline bool operator<(const td::RefInt256& a, const td::RefInt256& b) {
+  return a.value() < b.value();
+}
+inline bool operator>(const td::RefInt256& a, const td::RefInt256& b) {
+  return a.value() > b.value();
+}
+inline bool operator<(const td::RefInt256& a, int b) {
+  return a.value() < b;
+}
+
+namespace std {
+template <class T>
+T&& move(T& x) {
+  return static_cast<T&&>(x);
+}
+inline td::RefInt256 min(const td::RefInt256& a, const td::RefInt256& b) {
+  return b < a ? b : a;
+}
+// The one owner of a phase record.
+template <class T>
+struct Owned {
+  T phase;
+  bool there = false;
+  T* operator->() {
+    assert(there);
+    return &phase;
+  }
+  T& operator*() {
+    return *operator->();
+  }
+  explicit operator bool() const {
+    return there;
+  }
+};
+template <class T>
+Owned<T> make_unique() {
+  return {T{}, true};
+}
+}  // namespace std
+
+#include <cap.inc>
+
+struct Extra {
+  bool is_null() const {
+    return true;
+  }
+  bool not_null() const {
+    return false;
+  }
+  void clear() {
+  }
+};
+
+namespace block {
+// Without extra currencies. A balance below zero is not valid.
+struct CurrencyCollection {
+  td::RefInt256 tomis;
+  Extra extra;
+  CurrencyCollection() = default;
+  CurrencyCollection(td::RefInt256 tomis) : tomis(tomis) {
+  }
+  CurrencyCollection(int tomis, Extra) : tomis(tomis, true) {
+  }
+  bool is_valid() const {
+    return tomis.not_null();
+  }
+  CurrencyCollection& operator+=(const CurrencyCollection& other) {
+    return *this += other.tomis;
+  }
+  CurrencyCollection& operator-=(const CurrencyCollection& other) {
+    return *this -= other.tomis;
+  }
+  CurrencyCollection& operator+=(const td::RefInt256& other) {
+    if (is_valid() && other.not_null()) {
+      tomis.n += other.n;
+    } else {
+      tomis.there = false;
+    }
+    return *this;
+  }
+  CurrencyCollection& operator-=(const td::RefInt256& other) {
+    if (is_valid() && other.not_null() && tomis.n >= other.n) {
+      tomis.n -= other.n;
+    } else {
+      tomis.there = false;
+    }
+    return *this;
+  }
+};
+}  // namespace block
+
+struct Quiet {
+  template <class T>
+  Quiet operator<<(T) const {
+    return {};
+  }
+};
+#define LOG(x) \
+  Quiet {      \
+  }
+#define FAIL_UNLESS(x) assert(x)
+
+// Any text of an error message.
+struct Text {
+  Text() = default;
+  Text(const char*) {
+  }
+  template <class T>
+  Text operator<<(T) const {
+    return {};
+  }
+  bool empty() const {
+    return true;
+  }
+};
+inline Text operator+(Text, Text) {
+  return {};
+}
+#pragma clang diagnostic ignored "-Wreserved-user-defined-literal"
+inline Text operator""s(const char*, std::size_t) {
+  return {};
+}
+namespace td {
+struct Status {
+  static bool Error(int, Text) {
+    return false;
+  }
+};
+}  // namespace td
+#define PSLICE() \
+  Text {         \
+  }
+struct Account {
+  enum { acc_nonexist, acc_uninit, acc_frozen, acc_active, acc_deleted };
+  bool is_special;
+  unsigned last_paid;
+  td::RefInt256 accrued;
+  td::RefInt256 compute_storage_fees(unsigned, int) const {
+    return accrued;
+  }
+};
+struct StoragePhaseConfig {
+  const int* pricing;
+  td::RefInt256 freeze_due_limit, delete_due_limit;
+  bool enable_due_payment;
+  int global_version;
+};
+struct ActionPhaseConfig {
+  int global_version;
+  bool action_fine_enabled;
+};
+struct StoragePhase {
+  td::RefInt256 fees_collected, fees_due;
+  unsigned last_paid_updated;
+  bool is_special, deleted, frozen;
+};
+struct CreditPhase {
+  td::RefInt256 due_fees_collected;
+  block::CurrencyCollection credit;
+};
+struct ComputePhase {
+  enum { sk_none, sk_no_state };
+  int skip_reason;
+  bool success, accepted;
+  td::RefInt256 gas_fees;
+  int exit_code;
+  unsigned long long vm_steps, gas_used;
+  Text vm_log;
+};
+namespace block {
+using ::ComputePhase;
+}
+struct ActionPhase {
+  int result_arg, result_code;
+  bool need_bounce_on_fail, bounce, state_exceeds_limits;
+  td::RefInt256 action_fine, fail_action_fine, total_action_fees;
+};
+struct BouncePhase {
+  bool ok, nofunds;
+  unsigned long long fwd_fees, fwd_fees_collected;
+  unsigned out_msg;
+};
+
+enum Outcome { skipped, failed, fined, fined_and_returned };
+struct Inputs {
+  Outcome outcome;
+  std::uint64_t price, first;
+  td::RefInt256 gas, fine, fine_on_fail;
+};
+
+// prices.cpp has the proof of the price and of its first part.
+struct Prices {
+  Inputs in;
+  unsigned long long compute_fwd_fees(unsigned, unsigned) const {
+    return in.price;
+  }
+  unsigned long long get_first_part(unsigned long long fee) const {
+    assert(fee == in.price);
+    return in.first;
+  }
+};
+
+struct Transaction {
+  Inputs in;
+  Account account;
+  block::CurrencyCollection balance, msg_balance_remaining, msg_balance_remaining_before_actions, total_fees;
+  td::RefInt256 due_payment;
+  unsigned now, last_paid;
+  int acc_status;
+  bool bounce_enabled, was_deleted, was_frozen;
+  std::Owned<StoragePhase> storage_phase;
+  std::Owned<CreditPhase> credit_phase;
+  std::Owned<ComputePhase> compute_phase;
+  std::Owned<ActionPhase> action_phase;
+  std::Owned<BouncePhase> bounce_phase;
+  block::CurrencyCollection funds, value_seen, returned;
+  unsigned sent;
+
+#include <storage.inc>
+  // As block/transaction.h has the default.
+  bool prepare_storage_phase(const StoragePhaseConfig& cfg, bool force_collect) {
+    return prepare_storage_phase(cfg, force_collect, false);
+  }
+#include <credit.inc>
+
+  // Any charge for gas that the balance covers.
+  bool prepare_compute_phase(int) {
+    funds = balance;
+    value_seen = msg_balance_remaining;
+    compute_phase = std::make_unique<ComputePhase>();
+    if (in.outcome == skipped) {
+      compute_phase->skip_reason = ComputePhase::sk_no_state;
+      compute_phase->accepted = true;
+      return true;
+    }
+    compute_phase->accepted = true;
+    compute_phase->success = in.outcome != failed;
+    compute_phase->gas_fees = in.gas;
+    __ESBMC_assume(in.gas.n <= balance.tomis.n);
+    total_fees += in.gas;
+    balance -= in.gas;
+    return balance.is_valid();
+  }
+
+  int enforce_state_limits() {
+    return 1;
+  }
+  // Any action phase that fails, with the fines so far and the fine of the failed
+  // action, from where the node books them. The actions before it may have taken
+  // what they liked from the value.
+  bool prepare_action_phase(const ActionPhaseConfig& cfg) {
+    action_phase = std::make_unique<ActionPhase>();
+    ActionPhase& ap = *action_phase;
+    ap.action_fine = in.fine;
+    ap.fail_action_fine = in.fine_on_fail;
+    ap.need_bounce_on_fail = in.outcome == fined_and_returned;
+    msg_balance_remaining_before_actions = msg_balance_remaining;
+    msg_balance_remaining.tomis.n = nondet_ulong();
+    // clang-format off
+    {
+#include <fine.inc>
+    }
+    // clang-format on
+  }
+
+  bool prepare_bounce_phase(const ActionPhaseConfig& cfg) {
+    bounce_phase = std::make_unique<BouncePhase>();
+    BouncePhase& bp = *bounce_phase;
+    const Prices msg_prices{in};
+    struct {
+      unsigned cells, bits;
+    } sstat{};
+#include <bounce.inc>
+    returned = msg_balance;
+    sent++;
+    bp.ok = true;
+    return true;
+  }
+};
+
+struct Address {
+  Text to_hex() const {
+    return {};
+  }
+};
+#define PSTRING() \
+  Text {          \
+  }
+
+struct Order {
+  Transaction* trans;
+  Transaction* trs;
+  struct {
+    StoragePhaseConfig storage_phase_cfg_;
+    int compute_phase_cfg_;
+    ActionPhaseConfig action_phase_cfg_;
+  } vq_;
+  Address addr;
+  struct {
+    int workchain;
+    Address addr;
+  }* acc;
+  unsigned lt;
+  bool reject_query(Text) const {
+    return false;
+  }
+
+  bool collate() {
+    const bool external = false;
+    const StoragePhaseConfig* storage_phase_cfg = &vq_.storage_phase_cfg_;
+    const int* compute_phase_cfg = &vq_.compute_phase_cfg_;
+    const ActionPhaseConfig* action_phase_cfg = &vq_.action_phase_cfg_;
+#include <collate.inc>
+    return true;
+  }
+  bool validate() {
+    const bool external = false, need_credit_phase = true;
+#include <validate.inc>
+    return true;
+  }
+};
+
+static td::RefInt256 coins() {
+  const Int n = nondet_int128();
+  __ESBMC_assume(n >= 0 && n < Int{kHalf} * kHalf);
+  return {n, true};
+}
+static u128 amount(const td::RefInt256& x) {
+  assert(x.not_null() && x.n >= 0);
+  return static_cast<u128>(x.value());
+}
+
+static void follows(Outcome outcome, bool bounce, bool collate) {
+  const u128 limit = u128{kHalf} * kHalf;
+  Transaction t{};
+  t.in = {outcome, nondet_ulong(), nondet_ulong(), coins(), coins(), coins()};
+  // The node compares the price of a bounce as a signed number.
+  __ESBMC_assume(t.in.price <= INT64_MAX && t.in.first <= t.in.price);
+  const td::RefInt256 balance = coins(), value = coins(), owed_before = coins(), accrued = coins();
+  __ESBMC_assume(amount(balance) + amount(value) < limit);
+  __ESBMC_assume(amount(owed_before) + amount(accrued) < limit);
+  t.account = {false, 0, accrued};
+  t.balance = balance;
+  t.msg_balance_remaining = value;
+  t.total_fees = td::zero_refint();
+  t.due_payment = owed_before;
+  t.now = 1;
+  t.bounce_enabled = bounce;
+  t.acc_status = nondet_bool() ? Account::acc_active : Account::acc_uninit;
+  const int pricing = 0;
+  const td::RefInt256 freeze = td::make_refint(nondet_ulong()), remove = td::make_refint(nondet_ulong());
+  Order order{&t, &t, {{&pricing, freeze, remove, true, 17}, 0, {17, true}}, {}, nullptr, 0};
+
+  // The rules, in the order of `Transfer.Printed.receiving`.
+  const u128 rent = amount(accrued) + amount(owed_before);
+  const u128 has = bounce ? amount(balance) : receive_rules::sum(amount(balance), amount(value));
+  const u128 paid = receive_rules::lesser(rent, has);
+  const u128 owed = receive_rules::left(rent, paid);
+  // Accounts frozen or deleted for their debt are outside of the rules.
+  __ESBMC_assume(owed <= amount(t.acc_status == Account::acc_active ? freeze : remove));
+  const u128 after_rent = receive_rules::left(has, paid);
+  const u128 funds = bounce ? receive_rules::sum(after_rent, amount(value)) : after_rent;
+
+  const u128 gas = outcome == skipped ? 0 : amount(t.in.gas);
+  __ESBMC_assume(gas <= funds);
+  const u128 fine = outcome < fined ? 0
+                                    : receive_rules::lesser(amount(t.in.fine) + amount(t.in.fine_on_fail),
+                                                            receive_rules::left(funds, gas));
+  const u128 spent = receive_rules::sum(gas, fine);
+  const bool returned = bounce && outcome != fined;
+  const bool goes_back = returned && receive_rules::returns(amount(value), spent, t.in.price) == 1;
+
+  assert(collate ? order.collate() : order.validate());
+
+  assert(amount(t.storage_phase->fees_collected) == paid);
+  assert(amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owed);
+  assert(amount(t.credit_phase->credit.tomis) == amount(value));
+  assert(amount(t.funds.tomis) == funds);
+  assert(amount(t.value_seen.tomis) == (bounce ? amount(value) : receive_rules::lesser(amount(value), funds)));
+  assert(static_cast<bool>(t.bounce_phase) == returned);
+  assert(t.sent == goes_back);
+  if (returned) {
+    assert(t.bounce_phase->ok == goes_back && t.bounce_phase->nofunds == !goes_back);
+  }
+  u128 left = receive_rules::left(funds, spent), fees = paid + spent;
+  if (goes_back) {
+    const u128 back = receive_rules::left(amount(value), spent);
+    left = receive_rules::left(left, back);
+    fees += t.in.first;
+    assert(amount(t.returned.tomis) == receive_rules::left(back, t.in.price));
+    assert(t.bounce_phase->fwd_fees_collected == t.in.first);
+    assert(t.bounce_phase->fwd_fees == receive_rules::left(t.in.price, t.in.first));
+  }
+  assert(amount(t.balance.tomis) == left);
+  assert(amount(t.total_fees.tomis) == fees);
+#ifdef REACHABLE
+  const bool hard_case = bounce ? (goes_back && owed > 0) || (outcome == fined && fine > 0) : amount(value) > funds;
+  assert(!hard_case);
+#endif
+}
+
+#define PROOFS(name, outcome)                \
+  extern "C" void name##_bounce_collated() { \
+    follows(outcome, true, true);            \
+  }                                          \
+  extern "C" void name##_plain_collated() {  \
+    follows(outcome, false, true);           \
+  }                                          \
+  extern "C" void name##_bounce_checked() {  \
+    follows(outcome, true, false);           \
+  }                                          \
+  extern "C" void name##_plain_checked() {   \
+    follows(outcome, false, false);          \
+  }
+PROOFS(skipped, skipped)
+PROOFS(failed, failed)
+PROOFS(fined, fined)
+PROOFS(returned, fined_and_returned)

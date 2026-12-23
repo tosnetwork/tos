@@ -192,10 +192,28 @@ for the bounce, each with one unit less and one more. It prints how many
 transactions took each path and fails if one was not taken. The Rust node runs whole transactions
 against the same printed rules. `test-receive-rules CASES SEED` runs a larger sample.
 
-This is a test, not a proof about the source: no model checker has read these phases. The gas used, the
-fine and the size of the message that goes back are taken from the node and not derived. How much of a
-value is left to buy gas after rent has eaten into it is compared here only: the Rust node's test does not
-see it. The return of a message whose account state grew too large, more than one storage price period,
+`esbmc/receiving.cpp` proves the same of the source. `check.py` takes `prepare_storage_phase`,
+`prepare_credit_phase`, the booking of the fine of a failed action phase, the money part of
+`prepare_bounce_phase`, and the order of the phases in both `collator.cpp` and `validate-query.cpp`,
+unchanged; a boundary that is missing or not unique fails the check. Sixteen proofs, one for each way to
+fail, with and without the bounce flag, in the order of the producer and of the validator, hold the rent
+collected and owed, the credit, the funds and value the contract sees, the final balance, all fees and
+what goes back to the printed rules. They are for every balance, value, debt, rent, gas charge and fine
+of 120 bits, where balance and value together, and debt and rent together, stay below 120 bits, and
+every price of a bounce below 2^63: the node compares that price as a signed number. The proofs run in
+unbounded integers, and every amount is shown to stay below 124 bits, where the two agree. Each proof
+also has to reach its hard case, and thirteen planted errors have to be refuted.
+`esbmc/prices.cpp` proves `compute_fwd_fees` and `get_first_part` with the 128-bit number of `tdutils`,
+for all 64-bit prices, 32-bit sizes and results below 2^64, and `compute_gas_price` for prices and
+amounts of gas of 32 bits.
+
+What is a model there: the wide number, `CurrencyCollection`, the phase records, the compute phase, which
+charges any fee the balance covers, and the action phase up to where it books its fine. The fee for
+storage is compared by the tests only. The message that goes back is proved up to its value and fees,
+not its bytes.
+
+In the random test the gas used, the
+fine and the size of the message that goes back are taken from the node and not derived. The return of a message whose account state grew too large, more than one storage price period,
 and writing the account back are not in it. Extra
 currencies, special accounts, and accounts frozen or deleted for their debt are outside of it.
 

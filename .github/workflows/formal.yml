@@ -12,6 +12,9 @@ on:
       - crypto/block/transaction.cpp
       - crypto/block/transaction.h
       - crypto/block/mc-config.h
+      - validator/impl/collator.cpp
+      - validator/impl/validate-query.cpp
+      - tdutils/td/utils/uint128.h
       - common/global-version.h
       - .github/workflows/formal.yml
   pull_request:
