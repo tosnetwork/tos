@@ -127,6 +127,90 @@ SOLVERS: dict[str, str] = {
 WRAPS = ("nothing_wraps_unseen",)
 
 
+ENTRY_MUTANTS = (
+    ("act_rec.mode);", "act_rec.mode & ~16U);"),
+    ("info.value->size_refs() != 0", "info.value->size_refs() > 1"),
+    ("*use_plain &&", "true &&"),
+    ("!had_extra &&", "true &&"),
+    ("info.ihr_disabled &&", "true &&"),
+    ("!coins.unpack(info.value)", "(coins.unpack(info.value), false)"),
+    ("schedule(cfg.fwd_mc)", "schedule(cfg.fwd_std)"),
+    ("p.bit_price, p.cell_price", "p.cell_price, p.bit_price"),
+    ("ap.fail_action_fine->sgn()", "0"),
+    ("ap.tot_msg_cells ||", "false ||"),
+    ("funding(ap.remaining_balance, coins)", "funding(coins, coins)"),
+    ("l.max_total_msg_cells, l.max_total_msg_bits", "l.max_total_msg_bits, l.max_total_msg_cells"),
+    (
+        "dispatch(c, before, inputs.balance, inputs.value)",
+        "dispatch(c, before, inputs.balance, inputs.balance)",
+    ),
+)
+
+
+def entry(broken: bool) -> None:
+    """Extract the production condition and the lambda body through dispatch."""
+    folder = ROOT / "crypto/block"
+    text = (folder / "transaction.cpp").read_text()
+    if (folder / "transaction.h").read_text().count(
+        "static constexpr unsigned max_allowed_merkle_depth = 2;"
+    ) != 1:
+        fail("review the entry depth projection")
+    unpacked = "  if (!tlb::unpack_exact(cs, act_rec)) {\n    return -1;\n  }\n"
+    mask = "  if ((act_rec.mode & 16) && cfg.bounce_on_fail_enabled)"
+    raw = "  const bool had_extra = "
+    normalize = "  if (!ext_msg && cfg.extra_currency_v2) {"
+    start = "  // can still process the same validated message, including its layout.\n  if ("
+    frame = """) {
+    auto attempt = [&]() -> std::optional<int> {
+      using namespace block::settlement;
+#ifdef TOS_TEST_PLAIN_SEND
+      if (plain_stop == 6 || plain_stop == redoing)
+        return {};
+#endif
+"""
+    stop = "      const auto budget = allowance(d.prices, d.request);"
+    markers = (unpacked, mask, raw, normalize, start, frame, stop)
+    if any(text.count(marker) != 1 for marker in markers):
+        fail("unique single-send entry boundaries and release lambda")
+    offsets = [text.index(marker) for marker in markers]
+    if offsets != sorted(offsets):
+        fail("capture mode before masking and raw extra currencies before normalization")
+    capture = text.split(unpacked)[1].split(mask)[0]
+    capture += raw + text.split(raw)[1].split(normalize)[0]
+    guard, body = text.split(start)[1].split(stop)[0].split(frame)
+    source = Source("entry.cpp", ROOT / "crypto", "block/transaction.cpp", ((),), 1)
+    (harness,) = source.harnesses()
+    with tempfile.TemporaryDirectory() as tmp:
+        inputs = Path(tmp) / "entry-inputs.inc"
+        condition = Path(tmp) / "entry-guard.inc"
+        trial = Path(tmp) / "entry-body.inc"
+        for old, new in ENTRY_MUTANTS if broken else (("", ""),):
+            inputs.write_text(capture)
+            condition.write_text(guard)
+            trial.write_text(body)
+            if broken:
+                targets = [file for file in (inputs, condition, trial) if old in file.read_text()]
+                if len(targets) != 1:
+                    fail(f"ambiguous single-send control {old}")
+                replace_once(targets[0], old, new)
+            code, output = source.esbmc(harness, Path(tmp), "-I", str(source.root))
+            if broken:
+                if (
+                    code == 0
+                    or "VERIFICATION FAILED" not in output
+                    or not re.search(
+                        r"Violated property:\s+file [^\n]*entry\.cpp [^\n]*function entry\s+assertion result\.",
+                        output,
+                    )
+                ):
+                    fail(f"entry decision or fields must refute {new}", output)
+                print(f"entry: refuted {old} -> {new}")
+            elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                fail("production single-send entry", output)
+    if not broken:
+        print("bounded: 1 proof over the entry guard and field selection in block/transaction.cpp")
+
+
 PUBLICATION_MUTANTS = (
     ("if (!finish(before,", "if (!end.packed || !finish(before,"),
     ("std::move(reserve)", "std::move(fines)"),
@@ -207,6 +291,7 @@ def completion(broken: bool) -> None:
 
 
 def bounded() -> None:
+    entry(False)
     completion(False)
     publication(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
@@ -290,6 +375,7 @@ def replace_once(path: Path, old: str, new: str) -> None:
 
 
 def mutants() -> None:
+    entry(True)
     completion(True)
     publication(True)
     headers = (
@@ -329,9 +415,8 @@ def mutants() -> None:
         else:
             fail(f"a theorem without a proof in {name} is refused")
         shutil.copyfile(FORMAL / "lean" / name, path)
-    print(
-        f"mutants: {sum(len(broken) for _, broken in headers) + len(PUBLICATION_MUTANTS) + len(COMPLETION_MUTANTS) + 2} refused"
-    )
+    extracted = len(ENTRY_MUTANTS) + len(PUBLICATION_MUTANTS) + len(COMPLETION_MUTANTS)
+    print(f"mutants: {sum(len(broken) for _, broken in headers) + extracted + 2} refused")
 
 
 def main() -> None:
