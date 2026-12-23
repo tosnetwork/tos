@@ -10,6 +10,7 @@
 // rule is load-bearing: with the rule off, a named check must turn red.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -72,6 +73,8 @@ enum ErrorCode : int {
   kStatsNotRecorded = 706,
   kStatsFormatUnsupported = 707,
   kMalformed = 708,
+  kRowBudgetExceeded = 709,
+  kPageBoundExceeded = 710,
 };
 
 enum class Rule : unsigned {
@@ -99,6 +102,10 @@ enum class Rule : unsigned {
   StatsTag,
   // A paged traversal ends on the answer's own complete field, not on a zero cursor.
   RealComplete,
+  // A traversal never retains more rows than its budget; a page that would is refused whole.
+  RowBudget,
+  // A traversal never follows a server for more pages than its bound.
+  PageBound,
 };
 
 class Rules {
@@ -192,10 +199,26 @@ struct Traversal {
 
 using StatsFetcher = std::function<td::Result<StatsReply>(int mode, int limit, const td::Bits256& start_after)>;
 
+// A traversal keeps every row it reads, so its memory grows with the dictionary. A valid
+// dictionary can be far larger than a diagnostic should hold; this many rows is roughly
+// 25 MB of retained rows.
+constexpr std::size_t kDefaultMaxTraversalRows = std::size_t{1} << 18;
+// A dictionary of 256-bit keys cannot be walked in more pages than this by a correct
+// server; the bound only stops a reader from following a server that never completes.
+constexpr int kDefaultMaxTraversalPages = 1 << 22;
+
+struct TraversalLimits {
+  // Most rows a traversal may retain. A page that would go past it is refused before any of
+  // its rows is kept, with kRowBudgetExceeded; the rows are never silently cut short.
+  std::size_t max_rows{kDefaultMaxTraversalRows};
+  // Most pages a traversal may request; one more is refused with kPageBoundExceeded.
+  int max_pages{kDefaultMaxTraversalPages};
+};
+
 // Reads the whole dictionary page by page. The first request carries no start key and
 // includes the smallest key; later requests continue strictly after the last key seen.
 td::Result<Traversal> traverse_all(const tos::BlockIdExt& block, const StatsFetcher& fetch, int limit,
-                                   Rules rules = Rules::all());
+                                   Rules rules = Rules::all(), TraversalLimits limits = TraversalLimits{});
 
 // Unsigned lexicographic order of two 256-bit keys: negative, zero or positive.
 int compare_keys(const td::Bits256& a, const td::Bits256& b);

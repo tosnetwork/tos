@@ -340,7 +340,11 @@ int run(const Params& params) {
       return reply;
     };
     auto traversal_started = Clock::now();
-    auto traversal = must(ro_verify::traverse_all(first.point.id, fetch, 1000), "full traversal");
+    // The trial built the dictionary itself, so its size is the budget.
+    ro_verify::TraversalLimits limits;
+    limits.max_rows = params.rows;
+    auto traversal =
+        must(ro_verify::traverse_all(first.point.id, fetch, 1000, ro_verify::Rules::all(), limits), "full traversal");
     std::printf(
         "RO_CAPACITY_COMPARE full traversal of the same block: rows=%zu pages=%d bytes=%zu "
         "build_and_verify_ms=%.1f\n",

@@ -17,6 +17,7 @@
 #include "block/block.h"
 #include "ro-interfaces/creator-stats-proof.h"
 #include "ro-interfaces/synthetic-mc-state.h"
+#include "ro-interfaces/timing-verdict.h"
 #include "td/utils/misc.h"
 #include "vm/boc.h"
 #include "vm/cells/CellSlice.h"
@@ -212,6 +213,94 @@ void run_point_lookups(Suite& s, const Keys& k, const ChainPoint& point, const s
   }
 }
 
+// The two bounds of a traversal: rows retained and pages requested. Each has a case at the
+// bound, which passes, and one past it, which is refused with the code of that bound alone.
+void run_traversal_limits(Suite& s, const Keys& k, const ChainPoint& point, const std::vector<KeyedRow>& expected) {
+  const int n = static_cast<int>(expected.size());
+  // The budget is the size of the main dictionary, so the fixture stays a handful of rows.
+  ro_verify::TraversalLimits budget;
+  budget.max_rows = expected.size();
+  StateSpec spec;
+  spec.seqno = 2002;
+  spec.rows = main_rows(k);
+  spec.rows.emplace_back(key_from_hex("f8"), sample_row(6));
+  spec.cp34 = small_members(k);
+  const auto one_more = must(ro_synth::build_chain_point(spec), "state one row past the budget");
+  auto detail = [](const td::Result<ro_verify::Traversal>& t) {
+    return t.is_error() ? t.error().to_string()
+                        : PSTRING() << "rows=" << t.ok().rows.size() << " pages=" << t.ok().pages;
+  };
+  // Whole dictionary in one page, a page that straddles the budget, and pages that reach the
+  // budget exactly before the one that passes it.
+  for (int limit : {1000, 4, 2}) {
+    const std::string suffix = PSTRING() << "-page-length-" << limit;
+    auto at = ro_verify::traverse_all(point.id, fetcher(point), limit, s.rules, budget);
+    s.check("traversal-rows-exactly-at-budget" + suffix, at.is_ok() && at.ok().rows == expected, detail(at));
+    auto over = ro_verify::traverse_all(one_more.id, fetcher(one_more), limit, s.rules, budget);
+    s.expect_error("traversal-rows-one-past-budget" + suffix, over, ro_verify::kRowBudgetExceeded);
+  }
+  {
+    // The refusal says what happened; it is not the page-bound or a metadata error.
+    auto over = ro_verify::traverse_all(one_more.id, fetcher(one_more), 4, s.rules, budget);
+    const std::string message = over.is_error() ? over.error().message().str() : std::string();
+    s.check("traversal-row-budget-error-names-the-budget",
+            over.is_error() && message.find("row budget") != std::string::npos &&
+                message.find(PSTRING() << "the budget is " << budget.max_rows << " rows") != std::string::npos &&
+                message.find("not read to its end") != std::string::npos,
+            message);
+  }
+  {
+    // A zero budget still reads an empty dictionary and refuses the first row of any other.
+    ro_verify::TraversalLimits none;
+    none.max_rows = 0;
+    StateSpec empty_spec;
+    empty_spec.seqno = 2003;
+    empty_spec.cp34 = small_members(k);
+    const auto empty = must(ro_synth::build_chain_point(empty_spec), "empty state");
+    auto on_empty = ro_verify::traverse_all(empty.id, fetcher(empty), 1000, s.rules, none);
+    s.check("traversal-zero-budget-empty-dictionary", on_empty.is_ok() && on_empty.ok().rows.empty(), detail(on_empty));
+    s.expect_error("traversal-zero-budget-non-empty-dictionary",
+                   ro_verify::traverse_all(point.id, fetcher(point), 1, s.rules, none), ro_verify::kRowBudgetExceeded);
+  }
+  {
+    // Two rows a page: every full page is incomplete, and a last, empty one says complete.
+    const int needed = n / 2 + 1;
+    ro_verify::TraversalLimits pages;
+    pages.max_pages = needed;
+    auto at = ro_verify::traverse_all(point.id, fetcher(point), 2, s.rules, pages);
+    s.check("traversal-pages-exactly-at-bound",
+            n % 2 == 0 && at.is_ok() && at.ok().rows == expected && at.ok().pages == needed, detail(at));
+    pages.max_pages = needed - 1;
+    s.expect_error("traversal-pages-one-past-bound",
+                   ro_verify::traverse_all(point.id, fetcher(point), 2, s.rules, pages), ro_verify::kPageBoundExceeded);
+  }
+}
+
+// The verdict of a timing run of the live probe, which no registered test runs.
+void run_timing_verdicts(Suite& s) {
+  using ro_timing::Verdict;
+  const std::size_t huge = static_cast<std::size_t>(-1);
+  s.check("timing-all-samples-answered-passes", ro_timing::verdict(400, 400, 0) == Verdict::Passed);
+  s.check("timing-single-sample-answered-passes", ro_timing::verdict(1, 1, 0) == Verdict::Passed);
+  s.check("timing-one-failed-sample-fails", ro_timing::verdict(400, 399, 1) == Verdict::Failed);
+  s.check("timing-every-sample-failed-fails", ro_timing::verdict(400, 0, 400) == Verdict::Failed);
+  // Failures are decisive on their own, whatever the answered count says.
+  s.check("timing-failure-beside-a-full-answered-count-fails", ro_timing::verdict(400, 400, 1) == Verdict::Failed);
+  s.check("timing-missing-answers-fail", ro_timing::verdict(400, 399, 0) == Verdict::Failed);
+  s.check("timing-no-answers-at-all-fail", ro_timing::verdict(400, 0, 0) == Verdict::Failed);
+  s.check("timing-more-answers-than-requested-fail", ro_timing::verdict(400, 401, 0) == Verdict::Failed);
+  s.check("timing-zero-requested-is-skipped", ro_timing::verdict(0, 0, 0) == Verdict::Skipped);
+  s.check("timing-zero-requested-with-counts-fails",
+          ro_timing::verdict(0, 1, 0) == Verdict::Failed && ro_timing::verdict(0, 0, 1) == Verdict::Failed);
+  s.check("timing-largest-counts-do-not-wrap", ro_timing::verdict(huge, huge, 0) == Verdict::Passed &&
+                                                   ro_timing::verdict(huge, huge, huge) == Verdict::Failed &&
+                                                   ro_timing::verdict(huge, 1, huge) == Verdict::Failed);
+  s.check("timing-verdict-names-differ",
+          std::set<std::string>{ro_timing::verdict_name(Verdict::Passed), ro_timing::verdict_name(Verdict::Failed),
+                                ro_timing::verdict_name(Verdict::Skipped)} ==
+              std::set<std::string>{"PASSED", "FAILED", "SKIPPED"});
+}
+
 void run_traversals(Suite& s, const Keys& k, const ChainPoint& point, const std::vector<KeyedRow>& expected) {
   const int n = static_cast<int>(expected.size());
   {
@@ -242,6 +331,7 @@ void run_traversals(Suite& s, const Keys& k, const ChainPoint& point, const std:
     auto t = ro_verify::traverse_all(point.id, fetcher(point), n + 1, s.rules);
     s.check("traversal-page-one-longer-than-dictionary", t.is_ok() && t.ok().rows == expected && t.ok().pages == 1);
   }
+  run_traversal_limits(s, k, point, expected);
   {
     // Counter-example: mode 1 excludes the start key, so asking for an existing key with it
     // returns the next row instead.
@@ -630,6 +720,7 @@ void run_all(Suite& s) {
   run_traversals(s, k, point, expected);
   run_refusals(s, k, point, other);
   run_config_proof_cases(s, k);
+  run_timing_verdicts(s);
 }
 
 // The cases that must turn red, and no others, when a rule is switched off.
@@ -664,6 +755,11 @@ const std::map<std::string, std::set<std::string>>& expected_red() {
        {"config-proof-augmented-non-empty", "config-proof-augmented-empty", "config-proof-unknown-tag",
         "point-lookup-on-augmented-statistics"}},
       {"real-complete", {"traversal-zero-key-first-page-length-1", "traversal-zero-key-only-page-length-1"}},
+      {"row-budget",
+       {"traversal-rows-one-past-budget-page-length-1000", "traversal-rows-one-past-budget-page-length-4",
+        "traversal-rows-one-past-budget-page-length-2", "traversal-row-budget-error-names-the-budget",
+        "traversal-zero-budget-non-empty-dictionary"}},
+      {"page-bound", {"traversal-pages-one-past-bound"}},
   };
   return table;
 }
