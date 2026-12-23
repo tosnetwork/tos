@@ -12,6 +12,9 @@ on:
       - crypto/block/transaction.cpp
       - crypto/block/transaction.h
       - crypto/block/mc-config.h
+      - crypto/block/block.cpp
+      - crypto/common/refint.h
+      - crypto/common/refint.cpp
       - validator/impl/collator.cpp
       - validator/impl/validate-query.cpp
       - tdutils/td/utils/uint128.h

@@ -35,11 +35,14 @@ inline RefInt256 rshift(RefInt256 x, int bits, int mode) {
   return {(x.n + 0xffff) >> 16};
 }
 }  // namespace td
-inline td::RefInt256 operator*(td::RefInt256 x, td::uint64 y) {
-  return {x.n * y};
+// The node takes the plain number as signed.
+inline td::RefInt256 operator*(td::RefInt256 x, long long y) {
+  assert(y >= 0);
+  return {x.n * static_cast<td::uint64>(y)};
 }
-inline td::RefInt256 operator+(td::RefInt256 x, td::uint64 y) {
-  return {x.n + y};
+inline td::RefInt256 operator+(td::RefInt256 x, long long y) {
+  assert(y >= 0);
+  return {x.n + static_cast<td::uint64>(y)};
 }
 
 struct MsgPrices {
@@ -74,5 +77,6 @@ extern "C" void first_part() {
 extern "C" void gas_price() {
   const std::uint64_t price = nondet_uint(), used = nondet_uint();
   const ComputePhaseConfig cfg{nondet_uint(), nondet_ulong(), {price}};
+  __ESBMC_assume(cfg.flat_gas_price <= INT64_MAX);
   assert(cfg.compute_gas_price(used).n == receive_rules::gas_fee(cfg.flat_gas_limit, cfg.flat_gas_price, price, used));
 }

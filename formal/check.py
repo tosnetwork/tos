@@ -104,7 +104,7 @@ class Source:
     def esbmc(self, harness: str, root: Path, *options: str) -> tuple[int, str]:
         return run(
             "esbmc", str(FORMAL / "esbmc" / self.proofs), "-I", str(FORMAL / "esbmc/include"), "-I", str(FORMAL), "-I", str(root),
-            *options, SOLVERS.get(harness, "--boolector"), "--function", harness, "--std", "c++20", "--timeout", "600",
+            *options, *(() if "--bitwuzla" in options else (SOLVERS.get(harness, "--boolector"),)), "--function", harness, "--std", "c++20", "--timeout", "600",
             *(() if harness in WRAPS else ("--unsigned-overflow-check",)),
         )  # fmt: skip
 
@@ -399,7 +399,13 @@ def completion(broken: bool) -> None:
         print("bounded: 1 proof over the action tail in block/transaction.cpp")
 
 
-# The part, what is broken in it, and the proof that must then fail.
+# In integers an unsigned number that is cut to fewer bits stays what it was. These run
+# each part of the text with its real widths as well, which is slower.
+BIT_PRECISE = [
+    (name, "--bitwuzla")
+    for name in ("skipped_bounce_collated", "failed_bounce_collated", "failed_plain_collated", "fined_plain_collated")
+]  # fmt: skip
+# The part, what is broken in it, and the proof that must then fail, with --ir if nothing else is said.
 RECEIVING_MUTANTS = (
     ("storage", "compute_storage_fees(now, *(cfg.pricing)) + due_payment", "compute_storage_fees(now, *(cfg.pricing))",
      "skipped_bounce_collated"),
@@ -412,6 +418,14 @@ RECEIVING_MUTANTS = (
     ("bounce", "msg_balance.tomis -= compute_phase->gas_fees;", "", "failed_bounce_collated"),
     ("bounce", "msg_balance.tomis -= action_phase->action_fine;", "", "returned_bounce_collated"),
     ("bounce", "bp.fwd_fees -= bp.fwd_fees_collected;", "", "skipped_bounce_collated"),
+    ("bounce", "td::make_refint(bp.fwd_fees)", "td::make_refint((unsigned)bp.fwd_fees)", "skipped_bounce_collated",
+     "--bitwuzla"),
+    ("bounce", "sstat.cells, sstat.bits", "sstat.bits, sstat.cells", "skipped_bounce_collated"),
+    ("fine", "ap.total_action_fees = ap.action_fine;", "", "fined_plain_collated"),
+    ("storage", "total_due > cfg.freeze_due_limit", "total_due > td::zero_refint()", "failed_bounce_collated"),
+    ("storage", "res->fees_collected = to_pay;\n    res->fees_due = td::zero_refint();\n    balance -= std::move(to_pay);",
+     "res->fees_due = td::zero_refint();\n    balance -= std::move(to_pay);\n    res->fees_collected = to_pay;",
+     "skipped_bounce_collated"),
     ("collate", "*storage_phase_cfg, true, true", "*storage_phase_cfg, true, false", "failed_plain_collated"),
     ("validate", "|| trs->action_phase->bounce", "", "returned_bounce_checked"),
     ("validate", "true, need_credit_phase", "true, false", "failed_plain_checked"),
@@ -468,12 +482,12 @@ def receiving(broken: bool) -> None:
 
         write()
         if not broken:
-            for harness in RECEIVING:
-                code, output = source.esbmc(harness, Path(tmp), "--ir", "-I", str(source.root))
+            for harness, *options in [(name, "--ir") for name in RECEIVING] + BIT_PRECISE:
+                code, output = source.esbmc(harness, Path(tmp), *options, "-I", str(source.root))
                 if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
-                    fail(f"receiving: {harness}", output)
+                    fail(f"receiving: {harness} {options}", output)
             print(
-                f"bounded: {len(RECEIVING)} proofs over the receiving side in block/transaction.cpp"
+                f"bounded: {len(RECEIVING)} proofs in integers and {len(BIT_PRECISE)} with widths over the receiving side in block/transaction.cpp"
             )
             return
         for harness in RECEIVING:
@@ -482,9 +496,10 @@ def receiving(broken: bool) -> None:
             )
             if "VERIFICATION FAILED" not in output or "hard_case" not in output:
                 fail(f"receiving: {harness} reaches the hard case", output)
-        for name, old, new, harness in RECEIVING_MUTANTS:
+        for name, old, new, harness, *options in RECEIVING_MUTANTS:
             replace_once(Path(tmp) / f"{name}.inc", old, new)
-            _, output = source.esbmc(harness, Path(tmp), "--ir", "-I", str(source.root))
+            options = options or ["--ir"]
+            _, output = source.esbmc(harness, Path(tmp), *options, "-I", str(source.root))
             if "VERIFICATION FAILED" not in output:
                 fail(f"receiving: {harness} refutes `{new or old}`", output)
             write()

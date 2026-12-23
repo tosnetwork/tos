@@ -197,19 +197,22 @@ against the same printed rules. `test-receive-rules CASES SEED` runs a larger sa
 `prepare_bounce_phase`, and the order of the phases in both `collator.cpp` and `validate-query.cpp`,
 unchanged; a boundary that is missing or not unique fails the check. Sixteen proofs, one for each way to
 fail, with and without the bounce flag, in the order of the producer and of the validator, hold the rent
-collected and owed, the credit, the funds and value the contract sees, the final balance, all fees and
-what goes back to the printed rules. They are for every balance, value, debt, rent, gas charge and fine
+collected and owed, the credit, the funds and value the contract sees, the final balance, the total
+fees, the fees of the action phase and what goes back to the printed rules. They are for every balance, value, debt, rent, gas charge and fine
 of 120 bits, where balance and value together, and debt and rent together, stay below 120 bits, and
-every price of a bounce below 2^63: the node compares that price as a signed number. The proofs run in
-unbounded integers, and every amount is shown to stay below 124 bits, where the two agree. Each proof
-also has to reach its hard case, and thirteen planted errors have to be refuted.
+every price of a bounce below 2^63: the node compares that price as a signed number. They are of version 17, with
+due payments and action fines enabled. The proofs run in unbounded integers, and every amount is shown
+to stay below 124 bits, so that no sum wraps. Such integers do not see an unsigned number being cut to
+fewer bits, so four of the proofs, which together run every part of the text except the order of the
+validator, are repeated with the real widths. Each proof also has to reach its hard case, and planted
+errors in every part have to be refuted.
 `esbmc/prices.cpp` proves `compute_fwd_fees` and `get_first_part` with the 128-bit number of `tdutils`,
 for all 64-bit prices, 32-bit sizes and results below 2^64, and `compute_gas_price` for prices and
-amounts of gas of 32 bits.
+amounts of gas of 32 bits and a flat price below 2^63, which the node adds as a signed number.
 
 What is a model there: the wide number, `CurrencyCollection`, the phase records, the compute phase, which
-charges any fee the balance covers, and the action phase up to where it books its fine. The fee for
-storage is compared by the tests only. The message that goes back is proved up to its value and fees,
+charges any fee the balance covers, and the action phase up to where it books its fine. The size of
+the message that goes back is any size. The fee for storage is compared by the tests only. The message that goes back is proved up to its value and fees,
 not its bytes.
 
 In the random test the gas used, the

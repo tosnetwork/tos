@@ -86,10 +86,11 @@ inline int sgn(const RefInt256& x) {
 }
 }  // namespace td
 
-inline td::RefInt256 operator+(const td::RefInt256& a, const td::RefInt256& b) {
+// By value, as in the node: a moved argument is gone.
+inline td::RefInt256 operator+(td::RefInt256 a, td::RefInt256 b) {
   return {a.value() + b.value(), true};
 }
-inline td::RefInt256 operator-(const td::RefInt256& a, const td::RefInt256& b) {
+inline td::RefInt256 operator-(td::RefInt256 a, td::RefInt256 b) {
   return {a.value() - b.value(), true};
 }
 inline bool operator<=(const td::RefInt256& a, const td::RefInt256& b) {
@@ -167,7 +168,7 @@ struct CurrencyCollection {
   CurrencyCollection& operator-=(const CurrencyCollection& other) {
     return *this -= other.tomis;
   }
-  CurrencyCollection& operator+=(const td::RefInt256& other) {
+  CurrencyCollection& operator+=(td::RefInt256 other) {
     if (is_valid() && other.not_null()) {
       tomis.n += other.n;
     } else {
@@ -175,7 +176,7 @@ struct CurrencyCollection {
     }
     return *this;
   }
-  CurrencyCollection& operator-=(const td::RefInt256& other) {
+  CurrencyCollection& operator-=(td::RefInt256 other) {
     if (is_valid() && other.not_null() && tomis.n >= other.n) {
       tomis.n -= other.n;
     } else {
@@ -281,14 +282,15 @@ struct BouncePhase {
 enum Outcome { skipped, failed, fined, fined_and_returned };
 struct Inputs {
   Outcome outcome;
-  std::uint64_t price, first;
+  std::uint64_t price, first, cells, bits;
   td::RefInt256 gas, fine, fine_on_fail;
 };
 
 // prices.cpp has the proof of the price and of its first part.
 struct Prices {
   Inputs in;
-  unsigned long long compute_fwd_fees(unsigned, unsigned) const {
+  unsigned long long compute_fwd_fees(unsigned long long cells, unsigned long long bits) const {
+    assert(cells == in.cells && bits == in.bits);
     return in.price;
   }
   unsigned long long get_first_part(unsigned long long fee) const {
@@ -364,9 +366,9 @@ struct Transaction {
     bounce_phase = std::make_unique<BouncePhase>();
     BouncePhase& bp = *bounce_phase;
     const Prices msg_prices{in};
-    struct {
-      unsigned cells, bits;
-    } sstat{};
+    const struct {
+      unsigned long long cells, bits;
+    } sstat{in.cells, in.bits};
 #include <bounce.inc>
     returned = msg_balance;
     sent++;
@@ -430,7 +432,7 @@ static u128 amount(const td::RefInt256& x) {
 static void follows(Outcome outcome, bool bounce, bool collate) {
   const u128 limit = u128{kHalf} * kHalf;
   Transaction t{};
-  t.in = {outcome, nondet_ulong(), nondet_ulong(), coins(), coins(), coins()};
+  t.in = {outcome, nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong(), coins(), coins(), coins()};
   // The node compares the price of a bounce as a signed number.
   __ESBMC_assume(t.in.price <= INT64_MAX && t.in.first <= t.in.price);
   const td::RefInt256 balance = coins(), value = coins(), owed_before = coins(), accrued = coins();
@@ -443,7 +445,8 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
   t.due_payment = owed_before;
   t.now = 1;
   t.bounce_enabled = bounce;
-  t.acc_status = nondet_bool() ? Account::acc_active : Account::acc_uninit;
+  const int status = nondet_bool() ? Account::acc_active : Account::acc_uninit;
+  t.acc_status = status;
   const int pricing = 0;
   const td::RefInt256 freeze = td::make_refint(nondet_ulong()), remove = td::make_refint(nondet_ulong());
   Order order{&t, &t, {{&pricing, freeze, remove, true, 17}, 0, {17, true}}, {}, nullptr, 0};
@@ -471,6 +474,10 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
 
   assert(amount(t.storage_phase->fees_collected) == paid);
   assert(amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owed);
+  assert(t.acc_status == status && !t.was_frozen && !t.was_deleted);
+  assert(!t.storage_phase->frozen && !t.storage_phase->deleted);
+  assert(outcome < fined ||
+         (amount(t.action_phase->action_fine) == fine && amount(t.action_phase->total_action_fees) == fine));
   assert(amount(t.credit_phase->credit.tomis) == amount(value));
   assert(amount(t.funds.tomis) == funds);
   assert(amount(t.value_seen.tomis) == (bounce ? amount(value) : receive_rules::lesser(amount(value), funds)));
