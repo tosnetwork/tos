@@ -11,8 +11,8 @@ inline u128 due(u128 bit, u128 cell, u128 cells, u128 bits, u128 seconds, u128 o
 }
 
 // The fee for gas.
-inline u128 gas_fee(u128 flat_limit, u128 flat_price, u128 price, u128 used) {
-  return (flat_limit < used ? (flat_price + (((price * (used - flat_limit)) + u128{65535}) / u128{65536})) : flat_price);
+inline u128 gas_fee(u128 limit, u128 flat, u128 price, u128 used) {
+  return (limit < used ? (flat + (((price * (used - limit)) + u128{65535}) / u128{65536})) : flat);
 }
 
 // The lesser of two amounts.

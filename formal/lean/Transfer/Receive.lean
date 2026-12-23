@@ -146,7 +146,7 @@ def due : Rule :=
       (.lit 65535)) (.lit 65536)) (.arg 5)⟩
 
 def gasFee : Rule :=
-  ⟨"gas_fee", "The fee for gas.", ["flat_limit", "flat_price", "price", "used"],
+  ⟨"gas_fee", "The fee for gas.", ["limit", "flat", "price", "used"],
     .ifLt (.arg 0) (.arg 3)
       (.add (.arg 1) (.div (.add (.mul (.arg 2) (.sub (.arg 3) (.arg 0))) (.lit 65535)) (.lit 65536)))
       (.arg 1)⟩

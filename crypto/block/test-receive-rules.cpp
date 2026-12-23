@@ -327,7 +327,9 @@ Seen check(const Case& c, std::map<std::string, unsigned>& paths) {
   require(spent <= funds, "no more is spent than there is");
 
   u128 balance = rules::left(funds, spent), back_fee = 0, fee = 0;
-  std::string path = run.skip_reason ? "skipped" : run.success ? (returned ? "fined, returned" : "fined, kept") : "failed";
+  std::string path = run.skip_reason ? "skipped"
+                     : run.success   ? (returned ? "fined, returned" : "fined, kept")
+                                     : "failed";
   const bool bounces = c.bounce && returned;
   require(bool(tx.bounce_phase) == bounces, "a bounce is tried when the rules say so");
   if (bounces) {
@@ -376,7 +378,8 @@ std::string show(const Case& c) {
                   std::to_string(c.flags) + " body " + std::to_string(c.body_cells) + " sent " +
                   std::to_string(c.sent_cells);
   s += " balance " + text(c.balance) + " owed " + text(c.owed) + " value " + text(c.value);
-  s += " cells " + std::to_string(c.cells) + " bits " + std::to_string(c.bits) + " seconds " + std::to_string(c.seconds);
+  s +=
+      " cells " + std::to_string(c.cells) + " bits " + std::to_string(c.bits) + " seconds " + std::to_string(c.seconds);
   s += " gas " + std::to_string(c.gas_price) + "/" + std::to_string(c.flat_limit) + "/" + std::to_string(c.flat_price) +
        "/" + std::to_string(c.gas_limit);
   return s;
@@ -398,7 +401,7 @@ int main(int argc, char** argv) {
       return check(c, paths);
     };
     // One unit to either side of a value, within what a message can carry.
-    auto around = [&](Case c, u128 Case::*field, u128 centre) {
+    auto around = [&](Case c, u128 Case::* field, u128 centre) {
       for (int step : {-1, 0, 1}) {
         if ((step < 0 && centre == 0) || centre >> 118) {
           continue;
