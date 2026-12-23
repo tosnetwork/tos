@@ -19,6 +19,7 @@
 */
 #pragma once
 
+#include <atomic>
 #include <map>
 
 #include "td/db/RocksDb.h"
@@ -125,11 +126,38 @@ inline constexpr const char *kArchivePackageNeedsRepair =
 td::uint64 archive_slice_opens();
 td::uint64 archive_slice_closes();
 
+// Shared by the slices of one archive. Reservations follow the open files,
+// independently of the asynchronous LRU and its outstanding close requests.
+using ArchiveFileBudget = std::shared_ptr<std::atomic<td::uint64>>;
+
+class ArchiveFileReservation {
+ public:
+  explicit ArchiveFileReservation(ArchiveFileBudget budget) : budget_(std::move(budget)) {
+  }
+  ArchiveFileReservation(const ArchiveFileReservation &) = delete;
+  ArchiveFileReservation &operator=(const ArchiveFileReservation &) = delete;
+  ~ArchiveFileReservation() {
+    release();
+  }
+  bool resize(td::uint64 count);
+  void release() {
+    if (held_) {
+      budget_->fetch_add(held_, std::memory_order_relaxed);
+      held_ = 0;
+    }
+  }
+
+ private:
+  ArchiveFileBudget budget_;
+  td::uint64 held_ = 0;
+};
+
 class ArchiveSlice : public td::actor::Actor {
  public:
   ArchiveSlice(td::uint32 archive_id, bool key_blocks_only, bool temp, bool finalized, td::uint32 shard_split_depth,
                std::string db_root, td::actor::ActorId<ArchiveLru> archive_lru, DbStatistics statistics = {},
-               td::DbOpenMode mode = td::DbOpenMode::db_primary, double secondary_catch_up_interval = 1.0);
+               td::DbOpenMode mode = td::DbOpenMode::db_primary, double secondary_catch_up_interval = 1.0,
+               ArchiveFileBudget budget = {});
 
   void tear_down() override;
 
@@ -176,6 +204,7 @@ class ArchiveSlice : public td::actor::Actor {
  private:
   friend struct ArchivePruneTestAccess;
 
+  td::Status reserve_files(td::uint64 packages);
   td::Status before_query();
   void log_reader_error(const td::Status &error);
   td::Status load_index();
@@ -231,6 +260,7 @@ class ArchiveSlice : public td::actor::Actor {
   std::string db_root_;
   td::actor::ActorId<ArchiveLru> archive_lru_;
   DbStatistics statistics_;
+  ArchiveFileReservation reservation_;
   std::unique_ptr<td::KeyValue> kv_;
   td::DbOpenMode mode_;
   double secondary_catch_up_interval_{1.0};
@@ -314,6 +344,7 @@ class ArchiveLru : public td::actor::Actor {
       : max_total_files_(max_total_files), descriptor_share_(descriptor_share) {
     CHECK(max_total_files_ > 0);
   }
+  void evict_one();
   void on_query(td::actor::ActorId<ArchiveSlice> slice, PackageId id, size_t files_count);
   void set_permanent_slices(std::vector<PackageId> ids);
 

@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <sys/resource.h>
 #include <thread>
 
 #include "td/actor/actor.h"
@@ -167,6 +168,17 @@ struct ArchivePruneTestAccess {
     auto &package = *self.packages_.at(0);
     package.package.reset();
     return package.writer.get();
+  }
+
+  static void pin_query(td::actor::ActorId<ArchiveSlice> slice, bool pin) {
+    td::actor::send_lambda(slice, [slice, pin] {
+      auto &self = slice.get_actor_unsafe();
+      if (pin) {
+        self.begin_async_query_impl();
+      } else {
+        self.end_async_query();
+      }
+    });
   }
 
   static void active_queries(td::actor::ActorId<ArchiveSlice> slice, td::Promise<size_t> promise) {
@@ -1759,6 +1771,75 @@ void lru_keeps_one_slice(const std::string &root) {
   release_handles();
 }
 
+void descriptor_admission(const std::string &root) {
+  const PackageId small{0, false, false}, large{20000, false, false};
+  // Each slice fits on its own. Together the packages and index estimates
+  // exceed half of the soft limit. Never change the hard limit.
+  struct rlimit original;
+  check(getrlimit(RLIMIT_NOFILE, &original) == 0 && original.rlim_cur >= 128, "read descriptor limit");
+  auto constrained = original;
+  constrained.rlim_cur = 128;
+  check(setrlimit(RLIMIT_NOFILE, &constrained) == 0, "constrain descriptors");
+  {
+    td::actor::Scheduler scheduler({2});
+    auto budget = std::make_shared<std::atomic<td::uint64>>(archive_descriptor_share(constrained.rlim_cur));
+    DbStatistics stats;
+    stats.init();
+    td::actor::ActorOwn<ArchiveLru> lru;
+    scheduler.run_in_context([&] { lru = td::actor::create_actor<ArchiveLru>("budget-lru", 64, 64); });
+    auto fill = [&](PackageId id, unsigned count) {
+      std::filesystem::create_directories(root + id.path());
+      auto writer = open_slice_at(scheduler, root, id, td::DbOpenMode::db_primary, 0);
+      for (unsigned i = 0; i < count; ++i) {
+        auto n = id.id + 1 + i * 100;
+        check(put(scheduler, writer.get(), mc_handle(n), ref(n), payload(n)).is_ok(), "write a package");
+      }
+      reader_repair::close_files(scheduler, writer.get());
+      close_slice(scheduler, writer);
+      td::actor::ActorOwn<ArchiveSlice> slice;
+      scheduler.run_in_context([&] {
+        slice = td::actor::create_actor<ArchiveSlice>("budget-slice", id.id, false, false, false, 0, root, lru.get(),
+                                                      stats, td::DbOpenMode::db_primary, 1.0, budget);
+      });
+      return slice;
+    };
+    auto a = fill(small, 24);
+    auto b = fill(large, 36);
+    auto read = [&](auto &slice, PackageId id) {
+      return fetch(scheduler, slice.get(), mc_handle(id.id + 1), ref(id.id + 1));
+    };
+    check(read(a, small).is_ok(), "open the smaller slice");
+    barrier(scheduler, lru.get());
+    scheduler.run_in_context([&] { ArchivePruneTestAccess::pin_query(a.get(), true); });
+    barrier(scheduler, a.get());
+    stats.to_string_and_reset();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      auto denied = read(b, large);
+      require_not_ready(denied, "deny an incoming batch before opening its packages");
+      check(denied.error().message() == "archive descriptor budget exhausted", "report descriptor pressure");
+      barrier(scheduler, lru.get());
+      barrier(scheduler, a.get());
+      check(reader_repair::counter(stats.to_string_and_reset(), "tos.pack.open") == 0,
+            "no package opened during a refused batch, even transiently");
+      check(budget->load() == 35, "an outstanding close does not release capacity");
+    }
+    scheduler.run_in_context([&] { ArchivePruneTestAccess::pin_query(a.get(), false); });
+    barrier(scheduler, a.get());
+    check(budget->load() == 64, "the final query releases the old descriptors");
+    auto retry = read(b, large);
+    check(retry.is_ok() && retry.ok() == payload(large.id + 1), "retry succeeds after actual close");
+    reader_repair::close_files(scheduler, b.get());
+    check(budget->load() == 64, "the retry leaves no reservations");
+    scheduler.run_in_context([&] {
+      a.reset();
+      b.reset();
+      lru.reset();
+    });
+  }
+  check(setrlimit(RLIMIT_NOFILE, &original) == 0, "restore descriptor limit");
+  release_handles();
+}
+
 void descriptor_share() {
   check(bounded_open_archive_files(4096, 1048576) == 4096, "a high descriptor limit leaves the configured value");
   check(bounded_open_archive_files(4096, 1024) == 512, "a low descriptor limit lowers the value to half of it");
@@ -1784,6 +1865,7 @@ void archive_slice_reopen(const std::string &root) {
   check(unsetenv("TOS_FSYNC_COUNT_PREFIX") == 0, "unscope the fsync count");
   lru_keeps_one_slice(root + "/lru");
   descriptor_share();
+  descriptor_admission(root + "/budget");
   std::cout << "PASS: a slice that was only read closes without syncs and stays open between reads" << std::endl;
 }
 

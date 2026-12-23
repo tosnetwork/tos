@@ -855,7 +855,8 @@ td::actor::ActorOwn<ArchiveSlice> ArchiveManager::create_archive_slice(const Pac
                                                                        td::uint32 shard_split_depth) {
   auto actor = td::actor::create_actor<ArchiveSlice>(
       PSTRING() << "slice." << (id.temp ? "temp." : (id.key ? "key." : "")) << id.id, id.id, id.key, id.temp, false,
-      shard_split_depth, db_root_, archive_lru_.get(), statistics_, mode_, opts_->get_secondary_catch_up_interval());
+      shard_split_depth, db_root_, archive_lru_.get(), statistics_, mode_, opts_->get_secondary_catch_up_interval(),
+      archive_budget_);
   if (async_mode_) {
     td::actor::send_closure(actor, &ArchiveSlice::set_async_mode, true, [](td::Result<td::Unit>) {});
   }
@@ -1170,8 +1171,11 @@ void ArchiveManager::start_up() {
       LOG(WARNING) << "archive open-file limit lowered from " << configured << " to " << limit
                    << ": the process may open only " << descriptor_limit << " files";
     }
-    archive_lru_ =
-        td::actor::create_actor<ArchiveLru>("archive_lru", limit, archive_descriptor_share(descriptor_limit));
+    const auto share = archive_descriptor_share(descriptor_limit);
+    if (share != 0) {
+      archive_budget_ = std::make_shared<std::atomic<td::uint64>>(share);
+    }
+    archive_lru_ = td::actor::create_actor<ArchiveLru>("archive_lru", limit, share);
   }
   if (!opts_->get_disable_rocksdb_stats()) {
     statistics_.init();

@@ -348,8 +348,15 @@ such slices. A value that holds only one or two makes reads of older blocks
 (history queries, peers catching up) reopen a whole slice each time. The slices
 being written and the most recently read older slice stay open even above the
 limit. The node lowers the value to half of its file-descriptor limit
-(`RLIMIT_NOFILE`) when that is smaller, and logs a warning; the older slice is
-closed too when the open files exceed that half. Allow the node at least 65,536
+(`RLIMIT_NOFILE`) when that is smaller and logs a warning. With a known
+descriptor limit, each archive manager reserves space within that half for
+each index (an estimate of five files) and the entire incoming batch of
+packages before opening them. If they do not fit, the slice returns
+`notready` and requests eviction. A pending close releases no capacity until
+its reads finish and the files close. A single slice that cannot fit even
+after eviction requires a higher process limit. This budget does not bound
+all files opened internally by RocksDB or by other services.
+Allow the node at least 65,536
 open files (`LimitNOFILE` in a systemd unit). A value of
 `0` disables the limit and should only be used for a measured archival workload
 with deliberately provisioned file-descriptor and memory limits.

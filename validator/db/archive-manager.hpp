@@ -209,6 +209,7 @@ class ArchiveManager : public td::actor::Actor {
   };
   FileMap files_, key_files_, temp_files_;
   td::actor::ActorOwn<ArchiveLru> archive_lru_;
+  ArchiveFileBudget archive_budget_;
   BlockSeqno finalized_up_to_{0};
   bool async_mode_ = true;
   td::uint32 cur_shard_split_depth_ = 0;
