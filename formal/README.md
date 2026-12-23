@@ -282,11 +282,24 @@ will finish. The next checks examine the trial and retry decisions separately.
 
 ### Trial between admission and publication
 
-Three additional ESBMC harnesses use the same transaction source. The
+Four additional ESBMC harnesses use the same transaction source. The
 checker splits the contiguous release code from the allowance call to
 the last test stop at the integer conversion lambda. It also extracts
 the retry calls and the return or fallback after the lambda.
 
+* Layout runs the production retry rearrangement and its error macros.
+  On the second attempt an inline StateInit with two or more references
+  moves to a child. Otherwise the handler advances directly to the body
+  step. The last attempt considers both fields. A nonempty inline body
+  moves even if it contains references and no payload bits. Empty and
+  already referenced bodies retain their original encoding.
+  The check compares tags, widths, counts and opaque ordered payload
+  tokens on success. It supplies independent symbolic lengths up to
+  the field capacity and zero through four references. It also checks
+  an invalid two-bit initializer tag and the first failure at any of
+  ten builder calls, including the exact stop position and error −666.
+  This assumes the decoded field operations and successful builder
+  semantics. The fields need not fit together in a single root.
 * Reading checks that the reader gets the allowance, visits present
   init and body in order with deduplication and the root mask, passes
   cumulative counts and the maximum successful depth, and distinguishes
@@ -308,9 +321,9 @@ the retry calls and the return or fallback after the lambda.
   Both handlers supply arbitrary results per layout. An enabled call is
   modeled at the attempt boundary, after the entry checks.
 
-The 31 controls must fail a harness assertion. Inputs at the boundaries
+The 44 controls must fail a harness assertion. Inputs at the boundaries
 are symbolic. These checks leave the native traversal, codec internals,
-layout construction, error paths in the original handler and composition
+native builder internals, error paths in the original handler and composition
 of the projected states to separate evidence.
 
 ### Shared subtrees in the send reader
@@ -403,7 +416,8 @@ proof checks the committed state with and without a state-limit rollback,
 including the capped fine. Nine additional controls perturb publication
 and must violate assertions in the combined harness.
 
-The single-action assumptions above still apply. This proof assumes the
+The single-action assumptions above apply, with affordability required
+only for handled results. This proof assumes the
 input to finish and models the message as a token. It does not verify
 activation, retry routing, wire encoding, legacy fallback, serialized
 balances or allocation of the output vector.
