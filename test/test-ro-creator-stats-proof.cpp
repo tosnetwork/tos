@@ -284,6 +284,8 @@ void run_timing_verdicts(Suite& s) {
   s.check("timing-single-sample-answered-passes", ro_timing::verdict(1, 1, 0) == Verdict::Passed);
   s.check("timing-one-failed-sample-fails", ro_timing::verdict(400, 399, 1) == Verdict::Failed);
   s.check("timing-every-sample-failed-fails", ro_timing::verdict(400, 0, 400) == Verdict::Failed);
+  // Failures are decisive on their own, whatever the answered count says.
+  s.check("timing-failure-beside-a-full-answered-count-fails", ro_timing::verdict(400, 400, 1) == Verdict::Failed);
   s.check("timing-missing-answers-fail", ro_timing::verdict(400, 399, 0) == Verdict::Failed);
   s.check("timing-no-answers-at-all-fail", ro_timing::verdict(400, 0, 0) == Verdict::Failed);
   s.check("timing-more-answers-than-requested-fail", ro_timing::verdict(400, 401, 0) == Verdict::Failed);
