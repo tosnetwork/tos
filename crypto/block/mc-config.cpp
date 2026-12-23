@@ -994,7 +994,7 @@ td::Result<GasLimitsPrices> Config::do_get_gas_limits_prices(vm::CellSlice cs, i
   vm::CellSlice cs0 = cs;
   block::gen::GasLimitsPrices::Record_gas_flat_pfx flat;
   if (tlb::unpack(cs, flat)) {
-    cs = *flat.other;
+    cs = cs0 = *flat.other;  // both forms below are read after the prefix
     res.flat_gas_limit = flat.flat_gas_limit;
     res.flat_gas_price = flat.flat_gas_price;
   } else {
