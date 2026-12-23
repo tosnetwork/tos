@@ -290,7 +290,8 @@ the retry calls and the return or fallback after the lambda.
 * Reading checks that the reader gets the allowance, visits present
   init and body in order with deduplication and the root mask, passes
   cumulative counts and the maximum successful depth, and distinguishes
-  exhaustion from other errors. Each read supplies arbitrary cumulative
+  exhaustion from other errors. An empty return requests fallback.
+  Returning an integer, including zero, would instead end the action. Each read supplies arbitrary cumulative
   counts, depth and error status. The already checked allowance and
   end_reading calls are projected to inputs and observations.
 * Packing starts with a fitting, unpacked result from reading, an empty
@@ -306,7 +307,7 @@ the retry calls and the return or fallback after the lambda.
   Both handlers supply arbitrary results per layout. An enabled call is
   modeled at the attempt boundary, after the entry checks.
 
-The 29 controls must fail a harness assertion. Inputs at the boundaries
+The 31 controls must fail a harness assertion. Inputs at the boundaries
 are symbolic. These checks leave the native traversal, codec internals,
 layout construction, error paths in the original handler and composition
 of the projected states to separate evidence.

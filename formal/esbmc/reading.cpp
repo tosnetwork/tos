@@ -76,9 +76,22 @@ static Input end_reading(int prices, int request, int limits, std::uint64_t allo
   input.seen = seen;
   return input;
 }
-static bool read_parts(const Choice& d, const Message& msg) {
+// In the original optional<int> lambda, returning zero ends the action
+// successfully. Only an empty return selects the original handler.
+struct Outcome {
+  enum class Path { fallback, returned, next };
+  Path path;
+  Outcome() : path(Path::fallback) {
+  }
+  Outcome(int) : path(Path::returned) {
+  }
+  explicit Outcome(Path p) : path(p) {
+  }
+};
+
+static Outcome read_parts(const Choice& d, const Message& msg) {
 #include <reading.inc>
-  return true;
+  return Outcome(Outcome::Path::next);
 }
 static Part arbitrary(unsigned id) {
   return {id, nondet_bool(), nondet_bool(), nondet_ulong(), nondet_ulong(), nondet_uint()};
@@ -89,7 +102,7 @@ extern "C" void reading() {
   const auto b = arbitrary(2);
   budget_value = nondet_ulong();
   input.fits = nondet_bool();
-  const bool accepted = read_parts({1, 2, 3}, {a, b});
+  const Outcome result = read_parts({1, 2, 3}, {a, b});
   const bool first = !a.absent;
   const bool second = !b.absent && (!first || !a.error);
   const auto cells = second ? b.cells : first ? a.cells : 0;
@@ -100,7 +113,7 @@ extern "C" void reading() {
   assert(reader_limit == budget_value);
   assert(visits == (second ? (first ? 12 : 2) : (first ? 1 : 0)));
   assert(input.called == (!failed || cells > budget_value));
-  assert(accepted == (input.called && input.fits));
+  assert(result.path == (input.called && input.fits ? Outcome::Path::next : Outcome::Path::fallback));
   if (input.called) {
     assert(input.allowed == budget_value);
     assert(input.seen.cells == cells && input.seen.bits == bits);

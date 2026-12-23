@@ -218,6 +218,8 @@ TRIAL_MUTANTS = {
         ("part, true, 3", "part, false, 3"),
         ("part, true, 3", "part, true, 1"),
         ("stat.cells <= budget", "stat.cells < budget"),
+        ("return {};\n          break;", "return 0;\n          break;"),
+        ("if (!end.fits)\n        return {};", "if (!end.fits)\n        return 0;"),
         ("std::max(depth,", "std::min(depth,"),
         ("counts(stat, depth)", "counts(stat, 0)"),
         ("budget, counts", "0, counts"),
