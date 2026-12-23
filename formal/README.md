@@ -278,8 +278,40 @@ the unpacker, sign and presence queries, and successful unsigned byte
 export. It assumes the intervening validation preserves both captures.
 It proves the decision at this point only. It does not prove that the
 caller supplied a correctly decoded action or that every admitted trial
-will finish. Traversal, packing, layout retries and the mapping between
-this decision and publication remain separate obligations.
+will finish. The next checks examine the trial and retry decisions separately.
+
+### Trial between admission and publication
+
+Three additional ESBMC harnesses use the same transaction source. The
+checker splits the contiguous release code from the allowance call to
+the last test stop at the integer conversion lambda. It also extracts
+the retry calls and the return or fallback after the lambda.
+
+* Reading checks that the reader gets the allowance, visits present
+  init and body in order with deduplication and the root mask, passes
+  cumulative counts and the maximum successful depth, and distinguishes
+  exhaustion from other errors. An empty return requests fallback.
+  An integer returns a result to the caller. Zero signals success and
+  −2 requests a retry if another layout is available. Each read supplies
+  arbitrary cumulative counts, depth and error status. The already checked
+  allowance and end_reading calls are projected to inputs and observations.
+* Packing starts with a fitting, unpacked result from reading, an empty
+  prior size and 64-bit counts. A successful import interprets 16 bytes
+  as an unsigned big-endian amount. The proof checks the net amount,
+  remaining fee, validated route and body tokens at the packer. It
+  checks early fallback, retry, both validation decisions and every
+  field passed to publication, including the fine on error 47. Root
+  size is at most 1,023 bits. The production end_packing function runs
+  unchanged. The codec supplies independent success bits and a cell token.
+* Retry checks the call order, first terminal result, three-layout
+  bound and persistence of fallback after the checked handler declines.
+  Both handlers supply arbitrary results per layout. An enabled call is
+  modeled at the attempt boundary, after the entry checks.
+
+The 31 controls must fail a harness assertion. Inputs at the boundaries
+are symbolic. These checks leave the native traversal, codec internals,
+layout construction, error paths in the original handler and composition
+of the projected states to separate evidence.
 
 ### Action-phase publication
 
