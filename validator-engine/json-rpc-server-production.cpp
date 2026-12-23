@@ -391,6 +391,25 @@ void ResultCache::store(const BlockIdExt &block, std::shared_ptr<const std::stri
   index_.emplace(std::move(key), lru_.begin());
 }
 
+std::shared_ptr<QueryBudget> QueryBudget::create(std::size_t limit) {
+  return std::shared_ptr<QueryBudget>(new QueryBudget(limit));
+}
+
+QueryBudget::Slot QueryBudget::acquire() {
+  auto current = outstanding_.load(std::memory_order_relaxed);
+  do {
+    // The count only grows from below the limit, so it cannot overflow.
+    if (current >= limit_) {
+      return nullptr;
+    }
+  } while (!outstanding_.compare_exchange_weak(current, current + 1, std::memory_order_relaxed));
+  // The slot is this budget itself under a deleter that gives the slot back;
+  // the budget's own reference lives in the deleter. Every slot was counted
+  // above, so the count is positive when one returns.
+  return Slot(static_cast<void *>(this),
+              [budget = shared_from_this()](void *) { budget->outstanding_.fetch_sub(1, std::memory_order_relaxed); });
+}
+
 // One getBlockProduction request in flight, counted over the whole process.
 class RequestPermit {
  public:
@@ -421,12 +440,21 @@ std::atomic<unsigned> RequestPermit::active_{0};
 namespace {
 
 using block_production::Failure;
+using block_production::QueryBudget;
 using block_production::refusal;
 using block_production::RequestPermit;
 using SharedResult = std::shared_ptr<const std::string>;
 
 td::BufferSlice wrap_query(td::BufferSlice inner) {
   return serialize_tl_object(create_tl_object<lite_api::liteServer_query>(std::move(inner)), true);
+}
+
+td::Status deadline_passed() {
+  return refusal(Failure::upstream_unavailable, "getBlockProduction: the call's deadline passed");
+}
+
+td::Status queries_exhausted() {
+  return refusal(Failure::rate_limited, "Server busy: block-production query capacity exhausted");
 }
 
 }  // namespace
@@ -441,6 +469,9 @@ struct JsonRpcServer::BlockProductionState {
     // Tells this computation's report from one a predecessor for the same
     // block left behind.
     td::uint64 generation{0};
+    // The deadline it was started under; a result that comes after it is
+    // not kept.
+    td::Timestamp deadline;
     // The requests waiting on it; at most Limits::max_waiters_per_block.
     std::vector<td::Promise<SharedResult>> waiters;
   };
@@ -454,29 +485,48 @@ struct JsonRpcServer::BlockProductionState {
 // Computes the result for one fixed block: the configuration answer, then one
 // point lookup per member with a bounded number in flight. It reports exactly
 // once -- the whole table or a failure -- and stops; an answer that arrives
-// after that finds no actor and is dropped, which releases its buffer and
-// nothing else.
+// after that finds no actor and is dropped, which releases its buffer. The
+// queries it leaves behind stay counted in the query budget until the query
+// path is done with each of them: stopping returns no slot.
 class JsonRpcServer::BlockProductionComputation final : public td::actor::Actor {
  public:
   BlockProductionComputation(td::actor::ActorId<JsonRpcServer> server, BlockIdExt block, td::uint64 generation,
-                             block_production::Limits limits, td::Timestamp deadline)
-      : server_(std::move(server)), block_(block), generation_(generation), limits_(limits), deadline_(deadline) {
+                             block_production::Limits limits, td::Timestamp deadline,
+                             std::shared_ptr<QueryBudget> budget)
+      : server_(std::move(server))
+      , block_(block)
+      , generation_(generation)
+      , limits_(limits)
+      , deadline_(deadline)
+      , budget_(std::move(budget)) {
   }
 
   void start_up() override {
     alarm_timestamp() = deadline_;
+    // The alarm is one more event in this actor's queue; the deadline itself
+    // is read wherever passing it must stop the work.
+    if (deadline_.is_in_past()) {
+      report(deadline_passed());
+      return;
+    }
+    auto slot = budget_->acquire();
+    if (!slot) {
+      report(queries_exhausted());
+      return;
+    }
     std::vector<td::int32> params{34};
     auto query = serialize_tl_object(
         create_tl_object<lite_api::liteServer_getConfigParams>(0, create_tl_lite_block_id(block_), std::move(params)),
         true);
-    td::actor::send_closure(server_, &JsonRpcServer::send_liteserver_query, wrap_query(std::move(query)),
+    td::actor::send_closure(server_, &JsonRpcServer::send_held_liteserver_query, wrap_query(std::move(query)),
+                            std::move(slot),
                             td::PromiseCreator::lambda([self = actor_id(this)](td::Result<td::BufferSlice> result) {
                               td::actor::send_closure(self, &BlockProductionComputation::on_config, std::move(result));
                             }));
   }
 
   void alarm() override {
-    report(refusal(Failure::upstream_unavailable, "getBlockProduction: the call's deadline passed"));
+    report(deadline_passed());
   }
 
   void on_config(td::Result<td::BufferSlice> result) {
@@ -589,9 +639,19 @@ class JsonRpcServer::BlockProductionComputation final : public td::actor::Actor 
   }
 
   // Sends lookups up to the in-flight bound, or reports once every member has
-  // been answered.
+  // been answered. Nothing is sent and no table is reported past the deadline.
   void dispatch() {
+    if (deadline_.is_in_past()) {
+      report(deadline_passed());
+      return;
+    }
+    // Both counters stay at or below rows_.size(), which is at most
+    // kMaxMembers.
     while (next_ < rows_.size() && in_flight_ < limits_.max_lookups_in_flight) {
+      auto slot = budget_->acquire();
+      if (!slot) {
+        break;
+      }
       const std::size_t index = next_++;
       in_flight_++;
       auto query = serialize_tl_object(
@@ -599,15 +659,24 @@ class JsonRpcServer::BlockProductionComputation final : public td::actor::Actor 
               block_production::kPointLookupMode, create_tl_lite_block_id(block_), 1, rows_[index].validator_id, 0),
           true);
       td::actor::send_closure(
-          server_, &JsonRpcServer::send_liteserver_query, wrap_query(std::move(query)),
+          server_, &JsonRpcServer::send_held_liteserver_query, wrap_query(std::move(query)), std::move(slot),
           td::PromiseCreator::lambda([self = actor_id(this), index](td::Result<td::BufferSlice> result) {
             td::actor::send_closure(self, &BlockProductionComputation::on_lookup, index, std::move(result));
           }));
     }
-    // The table is rendered only when every member has its own answer.
-    if (answered_ == rows_.size() && in_flight_ == 0) {
-      report(block_production::render_block_production(block_, block_utime_, std::move(rows_)));
+    if (in_flight_ != 0) {
+      // An answer of its own will bring this computation back here, with a
+      // narrower window if the budget had no slot for it just now.
+      return;
     }
+    if (answered_ == rows_.size()) {
+      // The table is rendered only when every member has its own answer.
+      report(block_production::render_block_production(block_, block_utime_, std::move(rows_)));
+      return;
+    }
+    // Members remain and the budget has no slot. With no lookup of its own
+    // out, nothing would bring this computation back before its deadline.
+    report(queries_exhausted());
   }
 
   void report(td::Result<std::string> result) {
@@ -620,6 +689,7 @@ class JsonRpcServer::BlockProductionComputation final : public td::actor::Actor 
   td::uint64 generation_;
   block_production::Limits limits_;
   td::Timestamp deadline_;
+  std::shared_ptr<QueryBudget> budget_;
   td::uint32 block_utime_{0};
   // One row per member; at most kMaxMembers.
   std::vector<block_production::Row> rows_;
@@ -635,18 +705,28 @@ class JsonRpcServer::BlockProductionRequest final : public td::actor::Actor {
  public:
   BlockProductionRequest(td::actor::ActorId<JsonRpcServer> server, std::optional<td::int32> seqno, std::string id,
                          std::string cors, td::Timestamp deadline, std::shared_ptr<RequestPermit> permit,
-                         td::Promise<HttpReturn> promise)
+                         std::shared_ptr<QueryBudget> budget, td::Promise<HttpReturn> promise)
       : server_(std::move(server))
       , seqno_(seqno)
       , id_(std::move(id))
       , cors_(std::move(cors))
       , deadline_(deadline)
       , permit_(std::move(permit))
+      , budget_(std::move(budget))
       , promise_(std::move(promise)) {
   }
 
   void start_up() override {
     alarm_timestamp() = deadline_;
+    if (deadline_.is_in_past()) {
+      fail(deadline_passed());
+      return;
+    }
+    auto slot = budget_->acquire();
+    if (!slot) {
+      fail(queries_exhausted());
+      return;
+    }
     td::BufferSlice query;
     if (seqno_) {
       query = serialize_tl_object(
@@ -658,20 +738,26 @@ class JsonRpcServer::BlockProductionRequest final : public td::actor::Actor {
     } else {
       query = serialize_tl_object(create_tl_object<lite_api::liteServer_getMasterchainInfo>(), true);
     }
-    td::actor::send_closure(server_, &JsonRpcServer::send_liteserver_query, wrap_query(std::move(query)),
+    td::actor::send_closure(server_, &JsonRpcServer::send_held_liteserver_query, wrap_query(std::move(query)),
+                            std::move(slot),
                             td::PromiseCreator::lambda([self = actor_id(this)](td::Result<td::BufferSlice> result) {
                               td::actor::send_closure(self, &BlockProductionRequest::resolved, std::move(result));
                             }));
   }
 
   void alarm() override {
-    fail(refusal(Failure::upstream_unavailable, "getBlockProduction: the call's deadline passed"));
+    fail(deadline_passed());
   }
 
   void resolved(td::Result<td::BufferSlice> result) {
     auto r_block = fixed_block(std::move(result));
     if (r_block.is_error()) {
       fail(r_block.move_as_error());
+      return;
+    }
+    // A block fixed after the deadline starts nothing.
+    if (deadline_.is_in_past()) {
+      fail(deadline_passed());
       return;
     }
     td::actor::send_closure(server_, &JsonRpcServer::block_production_join, r_block.move_as_ok(), deadline_,
@@ -755,6 +841,7 @@ class JsonRpcServer::BlockProductionRequest final : public td::actor::Actor {
   td::Timestamp deadline_;
   // Held until this actor is destroyed, that is until the request is answered.
   std::shared_ptr<RequestPermit> permit_;
+  std::shared_ptr<QueryBudget> budget_;
   td::Promise<HttpReturn> promise_;
 };
 
@@ -780,9 +867,12 @@ void JsonRpcServer::handle_getBlockProduction(td::JsonObject &params, std::strin
     return;
   }
   const auto &limits = opts_.block_production_limits;
+  if (!block_production_queries_) {
+    block_production_queries_ = QueryBudget::create(limits.max_queries_outstanding);
+  }
   td::actor::create_actor<BlockProductionRequest>("block-production-request", actor_id(this), seqno, std::move(req_id),
                                                   opts_.cors_origin, td::Timestamp::in(limits.call_deadline_seconds),
-                                                  std::move(permit), std::move(promise))
+                                                  std::move(permit), block_production_queries_, std::move(promise))
       .release();
 }
 
@@ -791,6 +881,9 @@ void JsonRpcServer::block_production_join(BlockIdExt block, td::Timestamp deadli
   const auto &limits = opts_.block_production_limits;
   if (!block_production_) {
     block_production_ = std::make_shared<BlockProductionState>(limits);
+  }
+  if (!block_production_queries_) {
+    block_production_queries_ = QueryBudget::create(limits.max_queries_outstanding);
   }
   auto &state = *block_production_;
   if (auto cached = state.cache.find(block)) {
@@ -813,9 +906,10 @@ void JsonRpcServer::block_production_join(BlockIdExt block, td::Timestamp deadli
   }
   auto &computation = state.computations[block];
   computation.generation = ++state.last_generation;
+  computation.deadline = deadline;
   computation.waiters.push_back(std::move(promise));
   td::actor::create_actor<BlockProductionComputation>("block-production", actor_id(this), block, computation.generation,
-                                                      limits, deadline)
+                                                      limits, deadline, block_production_queries_)
       .release();
 }
 
@@ -829,7 +923,13 @@ void JsonRpcServer::block_production_finished(BlockIdExt block, td::uint64 gener
     return;
   }
   auto waiters = std::move(running->second.waiters);
+  const auto deadline = running->second.deadline;
   state.computations.erase(running);
+  if (result.is_ok() && deadline.is_in_past()) {
+    // The report was queued behind other work past the deadline. It is
+    // answered as the deadline is, and not kept.
+    result = deadline_passed();
+  }
   if (result.is_error()) {
     // A failure is answered to the requests that waited for it and kept
     // nowhere.

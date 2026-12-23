@@ -653,6 +653,15 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
   // taking a member pointer for send_closure stays unambiguous.
   void send_attributed_liteserver_query(td::BufferSlice query, adnl::AdnlNodeIdShort source,
                                         td::Promise<td::BufferSlice> promise);
+  // As send_liteserver_query, with `held` kept alive for as long as the query
+  // path itself holds the query: it is released when the backend completes the
+  // query or drops its completion callback, and not when `promise` is answered
+  // early by the per-query timeout. A caller that counts its outstanding
+  // queries passes the counted slot here.
+  void send_held_liteserver_query(td::BufferSlice query, std::shared_ptr<void> held,
+                                  td::Promise<td::BufferSlice> promise);
+  void dispatch_liteserver_query(td::BufferSlice query, adnl::AdnlNodeIdShort source, std::shared_ptr<void> held,
+                                 td::Promise<td::BufferSlice> promise);
   // Stable per-client id derived from the caller's address, used only as
   // the attribution above.
   static adnl::AdnlNodeIdShort submission_source_id(const std::string &source_ip);
@@ -761,6 +770,10 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
   td::int64 consensus_block_timestamp_{0};
   // Created by the first getBlockProduction request that reaches a block.
   std::shared_ptr<BlockProductionState> block_production_;
+  // The queries of getBlockProduction the query path holds. Shared with the
+  // method's actors and with every slot that is out, which keep it alive past
+  // this server.
+  std::shared_ptr<block_production::QueryBudget> block_production_queries_;
 
   // ── Statistics ───────────────────────────────────────────────────────
   td::Timestamp start_time_;

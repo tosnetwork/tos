@@ -1456,6 +1456,16 @@ void JsonRpcServer::send_liteserver_query(td::BufferSlice query,
 
 void JsonRpcServer::send_attributed_liteserver_query(td::BufferSlice query, adnl::AdnlNodeIdShort source,
                                                      td::Promise<td::BufferSlice> promise) {
+  dispatch_liteserver_query(std::move(query), source, nullptr, std::move(promise));
+}
+
+void JsonRpcServer::send_held_liteserver_query(td::BufferSlice query, std::shared_ptr<void> held,
+                                               td::Promise<td::BufferSlice> promise) {
+  dispatch_liteserver_query(std::move(query), adnl::AdnlNodeIdShort::zero(), std::move(held), std::move(promise));
+}
+
+void JsonRpcServer::dispatch_liteserver_query(td::BufferSlice query, adnl::AdnlNodeIdShort source,
+                                              std::shared_ptr<void> held, td::Promise<td::BufferSlice> promise) {
   // Innermost layer: translate liteserver errors and run the handler's
   // continuation. The continuation parses data that ultimately comes from
   // the chain (account data, get-method results, proofs), and the cell and
@@ -1490,6 +1500,18 @@ void JsonRpcServer::send_attributed_liteserver_query(td::BufferSlice query, adnl
     promise = td::PromiseCreator::lambda(
         [guard_id](td::Result<td::BufferSlice> result) mutable {
           td::actor::send_closure(guard_id, &QueryTimeoutGuard::deliver, std::move(result));
+        });
+  }
+  if (held) {
+    // Outermost layer, the callback the backend itself owns. `held` lives in
+    // it and nowhere else, so it is released exactly when the backend calls
+    // the callback or destroys it uncalled -- the timeout guard above answers
+    // the caller without touching it. It is released before the answer is
+    // passed on, so whoever is woken by the answer already sees it returned.
+    promise = td::PromiseCreator::lambda(
+        [held = std::move(held), promise = std::move(promise)](td::Result<td::BufferSlice> result) mutable {
+          held.reset();
+          promise.set_result(std::move(result));
         });
   }
   if (opts_.lite_query_sender) {

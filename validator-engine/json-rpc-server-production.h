@@ -32,6 +32,7 @@
 //   render_block_production  the exact bytes of the result
 //   ResultCache              finished results, bounded by count and by bytes
 
+#include <atomic>
 #include <cstddef>
 #include <list>
 #include <map>
@@ -66,6 +67,14 @@ inline constexpr int kContractVersion = 1;
 inline constexpr std::size_t kMaxMembers = 1000;
 // Statistics lookups one computation keeps in flight.
 inline constexpr std::size_t kMaxLookupsInFlight = 16;
+// Queries of this method -- the one that fixes a block, the configuration
+// query and the statistics lookups together -- that one server has handed to
+// the query path and not yet got back. A computation that ends early leaves
+// its queries with the node, so the windows of successive computations add up;
+// this bound is what holds whatever the computations do. It leaves room for
+// every computation's full window (kMaxComputations * kMaxLookupsInFlight)
+// and for sixteen requests fixing their block at the same moment.
+inline constexpr std::size_t kMaxQueriesOutstanding = 80;
 // Per-proof caps: a block header proof, the configuration proof (the members'
 // descriptors dominate it), and the statistics data proof (one dictionary
 // path).
@@ -102,6 +111,7 @@ inline constexpr std::size_t kCacheMaxBytes = 16u << 20;
 // they are part of what the method accepts.
 struct Limits {
   std::size_t max_lookups_in_flight = kMaxLookupsInFlight;
+  std::size_t max_queries_outstanding = kMaxQueriesOutstanding;
   std::size_t request_byte_budget = kRequestByteBudget;
   double call_deadline_seconds = kCallDeadlineSeconds;
   std::size_t max_computations = kMaxComputations;
@@ -155,6 +165,37 @@ inline constexpr const char *kLiteQueryTimeoutMessage = "timeout";
 // is a timeout. No other message text is interpreted, apart from the two
 // garbage-collection markers the node itself defines, which decide first.
 td::Status upstream_failure(const td::Status &cause, td::Slice what);
+
+// ─── Outstanding queries ────────────────────────────────────────────────
+
+// Counts the queries of this method that the query path holds, against a
+// fixed bound. A slot is taken before a query is posted and travels with it
+// inside the completion callback handed to the query path, so it is returned
+// when that callback is invoked or destroyed -- when the query has completed
+// or can no longer complete -- and at no other time. In particular the end of
+// the request or computation that sent the query returns nothing.
+//
+// The count is atomic: slots are taken on the sending actors and returned on
+// whichever thread completes the query. A slot keeps the budget alive.
+class QueryBudget : public std::enable_shared_from_this<QueryBudget> {
+ public:
+  using Slot = std::shared_ptr<void>;
+  static std::shared_ptr<QueryBudget> create(std::size_t limit);
+  QueryBudget(const QueryBudget &) = delete;
+  QueryBudget &operator=(const QueryBudget &) = delete;
+  // One slot, or null when `limit` slots are out. Destroying the last copy of
+  // a slot returns it.
+  Slot acquire();
+  std::size_t outstanding() const {
+    return outstanding_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  explicit QueryBudget(std::size_t limit) : limit_(limit) {
+  }
+  const std::size_t limit_;
+  std::atomic<std::size_t> outstanding_{0};
+};
 
 // ─── The configuration answer ───────────────────────────────────────────
 

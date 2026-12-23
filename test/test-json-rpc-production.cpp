@@ -1591,6 +1591,34 @@ TEST(BlockProduction, failures_map_to_their_error_kinds) {
   ASSERT_TRUE(is_failure(bp::upstream_failure(collected_under_that_code, "q"), bp::Failure::block_unavailable));
 }
 
+TEST(BlockProduction, the_query_budget_counts_slots_until_their_last_copy_goes) {
+  auto budget = bp::QueryBudget::create(2);
+  auto first = budget->acquire();
+  auto second = budget->acquire();
+  ASSERT_TRUE(first != nullptr && second != nullptr);
+  ASSERT_EQ(budget->outstanding(), 2u);
+  ASSERT_TRUE(budget->acquire() == nullptr);
+  // A refused request takes nothing.
+  ASSERT_EQ(budget->outstanding(), 2u);
+  auto copy = first;
+  first.reset();
+  ASSERT_EQ(budget->outstanding(), 2u);
+  copy.reset();
+  ASSERT_EQ(budget->outstanding(), 1u);
+  ASSERT_TRUE(budget->acquire() != nullptr);
+  // That slot was dropped at once.
+  ASSERT_EQ(budget->outstanding(), 1u);
+  // A slot outlives the last other reference to its budget.
+  std::weak_ptr<bp::QueryBudget> watch = budget;
+  budget.reset();
+  ASSERT_TRUE(!watch.expired());
+  ASSERT_EQ(watch.lock()->outstanding(), 1u);
+  second.reset();
+  ASSERT_TRUE(watch.expired());
+  // A budget of zero never grants.
+  ASSERT_TRUE(bp::QueryBudget::create(0)->acquire() == nullptr);
+}
+
 // ═══ 2. The server ═══════════════════════════════════════════════════════
 
 TEST(BlockProductionServer, answers_a_fixed_block_with_one_lookup_per_member) {
@@ -2185,6 +2213,94 @@ TEST(BlockProductionServer, a_lite_server_timeout_on_the_wire_can_succeed_later)
       ASSERT_EQ(fixture.call(seqno_params(5000)), ok_body("1", chain.expected));
     }
   }
+}
+
+// A call that ends while the backend still holds its queries does not give
+// their slots back: later calls find them taken until the backend lets go.
+TEST(BlockProductionServer, queries_the_backend_still_holds_count_against_later_calls) {
+  const auto chain = main_chain();
+  // The calls end by the call's deadline in one round, and by the server's
+  // per-query timeout -- which answers the caller while the backend still has
+  // the query -- in the other.
+  for (bool by_query_timeout : {false, true}) {
+    auto backend = std::make_shared<Backend>();
+    backend->add(chain.point);
+    backend->hold(false, false, true);
+    bp::Limits limits;
+    limits.max_computations = 1;
+    limits.max_lookups_in_flight = 4;
+    limits.max_queries_outstanding = 6;
+    limits.call_deadline_seconds = by_query_timeout ? 10.0 : 0.15;
+    Fixture fixture(backend, limits, true, by_query_timeout ? 0.05 : 0.0);
+
+    // The first call leaves a full window with the backend.
+    ASSERT_TRUE(has_error(fixture.call(seqno_params(5000)), "UPSTREAM_UNAVAILABLE", -32603, true));
+    ASSERT_EQ(backend->counts().held, 4u);
+    // The second finds two slots for its lookups, not four.
+    ASSERT_TRUE(has_error(fixture.call(seqno_params(5000)), "UPSTREAM_UNAVAILABLE", -32603, true));
+    ASSERT_EQ(backend->counts().held, 6u);
+    ASSERT_EQ(backend->counts().stats, 6);
+    // The third and fourth find none and send nothing at all.
+    for (int i = 0; i < 2; i++) {
+      auto started = td::Timestamp::now();
+      ASSERT_TRUE(has_error(fixture.call(seqno_params(5000)), "RATE_LIMITED", -32005, true));
+      ASSERT_TRUE(td::Timestamp::now().at() - started.at() < 5.0);
+    }
+    auto counts = backend->counts();
+    ASSERT_EQ(counts.resolve, 2);
+    ASSERT_EQ(counts.config, 2);
+    ASSERT_EQ(counts.stats, 6);
+    ASSERT_EQ(counts.held, 6u);
+    ASSERT_TRUE(counts.max_held <= limits.max_queries_outstanding);
+
+    // The backend lets go -- by answering late in one round, by dropping the
+    // callbacks unanswered in the other -- and the whole budget is back: the
+    // next call runs a full window and completes.
+    backend->hold(false, false, false);
+    auto held = backend->take_held();
+    if (by_query_timeout) {
+      fixture.drop(std::move(held));
+    } else {
+      fixture.deliver(std::move(held));
+    }
+    ASSERT_EQ(fixture.call(seqno_params(5000)), ok_body("1", chain.expected));
+    ASSERT_EQ(backend->counts().stats, 6 + static_cast<int>(chain.spec.cp34.size()));
+  }
+}
+
+// One lookup fails at once while the rest of its window stays with the
+// backend: the call ends early, and what it left is still counted.
+TEST(BlockProductionServer, an_early_failure_leaves_its_slow_queries_counted) {
+  const auto chain = main_chain();
+  auto backend = std::make_shared<Backend>();
+  backend->add(chain.point);
+  backend->hold(false, false, true);
+  backend->failures_skip_the_hold(true);
+  bp::Limits limits;
+  limits.max_computations = 1;
+  limits.max_lookups_in_flight = 4;
+  limits.max_queries_outstanding = 5;
+  Fixture fixture(backend, limits);
+  // Each call's first lookup fails; the others it sent are held. The window
+  // of four shrinks to what the budget has left: 4, then 2, then 1.
+  const std::vector<std::size_t> held_after = {3, 4, 4, 4};
+  const std::vector<int> sent_after = {4, 6, 7, 8};
+  for (std::size_t i = 0; i < held_after.size(); i++) {
+    backend->fail_stats_at(backend->counts().stats, td::Status::Error(tos::ErrorCode::notready, "state is not ready"));
+    auto started = td::Timestamp::now();
+    ASSERT_TRUE(has_error(fixture.call(seqno_params(5000)), "UPSTREAM_UNAVAILABLE", -32603, true));
+    // Ended by the failure, long before the deadline of twenty seconds.
+    ASSERT_TRUE(td::Timestamp::now().at() - started.at() < 5.0);
+    auto counts = backend->counts();
+    ASSERT_EQ(counts.held, held_after[i]);
+    ASSERT_EQ(counts.stats, sent_after[i]);
+    ASSERT_TRUE(counts.max_held <= limits.max_queries_outstanding);
+  }
+  // Once the slow answers arrive the budget is whole again.
+  backend->fail_stats_at(-1, td::Status::OK());
+  backend->hold(false, false, false);
+  fixture.deliver(backend->take_held());
+  ASSERT_EQ(fixture.call(seqno_params(5000)), ok_body("1", chain.expected));
 }
 
 TEST(BlockProductionServer, get_version_states_the_method_set_on_both_roles) {
