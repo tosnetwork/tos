@@ -120,10 +120,28 @@ td::Result<StateStatsHeader> parse_state_header(const td::Ref<vm::Cell>& state_r
         extra.advance(256))) {
     return refuse(kMalformed, "masterchain extension has an unexpected shape");
   }
-  // References: [shard hashes root], configuration dictionary, auxiliary cell.
+  // References: [shard hashes root], configuration dictionary, auxiliary cell, and then
+  // whatever the global balance needs.
   const unsigned aux_index = static_cast<unsigned>(shard_hashes_present) + 1;
-  if (extra.size_refs() != aux_index + 1) {
-    return refuse(kMalformed, "masterchain extension has an unexpected number of references");
+  if (extra.size_refs() < aux_index + 1) {
+    return refuse(kMalformed, "masterchain extension has no auxiliary cell");
+  }
+  // global_balance:CurrencyCollection closes the cell: an amount of up to 15 bytes, then an
+  // optional dictionary of other currencies, which costs one more reference when present.
+  // The dictionary is only skipped, never opened; a proof may prune it.
+  {
+    vm::CellSlice balance = extra;
+    unsigned long long amount_bytes = 0;
+    unsigned long long other_currencies_present = 0;
+    if (!(balance.advance_refs(aux_index + 1) && balance.fetch_ulong_bool(4, amount_bytes) &&
+          balance.advance(static_cast<unsigned>(amount_bytes) * 8) &&
+          balance.fetch_ulong_bool(1, other_currencies_present) &&
+          (!other_currencies_present || balance.advance_refs(1)))) {
+      return refuse(kMalformed, "global balance of the masterchain extension is truncated");
+    }
+    if (!balance.empty_ext()) {
+      return refuse(kMalformed, "masterchain extension carries data after its global balance");
+    }
   }
 
   vm::CellSlice aux = vm::load_cell_slice(extra.prefetch_ref(aux_index));

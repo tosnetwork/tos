@@ -32,6 +32,19 @@ enum class StatsKind {
   UnknownTag,
 };
 
+// How the masterchain extension cell is laid out around its auxiliary cell.
+enum class ExtensionLayout {
+  // A global balance with no other currencies: the auxiliary cell is the last reference.
+  Plain,
+  // A global balance with a non-empty dictionary of other currencies, which adds a reference
+  // after the auxiliary cell. Legal.
+  OtherCurrencies,
+  // No auxiliary cell at all. Not a legal state.
+  AuxiliaryMissing,
+  // A reference after the global balance that no schema field accounts for. Not a legal state.
+  TrailingReference,
+};
+
 struct StateSpec {
   td::uint32 seqno{1000};
   td::uint32 gen_utime{1798000000};
@@ -45,6 +58,7 @@ struct StateSpec {
   std::vector<ro_verify::ValidatorMember> cp35;
   // Seeds the deterministic public keys of the members.
   td::uint64 key_seed{1};
+  ExtensionLayout extension{ExtensionLayout::Plain};
 };
 
 struct ChainPoint {

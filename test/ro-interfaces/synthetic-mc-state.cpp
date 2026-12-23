@@ -231,9 +231,29 @@ td::Result<td::Ref<vm::Cell>> build_state(const StateSpec& spec) {
   td::Bits256 config_addr;
   std::memset(config_addr.data(), 0x55, 32);
   if (!(extra.store_long_bool(0xcc26, 16) && extra.store_long_bool(0, 1)  // shard_hashes: empty
-        && extra.store_bits_bool(config_addr) && extra.store_ref_bool(config.get_root_cell()) &&
-        extra.store_ref_bool(aux.finalize_novm()) && store_zero_currencies(extra))) {
+        && extra.store_bits_bool(config_addr) && extra.store_ref_bool(config.get_root_cell()))) {
     return td::Status::Error("cannot serialize the masterchain extension");
+  }
+  if (spec.extension != ExtensionLayout::AuxiliaryMissing && !extra.store_ref_bool(aux.finalize_novm())) {
+    return td::Status::Error("cannot attach the auxiliary cell");
+  }
+  if (spec.extension == ExtensionLayout::OtherCurrencies) {
+    // One other currency: 32-bit id 1 with the amount 1, as var_uint$_ len:(#< 32) value.
+    vm::Dictionary other{32};
+    vm::CellBuilder amount;
+    if (!(amount.store_long_bool(1, 5) && amount.store_long_bool(1, 8) &&
+          other.set_builder(td::BitArray<32>{1}, amount, vm::Dictionary::SetMode::Add))) {
+      return td::Status::Error("cannot build the dictionary of other currencies");
+    }
+    if (!(extra.store_long_bool(0, 4) && extra.store_long_bool(1, 1) && extra.store_ref_bool(other.get_root_cell()))) {
+      return td::Status::Error("cannot serialize a global balance with other currencies");
+    }
+  } else if (!store_zero_currencies(extra)) {
+    return td::Status::Error("cannot serialize the global balance");
+  }
+  if (spec.extension == ExtensionLayout::TrailingReference &&
+      !extra.store_ref_bool(vm::CellBuilder{}.finalize_novm())) {
+    return td::Status::Error("cannot attach the trailing reference");
   }
 
   // OutMsgQueueInfo: empty queue with its augmentation value, empty processed info, no extra

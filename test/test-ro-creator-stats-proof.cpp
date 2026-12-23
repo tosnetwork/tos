@@ -364,8 +364,10 @@ void run_refusals(Suite& s, const Keys& k, const ChainPoint& point, const ChainP
 void read_header_cells(const td::Ref<vm::Cell>& root, bool with_aux) {
   auto state = vm::load_cell_slice(root);
   auto extra = vm::load_cell_slice(state.prefetch_ref(3));
-  if (with_aux) {
-    vm::load_cell_slice(extra.prefetch_ref(extra.size_refs() - 1));
+  // The synthetic states have no shard hashes, so the references are the configuration, the
+  // auxiliary cell, and then whatever the layout under test adds.
+  if (with_aux && extra.size_refs() >= 2) {
+    vm::load_cell_slice(extra.prefetch_ref(1));
   }
 }
 
@@ -474,6 +476,45 @@ void run_config_proof_cases(Suite& s, const Keys& k) {
     s.expect_error("config-proof-unknown-tag",
                    ro_verify::read_stats_header_from_config_reply(unknown_tag.id, reply, s.rules),
                    ro_verify::kMalformed);
+  }
+  {
+    // Other currencies in the global balance put a reference after the auxiliary cell. That
+    // is a legal state: the node serves it, the header reads as usual and rows are found.
+    StateSpec spec;
+    spec.seqno = 3006;
+    spec.gen_utime = 1798000000u + spec.seqno;
+    spec.rows = rows;
+    spec.cp34 = members;
+    spec.extension = ro_synth::ExtensionLayout::OtherCurrencies;
+    const auto with_currencies = must(ro_synth::build_chain_point(spec), "state with other currencies");
+    s.check("state-with-other-currencies-is-schema-valid",
+            block::gen::t_ShardStateUnsplit.validate_ref(1 << 20, with_currencies.state_root));
+    expect_header("config-proof-global-balance-with-other-currencies", with_currencies,
+                  ro_verify::StatsEncoding::Ordinary, 1, 0x17, false);
+    auto reply = ro_synth::serve_validator_stats(with_currencies, 3, 1, rows.front().first);
+    auto lookup = reply.is_ok()
+                      ? ro_verify::classify_point_lookup(with_currencies.id, reply.ok(), rows.front().first, s.rules)
+                      : td::Result<ro_verify::PointLookup>(reply.error().clone());
+    s.check("point-lookup-with-other-currencies", lookup.is_ok() && lookup.ok().outcome == ro_verify::Outcome::Hit,
+            lookup.is_error() ? lookup.error().to_string() : std::string());
+  }
+  for (auto layout : {ro_synth::ExtensionLayout::AuxiliaryMissing, ro_synth::ExtensionLayout::TrailingReference}) {
+    // Neither layout is a state the node would serve, so the proof is hand-made. Both are
+    // malformed states, not states without statistics.
+    const bool missing = layout == ro_synth::ExtensionLayout::AuxiliaryMissing;
+    StateSpec spec;
+    spec.seqno = missing ? 3007 : 3008;
+    spec.gen_utime = 1798000000u + spec.seqno;
+    spec.rows = rows;
+    spec.cp34 = members;
+    spec.extension = layout;
+    const auto bad = must(ro_synth::build_chain_point(spec), "state with a malformed extension");
+    auto reply = config_reply(ordinary);
+    reply.id = bad.id;
+    reply.state_proof = must(ro_synth::serve_state_root_proof(bad), "state root proof");
+    reply.config_proof = proof_of(bad.state_root, [](td::Ref<vm::Cell> root) { read_header_cells(root, true); });
+    s.expect_error(missing ? "config-proof-auxiliary-cell-missing" : "config-proof-reference-after-global-balance",
+                   ro_verify::read_stats_header_from_config_reply(bad.id, reply, s.rules), ro_verify::kMalformed);
   }
   {
     // Same root, auxiliary cell pruned: the flag cannot be read, which is not "flag clear".
