@@ -856,6 +856,16 @@ TEST(BlockProduction, config_answer_gives_time_encoding_and_members_of_param_34)
   spec.cp35 = {{k.a, 1000}, {key_from_hex("c0"), 2000}};
   const auto point = must(ro_synth::build_chain_point(spec), "state");
   const auto reply = config_reply(point);
+  {
+    // An answer whose proof holds both sets still gives the persistent one.
+    const auto both = must(ro_synth::serve_config_params(point, {34, 35}), "configuration answer with both sets");
+    auto from_both = must(bp::read_config_answer(point.id, as_answer(both)), "read configuration answer");
+    ASSERT_EQ(from_both.members.size(), spec.cp34.size());
+    for (std::size_t i = 0; i < spec.cp34.size(); i++) {
+      ASSERT_TRUE(from_both.members[i].validator_id == spec.cp34[i].validator_id);
+      ASSERT_EQ(from_both.members[i].weight, spec.cp34[i].weight);
+    }
+  }
   auto view = must(bp::read_config_answer(point.id, as_answer(reply)), "read configuration answer");
   ASSERT_EQ(view.block_utime, spec.gen_utime);
   ASSERT_TRUE(view.encoding == bp::StatsEncoding::ordinary);
