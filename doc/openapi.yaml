@@ -254,8 +254,16 @@ paths:
         Block-creation counters of the validators listed in ConfigParam 34 of one masterchain block's
         post-state. The block is fixed first -- `seqno` when given, otherwise the latest masterchain block this
         server can serve -- and the list, the weights, the counters and `block_utime` are all read from that
-        one state; every answer the server builds on is verified against the complete block id, and the server
-        never substitutes a newer block. The list is exactly the members of ConfigParam 34 (the temporary set
+        one state; the server never substitutes a newer block. Three things are done with the block, and they
+        are not the same. First, the node behind the server supplies it: its answer names the complete block
+        id B (height, root hash, file hash). The server checks that B is a masterchain block of the height
+        asked for and a complete id -- an all-zero hash or an out-of-range height answers EVIDENCE_INVALID --
+        but which block of that height B is, is taken on that node's word; the choice of B is not verified.
+        Second, the complete id in every later answer is compared with B, and any difference answers
+        BLOCK_ID_MISMATCH. Third, the state every later answer proves is verified against B's root hash. So
+        the result is what B's state holds; that B is the block the network finalized at that height is
+        trusted from the node, and a file hash the node reports consistently is not checked by any proof.
+        The list is exactly the members of ConfigParam 34 (the temporary set
         of ConfigParam 35 is not used), ordered by `validator_id` as 32 unsigned bytes. A member without a
         statistics row has `stats` null, which is not the same as a row of zeros: rows are removed and can
         reappear. The counters are creations accounted up to that block; one reading does not show absence,
@@ -263,9 +271,16 @@ paths:
         the servable head answers UPSTREAM_UNAVAILABLE. A state that records no creator statistics answers
         CREATOR_STATS_NOT_RECORDED, one whose statistics use the augmented encoding
         CREATOR_STATS_FORMAT_UNSUPPORTED, a set of more than 1000 members RESOURCE_LIMIT, and an answer for
-        another block BLOCK_ID_MISMATCH. A request past the server's concurrency bounds answers RATE_LIMITED;
-        a call that does not finish within its deadline answers UPSTREAM_UNAVAILABLE. The successful result
-        of one block is the same byte string on every server.
+        another block BLOCK_ID_MISMATCH. A block whose answers together exceed the byte budget of one call
+        answers RESOURCE_LIMIT, like a single proof over its size bound: the answers for a fixed block are
+        the same on every attempt, so the same request is not worth repeating. A request past the server's
+        concurrency bounds answers RATE_LIMITED; one of those bounds is the number of this method's queries
+        the node still holds, which stays occupied by queries of earlier calls until the node finishes or
+        drops them. A call that does not finish within its deadline answers UPSTREAM_UNAVAILABLE, and so
+        does a query the node gave up on after its own time limit. Requests for the same block share one
+        computation: a request that joins one already running gets only that computation's remaining time,
+        on top of its own deadline, and so may receive a retryable failure soon after it arrives. The
+        successful result of one block is the same byte string on every server.
       parameters:
         - name: seqno
           in: query
@@ -294,8 +309,16 @@ paths:
         Block-creation counters of the validators listed in ConfigParam 34 of one masterchain block's
         post-state. The block is fixed first -- `seqno` when given, otherwise the latest masterchain block this
         server can serve -- and the list, the weights, the counters and `block_utime` are all read from that
-        one state; every answer the server builds on is verified against the complete block id, and the server
-        never substitutes a newer block. The list is exactly the members of ConfigParam 34 (the temporary set
+        one state; the server never substitutes a newer block. Three things are done with the block, and they
+        are not the same. First, the node behind the server supplies it: its answer names the complete block
+        id B (height, root hash, file hash). The server checks that B is a masterchain block of the height
+        asked for and a complete id -- an all-zero hash or an out-of-range height answers EVIDENCE_INVALID --
+        but which block of that height B is, is taken on that node's word; the choice of B is not verified.
+        Second, the complete id in every later answer is compared with B, and any difference answers
+        BLOCK_ID_MISMATCH. Third, the state every later answer proves is verified against B's root hash. So
+        the result is what B's state holds; that B is the block the network finalized at that height is
+        trusted from the node, and a file hash the node reports consistently is not checked by any proof.
+        The list is exactly the members of ConfigParam 34 (the temporary set
         of ConfigParam 35 is not used), ordered by `validator_id` as 32 unsigned bytes. A member without a
         statistics row has `stats` null, which is not the same as a row of zeros: rows are removed and can
         reappear. The counters are creations accounted up to that block; one reading does not show absence,
@@ -303,9 +326,16 @@ paths:
         the servable head answers UPSTREAM_UNAVAILABLE. A state that records no creator statistics answers
         CREATOR_STATS_NOT_RECORDED, one whose statistics use the augmented encoding
         CREATOR_STATS_FORMAT_UNSUPPORTED, a set of more than 1000 members RESOURCE_LIMIT, and an answer for
-        another block BLOCK_ID_MISMATCH. A request past the server's concurrency bounds answers RATE_LIMITED;
-        a call that does not finish within its deadline answers UPSTREAM_UNAVAILABLE. The successful result
-        of one block is the same byte string on every server.
+        another block BLOCK_ID_MISMATCH. A block whose answers together exceed the byte budget of one call
+        answers RESOURCE_LIMIT, like a single proof over its size bound: the answers for a fixed block are
+        the same on every attempt, so the same request is not worth repeating. A request past the server's
+        concurrency bounds answers RATE_LIMITED; one of those bounds is the number of this method's queries
+        the node still holds, which stays occupied by queries of earlier calls until the node finishes or
+        drops them. A call that does not finish within its deadline answers UPSTREAM_UNAVAILABLE, and so
+        does a query the node gave up on after its own time limit. Requests for the same block share one
+        computation: a request that joins one already running gets only that computation's remaining time,
+        on top of its own deadline, and so may receive a retryable failure soon after it arrives. The
+        successful result of one block is the same byte string on every server.
       requestBody:
         required: false
         description: 'Named parameters. An empty body is {}.'
