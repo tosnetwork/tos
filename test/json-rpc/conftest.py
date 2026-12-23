@@ -73,11 +73,15 @@ def endpoint(request) -> str:
 @pytest.fixture(scope="session", autouse=True)
 def wait_for_endpoint_ready(request):
     endpoint = request.config.getoption("--endpoint").rstrip("/") + "/"
+    # An endpoint with an API key configured refuses both readiness calls
+    # without it, so they carry the key the tests were given.
+    api_key = request.config.getoption("--apikey")
+    key_headers = {"X-API-Key": api_key} if api_key else {}
     deadline = time.time() + 45
     last_error = None
     while time.time() < deadline:
         try:
-            ready = requests.get(endpoint + "readyz", timeout=3)
+            ready = requests.get(endpoint + "readyz", headers=key_headers, timeout=3)
             if ready.status_code != 200:
                 time.sleep(1)
                 continue
@@ -91,7 +95,7 @@ def wait_for_endpoint_ready(request):
             if not is_ready:
                 time.sleep(1)
                 continue
-            probe = requests.get(endpoint + "getMasterchainInfo", timeout=5)
+            probe = requests.get(endpoint + "getMasterchainInfo", headers=key_headers, timeout=5)
             data = probe.json()
             if probe.status_code == 200 and isinstance(data, dict) and "result" in data:
                 return

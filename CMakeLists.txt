@@ -2326,6 +2326,8 @@ if (Python3_Interpreter_FOUND)
                    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-rpc-gateway-version.py
                    --binary $<TARGET_FILE:tos-rpc>
                    --engine $<TARGET_FILE:validator-engine>)
+  # The test runs the standalone service, which no other test target builds.
+  add_dependencies(all-tests tos-rpc)
 endif()
 tos_test(test-http-server-limits)
 tos_test(test-json-rpc-transport)

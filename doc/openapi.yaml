@@ -198,7 +198,7 @@ paths:
         in sync. `commit` and `commit_date` are the values the build recorded and are null when the build
         recorded none or recorded something of another shape. It is a self-description and not proof of what is
         running: the same commit can be built from a modified tree. A standalone gateway answers for its own
-        build with role `gateway`, never for the node behind it. The method needs the API key like any other;
+        build with role `gateway`, never for the node behind it. With a key configured it needs the key like any other;
         the keyless routes list its name and carry none of its values. The exact commit shows the patch level,
         so a public proxy should forward this method only by explicit choice.
       responses:
@@ -224,7 +224,7 @@ paths:
         in sync. `commit` and `commit_date` are the values the build recorded and are null when the build
         recorded none or recorded something of another shape. It is a self-description and not proof of what is
         running: the same commit can be built from a modified tree. A standalone gateway answers for its own
-        build with role `gateway`, never for the node behind it. The method needs the API key like any other;
+        build with role `gateway`, never for the node behind it. With a key configured it needs the key like any other;
         the keyless routes list its name and carry none of its values. The exact commit shows the patch level,
         so a public proxy should forward this method only by explicit choice.
       requestBody:
@@ -3973,7 +3973,7 @@ components:
         version: {type: string, examples: ['2.0.0']}
         methods_count:
           type: integer
-          description: 'Number of served methods: 55 by default, 56 when getNodeConsensusStatus is enabled.'
+          description: 'Length of `methods`: the methods this process serves. It differs by process and configuration.'
         methods: {type: array, items: {type: string}}
         readonly: {type: boolean}
         endpoints:
