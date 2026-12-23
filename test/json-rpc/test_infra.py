@@ -11,10 +11,9 @@ Covers:
   - getVersion         -> build and role of the answering process
 """
 
-import re
-
 import pytest
 import requests
+from build_version import COMMIT, COMMIT_DATE
 from rpc_contract import assert_error, expect_error, expect_result
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -266,8 +265,6 @@ class TestApiInfo:
 # ═══════════════════════════════════════════════════════════════════════════
 
 VERSION_MEMBERS = ["client", "commit", "commit_date", "rpc_api", "role"]
-COMMIT = re.compile(r"[0-9a-f]{40}")
-COMMIT_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}")
 
 
 class TestGetVersion:
@@ -285,6 +282,20 @@ class TestGetVersion:
         # The wire form has no whitespace between members.
         assert '"result":{"client":"tos","commit":' in resp.text
         assert ',"rpc_api":null,"role":"' in resp.text
+
+    def test_role_and_build_values_are_the_expected_ones(self, api_method_call, expected_version):
+        """The role and the build values are set by the entry point that
+        started the answering process, so only a run that states what that
+        process must answer can tell a wrong or missing value from a right
+        one. Every selected route must give exactly the stated values."""
+        result = expect_result(api_method_call("getVersion"))
+        assert result == {
+            "client": "tos",
+            "commit": expected_version["commit"],
+            "commit_date": expected_version["commit_date"],
+            "rpc_api": None,
+            "role": expected_version["role"],
+        }
 
     def test_members_of_params_are_ignored(self, endpoint, headers):
         url = endpoint.rstrip("/") + "/jsonRPC"

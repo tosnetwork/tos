@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import secrets
 import socket
 import subprocess
@@ -32,9 +31,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-COMMIT = re.compile(r"[0-9a-f]{40}")
-COMMIT_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}")
-VERSION_LINE = re.compile(r"\[ Commit: (.*), Date: (.*)\]")
+# The live suite derives the same expectation from the same parser.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test/json-rpc"))
+from build_version import BuildVersionError, recorded_build  # noqa: E402
+
 STARTUP_SECONDS = 60
 # A syntactically valid configuration; nothing listens on the port it names.
 LITESERVERS = {
@@ -58,21 +58,6 @@ def free_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
-
-
-def recorded_build(engine: Path) -> tuple[str | None, str | None]:
-    """The commit and date the build recorded, as getVersion must report them."""
-    completed = subprocess.run(
-        [str(engine), "--version"], capture_output=True, text=True, timeout=60, check=False
-    )
-    match = VERSION_LINE.search(completed.stdout)
-    if completed.returncode != 0 or match is None:
-        raise CheckError(f"{engine.name} --version printed no build information")
-    commit, date = match.group(1), match.group(2)
-    return (
-        commit if COMMIT.fullmatch(commit) else None,
-        date if COMMIT_DATE.fullmatch(date) else None,
-    )
 
 
 def fetch(url: str, body: bytes | None = None, key: str | None = None) -> str:
@@ -179,7 +164,13 @@ def main() -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="rpc-gateway-version-") as tmp:
             wire = check(args.binary.resolve(), args.engine.resolve(), Path(tmp))
-    except (CheckError, OSError, subprocess.SubprocessError, urllib.error.URLError) as error:
+    except (
+        CheckError,
+        BuildVersionError,
+        OSError,
+        subprocess.SubprocessError,
+        urllib.error.URLError,
+    ) as error:
         print(f"RPC_GATEWAY_VERSION_FAILURE: {error}", file=sys.stderr)
         return 1
     print(f"rpc gateway version: {wire}")
