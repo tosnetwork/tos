@@ -205,7 +205,9 @@ due payments and action fines enabled. The proofs run in unbounded integers, and
 to stay below 124 bits, so that no sum wraps. Such integers do not see an unsigned number being cut to
 fewer bits, so four of the proofs, which together run every part of the text except the order of the
 validator, are repeated with the real widths. Each proof also has to reach its hard case, and planted
-errors in every part have to be refuted.
+errors in every part have to be refuted. For each receiving and price control, ESBMC 8.9
+must exit with status 1 and report the exact expected assertion under the matching source file
+and function. Reachability requires the failure of `!hard_case` itself.
 `esbmc/prices.cpp` proves `compute_fwd_fees` and `get_first_part` with the 128-bit number of `tdutils`,
 for all 64-bit prices, 32-bit sizes and results below 2^64, and `compute_gas_price` for prices and
 amounts of gas of 32 bits and a flat price below 2^63, which the node adds as a signed number.
