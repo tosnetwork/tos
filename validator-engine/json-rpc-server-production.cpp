@@ -202,6 +202,26 @@ td::Result<ConfigView> read_config_answer(const BlockIdExt &block, const ConfigA
     if (param.is_null()) {
       return refusal(Failure::config_param_absent, "config param 34 not found");
     }
+    // The total a set declares is in its header. A set that declares more
+    // than this method serves is refused on that number, before the decoder
+    // walks every descriptor of it.
+    {
+      block::gen::ValidatorSet::Record_validators_ext with_weight;
+      block::gen::ValidatorSet::Record_validators plain;
+      std::size_t declared = 0;
+      if (tlb::unpack_cell(param, with_weight)) {
+        declared = static_cast<std::size_t>(with_weight.total);
+      } else if (tlb::unpack_cell(param, plain)) {
+        declared = static_cast<std::size_t>(plain.total);
+      } else {
+        return refusal(Failure::state_invalid, "cannot decode config param 34: the set has no known header");
+      }
+      if (declared > kMaxMembers) {
+        return refusal(Failure::resource_limit, PSLICE() << "config param 34 declares " << declared
+                                                         << " validators, more than the " << kMaxMembers
+                                                         << " this method serves");
+      }
+    }
     auto r_set = block::Config::unpack_validator_set(std::move(param), false);
     if (r_set.is_error()) {
       return refusal(Failure::state_invalid, PSLICE() << "cannot decode config param 34: " << r_set.error().message());

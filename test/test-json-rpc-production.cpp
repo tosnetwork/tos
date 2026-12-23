@@ -1163,6 +1163,21 @@ TEST(BlockProduction, member_list_bounds_and_malformed_sets) {
     ASSERT_TRUE(is_failure(view.error(), bp::Failure::resource_limit));
   }
   {
+    // The bound is applied to the total a set declares, before its members
+    // are decoded: three members under a header that declares one more than
+    // the bound are a resource error, not the malformed set the decoder would
+    // call them. A declared total within the bound that the members do not
+    // match is still that malformed set.
+    spec.cp34 = members_of(3);
+    spec.cp34_declared_total = static_cast<td::uint32>(bp::kMaxMembers + 1);
+    ASSERT_TRUE(is_failure(read(spec).error(), bp::Failure::resource_limit));
+    spec.cp34_declared_total = 0xffff;
+    ASSERT_TRUE(is_failure(read(spec).error(), bp::Failure::resource_limit));
+    spec.cp34_declared_total = static_cast<td::uint32>(bp::kMaxMembers);
+    ASSERT_TRUE(is_failure(read(spec).error(), bp::Failure::state_invalid));
+    spec.cp34_declared_total = 0;
+  }
+  {
     // A set without ConfigParam 34 is said so, by its own reason.
     spec.cp34.clear();
     spec.cp35 = members_of(2);

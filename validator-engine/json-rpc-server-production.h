@@ -188,10 +188,12 @@ struct ConfigView {
 // ConfigParam 34 is read by number; the "current validator set" selector,
 // which prefers the temporary set, is not used.
 //
-// Errors: block_id_mismatch; evidence_invalid (wrong mode, bad or oversized
-// proof, pruned cell); state_invalid (not a masterchain state of that height,
-// unknown statistics constructor, undecodable set, zero or duplicate member
-// id); config_param_absent; resource_limit (more than kMaxMembers).
+// Errors: block_id_mismatch; evidence_invalid (wrong mode, bad proof, pruned
+// cell); state_invalid (not a masterchain state of that height, unknown
+// statistics constructor, undecodable set, zero or duplicate member id);
+// config_param_absent; resource_limit (a proof over its size bound, or more
+// than kMaxMembers). The member bound is applied to the total the set
+// declares before the set is decoded, and to the decoded list again.
 td::Result<ConfigView> read_config_answer(const BlockIdExt &block, const ConfigAnswer &answer);
 
 // ─── One statistics answer ──────────────────────────────────────────────
