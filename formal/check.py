@@ -4,7 +4,7 @@
 """Checks the proofs in this directory. See README.md for what they claim.
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
-  check.py bounded    check both quorum paths, send settlement, admission, trials, publication and action completion
+  check.py bounded    check both quorum paths, send settlement, admission, storage, trials, publication and action completion
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
@@ -388,7 +388,122 @@ def completion(broken: bool) -> None:
         print("bounded: 1 proof over the action tail in block/transaction.cpp")
 
 
+STORAGE_MUTANTS = (
+    ("return add_used_storage(*cs_ref, kill_dup, skip_count_root);",
+     "return add_used_storage(*cs_ref, kill_dup, 0);"),
+    ("std::move(cs_ref.unique_write()), kill_dup, skip_count_root",
+     "std::move(cs_ref.unique_write()), kill_dup, 0"),
+    ("cs.prefetch_ref(i)", "cs.prefetch_ref(0)"),
+    ("add_used_storage(cs.fetch_ref(), kill_dup)", "add_used_storage(cs.fetch_ref(), false)"),
+    ("if (!ins.second)", "if (ins.second)"),
+    ("seen[cell->get_hash()] = res;", "seen[cell->get_hash()] = CellInfo{};"),
+    ("if (cells > limit_cells)", "if (cells >= limit_cells)"),
+    ("bits += cs.size();", "bits += 1;"),
+    ("CellTraits::SpecialType::MerkleUpdate", "CellTraits::SpecialType::MerkleProof"),
+)  # fmt: skip
+
+
+def storage_source() -> str:
+    def part(file: str, start: str, stop: str) -> str:
+        text = (ROOT / "crypto/vm" / file).read_text()
+        if text.count(start) != 1 or text.count(stop) != 1 or text.index(start) >= text.index(stop):
+            fail(f"storage boundaries in {file}")
+        return text[text.index(start) : text.index(stop)]
+
+    header = part("boc.h", "struct CellStorageStat {", "struct VmStorageStat {")
+    prefix = "td::Result<CellStorageStat::CellInfo> CellStorageStat::add_used_storage("
+    return header + part("boc.cpp", prefix + "Ref<vm::CellSlice>", prefix + "td::Span")
+
+
+def storage_levels(source: str) -> str:
+    """Give the recursive calls distinct names. Depth three must be unreachable."""
+    name = "add_used_storage"
+    prefix = "td::Result<CellStorageStat::CellInfo> CellStorageStat::" + name
+    header, root, const, move, cell = source.split(prefix)
+    decls = [line for line in header.splitlines() if name in line]
+    if len(decls) != 5 or "CellSlice&&" not in decls[2] or "Ref<vm::Cell>" not in decls[3]:
+        fail("storage overloads")
+    extra = "".join(line.replace(name, f"level{i}") + "\n" for i in (1, 2) for line in decls[2:4])
+    extra += '  td::Result<CellInfo> level3(Ref<Cell>, bool) { assert(false); return td::Status::Error("depth"); }\n'
+    roots = prefix + root + prefix + const + prefix + move
+    pair = prefix + move + prefix + cell
+    child = name + "(cs."
+    if roots.count(child) != 2 or pair.count(child) != 1 or pair.count(name) != 4:
+        fail("storage call sites")
+    result = header.replace(decls[0], extra + decls[0]) + roots.replace(child, "level1(cs.")
+    for i in (1, 2):
+        result += pair.replace(child, f"level{i + 1}(cs.").replace(name, f"level{i}")
+    return result
+
+
+def storage(broken: bool) -> None:
+    source = Source("storage.cpp", ROOT / "crypto", "vm/boc.cpp", ((),), 1)
+    if source.harnesses() != ["storage"]:
+        fail("expected storage harness")
+    original = storage_source()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "stat.inc"
+        if not broken:
+            # Also execute the unmodified recursive code with a native compiler.
+            path.write_text(original)
+            driver = FORMAL / "esbmc/storage-cases.cpp"
+            binary = Path(tmp) / "cases"
+            code, output = run(
+                "c++",
+                "-std=c++20",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I",
+                tmp,
+                str(driver),
+                "-o",
+                str(binary),
+            )
+            if code != 0:
+                fail("compile storage cases", output)
+            code, output = run(str(binary))
+            if code != 0:
+                fail("recursive storage cases", output)
+            print("storage: 32,400 recursive cases passed")
+        for old, new in STORAGE_MUTANTS if broken else (("", ""),):
+            text = original
+            if broken:
+                # The two slice implementations share the same accounting lines.
+                count = (
+                    2
+                    if old
+                    in (
+                        "if (cells > limit_cells)",
+                        "bits += cs.size();",
+                        "CellTraits::SpecialType::MerkleUpdate",
+                    )
+                    else 1
+                )
+                if text.count(old) != count:
+                    fail(f"ambiguous storage mutation {old}")
+                text = text.replace(old, new)
+            path.write_text(storage_levels(text))
+            code, output = source.esbmc("storage", Path(tmp), "--unwind", "3")
+            if broken:
+                if (
+                    code == 0
+                    or "VERIFICATION FAILED" not in output
+                    or not re.search(
+                        r"Violated property:\s+file [^\n]*storage\.cpp [^\n]*function storage\s+assertion ",
+                        output,
+                    )
+                ):
+                    fail(f"storage assertions must refute {old} -> {new}", output)
+                print(f"storage: refuted {old!r} -> {new!r}")
+            elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                fail("production storage", output)
+    if not broken:
+        print("bounded: 1 proof over shared send storage in vm/boc.cpp")
+
+
 def bounded() -> None:
+    storage(False)
     entry(False)
     trials(False)
     completion(False)
@@ -474,6 +589,7 @@ def replace_once(path: Path, old: str, new: str) -> None:
 
 
 def mutants() -> None:
+    storage(True)
     entry(True)
     trials(True)
     completion(True)
@@ -515,7 +631,12 @@ def mutants() -> None:
         else:
             fail(f"a theorem without a proof in {name} is refused")
         shutil.copyfile(FORMAL / "lean" / name, path)
-    extracted = len(ENTRY_MUTANTS) + len(PUBLICATION_MUTANTS) + len(COMPLETION_MUTANTS)
+    extracted = (
+        len(STORAGE_MUTANTS)
+        + len(ENTRY_MUTANTS)
+        + len(PUBLICATION_MUTANTS)
+        + len(COMPLETION_MUTANTS)
+    )
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
     print(f"mutants: {sum(len(broken) for _, broken in headers) + extracted + 2} refused")
 
