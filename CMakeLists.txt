@@ -1196,6 +1196,12 @@ target_include_directories(ro-interfaces-test-support PUBLIC ${CMAKE_CURRENT_SOU
 target_link_libraries(ro-interfaces-test-support PUBLIC tos_block tos_crypto tdutils)
 add_executable(test-ro-creator-stats-proof test/test-ro-creator-stats-proof.cpp)
 target_link_libraries(test-ro-creator-stats-proof PRIVATE ro-interfaces-test-support)
+# Not a registered test: it needs a running lite server. Built with the tests so it keeps
+# compiling.
+add_executable(ro-lite-probe test/ro-interfaces/ro-lite-probe.cpp)
+target_include_directories(ro-lite-probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(ro-lite-probe PRIVATE ro-interfaces-test-support lite-client-common tl_api tdactor tdutils)
+add_dependencies(all-tests ro-lite-probe)
 add_executable(test-json-rpc-storage test/test-td-main.cpp test/test-json-rpc-storage.cpp)
 target_link_libraries(test-json-rpc-storage PRIVATE validator-engine-json-rpc json-rpc-storage tos_block tos_crypto tdutils)
 add_executable(test-account-model-detection test/test-td-main.cpp test/test-account-model-detection.cpp)
