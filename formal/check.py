@@ -495,7 +495,8 @@ PRICES_MUTANTS = (
     ("prices", "td::uint128(cell_price).mult(cells)", "td::uint128(cell_price).mult(bits)", "message_price"),
     ("prices", "mult(first_frac).shr(16)", "mult(first_frac).shr(15)", "first_part"),
     ("prices", "gas_used <= flat_gas_limit", "gas_used < flat_gas_limit + 2", "gas_price"),
-    ("uint128", "return uint128(value() * other);", "return uint128(ValueT(lo() * other));", "message_price"),
+    ("uint128", "mult(uint64 other) const {\n    return uint128(value() * other);",
+     "mult(uint64 other) const {\n    return uint128(ValueT(lo() * other));", "message_price"),
 )  # fmt: skip
 
 
