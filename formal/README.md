@@ -186,14 +186,17 @@ that goes back, if what remains pays for it.
 
 `test-receive-rules` draws accounts, messages, prices, rent, gas and fines at random, up to the widths a
 block can hold, runs them through the real storage, credit, compute and bounce phases in the order of a
-block producer, and compares every balance, fee, debt and message with the printed rules. It also
-sets the balance to the rent, and the value of a returned message to the gas and to the least that pays
+block producer, and compares every balance, fee, debt and returned value with the printed rules,
+and checks that a bounce goes to the sender. It also sets the balance to where it just pays the rent, and the value of a returned message to the gas and to the least that pays
 for the bounce, each with one unit less and one more. It prints how many
 transactions took each path and fails if one was not taken. The Rust node runs whole transactions
 against the same printed rules. `test-receive-rules CASES SEED` runs a larger sample.
 
 This is a test, not a proof about the source: no model checker has read these phases. The gas used, the
-fine and the size of the message that goes back are taken from the node and not derived. Extra
+fine and the size of the message that goes back are taken from the node and not derived. How much of a
+value is left to buy gas after rent has eaten into it is compared here only: the Rust node's test does not
+see it. The return of a message whose account state grew too large, more than one storage price period,
+and writing the account back are not in it. Extra
 currencies, special accounts, and accounts frozen or deleted for their debt are outside of it.
 
 ## Why a green result means something

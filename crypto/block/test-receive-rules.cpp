@@ -64,7 +64,8 @@ struct Random {
   // Every width is as likely as another.
   u128 amount(unsigned bits) {
     unsigned width = static_cast<unsigned>(below(bits + 1));
-    u128 value = (u128{source()} << 64) | source();
+    u128 value = u128{source()} << 64;
+    value |= source();
     return width == 0 ? 0 : value >> (128 - width);
   }
 };
@@ -98,9 +99,10 @@ Case draw(Random& r) {
   c.bits = static_cast<td::uint64>(r.amount(28));
   c.seconds = r.below(8) ? r.below(1000000000) : 0;
   auto price = [&](unsigned bits) { return static_cast<td::uint64>(r.amount(bits)); };
-  c.rent = block::StoragePrices(1, price(16), price(22), price(16), price(22));
+  // In braces, so that the prices are drawn in this order.
+  c.rent = block::StoragePrices{1, price(16), price(22), price(16), price(22)};
   auto prices = [&] {
-    return block::MsgPrices(price(40), price(36), price(40), 0, static_cast<td::uint32>(r.below(65536)), 0);
+    return block::MsgPrices{price(40), price(36), price(40), 0, static_cast<td::uint32>(r.below(65536)), 0};
   };
   c.std_prices = prices();
   c.mc_prices = prices();
@@ -108,6 +110,10 @@ Case draw(Random& r) {
   c.flat_limit = r.below(200);
   c.flat_price = price(30);
   c.gas_limit = 1000 + r.below(5000);
+  if (r.below(16) == 0) {
+    // Only the fine costs something, so it alone decides whether there is a bounce.
+    c.std_prices.lump_price = c.mc_prices.lump_price = c.gas_price = c.flat_price = 0;
+  }
   return c;
 }
 
@@ -295,7 +301,10 @@ Seen check(const Case& c, std::map<std::string, unsigned>& paths) {
   if (tx.compute_phase->success) {
     require(tx.prepare_action_phase(action), "the action phase");
   }
-  const bool returned = !tx.compute_phase->success || tx.action_phase->state_exceeds_limits || tx.action_phase->bounce;
+  // A failed send returns the message only if the contract asked for it.
+  const bool returned = !tx.compute_phase->success || c.failure == refused_send;
+  require(!tx.compute_phase->success || (tx.action_phase->bounce == returned && !tx.action_phase->state_exceeds_limits),
+          "the action phase returns the message when it was asked to");
   if (tx.bounce_enabled && returned) {
     require(tx.prepare_bounce_phase(action), "the bounce phase");
   }
@@ -310,6 +319,7 @@ Seen check(const Case& c, std::map<std::string, unsigned>& paths) {
   is.same("rent paid", narrow(tx.storage_phase->fees_collected), paid);
   is.same("rent owed", narrow(tx.storage_phase->fees_due), owed);
   is.same("the debt kept", narrow(tx.due_payment), owed);
+  is.same("the time the rent is paid to", tx.last_paid, now);
   is.same("the value credited", narrow(tx.credit_phase->credit.tomis), c.value);
   is.same("the balance after rent and credit", funded, funds);
   // Rent can eat into a value that was credited first; the rest buys the gas.
@@ -353,6 +363,12 @@ Seen check(const Case& c, std::map<std::string, unsigned>& paths) {
       block::CurrencyCollection value;
       require(tlb::unpack(cs, info) && value.unpack(info.value) && value.extra.is_null(), "the bounce is read");
       require(!info.bounce && info.bounced, "a bounce does not bounce");
+      CellBuilder ends;
+      address(ends, c.mc, 0x77);
+      address(ends, c.from_mc, 0x55);
+      CellBuilder seen;
+      seen.append_cellslice(info.src).append_cellslice(info.dest);
+      require(ends.finalize()->get_hash() == seen.finalize()->get_hash(), "the bounce goes back to the sender");
       is.same("the value of the bounce", narrow(value.tomis), rules::left(back, fee));
       is.same("the fee in the bounce", narrow(block::tlb::t_Tomis.as_integer(info.fwd_fee)),
               rules::left(fee, back_fee));
@@ -413,7 +429,8 @@ int main(int argc, char** argv) {
     for (unsigned long i = 0; i < count; i++) {
       const Case c = draw(random);
       const Seen seen = run(c);
-      around(c, &Case::balance, seen.rent_due);
+      // Rent is taken from the balance, or from the balance and the value.
+      around(c, &Case::balance, c.bounce ? seen.rent_due : seen.rent_due - std::min(seen.rent_due, c.value));
       if (seen.bounced) {
         around(c, &Case::value, seen.spent + seen.fee);
         around(c, &Case::value, seen.spent);
