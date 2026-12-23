@@ -1558,6 +1558,22 @@ TEST(BlockProduction, failures_map_to_their_error_kinds) {
   ASSERT_TRUE(is_failure(bp::upstream_failure(not_ready, "q"), bp::Failure::upstream_unavailable));
   ASSERT_TRUE(is_failure(bp::upstream_failure(timeout, "q"), bp::Failure::upstream_unavailable));
   ASSERT_TRUE(is_failure(bp::upstream_failure(other, "q"), bp::Failure::internal));
+
+  // The lite-server query's own timeout is that code with that whole message.
+  // Either one alone is not, and the collection markers still decide first.
+  auto lite_timeout = td::Status::Error(bp::kLiteQueryTimeoutCode, td::Slice(bp::kLiteQueryTimeoutMessage));
+  ASSERT_EQ(bp::kLiteQueryTimeoutCode, -503);
+  ASSERT_EQ(std::string(bp::kLiteQueryTimeoutMessage), "timeout");
+  ASSERT_TRUE(is_failure(bp::upstream_failure(lite_timeout, "q"), bp::Failure::upstream_unavailable));
+  for (const char *message : {"timeout ", "Timeout", "query timeout", "timeout: cannot load state", ""}) {
+    ASSERT_TRUE(
+        is_failure(bp::upstream_failure(td::Status::Error(-503, td::Slice(message)), "q"), bp::Failure::internal));
+  }
+  for (int code : {-400, 503, -504, 652000}) {
+    ASSERT_TRUE(is_failure(bp::upstream_failure(td::Status::Error(code, "timeout"), "q"), bp::Failure::internal));
+  }
+  auto collected_under_that_code = td::Status::Error(-503, td::Slice(tos::kStateGarbageCollected));
+  ASSERT_TRUE(is_failure(bp::upstream_failure(collected_under_that_code, "q"), bp::Failure::block_unavailable));
 }
 
 // ═══ 2. The server ═══════════════════════════════════════════════════════
@@ -2103,6 +2119,53 @@ TEST(BlockProductionServer, the_first_answer_must_be_a_complete_block_id) {
       backend->tamper_resolve([root](tos::BlockIdExt &id) { (root ? id.root_hash : id.file_hash).set_zero(); });
       Fixture fixture(backend);
       refused_twice(fixture, *backend, "{}");
+    }
+  }
+}
+
+// The error a node's own query timeout arrives as: a successful transport
+// answer whose bytes are an error object.
+TEST(BlockProductionServer, a_lite_server_timeout_on_the_wire_can_succeed_later) {
+  const auto chain = main_chain();
+  struct Case {
+    Backend::WireError error;
+    const char *reason;
+    bool retryable;
+  };
+  const std::vector<Case> cases = {
+      {{-503, "timeout"}, "UPSTREAM_UNAVAILABLE", true},
+      // Neither the code alone nor the word alone is that timeout.
+      {{-503, "cannot load the state"}, "INTERNAL_ERROR", false},
+      {{-400, "timeout"}, "INTERNAL_ERROR", false},
+      {{-503, "timeout while waiting"}, "INTERNAL_ERROR", false},
+      // Collected data under that code is still gone for good.
+      {{-503, tos::kStateGarbageCollected}, "BLOCK_UNAVAILABLE", false},
+  };
+  for (int stage = 0; stage < 3; stage++) {
+    for (const auto &c : cases) {
+      auto backend = std::make_shared<Backend>();
+      backend->add(chain.point);
+      if (stage == 0) {
+        backend->wire_error_on_resolve(c.error);
+      } else if (stage == 1) {
+        backend->wire_error_on_config(c.error);
+      } else {
+        backend->wire_error_on_stats_at(5, c.error);
+      }
+      Fixture fixture(backend);
+      auto body = fixture.call(seqno_params(5000));
+      const int code = std::string(c.reason) == "BLOCK_UNAVAILABLE" ? -32004 : -32603;
+      LOG_IF(ERROR, !has_error(body, c.reason, code, c.retryable))
+          << "stage " << stage << ", " << c.error.code << " '" << c.error.message << "': " << body;
+      ASSERT_TRUE(has_error(body, c.reason, code, c.retryable));
+      auto counts = backend->counts();
+      ASSERT_EQ(counts.config, stage >= 1 ? 1 : 0);
+      ASSERT_TRUE(stage == 2 ? counts.stats >= 6 : counts.stats == 0);
+      // The failure left nothing behind.
+      backend->wire_error_on_resolve({});
+      backend->wire_error_on_config({});
+      backend->wire_error_on_stats_at(-1, {0, ""});
+      ASSERT_EQ(fixture.call(seqno_params(5000)), ok_body("1", chain.expected));
     }
   }
 }

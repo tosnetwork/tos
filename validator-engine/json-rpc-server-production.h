@@ -140,11 +140,18 @@ td::Status refusal(Failure kind, td::Slice message);
 // The error kind a failure is answered with. A status that carries no failure
 // code is an internal error.
 const json_rpc::ErrorKind &error_kind(const td::Status &status);
+// The error a lite-server query ends with when its own time limit passes. It
+// reaches this method as the code and message of a serialized error answer.
+inline constexpr int kLiteQueryTimeoutCode = -503;
+inline constexpr const char *kLiteQueryTimeoutMessage = "timeout";
 // The failure for an error reported by the query path, classified the way the
 // contract classifies it: garbage-collected data is unavailable for good,
 // a timeout, a cancellation or a not-ready answer can succeed later, anything
-// else is internal. No message text other than the two garbage-collection
-// markers the node itself defines is interpreted.
+// else is internal. One more error can succeed later: the lite-server query's
+// own timeout, recognised by exactly the code and the whole message above.
+// Neither that code with another message nor that message under another code
+// is a timeout. No other message text is interpreted, apart from the two
+// garbage-collection markers the node itself defines, which decide first.
 td::Status upstream_failure(const td::Status &cause, td::Slice what);
 
 // ─── The configuration answer ───────────────────────────────────────────

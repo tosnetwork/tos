@@ -140,6 +140,10 @@ td::Status upstream_failure(const td::Status &cause, td::Slice what) {
     classified = Failure::block_unavailable;
   } else if (td::Slice(kind.reason) == td::Slice(json_rpc::kUpstreamUnavailable.reason)) {
     classified = Failure::upstream_unavailable;
+  } else if (cause.code() == kLiteQueryTimeoutCode && cause.message() == td::Slice(kLiteQueryTimeoutMessage)) {
+    // The lite-server query ran out of its own time. The contract's
+    // classifier has spoken first, so collected data stays unavailable.
+    classified = Failure::upstream_unavailable;
   }
   return refusal(classified, PSLICE() << what << ": " << cause.message());
 }
