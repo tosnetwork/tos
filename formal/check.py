@@ -321,14 +321,17 @@ PUBLICATION_MUTANTS = (
 )
 
 
-def publication(broken: bool) -> None:
-    """Check the exact release tail, from the last test stop to the lambda end."""
-    text = (ROOT / "crypto/block/transaction.cpp").read_text()
+def publication_tail(text: str) -> str:
+    """Share identical release code between the isolated and composed checks."""
     start = "      if (plain_stop == 5)\n        return {};\n#endif\n"
     stop = "    };\n    if (auto result = attempt())"
     if text.count(start) != 1 or text.count(stop) != 1 or text.index(start) >= text.index(stop):
         fail("unique publication boundaries")
-    tail = text.split(start)[1].split(stop)[0]
+    return text.split(start)[1].split(stop)[0]
+
+
+def publication(broken: bool) -> None:
+    tail = publication_tail((ROOT / "crypto/block/transaction.cpp").read_text())
     source = Source("publication.cpp", ROOT / "crypto", "block/transaction.cpp", ((),), 1)
     (harness,) = source.harnesses()
     with tempfile.TemporaryDirectory() as tmp:
@@ -347,12 +350,25 @@ def publication(broken: bool) -> None:
         print("bounded: 1 proof over the publication tail in block/transaction.cpp")
 
 
+CONNECTED_MUTANTS = (
+    ("std::move(remaining)", "std::move(fines)"),
+    ("std::move(collected)", "std::move(forwarding)"),
+    ("std::move(reserve)", "std::move(fines)"),
+    ("std::move(fines)", "std::move(reserve)"),
+    ("after.skipped", "0"),
+    ("++ap.end_lt;", "ap.end_lt += 0;"),
+    ("std::move(packed)", "0u"),
+    ("Code::skipped ? 0", "Code::skipped ? 37"),
+    ("if (!finish(before,", "if (!end.packed || !finish(before,"),
+)
+
+
 COMPLETION_MUTANTS = (
     ("ap.result_code = 0;", ""),
     ("ap.no_funds = true;", "ap.no_funds = false;"),
     ("ap.total_action_fees += ap.action_fine;", "ap.total_action_fees += 0;"),
     ("end_lt = ap.end_lt = start_lt + 1;", "end_lt = ap.end_lt = start_lt;"),
-    ("out_msgs = std::move(ap.out_msgs);", "out_msgs = 0;"),
+    ("out_msgs = std::move(ap.out_msgs);", "out_msgs = Messages{};"),
     ("balance = ap.remaining_balance;", "balance = ap.reserved_balance;"),
 )
 
@@ -369,10 +385,14 @@ def completion(broken: bool) -> None:
     tail = "bool complete(int err_code) { {\n" + region(
         "    if (err_code == -666)", "/**\n * Tries to set the code for an account."
     )
-    source = Source("completion.cpp", ROOT / "crypto", "block/transaction.cpp", ((),), 1)
-    (harness,) = source.harnesses()
+    source = Source("completion.cpp", ROOT / "crypto", "block/transaction.cpp", ((),), 2)
+    harness, connected = source.harnesses()
+    if (harness, connected) != ("completion", "published_completion"):
+        fail("expected both action completion proofs")
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / "cap.inc").write_text(cap)
+        published = Path(tmp) / "publication.inc"
+        published.write_text(publication_tail(text))
         include = Path(tmp) / "completion.inc"
         for old, new in COMPLETION_MUTANTS if broken else (("", ""),):
             include.write_text(tail)
@@ -384,8 +404,29 @@ def completion(broken: bool) -> None:
                     fail(f"completion refutes {new}", output)
             elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
                 fail("action completion", output)
+        for old, new in CONNECTED_MUTANTS if broken else (("", ""),):
+            include.write_text(tail)
+            published.write_text(publication_tail(text))
+            if broken:
+                replace_once(published, old, new)
+            code, output = source.esbmc(connected, Path(tmp), "-I", str(source.root))
+            if broken:
+                if (
+                    code == 0
+                    or "VERIFICATION FAILED" not in output
+                    or not re.search(
+                        r"Violated property:\s+file [^\n]*completion\.cpp [^\n]*function published_completion\s+assertion ",
+                        output,
+                    )
+                ):
+                    fail(f"composed completion must refute {old} -> {new}", output)
+                print(f"composed: refuted {old!r} -> {new!r}")
+            elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                fail("publication through action completion", output)
     if not broken:
-        print("bounded: 1 proof over the action tail in block/transaction.cpp")
+        print(
+            "bounded: 2 proofs over isolated and composed action completion in block/transaction.cpp"
+        )
 
 
 STORAGE_MUTANTS = (
@@ -636,6 +677,7 @@ def mutants() -> None:
         + len(ENTRY_MUTANTS)
         + len(PUBLICATION_MUTANTS)
         + len(COMPLETION_MUTANTS)
+        + len(CONNECTED_MUTANTS)
     )
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
     print(f"mutants: {sum(len(broken) for _, broken in headers) + extracted + 2} refused")
