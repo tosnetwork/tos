@@ -17,10 +17,15 @@
     Copyright 2017-2020 Telegram Systems LLP
     Copyright 2025-2026 TOS Blockchain Teams
 */
+#include <optional>
+
 #include "block/block-auto.h"
 #include "block/block-parse.h"
 #include "block/block.h"
 #include "block/transaction.h"
+#ifdef __SIZEOF_INT128__
+#include "block/send-adapter.h"
+#endif
 #include "block/workchain-execution-dispatch.h"
 #include "crypto/openssl/rand.hpp"
 #include "td/utils/Timer.h"
@@ -2711,15 +2716,17 @@ bool Transaction::prepare_action_phase(const ActionPhaseConfig& cfg) {
       case block::gen::OutAction::action_set_code:
         err_code = try_action_set_code(cs, ap, cfg);
         break;
-      case block::gen::OutAction::action_send_msg:
-        err_code = try_action_send_msg(cs, ap, cfg);
+      case block::gen::OutAction::action_send_msg: {
+        bool use_plain = true;
+        err_code = try_action_send_msg(cs, ap, cfg, 0, &use_plain);
         if (err_code == -2) {
-          err_code = try_action_send_msg(cs, ap, cfg, 1);
+          err_code = try_action_send_msg(cs, ap, cfg, 1, &use_plain);
           if (err_code == -2) {
-            err_code = try_action_send_msg(cs, ap, cfg, 2);
+            err_code = try_action_send_msg(cs, ap, cfg, 2, &use_plain);
           }
         }
         break;
+      }
       case block::gen::OutAction::action_reserve_currency:
         err_code = try_action_reserve_currency(cs, ap, cfg);
         break;
@@ -3298,19 +3305,25 @@ bool Transaction::check_rewrite_dest_addr(Ref<vm::CellSlice>& dest_addr, const A
   return true;
 }
 
+#ifdef TOS_TEST_PLAIN_SEND
+thread_local int plain_stop = -1;
+thread_local int plain_layout = -1;
+#endif
+
 /**
  * Tries to send a message.
  *
  * @param cs0 The cell slice containing the action data serialized as action_send_msg TLB-scheme.
  * @param ap The action phase.
  * @param cfg The action phase configuration.
+ * @param use_plain Per-action eligibility across retries. Null for wrapped sends.
  * @param redoing The index of the attempt, starting from 0. On later attempts tries to move message body and StateInit to separate cells.
  *
  * @returns 0 if the message is successfully sent or if the error may be ignored, error code otherwise.
  *          Returns -2 if the action should be attempted again.
  */
 int Transaction::try_action_send_msg(const vm::CellSlice& cs0, ActionPhase& ap, const ActionPhaseConfig& cfg,
-                                     int redoing) {
+                                     int redoing, bool* use_plain) {
   block::gen::OutAction::Record_action_send_msg act_rec;
   // mode:
   // +128 = attach all remaining balance
@@ -3323,6 +3336,7 @@ int Transaction::try_action_send_msg(const vm::CellSlice& cs0, ActionPhase& ap, 
   if (!tlb::unpack_exact(cs, act_rec)) {
     return -1;
   }
+  const auto original_mode = static_cast<unsigned>(act_rec.mode);
   if ((act_rec.mode & 16) && cfg.bounce_on_fail_enabled) {
     act_rec.mode &= ~16;
     ap.need_bounce_on_fail = true;
@@ -3448,6 +3462,7 @@ int Transaction::try_action_send_msg(const vm::CellSlice& cs0, ActionPhase& ap, 
     LOG(DEBUG) << "invalid destination address in a proposed outbound message";
     return check_skip_invalid(36);  // invalid destination address
   }
+  const bool had_extra = !ext_msg && info.value->size_refs() != 0;
   if (!ext_msg && cfg.extra_currency_v2) {
     CurrencyCollection value;
     if (!value.unpack(info.value)) {
@@ -3463,6 +3478,140 @@ int Transaction::try_action_send_msg(const vm::CellSlice& cs0, ActionPhase& ap, 
     info.value = value.pack();
   }
 
+#ifdef __SIZEOF_INT128__
+  // Trial state lives in local copies. Until commit the original handler
+  // can still process the same validated message, including its layout.
+  if (use_plain && *use_plain && original_mode <= 3 && cfg.global_version == 17 && !ext_msg && info.ihr_disabled &&
+      cfg.message_skip_enabled && !had_extra && ap.tot_actions == 1) {
+    auto attempt = [&]() -> std::optional<int> {
+      using namespace block::settlement;
+#ifdef TOS_TEST_PLAIN_SEND
+      if (plain_stop == 6 || plain_stop == redoing)
+        return {};
+#endif
+      CurrencyCollection coins;
+      if (!coins.unpack(info.value) || coins.tomis.is_null() || ap.remaining_balance.tomis.is_null())
+        return {};
+      const auto schedule = [](const MsgPrices& p) {
+        return Prices{p.lump_price, p.bit_price, p.cell_price, p.first_frac};
+      };
+      const auto& l = cfg.size_limits;
+      const Context c{cfg.global_version,
+                      original_mode,
+                      static_cast<unsigned>(ap.tot_actions),
+                      use_plain != nullptr,
+                      !ext_msg,
+                      account.is_special,
+                      cfg.action_fine_enabled,
+                      cfg.disable_custom_fess,
+                      ap.remaining_balance.extra.not_null(),
+                      coins.extra.not_null(),
+                      account.is_masterchain(),
+                      to_mc,
+                      schedule(cfg.fwd_mc),
+                      schedule(cfg.fwd_std),
+                      l.max_msg_cells,
+                      {l.max_msg_bits, max_allowed_merkle_depth, l.max_total_msg_cells, l.max_total_msg_bits}};
+      if (ap.action_fine->sgn() || ap.total_action_fees->sgn() || ap.total_fwd_fees->sgn() ||
+          ap.fail_action_fine->sgn() || ap.tot_msg_bits || ap.tot_msg_cells || ap.skipped_actions)
+        return {};
+      const auto inputs = funding(ap.remaining_balance, coins);
+      Book before{};
+      before.balance = inputs.balance.value;
+      const auto d = dispatch(c, before, inputs.balance, inputs.value);
+      if (!d.admitted)
+        return {};
+      const auto budget = allowance(d.prices, d.request);
+      vm::CellStorageStat stat(budget);
+      unsigned depth = 0;
+      for (const auto& part : {msg.init, msg.body}) {
+        if (part.is_null())
+          continue;
+        auto res = stat.add_used_storage(part, true, 3);
+        if (res.is_error()) {
+          // The reader also signals exhaustion when it observes the
+          // first cell over budget. Other errors belong to the old path.
+          if (stat.cells <= budget)
+            return {};
+          break;
+        }
+        depth = std::max(depth, res.ok().max_merkle_depth);
+      }
+      auto end = end_reading(d.prices, d.request, d.limits, budget, counts(stat, depth));
+      if (!end.fits)
+        return {};
+      auto amount = [](Amount n) -> td::RefInt256 {
+        unsigned char bytes[16];
+        for (unsigned i = 16; i; n >>= 8)
+          bytes[--i] = static_cast<unsigned char>(n);
+        auto out = td::zero_refint();
+        if (!out.write().import_bytes(bytes, 16, false))
+          return {};
+        return out;
+      };
+      Ref<vm::Cell> packed;
+      if (end.code == Code::sent) {
+        auto trial = msg;
+        auto header = info;
+        coins.tomis = amount(end.net);
+        auto rest = amount(end.rest);
+        if (coins.tomis.is_null() || rest.is_null() || !coins.pack_to(header.value) ||
+            !block::tlb::t_Tomis.pack_integer(header.fwd_fee, rest) || !tlb::csr_pack(trial.info, header))
+          return {};
+        vm::CellBuilder cb;
+        if (!tlb::type_pack(cb, block::gen::t_MessageRelaxed_Any, trial)) {
+          if (redoing == 2)
+            return {};
+          return -2;
+        }
+        end = end_packing(d.limits, before, end, cb.size());
+        if (!end.fits)
+          return {};
+        if (end.code == Code::sent) {
+          packed = cb.finalize();
+          if (!block::tlb::t_Message.validate_ref(packed) || !block::gen::t_Message_Any.validate_ref(packed))
+            return {};
+        }
+      }
+#ifdef TOS_TEST_PLAIN_SEND
+      if (plain_stop == 5)
+        return {};
+#endif
+      Book after{};
+      if (!finish(before, d.ignore_errors, end, after))
+        return {};
+      auto remaining = amount(after.balance);
+      auto fines = amount(after.fines);
+      auto collected = amount(after.collected);
+      auto forwarding = amount(after.forwarding);
+      auto reserve = amount(after.reserve);
+      if (remaining.is_null() || fines.is_null() || collected.is_null() || forwarding.is_null() || reserve.is_null())
+        return {};
+      const auto verdict = answer(end.code, d.ignore_errors);
+#ifdef TOS_TEST_PLAIN_SEND
+      plain_layout = redoing;
+#endif
+      ap.remaining_balance.tomis = std::move(remaining);
+      ap.action_fine = std::move(fines);
+      ap.total_action_fees = std::move(collected);
+      ap.total_fwd_fees = std::move(forwarding);
+      ap.fail_action_fine = std::move(reserve);
+      ap.tot_msg_bits = static_cast<td::uint64>(after.bits);
+      ap.tot_msg_cells = static_cast<td::uint64>(after.cells);
+      ap.skipped_actions = static_cast<int>(after.skipped);
+      if (verdict == Code::sent) {
+        ++ap.msgs_created;
+        ++ap.end_lt;
+        ap.out_msgs.push_back(std::move(packed));
+      }
+      return verdict == Code::skipped ? 0 : static_cast<int>(verdict);
+    };
+    if (auto result = attempt())
+      return *result;
+    // Keep subsequent retries on the same fallback path.
+    *use_plain = false;
+  }
+#endif
   // fetch message pricing info
   const MsgPrices& msg_prices = cfg.fetch_msg_prices(to_mc || account.is_masterchain());
   // If action fails, account is required to pay fine_per_cell for every visited cell

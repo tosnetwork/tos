@@ -56,6 +56,21 @@ Converted convert(const Integer& n) {
   return {true, result};
 }
 
+struct Funding {
+  Converted balance;
+  Converted value;
+};
+
+template <typename Currency>
+Funding funding(const Currency& account, const Currency& message) {
+  return {convert(*account.tomis), convert(*message.tomis)};
+}
+
+template <typename Storage>
+Seen counts(const Storage& stat, unsigned depth) {
+  return {stat.cells, stat.bits, depth};
+}
+
 constexpr Dispatch dispatch(const Context& c, const Book& book, Converted balance, Converted value) {
   if (c.version != 17 || (c.mode & ~3U) != 0 || c.actions != 1 || !c.original_send || !c.internal || c.special ||
       !c.fines_enabled || !c.custom_fees_disabled || c.account_extra || c.message_extra || c.limits.bits > kMaxBits ||

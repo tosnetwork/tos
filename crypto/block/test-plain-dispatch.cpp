@@ -11,6 +11,12 @@
 #include "block/transaction.h"
 #include "vm/cells/CellBuilder.h"
 
+#ifdef TOS_TEST_PLAIN_SEND
+namespace block::transaction {
+extern thread_local int plain_stop;
+extern thread_local int plain_layout;
+}  // namespace block::transaction
+#endif
 namespace {
 using namespace block::settlement;
 
@@ -31,6 +37,7 @@ void coins(vm::CellBuilder& b, Amount value) {
 struct Row {
   unsigned balance, body, cells, total;
   Code expected;
+  enum Init { absent, retry, shared, exhausted } init = absent;
 };
 
 void exercise(unsigned index, int from, int to, unsigned mode, unsigned long long price, Row row) {
@@ -65,11 +72,29 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
   input.store_long(4, 4).store_zeroes(2);
   addr(input, to, recipient);
   coins(input, value);
-  input.store_zeroes(1 + 4 + 4 + 64 + 32 + 1);
-  if (row.balance == 1 && row.body) {
-    input.store_long(1, 1).store_ref(vm::CellBuilder().store_zeroes(row.body).finalize());
+  input.store_zeroes(1 + 4 + 4 + 64 + 32);
+  const bool retry_init = row.init == Row::retry;
+  auto code = vm::CellBuilder().store_long(1, 8).finalize();
+  auto data = vm::CellBuilder().store_long(2, 8).finalize();
+  auto write_init = [&](vm::CellBuilder& cell) {
+    // No prefix, special flags or library. Code and data are present.
+    cell.store_long(6, 5).store_ref(code).store_ref(data);
+  };
+  if (row.init != Row::absent) {
+    input.store_long(2, 2);
+    write_init(input);
+    if (retry_init) {
+      input.store_zeroes(1 + row.body);
+    } else {
+      input.store_long(1, 1).store_ref(row.init == Row::shared ? code : vm::CellBuilder().store_long(3, 8).finalize());
+    }
   } else {
-    input.store_zeroes(1 + row.body);
+    input.store_zeroes(1);
+    if (row.balance == 1 && row.body) {
+      input.store_long(1, 1).store_ref(vm::CellBuilder().store_zeroes(row.body).finalize());
+    } else {
+      input.store_zeroes(1 + row.body);
+    }
   }
   vm::CellBuilder list;
   list.store_ref(vm::CellBuilder().finalize())
@@ -124,11 +149,24 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
   // The proposed inline body fits before the source is filled in.
   // With two standard addresses the header alone uses at least 649 bits.
   // Only the referenced layout can then carry 580 body bits.
-  if (row.body && row.balance != 1) {
+  if (row.init == Row::absent && row.body && row.balance != 1) {
     auto first = end_reading(d.prices, d.request, d.limits, allowed, {0, 0, 0});
     require(first.fits && first.code == Code::sent && 649 + row.body > 1023, "retry");
   }
   auto trial = end_reading(d.prices, d.request, d.limits, allowed, {unsigned(row.body != 0), row.body, 0});
+  if (row.init != Row::absent) {
+    // Two distinct 8-bit cells. The shared body adds nothing. With a
+    // one-cell limit the second init reference already exceeds the budget.
+    trial = end_reading(d.prices, d.request, d.limits, allowed, {2, 16, 0});
+    if (retry_init) {
+      // 703 header bits + 7 inline init bits + 316 body bits exceed
+      // 1023. A referenced init saves five bits and adds one cell.
+      require(trial.code == Code::sent, "inline init reading");
+      trial = end_reading(d.prices, d.request, d.limits, allowed, {3, 21, 0});
+    }
+    if (row.init == Row::exhausted)
+      require(trial.fine == 25000, "one-cell fine");
+  }
   td::Ref<vm::Cell> expected;
   if (trial.code == Code::sent) {
     vm::CellBuilder out;
@@ -138,15 +176,33 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
     coins(out, trial.net);
     out.store_zeroes(1 + 4);
     coins(out, trial.rest);
-    out.store_long(end_lt, 64).store_long(100, 32).store_zeroes(1).store_long(row.body != 0, 1);
-    if (row.body)
-      out.store_ref(vm::CellBuilder().store_zeroes(row.body).finalize());
+    out.store_long(end_lt, 64).store_long(100, 32);
+    if (retry_init) {
+      vm::CellBuilder init;
+      write_init(init);
+      out.store_long(3, 2).store_ref(init.finalize()).store_zeroes(1 + row.body);
+    } else if (row.init == Row::shared) {
+      out.store_long(2, 2);
+      write_init(out);
+      out.store_long(1, 1).store_ref(code);
+    } else {
+      out.store_zeroes(1).store_long(row.body != 0, 1);
+      if (row.body)
+        out.store_ref(vm::CellBuilder().store_zeroes(row.body).finalize());
+    }
     trial = end_packing(d.limits, before, trial, out.size());
     expected = out.finalize();
   }
   Book after{};
   require(trial.code == row.expected && finish(before, d.ignore_errors, trial, after), "expected result");
-  require(tx.prepare_action_phase(cfg) && tx.action_phase, "old action");
+#ifdef TOS_TEST_PLAIN_SEND
+  using block::transaction::plain_layout;
+  using block::transaction::plain_stop;
+  auto actions = tx.compute_phase->actions;
+  plain_stop = -1;
+  plain_layout = -1;
+#endif
+  require(tx.prepare_action_phase(cfg) && tx.action_phase, "action");
   const auto& ap = *tx.action_phase;
   const auto result = answer(trial.code, d.ignore_errors);
   const bool sent = result == Code::sent;
@@ -170,6 +226,73 @@ void exercise(unsigned index, int from, int to, unsigned mode, unsigned long lon
           "publication");
   if (sent)
     require(tx.out_msgs[0]->get_hash() == expected->get_hash(), "message");
+#ifdef TOS_TEST_PLAIN_SEND
+  int layout = retry_init ? 1 : (row.body && row.balance != 1 ? 2 : 0);
+  require(plain_layout == layout, "unexpected path or layout");
+  for (int stop : {6, 0, 1, 2, 5}) {
+    if ((stop == 1 || stop == 2) && stop != layout)
+      continue;
+    block::Account copy(from, sender.cbits());
+    require(copy.init_new(100), "copy");
+    copy.balance.tomis = td::make_refint(row.balance);
+    block::transaction::Transaction old(copy, block::transaction::Transaction::tr_ord, 1000, 100);
+    old.compute_phase = std::make_unique<block::ComputePhase>();
+    old.compute_phase->success = true;
+    old.compute_phase->actions = actions;
+    plain_stop = stop;
+    plain_layout = -1;
+    require(old.prepare_action_phase(cfg) && old.action_phase, "fallback action");
+    const auto& saved = *old.action_phase;
+    require(plain_layout == -1, "fallback plain_layout == -1");
+    require(saved.result_code == ap.result_code, "fallback saved.result_code == ap.result_code");
+    require(saved.success == ap.success, "fallback saved.success == ap.success");
+    require(saved.valid == ap.valid, "fallback saved.valid == ap.valid");
+    require(saved.no_funds == ap.no_funds, "fallback saved.no_funds == ap.no_funds");
+    require(saved.bounce == ap.bounce, "fallback saved.bounce == ap.bounce");
+    require(saved.need_bounce_on_fail == ap.need_bounce_on_fail,
+            "fallback saved.need_bounce_on_fail == ap.need_bounce_on_fail");
+    require(saved.skipped_actions == ap.skipped_actions, "fallback saved.skipped_actions == ap.skipped_actions");
+    require(saved.msgs_created == ap.msgs_created, "fallback saved.msgs_created == ap.msgs_created");
+    require(saved.tot_msg_cells == ap.tot_msg_cells, "fallback saved.tot_msg_cells == ap.tot_msg_cells");
+    require(saved.tot_msg_bits == ap.tot_msg_bits, "fallback saved.tot_msg_bits == ap.tot_msg_bits");
+    require(saved.end_lt == ap.end_lt, "fallback saved.end_lt == ap.end_lt");
+    require(old.end_lt == tx.end_lt, "fallback old.end_lt == tx.end_lt");
+    require(td::cmp(saved.action_fine, ap.action_fine) == 0, "fallback saved.action_fine == ap.action_fine");
+    require(td::cmp(saved.fail_action_fine, ap.fail_action_fine) == 0,
+            "fallback saved.fail_action_fine == ap.fail_action_fine");
+    require(td::cmp(saved.total_action_fees, ap.total_action_fees) == 0,
+            "fallback saved.total_action_fees == ap.total_action_fees");
+    require(td::cmp(saved.total_fwd_fees, ap.total_fwd_fees) == 0,
+            "fallback saved.total_fwd_fees == ap.total_fwd_fees");
+    require(td::cmp(saved.remaining_balance.tomis, ap.remaining_balance.tomis) == 0,
+            "fallback saved.remaining_balance.tomis == ap.remaining_balance.tomis");
+    require(td::cmp(old.balance.tomis, tx.balance.tomis) == 0, "fallback old.balance.tomis == tx.balance.tomis");
+    require(old.out_msgs.size() == tx.out_msgs.size(), "fallback old.out_msgs.size() == tx.out_msgs.size()");
+    require((!sent || old.out_msgs[0]->get_hash() == tx.out_msgs[0]->get_hash()),
+            "fallback (!sent || old.out_msgs[0]->get_hash()==tx.out_msgs[0]->get_hash())");
+  }
+  plain_stop = -1;
+  if (index == 0) {
+    for (auto bit : {64, 120, 121, 128}) {
+      block::Account big(from, sender.cbits());
+      require(big.init_new(100), "wide account");
+      big.balance.tomis = td::zero_refint();
+      big.balance.tomis.write().set_pow2(bit);
+      big.balance.tomis += row.balance;
+      block::transaction::Transaction wide(big, block::transaction::Transaction::tr_ord, 1000, 100);
+      wide.compute_phase = std::make_unique<block::ComputePhase>();
+      wide.compute_phase->success = true;
+      wide.compute_phase->actions = actions;
+      plain_layout = -1;
+      require(wide.prepare_action_phase(cfg) && wide.action_phase && wide.action_phase->success, "wide action");
+      require(plain_layout == (bit < 121 ? 0 : -1), "wide route");
+      require(td::cmp(wide.balance.tomis, big.balance.tomis - value) == 0, "wide debit");
+    }
+  }
+#endif
+  // Keep the cross-client vector stream unchanged.
+  if (row.init != Row::absent)
+    return;
   auto digest = sent ? tx.out_msgs[0]->get_hash().to_hex() : "-";
   for (char& ch : digest)
     ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -199,6 +322,13 @@ int main() {
               return 1;
             }
           }
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    for (auto row :
+         {Row{300000000, 315, 3, 8192, Code::sent, Row::retry}, Row{300000000, 0, 2, 8192, Code::sent, Row::shared},
+          Row{300000000, 0, 1, 8192, Code::too_big, Row::exhausted}}) {
+      exercise(count, 0, 0, mode, 6553600000ULL, row);
+    }
+  }
   std::cout << "plain dispatch rows " << count << "\n";
   return count == 192 ? 0 : 1;
 }

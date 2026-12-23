@@ -728,6 +728,10 @@ tos_test(test-send-settlement)
 add_executable(test-plain-dispatch block/test-plain-dispatch.cpp)
 target_link_libraries(test-plain-dispatch PRIVATE tos_block)
 tos_test(test-plain-dispatch)
+# Compile test controls into this executable only, never the production library.
+add_executable(test-plain-probe EXCLUDE_FROM_ALL block/test-plain-dispatch.cpp block/transaction.cpp)
+target_compile_definitions(test-plain-probe PRIVATE TOS_TEST_PLAIN_SEND)
+target_link_libraries(test-plain-probe PRIVATE tos_block)
 
 install(TARGETS fift func create-state tlbc RUNTIME DESTINATION bin BUNDLE DESTINATION bin)
 install(DIRECTORY fift/lib/ DESTINATION lib/fift)

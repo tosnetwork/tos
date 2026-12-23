@@ -49,6 +49,10 @@ extern "C" void allowance_is_the_rule() {
   u128 look = rules::look(p.cell);
   assert(look_price(p) == look);
   u128 funds = rules::funds(r.pay_fees, r.balance, r.value);
+  if (look != 0 && funds < wide_mul(r.limit, look_price(p))) {
+    assert(funds < (u128{1} << 43));
+    assert(static_cast<u64>(funds) == funds);
+  }
   u128 share = look == 0 ? u128{0} : rules::share(funds, look);
   assert(allowance(p, r) == rules::allowed(look, r.limit, funds, share));
 }

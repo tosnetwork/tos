@@ -97,8 +97,10 @@ constexpr std::uint64_t allowance(const Prices& p, const Request& r) {
   if (each == 0 || funds >= wide_mul(r.limit, each)) {
     return r.limit;
   }
-  // Below the price of `limit` cells, so the quotient is below the limit.
-  return static_cast<std::uint64_t>(funds / each);
+  // Only narrow after the full-width comparison. For in_range inputs,
+  // each < 2^30 and limit <= 2^13, so funds < 2^43 on this branch.
+  // A 64-bit divide also avoids a compiler runtime dependency on Windows.
+  return static_cast<std::uint64_t>(funds) / each;
 }
 
 // What reading `cells` of a message costs when it is not sent. A reader that passed `allowed` has
