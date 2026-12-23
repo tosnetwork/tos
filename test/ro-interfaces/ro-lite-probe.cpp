@@ -14,7 +14,11 @@
 //     and a few fixed keys, and compares each classification with the traversal;
 //   - repeats every hit with mode 1 as a counter-example;
 //   - records what the three queries return for seqno 0;
-//   - times point lookups one at a time and several at once.
+//   - times point lookups one at a time and several at once; a timing run with any failed
+//     query fails the probe, and a run of zero samples is reported as skipped.
+//
+// The traversals keep every row, so they run under a row budget (`--max-rows`); a dictionary
+// larger than the budget fails the traversal case instead of exhausting memory.
 //
 // It sends queries only. It never submits anything to the chain.
 //
@@ -34,6 +38,7 @@
 #include "block/check-proof.h"
 #include "lite-client/ext-client.h"
 #include "ro-interfaces/creator-stats-proof.h"
+#include "ro-interfaces/timing-verdict.h"
 #include "td/actor/actor.h"
 #include "td/utils/OptionParser.h"
 #include "td/utils/Time.h"
@@ -177,6 +182,7 @@ class Link {
 
 struct Report {
   int total = 0;
+  int skipped = 0;
   std::vector<std::string> failed;
 
   void check(const std::string& name, bool ok, const std::string& detail = "") {
@@ -186,6 +192,12 @@ struct Report {
     if (!ok) {
       failed.push_back(name);
     }
+  }
+  // A case that did not run. It is neither a passed case nor a failed one, so it is counted
+  // apart from both.
+  void skip(const std::string& name, const std::string& detail) {
+    ++skipped;
+    std::printf("RO_LIVE_CASE %s SKIPPED : %s\n", name.c_str(), detail.c_str());
   }
   void note(const std::string& topic, const std::string& text) {
     std::printf("RO_LIVE_NOTE %s : %s\n", topic.c_str(), text.c_str());
@@ -278,14 +290,33 @@ struct KeyLess {
 };
 
 struct Timing {
+  std::size_t requested = 0;
+  // One entry per answered sample.
   std::vector<double> seconds;
   double wall = 0;
   std::size_t errors = 0;
+  std::string first_error;
 
+  ro_timing::Verdict verdict() const {
+    return ro_timing::verdict(requested, seconds.size(), errors);
+  }
+
+  // The counts every verdict is derived from, then the figures of the answered samples.
   std::string summary() const {
-    if (seconds.empty()) {
-      return "no samples";
+    const std::string counts = PSTRING() << "verdict=" << ro_timing::verdict_name(verdict())
+                                         << " requested=" << requested << " ok=" << seconds.size()
+                                         << " failed=" << errors;
+    if (requested == 0) {
+      return counts + " (no sample was requested; nothing was measured)";
     }
+    if (seconds.empty()) {
+      return counts + " (no sample was answered)" + (first_error.empty() ? "" : " first_error: " + first_error);
+    }
+    return counts + " " + figures() + (first_error.empty() ? "" : " first_error: " + first_error);
+  }
+
+ private:
+  std::string figures() const {
     auto sorted = seconds;
     std::sort(sorted.begin(), sorted.end());
     double sum = 0;
@@ -295,9 +326,9 @@ struct Timing {
     auto at = [&](double q) {
       return sorted[std::min(sorted.size() - 1, static_cast<std::size_t>(q * static_cast<double>(sorted.size())))];
     };
-    return PSTRING() << "n=" << sorted.size() << " errors=" << errors << " wall_ms=" << wall * 1e3
-                     << " mean_ms=" << sum / static_cast<double>(sorted.size()) * 1e3 << " p50_ms=" << at(0.5) * 1e3
-                     << " p95_ms=" << at(0.95) * 1e3 << " max_ms=" << sorted.back() * 1e3;
+    return PSTRING() << "wall_ms=" << wall * 1e3 << " mean_ms=" << sum / static_cast<double>(sorted.size()) * 1e3
+                     << " p50_ms=" << at(0.5) * 1e3 << " p95_ms=" << at(0.95) * 1e3
+                     << " max_ms=" << sorted.back() * 1e3;
   }
 };
 
@@ -309,6 +340,7 @@ struct Options {
   std::string control;
   std::size_t timing_samples = 400;
   std::size_t inflight = 16;
+  std::size_t max_rows = ro_verify::kDefaultMaxTraversalRows;
 };
 
 int run(const Options& options) {
@@ -406,7 +438,7 @@ int run(const Options& options) {
   if (r_header.ok().encoding != ro_verify::StatsEncoding::Ordinary) {
     report.note("statistics", "the fixed block does not carry ordinary statistics; point lookups are skipped");
     link.close();
-    std::printf("RO_LIVE_SUMMARY cases=%d failed=%zu\n", report.total, report.failed.size());
+    std::printf("RO_LIVE_SUMMARY cases=%d failed=%zu skipped=%d\n", report.total, report.failed.size(), report.skipped);
     return report.failed.empty() ? 0 : 1;
   }
 
@@ -421,15 +453,19 @@ int run(const Options& options) {
     }
     return reply;
   };
-  auto r_full = ro_verify::traverse_all(block, fetch, 1000, rules);
-  auto r_single = ro_verify::traverse_all(block, fetch, 1, rules);
+  // Both traversals stay in memory until the end of the run, each within the row budget.
+  ro_verify::TraversalLimits limits;
+  limits.max_rows = options.max_rows;
+  std::printf("RO_LIVE_BUDGET each traversal retains at most %zu rows\n", limits.max_rows);
+  auto r_full = ro_verify::traverse_all(block, fetch, 1000, rules, limits);
+  auto r_single = ro_verify::traverse_all(block, fetch, 1, rules, limits);
   report.check("traversal-1000-per-page", r_full.is_ok(),
                r_full.is_error() ? r_full.error().to_string()
                                  : PSTRING() << "rows=" << r_full.ok().rows.size() << " pages=" << r_full.ok().pages);
   if (r_full.is_error()) {
     return 1;
   }
-  const auto rows = r_full.ok().rows;
+  const auto& rows = r_full.ok().rows;
   std::string flags;
   if (r_single.is_ok()) {
     for (bool flag : r_single.ok().complete_flags) {
@@ -660,6 +696,7 @@ int run(const Options& options) {
         queries.push_back(stats_query(block, 3, 1, keys[i % keys.size()]));
       }
       Timing timing;
+      timing.requested = queries.size();
       const double started = td::Time::now();
       auto answers = link.ask_many(std::move(queries), inflight);
       timing.wall = td::Time::now() - started;
@@ -668,19 +705,39 @@ int run(const Options& options) {
           timing.seconds.push_back(answer.seconds);
         } else {
           ++timing.errors;
+          if (timing.first_error.empty()) {
+            timing.first_error = answer.describe();
+          }
         }
       }
       return timing;
     };
     // Each sample runs from handing the query to the client until its answer arrives. The
     // same block is asked every time, so the server's state for it is warm after the first.
-    std::printf("RO_LIVE_TIMING point lookup, 1 in flight : %s\n", measure(1).summary().c_str());
-    std::printf("RO_LIVE_TIMING point lookup, %zu in flight: %s\n", options.inflight,
-                measure(options.inflight).summary().c_str());
+    // A run is a case of its own: figures over the answered samples alone would hide the
+    // failed ones, so any failed query fails the run, and a run of no samples is skipped.
+    auto run_timing = [&](const std::string& name, std::size_t inflight) {
+      const Timing timing = measure(inflight);
+      const std::string summary = timing.summary();
+      std::printf("RO_LIVE_TIMING point lookup, %zu in flight: %s\n", inflight, summary.c_str());
+      switch (timing.verdict()) {
+        case ro_timing::Verdict::Passed:
+          report.check(name, true, summary);
+          break;
+        case ro_timing::Verdict::Failed:
+          report.check(name, false, summary);
+          break;
+        case ro_timing::Verdict::Skipped:
+          report.skip(name, summary);
+          break;
+      }
+    };
+    run_timing("timing-one-in-flight", 1);
+    run_timing("timing-several-in-flight", options.inflight);
   }
 
   link.close();
-  std::printf("RO_LIVE_SUMMARY cases=%d failed=%zu%s\n", report.total, report.failed.size(),
+  std::printf("RO_LIVE_SUMMARY cases=%d failed=%zu skipped=%d%s\n", report.total, report.failed.size(), report.skipped,
               options.control.empty() ? "" : (" control=" + options.control).c_str());
   for (const auto& name : report.failed) {
     std::printf("RO_LIVE_FAILED %s\n", name.c_str());
@@ -708,7 +765,20 @@ int main(int argc, char** argv) {
                          options.seqno = seqno;
                          return td::Status::OK();
                        });
-  p.add_checked_option('n', "timing-samples", "point lookups per timing run (default 400)",
+  p.add_checked_option('\0', "max-rows",
+                       PSLICE() << "most rows one traversal may retain; a larger dictionary fails the traversal "
+                                   "(default "
+                                << ro_verify::kDefaultMaxTraversalRows << ")",
+                       [&](td::Slice arg) -> td::Status {
+                         TRY_RESULT_ASSIGN(options.max_rows, td::to_integer_safe<std::size_t>(arg));
+                         if (options.max_rows == 0) {
+                           return td::Status::Error("max-rows must be positive");
+                         }
+                         return td::Status::OK();
+                       });
+  p.add_checked_option('n', "timing-samples",
+                       "point lookups per timing run; 0 skips the timing runs and reports them as skipped "
+                       "(default 400)",
                        [&](td::Slice arg) -> td::Status {
                          TRY_RESULT_ASSIGN(options.timing_samples, td::to_integer_safe<std::size_t>(arg));
                          return td::Status::OK();
@@ -733,7 +803,10 @@ int main(int argc, char** argv) {
                        });
   auto status = p.run(argc, argv);
   if (status.is_error() || options.global_config.empty()) {
-    std::printf("usage: %s -C <global-config.json> [-i index] [-s seqno] [--control rule]\n", argv[0]);
+    std::printf(
+        "usage: %s -C <global-config.json> [-i index] [-s seqno] [--max-rows rows] [-n timing-samples] "
+        "[-j inflight] [--control rule]\n",
+        argv[0]);
     return 2;
   }
   return run(options);

@@ -1191,7 +1191,8 @@ target_link_libraries(test-json-rpc-contract PRIVATE json-rpc-parse tdutils)
 # configuration proofs on states built in-process. Test code only.
 add_library(ro-interfaces-test-support STATIC
   test/ro-interfaces/creator-stats-proof.cpp test/ro-interfaces/creator-stats-proof.h
-  test/ro-interfaces/synthetic-mc-state.cpp test/ro-interfaces/synthetic-mc-state.h)
+  test/ro-interfaces/synthetic-mc-state.cpp test/ro-interfaces/synthetic-mc-state.h
+  test/ro-interfaces/timing-verdict.h)
 target_include_directories(ro-interfaces-test-support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/test)
 target_link_libraries(ro-interfaces-test-support PUBLIC tos_block tos_crypto tdutils)
 add_executable(test-ro-creator-stats-proof test/test-ro-creator-stats-proof.cpp)
@@ -2288,7 +2289,7 @@ tos_test(test-ro-creator-stats-proof)
 # The capacity trial also checks every classification; a small run keeps that check alive.
 add_test(NAME ro-capacity-trial-small COMMAND ro-capacity-trial --members 50 --rows 2000 --blocks 2)
 foreach(RO_RULE full-block-id reply-mode header-proof data-root allow-equal key-copy branch-first
-        metadata pruned-is-error stats-flag stats-tag real-complete)
+        metadata pruned-is-error stats-flag stats-tag real-complete row-budget page-bound)
   add_test(NAME test-ro-creator-stats-proof-control-${RO_RULE}
            COMMAND test-ro-creator-stats-proof --control ${RO_RULE})
 endforeach()

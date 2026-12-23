@@ -26,6 +26,7 @@ const RuleName kRuleNames[] = {
     {Rule::DataRoot, "data-root"},        {Rule::AllowEqual, "allow-equal"}, {Rule::KeyCopy, "key-copy"},
     {Rule::BranchFirst, "branch-first"},  {Rule::Metadata, "metadata"},      {Rule::PrunedIsError, "pruned-is-error"},
     {Rule::StatsFlag, "stats-flag"},      {Rule::StatsTag, "stats-tag"},     {Rule::RealComplete, "real-complete"},
+    {Rule::RowBudget, "row-budget"},      {Rule::PageBound, "page-bound"},
 };
 
 td::Status refuse(ErrorCode code, td::Slice message) {
@@ -478,19 +479,27 @@ td::Result<StatsPage> verify_stats_page(const tos::BlockIdExt& block, const Stat
   });
 }
 
-td::Result<Traversal> traverse_all(const tos::BlockIdExt& block, const StatsFetcher& fetch, int limit, Rules rules) {
-  // A dictionary of 256-bit keys cannot be walked in more pages than this by a correct
-  // server; the bound only stops a reader from following a server that never completes.
-  constexpr int kMaxPages = 1 << 22;
+td::Result<Traversal> traverse_all(const tos::BlockIdExt& block, const StatsFetcher& fetch, int limit, Rules rules,
+                                   TraversalLimits limits) {
   Traversal traversal;
   td::Bits256 cursor = td::Bits256::zero();
   int mode = 0;
   for (;;) {
-    if (traversal.pages >= kMaxPages) {
-      return refuse(kMetadataContradiction, "the traversal did not complete within the page bound");
+    if (rules.on(Rule::PageBound) && traversal.pages >= limits.max_pages) {
+      return refuse(kPageBoundExceeded,
+                    PSLICE() << "the traversal did not complete within the bound of " << limits.max_pages << " pages");
     }
     TRY_RESULT(reply, fetch(mode, limit, cursor));
     TRY_RESULT(page, verify_stats_page(block, reply, mode, limit, cursor, rules));
+    // Checked before any row of the page is kept. The subtraction cannot wrap: the rows
+    // retained so far never exceed the budget, which is what this check maintains.
+    if (rules.on(Rule::RowBudget) &&
+        (traversal.rows.size() > limits.max_rows || page.rows.size() > limits.max_rows - traversal.rows.size())) {
+      return refuse(kRowBudgetExceeded, PSLICE() << "the traversal stopped at its row budget: " << traversal.rows.size()
+                                                 << " rows retained, the next page carries " << page.rows.size()
+                                                 << ", the budget is " << limits.max_rows
+                                                 << " rows; the dictionary was not read to its end");
+    }
     traversal.pages++;
     traversal.complete_flags.push_back(page.complete);
     for (auto& row : page.rows) {
