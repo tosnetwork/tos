@@ -1196,6 +1196,9 @@ target_include_directories(ro-interfaces-test-support PUBLIC ${CMAKE_CURRENT_SOU
 target_link_libraries(ro-interfaces-test-support PUBLIC tos_block tos_crypto tdutils)
 add_executable(test-ro-creator-stats-proof test/test-ro-creator-stats-proof.cpp)
 target_link_libraries(test-ro-creator-stats-proof PRIVATE ro-interfaces-test-support)
+add_executable(ro-capacity-trial test/ro-interfaces/ro-capacity-trial.cpp)
+target_link_libraries(ro-capacity-trial PRIVATE ro-interfaces-test-support)
+add_dependencies(all-tests ro-capacity-trial)
 # Not a registered test: it needs a running lite server. Built with the tests so it keeps
 # compiling.
 add_executable(ro-lite-probe test/ro-interfaces/ro-lite-probe.cpp)
@@ -2282,6 +2285,8 @@ tos_test(test-json-rpc-storage)
 tos_test(test-ro-creator-stats-proof)
 # Each acceptance rule of the proof verifier, switched off in turn, must turn exactly its own
 # cases red.
+# The capacity trial also checks every classification; a small run keeps that check alive.
+add_test(NAME ro-capacity-trial-small COMMAND ro-capacity-trial --members 50 --rows 2000 --blocks 2)
 foreach(RO_RULE full-block-id reply-mode header-proof data-root allow-equal key-copy branch-first
         metadata pruned-is-error stats-flag stats-tag real-complete)
   add_test(NAME test-ro-creator-stats-proof-control-${RO_RULE}

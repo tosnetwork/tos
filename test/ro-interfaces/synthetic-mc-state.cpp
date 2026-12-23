@@ -163,7 +163,9 @@ td::Result<unsigned> store_stats(vm::CellBuilder& aux_tail, const StateSpec& spe
         }
       }
       const long long tag = spec.stats == StatsKind::Ordinary ? 0x17 : 0x99;
-      if (!(aux_tail.store_long_bool(tag, 8) && aux_tail.store_maybe_ref(dict.get_root_cell()))) {
+      auto root =
+          spec.rows.empty() && spec.stats == StatsKind::Ordinary ? spec.ordinary_dict_root : dict.get_root_cell();
+      if (!(aux_tail.store_long_bool(tag, 8) && aux_tail.store_maybe_ref(std::move(root)))) {
         return td::Status::Error("cannot serialize the statistics field");
       }
       return 1u;
@@ -451,6 +453,10 @@ ro_verify::CreatorRow sample_row(td::uint64 n) {
   row.shard_blocks = ro_verify::Counters{static_cast<td::uint32>(1798100000u + n), 5000 + n * 8, (6000 + n * 8) << 20,
                                          (7000 + n * 8) << 20};
   return row;
+}
+
+bool store_creator_row(vm::CellBuilder& cb, const ro_verify::CreatorRow& row) {
+  return store_row(cb, row);
 }
 
 td::Bits256 key_from_hex(td::Slice hex_prefix) {

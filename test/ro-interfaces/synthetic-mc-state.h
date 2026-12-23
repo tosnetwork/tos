@@ -15,6 +15,7 @@
 #include "td/utils/Status.h"
 #include "tos/tos-types.h"
 #include "vm/cells.h"
+#include "vm/cells/CellBuilder.h"
 
 #include "creator-stats-proof.h"
 
@@ -36,6 +37,9 @@ struct StateSpec {
   td::uint32 gen_utime{1798000000};
   StatsKind stats{StatsKind::Ordinary};
   std::vector<ro_verify::KeyedRow> rows;
+  // An already built plain dictionary, used for StatsKind::Ordinary when `rows` is empty. It
+  // lets several states share most of a large dictionary, as consecutive blocks do.
+  td::Ref<vm::Cell> ordinary_dict_root;
   // Members of ConfigParam 34 and 35. An empty list leaves the parameter out.
   std::vector<ro_verify::ValidatorMember> cp34;
   std::vector<ro_verify::ValidatorMember> cp35;
@@ -64,6 +68,9 @@ td::Result<ro_verify::ConfigReply> serve_config_params(const ChainPoint& point, 
 
 // A statistics row whose eight numbers are all distinct and derived from `n`.
 ro_verify::CreatorRow sample_row(td::uint64 n);
+
+// Serializes one statistics row, for callers that build a dictionary themselves.
+bool store_creator_row(vm::CellBuilder& cb, const ro_verify::CreatorRow& row);
 
 // A 256-bit key from a hex string of up to 64 digits, right-padded with zeros.
 td::Bits256 key_from_hex(td::Slice hex_prefix);
