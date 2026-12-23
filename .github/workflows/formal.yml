@@ -12,6 +12,10 @@ on:
       - crypto/block/transaction.cpp
       - crypto/block/transaction.h
       - crypto/block/mc-config.h
+      - crypto/common/bitstring.cpp
+      - tdutils/td/utils/as.h
+      - tdutils/td/utils/bits.h
+      - tdutils/td/utils/int_types.h
       - crypto/vm/cells/CellBuilder.cpp
       - crypto/vm/cells/CellBuilder.h
       - crypto/vm/cells/CellTraits.h

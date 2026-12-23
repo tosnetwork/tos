@@ -125,7 +125,8 @@ SOLVERS: dict[str, str] = {
 # checked_add detects overflow by letting the sum wrap.
 # store_field checks deliberate unsigned truncation by reconstructing the low bits.
 # link_field retains unsigned overflow checking for the actual message tags.
-WRAPS = ("nothing_wraps_unseen", "store_field")
+# store_bits shifts away bits already written by the full-width store.
+WRAPS = ("nothing_wraps_unseen", "store_field", "store_bits")
 
 
 ENTRY_MUTANTS = (
@@ -441,28 +442,84 @@ def builder_parts() -> dict[str, str]:
     }
 
 
-def builder(broken: bool) -> None:
-    parts = builder_parts()
-    source = Source("builder.cpp", ROOT, "CellBuilder.cpp", ((),), 3)
-    if source.harnesses() != list(BUILDER_MUTANTS):
-        fail("expected the slice, field and link builder harnesses")
+WORD_MUTANTS = {
+    "store_bits": (
+        ("to_offs >> 3", "to_offs >> 4"),
+        ("to_offs &= 7", "to_offs &= 3"),
+        ("td::bswap64(val)", "val"),
+        ("top_bits >> 3", "top_bits >> 4"),
+        ("-0x100 >> to_offs", "0"),
+        ("val >> to_offs", "val >> (to_offs + 1)"),
+        ("td::bswap64(z)", "z"),
+        ("8 - to_offs", "9 - to_offs"),
+        ("to[8] & mask", "to[8] & 0"),
+        ("td::bswap32((unsigned)(z >> 32))", "(unsigned)(z >> 32)"),
+        ("char)(z >> p);", "char)(z >> (p + 1));"),
+        ("*to & mask", "*to & 0"),
+        ("(z >> p) & ~mask", "(z >> p) & 0"),
+    ),
+}
+
+
+def word_parts() -> dict[str, str]:
+    bits = (ROOT / "crypto/common/bitstring.cpp").read_text()
+    types = (ROOT / "tdutils/td/utils/int_types.h").read_text()
+    helpers = (ROOT / "tdutils/td/utils/bits.h").read_text()
+    start = "void bits_store_long_top(unsigned char* to, int to_offs, unsigned long long val, unsigned top_bits) {"
+    stop = "void bits_store_long_top(BitPtr to, unsigned long long val, unsigned top_bits) {"
+    if bits.count(start) != 1 or bits.count(stop) != 1 or bits.index(start) >= bits.index(stop):
+        fail("review the word writer and overload boundary")
+    # Select the builtins used by the little-endian Linux build.
+    aliases = ""
+    swap = ""
+    for width in (32, 64):
+        name = f"uint{width}"
+        alias = f"using {name} = std::{name}_t;"
+        function = (
+            f"inline {name} bswap{width}({name} x) {{\n  return __builtin_bswap{width}(x);\n}}"
+        )
+        if types.count(alias) != 1 or helpers.count(function) != 1:
+            fail(f"review the {width}-bit type and byte swap")
+        aliases += alias + "\n"
+        swap += function + "\n"
+    return {"word": bits[bits.index(start) : bits.index(stop)], "swap": aliases + swap}
+
+
+def word(broken: bool) -> None:
+    source = Source("word.cpp", ROOT / "tdutils", "bitstring.cpp", ((),), 1)
+    check_extracted(source, word_parts(), WORD_MUTANTS, 129, broken)
+    if not broken:
+        print("bounded: 1 proof over the full-cell bit writer in common/bitstring.cpp")
+
+
+def check_extracted(
+    source: Source,
+    parts: dict[str, str],
+    mutations: dict[str, tuple[tuple[str, str], ...]],
+    unwind: int,
+    broken: bool,
+) -> None:
+    if source.harnesses() != list(mutations):
+        fail(f"review the control inventory in {source.proofs}")
     with tempfile.TemporaryDirectory() as tmp:
-        for harness, edits in BUILDER_MUTANTS.items():
+        for harness, edits in mutations.items():
             for old, new in edits if broken else (("", ""),):
                 for file, fragment in parts.items():
                     (Path(tmp) / f"{file}.inc").write_text(fragment)
                 if broken:
                     targets = [file for file, fragment in parts.items() if old in fragment]
                     if len(targets) != 1:
-                        fail(f"ambiguous builder mutation {old}")
+                        fail(f"ambiguous {harness} mutation {old}")
                     replace_once(Path(tmp) / f"{targets[0]}.inc", old, new)
-                code, output = source.esbmc(harness, Path(tmp), "--unwind", "5")
+                code, output = source.esbmc(
+                    harness, Path(tmp), "-I", str(source.root), "--unwind", str(unwind)
+                )
                 if broken:
                     if (
                         code == 0
                         or "VERIFICATION FAILED" not in output
                         or not re.search(
-                            rf"Violated property:\s+file [^\n]*builder\.cpp [^\n]*function {harness}\s+assertion ",
+                            rf"Violated property:\s+file [^\n]*{re.escape(source.proofs)} [^\n]*function {harness}\s+assertion ",
                             output,
                         )
                     ):
@@ -470,6 +527,11 @@ def builder(broken: bool) -> None:
                     print(f"{harness}: refuted {old!r} -> {new!r}")
                 elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
                     fail(f"production {harness}", output)
+
+
+def builder(broken: bool) -> None:
+    source = Source("builder.cpp", ROOT, "CellBuilder.cpp", ((),), 3)
+    check_extracted(source, builder_parts(), BUILDER_MUTANTS, 5, broken)
     if not broken:
         print("bounded: 3 proofs over CellBuilder slice, store and link operations")
 
@@ -713,6 +775,7 @@ def bounded() -> None:
     entry(False)
     trials(False)
     builder(False)
+    word(False)
     completion(False)
     publication(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
@@ -800,6 +863,7 @@ def mutants() -> None:
     entry(True)
     trials(True)
     builder(True)
+    word(True)
     completion(True)
     publication(True)
     headers = (
@@ -848,6 +912,7 @@ def mutants() -> None:
     )
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
     extracted += sum(map(len, BUILDER_MUTANTS.values()))
+    extracted += sum(map(len, WORD_MUTANTS.values()))
     print(f"mutants: {sum(len(broken) for _, broken in headers) + extracted + 2} refused")
 
 

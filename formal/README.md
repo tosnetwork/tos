@@ -355,6 +355,30 @@ reference ownership to identifiers, and supplies the slice accessors.
 Allocation errors, exceptions, the internals of bit copying and the
 resulting serialized bytes remain outside these proofs.
 
+### Writing a word into a cell
+
+The separate `store_bits` harness checks the bit writer called by
+`store_long_top`. It extracts the pointer overload of `bits_store_long_top`
+from `crypto/common/bitstring.cpp`, the fixed-width unsigned aliases and
+the builtin byte swaps from `tdutils`. It includes the production
+`td/utils/as.h` for unaligned loads and stores. This checks the
+little-endian builtin path with ESBMC's memory model.
+
+The input is an arbitrary 128-byte buffer, an unsigned 64-bit word,
+a starting offset and a width from zero to 64. The write must end
+within the 1,023 usable bits. For any selected bit of the buffer,
+the result is the corresponding high bit of the word inside the
+written interval and the original bit outside it. This includes
+padding and the ninth byte of an unaligned 64-bit write. The preceding
+builder proof supplies a left-aligned word. This check imposes no
+restriction on its low bits.
+
+The unwind bound of 129 covers initialization of all bytes. Unsigned
+shifts may discard bits already stored. Thirteen edits must violate
+the output assertion, including changes to alignment, byte swaps,
+full-byte writes and boundary masks. The check does not cover the
+separate slice copier, allocation, VM hooks or other byte orders.
+
 ### Shared subtrees in the send reader
 
 Run `python3 formal/check.py bounded mutants` with a C++20 compiler.
