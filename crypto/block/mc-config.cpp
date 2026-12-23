@@ -993,13 +993,13 @@ td::Result<GasLimitsPrices> Config::do_get_gas_limits_prices(vm::CellSlice cs, i
   GasLimitsPrices res;
   vm::CellSlice cs0 = cs;
   block::gen::GasLimitsPrices::Record_gas_flat_pfx flat;
-  if (tlb::unpack(cs, flat)) {
-    cs = cs0 = *flat.other;  // both forms below are read after the prefix
+  // the scheme admits the prefix more than once, the last one counts
+  while (tlb::unpack(cs, flat)) {
+    cs = cs0 = *flat.other;
     res.flat_gas_limit = flat.flat_gas_limit;
     res.flat_gas_price = flat.flat_gas_price;
-  } else {
-    cs = cs0;
   }
+  cs = cs0;
   auto f = [&](const auto& r, td::uint64 spec_limit) {
     res.gas_limit = r.gas_limit;
     res.special_gas_limit = spec_limit;

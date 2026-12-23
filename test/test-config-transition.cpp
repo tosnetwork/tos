@@ -30,6 +30,7 @@
 #include "block/block-parse.h"
 #include "block/block.h"
 #include "block/mc-config.h"
+#include "block/transaction.h"
 #include "crypto/pq/pq-bytes.h"
 #include "crypto/pq/pq-consensus.h"
 #include "td/utils/Timer.h"
@@ -658,11 +659,11 @@ TEST(AuthPolicy, trusted_state_admission_preserves_errors_and_retirement) {
 
 namespace {
 
-// gas_flat_pfx#d1, then gas_prices#dd or gas_prices_ext#de
-td::Ref<vm::Cell> make_gas_prices(bool flat_prefix, bool extended) {
+// gas_flat_pfx#d1 any number of times, then gas_prices#dd or gas_prices_ext#de
+td::Ref<vm::Cell> make_gas_prices(unsigned prefixes, bool extended) {
   vm::CellBuilder cb;
-  if (flat_prefix) {
-    cb.store_long(0xd1, 8).store_long(100, 64).store_long(200, 64);
+  for (unsigned i = 1; i <= prefixes; i++) {
+    cb.store_long(0xd1, 8).store_long(100 * i, 64).store_long(200 * i, 64);
   }
   cb.store_long(extended ? 0xde : 0xdd, 8).store_long(65536, 64).store_long(1000000, 64);
   if (extended) {
@@ -675,26 +676,38 @@ td::Ref<vm::Cell> make_gas_prices(bool flat_prefix, bool extended) {
 }  // namespace
 
 // The configuration check admits every form of the gas prices that the scheme allows, so
-// the reader must take each of them: masterchain prices that it refuses stop every block.
-TEST(GasPrices, reader_takes_every_admitted_form) {
+// both readers must take each of them: masterchain prices that one refuses stop every block.
+TEST(GasPrices, readers_take_every_admitted_form) {
   for (unsigned param : {20u, 21u}) {
-    for (bool flat_prefix : {false, true}) {
+    for (unsigned prefixes : {0u, 1u, 2u, 3u}) {
       for (bool extended : {false, true}) {
-        auto cell = make_gas_prices(flat_prefix, extended);
+        auto cell = make_gas_prices(prefixes, extended);
         ASSERT_TRUE(block::gen::ConfigParam{param}.validate_ref(1024, cell));
         auto result = block::Config::do_get_gas_limits_prices(vm::load_cell_slice(cell), param);
         if (result.is_error()) {
-          LOG(FATAL) << "prefix=" << flat_prefix << " extended=" << extended << ": " << result.error();
+          LOG(FATAL) << "prefixes=" << prefixes << " extended=" << extended << ": " << result.error();
         }
         auto prices = result.move_as_ok();
-        ASSERT_EQ(flat_prefix ? 100u : 0u, prices.flat_gas_limit);
-        ASSERT_EQ(flat_prefix ? 200u : 0u, prices.flat_gas_price);
+        ASSERT_EQ(100u * prefixes, prices.flat_gas_limit);
+        ASSERT_EQ(200u * prefixes, prices.flat_gas_price);
         ASSERT_EQ(65536u, prices.gas_price);
         ASSERT_EQ(1000000u, prices.gas_limit);
         ASSERT_EQ(extended ? 70000000u : 1000000u, prices.special_gas_limit);
         ASSERT_EQ(10000u, prices.gas_credit);
         ASSERT_EQ(3u, prices.freeze_due_limit);
         ASSERT_EQ(4u, prices.delete_due_limit);
+
+        block::ComputePhaseConfig compute;
+        td::RefInt256 freeze_due_limit, delete_due_limit;
+        ASSERT_TRUE(compute.parse_GasLimitsPrices(cell, freeze_due_limit, delete_due_limit));
+        ASSERT_EQ(prices.flat_gas_limit, compute.flat_gas_limit);
+        ASSERT_EQ(prices.flat_gas_price, compute.flat_gas_price);
+        ASSERT_EQ(prices.gas_price, compute.gas_price);
+        ASSERT_EQ(prices.gas_limit, compute.gas_limit);
+        ASSERT_EQ(prices.special_gas_limit, compute.special_gas_limit);
+        ASSERT_EQ(prices.gas_credit, compute.gas_credit);
+        ASSERT_EQ(3, freeze_due_limit->to_long());
+        ASSERT_EQ(4, delete_due_limit->to_long());
       }
     }
   }

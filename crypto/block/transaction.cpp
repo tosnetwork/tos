@@ -1379,12 +1379,14 @@ bool ComputePhaseConfig::parse_GasLimitsPrices(Ref<vm::CellSlice> cs, td::RefInt
     return false;
   }
   block::gen::GasLimitsPrices::Record_gas_flat_pfx flat;
-  if (tlb::csr_unpack(cs, flat)) {
-    return parse_GasLimitsPrices_internal(std::move(flat.other), freeze_due_limit, delete_due_limit,
-                                          flat.flat_gas_limit, flat.flat_gas_price);
-  } else {
-    return parse_GasLimitsPrices_internal(std::move(cs), freeze_due_limit, delete_due_limit);
+  td::uint64 flat_limit = 0, flat_price = 0;
+  // the scheme admits the prefix more than once, the last one counts
+  while (tlb::csr_unpack(cs, flat)) {
+    cs = std::move(flat.other);
+    flat_limit = flat.flat_gas_limit;
+    flat_price = flat.flat_gas_price;
   }
+  return parse_GasLimitsPrices_internal(std::move(cs), freeze_due_limit, delete_due_limit, flat_limit, flat_price);
 }
 
 /**
