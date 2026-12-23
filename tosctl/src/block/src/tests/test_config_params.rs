@@ -203,6 +203,29 @@ fn test_config_gas_limit_price() {
     }
 }
 
+#[test]
+fn test_config_gas_limit_price_without_special_limit() {
+    let expected = GasLimitsPrices {
+        gas_price: 1,
+        gas_limit: 2,
+        gas_credit: 3,
+        block_gas_limit: 4,
+        freeze_due_limit: 5,
+        delete_due_limit: 6,
+        // The plain form has one limit, which the node uses for special accounts as well.
+        special_gas_limit: 2,
+        ..Default::default()
+    };
+    let mut cell = BuilderData::new();
+    cell.append_u8(0xDD).unwrap();
+    for value in 1..=6u64 {
+        cell.append_u64(value).unwrap();
+    }
+    let mut read = GasLimitsPrices::construct_from_cell(cell.into_cell().unwrap()).unwrap();
+    read.max_gas_threshold = 0;
+    assert_eq!(read, expected);
+}
+
 fn get_msg_forward_prices() -> MsgForwardPrices {
     let mut rng = rand::thread_rng();
     MsgForwardPrices {
