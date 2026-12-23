@@ -9,6 +9,7 @@ on:
       - tos/quorum.h
       - crypto/block/send-settlement.h
       - crypto/block/send-adapter.h
+      - crypto/block/transaction.cpp
       - common/global-version.h
       - .github/workflows/formal.yml
   pull_request:

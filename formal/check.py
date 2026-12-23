@@ -4,7 +4,7 @@
 """Checks the proofs in this directory. See README.md for what they claim.
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
-  check.py bounded    model-check both quorum paths, send settlement and send admission
+  check.py bounded    check both quorum paths, send settlement, admission, publication and action completion
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
@@ -127,7 +127,88 @@ SOLVERS: dict[str, str] = {
 WRAPS = ("nothing_wraps_unseen",)
 
 
+PUBLICATION_MUTANTS = (
+    ("if (!finish(before,", "if (!end.packed || !finish(before,"),
+    ("std::move(reserve)", "std::move(fines)"),
+    ("std::move(collected)", "std::move(forwarding)"),
+    ("after.bits", "after.cells"),
+    ("++ap.end_lt;", "ap.end_lt += 0;"),
+    ("std::move(packed)", "0u"),
+    ("Code::skipped ? 0", "Code::skipped ? 1"),
+    ("reserve.is_null()", "false"),
+)
+
+
+def publication(broken: bool) -> None:
+    """Check the exact release tail, from the last test stop to the lambda end."""
+    text = (ROOT / "crypto/block/transaction.cpp").read_text()
+    start = "      if (plain_stop == 5)\n        return {};\n#endif\n"
+    stop = "    };\n    if (auto result = attempt())"
+    if text.count(start) != 1 or text.count(stop) != 1 or text.index(start) >= text.index(stop):
+        fail("unique publication boundaries")
+    tail = text.split(start)[1].split(stop)[0]
+    source = Source("publication.cpp", ROOT / "crypto", "block/transaction.cpp", ((),), 1)
+    (harness,) = source.harnesses()
+    with tempfile.TemporaryDirectory() as tmp:
+        include = Path(tmp) / "publication.inc"
+        for old, new in PUBLICATION_MUTANTS if broken else (("", ""),):
+            include.write_text(tail)
+            if broken:
+                replace_once(include, old, new)
+            code, output = source.esbmc(harness, Path(tmp), "-I", str(source.root))
+            if broken:
+                if "VERIFICATION FAILED" not in output:
+                    fail(f"publication refutes {new}", output)
+            elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                fail("production publication", output)
+    if not broken:
+        print("bounded: 1 proof over the publication tail in block/transaction.cpp")
+
+
+COMPLETION_MUTANTS = (
+    ("ap.result_code = 0;", ""),
+    ("ap.no_funds = true;", "ap.no_funds = false;"),
+    ("ap.total_action_fees += ap.action_fine;", "ap.total_action_fees += 0;"),
+    ("end_lt = ap.end_lt = start_lt + 1;", "end_lt = ap.end_lt = start_lt;"),
+    ("out_msgs = std::move(ap.out_msgs);", "out_msgs = 0;"),
+    ("balance = ap.remaining_balance;", "balance = ap.reserved_balance;"),
+)
+
+
+def completion(broken: bool) -> None:
+    text = (ROOT / "crypto/block/transaction.cpp").read_text()
+
+    def region(start: str, stop: str) -> str:
+        if text.count(start) != 1 or text.count(stop) != 1 or text.index(start) >= text.index(stop):
+            fail("unique completion boundaries")
+        return text[text.index(start) : text.index(stop)]
+
+    cap = region("td::RefInt256 cap_failed_action_fine(", "bool reject_deploy_with_libraries(")
+    tail = "bool complete(int err_code) { {\n" + region(
+        "    if (err_code == -666)", "/**\n * Tries to set the code for an account."
+    )
+    source = Source("completion.cpp", ROOT / "crypto", "block/transaction.cpp", ((),), 1)
+    (harness,) = source.harnesses()
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "cap.inc").write_text(cap)
+        include = Path(tmp) / "completion.inc"
+        for old, new in COMPLETION_MUTANTS if broken else (("", ""),):
+            include.write_text(tail)
+            if broken:
+                replace_once(include, old, new)
+            code, output = source.esbmc(harness, Path(tmp), "-I", str(source.root))
+            if broken:
+                if "VERIFICATION FAILED" not in output:
+                    fail(f"completion refutes {new}", output)
+            elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                fail("action completion", output)
+    if not broken:
+        print("bounded: 1 proof over the action tail in block/transaction.cpp")
+
+
 def bounded() -> None:
+    completion(False)
+    publication(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
         for options in source.paths:
             for harness in source.harnesses():
@@ -209,6 +290,8 @@ def replace_once(path: Path, old: str, new: str) -> None:
 
 
 def mutants() -> None:
+    completion(True)
+    publication(True)
     headers = (
         (QUORUM, QUORUM_MUTANTS),
         (SETTLEMENT, SETTLEMENT_MUTANTS),
@@ -246,7 +329,9 @@ def mutants() -> None:
         else:
             fail(f"a theorem without a proof in {name} is refused")
         shutil.copyfile(FORMAL / "lean" / name, path)
-    print(f"mutants: {sum(len(broken) for _, broken in headers) + 2} refused")
+    print(
+        f"mutants: {sum(len(broken) for _, broken in headers) + len(PUBLICATION_MUTANTS) + len(COMPLETION_MUTANTS) + 2} refused"
+    )
 
 
 def main() -> None:
