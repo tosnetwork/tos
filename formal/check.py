@@ -5,7 +5,7 @@
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
   check.py bounded    check both quorum paths, send settlement, admission, storage, trials, publication,
-                      action completion, the receiving side and the prices
+                      action completion, the receiving side, the prices and the rent
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
@@ -132,6 +132,9 @@ SOLVERS: dict[str, str] = {
     "finishing_is_the_rule": "--bitwuzla",
     # Sums and differences only, which are linear arithmetic of integers.
     **dict.fromkeys(RECEIVING, "--z3"),
+    # Products of free integers, which it brings to one form.
+    "any_time": "--z3",
+    "every_period": "--z3",
 }
 # `checked_add` finds an overflow by letting the sum wrap. The other proofs are of amounts whose sums
 # do not, and show it; this one is of the sums that do.
@@ -568,6 +571,68 @@ def prices(broken: bool) -> None:
             (Path(tmp) / f"{name}.inc").write_text(parts[name])
 
 
+# Each proof in integers, and with real widths; those take fewer prices.
+RENT = (
+    ("any_time", "--ir"),
+    ("every_period", "--ir"),
+    ("any_width", "--bitwuzla"),
+    ("every_period", "--bitwuzla", "-D", "PRICES=3"),
+)
+# Where each of them asserts the rule.
+RENT_ASSERTS = {"any_time": "one_period", "any_width": "one_period", "every_period": "every_period"}
+RENT_MUTANTS = (
+    ("partial", "c.mul_short(prices.mc_cell_price)", "c.mul_short(prices.cell_price)", "any_time"),
+    ("partial", "b.mul_short(prices.bit_price)", "b.mul_short(prices.cell_price)", "any_time"),
+    ("partial", "b.mul_short(delta)", "b.mul_short(delta + 1)", "any_time"),
+    ("partial", "  payment += b;", "  payment = b;", "any_time"),
+    ("partial", "(long long)storage_used.bits", "(unsigned)storage_used.bits", "any_width", "--bitwuzla"),
+    ("sum", "|| !last_paid", "", "every_period"),
+    ("sum", "|| is_special", "", "every_period"),
+    ("sum", "valid_since > last_paid", "valid_since > now", "every_period"),
+    ("sum", "if (i) {\n    --i;\n  }", "", "every_period"),
+    ("sum", "std::max(last_paid, pricing[0].valid_since)", "last_paid", "every_period"),
+    ("sum", "std::min(now, pricing[i + 1].valid_since)", "pricing[i + 1].valid_since", "every_period"),
+    ("sum", "    upto = valid_until;\n", "", "every_period"),
+    ("sum", "rshift(total, 16, 1)", "rshift(total, 16, -1)", "every_period"),
+)  # fmt: skip
+
+
+def rent(broken: bool) -> None:
+    node = "crypto/block/transaction.cpp"
+    parts = {
+        "partial": function(node, "static bool add_partial_storage_payment("),
+        "sum": function(node, "td::RefInt256 StoragePrices::compute_storage_fees("),
+    }
+    source = Source("rent.cpp", ROOT / "crypto", node, ((),), 3)
+    if set(source.harnesses()) != {harness for harness, *_ in RENT}:
+        fail("every proof in rent.cpp runs")
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def prove(harness: str, *options: str) -> tuple[int, str]:
+            # Eight prices, and one round to see that there is no ninth.
+            return source.esbmc(harness, Path(tmp), "--unwind", "9", *options)
+
+        for name, text in parts.items():
+            (Path(tmp) / f"{name}.inc").write_text(text)
+        if not broken:
+            for harness, *options in RENT:
+                code, output = prove(harness, *options)
+                if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"rent: {harness} {options}", output)
+            print(f"bounded: {len(RENT)} proofs over the rent in block/transaction.cpp")
+            return
+        for harness, *options in RENT:
+            _, output = prove(harness, *options, "-D", "REACHABLE")
+            if not refuted(output, RENT_ASSERTS[harness], "!hard_case"):
+                fail(f"rent: {harness} reaches the hard case", output)
+        for name, old, new, harness, *options in RENT_MUTANTS:
+            replace_once(Path(tmp) / f"{name}.inc", old, new)
+            _, output = prove(harness, *(options or ["--ir"]))
+            if not refuted(output, RENT_ASSERTS[harness]):
+                fail(f"rent: {harness} refutes `{new or old}`", output)
+            (Path(tmp) / f"{name}.inc").write_text(parts[name])
+
+
 STORAGE_MUTANTS = (
     ("return add_used_storage(*cs_ref, kill_dup, skip_count_root);",
      "return add_used_storage(*cs_ref, kill_dup, 0);"),
@@ -690,6 +755,7 @@ def bounded() -> None:
     publication(False)
     receiving(False)
     prices(False)
+    rent(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
         for options in source.paths:
             for harness in source.harnesses():
@@ -778,6 +844,7 @@ def mutants() -> None:
     publication(True)
     receiving(True)
     prices(True)
+    rent(True)
     headers = (
         (QUORUM, QUORUM_MUTANTS),
         (SETTLEMENT, SETTLEMENT_MUTANTS),
@@ -822,6 +889,7 @@ def mutants() -> None:
         + len(COMPLETION_MUTANTS)
         + len(RECEIVING_MUTANTS)
         + len(PRICES_MUTANTS)
+        + len(RENT_MUTANTS)
     )
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
     print(f"mutants: {sum(len(broken) for _, broken in headers) + extracted + 2} refused")

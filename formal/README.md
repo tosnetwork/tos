@@ -210,9 +210,23 @@ errors in every part have to be refuted.
 for all 64-bit prices, 32-bit sizes and results below 2^64, and `compute_gas_price` for prices and
 amounts of gas of 32 bits and a flat price below 2^63, which the node adds as a signed number.
 
+`Transfer/Rent.lean` says what the rent is when the prices change: every second costs what the price in
+force in that second says, and the sum is rounded up once. The nodes add up the time of each price
+instead. `charged_is_accrued` proves that this is the same for any number of prices, `accrued_is_due`
+that with one price it is the rent of the transfer rules, and `accrued_split` that a payment in between
+never makes the rent less, and at most one unit more. `esbmc/rent.cpp` holds `add_partial_storage_payment`
+and `StoragePrices::compute_storage_fees`, unchanged, to these rules in two steps. One proves what a
+price comes to in any seconds, for prices below 2^40 and cells and bits below 2^48. The other takes any
+64-bit amounts for that and proves which seconds each price gets, for up to eight prices and all times,
+and that the sum is rounded once. A special account, and one that has never paid, owe nothing. Both are
+in integers and are repeated with real widths, the first where cells, bits and seconds have at most one
+bit set, the second for up to three prices. That the pieces make the whole is by reading: the second
+passes the storage and the chain on to the first, which is asserted. The wide number and the list of
+prices are models, and the prices come in the order of their start, as the dictionary has them.
+
 What is a model there: the wide number, `CurrencyCollection`, the phase records, the compute phase, which
 charges any fee the balance covers, and the action phase up to where it books its fine. The size of
-the message that goes back is any size. The fee for storage is compared by the tests only. The message that goes back is proved up to its value and fees,
+the message that goes back is any size. The fee for storage is any fee there; `esbmc/rent.cpp` proves its amount. The message that goes back is proved up to its value and fees,
 not its bytes.
 
 In the random test the gas used, the

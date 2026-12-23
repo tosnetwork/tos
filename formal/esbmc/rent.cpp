@@ -5,6 +5,10 @@
  */
 // The rent of an account under a history of prices. The two functions are the text of
 // block/transaction.cpp; the wide number and the list of prices are models.
+//
+// It is proved in two steps, as a solver does not take the products and the times at once:
+// what one price comes to in some seconds, and, for any such amounts, which seconds each
+// price gets and that the sum is rounded once.
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -16,7 +20,10 @@ extern "C" bool nondet_bool();
 #define FAIL_UNLESS(x) assert(x)
 
 using Wide = __int128;
-constexpr std::size_t kPrices = 4;
+#ifndef PRICES
+#define PRICES 8
+#endif
+constexpr std::size_t kPrices = PRICES;
 
 namespace tos {
 using UnixTime = unsigned;
@@ -56,8 +63,8 @@ inline RefInt256 zero_refint() {
 }
 // Towards zero for a mode of -1, to the nearest for 0, up for 1.
 inline RefInt256 rshift(RefInt256 x, int bits, int mode) {
-  assert(x.present && bits == 16 && mode == 1);
-  x.value.n = (x.value.n + 0xffff) / 0x10000;
+  assert(x.present && bits == 16 && (mode == 1 || mode == -1));
+  x.value.n = (x.value.n + (mode == 1 ? 0xffff : 0)) / 0x10000;
   return x;
 }
 }  // namespace td
@@ -100,10 +107,34 @@ struct StoragePrices {
                                             const StorageUsed& storage_used, tos::UnixTime last_paid, bool is_special,
                                             bool is_masterchain);
 };
-#include <rent.inc>
-}  // namespace block
+#include <partial.inc>
 
-// Every product stays below 2^121. The prices in use have 19 bits, and a block takes no state that comes near.
+// Stands for the function above in the text of the sum.
+static struct {
+  const StoragePrices* first;
+  const StorageUsed* storage;
+  bool masterchain;
+  bool seen[kPrices];
+  tos::UnixTime seconds[kPrices];
+  std::uint64_t amount[kPrices];
+} parts;
+static bool any_payment(td::BigInt256& payment, tos::UnixTime delta, const StoragePrices& prices,
+                        const StorageUsed& storage_used, bool is_mc) {
+  assert(&storage_used == parts.storage && is_mc == parts.masterchain);
+  const std::size_t i = &prices - parts.first;
+  assert(i < kPrices && !parts.seen[i]);
+  parts.seen[i] = true;
+  parts.seconds[i] = delta;
+  payment.n += parts.amount[i];
+  return true;
+}
+#define add_partial_storage_payment any_payment
+#include <sum.inc>
+#undef add_partial_storage_payment
+}  // namespace block
+using block::parts;
+
+// Every product stays below 2^121. The prices in use have 19 bits.
 static std::uint64_t price() {
   const std::uint64_t n = nondet_ulong();
   __ESBMC_assume(n < std::uint64_t{1} << 40);
@@ -116,55 +147,77 @@ static std::uint64_t used() {
   return n;
 }
 
+static void one_period(const StorageUsed& storage, unsigned seconds) {
+  const block::StoragePrices p{0, price(), price(), price(), price()};
+  const bool masterchain = nondet_bool();
+  const Wide before = nondet_ulong();
+  td::BigInt256 total{before};
+  assert(block::add_partial_storage_payment(total, seconds, p, storage, masterchain));
+  const auto rule = masterchain
+                        ? rent_rules::rent_for(p.mc_bit_price, p.mc_cell_price, storage.cells, storage.bits, seconds)
+                        : rent_rules::rent_for(p.bit_price, p.cell_price, storage.cells, storage.bits, seconds);
+  assert(total.n == before + static_cast<Wide>(rule));
+#ifdef REACHABLE
+  const bool hard_case = masterchain && rule > UINT64_MAX;
+  assert(!hard_case);
+#endif
+}
+
+extern "C" void any_time() {
+  one_period({used(), used()}, nondet_uint());
+}
+
+// None or one bit of `width`.
+static std::uint64_t bit(unsigned width) {
+  const unsigned n = nondet_uint();
+  __ESBMC_assume(n <= width);
+  return n == width ? 0 : std::uint64_t{1} << n;
+}
+
+// In integers a number that is cut to fewer bits stays what it was. With real widths the
+// solver does not take free factors, so here two of the three have one bit.
+extern "C" void any_width() {
+  one_period({bit(48), bit(48)}, static_cast<unsigned>(bit(32)));
+}
+
 // The node reads the prices from a dictionary by their start, so they come in its order.
-static void rent(std::size_t count) {
+extern "C" void every_period() {
   std::vector<block::StoragePrices> prices;
+  const std::size_t count = nondet_uint();
+  __ESBMC_assume(count <= kPrices);
   prices.count = count;
-  for (std::size_t i = 0; i < count; i++) {
-    prices.at[i] = {nondet_uint(), price(), price(), price(), price()};
-    if (i) {
-      __ESBMC_assume(prices.at[i - 1].valid_since < prices.at[i].valid_since);
-    }
+  for (std::size_t i = 0; i < kPrices; i++) {
+    prices.at[i] = {nondet_uint(), 0, 0, 0, 0};
+    __ESBMC_assume(!i || i >= count || prices.at[i - 1].valid_since < prices.at[i].valid_since);
+    parts.seen[i] = false;
+    parts.seconds[i] = 0;
+    parts.amount[i] = nondet_ulong();
   }
-  const StorageUsed storage{used(), used()};
+  const StorageUsed storage{0, 0};
   const tos::UnixTime now = nondet_uint(), paid = nondet_uint();
   const bool special = nondet_bool(), masterchain = nondet_bool();
+  parts.first = prices.at;
+  parts.storage = &storage;
+  parts.masterchain = masterchain;
   const auto fee = block::StoragePrices::compute_storage_fees(now, prices, storage, paid, special, masterchain);
   assert(fee.present);
 
+  // An account that has never paid, as a new one, starts to owe with this transaction.
+  const bool owes = paid && !special;
   rent_rules::u128 total = 0;
   for (std::size_t i = 0; i < count; i++) {
-    const auto& p = prices.at[i];
     const auto seconds =
-        rent_rules::in_force(paid, now, p.valid_since, i + 1 < count ? prices.at[i + 1].valid_since : now);
-    total += rent_rules::rent_for(masterchain ? p.mc_bit_price : p.bit_price,
-                                  masterchain ? p.mc_cell_price : p.cell_price, storage.cells, storage.bits, seconds);
+        rent_rules::in_force(paid, now, prices.at[i].valid_since, i + 1 < count ? prices.at[i + 1].valid_since : now);
+    assert(parts.seconds[i] == (owes ? seconds : 0));
+    // No seconds cost nothing: rent_for multiplies by them.
+    if (owes && seconds) {
+      total += parts.amount[i];
+    }
   }
-  // An account that has never paid, as a new one, starts to owe with this transaction.
-  const auto rule = paid && !special ? rent_rules::round_up(total) : 0;
 #ifdef REACHABLE
-  const bool hard_case = count && paid > prices.at[0].valid_since && now > prices.at[count - 1].valid_since && rule > 1;
+  const bool hard_case =
+      count == kPrices && paid > prices.at[0].valid_since && now > prices.at[count - 1].valid_since && total > 1;
   assert(!hard_case);
 #endif
-  assert(fee.value.n == static_cast<Wide>(rule));
-}
-
-extern "C" void no_price() {
-  rent(0);
-}
-
-extern "C" void one_price() {
-  rent(1);
-}
-
-extern "C" void two_prices() {
-  rent(2);
-}
-
-extern "C" void three_prices() {
-  rent(3);
-}
-
-extern "C" void four_prices() {
-  rent(4);
+  assert(fee.value.n == static_cast<Wide>(rent_rules::round_up(total)));
 }
