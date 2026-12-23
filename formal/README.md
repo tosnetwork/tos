@@ -244,6 +244,10 @@ before reading each layout or committing the result. Each replay starts
 from a fresh transaction and checks the outcome, published messages,
 balances, counters, time and fee effects. Additional high-bit accounts
 exercise full-width admission and debit on either side of the balance limit.
+Build and run test-send-paths [seed] [cases] for random sends through both
+paths, with the same test controls. It requires the same outcome in every
+field of the action phase, and a minimum of cases for each layout and result
+that the checked path commits. CI runs it with the fixed default seed.
 
 The ordered SEND fields are ordinal, effective result (1 for skipped),
 remaining balance, fine, action fee excluding fine, forwarding fees,
