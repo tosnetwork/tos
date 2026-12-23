@@ -1229,6 +1229,12 @@ target_link_libraries(test-json-rpc-transport PRIVATE validator-engine-json-rpc 
 # against a fake liteserver.
 add_executable(test-json-rpc-account-capability test/test-td-main.cpp test/test-json-rpc-account-capability.cpp)
 target_link_libraries(test-json-rpc-account-capability PRIVATE validator-engine-json-rpc)
+# getBlockProduction: its proof readers and renderer against synthetic states,
+# the server against a scripted backend, and the stored vectors.
+add_executable(test-json-rpc-production test/test-json-rpc-production.cpp)
+target_link_libraries(test-json-rpc-production PRIVATE validator-engine-json-rpc ro-interfaces-test-support)
+target_compile_definitions(test-json-rpc-production PRIVATE
+  BLOCK_PRODUCTION_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/json-rpc/vectors/block-production")
 
 # Drives real CONNECT tunnel actors, and runs the RLDP proxy binary to check
 # how it reads its limits.
@@ -2358,6 +2364,7 @@ endif()
 tos_test(test-http-server-limits)
 tos_test(test-json-rpc-transport)
 tos_test(test-json-rpc-account-capability)
+tos_test(test-json-rpc-production)
 tos_test(test-rldp-http-tunnel)
 tos_test(test-http-listen-address)
 tos_test(test-reserved-tcp-port)
