@@ -12,6 +12,9 @@ on:
       - crypto/block/transaction.cpp
       - crypto/block/transaction.h
       - crypto/block/mc-config.h
+      - crypto/vm/cells/CellBuilder.cpp
+      - crypto/vm/cells/CellBuilder.h
+      - crypto/vm/cells/CellTraits.h
       - crypto/vm/boc.h
       - crypto/vm/boc.cpp
       - common/global-version.h
