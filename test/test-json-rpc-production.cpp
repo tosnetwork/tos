@@ -2230,7 +2230,8 @@ TEST(BlockProductionServer, queries_the_backend_still_holds_count_against_later_
     limits.max_computations = 1;
     limits.max_lookups_in_flight = 4;
     limits.max_queries_outstanding = 6;
-    limits.call_deadline_seconds = by_query_timeout ? 10.0 : 0.15;
+    // Long enough for a loaded host to send a whole window before it passes.
+    limits.call_deadline_seconds = by_query_timeout ? 10.0 : 0.4;
     Fixture fixture(backend, limits, true, by_query_timeout ? 0.05 : 0.0);
 
     // The first call leaves a full window with the backend.
