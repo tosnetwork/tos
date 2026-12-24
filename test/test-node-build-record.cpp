@@ -2183,6 +2183,13 @@ TEST(NodeBuildRecord, seats_are_read_with_the_nodes_two_identities) {
   ASSERT_EQ(2u, ni::members_from_descriptors(descriptors).size());
   descriptors.pop_back();
 
+  // One with an address but no stable identity names no seat and is left out.
+  auto nameless = pq(4, 40, transport_key(4));
+  nameless.validator_id = tos::ValidatorId{td::Bits256::zero()};
+  descriptors.push_back(nameless);
+  ASSERT_EQ(2u, ni::members_from_descriptors(descriptors).size());
+  descriptors.pop_back();
+
   // A classical member, as a set settles it: the identity derived from its
   // key, and the short id of that key as its transport identity when it
   // registers no address.
