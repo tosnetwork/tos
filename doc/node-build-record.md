@@ -370,7 +370,7 @@ two 32-byte values), one lookup and one insertion in a map of at most 63
 entries, and two messages between actors. A record signed by a key of
 another type costs less: it is refused before any hashing and before the
 lists are read. A record that finds no permit costs the comparison and one
-counter. The node verifies no signature of its own; the one verification is
+counter: nothing is copied, hashed or queued for it. The node verifies no signature of its own; the one verification is
 the overlay's, which every broadcast gets, and so is the forwarding to
 neighbours, which happens before the delivery and does not depend on any of
 this. A refused record allocates nothing that outlives its handling.

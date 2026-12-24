@@ -904,8 +904,9 @@ TEST(FullNodeBuildRecord, TheWayToTheCacheIsBoundedFromTheCallback) {
   ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
   h.settle();
   ASSERT_EQ(0u, budget->in_use());
-  // That drop came after the shard had read the count for the first record,
-  // so it is reported with the next record that gets through.
+  // That drop was counted before any of the burst was handled, so the first
+  // record handled has already reported it.
+  ASSERT_EQ(5u, h.counters().result("dropped_queue_full"));
   h.simple(h.masterchain, a.public_key(), payloads[0]);
   counters = h.counters();
   ASSERT_EQ(2 * ni::kMaxPendingDeliveries + 1, counters.judged());

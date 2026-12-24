@@ -177,6 +177,10 @@ td::Result<std::string> encode_build_record(const BuildRecord &record) {
   return out;
 }
 
+bool has_build_record_shape(td::Slice payload) {
+  return check_shape(payload) == Verdict::accept;
+}
+
 Decoded decode_build_record(td::Slice payload) {
   Decoded decoded;
   decoded.verdict = check_shape(payload);

@@ -184,15 +184,17 @@ void FullNodeShardImpl::create_overlay() {
     // with a permit and in a form of fixed size.
     void receive_simple_broadcast(overlay::SimpleBroadcastInfo info, overlay::OverlayIdShort overlay_id,
                                   td::BufferSlice data) override {
-      auto delivery = nodeinfo::takes_build_record(masterchain_, data.as_slice())
-                          ? nodeinfo::Delivery::of_payload(data.as_slice())
-                          : std::nullopt;
-      if (!delivery) {
+      if (!nodeinfo::takes_build_record(masterchain_, data.as_slice())) {
         receive_broadcast(info.source.compute_short_id(), overlay_id, std::move(data));
         return;
       }
+      // Nothing is copied or hashed for a record that finds no permit.
       auto permit = nodeinfo::DeliveryBudget::take(build_records_);
       if (!permit) {
+        return;
+      }
+      auto delivery = nodeinfo::Delivery::of_payload(data.as_slice());
+      if (!delivery) {
         return;
       }
       delivery->set_source(info.source, info.signature_size, info.flags);

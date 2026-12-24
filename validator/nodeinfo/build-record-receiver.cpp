@@ -18,8 +18,7 @@ metrics::MetricFamily gauge(std::string name, std::size_t value) {
 }  // namespace
 
 bool is_build_record_payload(td::Slice payload) {
-  const auto verdict = decode_build_record(payload).verdict;
-  return verdict != Verdict::bad_length && verdict != Verdict::bad_constructor;
+  return has_build_record_shape(payload);
 }
 
 bool takes_build_record(bool masterchain_overlay, td::Slice payload) {
@@ -27,7 +26,7 @@ bool takes_build_record(bool masterchain_overlay, td::Slice payload) {
 }
 
 std::optional<Delivery> Delivery::of_payload(td::Slice payload) {
-  if (!is_build_record_payload(payload) || payload.size() != kRecordSize) {
+  if (!is_build_record_payload(payload)) {
     return std::nullopt;
   }
   Delivery delivery;

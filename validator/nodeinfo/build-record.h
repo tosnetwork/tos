@@ -129,6 +129,10 @@ struct Decoded {
 // the record of an accepted payload gives back the payload, byte for byte.
 Decoded decode_build_record(td::Slice payload);
 
+// Whether a payload has a record's length and constructor, and nothing more:
+// the two comparisons that tell a record from any other payload.
+bool has_build_record_shape(td::Slice payload);
+
 // ─── Acceptance ─────────────────────────────────────────────────────────
 
 // What the dedicated simple-broadcast entry knows about the delivery. The
