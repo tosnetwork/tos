@@ -6,6 +6,7 @@
 #include "td/utils/port/signals.h"
 #include "vm/vm.h"
 
+#include "git.h"
 #include "service-common.h"
 
 int main(int argc, char **argv) {
@@ -94,6 +95,11 @@ int main(int argc, char **argv) {
     vm::init_vm().ensure();
     client = liteclient::ExtClient::create(servers.move_as_ok(), nullptr);
     options.lite_query_sender = services::lite_sender(client.get(), options.request_timeout);
+    // This process forwards its reads to a node elsewhere: it reports itself
+    // as a gateway, with its own build.
+    options.role = json_rpc::ServerRole::gateway;
+    options.build_commit = GitMetadata::CommitSHA1();
+    options.build_commit_date = GitMetadata::CommitDate();
     if (index.is_valid())
       options.index_query_sender = services::index_sender(index, options.request_timeout);
     if (submission.is_valid())

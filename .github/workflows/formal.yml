@@ -12,6 +12,12 @@ on:
       - crypto/block/transaction.cpp
       - crypto/block/transaction.h
       - crypto/block/mc-config.h
+      - crypto/block/block.cpp
+      - crypto/common/refint.h
+      - crypto/common/refint.cpp
+      - validator/impl/collator.cpp
+      - validator/impl/validate-query.cpp
+      - tdutils/td/utils/uint128.h
       - crypto/common/bitstring.cpp
       - tdutils/td/utils/as.h
       - tdutils/td/utils/bits.h
@@ -63,13 +69,22 @@ jobs:
       - name: Prove the protocol, audit the axioms and compare the tables
         run: python3 formal/check.py theorems
 
-      - name: Compute the transfer results again from the proved rules
-        run: |
-          python3 -m pip install --quiet uv==0.9.18
-          uv run --frozen python formal/transfer/replay.py --partial --rules formal/lean/.lake/build/bin/transfers
-
       - name: Model-check the quorum arithmetic and the settlement of a send
         run: python3 formal/check.py bounded
 
       - name: Require each broken variant to be refused
         run: python3 formal/check.py mutants
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        # The version is pinned to scripts/build-tool-pins.json, so the step
+        # never looks up the latest release over the GitHub API.
+        with:
+          version: "0.11.7"
+          enable-cache: true
+      - name: Install the packages the transfer replay needs
+        # The replay reads cells and calls the emulator. The chart packages of
+        # the test tools and the development tools are large and not used here.
+        run: uv sync --frozen --no-dev --no-install-package dash --no-install-package plotly
+
+      - name: Compute the transfer results again from the proved rules
+        run: uv run --no-sync python formal/transfer/replay.py --partial --rules formal/lean/.lake/build/bin/transfers

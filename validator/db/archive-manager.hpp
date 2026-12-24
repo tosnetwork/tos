@@ -76,7 +76,6 @@ class ArchiveManager : public td::actor::Actor {
                                            td::Promise<std::vector<std::pair<std::string, ShardIdFull>>> promise);
 
   void truncate(BlockSeqno masterchain_seqno, ConstBlockHandle handle, td::Promise<td::Unit> promise);
-  //void truncate_continue(BlockSeqno masterchain_seqno, td::Promise<td::Unit> promise);
 
   void run_gc(td::Ref<MasterchainState> shard_client_state, UnixTime gc_ts, double archive_ttl);
 
@@ -209,6 +208,7 @@ class ArchiveManager : public td::actor::Actor {
   };
   FileMap files_, key_files_, temp_files_;
   td::actor::ActorOwn<ArchiveLru> archive_lru_;
+  ArchiveFileBudget archive_budget_;
   BlockSeqno finalized_up_to_{0};
   bool async_mode_ = true;
   td::uint32 cur_shard_split_depth_ = 0;
@@ -228,6 +228,7 @@ class ArchiveManager : public td::actor::Actor {
   void load_package(PackageId seqno);
   td::actor::ActorOwn<ArchiveSlice> create_archive_slice(const PackageId &id, td::uint32 shard_split_depth);
   void delete_package(PackageId seqno, td::Promise<td::Unit> promise);
+  void finish_truncate(BlockSeqno cutoff, std::vector<PackageId> removed, td::Promise<td::Unit> promise);
   void deleted_package(PackageId seqno, td::Promise<td::Unit> promise);
   void get_handle_cont(BlockIdExt block_id, PackageId id, td::Promise<BlockHandle> promise);
   void get_handle_finish(BlockHandle handle, td::Promise<BlockHandle> promise);
