@@ -196,13 +196,13 @@ extern "C" void every_period() {
   __ESBMC_assume(count <= kPrices);
   prices.count = count;
   for (std::size_t i = 0; i < kPrices; i++) {
-    prices.at[i] = {nondet_uint(), 0, 0, 0, 0};
+    prices.at[i] = {nondet_uint(), nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong()};
     __ESBMC_assume(!i || i >= count || prices.at[i - 1].valid_since < prices.at[i].valid_since);
     parts.seen[i] = false;
     parts.seconds[i] = 0;
     parts.amount[i] = below(121);
   }
-  const StorageUsed storage{0, 0};
+  const StorageUsed storage{nondet_ulong(), nondet_ulong()};
   const tos::UnixTime now = nondet_uint(), paid = nondet_uint();
   const bool special = nondet_bool(), masterchain = nondet_bool();
   parts.first = prices.at;
