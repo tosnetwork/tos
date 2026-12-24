@@ -5,7 +5,7 @@
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
   check.py bounded    check both quorum paths, send settlement, admission, storage, trials, publication,
-                      action completion, the receiving side, the prices and the rent
+                      cell construction, action completion, the receiving side, the prices and the rent
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
@@ -362,6 +362,21 @@ def trials(broken: bool) -> None:
         )
 
 
+# These controls must reach the precise link assertion through the production
+# constructor and both no-VM forwarding calls.
+BUILDER_BINDINGS = {
+    ("bits(0)", "bits(1)"): "cb.bits == 0",
+    ("refs_cnt(0)", "refs_cnt(1)"): "cb.refs_cnt == 0",
+    (
+        "return finalize_novm(special);",
+        "return finalize_novm(true);",
+    ): "!made[0].special && !made[1].special",
+    (
+        "finalize_novm_nothrow(special)",
+        "finalize_novm_nothrow(true)",
+    ): "!made[0].special && !made[1].special",
+}
+
 BUILDER_MUTANTS = {
     "append_slice": (
         ("new_bits <= Cell::max_bits - bits &&", "new_bits < Cell::max_bits - bits &&"),
@@ -383,6 +398,7 @@ BUILDER_MUTANTS = {
         ("&& ref.not_null()", "&& true"),
     ),
     "link_field": (
+        *BUILDER_BINDINGS,
         ("cb.store_long_bool(3, 2)", "cb.store_long_bool(2, 2)"),
         ("cb.store_long_bool(1, 1)", "cb.store_long_bool(0, 1)"),
         ("bits = refs_cnt = 0", "refs_cnt = 0"),
@@ -437,7 +453,8 @@ def builder_parts() -> dict[str, str]:
                 "bool finalize_to(Ref<Cell>& res, bool special = false)",
             )
         ),
-        "builder": "".join(
+        "builder": function("crypto/vm/cells/CellBuilder.cpp", "CellBuilder::CellBuilder()")
+        + "".join(
             extract(body, sig)
             for sig in (
                 "bool CellBuilder::can_extend_by(std::size_t new_bits, unsigned new_refs) const",
@@ -450,6 +467,8 @@ def builder_parts() -> dict[str, str]:
                 "bool CellBuilder::append_cellslice_bool(const CellSlice& cs)",
                 "bool CellBuilder::append_cellslice_bool(Ref<CellSlice> cs_ref)",
                 "td::Result<Ref<DataCell>> CellBuilder::finalize_novm_nothrow(bool special)",
+                "Ref<DataCell> CellBuilder::finalize_novm(bool special)",
+                "Ref<DataCell> CellBuilder::finalize(bool special)",
             )
         ),
     }
@@ -472,6 +491,9 @@ def builder(broken: bool) -> None:
                     replace_once(Path(tmp) / f"{targets[0]}.inc", old, new)
                 code, output = source.esbmc(harness, Path(tmp), "--unwind", "5")
                 if broken:
+                    expected = BUILDER_BINDINGS.get((old, new))
+                    if expected and not refuted(code, output, source, (harness, expected)):
+                        fail(f"{harness} must refute {old} -> {new} at {expected}", output)
                     if (
                         code == 0
                         or "VERIFICATION FAILED" not in output

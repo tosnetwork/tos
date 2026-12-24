@@ -402,8 +402,8 @@ of the projected states to separate evidence.
 
 ### Cell construction during retry
 
-Three ESBMC checks extract the production capacity, reserve, append,
-store and finalization code from `crypto/vm/cells/CellBuilder.cpp` and
+Three ESBMC checks extract the production constructor, capacity, reserve,
+append, store and finalization code from `crypto/vm/cells/CellBuilder.cpp` and
 `CellBuilder.h`. They run with unwind five for a maximum of four
 references. The checker also verifies the cell bounds in `CellTraits.h`.
 
@@ -416,16 +416,23 @@ references. The checker also verifies the cell bounds in `CellTraits.h`.
   1 through 64, the word supplied to the bit writer must recover the
   selected low bits and have zero padding. This check permits deliberate
   unsigned truncation in the left shift.
-* `link_field` runs both five-call expressions from `transaction.cpp`
-  with the actual one- and two-bit tags and unsigned overflow checking.
+* `link_field` checks that the production constructor starts with zero
+  bits and references. It runs both five-call expressions from
+  `transaction.cpp` with the actual one- and two-bit tags and unsigned
+  overflow checking. It follows `special` through `finalize_to`,
+  `finalize`, `finalize_novm` and `finalize_novm_nothrow` and checks
+  that both calls to `DataCell::create` request ordinary cells.
   It checks the payload and wrapper in creation order, the single child
   reference, the result and the reset after each creation. Payload lengths
   range from zero to 1,023 bits, independently of the original envelope.
 
-All 23 edits must violate assertions in the corresponding harness.
-The model observes calls at the bit primitive and cell creation boundaries.
-It assumes successful ordinary creation without VM hooks, abstracts
-reference ownership to identifiers, and supplies the slice accessors.
+All 27 edits must violate assertions in the corresponding harness.
+Changing either initial count or forcing `special` to true in either
+forwarding call must fail the corresponding initial-state or cell-kind
+assertion. The model observes calls at the bit primitive and cell creation
+boundaries. It assumes successful creation without VM hooks, ignores the
+live-instance counter, abstracts reference ownership to identifiers and
+supplies the slice accessors.
 Allocation errors, exceptions, the internals of bit copying and the
 resulting serialized bytes remain outside these proofs.
 
