@@ -19,11 +19,15 @@ on:
       - validator/impl/validate-query.cpp
       - tdutils/td/utils/uint128.h
       - crypto/common/bitstring.cpp
+      - crypto/common/bitstring.h
       - tdutils/td/utils/as.h
       - tdutils/td/utils/bits.h
       - tdutils/td/utils/int_types.h
       - crypto/vm/cells/CellBuilder.cpp
       - crypto/vm/cells/CellBuilder.h
+      - crypto/vm/cells/CellSlice.h
+      - crypto/vm/cells/CellSlice.cpp
+      - crypto/vm/cells/DataCell.cpp
       - crypto/vm/cells/CellTraits.h
       - crypto/vm/boc.h
       - crypto/vm/boc.cpp
@@ -106,5 +110,5 @@ jobs:
           chmod +x esbmc/release/bin/esbmc
           echo "$RUNNER_TEMP/esbmc/release/bin" >> "$GITHUB_PATH"
 
-      - name: Check every copy group and require the edits to change the observed bit
+      - name: Check bit copies, source bounds and the corresponding negative controls
         run: python3 formal/check.py copy

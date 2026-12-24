@@ -410,7 +410,16 @@ references. The checker also verifies the cell bounds in `CellTraits.h`.
 * `append_slice` starts with any legal bit and reference counts. It checks
   null input, exact capacity, rejection without writes, the source,
   position and length passed to the bit copier, and all four reference
-  slots. Input identifiers may repeat.
+  slots. The source slice has arbitrary ordered bit and reference
+  endpoints within a cell. Input identifiers may repeat.
+  The checker extracts the slice accessors and reference prefetch from
+  `CellSlice.h` and `CellSlice.cpp`, the pointer constructors from
+  `bitstring.h` and the forwarding overload from `bitstring.cpp`.
+  At the raw copy call it checks both original pointers, absolute
+  offsets, length and bounds. These are the inputs to `copy_bits`.
+  For each successful append it checks the ordered reference identities
+  and the usage child indices when tracking is enabled. A refused
+  append must leave the destination and usage log unchanged.
 * `store_field` checks every unsigned width, a signed 64-bit value and
   a possibly null reference. Zero width has a separate case. For widths
   1 through 64, the word supplied to the bit writer must recover the
@@ -426,15 +435,18 @@ references. The checker also verifies the cell bounds in `CellTraits.h`.
   reference, the result and the reset after each creation. Payload lengths
   range from zero to 1,023 bits, independently of the original envelope.
 
-All 27 edits must violate assertions in the corresponding harness.
+All 38 edits must violate assertions in the corresponding harness.
 Changing either initial count or forcing `special` to true in either
 forwarding call must fail the corresponding initial-state or cell-kind
-assertion. The model observes calls at the bit primitive and cell creation
-boundaries. It assumes successful creation without VM hooks, ignores the
-live-instance counter, abstracts reference ownership to identifiers and
-supplies the slice accessors.
-Allocation errors, exceptions, the internals of bit copying and the
-resulting serialized bytes remain outside these proofs.
+assertion. The source cell supplies a disjoint 128-byte data array and
+four reference identifiers after virtualization at level zero. Creating
+a usage wrapper records its child index and preserves that identity.
+The model assumes valid decoded endpoints and successful creation
+without VM hooks. It ignores the live-instance counter and abstracts
+reference ownership. These three proofs stop at the raw bit operations
+and cell creation. Separate checks below cover bit contents. Allocation,
+exceptions, virtualization, the usage tree implementation and final
+serialization remain outside this result.
 
 ### Writing a word into a cell
 
@@ -485,12 +497,24 @@ The 34 groups cover the following disjoint cases.
   `32 * words + tail`. Each word count from 0 to 31 has its own check.
   The tail ranges over 0 to 31 bits and both offsets remain symbolic.
 
-Unsigned shifts discard consumed bits in the accumulator. All 18 edits
-must fail at the observed bit comparison. A timeout, a compile failure
-or a memory fault cannot satisfy a mutation check. This statement assumes
-the little-endian builtin path and ESBMC's memory model for standard
-byte copies. Overlapping buffers, other overloads and the caller's
-slice bounds require separate arguments.
+Unsigned shifts discard consumed bits in the accumulator. All 18 content
+edits must fail at the observed bit comparison.
+
+A data cell can have fewer than 128 payload bytes. The checker tracks
+the allocation and copy expressions in `DataCell.cpp`. In a second run
+of all 34 groups the harness moves the source to a suffix of the array.
+Only `ceil((from + len) / 8)` bytes remain before the end of the object.
+This exercises the shortest payload compatible with the requested end,
+including a one-past pointer for an empty slice starting at zero. ESBMC
+checks the right bound there. The first run checks the left bound and
+content with the pointer at the start of the array. Five separate edits
+must cause a bounds violation in the copy or its unaligned word load.
+Timeouts and compilation failures never count as detected edits.
+
+Both runs assume the little-endian builtin path, independent buffers
+and ESBMC's standard byte-copy model. They do not verify allocation,
+overlapping buffers or the validity of arbitrary caller inputs. The
+builder checks above cover forwarding for a valid slice.
 
 ### Shared subtrees in the send reader
 
