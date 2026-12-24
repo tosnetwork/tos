@@ -29,6 +29,7 @@ on:
       - 'test/json-rpc/**'
       - 'test/ro-interfaces/**'
       - 'scripts/asan-jsonrpc-corpus.py'
+      - 'scripts/test_asan_jsonrpc_corpus.py'
       - 'scripts/check-jsonrpc-spec.py'
       - 'doc/openapi.yaml'
       - '.github/workflows/jsonrpc-asan.yml'
@@ -171,6 +172,12 @@ jobs:
       run: |
         uv sync --frozen --no-dev
         .venv/bin/python test/tostester/generate_tl.py
+
+    - name: Check that the corpus fails when it has nothing to exercise
+      # Against local stand-in servers, with the HTTP library the corpus
+      # itself runs with below.
+      run: |
+        uv run --frozen --no-dev python -B scripts/test_asan_jsonrpc_corpus.py
 
     - name: Bring up an instrumented local chain
       env:

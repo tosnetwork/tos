@@ -2348,6 +2348,14 @@ if (Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-jsonrpc-spec.py)
   set_tests_properties(jsonrpc-openapi-spec PROPERTIES LABELS "source-guard")
+  # The instrumented request corpus is lenient about every request it sends,
+  # so it must fail when the node gave it nothing to exercise. Runs the corpus
+  # against local stand-in servers; needs no node. The servers take free
+  # loopback ports of their own.
+  add_test(NAME jsonrpc-asan-corpus-requirements
+           COMMAND ${Python3_EXECUTABLE} -B
+                   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_asan_jsonrpc_corpus.py)
+  set_tests_properties(jsonrpc-asan-corpus-requirements PROPERTIES LABELS "source-guard")
   # The real engine binary must refuse to start a write-enabled plaintext
   # JSON-RPC listener on a non-loopback address.
   add_test(NAME json-rpc-startup-refusal
