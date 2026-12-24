@@ -1263,6 +1263,12 @@ target_compile_definitions(test-node-build-record PRIVATE
 add_executable(test-node-build-record-receive test/test-td-main.cpp test/test-node-build-record-receive.cpp)
 target_link_libraries(test-node-build-record-receive PRIVATE validator-nodeinfo-receiver tl-utils keys)
 
+# The sending side of the node build record without actors or clocks: the
+# node's own seats, the schedule of its records, their `issued_at` and what
+# they state about the build, against what getVersion states.
+add_executable(test-node-build-record-send test/test-td-main.cpp test/test-node-build-record-send.cpp)
+target_link_libraries(test-node-build-record-send PRIVATE validator-nodeinfo-sender json-rpc-parse tl-utils keys git)
+
 # The node build record in the production full node and its production
 # masterchain shard actor, over a stand-in overlay manager: which deliveries
 # feed the cache, how key blocks refresh it, and what the node's collector
@@ -2416,6 +2422,7 @@ tos_test(test-json-rpc-account-capability)
 tos_test(test-json-rpc-production)
 tos_test(test-json-rpc-node-infos)
 tos_test(test-node-build-record)
+tos_test(test-node-build-record-send)
 tos_test(test-node-build-record-receive)
 tos_test(test-full-node-build-record)
 tos_test(test-rldp-http-tunnel)
@@ -2665,6 +2672,7 @@ set_tests_properties(
   test-http-server-limits
   test-json-rpc-transport
   test-node-build-record
+  test-node-build-record-send
   test-node-build-record-receive
   test-full-node-build-record
   test-rldp-http-tunnel

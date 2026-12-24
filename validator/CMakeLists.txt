@@ -239,6 +239,14 @@ add_library(validator-nodeinfo-lite STATIC
 )
 target_link_libraries(validator-nodeinfo-lite PUBLIC validator-nodeinfo tl_lite_api tl-lite-utils)
 
+# Which seats this node reports its build for, and when: the eligibility of
+# the node's own seats and the schedule of its records. No actor, no clock.
+add_library(validator-nodeinfo-sender STATIC
+  nodeinfo/build-record-sender.cpp
+  nodeinfo/build-record-sender.h
+)
+target_link_libraries(validator-nodeinfo-sender PUBLIC validator-nodeinfo-receiver)
+
 add_library(validator-db OBJECT ${VALIDATOR_DB_SOURCE})
 target_include_directories(validator-db PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
 target_link_libraries(validator-db PUBLIC tdactor adnl tl_api dht tdfec overlay tos_db
