@@ -62,6 +62,12 @@ import Transfer
 #print axioms Transfer.size_comes_first
 #print axioms Transfer.Printed.attempt_is_printed
 #print axioms Transfer.Printed.finish_is_printed
+#print axioms Transfer.payer_is_kept
+#print axioms Transfer.changed_has_nothing
+#print axioms Transfer.extras_are_kept
+#print axioms Transfer.active_is_not_deleted
+#print axioms Transfer.fate_is_monotone
+#print axioms Transfer.Printed.fate_is_printed
 #print axioms Transfer.received_is_run
 #print axioms Transfer.received_is_skipped
 #print axioms Transfer.received_conserves

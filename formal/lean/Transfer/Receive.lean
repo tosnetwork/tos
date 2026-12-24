@@ -11,6 +11,7 @@ bounce. A contract can ask for one (send mode 16), and then the fine comes out o
 -/
 import Transfer.Conservation
 import Transfer.Printed
+import Transfer.Debt
 
 namespace Transfer
 
@@ -158,7 +159,7 @@ def returns : Rule :=
   ⟨"returns", "1: the rest of the value pays for a bounce, 0: it does not.",
     ["remaining", "spent", "fee"], .ifLt (.arg 0) (.add (.arg 1) (.arg 2)) (.lit 0) (.lit 1)⟩
 
-def receiveRules : List Rule := [due, gasFee, lesser, returns, forward, first, left, sum]
+def receiveRules : List Rule := [due, gasFee, lesser, returns, freezes, deletes, forward, first, left, sum]
 
 theorem due_eq (p : RentPrices) (s : Size) (seconds owed : Nat) :
     due.apply [p.bit, p.cell, s.cells, s.bits, seconds, owed] = p.due s seconds owed := rfl

@@ -138,19 +138,22 @@ Owned<T> make_unique() {
 
 #include <cap.inc>
 
+// Some extra currencies, or none.
 struct Extra {
+  bool there = false;
   bool is_null() const {
-    return true;
+    return !there;
   }
   bool not_null() const {
-    return false;
+    return there;
   }
   void clear() {
+    there = false;
   }
 };
 
 namespace block {
-// Without extra currencies. A balance below zero is not valid.
+// A message brings no extra currencies. A balance below zero is not valid.
 struct CurrencyCollection {
   td::RefInt256 tomis;
   Extra extra;
@@ -448,7 +451,10 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
   t.due_payment = owed_before;
   t.now = 1;
   t.bounce_enabled = bounce;
-  const int status = nondet_bool() ? Account::acc_active : Account::acc_uninit;
+  const int status = nondet_int();
+  __ESBMC_assume(status == Account::acc_active || status == Account::acc_uninit || status == Account::acc_frozen);
+  const bool extras = nondet_bool();
+  t.balance.extra.there = extras;
   t.acc_status = status;
   const int pricing = 0;
   const td::RefInt256 freeze = td::make_refint(nondet_ulong()), remove = td::make_refint(nondet_ulong());
@@ -459,8 +465,9 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
   const u128 has = bounce ? amount(balance) : receive_rules::sum(amount(balance), amount(value));
   const u128 paid = receive_rules::lesser(rent, has);
   const u128 owed = receive_rules::left(rent, paid);
-  // Accounts frozen or deleted for their debt are outside of the rules.
-  __ESBMC_assume(owed <= amount(t.acc_status == Account::acc_active ? freeze : remove));
+  const bool active = status == Account::acc_active;
+  const bool freezes = active && receive_rules::freezes(owed, amount(freeze));
+  const bool deletes = !active && receive_rules::deletes(extras, owed, amount(remove));
   const u128 after_rent = receive_rules::left(has, paid);
   const u128 funds = bounce ? receive_rules::sum(after_rent, amount(value)) : after_rent;
 
@@ -477,8 +484,10 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
 
   assert(amount(t.storage_phase->fees_collected) == paid);
   assert(amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owed);
-  assert(t.acc_status == status && !t.was_frozen && !t.was_deleted);
-  assert(!t.storage_phase->frozen && !t.storage_phase->deleted);
+  assert(t.acc_status == (deletes ? Account::acc_deleted : freezes ? Account::acc_frozen : status));
+  assert(t.storage_phase->frozen == freezes && t.storage_phase->deleted == deletes);
+  assert(t.was_frozen == freezes && t.was_deleted == deletes);
+  assert(t.balance.extra.there == extras);
   assert(outcome < fined ||
          (amount(t.action_phase->action_fine) == fine && amount(t.action_phase->total_action_fees) == fine));
   assert(amount(t.credit_phase->credit.tomis) == amount(value));
