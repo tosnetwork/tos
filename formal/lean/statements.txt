@@ -337,13 +337,6 @@ Transfer.body_fits : ∀ (f : Transfer.Form) (had : Nat) (ran : Bool), (Transfer
         ∀ (had : Nat) (ran : Bool), Transfer.fitsInside h.shape (Transfer.body f had ran) = true
 Transfer.short_may_leave : ∃ h,
   h.Ours ∧ Transfer.fitsInside h.shape (Transfer.body Transfer.Form.short 256 true) = false
-Transfer.short_costs_the_lump : ∀ (p : Transfer.MsgPrices) (original rootOnly told shared : Transfer.Size),
-  p.forward (Transfer.paidCells Transfer.Form.short original rootOnly told shared) = p.lump
-Transfer.root_is_cheaper : ∀ (p : Transfer.MsgPrices) {original rootOnly told shared : Transfer.Size},
-  rootOnly.cells ≤ original.cells →
-    rootOnly.bits ≤ original.bits →
-      p.forward (Transfer.paidCells Transfer.Form.root original rootOnly told shared) ≤
-        p.forward (Transfer.paidCells Transfer.Form.full original rootOnly told shared)
 Transfer.Printed.form_is_printed : ∀ (returnsBodies : Bool) (flags : Nat),
   Transfer.form returnsBodies flags =
     if Transfer.Printed.isNew.apply [flags] = 1 then

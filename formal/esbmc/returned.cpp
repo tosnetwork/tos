@@ -21,7 +21,20 @@ extern "C" int nondet_int();
 extern "C" __int128 nondet_int128();
 
 // What a piece of a cell is. The first are slices that were not taken apart.
-enum Kind { kNone, kBody, kBodyRoot, kSource, kDestination, kValue, kNumber, kAmount, kExtras, kRef, kBuilder };
+enum Kind {
+  kNone,
+  kBody,
+  kBodyRoot,
+  kSource,
+  kRewritten,
+  kDestination,
+  kValue,
+  kNumber,
+  kAmount,
+  kExtras,
+  kRef,
+  kBuilder
+};
 
 namespace td {
 struct RefInt256 {
@@ -228,18 +241,26 @@ CellSlice load_cell_slice(int cell) {
   return {3};
 }
 
-// What the node counts for the price. The sizes are any; what is counted is held.
-static int counted_bodies, counted_extras;
+// What the node counts for the price. Each count gives any new size; what is counted is held.
+static int counted_bodies, counted_extras, extras_cell;
+static unsigned long long all_cells, all_bits;
 static Refs counted;
 struct CellStorageStat {
-  unsigned long long cells = nondet_ulong(), bits = nondet_ulong();
+  unsigned long long cells = 0, bits = 0;
+  void count() {
+    cells = all_cells = nondet_ulong();
+    bits = all_bits = nondet_ulong();
+  }
   void add_used_storage(int ref) {
     assert(ref == 0 || ref == -kExtras);
+    extras_cell = ref;
     counted_extras++;
+    count();
   }
   void add_used_storage(const Refs& refs) {
     counted = refs;
     counted_bodies++;
+    count();
   }
 };
 }  // namespace vm
@@ -344,8 +365,9 @@ static unsigned long long price, first;
 static bool dearer;
 struct MsgPrices {
   bool master;
-  unsigned long long compute_fwd_fees(unsigned long long, unsigned long long) const {
+  unsigned long long compute_fwd_fees(unsigned long long cells, unsigned long long bits) const {
     assert(master == dearer);
+    assert(cells == vm::all_cells && bits == vm::all_bits);
     return price;
   }
   unsigned long long get_first_part(unsigned long long fee) const {
@@ -407,6 +429,7 @@ struct Out {
 static bool address_ok, to_master;
 bool check_rewrite_dest_addr(Slice& dest, const ActionPhaseConfig&, bool* to_mc) {
   assert(dest.kind == kSource);
+  dest.kind = kRewritten;
   *to_mc = to_master;
   return address_ok;
 }
@@ -453,6 +476,8 @@ template <unsigned flags, Phase phase>
 void goes_back(bool returns_bodies) {
   constexpr bool is_new = (flags & 1) != 0, is_full = (flags & 2) != 0;
   constexpr bool ran = phase != kNotRun, acted = phase == kActed;
+  static_assert(ComputePhase::sk_no_state == 1 && ComputePhase::sk_bad_state == 2 && ComputePhase::sk_no_gas == 3 &&
+                ComputePhase::sk_suspended == 4);
   assert(returned_rules::is_new(flags) == is_new && returned_rules::is_full(flags) == is_full);
   vm::had_bits = nondet_uint();
   vm::had_refs = nondet_uint();
@@ -515,11 +540,15 @@ void goes_back(bool returns_bodies) {
   assert(static_cast<bool>(t.bounce_phase) == done);
   if (!done) {
     assert(t.out_msgs.count == before.out_msgs.count && t.balance.tomis.n == before.balance.tomis.n);
+    assert(t.total_fees.tomis.n == before.total_fees.tomis.n && t.end_lt == before.end_lt);
     return;
   }
   // What is paid for: the cells below the body, and the extra currencies by the old rules.
   assert(vm::counted_bodies == 1);
-  assert(vm::counted_extras == (!cfg.extra_currency_v2 || cfg.global_version < 13 ? 1 : 0));
+  const bool pays_extras = !cfg.extra_currency_v2 || cfg.global_version < 13;
+  assert(vm::counted_extras == pays_extras);
+  assert(vm::extras_cell == (pays_extras && extras ? -kExtras : 0));
+  assert(t.bounce_phase->msg_cells == vm::all_cells && t.bounce_phase->msg_bits == vm::all_bits);
   assert(vm::counted.count == (is_new ? 2 : 0));
   const __int128 after_gas = ran ? value - gas : value;
   const __int128 funds = acted && t.action_phase->action_fine.there ? after_gas - fine : after_gas;
@@ -540,7 +569,7 @@ void goes_back(bool returns_bodies) {
   const __int128 left = funds - static_cast<__int128>(price);
   assert(holds(message, 0, kNumber, 5, 4));
   assert(holds(message, 1, kDestination, 0, 267));
-  assert(holds(message, 2, kSource, 0, 267));
+  assert(holds(message, 2, kRewritten, 0, 267));
   assert(holds(message, 3, kAmount, left, block::tlb::width(left)));
   assert(holds(message, 4, kExtras, extras, 1));
   assert(holds(message, 5, kAmount, flags, block::tlb::width(flags)));
@@ -587,6 +616,10 @@ void goes_back(bool returns_bodies) {
     assert(!ran || holds(body, 6, kNumber, static_cast<std::uint32_t>(before.compute_phase.held.gas_used), 32));
     assert(!ran || holds(body, 7, kNumber, static_cast<std::uint32_t>(before.compute_phase.held.vm_steps), 32));
   }
+#ifdef REACHABLE
+  const bool hard_case = extras && left > 0 && first > 0 && price > first && vm::had_bits == 1023 && vm::had_refs == 4;
+  assert(!hard_case);
+#endif
 }
 
 #define GOES_BACK(name, returns_bodies, flags) \
