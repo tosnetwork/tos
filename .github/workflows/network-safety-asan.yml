@@ -6,7 +6,9 @@ name: Network safety ASAN
 # tests run -- and instrumented, so a use-after-free or overflow is caught. The
 # ADNL and overlay cases already run in the normal CTest pass; this workflow
 # builds a second time with AddressSanitizer and runs the whole "network-safety"
-# label, including HTTP listener limits and CONNECT tunnel backpressure/drain.
+# label, including HTTP listener limits and CONNECT tunnel backpressure/drain,
+# and the node build record's decoder and acceptance rules, which read bytes a
+# peer chose.
 #
 # It also checks execution completeness: every expected test must be registered
 # (a removed or relabelled test fails the gate), and the run must actually
@@ -47,6 +49,12 @@ on:
       - 'test/net/quic-test-ports.py'
       - 'test/test-http-server-limits.cpp'
       - 'test/test-rldp-http-tunnel.cpp'
+      - 'validator/nodeinfo/**'
+      - 'validator/CMakeLists.txt'
+      - 'test/test-node-build-record.cpp'
+      - 'test/nodeinfo/**'
+      - 'tl/generate/scheme/tos_api.tl'
+      - 'crypto/pq/pq-launch-limits.h'
       - 'test/pq-native/adnl-ext-output-backpressure-test.cpp'
       - 'test/pq-native/adnl-ext-refusal-close-test.cpp'
       - 'tdutils/td/utils/tests.*'
@@ -110,7 +118,8 @@ jobs:
           test-json-rpc-transport \
           test-adnl-ext-output-backpressure \
           test-adnl-ext-refusal-close \
-          test-rldp-http-tunnel
+          test-rldp-http-tunnel \
+          test-node-build-record
 
     - name: Verify the expected network-safety tests are registered
       working-directory: build-asan
@@ -139,6 +148,7 @@ jobs:
             "test-adnl-ext-output-backpressure",
             "test-adnl-ext-refusal-close",
             "test-rldp-http-tunnel",
+            "test-node-build-record",
         }
         tests = {t["name"]: t for t in json.load(open("network-safety-tests.json"))["tests"]}
         missing = expected - tests.keys()

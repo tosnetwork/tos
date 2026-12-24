@@ -1,0 +1,244 @@
+# Node build record
+
+A validator reports which build it runs in a small record. This page specifies
+the record, the rules a receiver applies before keeping one, the bounded cache
+of kept records and the summary read from it. With the stored vectors in
+`test/nodeinfo/vectors/record` it is meant to be enough to write a second
+implementation that agrees with this one byte for byte and verdict for
+verdict.
+
+The code is `validator/nodeinfo/build-record.{h,cpp}`; the reading of seats
+from a validator set is `validator/nodeinfo/build-record-members.{h,cpp}`.
+
+**Status.** This page describes a library. Nothing in the node sends, receives
+or serves a record yet: no overlay, validator, lite-server or JSON-RPC code
+calls it.
+
+## What a record is, and is not
+
+A record is a statement by whoever holds a validator's transport key: "this
+seat runs this client, built from this commit, and supports the network
+protocol up to this version".
+
+- It is **self-reported**. A holder of the key can report any client, commit
+  or version. The record proves that the key holder said so, and nothing about
+  the binary that runs, about local changes to it or about its build options.
+- It is authenticated by the broadcast signature of an Ed25519 transport key.
+  That is **not post-quantum secure**, and it is weaker than the consensus
+  keys.
+- It is **for display only**. No part of the node may take an action because
+  of a record or of a number computed from records: no vote, no proposal, no
+  change of behaviour. The summary below is a figure for a person to read.
+- An absent record means only that this node holds none now. It does not mean
+  the validator runs an old build, and it is never shown as one.
+
+## The record
+
+```
+nodeinfo.buildRecord network:int256 validator_id:int256 issued_at:int client:int commit:int256 supported_version:int = nodeinfo.BuildRecord;
+```
+
+The record is serialized boxed. Every field has a fixed width, so the
+serialized record is **exactly 112 bytes** and a record has exactly one
+encoding. Integers are 32-bit little-endian; 256-bit fields are 32 bytes in
+the order written.
+
+| Bytes | Field | Content |
+| --- | --- | --- |
+| 0..3 | constructor | `93 6f 08 e1`, the 32-bit value `0xe1086f93` little-endian |
+| 4..35 | `network` | file hash of the zero state of the network the record is for |
+| 36..67 | `validator_id` | the stable identity of the validator whose seat the record is for |
+| 68..71 | `issued_at` | Unix time in seconds at which the record was made, 1 to 2^31-1 |
+| 72..75 | `client` | which implementation: 1 is the C++ node, 2 is the Rust node |
+| 76..95 | `commit` | the 20-byte id of the source commit the build was made from |
+| 96..107 | `commit`, padding | twelve bytes, all zero |
+| 108..111 | `supported_version` | the highest network protocol version the build supports, 0 to 2^31-1 |
+
+Field rules:
+
+- `validator_id` is the identity the validator set lists for the seat, the
+  same value `getBlockProduction` reports as `validator_id`. It is not the
+  transport key and not a consensus key.
+- `issued_at` and `supported_version` are read as signed 32-bit integers. A
+  negative value of either, and an `issued_at` of zero, is outside the range
+  and is refused; there is no unsigned reading of the top bit.
+- `client` is any 32-bit value. A value other than 1 or 2 is accepted and
+  shown as the signed number it encodes.
+- `commit` occupies the first 20 bytes of its 32-byte field, in the order a
+  commit id is written in hexadecimal: the commit `0102…14` is the bytes
+  `01 02 … 14` at offsets 76..95. The remaining 12 bytes must be zero. A build
+  that does not know its commit sends 32 zero bytes, which is shown as an
+  unknown build and never as a commit.
+
+An encoder refuses to produce a record whose `issued_at` or
+`supported_version` is outside its range.
+
+Sample (`encoding.json`, case `sample`):
+
+```
+936f08e1
+000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f   network
+e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff   validator_id
+01214365                                                           issued_at 1698898177
+02000000                                                           client 2
+0102030405060708090a0b0c0d0e0f1011121314                           commit
+000000000000000000000000                                           padding
+0d0c0b0a                                                           supported_version 168496141
+```
+
+## Acceptance
+
+A receiver decides about one delivered payload with a pure function of five
+inputs and of nothing else:
+
+1. **The facts of the entry** the payload arrived through:
+   whether it was a simple broadcast, whether the sender's public key is
+   Ed25519, the length of the broadcast signature, and the broadcast flags.
+   The entry is one that runs only after the overlay has verified the
+   broadcast signature with the sender's full public key.
+2. **The sender's transport identity**: the 256-bit short id of that public
+   key, the SHA-256 of the key's 36-byte serialization (`pub.ed25519`
+   constructor and the 32-byte key).
+3. **The payload bytes.**
+4. **The local view**: the file hash of the receiver's zero state, the
+   receiver's clock in Unix seconds, and the members of ConfigParam 32
+   (previous), 34 (current) and 36 (next), each as a list of pairs
+   (validator id, transport identity), the three lists kept apart. A member's
+   transport identity is the address its descriptor registers; a classical
+   descriptor that registers none has the short id of its Ed25519 key.
+5. **The `issued_at` of the record already held** for the pair (payload's
+   `validator_id`, sender), if one is held.
+
+The rules are applied in this order. The first one that fails is the verdict;
+later rules are not looked at. The verdict names are stable: they are the
+values in the vectors and the labels of counters.
+
+| # | Rule | Verdict when it fails |
+| --- | --- | --- |
+| 1a | the delivery is a simple broadcast | `not_simple_broadcast` |
+| 1b | the sender's public key is Ed25519 | `source_key_not_ed25519` |
+| 1c | the broadcast signature is 64 bytes long | `bad_signature_length` |
+| 1d | the broadcast flags are 0 | `nonzero_flags` |
+| 2a | the payload is exactly 112 bytes long | `bad_length` |
+| 2b | bytes 0..3 are the constructor | `bad_constructor` |
+| 3 | (`validator_id`, sender) equals the pair of one member of the previous, current or next set | `unknown_member_pair` |
+| 4 | `network` equals the receiver's zero state file hash | `wrong_network` |
+| 5a | bytes 96..107 are zero | `nonzero_commit_padding` |
+| 5b | `issued_at` is at least 1 | `issued_at_out_of_range` |
+| 5c | `supported_version` is at least 0 | `supported_version_out_of_range` |
+| 6a | the clock is at most 60 seconds past `issued_at` | `issued_at_too_old` |
+| 6b | the clock is at most 60 seconds short of `issued_at` | `issued_at_too_new` |
+| 7 | `issued_at` is strictly greater than the held record's | `not_newer` |
+
+A payload that passes all of them gets the verdict `accept`.
+
+Notes on the rules:
+
+- **Rule 1** exists because the overlay picks its signature check by key type
+  and one key type accepts every signature, and because other kinds of
+  broadcast can deliver bytes before a signature check of this strength. The
+  same bytes delivered any other way are refused. A flag changes the identity
+  under which the overlay deduplicates a broadcast, so only flags 0 is
+  accepted.
+- **Rule 3 is a match of the pair**, within one member. A validator id listed
+  for one member together with the transport identity of another member is
+  not a seat, whether the two members are in the same set or in different
+  sets. The same transport key may serve one validator in the current set and
+  a different one in the next set; then both pairs are seats, and a record
+  belongs to the one its `validator_id` names. A key that is merely allowed to
+  broadcast, such as one holding a certificate, is no member and is refused
+  here.
+- **Rule 6** is inclusive at 60 seconds in both directions: a clock at
+  `issued_at + 60` or `issued_at - 60` accepts, one at `issued_at + 61` or
+  `issued_at - 61` refuses. The comparison is made without forming a
+  difference that could overflow, so every 64-bit clock value has a verdict.
+- **Rule 7** compares only with the record held for the same pair. An equal
+  `issued_at` is refused. A receiver that holds nothing for the pair, for
+  example just after it started, accepts the first record that passes rules 1
+  to 6, even if the sender has issued a later one; the later one replaces it
+  when it arrives.
+- The bytes of an accepted payload are canonical: encoding the accepted
+  record gives the payload back.
+
+Decoding without a network context is rules 2 and 5 alone, in the order 2a,
+2b, 5a, 5b, 5c; the vectors in `encoding.json` use it.
+
+## The cache
+
+A node keeps at most one accepted record per seat.
+
+- **Key.** The pair (validator id, transport identity): the `validator_id` of
+  the record and the sender it was accepted from. A record accepted for one
+  pair is never shown for another pair, including another validator on the
+  same transport key.
+- **Capacity.** `3 × max_total_validators` seats, with the protocol constant
+  `tos::pq::launch_limits::max_total_validators` (63 seats while that constant
+  is 21). The cache never holds more and never grows.
+- **Sets.** When the sets change (a key block), the cache is given the three
+  member lists again. Seats are admitted in the order current, next,
+  previous, each list in its own order. A pair already admitted through an
+  earlier list takes no further seat; a pair listed twice in one list counts
+  once, with the weight of its first listing. Once all seats are taken, each
+  further distinct pair is left out: the number left out is counted and the
+  cache reports `incomplete`. A member that was left out is not a seat, so
+  its record is refused with `unknown_member_pair`, and it does not appear in
+  the reading of its set.
+- **Removal.** A held record whose pair is in none of the admitted lists is
+  dropped when the sets change. If the pair is admitted again later, it starts
+  without a record.
+- **Offer.** Offering a payload applies the acceptance rules with the admitted
+  seats as the three sets and the held record of the pair as input 5. On
+  `accept` the record replaces the held one and the receiver's clock at that
+  moment is kept as `received_at`. Any other verdict changes nothing.
+
+### State of a seat
+
+Read at a clock value `now`:
+
+| State | Condition |
+| --- | --- |
+| `fresh` | a record is held and `now <= issued_at + 1800` |
+| `stale` | a record is held and `now >= issued_at + 1801` |
+| `none` | no record is held |
+
+The age is counted from `issued_at`, not from `received_at`. A stale seat
+still shows its last record. A reading lists the admitted members of the
+current set or of the next set, in the set's order, each with its weight in
+that set, its state and its record. The next set is absent while ConfigParam
+36 is not set; absent is not the same as an empty list.
+
+### Summary of a set
+
+For one reading:
+
+- `total`, `none` and `stale`: seats and weight;
+- per `supported_version`: seats and weight of the fresh seats reporting it;
+- per (`client`, `commit`): seats and weight of the fresh seats reporting it,
+  with the all-zero commit as its own entry.
+
+Every seat is counted in exactly one of `none`, `stale` and one version. A
+seat that is `none` or `stale` is counted under no version and no build, so a
+cache that holds nothing lists no version and no build at all. Seats and
+weight are separate figures and can disagree; neither is a forecast of a
+vote. The current and the next set are summarized separately and are never
+added together. If a count or a weight sum does not fit its integer type the
+summary is an error rather than a wrapped or capped figure.
+
+## Bounds
+
+| State | Bound | When full |
+| --- | --- | --- |
+| held records | at most one per admitted seat, at most 63 | a record for a pair that is not a seat is refused |
+| admitted seats | 63 distinct pairs across the three lists | further pairs are left out and counted |
+| work per payload | a fixed-size parse and a scan of at most 3 × 63 members | — |
+
+No input from the network can add a key: a payload is stored only under a pair
+the chain's validator sets already list.
+
+## Vectors
+
+`test/nodeinfo/vectors/record` holds the encoding cases, one positive and one
+negative case for every rule with its boundaries, and cache scenarios for a
+transport key shared across sets, a handover from one set to the next, a late
+record, a cold start, a seat that continues, the 1800-second boundary, the
+summary and a set too large for the cache. Its README describes the files.
