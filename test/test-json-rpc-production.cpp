@@ -1169,6 +1169,8 @@ TEST(BlockProduction, member_list_bounds_and_malformed_sets) {
   StateSpec spec;
   spec.seqno = 7000;
   {
+    // The bound is the protocol's ceiling and not a number of this method.
+    static_assert(bp::kMaxMembers == tos::pq::launch_limits::max_total_validators);
     // Exactly the bound is served in full.
     spec.cp34 = members_of(bp::kMaxMembers);
     auto view = read(spec);
