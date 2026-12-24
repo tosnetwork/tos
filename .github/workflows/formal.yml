@@ -18,6 +18,9 @@ on:
       - validator/impl/collator.cpp
       - validator/impl/validate-query.cpp
       - tdutils/td/utils/uint128.h
+      - crypto/vm/cells/CellBuilder.cpp
+      - crypto/vm/cells/CellBuilder.h
+      - crypto/vm/cells/CellTraits.h
       - crypto/vm/boc.h
       - crypto/vm/boc.cpp
       - common/global-version.h

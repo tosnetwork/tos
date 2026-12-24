@@ -5,7 +5,7 @@
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
   check.py bounded    check both quorum paths, send settlement, admission, storage, trials, publication,
-                      action completion, the receiving side, the prices and the rent
+                      cell construction, action completion, the receiving side, the prices and the rent
   check.py mutants    break each checked piece and require the check to fail
   check.py            all three
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
@@ -136,9 +136,10 @@ SOLVERS: dict[str, str] = {
     "any_time": "--z3",
     "every_period": "--z3",
 }
-# `checked_add` finds an overflow by letting the sum wrap. The other proofs are of amounts whose sums
-# do not, and show it; this one is of the sums that do.
-WRAPS = ("nothing_wraps_unseen",)
+# checked_add detects overflow by letting the sum wrap.
+# store_field checks deliberate unsigned truncation by reconstructing the low bits.
+# link_field retains unsigned overflow checking for the actual message tags.
+WRAPS = ("nothing_wraps_unseen", "store_field")
 
 
 ENTRY_MUTANTS = (
@@ -359,6 +360,154 @@ def trials(broken: bool) -> None:
         print(
             "bounded: 4 proofs over layout, storage reading, trial packing and retries in block/transaction.cpp"
         )
+
+
+# These controls must reach the precise link assertion through the production
+# constructor and both no-VM forwarding calls.
+BUILDER_BINDINGS = {
+    ("bits(0)", "bits(1)"): "cb.bits == 0",
+    ("refs_cnt(0)", "refs_cnt(1)"): "cb.refs_cnt == 0",
+    (
+        "return finalize_novm(special);",
+        "return finalize_novm(true);",
+    ): "!made[0].special && !made[1].special",
+    (
+        "finalize_novm_nothrow(special)",
+        "finalize_novm_nothrow(true)",
+    ): "!made[0].special && !made[1].special",
+}
+
+BUILDER_MUTANTS = {
+    "append_slice": (
+        ("new_bits <= Cell::max_bits - bits &&", "new_bits < Cell::max_bits - bits &&"),
+        ("new_refs <= (unsigned)Cell::max_refs", "new_refs < (unsigned)Cell::max_refs"),
+        ("bits += (unsigned)bit_count", "bits += 0"),
+        ("td::BitPtr{data, pos}", "td::BitPtr{data, 0}"),
+        ("cs.data_bits(), len", "cs.data_bits(), 0"),
+        ("cs.prefetch_ref(i)", "cs.prefetch_ref(0)"),
+        ("refs[refs_cnt++] = cs", "refs[refs_cnt] = cs"),
+        ("cs_ref.not_null() &&", "false &&"),
+        ("cs_ref.not_null() &&", "!cs_ref.not_null() ||"),
+    ),
+    "store_field": (
+        ("val_bits > 64", "val_bits >= 64"),
+        ("return new_bits <=", "return new_bits <"),
+        ("(unsigned long long)val <<", "(unsigned long long)0 <<"),
+        ("data, pos, val, top_bits", "data, 0, val, top_bits"),
+        ("refs_cnt < Cell::max_refs", "refs_cnt + 1 < Cell::max_refs"),
+        ("&& ref.not_null()", "&& true"),
+    ),
+    "link_field": (
+        *BUILDER_BINDINGS,
+        ("cb.store_long_bool(3, 2)", "cb.store_long_bool(2, 2)"),
+        ("cb.store_long_bool(1, 1)", "cb.store_long_bool(0, 1)"),
+        ("bits = refs_cnt = 0", "refs_cnt = 0"),
+        ("bits = refs_cnt = 0", "bits = 0"),
+        ("size(), td::mutable_span", "0, td::mutable_span"),
+        ("refs.data(), size_refs()", "refs.data(), 0"),
+        ("res = finalize(special)", "res = finalize(true)"),
+        ("return (res = finalize", "return !(res = finalize"),
+    ),
+}
+
+
+def builder_parts() -> dict[str, str]:
+    folder = ROOT / "crypto/vm/cells"
+    body = (folder / "CellBuilder.cpp").read_text()
+    header = (folder / "CellBuilder.h").read_text()
+    traits = (folder / "CellTraits.h").read_text()
+    for text, declaration in (
+        (traits, "    max_refs = 4,\n    max_bytes = 128,\n    max_bits = 1023,"),
+        (
+            header,
+            "  unsigned bits;\n  unsigned refs_cnt;\n  std::array<Ref<Cell>, Cell::max_refs> refs;\n  mutable unsigned char data[Cell::max_bytes];",
+        ),
+    ):
+        if text.count(declaration) != 1:
+            fail("review the builder representation and cell bounds")
+
+    def extract(text: str, signature: str, indent: str = "") -> str:
+        start = "\n" + indent + signature + " {\n"
+        end = "\n" + indent + "}\n"
+        if text.count(start) != 1:
+            fail(f"expected one definition of {signature}")
+        i = text.index(start)
+        j = text.index(end, i + len(start))
+        return text[i : j + len(end)]
+
+    transaction = (ROOT / "crypto/block/transaction.cpp").read_text()
+    chains = re.findall(
+        r"FAIL_UNLESS_ERRCODE\((cb\.append_cellslice_bool\([^;]*?),\s*ERRCODE_FAIL_ACTION_PHASE\);",
+        transaction,
+    )
+    if len(chains) != 2 or "msg.init" not in chains[0] or "msg.body" not in chains[1]:
+        fail("expected the initializer and body builder expressions in that order")
+    return {
+        "link_init": chains[0] + "\n",
+        "link_body": chains[1] + "\n",
+        "builder_header": "".join(
+            extract(header, sig, "  ")
+            for sig in (
+                "unsigned size_refs() const",
+                "unsigned size() const",
+                "bool finalize_to(Ref<Cell>& res, bool special = false)",
+            )
+        ),
+        "builder": function("crypto/vm/cells/CellBuilder.cpp", "CellBuilder::CellBuilder()")
+        + "".join(
+            extract(body, sig)
+            for sig in (
+                "bool CellBuilder::can_extend_by(std::size_t new_bits, unsigned new_refs) const",
+                "bool CellBuilder::can_extend_by(std::size_t new_bits) const",
+                "inline bool CellBuilder::prepare_reserve(std::size_t bit_count)",
+                "bool CellBuilder::store_long_bool(long long val, unsigned val_bits)",
+                "CellBuilder& CellBuilder::store_long(long long val, unsigned val_bits)",
+                "CellBuilder& CellBuilder::store_long_top(unsigned long long val, unsigned top_bits)",
+                "bool CellBuilder::store_ref_bool(Ref<Cell> ref)",
+                "bool CellBuilder::append_cellslice_bool(const CellSlice& cs)",
+                "bool CellBuilder::append_cellslice_bool(Ref<CellSlice> cs_ref)",
+                "td::Result<Ref<DataCell>> CellBuilder::finalize_novm_nothrow(bool special)",
+                "Ref<DataCell> CellBuilder::finalize_novm(bool special)",
+                "Ref<DataCell> CellBuilder::finalize(bool special)",
+            )
+        ),
+    }
+
+
+def builder(broken: bool) -> None:
+    parts = builder_parts()
+    source = Source("builder.cpp", ROOT, "CellBuilder.cpp", ((),), 3)
+    if source.harnesses() != list(BUILDER_MUTANTS):
+        fail("expected the slice, field and link builder harnesses")
+    with tempfile.TemporaryDirectory() as tmp:
+        for harness, edits in BUILDER_MUTANTS.items():
+            for old, new in edits if broken else (("", ""),):
+                for file, fragment in parts.items():
+                    (Path(tmp) / f"{file}.inc").write_text(fragment)
+                if broken:
+                    targets = [file for file, fragment in parts.items() if old in fragment]
+                    if len(targets) != 1:
+                        fail(f"ambiguous builder mutation {old}")
+                    replace_once(Path(tmp) / f"{targets[0]}.inc", old, new)
+                code, output = source.esbmc(harness, Path(tmp), "--unwind", "5")
+                if broken:
+                    expected = BUILDER_BINDINGS.get((old, new))
+                    if expected and not refuted(code, output, source, (harness, expected)):
+                        fail(f"{harness} must refute {old} -> {new} at {expected}", output)
+                    if (
+                        code == 0
+                        or "VERIFICATION FAILED" not in output
+                        or not re.search(
+                            rf"Violated property:\s+file [^\n]*builder\.cpp [^\n]*function {harness}\s+assertion ",
+                            output,
+                        )
+                    ):
+                        fail(f"{harness} assertions must refute {old} -> {new}", output)
+                    print(f"{harness}: refuted {old!r} -> {new!r}")
+                elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"production {harness}", output)
+    if not broken:
+        print("bounded: 3 proofs over CellBuilder slice, store and link operations")
 
 
 PUBLICATION_MUTANTS = (
@@ -866,6 +1015,7 @@ def bounded() -> None:
     storage(False)
     entry(False)
     trials(False)
+    builder(False)
     completion(False)
     publication(False)
     receiving(False)
@@ -955,6 +1105,7 @@ def mutants() -> None:
     storage(True)
     entry(True)
     trials(True)
+    builder(True)
     completion(True)
     publication(True)
     receiving(True)
@@ -1008,6 +1159,7 @@ def mutants() -> None:
         + len(RENT_MUTANTS)
     )
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
+    extracted += sum(map(len, BUILDER_MUTANTS.values()))
     print(f"mutants: {sum(len(broken) for _, broken in headers) + extracted + 2} refused")
 
 
