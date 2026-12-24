@@ -100,10 +100,15 @@ class Xorshift {
 
 // validators_ext#12 holding post-quantum descriptors with full-size public keys.
 td::Result<td::Ref<vm::Cell>> build_validator_set(const std::vector<ro_verify::ValidatorMember>& members,
-                                                  td::uint32 gen_utime, td::uint64 seed) {
+                                                  td::uint32 gen_utime, td::uint64 seed,
+                                                  td::uint32 declared_total = 0) {
   if (members.empty() || members.size() > 0xffff) {
     return td::Status::Error("a validator set needs between 1 and 65535 members");
   }
+  if (declared_total > 0xffff || (declared_total != 0 && declared_total < members.size())) {
+    return td::Status::Error("a declared total must fit 16 bits and cover the main validators");
+  }
+  const auto total = declared_total != 0 ? declared_total : static_cast<td::uint32>(members.size());
   Xorshift rng{seed};
   vm::Dictionary list{16};
   td::uint64 total_weight = 0;
@@ -137,7 +142,7 @@ td::Result<td::Ref<vm::Cell>> build_validator_set(const std::vector<ro_verify::V
   }
   vm::CellBuilder cb;
   if (!(cb.store_long_bool(0x12, 8) && cb.store_long_bool(gen_utime - 1000, 32) &&
-        cb.store_long_bool(gen_utime + 100000, 32) && cb.store_long_bool(static_cast<long long>(members.size()), 16) &&
+        cb.store_long_bool(gen_utime + 100000, 32) && cb.store_long_bool(static_cast<long long>(total), 16) &&
         cb.store_long_bool(static_cast<long long>(members.size()), 16) &&
         cb.store_long_bool(static_cast<long long>(total_weight), 64) && cb.store_maybe_ref(list.get_root_cell()))) {
     return td::Status::Error("cannot serialize a synthetic validator set");
@@ -198,7 +203,7 @@ td::Result<td::Ref<vm::Cell>> build_state(const StateSpec& spec) {
     }
   }
   if (!spec.cp34.empty()) {
-    TRY_RESULT(cell, build_validator_set(spec.cp34, spec.gen_utime, spec.key_seed));
+    TRY_RESULT(cell, build_validator_set(spec.cp34, spec.gen_utime, spec.key_seed, spec.cp34_declared_total));
     if (!config.set_ref(td::BitArray<32>{static_cast<long long>(34)}, std::move(cell))) {
       return td::Status::Error("cannot store configuration parameter 34");
     }

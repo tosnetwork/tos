@@ -1230,6 +1230,12 @@ target_link_libraries(test-json-rpc-transport PRIVATE validator-engine-json-rpc 
 # against a fake liteserver.
 add_executable(test-json-rpc-account-capability test/test-td-main.cpp test/test-json-rpc-account-capability.cpp)
 target_link_libraries(test-json-rpc-account-capability PRIVATE validator-engine-json-rpc)
+# getBlockProduction: its proof readers and renderer against synthetic states,
+# the server against a scripted backend, and the stored vectors.
+add_executable(test-json-rpc-production test/test-json-rpc-production.cpp)
+target_link_libraries(test-json-rpc-production PRIVATE validator-engine-json-rpc ro-interfaces-test-support)
+target_compile_definitions(test-json-rpc-production PRIVATE
+  BLOCK_PRODUCTION_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/json-rpc/vectors/block-production")
 
 # Drives real CONNECT tunnel actors, and runs the RLDP proxy binary to check
 # how it reads its limits.
@@ -2342,6 +2348,14 @@ if (Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-jsonrpc-spec.py)
   set_tests_properties(jsonrpc-openapi-spec PROPERTIES LABELS "source-guard")
+  # The instrumented request corpus is lenient about every request it sends,
+  # so it must fail when the node gave it nothing to exercise. Runs the corpus
+  # against local stand-in servers; needs no node. The servers take free
+  # loopback ports of their own.
+  add_test(NAME jsonrpc-asan-corpus-requirements
+           COMMAND ${Python3_EXECUTABLE} -B
+                   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_asan_jsonrpc_corpus.py)
+  set_tests_properties(jsonrpc-asan-corpus-requirements PROPERTIES LABELS "source-guard")
   # The real engine binary must refuse to start a write-enabled plaintext
   # JSON-RPC listener on a non-loopback address.
   add_test(NAME json-rpc-startup-refusal
@@ -2361,6 +2375,7 @@ endif()
 tos_test(test-http-server-limits)
 tos_test(test-json-rpc-transport)
 tos_test(test-json-rpc-account-capability)
+tos_test(test-json-rpc-production)
 tos_test(test-rldp-http-tunnel)
 tos_test(test-http-listen-address)
 tos_test(test-reserved-tcp-port)

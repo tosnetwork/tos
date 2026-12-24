@@ -37,11 +37,13 @@ const std::vector<ErrorKind> &all_error_kinds() {
       kNotFound,
       kConfigParamAbsent,
       kBlockUnavailable,
+      kCreatorStatsNotRecorded,
       kPermissionSourceUnsupported,
       kPermissionSourceDeferred,
       kIndexedStateStale,
       kLifecycleImmutable,
       kContractKindUnsupported,
+      kCreatorStatsFormatUnsupported,
       kUpstreamUnavailable,
       kUnsignedBlock,
       kBlockIdMismatch,
@@ -137,7 +139,7 @@ bool is_build_commit_date(td::Slice value) {
   return true;
 }
 
-std::string version_result(td::Slice commit, td::Slice commit_date, ServerRole role) {
+std::string version_result(td::Slice commit, td::Slice commit_date, ServerRole role, std::optional<int> rpc_api) {
   // Both checks admit only characters that need no JSON escaping, so an
   // accepted value is written between quotes as it is.
   td::StringBuilder sb;
@@ -153,7 +155,13 @@ std::string version_result(td::Slice commit, td::Slice commit_date, ServerRole r
   } else {
     sb << "null";
   }
-  sb << ",\"rpc_api\":null,\"role\":\"" << (role == ServerRole::gateway ? "gateway" : "node") << "\"}";
+  sb << ",\"rpc_api\":";
+  if (rpc_api) {
+    sb << *rpc_api;
+  } else {
+    sb << "null";
+  }
+  sb << ",\"role\":\"" << (role == ServerRole::gateway ? "gateway" : "node") << "\"}";
   return sb.as_cslice().str();
 }
 

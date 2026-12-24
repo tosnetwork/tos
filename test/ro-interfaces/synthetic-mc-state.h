@@ -56,6 +56,9 @@ struct StateSpec {
   // Members of ConfigParam 34 and 35. An empty list leaves the parameter out.
   std::vector<ro_verify::ValidatorMember> cp34;
   std::vector<ro_verify::ValidatorMember> cp35;
+  // When non-zero, the member count the header of ConfigParam 34 declares in place of the real
+  // one: a set whose header and list disagree.
+  td::uint32 cp34_declared_total{0};
   // Seeds the deterministic public keys of the members.
   td::uint64 key_seed{1};
   ExtensionLayout extension{ExtensionLayout::Plain};

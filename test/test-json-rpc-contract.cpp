@@ -89,6 +89,27 @@ TEST(JsonRpcContract, reasons_are_unique_and_codes_are_json_rpc_codes) {
   }
 }
 
+TEST(JsonRpcContract, creator_statistics_reasons_share_codes_but_not_names) {
+  // Each travels under the code of its group and is told apart by its reason;
+  // neither can succeed on a retry against the same block.
+  ASSERT_EQ(std::string(rpc::kCreatorStatsNotRecorded.reason), "CREATOR_STATS_NOT_RECORDED");
+  ASSERT_EQ(rpc::kCreatorStatsNotRecorded.code, -32004);
+  ASSERT_TRUE(!rpc::kCreatorStatsNotRecorded.retryable);
+  ASSERT_EQ(std::string(rpc::kCreatorStatsFormatUnsupported.reason), "CREATOR_STATS_FORMAT_UNSUPPORTED");
+  ASSERT_EQ(rpc::kCreatorStatsFormatUnsupported.code, -32006);
+  ASSERT_TRUE(!rpc::kCreatorStatsFormatUnsupported.retryable);
+  std::size_t listed = 0;
+  for (const auto &kind : rpc::all_error_kinds()) {
+    listed += (std::string(kind.reason) == "CREATOR_STATS_NOT_RECORDED" ||
+               std::string(kind.reason) == "CREATOR_STATS_FORMAT_UNSUPPORTED")
+                  ? 1
+                  : 0;
+  }
+  ASSERT_EQ(listed, 2u);
+  // The code alone still means the group's default reason.
+  ASSERT_EQ(std::string(rpc::error_kind_for_code(-32004).reason), "NOT_FOUND");
+}
+
 TEST(JsonRpcContract, codes_map_to_their_default_reasons) {
   ASSERT_EQ(std::string(rpc::error_kind_for_code(-32700).reason), "PARSE_ERROR");
   ASSERT_EQ(std::string(rpc::error_kind_for_code(-32600).reason), "INVALID_REQUEST");
@@ -346,28 +367,37 @@ TEST(JsonRpcContract, a_build_commit_date_has_one_fixed_shape) {
 
 TEST(JsonRpcContract, version_result_is_one_fixed_object) {
   // The exact bytes: member order, no whitespace, rpc_api a JSON null.
-  ASSERT_EQ(rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::node),
+  ASSERT_EQ(rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::node, std::nullopt),
             std::string("{\"client\":\"tos\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\","
                         "\"commit_date\":\"2026-01-02 03:04:05 +0800\",\"rpc_api\":null,\"role\":\"node\"}"));
-  ASSERT_EQ(rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::gateway),
+  ASSERT_EQ(rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::gateway, std::nullopt),
             std::string("{\"client\":\"tos\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\","
                         "\"commit_date\":\"2026-01-02 03:04:05 +0800\",\"rpc_api\":null,\"role\":\"gateway\"}"));
   // A build without the information answers null, each member on its own.
-  ASSERT_EQ(rpc::version_result("", "", rpc::ServerRole::node),
+  ASSERT_EQ(rpc::version_result("", "", rpc::ServerRole::node, std::nullopt),
             std::string("{\"client\":\"tos\",\"commit\":null,\"commit_date\":null,\"rpc_api\":null,"
                         "\"role\":\"node\"}"));
-  ASSERT_EQ(rpc::version_result(kCommit, "", rpc::ServerRole::node),
+  ASSERT_EQ(rpc::version_result(kCommit, "", rpc::ServerRole::node, std::nullopt),
             std::string("{\"client\":\"tos\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\","
                         "\"commit_date\":null,\"rpc_api\":null,\"role\":\"node\"}"));
-  ASSERT_EQ(rpc::version_result("", kCommitDate, rpc::ServerRole::gateway),
+  ASSERT_EQ(rpc::version_result("", kCommitDate, rpc::ServerRole::gateway, std::nullopt),
             std::string("{\"client\":\"tos\",\"commit\":null,\"commit_date\":\"2026-01-02 03:04:05 +0800\","
                         "\"rpc_api\":null,\"role\":\"gateway\"}"));
+  // A server that offers the whole versioned method set states its version
+  // as a JSON number; every other member is unchanged.
+  ASSERT_EQ(rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::node, 1),
+            std::string("{\"client\":\"tos\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\","
+                        "\"commit_date\":\"2026-01-02 03:04:05 +0800\",\"rpc_api\":1,\"role\":\"node\"}"));
+  ASSERT_EQ(rpc::version_result("", "", rpc::ServerRole::gateway, 1),
+            std::string("{\"client\":\"tos\",\"commit\":null,\"commit_date\":null,\"rpc_api\":1,"
+                        "\"role\":\"gateway\"}"));
   // A refused value leaves no trace of itself in the answer.
-  auto hostile = rpc::version_result(kCommit + "\",\"host\":\"x", "2026-01-02 03:04:05 +0800\n", rpc::ServerRole::node);
-  ASSERT_EQ(hostile, rpc::version_result("", "", rpc::ServerRole::node));
+  auto hostile = rpc::version_result(kCommit + "\",\"host\":\"x", "2026-01-02 03:04:05 +0800\n", rpc::ServerRole::node,
+                                     std::nullopt);
+  ASSERT_EQ(hostile, rpc::version_result("", "", rpc::ServerRole::node, std::nullopt));
 
   // It parses, with exactly these members in this order and these types.
-  auto text = rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::node);
+  auto text = rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::node, std::nullopt);
   with_object(text, [](td::JsonObject &object) {
     const std::vector<std::string> order = {"client", "commit", "commit_date", "rpc_api", "role"};
     ASSERT_EQ(object.field_count(), order.size());
@@ -380,7 +410,7 @@ TEST(JsonRpcContract, version_result_is_one_fixed_object) {
     });
     ASSERT_EQ(index, order.size());
   });
-  with_object(rpc::version_result("", "", rpc::ServerRole::node), [](td::JsonObject &object) {
+  with_object(rpc::version_result("", "", rpc::ServerRole::node, std::nullopt), [](td::JsonObject &object) {
     object.foreach ([&](td::Slice name, const td::JsonValue &value) {
       if (name == "commit" || name == "commit_date" || name == "rpc_api") {
         ASSERT_TRUE(value.type() == td::JsonValue::Type::Null);
