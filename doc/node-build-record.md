@@ -8,11 +8,14 @@ implementation that agrees with this one byte for byte and verdict for
 verdict.
 
 The code is `validator/nodeinfo/build-record.{h,cpp}`; the reading of seats
-from a validator set is `validator/nodeinfo/build-record-members.{h,cpp}`.
+from a validator set is `validator/nodeinfo/build-record-members.{h,cpp}`; the
+receiving side is `validator/nodeinfo/build-record-receiver.{h,cpp}`.
 
-**Status.** This page describes a library. Nothing in the node sends, receives
-or serves a record yet: no overlay, validator, lite-server or JSON-RPC code
-calls it.
+**Status.** A node receives records and keeps them: see "The receive path"
+below. Nothing sends a record yet, so on a network of this build every cache
+stays empty and every counter of accepted records stays at zero. Nothing
+serves the cache either: no lite-server query and no JSON-RPC method reads
+it. The only view of it is the node's metrics.
 
 ## What a record is, and is not
 
@@ -183,6 +186,14 @@ A node keeps at most one accepted record per seat.
   cache reports `incomplete`. A member that was left out is not a seat, so
   its record is refused with `unknown_member_pair`, and it does not appear in
   the reading of its set.
+- **Unlisted members.** A member whose seat the reader of the sets cannot
+  name is not in the lists at all: a post-quantum member that registers no
+  transport address names no sender, and a descriptor without a stable
+  identity names no seat. Such members are counted as `unlisted`, apart from
+  the members left out for lack of room, and the cache reports `incomplete`
+  for either reason. While it does, every count taken over the seats is short
+  of the sets by the two numbers and must not be read as a share of the
+  validators.
 - **Removal.** A held record whose pair is in none of the admitted lists is
   dropped when the sets change. If the pair is admitted again later, it starts
   without a record.
@@ -232,6 +243,101 @@ Versions are listed in ascending order. Builds are listed in ascending order
 of `client` as a signed number, and for one `client` in ascending order of
 the 20 commit bytes compared as unsigned bytes from the first.
 
+## The receive path
+
+Step by step, from the wire to the cache. Nothing on this path sends
+anything, and nothing a record says changes what the node does.
+
+1. **The overlay.** A record travels as a *simple broadcast* of the
+   masterchain's public shard overlay, the one overlay every node of the
+   network joins. The overlay checks the broadcast as it checks any other:
+   the date is within 20 seconds of the local clock, the broadcast was not
+   delivered before, the source is eligible under the overlay's rules, and
+   the signature verifies with the source's full public key. A broadcast that
+   fails any of these is dropped there; a bad signature also gets the peer
+   that relayed it refused for a while. None of this is new or changed.
+2. **Forwarding.** A validator's transport key is authorized by the
+   overlay's rules, so the overlay forwards its broadcast to the neighbours
+   and then hands it to the application. Whether and to whom it forwards
+   does not depend on what the application does with the delivery: a node
+   that has never heard of records relays them, and a node that refuses a
+   record has relayed it all the same. (A source the rules do not authorize
+   is forwarded only if the application's check of the payload accepts it,
+   as before; that check knows external messages only, so a record from such
+   a source goes nowhere.)
+3. **The dedicated entry.** A simple broadcast is handed over through an
+   entry of its own (`Overlays::Callback::receive_simple_broadcast`), with
+   the source's full public key, the length of the signature, the flags and
+   the date. No other kind of broadcast, no query and no message uses it. An
+   application that does not implement it receives simple broadcasts as
+   before. The node's own simple broadcasts pass the same checks and reach
+   the same entry, so a node's own record will enter its cache by this path
+   and by no other.
+4. **The shard.** The masterchain's shard reads a payload from this entry as
+   a record if it is exactly 112 bytes and starts with the record's
+   constructor. Every other payload from the entry, and every broadcast from
+   the generic entry, goes on as before; there a record is an unknown
+   broadcast and is dropped without a log line, which is also what a node
+   without this code does with it. The shards of other workchains never read
+   a record: the same bytes on their overlays are unknown broadcasts. The
+   private, fast-sync and custom overlays do not implement the entry.
+5. **The full node.** The shard passes the payload with the entry's facts to
+   the full node, which owns the one cache. At most 256 records wait between
+   the two at any time; one more is dropped and counted as
+   `dropped_queue_full`. The full node computes the sender's transport
+   identity from the public key it was given and offers the payload to the
+   cache with these facts:
+
+   | Fact of rule 1 | Where it comes from |
+   | --- | --- |
+   | simple broadcast | the entry itself: nothing else calls it |
+   | source key is Ed25519 | the type of the public key the overlay verified the signature with |
+   | signature length | the signature of that broadcast |
+   | flags | the flags of that broadcast, which its signature covers |
+
+   The overlay picks the verifier by the type of the source key, and a key of
+   the unsigned type verifies with any signature. That is why the type and
+   the length are facts the rules check, and why "the overlay accepted it" is
+   not enough. The overlay also lets through sources that are not validators,
+   such as a key holding a certificate of a validator; rule 3 refuses them,
+   because their pair is no seat.
+6. **The validator sets.** The full node reads ConfigParam 32, 34 and 36 from
+   the configuration of every key block, at the same moment and from the same
+   configuration as the keys it authorizes on the shard overlays, and gives
+   the three lists to the cache. Until the first such reading the node is
+   *cold*: it offers nothing to the cache and counts each record as
+   `dropped_cold`.
+
+### What an operator sees
+
+The node's metrics endpoint carries, under the node's metric prefix:
+
+| Metric | Meaning |
+| --- | --- |
+| `build_record_received_total{result="accept"}` | records stored |
+| `build_record_received_total{result="<refusal>"}` | records refused, by the name of the first rule broken; one series for each of the 14 names of "Acceptance" |
+| `build_record_received_total{result="dropped_cold"}` | records that arrived before the validator sets were read |
+| `build_record_received_total{result="dropped_queue_full"}` | records dropped because 256 were already waiting |
+| `build_record_cache_warm` | 1 once the validator sets have been read |
+| `build_record_cache_records` | records held |
+| `build_record_cache_seats` | seats admitted |
+| `build_record_cache_left_out` | members without a seat for lack of room |
+| `build_record_cache_unlisted` | members without a seat because it could not be named |
+| `build_record_cache_incomplete` | 1 while either of the two is not zero |
+
+The series are fixed in number: no label carries a sender, a validator or
+anything else a peer chooses. A refusal writes no log line. The one log line
+of this feature is a warning at a key block after which the cache is
+incomplete.
+
+Reading the counters: `not_newer` counts records that arrived after a newer
+one of the same seat, or again after the overlay had forgotten them;
+`unknown_member_pair` counts records of keys that are not,
+or no longer, a seat, among them certificate holders and members left out or
+unlisted; `issued_at_too_old` and `issued_at_too_new` point at a clock, the
+sender's or this node's. `accept` at zero on a network where nobody sends is
+the expected reading of this build.
+
 ## Bounds
 
 | State | Bound | When full |
@@ -239,6 +345,16 @@ the 20 commit bytes compared as unsigned bytes from the first.
 | held records | at most one per admitted seat, at most 63 | a record for a pair that is not a seat is refused |
 | admitted seats | 63 distinct pairs across the three lists | further pairs are left out and counted |
 | work per payload | a fixed-size parse and a scan of at most 3 × 63 members | — |
+| records waiting between the shard and the full node | 256 | one more is dropped and counted |
+| counters | 17 results and 6 gauges, whatever is received | — |
+
+For one received record the node does, at worst: one SHA-256 over 36 bytes
+for the sender's identity, one comparison of the 4-byte constructor, a scan
+of the three lists (at most 189 comparisons of two 32-byte values), one
+lookup and one insertion in a map of at most 63 entries, and two messages
+between actors. It verifies no signature of its own; the one verification
+is the overlay's, which every broadcast gets. A refused record allocates
+nothing that outlives its handling.
 
 No input from the network can add a key: a payload is stored only under a pair
 the chain's validator sets already list.
