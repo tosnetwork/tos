@@ -74,6 +74,10 @@ import Transfer
 #print axioms Transfer.bounced_restores
 #print axioms Transfer.returned_within_value
 #print axioms Transfer.Printed.received_is_printed
+#print axioms Transfer.succeeded_conserves
+#print axioms Transfer.succeeded_is_run
+#print axioms Transfer.succeeded_is_send
+#print axioms Transfer.Printed.succeeded_is_printed
 #print axioms Transfer.Printed.due_eq
 #print axioms Transfer.Printed.gasFee_eq
 #print axioms Transfer.charged_is_accrued

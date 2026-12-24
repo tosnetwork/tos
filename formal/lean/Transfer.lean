@@ -5,6 +5,7 @@ import Transfer.Attempt
 import Transfer.Conservation
 import Transfer.Debt
 import Transfer.Receive
+import Transfer.Succeed
 import Transfer.Rent
 import Transfer.Transfers
 import Transfer.Witness

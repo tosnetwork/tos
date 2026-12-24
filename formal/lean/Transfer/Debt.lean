@@ -4,8 +4,9 @@ SPDX-License-Identifier: LGPL-2.0-or-later
 
 What becomes of an account that cannot pay its rent. An active one is frozen above a first limit; one
 without a running contract is deleted above a second, unless it holds extra currencies, which would
-be lost with it. Nothing else changes the state here, and no money is destroyed at this point: such
-an account has paid all that it had (`changed_has_nothing`). What is credited later is not in here.
+be lost with it. Nothing else changes the state here, and no TOMI is destroyed at this point: such
+an account has paid all the TOMI that it had (`changed_has_nothing`). A frozen account may still hold
+extra currencies. What is credited later is not in here.
 -/
 import Transfer.Printed
 
@@ -34,8 +35,9 @@ theorem payer_is_kept (l : DebtLimits) (active extras : Bool) {rent has : Nat} (
   have : rent - min rent has = 0 := by omega
   cases active <;> cases extras <;> simp [fate, this]
 
-/-- **An account that is frozen or deleted has nothing left.** All it had went into the rent, so a
-deletion destroys no money. -/
+/-- **An account that is frozen or deleted has no TOMI left.** All of its TOMI went into the rent, so a
+deletion destroys none. This says nothing of extra currencies, which a frozen account keeps and
+which keep an account from being deleted (`extras_are_kept`). -/
 theorem changed_has_nothing {l : DebtLimits} {active extras : Bool} {rent has : Nat}
     (h : fate l active extras (rent - min rent has) ≠ .kept) :
     min rent has = has ∧ has - min rent has = 0 := by

@@ -327,6 +327,32 @@ Transfer.Printed.fate_is_printed : ∀ (l : Transfer.DebtLimits) (active extras 
   (m : Transfer.Msg A) (gas fine : Nat) (returned : Bool) (size : Transfer.Size),
   Transfer.Printed.receiving p self balance rent m gas fine returned size =
     Transfer.received p self balance rent m gas fine returned size
+@Transfer.succeeded_conserves : ∀ {A : Type} {p : Transfer.Prices A} {balance rent : Nat} {m : Transfer.Msg A}
+  {gas sent fee : Nat} {s : Transfer.Succeeded},
+  Transfer.succeeded p balance rent m gas sent fee = some s → balance + m.value = s.balance + s.sent + s.fees
+@Transfer.succeeded_is_run : ∀ {A : Type} (p : Transfer.Prices A) (self : A) (balance : Nat) (m : Transfer.Msg A)
+  (o : Transfer.Observed A) (used : Nat),
+  o.compute = Transfer.Compute.done used none →
+    Transfer.run p self balance (Transfer.Inbound.internal m) o =
+      Option.map
+        (fun s =>
+          { balance := s.balance, owed := s.owed, importFee := 0, rentFee := s.rentFee, gasFee := s.gasFee,
+            sendFee := s.actionFee, action := Transfer.Action.none, bounce := Transfer.Bounce.none, out := none })
+        (Transfer.succeeded p balance o.rent m (p.gas.fee used) 0 0)
+@Transfer.succeeded_is_send : ∀ {A : Type} {p : Transfer.Prices A},
+  p.Sane →
+    ∀ (self : A) (balance : Nat) (m : Transfer.Msg A) (o : Transfer.Observed A) (used : Nat) (s : Transfer.Send A)
+      {r : Transfer.Outcome A},
+      o.compute = Transfer.Compute.done used (some s) →
+        Transfer.run p self balance (Transfer.Inbound.internal m) o = some r →
+          Transfer.succeeded p balance o.rent m (p.gas.fee used) (Transfer.heldBy r.out) r.sendFee =
+            some
+              { balance := r.balance, owed := r.owed, rentFee := r.rentFee, gasFee := r.gasFee, actionFee := r.sendFee,
+                sent := Transfer.heldBy r.out }
+@Transfer.Printed.succeeded_is_printed : ∀ {A : Type} (p : Transfer.Prices A) (balance rent : Nat) (m : Transfer.Msg A)
+  (gas sent fee : Nat),
+  Transfer.Printed.succeeding balance rent m.value m.bounce gas sent fee =
+    Transfer.succeeded p balance rent m gas sent fee
 Transfer.Printed.due_eq : ∀ (p : Transfer.RentPrices) (s : Transfer.Size) (seconds owed : Nat),
   Transfer.Printed.due.apply [p.bit, p.cell, s.cells, s.bits, seconds, owed] = p.due s seconds owed
 Transfer.Printed.gasFee_eq : ∀ (p : Transfer.GasPrices) (used : Nat),

@@ -182,9 +182,13 @@ that goes back, if what remains pays for it.
   back. The theorem says that both are the same number.
 - An account that cannot pay its rent is frozen above one limit if it has a contract that runs, and
   deleted above another if it has none and holds no extra currencies (`Debt.lean`). Who pays is kept
-  (`payer_is_kept`), and who is frozen or deleted has paid all it had, so that no money goes with it
-  (`changed_has_nothing`). That is at the end of the storage phase: the value of a message that is credited
+  (`payer_is_kept`), and who is frozen or deleted has paid all of its TOMI, so that none goes with it
+  (`changed_has_nothing`). A frozen account may still hold extra currencies. That is at the end of the storage phase: the value of a message that is credited
   after it is not in this theorem. The printed rules are the same (`fate_is_printed`).
+- A message that succeeds keeps what its actions leave (`Succeed.lean`). What they send away and what they
+  pay are two free amounts, and money is conserved for all of them (`succeeded_conserves`). With no action and
+  with one send this is the transaction of `run` (`succeeded_is_run`, `succeeded_is_send`), so the rules
+  of a send give both amounts. The same printed rules make it up (`succeeded_is_printed`).
 - The definitions are printed as `rules/receive.h` and `rules/receive.rs`, as for a send
   (`received_is_printed`).
 
@@ -199,18 +203,24 @@ against the same printed rules. `test-receive-rules CASES SEED` runs a larger sa
 `esbmc/receiving.cpp` proves the same of the source. `check.py` takes `prepare_storage_phase`,
 `prepare_credit_phase`, the booking of the fine of a failed action phase, the money part of
 `prepare_bounce_phase`, and the order of the phases in both `collator.cpp` and `validate-query.cpp`,
-unchanged; a boundary that is missing or not unique fails the check. Sixteen proofs, one for each way to
-fail, with and without the bounce flag, in the order of the producer and of the validator, hold the rent
+unchanged; a boundary that is missing or not unique fails the check. The end of
+`prepare_action_phase`, from where no action is left, is among them. Twenty-four proofs, one for each way to
+fail and one for success, with and without the bounce flag, in the order of the producer and of the validator, hold the rent
 collected and owed, the credit, the funds and value the contract sees, the final balance, the total
 fees, the fees of the action phase and what goes back to the printed rules. They are for every balance, value, debt, rent, gas charge and fine
 of 120 bits, where balance and value together, and debt and rent together, stay below 120 bits, and
 every price of a bounce below 2^63: the node compares that price as a signed number. They hold for both
-limits on debt, for an active, an uninitialized and a frozen account, with and without extra currencies, and
-prove its state after the storage phase; what is written back at the end is not in
+limits on debt, for an active, an uninitialized and a frozen account, with and without extra currencies
+on the account, and prove its state after the storage phase. The message brings TOMI only. Both callers
+collect rent from a frozen account too (`force_collect`), and so the branch that spares one below the
+limit for deletion is not covered. That the actions of a success took from the balance what they
+sent and paid, and that only a send of all that there is asks for a deletion, is assumed; whether a
+state is above its limits is an input, and so what is put back of code, data and libraries then is not covered,
+nor is the index of an action that is told with a failure; what is written back at the end is not in
 them, nor how the limits are read from the configuration. They are of version 17, with
 due payments and action fines enabled. The proofs run in unbounded integers, and every amount is shown
 to stay below 124 bits, so that no sum wraps. Such integers do not see an unsigned number being cut to
-fewer bits, so four of the proofs, which together run every part of the text except the order of the
+fewer bits, so six of the proofs, which together run every part of the text except the order of the
 validator, are repeated with the real widths. Each proof also has to reach its hard case, and planted
 errors in every part have to be refuted. For each receiving and price control, ESBMC 8.9
 must exit with status 1 and report the exact expected assertion under the matching source file

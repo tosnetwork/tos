@@ -124,7 +124,7 @@ ADAPTER = Source("adapter.cpp", ROOT / "crypto", "block/send-adapter.h", ((),), 
 # How the message ends, whether it is one to bounce, and whose order of the phases runs.
 RECEIVING = [
     f"{ending}_{flag}_{order}"
-    for ending in ("skipped", "failed", "fined", "returned")
+    for ending in ("skipped", "failed", "fined", "returned", "outgrown", "succeeded")
     for flag in ("bounce", "plain")
     for order in ("collated", "checked")
 ]
@@ -1005,7 +1005,8 @@ def completion(broken: bool) -> None:
 # each part of the text with its real widths as well, which is slower.
 BIT_PRECISE = [
     (name, "--bitwuzla")
-    for name in ("skipped_bounce_collated", "failed_bounce_collated", "failed_plain_collated", "fined_plain_collated")
+    for name in ("skipped_bounce_collated", "failed_bounce_collated", "failed_plain_collated", "fined_plain_collated",
+                 "succeeded_bounce_collated", "outgrown_plain_collated")
 ]  # fmt: skip
 # Pin a complete property, even when one edit breaks several rules.
 RENT_PAID = ("follows", "amount(t.storage_phase->fees_collected) == paid")
@@ -1015,20 +1016,30 @@ VALUE_SEEN = (
 )
 RENT_DUE = ("follows", "amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owed")
 FUNDS = ("follows", "amount(t.funds.tomis) == funds")
-SENT = ("follows", "t.sent == goes_back")
-FEES = ("follows", "amount(t.total_fees.tomis) == fees")
-FINE = (
+SENT = (
     "follows",
-    "outcome < fined || (amount(t.action_phase->action_fine) == fine && amount(t.action_phase->total_action_fees) == fine)",
+    "t.sent == goes_back && (!goes_back || amount(t.returned.tomis) == receive_rules::left(back, t.in.price))",
+)
+FEES = ("follows", "amount(t.total_fees.tomis) == fees")
+FINE = ("follows", "outcome < fined || amount(t.action_phase->action_fine) == fined_for")
+BOOKED = ("follows", "outcome < fined || amount(t.action_phase->total_action_fees) == booked")
+LEFT = ("follows", "amount(t.balance.tomis) == left")
+LATER = ("follows", "t.end_lt == t.in.end_lt")
+ONE_LATER = ("follows", "t.end_lt == t.start_lt + 1 && t.action_phase->end_lt == t.start_lt + 1")
+CODE = ("follows", "t.new_code.id == (t.in.new_code ? t.in.new_code : old_code)")
+DATA = ("follows", "t.new_data.id == t.compute_phase->new_data.id")
+RESULT = ("follows", "t.action_phase->result_code == 0 && t.action_phase->result_arg == 0")
+GONE = (
+    "follows",
+    "t.acc_status == (t.in.extras_left ? Account::acc_uninit : Account::acc_deleted)",
 )
 FWD_FEE = ("follows", "t.bounce_phase->fwd_fees == receive_rules::left(t.in.price, t.in.first)")
-RETURNED_VALUE = ("follows", "amount(t.returned.tomis) == receive_rules::left(back, t.in.price)")
 FWD_INPUT = ("compute_fwd_fees", "cells == in.cells && bits == in.bits")
 STATUS = (
     "follows",
     "t.acc_status == (deletes ? Account::acc_deleted : freezes ? Account::acc_frozen : status)",
 )
-MARKED = ("follows", "t.was_frozen == freezes && t.was_deleted == deletes")
+MARKED = ("follows", "t.was_frozen == freezes && t.was_deleted == (deletes || gone)")
 CREDIT = ("follows", "amount(t.credit_phase->credit.tomis) == amount(value)")
 BOUNCE = ("follows", "static_cast<bool>(t.bounce_phase) == returned")
 PRICE = ("message_price", "p.compute_fwd_fees(cells, bits) == rule")
@@ -1053,11 +1064,11 @@ RECEIVING_MUTANTS = (
     ("bounce", "msg_balance.tomis -= compute_phase->gas_fees;", "", "failed_bounce_collated", SENT),
     ("bounce", "msg_balance.tomis -= action_phase->action_fine;", "", "returned_bounce_collated", SENT),
     ("bounce", "bp.fwd_fees -= bp.fwd_fees_collected;", "", "skipped_bounce_collated", FWD_FEE),
-    ("bounce", "td::make_refint(bp.fwd_fees)", "td::make_refint((unsigned)bp.fwd_fees)", "skipped_bounce_collated", RETURNED_VALUE,
+    ("bounce", "td::make_refint(bp.fwd_fees)", "td::make_refint((unsigned)bp.fwd_fees)", "skipped_bounce_collated", SENT,
      "--bitwuzla"),
     ("bounce", "sstat.cells, sstat.bits", "sstat.bits, sstat.cells", "skipped_bounce_collated", FWD_INPUT),
     ("fine", "ap.total_action_fees = ap.action_fine;", "ap.total_action_fees = td::zero_refint();",
-     "fined_plain_collated", FINE),
+     "fined_plain_collated", BOOKED),
     ("storage", "total_due > cfg.freeze_due_limit", "total_due > td::zero_refint()", "failed_bounce_collated", STATUS),
     ("storage", "total_due > cfg.freeze_due_limit", "total_due > cfg.delete_due_limit", "skipped_plain_collated", STATUS),
     ("storage", "total_due > cfg.delete_due_limit && balance.extra.is_null()", "total_due > cfg.delete_due_limit",
@@ -1072,6 +1083,26 @@ RECEIVING_MUTANTS = (
     ("collate", "*storage_phase_cfg, true, true", "*storage_phase_cfg, true, false", "failed_plain_collated", VALUE_SEEN),
     ("validate", "|| trs->action_phase->bounce", "", "returned_bounce_checked", BOUNCE),
     ("validate", "true, need_credit_phase", "true, false", "failed_plain_checked", VALUE_SEEN),
+    ("done", "ap.total_action_fees += ap.action_fine;", "", "succeeded_bounce_collated", BOOKED),
+    ("done", "ap.remaining_balance += ap.reserved_balance;", "", "succeeded_plain_collated", LEFT),
+    ("done", "balance = ap.remaining_balance;", "", "succeeded_bounce_checked", LEFT),
+    ("done", "ap.total_action_fees;  // NB", "ap.action_fine;  // NB", "succeeded_plain_checked", FEES),
+    ("done", "(ap.remaining_balance.is_zero() ? Account::acc_deleted : Account::acc_uninit)", "Account::acc_deleted",
+     "succeeded_bounce_collated", GONE),
+    ("done", "was_deleted = true;", "", "succeeded_plain_collated", MARKED),
+    ("done", "msg_balance_remaining = msg_balance_remaining_before_actions;", "", "outgrown_bounce_collated", SENT),
+    ("done", "balance.tomis -= ap.action_fine;", "", "outgrown_plain_checked", LEFT),
+    ("done", "ap.action_fine, ap.fail_action_fine", "ap.action_fine, td::zero_refint()", "outgrown_bounce_checked", FINE),
+    ("done", "end_lt = ap.end_lt;", "", "succeeded_plain_collated", LATER),
+    ("done", "end_lt = ap.end_lt = start_lt + 1;", "", "outgrown_plain_collated", ONE_LATER),
+    ("done", "end_lt = ap.end_lt = start_lt + 1;", "end_lt = ap.end_lt = (unsigned short)(start_lt + 1);",
+     "outgrown_plain_collated", ONE_LATER, "--bitwuzla"),
+    ("done", "new_code = ap.new_code;", "", "succeeded_bounce_checked", CODE),
+    ("done", "new_data = compute_phase->new_data;", "", "succeeded_plain_checked", DATA),
+    ("done", "ap.result_arg = 0;", "", "succeeded_bounce_collated", RESULT),
+    ("done", "ap.result_code = 0;", "", "succeeded_plain_checked", RESULT),
+    ("collate", "trans->action_phase->state_exceeds_limits || ", "", "outgrown_bounce_collated", BOUNCE),
+    ("validate", "trs->action_phase->state_exceeds_limits || ", "", "outgrown_bounce_checked", BOUNCE),
 )  # fmt: skip
 
 
@@ -1113,6 +1144,11 @@ def refuted(code: int, output: str, source: Source, expected: tuple[str, str]) -
 
 def receiving(broken: bool) -> None:
     node = "crypto/block/transaction.cpp"
+    # The end of the action phase, from where no action is left.
+    done = "  if (cfg.action_fine_enabled) {\n    ap.total_action_fees += ap.action_fine;"
+    actions = function(node, "bool Transaction::prepare_action_phase(")
+    if actions.count(done) != 1:
+        fail(f"one end of the action phase in {node}")
     parts = {
         "cap": between(node, "td::RefInt256 cap_failed_action_fine(", "bool reject_deploy_with_libraries("),
         "storage": function(node, "bool Transaction::prepare_storage_phase("),
@@ -1126,6 +1162,7 @@ def receiving(broken: bool) -> None:
             node, '      LOG(DEBUG) << "invalid action " << ap.result_arg << " in action list: error',
             "    }\n  }\n\n  if (cfg.action_fine_enabled) {\n    ap.total_action_fees += ap.action_fine;",
         ),
+        "done": actions[actions.index(done) :].removesuffix("}\n"),
         "bounce": between(
             node, "  // compute forwarding fees\n  bp.fwd_fees =", "  // serialize outbound message\n"
         ),
