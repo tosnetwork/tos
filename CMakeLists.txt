@@ -2319,6 +2319,15 @@ if (Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-json-rpc-startup-refusal.py
                    --binary $<TARGET_FILE:validator-engine>)
+  # The real standalone service must describe itself in getVersion: role
+  # gateway, with the build values the engine of the same build prints.
+  add_test(NAME rpc-gateway-version
+           COMMAND ${Python3_EXECUTABLE}
+                   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-rpc-gateway-version.py
+                   --binary $<TARGET_FILE:tos-rpc>
+                   --engine $<TARGET_FILE:validator-engine>)
+  # The test runs the standalone service, which no other test target builds.
+  add_dependencies(all-tests tos-rpc)
 endif()
 tos_test(test-http-server-limits)
 tos_test(test-json-rpc-transport)
@@ -2618,7 +2627,9 @@ if (NOT TOS_ONLY_TOSLIB AND NOT USE_EMSCRIPTEN AND NOT EMSCRIPTEN)
     add_test(NAME archive-reader-no-package-sync COMMAND test-archive-prune --reader-package-sync)
     add_test(NAME archive-reader-no-package-repair COMMAND test-archive-prune --reader-package-repair)
     add_test(NAME archive-reader-no-node-writes COMMAND test-archive-prune --reader-write-guards)
+    add_test(NAME archive-slice-reopen COMMAND test-archive-prune --slice-reopen)
     set_tests_properties(archive-reader-no-package-sync archive-reader-no-package-repair archive-reader-no-node-writes
+      archive-slice-reopen
       PROPERTIES TIMEOUT 90 ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:test-fsync-count-shim>")
   endif()
 endif()
