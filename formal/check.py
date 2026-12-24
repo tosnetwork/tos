@@ -226,6 +226,21 @@ def entry(broken: bool) -> None:
 
 
 TRIAL_MUTANTS = {
+    "layout": (
+        ("if (redoing >= 1)", "if (redoing == 1)"),
+        ("size_refs() >= 2", "size_refs() > 2"),
+        ("fetch_ulong(2) == 2", "fetch_ulong(2) != 2"),
+        ("store_long_bool(3, 2)", "store_long_bool(2, 2)"),
+        ("redoing = 2;", "redoing = 1;"),
+        ("redoing >= 2", "redoing >= 1"),
+        ("size_ext() > 1", "size_ext() >= 1"),
+        ("prefetch_ulong(1) == 0", "prefetch_ulong(1) == 1"),
+        ("store_long_bool(1, 1)", "store_long_bool(1, 2)"),
+        ("msg.body = vm::load_cell_slice_ref(cell);", ""),
+        ("msg.init = vm::load_cell_slice_ref(cell);", ""),
+        ("ERRCODE_FAIL_ACTION_PHASE = -666", "ERRCODE_FAIL_ACTION_PHASE = -1"),
+        ("return (err);", "return 0;"),
+    ),
     "reading": (
         ("stat(budget)", "stat(0)"),
         ("{msg.init, msg.body}", "{msg.body, msg.init}"),
@@ -277,14 +292,37 @@ def trials(broken: bool) -> None:
     stop = "#ifdef TOS_TEST_PLAIN_SEND\n      if (plain_stop == 5)\n        return {};\n#endif\n      Book after{};"
     closing = "    };\n    if (auto result = attempt())"
     original = "  }\n#endif\n  // fetch message pricing info"
-    markers = (action, reserve, start, amount, stop, closing, original)
+    errors = "#define FAIL_UNLESS_ERRCODE_MSG(condition, err, msg)"
+    end_errors = "#define FAIL_UNLESS_ERRCODE(condition, err)"
+    failure = "static constexpr int ERRCODE_FAIL_ACTION_PHASE = -666;"
+    layout = "  if (redoing >= 1) {"
+    header = "  block::gen::CommonMsgInfoRelaxed::Record_int_msg_info info;\n  bool ext_msg = msg.info->prefetch_ulong(1);"
+    markers = (
+        errors,
+        end_errors,
+        failure,
+        action,
+        reserve,
+        layout,
+        header,
+        start,
+        amount,
+        stop,
+        closing,
+        original,
+    )
     if any(text.count(m) != 1 for m in markers):
         fail("unique trial and retry boundaries")
     offsets = [text.index(m) for m in markers]
     if offsets != sorted(offsets):
         fail("trial and retry order")
-    a, b, c, d, e, f, g = offsets
+    first, last, code_at, a, b, left, right, c, d, e, f, g = offsets
+    macros = text[first : text.index("\n\n", last) + 1]
     pieces = {
+        "layout": {
+            "layout_errors": macros + text[code_at : code_at + len(failure)] + "\n",
+            "layout": text[left:right],
+        },
         "reading": {"reading": text[c:d]},
         "trial": {"trial": text[d:e]},
         "retry": {"retry": text[a + len(action) : b], "fallback": text[f + len("    };\n") : g]},
@@ -319,7 +357,7 @@ def trials(broken: bool) -> None:
                     fail(f"production {name}", output)
     if not broken:
         print(
-            "bounded: 3 proofs over storage reading, trial packing and retries in block/transaction.cpp"
+            "bounded: 4 proofs over layout, storage reading, trial packing and retries in block/transaction.cpp"
         )
 
 
