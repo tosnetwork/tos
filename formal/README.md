@@ -278,9 +278,9 @@ address. The rules are printed as `rules/kept.h` and `rules/kept.rs`.
 Five proofs, one for each thing the phases can leave (a deleted account, one without a state, one that froze just now or
 before, an active one), prove every field that is written and its order, the state a frozen hash is made of, the status that the
 transaction tells, and what the next transaction of the block finds, for amounts below 2^120 and versions 12 to 17. A debt
-stays with an account that was deleted. Not covered: the count of the cells and the hash of its
+stays with an account that was deleted for the rest of the block; what is written of it has none. Cells are models as in the proof before, an address is 267 bits, and extra currencies are one bit and one cell. Not covered: the count of the cells and the hash of its
 dictionary, which are any, and only an active account is assumed to have such a hash; an account with a rewritten address; the final check of the written account against its
-schema; and that the phases leave one of the five.
+schema; `serialize`, which puts the status and the hashes in the transaction; and that the phases leave one of the five.
 
 In the random test the gas used, the
 fine and the size of the message that goes back are taken from the node and not derived. The return of a message whose account state grew too large, more than one storage price period,

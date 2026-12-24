@@ -150,6 +150,7 @@ struct CellBuilder {
     return put(kRef, cell.id, 1, cell.id != 0);
   }
   bool append_cellslice_bool(const CellSlice& s) {
+    assert(s.skipped == 0);
     return s.kind == kStorage ? put(s.kind, s.cell, bits_of[s.cell], below[s.cell]) : put(s.kind, s.cell, 267, 0);
   }
   // The builder is empty afterwards and can begin another cell.
@@ -333,13 +334,14 @@ void leaves() {
                                     : Account::acc_frozen;
   t.was_frozen = ended == kFroze;
   t.was_deleted = ended == kDeleted && nondet_bool();
-  t.was_activated = ended != kUninit && nondet_bool();
+  // An account that was deleted on request while it holds other currencies is one without a state.
+  t.was_activated = nondet_bool();
   t.was_created = nondet_bool();
   t.frozen_hash = acc.state_hash;
   t.new_tick = nondet_bool();
   t.new_tock = nondet_bool();
   t.new_fixed_prefix_length = nondet_int();
-  __ESBMC_assume(t.new_fixed_prefix_length >= 0 && t.new_fixed_prefix_length <= 30);
+  __ESBMC_assume(t.new_fixed_prefix_length >= 0 && t.new_fixed_prefix_length <= 31);
   t.start_lt = nondet_ulong();
   t.end_lt = nondet_ulong();
   __ESBMC_assume(acc.last_trans_end_lt_ <= t.start_lt && t.start_lt < t.end_lt);
@@ -348,12 +350,18 @@ void leaves() {
   constexpr __int128 kMost = static_cast<__int128>(1) << 120;
   __ESBMC_assume(value >= 0 && value < kMost && debt >= 0 && debt < kMost);
   t.balance = {{value}, nondet_bool() ? 9 : 0};
+  __ESBMC_assume(ended != kUninit || !t.was_activated || !t.balance.is_zero());
+  t.was_deleted = t.was_deleted || (ended == kUninit && t.was_activated);
   t.due_payment = {debt, nondet_bool()};
   t.new_code = {nondet_bool() ? 11 : 0};
   t.new_data = {nondet_bool() ? 12 : 0};
   t.new_library = {nondet_bool() ? 13 : 0};
   t.my_addr = {kAddress, 2};
   t.root = {kRoot};
+  // So it is in every account whose contract ran.
+  t.force_remove_anycast_address = nondet_bool();
+  t.new_addr_rewrite_length = t.force_remove_anycast_address ? 0 : -1;
+  t.orig_addr_rewrite_set = t.force_remove_anycast_address && nondet_bool();
   const Transaction before = t;
 
   SerializeConfig cfg{nondet_int(), true};
@@ -409,6 +417,7 @@ void leaves() {
     holds_state(2, 0, false, before);
   }
   const Slice state = t.new_inner_state;
+  const bool had_count = acc.account_storage_stat.there, counted_anew = t.new_account_storage_stat.there;
 
   // What the next transaction of the block finds.
   assert(t.commit(acc).id == kRoot);
@@ -419,7 +428,19 @@ void leaves() {
   assert(acc.due_payment.there == before.due_payment.there && acc.due_payment.n == debt);
   assert(acc.last_paid == before.last_paid);
   assert(acc.last_trans_lt_ == before.start_lt && acc.last_trans_end_lt_ == before.end_lt);
-  assert(left == 0 || (acc.storage_used.cells == t.new_storage_used.cells && acc.storage.cell == storage));
+  if (left != 0) {
+    assert(acc.storage.cell == storage && acc.storage.skipped == 0);
+    assert(acc.storage_used.cells == t.new_storage_used.cells && acc.storage_used.bits == t.new_storage_used.bits);
+    assert(acc.storage_dict_hash.there == t.new_storage_dict_hash.there);
+    assert(!acc.storage_dict_hash || acc.storage_dict_hash.held == t.new_storage_dict_hash.held);
+    // What was counted last is what the next count starts from.
+    assert(acc.account_storage_stat.there == (had_count || counted_anew));
+    assert(!acc.account_storage_stat || acc.account_storage_stat.held.id == (counted_anew ? 7 : 5));
+    // Without a state the address goes back to the one that is not rewritten.
+    assert(acc.my_addr.cell == (told >= 2 ? 2 : 1));
+    assert(acc.inner_state.kind == state.kind && acc.inner_state.cell == state.cell &&
+           acc.inner_state.skipped == state.skipped);
+  }
   const bool active = left == 3;
   assert(acc.code.id == (active ? before.new_code.id : 0) && acc.data.id == (active ? before.new_data.id : 0) &&
          acc.library.id == (active ? before.new_library.id : 0));
