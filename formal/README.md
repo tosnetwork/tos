@@ -183,7 +183,8 @@ that goes back, if what remains pays for it.
 - An account that cannot pay its rent is frozen above one limit if it has a contract that runs, and
   deleted above another if it has none and holds no extra currencies (`Debt.lean`). Who pays is kept
   (`payer_is_kept`), and who is frozen or deleted has paid all it had, so that no money goes with it
-  (`changed_has_nothing`).
+  (`changed_has_nothing`). That is at the end of the storage phase: the value of a message that is credited
+  after it is not in this theorem. The printed rules are the same (`fate_is_printed`).
 - The definitions are printed as `rules/receive.h` and `rules/receive.rs`, as for a send
   (`received_is_printed`).
 
@@ -205,7 +206,8 @@ fees, the fees of the action phase and what goes back to the printed rules. They
 of 120 bits, where balance and value together, and debt and rent together, stay below 120 bits, and
 every price of a bounce below 2^63: the node compares that price as a signed number. They hold for both
 limits on debt, for an active, an uninitialized and a frozen account, with and without extra currencies, and
-prove its state after the storage phase; what is written back at the end is not in them. They are of version 17, with
+prove its state after the storage phase; what is written back at the end is not in
+them, nor how the limits are read from the configuration. They are of version 17, with
 due payments and action fines enabled. The proofs run in unbounded integers, and every amount is shown
 to stay below 124 bits, so that no sum wraps. Such integers do not see an unsigned number being cut to
 fewer bits, so four of the proofs, which together run every part of the text except the order of the

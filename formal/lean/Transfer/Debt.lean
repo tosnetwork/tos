@@ -4,8 +4,8 @@ SPDX-License-Identifier: LGPL-2.0-or-later
 
 What becomes of an account that cannot pay its rent. An active one is frozen above a first limit; one
 without a running contract is deleted above a second, unless it holds extra currencies, which would
-be lost with it. Nothing else changes the state here, and no money is destroyed: such an account has
-paid all that it had (`changed_has_nothing`).
+be lost with it. Nothing else changes the state here, and no money is destroyed at this point: such
+an account has paid all that it had (`changed_has_nothing`). What is credited later is not in here.
 -/
 import Transfer.Printed
 
