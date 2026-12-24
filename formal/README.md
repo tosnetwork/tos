@@ -182,8 +182,8 @@ that goes back, if what remains pays for it.
   back. The theorem says that both are the same number.
 - An account that cannot pay its rent is frozen above one limit if it has a contract that runs, and
   deleted above another if it has none and holds no extra currencies (`Debt.lean`). Who pays is kept
-  (`payer_is_kept`), and who is frozen or deleted has paid all it had, so that no money goes with it
-  (`changed_has_nothing`). That is at the end of the storage phase: the value of a message that is credited
+  (`payer_is_kept`), and who is frozen or deleted has paid all of its TOMI, so that none goes with it
+  (`changed_has_nothing`). A frozen account may still hold extra currencies. That is at the end of the storage phase: the value of a message that is credited
   after it is not in this theorem. The printed rules are the same (`fate_is_printed`).
 - A message that succeeds keeps what its actions leave (`Succeed.lean`). What they send away and what they
   pay are two free amounts, and money is conserved for all of them (`succeeded_conserves`). With no action and
@@ -210,8 +210,10 @@ collected and owed, the credit, the funds and value the contract sees, the final
 fees, the fees of the action phase and what goes back to the printed rules. They are for every balance, value, debt, rent, gas charge and fine
 of 120 bits, where balance and value together, and debt and rent together, stay below 120 bits, and
 every price of a bounce below 2^63: the node compares that price as a signed number. They hold for both
-limits on debt, for an active, an uninitialized and a frozen account, with and without extra currencies, and
-prove its state after the storage phase; that the actions of a success took from the balance what they
+limits on debt, for an active, an uninitialized and a frozen account, with and without extra currencies
+on the account, and prove its state after the storage phase. The message brings TOMI only. Both callers
+collect rent from a frozen account too (`force_collect`), and so the branch that spares one below the
+limit for deletion is not covered. That the actions of a success took from the balance what they
 sent and paid, and that only a send of all that there is asks for a deletion, is assumed; whether a
 state is above its limits is an input, and so what is put back of code, data and libraries then is not covered,
 nor is the index of an action that is told with a failure; what is written back at the end is not in
