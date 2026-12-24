@@ -459,3 +459,25 @@ the projection between the two extracted fragments, amount and collection
 operations, and the absence of a bounce request. It does not establish
 the entry conditions, storage-stat computation, external errors, inbound
 message accounting or subsequent transaction phases.
+
+### Publication through action completion
+
+The second completion harness passes one action phase through both
+extracted fragments. The production publication code supplies the result
+and all phase fields consumed by completion. The harness checks the
+returned code independently before checking the final state.
+
+Starting at finish, the harness varies the initial balance, debit, fine
+and fee components over nonnegative 120-bit amounts, both 64-bit size
+counts and logical times with room for two increments. Each of five
+conversions may fail independently. A conversion failure or insufficient
+funds leaves the phase unchanged and stops the harness before completion.
+For handled sends, ignored refusals and hard errors 37, 40 and 47, the
+proof checks the committed state with and without a state-limit rollback,
+including the capped fine. Nine additional controls perturb publication
+and must violate assertions in the combined harness.
+
+The single-action assumptions above still apply. This proof assumes the
+input to finish and models the message as a token. It does not verify
+activation, retry routing, wire encoding, legacy fallback, serialized
+balances or allocation of the output vector.
