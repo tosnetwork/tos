@@ -130,7 +130,9 @@ def check_called_workflow_groups(texts):
             if group is None:
                 continue
             if "github.workflow " not in group:
-                raise ValueError(f"{called}: a direct run and a run called by {caller} share a group")
+                raise ValueError(
+                    f"{called}: a direct run and a run called by {caller} share a group"
+                )
             if group == concurrency_group(text):
                 raise ValueError(f"{called}: shares the group of its caller {caller}")
     return calls
