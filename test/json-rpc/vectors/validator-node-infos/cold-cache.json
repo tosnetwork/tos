@@ -1,0 +1,21 @@
+{
+  "description": "The node has not read the validator sets yet. cache_warm is false, both sets are null and nothing is summarized: the answer says nothing about any validator.",
+  "request": {"jsonrpc":"2.0","id":1,"method":"getValidatorNodeInfos","params":{}},
+  "query": "liteServer.getNodeBuildRecords",
+  "answer": {
+    "bytes": "dNnR4gAAAABOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk4BARsbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGwICAGgxawAAAAA3l3m8AAAAAAAAAAAAAAAA",
+    "fields": {
+      "zero_state_file_hash": "4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e0101",
+      "instance": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b0202",
+      "now": 1798400000,
+      "cache_warm": false,
+      "cache_warm_since": null,
+      "sets_seqno": null,
+      "left_out": 0,
+      "unlisted": 0,
+      "current": [],
+      "next": null
+    }
+  },
+  "result_file": "cold-cache.result.json"
+}

@@ -1241,6 +1241,14 @@ add_executable(test-json-rpc-production test/test-json-rpc-production.cpp)
 target_link_libraries(test-json-rpc-production PRIVATE validator-engine-json-rpc ro-interfaces-test-support)
 target_compile_definitions(test-json-rpc-production PRIVATE
   BLOCK_PRODUCTION_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/json-rpc/vectors/block-production")
+# getValidatorNodeInfos: the reading of the node build record cache as the
+# lite-server query carries it and as the result shows it, the server against
+# a scripted backend, and the stored vectors.
+add_executable(test-json-rpc-node-infos test/test-json-rpc-node-infos.cpp)
+target_link_libraries(test-json-rpc-node-infos PRIVATE validator-engine-json-rpc validator-nodeinfo-lite
+                      validator-nodeinfo-receiver)
+target_compile_definitions(test-json-rpc-node-infos PRIVATE
+  VALIDATOR_NODE_INFOS_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/json-rpc/vectors/validator-node-infos")
 
 # The node build record: encoding, acceptance rules, cache and summary, against
 # hand-stated tables, the stored vectors and random input.
@@ -2406,6 +2414,7 @@ tos_test(test-http-server-limits)
 tos_test(test-json-rpc-transport)
 tos_test(test-json-rpc-account-capability)
 tos_test(test-json-rpc-production)
+tos_test(test-json-rpc-node-infos)
 tos_test(test-node-build-record)
 tos_test(test-node-build-record-receive)
 tos_test(test-full-node-build-record)

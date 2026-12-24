@@ -365,6 +365,124 @@ paths:
         '401': {'$ref': '#/components/responses/Unauthorized'}
         '415': {'$ref': '#/components/responses/UnsupportedMediaType'}
         '429': {'$ref': '#/components/responses/RateLimited'}
+  /getValidatorNodeInfos:
+    get:
+      operationId: getValidatorNodeInfos_get
+      summary: 'Node build records one node holds for the current and next validator set'
+      tags: [blocks]
+      description: >-
+        The node build records one node holds for the validator sets it last read: for each seat of the
+        current set (ConfigParam 34) and, apart from it, of the next set (ConfigParam 36), whether the node
+        holds a record, and what the record says. No parameters, and members of the params object are
+        ignored; in particular there is no block or height to read at, because the records are what the
+        node holds now and are never matched to an earlier set. `key_block_seqno` says which key block the
+        seats were last read from, and `now` the node's clock at the reading. What the answer is and is
+        not: every record is SELF-REPORTED by whoever holds a validator's transport key, which can report
+        any client, commit and version, and it is authenticated by a signature that is not post-quantum
+        secure. The answer is ONE NODE'S VIEW: it is UNPROVEN, it names no block and carries no proof, two
+        nodes may answer differently at the same moment, and behind a gateway it is the view of the node
+        the gateway asked (`backend_instance` changes when that is another node or the same node
+        restarted). Nothing may act on it. The method gives NO VERDICT: it lists and counts, and it states
+        no share, no threshold and no readiness; seats and weight are separate figures that can disagree,
+        and neither forecasts a vote. The two sets are summarized apart and are never to be added. A seat
+        is `fresh` while the node's clock is at most 1800 seconds past the record's `issued_at`, `stale`
+        from 1801 seconds on (the last record is still shown, and counts under no version and no build),
+        and `none` when the node holds no record for it now. `none` does NOT mean the validator runs an
+        old build: it means only that this node holds nothing for that seat, as for a validator that
+        sends nothing, one whose records did not reach this node, a seat that joined after its last
+        record, or a node that started a moment ago. `cache_warm` false means the node has not read the
+        validator sets yet: then both sets are null and the answer says nothing about any validator. True
+        means only that the sets have been read; it does not say that the node has listened long enough
+        to have heard every validator (`cache_warm_since` gives the time to judge that by), and a node
+        that is not in sync refuses the query unless its operator lets it serve while out of sync. `incomplete`
+        true means the lists are not all the members of the node's sets -- `left_out` members found no
+        room in the cache and `unlisted` members name no seat -- so no count is a share of the
+        validators. `next` null means the next set is not decided, which is not the same as a set without
+        validators and says nothing about readiness. Errors: a node that cannot be reached in time, is
+        not in sync or is at its bound for these queries answers UPSTREAM_UNAVAILABLE; a node that does
+        not know the query, as one of an earlier build, fails it and the method answers INTERNAL_ERROR --
+        never an empty success; an answer that is not a well-formed answer of the query answers
+        EVIDENCE_INVALID; a set larger than the protocol's validator-set ceiling, an answer over its size
+        bound, or a seat count or weight sum that does not fit its type answers RESOURCE_LIMIT and no
+        part of a result; a request past the server's concurrency bounds answers RATE_LIMITED, and one of
+        those bounds is the number of this method's queries the node still holds; a call that does not
+        finish within its deadline answers UPSTREAM_UNAVAILABLE. Nothing is kept between calls. The exact
+        commits show the patch level of every validator that reports, so a public proxy should forward
+        this method only by explicit choice.
+      responses:
+        '200':
+          description: 'Method answer (success or error). Always HTTP 200.'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - allOf:
+                      - {'$ref': '#/components/schemas/JsonRpcSuccess'}
+                      - {properties: {result: {'$ref': '#/components/schemas/ValidatorNodeInfos'}}}
+                  - {'$ref': '#/components/schemas/JsonRpcError'}
+        '401': {'$ref': '#/components/responses/Unauthorized'}
+        '429': {'$ref': '#/components/responses/RateLimited'}
+    post:
+      operationId: getValidatorNodeInfos
+      summary: 'Node build records one node holds for the current and next validator set'
+      tags: [blocks]
+      description: >-
+        The node build records one node holds for the validator sets it last read: for each seat of the
+        current set (ConfigParam 34) and, apart from it, of the next set (ConfigParam 36), whether the node
+        holds a record, and what the record says. No parameters, and members of the params object are
+        ignored; in particular there is no block or height to read at, because the records are what the
+        node holds now and are never matched to an earlier set. `key_block_seqno` says which key block the
+        seats were last read from, and `now` the node's clock at the reading. What the answer is and is
+        not: every record is SELF-REPORTED by whoever holds a validator's transport key, which can report
+        any client, commit and version, and it is authenticated by a signature that is not post-quantum
+        secure. The answer is ONE NODE'S VIEW: it is UNPROVEN, it names no block and carries no proof, two
+        nodes may answer differently at the same moment, and behind a gateway it is the view of the node
+        the gateway asked (`backend_instance` changes when that is another node or the same node
+        restarted). Nothing may act on it. The method gives NO VERDICT: it lists and counts, and it states
+        no share, no threshold and no readiness; seats and weight are separate figures that can disagree,
+        and neither forecasts a vote. The two sets are summarized apart and are never to be added. A seat
+        is `fresh` while the node's clock is at most 1800 seconds past the record's `issued_at`, `stale`
+        from 1801 seconds on (the last record is still shown, and counts under no version and no build),
+        and `none` when the node holds no record for it now. `none` does NOT mean the validator runs an
+        old build: it means only that this node holds nothing for that seat, as for a validator that
+        sends nothing, one whose records did not reach this node, a seat that joined after its last
+        record, or a node that started a moment ago. `cache_warm` false means the node has not read the
+        validator sets yet: then both sets are null and the answer says nothing about any validator. True
+        means only that the sets have been read; it does not say that the node has listened long enough
+        to have heard every validator (`cache_warm_since` gives the time to judge that by), and a node
+        that is not in sync refuses the query unless its operator lets it serve while out of sync. `incomplete`
+        true means the lists are not all the members of the node's sets -- `left_out` members found no
+        room in the cache and `unlisted` members name no seat -- so no count is a share of the
+        validators. `next` null means the next set is not decided, which is not the same as a set without
+        validators and says nothing about readiness. Errors: a node that cannot be reached in time, is
+        not in sync or is at its bound for these queries answers UPSTREAM_UNAVAILABLE; a node that does
+        not know the query, as one of an earlier build, fails it and the method answers INTERNAL_ERROR --
+        never an empty success; an answer that is not a well-formed answer of the query answers
+        EVIDENCE_INVALID; a set larger than the protocol's validator-set ceiling, an answer over its size
+        bound, or a seat count or weight sum that does not fit its type answers RESOURCE_LIMIT and no
+        part of a result; a request past the server's concurrency bounds answers RATE_LIMITED, and one of
+        those bounds is the number of this method's queries the node still holds; a call that does not
+        finish within its deadline answers UPSTREAM_UNAVAILABLE. Nothing is kept between calls. The exact
+        commits show the patch level of every validator that reports, so a public proxy should forward
+        this method only by explicit choice.
+      requestBody:
+        required: false
+        description: 'Named parameters. An empty body is {}.'
+        content: {application/json: {schema: {type: object}}}
+      responses:
+        '200':
+          description: 'Method answer (success or error). Always HTTP 200.'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - allOf:
+                      - {'$ref': '#/components/schemas/JsonRpcSuccess'}
+                      - {properties: {result: {'$ref': '#/components/schemas/ValidatorNodeInfos'}}}
+                  - {'$ref': '#/components/schemas/JsonRpcError'}
+        '401': {'$ref': '#/components/responses/Unauthorized'}
+        '415': {'$ref': '#/components/responses/UnsupportedMediaType'}
+        '429': {'$ref': '#/components/responses/RateLimited'}
   /detectAddress:
     get:
       operationId: detectAddress_get
@@ -3947,6 +4065,7 @@ components:
             - revokeAccountAgent
             - getVersion
             - getBlockProduction
+            - getValidatorNodeInfos
           description: >-
             Method name. A non-string is refused with -32600; an unknown name answers -32601 METHOD_NOT_FOUND.
             getNodeConsensusStatus is served only when the operator enabled it.
@@ -4325,8 +4444,9 @@ components:
         rpc_api:
           type: [integer, 'null']
           description: >-
-            Version of the versioned method set, getVersion and getBlockProduction: 1 on a server that answers
-            both, null on a server that does not answer getBlockProduction.
+            Version of the versioned method set: getVersion, getBlockProduction and getValidatorNodeInfos.
+            2 on a server that answers all of it, null on a server that does not. Version 1 was the first
+            two methods; version 2 adds getValidatorNodeInfos and changes neither of them.
         role:
           enum: [node, gateway]
           description: >-
@@ -4382,6 +4502,152 @@ components:
       properties:
         total: {type: string, pattern: '^(0|[1-9][0-9]*)$', description: 'Blocks accounted to the member, decimal; can exceed 2^53.'}
         last_updated: {type: integer, description: 'Time of the counter''s last update, Unix seconds.'}
+    ValidatorNodeInfos:
+      type: object
+      description: >-
+        Result of getValidatorNodeInfos. The members are written in the order listed, with no whitespace.
+        It is one node's unproven view of self-reported records, and it carries no share, threshold or
+        verdict.
+      required: [zero_state_file_hash, backend_instance, now, key_block_seqno, cache_warm, cache_warm_since, incomplete, left_out, unlisted, current, next]
+      additionalProperties: false
+      properties:
+        zero_state_file_hash:
+          type: string
+          description: >-
+            File hash of the zero state of the network the node is on, standard Base64, as `init.file_hash`
+            of getMasterchainInfo.
+        backend_instance:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: >-
+            A value the answering node drew at random when it started. The same in every answer of one run
+            of one node; another node, or the same node after a restart, has another. It is not a network
+            identity and locates nothing.
+        now: {type: integer, description: 'The answering node''s clock at the reading, Unix seconds. Every state below is as of this one instant.'}
+        key_block_seqno:
+          type: [integer, 'null']
+          description: >-
+            Masterchain seqno of the key block the seats were last read from; 0 is the zero state. null
+            while cache_warm is false. It tells how old the membership is; the records are not of that
+            block.
+        cache_warm:
+          type: boolean
+          description: >-
+            false until the node has read the validator sets once: then current and next are null. true
+            says only that they were read, not that the node has heard every validator.
+        cache_warm_since:
+          type: [integer, 'null']
+          description: 'The node''s clock when it first read the validator sets, Unix seconds; null while cache_warm is false.'
+        incomplete:
+          type: boolean
+          description: 'true when left_out or unlisted is not zero: the lists are not all the members of the node''s sets.'
+        left_out: {type: integer, minimum: 0, description: 'Members of the previous, current and next set that found no room in the node''s cache and have no seat.'}
+        unlisted: {type: integer, minimum: 0, description: 'Members that name no seat: no transport address, or no stable identity.'}
+        current:
+          oneOf:
+            - {type: 'null'}
+            - {'$ref': '#/components/schemas/ValidatorNodeInfoSet'}
+          description: 'The current set (ConfigParam 34). null exactly while cache_warm is false.'
+        next:
+          oneOf:
+            - {type: 'null'}
+            - {'$ref': '#/components/schemas/ValidatorNodeInfoSet'}
+          description: >-
+            The next set (ConfigParam 36). null while it is not decided or cache_warm is false; a decided
+            set without members is a set with no validators, not null.
+    ValidatorNodeInfoSet:
+      type: object
+      description: 'One validator set: its seats and the summary of exactly those seats.'
+      required: [validators, summary]
+      additionalProperties: false
+      properties:
+        validators:
+          type: array
+          description: >-
+            One entry per seat, in the order of the set. Its length is at most the protocol's
+            validator-set ceiling of the build that answers; a larger set is refused as RESOURCE_LIMIT
+            and never cut, so no fixed maximum is stated here.
+          items: {'$ref': '#/components/schemas/ValidatorNodeInfoSeat'}
+        summary: {'$ref': '#/components/schemas/ValidatorNodeInfoSummary'}
+    ValidatorNodeInfoSeat:
+      type: object
+      required: [validator_id, weight, state, record]
+      additionalProperties: false
+      properties:
+        validator_id:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: 'The validator id of the seat, the value getBlockProduction reports as validator_id.'
+        weight: {type: string, pattern: '^(0|[1-9][0-9]*)$', description: 'Weight of the seat in this set, decimal.'}
+        state:
+          enum: [fresh, stale, none]
+          description: >-
+            fresh: a record is held and now is at most issued_at + 1800. stale: a record is held and now
+            is at least issued_at + 1801. none: no record is held now, which is not a statement about the
+            validator's build.
+        record:
+          oneOf:
+            - {type: 'null'}
+            - {'$ref': '#/components/schemas/ValidatorNodeInfoRecord'}
+          description: 'null exactly when state is none. A stale seat shows its last record.'
+    ValidatorNodeInfoRecord:
+      type: object
+      description: 'What the holder of the seat''s transport key reported. Self-reported; proves nothing about the binary.'
+      required: [client, commit, supported_version, issued_at, received_at]
+      additionalProperties: false
+      properties:
+        client: {type: integer, description: 'Which implementation: 1 the C++ node, 2 the Rust node; any other signed 32-bit value is shown as it is.'}
+        commit:
+          type: [string, 'null']
+          pattern: '^[0-9a-f]{40}$'
+          description: 'Commit id the build reports; null when it reports that it does not know its commit.'
+        supported_version: {type: integer, minimum: 0, description: 'Highest network protocol version the build reports to support.'}
+        issued_at: {type: integer, description: 'When the record was made, by its sender''s clock, Unix seconds. The age of a record is counted from it.'}
+        received_at: {type: integer, description: 'The answering node''s clock when it accepted the record, Unix seconds.'}
+    ValidatorNodeInfoSummary:
+      type: object
+      description: >-
+        Counts over the seats of one set. Every seat is in exactly one of none, stale and one entry of
+        by_supported_version; a fresh seat is also in one entry of by_build. A seat that is none or stale
+        is in no version and no build, so an empty cache lists neither. No share and no verdict is given.
+      required: [total, none, stale, by_supported_version, by_build]
+      additionalProperties: false
+      properties:
+        total: {'$ref': '#/components/schemas/ValidatorNodeInfoTally'}
+        none: {'$ref': '#/components/schemas/ValidatorNodeInfoTally'}
+        stale: {'$ref': '#/components/schemas/ValidatorNodeInfoTally'}
+        by_supported_version:
+          type: array
+          description: 'Fresh seats by the version they report, ascending.'
+          items:
+            type: object
+            required: [supported_version, seats, weight]
+            additionalProperties: false
+            properties:
+              supported_version: {type: integer, minimum: 0}
+              seats: {type: integer, minimum: 1}
+              weight: {type: string, pattern: '^(0|[1-9][0-9]*)$'}
+        by_build:
+          type: array
+          description: >-
+            Fresh seats by the build they report, ascending by client as a signed number and then by the
+            commit's bytes; the unknown commit (null) is an entry of its own and comes first for its client.
+          items:
+            type: object
+            required: [client, commit, seats, weight]
+            additionalProperties: false
+            properties:
+              client: {type: integer}
+              commit: {type: [string, 'null'], pattern: '^[0-9a-f]{40}$'}
+              seats: {type: integer, minimum: 1}
+              weight: {type: string, pattern: '^(0|[1-9][0-9]*)$'}
+    ValidatorNodeInfoTally:
+      type: object
+      required: [seats, weight]
+      additionalProperties: false
+      properties:
+        seats: {type: integer, minimum: 0, description: 'Number of seats.'}
+        weight: {type: string, pattern: '^(0|[1-9][0-9]*)$', description: 'Sum of their weights, decimal; can exceed 2^53.'}
     MasterchainInfo:
       type: object
       properties:

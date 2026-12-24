@@ -39,6 +39,7 @@
 #include "json-rpc-http-policy.h"
 #include "json-rpc-listen-policy.h"
 #include "json-rpc-rate-gate.h"
+#include "json-rpc-server-nodeinfo.h"
 #include "json-rpc-server-production.h"
 
 namespace tos {
@@ -310,6 +311,8 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
     // Test seam; every entry point leaves the defaults. The bounds
     // getBlockProduction applies on this server.
     block_production::Limits block_production_limits;
+    // The same for getValidatorNodeInfos.
+    validator_node_infos::Limits validator_node_infos_limits;
   };
 
   // M-01 hardening: pure helper that maps a real TCP peer IP plus
@@ -504,6 +507,10 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
   // A computation's single report. A success is kept and answered to every
   // waiter; a failure is answered and kept nowhere.
   void block_production_finished(BlockIdExt block, td::uint64 generation, td::Result<std::string> result);
+  // getValidatorNodeInfos: the node build records the node holds
+  // (json-rpc-server-nodeinfo.cpp). One request actor asks the one query.
+  class ValidatorNodeInfosRequest;
+  void handle_getValidatorNodeInfos(td::JsonObject &params, std::string req_id, td::Promise<HttpReturn> promise);
 
   // Method handlers — block/chain read APIs
   void handle_getMasterchainInfo(td::JsonObject &params, std::string req_id,
@@ -774,6 +781,9 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
   // method's actors and with every slot that is out, which keep it alive past
   // this server.
   std::shared_ptr<block_production::QueryBudget> block_production_queries_;
+  // The queries of getValidatorNodeInfos the query path holds, counted the
+  // same way and apart from the other method's.
+  std::shared_ptr<block_production::QueryBudget> validator_node_infos_queries_;
 
   // ── Statistics ───────────────────────────────────────────────────────
   td::Timestamp start_time_;

@@ -277,11 +277,11 @@ class TestGetVersion:
         assert result["client"] == "tos"
         assert result["commit"] is None or COMMIT.fullmatch(result["commit"]), result
         assert result["commit_date"] is None or COMMIT_DATE.fullmatch(result["commit_date"]), result
-        assert result["rpc_api"] == 1
+        assert result["rpc_api"] == 2
         assert result["role"] in ("node", "gateway")
         # The wire form has no whitespace between members.
         assert '"result":{"client":"tos","commit":' in resp.text
-        assert ',"rpc_api":1,"role":"' in resp.text
+        assert ',"rpc_api":2,"role":"' in resp.text
 
     def test_role_and_build_values_are_the_expected_ones(self, api_method_call, expected_version):
         """The role and the build values are set by the entry point that
@@ -293,7 +293,7 @@ class TestGetVersion:
             "client": "tos",
             "commit": expected_version["commit"],
             "commit_date": expected_version["commit_date"],
-            "rpc_api": 1,
+            "rpc_api": 2,
             "role": expected_version["role"],
         }
 
