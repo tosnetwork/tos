@@ -1242,7 +1242,7 @@ RETURNED_MUTANTS = (
     ("bounce", "std::swap(info.src, info.dest);", "", "empty_not_run", ("check_rewrite_dest_addr", "dest.kind == kSource")),
     ("bounce", "to_mc || account.is_masterchain()", "to_mc", "empty_ran", ("compute_fwd_fees", "master == dearer")),
     ("bounce", "cfg.global_version < 13", "cfg.global_version <= 13", "empty_not_run",
-     ("goes_back", "vm::counted_extras == (!cfg.extra_currency_v2 || cfg.global_version < 13 ? 1 : 0)")),
+     ("goes_back", "vm::counted_extras == pays_extras")),
     ("bounce", "sstat.add_used_storage(body.get_refs());", "sstat.add_used_storage(vm::Refs{});", "root_ran",
      ("goes_back", "vm::counted.count == (is_new ? 2 : 0)")),
     ("bounce", "msg_balance.tomis->to_long() < (long long)bp.fwd_fees", "msg_balance.tomis->to_long() <= (long long)bp.fwd_fees",
@@ -1253,6 +1253,14 @@ RETURNED_MUTANTS = (
     ("bounce", "end_lt++;", "", "empty_not_run", ("goes_back", "t.end_lt == before.end_lt + 1")),
     ("bounce", "bp.fwd_fees -= bp.fwd_fees_collected;", "", "empty_not_run",
      ("goes_back", "holds(message, 6, kAmount, price - first, block::tlb::width(price - first))")),
+    ("bounce", "bp.msg_bits = sstat.bits;\n  bp.msg_cells = sstat.cells;", "bp.msg_bits = sstat.cells;\n  bp.msg_cells = sstat.bits;",
+     "root_ran", ("goes_back", "t.bounce_phase->msg_cells == vm::all_cells && t.bounce_phase->msg_bits == vm::all_bits")),
+    ("bounce", "compute_fwd_fees(sstat.cells, sstat.bits)", "compute_fwd_fees(sstat.bits, sstat.cells)", "root_ran",
+     ("compute_fwd_fees", "cells == vm::all_cells && bits == vm::all_bits")),
+    ("bounce", "info.value->prefetch_ref()", "0", "shortened_ran",
+     ("goes_back", "vm::extras_cell == (pays_extras && extras ? -kExtras : 0)")),
+    ("bounce", "if (!check_rewrite_dest_addr(info.dest,", "auto asked = info.dest;\n  if (!check_rewrite_dest_addr(asked,", "root_ran",
+     ("goes_back", "holds(message, 2, kRewritten, 0, 267)")),
     ("bounce", "cb.can_extend_by(1 + body.size(), body.size_refs())", "true", "shortened_not_run",
      ("put", "bits_of[id] + bits <= 1023 && below[id] + refs <= 4 && pieces[id] < kPieces")),
     ("bounce", "cb.can_extend_by(1 + body.size(), body.size_refs())", "false", "full_not_run",
@@ -1286,8 +1294,8 @@ def returned(broken: bool) -> None:
     source = Source("returned.cpp", ROOT / "crypto", node, ((),), 0)
     with tempfile.TemporaryDirectory() as tmp:
 
-        def run_one(harness: str) -> tuple[int, str]:
-            return source.esbmc(harness, Path(tmp), "--bitwuzla", "--unwind", "17")
+        def run_one(harness: str, *options: str) -> tuple[int, str]:
+            return source.esbmc(harness, Path(tmp), "--bitwuzla", "--unwind", "17", *options)
 
         def write() -> None:
             for name, text in parts.items():
@@ -1303,6 +1311,10 @@ def returned(broken: bool) -> None:
                 f"bounded: {len(RETURNED)} proofs over a message that goes back in block/transaction.cpp"
             )
             return
+        for harness in RETURNED:
+            code, output = run_one(harness, "-D", "REACHABLE")
+            if not refuted(code, output, source, ("goes_back", "!hard_case")):
+                fail(f"returned: {harness} reaches the hard case", output)
         for name, old, new, harness, expected in RETURNED_MUTANTS:
             replace_once(Path(tmp) / f"{name}.inc", old, new)
             code, output = run_one(harness)
