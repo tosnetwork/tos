@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
-// What a message that fails does to the account it reaches. The phases that move
+// What a message does to the account it reaches, up to the bounce. The phases that move
 // money, and the order in which the collator and the validator run them, are the
 // text of the node; amounts, cells and the compute phase are models.
 #include <cassert>
@@ -15,6 +15,7 @@ using u128 = unsigned __int128;
 
 extern "C" std::uint64_t nondet_ulong();
 extern "C" bool nondet_bool();
+extern "C" unsigned nondet_uint();
 
 using Int = __int128;
 extern "C" Int nondet_int128();
@@ -62,6 +63,9 @@ struct RefInt256 {
   bool signed_fits_bits(int bits) const {
     assert(bits == 64);
     return n >= INT64_MIN && n <= INT64_MAX;
+  }
+  int sgn() const {
+    return value() < 0 ? -1 : value() > 0;
   }
   long long to_long() const {
     return static_cast<long long>(n);
@@ -165,6 +169,9 @@ struct CurrencyCollection {
   bool is_valid() const {
     return tomis.not_null();
   }
+  bool is_zero() const {
+    return tomis.sgn() == 0 && extra.is_null();
+  }
   CurrencyCollection& operator+=(const CurrencyCollection& other) {
     return *this += other.tomis;
   }
@@ -248,7 +255,14 @@ struct StoragePhaseConfig {
 };
 struct ActionPhaseConfig {
   int global_version;
-  bool action_fine_enabled;
+  bool action_fine_enabled, extra_currency_v2;
+};
+// Code or data, by a number.
+struct Cell {
+  unsigned id;
+  bool not_null() const {
+    return id != 0;
+  }
 };
 struct StoragePhase {
   td::RefInt256 fees_collected, fees_due;
@@ -267,14 +281,19 @@ struct ComputePhase {
   int exit_code;
   unsigned long long vm_steps, gas_used;
   Text vm_log;
+  Cell new_data;
 };
 namespace block {
 using ::ComputePhase;
 }
 struct ActionPhase {
-  int result_arg, result_code;
-  bool need_bounce_on_fail, bounce, state_exceeds_limits;
+  enum { acst_unchanged, acst_frozen, acst_deleted };
+  int result_arg, result_code, acc_status_change;
+  bool need_bounce_on_fail, bounce, state_exceeds_limits, acc_delete_req, success;
   td::RefInt256 action_fine, fail_action_fine, total_action_fees;
+  block::CurrencyCollection remaining_balance, reserved_balance;
+  Cell new_code;
+  unsigned end_lt, out_msgs;
 };
 struct BouncePhase {
   bool ok, nofunds;
@@ -282,11 +301,16 @@ struct BouncePhase {
   unsigned out_msg;
 };
 
-enum Outcome { skipped, failed, fined, fined_and_returned };
+// `outgrown`: every action succeeded, and the state is then above its limits.
+enum Outcome { skipped, failed, fined, fined_and_returned, outgrown, succeeded };
 struct Inputs {
   Outcome outcome;
   std::uint64_t price, first, cells, bits;
   td::RefInt256 gas, fine, fine_on_fail;
+  // Of actions that succeeded: the fees without the fines, what is left and what is reserved.
+  td::RefInt256 collected, remaining, reserved;
+  bool delete_req, extras_left;
+  unsigned out_msgs;
 };
 
 // prices.cpp has the proof of the price and of its first part.
@@ -316,7 +340,8 @@ struct Transaction {
   std::Owned<ActionPhase> action_phase;
   std::Owned<BouncePhase> bounce_phase;
   block::CurrencyCollection funds, value_seen, returned;
-  unsigned sent;
+  unsigned sent, start_lt, end_lt, out_msgs;
+  Cell new_code, new_data;
 
 #include <storage.inc>
   // The default is the text of block/transaction.h.
@@ -340,6 +365,7 @@ struct Transaction {
     }
     compute_phase->accepted = true;
     compute_phase->success = in.outcome != failed;
+    compute_phase->new_data = {nondet_uint()};
     compute_phase->gas_fees = in.gas;
     __ESBMC_assume(in.gas.n <= balance.tomis.n);
     total_fees += in.gas;
@@ -347,24 +373,38 @@ struct Transaction {
     return balance.is_valid();
   }
 
+  // The state of a failed action phase is above the limits or not, too.
   int enforce_state_limits() {
+    ActionPhase& ap = *action_phase;
+    if (in.outcome == outgrown || (in.outcome == fined_and_returned && !ap.need_bounce_on_fail)) {
+      ap.result_code = 50;
+      ap.state_exceeds_limits = true;
+      return 0;
+    }
     return 1;
   }
-  // Any action phase that fails, with the fines so far and the fine of the failed
-  // action, from where the node books them. The actions before it may have taken
-  // what they liked from the value.
+  // Any action phase from where the node books it: one that fails, with the fines
+  // so far and the fine of the failed action, or one with no action left. The
+  // actions may have taken what they liked from the value.
   bool prepare_action_phase(const ActionPhaseConfig& cfg) {
     action_phase = std::make_unique<ActionPhase>();
     ActionPhase& ap = *action_phase;
     ap.action_fine = in.fine;
     ap.fail_action_fine = in.fine_on_fail;
-    ap.need_bounce_on_fail = in.outcome == fined_and_returned;
+    ap.need_bounce_on_fail = in.outcome == fined_and_returned && nondet_bool();
+    ap.total_action_fees = in.collected;
+    ap.remaining_balance = in.remaining;
+    ap.remaining_balance.extra.there = in.extras_left;
+    ap.reserved_balance = in.reserved;
+    ap.acc_delete_req = in.delete_req;
+    ap.out_msgs = in.out_msgs;
     msg_balance_remaining_before_actions = msg_balance_remaining;
     msg_balance_remaining.tomis.n = nondet_ulong();
     // clang-format off
-    {
+    if (in.outcome < outgrown) {
 #include <fine.inc>
     }
+#include <done.inc>
     // clang-format on
   }
 
@@ -438,7 +478,8 @@ static u128 amount(const td::RefInt256& x) {
 static void follows(Outcome outcome, bool bounce, bool collate) {
   const u128 limit = u128{kHalf} * kHalf;
   Transaction t{};
-  t.in = {outcome, nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong(), coins(), coins(), coins()};
+  t.in = {outcome, nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong(), coins(),       coins(),
+          coins(), coins(),        coins(),        coins(),        nondet_bool(),  nondet_bool(), nondet_uint()};
   // The node compares the price of a bounce as a signed number.
   __ESBMC_assume(t.in.price <= INT64_MAX && t.in.first <= t.in.price);
   const td::RefInt256 balance = coins(), value = coins(), owed_before = coins(), accrued = coins();
@@ -458,7 +499,7 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
   t.acc_status = status;
   const int pricing = 0;
   const td::RefInt256 freeze = td::make_refint(nondet_ulong()), remove = td::make_refint(nondet_ulong());
-  Order order{&t, &t, {{&pricing, freeze, remove, true, 17}, 0, {17, true}}, {}, nullptr, 0};
+  Order order{&t, &t, {{&pricing, freeze, remove, true, 17}, 0, {17, true, true}}, {}, nullptr, 0};
 
   // The rules, in the order of `Transfer.Printed.receiving`.
   const u128 rent = amount(accrued) + amount(owed_before);
@@ -473,22 +514,42 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
 
   const u128 gas = outcome == skipped ? 0 : amount(t.in.gas);
   __ESBMC_assume(gas <= funds);
-  const u128 fine = outcome < fined ? 0
-                                    : receive_rules::lesser(amount(t.in.fine) + amount(t.in.fine_on_fail),
-                                                            receive_rules::left(funds, gas));
+  const u128 fine =
+      outcome < fined || outcome == succeeded
+          ? 0
+          : receive_rules::lesser(amount(t.in.fine) + amount(t.in.fine_on_fail), receive_rules::left(funds, gas));
+  // What the actions of a message that succeeded send away, and what they pay.
+  const u128 away = amount(coins()), action_fees = amount(t.in.collected) + amount(t.in.fine);
+  const u128 taken = receive_rules::sum(away, action_fees), kept = amount(t.in.remaining) + amount(t.in.reserved);
+  if (outcome == succeeded) {
+    // The books of the actions: what is not taken is still there. An account asks to be deleted only
+    // by a send that takes all of it.
+    __ESBMC_assume(gas + taken + kept == funds && (!t.in.delete_req || kept == 0));
+  }
+  const bool gone = outcome == succeeded && t.in.delete_req;
   const u128 spent = receive_rules::sum(gas, fine);
-  const bool returned = bounce && outcome != fined;
+  const bool returned = bounce && outcome != fined && outcome != succeeded;
   const bool goes_back = returned && receive_rules::returns(amount(value), spent, t.in.price) == 1;
 
   assert(collate ? order.collate() : order.validate());
 
   assert(amount(t.storage_phase->fees_collected) == paid);
   assert(amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owed);
-  assert(t.acc_status == (deletes ? Account::acc_deleted : freezes ? Account::acc_frozen : status));
+  if (gone) {
+    assert(t.acc_status == (t.in.extras_left ? Account::acc_uninit : Account::acc_deleted));
+    assert(t.action_phase->acc_status_change == ActionPhase::acst_deleted);
+  } else {
+    assert(t.acc_status == (deletes ? Account::acc_deleted : freezes ? Account::acc_frozen : status));
+    assert(outcome < fined || t.action_phase->acc_status_change == ActionPhase::acst_unchanged);
+  }
   assert(t.storage_phase->frozen == freezes && t.storage_phase->deleted == deletes);
-  assert(t.was_frozen == freezes && t.was_deleted == deletes);
-  assert(t.balance.extra.there == extras);
-  assert(outcome < fined ||
+  assert(t.was_frozen == freezes && t.was_deleted == (deletes || gone));
+  assert(t.balance.extra.there == (outcome == succeeded ? t.in.extras_left : extras));
+  assert(outcome < fined || t.action_phase->success == (outcome == succeeded));
+  assert(t.out_msgs == (outcome == succeeded ? t.in.out_msgs : 0));
+  assert(outcome != succeeded || (amount(t.action_phase->action_fine) == amount(t.in.fine) &&
+                                  amount(t.action_phase->total_action_fees) == action_fees));
+  assert(outcome < fined || outcome == succeeded ||
          (amount(t.action_phase->action_fine) == fine && amount(t.action_phase->total_action_fees) == fine));
   assert(amount(t.credit_phase->credit.tomis) == amount(value));
   assert(amount(t.funds.tomis) == funds);
@@ -499,6 +560,10 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
     assert(t.bounce_phase->ok == goes_back && t.bounce_phase->nofunds == !goes_back);
   }
   u128 left = receive_rules::left(funds, spent), fees = paid + spent;
+  if (outcome == succeeded) {
+    left = receive_rules::left(left, taken);
+    fees += action_fees;
+  }
   if (goes_back) {
     const u128 back = receive_rules::left(amount(value), spent);
     left = receive_rules::left(left, back);
@@ -510,7 +575,9 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
   assert(amount(t.balance.tomis) == left);
   assert(amount(t.total_fees.tomis) == fees);
 #ifdef REACHABLE
-  const bool hard_case = bounce ? (goes_back && owed > 0) || (outcome == fined && fine > 0) : amount(value) > funds;
+  const bool hard_case = bounce ? (goes_back && owed > 0) || (outcome == fined && fine > 0) ||
+                                      (outcome == succeeded && away > 0 && action_fees > 0 && amount(t.in.reserved) > 0)
+                                : amount(value) > funds;
   assert(!hard_case);
 #endif
 }
@@ -532,3 +599,5 @@ PROOFS(skipped, skipped)
 PROOFS(failed, failed)
 PROOFS(fined, fined)
 PROOFS(returned, fined_and_returned)
+PROOFS(outgrown, outgrown)
+PROOFS(succeeded, succeeded)

@@ -121,7 +121,7 @@ ADAPTER = Source("adapter.cpp", ROOT / "crypto", "block/send-adapter.h", ((),), 
 # How the message ends, whether it is one to bounce, and whose order of the phases runs.
 RECEIVING = [
     f"{ending}_{flag}_{order}"
-    for ending in ("skipped", "failed", "fined", "returned")
+    for ending in ("skipped", "failed", "fined", "returned", "outgrown", "succeeded")
     for flag in ("bounce", "plain")
     for order in ("collated", "checked")
 ]
@@ -512,6 +512,11 @@ def refuted(code: int, output: str, source: Source, expected: tuple[str, str]) -
 
 def receiving(broken: bool) -> None:
     node = "crypto/block/transaction.cpp"
+    # The end of the action phase, from where no action is left.
+    done = "  if (cfg.action_fine_enabled) {\n    ap.total_action_fees += ap.action_fine;"
+    actions = function(node, "bool Transaction::prepare_action_phase(")
+    if actions.count(done) != 1:
+        fail(f"one end of the action phase in {node}")
     parts = {
         "cap": between(node, "td::RefInt256 cap_failed_action_fine(", "bool reject_deploy_with_libraries("),
         "storage": function(node, "bool Transaction::prepare_storage_phase("),
@@ -525,6 +530,7 @@ def receiving(broken: bool) -> None:
             node, '      LOG(DEBUG) << "invalid action " << ap.result_arg << " in action list: error',
             "    }\n  }\n\n  if (cfg.action_fine_enabled) {\n    ap.total_action_fees += ap.action_fine;",
         ),
+        "done": actions[actions.index(done) :].removesuffix("}\n"),
         "bounce": between(
             node, "  // compute forwarding fees\n  bp.fwd_fees =", "  // serialize outbound message\n"
         ),
