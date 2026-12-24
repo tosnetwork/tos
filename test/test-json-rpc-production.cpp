@@ -27,6 +27,7 @@
 //
 // `--write-vectors <dir>` rewrites the stored vectors instead of running tests.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -740,9 +741,12 @@ bool has_error(const std::string &body, const char *reason, int code, bool retry
          body.find("\"result\"") == std::string::npos;
 }
 
-// The capacity of a string built from exactly this text, which is what the
-// result cache keeps and charges for it.
-std::size_t exact_capacity(const std::string &text) {
+// The capacity of a compact copy of this text -- a string built from the text
+// alone, as the result cache builds the one it keeps -- which is what the cache
+// charges for it. How far that is above the length is the standard library's
+// choice, so every bound and every expected charge below is derived from this
+// and none from a length.
+std::size_t compact_capacity(const std::string &text) {
   return std::string(text.data(), text.size()).capacity();
 }
 
@@ -1481,7 +1485,7 @@ TEST(BlockProduction, cache_is_keyed_by_the_whole_block_and_bounded_twice) {
   {
     // The same height with another root hash, or another file hash, is
     // another block.
-    bp::ResultCache cache(8, 1000);
+    bp::ResultCache cache(8, 3 * compact_capacity(text('a', 10)));
     cache.store(block(10, 1, 1), text('a', 10));
     cache.store(block(10, 2, 1), text('b', 10));
     cache.store(block(10, 1, 2), text('c', 10));
@@ -1494,7 +1498,8 @@ TEST(BlockProduction, cache_is_keyed_by_the_whole_block_and_bounded_twice) {
   }
   {
     // By count: the least recently used entry leaves, and a find is a use.
-    bp::ResultCache cache(2, 1000);
+    // The byte bound has room for all three.
+    bp::ResultCache cache(2, 3 * compact_capacity(text('a', 10)));
     cache.store(block(1, 1, 1), text('a', 10));
     cache.store(block(2, 1, 1), text('b', 10));
     ASSERT_TRUE(cache.find(block(1, 1, 1)) != nullptr);
@@ -1506,35 +1511,62 @@ TEST(BlockProduction, cache_is_keyed_by_the_whole_block_and_bounded_twice) {
   }
   {
     // By bytes: entries leave until the new one fits; one larger than the
-    // whole bound is not kept and evicts nothing. Each of these texts is long
-    // enough to have a buffer of its own, of exactly its length.
-    for (std::size_t size : {30u, 40u, 60u, 100u, 101u}) {
-      ASSERT_EQ(exact_capacity(std::string(size, 'x')), size);
-    }
-    bp::ResultCache cache(100, 100);
+    // whole bound is not kept and evicts nothing. The bound has room for two
+    // of the shorter texts and for a shorter and the longer one, and so never
+    // for all three.
+    const std::size_t shorter = compact_capacity(text('a', 40));
+    const std::size_t longer = compact_capacity(text('c', 60));
+    const std::size_t bound = std::max(2 * shorter, shorter + longer);
+    bp::ResultCache cache(100, bound);
     cache.store(block(1, 1, 1), text('a', 40));
     cache.store(block(2, 1, 1), text('b', 40));
-    ASSERT_EQ(cache.bytes(), 80u);
+    ASSERT_EQ(cache.entries(), 2u);
+    ASSERT_EQ(cache.bytes(), 2 * shorter);
     cache.store(block(3, 1, 1), text('c', 60));
     ASSERT_EQ(cache.entries(), 2u);
-    ASSERT_EQ(cache.bytes(), 100u);
+    ASSERT_EQ(cache.bytes(), shorter + longer);
     ASSERT_TRUE(cache.find(block(1, 1, 1)) == nullptr);
     ASSERT_TRUE(cache.find(block(2, 1, 1)) != nullptr);
     ASSERT_TRUE(cache.find(block(3, 1, 1)) != nullptr);
-    // It is still handed back to be answered with.
-    ASSERT_EQ(*cache.store(block(4, 1, 1), text('d', 101)), std::string(101, 'd'));
+    // A text longer than the bound is kept in more than the bound whatever
+    // room its copy is given. It is still handed back to be answered with.
+    ASSERT_EQ(*cache.store(block(4, 1, 1), text('d', bound + 1)), std::string(bound + 1, 'd'));
     ASSERT_EQ(cache.entries(), 2u);
-    ASSERT_EQ(cache.bytes(), 100u);
+    ASSERT_EQ(cache.bytes(), shorter + longer);
     ASSERT_TRUE(cache.find(block(4, 1, 1)) == nullptr);
+    ASSERT_TRUE(cache.find(block(2, 1, 1)) != nullptr);
     ASSERT_TRUE(cache.find(block(3, 1, 1)) != nullptr);
+  }
+  {
+    // One that fills the bound by itself takes the place of whatever is kept.
+    const std::size_t whole = compact_capacity(text('e', 100));
+    bp::ResultCache cache(100, whole);
     cache.store(block(5, 1, 1), text('e', 100));
     ASSERT_EQ(cache.entries(), 1u);
-    ASSERT_EQ(cache.bytes(), 100u);
-    // Storing a block again replaces its entry and its size.
+    ASSERT_EQ(cache.bytes(), whole);
+    cache.store(block(6, 1, 1), text('g', 100));
+    ASSERT_EQ(cache.entries(), 1u);
+    ASSERT_EQ(cache.bytes(), whole);
+    ASSERT_TRUE(cache.find(block(5, 1, 1)) == nullptr);
+    ASSERT_EQ(*cache.find(block(6, 1, 1)), std::string(100, 'g'));
+  }
+  {
+    // Storing a block again replaces its entry and its charge. The bound has
+    // room for both texts at once, so only the replacement explains the sums.
+    const std::size_t small = compact_capacity(text('f', 30));
+    const std::size_t large = compact_capacity(text('e', 100));
+    bp::ResultCache cache(100, small + large);
+    cache.store(block(5, 1, 1), text('e', 100));
+    ASSERT_EQ(cache.entries(), 1u);
+    ASSERT_EQ(cache.bytes(), large);
     cache.store(block(5, 1, 1), text('f', 30));
     ASSERT_EQ(cache.entries(), 1u);
-    ASSERT_EQ(cache.bytes(), 30u);
+    ASSERT_EQ(cache.bytes(), small);
     ASSERT_EQ(*cache.find(block(5, 1, 1)), std::string(30, 'f'));
+    cache.store(block(5, 1, 1), text('e', 100));
+    ASSERT_EQ(cache.entries(), 1u);
+    ASSERT_EQ(cache.bytes(), large);
+    ASSERT_EQ(*cache.find(block(5, 1, 1)), std::string(100, 'e'));
   }
   {
     // A cache of no entries keeps nothing.
@@ -1547,8 +1579,8 @@ TEST(BlockProduction, cache_is_keyed_by_the_whole_block_and_bounded_twice) {
 
 TEST(BlockProduction, the_cache_charges_the_memory_it_keeps_and_not_the_length_of_the_text) {
   const auto block = cache_block;
-  // `size` characters in a buffer with room for `capacity`, as a text has
-  // that was written piece by piece.
+  // `size` characters in a buffer with room for at least `capacity`, as a
+  // text has that was written piece by piece.
   auto roomy = [](char c, std::size_t size, std::size_t capacity) {
     std::string text;
     text.reserve(capacity);
@@ -1556,40 +1588,44 @@ TEST(BlockProduction, the_cache_charges_the_memory_it_keeps_and_not_the_length_o
     return text;
   };
   {
-    // The buffer a result arrives in is not what is kept: a text of 100
-    // characters in a buffer of 4,000 is kept in room for 100, so it fits a
-    // bound that its buffer is far above.
-    bp::ResultCache cache(8, 1000);
-    auto given = roomy('a', 100, 4000);
-    ASSERT_TRUE(given.capacity() >= 4000);
+    // The buffer a result arrives in is not what is kept: the bound here is
+    // what a compact copy of the text takes, the buffer is several times
+    // that, and the text is kept.
+    const std::size_t compact = compact_capacity(std::string(100, 'a'));
+    bp::ResultCache cache(8, compact);
+    auto given = roomy('a', 100, 4 * compact);
+    ASSERT_TRUE(given.capacity() > compact);
     auto kept = cache.store(block(1, 1, 1), std::move(given));
     ASSERT_TRUE(kept != nullptr);
     ASSERT_EQ(*kept, std::string(100, 'a'));
-    ASSERT_EQ(kept->capacity(), exact_capacity(*kept));
+    ASSERT_EQ(kept->capacity(), compact);
     ASSERT_TRUE(cache.find(block(1, 1, 1)) == kept);
     ASSERT_EQ(cache.entries(), 1u);
-    ASSERT_EQ(cache.bytes(), kept->capacity());
+    ASSERT_EQ(cache.bytes(), compact);
   }
   {
-    // A text this short has a capacity above its length however it is built.
-    // The charge is the capacity, on the way in and on the way out.
+    // The charge is the capacity of the kept copy, on the way in and on the
+    // way out. A standard library keeps a text this short in more room than
+    // its length, which is where a charge by length would differ.
     const std::string tiny(3, 'a');
-    const std::size_t capacity = exact_capacity(tiny);
-    ASSERT_TRUE(capacity > tiny.size());
-    bp::ResultCache cache(8, 1000);
-    auto first = cache.store(block(1, 1, 1), roomy('a', 3, 500));
+    const std::size_t capacity = compact_capacity(tiny);
+    const std::size_t larger = compact_capacity(std::string(40, 'c'));
+    const std::size_t bound = 2 * capacity + larger;
+    bp::ResultCache cache(8, bound);
+    auto first = cache.store(block(1, 1, 1), roomy('a', 3, 4 * bound));
     ASSERT_EQ(first->capacity(), capacity);
     ASSERT_EQ(cache.bytes(), capacity);
-    auto second = cache.store(block(2, 1, 1), roomy('b', 3, 500));
+    auto second = cache.store(block(2, 1, 1), roomy('b', 3, 4 * bound));
     ASSERT_EQ(cache.bytes(), 2 * capacity);
     // Replacing an entry returns its whole charge before the new one is added.
-    auto third = cache.store(block(1, 1, 1), roomy('c', 40, 500));
+    auto third = cache.store(block(1, 1, 1), roomy('c', 40, 4 * bound));
+    ASSERT_EQ(third->capacity(), larger);
     ASSERT_EQ(cache.entries(), 2u);
-    ASSERT_EQ(cache.bytes(), capacity + third->capacity());
-    ASSERT_TRUE(cache.bytes() >= second->capacity() + third->capacity());
+    ASSERT_EQ(cache.bytes(), capacity + larger);
+    ASSERT_EQ(cache.bytes(), second->capacity() + third->capacity());
 
-    // A bound between the length and the capacity keeps nothing: the memory
-    // would be over the bound although the text is under it.
+    // A bound one below the capacity keeps nothing, although the text may be
+    // well under it: it is the memory that would be over the bound.
     bp::ResultCache narrow(8, capacity - 1);
     ASSERT_EQ(*narrow.store(block(1, 1, 1), tiny), tiny);
     ASSERT_EQ(narrow.entries(), 0u);
@@ -1606,36 +1642,52 @@ TEST(BlockProduction, the_cache_charges_the_memory_it_keeps_and_not_the_length_o
     ASSERT_TRUE(snug.find(block(1, 1, 1)) == nullptr);
   }
   {
-    // Texts of many lengths in buffers four times as large, through a bound
-    // that forces evictions: after every step the charge covers the capacity
-    // of every string still kept and is within the bound.
-    const std::size_t bound = 2000;
-    bp::ResultCache cache(64, bound);
-    std::vector<tos::BlockIdExt> blocks;
-    for (td::uint32 i = 0; i < 200; i++) {
-      const std::size_t size = 1 + (i * 37) % 400;
-      blocks.push_back(block(1000 + i, 1, 1));
-      cache.store(blocks.back(), roomy('x', size, 4 * size + 64));
-      std::size_t retained = 0;
-      std::size_t entries = 0;
-      for (const auto &known : blocks) {
-        if (auto kept = cache.find(known)) {
-          retained += kept->capacity();
-          entries++;
+    // Texts of many lengths in buffers four times as large: after every step
+    // the charge is the capacity of every string still kept, each of those is
+    // a compact copy, and the charge is within the bound. A bound of what the
+    // largest copy takes has room for any one of them and for no other beside
+    // the largest, so entries are certain to leave; the wider bound keeps
+    // several at a time.
+    std::vector<std::size_t> sizes;
+    std::size_t largest = 0;
+    for (std::size_t i = 0; i < 200; i++) {
+      sizes.push_back(1 + (i * 37) % 400);
+      largest = std::max(largest, compact_capacity(std::string(sizes.back(), 'x')));
+    }
+    for (std::size_t bound : {largest, 4 * largest}) {
+      bp::ResultCache cache(64, bound);
+      std::vector<tos::BlockIdExt> blocks;
+      for (std::size_t i = 0; i < sizes.size(); i++) {
+        blocks.push_back(block(static_cast<td::uint32>(1000 + i), 1, 1));
+        cache.store(blocks.back(), roomy('x', sizes[i], 4 * sizes[i] + 64));
+        std::size_t retained = 0;
+        std::size_t entries = 0;
+        for (const auto &known : blocks) {
+          if (auto kept = cache.find(known)) {
+            ASSERT_EQ(kept->capacity(), compact_capacity(*kept));
+            retained += kept->capacity();
+            entries++;
+          }
         }
+        ASSERT_EQ(entries, cache.entries());
+        ASSERT_TRUE(entries >= 1);
+        ASSERT_TRUE(cache.find(blocks.back()) != nullptr);
+        ASSERT_EQ(cache.bytes(), retained);
+        ASSERT_TRUE(cache.bytes() <= bound);
       }
-      ASSERT_EQ(entries, cache.entries());
-      ASSERT_TRUE(entries >= 1);
-      ASSERT_TRUE(cache.bytes() >= retained);
-      ASSERT_TRUE(cache.bytes() <= bound);
+      if (bound == largest) {
+        ASSERT_TRUE(cache.entries() < blocks.size());
+      }
     }
   }
 }
 
 TEST(BlockProduction, rendered_results_are_kept_within_the_byte_bound) {
   // Sixty-four results as the renderer writes them. A rendered text sits in
-  // a buffer that grew while it was written, and the bound here has room for
-  // the texts of all sixty-four but not for those buffers.
+  // a buffer that grew while it was written; how far is the standard
+  // library's choice, so each buffer is widened here to more than twice what
+  // a compact copy of its text takes. The bound has room for compact copies
+  // of all sixty-four and for nothing more.
   const std::size_t results = 64;
   std::vector<bp::Row> rows;
   for (unsigned i = 0; i < 100; i++) {
@@ -1643,44 +1695,44 @@ TEST(BlockProduction, rendered_results_are_kept_within_the_byte_bound) {
     value.data()[0] = static_cast<unsigned char>(i);
     rows.push_back(bp::Row{value, i + 1, bp::MemberStats{{1000 + i, 1798022100}, {2000 + i, 1798022190}}});
   }
+  auto render = [&rows](const tos::BlockIdExt &block) {
+    auto rendered = bp::render_block_production(block, 1798022200, rows);
+    rendered.reserve(2 * compact_capacity(rendered) + 1);
+    return rendered;
+  };
   std::vector<tos::BlockIdExt> blocks;
-  std::size_t text_capacity = 0;
+  std::size_t bound = 0;
   std::size_t buffers = 0;
   for (std::size_t i = 0; i < results; i++) {
     blocks.push_back(cache_block(static_cast<td::uint32>(700000 + i), 3, 4));
-    auto rendered = bp::render_block_production(blocks.back(), 1798022200, rows);
-    text_capacity += exact_capacity(rendered);
+    auto rendered = render(blocks.back());
+    bound += compact_capacity(rendered);
     buffers += rendered.capacity();
   }
-  const std::size_t bound = text_capacity + 64;
   // What this case is about: the buffers together are over the bound.
   ASSERT_TRUE(buffers > bound);
 
   bp::ResultCache cache(results, bound);
   std::vector<std::shared_ptr<const std::string>> stored;
   for (const auto &block : blocks) {
-    auto rendered = bp::render_block_production(block, 1798022200, rows);
+    auto rendered = render(block);
     const auto text = rendered;
     stored.push_back(cache.store(block, std::move(rendered)));
     ASSERT_EQ(*stored.back(), text);
   }
-  // What the kept strings occupy is covered by the charge, and the charge is
-  // within the bound.
+  // Every result is kept, each as a compact copy, and the charge is what
+  // those copies occupy: the whole bound.
+  ASSERT_EQ(cache.entries(), results);
   std::size_t retained = 0;
   for (std::size_t i = 0; i < results; i++) {
-    if (auto kept = cache.find(blocks[i])) {
-      ASSERT_TRUE(kept == stored[i]);
-      retained += kept->capacity();
-    }
+    auto kept = cache.find(blocks[i]);
+    ASSERT_TRUE(kept != nullptr);
+    ASSERT_TRUE(kept == stored[i]);
+    ASSERT_EQ(kept->capacity(), compact_capacity(*kept));
+    retained += kept->capacity();
   }
-  ASSERT_TRUE(cache.bytes() >= retained);
-  ASSERT_TRUE(cache.bytes() <= bound);
-  ASSERT_TRUE(retained <= bound);
-  // Every result is kept, each in room for its text alone.
-  ASSERT_EQ(cache.entries(), results);
-  for (const auto &kept : stored) {
-    ASSERT_EQ(kept->capacity(), exact_capacity(*kept));
-  }
+  ASSERT_EQ(retained, bound);
+  ASSERT_EQ(cache.bytes(), bound);
 }
 
 TEST(BlockProduction, failures_map_to_their_error_kinds) {
@@ -2116,8 +2168,8 @@ TEST(BlockProductionServer, kept_results_are_evicted_by_count_and_by_bytes) {
     backend->add(second.point);
     bp::Limits limits;
     if (by_bytes) {
-      // Room for either result as it is kept, not for both.
-      limits.cache_max_bytes = std::max(exact_capacity(first.expected), exact_capacity(second.expected));
+      // Room for either result as it is kept, and so not for both.
+      limits.cache_max_bytes = std::max(compact_capacity(first.expected), compact_capacity(second.expected));
     } else {
       limits.cache_max_entries = 1;
     }
