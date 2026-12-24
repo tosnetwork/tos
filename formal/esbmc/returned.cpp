@@ -21,7 +21,20 @@ extern "C" int nondet_int();
 extern "C" __int128 nondet_int128();
 
 // What a piece of a cell is. The first are slices that were not taken apart.
-enum Kind { kNone, kBody, kBodyRoot, kSource, kRewritten, kDestination, kValue, kNumber, kAmount, kExtras, kRef, kBuilder };
+enum Kind {
+  kNone,
+  kBody,
+  kBodyRoot,
+  kSource,
+  kRewritten,
+  kDestination,
+  kValue,
+  kNumber,
+  kAmount,
+  kExtras,
+  kRef,
+  kBuilder
+};
 
 namespace td {
 struct RefInt256 {
