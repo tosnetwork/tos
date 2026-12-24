@@ -326,8 +326,9 @@ TEST(BuildRecordReceive, TheBudgetIsBoundedAndPermitsReturn) {
     ASSERT_TRUE(!ni::DeliveryBudget::take(budget));
   }
   ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
-  ASSERT_EQ(5u, budget->take_dropped());
-  ASSERT_EQ(0u, budget->take_dropped());
+  // The count of drops only grows; reading it takes nothing from it.
+  ASSERT_EQ(5u, budget->dropped_total());
+  ASSERT_EQ(5u, budget->dropped_total());
 
   // Moving a permit moves the one permit; assigning over one returns it.
   auto moved = std::move(out[0]);
@@ -339,7 +340,7 @@ TEST(BuildRecordReceive, TheBudgetIsBoundedAndPermitsReturn) {
   ASSERT_EQ(ni::kMaxPendingDeliveries - 1, budget->in_use());
   out.clear();
   ASSERT_EQ(0u, budget->in_use());
-  ASSERT_EQ(0u, budget->take_dropped());
+  ASSERT_EQ(5u, budget->dropped_total());
 
   // What is queued for one record has one size, whatever key signed it.
   ASSERT_TRUE(std::is_trivially_copyable_v<ni::Delivery>);
@@ -391,7 +392,7 @@ TEST(BuildRecordReceive, ReadsTheSetsAndReportsAnUnlistedMember) {
   };
 
   ni::BuildRecordReceiver receiver(kNetwork);
-  receiver.set_validator_sets({}, set_of({classical(a, 4), classical(b, 6)}), {});
+  receiver.set_validator_sets(7, {}, set_of({classical(a, 4), classical(b, 6)}), {});
   auto stats = receiver.stats();
   ASSERT_TRUE(stats.warm);
   ASSERT_EQ(2u, stats.seats);
@@ -416,7 +417,7 @@ TEST(BuildRecordReceive, ReadsTheSetsAndReportsAnUnlistedMember) {
                                    9,
                                    td::Bits256::zero()};
   ASSERT_TRUE(silent.is_pq());
-  receiver.set_validator_sets(set_of({classical(a, 4)}), set_of({classical(a, 4), classical(b, 6)}),
+  receiver.set_validator_sets(8, set_of({classical(a, 4)}), set_of({classical(a, 4), classical(b, 6)}),
                               set_of({classical(b, 6), silent}));
   stats = receiver.stats();
   ASSERT_EQ(2u, stats.seats);
@@ -430,13 +431,57 @@ TEST(BuildRecordReceive, ReadsTheSetsAndReportsAnUnlistedMember) {
   ASSERT_EQ(1u, stats.records);
 
   // A later reading in which every member has a seat is complete again.
-  receiver.set_validator_sets(set_of({classical(a, 4)}), set_of({classical(a, 4), classical(b, 6)}), {});
+  receiver.set_validator_sets(9, set_of({classical(a, 4)}), set_of({classical(a, 4), classical(b, 6)}), {});
   ASSERT_TRUE(!receiver.stats().incomplete);
   ASSERT_EQ(0u, receiver.stats().unlisted);
 }
 
 // The counters as the node's metrics endpoint shows them: one result per
 // verdict name and per kind of drop, and the cache's state as gauges.
+// The validator sets are taken in the order of their key blocks, whatever
+// order the readings arrive in: one of an older key block than the last
+// applied is ignored, so it cannot bring back a member that left or drop the
+// record of a member that came.
+TEST(BuildRecordReceive, AnOlderKeyBlockDoesNotReplaceANewerOne) {
+  ni::BuildRecordReceiver receiver(kNetwork);
+  const auto a = validator(1);
+  const auto b = validator(2);
+  const auto c = validator(3);
+  const auto set_of = [](std::vector<Validator> validators) {
+    std::vector<tos::ValidatorDescr> descriptors;
+    for (const auto &v : validators) {
+      descriptors.push_back(tos::ValidatorDescr{tos::Ed25519_PublicKey{v.id}, 1, v.transport_id()});
+    }
+    return td::Ref<block::ValidatorSet>{true, 0, tos::ShardIdFull{}, std::move(descriptors)};
+  };
+  const auto id = [](const Validator &v) { return block::classical_validator_id(tos::Ed25519_PublicKey{v.id}).value; };
+  const auto older = set_of({a, b});
+  const auto newer = set_of({a, c});
+
+  // The first reading is applied whatever its key block.
+  ASSERT_TRUE(receiver.set_validator_sets(20, {}, newer, {}));
+  ASSERT_TRUE(deliver(receiver, c, record(id(c), kNow)) == ni::Verdict::accept);
+  // The reading of an older key block arrives late.
+  ASSERT_TRUE(!receiver.set_validator_sets(10, {}, older, {}));
+  auto stats = receiver.stats();
+  ASSERT_EQ(1u, stats.refreshes);
+  ASSERT_EQ(1u, stats.stale_refreshes);
+  ASSERT_EQ(1u, stats.records);
+  ASSERT_TRUE(deliver(receiver, b, record(id(b), kNow)) == ni::Verdict::unknown_member_pair);
+  ASSERT_TRUE(deliver(receiver, c, record(id(c), kNow + 1)) == ni::Verdict::accept);
+
+  // The same key block again is applied and changes nothing.
+  ASSERT_TRUE(receiver.set_validator_sets(20, {}, newer, {}));
+  ASSERT_EQ(1u, receiver.stats().records);
+  ASSERT_EQ(2u, receiver.stats().refreshes);
+  // A newer one is applied.
+  ASSERT_TRUE(receiver.set_validator_sets(21, {}, older, {}));
+  ASSERT_EQ(0u, receiver.stats().records);
+  ASSERT_TRUE(deliver(receiver, b, record(id(b), kNow)) == ni::Verdict::accept);
+  ASSERT_TRUE(!receiver.set_validator_sets(20, {}, newer, {}));
+  ASSERT_EQ(1u, receiver.stats().records);
+}
+
 TEST(BuildRecordReceive, CountersAreExposedByName) {
   ni::BuildRecordReceiver receiver(kNetwork);
   const auto a = validator(1);
@@ -445,9 +490,8 @@ TEST(BuildRecordReceive, CountersAreExposedByName) {
   ASSERT_TRUE(deliver(receiver, a, record(a.id, kNow)) == ni::Verdict::accept);
   ASSERT_TRUE(deliver(receiver, a, record(a.id, kNow)) == ni::Verdict::not_newer);
   ASSERT_TRUE(deliver(receiver, a, record(a.id, kNow)) == ni::Verdict::not_newer);
-  receiver.add_dropped_queue_full(4);
 
-  auto set = ni::build_record_metrics(receiver.stats());
+  auto set = ni::build_record_metrics(receiver.stats(), 4);
   ASSERT_EQ(ni::kMetricFamilies, set.families.size());
   ASSERT_EQ("build_record_received", set.families[0].name);
   ASSERT_EQ(ni::kMetricResults, set.families[0].metrics.size());
@@ -484,7 +528,7 @@ TEST(BuildRecordReceive, CountersAreExposedByName) {
   auto crowded = sets(std::move(many));
   crowded.unlisted = 1;
   receiver.set_members(crowded);
-  const auto crowded_text = ni::build_record_metrics(receiver.stats()).render();
+  const auto crowded_text = ni::build_record_metrics(receiver.stats(), 0).render();
   for (const std::string line : {
            "build_record_cache_records 0.000000\n",
            "build_record_cache_seats 63.000000\n",

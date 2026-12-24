@@ -67,10 +67,16 @@ void DeliveryBudget::Permit::reset() {
 BuildRecordReceiver::BuildRecordReceiver(const td::Bits256 &zero_state_file_hash) : cache_(zero_state_file_hash) {
 }
 
-void BuildRecordReceiver::set_validator_sets(const td::Ref<block::ValidatorSet> &previous,
+bool BuildRecordReceiver::set_validator_sets(td::uint32 key_block_seqno, const td::Ref<block::ValidatorSet> &previous,
                                              const td::Ref<block::ValidatorSet> &current,
                                              const td::Ref<block::ValidatorSet> &next) {
+  if (sets_seqno_.has_value() && key_block_seqno < *sets_seqno_) {
+    add_saturating(stale_refreshes_, 1);
+    return false;
+  }
+  sets_seqno_ = key_block_seqno;
   set_members(member_sets_from(previous, current, next));
+  return true;
 }
 
 void BuildRecordReceiver::set_members(const MemberSets &sets) {
@@ -94,16 +100,12 @@ std::optional<Verdict> BuildRecordReceiver::receive(const Delivery &delivery, td
   return verdict;
 }
 
-void BuildRecordReceiver::add_dropped_queue_full(td::uint64 count) {
-  add_saturating(dropped_queue_full_, count);
-}
-
 ReceiverStats BuildRecordReceiver::stats() const {
   ReceiverStats stats;
   stats.verdicts = verdicts_;
   stats.dropped_cold = dropped_cold_;
-  stats.dropped_queue_full = dropped_queue_full_;
   stats.refreshes = refreshes_;
+  stats.stale_refreshes = stale_refreshes_;
   stats.warm = warm_;
   stats.records = cache_.record_count();
   stats.seats = cache_.seat_count();
@@ -113,7 +115,7 @@ ReceiverStats BuildRecordReceiver::stats() const {
   return stats;
 }
 
-metrics::MetricSet build_record_metrics(const ReceiverStats &stats) {
+metrics::MetricSet build_record_metrics(const ReceiverStats &stats, td::uint64 dropped_queue_full) {
   metrics::MetricSet result;
   metrics::MetricFamily received{
       .name = "build_record_received", .type = "counter", .help = std::nullopt, .metrics = {}};
@@ -126,7 +128,7 @@ metrics::MetricSet build_record_metrics(const ReceiverStats &stats) {
     add_result(verdict_name(static_cast<Verdict>(i)), stats.verdicts[i]);
   }
   add_result("dropped_cold", stats.dropped_cold);
-  add_result("dropped_queue_full", stats.dropped_queue_full);
+  add_result("dropped_queue_full", dropped_queue_full);
   result.families.push_back(std::move(received));
   result.families.push_back(gauge("build_record_cache_warm", stats.warm ? 1 : 0));
   result.families.push_back(gauge("build_record_cache_records", stats.records));

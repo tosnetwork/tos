@@ -97,7 +97,7 @@ class FullNodeImpl : public FullNode {
                                     block::ImportedMsgQueueLimits limits, td::Timestamp timeout,
                                     td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise);
 
-  void got_key_block_config(td::Ref<ConfigHolder> config);
+  void got_key_block_config(td::Ref<ConfigHolder> config, BlockSeqno key_block_seqno);
   void new_key_block(BlockHandle handle);
 
   void process_block_finality_broadcast(BlockFinalityBroadcast finality, PublicKeyHash source_peer,
@@ -110,8 +110,11 @@ class FullNodeImpl : public FullNode {
   void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) override;
   void set_validator_telemetry_filename(std::string value) override;
 
-  void receive_build_record(nodeinfo::Delivery delivery, td::uint64 dropped,
-                            nodeinfo::DeliveryBudget::Permit permit) override;
+  void receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) override;
+  // The permits of the node's build records, for a test to read.
+  std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget() const {
+    return build_record_budget_;
+  }
   void collect(metrics::MetricsPromise promise) override;
   std::optional<metrics::CollectionReservation> reservation() const override {
     return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies,
@@ -152,6 +155,10 @@ class FullNodeImpl : public FullNode {
   // Node build records heard on the masterchain's public overlay. Touched by
   // this actor alone.
   nodeinfo::BuildRecordReceiver build_records_;
+  // One budget for the node, handed to every shard it creates, so that the
+  // count of drops belongs to the node and outlives any shard. Only the
+  // masterchain shard's callback takes permits.
+  std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget_ = std::make_shared<nodeinfo::DeliveryBudget>();
 
   td::actor::ActorId<FullNodeShard> get_shard(AccountIdPrefixFull dst);
   td::actor::ActorId<FullNodeShard> get_shard(ShardIdFull shard, bool historical = false);

@@ -113,9 +113,11 @@ class DeliveryBudget {
   std::size_t in_use() const {
     return in_use_.load(std::memory_order_relaxed);
   }
-  // The drops counted since the last call.
-  td::uint64 take_dropped() {
-    return dropped_.exchange(0, std::memory_order_relaxed);
+  // All the drops counted so far. It only grows, and stops at the largest
+  // value it can hold. Whoever exports it reads it here when asked, so a
+  // drop is visible at once and queues nothing to become so.
+  td::uint64 dropped_total() const {
+    return dropped_.load(std::memory_order_relaxed);
   }
 
  private:
@@ -126,12 +128,14 @@ class DeliveryBudget {
 struct ReceiverStats {
   // Deliveries the cache judged, by verdict.
   std::array<td::uint64, kVerdictCount> verdicts{};
-  // Deliveries dropped before the cache: no validator sets known yet, and
-  // the waiting line between the overlay and the cache was full.
+  // Deliveries that reached the receiver before any validator sets were
+  // known. (Those dropped for lack of a permit never reach it: their count
+  // is the budget's.)
   td::uint64 dropped_cold{0};
-  td::uint64 dropped_queue_full{0};
-  // Times the validator sets were read.
+  // Times the validator sets were read, and times a reading was ignored
+  // because a later key block's had been applied already.
   td::uint64 refreshes{0};
+  td::uint64 stale_refreshes{0};
   bool warm{false};
   std::size_t records{0};
   std::size_t seats{0};
@@ -147,18 +151,25 @@ class BuildRecordReceiver {
   explicit BuildRecordReceiver(const td::Bits256 &zero_state_file_hash);
 
   // The sets of ConfigParam 32, 34 and 36 as the configuration returns them.
-  // To be called whenever they may have changed. Until the first call the
+  // To be called whenever they may have changed, with the masterchain seqno
+  // of the key block the configuration is of. Until the first call the
   // receiver is cold and accepts nothing.
-  void set_validator_sets(const td::Ref<block::ValidatorSet> &previous, const td::Ref<block::ValidatorSet> &current,
-                          const td::Ref<block::ValidatorSet> &next);
+  //
+  // Readings may arrive out of the order of their key blocks. One of a key
+  // block older than the last applied is ignored, and false is returned:
+  // it would bring back members that have left and drop the records of
+  // members that have come. The first reading is always applied. One of the
+  // same key block is applied again: it is the same configuration, so it
+  // changes nothing, and no reading is ever refused for want of a newer one.
+  bool set_validator_sets(td::uint32 key_block_seqno, const td::Ref<block::ValidatorSet> &previous,
+                          const td::Ref<block::ValidatorSet> &current, const td::Ref<block::ValidatorSet> &next);
+  // The same without the order of key blocks, for a caller that has one
+  // reading at a time.
   void set_members(const MemberSets &sets);
 
   // One delivery of the simple-broadcast entry. Absent while cold, the
   // cache's verdict otherwise.
   std::optional<Verdict> receive(const Delivery &delivery, td::int64 now);
-
-  // Deliveries the callback dropped because too many were on their way.
-  void add_dropped_queue_full(td::uint64 count);
 
   bool warm() const {
     return warm_;
@@ -173,14 +184,16 @@ class BuildRecordReceiver {
   bool warm_{false};
   std::array<td::uint64, kVerdictCount> verdicts_{};
   td::uint64 dropped_cold_{0};
-  td::uint64 dropped_queue_full_{0};
   td::uint64 refreshes_{0};
+  td::uint64 stale_refreshes_{0};
+  std::optional<td::uint32> sets_seqno_;
 };
 
 // The counts as metric families: `build_record_received_total` by result, and
 // one gauge per property of the cache. Seven families, at most kVerdictCount + 2
-// results.
-metrics::MetricSet build_record_metrics(const ReceiverStats &stats);
+// results. `dropped_queue_full` is the total of the budget whose permits the
+// deliveries take, read when the metrics are asked for.
+metrics::MetricSet build_record_metrics(const ReceiverStats &stats, td::uint64 dropped_queue_full);
 inline constexpr std::size_t kMetricFamilies = 7;
 inline constexpr std::size_t kMetricResults = kVerdictCount + 2;
 

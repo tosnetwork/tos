@@ -35,6 +35,7 @@
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
 #include "tl-utils/tl-utils.hpp"
+#include "validator/fabric.h"
 #include "validator/full-node-shard.hpp"
 #include "validator/full-node.hpp"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
@@ -352,25 +353,73 @@ class Manager final : public ValidatorManagerImpl {
   void unregister_stats_provider(td::uint64) override {
   }
 
+  // The read of a key block's proof, held until the test completes it, so
+  // that two reads can complete in either order.
+  void get_block_proof_link_from_db(ConstBlockHandle handle, td::Promise<td::Ref<ProofLink>> promise) override {
+    proof_reads[handle->id().seqno()] = std::move(promise);
+  }
+  // A new key block, as the manager tells the full node of one.
+  void notify_key_block(BlockHandle handle) {
+    callback_->new_key_block(std::move(handle));
+  }
+  void complete_proof_read(BlockSeqno seqno, td::Ref<ProofLink> proof) {
+    auto it = proof_reads.find(seqno);
+    CHECK(it != proof_reads.end());
+    it->second.set_value(std::move(proof));
+    proof_reads.erase(it);
+  }
+
   std::vector<std::string> ihr_messages;
+  std::map<BlockSeqno, td::Promise<td::Ref<ProofLink>>> proof_reads;
 
  private:
   std::unique_ptr<Callback> callback_;
+};
+
+// The proof of a key block, as far as the full node reads it: its
+// configuration.
+class KeyBlockProof final : public ProofLink {
+ public:
+  KeyBlockProof(BlockIdExt id, td::Ref<ConfigHolder> config) : id_(id), config_(std::move(config)) {
+  }
+  KeyBlockProof *make_copy() const override {
+    return new KeyBlockProof(id_, config_);
+  }
+  BlockIdExt block_id() const override {
+    return id_;
+  }
+  td::BufferSlice data() const override {
+    return {};
+  }
+  td::Result<td::Ref<vm::Cell>> get_root_cell() const override {
+    return td::Status::Error("not in this test");
+  }
+  td::Result<BlockSeqno> prev_key_mc_seqno() const override {
+    return td::Status::Error("not in this test");
+  }
+  td::Result<td::Ref<ConfigHolder>> get_key_block_config() const override {
+    return config_;
+  }
+  td::Result<BasicHeaderInfo> get_basic_header_info() const override {
+    return td::Status::Error("not in this test");
+  }
+
+ private:
+  BlockIdExt id_;
+  td::Ref<ConfigHolder> config_;
 };
 
 // A full node that judges nothing: it keeps the permit of every build record
 // it is handed until told to let go, to hold the way to the cache full.
 class HoldingFullNode final : public FullNode {
  public:
-  void receive_build_record(ni::Delivery, td::uint64 dropped_before, ni::DeliveryBudget::Permit permit) override {
+  void receive_build_record(ni::Delivery, ni::DeliveryBudget::Permit permit) override {
     held.push_back(std::move(permit));
-    dropped += dropped_before;
   }
   void release() {
     held.clear();
   }
   std::vector<ni::DeliveryBudget::Permit> held;
-  td::uint64 dropped = 0;
 
   void collect(metrics::MetricsPromise promise) override {
     promise.set_value({});
@@ -486,13 +535,39 @@ class Harness {
     td::rmrf(directory_).ignore();
   }
 
-  // The configuration of a new key block, as the node receives it.
+  // The configuration of a new key block, as the node receives it once it
+  // has read it. Each call is a later key block than the one before.
   void key_block(std::vector<Validator> previous, std::vector<Validator> current,
                  std::optional<std::vector<Validator>> next = std::nullopt) {
     td::Ref<ConfigHolder> config{td::Ref<Config>{true, std::move(previous), std::move(current), std::move(next)}};
+    const BlockSeqno seqno = ++last_key_block_;
     scheduler_.run_in_context(
-        [&] { td::actor::send_closure(node_, &FullNodeImpl::got_key_block_config, std::move(config)); });
+        [&] { td::actor::send_closure(node_, &FullNodeImpl::got_key_block_config, std::move(config), seqno); });
     settle();
+  }
+  // The manager's notice of a new key block: the node starts to read its
+  // proof and the read stays open.
+  void notify_key_block(BlockSeqno seqno) {
+    auto handle = create_empty_block_handle(key_block_id(seqno));
+    handle->set_is_key_block(true);
+    // Nothing stores this handle: mark what was set as written.
+    handle->flushed_upto(handle->version());
+    scheduler_.run_in_context([&] { td::actor::send_closure(manager_, &Manager::notify_key_block, handle); });
+    settle();
+  }
+  // The read of that key block's proof completes with this configuration.
+  void complete_key_block_read(BlockSeqno seqno, std::vector<Validator> previous, std::vector<Validator> current) {
+    td::Ref<ConfigHolder> config{td::Ref<Config>{true, std::move(previous), std::move(current), std::nullopt}};
+    td::Ref<ProofLink> proof{td::Ref<KeyBlockProof>{true, key_block_id(seqno), std::move(config)}};
+    scheduler_.run_in_context(
+        [&] { td::actor::send_closure(manager_, &Manager::complete_proof_read, seqno, std::move(proof)); });
+    settle();
+  }
+  static BlockIdExt key_block_id(BlockSeqno seqno) {
+    return BlockIdExt{masterchainId, shardIdAll, seqno, bits(0x02, static_cast<td::uint8>(seqno)), bits(0x03, 0)};
+  }
+  std::shared_ptr<ni::DeliveryBudget> node_budget() {
+    return node_.get_actor_unsafe().build_record_budget();
   }
 
   // A simple broadcast as the overlay's dedicated entry delivers it once the
@@ -574,13 +649,15 @@ class Harness {
   }
 
   // A production shard actor of its own beside the node's, reporting to
-  // `full_node`. Returns the permits of its overlay callback.
-  std::shared_ptr<ni::DeliveryBudget> add_shard(ShardIdFull shard, td::actor::ActorId<FullNode> full_node) {
+  // `full_node`, with the budget the node would hand it or, without one,
+  // its own. Returns the permits of its overlay callback.
+  std::shared_ptr<ni::DeliveryBudget> add_shard(ShardIdFull shard, td::actor::ActorId<FullNode> full_node,
+                                                std::shared_ptr<ni::DeliveryBudget> budget = nullptr) {
     scheduler_.run_in_context([&] {
       extra_shards_.push_back(td::actor::create_actor<FullNodeShardImpl>(
           "extra shard", shard, PublicKeyHash{bits(0xc0, 1)}, kLocal, kZeroStateFileHash, FullNodeOptions{}, nullptr,
           nullptr, keyring_.get(), td::actor::ActorId<adnl::Adnl>{}, overlays_.get(), manager_.get(),
-          td::actor::ActorId<adnl::AdnlExtClient>{}, full_node, true, false));
+          td::actor::ActorId<adnl::AdnlExtClient>{}, full_node, true, false, budget));
     });
     settle();
     return extra_shards_.back().get_actor_unsafe().build_record_budget();
@@ -626,6 +703,7 @@ class Harness {
 
  private:
   std::string directory_;
+  BlockSeqno last_key_block_ = 0;
   td::actor::Scheduler scheduler_;
   td::actor::ActorOwn<keyring::Keyring> keyring_;
   td::actor::ActorOwn<Overlays> overlays_;
@@ -868,16 +946,14 @@ TEST(FullNodeBuildRecord, ABadSignatureNeverReachesTheCache) {
 // the first hop. With no actor running, 260 distinct records of one
 // authorized key are delivered through the shard's callback: 256 are queued,
 // each with a permit, and four are dropped there. Once the actors run, every
-// queued record is judged, the drops are reported with the first of them,
-// and every permit is back.
+// queued record is judged and every permit is back.
 TEST(FullNodeBuildRecord, TheWayToTheCacheIsBoundedFromTheCallback) {
   const td::int64 t = now();
   Harness h;
   const auto a = make_validator(1);
   h.key_block({}, {a});
-  // A shard beside the node's registers the masterchain overlay anew, so the
-  // callback under test is its own and its permits can be read.
-  const auto budget = h.add_shard(ShardIdFull{masterchainId}, h.node());
+  // The node's own masterchain shard, with the budget the node gave it.
+  const auto budget = h.node_budget();
   ASSERT_EQ(0u, budget->in_use());
 
   std::vector<std::string> payloads;
@@ -904,8 +980,6 @@ TEST(FullNodeBuildRecord, TheWayToTheCacheIsBoundedFromTheCallback) {
   ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
   h.settle();
   ASSERT_EQ(0u, budget->in_use());
-  // That drop was counted before any of the burst was handled, so the first
-  // record handled has already reported it.
   ASSERT_EQ(5u, h.counters().result("dropped_queue_full"));
   h.simple(h.masterchain, a.public_key(), payloads[0]);
   counters = h.counters();
@@ -937,7 +1011,7 @@ TEST(FullNodeBuildRecord, PermitsReturnWhenQueuedRecordsAreDestroyed) {
   h.settle();
   ASSERT_EQ(ni::kMaxPendingDeliveries, h.holding().held.size());
   ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
-  ASSERT_EQ(44u, h.holding().dropped);
+  ASSERT_EQ(44u, budget->dropped_total());
   h.burst(h.masterchain, a.public_key(), payloads);
   h.settle();
   ASSERT_EQ(ni::kMaxPendingDeliveries, h.holding().held.size());
@@ -946,7 +1020,7 @@ TEST(FullNodeBuildRecord, PermitsReturnWhenQueuedRecordsAreDestroyed) {
   ASSERT_EQ(0u, budget->in_use());
   h.simple(h.masterchain, a.public_key(), payloads[0]);
   ASSERT_EQ(1u, h.holding().held.size());
-  ASSERT_EQ(44u + payloads.size(), h.holding().dropped);
+  ASSERT_EQ(44u + payloads.size(), budget->dropped_total());
   h.release_held();
   ASSERT_EQ(0u, budget->in_use());
 
@@ -968,4 +1042,84 @@ TEST(FullNodeBuildRecord, PermitsReturnWhenQueuedRecordsAreDestroyed) {
     h.settle();
     ASSERT_EQ(0u, budget->in_use());
   }
+}
+
+// A drop is exported when it happens, not when a later record gets through.
+// The way to the cache is filled at the full node's hop, more records are
+// dropped, the way is drained, and the node's metrics are read before any
+// other record arrives: they show every drop. The count is the node's, so
+// it stays when the shard that counted goes and another takes its place.
+TEST(FullNodeBuildRecord, DropsAreExportedWithoutALaterRecord) {
+  const td::int64 t = now();
+  Harness h;
+  const auto a = make_validator(1);
+  h.key_block({}, {a});
+  const std::vector<std::string> full(ni::kMaxPendingDeliveries, record(a.validator_id(), t));
+  const std::vector<std::string> five(5, record(a.validator_id(), t));
+
+  // A masterchain shard with the node's budget whose records stay with a
+  // full node that keeps their permits.
+  const auto budget = h.add_shard(ShardIdFull{masterchainId}, h.holding_node(), h.node_budget());
+  ASSERT_TRUE(budget == h.node_budget());
+  h.burst(h.masterchain, a.public_key(), full);
+  h.settle();
+  ASSERT_EQ(ni::kMaxPendingDeliveries, h.holding().held.size());
+  ASSERT_EQ(0u, h.counters().result("dropped_queue_full"));
+
+  // Every record of the first burst has passed the shard. These are dropped.
+  h.burst(h.masterchain, a.public_key(), five);
+  ASSERT_EQ(5u, h.counters().result("dropped_queue_full"));
+  h.release_held();
+  ASSERT_EQ(0u, budget->in_use());
+  ASSERT_EQ(5u, h.counters().result("dropped_queue_full"));
+  ASSERT_EQ(0u, h.counters().judged());
+
+  // The shard goes and another comes: the count goes on from where it was.
+  h.drop_shards();
+  ASSERT_EQ(5u, h.counters().result("dropped_queue_full"));
+  h.add_shard(ShardIdFull{masterchainId}, h.holding_node(), h.node_budget());
+  h.burst(h.masterchain, a.public_key(), full);
+  h.burst(h.masterchain, a.public_key(), five);
+  ASSERT_EQ(10u, h.counters().result("dropped_queue_full"));
+  h.release_held();
+  ASSERT_EQ(10u, h.counters().result("dropped_queue_full"));
+}
+
+// The seats follow the key blocks in their order even when the reads of two
+// key blocks complete in the other order. The manager tells the node of key
+// block 10 and then of key block 20; the node starts a read for each; the
+// read for 20 completes first and the one for 10 afterwards. The seats stay
+// those of key block 20, and the record of a member that came with it stays.
+TEST(FullNodeBuildRecord, KeyBlockReadsCompletingInReverseKeepTheNewerSeats) {
+  const td::int64 t = now();
+  Harness h;
+  const auto a = make_validator(1);
+  const auto b = make_validator(2);
+  const auto c = make_validator(3);
+  h.notify_key_block(10);
+  h.notify_key_block(20);
+  ASSERT_EQ(2u, h.manager().proof_reads.size());
+  ASSERT_EQ(0u, h.counters().gauge("warm"));
+
+  h.complete_key_block_read(20, {}, {a, c});
+  ASSERT_EQ(1u, h.counters().gauge("warm"));
+  h.simple(h.masterchain, c.public_key(), record(c.validator_id(), t));
+  ASSERT_EQ(1u, h.counters().gauge("records"));
+
+  h.complete_key_block_read(10, {}, {a, b});
+  auto counters = h.counters();
+  ASSERT_EQ(1u, counters.gauge("records"));
+  ASSERT_EQ(2u, counters.gauge("seats"));
+  h.simple(h.masterchain, b.public_key(), record(b.validator_id(), t));
+  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), t));
+  counters = h.counters();
+  ASSERT_EQ(1u, counters.result("unknown_member_pair"));
+  ASSERT_EQ(2u, counters.result("accept"));
+  ASSERT_EQ(2u, counters.gauge("records"));
+
+  // In order, a later key block is applied as ever.
+  h.notify_key_block(30);
+  h.complete_key_block_read(30, {a, c}, {a, b});
+  h.simple(h.masterchain, b.public_key(), record(b.validator_id(), t));
+  ASSERT_EQ(3u, h.counters().result("accept"));
 }

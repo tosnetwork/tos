@@ -96,7 +96,8 @@ class FullNodeShard : public td::actor::Actor {
       std::shared_ptr<RefusalAnswerBudget> refusal_answers, td::actor::ActorId<keyring::Keyring> keyring,
       td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
       td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlExtClient> client,
-      td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast);
+      td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast,
+      std::shared_ptr<nodeinfo::DeliveryBudget> build_records = nullptr);
 };
 
 }  // namespace fullnode

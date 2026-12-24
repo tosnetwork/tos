@@ -321,7 +321,7 @@ class FullNodeShardImpl : public FullNodeShard {
                     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
                     td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                     td::actor::ActorId<adnl::AdnlExtClient> client, td::actor::ActorId<FullNode> full_node, bool active,
-                    bool enable_plumtree_broadcast);
+                    bool enable_plumtree_broadcast, std::shared_ptr<nodeinfo::DeliveryBudget> build_records = nullptr);
 
  private:
   bool use_new_download() const {
@@ -343,8 +343,10 @@ class FullNodeShardImpl : public FullNodeShard {
   td::actor::ActorId<adnl::AdnlExtClient> client_;
   td::actor::ActorId<FullNode> full_node_;
   // The permits for node build records on their way from the overlay's
-  // callback to the full node, shared with that callback.
-  std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget_ = std::make_shared<nodeinfo::DeliveryBudget>();
+  // callback to the full node, shared with that callback. The full node
+  // hands its own to the shards it creates; a shard created without one has
+  // its own.
+  std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget_;
 
   overlay::OverlayIdFull overlay_id_full_;
   overlay::OverlayIdShort overlay_id_;

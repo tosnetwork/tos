@@ -262,7 +262,7 @@ void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enabl
     }
     info.actor = FullNodeShard::create(shard, info.local_id, adnl_id_, zero_state_file_hash_, opts_, limiter_,
                                        refusal_answers_, keyring_, adnl_, overlays_, validator_manager_, client_,
-                                       actor_id(this), active, enable_plumtree_broadcast);
+                                       actor_id(this), active, enable_plumtree_broadcast, build_record_budget_);
     if (!validator_transport_roots_.empty()) {
       td::actor::send_closure(info.actor, &FullNodeShard::update_validators, validator_transport_roots_, sign_cert_by_);
     }
@@ -534,7 +534,7 @@ td::actor::ActorId<FullNodeShard> FullNodeImpl::get_shard(AccountIdPrefixFull ds
   return get_shard(shard_prefix(dst, max_shard_pfx_len));
 }
 
-void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config) {
+void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config, BlockSeqno key_block_seqno) {
   std::vector<PublicKeyHash> keys;
   for (td::int32 i = -1; i <= 1; i++) {
     auto r = config->get_total_validator_set(i < 0 ? i : 1 - i);
@@ -550,10 +550,13 @@ void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config) {
   validator_transport_roots_ = canonical_validator_transport_roots(std::move(keys));
   CHECK(!validator_transport_roots_.empty());
   // The same three sets, as seats: a record is kept only for a member of one
-  // of them, so they are read again at every key block.
-  build_records_.set_validator_sets(config->get_total_validator_set(-1), config->get_total_validator_set(0),
-                                    config->get_total_validator_set(1));
-  if (const auto stats = build_records_.stats(); stats.incomplete) {
+  // of them, so they are read again at every key block. The readings of two
+  // key blocks may complete out of order; the seats take them in the order
+  // of the key blocks and ignore one that comes late.
+  const bool seats_read =
+      build_records_.set_validator_sets(key_block_seqno, config->get_total_validator_set(-1),
+                                        config->get_total_validator_set(0), config->get_total_validator_set(1));
+  if (const auto stats = build_records_.stats(); seats_read && stats.incomplete) {
     LOG(WARNING) << "node build records: the seats are not all the members of the validator sets: left_out="
                  << stats.left_out << " unlisted=" << stats.unlisted;
   }
@@ -569,19 +572,21 @@ void FullNodeImpl::new_key_block(BlockHandle handle) {
       } else {
         auto s = td::Ref<MasterchainState>{R.move_as_ok()};
         CHECK(s.not_null());
-        td::actor::send_closure(SelfId, &FullNodeImpl::got_key_block_config, s->get_config_holder().move_as_ok());
+        td::actor::send_closure(SelfId, &FullNodeImpl::got_key_block_config, s->get_config_holder().move_as_ok(),
+                                BlockSeqno{0});
       }
     });
     td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::get_shard_state_from_db, handle,
                             std::move(P));
   } else {
     CHECK(handle->is_key_block());
-    auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Ref<ProofLink>> R) {
+    const auto seqno = handle->id().seqno();
+    auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), seqno](td::Result<td::Ref<ProofLink>> R) {
       if (R.is_error()) {
         VLOG(FULL_NODE_WARNING) << "failed to get key block proof: " << R.move_as_error();
       } else {
         td::actor::send_closure(SelfId, &FullNodeImpl::got_key_block_config,
-                                R.ok()->get_key_block_config().move_as_ok());
+                                R.ok()->get_key_block_config().move_as_ok(), seqno);
       }
     });
     td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::get_block_proof_link_from_db, handle,
@@ -631,16 +636,16 @@ void FullNodeImpl::set_validator_telemetry_filename(std::string value) {
   update_validator_telemetry_collector();
 }
 
-void FullNodeImpl::receive_build_record(nodeinfo::Delivery delivery, td::uint64 dropped,
-                                        nodeinfo::DeliveryBudget::Permit permit) {
+void FullNodeImpl::receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) {
   // A refusal is counted and nothing else: no log line, no state kept for
   // the sender. The permit returns when this function does.
-  build_records_.add_dropped_queue_full(dropped);
   build_records_.receive(delivery, static_cast<td::int64>(td::Clocks::system()));
 }
 
 void FullNodeImpl::collect(metrics::MetricsPromise promise) {
-  promise.set_value(nodeinfo::build_record_metrics(build_records_.stats()));
+  // The drops are read where they are counted, now: one that happened after
+  // the last record got through is in this answer all the same.
+  promise.set_value(nodeinfo::build_record_metrics(build_records_.stats(), build_record_budget_->dropped_total()));
 }
 
 void FullNodeImpl::update_validator_telemetry_collector() {

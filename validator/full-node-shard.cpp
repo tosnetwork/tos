@@ -978,10 +978,7 @@ void FullNodeShardImpl::receive_build_record(nodeinfo::Delivery delivery, nodein
   if (!active_) {
     return;
   }
-  // The drops the callback counted travel with the next record that gets
-  // through, so that a drop queues nothing of its own.
-  td::actor::send_closure(full_node_, &FullNode::receive_build_record, delivery, build_record_budget_->take_dropped(),
-                          std::move(permit));
+  td::actor::send_closure(full_node_, &FullNode::receive_build_record, delivery, std::move(permit));
 }
 
 void FullNodeShardImpl::send_ihr_message(td::BufferSlice data) {
@@ -1831,7 +1828,8 @@ FullNodeShardImpl::FullNodeShardImpl(
     std::shared_ptr<RefusalAnswerBudget> refusal_answers, td::actor::ActorId<keyring::Keyring> keyring,
     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
     td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlExtClient> client,
-    td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast)
+    td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast,
+    std::shared_ptr<nodeinfo::DeliveryBudget> build_records)
     : shard_(shard)
     , local_id_(local_id)
     , adnl_id_(adnl_id)
@@ -1842,6 +1840,7 @@ FullNodeShardImpl::FullNodeShardImpl(
     , validator_manager_(validator_manager)
     , client_(client)
     , full_node_(full_node)
+    , build_record_budget_(build_records ? std::move(build_records) : std::make_shared<nodeinfo::DeliveryBudget>())
     , active_(active)
     , enable_plumtree_broadcast_(enable_plumtree_broadcast)
     , opts_(opts)
@@ -1854,11 +1853,12 @@ td::actor::ActorOwn<FullNodeShard> FullNodeShard::create(
     std::shared_ptr<RefusalAnswerBudget> refusal_answers, td::actor::ActorId<keyring::Keyring> keyring,
     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
     td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlExtClient> client,
-    td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast) {
+    td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast,
+    std::shared_ptr<nodeinfo::DeliveryBudget> build_records) {
   return td::actor::create_actor<FullNodeShardImpl>(
       PSTRING() << "tosnode" << shard.to_str(), shard, local_id, adnl_id, zero_state_file_hash, opts,
       std::move(limiter), std::move(refusal_answers), keyring, adnl, overlays, validator_manager, client, full_node,
-      active, enable_plumtree_broadcast);
+      active, enable_plumtree_broadcast, std::move(build_records));
 }
 
 }  // namespace fullnode

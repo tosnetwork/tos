@@ -120,11 +120,9 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
   virtual void set_validator_telemetry_filename(std::string value) = 0;
 
   // A simple broadcast of the masterchain's public overlay that has the shape
-  // of a node build record, with the facts of its entry. `dropped` such
-  // broadcasts were dropped before it because too many were on their way.
-  // The permit returns when this call ends.
-  virtual void receive_build_record(nodeinfo::Delivery delivery, td::uint64 dropped,
-                                    nodeinfo::DeliveryBudget::Permit permit) = 0;
+  // of a node build record, with the facts of its entry. The permit returns
+  // when this call ends.
+  virtual void receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) = 0;
 
   virtual void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
                                                    overlay::OverlayMemberCertificate cert) = 0;

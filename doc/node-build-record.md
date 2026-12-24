@@ -283,10 +283,14 @@ anything, and nothing a record says changes what the node does.
    without this code does with it. The shards of other workchains never read
    a record: the same bytes on their overlays are unknown broadcasts. The
    private, fast-sync and custom overlays do not implement the entry.
-5. **The budget.** For a record the callback takes one of 256 permits. If
-   none is left the record is dropped there: one counter is raised, nothing
-   is queued, not even a note of the drop, and the count travels to the full
-   node with the next record that gets through (`dropped_queue_full`). With
+5. **The budget.** For a record the callback takes one of 256 permits. The
+   budget is the node's: the full node hands the same one to every shard it
+   creates, and only the masterchain shard's callback takes from it. If no
+   permit is left the record is dropped there: one counter is raised and
+   nothing is queued, not even a note of the drop. That counter is the
+   node's `dropped_queue_full`; the full node reads it when the metrics are
+   asked for, so a drop is in the next scrape whether or not another record
+   ever arrives, and the count goes on when a shard is replaced. With
    a permit, the callback queues a delivery of fixed size for the shard: the
    three facts below, the sender's transport identity and a copy of the 112
    bytes. It does not queue the public key, whose length depends on the
@@ -322,6 +326,17 @@ anything, and nothing a record says changes what the node does.
    *cold*: it offers nothing to the cache and counts each record as
    `dropped_cold`.
 
+   The node reads each key block's configuration from its database, one
+   read per key block, and two reads may complete in the other order than
+   their key blocks came in. The cache takes the lists in the order of the
+   key blocks: each reading carries the masterchain seqno of its key block,
+   and one of an older key block than the last applied is ignored. Otherwise
+   a late reading would bring back members that have left and drop the
+   records of members that have come, until the next key block. The first
+   reading is always applied; one of the same key block is applied again and
+   changes nothing. A reading that fails is not applied, as before: the
+   cache keeps the lists it has until a later key block is read.
+
 ### What an operator sees
 
 The node's metrics endpoint carries, under the node's metric prefix:
@@ -331,7 +346,7 @@ The node's metrics endpoint carries, under the node's metric prefix:
 | `build_record_received_total{result="accept"}` | records stored |
 | `build_record_received_total{result="<refusal>"}` | records refused, by the name of the first rule broken; one series for each of the 14 names of "Acceptance" |
 | `build_record_received_total{result="dropped_cold"}` | records that arrived before the validator sets were read |
-| `build_record_received_total{result="dropped_queue_full"}` | records dropped because 256 were already on their way to the cache; reported when the next record gets through |
+| `build_record_received_total{result="dropped_queue_full"}` | records dropped because 256 were already on their way to the cache. Read at scrape time from the counter the drop itself raises: it is exact, up to the largest value a 64-bit counter holds, where it stays |
 | `build_record_cache_warm` | 1 once the validator sets have been read |
 | `build_record_cache_records` | records held |
 | `build_record_cache_seats` | seats admitted |
