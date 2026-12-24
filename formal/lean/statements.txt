@@ -318,3 +318,18 @@ Transfer.Printed.due_eq : ∀ (p : Transfer.RentPrices) (s : Transfer.Size) (sec
   Transfer.Printed.due.apply [p.bit, p.cell, s.cells, s.bits, seconds, owed] = p.due s seconds owed
 Transfer.Printed.gasFee_eq : ∀ (p : Transfer.GasPrices) (used : Nat),
   Transfer.Printed.gasFee.apply [p.flatLimit, p.flatPrice, p.price, used] = p.fee used
+@Transfer.charged_is_accrued : ∀ {ps : List Transfer.Period},
+  Transfer.Ordered ps →
+    ∀ (s : Transfer.Size) {paid now : Nat},
+      paid ≤ now → Transfer.shiftUp (Transfer.charged s paid now ps) = Transfer.accrued ps s paid now
+Transfer.accrued_is_due : ∀ (p : Transfer.Period) (s : Transfer.Size) {paid now : Nat},
+  p.since ≤ paid → paid ≤ now → Transfer.accrued [p] s paid now = p.price.due s (now - paid) 0
+Transfer.accrued_split : ∀ (ps : List Transfer.Period) (s : Transfer.Size) {paid mid now : Nat},
+  paid ≤ mid →
+    mid ≤ now →
+      Transfer.accrued ps s paid now ≤ Transfer.accrued ps s paid mid + Transfer.accrued ps s mid now ∧
+        Transfer.accrued ps s paid mid + Transfer.accrued ps s mid now ≤ Transfer.accrued ps s paid now + 1
+@Transfer.Printed.rent_is_printed : ∀ {ps : List Transfer.Period},
+  Transfer.Ordered ps →
+    ∀ (s : Transfer.Size) {paid now : Nat},
+      paid ≤ now → Transfer.Printed.roundUp.apply [Transfer.Printed.rent s paid now ps] = Transfer.accrued ps s paid now

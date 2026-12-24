@@ -70,3 +70,7 @@ import Transfer
 #print axioms Transfer.Printed.received_is_printed
 #print axioms Transfer.Printed.due_eq
 #print axioms Transfer.Printed.gasFee_eq
+#print axioms Transfer.charged_is_accrued
+#print axioms Transfer.accrued_is_due
+#print axioms Transfer.accrued_split
+#print axioms Transfer.Printed.rent_is_printed

@@ -39,6 +39,7 @@ import Simplex.Quorum
 import Simplex.Vote
 import Transfer.Printed
 import Transfer.Receive
+import Transfer.Rent
 
 open Simplex
 
@@ -170,7 +171,9 @@ def main (args : List String) : IO UInt32 := do
   | ["rules.h"] => Transfer.Printed.cppFile.forM IO.println; return 0
   | ["rules.rs"] => Transfer.Printed.rustFile.forM IO.println; return 0
   | ["receive.h"] => (Transfer.Printed.cppOf "Receive" "receive_rules" Transfer.Printed.receiveRules).forM IO.println; return 0
+  | ["rent.h"] => (Transfer.Printed.cppOf "Rent" "rent_rules" Transfer.Printed.rentRules).forM IO.println; return 0
+  | ["rent.rs"] => (Transfer.Printed.rustOf "Rent" Transfer.Printed.rentRules).forM IO.println; return 0
   | ["receive.rs"] => (Transfer.Printed.rustOf "Receive" Transfer.Printed.receiveRules).forM IO.println; return 0
   | ["attempts"] => attemptLines.forM IO.println; return 0
   | ["settlement"] => settlementLines.forM IO.println; return 0
-  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees | settlement | attempts | rules.h | rules.rs | receive.h | receive.rs"; return 2
+  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees | settlement | attempts | rules.h | rules.rs | receive.h | receive.rs | rent.h | rent.rs"; return 2
