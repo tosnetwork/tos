@@ -74,6 +74,12 @@ import Transfer
 #print axioms Transfer.bounced_restores
 #print axioms Transfer.returned_within_value
 #print axioms Transfer.Printed.received_is_printed
+#print axioms Transfer.body_fits
+#print axioms Transfer.always_fits
+#print axioms Transfer.told_in_root
+#print axioms Transfer.short_may_leave
+#print axioms Transfer.short_costs_the_lump
+#print axioms Transfer.root_is_cheaper
 #print axioms Transfer.succeeded_conserves
 #print axioms Transfer.succeeded_is_run
 #print axioms Transfer.succeeded_is_send
