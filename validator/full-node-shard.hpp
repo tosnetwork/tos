@@ -226,8 +226,11 @@ class FullNodeShardImpl : public FullNodeShard {
   void process_block_candidate_broadcast(PublicKeyHash src, tos_api::tosNode_Broadcast &query);
 
   void receive_broadcast(PublicKeyHash src, td::BufferSlice query);
-  void receive_simple_broadcast(overlay::SimpleBroadcastInfo info, td::BufferSlice query);
-  void build_record_handled();
+  void receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit);
+  // The permits of this shard's overlay callback, for a test to read.
+  std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget() const {
+    return build_record_budget_;
+  }
   void check_broadcast(PublicKeyHash src, td::BufferSlice query, td::Promise<td::Unit> promise);
   void process_external_message_broadcast(PublicKeyHash src,
                                           tos_api::tosNode_externalMessageBroadcast &message,
@@ -339,10 +342,9 @@ class FullNodeShardImpl : public FullNodeShard {
   td::actor::ActorId<ValidatorManagerInterface> validator_manager_;
   td::actor::ActorId<adnl::AdnlExtClient> client_;
   td::actor::ActorId<FullNode> full_node_;
-  // Node build records handed to the full node and not yet judged, and those
-  // dropped since the last one was judged because that line was full.
-  std::size_t pending_build_records_ = 0;
-  td::uint64 dropped_build_records_ = 0;
+  // The permits for node build records on their way from the overlay's
+  // callback to the full node, shared with that callback.
+  std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget_ = std::make_shared<nodeinfo::DeliveryBudget>();
 
   overlay::OverlayIdFull overlay_id_full_;
   overlay::OverlayIdShort overlay_id_;

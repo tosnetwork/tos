@@ -631,17 +631,12 @@ void FullNodeImpl::set_validator_telemetry_filename(std::string value) {
   update_validator_telemetry_collector();
 }
 
-void FullNodeImpl::receive_build_record(PublicKey source, std::size_t signature_size, td::uint32 flags,
-                                        td::BufferSlice payload, td::Promise<td::Unit> handled) {
+void FullNodeImpl::receive_build_record(nodeinfo::Delivery delivery, td::uint64 dropped,
+                                        nodeinfo::DeliveryBudget::Permit permit) {
   // A refusal is counted and nothing else: no log line, no state kept for
-  // the sender.
-  build_records_.receive(source, signature_size, flags, payload.as_slice(),
-                         static_cast<td::int64>(td::Clocks::system()));
-  handled.set_value(td::Unit());
-}
-
-void FullNodeImpl::add_dropped_build_records(td::uint64 count) {
-  build_records_.add_dropped_queue_full(count);
+  // the sender. The permit returns when this function does.
+  build_records_.add_dropped_queue_full(dropped);
+  build_records_.receive(delivery, static_cast<td::int64>(td::Clocks::system()));
 }
 
 void FullNodeImpl::collect(metrics::MetricsPromise promise) {

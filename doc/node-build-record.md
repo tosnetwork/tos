@@ -273,20 +273,34 @@ anything, and nothing a record says changes what the node does.
    before. The node's own simple broadcasts pass the same checks and reach
    the same entry, so a node's own record will enter its cache by this path
    and by no other.
-4. **The shard.** The masterchain's shard reads a payload from this entry as
-   a record if it is exactly 112 bytes and starts with the record's
-   constructor. Every other payload from the entry, and every broadcast from
-   the generic entry, goes on as before; there a record is an unknown
+4. **The shard's callback.** The callback the masterchain's shard gave the
+   overlay reads a payload from this entry as a record if it is exactly 112
+   bytes and starts with the record's constructor. It decides this itself,
+   on the overlay's thread, before anything is queued. Every other payload
+   from the entry, and every broadcast from the generic entry, goes on as
+   before and at the cost it had before; there a record is an unknown
    broadcast and is dropped without a log line, which is also what a node
    without this code does with it. The shards of other workchains never read
    a record: the same bytes on their overlays are unknown broadcasts. The
    private, fast-sync and custom overlays do not implement the entry.
-5. **The full node.** The shard passes the payload with the entry's facts to
-   the full node, which owns the one cache. At most 256 records wait between
-   the two at any time; one more is dropped and counted as
-   `dropped_queue_full`. The full node computes the sender's transport
-   identity from the public key it was given and offers the payload to the
-   cache with these facts:
+5. **The budget.** For a record the callback takes one of 256 permits. If
+   none is left the record is dropped there: one counter is raised, nothing
+   is queued, not even a note of the drop, and the count travels to the full
+   node with the next record that gets through (`dropped_queue_full`). With
+   a permit, the callback queues a delivery of fixed size for the shard: the
+   three facts below, the sender's transport identity and a copy of the 112
+   bytes. It does not queue the public key, whose length depends on the
+   key's type. The identity is the short id of an Ed25519 key, one SHA-256
+   over 36 bytes computed in the callback; for a key of any other type no
+   hash is computed and no identity is queued, because rule 1 refuses the
+   delivery for its key type before a sender is looked at. The permit stays
+   with the delivery, from the shard's queue through the full node's queue
+   to the verdict, and returns when the record has been judged, dropped, or
+   destroyed with a queue whose actor is gone. So at most 256 records are on
+   their way at any moment, wherever on the way they are and however long
+   the shard or the full node is busy.
+6. **The full node.** The shard passes the delivery on to the full node,
+   which owns the one cache and offers the payload to it with these facts:
 
    | Fact of rule 1 | Where it comes from |
    | --- | --- |
@@ -301,7 +315,7 @@ anything, and nothing a record says changes what the node does.
    not enough. The overlay also lets through sources that are not validators,
    such as a key holding a certificate of a validator; rule 3 refuses them,
    because their pair is no seat.
-6. **The validator sets.** The full node reads ConfigParam 32, 34 and 36 from
+7. **The validator sets.** The full node reads ConfigParam 32, 34 and 36 from
    the configuration of every key block, at the same moment and from the same
    configuration as the keys it authorizes on the shard overlays, and gives
    the three lists to the cache. Until the first such reading the node is
@@ -317,7 +331,7 @@ The node's metrics endpoint carries, under the node's metric prefix:
 | `build_record_received_total{result="accept"}` | records stored |
 | `build_record_received_total{result="<refusal>"}` | records refused, by the name of the first rule broken; one series for each of the 14 names of "Acceptance" |
 | `build_record_received_total{result="dropped_cold"}` | records that arrived before the validator sets were read |
-| `build_record_received_total{result="dropped_queue_full"}` | records dropped because 256 were already waiting |
+| `build_record_received_total{result="dropped_queue_full"}` | records dropped because 256 were already on their way to the cache; reported when the next record gets through |
 | `build_record_cache_warm` | 1 once the validator sets have been read |
 | `build_record_cache_records` | records held |
 | `build_record_cache_seats` | seats admitted |
@@ -345,16 +359,21 @@ the expected reading of this build.
 | held records | at most one per admitted seat, at most 63 | a record for a pair that is not a seat is refused |
 | admitted seats | 63 distinct pairs across the three lists | further pairs are left out and counted |
 | work per payload | a fixed-size parse and a scan of at most 3 × 63 members | — |
-| records waiting between the shard and the full node | 256 | one more is dropped and counted |
+| records on their way from the overlay's callback to the cache | 256, each of one fixed size | one more is dropped in the callback, before it is queued, and counted |
 | counters | 17 results and 6 gauges, whatever is received | — |
 
-For one received record the node does, at worst: one SHA-256 over 36 bytes
-for the sender's identity, one comparison of the 4-byte constructor, a scan
-of the three lists (at most 189 comparisons of two 32-byte values), one
-lookup and one insertion in a map of at most 63 entries, and two messages
-between actors. It verifies no signature of its own; the one verification
-is the overlay's, which every broadcast gets. A refused record allocates
-nothing that outlives its handling.
+For one received record signed by an Ed25519 key the node does, at worst:
+one comparison of the length and of the 4-byte constructor, one copy of 112
+bytes and one SHA-256 over 36 bytes for the sender's identity, these on the
+overlay's thread; then a scan of the three lists (at most 189 comparisons of
+two 32-byte values), one lookup and one insertion in a map of at most 63
+entries, and two messages between actors. A record signed by a key of
+another type costs less: it is refused before any hashing and before the
+lists are read. A record that finds no permit costs the comparison and one
+counter. The node verifies no signature of its own; the one verification is
+the overlay's, which every broadcast gets, and so is the forwarding to
+neighbours, which happens before the delivery and does not depend on any of
+this. A refused record allocates nothing that outlives its handling.
 
 No input from the network can add a key: a payload is stored only under a pair
 the chain's validator sets already list.

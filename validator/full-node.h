@@ -26,6 +26,7 @@
 #include "adnl/adnl.h"
 #include "dht/dht.h"
 #include "net/archive-parallel.h"
+#include "nodeinfo/build-record-receiver.h"
 #include "overlay/overlays.h"
 #include "td/actor/actor.h"
 #include "tos/tos-types.h"
@@ -119,12 +120,11 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
   virtual void set_validator_telemetry_filename(std::string value) = 0;
 
   // A simple broadcast of the masterchain's public overlay that has the shape
-  // of a node build record, with the key its signature was verified with.
-  // `handled` is answered once the record has been judged.
-  virtual void receive_build_record(PublicKey source, std::size_t signature_size, td::uint32 flags,
-                                    td::BufferSlice payload, td::Promise<td::Unit> handled) = 0;
-  // Such broadcasts a shard dropped because too many were waiting.
-  virtual void add_dropped_build_records(td::uint64 count) = 0;
+  // of a node build record, with the facts of its entry. `dropped` such
+  // broadcasts were dropped before it because too many were on their way.
+  // The permit returns when this call ends.
+  virtual void receive_build_record(nodeinfo::Delivery delivery, td::uint64 dropped,
+                                    nodeinfo::DeliveryBudget::Permit permit) = 0;
 
   virtual void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
                                                    overlay::OverlayMemberCertificate cert) = 0;

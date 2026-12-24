@@ -26,6 +26,45 @@ bool takes_build_record(bool masterchain_overlay, td::Slice payload) {
   return masterchain_overlay && is_build_record_payload(payload);
 }
 
+std::optional<Delivery> Delivery::of_payload(td::Slice payload) {
+  if (!is_build_record_payload(payload) || payload.size() != kRecordSize) {
+    return std::nullopt;
+  }
+  Delivery delivery;
+  td::MutableSlice(delivery.payload.data(), delivery.payload.size()).copy_from(payload);
+  return delivery;
+}
+
+void Delivery::set_source(const PublicKey &source, std::size_t source_signature_size, td::uint32 source_flags) {
+  source_key_ed25519 = source.is_ed25519();
+  signature_size = source_signature_size;
+  flags = source_flags;
+  // An Ed25519 key serializes to 36 bytes. A key of another type has the
+  // length its sender chose and is not hashed.
+  sender = source_key_ed25519 ? source.compute_short_id().bits256_value() : td::Bits256::zero();
+}
+
+DeliveryBudget::Permit DeliveryBudget::take(const std::shared_ptr<DeliveryBudget> &budget) {
+  auto in_use = budget->in_use_.load(std::memory_order_relaxed);
+  do {
+    if (in_use >= kMaxPendingDeliveries) {
+      auto dropped = budget->dropped_.load(std::memory_order_relaxed);
+      while (dropped != std::numeric_limits<td::uint64>::max() &&
+             !budget->dropped_.compare_exchange_weak(dropped, dropped + 1, std::memory_order_relaxed)) {
+      }
+      return Permit{};
+    }
+  } while (!budget->in_use_.compare_exchange_weak(in_use, in_use + 1, std::memory_order_relaxed));
+  return Permit{budget};
+}
+
+void DeliveryBudget::Permit::reset() {
+  if (budget_) {
+    budget_->in_use_.fetch_sub(1, std::memory_order_relaxed);
+    budget_.reset();
+  }
+}
+
 BuildRecordReceiver::BuildRecordReceiver(const td::Bits256 &zero_state_file_hash) : cache_(zero_state_file_hash) {
 }
 
@@ -41,18 +80,17 @@ void BuildRecordReceiver::set_members(const MemberSets &sets) {
   add_saturating(refreshes_, 1);
 }
 
-std::optional<Verdict> BuildRecordReceiver::receive(const PublicKey &source, std::size_t signature_size,
-                                                    td::uint32 flags, td::Slice payload, td::int64 now) {
+std::optional<Verdict> BuildRecordReceiver::receive(const Delivery &delivery, td::int64 now) {
   if (!warm_) {
     add_saturating(dropped_cold_, 1);
     return std::nullopt;
   }
   EntryFacts entry;
   entry.simple_broadcast = true;
-  entry.source_key_ed25519 = source.is_ed25519();
-  entry.signature_length = signature_size;
-  entry.flags = flags;
-  const auto verdict = cache_.offer(entry, source.compute_short_id().bits256_value(), payload, now);
+  entry.source_key_ed25519 = delivery.source_key_ed25519;
+  entry.signature_length = delivery.signature_size;
+  entry.flags = delivery.flags;
+  const auto verdict = cache_.offer(entry, delivery.sender, delivery.payload_slice(), now);
   add_saturating(verdicts_[static_cast<std::size_t>(verdict)], 1);
   return verdict;
 }

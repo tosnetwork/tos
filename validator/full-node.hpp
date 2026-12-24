@@ -110,9 +110,8 @@ class FullNodeImpl : public FullNode {
   void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) override;
   void set_validator_telemetry_filename(std::string value) override;
 
-  void receive_build_record(PublicKey source, std::size_t signature_size, td::uint32 flags, td::BufferSlice payload,
-                            td::Promise<td::Unit> handled) override;
-  void add_dropped_build_records(td::uint64 count) override;
+  void receive_build_record(nodeinfo::Delivery delivery, td::uint64 dropped,
+                            nodeinfo::DeliveryBudget::Permit permit) override;
   void collect(metrics::MetricsPromise promise) override;
   std::optional<metrics::CollectionReservation> reservation() const override {
     return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies,

@@ -18,7 +18,6 @@
     Copyright 2025-2026 TOS Blockchain Teams
 */
 #include <algorithm>
-#include <limits>
 #include <type_traits>
 
 #include "adnl/utils.hpp"
@@ -177,9 +176,27 @@ void FullNodeShardImpl::create_overlay() {
     void receive_broadcast(PublicKeyHash src, overlay::OverlayIdShort overlay_id, td::BufferSlice data) override {
       td::actor::send_closure(node_, &FullNodeShardImpl::receive_broadcast, src, std::move(data));
     }
+    // A node build record is read only here: from a simple broadcast, whose
+    // verified key is at hand, of the masterchain's overlay. Everything else,
+    // and a record on any other shard, goes on as a broadcast of any kind
+    // does, at the cost it always had. What is a record is decided on this
+    // thread, before anything is queued, so that a record is queued only
+    // with a permit and in a form of fixed size.
     void receive_simple_broadcast(overlay::SimpleBroadcastInfo info, overlay::OverlayIdShort overlay_id,
                                   td::BufferSlice data) override {
-      td::actor::send_closure(node_, &FullNodeShardImpl::receive_simple_broadcast, std::move(info), std::move(data));
+      auto delivery = nodeinfo::takes_build_record(masterchain_, data.as_slice())
+                          ? nodeinfo::Delivery::of_payload(data.as_slice())
+                          : std::nullopt;
+      if (!delivery) {
+        receive_broadcast(info.source.compute_short_id(), overlay_id, std::move(data));
+        return;
+      }
+      auto permit = nodeinfo::DeliveryBudget::take(build_records_);
+      if (!permit) {
+        return;
+      }
+      delivery->set_source(info.source, info.signature_size, info.flags);
+      td::actor::send_closure(node_, &FullNodeShardImpl::receive_build_record, *delivery, std::move(permit));
     }
     void check_broadcast(PublicKeyHash src, overlay::OverlayIdShort overlay_id, td::BufferSlice data,
                          td::Promise<td::Unit> promise) override {
@@ -188,11 +205,15 @@ void FullNodeShardImpl::create_overlay() {
     void get_stats_extra(td::Promise<std::string> promise) override {
       td::actor::send_closure(node_, &FullNodeShardImpl::get_stats_extra, std::move(promise));
     }
-    Callback(td::actor::ActorId<FullNodeShardImpl> node) : node_(node) {
+    Callback(td::actor::ActorId<FullNodeShardImpl> node, bool masterchain,
+             std::shared_ptr<nodeinfo::DeliveryBudget> build_records)
+        : node_(node), masterchain_(masterchain), build_records_(std::move(build_records)) {
     }
 
    private:
     td::actor::ActorId<FullNodeShardImpl> node_;
+    bool masterchain_;
+    std::shared_ptr<nodeinfo::DeliveryBudget> build_records_;
   };
   overlay::OverlayOptions opts;
   opts.name_ = "shard" + shard_.to_str();
@@ -208,7 +229,8 @@ void FullNodeShardImpl::create_overlay() {
   }
 
   td::actor::send_closure(overlays_, &overlay::Overlays::create_public_overlay_ex, adnl_id_, overlay_id_full_.clone(),
-                          std::make_unique<Callback>(actor_id(this)), rules_,
+                          std::make_unique<Callback>(actor_id(this), shard_.is_masterchain(), build_record_budget_),
+                          rules_,
                           PSTRING() << "{ \"type\": \"shard\", \"shard_id\": " << get_shard()
                                     << ", \"workchain_id\": " << get_workchain() << " }",
                           opts);
@@ -950,36 +972,14 @@ void FullNodeShardImpl::receive_broadcast(PublicKeyHash src, td::BufferSlice bro
   });
 }
 
-void FullNodeShardImpl::receive_simple_broadcast(overlay::SimpleBroadcastInfo info, td::BufferSlice broadcast) {
-  // A node build record is read only here: from a simple broadcast, whose
-  // verified key is at hand, of the masterchain's overlay. Everything else,
-  // and a record on any other shard, goes on as a broadcast of any kind does.
-  if (!active_ || !nodeinfo::takes_build_record(shard_.is_masterchain(), broadcast.as_slice())) {
-    receive_broadcast(info.source.compute_short_id(), std::move(broadcast));
+void FullNodeShardImpl::receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) {
+  if (!active_) {
     return;
   }
-  if (pending_build_records_ >= nodeinfo::kMaxPendingDeliveries) {
-    dropped_build_records_ = dropped_build_records_ == std::numeric_limits<td::uint64>::max()
-                                 ? dropped_build_records_
-                                 : dropped_build_records_ + 1;
-    return;
-  }
-  ++pending_build_records_;
-  td::actor::send_closure(full_node_, &FullNode::receive_build_record, std::move(info.source), info.signature_size,
-                          info.flags, std::move(broadcast),
-                          td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Unit>) {
-                            td::actor::send_closure(SelfId, &FullNodeShardImpl::build_record_handled);
-                          }));
-}
-
-void FullNodeShardImpl::build_record_handled() {
-  if (pending_build_records_ > 0) {
-    --pending_build_records_;
-  }
-  if (dropped_build_records_ > 0) {
-    td::actor::send_closure(full_node_, &FullNode::add_dropped_build_records, dropped_build_records_);
-    dropped_build_records_ = 0;
-  }
+  // The drops the callback counted travel with the next record that gets
+  // through, so that a drop queues nothing of its own.
+  td::actor::send_closure(full_node_, &FullNode::receive_build_record, delivery, build_record_budget_->take_dropped(),
+                          std::move(permit));
 }
 
 void FullNodeShardImpl::send_ihr_message(td::BufferSlice data) {

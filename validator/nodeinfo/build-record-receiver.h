@@ -6,9 +6,15 @@
 // operator reads.
 //
 // Nothing here is an actor. The full node owns one receiver and is the only
-// one to touch it; the shard that hears the broadcast sends it a message.
+// one to touch it. The overlay's callback of the masterchain shard decides
+// what is a record, takes a permit from a budget of fixed size and queues a
+// delivery of fixed size; the permit travels with the delivery and returns
+// when the delivery is judged, dropped or destroyed.
 
 #include <array>
+#include <atomic>
+#include <memory>
+#include <optional>
 
 #include "block/validator-set.h"
 #include "keys/keys.hpp"
@@ -21,9 +27,12 @@
 
 namespace tos::nodeinfo {
 
-// Deliveries a shard may have handed to the receiver's owner and not yet seen
-// handled. One more is dropped and counted, so the records waiting between
-// the overlay and the cache take a fixed amount of memory.
+// Deliveries that may exist at one time between the overlay's callback and
+// the cache: queued for the shard, queued for the full node, or being judged.
+// One more is dropped in the callback, before anything is queued, and
+// counted. Each is a `Delivery`, of fixed size, so the records on their way
+// take a fixed amount of memory however fast they arrive and however long an
+// actor on the way is busy.
 inline constexpr std::size_t kMaxPendingDeliveries = 256;
 
 // Whether a payload is to be read as a build record at all: its length and
@@ -35,6 +44,84 @@ bool is_build_record_payload(td::Slice payload);
 // receiver. Only the masterchain's overlay carries records: it is the one
 // overlay every node of the network is in.
 bool takes_build_record(bool masterchain_overlay, td::Slice payload);
+
+// One simple broadcast with the shape of a record, as it is queued: the facts
+// of the entry, the sender's transport identity and a copy of the payload.
+// Its size does not depend on anything a peer chose; in particular it holds
+// no public key, whose length the key's type decides.
+struct Delivery {
+  bool source_key_ed25519{false};
+  std::size_t signature_size{0};
+  td::uint32 flags{0};
+  // The short id of the key the overlay verified the signature with. Left
+  // zero for a key that is not Ed25519: such a delivery is refused for its
+  // key type, by a rule that comes before any use of the sender, and no
+  // key of a length the sender chose is hashed for it.
+  td::Bits256 sender = td::Bits256::zero();
+  std::array<char, kRecordSize> payload{};
+
+  // Absent unless the payload has a record's length and constructor.
+  static std::optional<Delivery> of_payload(td::Slice payload);
+  void set_source(const PublicKey &source, std::size_t signature_size, td::uint32 flags);
+  td::Slice payload_slice() const {
+    return td::Slice(payload.data(), payload.size());
+  }
+};
+
+// The permits of one overlay callback. The callback runs on the overlay's
+// thread and the permits return on the threads of the shard and the full
+// node, or wherever a queued delivery is destroyed, so the two counts are
+// atomic. Relaxed order is enough: each count is a number on its own, no
+// other memory is published through it, and the deliveries themselves cross
+// threads through the actors' mailboxes, which order them. The bound holds
+// under any interleaving because a permit is taken by compare-and-exchange
+// from a value below the limit.
+class DeliveryBudget {
+ public:
+  // Holds one permit, or none. Returns it when destroyed.
+  class Permit {
+   public:
+    Permit() = default;
+    Permit(Permit &&other) noexcept = default;
+    Permit &operator=(Permit &&other) noexcept {
+      if (this != &other) {
+        reset();
+        budget_ = std::move(other.budget_);
+      }
+      return *this;
+    }
+    Permit(const Permit &) = delete;
+    Permit &operator=(const Permit &) = delete;
+    ~Permit() {
+      reset();
+    }
+    explicit operator bool() const {
+      return budget_ != nullptr;
+    }
+    void reset();
+
+   private:
+    friend class DeliveryBudget;
+    explicit Permit(std::shared_ptr<DeliveryBudget> budget) : budget_(std::move(budget)) {
+    }
+    std::shared_ptr<DeliveryBudget> budget_;
+  };
+
+  // A permit, or none when kMaxPendingDeliveries are out; then the drop is
+  // counted here and nothing else happens.
+  static Permit take(const std::shared_ptr<DeliveryBudget> &budget);
+  std::size_t in_use() const {
+    return in_use_.load(std::memory_order_relaxed);
+  }
+  // The drops counted since the last call.
+  td::uint64 take_dropped() {
+    return dropped_.exchange(0, std::memory_order_relaxed);
+  }
+
+ private:
+  std::atomic<std::size_t> in_use_{0};
+  std::atomic<td::uint64> dropped_{0};
+};
 
 struct ReceiverStats {
   // Deliveries the cache judged, by verdict.
@@ -66,14 +153,11 @@ class BuildRecordReceiver {
                           const td::Ref<block::ValidatorSet> &next);
   void set_members(const MemberSets &sets);
 
-  // One delivery of the simple-broadcast entry: the key the overlay verified
-  // the broadcast signature with, that signature's length and the broadcast's
-  // flags. Absent while cold, the cache's verdict otherwise. The sender's
-  // identity is computed here, from the key, and from nothing else.
-  std::optional<Verdict> receive(const PublicKey &source, std::size_t signature_size, td::uint32 flags,
-                                 td::Slice payload, td::int64 now);
+  // One delivery of the simple-broadcast entry. Absent while cold, the
+  // cache's verdict otherwise.
+  std::optional<Verdict> receive(const Delivery &delivery, td::int64 now);
 
-  // Deliveries a shard dropped because too many were waiting.
+  // Deliveries the callback dropped because too many were on their way.
   void add_dropped_queue_full(td::uint64 count);
 
   bool warm() const {

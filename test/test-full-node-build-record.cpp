@@ -239,8 +239,13 @@ class Overlays final : public overlay::Overlays {
     registered_[short_id] = Registered{std::move(id), std::move(callback), std::move(rules), nullptr};
   }
   void delete_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id) override {
-    registered_.erase(id);
+    if (!keep_callbacks) {
+      registered_.erase(id);
+    }
   }
+  // Set to go on delivering through the callback of a shard that is gone, as
+  // an overlay may for a moment.
+  bool keep_callbacks = false;
   void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id,
                          overlay::OverlayPrivacyRules rules) override {
     auto it = registered_.find(id);
@@ -353,24 +358,18 @@ class Manager final : public ValidatorManagerImpl {
   std::unique_ptr<Callback> callback_;
 };
 
-// A full node that judges nothing: it keeps every build record it is handed
-// until told to answer, to hold the line between a shard and the node full.
+// A full node that judges nothing: it keeps the permit of every build record
+// it is handed until told to let go, to hold the way to the cache full.
 class HoldingFullNode final : public FullNode {
  public:
-  void receive_build_record(PublicKey, std::size_t, td::uint32, td::BufferSlice,
-                            td::Promise<td::Unit> handled) override {
-    held.push_back(std::move(handled));
-  }
-  void add_dropped_build_records(td::uint64 count) override {
-    dropped += count;
+  void receive_build_record(ni::Delivery, td::uint64 dropped_before, ni::DeliveryBudget::Permit permit) override {
+    held.push_back(std::move(permit));
+    dropped += dropped_before;
   }
   void release() {
-    for (auto &promise : held) {
-      promise.set_value(td::Unit());
-    }
     held.clear();
   }
-  std::vector<td::Promise<td::Unit>> held;
+  std::vector<ni::DeliveryBudget::Permit> held;
   td::uint64 dropped = 0;
 
   void collect(metrics::MetricsPromise promise) override {
@@ -514,23 +513,40 @@ class Harness {
     });
     settle();
   }
-  // A simple broadcast frame from a peer, signed with `signer` in the name
-  // of `source`.
-  void frame(overlay::OverlayIdShort id, const PublicKey &source, const PrivateKey &signer, td::Slice payload,
-             bool corrupt_signature = false) {
+  // The bytes of a simple broadcast frame signed with `signer` in the name
+  // of `source`, dated `date`.
+  static std::string signed_frame(const PublicKey &source, const PrivateKey &signer, td::Slice payload, td::int64 date,
+                                  bool corrupt_signature = false) {
     const td::uint32 flags = 0;
-    const auto date = static_cast<td::uint32>(now());
     auto broadcast_id = get_tl_object_sha_bits256(create_tl_object<tos_api::overlay_broadcast_id>(
         source.compute_short_id().tl(), td::sha256_bits256(payload), flags));
-    auto to_sign = create_serialize_tl_object<tos_api::overlay_broadcast_toSign>(broadcast_id, date);
+    auto to_sign =
+        create_serialize_tl_object<tos_api::overlay_broadcast_toSign>(broadcast_id, static_cast<td::uint32>(date));
     auto signature = signer.create_decryptor().move_as_ok()->sign(to_sign.as_slice()).move_as_ok();
     if (corrupt_signature) {
       signature.as_slice()[20] ^= 0x04;
     }
-    auto data = create_serialize_tl_object<tos_api::overlay_broadcast>(
-        source.tl(), overlay::Certificate::empty_tl(), flags, td::BufferSlice(payload), date, std::move(signature));
-    scheduler_.run_in_context([&] { td::actor::send_closure(overlays_, &Overlays::frame, id, std::move(data)); });
+    return create_serialize_tl_object<tos_api::overlay_broadcast>(source.tl(), overlay::Certificate::empty_tl(), flags,
+                                                                  td::BufferSlice(payload),
+                                                                  static_cast<td::uint32>(date), std::move(signature))
+        .as_slice()
+        .str();
+  }
+  // A frame from a peer, through the production overlay.
+  void frame(overlay::OverlayIdShort id, td::Slice bytes) {
+    scheduler_.run_in_context(
+        [&] { td::actor::send_closure(overlays_, &Overlays::frame, id, td::BufferSlice(bytes)); });
     settle();
+  }
+  // Records delivered through the callback one after another while no actor
+  // runs: the callback is called directly, on this thread, and the scheduler
+  // is not turned until the caller settles.
+  void burst(overlay::OverlayIdShort id, const PublicKey &source, const std::vector<std::string> &payloads) {
+    scheduler_.run_in_context([&] {
+      for (const auto &payload : payloads) {
+        overlays().simple(id, source, ni::kSignatureSize, 0, td::BufferSlice(payload));
+      }
+    });
   }
   Counters counters() {
     std::optional<metrics::MetricSet> set;
@@ -557,14 +573,26 @@ class Harness {
     return counters;
   }
 
-  // A shard actor of its own beside the node's, reporting to `full_node`.
-  void add_shard(ShardIdFull shard, td::actor::ActorId<FullNode> full_node) {
+  // A production shard actor of its own beside the node's, reporting to
+  // `full_node`. Returns the permits of its overlay callback.
+  std::shared_ptr<ni::DeliveryBudget> add_shard(ShardIdFull shard, td::actor::ActorId<FullNode> full_node) {
     scheduler_.run_in_context([&] {
-      extra_shards_.push_back(FullNodeShard::create(shard, PublicKeyHash{bits(0xc0, 1)}, kLocal, kZeroStateFileHash,
-                                                    FullNodeOptions{}, nullptr, nullptr, keyring_.get(),
-                                                    td::actor::ActorId<adnl::Adnl>{}, overlays_.get(), manager_.get(),
-                                                    td::actor::ActorId<adnl::AdnlExtClient>{}, full_node, true, false));
+      extra_shards_.push_back(td::actor::create_actor<FullNodeShardImpl>(
+          "extra shard", shard, PublicKeyHash{bits(0xc0, 1)}, kLocal, kZeroStateFileHash, FullNodeOptions{}, nullptr,
+          nullptr, keyring_.get(), td::actor::ActorId<adnl::Adnl>{}, overlays_.get(), manager_.get(),
+          td::actor::ActorId<adnl::AdnlExtClient>{}, full_node, true, false));
     });
+    settle();
+    return extra_shards_.back().get_actor_unsafe().build_record_budget();
+  }
+  // Destroys the shards added beside the node's, with whatever is queued
+  // for them.
+  void drop_shards() {
+    scheduler_.run_in_context([&] { extra_shards_.clear(); });
+    settle();
+  }
+  void drop_holding_node() {
+    scheduler_.run_in_context([&] { holding_.reset(); });
     settle();
   }
   td::actor::ActorId<FullNode> node() {
@@ -604,7 +632,7 @@ class Harness {
   td::actor::ActorOwn<Manager> manager_;
   td::actor::ActorOwn<FullNodeImpl> node_;
   td::actor::ActorOwn<HoldingFullNode> holding_;
-  std::vector<td::actor::ActorOwn<FullNodeShard>> extra_shards_;
+  std::vector<td::actor::ActorOwn<FullNodeShardImpl>> extra_shards_;
 };
 
 }  // namespace
@@ -613,13 +641,15 @@ class Harness {
 // After it, a record delivered through the dedicated entry of the
 // masterchain's overlay lands in the cache.
 TEST(FullNodeBuildRecord, ColdThenARecordLands) {
+  // The clock is read once: nothing below depends on two readings agreeing.
+  const td::int64 t = now();
   Harness h;
   const auto a = make_validator(1);
   const auto b = make_validator(2);
 
   auto cold = h.counters();
   ASSERT_EQ(0u, cold.gauge("warm"));
-  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), now()));
+  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), t));
   auto counters = h.counters();
   ASSERT_EQ(1u, counters.result("dropped_cold"));
   ASSERT_EQ(0u, counters.judged());
@@ -634,7 +664,7 @@ TEST(FullNodeBuildRecord, ColdThenARecordLands) {
   ASSERT_EQ(2u, h.overlays().authorized_keys(h.masterchain,
                                              {a.public_key().compute_short_id(), b.public_key().compute_short_id()}));
 
-  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), now()));
+  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), t));
   counters = h.counters();
   ASSERT_EQ(1u, counters.result("accept"));
   ASSERT_EQ(1u, counters.judged());
@@ -647,12 +677,14 @@ TEST(FullNodeBuildRecord, ColdThenARecordLands) {
 // a signature of another length and nonzero flags are each refused under
 // their own name, and none of them stores anything.
 TEST(FullNodeBuildRecord, TheEntryFactsAreJudged) {
+  // The clock is read once: nothing below depends on two readings agreeing.
+  const td::int64 t = now();
   Harness h;
   const auto a = make_validator(1);
   const auto b = make_validator(2);
   const auto certified = make_validator(9);
   h.key_block({}, {a, b});
-  const auto payload = record(a.validator_id(), now());
+  const auto payload = record(a.validator_id(), t);
 
   h.simple(h.masterchain, certified.public_key(), payload);
   h.simple(h.masterchain, b.public_key(), payload);
@@ -675,17 +707,19 @@ TEST(FullNodeBuildRecord, TheEntryFactsAreJudged) {
 // the generic entry, as every broadcast of another kind does, is not read as
 // a record and is dropped as an unknown broadcast, as before.
 TEST(FullNodeBuildRecord, TheGenericEntryNeverFeedsTheCache) {
+  // The clock is read once: nothing below depends on two readings agreeing.
+  const td::int64 t = now();
   Harness h;
   const auto a = make_validator(1);
   h.key_block({}, {a});
   const auto before = h.counters();
 
-  h.generic(h.masterchain, a.public_key(), record(a.validator_id(), now()));
+  h.generic(h.masterchain, a.public_key(), record(a.validator_id(), t));
   ASSERT_TRUE(h.counters() == before);
   ASSERT_TRUE(h.manager().ihr_messages.empty());
 
   // The entry itself works, so the silence above was the entry's doing.
-  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), now()));
+  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), t));
   ASSERT_EQ(1u, h.counters().result("accept"));
 }
 
@@ -693,6 +727,8 @@ TEST(FullNodeBuildRecord, TheGenericEntryNeverFeedsTheCache) {
 // the dedicated entry of another shard's overlay goes on as any broadcast of
 // that shard and is dropped there.
 TEST(FullNodeBuildRecord, AnotherShardNeverFeedsTheCache) {
+  // The clock is read once: nothing below depends on two readings agreeing.
+  const td::int64 t = now();
   Harness h;
   const auto a = make_validator(1);
   h.key_block({}, {a});
@@ -700,11 +736,11 @@ TEST(FullNodeBuildRecord, AnotherShardNeverFeedsTheCache) {
   ASSERT_TRUE(h.overlays().has(h.basechain));
   const auto before = h.counters();
 
-  h.simple(h.basechain, a.public_key(), record(a.validator_id(), now()));
-  h.generic(h.basechain, a.public_key(), record(a.validator_id(), now()));
+  h.simple(h.basechain, a.public_key(), record(a.validator_id(), t));
+  h.generic(h.basechain, a.public_key(), record(a.validator_id(), t));
   ASSERT_TRUE(h.counters() == before);
 
-  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), now()));
+  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), t));
   ASSERT_EQ(1u, h.counters().result("accept"));
 }
 
@@ -712,6 +748,8 @@ TEST(FullNodeBuildRecord, AnotherShardNeverFeedsTheCache) {
 // payload that is neither a record nor a known broadcast is dropped without
 // a trace.
 TEST(FullNodeBuildRecord, OtherBroadcastsGoOnAsBefore) {
+  // The clock is read once: nothing below depends on two readings agreeing.
+  const td::int64 t = now();
   Harness h;
   const auto a = make_validator(1);
   h.key_block({}, {a});
@@ -726,10 +764,10 @@ TEST(FullNodeBuildRecord, OtherBroadcastsGoOnAsBefore) {
   ASSERT_EQ(3u, h.manager().ihr_messages.size());
 
   // A record's length with another constructor, and a record cut short.
-  auto unknown = record(a.validator_id(), now());
+  auto unknown = record(a.validator_id(), t);
   unknown[1] = static_cast<char>(unknown[1] ^ 0x40);
   h.simple(h.masterchain, a.public_key(), unknown);
-  h.simple(h.masterchain, a.public_key(), td::Slice(record(a.validator_id(), now())).substr(0, 111));
+  h.simple(h.masterchain, a.public_key(), td::Slice(record(a.validator_id(), t)).substr(0, 111));
   ASSERT_EQ(3u, h.manager().ihr_messages.size());
   ASSERT_TRUE(h.counters() == before);
 }
@@ -738,13 +776,15 @@ TEST(FullNodeBuildRecord, OtherBroadcastsGoOnAsBefore) {
 // its record, and a validator that registers a new transport key is a new
 // seat whose old record goes.
 TEST(FullNodeBuildRecord, KeyBlocksRefreshTheSeats) {
+  // The clock is read once: nothing below depends on two readings agreeing.
+  const td::int64 t = now();
   Harness h;
   const auto a = make_validator(1);
   const auto b = make_validator(2);
   const auto c = make_validator(3);
   h.key_block({}, {a, b});
-  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), now()));
-  h.simple(h.masterchain, b.public_key(), record(b.validator_id(), now()));
+  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), t));
+  h.simple(h.masterchain, b.public_key(), record(b.validator_id(), t));
   ASSERT_EQ(2u, h.counters().gauge("records"));
 
   // b leaves the current set and stays in the previous one; the next set is
@@ -753,7 +793,7 @@ TEST(FullNodeBuildRecord, KeyBlocksRefreshTheSeats) {
   auto counters = h.counters();
   ASSERT_EQ(2u, counters.gauge("records"));
   ASSERT_EQ(3u, counters.gauge("seats"));
-  h.simple(h.masterchain, c.public_key(), record(c.validator_id(), now()));
+  h.simple(h.masterchain, c.public_key(), record(c.validator_id(), t));
   ASSERT_EQ(3u, h.counters().gauge("records"));
 
   // b is in none of the three any more.
@@ -762,7 +802,7 @@ TEST(FullNodeBuildRecord, KeyBlocksRefreshTheSeats) {
   ASSERT_EQ(2u, counters.gauge("records"));
   ASSERT_EQ(2u, counters.gauge("seats"));
   const auto refused = counters.result("unknown_member_pair");
-  h.simple(h.masterchain, b.public_key(), record(b.validator_id(), now() + 1));
+  h.simple(h.masterchain, b.public_key(), record(b.validator_id(), t + 1));
   counters = h.counters();
   ASSERT_EQ(refused + 1, counters.result("unknown_member_pair"));
   ASSERT_EQ(2u, counters.gauge("records"));
@@ -779,10 +819,10 @@ TEST(FullNodeBuildRecord, KeyBlocksRefreshTheSeats) {
   counters = h.counters();
   ASSERT_EQ(1u, counters.gauge("records"));
   const auto accepted = counters.result("accept");
-  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), now() + 2));
+  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), t + 2));
   ASSERT_EQ(accepted, h.counters().result("accept"));
   // Not held back by the time of the record that went with the old seat.
-  h.simple(h.masterchain, rebound.public_key(), record(a.validator_id(), now() - 5));
+  h.simple(h.masterchain, rebound.public_key(), record(a.validator_id(), t - 5));
   counters = h.counters();
   ASSERT_EQ(accepted + 1, counters.result("accept"));
   ASSERT_EQ(2u, counters.gauge("records"));
@@ -793,51 +833,138 @@ TEST(FullNodeBuildRecord, KeyBlocksRefreshTheSeats) {
 // with its true signature is accepted. A validator's record signed by
 // another validator's key in its name fares like any bad signature.
 TEST(FullNodeBuildRecord, ABadSignatureNeverReachesTheCache) {
+  // The clock is read once: nothing below depends on two readings agreeing.
+  const td::int64 t = now();
   Harness h;
   const auto a = make_validator(1);
   const auto b = make_validator(2);
   h.key_block({}, {a, b});
   const auto before = h.counters();
 
-  h.frame(h.masterchain, a.public_key(), a.transport, record(a.validator_id(), now()), true);
+  // One payload and one date for every frame of this test.
+  const auto payload = record(a.validator_id(), t);
+  const auto true_frame = Harness::signed_frame(a.public_key(), a.transport, payload, t);
+  h.frame(h.masterchain, Harness::signed_frame(a.public_key(), a.transport, payload, t, true));
   ASSERT_TRUE(h.counters() == before);
 
   Harness other;
   other.key_block({}, {a, b});
-  other.frame(other.masterchain, a.public_key(), b.transport, record(a.validator_id(), now()));
+  other.frame(other.masterchain, Harness::signed_frame(a.public_key(), b.transport, payload, t));
   ASSERT_TRUE(other.counters() == before);
 
   Harness good;
   good.key_block({}, {a, b});
-  good.frame(good.masterchain, a.public_key(), a.transport, record(a.validator_id(), now()));
+  good.frame(good.masterchain, true_frame);
   const auto counters = good.counters();
   ASSERT_EQ(1u, counters.result("accept"));
   ASSERT_EQ(1u, counters.gauge("records"));
-  // The same frame again is a duplicate for the overlay and is not judged twice.
-  good.frame(good.masterchain, a.public_key(), a.transport, record(a.validator_id(), now()));
+  // The same frame again, byte for byte, is a duplicate for the overlay and
+  // is not judged twice.
+  good.frame(good.masterchain, true_frame);
   ASSERT_EQ(1u, good.counters().judged());
 }
 
-// The records waiting between a shard and the full node are bounded: with
-// the line full, one more is dropped, and the drop is reported once the node
-// answers again.
-TEST(FullNodeBuildRecord, TheLineToTheFullNodeIsBounded) {
+// The records on their way from the overlay to the cache are bounded from
+// the first hop. With no actor running, 260 distinct records of one
+// authorized key are delivered through the shard's callback: 256 are queued,
+// each with a permit, and four are dropped there. Once the actors run, every
+// queued record is judged, the drops are reported with the first of them,
+// and every permit is back.
+TEST(FullNodeBuildRecord, TheWayToTheCacheIsBoundedFromTheCallback) {
+  const td::int64 t = now();
   Harness h;
   const auto a = make_validator(1);
-  h.add_shard(ShardIdFull{masterchainId}, h.holding_node());
-  // The shard beside the node's registered the masterchain overlay anew, so
-  // deliveries now reach it and, through it, the holding node.
-  for (std::size_t i = 0; i < ni::kMaxPendingDeliveries + 3; i++) {
-    h.simple(h.masterchain, a.public_key(), record(a.validator_id(), now()));
-  }
-  ASSERT_EQ(ni::kMaxPendingDeliveries, h.holding().held.size());
-  ASSERT_EQ(0u, h.holding().dropped);
+  h.key_block({}, {a});
+  // A shard beside the node's registers the masterchain overlay anew, so the
+  // callback under test is its own and its permits can be read.
+  const auto budget = h.add_shard(ShardIdFull{masterchainId}, h.node());
+  ASSERT_EQ(0u, budget->in_use());
 
+  std::vector<std::string> payloads;
+  for (std::size_t i = 0; i < ni::kMaxPendingDeliveries + 4; i++) {
+    // Distinct payloads, as distinct broadcasts are: each a second older.
+    payloads.push_back(record(a.validator_id(), t - 1 - static_cast<td::int64>(i % 50)));
+    payloads.back()[ni::kCommitOffset] = static_cast<char>(i & 0xff);
+    payloads.back()[ni::kCommitOffset + 1] = static_cast<char>(i >> 8);
+  }
+  h.burst(h.masterchain, a.public_key(), payloads);
+  // Nothing has run: the queue holds exactly the permitted records.
+  ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
+
+  h.settle();
+  ASSERT_EQ(0u, budget->in_use());
+  auto counters = h.counters();
+  ASSERT_EQ(ni::kMaxPendingDeliveries, counters.judged());
+  ASSERT_EQ(4u, counters.result("dropped_queue_full"));
+  ASSERT_EQ(1u, counters.result("accept"));
+
+  // The permits are all back: the same again, one over the limit.
+  payloads.resize(ni::kMaxPendingDeliveries + 1);
+  h.burst(h.masterchain, a.public_key(), payloads);
+  ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
+  h.settle();
+  ASSERT_EQ(0u, budget->in_use());
+  // That drop came after the shard had read the count for the first record,
+  // so it is reported with the next record that gets through.
+  h.simple(h.masterchain, a.public_key(), payloads[0]);
+  counters = h.counters();
+  ASSERT_EQ(2 * ni::kMaxPendingDeliveries + 1, counters.judged());
+  ASSERT_EQ(5u, counters.result("dropped_queue_full"));
+  ASSERT_EQ(0u, budget->in_use());
+
+  // What is not a record takes no permit and is not bounded by them.
+  h.burst(h.masterchain, a.public_key(), std::vector<std::string>(300, "not a record"));
+  ASSERT_EQ(0u, budget->in_use());
+  h.settle();
+  ASSERT_EQ(5u, h.counters().result("dropped_queue_full"));
+}
+
+// A permit returns when its record is destroyed without having been handled:
+// held by a full node that lets go, queued for a full node that is gone, or
+// queued for a shard that is gone.
+// While the full node holds them all, nothing more is queued anywhere.
+TEST(FullNodeBuildRecord, PermitsReturnWhenQueuedRecordsAreDestroyed) {
+  const td::int64 t = now();
+  Harness h;
+  const auto a = make_validator(1);
+  const std::vector<std::string> payloads(ni::kMaxPendingDeliveries + 44, record(a.validator_id(), t));
+
+  // Held by the full node.
+  auto budget = h.add_shard(ShardIdFull{masterchainId}, h.holding_node());
+  h.burst(h.masterchain, a.public_key(), payloads);
+  ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
+  h.settle();
+  ASSERT_EQ(ni::kMaxPendingDeliveries, h.holding().held.size());
+  ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
+  ASSERT_EQ(44u, h.holding().dropped);
+  h.burst(h.masterchain, a.public_key(), payloads);
+  h.settle();
+  ASSERT_EQ(ni::kMaxPendingDeliveries, h.holding().held.size());
+  ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
   h.release_held();
-  ASSERT_EQ(3u, h.holding().dropped);
-  // The line is free again.
-  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), now()));
+  ASSERT_EQ(0u, budget->in_use());
+  h.simple(h.masterchain, a.public_key(), payloads[0]);
   ASSERT_EQ(1u, h.holding().held.size());
-  ASSERT_EQ(3u, h.holding().dropped);
+  ASSERT_EQ(44u + payloads.size(), h.holding().dropped);
   h.release_held();
+  ASSERT_EQ(0u, budget->in_use());
+
+  // Queued for a full node that is gone: the shard passes the records on
+  // and they are destroyed unhandled.
+  h.drop_holding_node();
+  h.burst(h.masterchain, a.public_key(), payloads);
+  ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
+  h.settle();
+  ASSERT_EQ(0u, budget->in_use());
+
+  // Queued for a shard that is gone, through its callback, which the
+  // overlay still holds: nothing runs them, and every permit is back.
+  h.overlays().keep_callbacks = true;
+  h.drop_shards();
+  for (int round = 0; round < 3; round++) {
+    h.burst(h.masterchain, a.public_key(), payloads);
+    ASSERT_TRUE(budget->in_use() <= ni::kMaxPendingDeliveries);
+    h.settle();
+    ASSERT_EQ(0u, budget->in_use());
+  }
 }

@@ -8,7 +8,10 @@
 // from them by the receiver, as on a node. The acceptance rules themselves
 // are covered rule by rule in test-node-build-record.
 
+#include <memory>
+#include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "auto/tl/tos_api.h"
@@ -72,10 +75,23 @@ ni::MemberSets sets(std::vector<ni::Member> current, std::optional<std::vector<n
   return result;
 }
 
+// One delivery as the overlay's callback queues it.
+ni::Delivery delivery(const tos::PublicKey &source, std::size_t signature_size, td::uint32 flags, td::Slice payload) {
+  auto result = ni::Delivery::of_payload(payload);
+  CHECK(result.has_value());
+  result->set_source(source, signature_size, flags);
+  return *result;
+}
+
+std::optional<ni::Verdict> offer(ni::BuildRecordReceiver &receiver, const tos::PublicKey &source,
+                                 std::size_t signature_size, td::uint32 flags, td::Slice payload, td::int64 now) {
+  return receiver.receive(delivery(source, signature_size, flags, payload), now);
+}
+
 // One delivery as the entry reports it for an honest Ed25519 sender.
 std::optional<ni::Verdict> deliver(ni::BuildRecordReceiver &receiver, const Validator &from, const std::string &payload,
                                    td::int64 now = kNow) {
-  return receiver.receive(from.public_key(), ni::kSignatureSize, 0, payload, now);
+  return offer(receiver, from.public_key(), ni::kSignatureSize, 0, payload, now);
 }
 
 td::uint64 count(const ni::ReceiverStats &stats, ni::Verdict verdict) {
@@ -100,7 +116,9 @@ TEST(BuildRecordReceive, ColdReceiverAcceptsNothing) {
   const auto a = validator(1);
   ASSERT_TRUE(!receiver.warm());
   ASSERT_TRUE(!deliver(receiver, a, record(a.id, kNow)).has_value());
-  ASSERT_TRUE(!deliver(receiver, a, std::string(5, 'x')).has_value());
+  ASSERT_TRUE(!deliver(receiver, a, record(a.id, kNow - 100000)).has_value());
+  // What has not a record's shape is no delivery at all.
+  ASSERT_TRUE(!ni::Delivery::of_payload(std::string(5, 'x')).has_value());
   auto stats = receiver.stats();
   ASSERT_TRUE(!stats.warm);
   ASSERT_EQ(2u, stats.dropped_cold);
@@ -148,17 +166,23 @@ TEST(BuildRecordReceive, DeliveryLandsInTheCache) {
 
   // The entry's facts, one at a time, on a record that is otherwise good.
   const auto newer = record(a.id, kNow - 3);
-  ASSERT_TRUE(receiver.receive(a.public_key(), ni::kSignatureSize - 1, 0, newer, kNow) ==
+  ASSERT_TRUE(offer(receiver, a.public_key(), ni::kSignatureSize - 1, 0, newer, kNow) ==
               ni::Verdict::bad_signature_length);
-  ASSERT_TRUE(receiver.receive(a.public_key(), ni::kSignatureSize, 1, newer, kNow) == ni::Verdict::nonzero_flags);
+  ASSERT_TRUE(offer(receiver, a.public_key(), ni::kSignatureSize, 1, newer, kNow) == ni::Verdict::nonzero_flags);
   // A key of a type whose verifier accepts any signature. Its identity is
   // even listed as b's transport identity: the type alone refuses it.
   const tos::PublicKey open{tos::pubkeys::Unenc{td::Slice("a key that verifies anything")}};
   ni::BuildRecordReceiver lenient(kNetwork);
   lenient.set_members(sets({ni::Member{ni::MemberPair{a.id, open.compute_short_id().bits256_value()}, 1}}));
-  ASSERT_TRUE(lenient.receive(open, ni::kSignatureSize, 0, record(a.id, kNow), kNow) ==
+  ASSERT_TRUE(offer(lenient, open, ni::kSignatureSize, 0, record(a.id, kNow), kNow) ==
               ni::Verdict::source_key_not_ed25519);
   ASSERT_EQ(0u, lenient.stats().records);
+  // Such a key, whose length its sender chose, is not hashed for the
+  // delivery: no identity is queued for it.
+  ASSERT_TRUE(delivery(open, ni::kSignatureSize, 0, record(a.id, kNow)).sender.is_zero());
+  ASSERT_TRUE(!delivery(open, ni::kSignatureSize, 0, record(a.id, kNow)).source_key_ed25519);
+  ASSERT_TRUE(delivery(a.public_key(), ni::kSignatureSize, 0, record(a.id, kNow)).sender ==
+              a.public_key().compute_short_id().bits256_value());
   // The record itself: another network, a clock too far off.
   ASSERT_TRUE(deliver(receiver, a, record(a.id, kNow - 3, bits(0xa0, 2))) == ni::Verdict::wrong_network);
   ASSERT_TRUE(deliver(receiver, a, record(a.id, kNow - 61)) == ni::Verdict::issued_at_too_old);
@@ -287,6 +311,45 @@ TEST(BuildRecordReceive, OnlyTheMasterchainOverlayTakesRecords) {
   ASSERT_TRUE(deliver(receiver, a, bad_padding) == ni::Verdict::nonzero_commit_padding);
 }
 
+// The permits of one callback: never more than the limit out, a refusal
+// counted and nothing else, and a permit back whenever its holder goes,
+// whether it was used or not.
+TEST(BuildRecordReceive, TheBudgetIsBoundedAndPermitsReturn) {
+  auto budget = std::make_shared<ni::DeliveryBudget>();
+  std::vector<ni::DeliveryBudget::Permit> out;
+  for (std::size_t i = 0; i < ni::kMaxPendingDeliveries; i++) {
+    out.push_back(ni::DeliveryBudget::take(budget));
+    ASSERT_TRUE(static_cast<bool>(out.back()));
+  }
+  ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
+  for (int i = 0; i < 5; i++) {
+    ASSERT_TRUE(!ni::DeliveryBudget::take(budget));
+  }
+  ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
+  ASSERT_EQ(5u, budget->take_dropped());
+  ASSERT_EQ(0u, budget->take_dropped());
+
+  // Moving a permit moves the one permit; assigning over one returns it.
+  auto moved = std::move(out[0]);
+  ASSERT_TRUE(!out[0]);
+  ASSERT_EQ(ni::kMaxPendingDeliveries, budget->in_use());
+  out[1] = std::move(moved);
+  ASSERT_EQ(ni::kMaxPendingDeliveries - 1, budget->in_use());
+  ASSERT_TRUE(static_cast<bool>(ni::DeliveryBudget::take(budget)));  // taken and returned at once
+  ASSERT_EQ(ni::kMaxPendingDeliveries - 1, budget->in_use());
+  out.clear();
+  ASSERT_EQ(0u, budget->in_use());
+  ASSERT_EQ(0u, budget->take_dropped());
+
+  // What is queued for one record has one size, whatever key signed it.
+  ASSERT_TRUE(std::is_trivially_copyable_v<ni::Delivery>);
+  ASSERT_TRUE(sizeof(ni::Delivery) <= 192);
+  // A permit outlives the budget's other owners.
+  auto last = ni::DeliveryBudget::take(budget);
+  budget.reset();
+  last.reset();
+}
+
 // A refused record costs nothing that lasts: whatever is sent and by however
 // many senders, the receiver holds at most one record per seat and no state
 // per sender.
@@ -341,8 +404,8 @@ TEST(BuildRecordReceive, ReadsTheSetsAndReportsAnUnlistedMember) {
   ASSERT_TRUE((*current)[0].member == seat(a, 4));
   ASSERT_TRUE((*current)[1].member == seat(b, 6));
   ASSERT_TRUE(!receiver.cache().seats(ni::SetKind::next, kNow).has_value());
-  ASSERT_TRUE(receiver.receive(a.public_key(), ni::kSignatureSize, 0, record(seat(a, 4).pair.validator_id, kNow),
-                               kNow) == ni::Verdict::accept);
+  ASSERT_TRUE(offer(receiver, a.public_key(), ni::kSignatureSize, 0, record(seat(a, 4).pair.validator_id, kNow),
+                    kNow) == ni::Verdict::accept);
 
   // The next set holds a post-quantum member that registers no transport
   // address: it names no sender, so it has no seat.
