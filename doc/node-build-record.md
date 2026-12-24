@@ -9,12 +9,12 @@ verdict.
 
 The code is `validator/nodeinfo/build-record.{h,cpp}`; the reading of seats
 from a validator set is `validator/nodeinfo/build-record-members.{h,cpp}`; the
-receiving side is `validator/nodeinfo/build-record-receiver.{h,cpp}`.
+receiving side is `validator/nodeinfo/build-record-receiver.{h,cpp}`; the
+sending side is `validator/nodeinfo/build-record-sender.{h,cpp}`.
 
 **Status.** A node receives records and keeps them: see "The receive path"
-below. Nothing sends a record yet, so on a network of this build every cache
-stays empty and every counter of accepted records stays at zero. The cache
-is served read-only: see "The read path" below.
+below. A validator node sends its own: see "Sending". The cache is served
+read-only: see "The read path" below.
 
 ## What a record is, and is not
 
@@ -270,7 +270,7 @@ anything, and nothing a record says changes what the node does.
    the date. No other kind of broadcast, no query and no message uses it. An
    application that does not implement it receives simple broadcasts as
    before. The node's own simple broadcasts pass the same checks and reach
-   the same entry, so a node's own record will enter its cache by this path
+   the same entry, so a node's own record enters its cache by this path
    and by no other.
 4. **The shard's callback.** The callback the masterchain's shard gave the
    overlay reads a payload from this entry as a record if it is exactly 112
@@ -368,15 +368,233 @@ The node's metrics endpoint carries, under the node's metric prefix:
 The series are fixed in number: no label carries a sender, a validator or
 anything else a peer chooses. A refusal writes no log line. The one log line
 of this feature is a warning at a key block after which the cache is
-incomplete.
+incomplete. The counters of what the node itself sends are listed under
+"Sending".
 
 Reading the counters: `not_newer` counts records that arrived after a newer
 one of the same seat, or again after the overlay had forgotten them;
 `unknown_member_pair` counts records of keys that are not,
 or no longer, a seat, among them certificate holders and members left out or
 unlisted; `issued_at_too_old` and `issued_at_too_new` point at a clock, the
-sender's or this node's. `accept` at zero on a network where nobody sends is
-the expected reading of this build.
+sender's or this node's. A validator's own records are counted here like
+anyone's: its `accept` rises with each record it sends, once the overlay has
+handed the record back to it.
+
+## Sending
+
+A validator node broadcasts a record for each seat it holds. There is no
+setting that turns this off: a node that could be silent on purpose would
+make "no record" harder to read for everyone else. A node that holds no seat
+sends nothing, ever.
+
+Nothing in the node waits for a record to be sent, and nothing is done
+differently because one was or was not sent. Sending runs on the full node's
+own timer; validation, collation, block synchronization and consensus neither
+call it nor are called by it.
+
+### What is sent
+
+One record per seat, as specified above:
+
+| Field | Value |
+| --- | --- |
+| `network` | the file hash of the node's zero state |
+| `validator_id` | the stable identity of the seat |
+| `issued_at` | the node's clock in Unix seconds when the record is handed to the overlay; see "`issued_at`" below |
+| `client` | 1 |
+| `commit` | the commit the build recorded about itself, the value `getVersion` reports as `commit`; all zero when `getVersion` reports `null` |
+| `supported_version` | the highest network protocol version the build validates blocks for, the constant `SUPPORTED_VERSION` |
+
+The commit is read from the same build metadata as `getVersion` reads it, and
+is taken as known under the same condition: exactly 40 lowercase hexadecimal
+characters. `getVersion` does not report a protocol version; the record's is
+the constant the validation code compares a block's version with.
+
+The record is sent as a simple broadcast with flags 0 on the masterchain's
+public shard overlay, with the seat's transport key as the source. The overlay
+signs the broadcast with that key. The record carries no signature of its own.
+
+### Who sends
+
+A record is sent for a pair (validator id, transport key) only while all of
+the following hold:
+
+1. **The pair is the node's own seat.** For a descriptor of the current set
+   (ConfigParam 34) or of the next set (ConfigParam 36), the node's own check
+   passes: the descriptor carries the validator identity the node is
+   configured with, a consensus key the node holds for that identity, and a
+   transport key configured on the node. It is the check by which the node
+   registers its validator transport keys, and the pair is taken from that
+   one descriptor before anything is folded into a set of keys.
+2. **The pair is a seat of the current or next set as the full node last read
+   them** from a key block, the same reading the cache uses.
+3. **The transport key is registered** with the full node as one of its
+   validator keys.
+
+Consequences:
+
+- A transport key alone names no seat. If one key K serves validator A in the
+  current set and validator B in the next set, and the node is A, it sends A's
+  record only, although it holds the key B's descriptor names. After the
+  rotation, with (A, K) in the previous set and (B, K) in the current one, it
+  sends nothing.
+- A seat of the previous set (ConfigParam 32) is not reported. Its last
+  record stays in other nodes' caches until it turns stale or the set is
+  dropped.
+- A node whose identity sits on two transport keys, for example a new key in
+  the next set, sends one record per pair, each under its own key.
+- Only post-quantum descriptors can be a node's own seat: the check in 1 is
+  defined for them. A classical descriptor is never reported.
+- The pairs are listed again before every send, so a seat that was lost
+  between two sends is not reported once more.
+
+### When
+
+Sending happens in *rounds*. A round sends one record for every pair eligible
+at that moment.
+
+- **The first round** is due as soon as a pair is eligible. On a validator
+  that is just after start, once the node has read a key block's validator
+  sets.
+- **Not before a neighbour.** Nothing is sent while the masterchain overlay
+  has no neighbour: a broadcast sent then reaches nobody and the overlay does
+  not send it again. The node asks the overlay manager for the overlay's
+  neighbour count before each attempt. While the count is zero, or the
+  overlay cannot be asked, the attempt stays due and is looked at again every
+  10 seconds; nothing is sent in between.
+- **Three rounds at start.** After each of the first two rounds that sent
+  something, the next is due 60 seconds later. A node that has just joined
+  the overlay has few neighbours, and their own neighbour tables are still
+  filling; the two repeats cover that.
+- **Then every 600 seconds**, counted from the round before.
+- **A new pair.** A pair that becomes eligible later, for example by entering
+  the next set at a key block, is sent once on its own 10 seconds after it
+  became eligible, without waiting for the round. The 10 seconds let the
+  other nodes apply the same key block: a node that has not yet read it
+  neither relays nor keeps the record of a seat it does not know. A pair that
+  merely stays eligible is not sent again for that: when the next set becomes
+  the current one, nothing extra is sent.
+- A round that is due while no pair is eligible is counted and the next is
+  due 600 seconds later.
+
+There is no jitter. The phase of a node's rounds is set by the moment its
+overlay got its first neighbour, which differs from node to node; the extra
+record of newly elected validators falls together at a key block, and that is
+at most one 112-byte record per seat.
+
+A record that was not sent, or was sent and lost on the way, is not sent
+again. The next scheduled round follows. The overlay gives no receipt, so the
+node cannot tell a lost record from a delivered one, and `sent` below counts
+what was handed to the overlay.
+
+### `issued_at`
+
+All records of one attempt carry the same `issued_at`: the clock's second, or
+one more than the `issued_at` of the attempt before if the clock has not
+passed it. So each record of a pair is strictly newer than the one before,
+which rule 7 of every receiver requires, also when two attempts fall into the
+same second.
+
+The value is never raised to more than 5 seconds ahead of the clock. A
+receiver accepts 60 seconds either way, so such a record is accepted wherever
+a record issued at the clock's second would be. If the clock is set back by
+more than that while the node runs, nothing is sent until the clock has come
+within 5 seconds of the last `issued_at` again; the attempts are counted as
+`clock_behind`.
+
+Nothing is kept across a restart. The first record after a restart carries
+the clock. If the clock was set back across the restart, receivers that hold
+a newer record of the seat refuse the new ones as `not_newer` until the clock
+has passed the held `issued_at`; receivers that hold none accept them.
+
+**Clock requirement.** A validator's clock has to be within 60 seconds of
+every receiver's for its records to be accepted, and within 20 seconds of
+every node on the way for the broadcast to be relayed at all. A validator
+whose clock is off shows as `none` or `stale` at the others, not as an old
+build.
+
+### The node's own record
+
+The sender hands a record to the overlay and to nothing else. The overlay
+checks the node's own broadcast as it checks a peer's and delivers it to the
+node through the dedicated entry; from there it takes the receive path above,
+permit, rules and all. There is no other way into the cache. A node whose
+overlay refuses the broadcast, for example because the overlay's rules do not
+yet list the key, holds no record of itself.
+
+### What others see of a stopped or restarted validator
+
+- **Stopped.** The seat stays `fresh` until 1,800 seconds after the
+  `issued_at` of the **last record it sent**, and is `stale` from second
+  1,801 on. The age does not count from the moment it stopped: a validator
+  that stopped 599 seconds after its last record turns stale 1,202 seconds
+  after the stop. A running validator turns stale only when none of its
+  records arrives for 1,800 seconds, which is three periods.
+- **Restarted.** The first record goes out once the overlay has a neighbour,
+  typically within a minute or two of the start, two more follow at 60-second
+  spacing, and the seat is `fresh` again at every node that receives one.
+
+### What a record reveals
+
+A record is public: every node of the network receives it, and so can anyone
+who runs one.
+
+- The client, the build's commit and the protocol version it supports, per
+  seat. Together with the validator sets this tells which validators have not
+  installed a given build.
+- **When the node restarted, to about a minute.** No field states it, but the
+  three records at 60-second spacing mark a start, and the phase of the
+  600-second rounds afterwards keeps marking it.
+- That the node holds the seat's transport key and is running. The validator
+  sets and the overlay already show the key and its address.
+
+It reveals no host name, no path, no operator and no configuration.
+
+### Traffic
+
+A record is 112 bytes. As a simple broadcast it is 236 bytes (source key,
+flags, date and a 64-byte signature around it) and 272 bytes as an overlay
+message, before the transport's own framing. A node passes a broadcast on to
+at most 5 neighbours.
+
+Per validator seat: 6 records an hour, so at most 6 × 5 × 272 = 8,160 bytes
+an hour leave the sending node, plus 3 records in the first two minutes after
+a start and one per newly eligible pair. Every node of the overlay relays
+each record once, to at most 5 neighbours: with 21 seats that is at most
+21 × 6 × 5 × 272 = 171,360 bytes an hour per node, under 50 bytes a second.
+
+Asking for the neighbour count reads the overlay manager's statistics, which
+list every peer of every overlay of the node. It is done once per attempt:
+once per round, and every 10 seconds only while an attempt is waiting.
+
+### Counters
+
+Under the node's metric prefix, beside the counters of "What an operator
+sees":
+
+| Metric | Meaning |
+| --- | --- |
+| `build_record_sent_total{result="sent"}` | records handed to the overlay. Not deliveries |
+| `build_record_sent_total{result="no_eligible_pair"}` | rounds that were due while the node had no pair to report: one per 600 seconds on a node that is no validator |
+| `build_record_sent_total{result="key_not_registered"}` | per round, the node's own seats left out because their transport key is not registered with the full node |
+| `build_record_sent_total{result="overlay_not_ready"}` | attempts at which the masterchain overlay was absent or inactive, or did not state its neighbour count within 10 seconds |
+| `build_record_sent_total{result="no_neighbour"}` | attempts at which the overlay had no neighbour |
+| `build_record_sent_total{result="clock_behind"}` | attempts at which the clock was more than 5 seconds behind the last `issued_at` |
+| `build_record_sent_total{result="out_of_range"}` | attempts at which the record could not be encoded: the clock reads before second 1 or after 2^31-1 |
+| `build_record_send_eligible_pairs` | pairs the node sends for now; 0 on a node that is no validator |
+| `build_record_send_last_issued_at` | the `issued_at` of the records sent last; 0 before the first |
+
+The series are fixed in number. No label carries a seat or a key: the node's
+own seats are few, but a label per seat would add and drop series at every
+rotation for nothing the two gauges and the node's own cache do not show.
+Sending writes no log line.
+
+A sent record that the overlay then drops, because the node's membership
+certificate or the key's authorization is missing, or because signing fails,
+is not seen by the sender and is counted as `sent`. On a validator,
+`build_record_sent_total{result="sent"}` rising while
+`build_record_received_total{result="accept"}` does not is the sign of it:
+each record sent comes back through the entry and is accepted.
 
 ## The read path
 
@@ -479,8 +697,10 @@ Vectors for the method are in `test/json-rpc/vectors/validator-node-infos`.
 | admitted seats | 63 distinct pairs across the three lists | further pairs are left out and counted |
 | work per payload | a fixed-size parse and a scan of at most 3 × 63 members | — |
 | records on their way from the overlay's callback to the cache | 256, each of one fixed size | one more is dropped in the callback, before it is queued, and counted |
-| counters | 17 results and 6 gauges, whatever is received | — |
+| counters | 17 results and 6 gauges, whatever is received; 7 results and 2 gauges of sending | — |
 | readings asked of the full node through the lite-server query | 16 at a time, each answer at most 12172 bytes | one more is refused with an error |
+| records sent | one per eligible pair and attempt; the pairs are a subset of the admitted seats | — |
+| questions to the overlay manager | one open at a time; given up after 10 seconds | a late answer is ignored |
 
 For one received record signed by an Ed25519 key the node does, at worst:
 one comparison of the length and of the 4-byte constructor, one copy of 112
