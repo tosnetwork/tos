@@ -1447,8 +1447,12 @@ ni::Verdict expected_verdict(const ni::EntryFacts &entry, const td::Bits256 &sen
   if (le32(payload, 108) < 0) {
     return V::supported_version_out_of_range;
   }
-  // 128-bit arithmetic, so the difference exists for every 64-bit clock.
-  const __int128 difference = static_cast<__int128>(view.now) - issued_at;
+  // A clock below -2^31 is more than 60 seconds short of any issued_at; for
+  // every other clock the difference from a positive 32-bit value exists.
+  if (view.now < static_cast<td::int64>(kInt32Min)) {
+    return V::issued_at_too_new;
+  }
+  const td::int64 difference = view.now - issued_at;
   if (difference > 60) {
     return V::issued_at_too_old;
   }
