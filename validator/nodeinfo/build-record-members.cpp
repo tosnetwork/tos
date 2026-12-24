@@ -15,6 +15,12 @@ std::vector<Member> members_from_descriptors(const std::vector<tos::ValidatorDes
     if (descriptor.is_pq() && descriptor.addr.is_zero()) {
       continue;
     }
+    // A descriptor is given as a validator set exports it, with its stable
+    // identity settled. One that has none names no seat a record could be
+    // for, so it is left out rather than listed under the zero identity.
+    if (descriptor.validator_id.value.is_zero()) {
+      continue;
+    }
     Member member;
     member.pair.validator_id = descriptor.validator_id.value;
     member.pair.adnl_id = block::validator_adnl_identity(descriptor);

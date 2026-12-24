@@ -2199,6 +2199,14 @@ TEST(NodeBuildRecord, seats_are_read_with_the_nodes_two_identities) {
   ASSERT_EQ(7u, classical_members[0].weight);
   ASSERT_TRUE(classical_members[1].pair.adnl_id == transport_key(8));
 
+  // The same classical members given directly, before any set has settled
+  // their stable identity: they name no seat yet and are left out, never
+  // listed under the zero identity.
+  const std::vector<tos::ValidatorDescr> unsettled{{classical_key, 7},
+                                                   {tos::Ed25519_PublicKey{make_id(0x33, 2)}, 8, transport_key(8)}};
+  ASSERT_TRUE(unsettled[0].validator_id.value.is_zero());
+  ASSERT_EQ(0u, ni::members_from_descriptors(unsettled).size());
+
   // The three sets, with the next one undecided and then decided.
   const td::Ref<block::ValidatorSet> current{true, 0, tos::ShardIdFull{}, descriptors};
   auto sets = ni::member_sets_from({}, current, {});

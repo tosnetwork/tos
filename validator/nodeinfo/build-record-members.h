@@ -18,6 +18,8 @@ namespace tos::nodeinfo {
 
 // One seat per descriptor, in the descriptors' order. A post-quantum
 // descriptor without a transport address names no sender and is left out.
+// The descriptors are taken as a validator set exports them: one whose
+// stable identity is unset names no seat and is left out as well.
 std::vector<Member> members_from_descriptors(const std::vector<tos::ValidatorDescr> &descriptors);
 
 // The sets of ConfigParam 32, 34 and 36 as the configuration returns them; a
