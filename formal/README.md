@@ -223,7 +223,7 @@ below 2^124. The other takes any amounts below 2^121 for that, which is what tho
 proves which seconds each price gets, for up to eight prices and all times, and that the sum is rounded
 once. A special account, and one that has never paid, owe nothing. Both are in integers and are repeated
 with real widths, the first where cells, bits and seconds have at most one bit set, the second for up to
-three prices. That the pieces make the whole is by reading: the second passes the storage and the chain
+three prices, so a number that is cut only from the fourth price on is not seen. That the pieces make the whole is by reading: the second passes the storage and the chain
 on to the first, which is asserted. The wide number and the list of prices are models, and the prices
 come in the order of their start, as the dictionary has them.
 
