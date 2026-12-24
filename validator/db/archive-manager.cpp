@@ -25,6 +25,7 @@
 #include "td/db/RocksDbSecondary.h"
 #include "td/utils/overloaded.h"
 #include "td/utils/port/path.h"
+#include "td/utils/port/rlimit.h"
 
 #include "archive-gc-floor.h"
 #include "archive-manager.hpp"
@@ -762,16 +763,23 @@ void ArchiveManager::delete_package(PackageId id, td::Promise<td::Unit> promise)
   }
 
   it->second.deleted = true;
-  auto P = td::PromiseCreator::lambda(
-      [SelfId = actor_id(this), id, promise = std::move(promise)](td::Result<td::Unit> R) mutable {
-        // A pending index deletion can be cancelled during scheduler teardown.
-        // Do not acknowledge deletion or abort the process on cancellation.
-        if (R.is_error()) {
-          promise.set_error(R.move_as_error());
-          return;
+  auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), id,
+                                       promise = std::move(promise)](td::Result<td::Unit> R) mutable {
+    if (R.is_error()) {
+      // An open can be refused before any deletion took place. Restore
+      // visibility on the manager actor so the next GC pass can retry.
+      td::actor::send_lambda(SelfId, [SelfId, id, error = R.move_as_error(), promise = std::move(promise)]() mutable {
+        auto &files = SelfId.get_actor_unsafe().get_file_map(id);
+        auto it = files.find(id);
+        if (it != files.end() && !it->second.file.empty()) {
+          it->second.deleted = false;
         }
-        td::actor::send_closure(SelfId, &ArchiveManager::deleted_package, id, std::move(promise));
+        promise.set_error(std::move(error));
       });
+      return;
+    }
+    td::actor::send_closure(SelfId, &ArchiveManager::deleted_package, id, std::move(promise));
+  });
   td::actor::send_closure(it->second.file_actor_id(), &ArchiveSlice::destroy, std::move(P));
 }
 
@@ -854,7 +862,8 @@ td::actor::ActorOwn<ArchiveSlice> ArchiveManager::create_archive_slice(const Pac
                                                                        td::uint32 shard_split_depth) {
   auto actor = td::actor::create_actor<ArchiveSlice>(
       PSTRING() << "slice." << (id.temp ? "temp." : (id.key ? "key." : "")) << id.id, id.id, id.key, id.temp, false,
-      shard_split_depth, db_root_, archive_lru_.get(), statistics_, mode_, opts_->get_secondary_catch_up_interval());
+      shard_split_depth, db_root_, archive_lru_.get(), statistics_, mode_, opts_->get_secondary_catch_up_interval(),
+      archive_budget_);
   if (async_mode_) {
     td::actor::send_closure(actor, &ArchiveSlice::set_async_mode, true, [](td::Result<td::Unit>) {});
   }
@@ -1158,7 +1167,22 @@ void ArchiveManager::start_up() {
     td::mkdir(db_root_ + "/files/packages/").ensure();
   }
   if (opts_->get_max_open_archive_files() > 0) {
-    archive_lru_ = td::actor::create_actor<ArchiveLru>("archive_lru", opts_->get_max_open_archive_files());
+    const size_t configured = opts_->get_max_open_archive_files();
+    td::uint64 descriptor_limit = 0;
+    auto r_limit = td::get_rlimit(td::RlimitType::nofile);
+    if (r_limit.is_ok()) {
+      descriptor_limit = r_limit.ok();
+    }
+    const size_t limit = bounded_open_archive_files(configured, descriptor_limit);
+    if (limit != configured) {
+      LOG(WARNING) << "archive open-file limit lowered from " << configured << " to " << limit
+                   << ": the process may open only " << descriptor_limit << " files";
+    }
+    const auto share = archive_descriptor_share(descriptor_limit);
+    if (share != 0) {
+      archive_budget_ = std::make_shared<std::atomic<td::uint64>>(share);
+    }
+    archive_lru_ = td::actor::create_actor<ArchiveLru>("archive_lru", limit, share);
   }
   if (!opts_->get_disable_rocksdb_stats()) {
     statistics_.init();
@@ -1738,66 +1762,51 @@ void ArchiveManager::iterate_temp_block_handles(std::function<void(const BlockHa
 
 void ArchiveManager::truncate(BlockSeqno masterchain_seqno, ConstBlockHandle handle, td::Promise<td::Unit> promise) {
   CHECK(mode_ == td::DbOpenMode::db_primary)
-  index_->begin_transaction().ensure();
+  // Keep each entry reachable until its slice acknowledges destruction.
+  // A failed batch can be retried: completed entries are already tombstoned.
+  std::vector<PackageId> removed;
+  for (auto *map : {&temp_files_, &key_files_, &files_}) {
+    for (auto &[id, file] : *map) {
+      if (file.deleted && !file.file.empty()) {
+        promise.set_error(td::Status::Error(ErrorCode::notready, "archive deletion in progress"));
+        return;
+      }
+      if (id.temp || id.id > masterchain_seqno) {
+        removed.push_back(id);
+      }
+    }
+  }
   td::MultiPromise mp;
   auto ig = mp.init_guard();
-  ig.add_promise(std::move(promise));
-  for (auto &x : temp_files_) {
-    if (!x.second.deleted) {
-      td::actor::send_closure(x.second.file_actor_id(), &ArchiveSlice::destroy, ig.get_promise());
-      x.second.file.release();
+  for (const auto &id : removed) {
+    delete_package(id, ig.get_promise());
+  }
+  for (auto *map : {&key_files_, &files_}) {
+    for (auto &[id, file] : *map) {
+      if (!file.deleted && id.id <= masterchain_seqno) {
+        td::actor::send_closure(file.file_actor_id(), &ArchiveSlice::truncate, masterchain_seqno, handle,
+                                ig.get_promise());
+      }
     }
   }
-  temp_files_.clear();
+  ig.add_promise([SelfId = actor_id(this), masterchain_seqno, removed = std::move(removed),
+                  promise = std::move(promise)](td::Result<> result) mutable {
+    TRY_STATUS_PROMISE(promise, result.move_as_status());
+    td::actor::send_closure(SelfId, &ArchiveManager::finish_truncate, masterchain_seqno, std::move(removed),
+                            std::move(promise));
+  });
+}
 
-  {
-    auto it = key_files_.begin();
-    while (it != key_files_.end()) {
-      if (it->first.id <= masterchain_seqno) {
-        if (!it->second.deleted) {
-          td::actor::send_closure(it->second.file_actor_id(), &ArchiveSlice::truncate, masterchain_seqno, handle,
-                                  ig.get_promise());
-        }
-        it++;
-      } else {
-        auto it2 = it;
-        it++;
-        if (!it2->second.deleted) {
-          td::actor::send_closure(it2->second.file_actor_id(), &ArchiveSlice::destroy, ig.get_promise());
-        }
-        it2->second.file.release();
-        index_
-            ->erase(create_serialize_tl_object<tos_api::db_files_package_key>(it2->second.id.id, it2->second.id.key,
-                                                                              it2->second.id.temp)
-                        .as_slice())
-            .ensure();
-        key_files_.erase(it2);
-      }
-    }
-  }
-  {
-    auto it = files_.begin();
-    while (it != files_.end()) {
-      if (it->first.id <= masterchain_seqno) {
-        if (!it->second.deleted) {
-          td::actor::send_closure(it->second.file_actor_id(), &ArchiveSlice::truncate, masterchain_seqno, handle,
-                                  ig.get_promise());
-        }
-        it++;
-      } else {
-        auto it2 = it;
-        it++;
-        if (!it2->second.deleted) {
-          td::actor::send_closure(it2->second.file_actor_id(), &ArchiveSlice::destroy, ig.get_promise());
-        }
-        it2->second.file.release();
-        index_
-            ->erase(create_serialize_tl_object<tos_api::db_files_package_key>(it2->second.id.id, it2->second.id.key,
-                                                                              it2->second.id.temp)
-                        .as_slice())
-            .ensure();
-        files_.erase(it2);
-      }
+void ArchiveManager::finish_truncate(BlockSeqno masterchain_seqno, std::vector<PackageId> removed,
+                                     td::Promise<td::Unit> promise) {
+  index_->begin_transaction().ensure();
+  for (const auto &id : removed) {
+    auto &map = get_file_map(id);
+    auto it = map.find(id);
+    if (it != map.end() && it->second.deleted && it->second.file.empty()) {
+      index_->erase(create_serialize_tl_object<tos_api::db_files_package_key>(id.id, id.key, id.temp).as_slice())
+          .ensure();
+      map.erase(it);
     }
   }
   {
@@ -1842,6 +1851,7 @@ void ArchiveManager::truncate(BlockSeqno masterchain_seqno, ConstBlockHandle han
     }
   }
   update_permanent_slices();
+  promise.set_value(td::Unit());
 }
 
 void ArchiveManager::FileMap::shard_index_add(const FileDescription &desc) {

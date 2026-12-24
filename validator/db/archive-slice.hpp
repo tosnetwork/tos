@@ -19,6 +19,7 @@
 */
 #pragma once
 
+#include <atomic>
 #include <map>
 
 #include "td/db/RocksDb.h"
@@ -125,11 +126,38 @@ inline constexpr const char *kArchivePackageNeedsRepair =
 td::uint64 archive_slice_opens();
 td::uint64 archive_slice_closes();
 
+// Shared by the slices of one archive. Reservations follow the open files,
+// independently of the asynchronous LRU and its outstanding close requests.
+using ArchiveFileBudget = std::shared_ptr<std::atomic<td::uint64>>;
+
+class ArchiveFileReservation {
+ public:
+  explicit ArchiveFileReservation(ArchiveFileBudget budget) : budget_(std::move(budget)) {
+  }
+  ArchiveFileReservation(const ArchiveFileReservation &) = delete;
+  ArchiveFileReservation &operator=(const ArchiveFileReservation &) = delete;
+  ~ArchiveFileReservation() {
+    release();
+  }
+  bool resize(td::uint64 count);
+  void release() {
+    if (held_) {
+      budget_->fetch_add(held_, std::memory_order_relaxed);
+      held_ = 0;
+    }
+  }
+
+ private:
+  ArchiveFileBudget budget_;
+  td::uint64 held_ = 0;
+};
+
 class ArchiveSlice : public td::actor::Actor {
  public:
   ArchiveSlice(td::uint32 archive_id, bool key_blocks_only, bool temp, bool finalized, td::uint32 shard_split_depth,
                std::string db_root, td::actor::ActorId<ArchiveLru> archive_lru, DbStatistics statistics = {},
-               td::DbOpenMode mode = td::DbOpenMode::db_primary, double secondary_catch_up_interval = 1.0);
+               td::DbOpenMode mode = td::DbOpenMode::db_primary, double secondary_catch_up_interval = 1.0,
+               ArchiveFileBudget budget = {});
 
   void tear_down() override;
 
@@ -176,6 +204,7 @@ class ArchiveSlice : public td::actor::Actor {
  private:
   friend struct ArchivePruneTestAccess;
 
+  td::Status reserve_files(td::uint64 packages);
   td::Status before_query();
   void log_reader_error(const td::Status &error);
   td::Status load_index();
@@ -220,6 +249,9 @@ class ArchiveSlice : public td::actor::Actor {
   // A reader opened this index before it had a layout (no "status" key) and
   // so loaded no packages.
   bool index_status_missing_{false};
+  // Set once the packages found at the first open have been synced. Until
+  // then they may hold writes of an earlier process that never reached disk.
+  bool found_packages_synced_{false};
 
   enum Status { st_closed, st_open, st_want_close } status_ = st_closed;
   size_t active_queries_ = 0;
@@ -228,6 +260,7 @@ class ArchiveSlice : public td::actor::Actor {
   std::string db_root_;
   td::actor::ActorId<ArchiveLru> archive_lru_;
   DbStatistics statistics_;
+  ArchiveFileReservation reservation_;
   std::unique_ptr<td::KeyValue> kv_;
   td::DbOpenMode mode_;
   double secondary_catch_up_interval_{1.0};
@@ -295,11 +328,23 @@ class ArchiveSlice : public td::actor::Actor {
   static const size_t ESTIMATED_DB_OPEN_FILES = 5;
 };
 
+// The open-file limit to apply: the configured one, but at most half of the
+// process descriptor limit, so that the archive cannot use up the descriptors
+// the rest of the node needs. A configured 0 (no limit) stays 0, and a
+// descriptor_limit of 0 means it is not known.
+size_t bounded_open_archive_files(size_t configured, td::uint64 descriptor_limit);
+// Half of the process descriptor limit, at least 1; 0 if the limit is not known.
+td::uint64 archive_descriptor_share(td::uint64 descriptor_limit);
+
 class ArchiveLru : public td::actor::Actor {
  public:
-  explicit ArchiveLru(size_t max_total_files) : max_total_files_(max_total_files) {
+  // Above max_total_files the last evictable slice stays open, but only while
+  // the open files fit in descriptor_share (0: not known, no such check).
+  explicit ArchiveLru(size_t max_total_files, td::uint64 descriptor_share = 0)
+      : max_total_files_(max_total_files), descriptor_share_(descriptor_share) {
     CHECK(max_total_files_ > 0);
   }
+  void evict_one();
   void on_query(td::actor::ActorId<ArchiveSlice> slice, PackageId id, size_t files_count);
   void set_permanent_slices(std::vector<PackageId> ids);
 
@@ -315,6 +360,7 @@ class ArchiveLru : public td::actor::Actor {
   std::map<size_t, PackageId> lru_;
   size_t total_files_ = 0;
   size_t max_total_files_ = 0;
+  td::uint64 descriptor_share_ = 0;
   std::vector<PackageId> permanent_slices_;
 
   void enforce_limit();

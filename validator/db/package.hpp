@@ -38,7 +38,12 @@ class Package {
   td::Status truncate(td::uint64 size);
 
   td::uint64 append(std::string filename, td::Slice data, bool sync = true);
+  // Flush the file if this object changed it since its last sync. A package
+  // that was only read is not flushed.
   void sync();
+  // Flush the file even if this object did not change it: an earlier process
+  // may have written to it and died before its sync.
+  void sync_existing();
   td::uint64 size() const;
   // Read the entry at `offset`. An entry whose data is larger than
   // `data_limit` is refused with kFileOverReadLimit after reading only its
@@ -55,6 +60,10 @@ class Package {
 
  private:
   td::FileFd fd_;
+  // Set by every change made through this object (header, append, truncate),
+  // cleared by a successful sync. Changes come from one actor at a time: the
+  // slice before the writer exists, then the writer. Readers do not touch it.
+  bool dirty_ = false;
 
  public:
   static td::uint32 header_size() {

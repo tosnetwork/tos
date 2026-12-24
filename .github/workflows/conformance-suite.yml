@@ -59,7 +59,7 @@ jobs:
             test-vm-endstate test-pq-suite-parity test-vm-opcode-table test-pq-v16-parity test-pq-falcon512-parity \
             test-fee-native-cost pq-bytes-vectors-gen config43-vectors-gen authorisation-preimage-vectors-gen \
             descriptor-verdict-vectors-gen validator-session-vectors-gen test-varuint-codec test-storage-encoding \
-            test-gas-purchase test-tl-cli-fixtures test-fee-table test-send-settlement test-plain-dispatch test-plain-probe \
+            test-gas-purchase test-tl-cli-fixtures test-fee-table test-send-settlement test-receive-rules test-plain-dispatch test-plain-probe \
             test-send-paths
       - name: Run the conformance gate
         run: |
@@ -72,7 +72,7 @@ jobs:
           fi
       - name: Hold the node to the proved transfer rules
         run: |
-          for test in test-fee-table test-send-settlement; do
+          for test in test-fee-table test-send-settlement test-receive-rules; do
             ctest --test-dir build --output-on-failure --no-tests=error -R "^$test\$"
           done
           build/crypto/test-send-paths
@@ -81,7 +81,18 @@ jobs:
           grep '^SEND ' "$RUNNER_TEMP/dispatch.log" > "$RUNNER_TEMP/receipts"
           test "$(wc -l < "$RUNNER_TEMP/receipts")" = 192
           echo "4f67db13f75808b1c6ed460f8d248936659b122e9008d3d532a6800afa50c6ac  $RUNNER_TEMP/receipts" | sha256sum --check --strict
-          python3 -m pip install --quiet --break-system-packages uv==0.9.18
-          uv run --frozen python formal/transfer/replay.py --partial \
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        # The version is pinned to scripts/build-tool-pins.json, so the step
+        # never looks up the latest release over the GitHub API.
+        with:
+          version: "0.11.7"
+          enable-cache: true
+      - name: Install the packages the transfer replay needs
+        # The replay reads cells and calls the emulator. The chart packages of
+        # the test tools and the development tools are large and not used here.
+        run: uv sync --frozen --no-dev --no-install-package dash --no-install-package plotly
+      - name: Replay transfers against the emulator and reference CLI
+        run: |
+          uv run --no-sync python formal/transfer/replay.py --partial \
             --emulator build/emulator/libemulator.so \
             --reference-cli build/test/conformance/conformance-ref-cli
