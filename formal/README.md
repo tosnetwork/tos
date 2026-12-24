@@ -460,6 +460,38 @@ the output assertion, including changes to alignment, byte swaps,
 full-byte writes and boundary masks. The check does not cover the
 separate slice copier, allocation, VM hooks or other byte orders.
 
+### Copying a slice into a cell
+
+Run `python3 formal/check.py copy` for the copy checks alone. The default
+command also runs them. CI uses a separate job with up to four concurrent
+ESBMC processes. Each uses Bitwuzla and an unwind bound of 129, including
+initialization of both buffers.
+
+The `copy_bits` harness extracts the pointer overload of `bits_memcpy`
+from `crypto/common/bitstring.cpp` and uses the same byte swap and
+unaligned access definitions as the word writer. The two 128-byte
+buffers are independent. Offsets are absolute bit positions, and both
+intervals must fit in the first 1,023 bits. At any physical destination
+bit, the result must be the original source bit at the translated
+position inside the interval, or the original destination bit outside.
+This includes zero length, the partially filled last byte and padding.
+
+The 34 groups cover the following disjoint cases.
+
+* Equal offsets modulo eight use the masked edges and byte copy path.
+* Unequal offsets with fewer bits than remain in the first source byte
+  use the short path.
+* Otherwise, after the first source byte, the remaining length is
+  `32 * words + tail`. Each word count from 0 to 31 has its own check.
+  The tail ranges over 0 to 31 bits and both offsets remain symbolic.
+
+Unsigned shifts discard consumed bits in the accumulator. All 18 edits
+must fail at the observed bit comparison. A timeout, a compile failure
+or a memory fault cannot satisfy a mutation check. This statement assumes
+the little-endian builtin path and ESBMC's memory model for standard
+byte copies. Overlapping buffers, other overloads and the caller's
+slice bounds require separate arguments.
+
 ### Shared subtrees in the send reader
 
 Run `python3 formal/check.py bounded mutants` with a C++20 compiler.

@@ -7,7 +7,8 @@
   check.py bounded    check both quorum paths, send settlement, admission, storage, trials, publication,
                       cell construction, action completion, the receiving side, the prices and the rent
   check.py mutants    break each checked piece and require the check to fail
-  check.py            all three
+  check.py copy       prove the cell bit copy and refute its mutations
+  check.py            all four
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
 
 `lake` and `esbmc` are taken from PATH.
@@ -18,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -127,6 +129,7 @@ RECEIVING = [
 ]
 # Pick the solver per obligation, including the mixed-width division.
 SOLVERS: dict[str, str] = {
+    "copy_bits": "--bitwuzla",
     "allowance_is_the_rule": "--bitwuzla",
     "reading_ends_by_the_rule": "--bitwuzla",
     "finishing_is_the_rule": "--bitwuzla",
@@ -140,7 +143,8 @@ SOLVERS: dict[str, str] = {
 # store_field checks deliberate unsigned truncation by reconstructing the low bits.
 # link_field retains unsigned overflow checking for the actual message tags.
 # store_bits shifts away bits already written by the full-width store.
-WRAPS = ("nothing_wraps_unseen", "store_field", "store_bits")
+# copy_bits shifts already consumed words out of the unsigned accumulator.
+WRAPS = ("nothing_wraps_unseen", "store_field", "store_bits", "copy_bits")
 
 
 ENTRY_MUTANTS = (
@@ -523,6 +527,106 @@ def word(broken: bool) -> None:
     check_extracted(source, word_parts(), WORD_MUTANTS, 129, broken)
     if not broken:
         print("bounded: 1 proof over the full-cell bit writer in common/bitstring.cpp")
+
+
+COPY_MUTANTS = (
+    (-2, "from_offs >> 3", "from_offs >> 4"),
+    (-2, "to_offs >> 3", "to_offs >> 4"),
+    (-2, "from_offs &= 7", "from_offs &= 3"),
+    (-2, "to_offs &= 7", "to_offs &= 3"),
+    (-2, "std::memcpy(to, from, l);", "std::memcpy(to, from, l - 1);"),
+    (-2, "std::memcpy(to + 1, from + 1, l - 1);", "std::memcpy(to + 1, from, l - 1);"),
+    (-2, "to[l] & ~mask", "to[l] & 0"),
+    (-1, "acc <<= sz", "acc <<= (sz + 1)"),
+    (-1, "*to & (0xff >> b)", "*to & 0"),
+    (0, "acc |= (*from++ & (0xff >> from_offs))", "acc |= *from++"),
+    (0, "acc |= *from++;", "acc |= 0 * *from++;"),
+    (0, "acc |= (*from >> (8 - bit_count))", "acc |= 0"),
+    (0, "*to++ = (unsigned char)(acc >> b)", "*to++ = (unsigned char)(acc >> (b + 1))"),
+    (1, "td::bswap32(as<unsigned>(from))", "as<unsigned>(from)"),
+    (1, "td::bswap32((unsigned)(acc >> b))", "(unsigned)(acc >> b)"),
+    (1, "to += 4;", "to += 3;"),
+    (2, "from += 4;", "from += 3;"),
+    (2, "acc <<= 32;", "acc <<= 31;"),
+)
+
+
+def copy_groups() -> list[int]:
+    """Check coverage of every legal residue and length."""
+    groups = set()
+    for src in range(8):
+        for dst in range(8):
+            for length in range(1024 - max(src, dst)):
+                if src == dst:
+                    groups.add(-2)
+                elif src + length < 8:
+                    groups.add(-1)
+                else:
+                    words, tail = divmod(src + length - 8, 32)
+                    if length != 8 - src + 32 * words + tail:
+                        fail("copy length decomposition")
+                    groups.add(words)
+    if groups != set(range(-2, 32)):
+        fail("copy partition coverage")
+    return sorted(groups)
+
+
+def copy_case(group: int, old: str = "", new: str = "") -> None:
+    source = Source("copy.cpp", ROOT / "tdutils", "bitstring.cpp", ((),), 1)
+    if source.harnesses() != ["copy_bits"]:
+        fail("review the bit copy harness")
+    bits = (ROOT / "crypto/common/bitstring.cpp").read_text()
+    start = "void bits_memcpy(unsigned char* to, int to_offs, const unsigned char* from, int from_offs, std::size_t bit_count) {"
+    stop = "void bits_memcpy(BitPtr to, ConstBitPtr from, std::size_t bit_count) {"
+    if bits.count(start) != 1 or bits.count(stop) != 1 or bits.index(start) >= bits.index(stop):
+        fail("review the bit copy overload boundary")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "copy.inc"
+        path.write_text(bits[bits.index(start) : bits.index(stop)])
+        (Path(tmp) / "swap.inc").write_text(word_parts()["swap"])
+        if old:
+            replace_once(path, old, new)
+        code, output = source.esbmc(
+            "copy_bits",
+            Path(tmp),
+            "-I",
+            str(source.root),
+            "--unwind",
+            "129",
+            f"-DCOPY_GROUP={group}",
+        )
+    assertion = "assertion result == (inside ? input : before)"
+    if old:
+        if (
+            code == 0
+            or "VERIFICATION FAILED" not in output
+            or not re.search(
+                r"Violated property:\s+file [^\n]*copy\.cpp [^\n]*function copy_bits\s+"
+                + re.escape(assertion),
+                output,
+            )
+        ):
+            fail(f"copy group {group} must refute {old} -> {new} at the bit comparison", output)
+        print(f"copy group {group}: refuted {old!r} -> {new!r}", flush=True)
+    elif (
+        code != 0
+        or "VERIFICATION SUCCESSFUL" not in output
+        or "VERIFICATION FAILED" in output
+        or assertion not in output
+    ):
+        fail(f"production copy group {group}", output)
+    else:
+        print(f"copy group {group}: passed", flush=True)
+
+
+def copies() -> None:
+    groups = copy_groups()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(copy_case, groups))
+        results = [pool.submit(copy_case, *args) for args in COPY_MUTANTS]
+        for result in results:
+            result.result()
+    print(f"copy: {len(groups)} groups proved, {len(results)} edits refused")
 
 
 def check_extracted(
@@ -1229,7 +1333,7 @@ def mutants() -> None:
 
 
 def main() -> None:
-    checks = {"theorems": theorems, "bounded": bounded, "mutants": mutants}
+    checks = {"theorems": theorems, "bounded": bounded, "mutants": mutants, "copy": copies}
     chosen = sys.argv[1:] or list(checks)
     if chosen == ["statements"]:
         print(statements(FORMAL / "lean"), end="")
