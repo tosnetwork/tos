@@ -115,6 +115,25 @@ ReceiverStats BuildRecordReceiver::stats() const {
   return stats;
 }
 
+CacheReading BuildRecordReceiver::reading(td::int64 now) const {
+  CacheReading reading;
+  reading.zero_state_file_hash = cache_.zero_state_file_hash();
+  reading.now = now;
+  reading.warm = warm_;
+  if (!warm_) {
+    return reading;
+  }
+  reading.sets_seqno = sets_seqno_;
+  reading.left_out = cache_.left_out();
+  reading.unlisted = cache_.unlisted();
+  // Both sets at the one clock value.
+  if (auto current = cache_.seats(SetKind::current, now)) {
+    reading.current = std::move(*current);
+  }
+  reading.next = cache_.seats(SetKind::next, now);
+  return reading;
+}
+
 metrics::MetricSet build_record_metrics(const ReceiverStats &stats, td::uint64 dropped_queue_full) {
   metrics::MetricSet result;
   metrics::MetricFamily received{

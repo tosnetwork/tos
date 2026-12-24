@@ -30,6 +30,7 @@
 #include "block/get-method-context.h"
 #include "block/signature-set.h"
 #include "block/validator-set.h"
+#include "nodeinfo/build-record-lite.h"
 #include "td/actor/MultiPromise.h"
 #include "td/utils/Random.h"
 #include "td/utils/Slice.h"
@@ -290,6 +291,7 @@ void LiteQuery::perform() {
           [&](lite_api::liteServer_nonfinal_getPendingShardBlocks& q) {
             this->perform_nonfinal_getPendingShardBlocks(q.mode_, ShardIdFull{q.wc_, (ShardId)q.shard_});
           },
+          [&](lite_api::liteServer_getNodeBuildRecords& q) { this->perform_getNodeBuildRecords(); },
           [&](lite_api::liteServer_getOutMsgQueueSizes& q) {
             this->perform_getOutMsgQueueSizes(q.mode_ & 1 ? ShardIdFull(q.wc_, q.shard_) : td::optional<ShardIdFull>());
           },
@@ -3788,6 +3790,21 @@ void LiteQuery::perform_nonfinal_getPendingShardBlocks(int mode, ShardIdFull sha
                                         false);
         }
       });
+}
+
+// The node's own view of the node build records it holds. No block is named
+// and no proof is made: the answer is not chain state.
+void LiteQuery::perform_getNodeBuildRecords() {
+  LOG(DEBUG) << "started a getNodeBuildRecords liteserver query";
+  td::actor::send_closure(manager_, &ValidatorManager::get_node_build_records_for_litequery,
+                          [Self = actor_id(this)](td::Result<nodeinfo::CacheReading> R) {
+                            if (R.is_error()) {
+                              td::actor::send_closure(Self, &LiteQuery::abort_query, R.move_as_error());
+                            } else {
+                              td::actor::send_closure_later(Self, &LiteQuery::finish_query,
+                                                            nodeinfo::serialize_reading(R.ok()), false);
+                            }
+                          });
 }
 
 }  // namespace validator

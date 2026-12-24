@@ -115,6 +115,7 @@ class FullNodeImpl : public FullNode {
   std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget() const {
     return build_record_budget_;
   }
+  void get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) override;
   void collect(metrics::MetricsPromise promise) override;
   std::optional<metrics::CollectionReservation> reservation() const override {
     return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies,
@@ -159,6 +160,11 @@ class FullNodeImpl : public FullNode {
   // count of drops belongs to the node and outlives any shard. Only the
   // masterchain shard's callback takes permits.
   std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget_ = std::make_shared<nodeinfo::DeliveryBudget>();
+  // Told to a reader of the cache: the clock at which the validator sets
+  // were first read, and a value drawn at random at start that tells this
+  // run of this node from any other. Neither is a network identity.
+  std::optional<td::int64> build_records_warm_since_;
+  td::Bits256 build_records_instance_ = td::Bits256::zero();
 
   td::actor::ActorId<FullNodeShard> get_shard(AccountIdPrefixFull dst);
   td::actor::ActorId<FullNodeShard> get_shard(ShardIdFull shard, bool historical = false);

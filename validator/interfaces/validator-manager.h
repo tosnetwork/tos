@@ -562,6 +562,11 @@ class ValidatorManager : public ValidatorManagerInterface {
       td::Promise<tl_object_ptr<lite_api::liteServer_nonfinal_pendingShardBlocks>> promise) {
     promise.set_error(td::Status::Error("not implemented"));
   }
+  // The full node's reading of the node build records it holds. Unproven:
+  // it is this node's view and no property of a block.
+  virtual void get_node_build_records_for_litequery(td::Promise<nodeinfo::CacheReading> promise) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "node build records are not served"));
+  }
 
   virtual void add_lite_query_stats(int lite_query_id, bool success) {
   }

@@ -178,6 +178,11 @@ class BuildRecordReceiver {
     return cache_;
   }
   ReceiverStats stats() const;
+  // The cache as a read interface shows it, every state computed at `now`.
+  // While cold it lists no seat. `instance` and `warm_since` are the owner's
+  // to fill: the receiver has no identity and is told no time when the sets
+  // are read.
+  CacheReading reading(td::int64 now) const;
 
  private:
   BuildRecordCache cache_;

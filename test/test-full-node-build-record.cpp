@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "adnl/adnl-ext-client.h"
+#include "auto/tl/lite_api.hpp"
 #include "auto/tl/tos_api.hpp"
 #include "block/validator-set.h"
 #include "keyring/keyring.h"
@@ -34,6 +35,7 @@
 #include "td/utils/port/Clocks.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
+#include "tl-utils/lite-utils.hpp"
 #include "tl-utils/tl-utils.hpp"
 #include "validator/fabric.h"
 #include "validator/full-node-shard.hpp"
@@ -41,6 +43,7 @@
 #include "validator/impl/applied-ext-message-cleanup.hpp"
 #include "validator/impl/ext-message-pool.hpp"
 #include "validator/manager.hpp"
+#include "validator/nodeinfo/build-record-lite.h"
 #include "validator/nodeinfo/build-record-receiver.h"
 
 namespace {
@@ -341,7 +344,11 @@ class Manager final : public ValidatorManagerImpl {
   }
   void install_callback(std::unique_ptr<Callback> callback, td::Promise<td::Unit> promise) override {
     callback_ = std::move(callback);
-    promise.set_value(td::Unit());
+    // The manager's own code reaches the full node through the callback it
+    // holds itself. It is handed one that passes on the one request this
+    // test makes of it, so that the production manager answers the
+    // lite-server query with the production full node's reading.
+    ValidatorManagerImpl::install_callback(std::make_unique<ReadingCallback>(callback_.get()), std::move(promise));
   }
   void new_ihr_message(td::BufferSlice data) override {
     ihr_messages.push_back(data.as_slice().str());
@@ -373,6 +380,17 @@ class Manager final : public ValidatorManagerImpl {
   std::map<BlockSeqno, td::Promise<td::Ref<ProofLink>>> proof_reads;
 
  private:
+  class ReadingCallback final : public Callback {
+   public:
+    explicit ReadingCallback(Callback *target) : target_(target) {
+    }
+    void get_node_build_records(td::Promise<ni::CacheReading> promise) override {
+      target_->get_node_build_records(std::move(promise));
+    }
+
+   private:
+    Callback *target_;
+  };
   std::unique_ptr<Callback> callback_;
 };
 
@@ -568,6 +586,60 @@ class Harness {
   }
   std::shared_ptr<ni::DeliveryBudget> node_budget() {
     return node_.get_actor_unsafe().build_record_budget();
+  }
+
+  // The lite-server query for the node's build records, as a client's bytes,
+  // through the production manager and lite-server query actor. `synced`
+  // false enters where a client's query enters and meets the check that the
+  // node is in sync; true enters just behind that check. The answer is the
+  // bytes a client receives.
+  std::string lite_query(bool synced = true) {
+    auto inner = serialize_tl_object(create_tl_object<lite_api::liteServer_getNodeBuildRecords>(), true);
+    auto query = serialize_tl_object(create_tl_object<lite_api::liteServer_query>(inner.clone()), true);
+    std::optional<std::string> answer;
+    auto promise = td::PromiseCreator::lambda([&answer](td::Result<td::BufferSlice> result) {
+      answer = result.is_ok() ? result.ok().as_slice().str()
+                              : std::string("<failed: ") + result.error().message().str() + ">";
+    });
+    scheduler_.run_in_context([&] {
+      if (synced) {
+        // Behind the check the wrapper is already taken off.
+        td::actor::send_closure(manager_, &Manager::execute_ext_query, td::optional<PublicKeyHash>{}, std::move(inner),
+                                std::move(promise));
+      } else {
+        td::actor::send_closure(manager_, &Manager::run_ext_query, adnl::AdnlNodeIdShort::zero(), std::move(query),
+                                std::move(promise));
+      }
+    });
+    settle();
+    CHECK(answer.has_value());
+    return *answer;
+  }
+  ni::CacheReading reading() {
+    return ni::parse_reading(lite_query()).move_as_ok();
+  }
+  // Puts `count` requests for the reading in the manager's queue before any
+  // actor runs, then lets them run: the manager takes them one after another
+  // and the full node answers only after that. Returns how many were
+  // answered and how many refused.
+  std::pair<int, int> readings_at_once(int count) {
+    int answered = 0;
+    int refused = 0;
+    scheduler_.run_in_context([&] {
+      for (int i = 0; i < count; i++) {
+        td::actor::send_closure(manager_, &Manager::get_node_build_records_for_litequery,
+                                td::PromiseCreator::lambda([&answered, &refused](td::Result<ni::CacheReading> result) {
+                                  if (result.is_ok()) {
+                                    answered++;
+                                  } else {
+                                    CHECK(result.error().code() == ErrorCode::notready);
+                                    refused++;
+                                  }
+                                }));
+      }
+    });
+    settle();
+    return {answered, refused};
   }
 
   // A simple broadcast as the overlay's dedicated entry delivers it once the
@@ -904,6 +976,113 @@ TEST(FullNodeBuildRecord, KeyBlocksRefreshTheSeats) {
   counters = h.counters();
   ASSERT_EQ(accepted + 1, counters.result("accept"));
   ASSERT_EQ(2u, counters.gauge("records"));
+}
+
+// The read path: a lite-server query, through the production manager and
+// lite-server query actor, is answered with the production full node's
+// reading of its cache. The answer is the node's own view; no block is named.
+TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
+  // Another node is another instance.
+  td::Bits256 other_instance;
+  {
+    Harness other;
+    other_instance = other.reading().instance;
+  }
+  const td::int64 before = now();
+  Harness h;
+  const auto a = make_validator(1);
+  const auto b = make_validator(2);
+  const auto c = make_validator(3);
+
+  // Cold: no key block has been read, and the answer lists no seat.
+  auto cold = h.reading();
+  ASSERT_TRUE(!cold.warm);
+  ASSERT_TRUE(cold.current.empty() && !cold.next.has_value());
+  ASSERT_TRUE(!cold.sets_seqno.has_value() && !cold.warm_since.has_value());
+  ASSERT_TRUE(cold.zero_state_file_hash == kZeroStateFileHash);
+  ASSERT_TRUE(!cold.instance.is_zero());
+
+  h.key_block({}, {a, b});
+  const td::int64 t = now();
+  h.simple(h.masterchain, a.public_key(), record(a.validator_id(), t));
+  auto reading = h.reading();
+  const td::int64 after = now();
+  ASSERT_TRUE(reading.warm);
+  ASSERT_TRUE(reading.zero_state_file_hash == kZeroStateFileHash);
+  // The same run of the same node.
+  ASSERT_TRUE(reading.instance == cold.instance);
+  ASSERT_TRUE(reading.now >= t && reading.now <= after);
+  ASSERT_TRUE(reading.warm_since.has_value() && *reading.warm_since >= before && *reading.warm_since <= t);
+  ASSERT_EQ(1u, reading.sets_seqno.value());
+  ASSERT_TRUE(!reading.incomplete());
+  ASSERT_TRUE(!reading.next.has_value());
+  // The seats of the current set in the set's order: a with its record, b
+  // without one.
+  ASSERT_EQ(2u, reading.current.size());
+  ASSERT_TRUE(reading.current[0].member.pair.validator_id == a.validator_id());
+  ASSERT_EQ(1u, reading.current[0].member.weight);
+  ASSERT_TRUE(reading.current[0].state == ni::SeatState::fresh);
+  ASSERT_TRUE(reading.current[0].record.has_value());
+  ASSERT_EQ(static_cast<td::int32>(t), reading.current[0].record->record.issued_at);
+  ASSERT_EQ(ni::kClientCpp, reading.current[0].record->record.client);
+  ASSERT_EQ(16, reading.current[0].record->record.supported_version);
+  ASSERT_EQ(0x5c, reading.current[0].record->record.commit[0]);
+  ASSERT_TRUE(reading.current[0].record->received_at >= t && reading.current[0].record->received_at <= after);
+  ASSERT_TRUE(reading.current[1].member.pair.validator_id == b.validator_id());
+  ASSERT_TRUE(reading.current[1].state == ni::SeatState::none);
+  ASSERT_TRUE(!reading.current[1].record.has_value());
+
+  // A later key block decides the next set. The answer names that key
+  // block; the time the cache became warm does not move.
+  h.key_block({a, b}, {a, b}, std::vector<Validator>{c, a});
+  auto later = h.reading();
+  ASSERT_EQ(2u, later.sets_seqno.value());
+  ASSERT_TRUE(later.warm_since == reading.warm_since);
+  ASSERT_TRUE(later.next.has_value());
+  ASSERT_EQ(2u, later.next->size());
+  ASSERT_TRUE((*later.next)[0].member.pair.validator_id == c.validator_id());
+  ASSERT_TRUE(!(*later.next)[0].record.has_value());
+  ASSERT_TRUE((*later.next)[1].member.pair.validator_id == a.validator_id());
+  ASSERT_TRUE((*later.next)[1].record.has_value());
+
+  // Reading changes nothing: the counters and the cache are as before, and
+  // a second reading is the same but for its clock.
+  const auto counters = h.counters();
+  auto again = h.reading();
+  ASSERT_TRUE(h.counters() == counters);
+  again.now = later.now;
+  ASSERT_TRUE(ni::serialize_reading(again).as_slice() == ni::serialize_reading(later).as_slice());
+  ASSERT_TRUE(later.instance != other_instance);
+}
+
+// A node that is not in sync refuses the query like any other, with an
+// error and never with an empty reading.
+TEST(FullNodeBuildRecord, ANodeOutOfSyncRefusesTheReading) {
+  Harness h;
+  const auto a = make_validator(1);
+  h.key_block({}, {a});
+  auto answer = fetch_tl_object<lite_api::liteServer_error>(td::BufferSlice(h.lite_query(false)), true);
+  ASSERT_TRUE(answer.is_ok());
+  ASSERT_EQ(static_cast<td::int32>(ErrorCode::notready), answer.ok()->code_);
+  ASSERT_TRUE(ni::parse_reading(h.lite_query(false)).is_error());
+  ASSERT_TRUE(ni::parse_reading(h.lite_query(true)).is_ok());
+}
+
+// The manager lets a fixed number of these queries be with the full node at
+// a time and refuses the rest at once; the count returns when they are
+// answered.
+TEST(FullNodeBuildRecord, ReadingsWithTheFullNodeAreBounded) {
+  Harness h;
+  const auto a = make_validator(1);
+  h.key_block({}, {a});
+  for (int round = 0; round < 3; round++) {
+    const auto [answered, refused] = h.readings_at_once(40);
+    ASSERT_EQ(16, answered);
+    ASSERT_EQ(24, refused);
+  }
+  const auto [answered, refused] = h.readings_at_once(16);
+  ASSERT_EQ(16, answered);
+  ASSERT_EQ(0, refused);
 }
 
 // From the wire: a frame whose signature does not verify is stopped by the

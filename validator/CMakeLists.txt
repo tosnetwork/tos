@@ -231,6 +231,14 @@ add_library(validator-nodeinfo-receiver STATIC
 )
 target_link_libraries(validator-nodeinfo-receiver PUBLIC validator-nodeinfo-members keys metrics-core)
 
+# A reading of the cache as the lite-server query carries it, for the node
+# that answers and for the read interface that asks.
+add_library(validator-nodeinfo-lite STATIC
+  nodeinfo/build-record-lite.cpp
+  nodeinfo/build-record-lite.h
+)
+target_link_libraries(validator-nodeinfo-lite PUBLIC validator-nodeinfo tl_lite_api tl-lite-utils)
+
 add_library(validator-db OBJECT ${VALIDATOR_DB_SOURCE})
 target_include_directories(validator-db PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
 target_link_libraries(validator-db PUBLIC tdactor adnl tl_api dht tdfec overlay tos_db

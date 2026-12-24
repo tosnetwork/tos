@@ -556,6 +556,9 @@ void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config, BlockSeqno
   const bool seats_read =
       build_records_.set_validator_sets(key_block_seqno, config->get_total_validator_set(-1),
                                         config->get_total_validator_set(0), config->get_total_validator_set(1));
+  if (seats_read && !build_records_warm_since_.has_value()) {
+    build_records_warm_since_ = static_cast<td::int64>(td::Clocks::system());
+  }
   if (const auto stats = build_records_.stats(); seats_read && stats.incomplete) {
     LOG(WARNING) << "node build records: the seats are not all the members of the validator sets: left_out="
                  << stats.left_out << " unlisted=" << stats.unlisted;
@@ -640,6 +643,15 @@ void FullNodeImpl::receive_build_record(nodeinfo::Delivery delivery, nodeinfo::D
   // A refusal is counted and nothing else: no log line, no state kept for
   // the sender. The permit returns when this function does.
   build_records_.receive(delivery, static_cast<td::int64>(td::Clocks::system()));
+}
+
+void FullNodeImpl::get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) {
+  // One clock value for the whole reading: every seat of both sets is fresh
+  // or stale as of the same instant.
+  auto reading = build_records_.reading(static_cast<td::int64>(td::Clocks::system()));
+  reading.instance = build_records_instance_;
+  reading.warm_since = build_records_warm_since_;
+  promise.set_value(std::move(reading));
 }
 
 void FullNodeImpl::collect(metrics::MetricsPromise promise) {
@@ -779,6 +791,9 @@ void FullNodeImpl::start_up() {
     void new_key_block(BlockHandle handle) override {
       td::actor::send_closure(id_, &FullNodeImpl::new_key_block, std::move(handle));
     }
+    void get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) override {
+      td::actor::send_closure(id_, &FullNodeImpl::get_node_build_records, std::move(promise));
+    }
 
     Callback(td::actor::ActorId<FullNodeImpl> id, bool relay) : id_(id), relay_(relay) {
     }
@@ -873,6 +888,7 @@ FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_fi
     , started_promise_(std::move(started_promise))
     , opts_(opts)
     , limiter_(make_limiter(opts)) {
+  td::Random::secure_bytes(build_records_instance_.as_slice());
 }
 
 td::actor::ActorOwn<FullNode> FullNode::create(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash,

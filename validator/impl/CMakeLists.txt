@@ -46,6 +46,7 @@ target_include_directories(tos_external_message_parser PUBLIC
 )
 target_link_libraries(tos_external_message_parser PUBLIC tos_crypto tos_block tdutils tdactor tl_api)
 target_link_libraries(tos_validator PRIVATE tos_external_message_parser PUBLIC metrics)
+target_link_libraries(tos_validator PUBLIC validator-nodeinfo-lite)
 
 target_compile_options(tos_validator PRIVATE
   $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-cast-qual>

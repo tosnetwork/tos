@@ -266,6 +266,9 @@ class BuildRecordCache {
   bool incomplete() const {
     return left_out_ != 0 || unlisted_ != 0;
   }
+  const td::Bits256 &zero_state_file_hash() const {
+    return zero_state_file_hash_;
+  }
 
  private:
   td::Bits256 zero_state_file_hash_;
@@ -308,5 +311,40 @@ struct Histogram {
 
 // An error if a count or a weight sum does not fit its type.
 td::Result<Histogram> summarize(std::span<const Seat> seats);
+
+// ─── A reading of the whole cache ───────────────────────────────────────
+
+// What one node holds at one clock value, for a read interface. It is the
+// node's own view: nothing in it is proven by a block, and the records in it
+// are what validators reported about themselves.
+struct CacheReading {
+  // The network the cache is for.
+  td::Bits256 zero_state_file_hash = td::Bits256::zero();
+  // A value the node drew at random when it started. It tells the answers of
+  // one run of one node from those of another node or of a later run, and is
+  // no network identity.
+  td::Bits256 instance = td::Bits256::zero();
+  // The clock value every state below was computed at.
+  td::int64 now{0};
+  // The validator sets have been read at least once. It says nothing about
+  // whether the node is in sync or how long it has been listening.
+  bool warm{false};
+  // The clock value at which the sets were first read; absent while cold.
+  std::optional<td::int64> warm_since;
+  // The masterchain seqno of the key block the sets were last read from; 0
+  // is the zero state. Absent while cold, and when the sets were given
+  // without a key block.
+  std::optional<td::uint32> sets_seqno;
+  std::size_t left_out{0};
+  std::size_t unlisted{0};
+  // The seats of the current set in the set's order; empty while cold.
+  std::vector<Seat> current;
+  // Absent while cold and while the next set is not decided.
+  std::optional<std::vector<Seat>> next;
+
+  bool incomplete() const {
+    return left_out != 0 || unlisted != 0;
+  }
+};
 
 }  // namespace tos::nodeinfo

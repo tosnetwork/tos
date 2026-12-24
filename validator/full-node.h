@@ -123,6 +123,11 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
   // of a node build record, with the facts of its entry. The permit returns
   // when this call ends.
   virtual void receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) = 0;
+  // What the node holds of node build records now, for a read interface. It
+  // is read on the full node's actor and handed over by value.
+  virtual void get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "node build records are not served"));
+  }
 
   virtual void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
                                                    overlay::OverlayMemberCertificate cert) = 0;
