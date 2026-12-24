@@ -617,6 +617,7 @@ RENT_MUTANTS = (
     ("partial", "b.mul_short(prices.bit_price)", "b.mul_short(prices.cell_price)", "any_time", AMOUNT),
     ("partial", "b.mul_short(delta)", "b.mul_short(delta + 1)", "any_time", AMOUNT),
     ("partial", "  payment += b;", "  payment = b;", "any_time", AMOUNT),
+    ("partial", "  payment += b;", "  if (!prices.valid_since) {\n    payment += b;\n  }", "any_time", AMOUNT),
     ("partial", "(long long)storage_used.bits", "(unsigned)storage_used.bits", "any_width", AMOUNT, "--bitwuzla"),
     ("partial", "  payment += b;", "  payment.n = static_cast<td::uint64>(payment.n) + b.n;", "any_width", AMOUNT, "--bitwuzla"),
     ("sum", "|| !last_paid", "", "every_period", SECONDS),

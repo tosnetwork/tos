@@ -157,7 +157,7 @@ static std::uint64_t used() {
 }
 
 static void one_period(const StorageUsed& storage, unsigned seconds) {
-  const block::StoragePrices p{0, price(), price(), price(), price()};
+  const block::StoragePrices p{nondet_uint(), price(), price(), price(), price()};
   const bool masterchain = nondet_bool();
   const Wide before = below(124);
   td::BigInt256 total{before};
