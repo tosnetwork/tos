@@ -34,6 +34,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -118,6 +119,11 @@ struct Limits {
   std::size_t max_waiters_per_block = kMaxWaitersPerBlock;
   std::size_t cache_max_entries = kCacheMaxEntries;
   std::size_t cache_max_bytes = kCacheMaxBytes;
+  // A test seam, empty on a production server. When set, a request runs it as
+  // the result for its block arrives, before it reads its deadline, so a test
+  // can let the deadline pass at exactly that point, while the request's alarm
+  // is still undelivered.
+  std::function<void()> before_completion;
 };
 
 // ─── Failures ───────────────────────────────────────────────────────────

@@ -717,13 +717,15 @@ class JsonRpcServer::BlockProductionComputation final : public td::actor::Actor 
 class JsonRpcServer::BlockProductionRequest final : public td::actor::Actor {
  public:
   BlockProductionRequest(td::actor::ActorId<JsonRpcServer> server, std::optional<td::int32> seqno, std::string id,
-                         std::string cors, td::Timestamp deadline, std::shared_ptr<RequestPermit> permit,
-                         std::shared_ptr<QueryBudget> budget, td::Promise<HttpReturn> promise)
+                         std::string cors, td::Timestamp deadline, std::function<void()> before_completion,
+                         std::shared_ptr<RequestPermit> permit, std::shared_ptr<QueryBudget> budget,
+                         td::Promise<HttpReturn> promise)
       : server_(std::move(server))
       , seqno_(seqno)
       , id_(std::move(id))
       , cors_(std::move(cors))
       , deadline_(deadline)
+      , before_completion_(std::move(before_completion))
       , permit_(std::move(permit))
       , budget_(std::move(budget))
       , promise_(std::move(promise)) {
@@ -780,6 +782,18 @@ class JsonRpcServer::BlockProductionRequest final : public td::actor::Actor {
   }
 
   void finished(td::Result<SharedResult> result) {
+    if (before_completion_) {
+      before_completion_();
+    }
+    // The alarm is one more event in this actor's queue, so this can run past
+    // the deadline with the alarm still to come: a kept result is handed over
+    // with no computation to have checked the time, and a computed one waits
+    // in the queue after the server checked it. Past the deadline the call is
+    // answered as the alarm answers it, whatever arrived.
+    if (deadline_.is_in_past()) {
+      fail(deadline_passed());
+      return;
+    }
     if (result.is_error()) {
       fail(result.move_as_error());
       return;
@@ -852,6 +866,8 @@ class JsonRpcServer::BlockProductionRequest final : public td::actor::Actor {
   std::string id_;
   std::string cors_;
   td::Timestamp deadline_;
+  // Limits::before_completion; empty outside tests.
+  std::function<void()> before_completion_;
   // Held until this actor is destroyed, that is until the request is answered.
   std::shared_ptr<RequestPermit> permit_;
   std::shared_ptr<QueryBudget> budget_;
@@ -885,7 +901,8 @@ void JsonRpcServer::handle_getBlockProduction(td::JsonObject &params, std::strin
   }
   td::actor::create_actor<BlockProductionRequest>("block-production-request", actor_id(this), seqno, std::move(req_id),
                                                   opts_.cors_origin, td::Timestamp::in(limits.call_deadline_seconds),
-                                                  std::move(permit), block_production_queries_, std::move(promise))
+                                                  limits.before_completion, std::move(permit),
+                                                  block_production_queries_, std::move(promise))
       .release();
 }
 
