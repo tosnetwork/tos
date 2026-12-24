@@ -319,17 +319,25 @@ std::string render_block_production(const BlockIdExt &block, td::uint32 block_ut
 // Successful results by block, least recently used first out. An entry is the
 // result alone, never a request id. Not synchronized: its owner is the server
 // actor.
+//
+// The byte bound is a bound on memory, so an entry is charged the capacity of
+// the string it keeps and not the length of its text. The string kept is an
+// exactly sized copy: a rendered result arrives in a buffer that grew as it
+// was written and can be far larger than what it holds.
 class ResultCache {
  public:
   ResultCache(std::size_t max_entries, std::size_t max_bytes);
   // The result for `block`, marking it most recently used; null when absent.
   std::shared_ptr<const std::string> find(const BlockIdExt &block);
-  // Keeps `result` for `block`, then evicts until both bounds hold. A result
-  // larger than the byte bound is not kept.
-  void store(const BlockIdExt &block, std::shared_ptr<const std::string> result);
+  // Copies `result` into an exactly sized shared string and returns it; never
+  // null. The copy is kept for `block`, and entries are evicted until both
+  // bounds hold, unless its capacity alone is over the byte bound: then it is
+  // returned without being kept and nothing is evicted.
+  std::shared_ptr<const std::string> store(const BlockIdExt &block, std::string result);
   std::size_t entries() const {
     return index_.size();
   }
+  // The sum of the capacities of the kept strings; at most the byte bound.
   std::size_t bytes() const {
     return bytes_;
   }
@@ -342,6 +350,8 @@ class ResultCache {
     std::shared_ptr<const std::string> result;
   };
   static Key key_of(const BlockIdExt &block);
+  // What an entry is charged, on the way in and on the way out alike.
+  static std::size_t charge_of(const std::string &kept);
   void erase(std::list<Entry>::iterator it);
 
   std::size_t max_entries_;

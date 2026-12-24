@@ -355,10 +355,17 @@ ResultCache::Key ResultCache::key_of(const BlockIdExt &block) {
   return Key{block, kContractVersion};
 }
 
+std::size_t ResultCache::charge_of(const std::string &kept) {
+  // A kept string is never modified, so this is the same number each time it
+  // is read for one entry.
+  return kept.capacity();
+}
+
 void ResultCache::erase(std::list<Entry>::iterator it) {
-  // An entry's size was added when it was stored, so it is never more than
+  // An entry's charge was added when it was stored, so it is never more than
   // the running total.
-  bytes_ -= it->result->size();
+  const std::size_t charge = charge_of(*it->result);
+  bytes_ = charge > bytes_ ? 0 : bytes_ - charge;
   index_.erase(it->key);
   lru_.erase(it);
 }
@@ -372,23 +379,29 @@ std::shared_ptr<const std::string> ResultCache::find(const BlockIdExt &block) {
   return it->second->result;
 }
 
-void ResultCache::store(const BlockIdExt &block, std::shared_ptr<const std::string> result) {
-  if (!result || max_entries_ == 0 || result->size() > max_bytes_) {
-    return;
+std::shared_ptr<const std::string> ResultCache::store(const BlockIdExt &block, std::string result) {
+  // Built from the text alone, so its allocation is sized for the text; moving
+  // `result` in would keep the whole buffer the text was written into.
+  auto kept = std::make_shared<const std::string>(result.data(), result.size());
+  const std::size_t charge = charge_of(*kept);
+  if (max_entries_ == 0 || charge > max_bytes_) {
+    return kept;
   }
   auto key = key_of(block);
   auto existing = index_.find(key);
   if (existing != index_.end()) {
     erase(existing->second);
   }
-  // Make room first: every kept entry is at most max_bytes_, so the sum below
-  // cannot overflow, and the new entry always fits once the others are gone.
-  while (!lru_.empty() && (index_.size() >= max_entries_ || bytes_ > max_bytes_ - result->size())) {
+  // Make room first: every kept entry is charged at most max_bytes_, so the
+  // sum below cannot overflow, and the new entry always fits once the others
+  // are gone.
+  while (!lru_.empty() && (index_.size() >= max_entries_ || bytes_ > max_bytes_ - charge)) {
     erase(std::prev(lru_.end()));
   }
-  bytes_ += result->size();
-  lru_.push_front(Entry{key, std::move(result)});
+  bytes_ += charge;
+  lru_.push_front(Entry{key, kept});
   index_.emplace(std::move(key), lru_.begin());
+  return kept;
 }
 
 std::shared_ptr<QueryBudget> QueryBudget::create(std::size_t limit) {
@@ -938,8 +951,8 @@ void JsonRpcServer::block_production_finished(BlockIdExt block, td::uint64 gener
     }
     return;
   }
-  auto shared = std::make_shared<const std::string>(result.move_as_ok());
-  state.cache.store(block, shared);
+  // The cache hands back the compact copy it made; the waiters share that one.
+  auto shared = state.cache.store(block, result.move_as_ok());
   for (auto &waiter : waiters) {
     waiter.set_value(SharedResult(shared));
   }
