@@ -28,6 +28,8 @@ on:
       - crypto/vm/cells/CellSlice.h
       - crypto/vm/cells/CellSlice.cpp
       - crypto/vm/cells/DataCell.cpp
+      - crypto/vm/cells/DataCell.h
+      - crypto/vm/cells/LevelMask.h
       - crypto/vm/cells/CellTraits.h
       - crypto/vm/boc.h
       - crypto/vm/boc.cpp
@@ -94,6 +96,11 @@ jobs:
         run: uv run --no-sync python formal/transfer/replay.py --partial --rules formal/lean/.lake/build/bin/transfers
 
   bit-copy:
+    name: ${{ matrix.check == 'copy' && 'bit-copy' || 'cell-data' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [copy, data]
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -110,5 +117,5 @@ jobs:
           chmod +x esbmc/release/bin/esbmc
           echo "$RUNNER_TEMP/esbmc/release/bin" >> "$GITHUB_PATH"
 
-      - name: Check bit copies, source bounds and the corresponding negative controls
-        run: python3 formal/check.py copy
+      - name: Check cell operations and negative controls
+        run: python3 formal/check.py ${{ matrix.check }}

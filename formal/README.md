@@ -516,6 +516,44 @@ and ESBMC's standard byte-copy model. They do not verify allocation,
 overlapping buffers or the validity of arbitrary caller inputs. The
 builder checks above cover forwarding for a valid slice.
 
+### Ordinary cell payloads and serialization
+
+Run `python3 formal/check.py data` to check the output of successful
+ordinary creation and the encoding without stored hashes. The default
+command includes this check. CI runs it separately from bit copying.
+The two proofs use Bitwuzla, array flattening, structure scalarization
+and an unwind bound of 131. The control runs use the same bound and
+native solver arrays. Each of 21 edits must fail at an assertion in
+the corresponding harness.
+
+* `created_data` uses the constructor, bit fields, payload and reference
+  writes from `DataCell`, together with the getters and level-mask
+  operations. The length ranges from zero to 1,023 bits. There are zero
+  to four references and all eight level masks are considered. The
+  checker compares the entire stored prefix, the stop bit and cleared
+  low bits of a partial final byte, and the reference returned at an
+  arbitrary unsigned index. It also checks the data offset against an
+  independent count of the levels. The model supplies the checked mask
+  to the offset declaration extracted from `DataCell::create` and to
+  the constructor. One control removes a level from that declaration.
+  An aligned payload has no stop byte.
+* `wire_data` checks the no-hash path of `DataCell::serialize` with
+  arbitrary payload bytes, including every possible result of creation.
+  The optional hash branch is replaced by an assertion that it is
+  unreachable. For each capacity from zero through 130 it checks the
+  return value, both descriptors, every payload byte and the untouched
+  suffix. A short buffer must remain unchanged.
+
+The proof starts after successful validation and allocation. It uses
+supplied child identities and level masks, a fixed trailer large enough
+for all levels and a full cell, and ESBMC's standard memory-copy model.
+The three-bit leading-zero model covers inputs zero through seven.
+Counters have no effect in the harness. The argument assumes metadata
+construction leaves the payload untouched. It does not establish
+allocation size or object lifetime, reference ownership, level-mask
+derivation from children, digest computation, special cell validation,
+or the optional serialization of stored hashes and depths.
+
 ### Shared subtrees in the send reader
 
 Run `python3 formal/check.py bounded mutants` with a C++20 compiler.
