@@ -401,6 +401,7 @@ struct Transaction {
     ap.new_code = {in.new_code};
     ap.end_lt = in.end_lt;
     ap.result_arg = nondet_int();
+    ap.result_code = nondet_int();
     msg_balance_remaining_before_actions = msg_balance_remaining;
     msg_balance_remaining.tomis.n = nondet_ulong();
     // clang-format off
