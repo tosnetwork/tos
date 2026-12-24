@@ -270,7 +270,8 @@ paths:
         a skip rate or signing. `seqno` 0 names the zero state and answers BLOCK_UNAVAILABLE; a height above
         the servable head answers UPSTREAM_UNAVAILABLE. A state that records no creator statistics answers
         CREATOR_STATS_NOT_RECORDED, one whose statistics use the augmented encoding
-        CREATOR_STATS_FORMAT_UNSUPPORTED, a set of more than 1000 members RESOURCE_LIMIT, and an answer for
+        CREATOR_STATS_FORMAT_UNSUPPORTED, a set larger than the protocol's validator-set ceiling
+        RESOURCE_LIMIT, and an answer for
         another block BLOCK_ID_MISMATCH. A block whose answers together exceed the byte budget of one call
         answers RESOURCE_LIMIT, like a single proof over its size bound: the answers for a fixed block are
         the same on every attempt, so the same request is not worth repeating. A request past the server's
@@ -325,7 +326,8 @@ paths:
         a skip rate or signing. `seqno` 0 names the zero state and answers BLOCK_UNAVAILABLE; a height above
         the servable head answers UPSTREAM_UNAVAILABLE. A state that records no creator statistics answers
         CREATOR_STATS_NOT_RECORDED, one whose statistics use the augmented encoding
-        CREATOR_STATS_FORMAT_UNSUPPORTED, a set of more than 1000 members RESOURCE_LIMIT, and an answer for
+        CREATOR_STATS_FORMAT_UNSUPPORTED, a set larger than the protocol's validator-set ceiling
+        RESOURCE_LIMIT, and an answer for
         another block BLOCK_ID_MISMATCH. A block whose answers together exceed the byte budget of one call
         answers RESOURCE_LIMIT, like a single proof over its size bound: the answers for a fixed block are
         the same on every attempt, so the same request is not worth repeating. A request past the server's

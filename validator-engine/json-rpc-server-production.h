@@ -46,6 +46,7 @@
 #include "td/utils/Slice.h"
 #include "td/utils/Status.h"
 #include "td/utils/int_types.h"
+#include "crypto/pq/pq-launch-limits.h"
 #include "tos/tos-types.h"
 
 #include "json-rpc-contract.h"
@@ -57,15 +58,19 @@ namespace tos::block_production {
 inline constexpr int kContractVersion = 1;
 
 // ─── Bounds ─────────────────────────────────────────────────────────────
-// Every value below is provisional. They were sized from offline verification
-// of synthetic states (a configuration answer of about 1.5 MB at 1,000
+// Every value below except the member bound is provisional. The byte caps
+// were sized from offline verification of synthetic states far larger than a
+// set the protocol admits (a configuration answer of about 1.5 MB at 1,000
 // post-quantum members; a statistics data proof under 2 kB in a dictionary of
 // a million rows) and are to be settled by measuring the serving side.
 
 // Members of ConfigParam 34 one answer may list. A larger set is refused as a
-// resource error; the list is never cut. This is a bound of this method and is
-// deliberately independent of the chain's own validator-count parameter.
-inline constexpr std::size_t kMaxMembers = 1000;
+// resource error; the list is never cut. It is the protocol's own ceiling on
+// the size of a validator set, the one a node applies when it admits a
+// configuration, so no set a node accepts is refused here and the bound moves
+// with the protocol. It is not read from the chain's validator-count
+// parameter, which a configuration can only set at or below this ceiling.
+inline constexpr std::size_t kMaxMembers = tos::pq::launch_limits::max_total_validators;
 // Statistics lookups one computation keeps in flight.
 inline constexpr std::size_t kMaxLookupsInFlight = 16;
 // Queries of this method -- the one that fixes a block, the configuration
