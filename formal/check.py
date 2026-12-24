@@ -82,7 +82,12 @@ def theorems(lean: Path = FORMAL / "lean") -> None:
         fail(f"{STATEMENTS.name} lists the theorems and what each one says")
 
     printed = [(table, FORMAL / "vectors" / f"{table}.txt") for table in TABLES]
-    for name, file in (("rules", "settlement"), ("receive", "receive"), ("rent", "rent")):
+    for name, file in (
+        ("rules", "settlement"),
+        ("receive", "receive"),
+        ("rent", "rent"),
+        ("returned", "returned"),
+    ):
         printed += [(name + kind, FORMAL / "rules" / (file + kind)) for kind in (".h", ".rs")]
     for name, file in printed:
         code, output = run(str(lean / ".lake/build/bin/vectors"), name)
@@ -1208,6 +1213,116 @@ def receiving(broken: bool) -> None:
             write()
 
 
+# The form that a message goes back in, and how far the message that came had got.
+RETURNED = [
+    f"{form}_{phase}"
+    for form in ("empty", "shortened", "idle_flag", "root", "full")
+    for phase in ("not_run", "ran", "acted")
+]
+# Fragment, edit, harness and required property.
+RETURNED_MUTANTS = (
+    ("flags", "new_bounce_format = in_msg_extra_flags->get_bit(0)", "new_bounce_format = in_msg_extra_flags->get_bit(1)",
+     "idle_flag_not_run", ("goes_back", "vm::counted.count == (is_new ? 2 : 0)")),
+    ("mask", "= 3;", "= 1;", "full_not_run", ("goes_back", "holds(message, 5, kAmount, flags, block::tlb::width(flags))")),
+    ("bounce", "if (new_bounce_format_full_body) {", "if (!new_bounce_format_full_body) {", "root_not_run",
+     ("goes_back", "pieces[original] == 1 && holds(original, 0, is_full ? kBody : kBodyRoot, 0, vm::had_bits)")),
+    ("bounce", "store_long(in_msg_info.created_lt, 64)", "store_long(start_lt, 64)", "full_ran",
+     ("goes_back", "holds(told, 1, kNumber, static_cast<long long>(came.created_lt), 64)")),
+    ("bounce", "-compute_phase->skip_reason", "compute_phase->skip_reason", "root_not_run",
+     ("goes_back", "holds(body, 4, kNumber, static_cast<std::uint32_t>(code), 32)")),
+    ("bounce", "action_phase->result_code", "compute_phase->exit_code", "full_acted",
+     ("goes_back", "holds(body, 4, kNumber, static_cast<std::uint32_t>(code), 32)")),
+    ("bounce", "body.store_long(1, 8); ", "body.store_long(2, 8); ", "root_ran",
+     ("goes_back", "holds(body, 3, kNumber, phase, 8)")),
+    ("bounce", "body.store_long(compute_phase->vm_steps, 32)", "body.store_long(compute_phase->gas_used, 32)", "full_ran",
+     ("goes_back", "!ran || holds(body, 7, kNumber, static_cast<std::uint32_t>(before.compute_phase.held.vm_steps), 32)")),
+    ("bounce", "std::min((int)cs.size(), cfg.bounce_msg_body)", "std::min((int)cs.size(), cfg.bounce_msg_body - 8)",
+     "shortened_not_run",
+     ("goes_back", "bits_of[body] == bits && below[body] == (is_new ? 2U : 0U)")),
+    ("bounce", "std::swap(info.src, info.dest);", "", "empty_not_run", ("check_rewrite_dest_addr", "dest.kind == kSource")),
+    ("bounce", "to_mc || account.is_masterchain()", "to_mc", "empty_ran", ("compute_fwd_fees", "master == dearer")),
+    ("bounce", "cfg.global_version < 13", "cfg.global_version <= 13", "empty_not_run",
+     ("goes_back", "vm::counted_extras == pays_extras")),
+    ("bounce", "sstat.add_used_storage(body.get_refs());", "sstat.add_used_storage(vm::Refs{});", "root_ran",
+     ("goes_back", "vm::counted.count == (is_new ? 2 : 0)")),
+    ("bounce", "msg_balance.tomis->to_long() < (long long)bp.fwd_fees", "msg_balance.tomis->to_long() <= (long long)bp.fwd_fees",
+     "empty_not_run", ("goes_back", "t.bounce_phase->nofunds == (funds < static_cast<__int128>(price))")),
+    ("bounce", "store_long_bool(5, 4)", "store_long_bool(4, 4)", "shortened_ran", ("goes_back", "holds(message, 0, kNumber, 5, 4)")),
+    ("bounce", "start_lt + 1 + out_msgs.size()", "start_lt + 1", "shortened_ran",
+     ("goes_back", "holds(message, 7, kNumber, static_cast<long long>(before.start_lt + 1 + before.out_msgs.count), 64)")),
+    ("bounce", "end_lt++;", "", "empty_not_run", ("goes_back", "t.end_lt == before.end_lt + 1")),
+    ("bounce", "bp.fwd_fees -= bp.fwd_fees_collected;", "", "empty_not_run",
+     ("goes_back", "holds(message, 6, kAmount, price - first, block::tlb::width(price - first))")),
+    ("bounce", "bp.msg_bits = sstat.bits;\n  bp.msg_cells = sstat.cells;", "bp.msg_bits = sstat.cells;\n  bp.msg_cells = sstat.bits;",
+     "root_ran", ("goes_back", "t.bounce_phase->msg_cells == vm::all_cells && t.bounce_phase->msg_bits == vm::all_bits")),
+    ("bounce", "compute_fwd_fees(sstat.cells, sstat.bits)", "compute_fwd_fees(sstat.bits, sstat.cells)", "root_ran",
+     ("compute_fwd_fees", "cells == vm::all_cells && bits == vm::all_bits")),
+    ("bounce", "info.value->prefetch_ref()", "0", "shortened_ran",
+     ("goes_back", "vm::extras_cell == (pays_extras && extras ? -kExtras : 0)")),
+    ("bounce", "if (!check_rewrite_dest_addr(info.dest,", "auto asked = info.dest;\n  if (!check_rewrite_dest_addr(asked,", "root_ran",
+     ("goes_back", "holds(message, 2, kRewritten, 0, 267)")),
+    ("bounce", "cb.can_extend_by(1 + body.size(), body.size_refs())", "true", "shortened_not_run",
+     ("put", "bits_of[id] + bits <= 1023 && below[id] + refs <= 4 && pieces[id] < kPieces")),
+    ("bounce", "cb.can_extend_by(1 + body.size(), body.size_refs())", "false", "full_not_run",
+     ("goes_back", "pieces[message] == 12 && holds(message, 10, kNumber, !stays, 1)")),
+)  # fmt: skip
+
+
+def returned(broken: bool) -> None:
+    node = "crypto/block/transaction.cpp"
+    bounce = function(node, "bool Transaction::prepare_bounce_phase(")
+    log = between(node, "  if (verbosity > 2) {\n    FLOG(INFO) {\n      sb << \"generated bounced message: \";",
+                  "  out_msgs.push_back(bp.out_msg);\n  bp.ok = true;")  # fmt: skip
+    mask = re.findall(
+        r"^constexpr int EXTRA_FLAGS_VALID_MASK .*$",
+        (ROOT / "tol/extra-flags-constants.h").read_text(),
+        re.M,
+    )
+    reasons = re.findall(
+        r"^struct ComputePhase \{\n(  enum \{.*\};)$",
+        (ROOT / "crypto/block/transaction.h").read_text(),
+        re.M,
+    )
+    if bounce.count(log) != 1 or len(mask) != 1 or len(reasons) != 1:
+        fail("one log, one mask and one list of reasons for a returned message")
+    parts = {
+        "bounce": bounce.replace(log, "").replace("bool Transaction::", "bool "),
+        "flags": between(node, "        new_bounce_format = in_msg_extra_flags->get_bit(0);", "      } else {\n        // Legacy: extra_flags"),
+        "mask": mask[0] + "\n",
+        "reasons": reasons[0] + "\n",
+    }  # fmt: skip
+    source = Source("returned.cpp", ROOT / "crypto", node, ((),), 0)
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def run_one(harness: str, *options: str) -> tuple[int, str]:
+            return source.esbmc(harness, Path(tmp), "--bitwuzla", "--unwind", "17", *options)
+
+        def write() -> None:
+            for name, text in parts.items():
+                (Path(tmp) / f"{name}.inc").write_text(text)
+
+        write()
+        if not broken:
+            for harness in RETURNED:
+                code, output = run_one(harness)
+                if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"returned: {harness}", output)
+            print(
+                f"bounded: {len(RETURNED)} proofs over a message that goes back in block/transaction.cpp"
+            )
+            return
+        for harness in RETURNED:
+            code, output = run_one(harness, "-D", "REACHABLE")
+            if not refuted(code, output, source, ("goes_back", "!hard_case")):
+                fail(f"returned: {harness} reaches the hard case", output)
+        for name, old, new, harness, expected in RETURNED_MUTANTS:
+            replace_once(Path(tmp) / f"{name}.inc", old, new)
+            code, output = run_one(harness)
+            if not refuted(code, output, source, expected):
+                fail(f"returned: {harness} refutes `{new or old}`", output)
+            write()
+
+
 PRICES_MUTANTS = (
     ("prices", ".add(td::uint128(0xffffu))", "", "message_price", PRICE),
     ("prices", "td::uint128(cell_price).mult(cells)", "td::uint128(cell_price).mult(bits)", "message_price", PRICE),
@@ -1444,6 +1559,7 @@ def bounded() -> None:
     completion(False)
     publication(False)
     receiving(False)
+    returned(False)
     prices(False)
     rent(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
@@ -1535,6 +1651,7 @@ def mutants() -> None:
     completion(True)
     publication(True)
     receiving(True)
+    returned(True)
     prices(True)
     rent(True)
     headers = (
@@ -1581,6 +1698,7 @@ def mutants() -> None:
         + len(COMPLETION_MUTANTS)
         + len(CONNECTED_MUTANTS)
         + len(RECEIVING_MUTANTS)
+        + len(RETURNED_MUTANTS)
         + len(PRICES_MUTANTS)
         + len(RENT_MUTANTS)
     )
