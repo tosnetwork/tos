@@ -25,6 +25,7 @@ on:
       - 'scripts/install-llvm-toolchain.sh'
       - 'scripts/keys/apt-llvm-org.asc'
       - 'validator-engine/json-rpc-*'
+      - 'crypto/pq/pq-launch-limits.h'
       - 'test/test-json-rpc-*'
       - 'test/json-rpc/**'
       - 'test/ro-interfaces/**'
