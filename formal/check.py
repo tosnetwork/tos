@@ -134,6 +134,12 @@ RECEIVING = [
     for flag in ("bounce", "plain")
     for order in ("collated", "checked")
 ]
+# External messages, and special accounts with either kind of internal message.
+RECEIVING += [
+    f"{ending}_{kind}"
+    for ending in ("skipped", "failed", "fined", "returned", "outgrown", "succeeded")
+    for kind in ("external", "special_bounce", "special_plain")
+]
 # Pick the solver per obligation, including the mixed-width division.
 SOLVERS: dict[str, str] = {
     "copy_bits": "--bitwuzla",
@@ -1020,7 +1026,7 @@ VALUE_SEEN = (
     "follows",
     "amount(t.value_seen.tomis) == (bounce ? amount(value) : receive_rules::lesser(amount(value), funds))",
 )
-RENT_DUE = ("follows", "amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owed")
+RENT_DUE = ("follows", "amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owes")
 FUNDS = ("follows", "amount(t.funds.tomis) == funds")
 SENT = (
     "follows",
@@ -1046,7 +1052,13 @@ STATUS = (
     "t.acc_status == (deletes ? Account::acc_deleted : freezes ? Account::acc_frozen : status)",
 )
 MARKED = ("follows", "t.was_frozen == freezes && t.was_deleted == (deletes || gone)")
-CREDIT = ("follows", "amount(t.credit_phase->credit.tomis) == amount(value)")
+PAYS = ("follows", "pays == (amount(balance) >= import)")
+TAKEN_IN = ("follows", "(collate ? order.collate() : order.validate()) == taken_in")
+LAST_PAID = (
+    "follows",
+    "t.last_paid == (special ? 0 : 1) && t.storage_phase->last_paid_updated == t.last_paid",
+)
+CREDIT = ("follows", "external || amount(t.credit_phase->credit.tomis) == amount(value)")
 BOUNCE = ("follows", "static_cast<bool>(t.bounce_phase) == returned")
 PRICE = ("message_price", "p.compute_fwd_fees(cells, bits) == rule")
 FIRST = ("first_part", "p.get_first_part(fee) == receive_rules::first(p.first_frac, fee)")
@@ -1109,6 +1121,18 @@ RECEIVING_MUTANTS = (
     ("done", "ap.result_code = 0;", "", "succeeded_plain_checked", RESULT),
     ("collate", "trans->action_phase->state_exceeds_limits || ", "", "outgrown_bounce_collated", BOUNCE),
     ("validate", "trs->action_phase->state_exceeds_limits || ", "", "outgrown_bounce_checked", BOUNCE),
+    ("import", "balance.tomis < in_fwd_fee", "balance.tomis <= in_fwd_fee", "failed_external", PAYS),
+    ("import", "balance -= in_fwd_fee;", "", "failed_external", RENT_PAID),
+    ("import", "fees_c.first = fees_c.second = 0;", "", "succeeded_external", PAYS),
+    ("import", "make_refint(fees_c.first)", "make_refint(fees_c.first / 2)", "fined_external", PAYS),
+    ("paid", "total_fees += in_fwd_fee;", "", "failed_external", FEES),
+    ("collate", "    if (!trans->compute_phase->accepted) {\n      if (external) {",
+     "    if (!trans->compute_phase->accepted) {\n      if (external && trans->compute_phase->skip_reason == block::ComputePhase::sk_none) {",
+     "skipped_external", TAKEN_IN),
+    ("validate", "    if (external) {\n", "    if (external && trs->bounce_enabled) {\n", "skipped_external", TAKEN_IN),
+    ("storage", "last_paid = res->last_paid_updated = (res->is_special ? 0 : now);", "last_paid = res->last_paid_updated = now;",
+     "failed_special_plain", LAST_PAID),
+    ("storage", "    if (!res->is_special) {", "    if (true) {", "failed_special_bounce", RENT_DUE),
 )  # fmt: skip
 
 
@@ -1171,6 +1195,13 @@ def receiving(broken: bool) -> None:
         "done": actions[actions.index(done) :].removesuffix("}\n"),
         "bounce": between(
             node, "  // compute forwarding fees\n  bp.fwd_fees =", "  // serialize outbound message\n"
+        ),
+        "import": between(
+            node, "      if (account.is_special) {\n        LOG(DEBUG) << \"computed fwd fees set to zero",
+            "      // ...\n      break;\n    }\n    default:",
+        ),
+        "paid": between(
+            node, "  total_fees += in_fwd_fee;\n", "  if (account.workchain == tos::masterchainId && cfg->mc_blackhole_addr"
         ),
         "collate": between(
             "validator/impl/collator.cpp", "    if (trans->bounce_enabled) {\n",

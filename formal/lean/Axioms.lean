@@ -74,6 +74,7 @@ import Transfer
 #print axioms Transfer.bounced_restores
 #print axioms Transfer.returned_within_value
 #print axioms Transfer.Printed.received_is_printed
+#print axioms Transfer.Printed.importing_is_printed
 #print axioms Transfer.body_fits
 #print axioms Transfer.always_fits
 #print axioms Transfer.told_in_root

@@ -225,6 +225,14 @@ validator, are repeated with the real widths. Each proof also has to reach its h
 errors in every part have to be refuted. For each receiving and price control, ESBMC 8.9
 must exit with status 1 and report the exact expected assertion under the matching source file
 and function. Reachability requires the failure of `!hard_case` itself.
+Eighteen more, for the same six endings by either order of the phases, take an external message and a
+special account. The account pays for an external message before its rent, which `importing_is_printed` ties to the
+rules, and a message that it cannot pay for, or does not accept, or that finds nothing to run, makes no
+transaction. There is no credit and nothing goes back. A special account pays neither for the message nor new rent; it is
+neither frozen nor deleted for its debt, and a debt that it cannot pay stays as it was. They take the text of
+`unpack_input_msg` from where the price is known: the count of the message, its limits, which chain sets the price, accounts of
+another machine, and the value that is burned at one address are not in them.
+
 `esbmc/prices.cpp` proves `compute_fwd_fees` and `get_first_part` with the 128-bit number of `tdutils`,
 for all 64-bit prices, 32-bit sizes and results below 2^64, and `compute_gas_price` for prices and
 amounts of gas of 32 bits and a flat price below 2^63, which the node adds as a signed number.
