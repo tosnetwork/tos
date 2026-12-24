@@ -49,6 +49,14 @@ class FullNodeShard : public td::actor::Actor {
   virtual void send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
                                     td::BufferSlice data) = 0;
   virtual void send_block_finality_broadcast(BlockFinalityBroadcast finality) = 0;
+  // The number of neighbours this shard's overlay has now: the peers a
+  // simple broadcast sent now would go to. An error while the shard has no
+  // overlay to ask.
+  virtual void get_build_record_neighbours(td::Promise<td::uint32> promise) = 0;
+  // One node build record as a simple broadcast with flags 0, for the
+  // overlay to sign with the transport key `send_as`. Nothing is answered:
+  // the overlay gives no receipt.
+  virtual void send_build_record(PublicKeyHash send_as, td::BufferSlice record) = 0;
 
   virtual void sign_overlay_certificate(PublicKeyHash signed_key, td::uint32 expiry_at, td::uint32 max_size,
                                         td::Promise<td::BufferSlice> promise) = 0;

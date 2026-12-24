@@ -30,6 +30,7 @@
 #include "interfaces/proof.h"
 #include "interfaces/shard.h"
 #include "nodeinfo/build-record-receiver.h"
+#include "nodeinfo/build-record-sender.h"
 #include "td/utils/LRUCache.h"
 
 #include "full-node-custom-overlays.hpp"
@@ -52,6 +53,29 @@ class FullNodeImpl : public FullNode {
 
   void add_validator_adnl_id(adnl::AdnlNodeIdShort id) override;
   void del_validator_adnl_id(adnl::AdnlNodeIdShort id) override;
+  void set_local_build_record_seats(std::vector<nodeinfo::MemberPair> seats) override;
+  // Looks at the schedule of the node's own build records: asks the
+  // masterchain overlay for its neighbours when a record is due. Run by the
+  // actor's timer and after every change of what is eligible.
+  void build_record_send_tick();
+  // The clocks of the node's build records, for a test to replace: seconds
+  // that do not go back for the schedule, and Unix time for `issued_at` and
+  // for judging what is received.
+  struct BuildRecordClock {
+    std::function<double()> monotonic;
+    std::function<td::int64()> system;
+  };
+  // To be called before anything is eligible: the schedule starts again at
+  // the new clock's present.
+  void set_build_record_clock(BuildRecordClock clock) {
+    build_record_clock_ = std::move(clock);
+    build_record_sender_ = nodeinfo::BuildRecordSender(zero_state_file_hash_, build_record_sender_.build(),
+                                                       build_record_clock_.monotonic());
+    arm_build_record_timer();
+  }
+  const nodeinfo::BuildRecordReceiver& build_records() const {
+    return build_records_;
+  }
   void add_collator_adnl_id(adnl::AdnlNodeIdShort id) override;
   void del_collator_adnl_id(adnl::AdnlNodeIdShort id) override;
 
@@ -118,8 +142,10 @@ class FullNodeImpl : public FullNode {
   void get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) override;
   void collect(metrics::MetricsPromise promise) override;
   std::optional<metrics::CollectionReservation> reservation() const override {
-    return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies,
-                                                 nodeinfo::kMetricResults + nodeinfo::kMetricFamilies, 1, 64, 96);
+    return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies + nodeinfo::kSendMetricFamilies,
+                                                 nodeinfo::kMetricResults + nodeinfo::kMetricFamilies +
+                                                     nodeinfo::kSendResultCount + nodeinfo::kSendMetricFamilies,
+                                                 1, 64, 96);
   }
 
   void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
@@ -131,6 +157,7 @@ class FullNodeImpl : public FullNode {
   }
 
   void start_up() override;
+  void alarm() override;
 
   FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash, FullNodeOptions opts,
                td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
@@ -181,6 +208,17 @@ class FullNodeImpl : public FullNode {
   PublicKeyHash sign_cert_by_;
   std::vector<PublicKeyHash> validator_transport_roots_;
   ValidatorAdnlRefCounts local_validator_adnl_ids_;
+  // The node's own build records. The seats are the engine's verified pairs;
+  // the sender decides when a record is due for those of them that are
+  // eligible now. Sending is on this actor's timer alone and nothing of the
+  // node waits for it.
+  std::vector<nodeinfo::MemberPair> local_build_record_seats_;
+  BuildRecordClock build_record_clock_;
+  nodeinfo::BuildRecordSender build_record_sender_;
+  void list_build_record_pairs();
+  void update_build_record_eligibility();
+  void got_build_record_neighbours(td::uint64 token, td::Result<td::uint32> neighbours);
+  void arm_build_record_timer();
   std::map<adnl::AdnlNodeIdShort, int> local_collator_nodes_;
 
   td::Promise<td::Unit> started_promise_;

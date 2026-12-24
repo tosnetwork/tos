@@ -52,6 +52,7 @@
 #include "test/plumtree/transport.h"
 #include "test/plumtree/util.h"
 #include "tl-utils/tl-utils.hpp"
+#include "validator/nodeinfo/build-record-sender.h"
 
 namespace {
 using namespace tos;
@@ -355,6 +356,24 @@ class Fixture {
     pump();
   }
 
+  // The statistics of every overlay, as the manager gives them.
+  tl_object_ptr<tos_api::engine_validator_overlaysStats> stats() {
+    tl_object_ptr<tos_api::engine_validator_overlaysStats> result;
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(
+          manager_, &OverlayManager::get_stats,
+          td::PromiseCreator::lambda([&result](td::Result<tl_object_ptr<tos_api::engine_validator_overlaysStats>> R) {
+            result = R.move_as_ok();
+          }));
+    });
+    pump_scheduler(scheduler_, 128);
+    CHECK(result);
+    return result;
+  }
+  OverlayIdShort overlay_id() const {
+    return overlay_id_;
+  }
+
   // The simple broadcast frames a node handed to the transport, in order
   // of destination and bytes.
   std::vector<Sent> simple_frames_from(std::size_t node) const {
@@ -614,6 +633,26 @@ TEST(SimpleBroadcastEntry, OwnSendReachesTheEntryOnce) {
   ASSERT_EQ(1u, f.log(kSender).deliveries.size());
   ASSERT_EQ(1u, f.log(kRelay).deliveries.size());
   ASSERT_EQ(frames_before, f.simple_frames_from(kSender).size());
+}
+
+// The manager's statistics state, for each overlay, the number of neighbours
+// a simple broadcast goes to. The sender of node build records reads that
+// figure, with this function, before it sends.
+TEST(SimpleBroadcastEntry, StatisticsStateTheNeighboursABroadcastGoesTo) {
+  Fixture f;
+  const auto stats = f.stats();
+  for (std::size_t node : {kSender, kRelay, kThird}) {
+    ASSERT_EQ(kNodes - 1,
+              nodeinfo::overlay_neighbour_count(*stats, f.id(node).bits256_value(), f.overlay_id().bits256_value())
+                  .move_as_ok());
+  }
+  // An overlay the manager does not run has no figure.
+  td::Bits256 unknown = f.overlay_id().bits256_value();
+  unknown.as_slice()[0] ^= 1;
+  ASSERT_TRUE(nodeinfo::overlay_neighbour_count(*stats, f.id(kSender).bits256_value(), unknown).is_error());
+  // The broadcast goes to that many peers.
+  f.send_simple(kSender, f.validator(), kPayload);
+  ASSERT_EQ(kNodes - 1, f.simple_frames_from(kSender).size());
 }
 
 // The same payload sent as a broadcast of another kind is delivered through

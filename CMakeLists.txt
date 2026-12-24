@@ -773,7 +773,8 @@ target_link_libraries(test-overlay-twostep-relays PRIVATE overlay tdutils tdacto
 # actors over a simulated transport, no sockets.
 add_executable(test-overlay-simple-broadcast-entry test/test-td-main.cpp test/test-overlay-simple-broadcast-entry.cpp
   test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
-target_link_libraries(test-overlay-simple-broadcast-entry PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
+target_link_libraries(test-overlay-simple-broadcast-entry PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec
+                      validator-nodeinfo-sender)
 add_executable(test-current-validator-adnl-ids test/test-td-main.cpp test/test-current-validator-adnl-ids.cpp)
 target_link_libraries(test-current-validator-adnl-ids PRIVATE tos_block tos_crypto tdutils)
 add_executable(plumtree-graph-sim
@@ -1279,6 +1280,18 @@ target_include_directories(test-full-node-build-record PRIVATE ${CMAKE_CURRENT_S
 target_link_libraries(test-full-node-build-record PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-full-node-build-record PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+# The node's own build records in the production full node and its production
+# masterchain shard actor, over a stand-in overlay manager and the test's
+# clocks: who sends, when, and that the own record reaches the cache only
+# through the overlay's entry.
+add_executable(test-full-node-build-record-send test/test-td-main.cpp test/test-full-node-build-record-send.cpp)
+target_include_directories(test-full-node-build-record-send PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-full-node-build-record-send PRIVATE full-node validator overlay tos_block tos_crypto
+                      tos_mldsa44 tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common
+                      git)
+target_compile_definitions(test-full-node-build-record-send PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
 # Drives real CONNECT tunnel actors, and runs the RLDP proxy binary to check
 # how it reads its limits.
@@ -2423,6 +2436,7 @@ tos_test(test-json-rpc-production)
 tos_test(test-json-rpc-node-infos)
 tos_test(test-node-build-record)
 tos_test(test-node-build-record-send)
+tos_test(test-full-node-build-record-send)
 tos_test(test-node-build-record-receive)
 tos_test(test-full-node-build-record)
 tos_test(test-rldp-http-tunnel)
@@ -2673,6 +2687,7 @@ set_tests_properties(
   test-json-rpc-transport
   test-node-build-record
   test-node-build-record-send
+  test-full-node-build-record-send
   test-node-build-record-receive
   test-full-node-build-record
   test-rldp-http-tunnel

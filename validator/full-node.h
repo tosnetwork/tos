@@ -93,6 +93,11 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
 
   virtual void add_validator_adnl_id(adnl::AdnlNodeIdShort id) = 0;
   virtual void del_validator_adnl_id(adnl::AdnlNodeIdShort id) = 0;
+  // The seats of the current and next validator sets this node holds, each
+  // the pair of one descriptor that passed the node's own check of identity,
+  // consensus key and transport key. The node reports its build for these
+  // seats and for no other. Replaces the list given before.
+  virtual void set_local_build_record_seats(std::vector<nodeinfo::MemberPair> seats) = 0;
   virtual void add_collator_adnl_id(adnl::AdnlNodeIdShort id) = 0;
   virtual void del_collator_adnl_id(adnl::AdnlNodeIdShort id) = 0;
 

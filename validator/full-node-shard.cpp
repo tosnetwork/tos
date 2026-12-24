@@ -34,6 +34,7 @@
 #include "net/get-next-key-blocks.hpp"
 #include "net/startup-probe.hpp"
 #include "nodeinfo/build-record-receiver.h"
+#include "nodeinfo/build-record-sender.h"
 #include "td/utils/JsonBuilder.h"
 #include "td/utils/Random.h"
 #include "td/utils/SharedSlice.h"
@@ -1546,6 +1547,43 @@ void FullNodeShardImpl::import_overlay_certificate(PublicKeyHash signed_key,
   td::actor::send_closure(overlays_, &tos::overlay::Overlays::update_certificate, adnl_id_, overlay_id_, signed_key,
                           cert);
   promise.set_value(td::Unit());
+}
+
+void FullNodeShardImpl::get_build_record_neighbours(td::Promise<td::uint32> promise) {
+  if (!active_ || !client_.empty()) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "the shard has no active overlay"));
+    return;
+  }
+  // The overlay manager's statistics are the one place that states the size
+  // of the list a simple broadcast goes to. They are asked for once per
+  // attempt to send, never per record and never on a path anything waits on.
+  auto P = td::PromiseCreator::lambda(
+      [local_id = adnl_id_.bits256_value(), overlay_id = overlay_id_.bits256_value(),
+       promise = std::move(promise)](td::Result<tl_object_ptr<tos_api::engine_validator_overlaysStats>> R) mutable {
+        if (R.is_error()) {
+          promise.set_error(R.move_as_error());
+          return;
+        }
+        const auto stats = R.move_as_ok();
+        if (!stats) {
+          promise.set_error(td::Status::Error(ErrorCode::notready, "no overlay statistics"));
+          return;
+        }
+        promise.set_result(nodeinfo::overlay_neighbour_count(*stats, local_id, overlay_id));
+      });
+  td::actor::send_closure(overlays_, &overlay::Overlays::get_stats, std::move(P));
+}
+
+void FullNodeShardImpl::send_build_record(PublicKeyHash send_as, td::BufferSlice record) {
+  // Sent like any other simple broadcast of this shard, with the seat's own
+  // transport key as the source. The overlay checks that source, signs, and
+  // delivers the broadcast to this node through the same entry a peer's
+  // arrives by; nothing here stores the record.
+  if (!active_ || !client_.empty() || record.size() > overlay::Overlays::max_simple_broadcast_size()) {
+    return;
+  }
+  td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_ex, adnl_id_, overlay_id_, send_as, 0,
+                          std::move(record));
 }
 
 void FullNodeShardImpl::update_validators(std::vector<PublicKeyHash> public_key_hashes, PublicKeyHash local_hash) {

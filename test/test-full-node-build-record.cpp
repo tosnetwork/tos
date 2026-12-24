@@ -448,6 +448,8 @@ class HoldingFullNode final : public FullNode {
   }
   void del_validator_adnl_id(adnl::AdnlNodeIdShort) override {
   }
+  void set_local_build_record_seats(std::vector<ni::MemberPair>) override {
+  }
   void add_collator_adnl_id(adnl::AdnlNodeIdShort) override {
   }
   void del_collator_adnl_id(adnl::AdnlNodeIdShort) override {
@@ -711,7 +713,9 @@ class Harness {
           CHECK(metric.label_set.labels.size() == 1 && metric.label_set.labels[0].key == "result");
           counters.received[metric.label_set.labels[0].val] = static_cast<td::uint64>(metric.samples.at(0).value);
         }
-      } else {
+      } else if (family.name.starts_with("build_record_cache_")) {
+        // The collector also reports what the node sent; this test reads
+        // what it received and kept.
         counters.gauges[family.name] = static_cast<td::uint64>(family.metrics.at(0).samples.at(0).value);
       }
     }

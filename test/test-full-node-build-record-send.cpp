@@ -1,0 +1,1016 @@
+/* Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: LGPL-2.0-or-later */
+
+// The node's own build records in the production full node, without a
+// network and without waiting.
+//
+// The production FullNodeImpl runs with its production masterchain shard
+// actor. The overlay manager is a stand-in: it keeps the callback the shard
+// registers, answers the question for the overlay's statistics with the
+// number of neighbours the test chose, and keeps every broadcast the node
+// hands it instead of sending it. It delivers nothing by itself, so a record
+// reaches the node's cache only when the test delivers it through the
+// callback, as an overlay does with a node's own broadcast.
+//
+// Both clocks of the feature are the test's: the schedule's and the one
+// `issued_at` is read from. The node's timer is never waited for; the test
+// moves the clock and has the node look at its schedule.
+//
+// The validator sets reach the node the way a key block's configuration
+// does, with post-quantum descriptors, and the node's own seats are derived
+// from them by the function the engine calls.
+
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "adnl/adnl-ext-client.h"
+#include "auto/tl/tos_api.hpp"
+#include "block/validator-set.h"
+#include "common/global-version.h"
+#include "keyring/keyring.h"
+#include "keys/encryptor.h"
+#include "overlay/overlay.hpp"
+#include "overlay/overlays.h"
+#include "td/actor/actor.h"
+#include "td/utils/crypto.h"
+#include "td/utils/port/Clocks.h"
+#include "td/utils/port/path.h"
+#include "td/utils/tests.h"
+#include "tl-utils/tl-utils.hpp"
+#include "validator/fabric.h"
+#include "validator/full-node-shard.hpp"
+#include "validator/full-node.hpp"
+#include "validator/impl/applied-ext-message-cleanup.hpp"
+#include "validator/impl/ext-message-pool.hpp"
+#include "validator/manager.hpp"
+#include "validator/nodeinfo/build-record-sender.h"
+
+#include "git.h"
+
+namespace {
+
+using namespace tos;
+using namespace tos::validator;
+using namespace tos::validator::fullnode;
+namespace ni = tos::nodeinfo;
+
+td::Bits256 bits(td::uint8 fill, td::uint8 last) {
+  td::Bits256 value;
+  value.as_slice().fill(static_cast<char>(fill));
+  value.as_slice()[31] = static_cast<char>(last);
+  return value;
+}
+
+const td::Bits256 kZeroStateFileHash = bits(0xa0, 1);
+const adnl::AdnlNodeIdShort kLocal{bits(0xb0, 1)};
+const adnl::AdnlNodeIdShort kPeer{bits(0xb0, 2)};
+
+// A seat as a validator set lists it: a stable identity, the consensus key
+// the descriptor carries, and the transport key the node broadcasts with.
+struct Seat {
+  td::uint8 validator;
+  td::uint8 consensus;
+  PrivateKey transport;
+
+  ValidatorId validator_id() const {
+    return ValidatorId{bits(0x10, validator)};
+  }
+  ConsensusKeyId key_id() const {
+    return ConsensusKeyId{bits(0x20, consensus)};
+  }
+  PublicKey public_key() const {
+    return transport.compute_public_key();
+  }
+  PublicKeyHash transport_id() const {
+    return public_key().compute_short_id();
+  }
+  ni::MemberPair pair() const {
+    return ni::MemberPair{validator_id().value, transport_id().bits256_value()};
+  }
+  ValidatorDescr descriptor() const {
+    return ValidatorDescr{validator_id(),
+                          1,
+                          key_id(),
+                          std::string(1312, static_cast<char>(consensus)),
+                          1,
+                          transport_id().bits256_value()};
+  }
+};
+
+PrivateKey transport_key(td::uint8 n) {
+  return PrivateKey{privkeys::Ed25519{bits(0x70, n)}};
+}
+// Validator `v` holding consensus key `v`, on transport key `t`.
+Seat seat(td::uint8 v, td::uint8 t) {
+  return Seat{v, v, transport_key(t)};
+}
+
+td::Ref<block::ValidatorSet> set_of(const std::vector<Seat> &seats) {
+  if (seats.empty()) {
+    return {};
+  }
+  std::vector<ValidatorDescr> descriptors;
+  for (const auto &s : seats) {
+    descriptors.push_back(s.descriptor());
+  }
+  return td::Ref<block::ValidatorSet>{true, 0, ShardIdFull{}, std::move(descriptors)};
+}
+
+overlay::OverlayIdShort shard_overlay_id(ShardIdFull shard) {
+  auto hash =
+      create_hash_tl_object<tos_api::tosNode_shardPublicOverlayId>(shard.workchain, shard.shard, kZeroStateFileHash);
+  td::BufferSlice name{32};
+  name.as_slice().copy_from(as_slice(hash));
+  return overlay::OverlayIdFull{std::move(name)}.compute_short_id();
+}
+
+// The configuration of a key block, as far as the full node reads it.
+class Config final : public ConfigHolder {
+ public:
+  Config(const std::vector<Seat> &previous, const std::vector<Seat> &current, const std::vector<Seat> &next)
+      : previous_(set_of(previous)), current_(set_of(current)), next_(set_of(next)) {
+  }
+  td::Ref<block::ValidatorSet> get_total_validator_set(int next) const override {
+    return next < 0 ? previous_ : next == 0 ? current_ : next_;
+  }
+  td::Ref<block::ValidatorSet> get_validator_set(ShardIdFull, UnixTime, CatchainSeqno) const override {
+    return {};
+  }
+  std::pair<UnixTime, UnixTime> get_validator_set_start_stop(int) const override {
+    return {0, 0};
+  }
+  td::int32 get_global_id() const override {
+    return 0;
+  }
+  td::Result<td::int32> get_config_global_id() const override {
+    return 0;
+  }
+  ValidatorSessionConfig get_consensus_config() const override {
+    return {};
+  }
+  td::optional<SelectedNewConsensusConfig> get_selected_new_consensus_config(WorkchainId) const override {
+    return {};
+  }
+
+ private:
+  td::Ref<block::ValidatorSet> previous_, current_, next_;
+};
+
+// Passes every call on to the callback a shard registered, so that a
+// production overlay object can be built over it.
+class Forward final : public overlay::Overlays::Callback {
+ public:
+  explicit Forward(overlay::Overlays::Callback *to) : to_(to) {
+  }
+  void receive_message(adnl::AdnlNodeIdShort src, overlay::OverlayIdShort id, td::BufferSlice data) override {
+    to_->receive_message(src, id, std::move(data));
+  }
+  void receive_broadcast(PublicKeyHash src, overlay::OverlayIdShort id, td::BufferSlice data) override {
+    to_->receive_broadcast(src, id, std::move(data));
+  }
+  void receive_broadcast_with_extra(PublicKeyHash src, overlay::OverlayIdShort id, td::BufferSlice data,
+                                    td::BufferSlice extra) override {
+    to_->receive_broadcast_with_extra(src, id, std::move(data), std::move(extra));
+  }
+  void receive_simple_broadcast(overlay::SimpleBroadcastInfo info, overlay::OverlayIdShort id,
+                                td::BufferSlice data) override {
+    to_->receive_simple_broadcast(std::move(info), id, std::move(data));
+  }
+  void check_broadcast(PublicKeyHash src, overlay::OverlayIdShort id, td::BufferSlice data,
+                       td::Promise<td::Unit> promise) override {
+    to_->check_broadcast(src, id, std::move(data), std::move(promise));
+  }
+
+ private:
+  overlay::Overlays::Callback *to_;
+};
+
+// A simple broadcast the node handed to the overlay manager.
+struct Sent {
+  adnl::AdnlNodeIdShort local;
+  overlay::OverlayIdShort overlay;
+  PublicKeyHash send_as;
+  td::uint32 flags;
+  std::string payload;
+};
+
+// The overlay manager's stand-in. It keeps what each shard registers and
+// what the node sends, and sends nothing anywhere.
+class Overlays final : public overlay::Overlays {
+ public:
+  struct Registered {
+    overlay::OverlayIdFull full_id;
+    std::unique_ptr<Callback> callback;
+    overlay::OverlayPrivacyRules rules;
+    std::unique_ptr<overlay::OverlayImpl> overlay;
+  };
+  enum class Stats { answer, fail, silent, without_overlay };
+
+  // What the statistics say of the masterchain overlay, and how.
+  Stats stats_mode = Stats::answer;
+  td::uint32 neighbours = 0;
+  std::size_t stats_asked = 0;
+  std::vector<Sent> sent;
+  // Questions left without an answer while the mode is `silent`.
+  std::vector<td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>>> unanswered;
+
+  bool has(overlay::OverlayIdShort id) const {
+    return registered_.contains(id);
+  }
+  bool authorized(overlay::OverlayIdShort id, const PublicKeyHash &key) {
+    return registered_.at(id).rules.is_authorized_key(key);
+  }
+
+  // The dedicated entry of the callback, called as an overlay calls it.
+  void simple(overlay::OverlayIdShort id, PublicKey source, td::BufferSlice data) {
+    registered_.at(id).callback->receive_simple_broadcast(
+        overlay::SimpleBroadcastInfo{std::move(source), ni::kSignatureSize, 0, 0}, id, std::move(data));
+  }
+  // A frame from a peer, through a production overlay over the registered
+  // callback and with the registered rules: the overlay checks the date, the
+  // source and the signature before anything reaches the callback.
+  void frame(overlay::OverlayIdShort id, td::BufferSlice data) {
+    auto &entry = registered_.at(id);
+    if (!entry.overlay) {
+      overlay::OverlayOptions options;
+      options.max_neighbours_ = 0;
+      options.enable_plumtree_broadcast_ = false;
+      entry.overlay = std::make_unique<overlay::OverlayImpl>(
+          td::actor::ActorId<keyring::Keyring>{}, td::actor::ActorId<adnl::Adnl>{},
+          td::actor::ActorId<adnl::AdnlSenderEx>{}, td::actor::ActorId<overlay::OverlayManager>{},
+          td::actor::ActorId<dht::Dht>{}, kLocal, entry.full_id.clone(), overlay::OverlayType::Public,
+          std::vector<adnl::AdnlNodeIdShort>{}, std::vector<PublicKeyHash>{}, overlay::OverlayMemberCertificate{},
+          std::make_unique<Forward>(entry.callback.get()), entry.rules, "full-node-build-record-send-test",
+          std::move(options));
+    }
+    entry.overlay->receive_message(kPeer, nullptr, std::move(data));
+  }
+
+  void create_public_overlay_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdFull id, std::unique_ptr<Callback> callback,
+                                overlay::OverlayPrivacyRules rules, td::string, overlay::OverlayOptions) override {
+    auto short_id = id.compute_short_id();
+    registered_[short_id] = Registered{std::move(id), std::move(callback), std::move(rules), nullptr};
+  }
+  void delete_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id) override {
+    registered_.erase(id);
+  }
+  void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id,
+                         overlay::OverlayPrivacyRules rules) override {
+    auto it = registered_.find(id);
+    if (it == registered_.end()) {
+      return;
+    }
+    it->second.rules = rules;
+    if (it->second.overlay) {
+      it->second.overlay->set_privacy_rules(std::move(rules));
+    }
+  }
+  // Simple broadcasts that are no build record, which a node may send for
+  // other reasons, are not kept.
+  void send_broadcast_ex(adnl::AdnlNodeIdShort local, overlay::OverlayIdShort id, PublicKeyHash send_as,
+                         td::uint32 flags, td::BufferSlice data) override {
+    if (ni::has_build_record_shape(data.as_slice())) {
+      sent.push_back(Sent{local, id, send_as, flags, data.as_slice().str()});
+    }
+  }
+  void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override {
+    stats_asked++;
+    if (stats_mode == Stats::fail) {
+      promise.set_error(td::Status::Error("no statistics"));
+      return;
+    }
+    if (stats_mode == Stats::silent) {
+      unanswered.push_back(std::move(promise));
+      return;
+    }
+    auto stats = create_tl_object<tos_api::engine_validator_overlaysStats>();
+    // Another overlay of the node, with neighbours of its own: its figure
+    // is not the masterchain overlay's.
+    stats->overlays_.push_back(entry_of(bits(0xee, 1), 7));
+    if (stats_mode == Stats::answer) {
+      stats->overlays_.push_back(entry_of(shard_overlay_id(ShardIdFull{masterchainId}).bits256_value(), neighbours));
+    }
+    promise.set_value(std::move(stats));
+  }
+
+  void get_overlay_random_peers(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::uint32,
+                                td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) override {
+    promise.set_value({});
+  }
+  void send_query(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::string,
+                  td::Promise<td::BufferSlice> promise, td::Timestamp, td::BufferSlice, td::uint64) override {
+    promise.set_error(td::Status::Error("no network in this test"));
+  }
+  void update_dht_node(td::actor::ActorId<dht::Dht>) override {
+  }
+  void create_public_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::unique_ptr<Callback>,
+                             overlay::OverlayPrivacyRules, td::string) override {
+  }
+  void create_semiprivate_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
+                                  std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
+                                  std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, td::string,
+                                  overlay::OverlayOptions) override {
+  }
+  void create_private_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
+                              std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, std::string) override {
+  }
+  void create_private_overlay_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
+                                 std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, std::string,
+                                 overlay::OverlayOptions) override {
+  }
+  void send_message(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::BufferSlice) override {
+  }
+  void send_broadcast(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::BufferSlice) override {
+  }
+  void send_broadcast_fec(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::BufferSlice) override {
+  }
+  void send_broadcast_fec_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash, td::uint32,
+                             td::BufferSlice) override {
+  }
+  void send_broadcast_fec_with_extra(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash, td::uint32,
+                                     td::BufferSlice, td::BufferSlice) override {
+  }
+  void send_broadcast_plumtree_fec(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash, td::uint32,
+                                   td::BufferSlice) override {
+  }
+  void send_broadcast_plumtree(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash, td::uint32, td::Bits256,
+                               td::BufferSlice) override {
+  }
+  void get_plumtree_stats_records(
+      adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+      td::Promise<std::vector<tl_object_ptr<tos_api::overlay_plumtreeStatsRecord>>> promise) override {
+    promise.set_value({});
+  }
+  void update_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash,
+                          std::shared_ptr<overlay::Certificate>) override {
+  }
+  void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                 overlay::OverlayMemberCertificate) override {
+  }
+  void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
+                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate) override {
+  }
+  void forget_peer(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, adnl::AdnlNodeIdShort) override {
+  }
+
+ private:
+  static tl_object_ptr<tos_api::engine_validator_overlayStats> entry_of(const td::Bits256 &overlay_id,
+                                                                        td::uint32 count) {
+    auto entry = create_tl_object<tos_api::engine_validator_overlayStats>();
+    entry->adnl_id_ = kLocal.bits256_value();
+    entry->overlay_id_ = overlay_id;
+    entry->stats_.push_back(create_tl_object<tos_api::engine_validator_oneStat>("neighbours_cnt", PSTRING() << count));
+    return entry;
+  }
+  std::map<overlay::OverlayIdShort, Registered> registered_;
+};
+
+// The production validator manager with its start-up suppressed.
+class Manager final : public ValidatorManagerImpl {
+ public:
+  Manager(BlockIdExt zero_id, std::string root)
+      : ValidatorManagerImpl(ValidatorManagerOptions::create(zero_id, zero_id), std::move(root), {}, {}, {}, {}) {
+  }
+  void start_up() override {
+  }
+  void install_callback(std::unique_ptr<Callback> callback, td::Promise<td::Unit> promise) override {
+    callback_ = std::move(callback);
+    promise.set_value(td::Unit());
+  }
+  void register_stats_provider(
+      td::uint64, std::string,
+      std::function<void(td::Promise<std::vector<std::pair<std::string, std::string>>>)>) override {
+  }
+  void unregister_stats_provider(td::uint64) override {
+  }
+
+ private:
+  std::unique_ptr<Callback> callback_;
+};
+
+// The two clocks of the feature, in the test's hands.
+struct Clock {
+  double mono = 5000.0;
+  td::int64 wall = 1'800'000'000;
+};
+
+class Harness {
+ public:
+  const overlay::OverlayIdShort masterchain = shard_overlay_id(ShardIdFull{masterchainId});
+
+  Harness()
+      : directory_(td::mkdtemp(td::get_temporary_dir(), "full-node-build-record-send").move_as_ok())
+      , scheduler_({0}, true) {
+    const BlockIdExt zero{masterchainId, shardIdAll, 0, bits(0x01, 0), kZeroStateFileHash};
+    bool started = false;
+    scheduler_.run_in_context([&] {
+      keyring_ = keyring::Keyring::create(directory_ + "/keyring");
+      overlays_ = td::actor::create_actor<Overlays>("overlays");
+      manager_ = td::actor::create_actor<Manager>("manager", zero, directory_ + "/db");
+      node_ = td::actor::create_actor<FullNodeImpl>(
+          "full node", kLocal, kZeroStateFileHash, FullNodeOptions{}, keyring_.get(), td::actor::ActorId<adnl::Adnl>{},
+          td::actor::ActorId<dht::Dht>{}, overlays_.get(), manager_.get(), td::actor::ActorId<adnl::AdnlExtClient>{},
+          directory_, td::PromiseCreator::lambda([&started](td::Result<td::Unit> result) {
+            result.ensure();
+            started = true;
+          }));
+      td::actor::send_closure(node_, &FullNodeImpl::set_build_record_clock,
+                              FullNodeImpl::BuildRecordClock{[clock = clock_] { return clock->mono; },
+                                                             [clock = clock_] { return clock->wall; }});
+    });
+    settle();
+    CHECK(started);
+    CHECK(overlays().has(masterchain));
+  }
+
+  ~Harness() {
+    scheduler_.run_in_context([&] {
+      node_.reset();
+      manager_.reset();
+      overlays_.reset();
+      keyring_.reset();
+    });
+    settle();
+    scheduler_.stop();
+    td::rmrf(directory_).ignore();
+  }
+
+  Clock &clock() {
+    return *clock_;
+  }
+  // Both clocks move on together, and the node looks at its schedule, as
+  // its timer would have it do at that moment.
+  void advance(double seconds) {
+    clock_->mono += seconds;
+    clock_->wall += static_cast<td::int64>(seconds);
+    tick();
+  }
+  void tick() {
+    scheduler_.run_in_context([&] { td::actor::send_closure(node_, &FullNodeImpl::build_record_send_tick); });
+    settle();
+  }
+
+  // What this node is: the identity it acts as and the transport keys it has
+  // configured. The seats follow from these and from the sets of the last
+  // key block, by the function the engine calls, and reach the node as the
+  // engine's message does.
+  void local_identity(std::optional<ni::LocalIdentity> identity, std::vector<PrivateKey> transport_keys) {
+    identity_ = std::move(identity);
+    configured_.clear();
+    for (const auto &key : transport_keys) {
+      configured_.insert(key.compute_short_id());
+    }
+    push_local_seats();
+  }
+  // The transport key of a seat registered with the node, as the engine
+  // registers the keys of its validator identity.
+  void register_key(const PrivateKey &key) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(keyring_, &keyring::Keyring::add_key, key, true, [](td::Result<td::Unit>) {});
+      td::actor::send_closure(node_, &FullNode::add_validator_adnl_id, adnl::AdnlNodeIdShort{key.compute_short_id()});
+    });
+    settle();
+  }
+  void unregister_key(const PrivateKey &key) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNode::del_validator_adnl_id, adnl::AdnlNodeIdShort{key.compute_short_id()});
+    });
+    settle();
+  }
+  // The seats given to the node directly, whatever the sets say: what a
+  // faulty derivation might hand over.
+  void force_local_seats(std::vector<ni::MemberPair> seats) {
+    scheduler_.run_in_context(
+        [&] { td::actor::send_closure(node_, &FullNode::set_local_build_record_seats, std::move(seats)); });
+    settle();
+  }
+
+  // The configuration of a new key block, as the node receives it once it
+  // has read it, and the engine's own reading of the same sets.
+  void key_block(const std::vector<Seat> &previous, const std::vector<Seat> &current,
+                 const std::vector<Seat> &next = {}) {
+    current_ = set_of(current);
+    next_ = set_of(next);
+    td::Ref<ConfigHolder> config{td::Ref<Config>{true, previous, current, next}};
+    const BlockSeqno seqno = ++last_key_block_;
+    scheduler_.run_in_context(
+        [&] { td::actor::send_closure(node_, &FullNodeImpl::got_key_block_config, std::move(config), seqno); });
+    settle();
+    push_local_seats();
+  }
+
+  // A simple broadcast as the overlay's dedicated entry delivers it once the
+  // signature of an Ed25519 key has been verified.
+  void deliver(const PublicKey &source, td::Slice payload) {
+    scheduler_.run_in_context(
+        [&] { td::actor::send_closure(overlays_, &Overlays::simple, masterchain, source, td::BufferSlice(payload)); });
+    settle();
+  }
+  // The same payload as a frame signed with `signer`, through a production
+  // overlay: its date check, its check of the source and its signature
+  // check stand between the frame and the node.
+  void deliver_signed(const PrivateKey &signer, td::Slice payload) {
+    const auto source = signer.compute_public_key();
+    const td::uint32 flags = 0;
+    const auto date = static_cast<td::uint32>(td::Clocks::system());
+    auto broadcast_id = get_tl_object_sha_bits256(create_tl_object<tos_api::overlay_broadcast_id>(
+        source.compute_short_id().tl(), td::sha256_bits256(payload), flags));
+    auto to_sign = create_serialize_tl_object<tos_api::overlay_broadcast_toSign>(broadcast_id, date);
+    auto signature = signer.create_decryptor().move_as_ok()->sign(to_sign.as_slice()).move_as_ok();
+    auto frame = create_serialize_tl_object<tos_api::overlay_broadcast>(
+        source.tl(), overlay::Certificate::empty_tl(), flags, td::BufferSlice(payload), date, std::move(signature));
+    scheduler_.run_in_context(
+        [&] { td::actor::send_closure(overlays_, &Overlays::frame, masterchain, std::move(frame)); });
+    settle();
+  }
+
+  // What the node's metric collector reports.
+  std::map<std::string, td::uint64> metrics() {
+    std::optional<metrics::MetricSet> set;
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(
+          node_, &FullNodeImpl::collect,
+          td::PromiseCreator::lambda([&set](td::Result<metrics::MetricSet> result) { set = result.move_as_ok(); }));
+    });
+    settle();
+    CHECK(set.has_value());
+    std::map<std::string, td::uint64> values;
+    for (const auto &family : set->families) {
+      for (const auto &metric : family.metrics) {
+        auto name = family.name;
+        if (!metric.label_set.labels.empty()) {
+          name += ":" + metric.label_set.labels[0].val;
+        }
+        CHECK(values.emplace(name, static_cast<td::uint64>(metric.samples.at(0).value)).second);
+      }
+    }
+    CHECK(values.size() == ni::kMetricResults + ni::kMetricFamilies - 1 + ni::kSendResultCount + 2);
+    return values;
+  }
+  td::uint64 sent_count(const std::string &result) {
+    return metrics().at("build_record_sent:" + result);
+  }
+  td::uint64 received_count(const std::string &result) {
+    return metrics().at("build_record_received:" + result);
+  }
+  // The record the node's cache holds for a seat, if any. One scheduler
+  // thread: the actor can be read between the scheduler's turns.
+  std::optional<ni::BuildRecord> cached(const ni::MemberPair &pair) {
+    const auto *stored = node_.get_actor_unsafe().build_records().cache().find(pair);
+    if (stored == nullptr) {
+      return std::nullopt;
+    }
+    return stored->record;
+  }
+
+  Overlays &overlays() {
+    return overlays_.get_actor_unsafe();
+  }
+  std::vector<Sent> take_sent() {
+    return std::exchange(overlays().sent, {});
+  }
+  void settle() {
+    for (int i = 0; i < 64; i++) {
+      scheduler_.run(0);
+    }
+  }
+
+ private:
+  void push_local_seats() {
+    std::vector<ni::MemberPair> seats;
+    if (identity_.has_value()) {
+      seats = ni::local_seats(current_, next_, {&*identity_, 1}, configured_);
+    }
+    force_local_seats(std::move(seats));
+  }
+
+  std::string directory_;
+  std::shared_ptr<Clock> clock_ = std::make_shared<Clock>();
+  BlockSeqno last_key_block_ = 0;
+  std::optional<ni::LocalIdentity> identity_;
+  std::set<PublicKeyHash> configured_;
+  td::Ref<block::ValidatorSet> current_, next_;
+  td::actor::Scheduler scheduler_;
+  td::actor::ActorOwn<keyring::Keyring> keyring_;
+  td::actor::ActorOwn<Overlays> overlays_;
+  td::actor::ActorOwn<Manager> manager_;
+  td::actor::ActorOwn<FullNodeImpl> node_;
+};
+
+ni::LocalIdentity identity_of(const Seat &s) {
+  return ni::LocalIdentity{s.validator_id(), {s.key_id()}};
+}
+
+ni::BuildRecord decoded(const Sent &sent) {
+  const auto result = ni::decode_build_record(sent.payload);
+  CHECK(result.verdict == ni::Verdict::accept);
+  return result.record;
+}
+
+// A node that is validator A among A and B, with A's transport key
+// registered and an overlay that has neighbours.
+struct ValidatorNode {
+  Seat a = seat(1, 1);
+  Seat b = seat(2, 2);
+  Harness h;
+
+  explicit ValidatorNode(td::uint32 neighbours = 3) {
+    h.overlays().neighbours = neighbours;
+    h.register_key(a.transport);
+    h.local_identity(identity_of(a), {a.transport});
+    h.key_block({}, {a, b});
+  }
+};
+
+}  // namespace
+
+// The first record waits for the overlay's first neighbour. Then one simple
+// broadcast with flags 0 goes to the masterchain's overlay, in the name of
+// the seat's transport key, and it states this network, this seat, the
+// moment and this build.
+TEST(FullNodeBuildRecordSend, AValidatorSendsItsRecordOnceTheOverlayHasANeighbour) {
+  ValidatorNode n{0};
+  auto &h = n.h;
+  // The overlay was asked and has nobody: nothing went out.
+  ASSERT_EQ(1u, h.overlays().stats_asked);
+  ASSERT_TRUE(h.overlays().sent.empty());
+  ASSERT_EQ(1u, h.sent_count("no_neighbour"));
+  ASSERT_EQ(0u, h.sent_count("sent"));
+  ASSERT_EQ(1u, h.metrics().at("build_record_send_eligible_pairs"));
+
+  // Still nobody over the first minute: asked at each recheck, nothing sent.
+  for (int i = 0; i < 6; i++) {
+    h.advance(5);
+    h.advance(5);
+  }
+  ASSERT_EQ(7u, h.overlays().stats_asked);
+  ASSERT_TRUE(h.overlays().sent.empty());
+  ASSERT_EQ(7u, h.sent_count("no_neighbour"));
+  ASSERT_EQ(0u, h.metrics().at("build_record_send_last_issued_at"));
+
+  // A neighbour appears.
+  h.overlays().neighbours = 1;
+  h.advance(10);
+  const auto sent = h.take_sent();
+  ASSERT_EQ(1u, sent.size());
+  ASSERT_TRUE(sent[0].local == kLocal);
+  ASSERT_TRUE(sent[0].overlay == h.masterchain);
+  ASSERT_TRUE(sent[0].send_as == n.a.transport_id());
+  ASSERT_EQ(0u, sent[0].flags);
+  ASSERT_EQ(ni::kRecordSize, sent[0].payload.size());
+
+  ni::BuildRecord expected;
+  expected.network = kZeroStateFileHash;
+  expected.validator_id = n.a.validator_id().value;
+  expected.issued_at = static_cast<td::int32>(h.clock().wall);
+  expected.client = ni::kClientCpp;
+  // The commit this build recorded, read where getVersion reads it; all zero
+  // if the build recorded none.
+  expected.commit = ni::local_build(GitMetadata::CommitSHA1(), SUPPORTED_VERSION).commit;
+  expected.supported_version = SUPPORTED_VERSION;
+  ASSERT_TRUE(decoded(sent[0]) == expected);
+
+  ASSERT_EQ(1u, h.sent_count("sent"));
+  ASSERT_EQ(static_cast<td::uint64>(h.clock().wall), h.metrics().at("build_record_send_last_issued_at"));
+  // The key the record is sent as is one the overlay's rules authorize.
+  ASSERT_TRUE(h.overlays().authorized(h.masterchain, n.a.transport_id()));
+}
+
+// The node's own record is in its cache only after the overlay delivered it
+// through the dedicated entry, and it is judged there like anyone's.
+TEST(FullNodeBuildRecordSend, TheOwnRecordEntersTheCacheOnlyThroughTheEntry) {
+  ValidatorNode n;
+  auto &h = n.h;
+  const auto sent = h.take_sent();
+  ASSERT_EQ(1u, sent.size());
+  // Handed to the overlay, which in this test delivers nothing: the cache
+  // holds no record and nothing was judged.
+  ASSERT_TRUE(!h.cached(n.a.pair()).has_value());
+  ASSERT_EQ(0u, h.metrics().at("build_record_cache_records"));
+  ASSERT_EQ(0u, h.received_count("accept"));
+  // Time passes and the node looks at its schedule: still nothing.
+  h.advance(30);
+  ASSERT_TRUE(!h.cached(n.a.pair()).has_value());
+
+  // The overlay delivers the node's own broadcast through the entry.
+  h.deliver(n.a.public_key(), sent[0].payload);
+  ASSERT_EQ(1u, h.received_count("accept"));
+  ASSERT_EQ(1u, h.metrics().at("build_record_cache_records"));
+  const auto cached = h.cached(n.a.pair());
+  ASSERT_TRUE(cached.has_value());
+  ASSERT_TRUE(*cached == decoded(sent[0]));
+
+  // Delivered again it is not newer, like anyone's.
+  h.deliver(n.a.public_key(), sent[0].payload);
+  ASSERT_EQ(1u, h.received_count("not_newer"));
+  // Under another key of the set it names no seat: the same rules judge it.
+  h.deliver(n.b.public_key(), sent[0].payload);
+  ASSERT_EQ(1u, h.received_count("unknown_member_pair"));
+
+  // The next record of the schedule, signed with the seat's transport key
+  // and passed through a production overlay's checks, replaces the first.
+  h.advance(30);
+  const auto second = h.take_sent();
+  ASSERT_EQ(1u, second.size());
+  ASSERT_TRUE(decoded(second[0]).issued_at > decoded(sent[0]).issued_at);
+  h.deliver_signed(n.a.transport, second[0].payload);
+  ASSERT_EQ(2u, h.received_count("accept"));
+  ASSERT_TRUE(*h.cached(n.a.pair()) == decoded(second[0]));
+  // Signed with another validator's transport key, the overlay delivers it
+  // and the rules find no seat for it.
+  h.advance(60);
+  const auto third = h.take_sent();
+  ASSERT_EQ(1u, third.size());
+  h.deliver_signed(n.b.transport, third[0].payload);
+  ASSERT_EQ(2u, h.received_count("accept"));
+  ASSERT_EQ(2u, h.received_count("unknown_member_pair"));
+  ASSERT_TRUE(*h.cached(n.a.pair()) == decoded(second[0]));
+}
+
+// Three rounds a minute apart, then one every ten minutes, each a single
+// question to the overlay and a single record.
+TEST(FullNodeBuildRecordSend, ThreeRoundsThenThePeriod) {
+  ValidatorNode n;
+  auto &h = n.h;
+  const double start = h.clock().mono;
+  std::vector<double> sent_at;
+  std::vector<td::int32> issued_at;
+  for (int second = 0; second <= 2000; second++) {
+    for (const auto &sent : h.take_sent()) {
+      sent_at.push_back(h.clock().mono);
+      issued_at.push_back(decoded(sent).issued_at);
+    }
+    h.advance(1);
+  }
+  const std::vector<double> expected{start, start + 60, start + 120, start + 720, start + 1320, start + 1920};
+  ASSERT_TRUE(sent_at == expected);
+  for (std::size_t i = 1; i < issued_at.size(); i++) {
+    ASSERT_TRUE(issued_at[i] > issued_at[i - 1]);
+  }
+  ASSERT_EQ(expected.size(), h.overlays().stats_asked);
+  ASSERT_EQ(expected.size(), h.sent_count("sent"));
+}
+
+// One transport key K on seat A in the current set and on seat B in the next
+// one; this node is A. It sends A's record only. After the rotation, with
+// (A,K) in the previous set and (B,K) in the current one, it sends nothing.
+TEST(FullNodeBuildRecordSend, ASharedTransportKeyNeverReportsAnotherSeat) {
+  const auto a = seat(1, 1);
+  const auto b_on_k = seat(2, 1);
+  const auto c = seat(3, 3);
+  Harness h;
+  h.overlays().neighbours = 3;
+  h.register_key(a.transport);
+  h.local_identity(identity_of(a), {a.transport});
+  h.key_block({}, {a, c}, {b_on_k, c});
+
+  auto sent = h.take_sent();
+  ASSERT_EQ(1u, sent.size());
+  ASSERT_TRUE(decoded(sent[0]).validator_id == a.validator_id().value);
+  ASSERT_TRUE(sent[0].send_as == a.transport_id());
+  for (int i = 0; i < 2; i++) {
+    h.advance(60);
+    sent = h.take_sent();
+    ASSERT_EQ(1u, sent.size());
+    ASSERT_TRUE(decoded(sent[0]).validator_id == a.validator_id().value);
+  }
+
+  // The rotation.
+  h.key_block({a, c}, {b_on_k, c});
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(0u, h.metrics().at("build_record_send_eligible_pairs"));
+  for (int i = 0; i < 200; i++) {
+    h.advance(10);
+  }
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(3u, h.sent_count("sent"));
+  ASSERT_TRUE(h.sent_count("no_eligible_pair") >= 3);
+}
+
+// Even told that a seat of the previous set, or of no set, is its own, the
+// node sends nothing for it: the sets it reads decide as well.
+TEST(FullNodeBuildRecordSend, ASeatOfThePreviousSetIsNotReported) {
+  const auto a = seat(1, 1);
+  const auto b = seat(2, 2);
+  const auto c = seat(3, 3);
+  Harness h;
+  h.overlays().neighbours = 3;
+  h.register_key(a.transport);
+  h.register_key(c.transport);
+  h.key_block({a}, {b});
+  // A is in the previous set, C in none.
+  h.force_local_seats({a.pair(), c.pair()});
+  for (int i = 0; i < 100; i++) {
+    h.advance(10);
+  }
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(0u, h.overlays().stats_asked);
+  ASSERT_EQ(0u, h.sent_count("sent"));
+  ASSERT_EQ(0u, h.metrics().at("build_record_send_eligible_pairs"));
+
+  // Before the node has read any sets it reports nothing either.
+  Harness cold;
+  cold.overlays().neighbours = 3;
+  cold.register_key(a.transport);
+  cold.force_local_seats({a.pair()});
+  cold.advance(10);
+  ASSERT_TRUE(cold.take_sent().empty());
+  // The first key block that lists the seat starts the records.
+  cold.key_block({}, {a, b});
+  ASSERT_EQ(1u, cold.take_sent().size());
+}
+
+// A node with seats on two transport keys sends one record per seat, each
+// under its own key; a seat whose key the node has not registered is left
+// out and counted.
+TEST(FullNodeBuildRecordSend, OneRecordPerEligibleSeat) {
+  const auto a_now = seat(1, 1);
+  const auto a_next = seat(1, 5);
+  const auto b = seat(2, 2);
+  Harness h;
+  h.overlays().neighbours = 3;
+  h.register_key(a_now.transport);
+  h.local_identity(identity_of(a_now), {a_now.transport, a_next.transport});
+  h.key_block({}, {a_now, b}, {a_next, b});
+
+  // The key of the next set's seat is configured but not registered yet.
+  auto sent = h.take_sent();
+  ASSERT_EQ(1u, sent.size());
+  ASSERT_TRUE(sent[0].send_as == a_now.transport_id());
+  ASSERT_EQ(1u, h.sent_count("key_not_registered"));
+  ASSERT_EQ(1u, h.metrics().at("build_record_send_eligible_pairs"));
+
+  // Registered: the seat is new, and it alone is sent a moment later.
+  h.register_key(a_next.transport);
+  ASSERT_TRUE(h.take_sent().empty());
+  h.advance(ni::kNewPairDelay);
+  sent = h.take_sent();
+  ASSERT_EQ(1u, sent.size());
+  ASSERT_TRUE(sent[0].send_as == a_next.transport_id());
+  ASSERT_TRUE(decoded(sent[0]).validator_id == a_next.validator_id().value);
+  ASSERT_EQ(2u, h.metrics().at("build_record_send_eligible_pairs"));
+
+  // The next round sends both, each under its own key, with one `issued_at`.
+  h.advance(50);
+  sent = h.take_sent();
+  ASSERT_EQ(2u, sent.size());
+  std::set<PublicKeyHash> keys{sent[0].send_as, sent[1].send_as};
+  ASSERT_TRUE(keys == (std::set<PublicKeyHash>{a_now.transport_id(), a_next.transport_id()}));
+  ASSERT_EQ(decoded(sent[0]).issued_at, decoded(sent[1]).issued_at);
+  ASSERT_EQ(1u, h.sent_count("key_not_registered"));
+
+  // A key that is taken away stops its seat's records at once.
+  h.unregister_key(a_now.transport);
+  h.advance(60);
+  sent = h.take_sent();
+  ASSERT_EQ(1u, sent.size());
+  ASSERT_TRUE(sent[0].send_as == a_next.transport_id());
+}
+
+// A seat that enters the next set is sent once at that key block. When the
+// next set becomes the current one, nothing is sent for the move.
+TEST(FullNodeBuildRecordSend, ANewSeatIsSentOnceAndTheMoveToTheCurrentSetIsNot) {
+  const auto a = seat(1, 1);
+  const auto b = seat(2, 2);
+  const auto c = seat(3, 3);
+  Harness h;
+  h.overlays().neighbours = 3;
+  h.register_key(a.transport);
+  h.local_identity(identity_of(a), {a.transport});
+  // Not a validator yet: time passes and nothing is sent or asked.
+  h.key_block({}, {b, c});
+  for (int i = 0; i < 130; i++) {
+    h.advance(10);
+  }
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(0u, h.overlays().stats_asked);
+  ASSERT_EQ(2u, h.sent_count("no_eligible_pair"));
+
+  // Elected: the key block that lists A in the next set.
+  h.key_block({}, {b, c}, {a, b});
+  ASSERT_EQ(1u, h.take_sent().size());
+  h.advance(60);
+  h.advance(60);
+  ASSERT_EQ(2u, h.take_sent().size());
+  h.advance(30);
+  ASSERT_TRUE(h.take_sent().empty());
+
+  // The rotation: the next set is now the current one.
+  h.key_block({b, c}, {a, b});
+  ASSERT_TRUE(h.take_sent().empty());
+  h.advance(30);
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(3u, h.sent_count("sent"));
+  ASSERT_EQ(3u, h.overlays().stats_asked);
+  // Re-elected for the round after: still the same seat, still nothing.
+  h.key_block({b, c}, {a, b}, {a, c});
+  h.advance(30);
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(3u, h.sent_count("sent"));
+}
+
+// A node that is no validator never sends and never asks the overlay.
+TEST(FullNodeBuildRecordSend, ANonValidatorNeverSends) {
+  const auto a = seat(1, 1);
+  const auto b = seat(2, 2);
+  // No identity at all.
+  Harness h;
+  h.overlays().neighbours = 3;
+  h.key_block({}, {a, b}, {a, b});
+  // An identity that no set lists, with transport keys the sets do list.
+  Harness other;
+  other.overlays().neighbours = 3;
+  other.register_key(a.transport);
+  other.local_identity(identity_of(seat(9, 1)), {a.transport, b.transport});
+  other.key_block({}, {a, b}, {a, b});
+  for (Harness *node : {&h, &other}) {
+    for (int i = 0; i < 720; i++) {
+      node->advance(10);
+    }
+    ASSERT_TRUE(node->take_sent().empty());
+    ASSERT_EQ(0u, node->overlays().stats_asked);
+    ASSERT_EQ(0u, node->sent_count("sent"));
+    ASSERT_EQ(12u, node->sent_count("no_eligible_pair"));
+    ASSERT_EQ(0u, node->metrics().at("build_record_send_eligible_pairs"));
+  }
+}
+
+// An overlay that cannot say how many neighbours it has, in each of the ways
+// it can fail to: nothing is sent, each attempt is counted, and the node goes
+// on receiving and answering as before. Once the overlay answers, the record
+// goes out.
+TEST(FullNodeBuildRecordSend, AnOverlayThatIsNotReadyIsCountedAndHarmless) {
+  for (const auto mode : {Overlays::Stats::fail, Overlays::Stats::silent, Overlays::Stats::without_overlay}) {
+    ValidatorNode n;
+    auto &h = n.h;
+    ASSERT_EQ(1u, h.take_sent().size());
+    h.overlays().stats_mode = mode;
+    h.advance(60);
+    for (int i = 0; i < 30; i++) {
+      h.advance(10);
+    }
+    ASSERT_TRUE(h.take_sent().empty());
+    ASSERT_EQ(1u, h.sent_count("sent"));
+    const auto not_ready = h.sent_count("overlay_not_ready");
+    // An overlay that fails is asked at every recheck; one that stays silent
+    // is given the recheck to answer and then one more before it is asked
+    // again.
+    ASSERT_TRUE(not_ready >= 15 && not_ready <= 31);
+    ASSERT_EQ(0u, h.sent_count("no_neighbour"));
+
+    // The rest of the node is as before: another validator's record is
+    // received and kept, and the metrics are answered.
+    ni::BuildRecord other;
+    other.network = kZeroStateFileHash;
+    other.validator_id = n.b.validator_id().value;
+    other.issued_at = static_cast<td::int32>(h.clock().wall);
+    other.client = ni::kClientRust;
+    other.supported_version = 16;
+    h.deliver(n.b.public_key(), ni::encode_build_record(other).move_as_ok());
+    ASSERT_EQ(1u, h.received_count("accept"));
+    ASSERT_TRUE(h.cached(n.b.pair()).has_value());
+
+    // The overlay answers again. Answers still owed for the old questions
+    // arrive late and send nothing by themselves.
+    h.overlays().stats_mode = Overlays::Stats::answer;
+    for (auto &promise : std::exchange(h.overlays().unanswered, {})) {
+      auto stats = create_tl_object<tos_api::engine_validator_overlaysStats>();
+      promise.set_value(std::move(stats));
+    }
+    h.settle();
+    ASSERT_TRUE(h.take_sent().empty());
+    h.advance(10);
+    h.advance(10);
+    ASSERT_EQ(1u, h.take_sent().size());
+    ASSERT_EQ(2u, h.sent_count("sent"));
+  }
+}
+
+// Two records for one seat within one second of the clock: the second is
+// issued one second above the first, so the node's own cache, like any
+// receiver's, takes it as newer.
+TEST(FullNodeBuildRecordSend, TwoRecordsInOneSecondAreBothAccepted) {
+  ValidatorNode n;
+  auto &h = n.h;
+  const auto first = h.take_sent();
+  ASSERT_EQ(1u, first.size());
+  // The key is taken away and given back while the clock's second stands:
+  // the schedule's clock moves on and Unix time does not.
+  h.unregister_key(n.a.transport);
+  h.register_key(n.a.transport);
+  h.clock().mono += ni::kNewPairDelay;
+  h.tick();
+  const auto second = h.take_sent();
+  ASSERT_EQ(1u, second.size());
+  ASSERT_EQ(decoded(first[0]).issued_at + 1, decoded(second[0]).issued_at);
+
+  h.deliver(n.a.public_key(), first[0].payload);
+  h.deliver(n.a.public_key(), second[0].payload);
+  ASSERT_EQ(2u, h.received_count("accept"));
+  ASSERT_EQ(0u, h.received_count("not_newer"));
+  ASSERT_TRUE(*h.cached(n.a.pair()) == decoded(second[0]));
+}
