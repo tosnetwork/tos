@@ -296,6 +296,7 @@ void BuildRecordCache::set_members(const MemberSets &sets) {
   previous_ = admit(sets.previous);
   seat_count_ = admitted.size();
   left_out_ = refused.size();
+  unlisted_ = sets.unlisted;
 
   std::erase_if(records_, [&](const auto &entry) { return !admitted.contains(entry.first); });
 }

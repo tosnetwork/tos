@@ -211,6 +211,10 @@ struct MemberSets {
   // Absent while the next set is not decided, which is not the same as empty.
   std::optional<std::vector<Member>> next;
   std::vector<Member> previous;
+  // Members the node's sets hold that are not listed above because the reader
+  // of the sets could not name their seat. They have no seat here, so every
+  // count taken over the lists is short by them.
+  std::size_t unlisted{0};
 };
 
 // Accepted records, one per seat of the three sets, bounded by kCacheCapacity.
@@ -221,8 +225,9 @@ class BuildRecordCache {
 
   // Replaces the sets. Seats are admitted in the order current, next,
   // previous; a pair listed twice in one set counts once. Pairs that do not
-  // fit are left out, counted and reported through incomplete(). Records of
-  // pairs no longer in any admitted set are dropped.
+  // fit are left out, counted and reported through incomplete(), and so are
+  // the members the caller could not list. Records of pairs no longer in any
+  // admitted set are dropped.
   void set_members(const MemberSets &sets);
 
   // Applies the acceptance rules against the admitted seats and, on accept,
@@ -249,8 +254,13 @@ class BuildRecordCache {
   std::size_t left_out() const {
     return left_out_;
   }
+  // Members of the latest sets that their reader could not list as seats.
+  std::size_t unlisted() const {
+    return unlisted_;
+  }
+  // The seats are not all the members of the latest sets, for either reason.
   bool incomplete() const {
-    return left_out_ != 0;
+    return left_out_ != 0 || unlisted_ != 0;
   }
 
  private:
@@ -261,6 +271,7 @@ class BuildRecordCache {
   bool has_next_{false};
   std::size_t seat_count_{0};
   std::size_t left_out_{0};
+  std::size_t unlisted_{0};
   std::map<MemberPair, StoredRecord> records_;
 };
 

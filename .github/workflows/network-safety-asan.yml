@@ -7,8 +7,8 @@ name: Network safety ASAN
 # ADNL and overlay cases already run in the normal CTest pass; this workflow
 # builds a second time with AddressSanitizer and runs the whole "network-safety"
 # label, including HTTP listener limits and CONNECT tunnel backpressure/drain,
-# and the node build record's decoder and acceptance rules, which read bytes a
-# peer chose.
+# and the node build record's decoder, acceptance rules and receiving side,
+# which read bytes a peer chose, with the overlay entry that delivers them.
 #
 # It also checks execution completeness: every expected test must be registered
 # (a removed or relabelled test fails the gate), and the run must actually
@@ -54,6 +54,9 @@ on:
       - 'validator/nodeinfo/**'
       - 'validator/CMakeLists.txt'
       - 'test/test-node-build-record.cpp'
+      - 'test/test-node-build-record-receive.cpp'
+      - 'metrics/metrics-types.*'
+      - 'keys/keys.*'
       - 'test/nodeinfo/**'
       - 'tl/generate/scheme/tos_api.tl'
       - 'crypto/pq/pq-launch-limits.h'
@@ -126,7 +129,8 @@ jobs:
           test-adnl-ext-output-backpressure \
           test-adnl-ext-refusal-close \
           test-rldp-http-tunnel \
-          test-node-build-record
+          test-node-build-record \
+          test-node-build-record-receive
 
     - name: Verify the expected network-safety tests are registered
       working-directory: build-asan
@@ -157,6 +161,7 @@ jobs:
             "test-adnl-ext-refusal-close",
             "test-rldp-http-tunnel",
             "test-node-build-record",
+            "test-node-build-record-receive",
         }
         tests = {t["name"]: t for t in json.load(open("network-safety-tests.json"))["tests"]}
         missing = expected - tests.keys()

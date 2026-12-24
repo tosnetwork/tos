@@ -23,7 +23,8 @@ namespace tos::nodeinfo {
 std::vector<Member> members_from_descriptors(const std::vector<tos::ValidatorDescr> &descriptors);
 
 // The sets of ConfigParam 32, 34 and 36 as the configuration returns them; a
-// null reference is a set the configuration does not hold.
+// null reference is a set the configuration does not hold. Members of a set
+// that are left out of its list are counted in `unlisted`.
 MemberSets member_sets_from(const td::Ref<block::ValidatorSet> &previous, const td::Ref<block::ValidatorSet> &current,
                             const td::Ref<block::ValidatorSet> &next);
 

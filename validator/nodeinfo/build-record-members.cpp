@@ -33,14 +33,22 @@ std::vector<Member> members_from_descriptors(const std::vector<tos::ValidatorDes
 MemberSets member_sets_from(const td::Ref<block::ValidatorSet> &previous, const td::Ref<block::ValidatorSet> &current,
                             const td::Ref<block::ValidatorSet> &next) {
   MemberSets sets;
+  // A descriptor that names no seat is not listed; it is counted, so that a
+  // list shorter than its set is never taken for the whole set.
+  const auto read = [&sets](const td::Ref<block::ValidatorSet> &set) {
+    const auto descriptors = set->export_vector();
+    auto members = members_from_descriptors(descriptors);
+    sets.unlisted += descriptors.size() - members.size();
+    return members;
+  };
   if (previous.not_null()) {
-    sets.previous = members_from_descriptors(previous->export_vector());
+    sets.previous = read(previous);
   }
   if (current.not_null()) {
-    sets.current = members_from_descriptors(current->export_vector());
+    sets.current = read(current);
   }
   if (next.not_null()) {
-    sets.next = members_from_descriptors(next->export_vector());
+    sets.next = read(next);
   }
   return sets;
 }

@@ -223,6 +223,14 @@ add_library(validator-nodeinfo-members STATIC
 )
 target_link_libraries(validator-nodeinfo-members PUBLIC validator-nodeinfo tos_block)
 
+# From one delivery of the overlay's simple-broadcast entry to the cache, and
+# the counts of what was received.
+add_library(validator-nodeinfo-receiver STATIC
+  nodeinfo/build-record-receiver.cpp
+  nodeinfo/build-record-receiver.h
+)
+target_link_libraries(validator-nodeinfo-receiver PUBLIC validator-nodeinfo-members keys metrics-core)
+
 add_library(validator-db OBJECT ${VALIDATOR_DB_SOURCE})
 target_include_directories(validator-db PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
 target_link_libraries(validator-db PUBLIC tdactor adnl tl_api dht tdfec overlay tos_db
@@ -321,5 +329,6 @@ target_link_libraries(validator-hardfork PRIVATE validator-common validator-db)
 target_link_libraries(validator-hardfork PUBLIC tos_pq_consensus_signer tos_pq_consensus)
 
 target_link_libraries(full-node PUBLIC validator-state-download-budget)
+target_link_libraries(full-node PUBLIC validator-nodeinfo-receiver)
 target_link_libraries(full-node PUBLIC validator-measurement)
 target_link_libraries(full-node PRIVATE tdactor adnl tl_api dht tdfec overlay tos_db)

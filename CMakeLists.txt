@@ -1249,6 +1249,12 @@ target_link_libraries(test-node-build-record PRIVATE validator-nodeinfo-members 
 target_compile_definitions(test-node-build-record PRIVATE
   NODE_BUILD_RECORD_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/nodeinfo/vectors/record")
 
+# The receiving side of the node build record without a network: from one
+# delivery of the overlay's entry to the cache, the refresh of the validator
+# sets, and the counters.
+add_executable(test-node-build-record-receive test/test-td-main.cpp test/test-node-build-record-receive.cpp)
+target_link_libraries(test-node-build-record-receive PRIVATE validator-nodeinfo-receiver tl-utils keys)
+
 # Drives real CONNECT tunnel actors, and runs the RLDP proxy binary to check
 # how it reads its limits.
 add_executable(test-rldp-http-tunnel test/test-td-main.cpp test/test-rldp-http-tunnel.cpp)
@@ -2390,6 +2396,7 @@ tos_test(test-json-rpc-transport)
 tos_test(test-json-rpc-account-capability)
 tos_test(test-json-rpc-production)
 tos_test(test-node-build-record)
+tos_test(test-node-build-record-receive)
 tos_test(test-rldp-http-tunnel)
 tos_test(test-http-listen-address)
 tos_test(test-reserved-tcp-port)
@@ -2637,6 +2644,7 @@ set_tests_properties(
   test-http-server-limits
   test-json-rpc-transport
   test-node-build-record
+  test-node-build-record-receive
   test-rldp-http-tunnel
   PROPERTIES LABELS "network-safety")
 set_property(TEST test-adnl-ext-output-backpressure test-adnl-ext-refusal-close APPEND PROPERTY LABELS "network-safety")
