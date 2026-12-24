@@ -133,7 +133,7 @@ void BroadcastSimple::run_continue(OverlayImpl *overlay) {
   }
   overlay->get_broadcasts_limiter(source_.compute_short_id(), cert_.get())
       .register_out_traffic(B.size() * nodes.size());
-  overlay->deliver_broadcast(source_.compute_short_id(), data_.clone(), {});
+  overlay->deliver_simple_broadcast(SimpleBroadcastInfo{source_, signature_.size(), flags_, date_}, data_.clone());
 }
 
 td::BufferSlice BroadcastSimple::serialize() {

@@ -358,6 +358,17 @@ struct OverlayManagerBufferLimits {
   td::uint64 max_data_size = 0;
 };
 
+// What the overlay knows about a simple broadcast at the moment it hands it to
+// the application: the broadcast signature was verified with `source`, by the
+// verifier that key's type selects, and the source passed the eligibility
+// check. The short id of `source` is the sender the other callbacks report.
+struct SimpleBroadcastInfo {
+  PublicKey source;
+  std::size_t signature_size = 0;
+  td::uint32 flags = 0;
+  td::uint32 date = 0;
+};
+
 class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
  public:
   class Callback {
@@ -383,6 +394,13 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
     virtual void receive_broadcast_with_extra(PublicKeyHash src, OverlayIdShort overlay_id, td::BufferSlice data,
                                               td::BufferSlice extra) {
       receive_broadcast(src, overlay_id, std::move(data));
+    }
+    // The delivery of a simple broadcast, and of nothing else: one received
+    // from a peer or sent by this node, after its signature and its source
+    // were checked. A callback that needs none of the facts keeps the
+    // default and receives the broadcast like any other.
+    virtual void receive_simple_broadcast(SimpleBroadcastInfo info, OverlayIdShort overlay_id, td::BufferSlice data) {
+      receive_broadcast_with_extra(info.source.compute_short_id(), overlay_id, std::move(data), {});
     }
     virtual void check_broadcast(PublicKeyHash src, OverlayIdShort overlay_id, td::BufferSlice data,
                                  td::Promise<td::Unit> promise) {

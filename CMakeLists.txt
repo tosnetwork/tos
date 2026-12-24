@@ -769,6 +769,11 @@ target_link_libraries(test-overlay-plumtree-policy PRIVATE overlay tdutils tdact
 add_executable(test-overlay-twostep-relays test/test-td-main.cpp test/test-overlay-twostep-relays.cpp
   test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
 target_link_libraries(test-overlay-twostep-relays PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
+# The overlay's dedicated entry for simple broadcasts: production overlay
+# actors over a simulated transport, no sockets.
+add_executable(test-overlay-simple-broadcast-entry test/test-td-main.cpp test/test-overlay-simple-broadcast-entry.cpp
+  test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
+target_link_libraries(test-overlay-simple-broadcast-entry PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
 add_executable(test-current-validator-adnl-ids test/test-td-main.cpp test/test-current-validator-adnl-ids.cpp)
 target_link_libraries(test-current-validator-adnl-ids PRIVATE tos_block tos_crypto tdutils)
 add_executable(plumtree-graph-sim
@@ -1876,6 +1881,7 @@ tos_test(test-overlay-twostep-relays)
 tos_test(test-current-validator-adnl-ids)
 tos_test(test-overlay-plumtree-repair)
 tos_test(test-overlay-broadcast-capacity)
+tos_test(test-overlay-simple-broadcast-entry)
 tos_test(test-download-state-budget)
 if (NOT USE_EMSCRIPTEN AND NOT EMSCRIPTEN)
   add_test(NAME streaming-boc-cell-bounds COMMAND test-download-state-budget --cell-bounds)
@@ -2627,6 +2633,7 @@ set_tests_properties(
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
   test-overlay-broadcast-capacity
+  test-overlay-simple-broadcast-entry
   test-http-server-limits
   test-json-rpc-transport
   test-node-build-record
