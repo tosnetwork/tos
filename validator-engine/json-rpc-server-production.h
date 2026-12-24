@@ -65,11 +65,12 @@ inline constexpr int kContractVersion = 1;
 // a million rows) and are to be settled by measuring the serving side.
 
 // Members of ConfigParam 34 one answer may list. A larger set is refused as a
-// resource error; the list is never cut. It is the protocol's own ceiling on
-// the size of a validator set, the one a node applies when it admits a
-// configuration, so no set a node accepts is refused here and the bound moves
-// with the protocol. It is not read from the chain's validator-count
-// parameter, which a configuration can only set at or below this ceiling.
+// resource error; the list is never cut. It is the protocol's launch ceiling
+// on the size of a validator set, so it covers every set this build admits for
+// its validator and observer groups, and it moves with the protocol. A state
+// can be read whose set is larger -- one made for another build, or an old
+// one -- and it is refused here although the node can load it. The bound is
+// not read from the chain's validator-count parameter.
 inline constexpr std::size_t kMaxMembers = tos::pq::launch_limits::max_total_validators;
 // Statistics lookups one computation keeps in flight.
 inline constexpr std::size_t kMaxLookupsInFlight = 16;
