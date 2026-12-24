@@ -334,8 +334,9 @@ Transfer.body_fits : ∀ (f : Transfer.Form) (had : Nat) (ran : Bool), (Transfer
   h.Ours →
     ∀ (f : Transfer.Form),
       f = Transfer.Form.root ∨ f = Transfer.Form.full →
-        ∀ (had : Nat) (ran : Bool), Transfer.inline h.shape (Transfer.body f had ran) = true
-Transfer.short_may_leave : ∃ h, h.Ours ∧ Transfer.inline h.shape (Transfer.body Transfer.Form.short 256 true) = false
+        ∀ (had : Nat) (ran : Bool), Transfer.fitsInside h.shape (Transfer.body f had ran) = true
+Transfer.short_may_leave : ∃ h,
+  h.Ours ∧ Transfer.fitsInside h.shape (Transfer.body Transfer.Form.short 256 true) = false
 Transfer.short_costs_the_lump : ∀ (p : Transfer.MsgPrices) (original rootOnly told shared : Transfer.Size),
   p.forward (Transfer.paidCells Transfer.Form.short original rootOnly told shared) = p.lump
 Transfer.root_is_cheaper : ∀ (p : Transfer.MsgPrices) {original rootOnly told shared : Transfer.Size},
@@ -343,6 +344,20 @@ Transfer.root_is_cheaper : ∀ (p : Transfer.MsgPrices) {original rootOnly told 
     rootOnly.bits ≤ original.bits →
       p.forward (Transfer.paidCells Transfer.Form.root original rootOnly told shared) ≤
         p.forward (Transfer.paidCells Transfer.Form.full original rootOnly told shared)
+Transfer.Printed.form_is_printed : ∀ (returnsBodies : Bool) (flags : Nat),
+  Transfer.form returnsBodies flags =
+    if Transfer.Printed.isNew.apply [flags] = 1 then
+      if Transfer.Printed.isFull.apply [flags] = 1 then Transfer.Form.full else Transfer.Form.root
+    else if returnsBodies = true then Transfer.Form.short else Transfer.Form.empty
+Transfer.Printed.body_is_printed : ∀ (f : Transfer.Form) (had : Nat) (ran : Bool),
+  (Transfer.body f had ran).bits =
+    match f with
+    | Transfer.Form.empty => 0
+    | Transfer.Form.short => Transfer.Printed.shortBits.apply [had]
+    | Transfer.Form.root => Transfer.Printed.toldBits.apply [ran.toNat]
+    | Transfer.Form.full => Transfer.Printed.toldBits.apply [ran.toNat]
+Transfer.Printed.inside_is_printed : ∀ (h b : Transfer.Shape),
+  Transfer.Printed.stays.apply [h.bits, h.refs, b.bits, b.refs] = 1 ↔ Transfer.fitsInside h b = true
 @Transfer.succeeded_conserves : ∀ {A : Type} {p : Transfer.Prices A} {balance rent : Nat} {m : Transfer.Msg A}
   {gas sent fee : Nat} {s : Transfer.Succeeded},
   Transfer.succeeded p balance rent m gas sent fee = some s → balance + m.value = s.balance + s.sent + s.fees

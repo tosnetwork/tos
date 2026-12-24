@@ -246,8 +246,25 @@ come in the order of their start, as the dictionary has them.
 
 What is a model there: the wide number, `CurrencyCollection`, the phase records, the compute phase, which
 charges any fee the balance covers, and the action phase up to where it books its fine. The size of
-the message that goes back is any size. The fee for storage is any fee there; `esbmc/rent.cpp` proves its amount. The message that goes back is proved up to its value and fees,
-not its bytes.
+the message that goes back is any size. The fee for storage is any fee there; `esbmc/rent.cpp` proves its amount. There the message that goes back is proved up to its value and fees;
+what is in it follows.
+
+`Transfer/Returned.lean` says what a returned message is made of. Four forms of its body depend on two
+flags of the message that came and on the configuration: none, a mark and the start of the body, or a
+mark, the body or its root in a cell of its own, and what became of the message. The message
+always fits in a cell with the rest below it (`always_fits`), the new form always stays in the root
+(`told_in_root`), and the short one need not (`short_may_leave`). Its price counts only cells below the body, so
+where the body lies does not change it (`short_costs_the_lump`, `root_is_cheaper`). The rules are
+printed as `rules/returned.h` and `rules/returned.rs`.
+
+`esbmc/returned.cpp` holds all of `prepare_bounce_phase` but its log, and the lines that read the two flags, to these rules, with real
+widths. Fifteen proofs, one for each form and for a message that did not run, that ran and failed, and whose actions
+failed, prove every field of the header and the body in order, which cells are counted for the price,
+where the body is put, and that a message that is not sent changes no amount. They are for every body, every amount
+below 2^119, every price below 2^63 and versions 12 to 17. The flags are those that inbound messages may have. Cells are models: a builder keeps what is written to it in order
+and must not be given more than a cell holds. The two addresses have 267 bits, the cells below the body are not looked into, and
+how many cells the price counts is any number. Extra currencies are one bit and one cell; that their
+amounts come back is not covered. Reading the message, checking the address and the final encoding of a cell are inputs.
 
 In the random test the gas used, the
 fine and the size of the message that goes back are taken from the node and not derived. The return of a message whose account state grew too large, more than one storage price period,

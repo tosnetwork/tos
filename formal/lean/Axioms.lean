@@ -80,6 +80,9 @@ import Transfer
 #print axioms Transfer.short_may_leave
 #print axioms Transfer.short_costs_the_lump
 #print axioms Transfer.root_is_cheaper
+#print axioms Transfer.Printed.form_is_printed
+#print axioms Transfer.Printed.body_is_printed
+#print axioms Transfer.Printed.inside_is_printed
 #print axioms Transfer.succeeded_conserves
 #print axioms Transfer.succeeded_is_run
 #print axioms Transfer.succeeded_is_send
