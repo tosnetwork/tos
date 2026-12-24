@@ -276,6 +276,19 @@ Transfer.Printed.attempt_is_printed : ∀ (p : Transfer.MsgPrices) (l : Transfer
 Transfer.Printed.finish_is_printed : ∀ (book : Transfer.Book) (ignoreErrors : Bool) (e : Transfer.End),
   Transfer.Printed.finished book ignoreErrors e =
     ((book.finish ignoreErrors e).fst, Transfer.Printed.Result.number (book.finish ignoreErrors e).snd)
+Transfer.payer_is_kept : ∀ (l : Transfer.DebtLimits) (active extras : Bool) {rent has : Nat},
+  rent ≤ has → Transfer.fate l active extras (rent - min rent has) = Transfer.Fate.kept
+@Transfer.changed_has_nothing : ∀ {l : Transfer.DebtLimits} {active extras : Bool} {rent has : Nat},
+  Transfer.fate l active extras (rent - min rent has) ≠ Transfer.Fate.kept → min rent has = has ∧ has - min rent has = 0
+Transfer.extras_are_kept : ∀ (l : Transfer.DebtLimits) (active : Bool) (owed : Nat),
+  Transfer.fate l active true owed ≠ Transfer.Fate.deleted
+Transfer.active_is_not_deleted : ∀ (l : Transfer.DebtLimits) (extras : Bool) (owed : Nat),
+  Transfer.fate l true extras owed ≠ Transfer.Fate.deleted
+Transfer.fate_is_monotone : ∀ (l : Transfer.DebtLimits) (active extras : Bool) {owed more : Nat},
+  owed ≤ more →
+    Transfer.fate l active extras more = Transfer.Fate.kept → Transfer.fate l active extras owed = Transfer.Fate.kept
+Transfer.Printed.fate_is_printed : ∀ (l : Transfer.DebtLimits) (active extras : Bool) (owed : Nat),
+  Transfer.Printed.fate l active extras owed = Transfer.fate l active extras owed
 @Transfer.received_is_run : ∀ {A : Type} (p : Transfer.Prices A) (self : A) (balance : Nat) (m : Transfer.Msg A)
   (o : Transfer.Observed A) (used : Nat),
   o.compute = Transfer.Compute.failed used →

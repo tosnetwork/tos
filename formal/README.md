@@ -127,10 +127,9 @@ that is not sent is checked by the cases only.
 The gas used, the rent basis and the size of the message are inputs of the rules, not results. They are frozen
 in `transfer/cases.json`, and both nodes must observe the same. The rules are proved for all
 inputs; that the nodes follow them is shown for these cases, and for receiving also by the random runs
-described below. Extra currencies, special
-accounts, the burn address, several actions in one transaction, messages above the size limits and
-accounts frozen or deleted for debt are outside the rules, and so is the collection of forwarding
-fees by the block. No model checker has read the nodes' transaction code: a step that both
+described below. Accounts frozen or deleted for debt are in the rules of receiving, not in the cases. Extra currencies, special
+accounts, the burn address, several actions in one transaction, and messages above the size limits
+are outside the rules, and so is the collection of forwarding fees by the block. No model checker has read the nodes' transaction code: a step that both
 nodes get wrong only for a transfer unlike those in the cases would not be seen here.
 
 ### One attempt of a send
@@ -181,6 +180,11 @@ that goes back, if what remains pays for it.
 - After a bounce the account holds what it held before less the rent (`bounced_restores`). The two nodes
   get there differently: this one takes each amount off in turn, the Rust node puts the old balance
   back. The theorem says that both are the same number.
+- An account that cannot pay its rent is frozen above one limit if it has a contract that runs, and
+  deleted above another if it has none and holds no extra currencies (`Debt.lean`). Who pays is kept
+  (`payer_is_kept`), and who is frozen or deleted has paid all it had, so that no money goes with it
+  (`changed_has_nothing`). That is at the end of the storage phase: the value of a message that is credited
+  after it is not in this theorem. The printed rules are the same (`fate_is_printed`).
 - The definitions are printed as `rules/receive.h` and `rules/receive.rs`, as for a send
   (`received_is_printed`).
 
@@ -200,7 +204,10 @@ fail, with and without the bounce flag, in the order of the producer and of the 
 collected and owed, the credit, the funds and value the contract sees, the final balance, the total
 fees, the fees of the action phase and what goes back to the printed rules. They are for every balance, value, debt, rent, gas charge and fine
 of 120 bits, where balance and value together, and debt and rent together, stay below 120 bits, and
-every price of a bounce below 2^63: the node compares that price as a signed number. They are of version 17, with
+every price of a bounce below 2^63: the node compares that price as a signed number. They hold for both
+limits on debt, for an active, an uninitialized and a frozen account, with and without extra currencies, and
+prove its state after the storage phase; what is written back at the end is not in
+them, nor how the limits are read from the configuration. They are of version 17, with
 due payments and action fines enabled. The proofs run in unbounded integers, and every amount is shown
 to stay below 124 bits, so that no sum wraps. Such integers do not see an unsigned number being cut to
 fewer bits, so four of the proofs, which together run every part of the text except the order of the
@@ -235,7 +242,7 @@ not its bytes.
 In the random test the gas used, the
 fine and the size of the message that goes back are taken from the node and not derived. The return of a message whose account state grew too large, more than one storage price period,
 and writing the account back are not in it. Extra
-currencies, special accounts, and accounts frozen or deleted for their debt are outside of it.
+currencies, special accounts, and accounts frozen or deleted for their debt are outside of the random test.
 
 ## Why a green result means something
 

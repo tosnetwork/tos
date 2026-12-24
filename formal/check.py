@@ -1024,7 +1024,11 @@ FINE = (
 FWD_FEE = ("follows", "t.bounce_phase->fwd_fees == receive_rules::left(t.in.price, t.in.first)")
 RETURNED_VALUE = ("follows", "amount(t.returned.tomis) == receive_rules::left(back, t.in.price)")
 FWD_INPUT = ("compute_fwd_fees", "cells == in.cells && bits == in.bits")
-STATUS = ("follows", "t.acc_status == status && !t.was_frozen && !t.was_deleted")
+STATUS = (
+    "follows",
+    "t.acc_status == (deletes ? Account::acc_deleted : freezes ? Account::acc_frozen : status)",
+)
+MARKED = ("follows", "t.was_frozen == freezes && t.was_deleted == deletes")
 CREDIT = ("follows", "amount(t.credit_phase->credit.tomis) == amount(value)")
 BOUNCE = ("follows", "static_cast<bool>(t.bounce_phase) == returned")
 PRICE = ("message_price", "p.compute_fwd_fees(cells, bits) == rule")
@@ -1037,10 +1041,12 @@ GAS_PRICE = (
 # Fragment, edit, harness, required property and optional solver arguments.
 RECEIVING_MUTANTS = (
     ("storage", "compute_storage_fees(now, *(cfg.pricing)) + due_payment", "compute_storage_fees(now, *(cfg.pricing))",
+     "skipped_bounce_collated", RENT_DUE),
+    ("storage", "total_fees += res->fees_collected;", "total_fees += res->fees_collected;\n  res->fees_collected = td::zero_refint();",
      "skipped_bounce_collated", RENT_PAID),
     ("storage", "msg_balance_remaining.tomis = balance.tomis;", "", "failed_plain_collated", VALUE_SEEN),
     ("storage", "due_payment = total_due;", "", "skipped_bounce_collated", RENT_DUE),
-    ("credit", "balance += msg_balance_remaining;", "", "skipped_plain_collated", FUNDS),
+    ("credit", "balance += msg_balance_remaining;", "", "skipped_bounce_collated", FUNDS),
     ("fine", "msg_balance_remaining = msg_balance_remaining_before_actions;", "", "returned_bounce_collated", SENT),
     ("fine", "total_fees += ap.action_fine;", "", "fined_plain_collated", FEES),
     ("cap", "action_fine + fail_action_fine, balance", "action_fine, balance", "fined_plain_collated", FINE),
@@ -1053,6 +1059,11 @@ RECEIVING_MUTANTS = (
     ("fine", "ap.total_action_fees = ap.action_fine;", "ap.total_action_fees = td::zero_refint();",
      "fined_plain_collated", FINE),
     ("storage", "total_due > cfg.freeze_due_limit", "total_due > td::zero_refint()", "failed_bounce_collated", STATUS),
+    ("storage", "total_due > cfg.freeze_due_limit", "total_due > cfg.delete_due_limit", "skipped_plain_collated", STATUS),
+    ("storage", "total_due > cfg.delete_due_limit && balance.extra.is_null()", "total_due > cfg.delete_due_limit",
+     "failed_bounce_checked", STATUS),
+    ("storage", "        case Account::acc_frozen:\n", "", "returned_plain_collated", STATUS),
+    ("storage", "cfg.global_version >= 13", "cfg.global_version >= 18", "skipped_bounce_checked", MARKED),
     ("storage", "res->fees_collected = to_pay;\n    res->fees_due = td::zero_refint();\n    balance -= std::move(to_pay);",
      "res->fees_due = td::zero_refint();\n    balance -= std::move(to_pay);\n    res->fees_collected = to_pay;",
      "skipped_bounce_collated", FEES),

@@ -25,6 +25,16 @@ inline u128 returns(u128 remaining, u128 spent, u128 fee) {
   return (remaining < (spent + fee) ? u128{0} : u128{1});
 }
 
+// 1: a contract that owes this is frozen, 0: it is not.
+inline u128 freezes(u128 owed, u128 limit) {
+  return (limit < owed ? u128{1} : u128{0});
+}
+
+// 1: an account without a contract that runs is deleted, 0: it is not.
+inline u128 deletes(u128 extras, u128 owed, u128 limit) {
+  return (extras == u128{0} ? (limit < owed ? u128{1} : u128{0}) : u128{0});
+}
+
 // The forwarding fee.
 inline u128 forward(u128 lump, u128 bit, u128 cell, u128 cells, u128 bits) {
   return (lump + ((((bit * bits) + (cell * cells)) + u128{65535}) / u128{65536}));
