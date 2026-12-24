@@ -1237,6 +1237,13 @@ target_link_libraries(test-json-rpc-production PRIVATE validator-engine-json-rpc
 target_compile_definitions(test-json-rpc-production PRIVATE
   BLOCK_PRODUCTION_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/json-rpc/vectors/block-production")
 
+# The node build record: encoding, acceptance rules, cache and summary, against
+# hand-stated tables, the stored vectors and random input.
+add_executable(test-node-build-record test/test-node-build-record.cpp)
+target_link_libraries(test-node-build-record PRIVATE validator-nodeinfo-members tl-utils keys)
+target_compile_definitions(test-node-build-record PRIVATE
+  NODE_BUILD_RECORD_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/nodeinfo/vectors/record")
+
 # Drives real CONNECT tunnel actors, and runs the RLDP proxy binary to check
 # how it reads its limits.
 add_executable(test-rldp-http-tunnel test/test-td-main.cpp test/test-rldp-http-tunnel.cpp)
@@ -2376,6 +2383,7 @@ tos_test(test-http-server-limits)
 tos_test(test-json-rpc-transport)
 tos_test(test-json-rpc-account-capability)
 tos_test(test-json-rpc-production)
+tos_test(test-node-build-record)
 tos_test(test-rldp-http-tunnel)
 tos_test(test-http-listen-address)
 tos_test(test-reserved-tcp-port)
