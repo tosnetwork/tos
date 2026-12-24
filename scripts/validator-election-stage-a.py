@@ -561,8 +561,9 @@ class ValidatorElectionRehearsal:
 
     def validator_start_options(self, validator_index: int | None = None) -> StartOptions:
         # Keep archive RocksDB/package handles bounded during the multi-day
-        # Stage B run. The engine has the same safe default; spelling it out
-        # here makes the rehearsal invariant explicit in its provenance.
+        # Stage B run. This is below the engine default, for the low-memory
+        # profile; spelling it out here makes the rehearsal invariant
+        # explicit in its provenance.
         args = [
             "--max-archive-fd",
             str(MAX_ARCHIVE_FDS),

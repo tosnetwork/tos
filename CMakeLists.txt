@@ -2618,7 +2618,9 @@ if (NOT TOS_ONLY_TOSLIB AND NOT USE_EMSCRIPTEN AND NOT EMSCRIPTEN)
     add_test(NAME archive-reader-no-package-sync COMMAND test-archive-prune --reader-package-sync)
     add_test(NAME archive-reader-no-package-repair COMMAND test-archive-prune --reader-package-repair)
     add_test(NAME archive-reader-no-node-writes COMMAND test-archive-prune --reader-write-guards)
+    add_test(NAME archive-slice-reopen COMMAND test-archive-prune --slice-reopen)
     set_tests_properties(archive-reader-no-package-sync archive-reader-no-package-repair archive-reader-no-node-writes
+      archive-slice-reopen
       PROPERTIES TIMEOUT 90 ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:test-fsync-count-shim>")
   endif()
 endif()

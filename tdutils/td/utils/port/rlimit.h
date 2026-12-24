@@ -27,6 +27,8 @@ namespace td {
 
 enum class RlimitType { nofile, rss };
 
+// The soft limit now in force.
+td::Result<td::uint64> get_rlimit(RlimitType rlim_type);
 td::Status change_rlimit(RlimitType rlim_type, td::uint64 value, td::uint64 cap = 0);
 td::Status change_maximize_rlimit(RlimitType rlim, td::uint64 value);
 }  // namespace td
