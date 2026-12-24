@@ -73,6 +73,10 @@ the proxy replaces client-supplied identity headers.
 require a local validator manager and are not served by `tos-rpc`. They return
 method-not-found and are omitted from its `/api-info` listing.
 
+`getVersion` on `tos-rpc` describes the `tos-rpc` process itself: its own build,
+with `"role": "gateway"`. It says nothing about the node the service reads from;
+ask that node's own JSON-RPC listener, which answers with `"role": "node"`.
+
 ## Replay, retention and restarts
 
 A fresh index starts at masterchain block 1 when the source holds it, and is

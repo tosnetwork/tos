@@ -22,6 +22,7 @@
 #include <limits>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "common/errorcode.h"
 #include "td/utils/JsonBuilder.h"
@@ -255,5 +256,135 @@ TEST(JsonRpcContract, optional_seqno_and_lt) {
   });
   with_object(R"({"lt":"12x"})", [](td::JsonObject &object) {
     expect_param_error(rpc::parse_optional_lt_param(object, "lt").error().clone(), "lt");
+  });
+}
+
+namespace {
+const std::string kCommit = "0123456789abcdef0123456789abcdef01234567";
+const std::string kCommitDate = "2026-01-02 03:04:05 +0800";
+}  // namespace
+
+TEST(JsonRpcContract, a_build_commit_is_exactly_forty_lowercase_hex_characters) {
+  ASSERT_TRUE(rpc::is_build_commit(kCommit));
+  ASSERT_TRUE(rpc::is_build_commit(std::string(40, '0')));
+  ASSERT_TRUE(rpc::is_build_commit(std::string(40, 'f')));
+  const std::vector<std::string> refused = {
+      "",
+      "0123456789ABCDEF0123456789ABCDEF01234567",          // uppercase
+      "0123456789abcdef0123456789abcdef0123456F",          // one uppercase digit
+      kCommit.substr(0, 39),                               // short
+      kCommit + "8",                                       // long
+      "0123456789abcdef0123456789abcdef0123456g",          // not hex
+      "0123456789abcdef0123456789abcdef0123456\n",         // newline in place of a digit
+      kCommit + "\n",                                      // trailing newline
+      " " + kCommit.substr(1),                             // leading space
+      "0123456789abcdef0123\"56789abcdef01234567",         // a quote
+      std::string(20, 'a') + '\0' + std::string(19, 'a'),  // an embedded NUL
+      kCommit + "-dirty",
+      kCommit + kCommit,
+      std::string(4096, 'a'),  // overlong
+      "unknown",
+      "@GIT_HEAD_SHA1@",  // an unsubstituted template
+  };
+  for (const auto &value : refused) {
+    ASSERT_TRUE(!rpc::is_build_commit(value));
+  }
+  // Every byte outside the lowercase hex alphabet is refused in every position.
+  for (int byte = 0; byte < 256; byte++) {
+    char c = static_cast<char>(byte);
+    bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    for (size_t position : {size_t{0}, size_t{17}, size_t{39}}) {
+      auto value = kCommit;
+      value[position] = c;
+      ASSERT_EQ(rpc::is_build_commit(value), hex);
+    }
+  }
+}
+
+TEST(JsonRpcContract, a_build_commit_date_has_one_fixed_shape) {
+  ASSERT_TRUE(rpc::is_build_commit_date(kCommitDate));
+  ASSERT_TRUE(rpc::is_build_commit_date("2026-12-21 19:15:40 -0500"));
+  ASSERT_TRUE(rpc::is_build_commit_date("1970-01-01 00:00:00 +0000"));
+  const std::vector<std::string> refused = {
+      "",
+      "2026-01-02T03:04:05+08:00",      // strict ISO 8601, same length
+      "2026-01-02 03:04:05 0800 ",      // no sign
+      "2026-01-02 03:04:05 +080",       // short
+      "2026-01-02 03:04:05 +08000",     // long
+      "2026-01-02 03:04:05 +0800\n",    // trailing newline
+      "2026-01-02 03:04:05 +08:00",     // colon in the zone
+      "2026-01-02 03:04:05  0800",      // space for the sign
+      "2026/01/02 03:04:05 +0800",      // wrong date separator
+      "2026-01-02 03.04.05 +0800",      // wrong time separator
+      "2026-01-02_03:04:05 +0800",      // wrong field separator
+      "2026-01-02 03:04:05+0800 ",      // shifted
+      "2026-01-0x 03:04:05 +0800",      // a letter for a digit
+      "2026-01-02 03:04:05 +08\"0",     // a quote
+      "Fri Jan 2 03:04:05 2026 +0800",  // another git date format
+      "1767294245",                     // a Unix time
+      std::string(4096, '1'),           // overlong
+      "@GIT_COMMIT_DATE_ISO8601@",      // an unsubstituted template
+  };
+  for (const auto &value : refused) {
+    ASSERT_TRUE(!rpc::is_build_commit_date(value));
+  }
+  // No position accepts a byte of another class.
+  for (size_t position = 0; position < kCommitDate.size(); position++) {
+    for (int byte = 0; byte < 256; byte++) {
+      char c = static_cast<char>(byte);
+      char expected = kCommitDate[position];
+      bool digit = c >= '0' && c <= '9';
+      bool accepted = (expected >= '0' && expected <= '9') ? digit
+                      : expected == '+'                    ? (c == '+' || c == '-')
+                                                           : c == expected;
+      auto value = kCommitDate;
+      value[position] = c;
+      ASSERT_EQ(rpc::is_build_commit_date(value), accepted);
+    }
+  }
+}
+
+TEST(JsonRpcContract, version_result_is_one_fixed_object) {
+  // The exact bytes: member order, no whitespace, rpc_api a JSON null.
+  ASSERT_EQ(rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::node),
+            std::string("{\"client\":\"tos\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\","
+                        "\"commit_date\":\"2026-01-02 03:04:05 +0800\",\"rpc_api\":null,\"role\":\"node\"}"));
+  ASSERT_EQ(rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::gateway),
+            std::string("{\"client\":\"tos\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\","
+                        "\"commit_date\":\"2026-01-02 03:04:05 +0800\",\"rpc_api\":null,\"role\":\"gateway\"}"));
+  // A build without the information answers null, each member on its own.
+  ASSERT_EQ(rpc::version_result("", "", rpc::ServerRole::node),
+            std::string("{\"client\":\"tos\",\"commit\":null,\"commit_date\":null,\"rpc_api\":null,"
+                        "\"role\":\"node\"}"));
+  ASSERT_EQ(rpc::version_result(kCommit, "", rpc::ServerRole::node),
+            std::string("{\"client\":\"tos\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\","
+                        "\"commit_date\":null,\"rpc_api\":null,\"role\":\"node\"}"));
+  ASSERT_EQ(rpc::version_result("", kCommitDate, rpc::ServerRole::gateway),
+            std::string("{\"client\":\"tos\",\"commit\":null,\"commit_date\":\"2026-01-02 03:04:05 +0800\","
+                        "\"rpc_api\":null,\"role\":\"gateway\"}"));
+  // A refused value leaves no trace of itself in the answer.
+  auto hostile = rpc::version_result(kCommit + "\",\"host\":\"x", "2026-01-02 03:04:05 +0800\n", rpc::ServerRole::node);
+  ASSERT_EQ(hostile, rpc::version_result("", "", rpc::ServerRole::node));
+
+  // It parses, with exactly these members in this order and these types.
+  auto text = rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::node);
+  with_object(text, [](td::JsonObject &object) {
+    const std::vector<std::string> order = {"client", "commit", "commit_date", "rpc_api", "role"};
+    ASSERT_EQ(object.field_count(), order.size());
+    size_t index = 0;
+    object.foreach ([&](td::Slice name, const td::JsonValue &value) {
+      ASSERT_EQ(name.str(), order[index]);
+      ASSERT_TRUE(value.type() ==
+                  (order[index] == "rpc_api" ? td::JsonValue::Type::Null : td::JsonValue::Type::String));
+      index++;
+    });
+    ASSERT_EQ(index, order.size());
+  });
+  with_object(rpc::version_result("", "", rpc::ServerRole::node), [](td::JsonObject &object) {
+    object.foreach ([&](td::Slice name, const td::JsonValue &value) {
+      if (name == "commit" || name == "commit_date" || name == "rpc_api") {
+        ASSERT_TRUE(value.type() == td::JsonValue::Type::Null);
+      }
+    });
   });
 }

@@ -18,6 +18,7 @@
     Copyright 2025-2026 TOS Blockchain Teams
 */
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 
 #include "common/delay.h"
@@ -275,7 +276,7 @@ void ArchiveSlice::add_handle(BlockHandle handle, td::Promise<td::Unit> promise)
     update_handle(std::move(handle), std::move(promise));
     return;
   }
-  before_query().ensure();
+  TRY_STATUS_PROMISE(promise, before_query());
   CHECK(!key_blocks_only_);
   CHECK(!temp_);
   CHECK(handle->inited_unix_time());
@@ -364,7 +365,7 @@ void ArchiveSlice::update_handle(BlockHandle handle, td::Promise<td::Unit> promi
     promise.set_value(td::Unit());
     return;
   }
-  before_query().ensure();
+  TRY_STATUS_PROMISE(promise, before_query());
   CHECK(!key_blocks_only_);
 
   begin_transaction();
@@ -391,7 +392,10 @@ td::actor::Task<> ArchiveSlice::add_block(BlockHandle handle,
   }
   CHECK(!key_blocks_only_);
   CHECK(!temp_);
-  before_query().ensure();
+  auto status = before_query();
+  if (status.is_error()) {
+    co_return std::move(status);
+  }
   begin_async_query_impl();
   // Every failure below returns from the body, so this guard runs on the slice. An error that
   // unwinds through an unwrapped await leaves it to whoever destroys the frame, on any thread.
@@ -459,7 +463,7 @@ void ArchiveSlice::add_file(BlockHandle handle, FileReference ref_id, td::Buffer
     promise.set_error(td::Status::Error(ErrorCode::error, td::Slice(kArchiveSliceReadOnly)));
     return;
   }
-  before_query().ensure();
+  TRY_STATUS_PROMISE(promise, before_query());
   TRY_RESULT_PROMISE(promise, p, choose_package(handle, true));
   std::string value;
   auto R = kv_->get(ref_id.hash().to_hex(), value);
@@ -789,18 +793,61 @@ td::uint64 archive_slice_closes() {
   return g_archive_slice_closes.load(std::memory_order_relaxed);
 }
 
+bool ArchiveFileReservation::resize(td::uint64 count) {
+  if (!budget_) {
+    return true;
+  }
+  if (count <= held_) {
+    budget_->fetch_add(held_ - count, std::memory_order_relaxed);
+  } else {
+    const auto extra = count - held_;
+    auto available = budget_->load(std::memory_order_relaxed);
+    do {
+      if (extra > available) {
+        return false;
+      }
+    } while (!budget_->compare_exchange_weak(available, available - extra, std::memory_order_relaxed));
+  }
+  held_ = count;
+  return true;
+}
+
+td::Status ArchiveSlice::reserve_files(td::uint64 packages) {
+  if (reservation_.resize(ESTIMATED_DB_OPEN_FILES + packages)) {
+    return td::Status::OK();
+  }
+  // Never wait on another actor or spend the descriptors of a pending close.
+  if (!archive_lru_.empty()) {
+    td::actor::send_closure(archive_lru_, &ArchiveLru::evict_one);
+  }
+  return td::Status::Error(ErrorCode::notready, "archive descriptor budget exhausted");
+}
+
 td::Status ArchiveSlice::before_query() {
   if (destroyed_) {
     return td::Status::Error(ErrorCode::notready, td::Slice(kPackageGarbageCollected));
   }
   if (status_ == st_closed) {
+    TRY_STATUS(reserve_files(0));
+    SCOPE_EXIT {
+      if (status_ == st_closed) {
+        reservation_.release();
+      }
+    };
     LOG(DEBUG) << "Opening archive slice " << db_path_;
     td::RocksDbOptions db_options;
     db_options.statistics = statistics_.rocksdb_statistics;
     switch (mode_) {
-      case td::DbOpenMode::db_primary:
-        kv_ = std::make_unique<td::RocksDb>(td::RocksDb::open(db_path_, std::move(db_options)).move_as_ok());
+      case td::DbOpenMode::db_primary: {
+        auto result = td::RocksDb::open(db_path_, std::move(db_options));
+        if (result.is_error()) {
+          log_reader_error(result.error());
+          return td::Status::Error(ErrorCode::notready,
+                                   PSTRING() << "archive slice index is not ready: " << result.error().message());
+        }
+        kv_ = std::make_unique<td::RocksDb>(result.move_as_ok());
         break;
+      }
       case td::DbOpenMode::db_readonly: {
         auto result = td::RocksDbReadOnly::open(db_path_, std::move(db_options));
         if (result.is_error()) {
@@ -833,6 +880,16 @@ td::Status ArchiveSlice::before_query() {
       // package already loaded so the next query starts from a clean open.
       do_close();
       return status;
+    }
+    if (mode_ == td::DbOpenMode::db_primary && !found_packages_synced_) {
+      // The writers have received nothing yet, so the slice may still use the
+      // packages directly.
+      for (auto &package : packages_) {
+        if (package->package) {
+          package->package->sync_existing();
+        }
+      }
+      found_packages_synced_ = true;
     }
   }
   status_ = st_open;
@@ -872,6 +929,7 @@ td::Status ArchiveSlice::load_index() {
       R2 = kv_->get("slices", value);
       R2.ensure();
       auto tot = td::to_integer<td::uint32>(value);
+      TRY_STATUS(reserve_files(tot));
       R2 = kv_->get("slice_size", value);
       R2.ensure();
       slice_size_ = td::to_integer<td::uint32>(value);
@@ -916,6 +974,7 @@ td::Status ArchiveSlice::load_index() {
       }
     } else {
       auto len = td::to_integer<td::uint64>(value);
+      TRY_STATUS(reserve_files(1));
       if (!add_package(archive_id_, ShardIdFull{masterchainId}, len, 0)) {
         return td::Status::Error(ErrorCode::notready, "archive package is not open yet");
       }
@@ -932,6 +991,7 @@ td::Status ArchiveSlice::load_index() {
       index_status_missing_ = true;
       return td::Status::OK();
     }
+    TRY_STATUS(reserve_files(1));
     if (!temp_ && !key_blocks_only_) {
       sliced_mode_ = true;
       kv_->begin_transaction().ensure();
@@ -944,12 +1004,16 @@ td::Status ArchiveSlice::load_index() {
       kv_->set("info.0", package_info_to_str(archive_id_, ShardIdFull{masterchainId})).ensure();
       kv_->set("shard_split_depth", td::to_string(shard_split_depth_)).ensure();
       kv_->commit_transaction().ensure();
-      add_package(archive_id_, ShardIdFull{masterchainId}, 0, default_package_version());
+      if (!add_package(archive_id_, ShardIdFull{masterchainId}, 0, default_package_version())) {
+        return td::Status::Error(ErrorCode::notready, "archive package is not open yet");
+      }
     } else {
       kv_->begin_transaction().ensure();
       kv_->set("status", "0").ensure();
       kv_->commit_transaction().ensure();
-      add_package(archive_id_, ShardIdFull{masterchainId}, 0, 0);
+      if (!add_package(archive_id_, ShardIdFull{masterchainId}, 0, 0)) {
+        return td::Status::Error(ErrorCode::notready, "archive package is not open yet");
+      }
       if (temp_) {
         temp_max_seqnos_ready_ = true;
       }
@@ -1064,6 +1128,7 @@ void ArchiveSlice::do_close() {
   }
   packages_.clear();
   id_to_package_.clear();
+  reservation_.release();
 }
 
 template <typename T>
@@ -1151,10 +1216,13 @@ td::Status ArchiveSlice::try_catch_up_with_primary_impl(CatchUpMode mode) {
       R2 = kv_->get("slices", value);
       R2.ensure();
       auto tot = td::to_integer<td::uint32>(value);
-      if (tot == packages_.size()) {
+      // A truncated primary may now have fewer packages. This secondary
+      // still owns all of its handles until close, so keep their reservation.
+      if (tot <= packages_.size()) {
         last_catch_up_ = td::Timestamp::now();
         return td::Status::OK();
       }
+      TRY_STATUS(reserve_files(tot));
       R2 = kv_->get("slice_size", value);
       R2.ensure();
       slice_size_ = td::to_integer<td::uint32>(value);
@@ -1183,7 +1251,8 @@ td::Status ArchiveSlice::try_catch_up_with_primary_impl(CatchUpMode mode) {
           shard_prefix = ShardIdFull{masterchainId};
         }
         if (!add_package(seqno, shard_prefix, len, ver)) {
-          break;
+          reserve_files(packages_.size()).ensure();
+          return td::Status::Error(ErrorCode::notready, "archive package is not open yet");
         }
       }
     }
@@ -1258,7 +1327,7 @@ void ArchiveSlice::set_async_mode(bool mode, td::Promise<td::Unit> promise) {
 ArchiveSlice::ArchiveSlice(td::uint32 archive_id, bool key_blocks_only, bool temp, bool finalized,
                            td::uint32 shard_split_depth, std::string db_root,
                            td::actor::ActorId<ArchiveLru> archive_lru, DbStatistics statistics, td::DbOpenMode mode,
-                           double secondary_catch_up_interval)
+                           double secondary_catch_up_interval, ArchiveFileBudget budget)
     : archive_id_(archive_id)
     , key_blocks_only_(key_blocks_only)
     , temp_(temp)
@@ -1268,6 +1337,7 @@ ArchiveSlice::ArchiveSlice(td::uint32 archive_id, bool key_blocks_only, bool tem
     , db_root_(std::move(db_root))
     , archive_lru_(std::move(archive_lru))
     , statistics_(statistics)
+    , reservation_(std::move(budget))
     , mode_(mode)
     , secondary_catch_up_interval_(secondary_catch_up_interval) {
   db_path_ = PSTRING() << db_root_ << p_id_.path() << p_id_.name() << ".index";
@@ -1299,8 +1369,14 @@ td::Result<ArchiveSlice::PackageInfo *> ArchiveSlice::choose_package(BlockSeqno 
     }
     // Only the writes, which a reader refuses at their entry, create a package.
     CHECK(mode_ == td::DbOpenMode::db_primary);
-    begin_transaction();
     size_t v = packages_.size();
+    TRY_STATUS(reserve_files(v + 1));
+    // Do not publish a new entry if the OS refuses the actual open.
+    if (!add_package(masterchain_seqno, shard_prefix, 0, default_package_version())) {
+      reserve_files(v).ensure();
+      return td::Status::Error(ErrorCode::notready, "archive package is not open yet");
+    }
+    begin_transaction();
     kv_->set("slices", td::to_string(v + 1)).ensure();
     kv_->set(PSTRING() << "status." << v, "0").ensure();
     kv_->set(PSTRING() << "version." << v, td::to_string(default_package_version())).ensure();
@@ -1308,9 +1384,6 @@ td::Result<ArchiveSlice::PackageInfo *> ArchiveSlice::choose_package(BlockSeqno 
       kv_->set(PSTRING() << "info." << v, package_info_to_str(masterchain_seqno, shard_prefix)).ensure();
     }
     commit_transaction_now();
-    if (!add_package(masterchain_seqno, shard_prefix, 0, default_package_version())) {
-      return td::Status::Error(ErrorCode::notready, "archive package is not open yet");
-    }
     return readable_package(packages_[v].get());
   } else {
     return readable_package(packages_[it->second].get());
@@ -1374,7 +1447,7 @@ bool ArchiveSlice::add_package(td::uint32 seqno, ShardIdFull shard_prefix, td::u
   }
   auto R = Package::open(path, mode_ != td::DbOpenMode::db_primary, mode_ == td::DbOpenMode::db_primary);
   if (R.is_error()) {
-    if (mode_ != td::DbOpenMode::db_primary) {
+    if (mode_ != td::DbOpenMode::db_primary || R.error().code() == EMFILE || R.error().code() == ENFILE) {
       log_reader_error(R.error());
     } else {
       LOG(FATAL) << "failed to open/create archive '" << path << "': " << R.move_as_error();
@@ -1428,9 +1501,16 @@ void destroy_db(std::string name, td::uint32 attempt, td::Promise<td::Unit> prom
 }  // namespace
 
 void ArchiveSlice::destroy(td::Promise<td::Unit> promise) {
+  if (active_queries_ != 0) {
+    query_finish_waiters_.push_back([this, promise = std::move(promise)](td::Result<> result) mutable {
+      TRY_STATUS_PROMISE(promise, result.move_as_status());
+      destroy(std::move(promise));
+    });
+    return;
+  }
   commit_transaction_now();
   if (mode_ == td::DbOpenMode::db_primary) {
-    before_query().ensure();
+    TRY_STATUS_PROMISE(promise, before_query());
   }
   destroyed_ = true;
 
@@ -1446,6 +1526,7 @@ void ArchiveSlice::destroy(td::Promise<td::Unit> promise) {
   packages_.clear();
   id_to_package_.clear();
   kv_ = nullptr;
+  reservation_.release();
 
   if (mode_ == td::DbOpenMode::db_primary) {
     delay_action([name = db_path_, attempt = 0,
@@ -1616,7 +1697,7 @@ void ArchiveSlice::truncate(BlockSeqno masterchain_seqno, ConstBlockHandle handl
     destroy(std::move(promise));
     return;
   }
-  before_query().ensure();
+  TRY_STATUS_PROMISE(promise, before_query());
   if (active_queries_ > 0) {
     LOG(INFO) << "TRUNCATE: wait for queries to finish";
     query_finish_waiters_.push_back(
@@ -1678,6 +1759,8 @@ void ArchiveSlice::truncate(BlockSeqno masterchain_seqno, ConstBlockHandle handl
   for (auto &[shard_prefix, package] : old_packages) {
     auto new_package = new_packages[shard_prefix];
     CHECK(new_package);
+    // The index committed below refers to this data.
+    new_package->sync();
     package->package = new_package;
     package->writer.reset();
     td::unlink(package->path).ensure();
@@ -1719,6 +1802,7 @@ void ArchiveSlice::truncate(BlockSeqno masterchain_seqno, ConstBlockHandle handl
       statistics_.pack_statistics->record_close(packages_.size() - new_packages_info.size());
     }
     packages_ = std::move(new_packages_info);
+    reserve_files(packages_.size()).ensure();
   }
 
   kv_->commit_transaction().ensure();
@@ -1838,6 +1922,17 @@ td::Status ArchiveSlice::repair_pack_files(std::string path_new, std::string pat
   return td::Status::OK();
 }
 
+size_t bounded_open_archive_files(size_t configured, td::uint64 descriptor_limit) {
+  if (configured == 0 || descriptor_limit == 0) {
+    return configured;
+  }
+  return static_cast<size_t>(std::min<td::uint64>(configured, archive_descriptor_share(descriptor_limit)));
+}
+
+td::uint64 archive_descriptor_share(td::uint64 descriptor_limit) {
+  return descriptor_limit == 0 ? 0 : std::max<td::uint64>(descriptor_limit / 2, 1);
+}
+
 static std::tuple<td::uint32, bool, bool> to_tuple(const PackageId &id) {
   return {id.id, id.temp, id.key};
 }
@@ -1882,18 +1977,32 @@ void ArchiveLru::set_permanent_slices(std::vector<PackageId> ids) {
   enforce_limit();
 }
 
+void ArchiveLru::evict_one() {
+  if (lru_.empty()) {
+    return;
+  }
+  auto it = lru_.begin();
+  auto &info = slices_.at(to_tuple(it->second));
+  lru_.erase(it);
+  total_files_ -= info.files_count;
+  td::actor::send_closure(info.actor, &ArchiveSlice::close_files);
+  info.opened_idx = 0;
+}
+
 void ArchiveLru::enforce_limit() {
-  // Keeping one evictable slice open defeats the configured limit when a
-  // slice contains hundreds of per-shard package files. The currently written
-  // normal/key/temp slices are tracked as permanent and are never present in
-  // lru_, so it is safe to close the last non-permanent slice as well.
-  while (total_files_ > max_total_files_ && !lru_.empty()) {
-    auto it = lru_.begin();
-    auto it2 = slices_.find(to_tuple(it->second));
-    lru_.erase(it);
-    total_files_ -= it2->second.files_count;
-    td::actor::send_closure(it2->second.actor, &ArchiveSlice::close_files);
-    it2->second.opened_idx = 0;
+  // The most recently used evictable slice stays open even above the limit.
+  // One slice can hold hundreds of package files, so together with the
+  // permanent slices it can exceed the limit alone; closing it would make
+  // every read of an older slice open and close all of its files again. This
+  // counts slices, not descriptors: a slice with active queries closes only
+  // when they finish.
+  // It is closed too when the open files exceed the descriptor share: a slice
+  // is opened before the LRU hears of it, so there must be room for one more.
+  const auto must_close = [&] {
+    return lru_.size() > 1 || (descriptor_share_ != 0 && total_files_ > descriptor_share_);
+  };
+  while (total_files_ > max_total_files_ && !lru_.empty() && must_close()) {
+    evict_one();
   }
 }
 

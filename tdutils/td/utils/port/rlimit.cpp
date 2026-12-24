@@ -47,6 +47,14 @@ int get_rlimit_type(RlimitType rlim_type) {
 
 }  // namespace
 
+td::Result<td::uint64> get_rlimit(RlimitType rlim_type) {
+  struct rlimit r;
+  if (getrlimit(get_rlimit_type(rlim_type), &r) < 0) {
+    return td::Status::PosixError(errno, "failed getrlimit()");
+  }
+  return static_cast<td::uint64>(r.rlim_cur);
+}
+
 td::Status change_rlimit(RlimitType rlim_type, td::uint64 value, td::uint64 cap) {
   if (cap && value > cap) {
     return td::Status::Error("setrlimit(): bad argument");
@@ -94,6 +102,9 @@ td::Status change_maximize_rlimit(RlimitType rlim_type, td::uint64 value) {
   return td::Status::OK();
 }
 #else
+td::Result<td::uint64> get_rlimit(RlimitType rlim_type) {
+  return td::Status::Error("getrlimit not implemented on WINDOWS");
+}
 td::Status change_rlimit(RlimitType rlim, td::uint64 value) {
   return td::Status::Error("setrlimit not implemented on WINDOWS");
 }

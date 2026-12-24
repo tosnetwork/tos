@@ -122,11 +122,12 @@ both files.
 amounts, printed by the definitions the theorems use. `test-fee-table` here and a test in
 the Rust node's `block` crate hold the functions both nodes charge by to every row, so a cell or a
 bit too few is seen at any of those sizes, not only at the sizes of the 43 cases. The fine for a message
-that is not sent, and rent owed from before, are checked by the cases only.
+that is not sent is checked by the cases only.
 
 The gas used, the rent basis and the size of the message are inputs of the rules, not results. They are frozen
 in `transfer/cases.json`, and both nodes must observe the same. The rules are proved for all
-inputs; that the nodes follow them is shown for these cases only. Extra currencies, special
+inputs; that the nodes follow them is shown for these cases, and for receiving also by the random runs
+described below. Extra currencies, special
 accounts, the burn address, several actions in one transaction, messages above the size limits and
 accounts frozen or deleted for debt are outside the rules, and so is the collection of forwarding
 fees by the block. No model checker has read the nodes' transaction code: a step that both
@@ -167,6 +168,75 @@ It retains the previous handler for other sends and for trials that request fall
 
 The Rust node has the same functions, with its own proofs and a copy of the tables.
 
+### Receiving, and what comes back
+
+`lean/Transfer/Receive.lean` states what a message does to the account it reaches, up to the bounce:
+rent, including rent owed from before and rent that stays owed; the credit; how much of the value is
+left to buy gas; the gas; the fine of an action phase that failed; and the value and fee of the message
+that goes back, if what remains pays for it.
+
+- These amounts are those of `run` in the transfer rules, for a contract that fails and for one that
+  never starts (`received_is_run`, `received_is_skipped`), so nothing is lost (`received_conserves`).
+- What goes back is never more than what came (`returned_within_value`).
+- After a bounce the account holds what it held before less the rent (`bounced_restores`). The two nodes
+  get there differently: this one takes each amount off in turn, the Rust node puts the old balance
+  back. The theorem says that both are the same number.
+- The definitions are printed as `rules/receive.h` and `rules/receive.rs`, as for a send
+  (`received_is_printed`).
+
+`test-receive-rules` draws accounts, messages, prices, rent, gas and fines at random, up to the widths a
+block can hold, runs them through the real storage, credit, compute and bounce phases in the order of a
+block producer, and compares every balance, fee, debt and returned value with the printed rules,
+and checks that a bounce goes to the sender. It also sets the balance to where it just pays the rent, and the value of a returned message to the gas and to the least that pays
+for the bounce, each with one unit less and one more. It prints how many
+transactions took each path and fails if one was not taken. The Rust node runs whole transactions
+against the same printed rules. `test-receive-rules CASES SEED` runs a larger sample.
+
+`esbmc/receiving.cpp` proves the same of the source. `check.py` takes `prepare_storage_phase`,
+`prepare_credit_phase`, the booking of the fine of a failed action phase, the money part of
+`prepare_bounce_phase`, and the order of the phases in both `collator.cpp` and `validate-query.cpp`,
+unchanged; a boundary that is missing or not unique fails the check. Sixteen proofs, one for each way to
+fail, with and without the bounce flag, in the order of the producer and of the validator, hold the rent
+collected and owed, the credit, the funds and value the contract sees, the final balance, the total
+fees, the fees of the action phase and what goes back to the printed rules. They are for every balance, value, debt, rent, gas charge and fine
+of 120 bits, where balance and value together, and debt and rent together, stay below 120 bits, and
+every price of a bounce below 2^63: the node compares that price as a signed number. They are of version 17, with
+due payments and action fines enabled. The proofs run in unbounded integers, and every amount is shown
+to stay below 124 bits, so that no sum wraps. Such integers do not see an unsigned number being cut to
+fewer bits, so four of the proofs, which together run every part of the text except the order of the
+validator, are repeated with the real widths. Each proof also has to reach its hard case, and planted
+errors in every part have to be refuted. For each receiving and price control, ESBMC 8.9
+must exit with status 1 and report the exact expected assertion under the matching source file
+and function. Reachability requires the failure of `!hard_case` itself.
+`esbmc/prices.cpp` proves `compute_fwd_fees` and `get_first_part` with the 128-bit number of `tdutils`,
+for all 64-bit prices, 32-bit sizes and results below 2^64, and `compute_gas_price` for prices and
+amounts of gas of 32 bits and a flat price below 2^63, which the node adds as a signed number.
+
+`Transfer/Rent.lean` says what the rent is when the prices change: every second costs what the price in
+force in that second says, and the sum is rounded up once. The nodes add up the time of each price
+instead. `charged_is_accrued` proves that this is the same for any number of prices, `accrued_is_due`
+that with one price it is the rent of the transfer rules, and `accrued_split` that a payment in between
+never makes the rent less, and at most one unit more. `esbmc/rent.cpp` holds `add_partial_storage_payment`
+and `StoragePrices::compute_storage_fees`, unchanged, to these rules in two steps. One proves what a
+price comes to in any seconds, for prices below 2^40, cells and bits below 2^48 and any sum before it
+below 2^124. The other takes any amounts below 2^121 for that, which is what those widths allow, and
+proves which seconds each price gets, for up to eight prices and all times, and that the sum is rounded
+once. A special account, and one that has never paid, owe nothing. Both are in integers and are repeated
+with real widths, the first where cells, bits and seconds have at most one bit set, the second for up to
+three prices. That the pieces make the whole is by reading: the second passes the storage and the chain
+on to the first, which is asserted. The wide number and the list of prices are models, and the prices
+come in the order of their start, as the dictionary has them.
+
+What is a model there: the wide number, `CurrencyCollection`, the phase records, the compute phase, which
+charges any fee the balance covers, and the action phase up to where it books its fine. The size of
+the message that goes back is any size. The fee for storage is any fee there; `esbmc/rent.cpp` proves its amount. The message that goes back is proved up to its value and fees,
+not its bytes.
+
+In the random test the gas used, the
+fine and the size of the message that goes back are taken from the node and not derived. The return of a message whose account state grew too large, more than one storage price period,
+and writing the account back are not in it. Extra
+currencies, special accounts, and accounts frozen or deleted for their debt are outside of it.
+
 ## Why a green result means something
 
 - The assumptions can hold: `Witness.finalizes_two_slots` is a run, with a Byzantine validator,
@@ -187,7 +257,7 @@ The Rust node has the same functions, with its own proofs and a copy of the tabl
 | One history | a certificate counts each validator once | certificate assembly and verification | unit and certificate conformance tests | no proof over the source |
 | One history | a candidate's parent is certified and the gap skipped | the parent rule | Kani on the Rust rule; tests of both nodes | the views the rule is given come from node state, covered by tests only |
 | One signature per vote | two durable writes in order | the signing path | write failures and process cuts | no proof over the source |
-| Money is conserved | the rules are what a transaction does | the transaction executor | the 43 cases, boundary checks and single-send source proofs below | no end-to-end source proof of the transaction |
+| Money is conserved | the rules are what a transaction does | the transaction executor | the 43 cases, boundary checks, random receiving transactions and the single-send source proofs | no end-to-end source proof of the transaction |
 
 ## What is not proved
 
@@ -244,6 +314,10 @@ before reading each layout or committing the result. Each replay starts
 from a fresh transaction and checks the outcome, published messages,
 balances, counters, time and fee effects. Additional high-bit accounts
 exercise full-width admission and debit on either side of the balance limit.
+Build and run test-send-paths [seed] [cases] for random sends through both
+paths, with the same test controls. It requires the same outcome in every
+field of the action phase, and a minimum of cases for each layout and result
+that the checked path commits. CI runs it with the fixed default seed.
 
 The ordered SEND fields are ordinal, effective result (1 for skipped),
 remaining balance, fine, action fee excluding fine, forwarding fees,
@@ -328,8 +402,8 @@ of the projected states to separate evidence.
 
 ### Cell construction during retry
 
-Three ESBMC checks extract the production capacity, reserve, append,
-store and finalization code from `crypto/vm/cells/CellBuilder.cpp` and
+Three ESBMC checks extract the production constructor, capacity, reserve,
+append, store and finalization code from `crypto/vm/cells/CellBuilder.cpp` and
 `CellBuilder.h`. They run with unwind five for a maximum of four
 references. The checker also verifies the cell bounds in `CellTraits.h`.
 
@@ -351,22 +425,28 @@ references. The checker also verifies the cell bounds in `CellTraits.h`.
   1 through 64, the word supplied to the bit writer must recover the
   selected low bits and have zero padding. This check permits deliberate
   unsigned truncation in the left shift.
-* `link_field` runs both five-call expressions from `transaction.cpp`
-  with the actual one- and two-bit tags and unsigned overflow checking.
+* `link_field` checks that the production constructor starts with zero
+  bits and references. It runs both five-call expressions from
+  `transaction.cpp` with the actual one- and two-bit tags and unsigned
+  overflow checking. It follows `special` through `finalize_to`,
+  `finalize`, `finalize_novm` and `finalize_novm_nothrow` and checks
+  that both calls to `DataCell::create` request ordinary cells.
   It checks the payload and wrapper in creation order, the single child
   reference, the result and the reset after each creation. Payload lengths
   range from zero to 1,023 bits, independently of the original envelope.
 
-All 34 edits must violate assertions in the corresponding harness.
-The source cell supplies a disjoint 128-byte data array and four
-reference identifiers after virtualization at level zero. Creating a
-usage wrapper records its child index and preserves that identity.
-The model assumes valid decoded endpoints, successful ordinary
-creation without VM hooks and abstract reference ownership. These
-three proofs stop at the raw bit operations and cell creation.
-Separate checks below cover bit contents. Allocation, exceptions,
-virtualization, the usage tree implementation and final serialization
-remain outside this result.
+All 38 edits must violate assertions in the corresponding harness.
+Changing either initial count or forcing `special` to true in either
+forwarding call must fail the corresponding initial-state or cell-kind
+assertion. The source cell supplies a disjoint 128-byte data array and
+four reference identifiers after virtualization at level zero. Creating
+a usage wrapper records its child index and preserves that identity.
+The model assumes valid decoded endpoints and successful creation
+without VM hooks. It ignores the live-instance counter and abstracts
+reference ownership. These three proofs stop at the raw bit operations
+and cell creation. Separate checks below cover bit contents. Allocation,
+exceptions, virtualization, the usage tree implementation and final
+serialization remain outside this result.
 
 ### Writing a word into a cell
 

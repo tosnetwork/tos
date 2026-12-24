@@ -15,6 +15,9 @@ struct CellSlice;
 template <class T>
 struct Ref {
   unsigned id;
+  bool is_null() const {
+    return id == 0;
+  }
   bool not_null() const {
     return id != 0;
   }
@@ -104,7 +107,22 @@ static Span mutable_span(Ref<Cell> *ptr, unsigned count) {
   return {ptr, count};
 }
 template <class T>
-using Result = T;
+struct Result {
+  T value;
+  bool is_error() const {
+    return false;
+  }
+  int error() const {
+    assert(false);
+    return 0;
+  }
+  T ok() const {
+    return value;
+  }
+  T move_as_ok() {
+    return value;
+  }
+};
 namespace bitstring {
 static void bits_memcpy(unsigned char *dst, int offset, const unsigned char *src, int start, std::size_t length) {
   assert(dst == buffer);
@@ -134,7 +152,7 @@ static Creation made[2];
 static unsigned created;
 struct Cell {
   enum { max_refs = 4, max_bytes = 128, max_bits = 1023 };
-  static Ref<Cell> create(td::Slice data, unsigned bits, td::Span refs, bool special) {
+  static td::Result<Ref<Cell>> create(td::Slice data, unsigned bits, td::Span refs, bool special) {
     assert(created < 2 && data.data == buffer && data.bytes == 128);
     assert(bits <= 1023 && refs.count <= 4);
     auto &out = made[created];
@@ -146,7 +164,7 @@ struct Cell {
     for (unsigned i = 0; i < refs.count; ++i) {
       out.refs[i] = refs.ptr[i];
     }
-    return {++created};
+    return {{++created}};
   }
 };
 using DataCell = Cell;
@@ -161,10 +179,41 @@ struct References {
   }
 };
 
+// The production constructor counts live instances. The retry runs without
+// a VM registration hook and DataCell::create above always succeeds.
+struct Counter {
+  void add(int) {
+  }
+};
+static Counter get_thread_safe_counter() {
+  return {};
+}
+struct VmStateInterface {
+  static VmStateInterface *get() {
+    return nullptr;
+  }
+  void register_cell_create() {
+    assert(false);
+  }
+  void register_new_cell(Ref<Cell> &) {
+    assert(false);
+  }
+};
+struct CellWriteError {};
+struct Quiet {
+  template <class T>
+  void operator<<(T) const {
+    assert(false);
+  }
+};
+#define LOG(x) Quiet()
+#define CHECK(x) assert(x)
+
 struct CellBuilder {
   unsigned bits, refs_cnt;
   References refs;
   unsigned char data[Cell::max_bytes];
+  CellBuilder();
   bool can_extend_by(std::size_t, unsigned) const;
   bool can_extend_by(std::size_t) const;
   bool prepare_reserve(std::size_t);
@@ -178,10 +227,8 @@ struct CellBuilder {
   void ensure_throw(bool cond) const {
     assert(cond);
   }
-  // Successful ordinary creation without a VM registration hook.
-  Ref<Cell> finalize(bool special) {
-    return finalize_novm_nothrow(special);
-  }
+  Ref<DataCell> finalize_novm(bool special);
+  Ref<DataCell> finalize(bool special);
 #include <builder_header.inc>
 };
 #include <builder.inc>
@@ -205,7 +252,9 @@ static CellSlice view(const SourceCell &src, const Payload &p) {
 
 extern "C" void append_slice() {
   const Payload prefix = payload(), tail = payload();
-  CellBuilder b{prefix.bits, prefix.count, {}};
+  CellBuilder b;
+  b.bits = prefix.bits;
+  b.refs_cnt = prefix.count;
   buffer = b.data;
   for (unsigned i = 0; i < 4; ++i) {
     b.refs[i] = prefix.refs[i];
@@ -243,7 +292,9 @@ extern "C" void append_slice() {
 
 extern "C" void store_field() {
   const Payload prefix = payload();
-  CellBuilder b{prefix.bits, prefix.count, {}};
+  CellBuilder b;
+  b.bits = prefix.bits;
+  b.refs_cnt = prefix.count;
   buffer = b.data;
   for (unsigned i = 0; i < 4; ++i) {
     b.refs[i] = prefix.refs[i];
@@ -284,7 +335,9 @@ extern "C" void link_field() {
     return;
   }
   const bool init = nondet_uint() % 2;
-  CellBuilder cb{};
+  CellBuilder cb;
+  assert(cb.bits == 0);
+  assert(cb.refs_cnt == 0);
   buffer = cb.data;
   Ref<Cell> cell{};
   struct Message {
