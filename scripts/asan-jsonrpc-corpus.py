@@ -5,6 +5,13 @@ Run against an ASAN build of validator-engine. The point is not that the
 assertions pass -- most of these requests are expected to fail at the
 application level -- but that the sanitizer stays quiet while they do.
 
+Two things are required all the same, because without them the
+getBlockProduction section exercises nothing past its first query and a
+quiet sanitizer would mean nothing: the node serves a masterchain head
+above zero, and a well-formed getBlockProduction request is answered with
+a result that lists validators. If either is missing the script says so
+and exits nonzero.
+
 The batch cases are the ones that matter most. A parsed JSON value
 borrows from the buffer it was decoded from, and the batch driver resumes
 on a later actor message, so elements after the first are read once the
@@ -17,8 +24,22 @@ Usage: asan-corpus.py http://127.0.0.1:8081/
 
 import concurrent.futures
 import sys
+import time
 
 import requests
+
+# How long the node is given to serve a masterchain head, and the pause
+# between two tries of a required request.
+HEAD_WAIT_SECONDS = 180
+RETRY_PAUSE_SECONDS = 3
+# How many times the required getBlockProduction request is tried: it comes
+# after the bursts of its section, and a refusal for load says nothing about
+# whether the method is served.
+PRODUCTION_ATTEMPTS = 5
+
+
+class MissingPrerequisite(Exception):
+    """Something the getBlockProduction section cannot do its work without."""
 
 
 def post_raw(base, body, timeout=15):
@@ -227,7 +248,13 @@ def main() -> int:
     # query. The whole section stays well inside the per-source request
     # budget, so the sections after it are still served.
     print("getBlockProduction")
-    case("a chain to read from", lambda: _wait_for_head(base))
+    # Not through case(): that reports a failure and carries on, and here
+    # carrying on would end every request below at its first query.
+    try:
+        head = wait_for_head(base)
+    except MissingPrerequisite as exc:
+        return _missing(exc)
+    print(f"  ok    a chain to read from (masterchain head {head})")
     # Before anything is kept: more requests at once than one block takes
     # waiters and than the server computes blocks. Some are answered and some
     # refused, all while others wait on a computation.
@@ -329,6 +356,14 @@ def main() -> int:
             timeout=60,
         ),
     )
+    # Everything above in this section is allowed to be refused. This is not:
+    # it is what shows the requests reached the method at all.
+    try:
+        validators = require_block_production(base)
+    except MissingPrerequisite as exc:
+        return _missing(exc)
+    print(f"  ok    getBlockProduction answered with {validators} validator(s)")
+
     print("connection handling")
     case("headers then abandon", lambda: _abandon(base))
     case("probe burst", lambda: [requests.get(base + "readyz", timeout=10) for _ in range(40)])
@@ -367,23 +402,69 @@ def _abandon(base):
     sock.close()
 
 
-def _wait_for_head(base, seconds=180):
-    """Wait, within a bound, until the node answers with a masterchain head."""
-    import time
+def _missing(exc):
+    print(f"  FAIL  {exc}")
+    print(f"asan-jsonrpc-corpus: FAIL: {exc}", file=sys.stderr)
+    return 1
 
-    deadline = time.monotonic() + seconds
+
+def _result_of(base, method, timeout):
+    """The `result` object of one well-formed request, or None with the reason."""
+    try:
+        answer = post_json(
+            base, {"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}, timeout
+        ).json()
+    except (requests.RequestException, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    if not isinstance(answer, dict) or not isinstance(answer.get("result"), dict):
+        return None, f"no result: {str(answer)[:200]}"
+    return answer["result"], ""
+
+
+def served_head(base):
+    """The masterchain seqno the node serves now; with None, why there is none."""
+    result, reason = _result_of(base, "getMasterchainInfo", 15)
+    if result is None:
+        return None, reason
+    last = result.get("last")
+    seqno = last.get("seqno") if isinstance(last, dict) else None
+    if isinstance(seqno, bool) or not isinstance(seqno, int) or seqno <= 0:
+        return None, f"masterchain head seqno is {seqno!r}"
+    return seqno, ""
+
+
+def wait_for_head(base):
+    """Wait, within a bound, for a masterchain head above zero; return its seqno."""
+    deadline = time.monotonic() + HEAD_WAIT_SECONDS
     while True:
-        try:
-            answer = post_json(
-                base, {"jsonrpc": "2.0", "id": 1, "method": "getMasterchainInfo", "params": {}}
-            ).json()
-            if "result" in answer:
-                return
-        except (requests.RequestException, ValueError):
-            pass
+        seqno, reason = served_head(base)
+        if seqno is not None:
+            return seqno
         if time.monotonic() > deadline:
-            raise TimeoutError("the node served no masterchain head; the reads below end early")
-        time.sleep(3)
+            raise MissingPrerequisite(
+                f"the node at {base} served no masterchain head above zero within "
+                f"{HEAD_WAIT_SECONDS} s ({reason}); getBlockProduction has nothing to read"
+            )
+        time.sleep(RETRY_PAUSE_SECONDS)
+
+
+def require_block_production(base):
+    """Require one getBlockProduction result that lists validators; return how many."""
+    reason = ""
+    for attempt in range(PRODUCTION_ATTEMPTS):
+        if attempt:
+            time.sleep(RETRY_PAUSE_SECONDS)
+        result, reason = _result_of(base, "getBlockProduction", 60)
+        if result is None:
+            continue
+        validators = result.get("validators")
+        if isinstance(validators, list) and validators:
+            return len(validators)
+        reason = f"a result without validators: {str(result)[:200]}"
+    raise MissingPrerequisite(
+        f"no getBlockProduction request to {base} was answered with a result that lists "
+        f"validators in {PRODUCTION_ATTEMPTS} tries (last: {reason}); the method was not exercised"
+    )
 
 
 def _send_and_drop(base, seqno):
