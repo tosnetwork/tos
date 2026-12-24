@@ -62,6 +62,12 @@ jobs:
       - name: Prove the protocol, audit the axioms and compare the tables
         run: python3 formal/check.py theorems
 
+      - name: Model-check the quorum arithmetic and the settlement of a send
+        run: python3 formal/check.py bounded
+
+      - name: Require each broken variant to be refused
+        run: python3 formal/check.py mutants
+
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         # The version is pinned to scripts/build-tool-pins.json, so the step
         # never looks up the latest release over the GitHub API.
@@ -75,9 +81,3 @@ jobs:
 
       - name: Compute the transfer results again from the proved rules
         run: uv run --no-sync python formal/transfer/replay.py --partial --rules formal/lean/.lake/build/bin/transfers
-
-      - name: Model-check the quorum arithmetic and the settlement of a send
-        run: python3 formal/check.py bounded
-
-      - name: Require each broken variant to be refused
-        run: python3 formal/check.py mutants
