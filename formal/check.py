@@ -1006,7 +1006,7 @@ def completion(broken: bool) -> None:
 BIT_PRECISE = [
     (name, "--bitwuzla")
     for name in ("skipped_bounce_collated", "failed_bounce_collated", "failed_plain_collated", "fined_plain_collated",
-                 "succeeded_bounce_collated")
+                 "succeeded_bounce_collated", "outgrown_plain_collated")
 ]  # fmt: skip
 # Pin a complete property, even when one edit breaks several rules.
 RENT_PAID = ("follows", "amount(t.storage_phase->fees_collected) == paid")
@@ -1095,9 +1095,12 @@ RECEIVING_MUTANTS = (
     ("done", "ap.action_fine, ap.fail_action_fine", "ap.action_fine, td::zero_refint()", "outgrown_bounce_checked", FINE),
     ("done", "end_lt = ap.end_lt;", "", "succeeded_plain_collated", LATER),
     ("done", "end_lt = ap.end_lt = start_lt + 1;", "", "outgrown_plain_collated", ONE_LATER),
+    ("done", "end_lt = ap.end_lt = start_lt + 1;", "end_lt = ap.end_lt = (unsigned short)(start_lt + 1);",
+     "outgrown_plain_collated", ONE_LATER, "--bitwuzla"),
     ("done", "new_code = ap.new_code;", "", "succeeded_bounce_checked", CODE),
     ("done", "new_data = compute_phase->new_data;", "", "succeeded_plain_checked", DATA),
     ("done", "ap.result_arg = 0;", "", "succeeded_bounce_collated", RESULT),
+    ("done", "ap.result_code = 0;", "", "succeeded_plain_checked", RESULT),
     ("collate", "trans->action_phase->state_exceeds_limits || ", "", "outgrown_bounce_collated", BOUNCE),
     ("validate", "trs->action_phase->state_exceeds_limits || ", "", "outgrown_bounce_checked", BOUNCE),
 )  # fmt: skip

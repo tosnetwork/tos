@@ -220,7 +220,7 @@ nor is the index of an action that is told with a failure; what is written back 
 them, nor how the limits are read from the configuration. They are of version 17, with
 due payments and action fines enabled. The proofs run in unbounded integers, and every amount is shown
 to stay below 124 bits, so that no sum wraps. Such integers do not see an unsigned number being cut to
-fewer bits, so five of the proofs, which together run every part of the text except the order of the
+fewer bits, so six of the proofs, which together run every part of the text except the order of the
 validator, are repeated with the real widths. Each proof also has to reach its hard case, and planted
 errors in every part have to be refuted. For each receiving and price control, ESBMC 8.9
 must exit with status 1 and report the exact expected assertion under the matching source file
