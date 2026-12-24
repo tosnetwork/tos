@@ -1942,7 +1942,10 @@ TEST(BlockProductionServer, the_deadline_ends_the_call_and_late_answers_change_n
   ASSERT_EQ(backend->counts().stats, 4 + static_cast<int>(chain.spec.cp34.size()));
 }
 
-TEST(BlockProductionServer, a_result_that_arrives_after_the_deadline_is_answered_as_the_deadline) {
+// A request whose result reaches it in time and whose deadline passes before
+// it takes the result. With `kept`, the result comes from the kept results;
+// otherwise from a computation of the request's own.
+void result_arrives_then_the_deadline_passes(bool kept) {
   // The request's alarm is an event in its queue like any other, so the
   // result for its block can reach it after the deadline and before the
   // alarm. The seam holds the request at exactly that point -- the result has
@@ -1956,49 +1959,55 @@ TEST(BlockProductionServer, a_result_that_arrives_after_the_deadline_is_answered
     // When the request was reached by its result, by the server's clock.
     std::atomic<double> reached_at{0};
   };
-  for (int kept = 0; kept < 2; kept++) {
-    auto backend = std::make_shared<Backend>();
-    backend->add(chain.point);
-    auto seam = std::make_shared<Seam>();
-    bp::Limits limits;
-    limits.call_deadline_seconds = deadline_seconds;
-    limits.before_completion = [seam, deadline_seconds] {
-      seam->entered++;
-      if (!seam->armed) {
-        return;
-      }
-      const double reached_at = td::Time::now();
-      seam->reached_at = reached_at;
-      // The call began before this moment, so its deadline is before
-      // `reached_at + deadline_seconds`.
-      while (td::Time::now() < reached_at + deadline_seconds + 0.02) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      }
-    };
-    Fixture fixture(backend, limits);
-    if (kept) {
-      // The result is already kept: the late request is handed it without a
-      // computation of its own.
-      ASSERT_EQ(fixture.call(seqno_params(5000)), ok_body("1", chain.expected));
-      ASSERT_EQ(seam->entered.load(), 1);
+  auto backend = std::make_shared<Backend>();
+  backend->add(chain.point);
+  auto seam = std::make_shared<Seam>();
+  bp::Limits limits;
+  limits.call_deadline_seconds = deadline_seconds;
+  limits.before_completion = [seam, deadline_seconds] {
+    seam->entered++;
+    if (!seam->armed) {
+      return;
     }
-    const int before = seam->entered.load();
-    seam->armed = true;
-    const double began_at = td::Time::now();
-    auto body = fixture.call(seqno_params(5000), "7");
-    seam->armed = false;
-    ASSERT_EQ(seam->entered.load(), before + 1);
-    // The result reached the request inside the deadline, so nothing but the
-    // request's own reading of the time can have refused it.
-    ASSERT_TRUE(seam->reached_at.load() < began_at + deadline_seconds);
-    ASSERT_TRUE(has_error(body, "UPSTREAM_UNAVAILABLE", -32603, true));
-    ASSERT_TRUE(body.find("the call's deadline passed") != std::string::npos);
-    ASSERT_TRUE(body.find("\"id\":7") != std::string::npos);
-    // The result itself was in time and is kept: the next request is answered
-    // from it, and the block was computed once in all.
-    ASSERT_EQ(fixture.call(seqno_params(5000), "8"), ok_body("8", chain.expected));
-    ASSERT_EQ(backend->counts().config, 1);
+    const double reached_at = td::Time::now();
+    seam->reached_at = reached_at;
+    // The call began before this moment, so its deadline is before
+    // `reached_at + deadline_seconds`.
+    while (td::Time::now() < reached_at + deadline_seconds + 0.02) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+  Fixture fixture(backend, limits);
+  if (kept) {
+    // The result is already kept: the late request is handed it without a
+    // computation of its own.
+    ASSERT_EQ(fixture.call(seqno_params(5000)), ok_body("1", chain.expected));
+    ASSERT_EQ(seam->entered.load(), 1);
   }
+  const int before = seam->entered.load();
+  seam->armed = true;
+  const double began_at = td::Time::now();
+  auto body = fixture.call(seqno_params(5000), "7");
+  seam->armed = false;
+  ASSERT_EQ(seam->entered.load(), before + 1);
+  // The result reached the request inside the deadline, so nothing but the
+  // request's own reading of the time can have refused it.
+  ASSERT_TRUE(seam->reached_at.load() < began_at + deadline_seconds);
+  ASSERT_TRUE(has_error(body, "UPSTREAM_UNAVAILABLE", -32603, true));
+  ASSERT_TRUE(body.find("the call's deadline passed") != std::string::npos);
+  ASSERT_TRUE(body.find("\"id\":7") != std::string::npos);
+  // The result itself was in time and is kept: the next request is answered
+  // from it, and the block was computed once in all.
+  ASSERT_EQ(fixture.call(seqno_params(5000), "8"), ok_body("8", chain.expected));
+  ASSERT_EQ(backend->counts().config, 1);
+}
+
+TEST(BlockProductionServer, a_computed_result_that_arrives_after_the_deadline_is_answered_as_the_deadline) {
+  result_arrives_then_the_deadline_passes(false);
+}
+
+TEST(BlockProductionServer, a_kept_result_that_arrives_after_the_deadline_is_answered_as_the_deadline) {
+  result_arrives_then_the_deadline_passes(true);
 }
 
 TEST(BlockProductionServer, a_backend_that_never_answers_meets_the_deadline) {
