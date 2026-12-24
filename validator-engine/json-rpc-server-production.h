@@ -327,15 +327,15 @@ std::string render_block_production(const BlockIdExt &block, td::uint32 block_ut
 // actor.
 //
 // The byte bound is a bound on memory, so an entry is charged the capacity of
-// the string it keeps and not the length of its text. The string kept is an
-// exactly sized copy: a rendered result arrives in a buffer that grew as it
-// was written and can be far larger than what it holds.
+// the string it keeps and not the length of its text. The string kept is a
+// compact copy, built from the text alone: a rendered result arrives in a
+// buffer that grew as it was written and can be far larger than what it holds.
 class ResultCache {
  public:
   ResultCache(std::size_t max_entries, std::size_t max_bytes);
   // The result for `block`, marking it most recently used; null when absent.
   std::shared_ptr<const std::string> find(const BlockIdExt &block);
-  // Copies `result` into an exactly sized shared string and returns it; never
+  // Copies `result` into a compact shared string and returns it; never
   // null. The copy is kept for `block`, and entries are evicted until both
   // bounds hold, unless its capacity alone is over the byte bound: then it is
   // returned without being kept and nothing is evicted.
