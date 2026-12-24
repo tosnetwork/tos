@@ -406,7 +406,8 @@ def completion(broken: bool) -> None:
 # each part of the text with its real widths as well, which is slower.
 BIT_PRECISE = [
     (name, "--bitwuzla")
-    for name in ("skipped_bounce_collated", "failed_bounce_collated", "failed_plain_collated", "fined_plain_collated")
+    for name in ("skipped_bounce_collated", "failed_bounce_collated", "failed_plain_collated", "fined_plain_collated",
+                 "succeeded_bounce_collated")
 ]  # fmt: skip
 # Pin a complete property, even when one edit breaks several rules.
 RENT_PAID = ("follows", "amount(t.storage_phase->fees_collected) == paid")
@@ -416,17 +417,24 @@ VALUE_SEEN = (
 )
 RENT_DUE = ("follows", "amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owed")
 FUNDS = ("follows", "amount(t.funds.tomis) == funds")
-SENT = ("follows", "t.sent == goes_back")
+SENT = (
+    "follows",
+    "t.sent == goes_back && (!goes_back || amount(t.returned.tomis) == receive_rules::left(back, t.in.price))",
+)
 FEES = ("follows", "amount(t.total_fees.tomis) == fees")
 FINE = ("follows", "outcome < fined || amount(t.action_phase->action_fine) == fined_for")
 BOOKED = ("follows", "outcome < fined || amount(t.action_phase->total_action_fees) == booked")
 LEFT = ("follows", "amount(t.balance.tomis) == left")
+LATER = ("follows", "t.end_lt == t.in.end_lt")
+ONE_LATER = ("follows", "t.end_lt == t.start_lt + 1 && t.action_phase->end_lt == t.start_lt + 1")
+CODE = ("follows", "t.new_code.id == (t.in.new_code ? t.in.new_code : old_code)")
+DATA = ("follows", "t.new_data.id == t.compute_phase->new_data.id")
+RESULT = ("follows", "t.action_phase->result_code == 0 && t.action_phase->result_arg == 0")
 GONE = (
     "follows",
     "t.acc_status == (t.in.extras_left ? Account::acc_uninit : Account::acc_deleted)",
 )
 FWD_FEE = ("follows", "t.bounce_phase->fwd_fees == receive_rules::left(t.in.price, t.in.first)")
-RETURNED_VALUE = ("follows", "amount(t.returned.tomis) == receive_rules::left(back, t.in.price)")
 FWD_INPUT = ("compute_fwd_fees", "cells == in.cells && bits == in.bits")
 STATUS = (
     "follows",
@@ -451,13 +459,13 @@ RECEIVING_MUTANTS = (
     ("storage", "msg_balance_remaining.tomis = balance.tomis;", "", "failed_plain_collated", VALUE_SEEN),
     ("storage", "due_payment = total_due;", "", "skipped_bounce_collated", RENT_DUE),
     ("credit", "balance += msg_balance_remaining;", "", "skipped_bounce_collated", FUNDS),
-    ("fine", "msg_balance_remaining = msg_balance_remaining_before_actions;", "", "returned_bounce_collated", RETURNED_VALUE),
+    ("fine", "msg_balance_remaining = msg_balance_remaining_before_actions;", "", "returned_bounce_collated", SENT),
     ("fine", "total_fees += ap.action_fine;", "", "fined_plain_collated", FEES),
     ("cap", "action_fine + fail_action_fine, balance", "action_fine, balance", "fined_plain_collated", FINE),
     ("bounce", "msg_balance.tomis -= compute_phase->gas_fees;", "", "failed_bounce_collated", SENT),
-    ("bounce", "msg_balance.tomis -= action_phase->action_fine;", "", "returned_bounce_collated", RETURNED_VALUE),
+    ("bounce", "msg_balance.tomis -= action_phase->action_fine;", "", "returned_bounce_collated", SENT),
     ("bounce", "bp.fwd_fees -= bp.fwd_fees_collected;", "", "skipped_bounce_collated", FWD_FEE),
-    ("bounce", "td::make_refint(bp.fwd_fees)", "td::make_refint((unsigned)bp.fwd_fees)", "skipped_bounce_collated", RETURNED_VALUE,
+    ("bounce", "td::make_refint(bp.fwd_fees)", "td::make_refint((unsigned)bp.fwd_fees)", "skipped_bounce_collated", SENT,
      "--bitwuzla"),
     ("bounce", "sstat.cells, sstat.bits", "sstat.bits, sstat.cells", "skipped_bounce_collated", FWD_INPUT),
     ("fine", "ap.total_action_fees = ap.action_fine;", "ap.total_action_fees = td::zero_refint();",
@@ -486,6 +494,11 @@ RECEIVING_MUTANTS = (
     ("done", "msg_balance_remaining = msg_balance_remaining_before_actions;", "", "outgrown_bounce_collated", SENT),
     ("done", "balance.tomis -= ap.action_fine;", "", "outgrown_plain_checked", LEFT),
     ("done", "ap.action_fine, ap.fail_action_fine", "ap.action_fine, td::zero_refint()", "outgrown_bounce_checked", FINE),
+    ("done", "end_lt = ap.end_lt;", "", "succeeded_plain_collated", LATER),
+    ("done", "end_lt = ap.end_lt = start_lt + 1;", "", "outgrown_plain_collated", ONE_LATER),
+    ("done", "new_code = ap.new_code;", "", "succeeded_bounce_checked", CODE),
+    ("done", "new_data = compute_phase->new_data;", "", "succeeded_plain_checked", DATA),
+    ("done", "ap.result_arg = 0;", "", "succeeded_bounce_collated", RESULT),
     ("collate", "trans->action_phase->state_exceeds_limits || ", "", "outgrown_bounce_collated", BOUNCE),
     ("validate", "trs->action_phase->state_exceeds_limits || ", "", "outgrown_bounce_checked", BOUNCE),
 )  # fmt: skip

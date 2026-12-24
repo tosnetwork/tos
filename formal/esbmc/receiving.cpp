@@ -310,7 +310,7 @@ struct Inputs {
   // Of actions that succeeded: the fees without the fines, what is left and what is reserved.
   td::RefInt256 collected, remaining, reserved;
   bool delete_req, extras_left;
-  unsigned out_msgs;
+  unsigned out_msgs, new_code, end_lt;
 };
 
 // prices.cpp has the proof of the price and of its first part.
@@ -398,6 +398,9 @@ struct Transaction {
     ap.reserved_balance = in.reserved;
     ap.acc_delete_req = in.delete_req;
     ap.out_msgs = in.out_msgs;
+    ap.new_code = {in.new_code};
+    ap.end_lt = in.end_lt;
+    ap.result_arg = nondet_int();
     msg_balance_remaining_before_actions = msg_balance_remaining;
     msg_balance_remaining.tomis.n = nondet_ulong();
     // clang-format off
@@ -478,8 +481,9 @@ static u128 amount(const td::RefInt256& x) {
 static void follows(Outcome outcome, bool bounce, bool collate) {
   const u128 limit = u128{kHalf} * kHalf;
   Transaction t{};
-  t.in = {outcome, nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong(), coins(),       coins(),
-          coins(), coins(),        coins(),        coins(),        nondet_bool(),  nondet_bool(), nondet_uint()};
+  t.in = {outcome,       nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong(), coins(),
+          coins(),       coins(),        coins(),        coins(),        coins(),        nondet_bool(),
+          nondet_bool(), nondet_uint(),  nondet_uint(),  nondet_uint()};
   // The node compares the price of a bounce as a signed number.
   __ESBMC_assume(t.in.price <= INT64_MAX && t.in.first <= t.in.price);
   const td::RefInt256 balance = coins(), value = coins(), owed_before = coins(), accrued = coins();
@@ -492,6 +496,11 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
   t.due_payment = owed_before;
   t.now = 1;
   t.bounce_enabled = bounce;
+  const unsigned old_code = nondet_uint(), old_data = nondet_uint();
+  t.new_code = {old_code};
+  t.new_data = {old_data};
+  t.start_lt = nondet_uint();
+  __ESBMC_assume(t.start_lt < 1000000);
   const int status = nondet_int();
   __ESBMC_assume(status == Account::acc_active || status == Account::acc_uninit || status == Account::acc_frozen);
   const bool extras = nondet_bool();
@@ -547,6 +556,15 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
   assert(t.balance.extra.there == (outcome == succeeded ? t.in.extras_left : extras));
   assert(outcome < fined || t.action_phase->success == (outcome == succeeded));
   assert(t.out_msgs == (outcome == succeeded ? t.in.out_msgs : 0));
+  if (outcome == succeeded) {
+    assert(t.new_data.id == t.compute_phase->new_data.id);
+    assert(t.new_code.id == (t.in.new_code ? t.in.new_code : old_code));
+    assert(t.end_lt == t.in.end_lt);
+    assert(t.action_phase->result_code == 0 && t.action_phase->result_arg == 0);
+  } else if (outcome == outgrown) {
+    assert(t.end_lt == t.start_lt + 1 && t.action_phase->end_lt == t.start_lt + 1);
+    assert(t.action_phase->result_code == 50);
+  }
   const u128 fined_for = outcome == succeeded ? amount(t.in.fine) : fine;
   const u128 booked = outcome == succeeded ? action_fees : fine;
   assert(outcome < fined || amount(t.action_phase->action_fine) == fined_for);
@@ -555,7 +573,9 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
   assert(amount(t.funds.tomis) == funds);
   assert(amount(t.value_seen.tomis) == (bounce ? amount(value) : receive_rules::lesser(amount(value), funds)));
   assert(static_cast<bool>(t.bounce_phase) == returned);
-  assert(t.sent == goes_back);
+  // One message with the rest of the value, or none.
+  const u128 back = goes_back ? receive_rules::left(amount(value), spent) : 0;
+  assert(t.sent == goes_back && (!goes_back || amount(t.returned.tomis) == receive_rules::left(back, t.in.price)));
   if (returned) {
     assert(t.bounce_phase->ok == goes_back && t.bounce_phase->nofunds == !goes_back);
   }
@@ -565,10 +585,8 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
     fees += action_fees;
   }
   if (goes_back) {
-    const u128 back = receive_rules::left(amount(value), spent);
     left = receive_rules::left(left, back);
     fees += t.in.first;
-    assert(amount(t.returned.tomis) == receive_rules::left(back, t.in.price));
     assert(t.bounce_phase->fwd_fees_collected == t.in.first);
     assert(t.bounce_phase->fwd_fees == receive_rules::left(t.in.price, t.in.first));
   }

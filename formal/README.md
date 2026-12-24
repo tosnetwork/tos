@@ -213,11 +213,12 @@ every price of a bounce below 2^63: the node compares that price as a signed num
 limits on debt, for an active, an uninitialized and a frozen account, with and without extra currencies, and
 prove its state after the storage phase; that the actions of a success took from the balance what they
 sent and paid, and that only a send of all that there is asks for a deletion, is assumed; whether a
-state is above its limits is an input; what is written back at the end is not in
+state is above its limits is an input, and so what is put back of code, data and libraries then is not covered,
+nor is the index of an action that is told with a failure; what is written back at the end is not in
 them, nor how the limits are read from the configuration. They are of version 17, with
 due payments and action fines enabled. The proofs run in unbounded integers, and every amount is shown
 to stay below 124 bits, so that no sum wraps. Such integers do not see an unsigned number being cut to
-fewer bits, so four of the proofs, which together run every part of the text except the order of the
+fewer bits, so five of the proofs, which together run every part of the text except the order of the
 validator, are repeated with the real widths. Each proof also has to reach its hard case, and planted
 errors in every part have to be refuted. For each receiving and price control, ESBMC 8.9
 must exit with status 1 and report the exact expected assertion under the matching source file
