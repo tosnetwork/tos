@@ -791,16 +791,30 @@ int main(int argc, char** argv) {
                          }
                          return td::Status::OK();
                        });
-  p.add_checked_option('\0', "control", "switch one verifier rule off; the run is then expected to fail",
-                       [&](td::Slice arg) -> td::Status {
-                         ro_verify::Rule rule;
-                         if (!ro_verify::parse_rule(arg, rule)) {
-                           return td::Status::Error(PSLICE() << "unknown rule " << arg);
-                         }
-                         options.rules = options.rules.without(rule);
-                         options.control = arg.str();
-                         return td::Status::OK();
-                       });
+  p.add_checked_option(
+      '\0', "control",
+      "switch off one of allow-equal, key-copy, branch-first, real-complete; the run is then expected to fail",
+      [&](td::Slice arg) -> td::Status {
+        ro_verify::Rule rule;
+        if (!ro_verify::parse_rule(arg, rule)) {
+          return td::Status::Error(PSLICE() << "unknown rule " << arg);
+        }
+        // A healthy server never sends a wrong block id, contradictory
+        // metadata or a substituted proof, so switching those rules off
+        // changes nothing here and would show nothing. Only the rules
+        // whose absence an honest answer exposes are accepted; the others
+        // are exercised by the in-process cases, which construct the bad
+        // answers.
+        if (rule != ro_verify::Rule::AllowEqual && rule != ro_verify::Rule::KeyCopy &&
+            rule != ro_verify::Rule::BranchFirst && rule != ro_verify::Rule::RealComplete) {
+          return td::Status::Error(PSLICE() << "rule " << arg
+                                            << " cannot be shown against a live server; the live controls are "
+                                               "allow-equal, key-copy, branch-first and real-complete");
+        }
+        options.rules = options.rules.without(rule);
+        options.control = arg.str();
+        return td::Status::OK();
+      });
   auto status = p.run(argc, argv);
   if (status.is_error() || options.global_config.empty()) {
     std::printf(
