@@ -46,8 +46,9 @@ The acceptance function, one call per case.
 Every rule has cases that pass it and cases that stop at it, with its
 boundaries: a clock 60 and 61 seconds either side of `issued_at`, a held
 record one second older, equal and one second newer, a pair in each single
-set, the halves of two different members, one transport key on two seats, and
-for each rule a case that also breaks a later rule.
+set, the halves of two different members, and one transport key on two seats.
+Further cases break two rules at once and expect the earlier one, which fixes
+the order of the rules.
 
 ### `cache.json`
 

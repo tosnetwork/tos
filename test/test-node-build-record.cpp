@@ -798,6 +798,12 @@ std::vector<AcceptanceCase> acceptance_cases() {
     c.view.now = kT + 61;
     c.stored_issued_at = static_cast<td::int32>(kT + 5);
     cases.push_back(c);
+    auto e = base_case("clock-ahead-before-newer",
+                       "a record from too far ahead is reported as such before it is compared with the held one",
+                       V::issued_at_too_new);
+    e.view.now = kT - 61;
+    e.stored_issued_at = static_cast<td::int32>(kT);
+    cases.push_back(e);
   }
 
   // Rule 7.

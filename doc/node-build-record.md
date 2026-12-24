@@ -221,8 +221,16 @@ seat that is `none` or `stale` is counted under no version and no build, so a
 cache that holds nothing lists no version and no build at all. Seats and
 weight are separate figures and can disagree; neither is a forecast of a
 vote. The current and the next set are summarized separately and are never
-added together. If a count or a weight sum does not fit its integer type the
-summary is an error rather than a wrapped or capped figure.
+added together.
+
+Seat counts are unsigned 32-bit integers and weight sums are unsigned 64-bit
+integers. If any count or any sum of the reading does not fit, the whole
+summary is an error: no wrapped, capped or partial figure is given. An
+implementation with wider integers must fail at the same inputs.
+
+Versions are listed in ascending order. Builds are listed in ascending order
+of `client` as a signed number, and for one `client` in ascending order of
+the 20 commit bytes compared as unsigned bytes from the first.
 
 ## Bounds
 
