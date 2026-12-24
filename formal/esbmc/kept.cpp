@@ -362,7 +362,7 @@ void leaves() {
   const Hash hash = ended == kFroze ? made_hash : acc.state_hash;
   const bool own = hash == acc.addr;
   const u128 left = kept_rules::kept(standing, empty, own);
-  const u128 told = kept_rules::told(cfg.global_version, standing, empty, own);
+  const u128 told = kept_rules::told(cfg.global_version, standing, left);
 
   assert(t.compute_state(cfg));
 

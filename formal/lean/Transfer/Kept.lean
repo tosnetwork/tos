@@ -80,19 +80,15 @@ def standing : Standing → Nat
   | .frozen => 2
   | .active => 3
 
-def keptTerm (s empty own : Term) : Term :=
-  .ifLt s (.lit 2) (.ifEq empty (.lit 0) (.lit 1) (.lit 0))
-    (.ifEq s (.lit 2) (.ifEq own (.lit 0) (.lit 2) (.lit 1)) (.lit 3))
-
 def keptRule : Rule :=
   ⟨"kept", "What is written of an account. 0: nothing, 1: no state, 2: the hash of its state, 3: its state.",
-    ["ended", "empty", "own"], keptTerm (.arg 0) (.arg 1) (.arg 2)⟩
+    ["ended", "empty", "own"],
+    .ifEq (.arg 0) (.lit 3) (.lit 3)
+      (.ifEq (.arg 0) (.lit 2) (.sub (.lit 2) (.arg 2)) (.sub (.lit 1) (.arg 1)))⟩
 
 def toldRule : Rule :=
-  ⟨"told", "What the transaction tells of it, by the same numbers.", ["version", "ended", "empty", "own"],
-    .ifLt (.arg 0) (.lit 13)
-      (.ifEq (.arg 1) (.lit 2) (.lit 2) (keptTerm (.arg 1) (.arg 2) (.arg 3)))
-      (keptTerm (.arg 1) (.arg 2) (.arg 3))⟩
+  ⟨"told", "What the transaction tells of it, by the same numbers.", ["version", "ended", "written"],
+    .ifLt (.arg 0) (.lit 13) (.ifEq (.arg 1) (.lit 2) (.lit 2) (.arg 2)) (.arg 2)⟩
 
 def keptRules : List Rule := [keptRule, toldRule]
 
@@ -102,12 +98,10 @@ theorem kept_is_printed (s : Standing) (empty own : Bool) :
 
 theorem told_is_printed (version : Nat) (s : Standing) (empty own : Bool) :
     standing (told version s empty own) =
-      toldRule.apply [version, standing s, empty.toNat, own.toNat] := by
-  have tells : toldRule.apply [version, standing s, empty.toNat, own.toNat] =
-      if version < 13 then
-        if standing s = 2 then 2 else keptRule.apply [standing s, empty.toNat, own.toNat]
-      else keptRule.apply [standing s, empty.toNat, own.toNat] := rfl
-  rw [tells, ← kept_is_printed]
+      toldRule.apply [version, standing s, standing (kept s empty own)] := by
+  have tells (w : Nat) : toldRule.apply [version, standing s, w] =
+      if version < 13 then if standing s = 2 then 2 else w else w := rfl
+  rw [tells]
   by_cases h : version < 13 <;> cases s <;> simp [told, standing, h]
 
 end Printed

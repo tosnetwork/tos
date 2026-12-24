@@ -269,6 +269,19 @@ amounts come back is not covered. Reading the message, checking and rewriting th
 so is how much of the body comes back: the lines that take the 256 bits from the configuration are not in it. Whether a
 cell is an ordinary one is not looked at.
 
+`Transfer/Kept.lean` says what a transaction leaves of the account: nothing, a balance without a state, the hash
+of a frozen state, or the state. An account that is gone held nothing (`nothing_is_lost`), and what is written of
+a frozen account always waits for the state it was frozen with (`way_back`), also where the hash is left out because it is the
+address. The rules are printed as `rules/kept.h` and `rules/kept.rs`.
+
+`esbmc/kept.cpp` holds `compute_state` and `commit` to them, with `deactivate`, `forget_addr_rewrite_length` and `store_acc_status`.
+Five proofs, one for each thing the phases can leave (a deleted account, one without a state, one that froze just now or
+before, an active one), prove every field that is written and its order, the state a frozen hash is made of, the status that the
+transaction tells, and what the next transaction of the block finds, for amounts below 2^120 and versions 12 to 17. A debt
+stays with an account that was deleted. Not covered: the count of the cells and the hash of its
+dictionary, which are any, and only an active account is assumed to have such a hash; an account with a rewritten address; the final check of the written account against its
+schema; and that the phases leave one of the five.
+
 In the random test the gas used, the
 fine and the size of the message that goes back are taken from the node and not derived. The return of a message whose account state grew too large, more than one storage price period,
 and writing the account back are not in it. Extra
