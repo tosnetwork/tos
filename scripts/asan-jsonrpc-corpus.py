@@ -218,6 +218,117 @@ def main() -> int:
         ),
     )
 
+    # Each well-formed request below starts a request actor that fixes a
+    # block and then waits on that block's computation; requests for one
+    # block share the computation and, once it has finished, its kept
+    # result. The refused ones never get that far, which is its own path:
+    # the promise is answered before any actor exists. All of it needs a
+    # node that already serves a head, or every request ends at its first
+    # query. The whole section stays well inside the per-source request
+    # budget, so the sections after it are still served.
+    print("getBlockProduction")
+    case("a chain to read from", lambda: _wait_for_head(base))
+    # Before anything is kept: more requests at once than one block takes
+    # waiters and than the server computes blocks. Some are answered and some
+    # refused, all while others wait on a computation.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
+        futures = [
+            pool.submit(
+                post_json,
+                base,
+                {
+                    "jsonrpc": "2.0",
+                    "id": i,
+                    "method": "getBlockProduction",
+                    "params": {"seqno": 1 if i < 40 else 2 + i % 8} if i % 12 else {},
+                },
+                60,
+            )
+            for i in range(64)
+        ]
+        done = sum(1 for f in concurrent.futures.as_completed(futures) if f.exception() is None)
+    print(f"  ok    64 concurrent getBlockProduction requests ({done} answered)")
+    # The caller goes away while its request is in flight: the answer is
+    # produced for a connection that no longer exists.
+    case(
+        "getBlockProduction requests then abandon",
+        lambda: [_send_and_drop(base, 10 + i % 4) for i in range(8)],
+    )
+    production = (
+        ("no seqno", {}),
+        ("seqno 1", {"seqno": 1}),
+        ("seqno 2", {"seqno": 2}),
+        ("seqno 0", {"seqno": 0}),
+        ("seqno above the head", {"seqno": 2147483647}),
+        ("seqno out of range", {"seqno": 2147483648}),
+        ("negative seqno", {"seqno": -1}),
+        ("fractional seqno", {"seqno": 1.5}),
+        ("string seqno", {"seqno": "1"}),
+        ("non-numeric seqno", {"seqno": "abc"}),
+        ("boolean seqno", {"seqno": True}),
+        ("array seqno", {"seqno": [1]}),
+        ("unknown member", {"seqno": 1, "workchain": -1}),
+    )
+    for label, params in production:
+        case(
+            f"getBlockProduction {label} POST /jsonRPC",
+            lambda params=params: post_json(
+                base, {"jsonrpc": "2.0", "id": 1, "method": "getBlockProduction", "params": params}
+            ),
+        )
+        case(
+            f"getBlockProduction {label} POST /getBlockProduction",
+            lambda params=params: requests.post(
+                base + "getBlockProduction", json=params, timeout=30
+            ),
+        )
+        case(
+            f"getBlockProduction {label} GET /getBlockProduction",
+            lambda params=params: requests.get(
+                base + "getBlockProduction", params=params, timeout=30
+            ),
+        )
+    # Spellings a JSON library would not write.
+    for raw in ("null", "01", "-0", "1.0", "1e0", "1" * 400, '{"seqno":1}', '""'):
+        case(
+            f"getBlockProduction raw seqno {raw[:16]!r}",
+            lambda raw=raw: post_raw(
+                base,
+                '{"jsonrpc":"2.0","id":1,"method":"getBlockProduction","params":{"seqno":%s}}'
+                % raw,
+            ),
+        )
+    case(
+        "getBlockProduction without params",
+        lambda: post_raw(base, '{"jsonrpc":"2.0","id":1,"method":"getBlockProduction"}'),
+    )
+    case(
+        "getBlockProduction batch for one block",
+        lambda: post_json(
+            base,
+            [
+                {"jsonrpc": "2.0", "id": i, "method": "getBlockProduction", "params": {"seqno": 1}}
+                for i in range(40)
+            ],
+            timeout=60,
+        ),
+    )
+    case(
+        "getBlockProduction batch over many blocks, refusals among them",
+        lambda: post_json(
+            base,
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": i,
+                    "method": "getBlockProduction" if i % 5 else "noSuchMethod",
+                    "params": {"seqno": i % 12},
+                }
+                for i in range(60)
+            ],
+            timeout=60,
+        ),
+    )
     print("connection handling")
     case("headers then abandon", lambda: _abandon(base))
     case("probe burst", lambda: [requests.get(base + "readyz", timeout=10) for _ in range(40)])
@@ -253,6 +364,43 @@ def _abandon(base):
     sock = socket.create_connection((parsed.hostname, parsed.port or 80), timeout=5)
     sock.sendall(b"POST /jsonRPC HTTP/1.1\r\nHost: x\r\nContent-Length: 4194304\r\n\r\n")
     sock.sendall(b'{"jsonrpc":"2.0","id":1,')
+    sock.close()
+
+
+def _wait_for_head(base, seconds=180):
+    """Wait, within a bound, until the node answers with a masterchain head."""
+    import time
+
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            answer = post_json(
+                base, {"jsonrpc": "2.0", "id": 1, "method": "getMasterchainInfo", "params": {}}
+            ).json()
+            if "result" in answer:
+                return
+        except (requests.RequestException, ValueError):
+            pass
+        if time.monotonic() > deadline:
+            raise TimeoutError("the node served no masterchain head; the reads below end early")
+        time.sleep(3)
+
+
+def _send_and_drop(base, seqno):
+    """Send one whole getBlockProduction request and close without reading."""
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(base)
+    body = (
+        '{"jsonrpc":"2.0","id":1,"method":"getBlockProduction","params":{"seqno":%d}}' % seqno
+    ).encode()
+    sock = socket.create_connection((parsed.hostname, parsed.port or 80), timeout=5)
+    sock.sendall(
+        b"POST /jsonRPC HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+        b"Content-Length: %d\r\n\r\n" % len(body)
+    )
+    sock.sendall(body)
     sock.close()
 
 
