@@ -262,7 +262,7 @@ widths. Fifteen proofs, one for each form and for a message that did not run, th
 failed, prove every field of the header and the body in order, which cells are counted for the price
 (those below the body, and at version 12 the extra currencies), that this count is what is recorded and charged,
 where the body is put, and that a message that is not sent changes no amount. They are for every body, every amount
-below 2^119, every price below 2^63 and versions 12 to 17. The flags are those that inbound messages may have. Cells are models: a builder keeps what is written to it in order
+below 2^119, every price below 2^63 and versions 12 to 17. What is left of the value is taken for what came, although it can be less after a burn. The flags are those that inbound messages may have. Cells are models: a builder keeps what is written to it in order
 and must not be given more than a cell holds. The two addresses have 267 bits, the cells below the body are not looked into, and
 how many cells the price counts is any number. Extra currencies are one bit and one cell; that their
 amounts come back is not covered. Reading the message, checking and rewriting the address and the final encoding of a cell are inputs, and
