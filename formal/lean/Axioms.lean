@@ -83,6 +83,13 @@ import Transfer
 #print axioms Transfer.Printed.form_is_printed
 #print axioms Transfer.Printed.body_is_printed
 #print axioms Transfer.Printed.inside_is_printed
+#print axioms Transfer.nothing_is_lost
+#print axioms Transfer.way_back
+#print axioms Transfer.active_is_kept
+#print axioms Transfer.told_is_kept
+#print axioms Transfer.kept_again
+#print axioms Transfer.Printed.kept_is_printed
+#print axioms Transfer.Printed.told_is_printed
 #print axioms Transfer.succeeded_conserves
 #print axioms Transfer.succeeded_is_run
 #print axioms Transfer.succeeded_is_send

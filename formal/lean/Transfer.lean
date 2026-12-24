@@ -6,6 +6,7 @@ import Transfer.Conservation
 import Transfer.Debt
 import Transfer.Receive
 import Transfer.Returned
+import Transfer.Kept
 import Transfer.Succeed
 import Transfer.Rent
 import Transfer.Transfers

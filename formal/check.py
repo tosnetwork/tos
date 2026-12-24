@@ -87,6 +87,7 @@ def theorems(lean: Path = FORMAL / "lean") -> None:
         ("receive", "receive"),
         ("rent", "rent"),
         ("returned", "returned"),
+        ("kept", "kept"),
     ):
         printed += [(name + kind, FORMAL / "rules" / (file + kind)) for kind in (".h", ".rs")]
     for name, file in printed:
@@ -1311,6 +1312,103 @@ def returned(broken: bool) -> None:
             write()
 
 
+KEPT = ("deleted", "uninit", "froze", "was_frozen", "active")
+STANDING = ("leaves", "acc.status == static_cast<int>(told)")
+TOLD = ("leaves", "holds(status.id, 0, kNumber, kTold[static_cast<int>(told)], 2)")
+KEPT_MUTANTS = (
+    ("state", "acc_status == Account::acc_uninit && !was_activated && balance.is_zero()", "false", "uninit", TOLD),
+    ("state", "  if (acc_status == Account::acc_deleted && !balance.is_zero()) {\n    acc_status = Account::acc_uninit;\n  }\n", "",
+     "deleted", TOLD),
+    ("state", "acc_status == Account::acc_deleted && !balance.is_zero()", "acc_status == Account::acc_deleted", "deleted", TOLD),
+    ("state", "cfg.global_version >= 13", "cfg.global_version >= 14", "was_frozen", TOLD),
+    ("state", "    if (was_frozen) {", "    if (!was_frozen) {", "froze",
+     ("holds_state", "holds(c, at + 2, kRef, before.new_code.id, 1)")),
+    ("state", "cb2.store_maybe_ref(new_code) && cb2.store_maybe_ref(new_data)",
+     "cb2.store_maybe_ref(new_data) && cb2.store_maybe_ref(new_code)", "froze",
+     ("holds_state", "holds(c, at + 2, kRef, before.new_code.id, 1)")),
+    ("state", "cb.store_long_bool(ticktock | 4, 3)", "cb.store_long_bool(ticktock, 3)", "active",
+     ("holds_state", "holds(c, at + 1, kNumber, flags ? 4 + flags : 0, flags ? 3 : 1)")),
+    ("state", "cb.store_long_bool(fixed_prefix_length + 96, 7)", "cb.store_long_bool(fixed_prefix_length + 32, 7)", "active",
+     ("holds_state", "holds(c, at, kNumber, prefix ? (one << 6) + 32 + prefix : (one << 1), (prefix ? 6 : 1) + one)")),
+    ("state", "store_long_bool(end_lt, 64)", "store_long_bool(start_lt, 64)", "active",
+     ("leaves", "holds(storage, 0, kNumber, static_cast<long long>(before.end_lt), 64)")),
+    ("state", "si_pos = cb.size_ext() + 1;", "si_pos = cb.size_ext();", "active",
+     ("leaves", "!active || state.skipped == 64 + width(value, 4) + 1 + 1 + ((before.balance.extra != 0) << 16)")),
+    ("state", "cb.store_long_bool(last_paid, 32)", "cb.store_long_bool(account.last_paid, 32)", "uninit",
+     ("leaves", "holds(total, at++, kNumber, before.last_paid, 32)")),
+    ("state", "td::sgn(due_payment) != 0", "td::sgn(due_payment) != 0 && acc_status == Account::acc_active", "was_frozen",
+     ("leaves", "holds(total, at++, kNumber, owes, 1)")),
+    ("state", "cfg.disable_anycast ? my_addr : account.my_addr", "account.my_addr", "uninit",
+     ("leaves", "holds(total, at++, kAddress, 2, 267)")),
+    ("commit", "acc_status == Account::acc_deleted ? Account::acc_nonexist : acc_status", "acc_status", "deleted", STANDING),
+    ("commit", "  if (was_frozen) {\n    acc.state_hash = frozen_hash;\n  }\n", "", "froze",
+     ("leaves", "active || acc.state_hash == (told == 2 ? hash : acc.addr)")),
+    ("commit", "acc.due_payment = std::move(due_payment);", "", "deleted",
+     ("leaves", "acc.due_payment.there == before.due_payment.there && acc.due_payment.n == debt")),
+    ("commit", "acc.last_trans_end_lt_ = end_lt;", "acc.last_trans_end_lt_ = start_lt;", "active",
+     ("leaves", "acc.last_trans_lt_ == before.start_lt && acc.last_trans_end_lt_ == before.end_lt")),
+    ("commit", "    acc.tock = new_tock;\n", "", "active",
+     ("leaves", "acc.tick == (active && before.new_tick) && acc.tock == (active && before.new_tock)")),
+    ("account", "    state_hash = addr;\n", "", "uninit",
+     ("leaves", "active || acc.state_hash == (told == 2 ? hash : acc.addr)")),
+    ("account", "v = 1;", "v = 0;", "was_frozen", TOLD),
+)  # fmt: skip
+
+
+def kept(broken: bool) -> None:
+    node = "crypto/block/transaction.cpp"
+    state = function(node, "bool Transaction::compute_state(")
+    frozen = between(node, "      if (verbosity >= 3 * 1) {  // !!!DEBUG!!!\n        FLOG(INFO) {\n          sb << \"freezing state",
+                     "    }\n    new_code.clear();\n    new_data.clear();")  # fmt: skip
+    count = between(node, "  td::Ref<vm::CellSlice> old_storage_for_stat = account.storage;",
+                    "  FAIL_UNLESS(cb.store_long_bool(1, 1)                                                      // account$1")  # fmt: skip
+    log = between(node, "  if (verbosity > 2) {\n    FLOG(INFO) {\n      sb << \"new account state: \";",
+                  "  return true;\n}\n\n/**\n * Serializes the transaction object using")  # fmt: skip
+    if any(state.count(part) != 1 for part in (frozen, count, log)):
+        fail("one count and two logs in what is written of an account")
+    parts = {
+        "state": state.replace(frozen, "")
+        .replace(count, "  count_storage();\n")
+        .replace(log, "")
+        .replace("bool Transaction::", "bool "),
+        "commit": function(node, "Ref<vm::Cell> Transaction::commit(").replace(
+            "Ref<vm::Cell> Transaction::", "Cell "
+        ),
+        "account": "".join(
+            function(node, f"bool Account::{name}(").replace("bool Account::", "bool ")
+            for name in ("forget_addr_rewrite_length", "deactivate", "store_acc_status")
+        ),
+    }
+    source = Source("kept.cpp", ROOT / "crypto", node, ((),), len(KEPT))
+    if set(source.harnesses()) != set(KEPT):
+        fail("every proof in kept.cpp runs")
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def run_one(harness: str) -> tuple[int, str]:
+            return source.esbmc(harness, Path(tmp), "--bitwuzla", "--unwind", "17")
+
+        def write() -> None:
+            for name, text in parts.items():
+                (Path(tmp) / f"{name}.inc").write_text(text)
+
+        write()
+        if not broken:
+            for harness in KEPT:
+                code, output = run_one(harness)
+                if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"kept: {harness}", output)
+            print(
+                f"bounded: {len(KEPT)} proofs over what is kept of an account in block/transaction.cpp"
+            )
+            return
+        for name, old, new, harness, expected in KEPT_MUTANTS:
+            replace_once(Path(tmp) / f"{name}.inc", old, new)
+            code, output = run_one(harness)
+            if not refuted(code, output, source, expected):
+                fail(f"kept: {harness} refutes `{new or old}`", output)
+            write()
+
+
 PRICES_MUTANTS = (
     ("prices", ".add(td::uint128(0xffffu))", "", "message_price", PRICE),
     ("prices", "td::uint128(cell_price).mult(cells)", "td::uint128(cell_price).mult(bits)", "message_price", PRICE),
@@ -1548,6 +1646,7 @@ def bounded() -> None:
     publication(False)
     receiving(False)
     returned(False)
+    kept(False)
     prices(False)
     rent(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
@@ -1640,6 +1739,7 @@ def mutants() -> None:
     publication(True)
     receiving(True)
     returned(True)
+    kept(True)
     prices(True)
     rent(True)
     headers = (
