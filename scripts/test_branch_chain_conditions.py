@@ -1,10 +1,11 @@
-"""The archive exception must not permit runtime gates to become conditional."""
+"""Check the proof-only exception and unconditional runtime steps."""
 
 import ast
 import importlib.util
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +20,83 @@ class BranchConditionTests(unittest.TestCase):
         cls.guard = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.guard)
         cls.workflow = (path.parents[1] / ".github/workflows/branch-chain-python.yml").read_text()
+
+    def test_only_the_chain_job_can_skip_a_formal_pull_request(self):
+        for old, new in (
+            ("needs: proof-scope", "needs: rust-workspace-tests-compile"),
+            ("github.event_name != 'pull_request'", "false"),
+            ("needs.proof-scope.result != 'success'", "false"),
+            ("needs.proof-scope.outputs.formal_only != 'true'", "false"),
+            ("steps.scope.outputs.formal_only", "'true'"),
+            ("if git diff --quiet HEAD^1 HEAD -- scripts/branch_chain_scope.py", "if true"),
+            ("BASE_SHA: ${{ github.event.pull_request.base.sha }}", "BASE_SHA: ${{ github.sha }}"),
+            ("  rust-workspace-tests-compile:", "  rust-workspace-tests-compile:\n    if: false"),
+        ):
+            with self.subTest(old=old):
+                changed = self.workflow.replace(old, new, 1)
+                self.assertTrue(changed != self.workflow, old)
+                with self.assertRaises(RuntimeError):
+                    self.guard.validate_unconditional_steps(changed)
+
+    def test_proof_scope_on_merge_trees(self):
+        # Use actual Git trees so a rename cannot hide the production deletion,
+        # even when a path contains a newline.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            git("init", "-q")
+            git("config", "user.name", "CI")
+            git("config", "user.email", "ci@example.invalid")
+            (root / "node.cpp").write_text("original")
+            git("add", ".")
+            base = git("commit-tree", git("write-tree"), "-m", "base")
+
+            def classify(paths, *, remove=False, wrong_base=False, wrong_head=False):
+                git("read-tree", base)
+                for name in paths:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("original" if remove else "changed")
+                if paths:
+                    git("add", "--", *paths)
+                if remove:
+                    git("update-index", "--force-remove", "node.cpp")
+                tree = git("write-tree")
+                tip = git("commit-tree", tree, "-p", base, "-m", "tip")
+                merge = git("commit-tree", tree, "-p", base, "-p", tip, "-m", "merge")
+                git("update-ref", "HEAD", merge)
+                return subprocess.check_output(
+                    [
+                        sys.executable,
+                        str(Path(__file__).with_name("branch_chain_scope.py").resolve()),
+                        tip if wrong_base else base,
+                        base if wrong_head else tip,
+                    ],
+                    cwd=root,
+                    text=True,
+                ).strip()
+
+            proof = ["formal/lean/Proof.lean", "formal/esbmc/x.cpp"]
+            self.assertEqual(classify(proof), "formal_only=true")
+            self.assertEqual(classify(proof + [".github/workflows/formal.yml"]), "formal_only=true")
+            for extra in (
+                "node.cpp",
+                "formal-copy/x",
+                "test/foo.py",
+                "scripts/branch_chain_scope.py",
+                ".github/workflows/branch-chain-python.yml",
+                "other\nformal/a",
+            ):
+                with self.subTest(extra=extra):
+                    self.assertEqual(classify(proof + [extra]), "formal_only=false")
+            self.assertEqual(classify(["validator/impl/collator.cpp"]), "formal_only=false")
+            self.assertEqual(classify([]), "formal_only=false")
+            self.assertEqual(classify(["formal/moved.cpp"], remove=True), "formal_only=false")
+            self.assertEqual(classify(proof, wrong_base=True), "formal_only=false")
+            self.assertEqual(classify(proof, wrong_head=True), "formal_only=false")
 
     def test_always_archive_is_accepted(self):
         self.guard.validate_unconditional_steps(self.workflow)
