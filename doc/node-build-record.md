@@ -289,8 +289,11 @@ anything, and nothing a record says changes what the node does.
    permit is left the record is dropped there: one counter is raised and
    nothing is queued, not even a note of the drop. That counter is the
    node's `dropped_queue_full`; the full node reads it when the metrics are
-   asked for, so a drop is in the next scrape whether or not another record
-   ever arrives, and the count goes on when a shard is replaced. With
+   asked for, so a drop is in the next reading of the node's metrics
+   whether or not another record ever arrives, and the count goes on when a
+   shard is replaced. The metrics endpoint may answer from a snapshot it
+   took a few seconds earlier, so a drop can be missing from one answer and
+   present in the next. With
    a permit, the callback queues a delivery of fixed size for the shard: the
    three facts below, the sender's transport identity and a copy of the 112
    bytes. It does not queue the public key, whose length depends on the
@@ -337,6 +340,15 @@ anything, and nothing a record says changes what the node does.
    changes nothing. A reading that fails is not applied, as before: the
    cache keeps the lists it has until a later key block is read.
 
+   Only the seats are ordered this way. The keys the overlay authorizes are
+   taken from each reading as it completes, as they always were, so after a
+   late reading the overlay can authorize the keys of the older key block
+   while the seats are those of the newer one, until the next key block is
+   read. In that time the record of a validator that is new in the later
+   key block can be stopped by the overlay before it reaches the cache, and
+   its seat reads `none`. No record is ever attached to another seat because
+   of it; a missing record is not a statement about the build.
+
 ### What an operator sees
 
 The node's metrics endpoint carries, under the node's metric prefix:
@@ -346,7 +358,7 @@ The node's metrics endpoint carries, under the node's metric prefix:
 | `build_record_received_total{result="accept"}` | records stored |
 | `build_record_received_total{result="<refusal>"}` | records refused, by the name of the first rule broken; one series for each of the 14 names of "Acceptance" |
 | `build_record_received_total{result="dropped_cold"}` | records that arrived before the validator sets were read |
-| `build_record_received_total{result="dropped_queue_full"}` | records dropped because 256 were already on their way to the cache. Read at scrape time from the counter the drop itself raises: it is exact, up to the largest value a 64-bit counter holds, where it stays |
+| `build_record_received_total{result="dropped_queue_full"}` | records dropped because 256 were already on their way to the cache. Read from the counter the drop itself raises whenever the node's metrics are read. The counter counts every drop up to the largest value 64 bits hold, where it stays; the exported number is a floating-point value and loses the last digits above 2^53, and the endpoint may answer from a recent snapshot |
 | `build_record_cache_warm` | 1 once the validator sets have been read |
 | `build_record_cache_records` | records held |
 | `build_record_cache_seats` | seats admitted |
