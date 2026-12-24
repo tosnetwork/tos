@@ -282,8 +282,8 @@ struct Transaction {
     __ESBMC_assume(!new_storage_dict_hash || acc_status == Account::acc_active);
     new_account_storage_stat = {{7}, nondet_bool()};
   }
-#include <state.inc>
 #include <commit.inc>
+#include <state.inc>
 };
 
 static bool holds(int c, int at, Kind kind, __int128 value, unsigned bits) {
