@@ -29,6 +29,7 @@
 
 #include "interfaces/proof.h"
 #include "interfaces/shard.h"
+#include "nodeinfo/build-record-receiver.h"
 #include "td/utils/LRUCache.h"
 
 #include "full-node-custom-overlays.hpp"
@@ -109,6 +110,15 @@ class FullNodeImpl : public FullNode {
   void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) override;
   void set_validator_telemetry_filename(std::string value) override;
 
+  void receive_build_record(PublicKey source, std::size_t signature_size, td::uint32 flags, td::BufferSlice payload,
+                            td::Promise<td::Unit> handled) override;
+  void add_dropped_build_records(td::uint64 count) override;
+  void collect(metrics::MetricsPromise promise) override;
+  std::optional<metrics::CollectionReservation> reservation() const override {
+    return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies,
+                                                 nodeinfo::kMetricResults + nodeinfo::kMetricFamilies, 1, 64, 96);
+  }
+
   void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
                                            overlay::OverlayMemberCertificate cert) override {
     VLOG(FULL_NODE_DEBUG) << "Importing fast sync overlay certificate for " << local_id << " issued by "
@@ -140,6 +150,9 @@ class FullNodeImpl : public FullNode {
 
   adnl::AdnlNodeIdShort adnl_id_;
   FileHash zero_state_file_hash_;
+  // Node build records heard on the masterchain's public overlay. Touched by
+  // this actor alone.
+  nodeinfo::BuildRecordReceiver build_records_;
 
   td::actor::ActorId<FullNodeShard> get_shard(AccountIdPrefixFull dst);
   td::actor::ActorId<FullNodeShard> get_shard(ShardIdFull shard, bool historical = false);

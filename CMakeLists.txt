@@ -1255,6 +1255,17 @@ target_compile_definitions(test-node-build-record PRIVATE
 add_executable(test-node-build-record-receive test/test-td-main.cpp test/test-node-build-record-receive.cpp)
 target_link_libraries(test-node-build-record-receive PRIVATE validator-nodeinfo-receiver tl-utils keys)
 
+# The node build record in the production full node and its production
+# masterchain shard actor, over a stand-in overlay manager: which deliveries
+# feed the cache, how key blocks refresh it, and what the node's collector
+# reports.
+add_executable(test-full-node-build-record test/test-td-main.cpp test/test-full-node-build-record.cpp)
+target_include_directories(test-full-node-build-record PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-full-node-build-record PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
+target_compile_definitions(test-full-node-build-record PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
 # Drives real CONNECT tunnel actors, and runs the RLDP proxy binary to check
 # how it reads its limits.
 add_executable(test-rldp-http-tunnel test/test-td-main.cpp test/test-rldp-http-tunnel.cpp)
@@ -2397,6 +2408,7 @@ tos_test(test-json-rpc-account-capability)
 tos_test(test-json-rpc-production)
 tos_test(test-node-build-record)
 tos_test(test-node-build-record-receive)
+tos_test(test-full-node-build-record)
 tos_test(test-rldp-http-tunnel)
 tos_test(test-http-listen-address)
 tos_test(test-reserved-tcp-port)

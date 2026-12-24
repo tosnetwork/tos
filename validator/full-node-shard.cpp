@@ -18,6 +18,7 @@
     Copyright 2025-2026 TOS Blockchain Teams
 */
 #include <algorithm>
+#include <limits>
 #include <type_traits>
 
 #include "adnl/utils.hpp"
@@ -33,6 +34,7 @@
 #include "net/download-state.hpp"
 #include "net/get-next-key-blocks.hpp"
 #include "net/startup-probe.hpp"
+#include "nodeinfo/build-record-receiver.h"
 #include "td/utils/JsonBuilder.h"
 #include "td/utils/Random.h"
 #include "td/utils/SharedSlice.h"
@@ -174,6 +176,10 @@ void FullNodeShardImpl::create_overlay() {
     }
     void receive_broadcast(PublicKeyHash src, overlay::OverlayIdShort overlay_id, td::BufferSlice data) override {
       td::actor::send_closure(node_, &FullNodeShardImpl::receive_broadcast, src, std::move(data));
+    }
+    void receive_simple_broadcast(overlay::SimpleBroadcastInfo info, overlay::OverlayIdShort overlay_id,
+                                  td::BufferSlice data) override {
+      td::actor::send_closure(node_, &FullNodeShardImpl::receive_simple_broadcast, std::move(info), std::move(data));
     }
     void check_broadcast(PublicKeyHash src, overlay::OverlayIdShort overlay_id, td::BufferSlice data,
                          td::Promise<td::Unit> promise) override {
@@ -942,6 +948,38 @@ void FullNodeShardImpl::receive_broadcast(PublicKeyHash src, td::BufferSlice bro
       Self->process_broadcast(src, obj);
     }
   });
+}
+
+void FullNodeShardImpl::receive_simple_broadcast(overlay::SimpleBroadcastInfo info, td::BufferSlice broadcast) {
+  // A node build record is read only here: from a simple broadcast, whose
+  // verified key is at hand, of the masterchain's overlay. Everything else,
+  // and a record on any other shard, goes on as a broadcast of any kind does.
+  if (!active_ || !nodeinfo::takes_build_record(shard_.is_masterchain(), broadcast.as_slice())) {
+    receive_broadcast(info.source.compute_short_id(), std::move(broadcast));
+    return;
+  }
+  if (pending_build_records_ >= nodeinfo::kMaxPendingDeliveries) {
+    dropped_build_records_ = dropped_build_records_ == std::numeric_limits<td::uint64>::max()
+                                 ? dropped_build_records_
+                                 : dropped_build_records_ + 1;
+    return;
+  }
+  ++pending_build_records_;
+  td::actor::send_closure(full_node_, &FullNode::receive_build_record, std::move(info.source), info.signature_size,
+                          info.flags, std::move(broadcast),
+                          td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Unit>) {
+                            td::actor::send_closure(SelfId, &FullNodeShardImpl::build_record_handled);
+                          }));
+}
+
+void FullNodeShardImpl::build_record_handled() {
+  if (pending_build_records_ > 0) {
+    --pending_build_records_;
+  }
+  if (dropped_build_records_ > 0) {
+    td::actor::send_closure(full_node_, &FullNode::add_dropped_build_records, dropped_build_records_);
+    dropped_build_records_ = 0;
+  }
 }
 
 void FullNodeShardImpl::send_ihr_message(td::BufferSlice data) {

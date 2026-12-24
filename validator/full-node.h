@@ -84,7 +84,7 @@ struct CustomOverlayParams {
   static CustomOverlayParams fetch(const tos_api::engine_validator_customOverlay& f);
 };
 
-class FullNode : public td::actor::Actor {
+class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
  public:
   virtual ~FullNode() = default;
 
@@ -117,6 +117,14 @@ class FullNode : public td::actor::Actor {
   virtual void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) = 0;
   virtual void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) = 0;
   virtual void set_validator_telemetry_filename(std::string value) = 0;
+
+  // A simple broadcast of the masterchain's public overlay that has the shape
+  // of a node build record, with the key its signature was verified with.
+  // `handled` is answered once the record has been judged.
+  virtual void receive_build_record(PublicKey source, std::size_t signature_size, td::uint32 flags,
+                                    td::BufferSlice payload, td::Promise<td::Unit> handled) = 0;
+  // Such broadcasts a shard dropped because too many were waiting.
+  virtual void add_dropped_build_records(td::uint64 count) = 0;
 
   virtual void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
                                                    overlay::OverlayMemberCertificate cert) = 0;

@@ -2739,6 +2739,9 @@ void ValidatorEngine::start_full_node() {
       full_node_id_, validator_options_->zero_block_id().file_hash, full_node_options, keyring_.get(), adnl_.get(),
       default_dht_node_.is_zero() ? td::actor::ActorId<tos::dht::Dht>{} : dht_nodes_[default_dht_node_].get(),
       overlay_manager_.get(), validator_manager_.get(), full_node_client_.get(), db_root_, std::move(P));
+  td::actor::send_closure(exporter_.get(),
+                          &tos::PrometheusExporter::register_collector<tos::validator::fullnode::FullNode>, "full_node",
+                          full_node_.get());
   for (const auto &[id, references] : local_validator_adnl_ids_) {
     for (std::size_t i = 0; i < references; ++i) {
       td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::add_validator_adnl_id, id);

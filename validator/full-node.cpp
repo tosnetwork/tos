@@ -549,6 +549,14 @@ void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config) {
 
   validator_transport_roots_ = canonical_validator_transport_roots(std::move(keys));
   CHECK(!validator_transport_roots_.empty());
+  // The same three sets, as seats: a record is kept only for a member of one
+  // of them, so they are read again at every key block.
+  build_records_.set_validator_sets(config->get_total_validator_set(-1), config->get_total_validator_set(0),
+                                    config->get_total_validator_set(1));
+  if (const auto stats = build_records_.stats(); stats.incomplete) {
+    LOG(WARNING) << "node build records: the seats are not all the members of the validator sets: left_out="
+                 << stats.left_out << " unlisted=" << stats.unlisted;
+  }
   update_validator_transport_authority();
   update_private_overlays();
 }
@@ -621,6 +629,23 @@ void FullNodeImpl::get_out_msg_queue_query_token(td::Promise<std::unique_ptr<Act
 void FullNodeImpl::set_validator_telemetry_filename(std::string value) {
   validator_telemetry_filename_ = std::move(value);
   update_validator_telemetry_collector();
+}
+
+void FullNodeImpl::receive_build_record(PublicKey source, std::size_t signature_size, td::uint32 flags,
+                                        td::BufferSlice payload, td::Promise<td::Unit> handled) {
+  // A refusal is counted and nothing else: no log line, no state kept for
+  // the sender.
+  build_records_.receive(source, signature_size, flags, payload.as_slice(),
+                         static_cast<td::int64>(td::Clocks::system()));
+  handled.set_value(td::Unit());
+}
+
+void FullNodeImpl::add_dropped_build_records(td::uint64 count) {
+  build_records_.add_dropped_queue_full(count);
+}
+
+void FullNodeImpl::collect(metrics::MetricsPromise promise) {
+  promise.set_value(nodeinfo::build_record_metrics(build_records_.stats()));
 }
 
 void FullNodeImpl::update_validator_telemetry_collector() {
@@ -837,6 +862,7 @@ FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_fi
                            td::Promise<td::Unit> started_promise)
     : adnl_id_(adnl_id)
     , zero_state_file_hash_(zero_state_file_hash)
+    , build_records_(zero_state_file_hash)
     , keyring_(keyring)
     , adnl_(adnl)
     , dht_(dht)
