@@ -27,8 +27,10 @@ on:
 permissions:
   contents: read
 
+# Also called from another workflow. github.workflow names the caller there, so a
+# called run and a direct run on the same branch do not cancel each other.
 concurrency:
-  group: python-types-${{ github.event.pull_request.number || github.ref }}
+  group: python-types-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:

@@ -113,7 +113,46 @@ fi
     return len(contract["steps"])
 
 
+def concurrency_group(text):
+    match = re.search(r"(?m)^concurrency:\n(?:  .*\n)*?  group: (.+)$", text)
+    return match[1].strip() if match else None
+
+
+def check_called_workflow_groups(texts):
+    """github.workflow is the caller's name inside a called workflow. Without it, a called
+    run and a direct run share one group and cancel each other; with nothing else, the
+    called run lands in its caller's own group."""
+    calls = 0
+    for caller, text in sorted(texts.items()):
+        for called in re.findall(r"(?m)^    uses: \./\.github/workflows/(\S+)", text):
+            calls += 1
+            group = concurrency_group(texts[called])
+            if group is None:
+                continue
+            if "github.workflow " not in group:
+                raise ValueError(
+                    f"{called}: a direct run and a run called by {caller} share a group"
+                )
+            if group == concurrency_group(text):
+                raise ValueError(f"{called}: shares the group of its caller {caller}")
+    return calls
+
+
 class EfficiencyTests(unittest.TestCase):
+    def test_called_workflows_do_not_cancel_direct_runs(self):
+        texts = {p.name: p.read_text() for p in (ROOT / ".github/workflows").glob("*.yml")}
+        self.assertGreaterEqual(check_called_workflow_groups(texts), 3)
+        for name in ["python-types.yml", "explorer-pq-validation.yml"]:
+            with self.subTest(workflow=name):
+                shared = texts[name].replace("${{ github.workflow }}-", "")
+                self.assertNotEqual(shared, texts[name])
+                with self.assertRaisesRegex(ValueError, "share a group"):
+                    check_called_workflow_groups({**texts, name: shared})
+                caller = concurrency_group(texts["build-tos-linux-x86-64-werror.yml"])
+                own = texts[name].replace(concurrency_group(texts[name]), caller)
+                with self.assertRaisesRegex(ValueError, "group of its caller"):
+                    check_called_workflow_groups({**texts, name: own})
+
     def test_existing_validation_and_full_builds_remain(self):
         self.assertGreater(validate(), 20)
 
