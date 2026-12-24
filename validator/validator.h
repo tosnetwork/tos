@@ -171,9 +171,11 @@ struct ValidatorManagerOptions : public td::CntObject {
  public:
   // Archive slices each keep a RocksDB instance and one or more package files
   // open.  An unlimited default makes both descriptors and RocksDB memory grow
-  // with chain height on long-running validators.
+  // with chain height on long-running validators.  The default has to hold
+  // several full slices (about 400 files each with one workchain shard);
+  // below that, reads of older slices reopen them again and again.
   static constexpr size_t default_max_open_archive_files() {
-    return 512;
+    return 4096;
   }
   // A shard archive download that fails during a network archive import is
   // retried for that shard prefix only, up to this many times, before the

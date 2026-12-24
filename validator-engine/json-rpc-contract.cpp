@@ -102,6 +102,61 @@ std::string result_body(td::Slice id, td::Slice result_json) {
   return sb.as_cslice().str();
 }
 
+bool is_build_commit(td::Slice value) {
+  if (value.size() != 40) {
+    return false;
+  }
+  for (char c : value) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool is_build_commit_date(td::Slice value) {
+  // 'd' stands for a decimal digit and 's' for a sign; anything else is itself.
+  static const td::Slice kShape("dddd-dd-dd dd:dd:dd sdddd");
+  if (value.size() != kShape.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < kShape.size(); i++) {
+    char c = value[i];
+    bool matches;
+    if (kShape[i] == 'd') {
+      matches = c >= '0' && c <= '9';
+    } else if (kShape[i] == 's') {
+      matches = c == '+' || c == '-';
+    } else {
+      matches = c == kShape[i];
+    }
+    if (!matches) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string version_result(td::Slice commit, td::Slice commit_date, ServerRole role) {
+  // Both checks admit only characters that need no JSON escaping, so an
+  // accepted value is written between quotes as it is.
+  td::StringBuilder sb;
+  sb << "{\"client\":\"tos\",\"commit\":";
+  if (is_build_commit(commit)) {
+    sb << "\"" << commit << "\"";
+  } else {
+    sb << "null";
+  }
+  sb << ",\"commit_date\":";
+  if (is_build_commit_date(commit_date)) {
+    sb << "\"" << commit_date << "\"";
+  } else {
+    sb << "null";
+  }
+  sb << ",\"rpc_api\":null,\"role\":\"" << (role == ServerRole::gateway ? "gateway" : "node") << "\"}";
+  return sb.as_cslice().str();
+}
+
 std::string error_body(td::Slice id, const ErrorKind &kind, td::Slice message, td::Slice extra_data) {
   td::StringBuilder sb;
   sb << "{\"jsonrpc\":\"2.0\",\"id\":" << (id.empty() ? td::Slice("null") : id) << ",\"error\":{\"code\":" << kind.code

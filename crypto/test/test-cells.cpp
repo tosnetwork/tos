@@ -36,6 +36,7 @@
 #include "td/utils/crypto.h"
 #include "td/utils/misc.h"
 #include "td/utils/tests.h"
+#include "vm/boc.h"
 #include "vm/cells.h"
 #include "vm/cellslice.h"
 #include "vm/stack.hpp"
@@ -51,6 +52,27 @@ static std::stringstream os = create_ss();
 
 void show_total_cells(std::ostream& stream) {
   stream << "total cells = " << vm::DataCell::get_total_data_cells() << std::endl;
+}
+
+TEST(Cells, BocRepeatedRootWidth) {
+  auto root = vm::CellBuilder{}.store_long(42, 8).finalize();
+  // The cell table deduplicates the leaf, but the header must store every root.
+  for (int count : {1, 255, 256, 257, 65535, 65536}) {
+    for (int mode : {0, 3}) {
+      std::vector<td::Ref<vm::Cell>> roots(count, root);
+      auto boc = vm::std_boc_serialize_multi(std::move(roots), mode).move_as_ok();
+      vm::BagOfCells::Info header;
+      CHECK(header.parse_serialized_header(boc.as_slice()) == static_cast<long long>(boc.size()));
+      CHECK(header.cell_count == 1);
+      CHECK(header.root_count == count);
+      CHECK(header.ref_byte_size == (count < 256 ? 1 : count < 65536 ? 2 : 3));
+      auto decoded = vm::std_boc_deserialize_multi(boc.as_slice(), count).move_as_ok();
+      CHECK(decoded.size() == static_cast<std::size_t>(count));
+      for (const auto& cell : decoded) {
+        CHECK(cell->get_hash() == root->get_hash());
+      }
+    }
+  }
 }
 
 TEST(Cells, simple) {

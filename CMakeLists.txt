@@ -1187,6 +1187,25 @@ add_executable(test-json-rpc-parse test/test-td-main.cpp test/test-json-rpc-pars
 target_link_libraries(test-json-rpc-parse PRIVATE json-rpc-parse tos_crypto tdutils)
 add_executable(test-json-rpc-contract test/test-td-main.cpp test/test-json-rpc-contract.cpp)
 target_link_libraries(test-json-rpc-contract PRIVATE json-rpc-parse tdutils)
+# Groundwork for the read-only operator interfaces: verification of creator-statistics and
+# configuration proofs on states built in-process. Test code only.
+add_library(ro-interfaces-test-support STATIC
+  test/ro-interfaces/creator-stats-proof.cpp test/ro-interfaces/creator-stats-proof.h
+  test/ro-interfaces/synthetic-mc-state.cpp test/ro-interfaces/synthetic-mc-state.h
+  test/ro-interfaces/timing-verdict.h)
+target_include_directories(ro-interfaces-test-support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/test)
+target_link_libraries(ro-interfaces-test-support PUBLIC tos_block tos_crypto tdutils)
+add_executable(test-ro-creator-stats-proof test/test-ro-creator-stats-proof.cpp)
+target_link_libraries(test-ro-creator-stats-proof PRIVATE ro-interfaces-test-support)
+add_executable(ro-capacity-trial test/ro-interfaces/ro-capacity-trial.cpp)
+target_link_libraries(ro-capacity-trial PRIVATE ro-interfaces-test-support)
+add_dependencies(all-tests ro-capacity-trial)
+# Not a registered test: it needs a running lite server. Built with the tests so it keeps
+# compiling.
+add_executable(ro-lite-probe test/ro-interfaces/ro-lite-probe.cpp)
+target_include_directories(ro-lite-probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(ro-lite-probe PRIVATE ro-interfaces-test-support lite-client-common tl_api tdactor tdutils)
+add_dependencies(all-tests ro-lite-probe)
 add_executable(test-json-rpc-storage test/test-td-main.cpp test/test-json-rpc-storage.cpp)
 target_link_libraries(test-json-rpc-storage PRIVATE validator-engine-json-rpc json-rpc-storage tos_block tos_crypto tdutils)
 add_executable(test-account-model-detection test/test-td-main.cpp test/test-account-model-detection.cpp)
@@ -2264,6 +2283,16 @@ tos_test(test-json-rpc-explorer)
 tos_test(test-json-rpc-parse)
 tos_test(test-json-rpc-contract)
 tos_test(test-json-rpc-storage)
+tos_test(test-ro-creator-stats-proof)
+# Each acceptance rule of the proof verifier, switched off in turn, must turn exactly its own
+# cases red.
+# The capacity trial also checks every classification; a small run keeps that check alive.
+add_test(NAME ro-capacity-trial-small COMMAND ro-capacity-trial --members 50 --rows 2000 --blocks 2)
+foreach(RO_RULE full-block-id reply-mode header-proof data-root allow-equal key-copy branch-first
+        metadata pruned-is-error stats-flag stats-tag real-complete row-budget page-bound)
+  add_test(NAME test-ro-creator-stats-proof-control-${RO_RULE}
+           COMMAND test-ro-creator-stats-proof --control ${RO_RULE})
+endforeach()
 tos_test(test-account-model-detection)
 tos_test(test-json-rpc-source-ip)
 tos_test(test-json-rpc-listen-policy)
@@ -2319,6 +2348,15 @@ if (Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-json-rpc-startup-refusal.py
                    --binary $<TARGET_FILE:validator-engine>)
+  # The real standalone service must describe itself in getVersion: role
+  # gateway, with the build values the engine of the same build prints.
+  add_test(NAME rpc-gateway-version
+           COMMAND ${Python3_EXECUTABLE}
+                   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-rpc-gateway-version.py
+                   --binary $<TARGET_FILE:tos-rpc>
+                   --engine $<TARGET_FILE:validator-engine>)
+  # The test runs the standalone service, which no other test target builds.
+  add_dependencies(all-tests tos-rpc)
 endif()
 tos_test(test-http-server-limits)
 tos_test(test-json-rpc-transport)
@@ -2618,7 +2656,9 @@ if (NOT TOS_ONLY_TOSLIB AND NOT USE_EMSCRIPTEN AND NOT EMSCRIPTEN)
     add_test(NAME archive-reader-no-package-sync COMMAND test-archive-prune --reader-package-sync)
     add_test(NAME archive-reader-no-package-repair COMMAND test-archive-prune --reader-package-repair)
     add_test(NAME archive-reader-no-node-writes COMMAND test-archive-prune --reader-write-guards)
+    add_test(NAME archive-slice-reopen COMMAND test-archive-prune --slice-reopen)
     set_tests_properties(archive-reader-no-package-sync archive-reader-no-package-repair archive-reader-no-node-writes
+      archive-slice-reopen
       PROPERTIES TIMEOUT 90 ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:test-fsync-count-shim>")
   endif()
 endif()

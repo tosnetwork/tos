@@ -13,6 +13,7 @@ from pytosiq_core.tlb.config import ConfigParam8
 from .pq_initial_validator import CONSENSUS_SUITE_BITS, CONSENSUS_SUITE_LENGTHS, MLDSA44, MLDSA65
 from .zerostate import NetworkConfig, PqInitialValidator
 
+SYNC_HANG_SECONDS = 400
 BLOCK_ID_FIELDS = ("workchain", "shard", "seqno", "root_hash", "file_hash")
 
 
@@ -119,8 +120,33 @@ async def capture_mldsa65_receipt(
             raise ValueError(f"ML-DSA-65 receipt: {method} failed on {endpoint}")
         return result
 
-    heads = [await read(endpoint, "getMasterchainInfo") for endpoint in endpoints]
-    target = min((head["last"] for head in heads), key=lambda block: block["seqno"])
+    # Share one deadline across all endpoints, including slow peer discovery.
+    deadline = asyncio.get_running_loop().time() + SYNC_HANG_SECONDS
+
+    async def synced_head(endpoint: str) -> dict[str, Any]:
+        last = None
+        timeout = asyncio.timeout_at(deadline)
+        try:
+            async with timeout:
+                while True:
+                    last = (await read(endpoint, "getMasterchainInfo"))["last"]
+                    if last["seqno"] >= 1:
+                        return last
+                    # A peer may not retry its first discovery for 60 to 100 seconds.
+                    await asyncio.sleep(0.5)
+        except TimeoutError as error:
+            status = "no response" if last is None else f"last seqno={last['seqno']}"
+            if not timeout.expired():
+                raise TimeoutError(
+                    f"ML-DSA-65 receipt: getMasterchainInfo timed out on {endpoint} ({status})"
+                ) from error
+            reason = "no response" if last is None else f"never left genesis ({status})"
+            raise ValueError(
+                f"ML-DSA-65 receipt: deadline expired for {endpoint}: {reason}"
+            ) from error
+
+    heads = [await synced_head(endpoint) for endpoint in endpoints]
+    target = min(heads, key=lambda block: block["seqno"])
     identity = block_identity(target)
     if target["workchain"] != -1 or target["seqno"] < 1:
         raise ValueError("ML-DSA-65 receipt requires a finalized masterchain block")

@@ -62,3 +62,15 @@ import Transfer
 #print axioms Transfer.size_comes_first
 #print axioms Transfer.Printed.attempt_is_printed
 #print axioms Transfer.Printed.finish_is_printed
+#print axioms Transfer.received_is_run
+#print axioms Transfer.received_is_skipped
+#print axioms Transfer.received_conserves
+#print axioms Transfer.bounced_restores
+#print axioms Transfer.returned_within_value
+#print axioms Transfer.Printed.received_is_printed
+#print axioms Transfer.Printed.due_eq
+#print axioms Transfer.Printed.gasFee_eq
+#print axioms Transfer.charged_is_accrued
+#print axioms Transfer.accrued_is_due
+#print axioms Transfer.accrued_split
+#print axioms Transfer.Printed.rent_is_printed
