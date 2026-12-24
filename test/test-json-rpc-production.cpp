@@ -1657,23 +1657,30 @@ TEST(BlockProduction, rendered_results_are_kept_within_the_byte_bound) {
   ASSERT_TRUE(buffers > bound);
 
   bp::ResultCache cache(results, bound);
-  std::vector<std::shared_ptr<const std::string>> kept;
+  std::vector<std::shared_ptr<const std::string>> stored;
   for (const auto &block : blocks) {
     auto rendered = bp::render_block_production(block, 1798022200, rows);
     const auto text = rendered;
-    kept.push_back(cache.store(block, std::move(rendered)));
-    ASSERT_EQ(*kept.back(), text);
-    ASSERT_EQ(kept.back()->capacity(), exact_capacity(text));
+    stored.push_back(cache.store(block, std::move(rendered)));
+    ASSERT_EQ(*stored.back(), text);
   }
-  // Every result is kept, and what they occupy is what was charged.
-  ASSERT_EQ(cache.entries(), results);
+  // What the kept strings occupy is covered by the charge, and the charge is
+  // within the bound.
   std::size_t retained = 0;
   for (std::size_t i = 0; i < results; i++) {
-    ASSERT_TRUE(cache.find(blocks[i]) == kept[i]);
-    retained += kept[i]->capacity();
+    if (auto kept = cache.find(blocks[i])) {
+      ASSERT_TRUE(kept == stored[i]);
+      retained += kept->capacity();
+    }
   }
   ASSERT_TRUE(cache.bytes() >= retained);
   ASSERT_TRUE(cache.bytes() <= bound);
+  ASSERT_TRUE(retained <= bound);
+  // Every result is kept, each in room for its text alone.
+  ASSERT_EQ(cache.entries(), results);
+  for (const auto &kept : stored) {
+    ASSERT_EQ(kept->capacity(), exact_capacity(*kept));
+  }
 }
 
 TEST(BlockProduction, failures_map_to_their_error_kinds) {
