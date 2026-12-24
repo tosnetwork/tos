@@ -508,10 +508,9 @@ static u128 amount(const td::RefInt256& x) {
 static void follows(Outcome outcome, bool bounce, bool collate, bool external = false, bool special = false) {
   const u128 limit = u128{kHalf} * kHalf;
   Transaction t{};
-  t.in = {outcome,       nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong(), coins(),
-          coins(),       coins(),        coins(),        coins(),        coins(),        nondet_bool(),
-          nondet_bool(), nondet_uint(),  nondet_uint(),  nondet_uint(),  external,       nondet_bool(),
-          nondet_ulong()};
+  t.in = {outcome,       nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong(), coins(),       coins(),
+          coins(),       coins(),        coins(),        coins(),        nondet_bool(),  nondet_bool(), nondet_uint(),
+          nondet_uint(), nondet_uint(),  external,       nondet_bool(),  nondet_ulong()};
   // The node compares the price of a bounce as a signed number.
   __ESBMC_assume(t.in.price <= INT64_MAX && t.in.first <= t.in.price);
   const td::RefInt256 balance = coins(), value = coins(), owed_before = coins(), accrued = coins();
@@ -675,15 +674,15 @@ PROOFS(outgrown, outgrown)
 PROOFS(succeeded, succeeded)
 
 // By either order of the phases.
-#define MORE_PROOFS(name, outcome)                                 \
-  extern "C" void name##_external() {                              \
-    follows(outcome, false, nondet_bool(), true, nondet_bool());   \
-  }                                                                \
-  extern "C" void name##_special_bounce() {                        \
-    follows(outcome, true, nondet_bool(), false, true);            \
-  }                                                                \
-  extern "C" void name##_special_plain() {                         \
-    follows(outcome, false, nondet_bool(), false, true);           \
+#define MORE_PROOFS(name, outcome)                               \
+  extern "C" void name##_external() {                            \
+    follows(outcome, false, nondet_bool(), true, nondet_bool()); \
+  }                                                              \
+  extern "C" void name##_special_bounce() {                      \
+    follows(outcome, true, nondet_bool(), false, true);          \
+  }                                                              \
+  extern "C" void name##_special_plain() {                       \
+    follows(outcome, false, nondet_bool(), false, true);         \
   }
 MORE_PROOFS(skipped, skipped)
 MORE_PROOFS(failed, failed)
