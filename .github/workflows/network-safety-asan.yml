@@ -8,7 +8,8 @@ name: Network safety ASAN
 # builds a second time with AddressSanitizer and runs the whole "network-safety"
 # label, including HTTP listener limits and CONNECT tunnel backpressure/drain,
 # and the node build record's decoder, acceptance rules and receiving side,
-# which read bytes a peer chose, with the overlay entry that delivers them.
+# which read bytes a peer chose, with the overlay entry that delivers them
+# and the full node and shard actors that queue them under a fixed budget.
 #
 # It also checks execution completeness: every expected test must be registered
 # (a removed or relabelled test fails the gate), and the run must actually
@@ -55,6 +56,10 @@ on:
       - 'validator/CMakeLists.txt'
       - 'test/test-node-build-record.cpp'
       - 'test/test-node-build-record-receive.cpp'
+      - 'test/test-full-node-build-record.cpp'
+      - 'validator/full-node.*'
+      - 'validator/full-node-shard.*'
+      - 'validator/manager.*'
       - 'metrics/metrics-types.*'
       - 'keys/keys.*'
       - 'test/nodeinfo/**'
@@ -130,7 +135,8 @@ jobs:
           test-adnl-ext-refusal-close \
           test-rldp-http-tunnel \
           test-node-build-record \
-          test-node-build-record-receive
+          test-node-build-record-receive \
+          test-full-node-build-record
 
     - name: Verify the expected network-safety tests are registered
       working-directory: build-asan
@@ -162,6 +168,7 @@ jobs:
             "test-rldp-http-tunnel",
             "test-node-build-record",
             "test-node-build-record-receive",
+            "test-full-node-build-record",
         }
         tests = {t["name"]: t for t in json.load(open("network-safety-tests.json"))["tests"]}
         missing = expected - tests.keys()

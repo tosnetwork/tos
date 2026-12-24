@@ -2657,6 +2657,7 @@ set_tests_properties(
   test-json-rpc-transport
   test-node-build-record
   test-node-build-record-receive
+  test-full-node-build-record
   test-rldp-http-tunnel
   PROPERTIES LABELS "network-safety")
 set_property(TEST test-adnl-ext-output-backpressure test-adnl-ext-refusal-close APPEND PROPERTY LABELS "network-safety")
