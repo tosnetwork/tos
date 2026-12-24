@@ -1353,6 +1353,10 @@ const std::vector<JsonRpcServer::MethodEntry> &JsonRpcServer::method_table() {
       {"revokeAccountAgent", W,
        [](JsonRpcServer &s, td::JsonObject &p, std::string id, const std::string &,
           P r) { s.handle_revokeAccountAgent(p, std::move(id), std::move(r)); }},
+      // The serving process
+      {"getVersion", G,
+       [](JsonRpcServer &s, td::JsonObject &p, std::string id, const std::string &,
+          P r) { s.handle_getVersion(p, std::move(id), std::move(r)); }},
   };
   return table;
 }
@@ -1403,6 +1407,17 @@ std::string JsonRpcServer::api_info_json() const {
      << "],\"health\":\"/healthcheck\",\"readyz\":\"/readyz\",\"api_info\":\"/api-info\"},"
      << "\"openapi_spec\":\"doc/openapi.yaml\",\"explorer_schema\":\"doc/explorer-pq-rpc-v1.schema.json\"}";
   return sb.as_cslice().str();
+}
+
+// ─── getVersion ───────────────────────────────────────────────────────────
+
+void JsonRpcServer::handle_getVersion(td::JsonObject &params, std::string req_id, td::Promise<HttpReturn> promise) {
+  // No parameters; like the other parameterless methods, members of `params`
+  // are ignored. The answer is built from this process's own options alone,
+  // so it is the same whether or not the node behind the API is reachable or
+  // in sync.
+  promise.set_value(
+      make_json_ok(json_rpc::version_result(opts_.build_commit, opts_.build_commit_date, opts_.role), req_id));
 }
 
 // ─── Liteserver query forwarding ──────────────────────────────────────────

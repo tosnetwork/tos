@@ -8,11 +8,13 @@ Covers:
   - Batch JSON-RPC support (spec-compliant array → array)
   - Method not found -> error -32601 (spec-compliant `error.code`)
   - GET /api-info      -> served method list and its derived count
+  - getVersion         -> build and role of the answering process
 """
 
 import pytest
 import requests
-from rpc_contract import assert_error, expect_error
+from build_version import COMMIT, COMMIT_DATE
+from rpc_contract import assert_error, expect_error, expect_result
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  1. Healthcheck
@@ -256,3 +258,101 @@ class TestApiInfo:
             assert "error" not in body or body["error"]["code"] != -32601, body
         else:
             assert_error(body, -32601, "METHOD_NOT_FOUND")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  7. getVersion
+# ═══════════════════════════════════════════════════════════════════════════
+
+VERSION_MEMBERS = ["client", "commit", "commit_date", "rpc_api", "role"]
+
+
+class TestGetVersion:
+    def test_result_is_the_fixed_object(self, api_method_call):
+        """Five members in a fixed order; the build values are well formed or
+        null, and the answer does not depend on the route."""
+        resp = api_method_call("getVersion")
+        result = expect_result(resp)
+        assert list(result) == VERSION_MEMBERS, result
+        assert result["client"] == "tos"
+        assert result["commit"] is None or COMMIT.fullmatch(result["commit"]), result
+        assert result["commit_date"] is None or COMMIT_DATE.fullmatch(result["commit_date"]), result
+        assert result["rpc_api"] is None
+        assert result["role"] in ("node", "gateway")
+        # The wire form has no whitespace between members.
+        assert '"result":{"client":"tos","commit":' in resp.text
+        assert ',"rpc_api":null,"role":"' in resp.text
+
+    def test_role_and_build_values_are_the_expected_ones(self, api_method_call, expected_version):
+        """The role and the build values are set by the entry point that
+        started the answering process, so only a run that states what that
+        process must answer can tell a wrong or missing value from a right
+        one. Every selected route must give exactly the stated values."""
+        result = expect_result(api_method_call("getVersion"))
+        assert result == {
+            "client": "tos",
+            "commit": expected_version["commit"],
+            "commit_date": expected_version["commit_date"],
+            "rpc_api": None,
+            "role": expected_version["role"],
+        }
+
+    def test_members_of_params_are_ignored(self, endpoint, headers):
+        url = endpoint.rstrip("/") + "/jsonRPC"
+        plain = requests.post(
+            url, json={"jsonrpc": "2.0", "method": "getVersion", "id": 1}, headers=headers
+        )
+        extra = requests.post(
+            url,
+            json={"jsonrpc": "2.0", "method": "getVersion", "params": {"unexpected": 1}, "id": 1},
+            headers=headers,
+        )
+        assert expect_result(plain) == expect_result(extra)
+        assert plain.text == extra.text
+
+    @pytest.mark.parametrize(
+        ("params", "code", "reason"),
+        [
+            ([], -32602, "INVALID_ARGUMENT"),
+            (["x"], -32602, "INVALID_ARGUMENT"),
+            ("x", -32600, "INVALID_REQUEST"),
+            (7, -32600, "INVALID_REQUEST"),
+        ],
+    )
+    def test_params_that_are_not_an_object_are_refused(
+        self, endpoint, headers, params, code, reason
+    ):
+        resp = requests.post(
+            endpoint.rstrip("/") + "/jsonRPC",
+            json={"jsonrpc": "2.0", "method": "getVersion", "params": params, "id": 1},
+            headers=headers,
+        )
+        expect_error(resp, code, reason, retryable=False)
+
+    def test_api_info_lists_the_name_and_none_of_the_values(self, endpoint, headers):
+        version = expect_result(
+            requests.post(
+                endpoint.rstrip("/") + "/jsonRPC",
+                json={"jsonrpc": "2.0", "method": "getVersion", "id": 1},
+                headers=headers,
+            )
+        )
+        info = requests.get(endpoint.rstrip("/") + "/api-info")
+        assert info.status_code == 200, info.text
+        data = info.json()
+        assert "getVersion" in data["methods"]
+        assert "/getVersion" in data["endpoints"]["rest_get"]
+        for member in ("commit", "commit_date"):
+            assert member not in data
+            if version[member] is not None:
+                assert version[member] not in info.text
+
+    def test_refused_without_the_key_when_one_is_configured(self, endpoint, api_key):
+        if not api_key:
+            pytest.skip("the endpoint under test has no API key configured")
+        resp = requests.post(
+            endpoint.rstrip("/") + "/jsonRPC",
+            json={"jsonrpc": "2.0", "method": "getVersion", "id": 1},
+        )
+        expect_error(resp, -32000, "UNAUTHORIZED", retryable=False, status=401)
+        assert "commit" not in resp.text

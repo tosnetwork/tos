@@ -1305,6 +1305,11 @@ TEST(JsonRpcTransport, envelope_rules_are_enforced_on_the_wire) {
       {R"({"jsonrpc":"2.0","id":1,"method":12})", "\"code\":-32600"},
       {R"({"jsonrpc":"2.0","id":1,"method":"getMasterchainInfo","params":"x"})", "\"code\":-32600"},
       {R"({"jsonrpc":"2.0","id":1,"method":"getAddressBalance","params":["x"]})", "\"code\":-32602"},
+      {R"({"jsonrpc":"2.0","id":1,"method":"getVersion","params":"x"})", "\"code\":-32600"},
+      {R"({"jsonrpc":"2.0","id":1,"method":"getVersion","params":7})", "\"code\":-32600"},
+      {R"({"jsonrpc":"2.0","id":1,"method":"getVersion","params":null})", "\"code\":-32600"},
+      {R"({"jsonrpc":"2.0","id":1,"method":"getVersion","params":[]})", "\"code\":-32602"},
+      {R"({"jsonrpc":"2.0","id":1,"method":"getVersion","params":["x"]})", "\"code\":-32602"},
       {R"({"jsonrpc":"2.0","id":1,"method":"noSuchMethod"})", "\"code\":-32601"},
       {R"({"jsonrpc":"2.0","method":"noSuchMethod"})", ""},
       {R"([{"jsonrpc":"2.0","method":"noSuchMethod"}])", ""},
@@ -1368,6 +1373,178 @@ TEST(JsonRpcTransport, api_info_and_early_refusals_follow_the_contract) {
   auto limited_body = drain(limited);
   ASSERT_EQ(limited_body,
             tos::json_rpc::error_body("null", tos::json_rpc::kRateLimited, "Rate limit exceeded (per-IP)"));
+}
+
+namespace {
+const std::string kBuildCommit = "0123456789abcdef0123456789abcdef01234567";
+const std::string kBuildCommitDate = "2026-01-02 03:04:05 +0800";
+
+std::string get_from(const std::string &path, const std::string &key) {
+  std::string request = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n";
+  if (!key.empty()) {
+    request += "X-API-Key: " + key + "\r\n";
+  }
+  return request + "\r\n";
+}
+
+// A server whose build values and role are known. The gateway carries a
+// backend that counts every query handed to it and answers none.
+tos::JsonRpcServer::Options version_options(bool with_key, tos::json_rpc::ServerRole role, std::string commit,
+                                            std::string commit_date,
+                                            std::shared_ptr<std::atomic<int>> backend_queries = nullptr) {
+  auto options = options_for(with_key);
+  options.role = role;
+  options.build_commit = std::move(commit);
+  options.build_commit_date = std::move(commit_date);
+  if (role == tos::json_rpc::ServerRole::gateway) {
+    options.lite_query_sender = [backend_queries](td::BufferSlice, td::Promise<td::BufferSlice> promise) {
+      if (backend_queries) {
+        backend_queries->fetch_add(1);
+      }
+      promise.set_error(td::Status::Error("backend is not reachable"));
+    };
+  }
+  return options;
+}
+
+// One exchange on a fresh connection.
+void exchange(int port, const std::string &request, std::string &status, std::string &body) {
+  Client client(port, 0);
+  ASSERT_TRUE(client.connect());
+  ASSERT_TRUE(client.send_all(request));
+  ASSERT_TRUE(client.read_response(5000, status, body));
+}
+}  // namespace
+
+// getVersion answers the exact object on every route, from the process's own
+// options: the role it was given, the build values it was given, and no query
+// to any backend. The node case has no validator behind it at all and the
+// gateway's backend refuses everything, so neither answer depends on a node
+// being reachable or in sync.
+TEST(JsonRpcTransport, get_version_reports_the_process_build_and_role_on_every_route) {
+  struct Role {
+    tos::json_rpc::ServerRole role;
+    std::string name;
+  };
+  for (const Role &role :
+       {Role{tos::json_rpc::ServerRole::node, "node"}, Role{tos::json_rpc::ServerRole::gateway, "gateway"}}) {
+    for (bool with_key : {false, true}) {
+      auto backend_queries = std::make_shared<std::atomic<int>>(0);
+      const std::string result = "{\"client\":\"tos\",\"commit\":\"" + kBuildCommit + "\",\"commit_date\":\"" +
+                                 kBuildCommitDate + "\",\"rpc_api\":null,\"role\":\"" + role.name + "\"}";
+      with_json_rpc(
+          version_options(with_key, role.role, kBuildCommit, kBuildCommitDate, backend_queries), [&](int port) {
+            const std::string key = with_key ? kApiKey : "";
+            std::string status, body;
+            exchange(port, post(R"({"jsonrpc":"2.0","id":7,"method":"getVersion"})", with_key), status, body);
+            ASSERT_EQ(status, std::string("HTTP/1.1 200 OK"));
+            ASSERT_EQ(body, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":" + result + "}");
+            // Members of params are ignored, as for the other parameterless methods.
+            for (const std::string params : {R"({})", R"({"unexpected":1,"seqno":"x"})"}) {
+              exchange(port,
+                       post(R"({"jsonrpc":"2.0","id":"a","method":"getVersion","params":)" + params + "}", with_key),
+                       status, body);
+              ASSERT_EQ(status, std::string("HTTP/1.1 200 OK"));
+              ASSERT_EQ(body, "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":" + result + "}");
+            }
+            for (const std::string &request :
+                 {post_to("/getVersion", "{}", key), post_to("/getVersion", "", key), get_from("/getVersion", key),
+                  get_from("/getVersion?unexpected=1", key)}) {
+              exchange(port, request, status, body);
+              ASSERT_EQ(status, std::string("HTTP/1.1 200 OK"));
+              ASSERT_EQ(body, "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":" + result + "}");
+            }
+          });
+      ASSERT_EQ(backend_queries->load(), 0);
+    }
+  }
+}
+
+// A build that recorded nothing, or something that is not a commit id or a
+// commit date, reports null for that member and nothing of the value.
+TEST(JsonRpcTransport, get_version_reports_null_for_missing_or_malformed_build_values) {
+  // An entry point that sets nothing is a node with no build information.
+  ASSERT_TRUE(tos::JsonRpcServer::Options().role == tos::json_rpc::ServerRole::node);
+  ASSERT_TRUE(tos::JsonRpcServer::Options().build_commit.empty());
+  ASSERT_TRUE(tos::JsonRpcServer::Options().build_commit_date.empty());
+  struct Case {
+    std::string commit;
+    std::string commit_date;
+    std::string expect;
+  };
+  const std::vector<Case> cases = {
+      {"", "", R"("commit":null,"commit_date":null,)"},
+      {kBuildCommit, "", "\"commit\":\"" + kBuildCommit + "\",\"commit_date\":null,"},
+      {"", kBuildCommitDate, "\"commit\":null,\"commit_date\":\"" + kBuildCommitDate + "\","},
+      {"0123456789ABCDEF0123456789ABCDEF01234567", "2026-01-02T03:04:05+08:00", R"("commit":null,"commit_date":null,)"},
+      {kBuildCommit + "\n", kBuildCommitDate + "\n", R"("commit":null,"commit_date":null,)"},
+      {kBuildCommit.substr(0, 39), kBuildCommitDate.substr(0, 24), R"("commit":null,"commit_date":null,)"},
+  };
+  for (const auto &c : cases) {
+    with_json_rpc(version_options(false, tos::json_rpc::ServerRole::node, c.commit, c.commit_date), [&](int port) {
+      std::string status, body;
+      exchange(port, post(R"({"jsonrpc":"2.0","id":1,"method":"getVersion"})", false), status, body);
+      ASSERT_EQ(status, std::string("HTTP/1.1 200 OK"));
+      ASSERT_EQ(body, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"client\":\"tos\"," + c.expect +
+                          "\"rpc_api\":null,\"role\":\"node\"}}");
+    });
+  }
+}
+
+// getVersion sits behind the API key like every other method, on each of its
+// routes, and the build values appear in no answer given without the key: the
+// refusals, /healthcheck and /api-info (which lists the method's name and
+// nothing more). /readyz does not carry them either, with or without the key.
+TEST(JsonRpcTransport, get_version_requires_the_api_key_and_keyless_answers_carry_no_build_values) {
+  for (auto role : {tos::json_rpc::ServerRole::node, tos::json_rpc::ServerRole::gateway}) {
+    with_json_rpc(version_options(true, role, kBuildCommit, kBuildCommitDate), [role](int port) {
+      auto carries_build_values = [](const std::string &text) {
+        return text.find(kBuildCommit) != std::string::npos || text.find(kBuildCommitDate) != std::string::npos ||
+               text.find(kBuildCommit.substr(0, 12)) != std::string::npos || text.find("commit") != std::string::npos;
+      };
+      std::string status, body;
+      const std::string envelope = R"({"jsonrpc":"2.0","id":7,"method":"getVersion"})";
+      for (const std::string &key : {std::string(), std::string("not-the-key")}) {
+        for (const std::string &request :
+             {post_to("/jsonRPC", envelope, key), post_to("/getVersion", "{}", key), get_from("/getVersion", key),
+              post_to("/jsonRPC", "[" + envelope + "]", key)}) {
+          exchange(port, request, status, body);
+          ASSERT_EQ(status, std::string("HTTP/1.1 401 Unauthorized"));
+          ASSERT_EQ(body, tos::json_rpc::error_body("null", tos::json_rpc::kUnauthorized,
+                                                    "Unauthorized: invalid or missing API key"));
+          ASSERT_TRUE(!carries_build_values(body));
+        }
+      }
+      // A key in the query string is not a key; the header is.
+      exchange(port, get_from(std::string("/getVersion?api_key=") + kApiKey, ""), status, body);
+      ASSERT_EQ(status, std::string("HTTP/1.1 401 Unauthorized"));
+      ASSERT_TRUE(!carries_build_values(body));
+      exchange(port, get_from("/getVersion", kApiKey), status, body);
+      ASSERT_EQ(status, std::string("HTTP/1.1 200 OK"));
+      ASSERT_TRUE(body.find("\"commit\":\"" + kBuildCommit + "\"") != std::string::npos);
+
+      exchange(port, get_from("/api-info", ""), status, body);
+      ASSERT_EQ(status, std::string("HTTP/1.1 200 OK"));
+      ASSERT_TRUE(body.find("\"getVersion\"") != std::string::npos);
+      ASSERT_TRUE(body.find("\"/getVersion\"") != std::string::npos);
+      ASSERT_TRUE(!carries_build_values(body));
+
+      exchange(port, get_from("/healthcheck", ""), status, body);
+      ASSERT_EQ(status, std::string("HTTP/1.1 200 OK"));
+      ASSERT_TRUE(!carries_build_values(body));
+
+      exchange(port, get_from("/readyz", ""), status, body);
+      ASSERT_EQ(status, std::string("HTTP/1.1 401 Unauthorized"));
+      ASSERT_TRUE(!carries_build_values(body));
+      // The readiness probe of a node needs its validator; only the gateway's
+      // refusing backend lets the keyed probe answer here.
+      if (role == tos::json_rpc::ServerRole::gateway) {
+        exchange(port, get_from("/readyz", kApiKey), status, body);
+        ASSERT_TRUE(body.find("\"ready\":false") != std::string::npos);
+        ASSERT_TRUE(!carries_build_values(body));
+      }
+    });
+  }
 }
 
 TEST(JsonRpcTransport, standalone_index_route_preserves_envelope_and_backend_failure) {
