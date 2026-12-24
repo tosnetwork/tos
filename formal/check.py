@@ -443,6 +443,8 @@ GAS_PRICE = (
 RECEIVING_MUTANTS = (
     ("storage", "compute_storage_fees(now, *(cfg.pricing)) + due_payment", "compute_storage_fees(now, *(cfg.pricing))",
      "skipped_bounce_collated", RENT_DUE),
+    ("storage", "total_fees += res->fees_collected;", "total_fees += res->fees_collected;\n  res->fees_collected = td::zero_refint();",
+     "skipped_bounce_collated", RENT_PAID),
     ("storage", "msg_balance_remaining.tomis = balance.tomis;", "", "failed_plain_collated", VALUE_SEEN),
     ("storage", "due_payment = total_due;", "", "skipped_bounce_collated", RENT_DUE),
     ("credit", "balance += msg_balance_remaining;", "", "skipped_bounce_collated", FUNDS),
