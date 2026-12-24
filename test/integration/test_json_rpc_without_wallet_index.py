@@ -2,6 +2,11 @@
 
 Exercise the real liteserver transport, archive secondary reader and HTTP proxy,
 then kill and restart the index while the source continues producing blocks.
+
+The engines and the standalone service started here are the ones of the build
+under test, so this is also where the live suite's getVersion tests run with
+the exact answer stated: role node and the engine's recorded build values on
+each engine's own listener, role gateway on the standalone service.
 """
 
 import argparse
@@ -12,9 +17,11 @@ import json
 import logging
 import signal
 import socket
+import sys
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +127,53 @@ async def first_readyz(address: str) -> dict[str, Any]:
     raise AssertionError(f"{address} /readyz: no answer within 30 s")
 
 
+EXACT_VERSION_TEST = "test_role_and_build_values_are_the_expected_ones"
+VERSION_ROUTES = ("get", "post", "jsonrpc")
+
+
+async def live_version_suite(
+    repo_root: Path, engine: Path, report: Path, name: str, address: str, role: str
+) -> None:
+    """Run the live suite's getVersion tests against one listener, stating the
+    role and the build whose values it must report. The run fails rather than
+    skips when it cannot check them, and the report must show the exact test
+    passed on every route, so a renamed or deselected test is not a pass."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        str(repo_root / "test/json-rpc/test_infra.py") + "::TestGetVersion",
+        "--endpoint",
+        f"http://{address}/",
+        "--expect-role",
+        role,
+        "--expect-build-from",
+        str(engine),
+        "--require-version-expectations",
+        f"--junitxml={report}",
+        cwd=repo_root,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    output, _ = await process.communicate()
+    text = output.decode(errors="replace")
+    require(process.returncode == 0, f"{name}: live getVersion tests failed:\n{text}")
+    cases = [
+        case
+        for case in ElementTree.parse(report).getroot().iter("testcase")
+        if case.get("name", "").startswith(EXACT_VERSION_TEST + "[")
+    ]
+    passed = sorted(case.get("name", "") for case in cases if len(case) == 0)
+    require(
+        passed == sorted(f"{EXACT_VERSION_TEST}[{route}]" for route in VERSION_ROUTES),
+        f"{name}: the exact getVersion test did not pass on every route: {passed}\n{text}",
+    )
+    logging.info("%s answers getVersion as role %s with the recorded build values", name, role)
+
+
 async def main(args: argparse.Namespace) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     require(
@@ -128,7 +182,7 @@ async def main(args: argparse.Namespace) -> None:
     )
     working_dir = args.working_dir.resolve()
     working_dir.mkdir(parents=True, exist_ok=False)
-    install = Install(repo_root / "build", repo_root)
+    install = Install(args.build_dir.resolve(), repo_root)
     install.toslibjson.client_set_verbosity_level(1)
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s][%(asctime)s] %(message)s")
 
@@ -193,6 +247,14 @@ async def main(args: argparse.Namespace) -> None:
             require("result" in info, f"{name}: getMasterchainInfo failed: {info}")
             state = await answered(address, "getAddressInformation", {"address": wallet})
             require("result" in state, f"{name}: getAddressInformation failed: {state}")
+            await live_version_suite(
+                repo_root,
+                install.validator_engine_exe,
+                working_dir / f"get-version-{name}.xml",
+                name,
+                address,
+                "node",
+            )
 
         refused = await answered(unindexed, "getAccountEvents", {"address": wallet})
         error = refused.get("error") or {}
@@ -238,6 +300,14 @@ async def main(args: argparse.Namespace) -> None:
             processes.append(rpc_process)
             info = await answered(public, "getMasterchainInfo")
             require("result" in info, f"standalone chain query: {info}")
+            await live_version_suite(
+                repo_root,
+                install.validator_engine_exe,
+                working_dir / "get-version-standalone.xml",
+                "standalone",
+                public,
+                "gateway",
+            )
             for method in ("getConsensusBlock", "getMasterchainBlockSignatures"):
                 response = await answered(public, method, {"seqno": 1})
                 require(
@@ -407,6 +477,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--working-dir", type=Path, required=True)
     parser.add_argument("--base-port", type=int, default=24100)
+    parser.add_argument(
+        "--build-dir", type=Path, default=Path(__file__).resolve().parents[2] / "build"
+    )
     return parser.parse_args()
 
 

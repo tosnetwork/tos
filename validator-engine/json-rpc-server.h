@@ -297,6 +297,15 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
     // DEPLOYMENT responsibility (choose a loopback --json-rpc-address); this flag does not
     // itself enforce a loopback-only listener.
     bool expose_consensus_status = false;
+    // What getVersion reports about this process. Each entry point states its
+    // own role and hands over the commit id and commit date its build
+    // recorded; the server asks no backend for any of it, so a gateway
+    // answers for itself and never for the node behind it. The two build
+    // values are checked for shape when the answer is written and are
+    // reported as null when empty or malformed.
+    json_rpc::ServerRole role = json_rpc::ServerRole::node;
+    std::string build_commit;
+    std::string build_commit_date;
   };
 
   // M-01 hardening: pure helper that maps a real TCP peer IP plus
@@ -471,6 +480,9 @@ class JsonRpcServer final : public td::actor::Actor, public virtual metrics::Asy
                            td::Promise<HttpReturn> promise);
   void handle_getWalletInformation(td::JsonObject &params, std::string req_id,
                                    td::Promise<HttpReturn> promise);
+
+  // Method handler — the serving process itself; answered without a query.
+  void handle_getVersion(td::JsonObject &params, std::string req_id, td::Promise<HttpReturn> promise);
 
   // Method handlers — block/chain read APIs
   void handle_getMasterchainInfo(td::JsonObject &params, std::string req_id,

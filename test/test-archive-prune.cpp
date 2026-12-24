@@ -5,6 +5,7 @@
 */
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <filesystem>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <sys/resource.h>
 #include <thread>
 
 #include "td/actor/actor.h"
@@ -21,6 +23,7 @@
 #include "td/utils/Time.h"
 #include "td/utils/filesystem.h"
 #include "td/utils/port/path.h"
+#include "td/utils/port/rlimit.h"
 #include "validator/block-handle.hpp"
 #include "validator/db/archive-manager.hpp"
 #include "validator/db/archive-slice.hpp"
@@ -166,6 +169,29 @@ struct ArchivePruneTestAccess {
     auto &package = *self.packages_.at(0);
     package.package.reset();
     return package.writer.get();
+  }
+
+  static void slice_count(td::actor::ActorId<ArchiveSlice> slice, td::Promise<std::string> promise) {
+    td::actor::send_lambda(slice, [slice, promise = std::move(promise)]() mutable {
+      std::string value;
+      slice.get_actor_unsafe().kv_->get("slices", value).ensure();
+      promise.set_value(std::move(value));
+    });
+  }
+
+  static void use_budget(td::actor::ActorId<ArchiveManager> manager, ArchiveFileBudget budget) {
+    td::actor::send_lambda(manager, [manager, budget] { manager.get_actor_unsafe().archive_budget_ = budget; });
+  }
+
+  static void pin_query(td::actor::ActorId<ArchiveSlice> slice, bool pin) {
+    td::actor::send_lambda(slice, [slice, pin] {
+      auto &self = slice.get_actor_unsafe();
+      if (pin) {
+        self.begin_async_query_impl();
+      } else {
+        self.end_async_query();
+      }
+    });
   }
 
   static void active_queries(td::actor::ActorId<ArchiveSlice> slice, td::Promise<size_t> promise) {
@@ -1187,7 +1213,13 @@ void secondary_missing_layout(const std::string &root) {
   statistics.init();
   {
     td::actor::Scheduler scheduler({2});
-    auto reader = open_slice_at(scheduler, root, kSliced, td::DbOpenMode::db_secondary, 0, statistics);
+    auto budget = std::make_shared<std::atomic<td::uint64>>(8);
+    td::actor::ActorOwn<ArchiveSlice> reader;
+    scheduler.run_in_context([&] {
+      reader = td::actor::create_actor<ArchiveSlice>("secondary-budget", kSliced.id, false, false, false, 0, root,
+                                                     td::actor::ActorId<ArchiveLru>{}, statistics,
+                                                     td::DbOpenMode::db_secondary, 1.0, budget);
+    });
     not_ready(scheduler, reader.get());
     check(!index_has_status(root, kSliced), "a secondary does not write the layout of an empty index");
     check(snapshot(directory) == before, "a secondary leaves an empty index unchanged");
@@ -1200,9 +1232,27 @@ void secondary_missing_layout(const std::string &root) {
       reads_sliced_layout(scheduler, reader.get(), "the secondary reads the layout after it catches up");
     }
     reader_repair::close_files(scheduler, reader.get());
+    check(budget->load() == 8, "secondary returns all reservations on close");
     auto stats = statistics.to_string_and_reset();
     check(reader_repair::counter(stats, "tos.pack.open") == 2, "repeated catch-up opens each package once");
     check(reader_repair::counter(stats, "tos.pack.close") == 2, "the reader closes as many packages as it opened");
+    // Bind the secondary to the same live primary throughout the shrink.
+    // Publish the layout change through its WAL before forcing catch-up.
+    {
+      auto primary = td::RocksDb::open(index_path(root, kSliced)).move_as_ok();
+      reader_repair::catch_up(scheduler, reader.get()).ensure();
+      check(budget->load() == 1, "secondary holds two packages and the index");
+      primary.set("slices", "1").ensure();
+      primary.flush_wal(true).ensure();
+      reader_repair::catch_up(scheduler, reader.get()).ensure();
+      auto count = request<std::string>(
+          scheduler, [&](auto promise) { ArchivePruneTestAccess::slice_count(reader.get(), std::move(promise)); });
+      check(count.move_as_ok() == "1", "secondary observed the smaller primary index");
+      check(budget->load() == 1, "a smaller primary index does not close secondary descriptors");
+      reader_repair::close_files(scheduler, reader.get());
+      check(budget->load() == 8, "secondary releases the retained descriptors on close");
+      primary.set("slices", "2").ensure();
+    }
     close_slice(scheduler, reader);
   }
   release_handles();
@@ -1529,6 +1579,408 @@ void reader_write_guards(const std::string &root) {
   reader_statistics_file(root + "/statistics");
   reader_manager_refuses_writes(root + "/manager-writes");
   std::cout << "PASS: readers write nothing into the node's tree" << std::endl;
+}
+
+namespace slice_reopen {
+
+using namespace reader_guards;
+
+std::vector<std::string> pack_paths(const std::string &directory) {
+  std::vector<std::string> result;
+  for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+    if (entry.path().extension() == ".pack") {
+      result.push_back(entry.path().string());
+    }
+  }
+  return result;
+}
+
+// Count only syncs of this one file; the index next to it syncs on its own.
+void count_file(const Shim &shim, const std::string &path) {
+  check(setenv("TOS_FSYNC_COUNT_PREFIX", path.c_str(), 1) == 0, "scope the fsync count to one package");
+  shim.reset();
+}
+
+void package_syncs_only_changes(const std::string &root, const Shim &shim) {
+  std::filesystem::create_directories(root);
+  const auto path = root + "/one.pack";
+  count_file(shim, path);
+  const auto expect = [&](long count, const char *message) {
+    check(shim.count() == count, message);
+    shim.reset();
+  };
+  td::uint64 full_size = 0;
+  {
+    auto package = tos::Package::open(path, false, true).move_as_ok();
+    package.sync();
+    expect(1, "a new package header is synced");
+    package.sync();
+    expect(0, "a synced package is not synced again");
+    package.append("a", td::Slice("first"), false);
+    package.append("b", td::Slice("second"), false);
+    package.sync();
+    expect(1, "unsynced appends are synced once");
+    package.append("c", td::Slice("third"), true);
+    expect(1, "a synchronous append syncs");
+    package.sync();
+    expect(0, "a synchronous append leaves nothing to sync");
+    full_size = package.size();
+  }
+  {
+    auto package = tos::Package::open(path, false, true).move_as_ok();
+    package.truncate(full_size).ensure();
+    package.sync();
+    expect(0, "opening and truncating to the present size changes nothing");
+    package.sync_existing();
+    expect(1, "contents of unknown durability can be synced without a change");
+    package.sync();
+    expect(0, "after that the package counts as synced");
+    package.truncate(full_size - 1).ensure();
+    package.sync();
+    expect(1, "a real truncation is synced");
+    auto moved = std::move(package);
+    moved.append("d", td::Slice("fourth"), false);
+    auto again = std::move(moved);
+    again.sync();
+    expect(1, "an unsynced change survives a move of the package");
+  }
+}
+
+// The writer is destroyed with an append nobody synced, as when a slice
+// rewrites its packages: closing must still flush it.
+void writer_flushes_on_close(const std::string &root, const Shim &shim) {
+  std::filesystem::create_directories(root);
+  const auto path = root + "/writer.pack";
+  for (bool changed : {true, false}) {
+    auto package = std::make_shared<tos::Package>(tos::Package::open(path, false, true).move_as_ok());
+    package->sync();
+    if (changed) {
+      package->append("x", td::Slice("unsynced"), false);
+    }
+    count_file(shim, path);
+    {
+      td::actor::Scheduler scheduler({2});
+      td::actor::ActorOwn<PackageWriter> writer;
+      scheduler.run_in_context([&] { writer = td::actor::create_actor<PackageWriter>("writer", package); });
+      barrier(scheduler, writer.get());
+      check(shim.count() == 0, "nothing is synced before the writer closes");
+      scheduler.run_in_context([&] { writer.reset(); });
+      if (changed) {
+        pump_until(scheduler, [&] { return shim.count() > 0; }, "closing a writer flushes an unsynced append");
+      }
+    }
+    check(shim.count() == (changed ? 1 : 0), "closing a writer syncs exactly the changed package");
+  }
+}
+
+void read_only_reopen_syncs_nothing(const std::string &root, const Shim &shim) {
+  const auto directory = root + kSliced.path();
+  std::filesystem::create_directories(directory);
+  {
+    td::actor::Scheduler scheduler({2});
+    primary_fills_sliced(scheduler, root);
+  }
+  release_handles();
+  const auto packs = pack_paths(directory);
+  check(packs.size() >= 2, "the slice has a masterchain and a workchain package");
+  for (const auto &path : packs) {
+    count_file(shim, path);
+    {
+      td::actor::Scheduler scheduler({2});
+      auto slice = open_slice_at(scheduler, root, kSliced, td::DbOpenMode::db_primary, kSplitDepth);
+      for (int i = 0; i < 3; i++) {
+        auto mc = fetch(scheduler, slice.get(), mc_handle(kMc), ref(kMc));
+        auto shard = fetch(scheduler, slice.get(), shard_handle(kShard), shard_ref(kShard));
+        check(mc.is_ok() && mc.ok() == payload(kMc) && shard.is_ok() && shard.ok() == payload(kShard),
+              "the primary reads both packages after a reopen");
+        reader_repair::close_files(scheduler, slice.get());
+      }
+      // A new slice actor stands for a restarted node: it cannot know whether
+      // the process that wrote the files lived to sync them.
+      check(shim.count() == 1, "packages found at the first open are synced once, and not by later read-only reopens");
+      check(put(scheduler, slice.get(), mc_handle(kMc + 1), ref(kMc + 1), payload(kMc + 1)).is_ok(), "append again");
+      check(put(scheduler, slice.get(), shard_handle(kShard + 1), shard_ref(kShard + 1), payload(kShard + 1)).is_ok(),
+            "append again to the workchain package");
+      check(shim.count() == 2, "an append after a reopen is synced once before it is acknowledged");
+      close_slice(scheduler, slice);
+    }
+    check(shim.count() == 2, "closing after an acknowledged append syncs nothing more");
+    release_handles();
+    td::rmrf(root).ensure();
+    std::filesystem::create_directories(directory);
+    td::actor::Scheduler scheduler({2});
+    primary_fills_sliced(scheduler, root);
+  }
+  release_handles();
+}
+
+// Truncating a slice rewrites its packages. The rewritten file must be on
+// disk under its temporary name, before the rename and the index commit.
+void rewrite_syncs_before_rename(const std::string &root, const Shim &shim) {
+  const auto directory = root + kSliced.path();
+  std::filesystem::create_directories(directory);
+  {
+    td::actor::Scheduler scheduler({2});
+    auto slice = open_slice_at(scheduler, root, kSliced, td::DbOpenMode::db_primary, kSplitDepth);
+    for (auto seqno : {kMc, kMc + 1}) {
+      auto block = mc_handle(seqno);
+      check(put(scheduler, slice.get(), block, ref(seqno), payload(seqno)).is_ok(), "write a block to truncate");
+      request<td::Unit>(scheduler, [&](td::Promise<td::Unit> promise) {
+        td::actor::send_closure(slice, &ArchiveSlice::add_handle, block, std::move(promise));
+      }).ensure();
+    }
+    const auto packs = pack_paths(directory);
+    check(packs.size() == 1, "one masterchain package to rewrite");
+    count_file(shim, packs[0] + ".new");
+    request<td::Unit>(scheduler, [&](td::Promise<td::Unit> promise) {
+      td::actor::send_closure(slice, &ArchiveSlice::truncate, kMc, mc_handle(kMc), std::move(promise));
+    }).ensure();
+    check(shim.count() == 1, "a rewritten package is synced before it is renamed");
+    check(!std::filesystem::exists(packs[0] + ".new"), "the rewritten package replaced the old one");
+    auto kept = fetch(scheduler, slice.get(), mc_handle(kMc), ref(kMc));
+    check(kept.is_ok() && kept.ok() == payload(kMc), "the kept block survives the rewrite");
+    close_slice(scheduler, slice);
+  }
+  release_handles();
+}
+
+void lru_keeps_one_slice(const std::string &root) {
+  const std::vector<PackageId> ids{PackageId{0, false, false}, PackageId{20000, false, false},
+                                   PackageId{40000, false, false}, PackageId{60000, false, false}};
+  for (const auto &id : ids) {
+    std::filesystem::create_directories(root + id.path());
+  }
+  const auto run = [&](size_t limit, const std::vector<size_t> &reads, td::uint64 max_opens, size_t max_open_now,
+                       const char *message, td::uint64 descriptor_share = 0) {
+    td::actor::Scheduler scheduler({2});
+    td::actor::ActorOwn<ArchiveLru> lru;
+    std::vector<td::actor::ActorOwn<ArchiveSlice>> slices;
+    scheduler.run_in_context([&] {
+      lru = td::actor::create_actor<ArchiveLru>("lru", limit, descriptor_share);
+      td::actor::send_closure(lru, &ArchiveLru::set_permanent_slices, std::vector<PackageId>{ids.back()});
+      for (const auto &id : ids) {
+        slices.push_back(
+            td::actor::create_actor<ArchiveSlice>("lru-slice", id.id, false, false, false, 0, root, lru.get()));
+      }
+    });
+    const auto read = [&](size_t index) {
+      const auto seqno = ids[index].id + 1;
+      auto r = fetch(scheduler, slices[index].get(), mc_handle(seqno), ref(seqno));
+      check(r.is_ok() && r.ok() == payload(seqno), "a slice reads its file");
+      // The read reports to the LRU, which may answer with a close.
+      barrier(scheduler, lru.get());
+      for (auto &slice : slices) {
+        barrier(scheduler, slice.get());
+      }
+    };
+    for (size_t i = 0; i < ids.size(); i++) {
+      const auto seqno = ids[i].id + 1;
+      check(put(scheduler, slices[i].get(), mc_handle(seqno), ref(seqno), payload(seqno)).is_ok(), "fill a slice");
+      reader_repair::close_files(scheduler, slices[i].get());
+    }
+    read(ids.size() - 1);
+    const auto before = archive_slice_opens();
+    for (auto index : reads) {
+      read(index);
+    }
+    const auto opens = archive_slice_opens() - before;
+    size_t open_now = 0;
+    for (auto &slice : slices) {
+      auto closed = request<bool>(scheduler, [&](td::Promise<bool> promise) {
+        ArchivePruneTestAccess::index_closed(slice.get(), std::move(promise));
+      });
+      open_now += closed.move_as_ok() ? 0 : 1;
+    }
+    std::cout << "limit " << limit << ": " << reads.size() << " reads, " << opens << " opens, " << open_now
+              << " slices open" << std::endl;
+    check(opens <= max_opens && open_now <= max_open_now, message);
+    scheduler.run_in_context([&] {
+      slices.clear();
+      lru.reset();
+    });
+  };
+  // Every slice is larger than a limit of 1 on its own.
+  run(1, {0, 3, 0, 3, 0, 3, 0}, 1, 2, "reads of one older slice next to the current one open it once");
+  run(1, {0, 1, 2, 0, 1, 2}, 6, 2, "above the limit only one older slice stays open");
+  run(1000, {0, 1, 2, 0, 1, 2}, 3, 4, "slices within the limit are opened once each");
+  run(1, {0, 1, 2, 0, 1, 2}, 6, 1, "no older slice stays open when the open files exceed the descriptor share", 1);
+  run(1, {0, 3, 0, 3, 0, 3, 0}, 1, 2, "an older slice stays open when the descriptor share has room", 1000);
+  release_handles();
+}
+
+void descriptor_admission(const std::string &root) {
+  const PackageId small{0, false, false}, large{20000, false, false};
+  // Each slice fits on its own. Together the packages and index estimates
+  // exceed half of the soft limit. Never change the hard limit.
+  struct rlimit original;
+  check(getrlimit(RLIMIT_NOFILE, &original) == 0 && original.rlim_cur >= 128, "read descriptor limit");
+  auto constrained = original;
+  constrained.rlim_cur = 128;
+  check(setrlimit(RLIMIT_NOFILE, &constrained) == 0, "constrain descriptors");
+  {
+    td::actor::Scheduler scheduler({2});
+    auto budget = std::make_shared<std::atomic<td::uint64>>(archive_descriptor_share(constrained.rlim_cur));
+    DbStatistics stats;
+    stats.init();
+    td::actor::ActorOwn<ArchiveLru> lru;
+    scheduler.run_in_context([&] { lru = td::actor::create_actor<ArchiveLru>("budget-lru", 64, 64); });
+    auto fill = [&](PackageId id, unsigned count) {
+      std::filesystem::create_directories(root + id.path());
+      auto writer = open_slice_at(scheduler, root, id, td::DbOpenMode::db_primary, 0);
+      for (unsigned i = 0; i < count; ++i) {
+        auto n = id.id + 1 + i * 100;
+        check(put(scheduler, writer.get(), mc_handle(n), ref(n), payload(n)).is_ok(), "write a package");
+      }
+      reader_repair::close_files(scheduler, writer.get());
+      close_slice(scheduler, writer);
+      td::actor::ActorOwn<ArchiveSlice> slice;
+      scheduler.run_in_context([&] {
+        slice = td::actor::create_actor<ArchiveSlice>("budget-slice", id.id, false, false, false, 0, root, lru.get(),
+                                                      stats, td::DbOpenMode::db_primary, 1.0, budget);
+      });
+      return slice;
+    };
+    auto a = fill(small, 24);
+    auto b = fill(large, 36);
+    auto read = [&](auto &slice, PackageId id) {
+      return fetch(scheduler, slice.get(), mc_handle(id.id + 1), ref(id.id + 1));
+    };
+    check(read(a, small).is_ok(), "open the smaller slice");
+    barrier(scheduler, lru.get());
+    scheduler.run_in_context([&] { ArchivePruneTestAccess::pin_query(a.get(), true); });
+    barrier(scheduler, a.get());
+    stats.to_string_and_reset();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      auto denied = read(b, large);
+      require_not_ready(denied, "deny an incoming batch before opening its packages");
+      check(denied.error().message() == "archive descriptor budget exhausted", "report descriptor pressure");
+      barrier(scheduler, lru.get());
+      barrier(scheduler, a.get());
+      check(reader_repair::counter(stats.to_string_and_reset(), "tos.pack.open") == 0,
+            "no package opened during a refused batch, even transiently");
+      check(budget->load() == 35, "an outstanding close does not release capacity");
+    }
+    scheduler.run_in_context([&] { ArchivePruneTestAccess::pin_query(a.get(), false); });
+    barrier(scheduler, a.get());
+    check(budget->load() == 64, "the final query releases the old descriptors");
+    check(reader_repair::counter(stats.to_string_and_reset(), "tos.pack.close") == 24,
+          "the last query closes every package of the retained slice");
+    // Other subsystems can consume more than their share. Leave room for
+    // the index and only part of the batch to force a real EMFILE.
+    std::vector<td::FileFd> held;
+    for (;;) {
+      auto fd = td::FileFd::open("/dev/null", td::FileFd::Read);
+      if (fd.is_error()) {
+        check(fd.error().code() == EMFILE, "reach the soft descriptor limit");
+        break;
+      }
+      held.push_back(fd.move_as_ok());
+    }
+    check(held.size() >= 28, "make room for the index and a partial batch");
+    held.resize(held.size() - 28);
+    require_not_ready(read(b, large), "a partial primary open reports descriptor exhaustion");
+    held.clear();
+    check(budget->load() == 64, "failed package opens release the full reservation");
+    auto partial = stats.to_string_and_reset();
+    auto opened = reader_repair::counter(partial, "tos.pack.open");
+    check(opened > 0 && opened < 36 && opened == reader_repair::counter(partial, "tos.pack.close"),
+          "real descriptor pressure closed every package in the partial batch");
+    auto retry = read(b, large);
+    check(retry.is_ok() && retry.ok() == payload(large.id + 1), "retry succeeds after actual close");
+    std::atomic<bool> destroyed{false};
+    scheduler.run_in_context([&] {
+      ArchivePruneTestAccess::pin_query(b.get(), true);
+      td::actor::send_closure(b, &ArchiveSlice::destroy, [&](td::Result<> result) {
+        result.ensure();
+        destroyed = true;
+      });
+    });
+    barrier(scheduler, b.get());
+    check(!destroyed && budget->load() == 23, "destroy waits for its outstanding reader");
+    scheduler.run_in_context([&] { ArchivePruneTestAccess::pin_query(b.get(), false); });
+    pump_until(scheduler, [&] { return destroyed.load(); }, "destroy finishes after the reader");
+    check(budget->load() == 64, "destroy releases the budget");
+    scheduler.run_in_context([&] {
+      a.reset();
+      b.reset();
+      lru.reset();
+    });
+  }
+  check(setrlimit(RLIMIT_NOFILE, &original) == 0, "restore descriptor limit");
+  release_handles();
+}
+
+void descriptor_delete_retry(const std::string &root, bool truncate) {
+  const PackageId id{20000, false, false};
+  auto opts = ValidatorManagerOptions::create(block_id(0), block_id(0));
+  auto budget = std::make_shared<std::atomic<td::uint64>>(6);
+  td::actor::Scheduler scheduler({2});
+  td::actor::ActorOwn<ArchiveManager> manager;
+  scheduler.run_in_context([&] {
+    manager = td::actor::create_actor<ArchiveManager>("delete-budget", td::actor::ActorId<RootDb>{}, root, opts);
+    ArchivePruneTestAccess::use_budget(manager.get(), budget);
+  });
+  auto slice = request<td::actor::ActorId<ArchiveSlice>>(scheduler, [&](auto promise) {
+                 ArchivePruneTestAccess::create_package(manager.get(), id, std::move(promise));
+               }).move_as_ok();
+  auto n = id.id + 1;
+  check(put(scheduler, slice, mc_handle(n), ref(n), payload(n)).is_ok(), "fill a package for deletion");
+  reader_repair::close_files(scheduler, slice);
+  auto remove = [&] {
+    return request<td::Unit>(scheduler, [&](td::Promise<td::Unit> promise) {
+      if (truncate) {
+        td::actor::send_closure(manager, &ArchiveManager::truncate, 1U, mc_handle(1), std::move(promise));
+      } else {
+        ArchivePruneTestAccess::prune_package(manager.get(), id, false, std::move(promise));
+      }
+    });
+  };
+  ArchiveFileReservation held(budget);
+  check(held.resize(6), "occupy the descriptor budget");
+  require_not_ready(remove(), "deletion reports descriptor pressure");
+  check(
+      request<bool>(scheduler,
+                    [&](auto promise) { ArchivePruneTestAccess::package_live(manager.get(), id, std::move(promise)); })
+          .move_as_ok(),
+      "a failed deletion is still reachable for retry");
+  check(std::filesystem::exists(index_path(root, id)), "the index still exists after refusal");
+  held.release();
+  remove().ensure();
+  check(!std::filesystem::exists(index_path(root, id)) && pack_paths(root + id.path()).empty(),
+        "retry removes the package and its index");
+  scheduler.run_in_context([&] { manager.reset(); });
+  release_handles();
+}
+
+void descriptor_share() {
+  check(bounded_open_archive_files(4096, 1048576) == 4096, "a high descriptor limit leaves the configured value");
+  check(bounded_open_archive_files(4096, 1024) == 512, "a low descriptor limit lowers the value to half of it");
+  check(bounded_open_archive_files(128, 1024) == 128, "a value within the share is kept");
+  check(bounded_open_archive_files(0, 1024) == 0, "no limit stays no limit");
+  check(bounded_open_archive_files(4096, 0) == 4096, "an unknown descriptor limit changes nothing");
+  check(bounded_open_archive_files(4096, 1) == 1, "the result never becomes 0, which would mean no limit");
+  check(archive_descriptor_share(1024) == 512 && archive_descriptor_share(1) == 1 && archive_descriptor_share(0) == 0,
+        "the share is half of the limit, never 0 for a known limit");
+  auto now = td::get_rlimit(td::RlimitType::nofile);
+  check(now.is_ok() && now.ok() > 0, "the process descriptor limit is readable");
+}
+
+}  // namespace slice_reopen
+
+void archive_slice_reopen(const std::string &root) {
+  using namespace slice_reopen;
+  auto shim = load_shim();
+  package_syncs_only_changes(root + "/package", shim);
+  writer_flushes_on_close(root + "/writer", shim);
+  read_only_reopen_syncs_nothing(root + "/slice", shim);
+  rewrite_syncs_before_rename(root + "/rewrite", shim);
+  check(unsetenv("TOS_FSYNC_COUNT_PREFIX") == 0, "unscope the fsync count");
+  lru_keeps_one_slice(root + "/lru");
+  descriptor_share();
+  descriptor_admission(root + "/budget");
+  descriptor_delete_retry(root + "/budget-gc", false);
+  descriptor_delete_retry(root + "/budget-truncate", true);
+  std::cout << "PASS: a slice that was only read closes without syncs and stays open between reads" << std::endl;
 }
 
 namespace reader_open {
@@ -2103,6 +2555,11 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::string(argv[1]) == "--reader-write-guards") {
     reader_write_guards(root + "/reader-write-guards");
+    td::rmrf(root).ensure();
+    return 0;
+  }
+  if (argc == 2 && std::string(argv[1]) == "--slice-reopen") {
+    archive_slice_reopen(root + "/slice-reopen");
     td::rmrf(root).ensure();
     return 0;
   }

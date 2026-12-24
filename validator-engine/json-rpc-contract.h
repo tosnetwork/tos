@@ -101,6 +101,29 @@ std::string result_body(td::Slice id, td::Slice result_json);
 // `"name":value[,...]`.
 std::string error_body(td::Slice id, const ErrorKind &kind, td::Slice message, td::Slice extra_data = {});
 
+// Which kind of process serves the API: the server embedded in a node, or a
+// standalone service that forwards its reads to a node elsewhere. getVersion
+// reports it so that a gateway's build is never read as its node's build.
+enum class ServerRole { node, gateway };
+
+// True when `value` is a full commit id as the build records one: exactly 40
+// lowercase hexadecimal characters and nothing else.
+bool is_build_commit(td::Slice value);
+
+// True when `value` has the fixed shape of a recorded commit date,
+// `YYYY-MM-DD HH:MM:SS +ZZZZ` or `-ZZZZ`: 25 characters, digits wherever a
+// digit belongs. Only the shape is checked, not the calendar.
+bool is_build_commit_date(td::Slice value);
+
+// The getVersion result, members in this fixed order:
+//   {"client":"tos","commit":...,"commit_date":...,"rpc_api":null,"role":...}
+// `commit` and `commit_date` are what the build recorded. Each is written as
+// a string only when it passes its check above and as null otherwise, so a
+// build without that information (or with anything else in its place) never
+// puts unchecked text on the wire. `rpc_api` is null: this server offers no
+// versioned method set to commit to.
+std::string version_result(td::Slice commit, td::Slice commit_date, ServerRole role);
+
 // What the request envelope asks for, once it has been validated.
 struct Envelope {
   std::string method;
