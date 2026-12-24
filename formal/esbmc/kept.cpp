@@ -328,8 +328,18 @@ void leaves() {
   acc.storage_used = {nondet_ulong(), nondet_ulong()};
   acc.storage = {kStorage, 6};
   acc.inner_state = {kStorage, 6};
+  acc.balance = {{nondet_int128()}, nondet_bool() ? 8 : 0};
+  acc.code = {nondet_bool() ? 21 : 0};
+  acc.data = {nondet_bool() ? 22 : 0};
+  acc.library = {nondet_bool() ? 23 : 0};
+  acc.total_state = {24};
+  acc.tick = nondet_bool();
+  acc.tock = nondet_bool();
+  acc.last_trans_hash_ = {nondet_ulong()};
+  acc.last_trans_lt_ = nondet_ulong();
   acc.state_hash = {nondet_ulong()};
-  acc.my_addr = acc.my_addr_exact = {kAddress, 1};
+  acc.my_addr = {kAddress, 3};
+  acc.my_addr_exact = {kAddress, 1};
   acc.last_trans_end_lt_ = nondet_ulong();
   acc.account_storage_stat = {{5}, nondet_bool()};
   acc.due_payment = {nondet_int128(), nondet_bool()};
@@ -432,6 +442,7 @@ void leaves() {
   assert(acc.pushed_lt == before.start_lt);
   // Only an active account has a state inside.
   assert(state.kind == (left == 3 ? kStorage : kNone));
+  assert(left != 3 || state.cell == storage);
   assert(acc.inner_state.kind == state.kind);
   // What was counted last is what the next count starts from.
   assert(acc.account_storage_stat.there == (had_count || counted_anew));
@@ -463,8 +474,8 @@ void leaves() {
          acc.library.id == (active ? before.new_library.id : 0));
   assert(acc.tick == (active && before.new_tick) && acc.tock == (active && before.new_tock));
   assert(acc.fixed_prefix_length == (active ? before.new_fixed_prefix_length : 0));
-  // What can be put in its place: a state with this hash.
-  assert(active || acc.state_hash == (told == 2 ? hash : acc.addr));
+  // What can be put in its place: a state with this hash. An active account keeps the one it had.
+  assert(acc.state_hash == (active || told == 2 ? hash : acc.addr));
   // The state inside starts after the time, the value and the bit of an active account.
   assert(!active || state.skipped == 64 + width(value, 4) + 1 + 1 + ((before.balance.extra != 0) << 16));
 }
