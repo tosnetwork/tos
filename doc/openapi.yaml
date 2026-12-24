@@ -245,6 +245,124 @@ paths:
         '401': {'$ref': '#/components/responses/Unauthorized'}
         '415': {'$ref': '#/components/responses/UnsupportedMediaType'}
         '429': {'$ref': '#/components/responses/RateLimited'}
+  /getBlockProduction:
+    get:
+      operationId: getBlockProduction_get
+      summary: 'Block-creation counters of a block''s validator set'
+      tags: [blocks]
+      description: >-
+        Block-creation counters of the validators listed in ConfigParam 34 of one masterchain block's
+        post-state. The block is fixed first -- `seqno` when given, otherwise the latest masterchain block this
+        server can serve -- and the list, the weights, the counters and `block_utime` are all read from that
+        one state; the server never substitutes a newer block. Three things are done with the block, and they
+        are not the same. First, the node behind the server supplies it: its answer names the complete block
+        id B (height, root hash, file hash). The server checks that B is a masterchain block of the height
+        asked for and a complete id -- an all-zero hash or an out-of-range height answers EVIDENCE_INVALID --
+        but which block of that height B is, is taken on that node's word; the choice of B is not verified.
+        Second, the complete id in every later answer is compared with B, and any difference answers
+        BLOCK_ID_MISMATCH. Third, the state every later answer proves is verified against B's root hash. So
+        the result is what B's state holds; that B is the block the network finalized at that height is
+        trusted from the node, and a file hash the node reports consistently is not checked by any proof.
+        The list is exactly the members of ConfigParam 34 (the temporary set
+        of ConfigParam 35 is not used), ordered by `validator_id` as 32 unsigned bytes. A member without a
+        statistics row has `stats` null, which is not the same as a row of zeros: rows are removed and can
+        reappear. The counters are creations accounted up to that block; one reading does not show absence,
+        a skip rate or signing. `seqno` 0 names the zero state and answers BLOCK_UNAVAILABLE; a height above
+        the servable head answers UPSTREAM_UNAVAILABLE. A state that records no creator statistics answers
+        CREATOR_STATS_NOT_RECORDED, one whose statistics use the augmented encoding
+        CREATOR_STATS_FORMAT_UNSUPPORTED, a set of more than 1000 members RESOURCE_LIMIT, and an answer for
+        another block BLOCK_ID_MISMATCH. A block whose answers together exceed the byte budget of one call
+        answers RESOURCE_LIMIT, like a single proof over its size bound: the answers for a fixed block are
+        the same on every attempt, so the same request is not worth repeating. A request past the server's
+        concurrency bounds answers RATE_LIMITED; one of those bounds is the number of this method's queries
+        the node still holds, which stays occupied by queries of earlier calls until the node finishes or
+        drops them. A call that does not finish within its deadline answers UPSTREAM_UNAVAILABLE, and so
+        does a query the node gave up on after its own time limit. Requests for the same block share one
+        computation: a request that joins one already running gets only that computation's remaining time,
+        on top of its own deadline, and so may receive a retryable failure soon after it arrives. The
+        successful result of one block is the same byte string on every server.
+      parameters:
+        - name: seqno
+          in: query
+          description: >-
+            Masterchain block seqno to read at. Absent = the latest servable block; 0 = the zero state, which
+            is refused (never read as latest).
+          schema: {'$ref': '#/components/schemas/Seqno'}
+      responses:
+        '200':
+          description: 'Method answer (success or error). Always HTTP 200.'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - allOf:
+                      - {'$ref': '#/components/schemas/JsonRpcSuccess'}
+                      - {properties: {result: {'$ref': '#/components/schemas/BlockProduction'}}}
+                  - {'$ref': '#/components/schemas/JsonRpcError'}
+        '401': {'$ref': '#/components/responses/Unauthorized'}
+        '429': {'$ref': '#/components/responses/RateLimited'}
+    post:
+      operationId: getBlockProduction
+      summary: 'Block-creation counters of a block''s validator set'
+      tags: [blocks]
+      description: >-
+        Block-creation counters of the validators listed in ConfigParam 34 of one masterchain block's
+        post-state. The block is fixed first -- `seqno` when given, otherwise the latest masterchain block this
+        server can serve -- and the list, the weights, the counters and `block_utime` are all read from that
+        one state; the server never substitutes a newer block. Three things are done with the block, and they
+        are not the same. First, the node behind the server supplies it: its answer names the complete block
+        id B (height, root hash, file hash). The server checks that B is a masterchain block of the height
+        asked for and a complete id -- an all-zero hash or an out-of-range height answers EVIDENCE_INVALID --
+        but which block of that height B is, is taken on that node's word; the choice of B is not verified.
+        Second, the complete id in every later answer is compared with B, and any difference answers
+        BLOCK_ID_MISMATCH. Third, the state every later answer proves is verified against B's root hash. So
+        the result is what B's state holds; that B is the block the network finalized at that height is
+        trusted from the node, and a file hash the node reports consistently is not checked by any proof.
+        The list is exactly the members of ConfigParam 34 (the temporary set
+        of ConfigParam 35 is not used), ordered by `validator_id` as 32 unsigned bytes. A member without a
+        statistics row has `stats` null, which is not the same as a row of zeros: rows are removed and can
+        reappear. The counters are creations accounted up to that block; one reading does not show absence,
+        a skip rate or signing. `seqno` 0 names the zero state and answers BLOCK_UNAVAILABLE; a height above
+        the servable head answers UPSTREAM_UNAVAILABLE. A state that records no creator statistics answers
+        CREATOR_STATS_NOT_RECORDED, one whose statistics use the augmented encoding
+        CREATOR_STATS_FORMAT_UNSUPPORTED, a set of more than 1000 members RESOURCE_LIMIT, and an answer for
+        another block BLOCK_ID_MISMATCH. A block whose answers together exceed the byte budget of one call
+        answers RESOURCE_LIMIT, like a single proof over its size bound: the answers for a fixed block are
+        the same on every attempt, so the same request is not worth repeating. A request past the server's
+        concurrency bounds answers RATE_LIMITED; one of those bounds is the number of this method's queries
+        the node still holds, which stays occupied by queries of earlier calls until the node finishes or
+        drops them. A call that does not finish within its deadline answers UPSTREAM_UNAVAILABLE, and so
+        does a query the node gave up on after its own time limit. Requests for the same block share one
+        computation: a request that joins one already running gets only that computation's remaining time,
+        on top of its own deadline, and so may receive a retryable failure soon after it arrives. The
+        successful result of one block is the same byte string on every server.
+      requestBody:
+        required: false
+        description: 'Named parameters. An empty body is {}.'
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                seqno:
+                  '$ref': '#/components/schemas/Seqno'
+                  description: >-
+                    Masterchain block seqno to read at. Absent = the latest servable block; 0 = the zero
+                    state, which is refused (never read as latest).
+      responses:
+        '200':
+          description: 'Method answer (success or error). Always HTTP 200.'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - allOf:
+                      - {'$ref': '#/components/schemas/JsonRpcSuccess'}
+                      - {properties: {result: {'$ref': '#/components/schemas/BlockProduction'}}}
+                  - {'$ref': '#/components/schemas/JsonRpcError'}
+        '401': {'$ref': '#/components/responses/Unauthorized'}
+        '415': {'$ref': '#/components/responses/UnsupportedMediaType'}
+        '429': {'$ref': '#/components/responses/RateLimited'}
   /detectAddress:
     get:
       operationId: detectAddress_get
@@ -3826,6 +3944,7 @@ components:
             - grantAccountAgent
             - revokeAccountAgent
             - getVersion
+            - getBlockProduction
           description: >-
             Method name. A non-string is refused with -32600; an unknown name answers -32601 METHOD_NOT_FOUND.
             getNodeConsensusStatus is served only when the operator enabled it.
@@ -3881,11 +4000,13 @@ components:
         | NOT_FOUND | -32004 | false | The requested object does not exist in this node's answer. |
         | CONFIG_PARAM_ABSENT | -32004 | false | getConfigParam for a configuration parameter that is not set (message "config param N not found"); also the include_decoded view of an absent parameter that has no typed decoder. |
         | BLOCK_UNAVAILABLE | -32004 | false | The block or its state is outside the history this node serves (garbage-collected state or archive package). Not retryable against the same node; ask an archival node. |
+        | CREATOR_STATS_NOT_RECORDED | -32004 | false | getBlockProduction for a block whose state records no creator statistics (the capability was off when the block was built). |
         | PERMISSION_SOURCE_UNSUPPORTED | -32006 | false | The account model has no permission source for this view or lifecycle operation (message keeps its PERMISSION_SOURCE_UNSUPPORTED prefix). |
         | PERMISSION_SOURCE_DEFERRED | -32006 | false | The requested permission source tier is deferred and not served. |
         | INDEXED_STATE_STALE | -32006 | false | source_tier=indexed was forced, but no fresh indexed permission state is available. |
         | LIFECYCLE_IMMUTABLE | -32006 | false | The account model does not allow this grant or revoke. |
         | CONTRACT_KIND_UNSUPPORTED | -32006 | false | getTokenData on a contract that is not a recognised token contract. |
+        | CREATOR_STATS_FORMAT_UNSUPPORTED | -32006 | false | getBlockProduction for a block whose creator statistics use the augmented encoding, which this method does not read. |
         | UPSTREAM_UNAVAILABLE | -32603 | true | The node could not answer now: a query timed out or was cancelled, the node is not synced, or the block is not applied yet. The same request can succeed later. |
         | UNSIGNED_BLOCK | -32602 | false | getMasterchainBlockSignatures for seqno 0 (the zero state carries no signatures). |
         | BLOCK_ID_MISMATCH | -32009 | false | A caller-supplied complete block_id disagrees with the block the node resolved at that height. |
@@ -3916,11 +4037,13 @@ components:
             - NOT_FOUND
             - CONFIG_PARAM_ABSENT
             - BLOCK_UNAVAILABLE
+            - CREATOR_STATS_NOT_RECORDED
             - PERMISSION_SOURCE_UNSUPPORTED
             - PERMISSION_SOURCE_DEFERRED
             - INDEXED_STATE_STALE
             - LIFECYCLE_IMMUTABLE
             - CONTRACT_KIND_UNSUPPORTED
+            - CREATOR_STATS_FORMAT_UNSUPPORTED
             - UPSTREAM_UNAVAILABLE
             - UNSIGNED_BLOCK
             - BLOCK_ID_MISMATCH
@@ -3942,11 +4065,13 @@ components:
         - {reason: NOT_FOUND, code: -32004, retryable: false}
         - {reason: CONFIG_PARAM_ABSENT, code: -32004, retryable: false}
         - {reason: BLOCK_UNAVAILABLE, code: -32004, retryable: false}
+        - {reason: CREATOR_STATS_NOT_RECORDED, code: -32004, retryable: false}
         - {reason: PERMISSION_SOURCE_UNSUPPORTED, code: -32006, retryable: false}
         - {reason: PERMISSION_SOURCE_DEFERRED, code: -32006, retryable: false}
         - {reason: INDEXED_STATE_STALE, code: -32006, retryable: false}
         - {reason: LIFECYCLE_IMMUTABLE, code: -32006, retryable: false}
         - {reason: CONTRACT_KIND_UNSUPPORTED, code: -32006, retryable: false}
+        - {reason: CREATOR_STATS_FORMAT_UNSUPPORTED, code: -32006, retryable: false}
         - {reason: UPSTREAM_UNAVAILABLE, code: -32603, retryable: true}
         - {reason: UNSIGNED_BLOCK, code: -32602, retryable: false}
         - {reason: BLOCK_ID_MISMATCH, code: -32009, retryable: false}
@@ -4196,13 +4321,62 @@ components:
           pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}$'
           description: 'Commit date the build recorded, e.g. "2026-01-02 03:04:05 +0800"; null when it recorded none.'
         rpc_api:
-          type: 'null'
-          description: 'Reserved for the version of a method set this server does not offer yet; always null.'
+          type: [integer, 'null']
+          description: >-
+            Version of the versioned method set, getVersion and getBlockProduction: 1 on a server that answers
+            both, null on a server that does not answer getBlockProduction.
         role:
           enum: [node, gateway]
           description: >-
             node: the server embedded in a node. gateway: a standalone service that forwards its reads to a
             node elsewhere; its answer describes the gateway process.
+    BlockProduction:
+      type: object
+      description: >-
+        Result of getBlockProduction. The members are written in the order listed, with no whitespace;
+        `validators` is ordered by validator_id as 32 unsigned bytes ascending.
+      required: [block, block_utime, validators]
+      additionalProperties: false
+      properties:
+        block:
+          '$ref': '#/components/schemas/BlockIdExt'
+          description: 'The masterchain block whose post-state everything below is read from.'
+        block_utime: {type: integer, description: 'Generation time of that state, Unix seconds.'}
+        validators:
+          type: array
+          maxItems: 1000
+          items: {'$ref': '#/components/schemas/BlockProductionValidator'}
+    BlockProductionValidator:
+      type: object
+      required: [validator_id, weight, stats]
+      additionalProperties: false
+      properties:
+        validator_id:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: >-
+            The member's validator id, the key its statistics are kept under. It is not a signing key id or a
+            network address.
+        weight: {type: string, pattern: '^(0|[1-9][0-9]*)$', description: 'Weight as stored in the descriptor, decimal.'}
+        stats:
+          oneOf:
+            - {type: 'null'}
+            - {'$ref': '#/components/schemas/BlockProductionStats'}
+          description: 'null when the member has no statistics row in this state.'
+    BlockProductionStats:
+      type: object
+      required: [mc_blocks, shard_blocks]
+      additionalProperties: false
+      properties:
+        mc_blocks: {'$ref': '#/components/schemas/BlockProductionCounter'}
+        shard_blocks: {'$ref': '#/components/schemas/BlockProductionCounter'}
+    BlockProductionCounter:
+      type: object
+      required: [total, last_updated]
+      additionalProperties: false
+      properties:
+        total: {type: string, pattern: '^(0|[1-9][0-9]*)$', description: 'Blocks accounted to the member, decimal; can exceed 2^53.'}
+        last_updated: {type: integer, description: 'Time of the counter''s last update, Unix seconds.'}
     MasterchainInfo:
       type: object
       properties:

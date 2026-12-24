@@ -18,6 +18,19 @@ on:
       - validator/impl/collator.cpp
       - validator/impl/validate-query.cpp
       - tdutils/td/utils/uint128.h
+      - crypto/common/bitstring.cpp
+      - crypto/common/bitstring.h
+      - tdutils/td/utils/as.h
+      - tdutils/td/utils/bits.h
+      - tdutils/td/utils/int_types.h
+      - crypto/vm/cells/CellBuilder.cpp
+      - crypto/vm/cells/CellBuilder.h
+      - crypto/vm/cells/CellSlice.h
+      - crypto/vm/cells/CellSlice.cpp
+      - crypto/vm/cells/DataCell.cpp
+      - crypto/vm/cells/DataCell.h
+      - crypto/vm/cells/LevelMask.h
+      - crypto/vm/cells/CellTraits.h
       - crypto/vm/boc.h
       - crypto/vm/boc.cpp
       - common/global-version.h
@@ -81,3 +94,28 @@ jobs:
 
       - name: Compute the transfer results again from the proved rules
         run: uv run --no-sync python formal/transfer/replay.py --partial --rules formal/lean/.lake/build/bin/transfers
+
+  bit-copy:
+    name: ${{ matrix.check == 'copy' && 'bit-copy' || 'cell-data' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [copy, data]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install ESBMC 8.9 by checksum
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 5 https://github.com/esbmc/esbmc/releases/download/v8.9/esbmc-linux.zip
+          echo '883c96da91183c53225a1b8d063e9351f8e7049c6add30d2eb6dbfe13add90c3  esbmc-linux.zip' | sha256sum --check --strict
+          unzip -q esbmc-linux.zip -d esbmc
+          chmod +x esbmc/release/bin/esbmc
+          echo "$RUNNER_TEMP/esbmc/release/bin" >> "$GITHUB_PATH"
+
+      - name: Check cell operations and negative controls
+        run: python3 formal/check.py ${{ matrix.check }}

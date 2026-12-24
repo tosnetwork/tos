@@ -1164,6 +1164,11 @@ TEST(JsonRpcTransport, explorer_rejects_invalid_selectors_before_backend_access)
       {"getMasterchainBlockSignatures", "{\"seqno\":2147483648}"},
       {"getMasterchainBlockSignatures", "{\"seqno\":\"1\"}"},
       {"getMasterchainBlockSignatures", "{\"seqno\":1,\"with_proof\":1}"},
+      {"getBlockProduction", "{\"seqno\":-1}"},
+      {"getBlockProduction", "{\"seqno\":2147483648}"},
+      {"getBlockProduction", "{\"seqno\":\"1\"}"},
+      {"getBlockProduction", "{\"seqno\":1.5}"},
+      {"getBlockProduction", "{\"seqno\":null}"},
       {"getConfigParam", "{\"param\":48,\"block_id\":{}}"},
       {"getAccountCapability", "{\"address\":\"0:" + std::string(64, '0') + "\",\"with_proof\":true}"},
       {"getWalletInformation", "{\"include_pq\":true,\"address\":\"/tmp/key\"}"}};
@@ -1256,6 +1261,11 @@ TEST(JsonRpcTransport, explorer_get_normalizes_url_types_without_weakening_json)
       {"/getMasterchainBlockSignatures?seqno=0001", false},
       {"/getMasterchainBlockSignatures?seqno=true", false},
       {"/getMasterchainBlockSignatures?seqno=2147483648", false},
+      {"/getBlockProduction?seqno=1.5", false},
+      {"/getBlockProduction?seqno=0001", false},
+      {"/getBlockProduction?seqno=true", false},
+      {"/getBlockProduction?seqno=-1", false},
+      {"/getBlockProduction?seqno=2147483648", false},
       {"/getMasterchainBlockSignatures?seqno=1&with_proof=1", false}};
   for (bool with_key : {false, true}) {
     with_json_rpc(options_for(with_key), [with_key, &paths](int port) {
@@ -1431,7 +1441,7 @@ TEST(JsonRpcTransport, get_version_reports_the_process_build_and_role_on_every_r
     for (bool with_key : {false, true}) {
       auto backend_queries = std::make_shared<std::atomic<int>>(0);
       const std::string result = "{\"client\":\"tos\",\"commit\":\"" + kBuildCommit + "\",\"commit_date\":\"" +
-                                 kBuildCommitDate + "\",\"rpc_api\":null,\"role\":\"" + role.name + "\"}";
+                                 kBuildCommitDate + "\",\"rpc_api\":1,\"role\":\"" + role.name + "\"}";
       with_json_rpc(
           version_options(with_key, role.role, kBuildCommit, kBuildCommitDate, backend_queries), [&](int port) {
             const std::string key = with_key ? kApiKey : "";
@@ -1486,9 +1496,58 @@ TEST(JsonRpcTransport, get_version_reports_null_for_missing_or_malformed_build_v
       exchange(port, post(R"({"jsonrpc":"2.0","id":1,"method":"getVersion"})", false), status, body);
       ASSERT_EQ(status, std::string("HTTP/1.1 200 OK"));
       ASSERT_EQ(body, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"client\":\"tos\"," + c.expect +
-                          "\"rpc_api\":null,\"role\":\"node\"}}");
+                          "\"rpc_api\":1,\"role\":\"node\"}}");
     });
   }
+}
+
+// getBlockProduction on each of its routes over the real listener: behind the
+// API key, refusing an explicit height of zero without asking the backend, and
+// asking the backend once a height is well formed.
+TEST(JsonRpcTransport, block_production_routes_authenticate_and_refuse_height_zero_without_a_query) {
+  auto backend_queries = std::make_shared<std::atomic<int>>(0);
+  with_json_rpc(
+      version_options(true, tos::json_rpc::ServerRole::gateway, kBuildCommit, kBuildCommitDate, backend_queries),
+      [&](int port) {
+        auto routes = [](const std::string &seqno, const std::string &key) {
+          return std::vector<std::string>{
+              post_to("/jsonRPC",
+                      R"({"jsonrpc":"2.0","id":7,"method":"getBlockProduction","params":{"seqno":)" + seqno + "}}",
+                      key),
+              post_to("/getBlockProduction", "{\"seqno\":" + seqno + "}", key),
+              get_from("/getBlockProduction?seqno=" + seqno, key)};
+        };
+        std::string status, body;
+        for (const std::string &key : {std::string(), std::string("not-the-key")}) {
+          for (const auto &request : routes("7", key)) {
+            exchange(port, request, status, body);
+            ASSERT_EQ(status, std::string("HTTP/1.1 401 Unauthorized"));
+            ASSERT_EQ(body, tos::json_rpc::error_body("null", tos::json_rpc::kUnauthorized,
+                                                      "Unauthorized: invalid or missing API key"));
+          }
+        }
+        for (const auto &request : routes("0", kApiKey)) {
+          exchange(port, request, status, body);
+          ASSERT_EQ(status, std::string("HTTP/1.1 200 OK"));
+          ASSERT_TRUE(body.find("\"code\":-32004") != std::string::npos);
+          ASSERT_TRUE(body.find("\"reason\":\"BLOCK_UNAVAILABLE\",\"retryable\":false") != std::string::npos);
+          ASSERT_TRUE(body.find("\"result\"") == std::string::npos);
+        }
+        ASSERT_EQ(backend_queries->load(), 0);
+        // A well-formed height reaches the backend, on every route, and the
+        // backend's refusal is an error and never a result.
+        int expected_queries = 0;
+        for (const auto &request : routes("7", kApiKey)) {
+          exchange(port, request, status, body);
+          ASSERT_EQ(status, std::string("HTTP/1.1 200 OK"));
+          ASSERT_TRUE(body.find("\"error\"") != std::string::npos);
+          ASSERT_TRUE(body.find("\"result\"") == std::string::npos);
+          ASSERT_EQ(backend_queries->load(), ++expected_queries);
+        }
+        exchange(port, get_from("/api-info", ""), status, body);
+        ASSERT_TRUE(body.find("\"getBlockProduction\"") != std::string::npos);
+        ASSERT_TRUE(body.find("\"/getBlockProduction\"") != std::string::npos);
+      });
 }
 
 // getVersion sits behind the API key like every other method, on each of its

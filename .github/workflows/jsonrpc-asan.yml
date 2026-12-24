@@ -27,7 +27,9 @@ on:
       - 'validator-engine/json-rpc-*'
       - 'test/test-json-rpc-*'
       - 'test/json-rpc/**'
+      - 'test/ro-interfaces/**'
       - 'scripts/asan-jsonrpc-corpus.py'
+      - 'scripts/test_asan_jsonrpc_corpus.py'
       - 'scripts/check-jsonrpc-spec.py'
       - 'doc/openapi.yaml'
       - '.github/workflows/jsonrpc-asan.yml'
@@ -91,7 +93,8 @@ jobs:
           test-json-rpc-signing-payload \
           test-json-rpc-source-ip \
           test-json-rpc-listen-policy \
-          test-json-rpc-account-capability
+          test-json-rpc-account-capability \
+          test-json-rpc-production
 
     - name: Run under AddressSanitizer
       run: |
@@ -104,6 +107,7 @@ jobs:
         ./build-asan/test-json-rpc-source-ip
         ./build-asan/test-json-rpc-listen-policy
         ./build-asan/test-json-rpc-account-capability
+        ./build-asan/test-json-rpc-production
 
     - name: Check JSON-RPC route gating
       run: python3 scripts/check-jsonrpc-route-gating.py
@@ -168,6 +172,12 @@ jobs:
       run: |
         uv sync --frozen --no-dev
         .venv/bin/python test/tostester/generate_tl.py
+
+    - name: Check that the corpus fails when it has nothing to exercise
+      # Against local stand-in servers, with the HTTP library the corpus
+      # itself runs with below.
+      run: |
+        uv run --frozen --no-dev python -B scripts/test_asan_jsonrpc_corpus.py
 
     - name: Bring up an instrumented local chain
       env:

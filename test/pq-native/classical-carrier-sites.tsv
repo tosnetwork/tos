@@ -48,6 +48,7 @@ test/pq-native/pq-network-parser-resource-test.cpp	cpp_node_tl	1	historical	one 
 test/pq-native/pq-signature-persistence-test.cpp	carrier_io	2	historical	persistence and proof-consumer gate serializes #13 and uses classical carriers only as explicit rejection inputs
 test/pq-native/pq-signature-persistence-test.cpp	cpp_factory	1	historical	explicit empty #11 fixture proves proof consumers reject classical finality under a PQ validator set
 test/pq-native/pq-signature-persistence-test.cpp	cpp_fetch	3	historical	checked structural parsing for persisted #13 and explicit carrier-incompatibility coverage
+test/ro-interfaces/synthetic-mc-state.cpp	raw_tag_write	1	historical	creator statistics fixture writes validators_ext#12 (0x12) for a synthetic validator set with post-quantum descriptors
 test/validator/consensus/test-consensus.cpp	*	8	historical	legacy full-finalization regression and explicit classical TL mutation coverage
 test/tostester/src/pytosiq_core/tl/schemas/lite_api.tl	*	2	definition	tostester mirror retains the classical variants alongside the generated PQ carrier
 test/tostester/src/pytosiq_core/tl/schemas/tos_api.tl	*	2	definition	tostester mirror retains the classical variants alongside the generated PQ carrier

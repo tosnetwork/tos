@@ -1187,6 +1187,25 @@ add_executable(test-json-rpc-parse test/test-td-main.cpp test/test-json-rpc-pars
 target_link_libraries(test-json-rpc-parse PRIVATE json-rpc-parse tos_crypto tdutils)
 add_executable(test-json-rpc-contract test/test-td-main.cpp test/test-json-rpc-contract.cpp)
 target_link_libraries(test-json-rpc-contract PRIVATE json-rpc-parse tdutils)
+# Groundwork for the read-only operator interfaces: verification of creator-statistics and
+# configuration proofs on states built in-process. Test code only.
+add_library(ro-interfaces-test-support STATIC
+  test/ro-interfaces/creator-stats-proof.cpp test/ro-interfaces/creator-stats-proof.h
+  test/ro-interfaces/synthetic-mc-state.cpp test/ro-interfaces/synthetic-mc-state.h
+  test/ro-interfaces/timing-verdict.h)
+target_include_directories(ro-interfaces-test-support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/test)
+target_link_libraries(ro-interfaces-test-support PUBLIC tos_block tos_crypto tdutils)
+add_executable(test-ro-creator-stats-proof test/test-ro-creator-stats-proof.cpp)
+target_link_libraries(test-ro-creator-stats-proof PRIVATE ro-interfaces-test-support)
+add_executable(ro-capacity-trial test/ro-interfaces/ro-capacity-trial.cpp)
+target_link_libraries(ro-capacity-trial PRIVATE ro-interfaces-test-support)
+add_dependencies(all-tests ro-capacity-trial)
+# Not a registered test: it needs a running lite server. Built with the tests so it keeps
+# compiling.
+add_executable(ro-lite-probe test/ro-interfaces/ro-lite-probe.cpp)
+target_include_directories(ro-lite-probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(ro-lite-probe PRIVATE ro-interfaces-test-support lite-client-common tl_api tdactor tdutils)
+add_dependencies(all-tests ro-lite-probe)
 add_executable(test-json-rpc-storage test/test-td-main.cpp test/test-json-rpc-storage.cpp)
 target_link_libraries(test-json-rpc-storage PRIVATE validator-engine-json-rpc json-rpc-storage tos_block tos_crypto tdutils)
 add_executable(test-account-model-detection test/test-td-main.cpp test/test-account-model-detection.cpp)
@@ -1211,6 +1230,12 @@ target_link_libraries(test-json-rpc-transport PRIVATE validator-engine-json-rpc 
 # against a fake liteserver.
 add_executable(test-json-rpc-account-capability test/test-td-main.cpp test/test-json-rpc-account-capability.cpp)
 target_link_libraries(test-json-rpc-account-capability PRIVATE validator-engine-json-rpc)
+# getBlockProduction: its proof readers and renderer against synthetic states,
+# the server against a scripted backend, and the stored vectors.
+add_executable(test-json-rpc-production test/test-json-rpc-production.cpp)
+target_link_libraries(test-json-rpc-production PRIVATE validator-engine-json-rpc ro-interfaces-test-support)
+target_compile_definitions(test-json-rpc-production PRIVATE
+  BLOCK_PRODUCTION_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/json-rpc/vectors/block-production")
 
 # Drives real CONNECT tunnel actors, and runs the RLDP proxy binary to check
 # how it reads its limits.
@@ -2264,6 +2289,16 @@ tos_test(test-json-rpc-explorer)
 tos_test(test-json-rpc-parse)
 tos_test(test-json-rpc-contract)
 tos_test(test-json-rpc-storage)
+tos_test(test-ro-creator-stats-proof)
+# Each acceptance rule of the proof verifier, switched off in turn, must turn exactly its own
+# cases red.
+# The capacity trial also checks every classification; a small run keeps that check alive.
+add_test(NAME ro-capacity-trial-small COMMAND ro-capacity-trial --members 50 --rows 2000 --blocks 2)
+foreach(RO_RULE full-block-id reply-mode header-proof data-root allow-equal key-copy branch-first
+        metadata pruned-is-error stats-flag stats-tag real-complete row-budget page-bound)
+  add_test(NAME test-ro-creator-stats-proof-control-${RO_RULE}
+           COMMAND test-ro-creator-stats-proof --control ${RO_RULE})
+endforeach()
 tos_test(test-account-model-detection)
 tos_test(test-json-rpc-source-ip)
 tos_test(test-json-rpc-listen-policy)
@@ -2313,6 +2348,14 @@ if (Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-jsonrpc-spec.py)
   set_tests_properties(jsonrpc-openapi-spec PROPERTIES LABELS "source-guard")
+  # The instrumented request corpus is lenient about every request it sends,
+  # so it must fail when the node gave it nothing to exercise. Runs the corpus
+  # against local stand-in servers; needs no node. The servers take free
+  # loopback ports of their own.
+  add_test(NAME jsonrpc-asan-corpus-requirements
+           COMMAND ${Python3_EXECUTABLE} -B
+                   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_asan_jsonrpc_corpus.py)
+  set_tests_properties(jsonrpc-asan-corpus-requirements PROPERTIES LABELS "source-guard")
   # The real engine binary must refuse to start a write-enabled plaintext
   # JSON-RPC listener on a non-loopback address.
   add_test(NAME json-rpc-startup-refusal
@@ -2332,6 +2375,7 @@ endif()
 tos_test(test-http-server-limits)
 tos_test(test-json-rpc-transport)
 tos_test(test-json-rpc-account-capability)
+tos_test(test-json-rpc-production)
 tos_test(test-rldp-http-tunnel)
 tos_test(test-http-listen-address)
 tos_test(test-reserved-tcp-port)

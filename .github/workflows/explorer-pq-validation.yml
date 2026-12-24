@@ -4,9 +4,10 @@ on:
   workflow_dispatch:
   workflow_call:
 
-# Called from other workflows: a group of its own, so it never queues behind its caller.
+# Called from other workflows: a group of its own, so it never queues behind its caller,
+# and one per caller, so a called run and a direct run do not cancel each other.
 concurrency:
-  group: explorer-pq-validation-${{ github.event.pull_request.number || github.ref }}
+  group: explorer-pq-validation-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:

@@ -31,6 +31,7 @@ REQUIRED_SOURCE_GUARDS = frozenset(
         "func-build-include-deps",
         "global-config-init-block-refresh",
         "image-digest-pinning",
+        "jsonrpc-asan-corpus-requirements",
         "jsonrpc-openapi-spec",
         "jsonrpc-route-gating",
         "lite-query-error-response-source",
