@@ -547,10 +547,10 @@ static void follows(Outcome outcome, bool bounce, bool collate) {
   assert(t.balance.extra.there == (outcome == succeeded ? t.in.extras_left : extras));
   assert(outcome < fined || t.action_phase->success == (outcome == succeeded));
   assert(t.out_msgs == (outcome == succeeded ? t.in.out_msgs : 0));
-  assert(outcome != succeeded || (amount(t.action_phase->action_fine) == amount(t.in.fine) &&
-                                  amount(t.action_phase->total_action_fees) == action_fees));
-  assert(outcome < fined || outcome == succeeded ||
-         (amount(t.action_phase->action_fine) == fine && amount(t.action_phase->total_action_fees) == fine));
+  const u128 fined_for = outcome == succeeded ? amount(t.in.fine) : fine;
+  const u128 booked = outcome == succeeded ? action_fees : fine;
+  assert(outcome < fined || amount(t.action_phase->action_fine) == fined_for);
+  assert(outcome < fined || amount(t.action_phase->total_action_fees) == booked);
   assert(amount(t.credit_phase->credit.tomis) == amount(value));
   assert(amount(t.funds.tomis) == funds);
   assert(amount(t.value_seen.tomis) == (bounce ? amount(value) : receive_rules::lesser(amount(value), funds)));
