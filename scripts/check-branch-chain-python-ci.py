@@ -231,9 +231,44 @@ def validate_mixed_workload_failure_archive(text: str) -> re.Match[str]:
     return upload
 
 
+CHAIN_GATE = """  python-and-pq-chain:
+    needs: proof-scope
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' ||
+      needs.proof-scope.result != 'success' ||
+      needs.proof-scope.outputs.formal_only != 'true')
+"""
+
+PROOF_SCOPE = """  proof-scope:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      formal_only: ${{ steps.scope.outputs.formal_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          sparse-checkout: scripts
+          persist-credentials: false
+      - id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- scripts/branch_chain_scope.py; then
+            python3 -I scripts/branch_chain_scope.py "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          fi
+"""
+
+
 def validate_unconditional_steps(text: str) -> None:
-    # Always-on evidence upload cannot skip a test. All jobs and runtime gates
-    # retain the unconditional coverage rule, including any other upload step.
+    # Permit exactly one scope decision. Missing or failed classification,
+    # pushes and dispatches must still run every runtime gate.
+    require(text.count("\n" + CHAIN_GATE) == 1, "chain job lost its proof-only gate")
+    require(text.endswith("\n" + PROOF_SCOPE), "proof scope job changed")
+    text = text.removesuffix(PROOF_SCOPE).replace(CHAIN_GATE, "  python-and-pq-chain:\n", 1)
     for archive_name in (
         "Retain Quantum candidate configuration and boot evidence",
         "Retain DNS governance vote and resolution receipts",
@@ -826,9 +861,6 @@ def main() -> int:
         (root / "test/integration/wallet_index_verify_native.py").read_text()
     )
     validate_triggers(text)
-    # This workflow's purpose is to run on every pull request and push to main.
-    # Refuse runtime conditions: a job- or step-level `if:` is
-    # how the existing real-chain job became a green-looking skipped check.
     validate_unconditional_steps(text)
     validate_mixed_workload_archive(text)
     require("uv sync --no-dev" in text, "workflow does not install repository Python dependencies")
@@ -1181,7 +1213,7 @@ def main() -> int:
         f"native fixture targets are missing: {sorted(REQUIRED_NATIVE_TARGETS - observed_targets)}",
     )
     print(
-        "BRANCH_CHAIN_PYTHON_CI_OK: every pull request and push to main runs full pytest, "
+        "BRANCH_CHAIN_PYTHON_CI_OK: except for confirmed proof-only PRs, each run executes full pytest, "
         "boots the four-validator PQ chain, checks PQ key-block proof context, "
         "the pending-finality manager actor and real PQ predecessor/BlockProof component, "
         "the anchored proof verifier, its CLI and the C09 Config34 path, "
