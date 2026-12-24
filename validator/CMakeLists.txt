@@ -202,6 +202,27 @@ target_include_directories(validator-state-download-budget PUBLIC
 )
 target_link_libraries(validator-state-download-budget PUBLIC tdutils tos_crypto)
 
+# The node build record: its encoding, acceptance rules and bounded cache. A
+# library of its own, free of overlay and actor code, so the rules can be
+# tested alone and a read interface can use them without the validator.
+add_library(validator-nodeinfo STATIC
+  nodeinfo/build-record.cpp
+  nodeinfo/build-record.h
+)
+target_include_directories(validator-nodeinfo PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/..
+)
+target_link_libraries(validator-nodeinfo PUBLIC tdutils tl_api tos_crypto_core)
+
+# The seats of a validator set, read with the node's own notions of a
+# validator's identity and of its transport identity.
+add_library(validator-nodeinfo-members STATIC
+  nodeinfo/build-record-members.cpp
+  nodeinfo/build-record-members.h
+)
+target_link_libraries(validator-nodeinfo-members PUBLIC validator-nodeinfo tos_block)
+
 add_library(validator-db OBJECT ${VALIDATOR_DB_SOURCE})
 target_include_directories(validator-db PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
 target_link_libraries(validator-db PUBLIC tdactor adnl tl_api dht tdfec overlay tos_db
