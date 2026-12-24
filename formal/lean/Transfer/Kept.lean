@@ -6,7 +6,8 @@ What a transaction leaves of the account.
 
 The phases say what became of the account; `kept` says what is written of it. `nothing_is_lost`: an
 account that is gone held nothing. `way_back`: of a frozen account the hash of its state stays known,
-also where it is not written because it is the address, so that the state can be put back.
+also where it is not written because it is the address, so that it is known which state can take its place. Whether the node
+admits that state is not said here.
 -/
 import Transfer.Returned
 

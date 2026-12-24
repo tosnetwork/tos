@@ -5,7 +5,7 @@
  */
 // What a transaction leaves of the account: what `compute_state` writes, what the transaction
 // tells, and what `commit` hands to the next transaction of the block. Both are the text of the
-// node, except for its logs and for the count of the cells. Cells are models: a builder keeps
+// node, except for its logs, for the count of the cells and for the check against the schema. Cells are models: a builder keeps
 // what was written, in order, and holds the node to what a cell can hold.
 #include <cassert>
 #include <cstdint>
@@ -245,13 +245,15 @@ struct Account {
   td::RefInt256 due_payment;
   Cell total_state, code, data, library;
   int pushed = 0;
+  unsigned long long pushed_lt = 0;
 
   bool init_rewrite_addr(int, const Hash&) {
     assert(false);
     return false;
   }
-  void push_transaction(const Cell& root, unsigned long long) {
+  void push_transaction(const Cell& root, unsigned long long lt) {
     pushed = root.id;
+    pushed_lt = lt;
   }
 #include <account.inc>
 };
@@ -319,7 +321,13 @@ void leaves() {
   acc.status = nondet_int();
   __ESBMC_assume(acc.status >= Account::acc_nonexist && acc.status <= Account::acc_active);
   acc.addr = acc.addr_orig = acc.addr_rewrite = {nondet_ulong()};
-  acc.addr_rewrite_length = acc.fixed_prefix_length = 0;
+  acc.addr_rewrite_length = 0;
+  // What an earlier transaction left there has to go.
+  acc.fixed_prefix_length = nondet_int();
+  acc.storage_dict_hash = {{nondet_ulong()}, nondet_bool()};
+  acc.storage_used = {nondet_ulong(), nondet_ulong()};
+  acc.storage = {kStorage, 6};
+  acc.inner_state = {kStorage, 6};
   acc.state_hash = {nondet_ulong()};
   acc.my_addr = acc.my_addr_exact = {kAddress, 1};
   acc.last_trans_end_lt_ = nondet_ulong();
@@ -421,6 +429,13 @@ void leaves() {
 
   // What the next transaction of the block finds.
   assert(t.commit(acc).id == kRoot);
+  assert(acc.pushed_lt == before.start_lt);
+  // Only an active account has a state inside.
+  assert(state.kind == (left == 3 ? kStorage : kNone));
+  assert(acc.inner_state.kind == state.kind);
+  // What was counted last is what the next count starts from.
+  assert(acc.account_storage_stat.there == (had_count || counted_anew));
+  assert(!acc.account_storage_stat || acc.account_storage_stat.held.id == (counted_anew ? 7 : 5));
   assert(acc.pushed == kRoot && acc.last_trans_hash_ == root_hash);
   assert(acc.status == static_cast<int>(told));
   assert(acc.total_state.id == total);
@@ -428,14 +443,16 @@ void leaves() {
   assert(acc.due_payment.there == before.due_payment.there && acc.due_payment.n == debt);
   assert(acc.last_paid == before.last_paid);
   assert(acc.last_trans_lt_ == before.start_lt && acc.last_trans_end_lt_ == before.end_lt);
-  if (left != 0) {
+  if (left == 0) {
+    assert(acc.storage.kind == kNone);
+    assert(acc.storage_used.cells == 0 && acc.storage_used.bits == 0);
+    assert(!acc.storage_dict_hash);
+    assert(acc.my_addr.cell == 1);
+  } else {
     assert(acc.storage.cell == storage && acc.storage.skipped == 0);
     assert(acc.storage_used.cells == t.new_storage_used.cells && acc.storage_used.bits == t.new_storage_used.bits);
     assert(acc.storage_dict_hash.there == t.new_storage_dict_hash.there);
     assert(!acc.storage_dict_hash || acc.storage_dict_hash.held == t.new_storage_dict_hash.held);
-    // What was counted last is what the next count starts from.
-    assert(acc.account_storage_stat.there == (had_count || counted_anew));
-    assert(!acc.account_storage_stat || acc.account_storage_stat.held.id == (counted_anew ? 7 : 5));
     // Without a state the address goes back to the one that is not rewritten.
     assert(acc.my_addr.cell == (told >= 2 ? 2 : 1));
     assert(acc.inner_state.kind == state.kind && acc.inner_state.cell == state.cell &&
