@@ -5,9 +5,10 @@
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
   check.py bounded    check both quorum paths, send settlement, admission, storage, trials, publication,
-                      action completion, the receiving side, the prices and the rent
+                      cell construction, action completion, the receiving side, the prices and the rent
   check.py mutants    break each checked piece and require the check to fail
-  check.py            all three
+  check.py copy       prove the cell bit copy and refute its mutations
+  check.py            all four
   check.py statements print the theorems, for lean/statements.txt after a deliberate change
 
 `lake` and `esbmc` are taken from PATH.
@@ -18,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -127,6 +129,7 @@ RECEIVING = [
 ]
 # Pick the solver per obligation, including the mixed-width division.
 SOLVERS: dict[str, str] = {
+    "copy_bits": "--bitwuzla",
     "allowance_is_the_rule": "--bitwuzla",
     "reading_ends_by_the_rule": "--bitwuzla",
     "finishing_is_the_rule": "--bitwuzla",
@@ -136,9 +139,12 @@ SOLVERS: dict[str, str] = {
     "any_time": "--z3",
     "every_period": "--z3",
 }
-# `checked_add` finds an overflow by letting the sum wrap. The other proofs are of amounts whose sums
-# do not, and show it; this one is of the sums that do.
-WRAPS = ("nothing_wraps_unseen",)
+# checked_add detects overflow by letting the sum wrap.
+# store_field checks deliberate unsigned truncation by reconstructing the low bits.
+# link_field retains unsigned overflow checking for the actual message tags.
+# store_bits shifts away bits already written by the full-width store.
+# copy_bits shifts already consumed words out of the unsigned accumulator.
+WRAPS = ("nothing_wraps_unseen", "store_field", "store_bits", "copy_bits")
 
 
 ENTRY_MUTANTS = (
@@ -226,6 +232,21 @@ def entry(broken: bool) -> None:
 
 
 TRIAL_MUTANTS = {
+    "layout": (
+        ("if (redoing >= 1)", "if (redoing == 1)"),
+        ("size_refs() >= 2", "size_refs() > 2"),
+        ("fetch_ulong(2) == 2", "fetch_ulong(2) != 2"),
+        ("store_long_bool(3, 2)", "store_long_bool(2, 2)"),
+        ("redoing = 2;", "redoing = 1;"),
+        ("redoing >= 2", "redoing >= 1"),
+        ("size_ext() > 1", "size_ext() >= 1"),
+        ("prefetch_ulong(1) == 0", "prefetch_ulong(1) == 1"),
+        ("store_long_bool(1, 1)", "store_long_bool(1, 2)"),
+        ("msg.body = vm::load_cell_slice_ref(cell);", ""),
+        ("msg.init = vm::load_cell_slice_ref(cell);", ""),
+        ("ERRCODE_FAIL_ACTION_PHASE = -666", "ERRCODE_FAIL_ACTION_PHASE = -1"),
+        ("return (err);", "return 0;"),
+    ),
     "reading": (
         ("stat(budget)", "stat(0)"),
         ("{msg.init, msg.body}", "{msg.body, msg.init}"),
@@ -277,14 +298,37 @@ def trials(broken: bool) -> None:
     stop = "#ifdef TOS_TEST_PLAIN_SEND\n      if (plain_stop == 5)\n        return {};\n#endif\n      Book after{};"
     closing = "    };\n    if (auto result = attempt())"
     original = "  }\n#endif\n  // fetch message pricing info"
-    markers = (action, reserve, start, amount, stop, closing, original)
+    errors = "#define FAIL_UNLESS_ERRCODE_MSG(condition, err, msg)"
+    end_errors = "#define FAIL_UNLESS_ERRCODE(condition, err)"
+    failure = "static constexpr int ERRCODE_FAIL_ACTION_PHASE = -666;"
+    layout = "  if (redoing >= 1) {"
+    header = "  block::gen::CommonMsgInfoRelaxed::Record_int_msg_info info;\n  bool ext_msg = msg.info->prefetch_ulong(1);"
+    markers = (
+        errors,
+        end_errors,
+        failure,
+        action,
+        reserve,
+        layout,
+        header,
+        start,
+        amount,
+        stop,
+        closing,
+        original,
+    )
     if any(text.count(m) != 1 for m in markers):
         fail("unique trial and retry boundaries")
     offsets = [text.index(m) for m in markers]
     if offsets != sorted(offsets):
         fail("trial and retry order")
-    a, b, c, d, e, f, g = offsets
+    first, last, code_at, a, b, left, right, c, d, e, f, g = offsets
+    macros = text[first : text.index("\n\n", last) + 1]
     pieces = {
+        "layout": {
+            "layout_errors": macros + text[code_at : code_at + len(failure)] + "\n",
+            "layout": text[left:right],
+        },
         "reading": {"reading": text[c:d]},
         "trial": {"trial": text[d:e]},
         "retry": {"retry": text[a + len(action) : b], "fallback": text[f + len("    };\n") : g]},
@@ -319,8 +363,317 @@ def trials(broken: bool) -> None:
                     fail(f"production {name}", output)
     if not broken:
         print(
-            "bounded: 3 proofs over storage reading, trial packing and retries in block/transaction.cpp"
+            "bounded: 4 proofs over layout, storage reading, trial packing and retries in block/transaction.cpp"
         )
+
+
+# These controls must reach the precise link assertion through the production
+# constructor and both no-VM forwarding calls.
+BUILDER_BINDINGS = {
+    ("bits(0)", "bits(1)"): "cb.bits == 0",
+    ("refs_cnt(0)", "refs_cnt(1)"): "cb.refs_cnt == 0",
+    (
+        "return finalize_novm(special);",
+        "return finalize_novm(true);",
+    ): "!made[0].special && !made[1].special",
+    (
+        "finalize_novm_nothrow(special)",
+        "finalize_novm_nothrow(true)",
+    ): "!made[0].special && !made[1].special",
+}
+
+BUILDER_MUTANTS = {
+    "append_slice": (
+        ("new_bits <= Cell::max_bits - bits &&", "new_bits < Cell::max_bits - bits &&"),
+        ("new_refs <= (unsigned)Cell::max_refs", "new_refs < (unsigned)Cell::max_refs"),
+        ("bits += (unsigned)bit_count", "bits += 0"),
+        ("td::BitPtr{data, pos}", "td::BitPtr{data, 0}"),
+        ("cs.data_bits(), len", "cs.data_bits(), 0"),
+        ("cs.prefetch_ref(i)", "cs.prefetch_ref(0)"),
+        ("refs[refs_cnt++] = cs", "refs[refs_cnt] = cs"),
+        ("cs_ref.not_null() &&", "false &&"),
+        ("cs_ref.not_null() &&", "!cs_ref.not_null() ||"),
+    ),
+    "store_field": (
+        ("val_bits > 64", "val_bits >= 64"),
+        ("return new_bits <=", "return new_bits <"),
+        ("(unsigned long long)val <<", "(unsigned long long)0 <<"),
+        ("data, pos, val, top_bits", "data, 0, val, top_bits"),
+        ("refs_cnt < Cell::max_refs", "refs_cnt + 1 < Cell::max_refs"),
+        ("&& ref.not_null()", "&& true"),
+    ),
+    "link_field": (
+        *BUILDER_BINDINGS,
+        ("cb.store_long_bool(3, 2)", "cb.store_long_bool(2, 2)"),
+        ("cb.store_long_bool(1, 1)", "cb.store_long_bool(0, 1)"),
+        ("bits = refs_cnt = 0", "refs_cnt = 0"),
+        ("bits = refs_cnt = 0", "bits = 0"),
+        ("size(), td::mutable_span", "0, td::mutable_span"),
+        ("refs.data(), size_refs()", "refs.data(), 0"),
+        ("res = finalize(special)", "res = finalize(true)"),
+        ("return (res = finalize", "return !(res = finalize"),
+    ),
+}
+
+
+def builder_parts() -> dict[str, str]:
+    folder = ROOT / "crypto/vm/cells"
+    body = (folder / "CellBuilder.cpp").read_text()
+    header = (folder / "CellBuilder.h").read_text()
+    traits = (folder / "CellTraits.h").read_text()
+    for text, declaration in (
+        (traits, "    max_refs = 4,\n    max_bytes = 128,\n    max_bits = 1023,"),
+        (
+            header,
+            "  unsigned bits;\n  unsigned refs_cnt;\n  std::array<Ref<Cell>, Cell::max_refs> refs;\n  mutable unsigned char data[Cell::max_bytes];",
+        ),
+    ):
+        if text.count(declaration) != 1:
+            fail("review the builder representation and cell bounds")
+
+    def extract(text: str, signature: str, indent: str = "") -> str:
+        start = "\n" + indent + signature + " {\n"
+        end = "\n" + indent + "}\n"
+        if text.count(start) != 1:
+            fail(f"expected one definition of {signature}")
+        i = text.index(start)
+        j = text.index(end, i + len(start))
+        return text[i : j + len(end)]
+
+    transaction = (ROOT / "crypto/block/transaction.cpp").read_text()
+    chains = re.findall(
+        r"FAIL_UNLESS_ERRCODE\((cb\.append_cellslice_bool\([^;]*?),\s*ERRCODE_FAIL_ACTION_PHASE\);",
+        transaction,
+    )
+    if len(chains) != 2 or "msg.init" not in chains[0] or "msg.body" not in chains[1]:
+        fail("expected the initializer and body builder expressions in that order")
+    return {
+        "link_init": chains[0] + "\n",
+        "link_body": chains[1] + "\n",
+        "builder_header": "".join(
+            extract(header, sig, "  ")
+            for sig in (
+                "unsigned size_refs() const",
+                "unsigned size() const",
+                "bool finalize_to(Ref<Cell>& res, bool special = false)",
+            )
+        ),
+        "builder": function("crypto/vm/cells/CellBuilder.cpp", "CellBuilder::CellBuilder()")
+        + "".join(
+            extract(body, sig)
+            for sig in (
+                "bool CellBuilder::can_extend_by(std::size_t new_bits, unsigned new_refs) const",
+                "bool CellBuilder::can_extend_by(std::size_t new_bits) const",
+                "inline bool CellBuilder::prepare_reserve(std::size_t bit_count)",
+                "bool CellBuilder::store_long_bool(long long val, unsigned val_bits)",
+                "CellBuilder& CellBuilder::store_long(long long val, unsigned val_bits)",
+                "CellBuilder& CellBuilder::store_long_top(unsigned long long val, unsigned top_bits)",
+                "bool CellBuilder::store_ref_bool(Ref<Cell> ref)",
+                "bool CellBuilder::append_cellslice_bool(const CellSlice& cs)",
+                "bool CellBuilder::append_cellslice_bool(Ref<CellSlice> cs_ref)",
+                "td::Result<Ref<DataCell>> CellBuilder::finalize_novm_nothrow(bool special)",
+                "Ref<DataCell> CellBuilder::finalize_novm(bool special)",
+                "Ref<DataCell> CellBuilder::finalize(bool special)",
+            )
+        ),
+    }
+
+
+WORD_MUTANTS = {
+    "store_bits": (
+        ("to_offs >> 3", "to_offs >> 4"),
+        ("to_offs &= 7", "to_offs &= 3"),
+        ("td::bswap64(val)", "val"),
+        ("top_bits >> 3", "top_bits >> 4"),
+        ("-0x100 >> to_offs", "0"),
+        ("val >> to_offs", "val >> (to_offs + 1)"),
+        ("td::bswap64(z)", "z"),
+        ("8 - to_offs", "9 - to_offs"),
+        ("to[8] & mask", "to[8] & 0"),
+        ("td::bswap32((unsigned)(z >> 32))", "(unsigned)(z >> 32)"),
+        ("char)(z >> p);", "char)(z >> (p + 1));"),
+        ("*to & mask", "*to & 0"),
+        ("(z >> p) & ~mask", "(z >> p) & 0"),
+    ),
+}
+
+
+def word_parts() -> dict[str, str]:
+    bits = (ROOT / "crypto/common/bitstring.cpp").read_text()
+    types = (ROOT / "tdutils/td/utils/int_types.h").read_text()
+    helpers = (ROOT / "tdutils/td/utils/bits.h").read_text()
+    start = "void bits_store_long_top(unsigned char* to, int to_offs, unsigned long long val, unsigned top_bits) {"
+    stop = "void bits_store_long_top(BitPtr to, unsigned long long val, unsigned top_bits) {"
+    if bits.count(start) != 1 or bits.count(stop) != 1 or bits.index(start) >= bits.index(stop):
+        fail("review the word writer and overload boundary")
+    # Select the builtins used by the little-endian Linux build.
+    aliases = ""
+    swap = ""
+    for width in (32, 64):
+        name = f"uint{width}"
+        alias = f"using {name} = std::{name}_t;"
+        function = (
+            f"inline {name} bswap{width}({name} x) {{\n  return __builtin_bswap{width}(x);\n}}"
+        )
+        if types.count(alias) != 1 or helpers.count(function) != 1:
+            fail(f"review the {width}-bit type and byte swap")
+        aliases += alias + "\n"
+        swap += function + "\n"
+    return {"word": bits[bits.index(start) : bits.index(stop)], "swap": aliases + swap}
+
+
+def word(broken: bool) -> None:
+    source = Source("word.cpp", ROOT / "tdutils", "bitstring.cpp", ((),), 1)
+    check_extracted(source, word_parts(), WORD_MUTANTS, 129, broken)
+    if not broken:
+        print("bounded: 1 proof over the full-cell bit writer in common/bitstring.cpp")
+
+
+COPY_MUTANTS = (
+    (-2, "from_offs >> 3", "from_offs >> 4"),
+    (-2, "to_offs >> 3", "to_offs >> 4"),
+    (-2, "from_offs &= 7", "from_offs &= 3"),
+    (-2, "to_offs &= 7", "to_offs &= 3"),
+    (-2, "std::memcpy(to, from, l);", "std::memcpy(to, from, l - 1);"),
+    (-2, "std::memcpy(to + 1, from + 1, l - 1);", "std::memcpy(to + 1, from, l - 1);"),
+    (-2, "to[l] & ~mask", "to[l] & 0"),
+    (-1, "acc <<= sz", "acc <<= (sz + 1)"),
+    (-1, "*to & (0xff >> b)", "*to & 0"),
+    (0, "acc |= (*from++ & (0xff >> from_offs))", "acc |= *from++"),
+    (0, "acc |= *from++;", "acc |= 0 * *from++;"),
+    (0, "acc |= (*from >> (8 - bit_count))", "acc |= 0"),
+    (0, "*to++ = (unsigned char)(acc >> b)", "*to++ = (unsigned char)(acc >> (b + 1))"),
+    (1, "td::bswap32(as<unsigned>(from))", "as<unsigned>(from)"),
+    (1, "td::bswap32((unsigned)(acc >> b))", "(unsigned)(acc >> b)"),
+    (1, "to += 4;", "to += 3;"),
+    (2, "from += 4;", "from += 3;"),
+    (2, "acc <<= 32;", "acc <<= 31;"),
+)
+
+
+def copy_groups() -> list[int]:
+    """Check coverage of every legal residue and length."""
+    groups = set()
+    for src in range(8):
+        for dst in range(8):
+            for length in range(1024 - max(src, dst)):
+                if src == dst:
+                    groups.add(-2)
+                elif src + length < 8:
+                    groups.add(-1)
+                else:
+                    words, tail = divmod(src + length - 8, 32)
+                    if length != 8 - src + 32 * words + tail:
+                        fail("copy length decomposition")
+                    groups.add(words)
+    if groups != set(range(-2, 32)):
+        fail("copy partition coverage")
+    return sorted(groups)
+
+
+def copy_case(group: int, old: str = "", new: str = "") -> None:
+    source = Source("copy.cpp", ROOT / "tdutils", "bitstring.cpp", ((),), 1)
+    if source.harnesses() != ["copy_bits"]:
+        fail("review the bit copy harness")
+    bits = (ROOT / "crypto/common/bitstring.cpp").read_text()
+    start = "void bits_memcpy(unsigned char* to, int to_offs, const unsigned char* from, int from_offs, std::size_t bit_count) {"
+    stop = "void bits_memcpy(BitPtr to, ConstBitPtr from, std::size_t bit_count) {"
+    if bits.count(start) != 1 or bits.count(stop) != 1 or bits.index(start) >= bits.index(stop):
+        fail("review the bit copy overload boundary")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "copy.inc"
+        path.write_text(bits[bits.index(start) : bits.index(stop)])
+        (Path(tmp) / "swap.inc").write_text(word_parts()["swap"])
+        if old:
+            replace_once(path, old, new)
+        code, output = source.esbmc(
+            "copy_bits",
+            Path(tmp),
+            "-I",
+            str(source.root),
+            "--unwind",
+            "129",
+            f"-DCOPY_GROUP={group}",
+        )
+    assertion = "assertion result == (inside ? input : before)"
+    if old:
+        if (
+            code == 0
+            or "VERIFICATION FAILED" not in output
+            or not re.search(
+                r"Violated property:\s+file [^\n]*copy\.cpp [^\n]*function copy_bits\s+"
+                + re.escape(assertion),
+                output,
+            )
+        ):
+            fail(f"copy group {group} must refute {old} -> {new} at the bit comparison", output)
+        print(f"copy group {group}: refuted {old!r} -> {new!r}", flush=True)
+    elif (
+        code != 0
+        or "VERIFICATION SUCCESSFUL" not in output
+        or "VERIFICATION FAILED" in output
+        or assertion not in output
+    ):
+        fail(f"production copy group {group}", output)
+    else:
+        print(f"copy group {group}: passed", flush=True)
+
+
+def copies() -> None:
+    groups = copy_groups()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(copy_case, groups))
+        results = [pool.submit(copy_case, *args) for args in COPY_MUTANTS]
+        for result in results:
+            result.result()
+    print(f"copy: {len(groups)} groups proved, {len(results)} edits refused")
+
+
+def check_extracted(
+    source: Source,
+    parts: dict[str, str],
+    mutations: dict[str, tuple[tuple[str, str], ...]],
+    unwind: int,
+    broken: bool,
+) -> None:
+    if source.harnesses() != list(mutations):
+        fail(f"review the control inventory in {source.proofs}")
+    with tempfile.TemporaryDirectory() as tmp:
+        for harness, edits in mutations.items():
+            for old, new in edits if broken else (("", ""),):
+                for file, fragment in parts.items():
+                    (Path(tmp) / f"{file}.inc").write_text(fragment)
+                if broken:
+                    targets = [file for file, fragment in parts.items() if old in fragment]
+                    if len(targets) != 1:
+                        fail(f"ambiguous {harness} mutation {old}")
+                    replace_once(Path(tmp) / f"{targets[0]}.inc", old, new)
+                code, output = source.esbmc(
+                    harness, Path(tmp), "-I", str(source.root), "--unwind", str(unwind)
+                )
+                if broken:
+                    expected = BUILDER_BINDINGS.get((old, new))
+                    if expected and not refuted(code, output, source, (harness, expected)):
+                        fail(f"{harness} must refute {old} -> {new} at {expected}", output)
+                    if (
+                        code == 0
+                        or "VERIFICATION FAILED" not in output
+                        or not re.search(
+                            rf"Violated property:\s+file [^\n]*{re.escape(source.proofs)} [^\n]*function {harness}\s+assertion ",
+                            output,
+                        )
+                    ):
+                        fail(f"{harness} assertions must refute {old} -> {new}", output)
+                    print(f"{harness}: refuted {old!r} -> {new!r}")
+                elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"production {harness}", output)
+
+
+def builder(broken: bool) -> None:
+    source = Source("builder.cpp", ROOT, "CellBuilder.cpp", ((),), 3)
+    check_extracted(source, builder_parts(), BUILDER_MUTANTS, 5, broken)
+    if not broken:
+        print("bounded: 3 proofs over CellBuilder slice, store and link operations")
 
 
 PUBLICATION_MUTANTS = (
@@ -335,14 +688,17 @@ PUBLICATION_MUTANTS = (
 )
 
 
-def publication(broken: bool) -> None:
-    """Check the exact release tail, from the last test stop to the lambda end."""
-    text = (ROOT / "crypto/block/transaction.cpp").read_text()
+def publication_tail(text: str) -> str:
+    """Share identical release code between the isolated and composed checks."""
     start = "      if (plain_stop == 5)\n        return {};\n#endif\n"
     stop = "    };\n    if (auto result = attempt())"
     if text.count(start) != 1 or text.count(stop) != 1 or text.index(start) >= text.index(stop):
         fail("unique publication boundaries")
-    tail = text.split(start)[1].split(stop)[0]
+    return text.split(start)[1].split(stop)[0]
+
+
+def publication(broken: bool) -> None:
+    tail = publication_tail((ROOT / "crypto/block/transaction.cpp").read_text())
     source = Source("publication.cpp", ROOT / "crypto", "block/transaction.cpp", ((),), 1)
     (harness,) = source.harnesses()
     with tempfile.TemporaryDirectory() as tmp:
@@ -361,12 +717,25 @@ def publication(broken: bool) -> None:
         print("bounded: 1 proof over the publication tail in block/transaction.cpp")
 
 
+CONNECTED_MUTANTS = (
+    ("std::move(remaining)", "std::move(fines)"),
+    ("std::move(collected)", "std::move(forwarding)"),
+    ("std::move(reserve)", "std::move(fines)"),
+    ("std::move(fines)", "std::move(reserve)"),
+    ("after.skipped", "0"),
+    ("++ap.end_lt;", "ap.end_lt += 0;"),
+    ("std::move(packed)", "0u"),
+    ("Code::skipped ? 0", "Code::skipped ? 37"),
+    ("if (!finish(before,", "if (!end.packed || !finish(before,"),
+)
+
+
 COMPLETION_MUTANTS = (
     ("ap.result_code = 0;", ""),
     ("ap.no_funds = true;", "ap.no_funds = false;"),
     ("ap.total_action_fees += ap.action_fine;", "ap.total_action_fees += 0;"),
     ("end_lt = ap.end_lt = start_lt + 1;", "end_lt = ap.end_lt = start_lt;"),
-    ("out_msgs = std::move(ap.out_msgs);", "out_msgs = 0;"),
+    ("out_msgs = std::move(ap.out_msgs);", "out_msgs = Messages{};"),
     ("balance = ap.remaining_balance;", "balance = ap.reserved_balance;"),
 )
 
@@ -383,10 +752,14 @@ def completion(broken: bool) -> None:
     tail = "bool complete(int err_code) { {\n" + region(
         "    if (err_code == -666)", "/**\n * Tries to set the code for an account."
     )
-    source = Source("completion.cpp", ROOT / "crypto", "block/transaction.cpp", ((),), 1)
-    (harness,) = source.harnesses()
+    source = Source("completion.cpp", ROOT / "crypto", "block/transaction.cpp", ((),), 2)
+    harness, connected = source.harnesses()
+    if (harness, connected) != ("completion", "published_completion"):
+        fail("expected both action completion proofs")
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / "cap.inc").write_text(cap)
+        published = Path(tmp) / "publication.inc"
+        published.write_text(publication_tail(text))
         include = Path(tmp) / "completion.inc"
         for old, new in COMPLETION_MUTANTS if broken else (("", ""),):
             include.write_text(tail)
@@ -398,8 +771,29 @@ def completion(broken: bool) -> None:
                     fail(f"completion refutes {new}", output)
             elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
                 fail("action completion", output)
+        for old, new in CONNECTED_MUTANTS if broken else (("", ""),):
+            include.write_text(tail)
+            published.write_text(publication_tail(text))
+            if broken:
+                replace_once(published, old, new)
+            code, output = source.esbmc(connected, Path(tmp), "-I", str(source.root))
+            if broken:
+                if (
+                    code == 0
+                    or "VERIFICATION FAILED" not in output
+                    or not re.search(
+                        r"Violated property:\s+file [^\n]*completion\.cpp [^\n]*function published_completion\s+assertion ",
+                        output,
+                    )
+                ):
+                    fail(f"composed completion must refute {old} -> {new}", output)
+                print(f"composed: refuted {old!r} -> {new!r}")
+            elif code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                fail("publication through action completion", output)
     if not broken:
-        print("bounded: 1 proof over the action tail in block/transaction.cpp")
+        print(
+            "bounded: 2 proofs over isolated and composed action completion in block/transaction.cpp"
+        )
 
 
 # In integers an unsigned number that is cut to fewer bits stays what it was. These run
@@ -617,6 +1011,7 @@ RENT_MUTANTS = (
     ("partial", "b.mul_short(prices.bit_price)", "b.mul_short(prices.cell_price)", "any_time", AMOUNT),
     ("partial", "b.mul_short(delta)", "b.mul_short(delta + 1)", "any_time", AMOUNT),
     ("partial", "  payment += b;", "  payment = b;", "any_time", AMOUNT),
+    ("partial", "  payment += b;", "  if (!prices.valid_since) {\n    payment += b;\n  }", "any_time", AMOUNT),
     ("partial", "(long long)storage_used.bits", "(unsigned)storage_used.bits", "any_width", AMOUNT, "--bitwuzla"),
     ("partial", "  payment += b;", "  payment.n = static_cast<td::uint64>(payment.n) + b.n;", "any_width", AMOUNT, "--bitwuzla"),
     ("sum", "|| !last_paid", "", "every_period", SECONDS),
@@ -626,6 +1021,10 @@ RENT_MUTANTS = (
     ("sum", "std::max(last_paid, pricing[0].valid_since)", "last_paid", "every_period", SECONDS),
     ("sum", "std::min(now, pricing[i + 1].valid_since)", "pricing[i + 1].valid_since", "every_period", SECONDS),
     ("sum", "    upto = valid_until;\n", "", "every_period", SECONDS),
+    ("sum", "if (upto < valid_until) {", "if (upto < valid_until && pricing[i].bit_price) {", "every_period", SECONDS),
+    ("sum", "if (upto < valid_until) {",
+     "if (upto < valid_until && !(i + 1 < n && pricing[i].bit_price == pricing[i + 1].bit_price)) {",
+     "every_period", SECONDS),
     ("sum", "rshift(total, 16, 1)", "rshift(total, 16, -1)", "every_period", ROUNDED),
     ("sum", "  return td::rshift(", "  if (total.value.n >= (Wide{1} << 68)) {\n    return td::zero_refint();\n  }\n  return td::rshift(",
      "every_period", ROUNDED),
@@ -787,6 +1186,8 @@ def bounded() -> None:
     storage(False)
     entry(False)
     trials(False)
+    builder(False)
+    word(False)
     completion(False)
     publication(False)
     receiving(False)
@@ -876,6 +1277,8 @@ def mutants() -> None:
     storage(True)
     entry(True)
     trials(True)
+    builder(True)
+    word(True)
     completion(True)
     publication(True)
     receiving(True)
@@ -923,16 +1326,19 @@ def mutants() -> None:
         + len(ENTRY_MUTANTS)
         + len(PUBLICATION_MUTANTS)
         + len(COMPLETION_MUTANTS)
+        + len(CONNECTED_MUTANTS)
         + len(RECEIVING_MUTANTS)
         + len(PRICES_MUTANTS)
         + len(RENT_MUTANTS)
     )
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
+    extracted += sum(map(len, BUILDER_MUTANTS.values()))
+    extracted += sum(map(len, WORD_MUTANTS.values()))
     print(f"mutants: {sum(len(broken) for _, broken in headers) + extracted + 2} refused")
 
 
 def main() -> None:
-    checks = {"theorems": theorems, "bounded": bounded, "mutants": mutants}
+    checks = {"theorems": theorems, "bounded": bounded, "mutants": mutants, "copy": copies}
     chosen = sys.argv[1:] or list(checks)
     if chosen == ["statements"]:
         print(statements(FORMAL / "lean"), end="")

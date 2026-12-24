@@ -223,7 +223,7 @@ below 2^124. The other takes any amounts below 2^121 for that, which is what tho
 proves which seconds each price gets, for up to eight prices and all times, and that the sum is rounded
 once. A special account, and one that has never paid, owe nothing. Both are in integers and are repeated
 with real widths, the first where cells, bits and seconds have at most one bit set, the second for up to
-three prices. That the pieces make the whole is by reading: the second passes the storage and the chain
+three prices, so a number that is cut only from the fourth price on is not seen. That the pieces make the whole is by reading: the second passes the storage and the chain
 on to the first, which is asserted. The wide number and the list of prices are models, and the prices
 come in the order of their start, as the dictionary has them.
 
@@ -356,11 +356,24 @@ will finish. The next checks examine the trial and retry decisions separately.
 
 ### Trial between admission and publication
 
-Three additional ESBMC harnesses use the same transaction source. The
+Four additional ESBMC harnesses use the same transaction source. The
 checker splits the contiguous release code from the allowance call to
 the last test stop at the integer conversion lambda. It also extracts
 the retry calls and the return or fallback after the lambda.
 
+* Layout runs the production retry rearrangement and its error macros.
+  On the second attempt an inline StateInit with two or more references
+  moves to a child. Otherwise the handler advances directly to the body
+  step. The last attempt considers both fields. A nonempty inline body
+  moves even if it contains references and no payload bits. Empty and
+  already referenced bodies retain their original encoding.
+  The check compares tags, widths, counts and opaque ordered payload
+  tokens on success. It supplies independent symbolic lengths up to
+  the field capacity and zero through four references. It also checks
+  an invalid two-bit initializer tag and the first failure at any of
+  ten builder calls, including the exact stop position and error −666.
+  This assumes the decoded field operations and successful builder
+  semantics. The fields need not fit together in a single root.
 * Reading checks that the reader gets the allowance, visits present
   init and body in order with deduplication and the root mask, passes
   cumulative counts and the maximum successful depth, and distinguishes
@@ -382,10 +395,102 @@ the retry calls and the return or fallback after the lambda.
   Both handlers supply arbitrary results per layout. An enabled call is
   modeled at the attempt boundary, after the entry checks.
 
-The 31 controls must fail a harness assertion. Inputs at the boundaries
+The 44 controls must fail a harness assertion. Inputs at the boundaries
 are symbolic. These checks leave the native traversal, codec internals,
-layout construction, error paths in the original handler and composition
+native builder internals, error paths in the original handler and composition
 of the projected states to separate evidence.
+
+### Cell construction during retry
+
+Three ESBMC checks extract the production constructor, capacity, reserve,
+append, store and finalization code from `crypto/vm/cells/CellBuilder.cpp` and
+`CellBuilder.h`. They run with unwind five for a maximum of four
+references. The checker also verifies the cell bounds in `CellTraits.h`.
+
+* `append_slice` starts with any legal bit and reference counts. It checks
+  null input, exact capacity, rejection without writes, the source,
+  position and length passed to the bit copier, and all four reference
+  slots. Input identifiers may repeat.
+* `store_field` checks every unsigned width, a signed 64-bit value and
+  a possibly null reference. Zero width has a separate case. For widths
+  1 through 64, the word supplied to the bit writer must recover the
+  selected low bits and have zero padding. This check permits deliberate
+  unsigned truncation in the left shift.
+* `link_field` checks that the production constructor starts with zero
+  bits and references. It runs both five-call expressions from
+  `transaction.cpp` with the actual one- and two-bit tags and unsigned
+  overflow checking. It follows `special` through `finalize_to`,
+  `finalize`, `finalize_novm` and `finalize_novm_nothrow` and checks
+  that both calls to `DataCell::create` request ordinary cells.
+  It checks the payload and wrapper in creation order, the single child
+  reference, the result and the reset after each creation. Payload lengths
+  range from zero to 1,023 bits, independently of the original envelope.
+
+All 27 edits must violate assertions in the corresponding harness.
+Changing either initial count or forcing `special` to true in either
+forwarding call must fail the corresponding initial-state or cell-kind
+assertion. The model observes calls at the bit primitive and cell creation
+boundaries. It assumes successful creation without VM hooks, ignores the
+live-instance counter, abstracts reference ownership to identifiers and
+supplies the slice accessors.
+Allocation errors, exceptions, the internals of bit copying and the
+resulting serialized bytes remain outside these proofs.
+
+### Writing a word into a cell
+
+The separate `store_bits` harness checks the bit writer called by
+`store_long_top`. It extracts the pointer overload of `bits_store_long_top`
+from `crypto/common/bitstring.cpp`, the fixed-width unsigned aliases and
+the builtin byte swaps from `tdutils`. It includes the production
+`td/utils/as.h` for unaligned loads and stores. This checks the
+little-endian builtin path with ESBMC's memory model.
+
+The input is an arbitrary 128-byte buffer, an unsigned 64-bit word,
+a starting offset and a width from zero to 64. The write must end
+within the 1,023 usable bits. For any selected bit of the buffer,
+the result is the corresponding high bit of the word inside the
+written interval and the original bit outside it. This includes
+padding and the ninth byte of an unaligned 64-bit write. The preceding
+builder proof supplies a left-aligned word. This check imposes no
+restriction on its low bits.
+
+The unwind bound of 129 covers initialization of all bytes. Unsigned
+shifts may discard bits already stored. Thirteen edits must violate
+the output assertion, including changes to alignment, byte swaps,
+full-byte writes and boundary masks. The check does not cover the
+separate slice copier, allocation, VM hooks or other byte orders.
+
+### Copying a slice into a cell
+
+Run `python3 formal/check.py copy` for the copy checks alone. The default
+command also runs them. CI uses a separate job with up to four concurrent
+ESBMC processes. Each uses Bitwuzla and an unwind bound of 129, including
+initialization of both buffers.
+
+The `copy_bits` harness extracts the pointer overload of `bits_memcpy`
+from `crypto/common/bitstring.cpp` and uses the same byte swap and
+unaligned access definitions as the word writer. The two 128-byte
+buffers are independent. Offsets are absolute bit positions, and both
+intervals must fit in the first 1,023 bits. At any physical destination
+bit, the result must be the original source bit at the translated
+position inside the interval, or the original destination bit outside.
+This includes zero length, the partially filled last byte and padding.
+
+The 34 groups cover the following disjoint cases.
+
+* Equal offsets modulo eight use the masked edges and byte copy path.
+* Unequal offsets with fewer bits than remain in the first source byte
+  use the short path.
+* Otherwise, after the first source byte, the remaining length is
+  `32 * words + tail`. Each word count from 0 to 31 has its own check.
+  The tail ranges over 0 to 31 bits and both offsets remain symbolic.
+
+Unsigned shifts discard consumed bits in the accumulator. All 18 edits
+must fail at the observed bit comparison. A timeout, a compile failure
+or a memory fault cannot satisfy a mutation check. This statement assumes
+the little-endian builtin path and ESBMC's memory model for standard
+byte copies. Overlapping buffers, other overloads and the caller's
+slice bounds require separate arguments.
 
 ### Shared subtrees in the send reader
 
@@ -459,3 +564,26 @@ the projection between the two extracted fragments, amount and collection
 operations, and the absence of a bounce request. It does not establish
 the entry conditions, storage-stat computation, external errors, inbound
 message accounting or subsequent transaction phases.
+
+### Publication through action completion
+
+The second completion harness passes one action phase through both
+extracted fragments. The production publication code supplies the result
+and all phase fields consumed by completion. The harness checks the
+returned code independently before checking the final state.
+
+Starting at finish, the harness varies the initial balance, debit, fine
+and fee components over nonnegative 120-bit amounts, both 64-bit size
+counts and logical times with room for two increments. Each of five
+conversions may fail independently. A conversion failure or insufficient
+funds leaves the phase unchanged and stops the harness before completion.
+For handled sends, ignored refusals and hard errors 37, 40 and 47, the
+proof checks the committed state with and without a state-limit rollback,
+including the capped fine. Nine additional controls perturb publication
+and must violate assertions in the combined harness.
+
+The single-action assumptions above apply, with affordability required
+only for handled results. This proof assumes the
+input to finish and models the message as a token. It does not verify
+activation, retry routing, wire encoding, legacy fallback, serialized
+balances or allocation of the output vector.

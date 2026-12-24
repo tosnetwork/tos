@@ -17,11 +17,42 @@ using namespace block::settlement;
 // Non-null, non-negative amounts after successful publication.
 namespace td {
 using RefInt256 = Amount;
-}
+using uint64 = std::uint64_t;
+}  // namespace td
 #include <cap.inc>
+
+// A failed conversion must cause fallback before the first phase write.
+static bool failed_import;
+struct Converted {
+  Amount value;
+  bool missing;
+  bool is_null() const {
+    return missing;
+  }
+  operator Amount() const {
+    assert(!missing);
+    return value;
+  }
+};
+static Converted amount(Amount x) {
+  const bool missing = nondet_bool();
+  failed_import |= missing;
+  return {x, missing};
+}
+
+struct Messages {
+  unsigned count, token;
+  void push_back(unsigned x) {
+    ++count;
+    token = x;
+  }
+};
 
 struct Coin {
   Amount n;
+  void operator=(Amount value) {
+    n = value;
+  }
   Coin* operator->() {
     return this;
   }
@@ -51,16 +82,34 @@ struct ActionPhase {
   enum { acst_deleted = 1 };
   int result_arg, result_code, acc_status_change;
   bool action_list_invalid, need_bounce_on_fail, no_funds, bounce, acc_delete_req, success;
-  Amount action_fine, fail_action_fine, total_action_fees;
+  Amount action_fine, fail_action_fine, total_action_fees, total_fwd_fees;
+  std::uint64_t tot_msg_bits, tot_msg_cells;
+  int skipped_actions, msgs_created;
   Balance remaining_balance, reserved_balance;
   std::uint64_t end_lt;
-  unsigned out_msgs;
+  Messages out_msgs;
   struct CodeRef {
     bool not_null() const {
       return false;
     }
   } new_code;
 };
+struct Choice {
+  bool ignore_errors;
+};
+struct Outcome {
+  bool handled;
+  int code;
+  Outcome() : handled(false), code(-1) {
+  }
+  Outcome(int result) : handled(true), code(result) {
+  }
+};
+
+static Outcome publish(ActionPhase& ap, Book before, Choice d, Ending end, unsigned packed) {
+#include <publication.inc>
+}
+
 struct Account {
   enum { acc_deleted, acc_uninit };
 };
@@ -81,7 +130,7 @@ struct Context {
     bool action_fine_enabled, extra_currency_v2;
   } cfg;
   ActionPhase ap;
-  unsigned out_msgs;
+  Messages out_msgs;
   Amount total_fees;
   Balance balance;
   std::uint64_t start_lt, end_lt;
@@ -139,7 +188,7 @@ extern "C" void completion() {
   const auto token = nondet_uint();
   c.balance.tomis.n = funds;
   c.ap.end_lt = c.end_lt + sent;
-  c.ap.out_msgs = sent ? token : 0;
+  c.ap.out_msgs = {sent, sent ? token : 0};
   c.ap.total_action_fees = sent ? charge : 0;
   c.ap.action_fine = sent ? 0 : fine;
   c.ap.fail_action_fine = sent ? fine : 0;
@@ -149,7 +198,7 @@ extern "C" void completion() {
   assert(ok && c.ap.success == succeeds && !c.ap.bounce && !c.was_deleted);
   assert(c.ap.result_code == (c.limited ? 50 : result));
   assert(c.ap.no_funds == (failure && code == Code::unpaid));
-  assert(c.out_msgs == (delivered ? token : 0));
+  assert(c.out_msgs.count == delivered && c.out_msgs.token == (delivered ? token : 0));
   assert(c.new_data == succeeds);
   assert(c.end_lt == c.start_lt + 1 + delivered);
   const Amount capped = fine < funds ? fine : funds;
@@ -157,4 +206,62 @@ extern "C" void completion() {
   assert(c.total_fees == (delivered ? charge : capped));
   assert(c.ap.total_action_fees == c.total_fees);
   assert(c.balance.tomis.n == funds - (delivered ? debit : capped));
+}
+
+// Neither the action result nor the phase fields are supplied by the model
+// between these two production fragments.
+extern "C" void published_completion() {
+  Context c{};
+  c.ap.result_code = -1;
+  Context::Compute compute{1};
+  c.compute_phase = &compute;
+  c.cfg = {17, true, true};
+  c.limited = nondet_bool();
+  c.start_lt = nondet_ulong();
+  if (c.start_lt > ~std::uint64_t{0} - 2)
+    return;
+  c.end_lt = c.ap.end_lt = c.start_lt + 1;
+  const auto code = nondet_bool()   ? Code::sent
+                    : nondet_bool() ? Code::unpaid
+                    : nondet_bool() ? Code::too_big
+                                    : Code::too_much;
+  const bool sent = code == Code::sent;
+  const bool ignore = nondet_bool();
+  const Ending end{true, sent, code, coins(), coins(), coins(), coins(), coins(), nondet_ulong(), nondet_ulong()};
+  Book before{};
+  before.balance = coins();
+  const Amount funds = before.balance;
+  c.balance.tomis.n = c.ap.remaining_balance.tomis.n = funds;
+  const auto token = nondet_uint();
+  const auto outcome = publish(c.ap, before, {ignore}, end, token);
+  const Amount cost = sent ? end.debit : end.fine;
+  assert(outcome.handled == (cost <= funds && !failed_import));
+  if (!outcome.handled) {
+    assert(c.ap.remaining_balance.tomis.n == funds && c.ap.end_lt == c.end_lt);
+    assert(c.ap.action_fine == 0 && c.ap.fail_action_fine == 0 && c.ap.total_action_fees == 0);
+    assert(c.ap.total_fwd_fees == 0 && c.ap.tot_msg_bits == 0 && c.ap.tot_msg_cells == 0);
+    assert(c.ap.skipped_actions == 0 && c.ap.msgs_created == 0 && c.ap.out_msgs.count == 0);
+    return;
+  }
+
+  const bool completed = c.complete(outcome.code);
+  const bool failure = !sent && !ignore;
+  const bool success = !failure && !c.limited;
+  const bool delivered = sent && success;
+  const Amount capped = end.fine < funds ? end.fine : funds;
+  const Amount fee = delivered ? end.mine : capped;
+  const int expected = failure ? static_cast<int>(code) : 0;
+  assert(outcome.code == expected);
+  assert(completed && c.ap.success == success && !c.ap.bounce && !c.was_deleted);
+  assert(c.ap.result_code == (c.limited ? 50 : expected));
+  assert(c.ap.no_funds == (failure && code == Code::unpaid));
+  assert(c.ap.skipped_actions == (!sent && ignore));
+  assert(c.out_msgs.count == delivered && c.out_msgs.token == (delivered ? token : 0));
+  assert(c.new_data == success);
+  assert(c.end_lt == c.start_lt + 1 + delivered);
+  assert(c.ap.action_fine == (delivered ? 0 : capped));
+  assert(c.total_fees == fee && c.ap.total_action_fees == fee);
+  Amount expected_balance{};
+  assert(checked_sub(funds, delivered ? end.debit : capped, expected_balance));
+  assert(c.balance.tomis.n == expected_balance);
 }
