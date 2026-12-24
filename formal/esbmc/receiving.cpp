@@ -261,7 +261,7 @@ struct StoragePhaseConfig {
 struct ActionPhaseConfig {
   int global_version;
   bool action_fine_enabled, extra_currency_v2;
-  int workchains;
+  int workchains, size_limits;
 };
 // The accounts of the proofs run on the usual machine.
 inline bool has_custom_compute_phase(int, int) {
@@ -272,6 +272,29 @@ struct Cell {
   unsigned id;
   bool not_null() const {
     return id != 0;
+  }
+};
+namespace vm {
+using ::Cell;
+}
+namespace td {
+template <class T>
+using Ref = T;
+}
+struct AccountStorageStat {
+  enum { errorcode_limits_exceeded = 7 };
+};
+// Whether a state is above its limits. That the count itself breaks is not covered.
+struct LimitsStatus {
+  bool above;
+  bool is_error() const {
+    return above;
+  }
+  int code() const {
+    return AccountStorageStat::errorcode_limits_exceeded;
+  }
+  Text move_as_error() const {
+    return {};
   }
 };
 struct StoragePhase {
@@ -340,9 +363,10 @@ struct Prices {
 };
 
 struct Transaction {
+  using CurrencyCollection = block::CurrencyCollection;
   Inputs in;
   Account account;
-  block::CurrencyCollection balance, msg_balance_remaining, msg_balance_remaining_before_actions, total_fees;
+  block::CurrencyCollection balance, msg_balance_remaining, total_fees;
   td::RefInt256 due_payment;
   unsigned now, last_paid;
   int acc_status;
@@ -354,7 +378,8 @@ struct Transaction {
   std::Owned<BouncePhase> bounce_phase;
   block::CurrencyCollection funds, value_seen, returned;
   unsigned sent, start_lt, end_lt, out_msgs;
-  Cell new_code, new_data;
+  Cell new_code, new_data, new_library;
+  int new_account_storage_stat;
 
 #include <storage.inc>
   // The default is the text of block/transaction.h.
@@ -370,7 +395,7 @@ struct Transaction {
   bool import_external(const ActionPhaseConfig* cfg) {
     struct {
       unsigned long long first, second;
-    } fees_c{in.import_fee, in.import_fee};
+    } fees_c{in.import_fee, nondet_ulong()};
     td::RefInt256 in_fwd_fee;
     // clang-format off
 #include <import.inc>
@@ -400,14 +425,8 @@ struct Transaction {
   }
 
   // The state of a failed action phase is above the limits or not, too.
-  int enforce_state_limits() {
-    ActionPhase& ap = *action_phase;
-    if (in.outcome == outgrown || (in.outcome == fined_and_returned && !ap.need_bounce_on_fail)) {
-      ap.result_code = 50;
-      ap.state_exceeds_limits = true;
-      return 0;
-    }
-    return 1;
+  LimitsStatus check_state_limits(int, int) {
+    return {in.outcome == outgrown || (in.outcome == fined_and_returned && !action_phase->need_bounce_on_fail)};
   }
   // Any action phase from where the node books it: one that fails, with the fines
   // so far and the fine of the failed action, or one with no action left. The
@@ -428,9 +447,11 @@ struct Transaction {
     ap.end_lt = in.end_lt;
     ap.result_arg = nondet_int();
     ap.result_code = nondet_int();
-    msg_balance_remaining_before_actions = msg_balance_remaining;
-    msg_balance_remaining.tomis.n = nondet_ulong();
+    // Only a bounce that was asked for brings a message back from a special account.
+    __ESBMC_assume(!account.is_special || in.outcome != fined_and_returned || ap.need_bounce_on_fail);
     // clang-format off
+#include <limits.inc>
+    msg_balance_remaining.tomis.n = nondet_ulong();
     if (in.outcome < outgrown) {
 #include <fine.inc>
     }
@@ -489,7 +510,10 @@ struct Order {
     return true;
   }
   bool validate() {
-    const bool need_credit_phase = !external;
+    bool need_credit_phase = false;
+    // clang-format off
+#include <credited.inc>
+    // clang-format on
 #include <validate.inc>
     return true;
   }
@@ -519,16 +543,23 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   // rent.cpp has the proof that a special account accrues no rent.
   __ESBMC_assume(!special || amount(accrued) == 0);
   __ESBMC_assume(!external || amount(value) == 0);
-  t.account = {special, 0, accrued, 0};
+  const unsigned now = nondet_uint(), paid_before = nondet_uint();
+  __ESBMC_assume(paid_before <= now);
+  t.account = {special, paid_before, accrued, 0};
   t.balance = balance;
-  t.msg_balance_remaining = value;
+  // Before the text above an external message has no value yet.
+  if (!external) {
+    t.msg_balance_remaining = value;
+  }
   t.total_fees = td::zero_refint();
   t.due_payment = owed_before;
-  t.now = 1;
+  t.now = now;
   t.bounce_enabled = bounce;
   const unsigned old_code = nondet_uint(), old_data = nondet_uint();
   t.new_code = {old_code};
   t.new_data = {old_data};
+  const unsigned old_library = nondet_uint();
+  t.new_library = {old_library};
   t.start_lt = nondet_uint();
   __ESBMC_assume(t.start_lt < 1000000);
   const int status = nondet_int();
@@ -538,7 +569,11 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   t.acc_status = status;
   const int pricing = 0;
   const td::RefInt256 freeze = td::make_refint(nondet_ulong()), remove = td::make_refint(nondet_ulong());
-  Order order{&t, &t, {{&pricing, freeze, remove, true, 17}, 0, {17, true, true, 0}}, {}, nullptr, 0, external};
+  Order order{&t, &t, {{&pricing, freeze, remove, true, 17}, 0, {17, true, true, 0, 0}}, {}, nullptr, 0, external};
+  // The limits on a state are not for a special account.
+  if (special && outcome == outgrown) {
+    outcome = succeeded;
+  }
 
   // The rules, in the order of `Transfer.Printed.receiving`.
   const u128 rent = amount(accrued) + amount(owed_before);
@@ -594,7 +629,7 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   // What a special account cannot pay stays as it was; the transaction tells the rest of it.
   const u128 owes = special && owed > 0 ? amount(owed_before) : owed;
   assert(amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owes);
-  assert(t.last_paid == (special ? 0 : 1) && t.storage_phase->last_paid_updated == t.last_paid);
+  assert(t.last_paid == (special ? 0 : now) && t.storage_phase->last_paid_updated == t.last_paid);
   if (gone) {
     assert(t.acc_status == (t.in.extras_left ? Account::acc_uninit : Account::acc_deleted));
     assert(t.action_phase->acc_status_change == ActionPhase::acst_deleted);
@@ -616,6 +651,8 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
     assert(t.end_lt == t.start_lt + 1 && t.action_phase->end_lt == t.start_lt + 1);
     assert(t.action_phase->result_code == 50);
   }
+  assert(outcome == succeeded || (t.new_data.id == old_data && t.new_code.id == old_code));
+  assert(t.new_library.id == old_library);
   const u128 fined_for = outcome == succeeded ? amount(t.in.fine) : fine;
   const u128 booked = outcome == succeeded ? action_fees : fine;
   assert(outcome < fined || amount(t.action_phase->action_fine) == fined_for);

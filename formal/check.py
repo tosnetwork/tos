@@ -1018,7 +1018,7 @@ def completion(broken: bool) -> None:
 BIT_PRECISE = [
     (name, "--bitwuzla")
     for name in ("skipped_bounce_collated", "failed_bounce_collated", "failed_plain_collated", "fined_plain_collated",
-                 "succeeded_bounce_collated", "outgrown_plain_collated")
+                 "succeeded_bounce_collated", "outgrown_plain_collated", "failed_external")
 ]  # fmt: skip
 # Pin a complete property, even when one edit breaks several rules.
 RENT_PAID = ("follows", "amount(t.storage_phase->fees_collected) == paid")
@@ -1054,9 +1054,16 @@ STATUS = (
 MARKED = ("follows", "t.was_frozen == freezes && t.was_deleted == (deletes || gone)")
 PAYS = ("follows", "pays == (amount(balance) >= import)")
 TAKEN_IN = ("follows", "(collate ? order.collate() : order.validate()) == taken_in")
+KNOWN = ("value", "there && n > -kBound && n < kBound")
+CREDITED = ("follows", "static_cast<bool>(t.credit_phase) == !external")
+SUCCESS = ("follows", "outcome < fined || t.action_phase->success == (outcome == succeeded)")
+PUT_BACK = (
+    "follows",
+    "outcome == succeeded || (t.new_data.id == old_data && t.new_code.id == old_code)",
+)
 LAST_PAID = (
     "follows",
-    "t.last_paid == (special ? 0 : 1) && t.storage_phase->last_paid_updated == t.last_paid",
+    "t.last_paid == (special ? 0 : now) && t.storage_phase->last_paid_updated == t.last_paid",
 )
 CREDIT = ("follows", "external || amount(t.credit_phase->credit.tomis) == amount(value)")
 BOUNCE = ("follows", "static_cast<bool>(t.bounce_phase) == returned")
@@ -1133,6 +1140,14 @@ RECEIVING_MUTANTS = (
     ("storage", "last_paid = res->last_paid_updated = (res->is_special ? 0 : now);", "last_paid = res->last_paid_updated = now;",
      "failed_special_plain", LAST_PAID),
     ("storage", "    if (!res->is_special) {", "    if (true) {", "failed_special_bounce", RENT_DUE),
+    ("storage", "(res->is_special ? 0 : now)", "(res->is_special ? account.last_paid : now)", "failed_special_plain", LAST_PAID),
+    ("import", "make_refint(fees_c.first)", "make_refint(fees_c.second)", "failed_external", PAYS),
+    ("import", "make_refint(fees_c.first)", "make_refint((unsigned)fees_c.first)", "failed_external", PAYS, "--bitwuzla"),
+    ("import", "msg_balance_remaining.set_zero();", "", "failed_external", KNOWN),
+    ("credited", "!external", "true", "failed_external", CREDITED),
+    ("limits", "if (account.is_special) {", "if (false) {", "outgrown_special_plain", SUCCESS),
+    ("limits", "new_data = old_data;", "", "outgrown_plain_collated", PUT_BACK),
+    ("limits", "new_code = old_code;", "", "outgrown_plain_checked", PUT_BACK),
 )  # fmt: skip
 
 
@@ -1202,6 +1217,14 @@ def receiving(broken: bool) -> None:
         ),
         "paid": between(
             node, "  total_fees += in_fwd_fee;\n", "  if (account.workchain == tos::masterchainId && cfg->mc_blackhole_addr"
+        ),
+        "limits": between(
+            node, "  CurrencyCollection msg_balance_remaining_before_actions = msg_balance_remaining;\n  td::Ref",
+            "\n  int n = 0;\n  while (true) {\n    ap.action_list.push_back(list);",
+        ),
+        "credited": between(
+            "validator/impl/validate-query.cpp", "      need_credit_phase = !external;\n",
+            "      break;\n    }\n    case block::gen::TransactionDescr::trans_storage:",
         ),
         "collate": between(
             "validator/impl/collator.cpp", "    if (trans->bounce_enabled) {\n",
@@ -1523,6 +1546,7 @@ RENT_MUTANTS = (
     ("partial", "  payment += b;", "  payment.n = static_cast<td::uint64>(payment.n) + b.n;", "any_width", AMOUNT, "--bitwuzla"),
     ("sum", "|| !last_paid", "", "every_period", SECONDS),
     ("sum", "|| is_special", "", "every_period", SECONDS),
+    ("account", "last_paid, is_special,", "last_paid, false,", "every_period", SECONDS),
     ("sum", "valid_since > last_paid", "valid_since > now", "every_period", SECONDS),
     ("sum", "if (i) {\n    --i;\n  }", "", "every_period", SECONDS),
     ("sum", "std::max(last_paid, pricing[0].valid_since)", "last_paid", "every_period", SECONDS),
@@ -1543,6 +1567,7 @@ def rent(broken: bool) -> None:
     parts = {
         "partial": function(node, "static bool add_partial_storage_payment("),
         "sum": function(node, "td::RefInt256 StoragePrices::compute_storage_fees("),
+        "account": function(node, "td::RefInt256 Account::compute_storage_fees("),
     }
     source = Source("rent.cpp", ROOT / "crypto", node, ((),), 3)
     if set(source.harnesses()) != {harness for harness, *_ in RENT}:
