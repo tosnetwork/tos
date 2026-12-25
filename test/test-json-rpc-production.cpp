@@ -2625,7 +2625,7 @@ TEST(BlockProductionServer, get_version_states_the_method_set_on_both_roles) {
   for (bool gateway : {false, true}) {
     Fixture fixture(backend, {}, gateway);
     auto body = fixture.call("{}", "1", "getVersion");
-    ASSERT_TRUE(body.find(std::string(",\"rpc_api\":1,\"role\":\"") + (gateway ? "gateway" : "node") + "\"}") !=
+    ASSERT_TRUE(body.find(std::string(",\"rpc_api\":2,\"role\":\"") + (gateway ? "gateway" : "node") + "\"}") !=
                 std::string::npos);
   }
   auto counts = backend->counts();

@@ -202,6 +202,51 @@ target_include_directories(validator-state-download-budget PUBLIC
 )
 target_link_libraries(validator-state-download-budget PUBLIC tdutils tos_crypto)
 
+# The node build record: its encoding, acceptance rules and bounded cache. A
+# library of its own, free of overlay and actor code, so the rules can be
+# tested alone and a read interface can use them without the validator.
+add_library(validator-nodeinfo STATIC
+  nodeinfo/build-record.cpp
+  nodeinfo/build-record.h
+)
+target_include_directories(validator-nodeinfo PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/..
+)
+target_link_libraries(validator-nodeinfo PUBLIC tdutils tl_api tos_crypto_core)
+
+# The seats of a validator set, read with the node's own notions of a
+# validator's identity and of its transport identity.
+add_library(validator-nodeinfo-members STATIC
+  nodeinfo/build-record-members.cpp
+  nodeinfo/build-record-members.h
+)
+target_link_libraries(validator-nodeinfo-members PUBLIC validator-nodeinfo tos_block)
+
+# From one delivery of the overlay's simple-broadcast entry to the cache, and
+# the counts of what was received.
+add_library(validator-nodeinfo-receiver STATIC
+  nodeinfo/build-record-receiver.cpp
+  nodeinfo/build-record-receiver.h
+)
+target_link_libraries(validator-nodeinfo-receiver PUBLIC validator-nodeinfo-members keys metrics-core)
+
+# A reading of the cache as the lite-server query carries it, for the node
+# that answers and for the read interface that asks.
+add_library(validator-nodeinfo-lite STATIC
+  nodeinfo/build-record-lite.cpp
+  nodeinfo/build-record-lite.h
+)
+target_link_libraries(validator-nodeinfo-lite PUBLIC validator-nodeinfo tl_lite_api tl-lite-utils)
+
+# Which seats this node reports its build for, and when: the eligibility of
+# the node's own seats and the schedule of its records. No actor, no clock.
+add_library(validator-nodeinfo-sender STATIC
+  nodeinfo/build-record-sender.cpp
+  nodeinfo/build-record-sender.h
+)
+target_link_libraries(validator-nodeinfo-sender PUBLIC validator-nodeinfo-receiver)
+
 add_library(validator-db OBJECT ${VALIDATOR_DB_SOURCE})
 target_include_directories(validator-db PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
 target_link_libraries(validator-db PUBLIC tdactor adnl tl_api dht tdfec overlay tos_db
@@ -300,5 +345,7 @@ target_link_libraries(validator-hardfork PRIVATE validator-common validator-db)
 target_link_libraries(validator-hardfork PUBLIC tos_pq_consensus_signer tos_pq_consensus)
 
 target_link_libraries(full-node PUBLIC validator-state-download-budget)
+target_link_libraries(full-node PUBLIC validator-nodeinfo-receiver)
+target_link_libraries(full-node PUBLIC validator-nodeinfo-sender)
 target_link_libraries(full-node PUBLIC validator-measurement)
 target_link_libraries(full-node PRIVATE tdactor adnl tl_api dht tdfec overlay tos_db)

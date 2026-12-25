@@ -769,6 +769,11 @@ target_link_libraries(test-overlay-plumtree-policy PRIVATE overlay tdutils tdact
 add_executable(test-overlay-twostep-relays test/test-td-main.cpp test/test-overlay-twostep-relays.cpp
   test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
 target_link_libraries(test-overlay-twostep-relays PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
+# The overlay's dedicated entry for simple broadcasts: production overlay
+# actors over a simulated transport, no sockets.
+add_executable(test-overlay-simple-broadcast-entry test/test-td-main.cpp test/test-overlay-simple-broadcast-entry.cpp
+  test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
+target_link_libraries(test-overlay-simple-broadcast-entry PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
 add_executable(test-current-validator-adnl-ids test/test-td-main.cpp test/test-current-validator-adnl-ids.cpp)
 target_link_libraries(test-current-validator-adnl-ids PRIVATE tos_block tos_crypto tdutils)
 add_executable(plumtree-graph-sim
@@ -1236,6 +1241,56 @@ add_executable(test-json-rpc-production test/test-json-rpc-production.cpp)
 target_link_libraries(test-json-rpc-production PRIVATE validator-engine-json-rpc ro-interfaces-test-support)
 target_compile_definitions(test-json-rpc-production PRIVATE
   BLOCK_PRODUCTION_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/json-rpc/vectors/block-production")
+# getValidatorNodeInfos: the reading of the node build record cache as the
+# lite-server query carries it and as the result shows it, the server against
+# a scripted backend, and the stored vectors.
+add_executable(test-json-rpc-node-infos test/test-json-rpc-node-infos.cpp)
+target_link_libraries(test-json-rpc-node-infos PRIVATE validator-engine-json-rpc validator-nodeinfo-lite
+                      validator-nodeinfo-receiver)
+target_compile_definitions(test-json-rpc-node-infos PRIVATE
+  VALIDATOR_NODE_INFOS_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/json-rpc/vectors/validator-node-infos")
+
+# The node build record: encoding, acceptance rules, cache and summary, against
+# hand-stated tables, the stored vectors and random input.
+add_executable(test-node-build-record test/test-node-build-record.cpp)
+target_link_libraries(test-node-build-record PRIVATE validator-nodeinfo-members tl-utils keys)
+target_compile_definitions(test-node-build-record PRIVATE
+  NODE_BUILD_RECORD_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/nodeinfo/vectors/record")
+
+# The receiving side of the node build record without a network: from one
+# delivery of the overlay's entry to the cache, the refresh of the validator
+# sets, and the counters.
+add_executable(test-node-build-record-receive test/test-td-main.cpp test/test-node-build-record-receive.cpp)
+target_link_libraries(test-node-build-record-receive PRIVATE validator-nodeinfo-receiver tl-utils keys)
+
+# The sending side of the node build record without actors or clocks: the
+# node's own seats, the schedule of its records, their `issued_at` and what
+# they state about the build, against what getVersion states.
+add_executable(test-node-build-record-send test/test-td-main.cpp test/test-node-build-record-send.cpp)
+target_link_libraries(test-node-build-record-send PRIVATE validator-nodeinfo-sender json-rpc-parse tl-utils keys git)
+
+# The node build record in the production full node and its production
+# masterchain shard actor, over a stand-in overlay manager: which deliveries
+# feed the cache, how key blocks refresh it, and what the node's collector
+# reports.
+add_executable(test-full-node-build-record test/test-td-main.cpp test/test-full-node-build-record.cpp)
+target_include_directories(test-full-node-build-record PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-full-node-build-record PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
+target_compile_definitions(test-full-node-build-record PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+# The node's own build records in the production full node and its production
+# masterchain shard actor, over a stand-in overlay manager and the test's
+# clocks: who sends, when, and that the own record reaches the cache only
+# through the overlay's entry.
+add_executable(test-full-node-build-record-send test/test-td-main.cpp test/test-full-node-build-record-send.cpp)
+target_include_directories(test-full-node-build-record-send PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-full-node-build-record-send PRIVATE full-node validator overlay tos_block tos_crypto
+                      tos_mldsa44 tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common
+                      git)
+target_compile_definitions(test-full-node-build-record-send PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
 # Drives real CONNECT tunnel actors, and runs the RLDP proxy binary to check
 # how it reads its limits.
@@ -1869,6 +1924,7 @@ tos_test(test-overlay-twostep-relays)
 tos_test(test-current-validator-adnl-ids)
 tos_test(test-overlay-plumtree-repair)
 tos_test(test-overlay-broadcast-capacity)
+tos_test(test-overlay-simple-broadcast-entry)
 tos_test(test-download-state-budget)
 if (NOT USE_EMSCRIPTEN AND NOT EMSCRIPTEN)
   add_test(NAME streaming-boc-cell-bounds COMMAND test-download-state-budget --cell-bounds)
@@ -2376,6 +2432,12 @@ tos_test(test-http-server-limits)
 tos_test(test-json-rpc-transport)
 tos_test(test-json-rpc-account-capability)
 tos_test(test-json-rpc-production)
+tos_test(test-json-rpc-node-infos)
+tos_test(test-node-build-record)
+tos_test(test-node-build-record-send)
+tos_test(test-full-node-build-record-send)
+tos_test(test-node-build-record-receive)
+tos_test(test-full-node-build-record)
 tos_test(test-rldp-http-tunnel)
 tos_test(test-http-listen-address)
 tos_test(test-reserved-tcp-port)
@@ -2619,8 +2681,14 @@ set_tests_properties(
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
   test-overlay-broadcast-capacity
+  test-overlay-simple-broadcast-entry
   test-http-server-limits
   test-json-rpc-transport
+  test-node-build-record
+  test-node-build-record-send
+  test-full-node-build-record-send
+  test-node-build-record-receive
+  test-full-node-build-record
   test-rldp-http-tunnel
   PROPERTIES LABELS "network-safety")
 set_property(TEST test-adnl-ext-output-backpressure test-adnl-ext-refusal-close APPEND PROPERTY LABELS "network-safety")

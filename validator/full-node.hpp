@@ -29,6 +29,8 @@
 
 #include "interfaces/proof.h"
 #include "interfaces/shard.h"
+#include "nodeinfo/build-record-receiver.h"
+#include "nodeinfo/build-record-sender.h"
 #include "td/utils/LRUCache.h"
 
 #include "full-node-custom-overlays.hpp"
@@ -51,6 +53,31 @@ class FullNodeImpl : public FullNode {
 
   void add_validator_adnl_id(adnl::AdnlNodeIdShort id) override;
   void del_validator_adnl_id(adnl::AdnlNodeIdShort id) override;
+  void set_local_build_record_seats(std::vector<nodeinfo::MemberPair> seats) override;
+  // Looks at the schedule of the node's own build records: asks the
+  // masterchain overlay for its neighbours when a record is due. Run by the
+  // actor's timer and after every change of what is eligible.
+  void build_record_send_tick();
+  // The clocks of the node's build records, for a test to replace: seconds
+  // that do not go back for the schedule, and Unix time for `issued_at` and
+  // for judging what is received.
+  struct BuildRecordClock {
+    std::function<double()> monotonic;
+    std::function<td::int64()> system;
+  };
+  // To be called before anything is eligible: the schedule starts again at
+  // the new clock's present.
+  void set_build_record_clock(BuildRecordClock clock) {
+    // Before anything was asked: the schedule starts over at the new clock.
+    CHECK(build_record_question_.expired());
+    build_record_clock_ = std::move(clock);
+    build_record_sender_ = nodeinfo::BuildRecordSender(zero_state_file_hash_, build_record_sender_.build(),
+                                                       build_record_clock_.monotonic());
+    arm_build_record_timer();
+  }
+  const nodeinfo::BuildRecordReceiver& build_records() const {
+    return build_records_;
+  }
   void add_collator_adnl_id(adnl::AdnlNodeIdShort id) override;
   void del_collator_adnl_id(adnl::AdnlNodeIdShort id) override;
 
@@ -96,7 +123,7 @@ class FullNodeImpl : public FullNode {
                                     block::ImportedMsgQueueLimits limits, td::Timestamp timeout,
                                     td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise);
 
-  void got_key_block_config(td::Ref<ConfigHolder> config);
+  void got_key_block_config(td::Ref<ConfigHolder> config, BlockSeqno key_block_seqno);
   void new_key_block(BlockHandle handle);
 
   void process_block_finality_broadcast(BlockFinalityBroadcast finality, PublicKeyHash source_peer,
@@ -109,6 +136,23 @@ class FullNodeImpl : public FullNode {
   void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) override;
   void set_validator_telemetry_filename(std::string value) override;
 
+  void receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) override;
+  // The permits of the node's build records, for a test to read.
+  std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget() const {
+    return build_record_budget_;
+  }
+  void get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) override;
+  // Tells the receiver whether the overlay its records arrive on is active.
+  void build_record_overlay_changed(td::uint64 generation, bool confirmed) override;
+  void observe_build_record_reception();
+  void collect(metrics::MetricsPromise promise) override;
+  std::optional<metrics::CollectionReservation> reservation() const override {
+    return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies + nodeinfo::kSendMetricFamilies,
+                                                 nodeinfo::kMetricResults + nodeinfo::kMetricFamilies +
+                                                     nodeinfo::kSendResultCount + nodeinfo::kSendMetricFamilies,
+                                                 1, 64, 96);
+  }
+
   void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
                                            overlay::OverlayMemberCertificate cert) override {
     VLOG(FULL_NODE_DEBUG) << "Importing fast sync overlay certificate for " << local_id << " issued by "
@@ -118,6 +162,7 @@ class FullNodeImpl : public FullNode {
   }
 
   void start_up() override;
+  void alarm() override;
 
   FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash, FullNodeOptions opts,
                td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
@@ -140,6 +185,18 @@ class FullNodeImpl : public FullNode {
 
   adnl::AdnlNodeIdShort adnl_id_;
   FileHash zero_state_file_hash_;
+  // Node build records heard on the masterchain's public overlay. Touched by
+  // this actor alone.
+  nodeinfo::BuildRecordReceiver build_records_;
+  // The newest generation of the masterchain's public overlay this node has
+  // heard of, and whether that one is confirmed. Word of an older one is
+  // refused.
+  td::uint64 build_record_overlay_generation_ = 0;
+  bool build_record_overlay_confirmed_ = false;
+  // One budget for the node, handed to every shard it creates, so that the
+  // count of drops belongs to the node and outlives any shard. Only the
+  // masterchain shard's callback takes permits.
+  std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget_ = std::make_shared<nodeinfo::DeliveryBudget>();
 
   td::actor::ActorId<FullNodeShard> get_shard(AccountIdPrefixFull dst);
   td::actor::ActorId<FullNodeShard> get_shard(ShardIdFull shard, bool historical = false);
@@ -158,6 +215,24 @@ class FullNodeImpl : public FullNode {
   PublicKeyHash sign_cert_by_;
   std::vector<PublicKeyHash> validator_transport_roots_;
   ValidatorAdnlRefCounts local_validator_adnl_ids_;
+  // The node's own build records. The seats are the engine's verified pairs;
+  // the sender decides when a record is due for those of them that are
+  // eligible now. Sending is on this actor's timer alone and nothing of the
+  // node waits for it.
+  std::vector<nodeinfo::MemberPair> local_build_record_seats_;
+  BuildRecordClock build_record_clock_;
+  nodeinfo::BuildRecordSender build_record_sender_;
+  void list_build_record_pairs();
+  void update_build_record_eligibility();
+  // Alive for as long as the promise of the one question to the overlay is:
+  // the promise holds the only strong reference, and gives it up when it
+  // completes or is destroyed. The next question waits for that, however
+  // long ago the answer was given up.
+  std::weak_ptr<void> build_record_question_;
+  void sync_build_record_question();
+  void got_build_record_neighbours(td::uint64 token, td::Result<BuildRecordNeighbours> answer,
+                                   std::shared_ptr<void> question);
+  void arm_build_record_timer();
   std::map<adnl::AdnlNodeIdShort, int> local_collator_nodes_;
 
   td::Promise<td::Unit> started_promise_;

@@ -6,7 +6,12 @@ name: Network safety ASAN
 # tests run -- and instrumented, so a use-after-free or overflow is caught. The
 # ADNL and overlay cases already run in the normal CTest pass; this workflow
 # builds a second time with AddressSanitizer and runs the whole "network-safety"
-# label, including HTTP listener limits and CONNECT tunnel backpressure/drain.
+# label, including HTTP listener limits and CONNECT tunnel backpressure/drain,
+# and the node build record's decoder, acceptance rules and receiving side,
+# which read bytes a peer chose, with the overlay entry that delivers them
+# and the full node and shard actors that queue them under a fixed budget.
+# The sending side of the record runs here too: its schedule, and the one
+# request it keeps with the overlay manager however long that stays silent.
 #
 # It also checks execution completeness: every expected test must be registered
 # (a removed or relabelled test fails the gate), and the run must actually
@@ -43,10 +48,36 @@ on:
       - 'test/test-adnl-peer-pair-cap.cpp'
       - 'test/test-adnl-peer-pair-hardening.cpp'
       - 'test/test-overlay-broadcast-capacity.cpp'
+      - 'test/test-overlay-simple-broadcast-entry.cpp'
+      - 'test/plumtree/**'
       - 'test/net/test-quic-sender.cpp'
       - 'test/net/quic-test-ports.py'
       - 'test/test-http-server-limits.cpp'
       - 'test/test-rldp-http-tunnel.cpp'
+      - 'validator/nodeinfo/**'
+      - 'validator/CMakeLists.txt'
+      - 'test/test-node-build-record.cpp'
+      - 'test/test-node-build-record-send.cpp'
+      - 'test/test-full-node-build-record-send.cpp'
+      - 'validator/validator-transport-authority.h'
+      - 'validator-engine/json-rpc-contract.*'
+      - 'common/global-version.h'
+      - 'test/test-node-build-record-receive.cpp'
+      - 'test/test-full-node-build-record.cpp'
+      - 'validator/full-node.*'
+      - 'validator/full-node-shard.*'
+      - 'validator/manager.*'
+      - 'metrics/metrics-types.*'
+      - 'keys/keys.*'
+      - 'test/nodeinfo/**'
+      - 'tl/generate/scheme/tos_api.tl'
+      - 'tl/generate/scheme/lite_api.tl'
+      - 'validator/impl/liteserver.*'
+      - 'crypto/pq/pq-launch-limits.h'
+      - 'crypto/block/validator-set.*'
+      - 'crypto/block/validator-session-members.*'
+      - 'tos/tos-types.h'
+      - 'keys/keys.*'
       - 'test/pq-native/adnl-ext-output-backpressure-test.cpp'
       - 'test/pq-native/adnl-ext-refusal-close-test.cpp'
       - 'tdutils/td/utils/tests.*'
@@ -106,11 +137,17 @@ jobs:
           test-adnl-peer-pair-cap \
           test-adnl-peer-pair-hardening \
           test-overlay-broadcast-capacity \
+          test-overlay-simple-broadcast-entry \
           test-http-server-limits \
           test-json-rpc-transport \
           test-adnl-ext-output-backpressure \
           test-adnl-ext-refusal-close \
-          test-rldp-http-tunnel
+          test-rldp-http-tunnel \
+          test-node-build-record \
+          test-node-build-record-send \
+          test-full-node-build-record-send \
+          test-node-build-record-receive \
+          test-full-node-build-record
 
     - name: Verify the expected network-safety tests are registered
       working-directory: build-asan
@@ -134,11 +171,17 @@ jobs:
             "test-adnl-peer-pair-cap",
             "test-adnl-peer-pair-hardening",
             "test-overlay-broadcast-capacity",
+            "test-overlay-simple-broadcast-entry",
             "test-http-server-limits",
             "test-json-rpc-transport",
             "test-adnl-ext-output-backpressure",
             "test-adnl-ext-refusal-close",
             "test-rldp-http-tunnel",
+            "test-node-build-record",
+            "test-node-build-record-send",
+            "test-full-node-build-record-send",
+            "test-node-build-record-receive",
+            "test-full-node-build-record",
         }
         tests = {t["name"]: t for t in json.load(open("network-safety-tests.json"))["tests"]}
         missing = expected - tests.keys()
