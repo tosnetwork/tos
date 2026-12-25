@@ -2802,6 +2802,7 @@ def mutants() -> None:
         + len(BLOCK_MUTANTS)
         + len(COUNTED_MUTANTS)
         + len(QUEUE_MUTANTS)
+        + len(WRITTEN_MUTANTS)
     )
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
     extracted += sum(map(len, BUILDER_MUTANTS.values()))
