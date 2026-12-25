@@ -656,7 +656,7 @@ sees":
 
 | Metric | Meaning |
 | --- | --- |
-| `build_record_sent_total{result="handed_over"}` | records handed to the masterchain shard for broadcasting, counted only while that shard exists and only for a count of the overlay the shard has now. Not broadcasts, not deliveries and not acknowledgements: the shard and the overlay may still drop the record, and neither reports back |
+| `build_record_sent_total{result="handed_over"}` | records handed to the masterchain shard for broadcasting, counted only while that shard exists and only for a count of the overlay that was current when the shard answered the question. Not broadcasts, not deliveries and not acknowledgements: the shard and the overlay may still drop the record, and neither reports back |
 | `build_record_sent_total{result="no_eligible_pair"}` | rounds that were due while the node had no pair to report: one per 600 seconds on a node that is no validator |
 | `build_record_sent_total{result="key_not_registered"}` | per round, the node's own seats left out because their transport key is not registered with the full node |
 | `build_record_sent_total{result="overlay_not_ready"}` | attempts at which the masterchain shard or its overlay was absent or inactive, a question that got no neighbour count within 10 seconds, each recheck that found the request of such a question still open, and a count that came from an overlay the shard had replaced by then |
