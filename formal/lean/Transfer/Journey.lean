@@ -66,7 +66,7 @@ theorem run_sends {p : Prices A} {self : A} {b : Nat} {m : Inbound A} {o : Obser
     unfold send at hy
     simp only at hy
     split at hy <;> split at hy <;> first
-      | cases hy
+      | (cases hy; done)
       | (cases hy; exact ⟨rfl, fun e => (Bool.false_ne_true e).elim⟩)
   unfold run at h
   split at h

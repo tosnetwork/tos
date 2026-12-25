@@ -176,7 +176,16 @@ struct builder {
   }
   cell end_cell() const {
     assert(next_cell < 4);
-    cells[next_cell] = c;
+    Content& to = cells[next_cell];
+    for (int i = 0; i < kPieces; i++) {
+      to.piece[i].n = c.piece[i].n;
+      to.piece[i].width = c.piece[i].width;
+    }
+    for (int i = 0; i < 4; i++) {
+      to.ref[i] = c.ref[i];
+    }
+    to.pieces = c.pieces;
+    to.refs = c.refs;
     return {next_cell++};
   }
 };

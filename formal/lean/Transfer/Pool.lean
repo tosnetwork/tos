@@ -217,17 +217,17 @@ theorem Step.covers {p : Prices} {v w : World} {more : Nat} (h : v.Covered p mor
   unfold World.Covered at *
   cases s with
   | rent h' => simp only; omega
-  | @deposit _ _ _ _ _ d hg h' =>
+  | @deposit _ _ _ _ d hg h' =>
     have ⟨_, h2, h3⟩ := deposit_backed hg (by omega) h'
     have floor : d.state.floor = v.state.floor := by
       unfold Pool.deposit at h'; split at h' <;> cases h'; rfl
     simp only [floor]; omega
-  | @move _ _ _ _ d hg h' =>
+  | @move _ _ _ d hg h' =>
     have ⟨_, h2, h3⟩ := move_backed hg (by omega) h'
     have floor : d.state.floor = v.state.floor := by
       unfold Pool.move at h'; split at h' <;> cases h'; rfl
     simp only [floor]; omega
-  | @withdraw _ _ _ _ _ _ d hg h' =>
+  | @withdraw _ _ _ _ _ d hg h' =>
     have ⟨_, _, h3, _, h5, h6⟩ := withdraw_backed (by omega) (by omega) h'
     have floor : d.state.floor = v.state.floor := by
       unfold Pool.withdraw at h'; simp only at h'; split at h' <;> cases h'; rfl
@@ -366,7 +366,8 @@ theorem funded_is_printed (value amount most : Nat) :
 
 theorem room_is_printed (s : State) (outputs holds : Nat) :
     roomRule.apply [s.used, outputs, s.held, holds] = (room s outputs holds).toNat := by
-  simp only [Rule.apply, roomRule, eval, List.getD_cons_zero, List.getD_cons_succ, room, leaves]
+  have all : leaves = 4294967296 := rfl
+  simp only [Rule.apply, roomRule, eval, List.getD_cons_zero, List.getD_cons_succ, room]
   split <;> rename_i h
   · rw [decide_eq_false (by omega)]; rfl
   · rw [decide_eq_true (by omega)]; rfl
