@@ -348,6 +348,27 @@ Not covered: the trees, hashes, signatures and the circuit, which are models tha
 value and that a note is spent once. The compiler, and that a transaction uses no more gas than
 the limits allow for (`gas_ceiling_bound.rs`). Both nodes run the same code, so there is one proof.
 
+## The money of a block
+
+`lean/Transfer/Block.lean` derives the equation by which both nodes accept the money of a whole block.
+
+- What one block counts as gone with a message, the next counts as come (`queued_then_delivered`). A message that
+  passes through leaves what it brought, less the charge (`passing_conserves`).
+- A block passes the equation if its transactions conserve money and its messages are recorded as the rules
+  say (`block_balances`).
+- A block that is accepted makes no money and loses none, with what the validators are owed carried on as the nodes
+  ask (`accepted_conserves`).
+
+`esbmc/counted.cpp` proves what `InMsg::get_import_fees` and `OutMsg::get_export_value` count for each kind of
+message, at version 12 and later, and what part of a fee is burned. `esbmc/block.cpp` proves `unpack_precheck_value_flow`,
+`postcheck_value_flow` and the lines that read the fees of the shards and the totals of the new state, for a block of the
+masterchain, of the basechain and of another chain: a block is accepted exactly if its declared flow is the one of the
+rules. Thirty-five planted errors are refuted.
+
+Numbers, cells and dictionaries are models: the sum that a dictionary keeps is any sum, and that it is the sum of
+its entries is not proved here. There are two other currencies, one that is named and one for all the rest. What
+is to be minted, and what an account of the masterchain destroys, are inputs.
+
 ## Why a green result means something
 
 - The assumptions can hold: `Witness.finalizes_two_slots` is a run, with a Byzantine validator,
