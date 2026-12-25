@@ -477,7 +477,8 @@ config_parse_results config_parse(cell config) {
   return {below(kWord), below(kWord), below(kWord), in.agreed, below(17), other()};
 }
 tuple public_inputs_of(num root, num first, num second, num body_0, num body_1, num body_2, cell data_0, cell data_1,
-                       cell data_2, cell key_0, cell key_1, num amount, num fee, slice recipient, num until, num owner, cell recovery_data, num digest) {
+                       cell data_2, cell key_0, cell key_1, num amount, num fee, slice recipient, num until, num owner,
+                       cell recovery_data, num digest) {
   may_refuse();
   assert(first == out.nullifier[0] && second == out.nullifier[1]);
   assert(root == out.anchor_root && until == out.word[5]);
