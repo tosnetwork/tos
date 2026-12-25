@@ -91,6 +91,7 @@ def theorems(lean: Path = FORMAL / "lean") -> None:
         ("rent", "rent"),
         ("returned", "returned"),
         ("kept", "kept"),
+        ("block", "block"),
     ):
         printed += [(name + kind, FORMAL / "rules" / (file + kind)) for kind in (".h", ".rs")]
     # The pool is a contract: there is one source of it, which both nodes run.

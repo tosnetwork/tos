@@ -9,6 +9,7 @@ import Transfer.Returned
 import Transfer.Kept
 import Transfer.Succeed
 import Transfer.Extras
+import Transfer.Block
 import Transfer.Journey
 import Transfer.Pool
 import Transfer.Rent
