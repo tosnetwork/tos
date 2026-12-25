@@ -43,6 +43,13 @@ theorem Shard.above_trans {p c d : Shard} (h : p.above c) (h' : c.above d) : p.a
   rw [this] at h
   exact h
 
+/-- Two shards that share an address are one, or one of them was split into the other. -/
+theorem Shard.meet {s t : Shard} {a : Nat} (hs : s.has a) (ht : t.has a) (le : t.free ≤ s.free) : s.above t := by
+  unfold has at *
+  refine ⟨le, ?_⟩
+  rw [← ht, Nat.div_div_eq_div_mul, ← Nat.pow_add, Nat.add_sub_cancel' le]
+  exact hs
+
 /-! ### Messages and records -/
 
 /-- A place in the one order in which all messages are processed. -/
@@ -204,24 +211,58 @@ theorem processed_was_imported {ends : Ends} (grows : Grows ends) {states : Nat 
 theorem merge_covers {l k kept : List Record} (rest : covers kept (l ++ k)) : covers kept l ∧ covers kept k :=
   ⟨fun s hs => rest s (List.mem_append_left _ hs), fun s hs => rest s (List.mem_append_right _ hs)⟩
 
-/-- A record cut down to one half of the shard. -/
-def Record.cut (r : Record) (half : Shard) : Record := { r with shard := half }
+/-- The part of a record that is for one half of the shard. A record of a smaller shard stays as it is. -/
+def Record.cut (r : Record) (half : Shard) : Record := if r.shard.free ≤ half.free then r else { r with shard := half }
 
-/-- **After a split** a record that is cut down to a half still counts the messages for that half that it counted,
+/-- **After a split** the part of a record for a half still counts the messages for that half that it counted,
 if the masterchain knew of the block that queued them. One that was counted only for being sent inside the old
 shard has left that shard's own queue in the block that imported it. -/
 theorem split_keeps {ends : Ends} {r : Record} {half : Shard} {m : Msg} (h : r.did ends m)
-    (to_half : half.has m.next) (seen : m.queued < ends r.seqno m.now) : (r.cut half).did ends m :=
-  ⟨h.1, to_half, .inr seen⟩
+    (to_half : half.has m.next) (seen : m.queued < ends r.seqno m.now) : (r.cut half).did ends m := by
+  unfold Record.cut
+  split
+  · exact h
+  · exact ⟨h.1, to_half, .inr seen⟩
 
 /-- And counts no other. -/
-theorem split_adds_none {ends : Ends} {r : Record} {half : Shard} {m : Msg} (part : r.shard.above half)
-    (h : (r.cut half).did ends m) : r.did ends m := by
-  obtain ⟨place, next, seen⟩ := h
-  refine ⟨place, Shard.above_has part next, ?_⟩
-  cases seen with
-  | inl h => exact .inl ⟨h.1, Shard.above_has part h.2⟩
-  | inr h => exact .inr h
+theorem split_adds_none {ends : Ends} {r : Record} {half : Shard} {m : Msg}
+    (meet : r.shard.above half ∨ half.above r.shard) (h : (r.cut half).did ends m) : r.did ends m := by
+  unfold Record.cut at h
+  split at h
+  · exact h
+  · rename_i more
+    have part : r.shard.above half := meet.resolve_right fun a => more a.1
+    obtain ⟨place, next, seen⟩ := h
+    refine ⟨place, Shard.above_has part next, ?_⟩
+    cases seen with
+    | inl h => exact .inl ⟨h.1, Shard.above_has part h.2⟩
+    | inr h => exact .inr h
+
+/-- **What was imported before a split is not imported again after it** by the half that it is for. The first
+records of the half cover the parts of the last ones for it, which is what is proved of the source. `seen` is the
+rule that a neighbour's message only counts once the masterchain knows of the block that queued it. -/
+theorem once_over_split {ends : Ends} (grows : Grows ends) {before after : Nat → List Record} (h : History before)
+    (h' : History after) {n : Nat} {half : Shard}
+    (split : ∀ r ∈ before n, r.shard.above half ∨ half.above r.shard → ∃ s ∈ after 0, s.covers (r.cut half))
+    {m : Msg} (to_half : half.has m.next) (seen : ∀ r ∈ before n, r.did ends m → m.queued < ends r.seqno m.now)
+    {i j : Nat} (lt : i < n) (first : Imported ends before i m) : ¬ Imported ends after j m := by
+  intro again
+  obtain ⟨r, hr, hm⟩ := never_undone grows (h.covers (by omega : i + 1 ≤ n)) first.1
+  have meet : r.shard.above half ∨ half.above r.shard := by
+    rcases Nat.le_total half.free r.shard.free with le | le
+    · exact .inl (Shard.meet hm.2.1 to_half le)
+    · exact .inr (Shard.meet to_half hm.2.1 le)
+  obtain ⟨s, hs, c⟩ := split r hr meet
+  have start : did ends (after 0) m := ⟨s, hs, Record.covers_did grows c (split_keeps hm to_half (seen r hr hm))⟩
+  exact again.2 (never_undone grows (h'.covers (Nat.zero_le j)) start)
+
+/-- **Nor what either half imported before a merge**, by the shard that they became. -/
+theorem once_over_merge {ends : Ends} (grows : Grows ends) {one other after : Nat → List Record} (h : History one)
+    (h' : History after) {n k : Nat} (merge : covers (after 0) (one n ++ other k)) {m : Msg} {i j : Nat} (lt : i < n)
+    (first : Imported ends one i m) : ¬ Imported ends after j m := by
+  intro again
+  have last := never_undone grows (h.covers (by omega : i + 1 ≤ n)) first.1
+  exact again.2 (never_undone grows (h'.covers (Nat.zero_le j)) (never_undone grows (merge_covers merge).1 last))
 
 end Transfer.Queue
 

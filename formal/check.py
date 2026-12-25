@@ -172,6 +172,7 @@ WRAPS = (
     "nothing_wraps_unseen", "store_field", "store_bits", "copy_bits",
     # The last one of the number of a shard is found with its negation, which wraps.
     "a_label", "a_text", "shards", "one_record", "update", "reduced", "compacted", "some_record", "one_message",
+    "after_split", "after_merge",
 )  # fmt: skip
 
 
@@ -1900,9 +1901,20 @@ def block(broken: bool) -> None:
 BLOCK_H = "crypto/block/block.h"
 SHARD_H = "tos/tos-shard.h"
 BITS_H = "tdutils/td/utils/bits.h"
-QUEUE = Source("queue.cpp", ROOT, BLOCK_CPP, ((),), 7)
+QUEUE = Source("queue.cpp", ROOT, BLOCK_CPP, ((),), 9)
 WALK = Source("walk.cpp", ROOT, QUERY_CPP, ((),), 1)
+SHARDS = (
+    "inline bool shard_is_ancestor(ShardIdFull parent, ShardIdFull child) {",
+    "inline bool shard_intersects(ShardId x, ShardId y) {",
+    "inline ShardId shard_intersection(ShardId x, ShardId y) {",
+    "inline ShardId shard_parent(ShardId shard) {",
+    "inline ShardIdFull shard_parent(ShardIdFull shard) {",
+    "inline bool shard_is_sibling(ShardId x, ShardId y) {",
+    "inline bool shard_is_sibling(ShardIdFull x, ShardIdFull y) {",
+)
 PROCESSED = (
+    "bool MsgProcessedUptoCollection::split(tos::ShardIdFull new_owner) {",
+    "bool MsgProcessedUptoCollection::combine_with(const MsgProcessedUptoCollection& other) {",
     "bool MsgProcessedUpto::contains(const MsgProcessedUpto& other) const& {",
     "bool MsgProcessedUpto::contains(tos::ShardId other_shard, ",
     "bool MsgProcessedUptoCollection::is_reduced() const {",
@@ -1934,22 +1946,12 @@ def queue_texts(edit: tuple[str, str, str] | None = None) -> dict[str, str]:
         return text[start_at : text.index(stop, start_at) + len(stop)]
 
     walk = whole(QUERY_CPP, "bool ValidateQuery::check_in_queue() {")
-    first, last = (
-        "  std::vector<block::OutputQueueMerger::Neighbor> neighbor_queues;\n",
-        "  while (!nb_out_msgs.is_eof()) {\n",
-    )
-    if walk.count(first) != 1 or walk.count(last) != 1:
-        fail("unique boundaries of the merged queues in check_in_queue")
-    walk = (
-        walk[: walk.index(first)]
-        + "  block::OutputQueueMerger nb_out_msgs;\n"
-        + walk[walk.index(last) :]
-    )
     return {
         "bits.inc": whole(BITS_H, "inline uint64 bits_negate64(uint64 x) {") + whole(BITS_H, "inline uint64 lower_bit64(uint64 x) {"),
         "shard.inc": whole(SHARD_H, "inline bool shard_is_ancestor(ShardId parent, ShardId child) {")
         + whole(SHARD_H, "inline bool shard_contains(ShardId parent, AccountIdPrefix child) {")
-        + whole(SHARD_H, "inline bool shard_contains(ShardIdFull parent, const AccountIdPrefixFull& child) {"),
+        + whole(SHARD_H, "inline bool shard_contains(ShardIdFull parent, const AccountIdPrefixFull& child) {")
+        + "".join(whole(SHARD_H, start) for start in SHARDS),
         "before.inc": whole(BLOCK_H, "  bool operator<(const MsgProcessedUpto& other) const& {", "\n  }\n"),
         "processed.inc": "".join(whole(BLOCK_CPP, start) for start in PROCESSED),
         "neighbour.inc": whole(QUERY_CPP, "bool ValidateQuery::check_neighbor_outbound_message("),
@@ -1981,6 +1983,16 @@ BROUGHT = (
     "walk",
     '(!taken || right) && "a block that is accepted brought each message that counts, and no other"',
 )
+CUT = (
+    "after_split",
+    '(!meets[i] || covered(l, cut(before.list.at[i], half.shard))) && "the part of each record is covered"',
+)
+PART = ("after_split", 'from && "each is the part of a record"')
+JOINED = (
+    "after_merge",
+    '(i >= other.list.n || covered(l, other.list.at[i])) && "the records of the second half are covered"',
+)
+READ = ("OutputQueueMerger", 'queues.n == kNeighbours && "the queue of every neighbour is read"')
 HERE = ("one_message", 'here == (after && !before) && "what this block brought"')
 QUEUE_MUTANTS = (
     (SHARD_H, "  td::uint64 x = td::lower_bit64(parent);\n  return !((parent ^ child) & (td::bits_negate64(x) << 1));",
@@ -1998,6 +2010,15 @@ QUEUE_MUTANTS = (
     (BLOCK_CPP, "        return found;  // ok = false: update is not simple\n", "", "update", UPDATE),
     (BLOCK_CPP, "j != i && !mark[j] && list[j].contains(list[i])", "j != i && list[j].contains(list[i])", "compacted", LEFT),
     (BLOCK_CPP, "  if (!tos::shard_contains(owner, msg.next_prefix_)) {\n    return false;\n  }\n", "", "some_record", SOME),
+    (BLOCK_CPP, "      list[i].shard = tos::shard_intersection(list[i].shard, new_owner.shard);\n", "", "after_split", PART),
+    (BLOCK_CPP, "    if (tos::shard_intersects(list[i].shard, new_owner.shard)) {",
+     "    if (tos::shard_is_ancestor(list[i].shard, new_owner.shard)) {", "after_split", CUT),
+    (BLOCK_CPP, "      if (j < i) {\n        list[j] = std::move(list[i]);\n      }\n      j++;\n    }\n  }\n  list.resize(j);\n  owner = new_owner;",
+     "      j++;\n    }\n  }\n  list.resize(j);\n  owner = new_owner;", "after_split", CUT),
+    (BLOCK_CPP, "  list.insert(list.end(), other.list.begin(), other.list.end());\n", "", "after_merge", JOINED),
+    (QUERY_CPP, "    neighbor_queues.emplace_back(descr.top_block_id(), descr.outmsg_root, descr.disabled_);",
+     "    if (!descr.disabled_) {\n      neighbor_queues.emplace_back(descr.top_block_id(), descr.outmsg_root, descr.disabled_);\n    }",
+     "walk", READ),
     (QUERY_CPP, "  if (enq.lt_ != lt) {", "  if (false) {", "one_message", PASSES),
     (QUERY_CPP, "  if (f0 && !f1) {", "  if (false) {", "one_message", PASSES),
     (QUERY_CPP, "if (deq.msg_env_hash != enq.msg_env_->get_hash().bits()) {", "if (false) {", "one_message", PASSES),
@@ -2036,6 +2057,15 @@ def queue(broken: bool) -> None:
         def run_one(harness: str, *options: str) -> tuple[int, str]:
             return source_of(harness).esbmc(harness, Path(tmp), *queue_way(harness), *options)
 
+        def caught(harness: str, expected: tuple[str, str], *options: str) -> None:
+            # An error can break several assertions, and the solver may find another one first. A verdict on each
+            # of them takes longer, so it is asked for only then.
+            for every in ((), ("--multi-property",)):
+                code, output = run_one(harness, *options, *every)
+                if refuted(code, output, source_of(harness), expected):
+                    return
+            fail(f"queue: {harness} fails at {expected}", output)
+
         write()
         harnesses = (*QUEUE.harnesses(), *WALK.harnesses())
         if not broken:
@@ -2052,14 +2082,10 @@ def queue(broken: bool) -> None:
                 if harness == "walk"
                 else '!"reached"'
             )
-            code, output = run_one(harness, "-D", "REACHABLE", "--multi-property")
-            if not refuted(code, output, source_of(harness), (head, what)):
-                fail(f"queue: {harness} reaches its end", output)
+            caught(harness, (head, what), "-D", "REACHABLE")
         for path, old, new, harness, expected in QUEUE_MUTANTS:
             write((path, old, new))
-            code, output = run_one(harness, "--multi-property")
-            if not refuted(code, output, source_of(harness), expected):
-                fail(f"queue: {harness} refutes `{new or old}`", output)
+            caught(harness, expected)
 
 
 # How a state is written into cells: labels, amounts, and the text that a cell is hashed as.

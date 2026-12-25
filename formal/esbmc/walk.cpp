@@ -5,7 +5,8 @@
  */
 // The walk of a validator over the queues of its neighbours, up to where the block claims to have processed them. The
 // walk is the text of the node. What it asks of each message is what the proof `one_message` of `queue.cpp` shows, and
-// the merged queues are a model: some messages in the order of their places.
+// the merged queues are a model: some messages in the order of their places. That the queue of every neighbour is given to
+// the merger is proved; that it gives out all of their messages, and in order, is not.
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -102,18 +103,74 @@ struct CellSlice {};
 }  // namespace vm
 template <class T>
 using Ref = Tag;
+struct Shard {
+  std::uint64_t shard;
+};
 struct Neighbour {
   struct {
     Text to_str() const {
       return {};
     }
   } blk_;
+  std::uint64_t id, outmsg_root;
+  bool disabled_;
+  std::uint64_t top_block_id() const {
+    return id;
+  }
+  int workchain() const {
+    return 0;
+  }
+  Shard shard() const {
+    return {id};
+  }
 };
+constexpr int kNeighbours = 2;
 struct Neighbours {
-  Neighbour at(int) const {
+  Neighbour all[kNeighbours];
+  const Neighbour& at(int) const {
+    return all[0];
+  }
+  const Neighbour* begin() const {
+    return all;
+  }
+  const Neighbour* end() const {
+    return all + kNeighbours;
+  }
+};
+namespace td {
+template <int n>
+struct BitArray {
+  struct Bits {
+    Bits operator+(int) const {
+      return {};
+    }
+    void store_int(int, int) {
+    }
+    void store_uint(std::uint64_t, int) {
+    }
+  };
+  Bits bits() {
     return {};
   }
 };
+}  // namespace td
+namespace std {
+template <class T>
+struct vector {
+  T at[kNeighbours];
+  int n = 0;
+  template <class... A>
+  void emplace_back(A... a) {
+    assert(n < kNeighbours);
+    at[n++] = T{a...};
+  }
+};
+template <class T>
+T&& move(T& x) {
+  return static_cast<T&&>(x);
+}
+}  // namespace std
+Neighbours neighbours;
 namespace block {
 namespace gen {
 struct InMsg {
@@ -130,7 +187,19 @@ struct EnqueuedMsg {
 const EnqueuedMsg t_EnqueuedMsg;
 }  // namespace gen
 struct OutputQueueMerger {
+  struct Neighbor {
+    std::uint64_t block, root;
+    bool disabled;
+  };
   int at = 0;
+  OutputQueueMerger(int, std::vector<Neighbor> queues) {
+    assert(queues.n == kNeighbours && "the queue of every neighbour is read");
+    for (int i = 0; i < kNeighbours; i++) {
+      const Neighbour& one = neighbours.all[i];
+      assert(queues.at[i].block == one.id && queues.at[i].root == one.outmsg_root &&
+             queues.at[i].disabled == one.disabled_ && "the queue of every neighbour is read");
+    }
+  }
   bool is_eof() const {
     return at >= waiting;
   }
@@ -179,6 +248,7 @@ inline bool reached(std::uint64_t time, std::uint64_t hash) {
 struct ValidateQuery {
   Imports in_msg_dict_;
   Neighbours neighbors_;
+  int shard_;
   std::uint64_t claimed_proc_lt_;
   td::Bits256 claimed_proc_hash_;
   bool check_neighbor_outbound_message(Place msg, std::uint64_t, td::Bits256, Neighbour, bool& unprocessed, bool& here,
@@ -222,7 +292,12 @@ extern "C" void walk() {
     right = right &&
             (i >= waiting || (queue[i].brought == (queue[i].after && !queue[i].before) && (queue[i].after || !up_to)));
   }
-  ValidateQuery q{{}, {}, claimed_time, {claimed_hash}};
+  for (int i = 0; i < kNeighbours; i++) {
+    neighbours.all[i].id = nondet_ulong();
+    neighbours.all[i].outmsg_root = nondet_ulong();
+    neighbours.all[i].disabled_ = nondet_bool();
+  }
+  ValidateQuery q{{}, neighbours, 0, claimed_time, {claimed_hash}};
   const bool taken = q.check_in_queue();
 #ifdef REACHABLE
   assert(!(taken && waiting == kMost && queue[1].brought && !queue[2].after));
