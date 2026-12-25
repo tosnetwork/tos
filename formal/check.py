@@ -1451,8 +1451,8 @@ POOL_TEXT = (
 
 MAIN = "tos-shielded-pool-v1.fc"
 NOTE = ("ends", "in.order != kDeposit || (in.knows_amount && out.note == out.coins[0])")
-OWED = ("ends", "holds(s, 8, owed_after(), kCoins)")
-HELD = ("ends", "holds(s, 4, held, 32)")
+OWED = ("is_state", "holds(s, 8, owed_after(), kCoins)")
+HELD = ("is_state", "holds(s, 4, held, 32)")
 ENOUGH = ("ends", "room() && is_backed()")
 RECOVERED = ("ends", "was.held > 0 && (!note || is_backed())")
 PAYABLE = ("ends", "payable() && in.knows_amount && out.coins[1] == in.agreed")
@@ -1468,7 +1468,7 @@ POOL_MUTANTS = (
      ("ends", "funded()")),
     (MAIN, "note_body_commitment(owner_commitment, deposit_amount, data_hash)",
      "note_body_commitment(owner_commitment, msg_value, data_hash)", "deposit", NOTE),
-    (MAIN, "native_liability + deposit_amount", "native_liability + msg_value", "deposit", OWED),
+    (MAIN, "native_liability + deposit_amount", "native_liability", "deposit", OWED),
     (MAIN, "balance - get_compute_fee(0, deposit_gas_ceiling()) >= new_liability", "balance >= new_liability", "deposit", ENOUGH),
     ("shielded/state.fc", "    next_index + ordinary_outputs + reserved + new_reservations", "    next_index + ordinary_outputs", "deposit",
      ("refuse", "code != 180 && code != 181 && code != 182")),
