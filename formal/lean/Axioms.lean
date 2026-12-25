@@ -116,7 +116,7 @@ import Transfer
 #print axioms Transfer.there_and_back_to_oneself
 #print axioms Transfer.failed_transfer
 #print axioms Transfer.arrived_transfer
-#print axioms Transfer.carried_there_and_back
+#print axioms Transfer.whole_again
 #print axioms Transfer.Pool.deposit_backed
 #print axioms Transfer.Pool.move_backed
 #print axioms Transfer.Pool.withdraw_backed
