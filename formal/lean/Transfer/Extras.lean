@@ -61,14 +61,14 @@ theorem back_has_a_message {p : Prices A} {self : A} {balance rent : Nat} {m : M
         split <;> simp [carried]
       · cases h; simp [carried]
 
-/-- An account that is deleted for its debt held none: none is destroyed. -/
-theorem deleted_held_none {l : DebtLimits} {active : Bool} {owed has : Nat}
-    (h : fate l active (decide (0 < has)) owed = .deleted) : has = 0 := by
-  cases Nat.eq_zero_or_pos has with
+/-- An account that is deleted for its debt held none, of whichever currency: none is destroyed. `any` is what
+the node asks, whether there is some of any of them. -/
+theorem deleted_held_none {K : Type} {l : DebtLimits} {active any : Bool} {owed : Nat} {has : K → Nat}
+    (asks : ∀ k, 0 < has k → any = true) (h : fate l active any owed = .deleted) (k : K) : has k = 0 := by
+  cases Nat.eq_zero_or_pos (has k) with
   | inl none => exact none
   | inr some =>
-    have : decide (0 < has) = true := by simpa using some
-    rw [this] at h
+    rw [asks k some] at h
     exact absurd h (extras_are_kept l active owed)
 
 namespace Printed

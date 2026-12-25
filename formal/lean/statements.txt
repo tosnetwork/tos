@@ -407,8 +407,8 @@ Transfer.carried_conserves : ∀ (b : Transfer.Bounce) (had came : Nat),
   {gas fine : Nat} {returned : Bool} {size : Transfer.Size} {r : Transfer.Received A},
   Transfer.received p self balance rent m gas fine returned size = some r →
     ∀ (had came : Nat), (Transfer.carried r.bounce had came).back = if r.out.isSome = true then came else 0
-@Transfer.deleted_held_none : ∀ {l : Transfer.DebtLimits} {active : Bool} {owed has : Nat},
-  Transfer.fate l active (decide (0 < has)) owed = Transfer.Fate.deleted → has = 0
+@Transfer.deleted_held_none : ∀ {K : Type} {l : Transfer.DebtLimits} {active any : Bool} {owed : Nat} {has : K → Nat},
+  (∀ (k : K), 0 < has k → any = true) → Transfer.fate l active any owed = Transfer.Fate.deleted → ∀ (k : K), has k = 0
 Transfer.Printed.carried_is_printed : ∀ (b : Transfer.Bounce) (had came : Nat),
   Transfer.Printed.carrying
       (match b with
