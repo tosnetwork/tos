@@ -773,8 +773,7 @@ target_link_libraries(test-overlay-twostep-relays PRIVATE overlay tdutils tdacto
 # actors over a simulated transport, no sockets.
 add_executable(test-overlay-simple-broadcast-entry test/test-td-main.cpp test/test-overlay-simple-broadcast-entry.cpp
   test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
-target_link_libraries(test-overlay-simple-broadcast-entry PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec
-                      validator-nodeinfo-sender)
+target_link_libraries(test-overlay-simple-broadcast-entry PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
 add_executable(test-current-validator-adnl-ids test/test-td-main.cpp test/test-current-validator-adnl-ids.cpp)
 target_link_libraries(test-current-validator-adnl-ids PRIVATE tos_block tos_crypto tdutils)
 add_executable(plumtree-graph-sim

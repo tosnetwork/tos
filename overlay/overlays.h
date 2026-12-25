@@ -512,6 +512,12 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
   virtual void get_overlay_random_peers(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, td::uint32 max_peers,
                                         td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) = 0;
   virtual void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) = 0;
+  // The number of neighbours of one overlay: the size of the list a simple
+  // broadcast is sent to. Answered by that overlay alone, without its
+  // application callback and without any other overlay. An error for a local
+  // id or an overlay the manager does not run.
+  virtual void get_overlay_neighbours_count(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay,
+                                            td::Promise<td::uint32> promise) = 0;
 
   virtual void forget_peer(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, adnl::AdnlNodeIdShort peer_id) = 0;
   void collect(metrics::MetricsPromise promise) override {

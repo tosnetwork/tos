@@ -805,6 +805,11 @@ size_t OverlayImpl::neighbours_cnt() const {
   return peer_list_.neighbours_.size();
 }
 
+void OverlayImpl::get_neighbours_count(td::Promise<td::uint32> promise) {
+  promise.set_value(
+      static_cast<td::uint32>(std::min<size_t>(neighbours_cnt(), std::numeric_limits<td::uint32>::max())));
+}
+
 size_t OverlayImpl::plumtree_neighbours_cnt() const {
   return peer_list_.plumtree_neighbours_.size();
 }

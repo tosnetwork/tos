@@ -297,6 +297,10 @@ class Overlays final : public overlay::Overlays {
     promise.set_value(std::move(stats));
   }
 
+  void get_overlay_neighbours_count(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                    td::Promise<td::uint32> promise) override {
+    promise.set_error(td::Status::Error("no neighbour count in this test"));
+  }
   void get_overlay_random_peers(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::uint32,
                                 td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) override {
     promise.set_value({});
