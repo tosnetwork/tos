@@ -244,7 +244,13 @@ struct EnqueuedMsgDescr {
     return cur_prefix_.workchain == next_prefix_.workchain;
   }
   bool unpack(EnqueuedMessage&) {
-    *this = {letter.now, letter.next, letter.time, letter.queued, letter.hash, letter.envelope};
+    // Field by field: the checker lays out a temporary of this type at an address that it then refuses.
+    cur_prefix_ = letter.now;
+    next_prefix_ = letter.next;
+    lt_ = letter.time;
+    enqueued_lt_ = letter.queued;
+    hash_ = letter.hash;
+    msg_env_ = letter.envelope;
     return letter.readable;
   }
   bool check_key(td::ConstBitPtr) const {
