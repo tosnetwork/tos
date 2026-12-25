@@ -92,37 +92,58 @@ void FullNodeImpl::update_build_record_eligibility() {
   build_record_send_tick();
 }
 
+void FullNodeImpl::sync_build_record_question() {
+  if (build_record_sender_.question_in_flight() && build_record_question_.expired()) {
+    build_record_sender_.question_done();
+  }
+}
+
 void FullNodeImpl::build_record_send_tick() {
+  sync_build_record_question();
   if (auto token = build_record_sender_.poll(build_record_clock_.monotonic()); token.has_value()) {
+    // The promise owns this object and nothing else does. It travels with
+    // the promise through the shard and the overlay manager to the overlay,
+    // and is gone when the last of them has answered or dropped it.
+    auto question = std::make_shared<td::Unit>();
+    build_record_question_ = question;
     auto it = shards_.find(ShardIdFull{masterchainId});
     if (it == shards_.end() || it->second.actor.empty()) {
-      got_build_record_neighbours(*token, td::Status::Error(ErrorCode::notready, "no masterchain shard"));
+      got_build_record_neighbours(*token, td::Status::Error(ErrorCode::notready, "no masterchain shard"),
+                                  std::move(question));
       return;
     }
     td::actor::send_closure(
         it->second.actor, &FullNodeShard::get_build_record_neighbours,
-        td::PromiseCreator::lambda([SelfId = actor_id(this), token = *token](td::Result<td::uint32> R) {
-          td::actor::send_closure(SelfId, &FullNodeImpl::got_build_record_neighbours, token, std::move(R));
+        td::PromiseCreator::lambda([SelfId = actor_id(this), token = *token,
+                                    question = std::move(question)](td::Result<td::uint32> R) mutable {
+          td::actor::send_closure(SelfId, &FullNodeImpl::got_build_record_neighbours, token, std::move(R),
+                                  std::move(question));
         }));
   }
   arm_build_record_timer();
 }
 
-void FullNodeImpl::got_build_record_neighbours(td::uint64 token, td::Result<td::uint32> neighbours) {
+void FullNodeImpl::got_build_record_neighbours(td::uint64 token, td::Result<td::uint32> neighbours,
+                                               std::shared_ptr<void> question) {
+  // The promise has completed, in time or not: its question is done.
+  question.reset();
+  sync_build_record_question();
   // Listed again at the moment of sending.
   list_build_record_pairs();
+  // Without the shard there is nobody to hand a record to, and none is made.
+  auto it = shards_.find(ShardIdFull{masterchainId});
+  const bool has_shard = it != shards_.end() && !it->second.actor.empty();
+  if (!has_shard && neighbours.is_ok()) {
+    neighbours = td::Status::Error(ErrorCode::notready, "no masterchain shard");
+  }
   auto records = build_record_sender_.answer(token, std::move(neighbours), build_record_clock_.monotonic(),
                                              build_record_clock_.system());
-  if (!records.empty()) {
-    // The records go to the overlay and nowhere else. The node's cache gets
-    // its own record when the overlay delivers it, as it gets any other.
-    auto it = shards_.find(ShardIdFull{masterchainId});
-    if (it != shards_.end() && !it->second.actor.empty()) {
-      for (auto &record : records) {
-        td::actor::send_closure(it->second.actor, &FullNodeShard::send_build_record, PublicKeyHash{record.pair.adnl_id},
-                                td::BufferSlice(record.payload));
-      }
-    }
+  // The records go to the shard for its overlay and nowhere else. The node's
+  // cache gets its own record when the overlay delivers it, as it gets any
+  // other.
+  for (auto &record : records) {
+    td::actor::send_closure(it->second.actor, &FullNodeShard::send_build_record, PublicKeyHash{record.pair.adnl_id},
+                            td::BufferSlice(record.payload));
   }
   arm_build_record_timer();
 }

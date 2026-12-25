@@ -68,6 +68,8 @@ class FullNodeImpl : public FullNode {
   // To be called before anything is eligible: the schedule starts again at
   // the new clock's present.
   void set_build_record_clock(BuildRecordClock clock) {
+    // Before anything was asked: the schedule starts over at the new clock.
+    CHECK(build_record_question_.expired());
     build_record_clock_ = std::move(clock);
     build_record_sender_ = nodeinfo::BuildRecordSender(zero_state_file_hash_, build_record_sender_.build(),
                                                        build_record_clock_.monotonic());
@@ -217,7 +219,13 @@ class FullNodeImpl : public FullNode {
   nodeinfo::BuildRecordSender build_record_sender_;
   void list_build_record_pairs();
   void update_build_record_eligibility();
-  void got_build_record_neighbours(td::uint64 token, td::Result<td::uint32> neighbours);
+  // Alive for as long as the promise of the one question to the overlay is:
+  // the promise holds the only strong reference, and gives it up when it
+  // completes or is destroyed. The next question waits for that, however
+  // long ago the answer was given up.
+  std::weak_ptr<void> build_record_question_;
+  void sync_build_record_question();
+  void got_build_record_neighbours(td::uint64 token, td::Result<td::uint32> neighbours, std::shared_ptr<void> question);
   void arm_build_record_timer();
   std::map<adnl::AdnlNodeIdShort, int> local_collator_nodes_;
 

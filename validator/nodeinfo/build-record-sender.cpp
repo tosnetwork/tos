@@ -1,7 +1,6 @@
 /* Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: LGPL-2.0-or-later */
 #include <algorithm>
 
-#include "auto/tl/tos_api.h"
 #include "td/utils/misc.h"
 #include "validator/validator-transport-authority.h"
 
@@ -110,8 +109,8 @@ Eligibility eligible_pairs(std::span<const MemberPair> local_seats, const BuildR
 
 td::Slice send_result_name(SendResult result) {
   switch (result) {
-    case SendResult::sent:
-      return "sent";
+    case SendResult::handed_over:
+      return "handed_over";
     case SendResult::no_eligible_pair:
       return "no_eligible_pair";
     case SendResult::key_not_registered:
@@ -153,11 +152,11 @@ void BuildRecordSender::set_eligibility(Eligibility eligibility, double now) {
   // in whichever of the two sets, is not.
   for (const auto &pair : eligible) {
     if (!eligible_.contains(pair)) {
-      pending_.insert(pair);
-      pending_due_at_ = now + kNewPairDelay;
+      // Its own time: a pair that follows does not move it.
+      pending_.emplace(pair, now + kNewPairDelay);
     }
   }
-  std::erase_if(pending_, [&eligible](const MemberPair &pair) { return !eligible.contains(pair); });
+  std::erase_if(pending_, [&eligible](const auto &entry) { return !eligible.contains(entry.first); });
   eligible_ = std::move(eligible);
   key_not_registered_ = eligibility.key_not_registered;
   // Until a round has sent something the first round does not wait for the
@@ -174,22 +173,39 @@ std::optional<BuildRecordSender::Attempt> BuildRecordSender::attempt(double now)
   if (now >= round_due_at_) {
     return Attempt{{eligible_.begin(), eligible_.end()}, true};
   }
-  if (!pending_.empty() && now >= pending_due_at_) {
-    return Attempt{{pending_.begin(), pending_.end()}, false};
+  Attempt extra;
+  for (const auto &[pair, due_at] : pending_) {
+    if (now >= due_at) {
+      extra.pairs.push_back(pair);
+    }
+  }
+  if (!extra.pairs.empty()) {
+    return extra;
   }
   return std::nullopt;
 }
 
+bool BuildRecordSender::question_expired(double now) const {
+  return now >= asked_deadline_;
+}
+
+void BuildRecordSender::give_up_question(double now) {
+  // The question is given up and a late answer to it changes nothing. The
+  // work behind it may still exist: that is in_flight_, which stays.
+  asked_.reset();
+  count(SendResult::overlay_not_ready);
+  hold(now);
+}
+
+void BuildRecordSender::question_done() {
+  in_flight_ = false;
+}
+
 std::optional<td::uint64> BuildRecordSender::poll(double now) {
   if (asked_.has_value()) {
-    if (now < asked_deadline_) {
-      return std::nullopt;
+    if (question_expired(now)) {
+      give_up_question(now);
     }
-    // The overlay did not answer. The question is given up; a late answer
-    // to it changes nothing.
-    asked_.reset();
-    count(SendResult::overlay_not_ready);
-    hold(now);
     return std::nullopt;
   }
   const auto wanted = attempt(now);
@@ -200,14 +216,26 @@ std::optional<td::uint64> BuildRecordSender::poll(double now) {
     skip_round(now);
     return std::nullopt;
   }
+  if (in_flight_) {
+    // The earlier question was given up but its work has not ended. No
+    // second one is started beside it, however long that lasts.
+    count(SendResult::overlay_not_ready);
+    hold(now);
+    return std::nullopt;
+  }
   asked_ = ++last_token_;
   asked_deadline_ = now + kSendRecheck;
+  in_flight_ = true;
   return asked_;
 }
 
 std::vector<Outgoing> BuildRecordSender::answer(td::uint64 token, td::Result<td::uint32> neighbours, double now,
                                                 td::int64 system_now) {
   if (!asked_.has_value() || *asked_ != token) {
+    return {};
+  }
+  if (question_expired(now)) {
+    give_up_question(now);
     return {};
   }
   asked_.reset();
@@ -272,7 +300,7 @@ std::vector<Outgoing> BuildRecordSender::answer(td::uint64 token, td::Result<td:
   }
 
   last_issued_at_ = issued_at;
-  count(SendResult::sent, outgoing.size());
+  count(SendResult::handed_over, outgoing.size());
   for (const auto &pair : wanted->pairs) {
     pending_.erase(pair);
   }
@@ -290,9 +318,12 @@ double BuildRecordSender::next_wakeup() const {
   if (asked_.has_value()) {
     return asked_deadline_;
   }
-  // A round is due at its time and a pending pair at its own, and neither
+  // A round is due at its time and each pending pair at its own, and neither
   // before an attempt that could not send is looked at again.
-  const double due = pending_.empty() ? round_due_at_ : std::min(round_due_at_, pending_due_at_);
+  double due = round_due_at_;
+  for (const auto &entry : pending_) {
+    due = std::min(due, entry.second);
+  }
   return std::max(due, hold_until_);
 }
 
@@ -300,24 +331,7 @@ SenderStats BuildRecordSender::stats() const {
   SenderStats stats;
   stats.results = results_;
   stats.eligible_pairs = eligible_.size();
-  stats.last_issued_at = last_issued_at_;
   return stats;
-}
-
-td::Result<td::uint32> overlay_neighbour_count(const tos_api::engine_validator_overlaysStats &stats,
-                                               const td::Bits256 &local_id, const td::Bits256 &overlay_id) {
-  for (const auto &overlay : stats.overlays_) {
-    if (!overlay || overlay->adnl_id_ != local_id || overlay->overlay_id_ != overlay_id) {
-      continue;
-    }
-    for (const auto &stat : overlay->stats_) {
-      if (stat && stat->key_ == "neighbours_cnt") {
-        return td::to_integer_safe<td::uint32>(stat->value_);
-      }
-    }
-    return td::Status::Error("the overlay's statistics hold no neighbour count");
-  }
-  return td::Status::Error("the statistics do not hold the overlay");
 }
 
 metrics::MetricSet build_record_send_metrics(const SenderStats &stats) {
@@ -332,8 +346,6 @@ metrics::MetricSet build_record_send_metrics(const SenderStats &stats) {
   result.families.push_back(std::move(sent));
   result.families.push_back(metrics::MetricFamily::make_scalar("build_record_send_eligible_pairs", "gauge",
                                                                static_cast<double>(stats.eligible_pairs)));
-  result.families.push_back(metrics::MetricFamily::make_scalar("build_record_send_last_issued_at", "gauge",
-                                                               static_cast<double>(stats.last_issued_at)));
   return result;
 }
 

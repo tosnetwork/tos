@@ -146,6 +146,8 @@ struct Driver {
     asked = true;
     asks++;
     auto records = sender.answer(*token, neighbours, mono, wall);
+    // The overlay answered: the work behind the question has ended.
+    sender.question_done();
     for (const auto &record : records) {
       const auto decoded = ni::decode_build_record(record.payload);
       CHECK(decoded.verdict == ni::Verdict::accept);
@@ -312,7 +314,7 @@ TEST(BuildRecordSend, NothingIsSentBeforeTheOverlayHasANeighbour) {
   ASSERT_TRUE(d.step(0).empty());
   ASSERT_TRUE(d.asked);
   ASSERT_EQ(1u, d.count(ni::SendResult::no_neighbour));
-  ASSERT_EQ(0u, d.count(ni::SendResult::sent));
+  ASSERT_EQ(0u, d.count(ni::SendResult::handed_over));
   // Not asked again before the recheck.
   d.advance(9);
   ASSERT_TRUE(d.step(0).empty());
@@ -324,15 +326,14 @@ TEST(BuildRecordSend, NothingIsSentBeforeTheOverlayHasANeighbour) {
     ASSERT_TRUE(d.asked);
   }
   ASSERT_EQ(7u, d.count(ni::SendResult::no_neighbour));
-  ASSERT_EQ(0u, d.count(ni::SendResult::sent));
-  ASSERT_EQ(0, d.sender.stats().last_issued_at);
+  ASSERT_EQ(0u, d.count(ni::SendResult::handed_over));
   // One neighbour is enough, and the first record carries the clock of the
   // moment it is sent, not of the moment it became due.
   d.advance(10);
   const auto records = d.step(1);
   ASSERT_EQ(1u, records.size());
   ASSERT_EQ(d.wall, d.issued[pair(1, 1)].back());
-  ASSERT_EQ(1u, d.count(ni::SendResult::sent));
+  ASSERT_EQ(1u, d.count(ni::SendResult::handed_over));
 }
 
 TEST(BuildRecordSend, ThreeRoundsAtStartThenThePeriod) {
@@ -349,7 +350,7 @@ TEST(BuildRecordSend, ThreeRoundsAtStartThenThePeriod) {
   ASSERT_TRUE(d.sent_at == expected);
   // The overlay was asked once per record and never in between.
   ASSERT_EQ(expected.size(), d.asks);
-  ASSERT_EQ(expected.size(), d.count(ni::SendResult::sent));
+  ASSERT_EQ(expected.size(), d.count(ni::SendResult::handed_over));
 }
 
 // The spacing counts from the round that was sent, not from the moment it
@@ -441,13 +442,17 @@ TEST(BuildRecordSend, ARoundTakesTheNewPairWithIt) {
   d.advance(55);
   d.eligible({pair(1, 1), pair(3, 3)});
   ASSERT_TRUE(d.step().empty());
-  d.advance(5);
-  ASSERT_TRUE(pairs_of(d.step()) == sorted({pair(1, 1), pair(3, 3)}));
+  d.advance(3);
+  d.eligible({pair(1, 1), pair(3, 3), pair(4, 4)});
+  ASSERT_TRUE(d.step().empty());
+  // The round is due before either pair's own time and takes both.
+  d.advance(2);
+  ASSERT_TRUE(pairs_of(d.step()) == sorted({pair(1, 1), pair(3, 3), pair(4, 4)}));
   for (int second = 0; second < 59; second++) {
     d.advance(1);
     ASSERT_TRUE(d.step().empty());
   }
-  ASSERT_EQ(3u, d.count(ni::SendResult::sent));
+  ASSERT_EQ(4u, d.count(ni::SendResult::handed_over));
 }
 
 // The move of a seat from the next set to the current one, through the sets
@@ -479,7 +484,7 @@ TEST(BuildRecordSend, MovingFromTheNextSetToTheCurrentOneSendsNothing) {
     ASSERT_TRUE(d.step().empty());
     d.advance(1);
   }
-  ASSERT_EQ(3u, d.count(ni::SendResult::sent));
+  ASSERT_EQ(3u, d.count(ni::SendResult::handed_over));
   ASSERT_TRUE(d.count(ni::SendResult::no_eligible_pair) >= 2);
 }
 
@@ -491,7 +496,7 @@ TEST(BuildRecordSend, ANodeWithNothingToReportNeverAsksAndNeverSends) {
     ASSERT_TRUE(!d.asked);
     d.advance(1);
   }
-  ASSERT_EQ(0u, d.count(ni::SendResult::sent));
+  ASSERT_EQ(0u, d.count(ni::SendResult::handed_over));
   ASSERT_EQ(0u, d.asks);
   // One round per period found nothing to send.
   ASSERT_EQ(12u, d.count(ni::SendResult::no_eligible_pair));
@@ -507,7 +512,7 @@ TEST(BuildRecordSend, ANodeWithNothingToReportNeverAsksAndNeverSends) {
   }
   ASSERT_EQ(3u, e.count(ni::SendResult::no_eligible_pair));
   ASSERT_EQ(6u, e.count(ni::SendResult::key_not_registered));
-  ASSERT_EQ(0u, e.count(ni::SendResult::sent));
+  ASSERT_EQ(0u, e.count(ni::SendResult::handed_over));
 }
 
 // A node that becomes a validator long after it started sends its three
@@ -535,30 +540,147 @@ TEST(BuildRecordSend, AnOverlayThatCannotBeAskedIsCountedAndTriedAgain) {
   auto token = d.sender.poll(d.mono);
   ASSERT_TRUE(token.has_value());
   ASSERT_TRUE(d.sender.answer(*token, td::Status::Error("inactive"), d.mono, d.wall).empty());
+  d.sender.question_done();
   ASSERT_EQ(1u, d.count(ni::SendResult::overlay_not_ready));
   ASSERT_TRUE(!d.sender.poll(d.mono + 9.9).has_value());
-
-  // Asked again, and no answer comes.
-  d.advance(10);
-  token = d.sender.poll(d.mono);
-  ASSERT_TRUE(token.has_value());
-  ASSERT_TRUE(d.sender.next_wakeup() == d.mono + ni::kSendRecheck);
-  ASSERT_TRUE(!d.sender.poll(d.mono + 5).has_value());
-  // The question is given up at the recheck, counted, and its late answer
-  // sends nothing.
-  d.advance(10);
-  ASSERT_TRUE(!d.sender.poll(d.mono).has_value());
-  ASSERT_EQ(2u, d.count(ni::SendResult::overlay_not_ready));
-  ASSERT_TRUE(d.sender.answer(*token, 5u, d.mono, d.wall).empty());
-  ASSERT_EQ(0u, d.count(ni::SendResult::sent));
   // An answer to a question never asked.
   ASSERT_TRUE(d.sender.answer(*token + 100, 5u, d.mono, d.wall).empty());
 
   // Once the overlay answers, the record goes out.
   d.advance(10);
   ASSERT_EQ(1u, d.step().size());
-  ASSERT_EQ(1u, d.count(ni::SendResult::sent));
-  ASSERT_EQ(2u, d.count(ni::SendResult::overlay_not_ready));
+  ASSERT_EQ(1u, d.count(ni::SendResult::handed_over));
+  ASSERT_EQ(1u, d.count(ni::SendResult::overlay_not_ready));
+}
+
+// An overlay that stays silent. The question is given up after the recheck
+// and counted, and it is counted again at every recheck after, but no second
+// question is asked for as long as the work behind the first one exists:
+// giving up frees nothing.
+TEST(BuildRecordSend, ASilentOverlayIsAskedOnce) {
+  Driver d;
+  d.eligible({pair(1, 1)});
+  const auto token = d.sender.poll(d.mono);
+  ASSERT_TRUE(token.has_value());
+  ASSERT_TRUE(d.sender.question_in_flight());
+  ASSERT_TRUE(d.sender.next_wakeup() == d.mono + ni::kSendRecheck);
+  ASSERT_TRUE(!d.sender.poll(d.mono + 5).has_value());
+  ASSERT_EQ(0u, d.count(ni::SendResult::overlay_not_ready));
+
+  std::size_t questions = 1;
+  for (int second = 1; second <= 300; second++) {
+    d.advance(1);
+    if (d.sender.poll(d.mono).has_value()) {
+      questions++;
+    }
+    // The node is always told when to look next, and it is never now.
+    ASSERT_TRUE(d.sender.next_wakeup() > d.mono);
+    ASSERT_TRUE(d.sender.next_wakeup() <= d.mono + ni::kSendRecheck);
+  }
+  ASSERT_EQ(1u, questions);
+  ASSERT_TRUE(d.sender.question_in_flight());
+  // Given up at 10 s, and found still owed at each recheck after.
+  ASSERT_EQ(30u, d.count(ni::SendResult::overlay_not_ready));
+  ASSERT_EQ(0u, d.count(ni::SendResult::handed_over));
+
+  // The answer comes at last. It is refused, and it alone frees nothing.
+  ASSERT_TRUE(d.sender.answer(*token, 5u, d.mono, d.wall).empty());
+  ASSERT_EQ(0u, d.count(ni::SendResult::handed_over));
+  d.advance(10);
+  ASSERT_TRUE(!d.sender.poll(d.mono).has_value());
+  ASSERT_TRUE(d.sender.question_in_flight());
+
+  // The work behind the question ends: the next question is asked at the
+  // next recheck, and its answer sends the record.
+  d.sender.question_done();
+  ASSERT_TRUE(!d.sender.question_in_flight());
+  d.advance(10);
+  ASSERT_EQ(1u, d.step().size());
+  ASSERT_TRUE(d.asked);
+  ASSERT_EQ(1u, d.count(ni::SendResult::handed_over));
+}
+
+// The work behind a question that was given up ends without an answer, as
+// when its promise is destroyed: the next question follows.
+TEST(BuildRecordSend, AQuestionDroppedWithoutAnAnswerMakesRoom) {
+  Driver d;
+  d.eligible({pair(1, 1)});
+  ASSERT_TRUE(d.sender.poll(d.mono).has_value());
+  // Dropped before the question was given up: it is still waited for until
+  // its time, then given up, and the next one is asked.
+  d.advance(3);
+  d.sender.question_done();
+  ASSERT_TRUE(!d.sender.poll(d.mono).has_value());
+  d.advance(7);
+  ASSERT_TRUE(!d.sender.poll(d.mono).has_value());
+  ASSERT_EQ(1u, d.count(ni::SendResult::overlay_not_ready));
+  d.advance(10);
+  ASSERT_EQ(1u, d.step().size());
+}
+
+// A question is late from the same moment whichever is looked at first, the
+// schedule or the answer.
+TEST(BuildRecordSend, ALateAnswerIsRefusedInEitherOrder) {
+  for (const bool poll_first : {true, false}) {
+    for (const double late : {ni::kSendRecheck, ni::kSendRecheck + 1}) {
+      Driver d;
+      d.eligible({pair(1, 1)});
+      const auto token = d.sender.poll(d.mono);
+      ASSERT_TRUE(token.has_value());
+      d.advance(late);
+      if (poll_first) {
+        ASSERT_TRUE(!d.sender.poll(d.mono).has_value());
+      }
+      ASSERT_TRUE(d.sender.answer(*token, 1u, d.mono, d.wall).empty());
+      ASSERT_EQ(1u, d.count(ni::SendResult::overlay_not_ready));
+      ASSERT_EQ(0u, d.count(ni::SendResult::handed_over));
+      ASSERT_TRUE(d.sender.next_wakeup() == d.mono + ni::kSendRecheck);
+      // Counted once, whatever follows.
+      ASSERT_TRUE(d.sender.answer(*token, 1u, d.mono, d.wall).empty());
+      ASSERT_EQ(1u, d.count(ni::SendResult::overlay_not_ready));
+    }
+  }
+  // Just inside its time the answer is taken.
+  Driver d;
+  d.eligible({pair(1, 1)});
+  const auto token = d.sender.poll(d.mono);
+  ASSERT_TRUE(token.has_value());
+  d.advance(ni::kSendRecheck - 0.5);
+  ASSERT_EQ(1u, d.sender.answer(*token, 1u, d.mono, d.wall).size());
+}
+
+// Each new pair has its own time. One that becomes eligible later does not
+// postpone an earlier one.
+TEST(BuildRecordSend, EachNewPairIsSentAtItsOwnTime) {
+  Driver d;
+  d.eligible({pair(1, 1)});
+  for (int second = 0; second < 130; second++) {
+    d.step();
+    d.advance(1);
+  }
+  ASSERT_EQ(3u, d.count(ni::SendResult::handed_over));
+  const double start = d.mono - 130;
+  // At 130 s a pair becomes eligible, at 139 s another.
+  d.eligible({pair(1, 1), pair(2, 2)});
+  d.advance(9);
+  ASSERT_TRUE(d.step().empty());
+  d.eligible({pair(1, 1), pair(2, 2), pair(3, 3)});
+  ASSERT_TRUE(d.sender.next_wakeup() == start + 140);
+  d.advance(1);
+  ASSERT_TRUE(pairs_of(d.step()) == std::vector{pair(2, 2)});
+  ASSERT_TRUE(d.sender.next_wakeup() == start + 149);
+  d.advance(8);
+  ASSERT_TRUE(d.step().empty());
+  d.advance(1);
+  ASSERT_TRUE(pairs_of(d.step()) == std::vector{pair(3, 3)});
+  ASSERT_TRUE(d.sender.next_wakeup() == start + 720);
+  // Two whose times have both passed go out together.
+  d.eligible({pair(1, 1), pair(2, 2), pair(3, 3), pair(4, 4)});
+  d.advance(4);
+  d.eligible({pair(1, 1), pair(2, 2), pair(3, 3), pair(4, 4), pair(5, 5)});
+  d.advance(20);
+  ASSERT_TRUE(pairs_of(d.step()) == sorted({pair(4, 4), pair(5, 5)}));
+  ASSERT_EQ(7u, d.count(ni::SendResult::handed_over));
 }
 
 // The pairs are listed at the moment of sending: one that stopped being
@@ -578,7 +700,7 @@ TEST(BuildRecordSend, PairsAreListedAgainWhenTheOverlayAnswers) {
   ASSERT_TRUE(asked.has_value());
   e.eligible({});
   ASSERT_TRUE(e.sender.answer(*asked, 2u, e.mono, e.wall).empty());
-  ASSERT_EQ(0u, e.count(ni::SendResult::sent));
+  ASSERT_EQ(0u, e.count(ni::SendResult::handed_over));
 }
 
 // After every look at the schedule the next one is in the future: the timer
@@ -602,7 +724,7 @@ TEST(BuildRecordSend, TheNextLookIsAlwaysLater) {
     ASSERT_TRUE(d.sender.next_wakeup() > d.mono);
     d.advance(1);
   }
-  ASSERT_TRUE(d.count(ni::SendResult::sent) > 0);
+  ASSERT_TRUE(d.count(ni::SendResult::handed_over) > 0);
 }
 
 // ─── `issued_at` ────────────────────────────────────────────────────────
@@ -627,7 +749,6 @@ TEST(BuildRecordSend, IssuedAtIsStrictlyNewerWithinOneSecond) {
   const std::vector<td::int32> expected{static_cast<td::int32>(first), static_cast<td::int32>(first + 1),
                                         static_cast<td::int32>(first + 2)};
   ASSERT_TRUE(d.issued[pair(1, 1)] == expected);
-  ASSERT_EQ(first + 2, d.sender.stats().last_issued_at);
 
   // Once the clock has passed the last value it is the clock again.
   d.advance(40);
@@ -694,7 +815,7 @@ TEST(BuildRecordSend, IssuedAtNeverRepeatsUnderAnyClock) {
     }
   }
   ASSERT_TRUE(records > 500);
-  ASSERT_EQ(records, d.count(ni::SendResult::sent));
+  ASSERT_EQ(records, d.count(ni::SendResult::handed_over));
 }
 
 TEST(BuildRecordSend, AClockSetBackHoldsTheRecordsUntilItCatchesUp) {
@@ -724,7 +845,7 @@ TEST(BuildRecordSend, AClockSetBackHoldsTheRecordsUntilItCatchesUp) {
   d.wall += 1;
   ASSERT_EQ(1u, d.step().size());
   ASSERT_EQ(last + 2, d.issued[pair(1, 1)].back());
-  ASSERT_EQ(3u, d.count(ni::SendResult::sent));
+  ASSERT_EQ(3u, d.count(ni::SendResult::handed_over));
 }
 
 TEST(BuildRecordSend, AClockOutsideTheRangeOfARecordSendsNothing) {
@@ -734,8 +855,7 @@ TEST(BuildRecordSend, AClockOutsideTheRangeOfARecordSendsNothing) {
     d.eligible({pair(1, 1)});
     ASSERT_TRUE(d.step().empty());
     ASSERT_EQ(1u, d.count(ni::SendResult::out_of_range));
-    ASSERT_EQ(0u, d.count(ni::SendResult::sent));
-    ASSERT_EQ(0, d.sender.stats().last_issued_at);
+    ASSERT_EQ(0u, d.count(ni::SendResult::handed_over));
   }
   // The two ends of the range are sent.
   for (const td::int64 wall : {td::int64{1}, td::int64{std::numeric_limits<td::int32>::max()}}) {
@@ -873,47 +993,6 @@ TEST(BuildRecordSend, WireSize) {
   ASSERT_TRUE(records[0].payload.size() <= overlay::Overlays::max_simple_broadcast_size());
 }
 
-// ─── The overlay's neighbour count ──────────────────────────────────────
-
-TEST(BuildRecordSend, NeighbourCountIsReadFromTheOverlaysOwnEntry) {
-  const auto local = bits(0x60, 1);
-  const auto other_local = bits(0x60, 2);
-  const auto overlay_id = bits(0x61, 1);
-  const auto other_overlay = bits(0x61, 2);
-  const auto entry = [](const td::Bits256 &local_id, const td::Bits256 &id,
-                        std::vector<std::pair<std::string, std::string>> stats) {
-    auto result = create_tl_object<tos_api::engine_validator_overlayStats>();
-    result->adnl_id_ = local_id;
-    result->overlay_id_ = id;
-    for (auto &[key, value] : stats) {
-      result->stats_.push_back(create_tl_object<tos_api::engine_validator_oneStat>(key, value));
-    }
-    return result;
-  };
-  tos_api::engine_validator_overlaysStats stats;
-  stats.overlays_.push_back(entry(other_local, overlay_id, {{"neighbours_cnt", "9"}}));
-  stats.overlays_.push_back(entry(local, other_overlay, {{"neighbours_cnt", "8"}}));
-  stats.overlays_.push_back(nullptr);
-  stats.overlays_.push_back(entry(local, overlay_id, {{"plumtree_neighbours_cnt", "7"}, {"neighbours_cnt", "4"}}));
-  ASSERT_EQ(4u, ni::overlay_neighbour_count(stats, local, overlay_id).move_as_ok());
-  ASSERT_EQ(9u, ni::overlay_neighbour_count(stats, other_local, overlay_id).move_as_ok());
-  // An overlay the statistics do not hold, and one without the figure.
-  ASSERT_TRUE(ni::overlay_neighbour_count(stats, other_local, other_overlay).is_error());
-  stats.overlays_.clear();
-  ASSERT_TRUE(ni::overlay_neighbour_count(stats, local, overlay_id).is_error());
-  stats.overlays_.push_back(entry(local, overlay_id, {{"plumtree_neighbours_cnt", "7"}}));
-  ASSERT_TRUE(ni::overlay_neighbour_count(stats, local, overlay_id).is_error());
-  // A figure that is no count is no count.
-  for (const std::string value : {"", "-1", "many", "4 ", "4294967296"}) {
-    stats.overlays_.clear();
-    stats.overlays_.push_back(entry(local, overlay_id, {{"neighbours_cnt", value}}));
-    ASSERT_TRUE(ni::overlay_neighbour_count(stats, local, overlay_id).is_error());
-  }
-  stats.overlays_.clear();
-  stats.overlays_.push_back(entry(local, overlay_id, {{"neighbours_cnt", "0"}}));
-  ASSERT_EQ(0u, ni::overlay_neighbour_count(stats, local, overlay_id).move_as_ok());
-}
-
 // ─── Counters ───────────────────────────────────────────────────────────
 
 TEST(BuildRecordSend, MetricsAreFixedInNumber) {
@@ -937,8 +1016,11 @@ TEST(BuildRecordSend, MetricsAreFixedInNumber) {
     ASSERT_EQ(ni::kSendResultCount, names.size());
     ASSERT_EQ("build_record_send_eligible_pairs", set.families[1].name);
     ASSERT_EQ(static_cast<double>(stats.eligible_pairs), set.families[1].metrics.at(0).samples.at(0).value);
-    ASSERT_EQ("build_record_send_last_issued_at", set.families[2].name);
-    ASSERT_EQ(static_cast<double>(stats.last_issued_at), set.families[2].metrics.at(0).samples.at(0).value);
+    // No family repeats a field of a record: a reader of the metrics cannot
+    // match this node to the records it sent.
+    for (const auto &family : set.families) {
+      ASSERT_TRUE(family.name.find("issued") == std::string::npos);
+    }
   };
   check(d.sender.stats());
   d.eligible({pair(1, 1), pair(3, 3)}, 1);
@@ -946,13 +1028,12 @@ TEST(BuildRecordSend, MetricsAreFixedInNumber) {
   d.advance(10);
   d.step();
   check(d.sender.stats());
-  ASSERT_EQ(2u, d.count(ni::SendResult::sent));
+  ASSERT_EQ(2u, d.count(ni::SendResult::handed_over));
   ASSERT_EQ(1u, d.count(ni::SendResult::no_neighbour));
   ASSERT_EQ(1u, d.count(ni::SendResult::key_not_registered));
   ASSERT_EQ(2u, d.sender.stats().eligible_pairs);
-  ASSERT_EQ(d.wall, d.sender.stats().last_issued_at);
   // The names are the documented ones, in the documented order.
-  const std::vector<std::string> names{"sent",         "no_eligible_pair", "key_not_registered", "overlay_not_ready",
+  const std::vector<std::string> names{"handed_over",  "no_eligible_pair", "key_not_registered", "overlay_not_ready",
                                        "no_neighbour", "clock_behind",     "out_of_range"};
   for (std::size_t i = 0; i < names.size(); i++) {
     ASSERT_EQ(names[i], ni::send_result_name(static_cast<ni::SendResult>(i)).str());
