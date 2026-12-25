@@ -7,6 +7,8 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import time
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent
@@ -24,6 +26,38 @@ SOURCES = {
         'b2fb655fc645dab4a8af226bbefe5a8f23a687a7'),
 }
 
+MAX_SOURCE_BYTES = 64 * 1024 * 1024
+# Waits before the second and later attempts. A busy host answers within a
+# minute or not for a long while, so the attempts stop after about that long.
+RETRY_WAITS = (2, 4, 8, 16, 32)
+
+
+def retryable(error: Exception) -> bool:
+    """Whether another attempt can succeed: the host was busy or unreachable.
+
+    A file that is not there (404) or a request the host refuses (403) will
+    not change on a second attempt, and a wrong file is caught by its hash.
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code == 429 or 500 <= error.code <= 599
+    return isinstance(error, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+def fetch(url: str, opener=urllib.request.urlopen, sleep=time.sleep, log=print) -> bytes:
+    for wait in (*RETRY_WAITS, None):
+        try:
+            with opener(url, timeout=60) as response:
+                raw = response.read(MAX_SOURCE_BYTES + 1)
+            if len(raw) > MAX_SOURCE_BYTES:
+                raise RuntimeError('vector download exceeds size bound')
+            return raw
+        except Exception as error:
+            if wait is None or not retryable(error):
+                raise
+            log(f'vector download failed ({error}); next attempt in {wait} s', flush=True)
+            sleep(wait)
+    raise AssertionError('unreachable')
+
 
 def load_source(name: str, cache: Path, offline: bool):
     repo, commit, path, blob = SOURCES[name]
@@ -34,10 +68,7 @@ def load_source(name: str, cache: Path, offline: bool):
         if offline:
             raise RuntimeError(f'missing pinned vector file: {dest}')
         url = f'https://raw.githubusercontent.com/{repo}/{commit}/{path}'
-        with urllib.request.urlopen(url, timeout=60) as response:
-            raw = response.read(64 * 1024 * 1024 + 1)
-        if len(raw) > 64 * 1024 * 1024:
-            raise RuntimeError('vector download exceeds size bound')
+        raw = fetch(url)
     actual = hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
     if actual != blob:
         raise RuntimeError(f'{name}: pinned Git blob mismatch ({actual})')
