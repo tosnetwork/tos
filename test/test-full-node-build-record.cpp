@@ -313,9 +313,13 @@ class Overlays final : public overlay::Overlays {
   }
   void send_broadcast(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::BufferSlice) override {
   }
-  void send_broadcast_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash, td::uint32,
-                         td::BufferSlice) override {
+  // The simple broadcasts handed over for sending, each with the local id
+  // of the overlay it was handed to.
+  void send_broadcast_ex(adnl::AdnlNodeIdShort local, overlay::OverlayIdShort, PublicKeyHash, td::uint32,
+                         td::BufferSlice data) override {
+    sent_simple.emplace_back(local, data.as_slice().str());
   }
+  std::vector<std::pair<adnl::AdnlNodeIdShort, std::string>> sent_simple;
   void send_broadcast_fec(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::BufferSlice) override {
   }
   void send_broadcast_fec_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash, td::uint32,
@@ -609,6 +613,56 @@ class Harness {
     });
     settle();
     CHECK(done);
+  }
+  // The shard added last is asked, as the full node asks it before it sends
+  // a record, for its overlay's neighbours. Empty until an answer came.
+  using Neighbours = std::shared_ptr<std::optional<td::Result<BuildRecordNeighbours>>>;
+  Neighbours ask_shard_neighbours() {
+    auto answer = std::make_shared<std::optional<td::Result<BuildRecordNeighbours>>>();
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(
+          extra_shards_.back(), &FullNodeShard::get_build_record_neighbours,
+          td::PromiseCreator::lambda([answer](td::Result<BuildRecordNeighbours> R) { answer->emplace(std::move(R)); }));
+    });
+    settle();
+    return answer;
+  }
+  // The shard added last is handed a record made for the overlay of
+  // `generation`.
+  void shard_send_record(td::uint64 generation, td::Slice payload) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(extra_shards_.back(), &FullNodeShard::send_build_record, generation,
+                              PublicKeyHash{bits(0xc0, 1)}, td::BufferSlice(payload));
+    });
+    settle();
+  }
+  // The shard added last re-creates its overlay: for another local id, or
+  // with another parameter.
+  void shard_update_adnl_id(adnl::AdnlNodeIdShort id) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(extra_shards_.back(), &FullNodeShard::update_adnl_id, id,
+                              td::PromiseCreator::lambda([](td::Result<td::Unit>) {}));
+    });
+    settle();
+  }
+  void shard_set_params(bool active, bool enable_plumtree_broadcast) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(extra_shards_.back(), &FullNodeShard::set_params, active, enable_plumtree_broadcast);
+    });
+    settle();
+  }
+  // A held question is answered with a number of neighbours, or its promise
+  // is destroyed unanswered.
+  void answer_held_count_with(std::size_t index, td::uint32 count) {
+    scheduler_.run_in_context([&] {
+      auto promise = std::move(overlays().held_counts.at(index));
+      promise.set_value(td::uint32{count});
+    });
+    settle();
+  }
+  void drop_held_counts() {
+    scheduler_.run_in_context([&] { overlays().held_counts.clear(); });
+    settle();
   }
   // Lets the overlay manager's stand-in answer one question it held: the
   // overlay asked about is registered and has no neighbour.
@@ -1637,4 +1691,108 @@ TEST(FullNodeBuildRecord, AnExternalMasterNodeThatChangesItsAddressIsStillNeverW
   ASSERT_TRUE(!h.reading().warm);
   ASSERT_EQ(0u, h.overlays().counts_asked);
   ASSERT_EQ(1u, h.overlays().created);
+}
+
+// ─── A record goes out through the overlay that was counted ─────────────
+//
+// The production shard actor of the masterchain, over the stand-in overlay
+// manager, reporting to a full node that only listens.
+
+// The shard answers with the generation of the overlay it asked, and sends a
+// record made for that generation. After it re-created its overlay, for a
+// changed parameter or another local id, a record made for the overlay that
+// is gone is not sent through the new one.
+TEST(FullNodeBuildRecord, ARecordIsSentOnlyThroughTheOverlayThatWasCounted) {
+  Harness h;
+  h.add_shard(ShardIdFull{masterchainId}, h.holding_node());
+  const std::string record(ni::kRecordSize, 'r');
+  const auto sent = [&h] { return h.overlays().sent_simple.size(); };
+
+  auto first = h.ask_shard_neighbours();
+  ASSERT_TRUE(first->has_value() && (*first)->is_ok());
+  const auto generation = (*first)->ok().overlay_generation;
+  ASSERT_TRUE(generation != 0);
+  h.shard_send_record(generation, record);
+  ASSERT_EQ(1u, sent());
+  ASSERT_TRUE(h.overlays().sent_simple.back().first == kLocal);
+  ASSERT_EQ(record, h.overlays().sent_simple.back().second);
+  // A record made for no overlay at all.
+  h.shard_send_record(0, record);
+  ASSERT_EQ(1u, sent());
+
+  // A parameter changes: the overlay is deleted and created again.
+  const auto created = h.overlays().created;
+  h.shard_set_params(true, true);
+  ASSERT_EQ(created + 1, h.overlays().created);
+  h.shard_send_record(generation, record);
+  ASSERT_EQ(1u, sent());
+  auto second = h.ask_shard_neighbours();
+  ASSERT_TRUE(second->has_value() && (*second)->is_ok());
+  const auto next_generation = (*second)->ok().overlay_generation;
+  ASSERT_TRUE(next_generation > generation);
+  h.shard_send_record(next_generation, record);
+  ASSERT_EQ(2u, sent());
+
+  // The local id changes: again a new overlay.
+  const adnl::AdnlNodeIdShort replacement{bits(0xad, 7)};
+  h.shard_update_adnl_id(replacement);
+  ASSERT_EQ(created + 2, h.overlays().created);
+  h.shard_send_record(next_generation, record);
+  h.shard_send_record(generation, record);
+  ASSERT_EQ(2u, sent());
+  auto third = h.ask_shard_neighbours();
+  ASSERT_TRUE(third->has_value() && (*third)->is_ok());
+  ASSERT_TRUE((*third)->ok().overlay_generation > next_generation);
+  h.shard_send_record((*third)->ok().overlay_generation, record);
+  ASSERT_EQ(3u, sent());
+  ASSERT_TRUE(h.overlays().sent_simple.back().first == replacement);
+}
+
+// A count the overlay manager still owes when the shard re-creates its
+// overlay is refused when it comes, whichever way the overlay was replaced:
+// the asker gets an error and no count. A count that comes while the overlay
+// stands is passed on with its number, and a question whose promise is
+// destroyed unanswered ends for the asker too.
+TEST(FullNodeBuildRecord, ACountOfAReplacedOverlayIsAnErrorForTheAsker) {
+  for (const bool by_address : {false, true}) {
+    Harness h;
+    h.add_shard(ShardIdFull{masterchainId}, h.holding_node());
+    h.overlays().hold_counts = true;
+
+    // Answered while the overlay stands.
+    auto standing = h.ask_shard_neighbours();
+    ASSERT_EQ(1u, h.overlays().held_counts.size());
+    ASSERT_TRUE(!standing->has_value());
+    h.answer_held_count_with(0, 4);
+    ASSERT_TRUE(standing->has_value() && (*standing)->is_ok());
+    ASSERT_EQ(4u, (*standing)->ok().count);
+
+    // Held across the replacement.
+    auto held = h.ask_shard_neighbours();
+    ASSERT_EQ(2u, h.overlays().held_counts.size());
+    if (by_address) {
+      h.shard_update_adnl_id(adnl::AdnlNodeIdShort{bits(0xad, 7)});
+    } else {
+      h.shard_set_params(true, true);
+    }
+    ASSERT_TRUE(!held->has_value());
+    h.answer_held_count_with(1, 4);
+    ASSERT_TRUE(held->has_value());
+    ASSERT_TRUE((*held)->is_error());
+
+    // The replacement is asked and its count is passed on.
+    auto fresh = h.ask_shard_neighbours();
+    ASSERT_EQ(3u, h.overlays().held_counts.size());
+    h.answer_held_count_with(2, 0);
+    ASSERT_TRUE(fresh->has_value() && (*fresh)->is_ok());
+    ASSERT_EQ(0u, (*fresh)->ok().count);
+    ASSERT_TRUE((*fresh)->ok().overlay_generation > (*standing)->ok().overlay_generation);
+
+    // A question whose promise the overlay manager destroys.
+    auto dropped = h.ask_shard_neighbours();
+    ASSERT_TRUE(!dropped->has_value());
+    h.drop_held_counts();
+    ASSERT_TRUE(dropped->has_value());
+    ASSERT_TRUE((*dropped)->is_error());
+  }
 }

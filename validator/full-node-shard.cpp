@@ -1552,16 +1552,41 @@ void FullNodeShardImpl::import_overlay_certificate(PublicKeyHash signed_key,
   promise.set_value(td::Unit());
 }
 
-void FullNodeShardImpl::get_build_record_neighbours(td::Promise<td::uint32> promise) {
-  if (!active_ || !client_.empty()) {
+void FullNodeShardImpl::get_build_record_neighbours(td::Promise<BuildRecordNeighbours> promise) {
+  if (!active_ || !client_.empty() || build_record_overlay_generation_ == 0) {
     promise.set_error(td::Status::Error(ErrorCode::notready, "the shard has no active overlay"));
     return;
   }
   // One number from this shard's own overlay: how many ordinary neighbours
   // a simple broadcast chooses its targets among, which may be more than it
   // is sent to. No other overlay and no application callback is waited for.
-  td::actor::send_closure(overlays_, &overlay::Overlays::get_overlay_neighbours_count, adnl_id_, overlay_id_,
-                          std::move(promise));
+  // The answer comes back through this actor with the generation of the
+  // overlay that was asked. The caller's promise travels with the question
+  // and with the answer and is held nowhere else, so it completes or is
+  // destroyed with them.
+  td::actor::send_closure(
+      overlays_, &overlay::Overlays::get_overlay_neighbours_count, adnl_id_, overlay_id_,
+      td::PromiseCreator::lambda([SelfId = actor_id(this), generation = build_record_overlay_generation_,
+                                  promise = std::move(promise)](td::Result<td::uint32> R) mutable {
+        td::actor::send_closure(SelfId, &FullNodeShardImpl::build_record_neighbours_answered, generation, std::move(R),
+                                std::move(promise));
+      }));
+}
+
+void FullNodeShardImpl::build_record_neighbours_answered(td::uint64 generation, td::Result<td::uint32> count,
+                                                         td::Promise<BuildRecordNeighbours> promise) {
+  if (count.is_error()) {
+    promise.set_error(count.move_as_error());
+    return;
+  }
+  // The overlay that was asked has been replaced, with another local id or
+  // other parameters. What it had says nothing of the one that would send:
+  // a new overlay starts without neighbours.
+  if (generation != build_record_overlay_generation_ || !active_ || !client_.empty()) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "the overlay that was asked has been replaced"));
+    return;
+  }
+  promise.set_value(BuildRecordNeighbours{count.move_as_ok(), generation});
 }
 
 namespace {
@@ -1631,12 +1656,21 @@ void FullNodeShardImpl::build_record_overlay_answered(td::uint64 generation, boo
   td::actor::send_closure(full_node_, &FullNode::build_record_overlay_changed, generation, true);
 }
 
-void FullNodeShardImpl::send_build_record(PublicKeyHash send_as, td::BufferSlice record) {
+void FullNodeShardImpl::send_build_record(td::uint64 overlay_generation, PublicKeyHash send_as,
+                                          td::BufferSlice record) {
   // Sent like any other simple broadcast of this shard, with the seat's own
   // transport key as the source. The overlay checks that source, signs, and
   // delivers the broadcast to this node through the same entry a peer's
   // arrives by; nothing here stores the record.
   if (!active_ || !client_.empty() || record.size() > overlay::Overlays::max_simple_broadcast_size()) {
+    return;
+  }
+  // The record was made for the overlay whose neighbours were counted. If
+  // that overlay has been replaced since, the record is not sent through the
+  // replacement, which may have no neighbour yet. The sender's next round
+  // counts the new overlay's neighbours.
+  if (overlay_generation == 0 || overlay_generation != build_record_overlay_generation_) {
+    LOG(WARNING) << "node build record not sent: the overlay it was made for has been replaced";
     return;
   }
   td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_ex, adnl_id_, overlay_id_, send_as, 0,

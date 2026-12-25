@@ -230,7 +230,8 @@ class FullNodeImpl : public FullNode {
   // long ago the answer was given up.
   std::weak_ptr<void> build_record_question_;
   void sync_build_record_question();
-  void got_build_record_neighbours(td::uint64 token, td::Result<td::uint32> neighbours, std::shared_ptr<void> question);
+  void got_build_record_neighbours(td::uint64 token, td::Result<BuildRecordNeighbours> answer,
+                                   std::shared_ptr<void> question);
   void arm_build_record_timer();
   std::map<adnl::AdnlNodeIdShort, int> local_collator_nodes_;
 

@@ -268,8 +268,8 @@ class FullNodeShardImpl : public FullNodeShard {
                                     td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise) override;
 
   void set_handle(BlockHandle handle, td::Promise<td::Unit> promise) override;
-  void get_build_record_neighbours(td::Promise<td::uint32> promise) override;
-  void send_build_record(PublicKeyHash send_as, td::BufferSlice record) override;
+  void get_build_record_neighbours(td::Promise<BuildRecordNeighbours> promise) override;
+  void send_build_record(td::uint64 overlay_generation, PublicKeyHash send_as, td::BufferSlice record) override;
 
   void start_up() override;
   void tear_down() override;
@@ -360,6 +360,8 @@ class FullNodeShardImpl : public FullNodeShard {
   void build_record_overlay_withdrawn();
   void confirm_build_record_overlay();
   void build_record_overlay_answered(td::uint64 generation, bool registered);
+  void build_record_neighbours_answered(td::uint64 generation, td::Result<td::uint32> count,
+                                        td::Promise<BuildRecordNeighbours> promise);
 
   overlay::OverlayIdFull overlay_id_full_;
   overlay::OverlayIdShort overlay_id_;
