@@ -1016,6 +1016,8 @@ class ValidatorManagerImpl : public ValidatorManager {
   void get_pending_shard_blocks_for_litequery(
       td::optional<ShardIdFull> shard,
       td::Promise<tl_object_ptr<lite_api::liteServer_nonfinal_pendingShardBlocks>> promise) override;
+  void get_node_build_records_for_litequery(td::Promise<nodeinfo::CacheReading> promise) override;
+  void node_build_records_query_done();
 
   void add_lite_query_stats(int lite_query_id, bool success) override {
     ++ls_stats_[lite_query_id];
@@ -1174,6 +1176,10 @@ class ValidatorManagerImpl : public ValidatorManager {
     BlockIdExt last_accepted, last_candidate;
   };
   std::map<std::pair<ShardIdFull, CatchainSeqno>, NonfinalGroupInfo> nonfinal_info_;
+
+  // Queries for the node build records that are with the full node now.
+  static constexpr std::size_t MAX_NODE_BUILD_RECORDS_QUERIES = 16;
+  std::size_t node_build_records_queries_ = 0;
 
   using NonfinalProcessingKey = std::pair<BlockIdExt, CatchainSeqno>;
   static constexpr std::size_t MAX_NONFINAL_PROCESSING_IN_FLIGHT = 256;
