@@ -586,3 +586,61 @@ Transfer.Pool.Printed.withdraw_is_printed : ∀ (s : Transfer.Pool.State) (balan
     Transfer.Pool.withdraw s balance value out fee forward most gas
 Transfer.Pool.Printed.recover_is_printed : ∀ (s : Transfer.Pool.State) (balance value most gas : Nat),
   Transfer.Pool.Printed.recovered s balance value most gas = Transfer.Pool.recover s balance value most gas
+@Transfer.Block.passing_conserves : ∀ {value left charge : Nat} {c : Transfer.Block.Counted},
+  Transfer.Block.Came.counted value left (Transfer.Block.Came.passing charge) = some c →
+    c.moved = Transfer.Block.went true value (left - charge) + c.fee
+Transfer.Block.queued_then_delivered : ∀ (value left : Nat),
+  Option.map Transfer.Block.Counted.moved (Transfer.Block.Came.counted value left Transfer.Block.Came.delivered) =
+    some (Transfer.Block.went true value left)
+@Transfer.Block.Step.conserves : ∀ {s t : Transfer.Block.Sums},
+  Transfer.Block.Step s t → t.out + s.imported = s.out + t.imported
+@Transfer.Block.Path.conserves : ∀ {s t : Transfer.Block.Sums},
+  Transfer.Block.Path s t → t.out + s.imported = s.out + t.imported
+@Transfer.Block.burnt_le : ∀ {num denom : Nat}, num ≤ denom → ∀ (fees : Nat), Transfer.Block.burnt num denom fees ≤ fees
+@Transfer.Block.burnedFees_le : ∀ {num denom : Nat},
+  num ≤ denom →
+    ∀ (transactions imports feesImported reward : Nat),
+      Transfer.Block.burnedFees num denom transactions imports feesImported reward ≤
+        transactions + imports + feesImported
+@Transfer.Block.block_balances : ∀ {before recovered minted created feesImported fees : Nat} {t : Transfer.Block.Sums},
+  Transfer.Block.Path (Transfer.Block.start before recovered minted) t →
+    t.onTheWay = 0 →
+      t.waiting = 0 →
+        fees ≤ feesImported + created + t.transactionFees + t.importFees →
+          (Transfer.Block.declared before recovered minted created feesImported fees t).inside =
+            (Transfer.Block.declared before recovered minted created feesImported fees t).outside
+@Transfer.Block.accepted_conserves : ∀ {f : Transfer.Block.Flow} {owed owes : Nat},
+  f.inside = f.outside →
+    owes + f.recovered = owed + f.collected →
+      f.after + f.exported + owes + f.burned = f.before + f.imported + owed + f.feesImported + f.created + f.minted
+@Transfer.Block.only_one_after : ∀ {f g : Transfer.Block.Flow},
+  f.inside = f.outside →
+    g.inside = g.outside →
+      f.inside = g.inside →
+        f.exported + f.collected + f.burned = g.exported + g.collected + g.burned → f.after = g.after
+@Transfer.Block.run_is_an_entry : ∀ {A : Type} {p : Transfer.Prices A},
+  p.Sane →
+    ∀ {self : A} {b : Nat} {m : Transfer.Inbound A} {o : Transfer.Observed A} {r : Transfer.Outcome A},
+      Transfer.run p self b m o = some r →
+        ∀ {s : Transfer.Block.Sums},
+          b ≤ s.accounts →
+            m.credit ≤ s.waiting →
+              Transfer.Block.Step s
+                { accounts := s.accounts - b + r.balance, imported := s.imported, exported := s.exported,
+                  importFees := s.importFees, transactionFees := s.transactionFees + r.fees,
+                  destroyed := s.destroyed + 0, onTheWay := s.onTheWay + Transfer.heldBy r.out,
+                  waiting := s.waiting - m.credit }
+@Transfer.Printed.counted_is_printed : ∀ {m : Transfer.Block.Came} {value left : Nat} {c : Transfer.Block.Counted},
+  Transfer.Block.Came.counted value left m = some c →
+    c.fee = Transfer.Printed.importFeeRule.apply [Transfer.Printed.kindOf m, left, Transfer.Printed.chargeOf m] ∧
+      c.moved = Transfer.Printed.importedRule.apply [Transfer.Printed.kindOf m, value, left]
+Transfer.Printed.went_is_printed : ∀ (value left : Nat),
+  Transfer.Block.went true value left = Transfer.Printed.exportedRule.apply [value, left]
+Transfer.Printed.flow_is_printed : ∀ (f : Transfer.Block.Flow),
+  f.inside =
+      Transfer.Printed.insideRule.apply [f.before, f.imported, f.feesImported, f.created, f.minted, f.recovered] ∧
+    f.outside = Transfer.Printed.outsideRule.apply [f.after, f.exported, f.collected, f.burned]
+Transfer.Printed.burnt_is_printed : ∀ (num denom fees : Nat),
+  Transfer.Block.burnt num denom fees = Transfer.Printed.burntRule.apply [num, denom, fees]
+Transfer.Printed.collected_is_printed : ∀ (i c t m b : Nat),
+  Transfer.Block.collected i c t m b = Transfer.Printed.collectedRule.apply [i, c, t, m, b]
