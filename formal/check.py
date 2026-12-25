@@ -82,7 +82,13 @@ def theorems(lean: Path = FORMAL / "lean") -> None:
         fail(f"{STATEMENTS.name} lists the theorems and what each one says")
 
     printed = [(table, FORMAL / "vectors" / f"{table}.txt") for table in TABLES]
-    for name, file in (("rules", "settlement"), ("receive", "receive"), ("rent", "rent")):
+    for name, file in (
+        ("rules", "settlement"),
+        ("receive", "receive"),
+        ("rent", "rent"),
+        ("returned", "returned"),
+        ("kept", "kept"),
+    ):
         printed += [(name + kind, FORMAL / "rules" / (file + kind)) for kind in (".h", ".rs")]
     for name, file in printed:
         code, output = run(str(lean / ".lake/build/bin/vectors"), name)
@@ -1208,6 +1214,253 @@ def receiving(broken: bool) -> None:
             write()
 
 
+# The form that a message goes back in, and how far the message that came had got.
+RETURNED = [
+    f"{form}_{phase}"
+    for form in ("empty", "shortened", "idle_flag", "root", "full")
+    for phase in ("not_run", "ran", "acted")
+]
+# Fragment, edit, harness and required property.
+RETURNED_MUTANTS = (
+    ("flags", "new_bounce_format = in_msg_extra_flags->get_bit(0)", "new_bounce_format = in_msg_extra_flags->get_bit(1)",
+     "idle_flag_not_run", ("goes_back", "vm::counted.count == (is_new ? 2 : 0)")),
+    ("mask", "= 3;", "= 1;", "full_not_run", ("goes_back", "holds(message, 5, kAmount, flags, block::tlb::width(flags))")),
+    ("bounce", "if (new_bounce_format_full_body) {", "if (!new_bounce_format_full_body) {", "root_not_run",
+     ("goes_back", "pieces[original] == 1 && holds(original, 0, is_full ? kBody : kBodyRoot, 0, vm::had_bits)")),
+    ("bounce", "store_long(in_msg_info.created_lt, 64)", "store_long(start_lt, 64)", "full_ran",
+     ("goes_back", "holds(told, 1, kNumber, static_cast<long long>(came.created_lt), 64)")),
+    ("bounce", "-compute_phase->skip_reason", "compute_phase->skip_reason", "root_not_run",
+     ("goes_back", "holds(body, 4, kNumber, static_cast<std::uint32_t>(code), 32)")),
+    ("bounce", "action_phase->result_code", "compute_phase->exit_code", "full_acted",
+     ("goes_back", "holds(body, 4, kNumber, static_cast<std::uint32_t>(code), 32)")),
+    ("bounce", "body.store_long(1, 8); ", "body.store_long(2, 8); ", "root_ran",
+     ("goes_back", "holds(body, 3, kNumber, phase, 8)")),
+    ("bounce", "body.store_long(compute_phase->vm_steps, 32)", "body.store_long(compute_phase->gas_used, 32)", "full_ran",
+     ("goes_back", "!ran || holds(body, 7, kNumber, static_cast<std::uint32_t>(before.compute_phase.held.vm_steps), 32)")),
+    ("bounce", "std::min((int)cs.size(), cfg.bounce_msg_body)", "std::min((int)cs.size(), cfg.bounce_msg_body - 8)",
+     "shortened_not_run",
+     ("goes_back", "bits_of[body] == bits && below[body] == (is_new ? 2U : 0U)")),
+    ("bounce", "std::swap(info.src, info.dest);", "", "empty_not_run", ("check_rewrite_dest_addr", "dest.kind == kSource")),
+    ("bounce", "to_mc || account.is_masterchain()", "to_mc", "empty_ran", ("compute_fwd_fees", "master == dearer")),
+    ("bounce", "cfg.global_version < 13", "cfg.global_version <= 13", "empty_not_run",
+     ("goes_back", "vm::counted_extras == pays_extras")),
+    ("bounce", "sstat.add_used_storage(body.get_refs());", "sstat.add_used_storage(vm::Refs{});", "root_ran",
+     ("goes_back", "vm::counted.count == (is_new ? 2 : 0)")),
+    ("bounce", "msg_balance.tomis->to_long() < (long long)bp.fwd_fees", "msg_balance.tomis->to_long() <= (long long)bp.fwd_fees",
+     "empty_not_run", ("goes_back", "t.bounce_phase->nofunds == (funds < static_cast<__int128>(price))")),
+    ("bounce", "store_long_bool(5, 4)", "store_long_bool(4, 4)", "shortened_ran", ("goes_back", "holds(message, 0, kNumber, 5, 4)")),
+    ("bounce", "start_lt + 1 + out_msgs.size()", "start_lt + 1", "shortened_ran",
+     ("goes_back", "holds(message, 7, kNumber, static_cast<long long>(before.start_lt + 1 + before.out_msgs.count), 64)")),
+    ("bounce", "end_lt++;", "", "empty_not_run", ("goes_back", "t.end_lt == before.end_lt + 1")),
+    ("bounce", "bp.fwd_fees -= bp.fwd_fees_collected;", "", "empty_not_run",
+     ("goes_back", "holds(message, 6, kAmount, price - first, block::tlb::width(price - first))")),
+    ("bounce", "bp.msg_bits = sstat.bits;\n  bp.msg_cells = sstat.cells;", "bp.msg_bits = sstat.cells;\n  bp.msg_cells = sstat.bits;",
+     "root_ran", ("goes_back", "t.bounce_phase->msg_cells == vm::all_cells && t.bounce_phase->msg_bits == vm::all_bits")),
+    ("bounce", "compute_fwd_fees(sstat.cells, sstat.bits)", "compute_fwd_fees(sstat.bits, sstat.cells)", "root_ran",
+     ("compute_fwd_fees", "cells == vm::all_cells && bits == vm::all_bits")),
+    ("bounce", "info.value->prefetch_ref()", "0", "shortened_ran",
+     ("goes_back", "vm::extras_cell == (pays_extras && extras ? -kExtras : 0)")),
+    ("bounce", "if (!check_rewrite_dest_addr(info.dest,", "auto asked = info.dest;\n  if (!check_rewrite_dest_addr(asked,", "root_ran",
+     ("goes_back", "holds(message, 2, kRewritten, 0, 267)")),
+    ("bounce", "cb.can_extend_by(1 + body.size(), body.size_refs())", "true", "shortened_not_run",
+     ("put", "bits_of[id] + bits <= 1023 && below[id] + refs <= 4 && pieces[id] < kPieces")),
+    ("bounce", "cb.can_extend_by(1 + body.size(), body.size_refs())", "false", "full_not_run",
+     ("goes_back", "pieces[message] == 12 && holds(message, 10, kNumber, !stays, 1)")),
+)  # fmt: skip
+
+
+def returned(broken: bool) -> None:
+    node = "crypto/block/transaction.cpp"
+    bounce = function(node, "bool Transaction::prepare_bounce_phase(")
+    log = between(node, "  if (verbosity > 2) {\n    FLOG(INFO) {\n      sb << \"generated bounced message: \";",
+                  "  out_msgs.push_back(bp.out_msg);\n  bp.ok = true;")  # fmt: skip
+    mask = re.findall(
+        r"^constexpr int EXTRA_FLAGS_VALID_MASK .*$",
+        (ROOT / "tol/extra-flags-constants.h").read_text(),
+        re.M,
+    )
+    reasons = re.findall(
+        r"^struct ComputePhase \{\n(  enum \{.*\};)$",
+        (ROOT / "crypto/block/transaction.h").read_text(),
+        re.M,
+    )
+    if bounce.count(log) != 1 or len(mask) != 1 or len(reasons) != 1:
+        fail("one log, one mask and one list of reasons for a returned message")
+    parts = {
+        "bounce": bounce.replace(log, "").replace("bool Transaction::", "bool "),
+        "flags": between(node, "        new_bounce_format = in_msg_extra_flags->get_bit(0);", "      } else {\n        // Legacy: extra_flags"),
+        "mask": mask[0] + "\n",
+        "reasons": reasons[0] + "\n",
+    }  # fmt: skip
+    source = Source("returned.cpp", ROOT / "crypto", node, ((),), 0)
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def run_one(harness: str, *options: str) -> tuple[int, str]:
+            return source.esbmc(harness, Path(tmp), "--bitwuzla", "--unwind", "17", *options)
+
+        def write() -> None:
+            for name, text in parts.items():
+                (Path(tmp) / f"{name}.inc").write_text(text)
+
+        write()
+        if not broken:
+            for harness in RETURNED:
+                code, output = run_one(harness)
+                if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"returned: {harness}", output)
+            print(
+                f"bounded: {len(RETURNED)} proofs over a message that goes back in block/transaction.cpp"
+            )
+            return
+        for harness in RETURNED:
+            code, output = run_one(harness, "-D", "REACHABLE")
+            if not refuted(code, output, source, ("goes_back", "!hard_case")):
+                fail(f"returned: {harness} reaches the hard case", output)
+        for name, old, new, harness, expected in RETURNED_MUTANTS:
+            replace_once(Path(tmp) / f"{name}.inc", old, new)
+            code, output = run_one(harness)
+            if not refuted(code, output, source, expected):
+                fail(f"returned: {harness} refutes `{new or old}`", output)
+            write()
+
+
+KEPT = ("deleted", "uninit", "froze", "was_frozen", "active")
+STANDING = ("leaves", "acc.status == static_cast<int>(told)")
+TOLD = ("leaves", "holds(status.id, 0, kNumber, kTold[static_cast<int>(told)], 2)")
+KEPT_MUTANTS = (
+    ("state", "acc_status == Account::acc_uninit && !was_activated && balance.is_zero()", "false", "uninit", TOLD),
+    ("state", "  if (acc_status == Account::acc_deleted && !balance.is_zero()) {\n    acc_status = Account::acc_uninit;\n  }\n", "",
+     "deleted", TOLD),
+    ("state", "acc_status == Account::acc_deleted && !balance.is_zero()", "acc_status == Account::acc_deleted", "deleted", TOLD),
+    ("state", "cfg.global_version >= 13", "cfg.global_version >= 14", "was_frozen", TOLD),
+    ("state", "    if (was_frozen) {", "    if (!was_frozen) {", "froze",
+     ("holds_state", "holds(c, at + 2, kRef, before.new_code.id, 1)")),
+    ("state", "cb2.store_maybe_ref(new_code) && cb2.store_maybe_ref(new_data)",
+     "cb2.store_maybe_ref(new_data) && cb2.store_maybe_ref(new_code)", "froze",
+     ("holds_state", "holds(c, at + 2, kRef, before.new_code.id, 1)")),
+    ("state", "cb.store_long_bool(ticktock | 4, 3)", "cb.store_long_bool(ticktock, 3)", "active",
+     ("holds_state", "holds(c, at + 1, kNumber, flags ? 4 + flags : 0, flags ? 3 : 1)")),
+    ("state", "cb.store_long_bool(fixed_prefix_length + 96, 7)", "cb.store_long_bool(fixed_prefix_length + 32, 7)", "active",
+     ("holds_state", "holds(c, at, kNumber, prefix ? (one << 6) + 32 + prefix : (one << 1), (prefix ? 6 : 1) + one)")),
+    ("state", "store_long_bool(end_lt, 64)", "store_long_bool(start_lt, 64)", "active",
+     ("leaves", "holds(storage, 0, kNumber, static_cast<long long>(before.end_lt), 64)")),
+    ("state", "si_pos = cb.size_ext() + 1;", "si_pos = cb.size_ext();", "active",
+     ("leaves", "!active || state.skipped == 64 + width(value, 4) + 1 + 1 + ((before.balance.extra != 0) << 16)")),
+    ("state", "cb.store_long_bool(last_paid, 32)", "cb.store_long_bool(account.last_paid, 32)", "uninit",
+     ("leaves", "holds(total, at++, kNumber, before.last_paid, 32)")),
+    ("state", "td::sgn(due_payment) != 0", "td::sgn(due_payment) != 0 && acc_status == Account::acc_active", "was_frozen",
+     ("leaves", "holds(total, at++, kNumber, owes, 1)")),
+    ("state", "cfg.disable_anycast ? my_addr : account.my_addr", "account.my_addr", "uninit",
+     ("leaves", "holds(total, at++, kAddress, 2, 267)")),
+    ("commit", "acc_status == Account::acc_deleted ? Account::acc_nonexist : acc_status", "acc_status", "deleted", STANDING),
+    ("commit", "  if (was_frozen) {\n    acc.state_hash = frozen_hash;\n  }\n", "", "froze",
+     ("leaves", "acc.state_hash == (active || told == 2 ? hash : acc.addr)")),
+    ("commit", "acc.due_payment = std::move(due_payment);", "", "deleted",
+     ("leaves", "acc.due_payment.there == before.due_payment.there && acc.due_payment.n == debt")),
+    ("commit", "acc.last_trans_end_lt_ = end_lt;", "acc.last_trans_end_lt_ = start_lt;", "active",
+     ("leaves", "acc.last_trans_lt_ == before.start_lt && acc.last_trans_end_lt_ == before.end_lt")),
+    ("commit", "    acc.tock = new_tock;\n", "", "active",
+     ("leaves", "acc.tick == (active && before.new_tick) && acc.tock == (active && before.new_tock)")),
+    ("commit", "    FAIL_UNLESS(acc.forget_addr_rewrite_length());\n", "    return {};\n", "active", ("leaves", "t.commit(acc).id == kRoot")),
+    ("commit", "acc.storage_dict_hash = new_storage_dict_hash;", "", "active",
+     ("leaves", "acc.storage_dict_hash.there == t.new_storage_dict_hash.there")),
+    ("commit", "acc.storage_used = new_storage_used;", "acc.storage_used.cells = new_storage_used.cells;", "active",
+     ("leaves", "acc.storage_used.cells == t.new_storage_used.cells && acc.storage_used.bits == t.new_storage_used.bits")),
+    ("commit", "acc.my_addr = std::move(my_addr);", "", "was_frozen", ("leaves", "acc.my_addr.cell == (told >= 2 ? 2 : 1)")),
+    ("commit", "      acc.account_storage_stat = std::move(new_account_storage_stat);\n", "", "active",
+     ("leaves", "acc.account_storage_stat.there == (had_count || counted_anew)")),
+    ("state", "    new_inner_state = std::move(cs_ref);", "    new_inner_state = std::move(cs_ref);\n    FAIL_UNLESS(new_storage.unique_write().skip_ext(si_pos));",
+     "active", ("append_cellslice_bool", "s.skipped == 0")),
+    ("account", "    state_hash = addr;\n", "", "uninit",
+     ("leaves", "acc.state_hash == (active || told == 2 ? hash : acc.addr)")),
+    ("commit", "acc.push_transaction(root, start_lt);", "acc.push_transaction(root, end_lt);", "active",
+     ("leaves", "acc.pushed_lt == before.start_lt")),
+    ("account", "  fixed_prefix_length = 0;\n", "", "uninit",
+     ("leaves", "acc.fixed_prefix_length == (active ? before.new_fixed_prefix_length : 0)")),
+    ("commit", "acc.storage_dict_hash = new_storage_dict_hash;", "if (new_storage_dict_hash) acc.storage_dict_hash = new_storage_dict_hash;", "froze",
+     ("leaves", "acc.storage_dict_hash.there == t.new_storage_dict_hash.there")),
+    ("state", "  if (si_pos) {", "  if (true) {", "was_frozen",
+     ("leaves", "state.kind == (left == 3 ? kStorage : kNone)")),
+    ("commit", "acc.inner_state = std::move(new_inner_state);", "if (acc.status == Account::acc_active) acc.inner_state = std::move(new_inner_state);", "froze",
+     ("leaves", "acc.inner_state.kind == state.kind")),
+    ("commit", "acc.storage_used = new_storage_used;", "if (acc.status != Account::acc_nonexist) acc.storage_used = new_storage_used;", "deleted",
+     ("leaves", "acc.storage_used.cells == 0 && acc.storage_used.bits == 0")),
+    ("commit", "acc.storage = new_storage;", "if (acc.status != Account::acc_nonexist) acc.storage = new_storage;", "deleted",
+     ("leaves", "acc.storage.kind == kNone")),
+    ("commit", "acc.storage_dict_hash = new_storage_dict_hash;", "if (acc.status != Account::acc_nonexist) acc.storage_dict_hash = new_storage_dict_hash;", "deleted",
+     ("leaves", "!acc.storage_dict_hash")),
+    ("account", "    forget_addr_rewrite_length();\n", "    if (status == acc_uninit) forget_addr_rewrite_length();\n", "deleted",
+     ("leaves", "acc.my_addr.cell == 1")),
+    ("commit", "acc.balance = std::move(balance);", "if (!balance.is_zero()) acc.balance = std::move(balance);", "active",
+     ("leaves", "acc.balance.tomis.n == value && acc.balance.extra == before.balance.extra")),
+    ("commit", "acc.code = std::move(new_code);", "if (new_code.not_null()) acc.code = std::move(new_code);", "active",
+     ("leaves", "acc.code.id == (active ? before.new_code.id : 0) && acc.data.id == (active ? before.new_data.id : 0) && acc.library.id == (active ? before.new_library.id : 0)")),
+    ("commit", "acc.data = std::move(new_data);", "if (new_data.not_null()) acc.data = std::move(new_data);", "active",
+     ("leaves", "acc.code.id == (active ? before.new_code.id : 0) && acc.data.id == (active ? before.new_data.id : 0) && acc.library.id == (active ? before.new_library.id : 0)")),
+    ("commit", "acc.library = std::move(new_library);", "if (new_library.not_null()) acc.library = std::move(new_library);", "active",
+     ("leaves", "acc.code.id == (active ? before.new_code.id : 0) && acc.data.id == (active ? before.new_data.id : 0) && acc.library.id == (active ? before.new_library.id : 0)")),
+    ("commit", "acc.status = (", "if (acc.status == Account::acc_active) acc.state_hash = {};\n  acc.status = (", "active",
+     ("leaves", "acc.state_hash == (active || told == 2 ? hash : acc.addr)")),
+    ("state", "load_cell_slice_ref(storage)", "load_cell_slice_ref(account.total_state)", "active",
+     ("leaves", "left != 3 || state.cell == storage")),
+    ("account", "v = 1;", "v = 0;", "was_frozen", TOLD),
+)  # fmt: skip
+
+
+def kept(broken: bool) -> None:
+    node = "crypto/block/transaction.cpp"
+    state = function(node, "bool Transaction::compute_state(")
+    frozen = between(node, "      if (verbosity >= 3 * 1) {  // !!!DEBUG!!!\n        FLOG(INFO) {\n          sb << \"freezing state",
+                     "    }\n    new_code.clear();\n    new_data.clear();")  # fmt: skip
+    count = between(node, "  td::Ref<vm::CellSlice> old_storage_for_stat = account.storage;",
+                    "  FAIL_UNLESS(cb.store_long_bool(1, 1)                                                      // account$1")  # fmt: skip
+    log = between(node, "  if (verbosity > 2) {\n    FLOG(INFO) {\n      sb << \"new account state: \";",
+                  "  return true;\n}\n\n/**\n * Serializes the transaction object using")  # fmt: skip
+    if any(state.count(part) != 1 for part in (frozen, count, log)):
+        fail("one count and two logs in what is written of an account")
+    parts = {
+        "state": state.replace(frozen, "")
+        .replace(count, "  count_storage();\n")
+        .replace(log, "")
+        .replace("bool Transaction::", "bool "),
+        "commit": function(node, "Ref<vm::Cell> Transaction::commit(").replace(
+            "Ref<vm::Cell> Transaction::", "Cell "
+        ),
+        "account": "".join(
+            function(node, f"bool Account::{name}(").replace("bool Account::", "bool ")
+            for name in ("forget_addr_rewrite_length", "deactivate", "store_acc_status")
+        ),
+    }
+    source = Source("kept.cpp", ROOT / "crypto", node, ((),), len(KEPT))
+    if set(source.harnesses()) != set(KEPT):
+        fail("every proof in kept.cpp runs")
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def run_one(harness: str) -> tuple[int, str]:
+            return source.esbmc(harness, Path(tmp), "--bitwuzla", "--unwind", "17")
+
+        def write() -> None:
+            for name, text in parts.items():
+                (Path(tmp) / f"{name}.inc").write_text(text)
+
+        write()
+        if not broken:
+            for harness in KEPT:
+                code, output = run_one(harness)
+                if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"kept: {harness}", output)
+            print(
+                f"bounded: {len(KEPT)} proofs over what is kept of an account in block/transaction.cpp"
+            )
+            return
+        for name, old, new, harness, expected in KEPT_MUTANTS:
+            replace_once(Path(tmp) / f"{name}.inc", old, new)
+            code, output = run_one(harness)
+            if not refuted(code, output, source, expected):
+                fail(f"kept: {harness} refutes `{new or old}`", output)
+            write()
+
+
 PRICES_MUTANTS = (
     ("prices", ".add(td::uint128(0xffffu))", "", "message_price", PRICE),
     ("prices", "td::uint128(cell_price).mult(cells)", "td::uint128(cell_price).mult(bits)", "message_price", PRICE),
@@ -1444,6 +1697,8 @@ def bounded() -> None:
     completion(False)
     publication(False)
     receiving(False)
+    returned(False)
+    kept(False)
     prices(False)
     rent(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
@@ -1535,6 +1790,8 @@ def mutants() -> None:
     completion(True)
     publication(True)
     receiving(True)
+    returned(True)
+    kept(True)
     prices(True)
     rent(True)
     headers = (
@@ -1581,6 +1838,7 @@ def mutants() -> None:
         + len(COMPLETION_MUTANTS)
         + len(CONNECTED_MUTANTS)
         + len(RECEIVING_MUTANTS)
+        + len(RETURNED_MUTANTS)
         + len(PRICES_MUTANTS)
         + len(RENT_MUTANTS)
     )
