@@ -390,6 +390,22 @@ and two nodes may answer differently at the same moment. The records in it
 are self-reported (see "What a record is, and is not"). Nothing may act on
 it; it is for people who watch an upgrade.
 
+**What a reader can infer.** The answer carries no explicit identifier of
+the node or of its run. It is not anonymous for that:
+
+- `received_at` is this node's own receive time of each record. Two nodes
+  receive the same record at different seconds, so answers of different
+  nodes can be told apart, and answers of one node can be correlated.
+- `cache_warm` turns true exactly 660 seconds after the node began to
+  receive. A reader that polls across that moment dates the start of
+  reception to its poll interval.
+- A node that has just started holds few records, all received recently.
+
+**Each answer is an independent snapshot.** Consecutive answers through a
+gateway may come from different nodes, and nothing in an answer says so. A
+comparison that needs one node must use a configuration with a single
+backend.
+
 ### The lite-server query
 
 `liteServer.getNodeBuildRecords = liteServer.NodeBuildRecords`, in
@@ -401,11 +417,10 @@ writes and reads the answer is `validator/nodeinfo/build-record-lite.{h,cpp}`.
 
 | Field | Meaning |
 | --- | --- |
-| `mode` | bit 0: `cache_warm_seconds` present; bit 1: `sets_seqno` present; bit 2: `next` present. No other bit is set |
+| `mode` | bit 0: the validator sets are loaded, and `sets_seqno` is present; bit 1: `next` is present. No other bit is set |
 | `zero_state_file_hash` | the network the node is on |
-| `now` | the node's clock at the reading, Unix seconds |
-| `cache_warm` | whether the validator sets have been read |
-| `cache_warm_seconds` | how long ago they were first read, in seconds, rounded down to a whole minute and at most 660 |
+| `now` | the node's system clock at the reading, Unix seconds |
+| `cache_warm` | whether the node has received for 660 seconds; see "Warm" below |
 | `sets_seqno` | masterchain seqno of the key block the seats were last read from; 0 is the zero state |
 | `left_out`, `unlisted` | the two counts of "The cache" |
 | `current` | the seats of the current set, in the set's order |
@@ -420,18 +435,45 @@ The answer carries no state of a seat. The reader computes it from the
 record's `issued_at` and the answer's `now` by the rule of "State of a seat",
 so that one rule and one instant decide every seat of both sets.
 
-A cold node answers `cache_warm` false with `mode` 0, no seat and both counts
-zero. A warm node always sets bits 0 and 1. A reader refuses an answer that
-breaks any of this, that has a `cache_warm_seconds` other than a whole
-number of minutes from 0 to 660, more than 63 seats in one set, a record field
-outside the range a record is accepted with, or bytes left over. The largest
-answer is 12172 bytes: the fixed fields and 63 seats with records in each of
-the two sets.
+An answer is in one of three states:
+
+1. **Sets not loaded** (`mode` bit 0 clear): no seat, both counts zero,
+   `cache_warm` false, `mode` 0.
+2. **Sets loaded, not warm**: the seats are listed, `cache_warm` is false.
+3. **Warm**: the same with `cache_warm` true.
+
+A reader refuses an answer without loaded sets that lists a seat, states a
+count or a next set or says it is warm. It also refuses more than 63 seats
+in one set, a record field outside the range a record is accepted with, a
+`received_at` outside `issued_at` − 60 … `issued_at` + 60 (a record is
+stored only when the receiver's clock is that close to its issue time, and
+both values are kept as they were), and bytes left over. The largest answer
+is 12168 bytes: the fixed fields and 63 seats with records in each of the
+two sets.
+
+#### Warm
+
+The node is warm once it has received for 660 seconds without a break: the
+600 seconds in which every validator sends once, and a margin. It receives
+while its validator sets are loaded into the receiver and the public overlay
+of the masterchain shard is active; the 660 seconds begin at the later of
+the two. The full node takes the overlay to be active from the moment it
+creates the masterchain shard's actor active, which then creates the
+overlay as it starts; it does not wait for the overlay to have found peers.
+The time is measured on the monotonic clock, so setting the system clock
+forward or back changes nothing. While the node is not warm, a seat without
+a record reads "not known yet". Warm is no proof that every record arrived,
+and not warm does not mean that any is missing.
+
+The metric `build_record_cache_warm` is older than this rule and has another
+meaning: it is 1 once the validator sets are loaded.
 
 A node that is not in sync refuses the query as it refuses the others,
 unless its operator lets it serve while out of sync. The manager lets at
 most 16 of these queries be with the full node at a time and refuses the
-rest with a "not ready" error. A node of a build without the query fails it
+rest with a "not ready" error. The 16 are shared by every client of the
+lite-server, the JSON-RPC server among them, in the order they arrive: no
+share is kept for anyone, so one kind of client can leave none for another. A node of a build without the query fails it
 as an unknown query.
 
 ### The JSON-RPC method
@@ -442,19 +484,17 @@ each set with their state and record, and for each set apart the summary of
 "Summary of a set". It adds nothing of its own: no share, no threshold, no
 verdict, and no figure over both sets.
 
-- A cold cache gives `cache_warm` false and both sets null. An empty warm
-  cache gives every seat `none` and lists no version and no build.
+- Until the sets are loaded, `key_block_seqno` and both sets are null. Once
+  they are, the seats are listed whether or not `cache_warm` is true. An
+  empty cache gives every seat `none` and lists no version and no build.
 - `none` is not "old build"; it is "this node holds no record for the seat
-  now".
-- `cache_warm` true says the sets were read, not that the node has heard
-  every validator. `cache_warm_seconds` below 660 says that it has not yet:
-  a validator sends about every 600 seconds. The figure is in whole minutes
-  and stops at 660, so that it does not tell when the node started.
+  now". While `cache_warm` is false it reads "not known yet".
+- `cache_warm` is the rule of "Warm" above and nothing more.
 - `incomplete` true, with `left_out` and `unlisted`, says the lists are
   short of the sets. With members left out or unlisted, the node's
   `unknown_member_pair` counter includes their records.
-- Behind a gateway the answer is the view of the node the gateway asked.
-  Nothing in the answer names that node or tells one run of it from another.
+- Behind a gateway the answer is the view of the node the gateway asked for
+  that one call; see "Each answer is an independent snapshot" above.
 - A failure is an error and never an empty result: a node that cannot be
   reached, is not in sync or is at its bound answers a retryable error; a
   node without the query, a malformed answer, a set above the protocol's
@@ -463,8 +503,13 @@ verdict, and no figure over both sets.
 
 The server sends at most 16 of these queries that are not yet answered and
 serves at most 16 requests of the method at a time; a request past either
-bound is refused at once. A call ends 20 seconds after it began. Nothing is
-kept between calls.
+bound is refused at once. A call has a deadline 20 seconds after the server
+takes up the method. It is checked when the query is to be sent and when the
+answer is handled, and an alarm answers the call when it passes; it is not a
+bound on the whole exchange, which also includes the time before the method
+is taken up and the sending of the response. A query the call leaves behind
+keeps its slot until the path to the node is done with it. Nothing is kept
+between calls.
 
 The method is part of the versioned method set: `rpc_api` of `getVersion` is
 2 on a server that offers it.
@@ -480,7 +525,7 @@ Vectors for the method are in `test/json-rpc/vectors/validator-node-infos`.
 | work per payload | a fixed-size parse and a scan of at most 3 × 63 members | — |
 | records on their way from the overlay's callback to the cache | 256, each of one fixed size | one more is dropped in the callback, before it is queued, and counted |
 | counters | 17 results and 6 gauges, whatever is received | — |
-| readings asked of the full node through the lite-server query | 16 at a time, each answer at most 12172 bytes | one more is refused with an error |
+| readings asked of the full node through the lite-server query | 16 at a time across all clients, each answer at most 12168 bytes | one more is refused with an error |
 
 For one received record signed by an Ed25519 key the node does, at worst:
 one comparison of the length and of the 4-byte constructor, one copy of 112
