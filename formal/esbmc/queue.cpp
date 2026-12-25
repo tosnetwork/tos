@@ -147,7 +147,8 @@ using Bits256 = Hash;
 // A key of a queue: the way of the message, and from its bit 96 on the hash.
 struct ConstBitPtr {
   Hash hash;
-  int from;
+  // As wide as the hash, so that the checker adds no filling to the type.
+  std::int64_t from;
   ConstBitPtr operator+(int bits) const {
     return {hash, from + bits};
   }
