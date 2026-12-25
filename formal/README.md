@@ -287,9 +287,10 @@ address. The rules are printed as `rules/kept.h` and `rules/kept.rs`.
 `esbmc/kept.cpp` holds `compute_state` and `commit` to them, with `deactivate`, `forget_addr_rewrite_length` and `store_acc_status`.
 Five proofs, one for each thing the phases can leave (a deleted account, one without a state, one that froze just now or
 before, an active one), prove every field that is written and its order, the state a frozen hash is made of, the status that the
-transaction tells, and what the next transaction of the block finds, for amounts below 2^120 and versions 12 to 17. A debt
+transaction tells, and what the next transaction of the block finds, for amounts below 2^120 and versions 12 to 17. At version 12 an account frozen to its address is found as frozen by the next transaction of the block, where the other node finds one without a state; what is
+written is the same. A debt
 stays with an account that was deleted for the rest of the block; what is written of it has none. Cells are models as in the proof before, an address is 267 bits, and extra currencies are one bit and one cell. Not covered: the count of the cells and the hash of its
-dictionary, which are any, and only an active account is assumed to have such a hash; an account with a rewritten address; the final check of the written account against its
+dictionary, which are any, and only an active account is assumed to have such a hash; an account with a rewritten address; that the rewrite of an active account is forgotten (the call is in the text and changes nothing here); the final check of the written account against its
 schema; `serialize`, which puts the status and the hashes in the transaction; and that the phases leave one of the five.
 
 In the random test the gas used, the

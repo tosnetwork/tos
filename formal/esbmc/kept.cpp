@@ -5,7 +5,7 @@
  */
 // What a transaction leaves of the account: what `compute_state` writes, what the transaction
 // tells, and what `commit` hands to the next transaction of the block. Both are the text of the
-// node, except for its logs and for the count of the cells. Cells are models: a builder keeps
+// node, except for its logs, for the count of the cells and for the check against the schema. Cells are models: a builder keeps
 // what was written, in order, and holds the node to what a cell can hold.
 #include <cassert>
 #include <cstdint>
@@ -245,13 +245,15 @@ struct Account {
   td::RefInt256 due_payment;
   Cell total_state, code, data, library;
   int pushed = 0;
+  unsigned long long pushed_lt = 0;
 
   bool init_rewrite_addr(int, const Hash&) {
     assert(false);
     return false;
   }
-  void push_transaction(const Cell& root, unsigned long long) {
+  void push_transaction(const Cell& root, unsigned long long lt) {
     pushed = root.id;
+    pushed_lt = lt;
   }
 #include <account.inc>
 };
@@ -319,9 +321,25 @@ void leaves() {
   acc.status = nondet_int();
   __ESBMC_assume(acc.status >= Account::acc_nonexist && acc.status <= Account::acc_active);
   acc.addr = acc.addr_orig = acc.addr_rewrite = {nondet_ulong()};
-  acc.addr_rewrite_length = acc.fixed_prefix_length = 0;
+  acc.addr_rewrite_length = 0;
+  // What an earlier transaction left there has to go.
+  acc.fixed_prefix_length = nondet_int();
+  acc.storage_dict_hash = {{nondet_ulong()}, nondet_bool()};
+  acc.storage_used = {nondet_ulong(), nondet_ulong()};
+  acc.storage = {kStorage, 6};
+  acc.inner_state = {kStorage, 6};
+  acc.balance = {{nondet_int128()}, nondet_bool() ? 8 : 0};
+  acc.code = {nondet_bool() ? 21 : 0};
+  acc.data = {nondet_bool() ? 22 : 0};
+  acc.library = {nondet_bool() ? 23 : 0};
+  acc.total_state = {24};
+  acc.tick = nondet_bool();
+  acc.tock = nondet_bool();
+  acc.last_trans_hash_ = {nondet_ulong()};
+  acc.last_trans_lt_ = nondet_ulong();
   acc.state_hash = {nondet_ulong()};
-  acc.my_addr = acc.my_addr_exact = {kAddress, 1};
+  acc.my_addr = {kAddress, 3};
+  acc.my_addr_exact = {kAddress, 1};
   acc.last_trans_end_lt_ = nondet_ulong();
   acc.account_storage_stat = {{5}, nondet_bool()};
   acc.due_payment = {nondet_int128(), nondet_bool()};
@@ -421,6 +439,14 @@ void leaves() {
 
   // What the next transaction of the block finds.
   assert(t.commit(acc).id == kRoot);
+  assert(acc.pushed_lt == before.start_lt);
+  // Only an active account has a state inside.
+  assert(state.kind == (left == 3 ? kStorage : kNone));
+  assert(left != 3 || state.cell == storage);
+  assert(acc.inner_state.kind == state.kind);
+  // What was counted last is what the next count starts from.
+  assert(acc.account_storage_stat.there == (had_count || counted_anew));
+  assert(!acc.account_storage_stat || acc.account_storage_stat.held.id == (counted_anew ? 7 : 5));
   assert(acc.pushed == kRoot && acc.last_trans_hash_ == root_hash);
   assert(acc.status == static_cast<int>(told));
   assert(acc.total_state.id == total);
@@ -428,14 +454,16 @@ void leaves() {
   assert(acc.due_payment.there == before.due_payment.there && acc.due_payment.n == debt);
   assert(acc.last_paid == before.last_paid);
   assert(acc.last_trans_lt_ == before.start_lt && acc.last_trans_end_lt_ == before.end_lt);
-  if (left != 0) {
+  if (left == 0) {
+    assert(acc.storage.kind == kNone);
+    assert(acc.storage_used.cells == 0 && acc.storage_used.bits == 0);
+    assert(!acc.storage_dict_hash);
+    assert(acc.my_addr.cell == 1);
+  } else {
     assert(acc.storage.cell == storage && acc.storage.skipped == 0);
     assert(acc.storage_used.cells == t.new_storage_used.cells && acc.storage_used.bits == t.new_storage_used.bits);
     assert(acc.storage_dict_hash.there == t.new_storage_dict_hash.there);
     assert(!acc.storage_dict_hash || acc.storage_dict_hash.held == t.new_storage_dict_hash.held);
-    // What was counted last is what the next count starts from.
-    assert(acc.account_storage_stat.there == (had_count || counted_anew));
-    assert(!acc.account_storage_stat || acc.account_storage_stat.held.id == (counted_anew ? 7 : 5));
     // Without a state the address goes back to the one that is not rewritten.
     assert(acc.my_addr.cell == (told >= 2 ? 2 : 1));
     assert(acc.inner_state.kind == state.kind && acc.inner_state.cell == state.cell &&
@@ -446,8 +474,8 @@ void leaves() {
          acc.library.id == (active ? before.new_library.id : 0));
   assert(acc.tick == (active && before.new_tick) && acc.tock == (active && before.new_tock));
   assert(acc.fixed_prefix_length == (active ? before.new_fixed_prefix_length : 0));
-  // What can be put in its place: a state with this hash.
-  assert(active || acc.state_hash == (told == 2 ? hash : acc.addr));
+  // What can be put in its place: a state with this hash. An active account keeps the one it had.
+  assert(acc.state_hash == (active || told == 2 ? hash : acc.addr));
   // The state inside starts after the time, the value and the bit of an active account.
   assert(!active || state.skipped == 64 + width(value, 4) + 1 + 1 + ((before.balance.extra != 0) << 16));
 }
