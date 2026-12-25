@@ -413,7 +413,8 @@ the cells in it.
   does not happen is not proved; it is what one asks of the hash.
 
 `esbmc/written.cpp` proves over the source which form a label is given and what is written for it, how an amount is written, and the text that a cell is
-hashed as, for every label up to 1023 bits in a cell with room for it, the amounts with a length of three, four or five bits that are below 2^128, and every cell.
+hashed as, for every label up to 1023 bits in a cell with room for it, the amounts with a length of three, four or five bits that are below 2^128, and
+every ordinary cell and library cell. That an amount of another currency is refused when it is too large is not proved.
 Twelve planted errors are refuted.
 
 What the proof takes over is this: that the fields of the state are written in the order of the theory, which was
