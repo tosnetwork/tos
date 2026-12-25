@@ -2031,7 +2031,7 @@ ABOVE = (
 COUNTS = ("one_record", 'r.already_processed(message()) == counts(r) && "what a record counts"')
 COVERS = ("one_record", 'r.contains(s) == covers(r, s) && "what a record covers"')
 UPDATE = ("update", 'ok == (all && more <= 1) && "which update is taken"')
-LEFT = (
+LEFT_OUT = (
     "compacted",
     '(i >= before.list.n || covered(l, before.list.at[i])) && "what is left covers every record"',
 )
@@ -2051,7 +2051,7 @@ CUT = (
     "after_split",
     '(!meets[i] || covered(l, cut(before.list.at[i], half.shard))) && "the part of each record is covered"',
 )
-PART = ("after_split", 'from && "each is the part of a record"')
+EACH_PART = ("after_split", 'from && "each is the part of a record"')
 JOINED = (
     "after_merge",
     '(i >= other.list.n || covered(l, other.list.at[i])) && "the records of the second half are covered"',
@@ -2072,9 +2072,9 @@ QUEUE_MUTANTS = (
     (BLOCK_CPP, "return msg.enqueued_lt_ < shard_end_lt;", "return msg.enqueued_lt_ <= shard_end_lt;", "one_record", COUNTS),
     (BLOCK_CPP, "  if (!contains(other)) {\n    LOG(DEBUG)", "  if (false) {\n    LOG(DEBUG)", "update", UPDATE),
     (BLOCK_CPP, "        return found;  // ok = false: update is not simple\n", "", "update", UPDATE),
-    (BLOCK_CPP, "j != i && !mark[j] && list[j].contains(list[i])", "j != i && list[j].contains(list[i])", "compacted", LEFT),
+    (BLOCK_CPP, "j != i && !mark[j] && list[j].contains(list[i])", "j != i && list[j].contains(list[i])", "compacted", LEFT_OUT),
     (BLOCK_CPP, "  if (!tos::shard_contains(owner, msg.next_prefix_)) {\n    return false;\n  }\n", "", "some_record", SOME),
-    (BLOCK_CPP, "      list[i].shard = tos::shard_intersection(list[i].shard, new_owner.shard);\n", "", "after_split", PART),
+    (BLOCK_CPP, "      list[i].shard = tos::shard_intersection(list[i].shard, new_owner.shard);\n", "", "after_split", EACH_PART),
     (BLOCK_CPP, "    if (tos::shard_intersects(list[i].shard, new_owner.shard)) {",
      "    if (tos::shard_is_ancestor(list[i].shard, new_owner.shard)) {", "after_split", CUT),
     (BLOCK_CPP, "      if (j < i) {\n        list[j] = std::move(list[i]);\n      }\n      j++;\n    }\n  }\n  list.resize(j);\n  owner = new_owner;",
@@ -2682,6 +2682,7 @@ def mutants() -> None:
         + len(POOL_MUTANTS)
         + len(BLOCK_MUTANTS)
         + len(COUNTED_MUTANTS)
+        + len(QUEUE_MUTANTS)
     )
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
     extracted += sum(map(len, BUILDER_MUTANTS.values()))
@@ -2689,7 +2690,17 @@ def mutants() -> None:
     print(f"mutants: {sum(len(broken) for _, broken in headers) + extracted + 2} refused")
 
 
+def named_once() -> None:
+    """A second constant of one name would change what an earlier table asks for."""
+    seen: set[str] = set()
+    for name in re.findall(r"^([A-Z_]+) = ", Path(__file__).read_text(), re.M):
+        if name in seen:
+            fail(f"{name} is defined once")
+        seen.add(name)
+
+
 def main() -> None:
+    named_once()
     checks = {
         "theorems": theorems,
         "bounded": bounded,
