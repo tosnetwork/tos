@@ -473,9 +473,9 @@ inline bool balanced(Int before, Int imported, Int fees, Int created, Int minted
          block_rules::outside(u(after), u(exported), u(collected), u(burned));
 }
 inline bool balanced(const block::ValueFlow& f) {
-#define EACH(x)                                                                                                    \
-  balanced(f.from_prev_blk.x, f.imported.x, f.fees_imported.x, f.created.x, f.minted.x, f.recovered.x, f.to_next_blk.x, \
-           f.exported.x, f.fees_collected.x, f.burned.x)
+#define EACH(x)                                                                                        \
+  balanced(f.from_prev_blk.x, f.imported.x, f.fees_imported.x, f.created.x, f.minted.x, f.recovered.x, \
+           f.to_next_blk.x, f.exported.x, f.fees_collected.x, f.burned.x)
   return EACH(tomis.n) && EACH(extra.one) && EACH(extra.rest);
 #undef EACH
 }
@@ -560,18 +560,17 @@ inline void flow(bool master, int workchain) {
   const bool fees = declared.fees_collected.tomis.n == collected &&
                     declared.fees_collected.extra.one == declared.fees_imported.extra.one + paid.extra.one &&
                     declared.fees_collected.extra.rest == declared.fees_imported.extra.rest + paid.extra.rest;
-  const bool special = q.recover_create_msg_.there == !nothing(declared.recovered) &&
-                       q.mint_msg_.there == !nothing(declared.minted);
-  const bool only_master = master ? declared.minted.tomis.n == 0 && q.mint.known && same(declared.minted, q.mint.amount) &&
-                                        same(declared.fees_imported, shard_paid) && shards_readable
-                                  : nothing(declared.minted) && nothing(declared.recovered) &&
-                                        nothing(declared.fees_imported);
-  const bool carried = same(balance, after) && owes.tomis.n + declared.recovered.tomis.n ==
-                                                   owed.tomis.n + declared.fees_collected.tomis.n &&
-                       owes.extra.one + declared.recovered.extra.one ==
-                           owed.extra.one + declared.fees_collected.extra.one &&
-                       owes.extra.rest + declared.recovered.extra.rest ==
-                           owed.extra.rest + declared.fees_collected.extra.rest;
+  const bool special =
+      q.recover_create_msg_.there == !nothing(declared.recovered) && q.mint_msg_.there == !nothing(declared.minted);
+  const bool only_master =
+      master ? declared.minted.tomis.n == 0 && q.mint.known && same(declared.minted, q.mint.amount) &&
+                   same(declared.fees_imported, shard_paid) && shards_readable
+             : nothing(declared.minted) && nothing(declared.recovered) && nothing(declared.fees_imported);
+  const bool carried =
+      same(balance, after) &&
+      owes.tomis.n + declared.recovered.tomis.n == owed.tomis.n + declared.fees_collected.tomis.n &&
+      owes.extra.one + declared.recovered.extra.one == owed.extra.one + declared.fees_collected.extra.one &&
+      owes.extra.rest + declared.recovered.extra.rest == owed.extra.rest + declared.fees_collected.extra.rest;
   const bool right = balanced(declared) && sums && same(declared.created, coins(created)) && special && only_master &&
                      fees && same(declared.burned, coins(burned + destroyed)) && carried;
   const bool all_read = root.readable && readable && state_readable;

@@ -122,9 +122,24 @@ template <class T>
 using Ref = T;
 
 enum {
-  msg_import_ext, msg_import_ihr, msg_import_imm, msg_import_fin, msg_import_tr, msg_discard_fin, msg_discard_tr,
-  msg_import_deferred_fin, msg_import_deferred_tr, msg_export_ext, msg_export_imm, msg_export_new, msg_export_tr,
-  msg_export_deq, msg_export_deq_short, msg_export_tr_req, msg_export_deq_imm, msg_export_new_defer,
+  msg_import_ext,
+  msg_import_ihr,
+  msg_import_imm,
+  msg_import_fin,
+  msg_import_tr,
+  msg_discard_fin,
+  msg_discard_tr,
+  msg_import_deferred_fin,
+  msg_import_deferred_tr,
+  msg_export_ext,
+  msg_export_imm,
+  msg_export_new,
+  msg_export_tr,
+  msg_export_deq,
+  msg_export_deq_short,
+  msg_export_tr_req,
+  msg_export_deq_imm,
+  msg_export_new_defer,
   msg_export_deferred_tr
 };
 inline int tag_bits(int kind) {
@@ -284,12 +299,14 @@ extern "C" void came() {
   // The record of a message of this block names the fee itself; that it is what the envelope has left is
   // checked elsewhere.
   const Int left = here ? m.fee : m.left;
-  const bool allowed = outside || (m.whole && kind != msg_import_ihr && (here || (passing ? charge <= left : m.fee == left)));
+  const bool allowed =
+      outside || (m.whole && kind != msg_import_ihr && (here || (passing ? charge <= left : m.fee == left)));
   assert(counted == allowed && "which records are counted");
   if (counted) {
     hard_case();
     assert(cb.amounts == 2 && cb.extra_put);
-    assert(static_cast<u128>(cb.put[0]) == block_rules::import_fee(way, left, charge) && "the fees of a message that came");
+    assert(static_cast<u128>(cb.put[0]) == block_rules::import_fee(way, left, charge) &&
+           "the fees of a message that came");
     assert(static_cast<u128>(cb.put[1]) == block_rules::imported(way, m.value, left) && "what came with a message");
     assert(cb.extra == (way >= 2 ? m.extra : 0) && "the other currencies that came");
   }
@@ -306,7 +323,8 @@ extern "C" void went() {
   if (counted) {
     hard_case();
     assert(cb.amounts == 1 && cb.extra_put);
-    assert(static_cast<u128>(cb.put[0]) == (queued ? block_rules::exported(m.value, m.left) : 0) && "what went with a message");
+    assert(static_cast<u128>(cb.put[0]) == (queued ? block_rules::exported(m.value, m.left) : 0) &&
+           "what went with a message");
     assert(cb.extra == (queued ? m.extra : 0) && "the other currencies that went");
   }
 }
@@ -317,5 +335,7 @@ extern "C" void burned_part() {
   const std::uint64_t fees = nondet_ulong();
   const td::RefInt256 part = config.calculate_burned_fees(td::RefInt256{static_cast<Int>(fees), true});
   hard_case();
-  assert(part.there && static_cast<u128>(part.n) == block_rules::burnt(config.fee_burn_num, config.fee_burn_denom, fees) && "what is burned");
+  assert(part.there &&
+         static_cast<u128>(part.n) == block_rules::burnt(config.fee_burn_num, config.fee_burn_denom, fees) &&
+         "what is burned");
 }
