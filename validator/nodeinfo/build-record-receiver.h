@@ -132,10 +132,8 @@ struct ReceiverStats {
   // known. (Those dropped for lack of a permit never reach it: their count
   // is the budget's.)
   td::uint64 dropped_cold{0};
-  // Times the validator sets were read, and times a reading was ignored
-  // because a later key block's had been applied already.
+  // Times the validator sets were read.
   td::uint64 refreshes{0};
-  td::uint64 stale_refreshes{0};
   bool warm{false};
   std::size_t records{0};
   std::size_t seats{0};
@@ -155,16 +153,14 @@ class BuildRecordReceiver {
   // of the key block the configuration is of. Until the first call the
   // receiver is cold and accepts nothing.
   //
-  // Readings may arrive out of the order of their key blocks. One of a key
-  // block older than the last applied is ignored, and false is returned:
-  // it would bring back members that have left and drop the records of
-  // members that have come. The first reading is always applied. One of the
-  // same key block is applied again: it is the same configuration, so it
-  // changes nothing, and no reading is ever refused for want of a newer one.
-  bool set_validator_sets(td::uint32 key_block_seqno, const td::Ref<block::ValidatorSet> &previous,
+  // The seqno is kept with the sets it came with, in this one call, and is
+  // what a reading reports: it names the key block of the seats held and is
+  // no order of its own. The caller gives the readings in the order of
+  // their key blocks: the full node drops a late reading of an older key
+  // block before anything is derived from it, the seats and the keys the
+  // overlay authorizes alike.
+  void set_validator_sets(td::uint32 key_block_seqno, const td::Ref<block::ValidatorSet> &previous,
                           const td::Ref<block::ValidatorSet> &current, const td::Ref<block::ValidatorSet> &next);
-  // The same without the order of key blocks, for a caller that has one
-  // reading at a time.
   void set_members(const MemberSets &sets);
 
   // One delivery of the simple-broadcast entry. Absent while cold, the
@@ -200,7 +196,8 @@ class BuildRecordReceiver {
   std::array<td::uint64, kVerdictCount> verdicts_{};
   td::uint64 dropped_cold_{0};
   td::uint64 refreshes_{0};
-  td::uint64 stale_refreshes_{0};
+  // The number given with the last call of set_validator_sets; absent
+  // before the first.
   std::optional<td::uint32> sets_seqno_;
   // The monotonic clock's value when the current stretch of receiving
   // began; absent while not receiving.
