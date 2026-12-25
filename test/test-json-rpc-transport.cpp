@@ -1441,7 +1441,7 @@ TEST(JsonRpcTransport, get_version_reports_the_process_build_and_role_on_every_r
     for (bool with_key : {false, true}) {
       auto backend_queries = std::make_shared<std::atomic<int>>(0);
       const std::string result = "{\"client\":\"tos\",\"commit\":\"" + kBuildCommit + "\",\"commit_date\":\"" +
-                                 kBuildCommitDate + "\",\"rpc_api\":1,\"role\":\"" + role.name + "\"}";
+                                 kBuildCommitDate + "\",\"rpc_api\":2,\"role\":\"" + role.name + "\"}";
       with_json_rpc(
           version_options(with_key, role.role, kBuildCommit, kBuildCommitDate, backend_queries), [&](int port) {
             const std::string key = with_key ? kApiKey : "";
@@ -1496,7 +1496,7 @@ TEST(JsonRpcTransport, get_version_reports_null_for_missing_or_malformed_build_v
       exchange(port, post(R"({"jsonrpc":"2.0","id":1,"method":"getVersion"})", false), status, body);
       ASSERT_EQ(status, std::string("HTTP/1.1 200 OK"));
       ASSERT_EQ(body, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"client\":\"tos\"," + c.expect +
-                          "\"rpc_api\":1,\"role\":\"node\"}}");
+                          "\"rpc_api\":2,\"role\":\"node\"}}");
     });
   }
 }

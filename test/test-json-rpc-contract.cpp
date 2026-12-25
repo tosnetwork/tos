@@ -385,11 +385,11 @@ TEST(JsonRpcContract, version_result_is_one_fixed_object) {
                         "\"rpc_api\":null,\"role\":\"gateway\"}"));
   // A server that offers the whole versioned method set states its version
   // as a JSON number; every other member is unchanged.
-  ASSERT_EQ(rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::node, 1),
+  ASSERT_EQ(rpc::version_result(kCommit, kCommitDate, rpc::ServerRole::node, rpc::kRpcApiVersion),
             std::string("{\"client\":\"tos\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\","
-                        "\"commit_date\":\"2026-01-02 03:04:05 +0800\",\"rpc_api\":1,\"role\":\"node\"}"));
-  ASSERT_EQ(rpc::version_result("", "", rpc::ServerRole::gateway, 1),
-            std::string("{\"client\":\"tos\",\"commit\":null,\"commit_date\":null,\"rpc_api\":1,"
+                        "\"commit_date\":\"2026-01-02 03:04:05 +0800\",\"rpc_api\":2,\"role\":\"node\"}"));
+  ASSERT_EQ(rpc::version_result("", "", rpc::ServerRole::gateway, rpc::kRpcApiVersion),
+            std::string("{\"client\":\"tos\",\"commit\":null,\"commit_date\":null,\"rpc_api\":2,"
                         "\"role\":\"gateway\"}"));
   // A refused value leaves no trace of itself in the answer.
   auto hostile = rpc::version_result(kCommit + "\",\"host\":\"x", "2026-01-02 03:04:05 +0800\n", rpc::ServerRole::node,

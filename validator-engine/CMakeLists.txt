@@ -72,6 +72,8 @@ set(VALIDATOR_ENGINE_JSON_RPC_SOURCE
   json-rpc-server-config.cpp
   json-rpc-server-production.h
   json-rpc-server-production.cpp
+  json-rpc-server-nodeinfo.h
+  json-rpc-server-nodeinfo.cpp
   json-rpc-server-explorer.cpp
   json-rpc-server-token.cpp
   json-rpc-server-utils.cpp

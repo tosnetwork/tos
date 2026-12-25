@@ -72,6 +72,7 @@
 #include "validator/certificate-sender-gate.h"
 #include "validator/impl/config.hpp"
 #include "validator/measurement/measurement-contract.h"
+#include "validator/nodeinfo/build-record-sender.h"
 #include "validator/state-download-buffer.h"
 #include "validator/wc0-block-hook.h"
 
@@ -2739,11 +2740,16 @@ void ValidatorEngine::start_full_node() {
       full_node_id_, validator_options_->zero_block_id().file_hash, full_node_options, keyring_.get(), adnl_.get(),
       default_dht_node_.is_zero() ? td::actor::ActorId<tos::dht::Dht>{} : dht_nodes_[default_dht_node_].get(),
       overlay_manager_.get(), validator_manager_.get(), full_node_client_.get(), db_root_, std::move(P));
+  td::actor::send_closure(exporter_.get(),
+                          &tos::PrometheusExporter::register_collector<tos::validator::fullnode::FullNode>, "full_node",
+                          full_node_.get());
   for (const auto &[id, references] : local_validator_adnl_ids_) {
     for (std::size_t i = 0; i < references; ++i) {
       td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::add_validator_adnl_id, id);
     }
   }
+  td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::set_local_build_record_seats,
+                          local_build_record_seats_);
   for (auto &[c, shards] : config_.collators) {
     for (auto &_ : shards) {
       td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::add_collator_adnl_id, c);
@@ -3767,6 +3773,10 @@ tos::PublicKeyHash ValidatorEngine::find_local_validator_for_cert_issuing() {
 
 void ValidatorEngine::update_local_pq_validator_adnl_ids() {
   std::set<tos::adnl::AdnlNodeIdShort> next;
+  // The seats this node reports its build for: the same check as below, for
+  // the current and the next set only, with each pair kept as its descriptor
+  // gives it instead of being folded into a set of transport keys.
+  std::vector<tos::nodeinfo::MemberPair> build_record_seats;
   if (config_.pq_consensus) {
     std::set<tos::PublicKeyHash> configured;
     for (const auto &[id, category] : config_.adnl_ids) {
@@ -3784,6 +3794,8 @@ void ValidatorEngine::update_local_pq_validator_adnl_ids() {
         }
       }
     }
+    const tos::nodeinfo::LocalIdentity identity{config_.pq_consensus->validator_id, held_keys};
+    build_record_seats = tos::nodeinfo::local_seats(validator_set_, validator_set_next_, {&identity, 1}, configured);
   }
   for (const auto &id : local_pq_validator_adnl_ids_) {
     if (!next.contains(id)) {
@@ -3796,6 +3808,15 @@ void ValidatorEngine::update_local_pq_validator_adnl_ids() {
     }
   }
   local_pq_validator_adnl_ids_ = std::move(next);
+  // After the transport keys above, so that the full node has a seat's key
+  // registered by the time it hears of the seat.
+  if (build_record_seats != local_build_record_seats_) {
+    local_build_record_seats_ = std::move(build_record_seats);
+    if (!full_node_.empty()) {
+      td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::set_local_build_record_seats,
+                              local_build_record_seats_);
+    }
+  }
 }
 
 void ValidatorEngine::add_local_validator_adnl_id(tos::adnl::AdnlNodeIdShort id) {

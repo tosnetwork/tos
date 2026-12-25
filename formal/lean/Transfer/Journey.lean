@@ -249,14 +249,25 @@ theorem arrived_transfer {p q : Prices A} (hp : p.Sane) (hq : q.Sane) {sender re
   simp only [heldBy, Inbound.credit, Msg.held] at h1
   exact ⟨(run_sends first hm).1, by omega⟩
 
-/-- **Another currency comes back whole.** Of the `had` that the sender had it sent `came`; the message
-bounced, and the sender has `had` again and the receiver what it had. -/
-theorem carried_there_and_back {had came held : Nat} (h : came ≤ had) (b : Bounce) :
-    let sender := (carriedOn had 0 came).map (·.kept)
-    let receiver := carried .sent held came
-    sender = some (had - came) ∧ receiver.kept = held ∧
-      (carried b (had - came) receiver.back).kept + (carried b (had - came) receiver.back).back = had := by
-  have : ¬ had < came := by omega
-  cases b <;> simp [carriedOn, carried, this] <;> omega
+/-- **Another currency comes back whole.** Of the `had` that the sender had, `came` went with a message that the receiver
+sent back: all of it comes back, and when the sender has received it, it has `had` again. -/
+theorem whole_again {p q : Prices A} {sender receiver : A} {had came held left rent gas fine rent' gas' fine' h : Nat}
+    {returned returned' : Bool} {size size' : Size} {m x : Msg A} {r r' : Received A} (_ : came ≤ had)
+    (there : received q receiver held rent m gas fine returned size = some r) (hx : r.out = some x)
+    (back : received p sender left rent' x gas' fine' returned' size' = some r') :
+    (carried r.bounce h came).back = came ∧
+      (carried r'.bounce (had - came) (carried r.bounce h came).back).kept = had := by
+  have h1 := back_has_a_message there h came
+  rw [hx] at h1
+  simp only [Option.isSome_some, ite_true] at h1
+  have ⟨_, _, _, hb, _⟩ := returned_within_value there hx
+  have none := received_sends_nothing hb back
+  have h2 := back_has_a_message back (had - came) came
+  rw [none] at h2
+  have h3 := carried_conserves r'.bounce (had - came) came
+  have h4 : (carried r'.bounce (had - came) came).sent = 0 := by cases r'.bounce <;> rfl
+  simp only [Option.isSome_none, Bool.false_eq_true, ite_false] at h2
+  rw [h1]
+  exact ⟨rfl, by omega⟩
 
 end Transfer

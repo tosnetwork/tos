@@ -113,6 +113,9 @@ struct CellBuilder {
   }
   bool coins(Int n) {
     assert(amounts < 2 && !extra_put && n >= 0);
+    if (n >= Int{1} << 120) {
+      return false;
+    }
     put[amounts++] = n;
     return true;
   }
@@ -299,8 +302,10 @@ extern "C" void came() {
   // The record of a message of this block names the fee itself; that it is what the envelope has left is
   // checked elsewhere.
   const Int left = here ? m.fee : m.left;
+  // What came has to fit an amount.
+  const bool fits = here || m.value + left < Int{1} << 120;
   const bool allowed =
-      outside || (m.whole && kind != msg_import_ihr && (here || (passing ? charge <= left : m.fee == left)));
+      outside || (m.whole && fits && kind != msg_import_ihr && (here || (passing ? charge <= left : m.fee == left)));
   assert(counted == allowed && "which records are counted");
   if (counted) {
     hard_case();
@@ -317,9 +322,10 @@ extern "C" void went() {
   vm::CellSlice cs{vm::CellSlice::Record, kind};
   vm::CellBuilder cb;
   const bool counted = OutMsg{}.get_export_value(cb, cs, version());
-  assert(counted == m.whole && "which records are counted");
   const bool queued = kind == msg_export_new || kind == msg_export_tr || kind == msg_export_tr_req ||
                       kind == msg_export_new_defer || kind == msg_export_deferred_tr;
+  const bool fits = !queued || m.value + m.left < Int{1} << 120;
+  assert(counted == (m.whole && fits) && "which records are counted");
   if (counted) {
     hard_case();
     assert(cb.amounts == 1 && cb.extra_put);
