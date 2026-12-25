@@ -779,7 +779,8 @@ Transfer.Encoding.label_shortest : ∀ (most : Nat) (l : List Bool),
       c.fits →
         d.fits →
           Transfer.Encoding.Cell.root hash c = Transfer.Encoding.Cell.root hash d →
-            c = d ∨ Transfer.Encoding.Collision hash
+            c = d ∨
+              Transfer.Encoding.Clash hash (Transfer.Encoding.Cell.texts hash c) (Transfer.Encoding.Cell.texts hash d)
 @Transfer.Encoding.same_root_same_value : ∀ {α : Type} (x : Transfer.Encoding.Codec α) {hash : List Bool → List Bool},
   (∀ (t : List Bool), (hash t).length = 256) →
     ∀ {a b : α},
@@ -789,7 +790,10 @@ Transfer.Encoding.label_shortest : ∀ (most : Nat) (l : List Bool),
             (Transfer.Encoding.cellOf (x.write b)).fits →
               Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf (x.write a)) =
                   Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf (x.write b)) →
-                a = b ∨ Transfer.Encoding.Collision hash
+                a = b ∨
+                  Transfer.Encoding.Clash hash
+                    (Transfer.Encoding.Cell.texts hash (Transfer.Encoding.cellOf (x.write a)))
+                    (Transfer.Encoding.Cell.texts hash (Transfer.Encoding.cellOf (x.write b)))
 Transfer.Encoding.same_root_same_state : ∀ (x : Transfer.Encoding.Adding) {hash : List Bool → List Bool},
   (∀ (t : List Bool), (hash t).length = 256) →
     ∀ {a b : (Transfer.Encoding.state x).Value},
@@ -799,7 +803,10 @@ Transfer.Encoding.same_root_same_state : ∀ (x : Transfer.Encoding.Adding) {has
             (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write b)).fits →
               Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write a)) =
                   Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write b)) →
-                a = b ∨ Transfer.Encoding.Collision hash
+                a = b ∨
+                  Transfer.Encoding.Clash hash
+                    (Transfer.Encoding.Cell.texts hash (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write a)))
+                    (Transfer.Encoding.Cell.texts hash (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write b)))
 @Transfer.Encoding.same_finds_same_cells : ∀ {α ε : Type} {n : Nat} (c : Transfer.Encoding.Codec α)
   (x : Transfer.Encoding.Total α ε) {t u : Transfer.Encoding.Tree α},
   Transfer.Encoding.Tree.fits n t →
