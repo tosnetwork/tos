@@ -164,8 +164,10 @@ struct SenderStats {
 //
 // Rounds. A round sends one record for every eligible pair. The first round
 // is due kNewPairDelay after a pair became eligible, and when several did,
-// after the last of them: no pair's first record is sent sooner than
-// kNewPairDelay after the pair became eligible. After each of the first
+// after the last of them: until the node's first round has sent, no pair's
+// record is sent sooner than kNewPairDelay after the pair became eligible.
+// That holds before the first round only; see "Extra" for the rounds after
+// it. After each of the first
 // kSendBurstRounds - 1 rounds that sent something the next is due
 // kSendBurstSpacing later, after every later one kSendPeriod later. A round
 // that is due while no pair is eligible is counted and the next is due
@@ -174,10 +176,10 @@ struct SenderStats {
 // Extra. A pair that becomes eligible is sent once kNewPairDelay after it
 // did, each pair by its own time: a pair that becomes eligible later does not
 // postpone an earlier one. A round after the first that is due before a
-// pair's time sends every eligible pair and with them all that wait. A pair
-// that stays eligible, for example
-// one that moves from the next set to the current one, is not sent again for
-// that.
+// pair's time sends every eligible pair and with them all that wait, so such
+// a pair's record can go out sooner than kNewPairDelay after the pair became
+// eligible. A pair that stays eligible, for example one that moves from the
+// next set to the current one, is not sent again for that.
 //
 // Readiness. Nothing is sent before the overlay reports at least one
 // neighbour. An attempt that cannot send stays due and is looked at again

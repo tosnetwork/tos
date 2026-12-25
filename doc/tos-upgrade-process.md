@@ -194,6 +194,8 @@ The release mechanism depends on the change category.
 
 This two-phase approach (binary update, then config activation) ensures that the network does not fork during the upgrade window.
 
+Between steps 2 and 3, the builds the validator seats report and the protocol version each supports can be read from any node; see "For operators" in [node-build-record.md](node-build-record.md#for-operators). The figures are self-reported and are neither a vote nor a forecast of one.
+
 **API changes:**
 
 1. Binary update containing the new API behavior is released.
