@@ -495,6 +495,27 @@ class Harness {
     }
     push_local_seats();
   }
+  // From here on the node's schedule runs on the scheduler's own clock, the
+  // one its timer is set by, and `issued_at` follows it. The test then moves
+  // that clock with pass() and never has the node look at its schedule: only
+  // the node's own timer does.
+  void use_the_schedulers_clock() {
+    const double start = td::Time::now();
+    const td::int64 wall = clock_->wall;
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNodeImpl::set_build_record_clock,
+                              FullNodeImpl::BuildRecordClock{
+                                  [] { return td::Time::now(); },
+                                  [start, wall] { return wall + static_cast<td::int64>(td::Time::now() - start); }});
+    });
+    settle();
+  }
+  // The scheduler's clock moves on by `seconds` and the scheduler runs what
+  // is due. Nothing is sent to the node.
+  void pass(double seconds) {
+    td::Time::jump_in_future(td::Time::now() + seconds);
+    settle();
+  }
   // The node is given another transport address: its shards delete their
   // overlays and create them again.
   void update_adnl_id(adnl::AdnlNodeIdShort id) {
@@ -1178,4 +1199,48 @@ TEST(FullNodeBuildRecordSend, TwoRecordsInOneSecondAreBothAccepted) {
   ASSERT_EQ(2u, h.received_count("accept"));
   ASSERT_EQ(0u, h.received_count("not_newer"));
   ASSERT_TRUE(*h.cached(n.a.pair()) == decoded(second[0]));
+}
+
+// The node's own timer, with nothing telling the node to look at its
+// schedule: the scheduler's clock is moved and the scheduler runs. The retry
+// ten seconds after an attempt that found no neighbour, the next retry after
+// that, the record once there is a neighbour, and the round a minute later
+// each happen because the timer fired and was set again.
+TEST(FullNodeBuildRecordSend, TheNodesTimerDrivesTheSchedule) {
+  const auto a = seat(1, 1);
+  const auto b = seat(2, 2);
+  Harness h;
+  h.use_the_schedulers_clock();
+  h.overlays().neighbours = 0;
+  h.register_key(a.transport);
+  h.local_identity(identity_of(a), {a.transport});
+  h.key_block({}, {a, b});
+  // The first attempt came with the key block: asked, nobody there.
+  ASSERT_EQ(1u, h.overlays().asked);
+  ASSERT_EQ(1u, h.sent_count("no_neighbour"));
+
+  // Short of the recheck nothing happens.
+  h.pass(ni::kSendRecheck - 2);
+  ASSERT_EQ(1u, h.overlays().asked);
+  // At the recheck the timer fires and the node asks again.
+  h.pass(3);
+  ASSERT_EQ(2u, h.overlays().asked);
+  ASSERT_EQ(2u, h.sent_count("no_neighbour"));
+  // And again: the timer was set anew when it had fired.
+  h.pass(ni::kSendRecheck + 1);
+  ASSERT_EQ(3u, h.overlays().asked);
+  ASSERT_TRUE(h.take_sent().empty());
+
+  // A neighbour appears. Nothing tells the node; its next recheck sends.
+  h.overlays().neighbours = 1;
+  ASSERT_TRUE(h.take_sent().empty());
+  h.pass(ni::kSendRecheck + 1);
+  ASSERT_EQ(1u, h.take_sent().size());
+  ASSERT_EQ(1u, h.sent_count("handed_over"));
+  // The second round, a minute on, and not before.
+  h.pass(ni::kSendBurstSpacing - 5);
+  ASSERT_TRUE(h.take_sent().empty());
+  h.pass(6);
+  ASSERT_EQ(1u, h.take_sent().size());
+  ASSERT_EQ(2u, h.sent_count("handed_over"));
 }
