@@ -779,11 +779,13 @@ validator sets replaces the rules of the overlay that exists and loads new
 sets into the receiver; it interrupts nothing and does not begin the time
 anew.
 
-A node that takes no part in the public overlay never reports warm. A full
-node that takes its blocks from an external master through a client creates
-no public overlay for the masterchain and installs no receive rules, so no
-record can reach it: once its sets are loaded it lists the seats, without
-records, and `cache_warm` stays false for as long as it runs.
+A node whose path for receiving on the masterchain's public overlay is never
+confirmed never reports warm. A full node that takes its blocks from an
+external master through a client installs no receive rules and asks for no
+confirmation: once its sets are loaded it lists the seats and `cache_warm`
+stays false for as long as it runs. This says what the node can receive and
+nothing of how it synchronizes; such a node may still create the overlay,
+for example when its address changes.
 
 The time is measured on the monotonic clock, so setting the system clock
 forward or back changes nothing. While the node is not warm, a seat without
@@ -853,7 +855,8 @@ Vectors for the method are in `test/json-rpc/vectors/validator-node-infos`.
 | readings asked of the full node through the lite-server query | 16 at a time across all clients, each answer at most 12168 bytes | one more is refused with an error |
 | records sent | one per eligible pair and attempt; the pairs are a subset of the admitted seats | — |
 | pairs waiting for their extra record | each eligible pair at most once, so at most the admitted seats | — |
-| requests to the overlay manager for the neighbour count | one in existence at a time, until it completes or is destroyed; its answer is waited for 10 seconds | no further request is made; a late answer is refused |
+| requests of the sender to the overlay manager for the neighbour count | one in existence at a time, until it completes or is destroyed; its answer is waited for 10 seconds | no further request is made; a late answer is refused |
+| requests to the overlay manager that confirm the masterchain overlay | one for each overlay the shard creates, with no timeout; one that fails is made again when the sets are next read | an answer for an overlay that has been replaced is refused |
 
 For one received record signed by an Ed25519 key the node does, at worst:
 one comparison of the length and of the 4-byte constructor, one copy of 112
