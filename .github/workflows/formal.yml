@@ -13,6 +13,9 @@ on:
       - crypto/block/transaction.h
       - crypto/block/mc-config.h
       - crypto/block/block.cpp
+      - crypto/block/block-parse.cpp
+      - crypto/smartcont/tos-shielded-pool-v1.fc
+      - crypto/smartcont/shielded/*.fc
       - crypto/common/refint.h
       - crypto/common/refint.cpp
       - validator/impl/collator.cpp
