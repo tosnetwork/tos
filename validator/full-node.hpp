@@ -207,6 +207,9 @@ class FullNodeImpl : public FullNode {
 
   PublicKeyHash sign_cert_by_;
   std::vector<PublicKeyHash> validator_transport_roots_;
+  // The key block whose configuration the roots above, and everything else
+  // got_key_block_config derives, were last taken from.
+  std::optional<BlockSeqno> applied_key_block_seqno_;
   ValidatorAdnlRefCounts local_validator_adnl_ids_;
   // The node's own build records. The seats are the engine's verified pairs;
   // the sender decides when a record is due for those of them that are

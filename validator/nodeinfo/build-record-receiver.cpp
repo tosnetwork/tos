@@ -67,16 +67,11 @@ void DeliveryBudget::Permit::reset() {
 BuildRecordReceiver::BuildRecordReceiver(const td::Bits256 &zero_state_file_hash) : cache_(zero_state_file_hash) {
 }
 
-bool BuildRecordReceiver::set_validator_sets(td::uint32 key_block_seqno, const td::Ref<block::ValidatorSet> &previous,
+void BuildRecordReceiver::set_validator_sets(td::uint32 key_block_seqno, const td::Ref<block::ValidatorSet> &previous,
                                              const td::Ref<block::ValidatorSet> &current,
                                              const td::Ref<block::ValidatorSet> &next) {
-  if (sets_seqno_.has_value() && key_block_seqno < *sets_seqno_) {
-    add_saturating(stale_refreshes_, 1);
-    return false;
-  }
   sets_seqno_ = key_block_seqno;
   set_members(member_sets_from(previous, current, next));
-  return true;
 }
 
 void BuildRecordReceiver::set_members(const MemberSets &sets) {
@@ -105,7 +100,6 @@ ReceiverStats BuildRecordReceiver::stats() const {
   stats.verdicts = verdicts_;
   stats.dropped_cold = dropped_cold_;
   stats.refreshes = refreshes_;
-  stats.stale_refreshes = stale_refreshes_;
   stats.warm = warm_;
   stats.records = cache_.record_count();
   stats.seats = cache_.seat_count();

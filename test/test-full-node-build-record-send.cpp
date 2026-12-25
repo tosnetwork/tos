@@ -503,6 +503,16 @@ class Harness {
     push_local_seats();
   }
 
+  // The node alone reads the configuration of key block `seqno`, whichever
+  // key block it read last: the completion of one read among several. The
+  // engine's own reading is not touched.
+  void node_reads_key_block(BlockSeqno seqno, const std::vector<Seat> &previous, const std::vector<Seat> &current) {
+    td::Ref<ConfigHolder> config{td::Ref<Config>{true, previous, current, std::vector<Seat>{}}};
+    scheduler_.run_in_context(
+        [&] { td::actor::send_closure(node_, &FullNodeImpl::got_key_block_config, std::move(config), seqno); });
+    settle();
+  }
+
   // A simple broadcast as the overlay's dedicated entry delivers it once the
   // signature of an Ed25519 key has been verified.
   void deliver(const PublicKey &source, td::Slice payload) {
@@ -1013,4 +1023,46 @@ TEST(FullNodeBuildRecordSend, TwoRecordsInOneSecondAreBothAccepted) {
   ASSERT_EQ(2u, h.received_count("accept"));
   ASSERT_EQ(0u, h.received_count("not_newer"));
   ASSERT_TRUE(*h.cached(n.a.pair()) == decoded(second[0]));
+}
+
+// The configurations of two key blocks may reach the node in the other
+// order. One of an older key block than the last applied sends nothing and
+// leaves the seats the node reports as they were, whether it would have
+// brought a seat of this node back or taken one away.
+TEST(FullNodeBuildRecordSend, ALateOlderKeyBlockSendsNothing) {
+  ValidatorNode n;
+  auto &h = n.h;
+  ASSERT_EQ(1u, h.take_sent().size());
+  ASSERT_EQ(1u, h.metrics().at("build_record_send_eligible_pairs"));
+
+  // Key block 20: A has left. The engine has not told the node so yet.
+  h.node_reads_key_block(20, {n.a, n.b}, {n.b});
+  ASSERT_EQ(0u, h.metrics().at("build_record_send_eligible_pairs"));
+  ASSERT_TRUE(h.overlays().sent.empty());
+  const auto asked = h.overlays().stats_asked;
+  const auto sent = h.sent_count("sent");
+
+  // The reading of key block 10, in which A still sat, completes late: A's
+  // seat does not come back and no record goes out for it, now or at the
+  // next look at the schedule.
+  h.node_reads_key_block(10, {}, {n.a, n.b});
+  ASSERT_EQ(0u, h.metrics().at("build_record_send_eligible_pairs"));
+  ASSERT_EQ(asked, h.overlays().stats_asked);
+  h.advance(ni::kNewPairDelay);
+  ASSERT_TRUE(h.overlays().sent.empty());
+  ASSERT_EQ(sent, h.sent_count("sent"));
+
+  // Key block 30: A sits again, and its record goes out once, after the
+  // wait of a seat that has come.
+  h.node_reads_key_block(30, {n.b}, {n.a, n.b});
+  ASSERT_EQ(1u, h.metrics().at("build_record_send_eligible_pairs"));
+  h.advance(ni::kNewPairDelay);
+  ASSERT_EQ(1u, h.take_sent().size());
+  // A late reading that lacks A takes nothing away: the seat stays and the
+  // overlay is not asked again before the schedule says so.
+  const auto asked_again = h.overlays().stats_asked;
+  h.node_reads_key_block(20, {n.a, n.b}, {n.b});
+  ASSERT_EQ(1u, h.metrics().at("build_record_send_eligible_pairs"));
+  ASSERT_EQ(asked_again, h.overlays().stats_asked);
+  ASSERT_TRUE(h.overlays().sent.empty());
 }

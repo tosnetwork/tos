@@ -608,6 +608,19 @@ td::actor::ActorId<FullNodeShard> FullNodeImpl::get_shard(AccountIdPrefixFull ds
 }
 
 void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config, BlockSeqno key_block_seqno) {
+  // The configurations of two key blocks are read independently and may
+  // arrive here in the other order. One of a key block older than the last
+  // applied changes nothing: everything below, the keys the overlays
+  // authorize and the seats of the build records alike, comes from one
+  // configuration, that of the latest key block applied. The first to
+  // arrive is always applied, and one of the same key block is applied
+  // again, being the same configuration.
+  if (applied_key_block_seqno_.has_value() && key_block_seqno < *applied_key_block_seqno_) {
+    VLOG(FULL_NODE_WARNING) << "ignoring the configuration of key block " << key_block_seqno << ": that of key block "
+                            << *applied_key_block_seqno_ << " is already applied";
+    return;
+  }
+  applied_key_block_seqno_ = key_block_seqno;
   std::vector<PublicKeyHash> keys;
   for (td::int32 i = -1; i <= 1; i++) {
     auto r = config->get_total_validator_set(i < 0 ? i : 1 - i);
@@ -623,16 +636,13 @@ void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config, BlockSeqno
   validator_transport_roots_ = canonical_validator_transport_roots(std::move(keys));
   CHECK(!validator_transport_roots_.empty());
   // The same three sets, as seats: a record is kept only for a member of one
-  // of them, so they are read again at every key block. The readings of two
-  // key blocks may complete out of order; the seats take them in the order
-  // of the key blocks and ignore one that comes late.
-  const bool seats_read =
-      build_records_.set_validator_sets(key_block_seqno, config->get_total_validator_set(-1),
-                                        config->get_total_validator_set(0), config->get_total_validator_set(1));
-  if (seats_read && !build_records_warm_since_.has_value()) {
+  // of them, so they are read again at every key block.
+  build_records_.set_validator_sets(key_block_seqno, config->get_total_validator_set(-1),
+                                    config->get_total_validator_set(0), config->get_total_validator_set(1));
+  if (!build_records_warm_since_.has_value()) {
     build_records_warm_since_ = static_cast<td::int64>(td::Clocks::system());
   }
-  if (const auto stats = build_records_.stats(); seats_read && stats.incomplete) {
+  if (const auto stats = build_records_.stats(); stats.incomplete) {
     LOG(WARNING) << "node build records: the seats are not all the members of the validator sets: left_out="
                  << stats.left_out << " unlisted=" << stats.unlisted;
   }

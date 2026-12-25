@@ -438,50 +438,6 @@ TEST(BuildRecordReceive, ReadsTheSetsAndReportsAnUnlistedMember) {
 
 // The counters as the node's metrics endpoint shows them: one result per
 // verdict name and per kind of drop, and the cache's state as gauges.
-// The validator sets are taken in the order of their key blocks, whatever
-// order the readings arrive in: one of an older key block than the last
-// applied is ignored, so it cannot bring back a member that left or drop the
-// record of a member that came.
-TEST(BuildRecordReceive, AnOlderKeyBlockDoesNotReplaceANewerOne) {
-  ni::BuildRecordReceiver receiver(kNetwork);
-  const auto a = validator(1);
-  const auto b = validator(2);
-  const auto c = validator(3);
-  const auto set_of = [](std::vector<Validator> validators) {
-    std::vector<tos::ValidatorDescr> descriptors;
-    for (const auto &v : validators) {
-      descriptors.push_back(tos::ValidatorDescr{tos::Ed25519_PublicKey{v.id}, 1, v.transport_id()});
-    }
-    return td::Ref<block::ValidatorSet>{true, 0, tos::ShardIdFull{}, std::move(descriptors)};
-  };
-  const auto id = [](const Validator &v) { return block::classical_validator_id(tos::Ed25519_PublicKey{v.id}).value; };
-  const auto older = set_of({a, b});
-  const auto newer = set_of({a, c});
-
-  // The first reading is applied whatever its key block.
-  ASSERT_TRUE(receiver.set_validator_sets(20, {}, newer, {}));
-  ASSERT_TRUE(deliver(receiver, c, record(id(c), kNow)) == ni::Verdict::accept);
-  // The reading of an older key block arrives late.
-  ASSERT_TRUE(!receiver.set_validator_sets(10, {}, older, {}));
-  auto stats = receiver.stats();
-  ASSERT_EQ(1u, stats.refreshes);
-  ASSERT_EQ(1u, stats.stale_refreshes);
-  ASSERT_EQ(1u, stats.records);
-  ASSERT_TRUE(deliver(receiver, b, record(id(b), kNow)) == ni::Verdict::unknown_member_pair);
-  ASSERT_TRUE(deliver(receiver, c, record(id(c), kNow + 1)) == ni::Verdict::accept);
-
-  // The same key block again is applied and changes nothing.
-  ASSERT_TRUE(receiver.set_validator_sets(20, {}, newer, {}));
-  ASSERT_EQ(1u, receiver.stats().records);
-  ASSERT_EQ(2u, receiver.stats().refreshes);
-  // A newer one is applied.
-  ASSERT_TRUE(receiver.set_validator_sets(21, {}, older, {}));
-  ASSERT_EQ(0u, receiver.stats().records);
-  ASSERT_TRUE(deliver(receiver, b, record(id(b), kNow)) == ni::Verdict::accept);
-  ASSERT_TRUE(!receiver.set_validator_sets(20, {}, newer, {}));
-  ASSERT_EQ(1u, receiver.stats().records);
-}
-
 TEST(BuildRecordReceive, CountersAreExposedByName) {
   ni::BuildRecordReceiver receiver(kNetwork);
   const auto a = validator(1);

@@ -330,23 +330,19 @@ anything, and nothing a record says changes what the node does.
 
    The node reads each key block's configuration from its database, one
    read per key block, and two reads may complete in the other order than
-   their key blocks came in. The cache takes the lists in the order of the
-   key blocks: each reading carries the masterchain seqno of its key block,
-   and one of an older key block than the last applied is ignored. Otherwise
-   a late reading would bring back members that have left and drop the
-   records of members that have come, until the next key block. The first
-   reading is always applied; one of the same key block is applied again and
-   changes nothing. A reading that fails is not applied, as before: the
-   cache keeps the lists it has until a later key block is read.
-
-   Only the seats are ordered this way. The keys the overlay authorizes are
-   taken from each reading as it completes, as they always were, so after a
-   late reading the overlay can authorize the keys of the older key block
-   while the seats are those of the newer one, until the next key block is
-   read. In that time the record of a validator that is new in the later
-   key block can be stopped by the overlay before it reaches the cache, and
-   its seat reads `none`. No record is ever attached to another seat because
-   of it; a missing record is not a statement about the build.
+   their key blocks came in. The full node takes the configurations in the
+   order of the key blocks: each reading carries the masterchain seqno of
+   its key block, and one of an older key block than the last applied
+   changes nothing at all, neither the keys the overlays authorize nor the
+   seats. Both are always those of one key block, the latest applied, so a
+   validator the overlay lets through is one the cache has a seat for, and
+   the other way round. The first reading is always applied; one of the same
+   key block is applied again, being the same configuration. A reading that
+   fails is not applied: the node keeps what it has until a later key block
+   is read, and in that time a validator that is new in the key block whose
+   read failed is neither authorized nor seated, so its seat is not shown
+   and its record is not kept. A missing record is never a statement about
+   the build.
 
 ### What an operator sees
 
