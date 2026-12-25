@@ -218,7 +218,8 @@ limits on debt, for an active, an uninitialized and a frozen account, with and w
 on the account, and prove its state after the storage phase. The message brings any amounts of other currencies too. In the
 model a dictionary of them is two amounts below 2^120: that of one currency, whichever it is, and what the rest come to.
 This rests on what `add_extra_currency` and `sub_extra_currency` do, which was read and not proved: they add and
-subtract currency by currency and keep no entry for an amount of nothing. What the actions of a success leave of them is
+subtract currency by currency and keep no entry for an amount of nothing. That needs both to have none before; the node
+checks this of an account when it unpacks it, and of a message before its transaction is made. What the actions of a success leave of them is
 an input, no more than there was. Both callers
 collect rent from a frozen account too (`force_collect`), and so the branch that spares one below the
 limit for deletion is not covered. That the actions of a success took from the balance what they
