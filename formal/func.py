@@ -55,7 +55,9 @@ def function(text: str, name: str) -> str:
     text = plain(text)
     heads = list(
         re.finditer(
-            rf"^(\([^()]*\)|\w+)\s+{name}\(([^()]*)\)((?:\s+(?:impure|inline|inline_ref|method_id))*)\s*\{{", text, re.M
+            rf"^(\([^()]*\)|\w+)\s+{name}\(([^()]*)\)((?:\s+(?:impure|inline|inline_ref|method_id))*)\s*\{{",
+            text,
+            re.M,
         )
     )
     if len(heads) != 1:
