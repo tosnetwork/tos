@@ -8,6 +8,7 @@ on:
       - formal/**
       - tos/quorum.h
       - tos/tos-shard.h
+      - tol/extra-flags-constants.h
       - crypto/block/send-settlement.h
       - crypto/block/send-adapter.h
       - crypto/block/transaction.cpp
