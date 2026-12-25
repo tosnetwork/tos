@@ -37,6 +37,7 @@ on:
       - crypto/vm/cells/CellTraits.h
       - crypto/vm/boc.h
       - crypto/vm/boc.cpp
+      - crypto/vm/dict.cpp
       - common/global-version.h
       - .github/workflows/formal.yml
   pull_request:
