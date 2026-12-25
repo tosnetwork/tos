@@ -317,6 +317,10 @@ class FakeOverlays : public overlay::Overlays {
     require(dst == k_server, "overlay query to an unexpected peer");
     server_->serve(std::move(query), timeout, Path::overlay, std::move(promise));
   }
+  void get_overlay_neighbours_count(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                    td::Promise<td::uint32> promise) override {
+    promise.set_error(td::Status::Error("no neighbour count in this test"));
+  }
   void get_overlay_random_peers(adnl::AdnlNodeIdShort local_id, overlay::OverlayIdShort overlay, td::uint32 max_peers,
                                 td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) override {
     if (max_peers >= 3 && third_) {

@@ -1361,6 +1361,9 @@ const std::vector<JsonRpcServer::MethodEntry> &JsonRpcServer::method_table() {
       {"getBlockProduction", G,
        [](JsonRpcServer &s, td::JsonObject &p, std::string id, const std::string &,
           P r) { s.handle_getBlockProduction(p, std::move(id), std::move(r)); }},
+      {"getValidatorNodeInfos", G,
+       [](JsonRpcServer &s, td::JsonObject &p, std::string id, const std::string &,
+          P r) { s.handle_getValidatorNodeInfos(p, std::move(id), std::move(r)); }},
   };
   return table;
 }
@@ -1420,13 +1423,16 @@ void JsonRpcServer::handle_getVersion(td::JsonObject &params, std::string req_id
   // are ignored. The answer is built from this process's own options alone,
   // so it is the same whether or not the node behind the API is reachable or
   // in sync.
-  // The versioned method set is getVersion and getBlockProduction. Its
-  // version is stated only by a server that answers both; this handler runs
-  // only where getVersion is served, so the other method decides.
-  const auto *production = find_method("getBlockProduction");
-  std::optional<int> rpc_api;
-  if (production != nullptr && serves(*production)) {
-    rpc_api = block_production::kContractVersion;
+  // The versioned method set is getVersion, getBlockProduction and
+  // getValidatorNodeInfos. Its version is stated only by a server that
+  // answers all of it; this handler runs only where getVersion is served, so
+  // the other methods decide.
+  std::optional<int> rpc_api = json_rpc::kRpcApiVersion;
+  for (const char *name : {"getBlockProduction", "getValidatorNodeInfos"}) {
+    const auto *method = find_method(td::Slice(name));
+    if (method == nullptr || !serves(*method)) {
+      rpc_api.reset();
+    }
   }
   promise.set_value(
       make_json_ok(json_rpc::version_result(opts_.build_commit, opts_.build_commit_date, opts_.role, rpc_api), req_id));

@@ -82,6 +82,7 @@ class Overlay : public td::actor::Actor {
   virtual void print(td::StringBuilder &sb) = 0;
   virtual void get_overlay_random_peers(td::uint32 max_peers,
                                         td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) = 0;
+  virtual void get_neighbours_count(td::Promise<td::uint32> promise) = 0;
   virtual void add_certificate(PublicKeyHash key, std::shared_ptr<Certificate>) = 0;
   virtual void set_privacy_rules(OverlayPrivacyRules rules) = 0;
   virtual void receive_nodes_from_db(tl_object_ptr<tos_api::overlay_nodes> nodes) = 0;

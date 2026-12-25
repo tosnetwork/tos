@@ -1360,3 +1360,10 @@ engine.validator.configProposalDetail flags:# block:tosNode.blockIdExt meta:flag
 engine.validator.getElectorState flags:# block:flags.0?tosNode.blockIdExt wallets:(vector int256) = engine.validator.ElectorState;
 engine.validator.getConfigProposals flags:# block:flags.0?tosNode.blockIdExt = engine.validator.ConfigProposals;
 engine.validator.getConfigProposal flags:# block:flags.0?tosNode.blockIdExt hash:int256 = engine.validator.ConfigProposalDetail;
+
+---types---
+
+// A validator's self-reported build, broadcast for display only. Every field has a fixed
+// width, so the serialized record is exactly 112 bytes and has a single encoding. The
+// field rules and the acceptance rules are in doc/node-build-record.md.
+nodeinfo.buildRecord network:int256 validator_id:int256 issued_at:int client:int commit:int256 supported_version:int = nodeinfo.BuildRecord;

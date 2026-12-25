@@ -117,14 +117,19 @@ bool is_build_commit(td::Slice value);
 // digit belongs. Only the shape is checked, not the calendar.
 bool is_build_commit_date(td::Slice value);
 
+// The version of the versioned method set, which getVersion reports as
+// `rpc_api`. 1: getVersion and getBlockProduction. 2: getValidatorNodeInfos
+// added; the two earlier methods are unchanged.
+inline constexpr int kRpcApiVersion = 2;
+
 // The getVersion result, members in this fixed order:
 //   {"client":"tos","commit":...,"commit_date":...,"rpc_api":...,"role":...}
 // `commit` and `commit_date` are what the build recorded. Each is written as
 // a string only when it passes its check above and as null otherwise, so a
 // build without that information (or with anything else in its place) never
 // puts unchecked text on the wire. `rpc_api` is the version of the versioned
-// method set (getVersion and getBlockProduction) when the answering server
-// offers all of it, and null on a server that does not.
+// method set (getVersion, getBlockProduction and getValidatorNodeInfos) when
+// the answering server offers all of it, and null on a server that does not.
 std::string version_result(td::Slice commit, td::Slice commit_date, ServerRole role, std::optional<int> rpc_api);
 
 // What the request envelope asks for, once it has been validated.

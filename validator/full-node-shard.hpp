@@ -226,6 +226,11 @@ class FullNodeShardImpl : public FullNodeShard {
   void process_block_candidate_broadcast(PublicKeyHash src, tos_api::tosNode_Broadcast &query);
 
   void receive_broadcast(PublicKeyHash src, td::BufferSlice query);
+  void receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit);
+  // The permits of this shard's overlay callback, for a test to read.
+  std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget() const {
+    return build_record_budget_;
+  }
   void check_broadcast(PublicKeyHash src, td::BufferSlice query, td::Promise<td::Unit> promise);
   void process_external_message_broadcast(PublicKeyHash src,
                                           tos_api::tosNode_externalMessageBroadcast &message,
@@ -263,6 +268,8 @@ class FullNodeShardImpl : public FullNodeShard {
                                     td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise) override;
 
   void set_handle(BlockHandle handle, td::Promise<td::Unit> promise) override;
+  void get_build_record_neighbours(td::Promise<BuildRecordNeighbours> promise) override;
+  void send_build_record(td::uint64 overlay_generation, PublicKeyHash send_as, td::BufferSlice record) override;
 
   void start_up() override;
   void tear_down() override;
@@ -316,7 +323,7 @@ class FullNodeShardImpl : public FullNodeShard {
                     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
                     td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                     td::actor::ActorId<adnl::AdnlExtClient> client, td::actor::ActorId<FullNode> full_node, bool active,
-                    bool enable_plumtree_broadcast);
+                    bool enable_plumtree_broadcast, std::shared_ptr<nodeinfo::DeliveryBudget> build_records = nullptr);
 
  private:
   bool use_new_download() const {
@@ -337,6 +344,24 @@ class FullNodeShardImpl : public FullNodeShard {
   td::actor::ActorId<ValidatorManagerInterface> validator_manager_;
   td::actor::ActorId<adnl::AdnlExtClient> client_;
   td::actor::ActorId<FullNode> full_node_;
+  // The permits for node build records on their way from the overlay's
+  // callback to the full node, shared with that callback. The full node
+  // hands its own to the shards it creates; a shard created without one has
+  // its own.
+  std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget_;
+  // The masterchain's public overlay as the way node build records arrive:
+  // the generation of the overlay this shard created last, zero before the
+  // first, the generation the overlay manager was last asked about, and
+  // whether the receive rules of the validator keys were set.
+  td::uint64 build_record_overlay_generation_ = 0;
+  td::uint64 build_record_overlay_asked_ = 0;
+  bool build_record_rules_set_ = false;
+  void build_record_overlay_created();
+  void build_record_overlay_withdrawn();
+  void confirm_build_record_overlay();
+  void build_record_overlay_answered(td::uint64 generation, bool registered);
+  void build_record_neighbours_answered(td::uint64 generation, td::Result<td::uint32> count,
+                                        td::Promise<BuildRecordNeighbours> promise);
 
   overlay::OverlayIdFull overlay_id_full_;
   overlay::OverlayIdShort overlay_id_;

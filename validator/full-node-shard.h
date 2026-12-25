@@ -32,6 +32,15 @@ namespace validator {
 
 namespace fullnode {
 
+// What a shard's overlay answered when asked for its neighbours before a
+// node build record is sent: how many, and which overlay answered. A shard
+// numbers every overlay it creates; a record goes out only through the
+// overlay that was counted.
+struct BuildRecordNeighbours {
+  td::uint32 count{0};
+  td::uint64 overlay_generation{0};
+};
+
 class FullNodeShard : public td::actor::Actor {
  public:
   virtual ~FullNodeShard() = default;
@@ -49,6 +58,17 @@ class FullNodeShard : public td::actor::Actor {
   virtual void send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
                                     td::BufferSlice data) = 0;
   virtual void send_block_finality_broadcast(BlockFinalityBroadcast finality) = 0;
+  // The number of neighbours this shard's overlay has now: the peers a
+  // simple broadcast sent now would go to, with the generation of the
+  // overlay that was asked. An error while the shard has no overlay to ask,
+  // and for an answer of an overlay the shard has replaced since it asked.
+  virtual void get_build_record_neighbours(td::Promise<BuildRecordNeighbours> promise) = 0;
+  // One node build record as a simple broadcast with flags 0, for the
+  // overlay to sign with the transport key `send_as`. Sent only through the
+  // overlay of `overlay_generation`, the one whose neighbours were counted:
+  // if the shard has replaced that overlay, the record is dropped. Nothing
+  // is answered: the overlay gives no receipt.
+  virtual void send_build_record(td::uint64 overlay_generation, PublicKeyHash send_as, td::BufferSlice record) = 0;
 
   virtual void sign_overlay_certificate(PublicKeyHash signed_key, td::uint32 expiry_at, td::uint32 max_size,
                                         td::Promise<td::BufferSlice> promise) = 0;
@@ -96,7 +116,8 @@ class FullNodeShard : public td::actor::Actor {
       std::shared_ptr<RefusalAnswerBudget> refusal_answers, td::actor::ActorId<keyring::Keyring> keyring,
       td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
       td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlExtClient> client,
-      td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast);
+      td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast,
+      std::shared_ptr<nodeinfo::DeliveryBudget> build_records = nullptr);
 };
 
 }  // namespace fullnode

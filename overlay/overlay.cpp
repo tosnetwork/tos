@@ -923,6 +923,11 @@ void OverlayImpl::deliver_broadcast(PublicKeyHash source, td::BufferSlice data, 
   callback_->receive_broadcast_with_extra(source, overlay_id_, std::move(data), std::move(extra));
 }
 
+void OverlayImpl::deliver_simple_broadcast(SimpleBroadcastInfo info, td::BufferSlice data) {
+  delivered_.account(data.as_slice());
+  callback_->receive_simple_broadcast(std::move(info), overlay_id_, std::move(data));
+}
+
 void OverlayImpl::register_delivered_broadcast(const BroadcastHash &hash) {
   if (delivered_broadcasts_.insert(hash).second) {
     bcast_lru_.push(hash);

@@ -83,6 +83,21 @@ liteServer.nonfinal.validatorGroupInfo next_block_id:tosNode.blockId cc_seqno:in
 liteServer.nonfinal.validatorGroups groups:(vector liteServer.nonfinal.validatorGroupInfo) = liteServer.nonfinal.ValidatorGroups;
 liteServer.nonfinal.pendingShardBlocks signed_blocks:(vector tosNode.blockIdExt) candidates:(vector tosNode.blockIdExt) = liteServer.nonfinal.PendingShardBlocks;
 
+// The answering node's own view of the node build records it holds for the
+// validator sets it last read. Nothing here is chain state and nothing is
+// proven: no block is named and no proof is carried. A reader trusts the node
+// that answers. The records themselves are self-reported by validators.
+//   record       one held record; commit is 20 bytes of commit id and 12 zero bytes
+//   seat         one member of a set, in the set's order; weight is unsigned;
+//                mode.0: a record is held for the seat
+//   records      cache_warm: the node has received for 660 seconds;
+//                mode.0: the validator sets are loaded, and the masterchain seqno of the
+//                key block they were last read from; without it no seat is listed;
+//                mode.1: the next set is decided (an empty list is not an absent one)
+liteServer.nodeBuildRecord client:int commit:int256 supported_version:int issued_at:int received_at:long = liteServer.NodeBuildRecord;
+liteServer.nodeBuildSeat mode:# validator_id:int256 weight:long record:mode.0?liteServer.nodeBuildRecord = liteServer.NodeBuildSeat;
+liteServer.nodeBuildRecords mode:# zero_state_file_hash:int256 now:long cache_warm:Bool sets_seqno:mode.0?int left_out:int unlisted:int current:(vector liteServer.nodeBuildSeat) next:mode.1?(vector liteServer.nodeBuildSeat) = liteServer.NodeBuildRecords;
+
 ---functions---
 
 liteServer.getMasterchainInfo = liteServer.MasterchainInfo;
@@ -120,6 +135,11 @@ liteServer.getDispatchQueueMessages mode:# id:tosNode.blockIdExt addr:int256 aft
 liteServer.nonfinal.getValidatorGroups mode:# wc:mode.0?int shard:mode.0?long = liteServer.nonfinal.ValidatorGroups;
 liteServer.nonfinal.getCandidate id:liteServer.nonfinal.candidateId = liteServer.nonfinal.Candidate;
 liteServer.nonfinal.getPendingShardBlocks mode:# wc:mode.0?int shard:mode.0?long = liteServer.nonfinal.PendingShardBlocks;
+
+// Unproven, and takes no block: the answer is this node's view at its own
+// clock, not a property of any block. A client reads it; no node writes what
+// it reads from another node's answer into its own cache.
+liteServer.getNodeBuildRecords = liteServer.NodeBuildRecords;
 
 liteServer.queryPrefix = Object;
 liteServer.query data:bytes = Object;

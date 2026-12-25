@@ -18,6 +18,7 @@
     Copyright 2025-2026 TOS Blockchain Teams
 */
 #include <algorithm>
+#include <atomic>
 #include <type_traits>
 
 #include "adnl/utils.hpp"
@@ -33,6 +34,8 @@
 #include "net/download-state.hpp"
 #include "net/get-next-key-blocks.hpp"
 #include "net/startup-probe.hpp"
+#include "nodeinfo/build-record-receiver.h"
+#include "nodeinfo/build-record-sender.h"
 #include "td/utils/JsonBuilder.h"
 #include "td/utils/Random.h"
 #include "td/utils/SharedSlice.h"
@@ -175,6 +178,30 @@ void FullNodeShardImpl::create_overlay() {
     void receive_broadcast(PublicKeyHash src, overlay::OverlayIdShort overlay_id, td::BufferSlice data) override {
       td::actor::send_closure(node_, &FullNodeShardImpl::receive_broadcast, src, std::move(data));
     }
+    // A node build record is read only here: from a simple broadcast, whose
+    // verified key is at hand, of the masterchain's overlay. Everything else,
+    // and a record on any other shard, goes on as a broadcast of any kind
+    // does, at the cost it always had. What is a record is decided on this
+    // thread, before anything is queued, so that a record is queued only
+    // with a permit and in a form of fixed size.
+    void receive_simple_broadcast(overlay::SimpleBroadcastInfo info, overlay::OverlayIdShort overlay_id,
+                                  td::BufferSlice data) override {
+      if (!nodeinfo::takes_build_record(masterchain_, data.as_slice())) {
+        receive_broadcast(info.source.compute_short_id(), overlay_id, std::move(data));
+        return;
+      }
+      // Nothing is copied or hashed for a record that finds no permit.
+      auto permit = nodeinfo::DeliveryBudget::take(build_records_);
+      if (!permit) {
+        return;
+      }
+      auto delivery = nodeinfo::Delivery::of_payload(data.as_slice());
+      if (!delivery) {
+        return;
+      }
+      delivery->set_source(info.source, info.signature_size, info.flags);
+      td::actor::send_closure(node_, &FullNodeShardImpl::receive_build_record, *delivery, std::move(permit));
+    }
     void check_broadcast(PublicKeyHash src, overlay::OverlayIdShort overlay_id, td::BufferSlice data,
                          td::Promise<td::Unit> promise) override {
       td::actor::send_closure(node_, &FullNodeShardImpl::check_broadcast, src, std::move(data), std::move(promise));
@@ -182,11 +209,15 @@ void FullNodeShardImpl::create_overlay() {
     void get_stats_extra(td::Promise<std::string> promise) override {
       td::actor::send_closure(node_, &FullNodeShardImpl::get_stats_extra, std::move(promise));
     }
-    Callback(td::actor::ActorId<FullNodeShardImpl> node) : node_(node) {
+    Callback(td::actor::ActorId<FullNodeShardImpl> node, bool masterchain,
+             std::shared_ptr<nodeinfo::DeliveryBudget> build_records)
+        : node_(node), masterchain_(masterchain), build_records_(std::move(build_records)) {
     }
 
    private:
     td::actor::ActorId<FullNodeShardImpl> node_;
+    bool masterchain_;
+    std::shared_ptr<nodeinfo::DeliveryBudget> build_records_;
   };
   overlay::OverlayOptions opts;
   opts.name_ = "shard" + shard_.to_str();
@@ -202,7 +233,8 @@ void FullNodeShardImpl::create_overlay() {
   }
 
   td::actor::send_closure(overlays_, &overlay::Overlays::create_public_overlay_ex, adnl_id_, overlay_id_full_.clone(),
-                          std::make_unique<Callback>(actor_id(this)), rules_,
+                          std::make_unique<Callback>(actor_id(this), shard_.is_masterchain(), build_record_budget_),
+                          rules_,
                           PSTRING() << "{ \"type\": \"shard\", \"shard_id\": " << get_shard()
                                     << ", \"workchain_id\": " << get_workchain() << " }",
                           opts);
@@ -215,6 +247,7 @@ void FullNodeShardImpl::create_overlay() {
     td::actor::send_closure(overlays_, &overlay::Overlays::update_certificate, adnl_id_, overlay_id_, adnl_source,
                             adnl_source_cert_);
   }
+  build_record_overlay_created();
 }
 
 void FullNodeShardImpl::check_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) {
@@ -944,6 +977,13 @@ void FullNodeShardImpl::receive_broadcast(PublicKeyHash src, td::BufferSlice bro
   });
 }
 
+void FullNodeShardImpl::receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) {
+  if (!active_) {
+    return;
+  }
+  td::actor::send_closure(full_node_, &FullNode::receive_build_record, delivery, std::move(permit));
+}
+
 void FullNodeShardImpl::send_ihr_message(td::BufferSlice data) {
   if (!client_.empty()) {
     UNREACHABLE();
@@ -1379,6 +1419,7 @@ void FullNodeShardImpl::start_up() {
 
 void FullNodeShardImpl::tear_down() {
   admission_.stop();
+  build_record_overlay_withdrawn();
   td::actor::send_closure(overlays_, &tos::overlay::Overlays::delete_overlay, adnl_id_, overlay_id_);
 }
 
@@ -1511,6 +1552,131 @@ void FullNodeShardImpl::import_overlay_certificate(PublicKeyHash signed_key,
   promise.set_value(td::Unit());
 }
 
+void FullNodeShardImpl::get_build_record_neighbours(td::Promise<BuildRecordNeighbours> promise) {
+  if (!active_ || !client_.empty() || build_record_overlay_generation_ == 0) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "the shard has no active overlay"));
+    return;
+  }
+  // One number from this shard's own overlay: how many ordinary neighbours
+  // a simple broadcast chooses its targets among, which may be more than it
+  // is sent to. No other overlay and no application callback is waited for.
+  // The answer comes back through this actor with the generation of the
+  // overlay that was asked. The caller's promise travels with the question
+  // and with the answer and is held nowhere else, so it completes or is
+  // destroyed with them.
+  td::actor::send_closure(
+      overlays_, &overlay::Overlays::get_overlay_neighbours_count, adnl_id_, overlay_id_,
+      td::PromiseCreator::lambda([SelfId = actor_id(this), generation = build_record_overlay_generation_,
+                                  promise = std::move(promise)](td::Result<td::uint32> R) mutable {
+        td::actor::send_closure(SelfId, &FullNodeShardImpl::build_record_neighbours_answered, generation, std::move(R),
+                                std::move(promise));
+      }));
+}
+
+void FullNodeShardImpl::build_record_neighbours_answered(td::uint64 generation, td::Result<td::uint32> count,
+                                                         td::Promise<BuildRecordNeighbours> promise) {
+  if (count.is_error()) {
+    promise.set_error(count.move_as_error());
+    return;
+  }
+  // The overlay that was asked has been replaced, with another local id or
+  // other parameters. What it had says nothing of the one that would send:
+  // a new overlay starts without neighbours.
+  if (generation != build_record_overlay_generation_ || !active_ || !client_.empty()) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "the overlay that was asked has been replaced"));
+    return;
+  }
+  promise.set_value(BuildRecordNeighbours{count.move_as_ok(), generation});
+}
+
+namespace {
+// One sequence for the whole process: an overlay created later has the
+// greater generation, whichever shard actor created it.
+std::atomic<td::uint64> build_record_overlay_generations{0};
+}  // namespace
+
+void FullNodeShardImpl::build_record_overlay_created() {
+  if (!shard_.is_masterchain() || full_node_.empty()) {
+    return;
+  }
+  // Whatever was confirmed of the overlay before this one is void from here
+  // on: the full node hears of the new generation before any answer for it.
+  build_record_overlay_generation_ = ++build_record_overlay_generations;
+  td::actor::send_closure(full_node_, &FullNode::build_record_overlay_changed, build_record_overlay_generation_, false);
+  confirm_build_record_overlay();
+}
+
+void FullNodeShardImpl::build_record_overlay_withdrawn() {
+  if (build_record_overlay_generation_ == 0 || full_node_.empty()) {
+    return;
+  }
+  td::actor::send_closure(full_node_, &FullNode::build_record_overlay_changed, build_record_overlay_generation_, false);
+}
+
+void FullNodeShardImpl::confirm_build_record_overlay() {
+  // Nothing is asked for a shard that takes no part in the public overlay,
+  // nor before the rules with the validator keys have been sent.
+  if (build_record_overlay_generation_ == 0 || !active_ || !client_.empty() || !build_record_rules_set_ ||
+      full_node_.empty()) {
+    return;
+  }
+  // Once for each overlay: a later change of the rules of an overlay that
+  // was asked about asks nothing, unless the question failed.
+  if (build_record_overlay_asked_ == build_record_overlay_generation_) {
+    return;
+  }
+  build_record_overlay_asked_ = build_record_overlay_generation_;
+  // The question follows, from this actor to the overlay manager, the
+  // creation of the overlay and every change of its rules sent so far, and
+  // the manager takes this actor's messages in the order they were sent. It
+  // answers an error for an overlay it does not run; for one it runs it
+  // passes the question to the overlay, behind the rules it passed before,
+  // and the overlay answers. So an answer without an error says that this
+  // overlay was registered and had those rules when it answered. The number
+  // in the answer is not looked at: no neighbour is waited for. The answer
+  // comes back through this actor, so that none outlives it, and goes on
+  // with the generation it was asked for: the full node refuses one that is
+  // no longer the newest.
+  td::actor::send_closure(
+      overlays_, &overlay::Overlays::get_overlay_neighbours_count, adnl_id_, overlay_id_,
+      td::PromiseCreator::lambda(
+          [SelfId = actor_id(this), generation = build_record_overlay_generation_](td::Result<td::uint32> R) {
+            td::actor::send_closure(SelfId, &FullNodeShardImpl::build_record_overlay_answered, generation, R.is_ok());
+          }));
+}
+
+void FullNodeShardImpl::build_record_overlay_answered(td::uint64 generation, bool registered) {
+  if (!registered) {
+    // Nothing is confirmed. The next change of the rules asks again.
+    if (build_record_overlay_asked_ == generation) {
+      build_record_overlay_asked_ = 0;
+    }
+    return;
+  }
+  td::actor::send_closure(full_node_, &FullNode::build_record_overlay_changed, generation, true);
+}
+
+void FullNodeShardImpl::send_build_record(td::uint64 overlay_generation, PublicKeyHash send_as,
+                                          td::BufferSlice record) {
+  // Sent like any other simple broadcast of this shard, with the seat's own
+  // transport key as the source. The overlay checks that source, signs, and
+  // delivers the broadcast to this node through the same entry a peer's
+  // arrives by; nothing here stores the record.
+  if (!active_ || !client_.empty() || record.size() > overlay::Overlays::max_simple_broadcast_size()) {
+    return;
+  }
+  // The record was made for the overlay whose neighbours were counted. If
+  // that overlay has been replaced since, the record is not sent through the
+  // replacement, which may have no neighbour yet. The sender's next round
+  // counts the new overlay's neighbours.
+  if (overlay_generation == 0 || overlay_generation != build_record_overlay_generation_) {
+    LOG(WARNING) << "node build record not sent: the overlay it was made for has been replaced";
+    return;
+  }
+  td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_ex, adnl_id_, overlay_id_, send_as, 0,
+                          std::move(record));
+}
+
 void FullNodeShardImpl::update_validators(std::vector<PublicKeyHash> public_key_hashes, PublicKeyHash local_hash) {
   if (!client_.empty()) {
     return;
@@ -1540,6 +1706,8 @@ void FullNodeShardImpl::update_validators(std::vector<PublicKeyHash> public_key_
   } else {
     td::actor::send_closure(overlays_, &overlay::Overlays::set_privacy_rules, adnl_id_, overlay_id_, rules_);
   }
+  build_record_rules_set_ = !public_key_hashes.empty();
+  confirm_build_record_overlay();
 
   if (update_cert) {
     sign_new_certificate(sign_cert_by_);
@@ -1791,7 +1959,8 @@ FullNodeShardImpl::FullNodeShardImpl(
     std::shared_ptr<RefusalAnswerBudget> refusal_answers, td::actor::ActorId<keyring::Keyring> keyring,
     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
     td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlExtClient> client,
-    td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast)
+    td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast,
+    std::shared_ptr<nodeinfo::DeliveryBudget> build_records)
     : shard_(shard)
     , local_id_(local_id)
     , adnl_id_(adnl_id)
@@ -1802,6 +1971,7 @@ FullNodeShardImpl::FullNodeShardImpl(
     , validator_manager_(validator_manager)
     , client_(client)
     , full_node_(full_node)
+    , build_record_budget_(build_records ? std::move(build_records) : std::make_shared<nodeinfo::DeliveryBudget>())
     , active_(active)
     , enable_plumtree_broadcast_(enable_plumtree_broadcast)
     , opts_(opts)
@@ -1814,11 +1984,12 @@ td::actor::ActorOwn<FullNodeShard> FullNodeShard::create(
     std::shared_ptr<RefusalAnswerBudget> refusal_answers, td::actor::ActorId<keyring::Keyring> keyring,
     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
     td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlExtClient> client,
-    td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast) {
+    td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast,
+    std::shared_ptr<nodeinfo::DeliveryBudget> build_records) {
   return td::actor::create_actor<FullNodeShardImpl>(
       PSTRING() << "tosnode" << shard.to_str(), shard, local_id, adnl_id, zero_state_file_hash, opts,
       std::move(limiter), std::move(refusal_answers), keyring, adnl, overlays, validator_manager, client, full_node,
-      active, enable_plumtree_broadcast);
+      active, enable_plumtree_broadcast, std::move(build_records));
 }
 
 }  // namespace fullnode
