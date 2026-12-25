@@ -7,7 +7,10 @@ using u128 = __uint128_t;
 
 // How a label is written, 0: its length in ones, 1: its length as a number, 2: one bit and the length.
 inline u128 label(u128 same, u128 len, u128 width) {
-  return (same == u128{0} ? (width < len ? u128{1} : u128{0}) : (u128{1} < len ? ((width + u128{1}) < (u128{2} * len) ? u128{2} : (width < len ? u128{1} : u128{0})) : (width < len ? u128{1} : u128{0})));
+  return (same == u128{0}
+              ? (width < len ? u128{1} : u128{0})
+              : (u128{1} < len ? ((width + u128{1}) < (u128{2} * len) ? u128{2} : (width < len ? u128{1} : u128{0}))
+                               : (width < len ? u128{1} : u128{0})));
 }
 
 // How many bytes hold a number of so many bits.
