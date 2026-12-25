@@ -503,7 +503,7 @@ at that moment.
 There is no jitter. The phase of a node's rounds is set by the moment its
 overlay got its first neighbour, which differs from node to node; the extra
 record of newly elected validators falls together at a key block, and that is
-one 112-byte record per newly eligible seat.
+at most one 112-byte record per seat.
 
 A record that was not sent, or was sent and lost on the way, is not sent
 again. The next scheduled round follows. There is no acknowledgement: neither
