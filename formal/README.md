@@ -215,16 +215,28 @@ on the account, and prove its state after the storage phase. The message brings 
 collect rent from a frozen account too (`force_collect`), and so the branch that spares one below the
 limit for deletion is not covered. That the actions of a success took from the balance what they
 sent and paid, and that only a send of all that there is asks for a deletion, is assumed; whether a
-state is above its limits is an input, and so what is put back of code, data and libraries then is not covered,
-nor is the index of an action that is told with a failure; what is written back at the end is not in
-them, nor how the limits are read from the configuration. They are of version 17, with
+state is above its limits is an input, and the code, data and libraries that are then put back are proved. Not covered is
+the index of an action that is told with a failure; what is written back at the end is not in them, nor how the limits are read from the configuration, nor a check of the limits that
+fails for another reason than a state above them. They are of version 17, with
 due payments and action fines enabled. The proofs run in unbounded integers, and every amount is shown
 to stay below 124 bits, so that no sum wraps. Such integers do not see an unsigned number being cut to
-fewer bits, so six of the proofs, which together run every part of the text except the order of the
+fewer bits, so seven of the proofs, which together run every part of the text except the order of the
 validator, are repeated with the real widths. Each proof also has to reach its hard case, and planted
 errors in every part have to be refuted. For each receiving and price control, ESBMC 8.9
 must exit with status 1 and report the exact expected assertion under the matching source file
 and function. Reachability requires the failure of `!hard_case` itself.
+The account may also not be there: the end of the constructor, which takes it as one without a state, is among
+the text. It then holds nothing and accrues no rent, but can owe what one that was deleted before in the block left behind.
+Eighteen more, for the same six endings by either order of the phases, take an external message and a
+special account. The account pays for an external message before its rent, which `importing_is_printed` ties to the
+rules, and a message that it cannot pay for, or does not accept, or that finds nothing to run, makes no
+transaction. There is no credit and nothing goes back. A special account pays neither for the message nor new rent; it is
+neither frozen nor deleted for its debt, and a debt that it cannot pay stays as it was. The limits on a state
+are not applied to it, so a state above them is a success there. Its gas is any amount here, although the node
+charges it none, and that an external message has no value is assumed. They take the text of
+`unpack_input_msg` from where the price is known: the count of the message, its limits, which chain sets the price, accounts of
+another machine, and the value that is burned at one address are not in them.
+
 `esbmc/prices.cpp` proves `compute_fwd_fees` and `get_first_part` with the 128-bit number of `tdutils`,
 for all 64-bit prices, 32-bit sizes and results below 2^64, and `compute_gas_price` for prices and
 amounts of gas of 32 bits and a flat price below 2^63, which the node adds as a signed number.
@@ -238,7 +250,8 @@ and `StoragePrices::compute_storage_fees`, unchanged, to these rules in two step
 price comes to in any seconds, for prices below 2^40, cells and bits below 2^48 and any sum before it
 below 2^124. The other takes any amounts below 2^121 for that, which is what those widths allow, and
 proves which seconds each price gets, for up to eight prices and all times, and that the sum is rounded
-once. A special account, and one that has never paid, owe nothing. Both are in integers and are repeated
+once. A special account, and one that has never paid, owe nothing; `Account::compute_storage_fees`, which says
+which of them an account is, is among the text. Both are in integers and are repeated
 with real widths, the first where cells, bits and seconds have at most one bit set, the second for up to
 three prices, so a number that is cut only from the fourth price on is not seen. That the pieces make the whole is by reading: the second passes the storage and the chain
 on to the first, which is asserted. The wide number and the list of prices are models, and the prices

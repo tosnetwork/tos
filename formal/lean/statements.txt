@@ -327,6 +327,9 @@ Transfer.Printed.fate_is_printed : ∀ (l : Transfer.DebtLimits) (active extras 
   (m : Transfer.Msg A) (gas fine : Nat) (returned : Bool) (size : Transfer.Size),
   Transfer.Printed.receiving p self balance rent m gas fine returned size =
     Transfer.received p self balance rent m gas fine returned size
+@Transfer.Printed.importing_is_printed : ∀ {A : Type} (p : Transfer.Prices A) (balance rent : Nat)
+  (size : Transfer.Size),
+  Transfer.Printed.importing p balance rent size = Transfer.fund p balance rent (Transfer.Inbound.external size)
 Transfer.body_fits : ∀ (f : Transfer.Form) (had : Nat) (ran : Bool), (Transfer.body f had ran).Fits
 @Transfer.always_fits : ∀ {h : Transfer.Header},
   h.Ours → ∀ (f : Transfer.Form) (had : Nat) (ran : Bool), (Transfer.layout h.shape (Transfer.body f had ran)).Fits

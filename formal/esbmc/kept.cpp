@@ -355,7 +355,7 @@ void leaves() {
   // An account that was deleted on request while it holds other currencies is one without a state.
   t.was_activated = nondet_bool();
   t.was_created = nondet_bool();
-  t.frozen_hash = acc.state_hash;
+  t.frozen_hash = ended == kWasFrozen ? acc.state_hash : Hash{nondet_ulong()};
   t.new_tick = nondet_bool();
   t.new_tock = nondet_bool();
   t.new_fixed_prefix_length = nondet_int();
