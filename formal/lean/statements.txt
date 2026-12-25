@@ -398,6 +398,24 @@ Transfer.Printed.told_is_printed : ∀ (version : Nat) (s : Transfer.Standing) (
   (gas sent fee : Nat),
   Transfer.Printed.succeeding balance rent m.value m.bounce gas sent fee =
     Transfer.succeeded p balance rent m gas sent fee
+Transfer.carried_conserves : ∀ (b : Transfer.Bounce) (had came : Nat),
+  had + came =
+    (Transfer.carried b had came).kept + (Transfer.carried b had came).back + (Transfer.carried b had came).sent
+@Transfer.carriedOn_conserves : ∀ {had came sent : Nat} {c : Transfer.Carried},
+  Transfer.carriedOn had came sent = some c → had + came = c.kept + c.back + c.sent
+@Transfer.back_has_a_message : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {balance rent : Nat} {m : Transfer.Msg A}
+  {gas fine : Nat} {returned : Bool} {size : Transfer.Size} {r : Transfer.Received A},
+  Transfer.received p self balance rent m gas fine returned size = some r →
+    ∀ (had came : Nat), (Transfer.carried r.bounce had came).back = if r.out.isSome = true then came else 0
+@Transfer.deleted_held_none : ∀ {l : Transfer.DebtLimits} {active : Bool} {owed has : Nat},
+  Transfer.fate l active (decide (0 < has)) owed = Transfer.Fate.deleted → has = 0
+Transfer.Printed.carried_is_printed : ∀ (b : Transfer.Bounce) (had came : Nat),
+  Transfer.Printed.carrying
+      (match b with
+      | Transfer.Bounce.sent => true
+      | x => false)
+      had came =
+    Transfer.carried b had came
 Transfer.Printed.due_eq : ∀ (p : Transfer.RentPrices) (s : Transfer.Size) (seconds owed : Nat),
   Transfer.Printed.due.apply [p.bit, p.cell, s.cells, s.bits, seconds, owed] = p.due s seconds owed
 Transfer.Printed.gasFee_eq : ∀ (p : Transfer.GasPrices) (used : Nat),

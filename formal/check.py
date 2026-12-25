@@ -1043,7 +1043,7 @@ DATA = ("follows", "t.new_data.id == t.compute_phase->new_data.id")
 RESULT = ("follows", "t.action_phase->result_code == 0 && t.action_phase->result_arg == 0")
 GONE = (
     "follows",
-    "t.acc_status == (t.in.extras_left ? Account::acc_uninit : Account::acc_deleted)",
+    "t.acc_status == (t.in.extras_left.not_null() ? Account::acc_uninit : Account::acc_deleted)",
 )
 FWD_FEE = ("follows", "t.bounce_phase->fwd_fees == receive_rules::left(t.in.price, t.in.first)")
 FWD_INPUT = ("compute_fwd_fees", "cells == in.cells && bits == in.bits")
@@ -1071,6 +1071,7 @@ LAST_PAID = (
 )
 CREDIT = ("follows", "external || amount(t.credit_phase->credit.tomis) == amount(value)")
 BOUNCE = ("follows", "static_cast<bool>(t.bounce_phase) == returned")
+BACK = ("follows", "t.returned.extra == (goes_back ? came : Extra{})")
 PRICE = ("message_price", "p.compute_fwd_fees(cells, bits) == rule")
 FIRST = ("first_part", "p.get_first_part(fee) == receive_rules::first(p.first_frac, fee)")
 GAS_PRICE = (
@@ -1169,6 +1170,24 @@ RECEIVING_MUTANTS = (
      "skipped_plain_collated", ("compute_storage_fees", "time == asked")),
     ("credit", "credit_phase->due_fees_collected = td::zero_refint();", "credit_phase->due_fees_collected = due_payment;",
      "skipped_plain_checked", ("follows", "external || amount(t.credit_phase->due_fees_collected) == 0")),
+    ("credit", "balance += msg_balance_remaining;", "balance += msg_balance_remaining.tomis;", "skipped_plain_collated",
+     ("follows", "t.funds.extra == together && t.value_seen.extra == came")),
+    ("credit", "credit_phase->credit = msg_balance_remaining;", "credit_phase->credit = msg_balance_remaining.tomis;",
+     "failed_plain_collated", ("follows", "external || t.credit_phase->credit.extra == came")),
+    ("storage", "msg_balance_remaining.tomis = balance.tomis;", "msg_balance_remaining = balance;", "failed_plain_checked",
+     ("follows", "t.funds.extra == together && t.value_seen.extra == came")),
+    ("storage", "  total_fees += res->fees_collected;",
+     "  total_fees += res->fees_collected;\n  total_fees += block::CurrencyCollection{0, balance.extra};",
+     "failed_bounce_collated", ("follows", "t.total_fees.extra.is_null()")),
+    ("bounce", "balance -= msg_balance;", "balance -= msg_balance.tomis;", "skipped_bounce_checked",
+     ("follows", "outcome == succeeded || static_cast<u128>(t.balance.extra.one) == stays")),
+    ("bounce", "balance -= msg_balance;", "balance -= msg_balance;\n  msg_balance.extra.clear();", "failed_bounce_collated", BACK),
+    ("fine", "msg_balance_remaining = msg_balance_remaining_before_actions;",
+     "msg_balance_remaining.tomis = msg_balance_remaining_before_actions.tomis;", "returned_bounce_collated", BACK),
+    ("done", "msg_balance_remaining = msg_balance_remaining_before_actions;",
+     "msg_balance_remaining.tomis = msg_balance_remaining_before_actions.tomis;", "outgrown_bounce_checked", BACK),
+    ("done", "balance = ap.remaining_balance;", "balance.tomis = ap.remaining_balance.tomis;", "succeeded_plain_collated",
+     ("follows", "t.balance.extra == (outcome == succeeded ? t.in.extras_left : goes_back ? had : together)")),
 )  # fmt: skip
 
 
