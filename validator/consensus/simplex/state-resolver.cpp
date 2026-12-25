@@ -324,6 +324,7 @@ class StateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
     for (const auto& [_, state] : state_cache_) {
       result.state_waiters += state.promises.size();
     }
+    result.states_resolved_ahead_of_storage = states_resolved_ahead_of_storage_;
     co_return result;
   }
 
@@ -379,6 +380,8 @@ class StateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
   InflightAdmission state_inflight_{
       cache_limit_from_env("TOS_SIMPLEX_STATE_INFLIGHT_MAX", DEFAULT_STATE_INFLIGHT_MAX)};
   size_t state_admission_rejections_ = 0;
+  // Candidates applied to their predecessor while their own finalization was being stored.
+  size_t states_resolved_ahead_of_storage_ = 0;
   std::optional<td::uint32> latest_finalized_slot_;
 
   td::actor::Task<ResolvedState> resolve_state(ParentId id, std::optional<CandidateId> requesting_candidate) {
@@ -411,16 +414,19 @@ class StateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
         }
       };
       auto result = co_await resolve_state_inner(id, requesting_candidate).wrap();
-      for (auto& p : entry.promises) {
-        p.set_result(result.clone());
-      }
+      // Settle the entry before waking anyone: a waiter can be another resolution of this
+      // actor, which then finds the result, or no entry at all, and never this list.
+      auto promises = std::move(entry.promises);
       entry.promises.clear();
       if (result.is_ok()) {
-        entry.result = result.move_as_ok();
+        entry.result = result.ok();
         touch_state_cache(id);
       } else {
         state_cache_lru_.erase(id);
         state_cache_.erase(id);
+      }
+      for (auto& p : promises) {
+        p.set_result(result.clone());
       }
     }
     auto outcome = co_await std::move(task).wrap();
@@ -529,6 +535,31 @@ class StateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
     co_return Finalization::Finalized;
   }
 
+  bool finalization_in_flight(const CandidateId& id) {
+    auto it = finalized_blocks_.find(id);
+    return it != finalized_blocks_.end() && it->second.state == Finalization::InFlight;
+  }
+
+  // Whether a candidate whose finalization is still being stored can be applied to the state
+  // of its predecessor instead of waiting for the storage to finish. Waiting makes every
+  // validation as slow as the disk: on a slow one the certificate for the next block forms
+  // before this node has begun to validate it, so its vote always comes too late.
+  //
+  // The wait is what keeps a base read from the manager while a finalization is running from
+  // being combined with newer candidates, so it may be left out only where this resolution
+  // reads no base itself: the state of the candidate's own exact predecessor has to be
+  // resolved already, or be resolving now. In normal running it is, because it was asked for
+  // to validate this candidate. After a restart, after an eviction, and for the first block of
+  // a session, whose predecessor is not a candidate of this session, it is not, and the caller
+  // waits for the storage.
+  //
+  // A predecessor that is still resolving counts too. If only a finished one did, a node whose
+  // storage lags by more than one block would never get ahead of it: the first block to wait
+  // would make the next one wait for its own storage as well, and so on.
+  bool can_apply_to_predecessor(const CandidateId& id, const ParentId& predecessor) {
+    return predecessor.has_value() && finalization_in_flight(id) && state_cache_.contains(predecessor);
+  }
+
   td::actor::Task<ResolvedState> resolve_state_inner(ParentId id, std::optional<CandidateId> requesting_candidate) {
     std::vector<CandidateRef> candidates_to_apply;
     std::optional<double> gen_utime_exact;
@@ -600,6 +631,21 @@ class StateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
       }
       if (!gen_utime_exact.has_value()) {
         gen_utime_exact = candidate_gen_utime.move_as_ok();
+      }
+
+      if (can_apply_to_predecessor(*id, candidate->parent_id)) {
+        // Resolutions only ever wait for strictly older candidates, so this cannot form a cycle.
+        auto base = co_await resolve_state(candidate->parent_id, requesting_candidate).wrap();
+        if (closing_) {
+          co_return closing_error();
+        }
+        if (base.is_ok()) {
+          ++states_resolved_ahead_of_storage_;
+          state = base.move_as_ok().state;
+          candidates_to_apply.push_back(std::move(candidate));
+          break;
+        }
+        // The predecessor could not be resolved: wait for this candidate's own finalization.
       }
 
       if (!reconstruct_from_candidate_data && (co_await finalization_of(*id, true)) == Finalization::Finalized) {
@@ -834,6 +880,7 @@ class StateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
                    << " state_evictions=" << state_cache_evictions_ << " state_inflight=" << state_inflight
                    << " state_waiters=" << state_waiters << " state_inflight_admission=" << state_inflight_.count()
                    << "/" << state_inflight_.capacity() << " state_admission_rejections=" << state_admission_rejections_
+                   << " states_resolved_ahead_of_storage=" << states_resolved_ahead_of_storage_
                    << " unique_state_blocks=" << unique_blocks.size() << " state_block_bytes=" << state_block_bytes
                    << " finalized_cache=" << finalized_blocks_.size() << "/" << finalized_blocks_lru_.capacity()
                    << " finalized_evictions=" << finalized_cache_evictions_
@@ -1100,6 +1147,9 @@ class StateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
     }
 
     if (!candidate->is_empty()) {
+      if (final_cert && bus.shard.is_masterchain()) {
+        owning_bus().publish<MasterchainBlockCertified>(candidate->block_id());
+      }
       if (auto parent = candidate->parent_id) {
         co_await finalize_blocks(*parent, std::nullopt, std::nullopt);
       }

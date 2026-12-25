@@ -315,6 +315,9 @@ struct QueryFinalizationState {
     // survives teardown is a coroutine that will never run again and holds the actor.
     size_t inflight_waiters = 0;
     size_t state_waiters = 0;
+    // Candidates whose state was resolved in memory while their own finalization was still
+    // being stored, instead of waiting for it.
+    size_t states_resolved_ahead_of_storage = 0;
   };
 
   using ReturnType = Result;

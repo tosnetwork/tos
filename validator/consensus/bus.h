@@ -154,6 +154,14 @@ struct BlockFinalizedInMasterchain {
   std::string contents_to_string() const;
 };
 
+// This node holds a finalize certificate for the masterchain block. The block, and the ones
+// before it, may still be on their way to storage; FinalizeBlock follows once they are there.
+struct MasterchainBlockCertified {
+  BlockIdExt block;
+
+  std::string contents_to_string() const;
+};
+
 struct MisbehaviorReport {
   PeerValidatorId id;
   MisbehaviorRef proof;
@@ -213,7 +221,8 @@ class Bus : public td::actor::Bus {
       td::TypeList<Start, StopRequested, FinalizeBlock, OurLeaderWindowStarted, CandidateGenerated, CandidateReceived,
                    ValidationRequest, IncomingProtocolMessage, OutgoingProtocolMessage, IncomingOverlayRequest,
                    OutgoingOverlayRequest, BlockFinalizedInMasterchain, MisbehaviorReport, TraceEvent,
-                   NoncriticalParamsUpdated, PrecheckCandidateBroadcast, FinalizationBacklog>;
+                   NoncriticalParamsUpdated, PrecheckCandidateBroadcast, FinalizationBacklog,
+                   MasterchainBlockCertified>;
 
   Bus() = default;
   ~Bus() override {
