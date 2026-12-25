@@ -1741,9 +1741,9 @@ COUNTED_MUTANTS = (
         CONFIG_H,
         "return x * fee_burn_num / td::make_refint(fee_burn_denom);",
         "return (x * fee_burn_num + td::make_refint(fee_burn_denom - 1)) / td::make_refint(fee_burn_denom);",
-        "burnt",
+        "burned_part",
         (
-            "burnt",
+            "burned_part",
             "part.there && static_cast<u128>(part.n) == block_rules::burnt(config.fee_burn_num, config.fee_burn_denom, fees)"
             ' && "what is burned"',
         ),

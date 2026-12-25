@@ -310,7 +310,7 @@ extern "C" void went() {
   }
 }
 
-extern "C" void burnt() {
+extern "C" void burned_part() {
   const BurningConfig config{nondet_uint(), nondet_uint()};
   __ESBMC_assume(config.fee_burn_denom > 0 && config.fee_burn_num <= config.fee_burn_denom);
   const std::uint64_t fees = nondet_ulong();
