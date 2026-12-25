@@ -418,8 +418,14 @@ block::MsgProcessedUpto any_record() {
   return {nondet_ulong(), nondet_uint(), nondet_ulong(), {nondet_ulong()}, {nondet_ulong()}};
 }
 void any_letter() {
-  letter = {{nondet_int(), nondet_ulong()}, {nondet_int(), nondet_ulong()}, nondet_ulong(), nondet_ulong(),
-            {nondet_ulong()},               {{nondet_ulong()}},             nondet_bool(),  nondet_bool()};
+  letter = {{nondet_int(), nondet_ulong()},
+            {nondet_int(), nondet_ulong()},
+            nondet_ulong(),
+            nondet_ulong(),
+            {nondet_ulong()},
+            {{nondet_ulong()}},
+            nondet_bool(),
+            nondet_bool()};
 }
 inline block::EnqueuedMsgDescr message() {
   return {letter.now, letter.next, letter.time, letter.queued, letter.hash, letter.envelope};
@@ -532,9 +538,8 @@ extern "C" void some_record() {
     any = any || (i < l.list.n && counts(l.list.at[i]));
   }
   hard_case();
-  assert(l.already_processed(message()) ==
-             (l.owner.workchain == letter.next.workchain &&
-              tos::shard_contains(l.owner.shard, letter.next.account_id_prefix) && any) &&
+  assert(l.already_processed(message()) == (l.owner.workchain == letter.next.workchain &&
+                                            tos::shard_contains(l.owner.shard, letter.next.account_id_prefix) && any) &&
          "what a shard has processed");
 }
 
@@ -557,10 +562,10 @@ extern "C" void one_message() {
   td::Bits256 hash{nondet_ulong()};
   const bool taken = q.check_neighbor_outbound_message({}, time, {letter.hash, 0}, {}, unprocessed, here, hash);
 
-  const bool ours = q.shard_.workchain == letter.next.workchain &&
-                    tos::shard_contains(q.shard_.shard, letter.next.account_id_prefix);
-  const bool from_us = q.shard_.workchain == letter.now.workchain &&
-                       tos::shard_contains(q.shard_.shard, letter.now.account_id_prefix);
+  const bool ours =
+      q.shard_.workchain == letter.next.workchain && tos::shard_contains(q.shard_.shard, letter.next.account_id_prefix);
+  const bool from_us =
+      q.shard_.workchain == letter.now.workchain && tos::shard_contains(q.shard_.shard, letter.now.account_id_prefix);
   const bool brought = in.there && (in.tag == In::msg_import_fin || in.tag == In::msg_import_tr);
   const bool taken_out = out.there && (out.tag == Out::msg_export_deq || out.tag == Out::msg_export_deq_short) &&
                          out.envelope.hash == letter.envelope.hash;

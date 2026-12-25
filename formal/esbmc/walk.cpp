@@ -158,9 +158,11 @@ struct Imports {
   bool check_for_each_extra(F f) const {
     for (int i = 0; i < kMost; i++) {
       if (i < waiting && queue[i].brought) {
-        f(Tag{nondet_bool() ? block::gen::InMsg::msg_import_fin : block::gen::InMsg::msg_import_tr}, Tag{0}, td::Bits256{0}, 256);
+        f(Tag{nondet_bool() ? block::gen::InMsg::msg_import_fin : block::gen::InMsg::msg_import_tr}, Tag{0},
+          td::Bits256{0}, 256);
       } else if (nondet_bool()) {
-        f(Tag{nondet_bool() ? block::gen::InMsg::msg_import_ext : block::gen::InMsg::msg_import_imm}, Tag{0}, td::Bits256{0}, 256);
+        f(Tag{nondet_bool() ? block::gen::InMsg::msg_import_ext : block::gen::InMsg::msg_import_imm}, Tag{0},
+          td::Bits256{0}, 256);
       }
     }
     for (unsigned i = 0; i < 2; i++) {
@@ -211,12 +213,14 @@ extern "C" void walk() {
     queue[i] = {nondet_ulong(), nondet_ulong(), nondet_bool(), false, nondet_bool()};
     __ESBMC_assume(queue[i].time > 0);
     // The queues are read in order, and no two messages have one place.
-    __ESBMC_assume(i == 0 || queue_rules::up_to(queue[i].time, queue[i].hash, queue[i - 1].time, queue[i - 1].hash) == 0);
+    __ESBMC_assume(i == 0 ||
+                   queue_rules::up_to(queue[i].time, queue[i].hash, queue[i - 1].time, queue[i - 1].hash) == 0);
     // The records count what they did before, and nothing new after the claimed place (`new_is_claimed` of the theory).
     // A message up to that place may still not count, if it was queued too late.
     const bool up_to = reached(queue[i].time, queue[i].hash);
     queue[i].after = queue[i].before || (up_to && nondet_bool());
-    right = right && (i >= waiting || (queue[i].brought == (queue[i].after && !queue[i].before) && (queue[i].after || !up_to)));
+    right = right &&
+            (i >= waiting || (queue[i].brought == (queue[i].after && !queue[i].before) && (queue[i].after || !up_to)));
   }
   ValidateQuery q{{}, {}, claimed_time, {claimed_hash}};
   const bool taken = q.check_in_queue();
