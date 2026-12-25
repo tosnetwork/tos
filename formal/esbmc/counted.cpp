@@ -58,12 +58,13 @@ inline td::RefInt256 operator+(td::RefInt256 a, td::RefInt256 b) {
   return {a.n + b.n, true};
 }
 inline td::RefInt256 operator*(td::RefInt256 a, unsigned b) {
-  assert(a.there);
-  return {a.n * b, true};
+  assert(a.there && a.n >= 0);
+  return {static_cast<Int>(static_cast<u128>(a.n) * b), true};
 }
 inline td::RefInt256 operator/(td::RefInt256 a, td::RefInt256 b) {
+  // Neither is below nought, so a division without signs is the same, and the solver has one kind of it.
   assert(a.there && b.there && a.n >= 0 && b.n > 0);
-  return {a.n / b.n, true};
+  return {static_cast<Int>(static_cast<u128>(a.n) / static_cast<u128>(b.n)), true};
 }
 
 // The message and its record.
