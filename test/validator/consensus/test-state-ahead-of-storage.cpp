@@ -350,8 +350,19 @@ class StorageManager : public ManagerFacade {
     co_return td::Status::Error("this node does not collate");
   }
 
-  td::actor::Task<ValidateCandidateResult> validate_block_candidate(BlockCandidate, ValidateParams,
+  // Stands in for the validation itself, but not for its input: the exact parent has to be passed
+  // with its state. Without the state the real validation would ask the manager for it, and so wait
+  // for the storage after all.
+  td::actor::Task<ValidateCandidateResult> validate_block_candidate(BlockCandidate candidate, ValidateParams params,
                                                                     td::Timestamp) override {
+    auto parent = known_blocks.find(params.prev.size() == 1 ? params.prev[0] : BlockIdExt{});
+    if (parent == known_blocks.end() || parent->first.seqno() + 1 != candidate.id.seqno()) {
+      co_return td::Status::Error("the validation was not given the exact parent");
+    }
+    if (params.prev_block_state_roots.size() != 1 || params.prev_block_state_roots[0].is_null() ||
+        params.prev_block_state_roots[0]->get_hash() != gen_shard_state(parent->first.seqno())->get_hash()) {
+      co_return td::Status::Error("the validation was not given the state of the parent");
+    }
     co_return CandidateAccept{};
   }
 

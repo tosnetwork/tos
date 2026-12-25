@@ -154,8 +154,9 @@ struct BlockFinalizedInMasterchain {
   std::string contents_to_string() const;
 };
 
-// This node holds a finalize certificate for the masterchain block. The block, and the ones
-// before it, may still be on their way to storage; FinalizeBlock follows once they are there.
+// This node holds a finalize certificate for the masterchain block, so the block is final. It says
+// nothing about storage: it can come before the predecessors are stored, while FinalizeBlock, which
+// asks for the block to be accepted, comes after them.
 struct MasterchainBlockCertified {
   BlockIdExt block;
 
