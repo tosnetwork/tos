@@ -90,12 +90,14 @@ liteServer.nonfinal.pendingShardBlocks signed_blocks:(vector tosNode.blockIdExt)
 //   record       one held record; commit is 20 bytes of commit id and 12 zero bytes
 //   seat         one member of a set, in the set's order; weight is unsigned;
 //                mode.0: a record is held for the seat
-//   records      mode.0: the clock value at which the sets were first read;
+//   records      mode.0: how long ago the sets were first read, in seconds, in whole minutes
+//                and at most 660: enough to tell whether the node has listened for the
+//                time in which every validator sends once, and no finer;
 //                mode.1: the masterchain seqno of the key block the sets were last read from;
 //                mode.2: the next set is decided (an empty list is not an absent one)
 liteServer.nodeBuildRecord client:int commit:int256 supported_version:int issued_at:int received_at:long = liteServer.NodeBuildRecord;
 liteServer.nodeBuildSeat mode:# validator_id:int256 weight:long record:mode.0?liteServer.nodeBuildRecord = liteServer.NodeBuildSeat;
-liteServer.nodeBuildRecords mode:# zero_state_file_hash:int256 instance:int256 now:long cache_warm:Bool cache_warm_since:mode.0?long sets_seqno:mode.1?int left_out:int unlisted:int current:(vector liteServer.nodeBuildSeat) next:mode.2?(vector liteServer.nodeBuildSeat) = liteServer.NodeBuildRecords;
+liteServer.nodeBuildRecords mode:# zero_state_file_hash:int256 now:long cache_warm:Bool cache_warm_seconds:mode.0?int sets_seqno:mode.1?int left_out:int unlisted:int current:(vector liteServer.nodeBuildSeat) next:mode.2?(vector liteServer.nodeBuildSeat) = liteServer.NodeBuildRecords;
 
 ---functions---
 

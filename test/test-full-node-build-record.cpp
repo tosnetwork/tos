@@ -982,13 +982,6 @@ TEST(FullNodeBuildRecord, KeyBlocksRefreshTheSeats) {
 // lite-server query actor, is answered with the production full node's
 // reading of its cache. The answer is the node's own view; no block is named.
 TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
-  // Another node is another instance.
-  td::Bits256 other_instance;
-  {
-    Harness other;
-    other_instance = other.reading().instance;
-  }
-  const td::int64 before = now();
   Harness h;
   const auto a = make_validator(1);
   const auto b = make_validator(2);
@@ -998,9 +991,8 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
   auto cold = h.reading();
   ASSERT_TRUE(!cold.warm);
   ASSERT_TRUE(cold.current.empty() && !cold.next.has_value());
-  ASSERT_TRUE(!cold.sets_seqno.has_value() && !cold.warm_since.has_value());
+  ASSERT_TRUE(!cold.sets_seqno.has_value() && !cold.warm_seconds.has_value());
   ASSERT_TRUE(cold.zero_state_file_hash == kZeroStateFileHash);
-  ASSERT_TRUE(!cold.instance.is_zero());
 
   h.key_block({}, {a, b});
   const td::int64 t = now();
@@ -1009,10 +1001,10 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
   const td::int64 after = now();
   ASSERT_TRUE(reading.warm);
   ASSERT_TRUE(reading.zero_state_file_hash == kZeroStateFileHash);
-  // The same run of the same node.
-  ASSERT_TRUE(reading.instance == cold.instance);
   ASSERT_TRUE(reading.now >= t && reading.now <= after);
-  ASSERT_TRUE(reading.warm_since.has_value() && *reading.warm_since >= before && *reading.warm_since <= t);
+  // The sets were read a moment ago. The node tells that in whole minutes
+  // and never the moment itself.
+  ASSERT_EQ(0, reading.warm_seconds.value());
   ASSERT_EQ(1u, reading.sets_seqno.value());
   ASSERT_TRUE(!reading.incomplete());
   ASSERT_TRUE(!reading.next.has_value());
@@ -1033,11 +1025,11 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
   ASSERT_TRUE(!reading.current[1].record.has_value());
 
   // A later key block decides the next set. The answer names that key
-  // block; the time the cache became warm does not move.
+  // block.
   h.key_block({a, b}, {a, b}, std::vector<Validator>{c, a});
   auto later = h.reading();
   ASSERT_EQ(2u, later.sets_seqno.value());
-  ASSERT_TRUE(later.warm_since == reading.warm_since);
+  ASSERT_EQ(0, later.warm_seconds.value());
   ASSERT_TRUE(later.next.has_value());
   ASSERT_EQ(2u, later.next->size());
   ASSERT_TRUE((*later.next)[0].member.pair.validator_id == c.validator_id());
@@ -1052,7 +1044,6 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
   ASSERT_TRUE(h.counters() == counters);
   again.now = later.now;
   ASSERT_TRUE(ni::serialize_reading(again).as_slice() == ni::serialize_reading(later).as_slice());
-  ASSERT_TRUE(later.instance != other_instance);
 }
 
 // A node that is not in sync refuses the query like any other, with an

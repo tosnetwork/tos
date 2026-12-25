@@ -1,0 +1,24 @@
+{
+  "description": "The node read its sets between 120 and 179 seconds ago: cache_warm_seconds is 120, less than the 660 seconds in which every validator sends once. One record has arrived; the seats that are none are not yet known, and nothing here says their validators send nothing.",
+  "request": {"jsonrpc":"2.0","id":1,"method":"getValidatorNodeInfos","params":{}},
+  "query": "liteServer.getNodeBuildRecords",
+  "answer": {
+    "bytes": "c3MHMQMAAABOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk4BAQBoMWsAAAAAtXVymXgAAAC5SgYAAAAAAAAAAAADAAAAAAAAAKGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoQABAQAAAAAAAAABAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhAAIBAAAAAAAAAAEAAABZ7p565GpVUUkYG9Xt17bz8cuYxgAAAAAAAAAAAAAAABEAAACmZzFrqGcxawAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhAAMBAAAAAAAAAA==",
+    "fields": {
+      "zero_state_file_hash": "4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e0101",
+      "now": 1798400000,
+      "cache_warm": true,
+      "cache_warm_seconds": 120,
+      "sets_seqno": 412345,
+      "left_out": 0,
+      "unlisted": 0,
+      "current": [
+        {"validator_id":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10001","weight":"1","record":null},
+        {"validator_id":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10002","weight":"1","record":{"client":1,"commit":"59ee9e7ae46a555149181bd5edd7b6f3f1cb98c6","supported_version":17,"issued_at":1798399910,"received_at":1798399912}},
+        {"validator_id":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10003","weight":"1","record":null}
+      ],
+      "next": null
+    }
+  },
+  "result_file": "recently-warm.result.json"
+}

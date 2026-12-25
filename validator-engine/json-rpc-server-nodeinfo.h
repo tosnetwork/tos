@@ -87,8 +87,8 @@ struct Limits {
 td::Result<nodeinfo::CacheReading> read_answer(td::Slice answer);
 
 // The result, members in this fixed order and with no whitespace:
-//   {"zero_state_file_hash":"<Base64>","backend_instance":"<64 lowercase hex>",
-//    "now":N,"key_block_seqno":N|null,"cache_warm":B,"cache_warm_since":N|null,
+//   {"zero_state_file_hash":"<Base64>",
+//    "now":N,"key_block_seqno":N|null,"cache_warm":B,"cache_warm_seconds":N|null,
 //    "incomplete":B,"left_out":N,"unlisted":N,"current":SET|null,"next":SET|null}
 //   SET = {"validators":[SEAT,...],"summary":
 //     {"total":TALLY,"none":TALLY,"stale":TALLY,

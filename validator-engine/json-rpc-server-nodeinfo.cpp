@@ -169,16 +169,14 @@ td::Result<nodeinfo::CacheReading> read_answer(td::Slice answer) {
 td::Result<std::string> render_validator_node_infos(const nodeinfo::CacheReading &reading) {
   std::string out = "{\"zero_state_file_hash\":\"";
   out += td::base64_encode(reading.zero_state_file_hash.as_slice());
-  out += "\",\"backend_instance\":\"";
-  out += td::hex_encode(reading.instance.as_slice());
   out += "\",\"now\":";
   out += std::to_string(reading.now);
   out += ",\"key_block_seqno\":";
   append_optional(out, reading.warm && reading.sets_seqno.has_value(), reading.sets_seqno.value_or(0));
   out += ",\"cache_warm\":";
   out += reading.warm ? "true" : "false";
-  out += ",\"cache_warm_since\":";
-  append_optional(out, reading.warm && reading.warm_since.has_value(), reading.warm_since.value_or(0));
+  out += ",\"cache_warm_seconds\":";
+  append_optional(out, reading.warm && reading.warm_seconds.has_value(), reading.warm_seconds.value_or(0));
   out += ",\"incomplete\":";
   out += reading.warm && reading.incomplete() ? "true" : "false";
   out += ",\"left_out\":";

@@ -401,12 +401,11 @@ writes and reads the answer is `validator/nodeinfo/build-record-lite.{h,cpp}`.
 
 | Field | Meaning |
 | --- | --- |
-| `mode` | bit 0: `cache_warm_since` present; bit 1: `sets_seqno` present; bit 2: `next` present. No other bit is set |
+| `mode` | bit 0: `cache_warm_seconds` present; bit 1: `sets_seqno` present; bit 2: `next` present. No other bit is set |
 | `zero_state_file_hash` | the network the node is on |
-| `instance` | 32 random bytes the node drew when it started; the same for one run of one node. It is not a network identity |
 | `now` | the node's clock at the reading, Unix seconds |
 | `cache_warm` | whether the validator sets have been read |
-| `cache_warm_since` | the node's clock when they were first read |
+| `cache_warm_seconds` | how long ago they were first read, in seconds, rounded down to a whole minute and at most 660 |
 | `sets_seqno` | masterchain seqno of the key block the seats were last read from; 0 is the zero state |
 | `left_out`, `unlisted` | the two counts of "The cache" |
 | `current` | the seats of the current set, in the set's order |
@@ -423,9 +422,10 @@ so that one rule and one instant decide every seat of both sets.
 
 A cold node answers `cache_warm` false with `mode` 0, no seat and both counts
 zero. A warm node always sets bits 0 and 1. A reader refuses an answer that
-breaks any of this, that has more than 63 seats in one set, a record field
+breaks any of this, that has a `cache_warm_seconds` other than a whole
+number of minutes from 0 to 660, more than 63 seats in one set, a record field
 outside the range a record is accepted with, or bytes left over. The largest
-answer is 12208 bytes: the fixed fields and 63 seats with records in each of
+answer is 12172 bytes: the fixed fields and 63 seats with records in each of
 the two sets.
 
 A node that is not in sync refuses the query as it refuses the others,
@@ -447,14 +447,14 @@ verdict, and no figure over both sets.
 - `none` is not "old build"; it is "this node holds no record for the seat
   now".
 - `cache_warm` true says the sets were read, not that the node has heard
-  every validator. `cache_warm_since` and `received_at` are given so that a
-  reader can judge that.
+  every validator. `cache_warm_seconds` below 660 says that it has not yet:
+  a validator sends about every 600 seconds. The figure is in whole minutes
+  and stops at 660, so that it does not tell when the node started.
 - `incomplete` true, with `left_out` and `unlisted`, says the lists are
   short of the sets. With members left out or unlisted, the node's
   `unknown_member_pair` counter includes their records.
-- Behind a gateway the answer is the view of the node the gateway asked;
-  `backend_instance` tells answers of different nodes, or of one node across
-  a restart, apart.
+- Behind a gateway the answer is the view of the node the gateway asked.
+  Nothing in the answer names that node or tells one run of it from another.
 - A failure is an error and never an empty result: a node that cannot be
   reached, is not in sync or is at its bound answers a retryable error; a
   node without the query, a malformed answer, a set above the protocol's
@@ -480,7 +480,7 @@ Vectors for the method are in `test/json-rpc/vectors/validator-node-infos`.
 | work per payload | a fixed-size parse and a scan of at most 3 × 63 members | — |
 | records on their way from the overlay's callback to the cache | 256, each of one fixed size | one more is dropped in the callback, before it is queued, and counted |
 | counters | 17 results and 6 gauges, whatever is received | — |
-| readings asked of the full node through the lite-server query | 16 at a time, each answer at most 12208 bytes | one more is refused with an error |
+| readings asked of the full node through the lite-server query | 16 at a time, each answer at most 12172 bytes | one more is refused with an error |
 
 For one received record signed by an Ed25519 key the node does, at worst:
 one comparison of the length and of the 4-byte constructor, one copy of 112

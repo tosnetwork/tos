@@ -314,23 +314,40 @@ td::Result<Histogram> summarize(std::span<const Seat> seats);
 
 // ─── A reading of the whole cache ───────────────────────────────────────
 
+// A reader of the cache is told how long the node has had its sets only as
+// far as it needs to know: in whole minutes, and no further than the time in
+// which every validator sends once. The moment the node started is not told.
+inline constexpr td::int32 kWarmSecondsStep = 60;
+inline constexpr td::int32 kWarmSecondsCap = 660;
+
+// The seconds from `since` to `now`, rounded down to a whole step and capped;
+// 0 if the clock went back.
+constexpr td::int32 warm_seconds(td::int64 since, td::int64 now) {
+  if (now <= since) {
+    return 0;
+  }
+  // The subtraction is done only where it cannot overflow.
+  if (since < 0 || now - since >= kWarmSecondsCap) {
+    return kWarmSecondsCap;
+  }
+  const auto elapsed = static_cast<td::int32>(now - since);
+  return elapsed - elapsed % kWarmSecondsStep;
+}
+
 // What one node holds at one clock value, for a read interface. It is the
 // node's own view: nothing in it is proven by a block, and the records in it
 // are what validators reported about themselves.
 struct CacheReading {
   // The network the cache is for.
   td::Bits256 zero_state_file_hash = td::Bits256::zero();
-  // A value the node drew at random when it started. It tells the answers of
-  // one run of one node from those of another node or of a later run, and is
-  // no network identity.
-  td::Bits256 instance = td::Bits256::zero();
   // The clock value every state below was computed at.
   td::int64 now{0};
   // The validator sets have been read at least once. It says nothing about
   // whether the node is in sync or how long it has been listening.
   bool warm{false};
-  // The clock value at which the sets were first read; absent while cold.
-  std::optional<td::int64> warm_since;
+  // How long ago the sets were first read, as `warm_seconds` states it;
+  // absent while cold.
+  std::optional<td::int32> warm_seconds;
   // The masterchain seqno of the key block the sets were last read from; 0
   // is the zero state. Absent while cold, and when the sets were given
   // without a key block.

@@ -11,7 +11,7 @@ namespace tos::nodeinfo {
 namespace {
 
 // Mode bits of liteServer.nodeBuildRecords and of liteServer.nodeBuildSeat.
-constexpr td::int32 kModeWarmSince = 1;
+constexpr td::int32 kModeWarmSeconds = 1;
 constexpr td::int32 kModeSetsSeqno = 2;
 constexpr td::int32 kModeNext = 4;
 constexpr td::int32 kSeatModeRecord = 1;
@@ -97,8 +97,8 @@ td::Result<std::vector<Seat>> seats_from_tl(const std::vector<tl_object_ptr<lite
 
 td::BufferSlice serialize_reading(const CacheReading &reading) {
   td::int32 mode = 0;
-  if (reading.warm_since.has_value()) {
-    mode |= kModeWarmSince;
+  if (reading.warm_seconds.has_value()) {
+    mode |= kModeWarmSeconds;
   }
   if (reading.sets_seqno.has_value()) {
     mode |= kModeSetsSeqno;
@@ -107,7 +107,7 @@ td::BufferSlice serialize_reading(const CacheReading &reading) {
     mode |= kModeNext;
   }
   return create_serialize_tl_object<lite_api::liteServer_nodeBuildRecords>(
-      mode, reading.zero_state_file_hash, reading.instance, reading.now, reading.warm, reading.warm_since.value_or(0),
+      mode, reading.zero_state_file_hash, reading.now, reading.warm, reading.warm_seconds.value_or(0),
       static_cast<td::int32>(reading.sets_seqno.value_or(0)), count_to_tl(reading.left_out),
       count_to_tl(reading.unlisted), seats_to_tl(reading.current),
       reading.next.has_value() ? seats_to_tl(*reading.next)
@@ -123,7 +123,7 @@ td::Result<CacheReading> parse_reading(td::Slice answer) {
     return malformed("cannot be parsed");
   }
   const auto object = r_object.move_as_ok();
-  if ((object->mode_ & ~(kModeWarmSince | kModeSetsSeqno | kModeNext)) != 0) {
+  if ((object->mode_ & ~(kModeWarmSeconds | kModeSetsSeqno | kModeNext)) != 0) {
     return malformed("an unknown mode bit");
   }
   if (object->left_out_ < 0 || object->unlisted_ < 0) {
@@ -131,7 +131,6 @@ td::Result<CacheReading> parse_reading(td::Slice answer) {
   }
   CacheReading reading;
   reading.zero_state_file_hash = object->zero_state_file_hash_;
-  reading.instance = object->instance_;
   reading.now = object->now_;
   reading.warm = object->cache_warm_;
   if (!reading.warm) {
@@ -142,16 +141,17 @@ td::Result<CacheReading> parse_reading(td::Slice answer) {
     }
     return reading;
   }
-  if ((object->mode_ & kModeWarmSince) == 0 || (object->mode_ & kModeSetsSeqno) == 0) {
-    return malformed("a warm cache does not state when and from which key block its sets were read");
+  if ((object->mode_ & kModeWarmSeconds) == 0 || (object->mode_ & kModeSetsSeqno) == 0) {
+    return malformed("a warm cache does not state how long ago and from which key block its sets were read");
   }
   if (object->sets_seqno_ < 0) {
     return malformed("a negative key block seqno");
   }
-  if (object->cache_warm_since_ > object->now_) {
-    return malformed("the cache became warm after the reading");
+  if (object->cache_warm_seconds_ < 0 || object->cache_warm_seconds_ > kWarmSecondsCap ||
+      object->cache_warm_seconds_ % kWarmSecondsStep != 0) {
+    return malformed("a time warm that is not a whole number of minutes up to the cap");
   }
-  reading.warm_since = object->cache_warm_since_;
+  reading.warm_seconds = object->cache_warm_seconds_;
   reading.sets_seqno = static_cast<td::uint32>(object->sets_seqno_);
   reading.left_out = static_cast<std::size_t>(object->left_out_);
   reading.unlisted = static_cast<std::size_t>(object->unlisted_);

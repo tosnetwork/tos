@@ -649,8 +649,10 @@ void FullNodeImpl::get_node_build_records(td::Promise<nodeinfo::CacheReading> pr
   // One clock value for the whole reading: every seat of both sets is fresh
   // or stale as of the same instant.
   auto reading = build_records_.reading(static_cast<td::int64>(td::Clocks::system()));
-  reading.instance = build_records_instance_;
-  reading.warm_since = build_records_warm_since_;
+  if (reading.warm && build_records_warm_since_.has_value()) {
+    // Told coarsely: the moment itself would tell when this node started.
+    reading.warm_seconds = nodeinfo::warm_seconds(*build_records_warm_since_, reading.now);
+  }
   promise.set_value(std::move(reading));
 }
 
@@ -888,7 +890,6 @@ FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_fi
     , started_promise_(std::move(started_promise))
     , opts_(opts)
     , limiter_(make_limiter(opts)) {
-  td::Random::secure_bytes(build_records_instance_.as_slice());
 }
 
 td::actor::ActorOwn<FullNode> FullNode::create(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash,

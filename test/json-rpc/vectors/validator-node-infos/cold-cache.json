@@ -3,13 +3,12 @@
   "request": {"jsonrpc":"2.0","id":1,"method":"getValidatorNodeInfos","params":{}},
   "query": "liteServer.getNodeBuildRecords",
   "answer": {
-    "bytes": "dNnR4gAAAABOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk4BARsbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGwICAGgxawAAAAA3l3m8AAAAAAAAAAAAAAAA",
+    "bytes": "c3MHMQAAAABOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk4BAQBoMWsAAAAAN5d5vAAAAAAAAAAAAAAAAA==",
     "fields": {
       "zero_state_file_hash": "4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e0101",
-      "instance": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b0202",
       "now": 1798400000,
       "cache_warm": false,
-      "cache_warm_since": null,
+      "cache_warm_seconds": null,
       "sets_seqno": null,
       "left_out": 0,
       "unlisted": 0,

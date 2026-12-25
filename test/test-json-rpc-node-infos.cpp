@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -93,9 +94,9 @@ td::Bits256 transport_id(unsigned n) {
 }
 
 const td::Bits256 kNetwork = bits(0x4e, 0x0101);
-const td::Bits256 kInstance = bits(0x1b, 0x0202);
 constexpr td::int64 kNow = 1798400000;
-constexpr td::int64 kWarmSince = 1798390000;
+// What a node says that has had its sets for the capped time or longer.
+constexpr td::int32 kWarmSeconds = 660;
 constexpr td::uint32 kKeyBlock = 412345;
 
 const char *const kCommitA = "59ee9e7ae46a555149181bd5edd7b6f3f1cb98c6";
@@ -138,6 +139,8 @@ struct Scenario {
   std::size_t unlisted = 0;
   std::vector<RecordSpec> records;
   td::int64 now = kNow;
+  // How long the node says it has had its sets.
+  td::int32 warm_seconds = kWarmSeconds;
   // Set: the method answers this error and no result.
   std::optional<ExpectedError> error;
 };
@@ -196,9 +199,8 @@ ni::CacheReading product_reading(const Scenario &scenario) {
   }
   auto reading = receiver.reading(scenario.now);
   // What the full node adds to the receiver's reading.
-  reading.instance = kInstance;
   if (scenario.warm) {
-    reading.warm_since = kWarmSince;
+    reading.warm_seconds = scenario.warm_seconds;
     reading.sets_seqno = kKeyBlock;
   }
   return reading;
@@ -309,11 +311,10 @@ std::string reference_set(const Scenario &scenario, const std::vector<SeatSpec> 
 
 std::string reference_result(const Scenario &scenario) {
   std::string out = "{\"zero_state_file_hash\":\"" + td::base64_encode(kNetwork.as_slice()) +
-                    "\",\"backend_instance\":\"" + lower_hex(kInstance.as_slice()) +
                     "\",\"now\":" + signed_decimal(scenario.now);
   if (!scenario.warm) {
     return out +
-           ",\"key_block_seqno\":null,\"cache_warm\":false,\"cache_warm_since\":null,\"incomplete\":false,"
+           ",\"key_block_seqno\":null,\"cache_warm\":false,\"cache_warm_seconds\":null,\"incomplete\":false,"
            "\"left_out\":0,\"unlisted\":0,\"current\":null,\"next\":null}";
   }
   // Members left out for lack of room: the distinct pairs past the first 63,
@@ -339,7 +340,7 @@ std::string reference_result(const Scenario &scenario) {
   }
   admit(scenario.previous);
   out += ",\"key_block_seqno\":" + decimal(kKeyBlock) +
-         ",\"cache_warm\":true,\"cache_warm_since\":" + signed_decimal(kWarmSince) +
+         ",\"cache_warm\":true,\"cache_warm_seconds\":" + signed_decimal(scenario.warm_seconds) +
          ",\"incomplete\":" + (left_out != 0 || scenario.unlisted != 0 ? "true" : "false") +
          ",\"left_out\":" + decimal(left_out) + ",\"unlisted\":" + decimal(scenario.unlisted) +
          ",\"current\":" + reference_set(scenario, scenario.current) +
@@ -398,6 +399,18 @@ std::vector<Scenario> scenarios() {
         "listed for either set. This is not a statement that any validator runs an old build.";
     s.current = seats_from(1, 3, 2);
     s.next = seats_from(2, 3, 2);
+    list.push_back(std::move(s));
+  }
+  {
+    Scenario s;
+    s.name = "recently-warm";
+    s.description =
+        "The node read its sets between 120 and 179 seconds ago: cache_warm_seconds is 120, less than the 660 "
+        "seconds in which every validator sends once. One record has arrived; the seats that are none are not "
+        "yet known, and nothing here says their validators send nothing.";
+    s.current = seats_from(1, 3);
+    s.warm_seconds = 120;
+    s.records = {record_at(2, kNow - 90)};
     list.push_back(std::move(s));
   }
   {
@@ -798,10 +811,11 @@ VectorFiles build_vector(const Scenario &scenario) {
   out += "    \"bytes\": \"" + td::base64_encode(bytes.as_slice()) + "\",\n";
   out += "    \"fields\": {\n";
   out += "      \"zero_state_file_hash\": \"" + lower_hex(kNetwork.as_slice()) + "\",\n";
-  out += "      \"instance\": \"" + lower_hex(kInstance.as_slice()) + "\",\n";
   out += "      \"now\": " + signed_decimal(scenario.now) + ",\n";
   out += std::string("      \"cache_warm\": ") + (scenario.warm ? "true" : "false") + ",\n";
-  out += "      \"cache_warm_since\": " + (scenario.warm ? signed_decimal(kWarmSince) : std::string("null")) + ",\n";
+  out +=
+      "      \"cache_warm_seconds\": " + (scenario.warm ? signed_decimal(scenario.warm_seconds) : std::string("null")) +
+      ",\n";
   out += "      \"sets_seqno\": " + (scenario.warm ? decimal(kKeyBlock) : std::string("null")) + ",\n";
   out += "      \"left_out\": " + decimal(reading.left_out) + ",\n";
   out += "      \"unlisted\": " + decimal(reading.unlisted) + ",\n";
@@ -911,11 +925,10 @@ std::vector<ni::Seat> seats_of_fields(const td::JsonValue &value) {
 ni::CacheReading reading_of_fields(const td::JsonObject &fields) {
   ni::CacheReading reading;
   reading.zero_state_file_hash = hex_member(fields, "zero_state_file_hash");
-  reading.instance = hex_member(fields, "instance");
   reading.now = number_member(fields, "now");
   reading.warm = member_of(fields, "cache_warm").get_boolean();
-  if (member_of(fields, "cache_warm_since").type() != td::JsonValue::Type::Null) {
-    reading.warm_since = number_member(fields, "cache_warm_since");
+  if (member_of(fields, "cache_warm_seconds").type() != td::JsonValue::Type::Null) {
+    reading.warm_seconds = static_cast<td::int32>(number_member(fields, "cache_warm_seconds"));
   }
   if (member_of(fields, "sets_seqno").type() != td::JsonValue::Type::Null) {
     reading.sets_seqno = static_cast<td::uint32>(number_member(fields, "sets_seqno"));
@@ -1094,7 +1107,7 @@ TEST(ValidatorNodeInfos, a_cold_cache_lists_no_seat_whatever_the_reading_carries
   const auto cold = vni::render_validator_node_infos(product_reading(scenario_named(list, "cold-cache"))).move_as_ok();
   ASSERT_TRUE(cold == reference_result(scenario_named(list, "cold-cache")));
   ASSERT_TRUE(td::ends_with(cold,
-                            ",\"key_block_seqno\":null,\"cache_warm\":false,\"cache_warm_since\":null,"
+                            ",\"key_block_seqno\":null,\"cache_warm\":false,\"cache_warm_seconds\":null,"
                             "\"incomplete\":false,\"left_out\":0,\"unlisted\":0,\"current\":null,\"next\":null}"));
   // A reading that claims to be cold and carries sets all the same is
   // rendered as cold.
@@ -1103,7 +1116,7 @@ TEST(ValidatorNodeInfos, a_cold_cache_lists_no_seat_whatever_the_reading_carries
   contradictory.left_out = 3;
   const auto rendered = vni::render_validator_node_infos(contradictory).move_as_ok();
   ASSERT_TRUE(td::ends_with(rendered,
-                            ",\"key_block_seqno\":null,\"cache_warm\":false,\"cache_warm_since\":null,"
+                            ",\"key_block_seqno\":null,\"cache_warm\":false,\"cache_warm_seconds\":null,"
                             "\"incomplete\":false,\"left_out\":0,\"unlisted\":0,\"current\":null,"
                             "\"next\":null}"));
   ASSERT_EQ(count_of(rendered, "validator_id"), 0u);
@@ -1114,7 +1127,53 @@ TEST(ValidatorNodeInfos, a_cold_cache_lists_no_seat_whatever_the_reading_carries
   ni::BuildRecordReceiver receiver(kNetwork);
   const auto reading = receiver.reading(kNow);
   ASSERT_TRUE(!reading.warm && reading.current.empty() && !reading.next.has_value());
-  ASSERT_TRUE(!reading.sets_seqno.has_value() && !reading.warm_since.has_value());
+  ASSERT_TRUE(!reading.sets_seqno.has_value() && !reading.warm_seconds.has_value());
+}
+
+TEST(ValidatorNodeInfos, the_time_warm_is_told_in_whole_minutes_up_to_660_seconds) {
+  ASSERT_EQ(ni::kWarmSecondsCap, 660);
+  ASSERT_EQ(ni::kWarmSecondsStep, 60);
+  const td::int64 since = 1798390000;
+  struct Case {
+    td::int64 elapsed;
+    td::int32 told;
+  };
+  for (const auto &c : std::vector<Case>{{0, 0},
+                                         {1, 0},
+                                         {59, 0},
+                                         {60, 60},
+                                         {61, 60},
+                                         {119, 60},
+                                         {120, 120},
+                                         {599, 540},
+                                         {600, 600},
+                                         {659, 600},
+                                         {660, 660},
+                                         {661, 660},
+                                         {86400, 660},
+                                         {-1, 0},
+                                         {-86400, 0}}) {
+    ASSERT_EQ(ni::warm_seconds(since, since + c.elapsed), c.told);
+  }
+  // No clock value overflows the subtraction.
+  ASSERT_EQ(ni::warm_seconds(std::numeric_limits<td::int64>::min(), std::numeric_limits<td::int64>::max()), 660);
+  ASSERT_EQ(ni::warm_seconds(std::numeric_limits<td::int64>::max(), std::numeric_limits<td::int64>::min()), 0);
+  ASSERT_EQ(ni::warm_seconds(0, std::numeric_limits<td::int64>::max()), 660);
+  // Two nodes that started at different seconds of the same minute say the
+  // same, and after the cap every node says the same: the start is not told.
+  ASSERT_EQ(ni::warm_seconds(since, since + 400), ni::warm_seconds(since + 39, since + 400));
+  ASSERT_EQ(ni::warm_seconds(since, since + 5000), ni::warm_seconds(since - 100000, since + 5000));
+  // The result shows the figure as the node told it.
+  const auto list = scenarios();
+  const auto recent =
+      vni::render_validator_node_infos(product_reading(scenario_named(list, "recently-warm"))).move_as_ok();
+  ASSERT_TRUE(recent == reference_result(scenario_named(list, "recently-warm")));
+  ASSERT_TRUE(recent.find(",\"cache_warm\":true,\"cache_warm_seconds\":120,") != std::string::npos);
+  // Nothing in a result tells a run of a node from another.
+  for (const auto &scenario : list) {
+    ASSERT_TRUE(reference_result(scenario).find("instance") == std::string::npos);
+    ASSERT_TRUE(reference_result(scenario).find("since") == std::string::npos);
+  }
 }
 
 TEST(ValidatorNodeInfos, incomplete_states_each_cause) {
@@ -1182,13 +1241,13 @@ TEST(ValidatorNodeInfos, the_answer_round_trips_and_has_a_fixed_largest_size) {
   }
   // A cold answer is the fixed fields and nothing else.
   ni::CacheReading cold;
-  ASSERT_EQ(ni::serialize_reading(cold).size(), ni::kReadingHeaderBytes - 8 - 4 - 4);
+  ASSERT_EQ(ni::serialize_reading(cold).size(), ni::kReadingHeaderBytes - 4 - 4 - 4);
   // The largest answer: every seat of the cache in both sets, each with a
   // record. It is exactly the bound, and it parses.
   ni::CacheReading full;
   full.warm = true;
   full.now = kNow;
-  full.warm_since = kWarmSince;
+  full.warm_seconds = kWarmSeconds;
   full.sets_seqno = kKeyBlock;
   for (unsigned i = 0; i < ni::kCacheCapacity; i++) {
     ni::Seat seat;
@@ -1269,10 +1328,18 @@ TEST(ValidatorNodeInfos, an_answer_no_node_sends_is_refused_and_never_read) {
     object->sets_seqno_ = -1;
     ASSERT_TRUE(refused(serialized(object)));
     object = sample_object();
-    object->cache_warm_since_ = object->now_ + 1;
-    ASSERT_TRUE(refused(serialized(object)));
-    object->cache_warm_since_ = object->now_;
-    ASSERT_TRUE(vni::read_answer(serialized(object)).is_ok());
+    // The time warm is a whole number of minutes from 0 to the cap and
+    // nothing finer or longer: a node of this build tells no more.
+    for (td::int32 bad : {-60, -1, 1, 59, 61, 659, 661, 720, 1798390000}) {
+      object = sample_object();
+      object->cache_warm_seconds_ = bad;
+      ASSERT_TRUE(refused(serialized(object)));
+    }
+    for (td::int32 good : {0, 60, 600, 660}) {
+      object = sample_object();
+      object->cache_warm_seconds_ = good;
+      ASSERT_TRUE(vni::read_answer(serialized(object)).is_ok());
+    }
   }
   {
     // A seat: an unknown mode bit, and each field of a record out of the
@@ -1548,7 +1615,7 @@ TEST(ValidatorNodeInfosServer, get_version_states_the_method_set_on_both_roles) 
 TEST(ValidatorNodeInfosVectors, stored_files_are_what_the_scenarios_generate) {
   const std::string dir = VALIDATOR_NODE_INFOS_VECTOR_DIR;
   const auto list = scenarios();
-  ASSERT_TRUE(list.size() >= 9);
+  ASSERT_TRUE(list.size() >= 10);
   for (const auto &scenario : list) {
     const auto files = build_vector(scenario);
     auto stored_json = td::read_file_str(dir + "/" + scenario.name + ".json");

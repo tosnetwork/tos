@@ -23,7 +23,7 @@
 namespace tos::nodeinfo {
 
 // The fixed fields of an answer, and one seat with a record, in bytes.
-inline constexpr std::size_t kReadingHeaderBytes = 112;
+inline constexpr std::size_t kReadingHeaderBytes = 76;
 inline constexpr std::size_t kReadingSeatBytes = 96;
 // The longest answer a node can give: every seat of the cache listed in both
 // sets, each with a record. A longer one is not an answer of this query.

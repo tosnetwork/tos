@@ -5,13 +5,14 @@ implements or checks the method independently. The method and every field of
 its result are specified in `doc/openapi.yaml`; the record, the cache and the
 lite-server query are specified in `doc/node-build-record.md`.
 
-Every case is synthetic: the validator ids, the network, the instance and the
-commits are made-up values, and no case is the reading of a real node.
+Every case is synthetic: the validator ids, the network and the commits are
+made-up values, and no case is the reading of a real node.
 
 | Case | What it shows |
 | --- | --- |
 | `three-states` | `fresh`, `stale` and `none` in one set; a record exactly 1800 seconds old is fresh and one 1801 seconds old is stale; an unknown commit (`null`), an unregistered and a negative client number; the stale and the absent seat are counted under no version and no build. |
 | `cold-cache` | The node has not read the validator sets: `cache_warm` false, both sets `null`. |
+| `recently-warm` | The sets were read between 120 and 179 seconds ago: `cache_warm_seconds` is 120, below the 660 seconds in which every validator sends once. |
 | `empty-cache` | The sets are read and no record is held: every seat `none`, no version and no build listed. |
 | `next-set-shares-a-transport-key` | The next set is decided; a record shows only on the seat of its own pair although another validator sits on the same transport key in the other set; the two sets are summarized apart. |
 | `next-set-empty` | A decided next set without members is a set with no validators, not `null`. |

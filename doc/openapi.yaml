@@ -381,8 +381,8 @@ paths:
         any client, commit and version, and it is authenticated by a signature that is not post-quantum
         secure. The answer is ONE NODE'S VIEW: it is UNPROVEN, it names no block and carries no proof, two
         nodes may answer differently at the same moment, and behind a gateway it is the view of the node
-        the gateway asked (`backend_instance` changes when that is another node or the same node
-        restarted). Nothing may act on it. The method gives NO VERDICT: it lists and counts, and it states
+        the gateway asked; nothing in the answer names that node or tells one run of it from another.
+        Nothing may act on it. The method gives NO VERDICT: it lists and counts, and it states
         no share, no threshold and no readiness; seats and weight are separate figures that can disagree,
         and neither forecasts a vote. The two sets are summarized apart and are never to be added. A seat
         is `fresh` while the node's clock is at most 1800 seconds past the record's `issued_at`, `stale`
@@ -393,7 +393,7 @@ paths:
         record, or a node that started a moment ago. `cache_warm` false means the node has not read the
         validator sets yet: then both sets are null and the answer says nothing about any validator. True
         means only that the sets have been read; it does not say that the node has listened long enough
-        to have heard every validator (`cache_warm_since` gives the time to judge that by), and a node
+        to have heard every validator (`cache_warm_seconds` below 660 says it has not yet), and a node
         that is not in sync refuses the query unless its operator lets it serve while out of sync. `incomplete`
         true means the lists are not all the members of the node's sets -- `left_out` members found no
         room in the cache and `unlisted` members name no seat -- so no count is a share of the
@@ -437,8 +437,8 @@ paths:
         any client, commit and version, and it is authenticated by a signature that is not post-quantum
         secure. The answer is ONE NODE'S VIEW: it is UNPROVEN, it names no block and carries no proof, two
         nodes may answer differently at the same moment, and behind a gateway it is the view of the node
-        the gateway asked (`backend_instance` changes when that is another node or the same node
-        restarted). Nothing may act on it. The method gives NO VERDICT: it lists and counts, and it states
+        the gateway asked; nothing in the answer names that node or tells one run of it from another.
+        Nothing may act on it. The method gives NO VERDICT: it lists and counts, and it states
         no share, no threshold and no readiness; seats and weight are separate figures that can disagree,
         and neither forecasts a vote. The two sets are summarized apart and are never to be added. A seat
         is `fresh` while the node's clock is at most 1800 seconds past the record's `issued_at`, `stale`
@@ -449,7 +449,7 @@ paths:
         record, or a node that started a moment ago. `cache_warm` false means the node has not read the
         validator sets yet: then both sets are null and the answer says nothing about any validator. True
         means only that the sets have been read; it does not say that the node has listened long enough
-        to have heard every validator (`cache_warm_since` gives the time to judge that by), and a node
+        to have heard every validator (`cache_warm_seconds` below 660 says it has not yet), and a node
         that is not in sync refuses the query unless its operator lets it serve while out of sync. `incomplete`
         true means the lists are not all the members of the node's sets -- `left_out` members found no
         room in the cache and `unlisted` members name no seat -- so no count is a share of the
@@ -4508,7 +4508,7 @@ components:
         Result of getValidatorNodeInfos. The members are written in the order listed, with no whitespace.
         It is one node's unproven view of self-reported records, and it carries no share, threshold or
         verdict.
-      required: [zero_state_file_hash, backend_instance, now, key_block_seqno, cache_warm, cache_warm_since, incomplete, left_out, unlisted, current, next]
+      required: [zero_state_file_hash, now, key_block_seqno, cache_warm, cache_warm_seconds, incomplete, left_out, unlisted, current, next]
       additionalProperties: false
       properties:
         zero_state_file_hash:
@@ -4516,13 +4516,6 @@ components:
           description: >-
             File hash of the zero state of the network the node is on, standard Base64, as `init.file_hash`
             of getMasterchainInfo.
-        backend_instance:
-          type: string
-          pattern: '^[0-9a-f]{64}$'
-          description: >-
-            A value the answering node drew at random when it started. The same in every answer of one run
-            of one node; another node, or the same node after a restart, has another. It is not a network
-            identity and locates nothing.
         now: {type: integer, description: 'The answering node''s clock at the reading, Unix seconds. Every state below is as of this one instant.'}
         key_block_seqno:
           type: [integer, 'null']
@@ -4535,9 +4528,17 @@ components:
           description: >-
             false until the node has read the validator sets once: then current and next are null. true
             says only that they were read, not that the node has heard every validator.
-        cache_warm_since:
+        cache_warm_seconds:
           type: [integer, 'null']
-          description: 'The node''s clock when it first read the validator sets, Unix seconds; null while cache_warm is false.'
+          enum: [null, 0, 60, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660]
+          description: >-
+            How long ago the node first read the validator sets, in seconds, rounded down to a whole
+            minute and never more than 660; null while cache_warm is false. A validator sends a record
+            about every 600 seconds, so below 660 the node has not yet listened long enough to have
+            heard every validator, and a seat that is none may only not have been heard yet; 660 means
+            660 seconds or longer and says no more. The moment itself is not given, because it would
+            tell when the node started: this figure is to the minute, only during the first eleven
+            minutes, in which the few records held and their received_at show a recent start anyway.
         incomplete:
           type: boolean
           description: 'true when left_out or unlisted is not zero: the lists are not all the members of the node''s sets.'
