@@ -317,7 +317,8 @@ td::Result<Histogram> summarize(std::span<const Seat> seats);
 // A node's view is warm once it has received for this long without a
 // break: the time in which every validator sends once, with its margin.
 // Receiving begins when the validator sets are loaded and the masterchain
-// overlay is active, whichever comes later.
+// overlay is confirmed to be registered with its receive rules, whichever
+// comes later.
 inline constexpr double kWarmAfterSeconds = 660;
 
 // What one node holds at one clock value, for a read interface. It is the

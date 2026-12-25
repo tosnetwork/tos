@@ -208,6 +208,7 @@ class Overlays final : public overlay::Overlays {
     std::unique_ptr<Callback> callback;
     overlay::OverlayPrivacyRules rules;
     std::unique_ptr<overlay::OverlayImpl> overlay;
+    bool confirmed = false;
   };
   enum class Count { answer, fail, silent };
 
@@ -216,6 +217,7 @@ class Overlays final : public overlay::Overlays {
   Count count_mode = Count::answer;
   td::uint32 neighbours = 0;
   std::size_t asked = 0;
+  std::size_t confirmations = 0;
   std::vector<Sent> sent;
   // Questions left without an answer while the mode is `silent`: each is the
   // promise the node's question travels in, alive until answered or dropped.
@@ -269,7 +271,7 @@ class Overlays final : public overlay::Overlays {
   void create_public_overlay_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdFull id, std::unique_ptr<Callback> callback,
                                 overlay::OverlayPrivacyRules rules, td::string, overlay::OverlayOptions) override {
     auto short_id = id.compute_short_id();
-    registered_[short_id] = Registered{std::move(id), std::move(callback), std::move(rules), nullptr};
+    registered_[short_id] = Registered{std::move(id), std::move(callback), std::move(rules), nullptr, false};
   }
   void delete_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id) override {
     registered_.erase(id);
@@ -298,6 +300,18 @@ class Overlays final : public overlay::Overlays {
   }
   void get_overlay_neighbours_count(adnl::AdnlNodeIdShort local, overlay::OverlayIdShort id,
                                     td::Promise<td::uint32> promise) override {
+    // The shard asks once about each overlay it created, right after it sent
+    // the overlay its rules with the validator keys, to learn that the
+    // overlay is registered: the first question for an overlay that has such
+    // rules. That one is not a question of the sender. It is answered at
+    // once and counted apart.
+    if (auto it = registered_.find(id); local == kLocal && it != registered_.end() && !it->second.confirmed &&
+                                        !it->second.rules.get_authorized_keys().empty()) {
+      it->second.confirmed = true;
+      confirmations++;
+      promise.set_value(td::uint32{0});
+      return;
+    }
     asked++;
     if (local != kLocal || !registered_.contains(id)) {
       promise.set_error(td::Status::Error("no such overlay"));

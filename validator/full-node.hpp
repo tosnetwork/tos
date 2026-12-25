@@ -143,6 +143,7 @@ class FullNodeImpl : public FullNode {
   }
   void get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) override;
   // Tells the receiver whether the overlay its records arrive on is active.
+  void build_record_overlay_changed(td::uint64 generation, bool confirmed) override;
   void observe_build_record_reception();
   void collect(metrics::MetricsPromise promise) override;
   std::optional<metrics::CollectionReservation> reservation() const override {
@@ -187,6 +188,11 @@ class FullNodeImpl : public FullNode {
   // Node build records heard on the masterchain's public overlay. Touched by
   // this actor alone.
   nodeinfo::BuildRecordReceiver build_records_;
+  // The newest generation of the masterchain's public overlay this node has
+  // heard of, and whether that one is confirmed. Word of an older one is
+  // refused.
+  td::uint64 build_record_overlay_generation_ = 0;
+  bool build_record_overlay_confirmed_ = false;
   // One budget for the node, handed to every shard it creates, so that the
   // count of drops belongs to the node and outlives any shard. Only the
   // masterchain shard's callback takes permits.

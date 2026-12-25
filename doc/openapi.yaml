@@ -400,8 +400,12 @@ paths:
         false and the answer says nothing about any validator. Once the sets are loaded the seats are
         listed and summarized, and `cache_warm` stays false until the node has received for 660 seconds
         without a break, counted on its monotonic clock from the later of the sets being loaded and its
-        masterchain overlay being active; in this state a seat that is `none` reads "not known yet".
-        From 660 seconds on `cache_warm` is true. A validator sends about every 600 seconds, which is
+        masterchain public overlay being confirmed: registered with the node's overlay manager, with the
+        receive rules of the validator keys applied. No neighbour and no traffic is waited for. If the
+        node creates that overlay again the 660 seconds begin anew; a key block that only rotates the
+        sets does not interrupt them. In this state a seat that is `none` reads "not known yet".
+        From 660 seconds on `cache_warm` is true. A node that takes no part in the public overlay, such
+        as one that takes its blocks from an external master, never reports `cache_warm` true. A validator sends about every 600 seconds, which is
         what the 660 seconds are for; true is no proof that every record reached this node, and false
         does not mean that records are missing. A node that is not in sync refuses the query unless its
         operator lets it serve while out of sync. `incomplete`
@@ -471,8 +475,12 @@ paths:
         false and the answer says nothing about any validator. Once the sets are loaded the seats are
         listed and summarized, and `cache_warm` stays false until the node has received for 660 seconds
         without a break, counted on its monotonic clock from the later of the sets being loaded and its
-        masterchain overlay being active; in this state a seat that is `none` reads "not known yet".
-        From 660 seconds on `cache_warm` is true. A validator sends about every 600 seconds, which is
+        masterchain public overlay being confirmed: registered with the node's overlay manager, with the
+        receive rules of the validator keys applied. No neighbour and no traffic is waited for. If the
+        node creates that overlay again the 660 seconds begin anew; a key block that only rotates the
+        sets does not interrupt them. In this state a seat that is `none` reads "not known yet".
+        From 660 seconds on `cache_warm` is true. A node that takes no part in the public overlay, such
+        as one that takes its blocks from an external master, never reports `cache_warm` true. A validator sends about every 600 seconds, which is
         what the 660 seconds are for; true is no proof that every record reached this node, and false
         does not mean that records are missing. A node that is not in sync refuses the query unless its
         operator lets it serve while out of sync. `incomplete`
@@ -4557,9 +4565,12 @@ components:
           type: boolean
           description: >-
             true once the node has received for 660 seconds without a break, false before. Receiving
-            begins when the validator sets are loaded and the node's masterchain overlay is active,
-            whichever is later, and is timed on the node's monotonic clock, so a step of its system
-            clock changes nothing. While false, a seat that is none reads "not known yet"; seats are
+            begins when the validator sets are loaded and the node's masterchain public overlay is
+            confirmed (registered with the node's overlay manager, with the receive rules of the
+            validator keys applied), whichever is later, and is timed on the node's monotonic clock, so
+            a step of its system clock changes nothing. It begins anew when the node creates that
+            overlay again, and not at a key block that only rotates the sets. A node that takes no part
+            in the public overlay never reports true. While false, a seat that is none reads "not known yet"; seats are
             listed all the same once the sets are loaded. true is no proof that the node has heard
             every validator. Two answers that straddle the change date the start of the node's
             reception to the time between them.

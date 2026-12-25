@@ -750,10 +750,40 @@ two sets.
 The node is warm once it has received for 660 seconds without a break: the
 600 seconds in which every validator sends once, and a margin. It receives
 while its validator sets are loaded into the receiver and the public overlay
-of the masterchain shard is active; the 660 seconds begin at the later of
-the two. The full node takes the overlay to be active from the moment it
-creates the masterchain shard's actor active, which then creates the
-overlay as it starts; it does not wait for the overlay to have found peers.
+of the masterchain shard is confirmed; the 660 seconds begin at the later of
+the two.
+
+The overlay is confirmed when the overlay manager has answered for it after
+it was created and given the receive rules that name the validators'
+transport keys. The masterchain shard sends the overlay manager the creation
+of the overlay, then the rules (with the creation, or as an update after
+it), then one question about that overlay, in this order; the overlay
+manager takes the shard's messages in the order they were sent, answers an
+error for an overlay it does not run, and otherwise passes the question to
+the overlay behind the rules it passed before. An answer without an error
+therefore says that the overlay was registered and had the rules. The
+question is the read of the overlay's neighbour count; the count itself is
+not looked at, and neither a first neighbour nor any traffic is waited for.
+That the shard's actor exists, or that it set out to create the overlay,
+confirms nothing.
+
+Each overlay the shard creates has a generation, and the shard tells the
+full node of a new generation before it asks about it. When the shard
+deletes its overlay and creates it again -- on a new transport address of
+the node, on a change of the overlay's broadcast parameters -- or goes
+away, what was confirmed is void at once: the node is not warm, and the 660
+seconds begin anew when the new overlay is confirmed. An answer for an
+older generation that arrives late is refused. A key block that rotates the
+validator sets replaces the rules of the overlay that exists and loads new
+sets into the receiver; it interrupts nothing and does not begin the time
+anew.
+
+A node that takes no part in the public overlay never reports warm. A full
+node that takes its blocks from an external master through a client creates
+no public overlay for the masterchain and installs no receive rules, so no
+record can reach it: once its sets are loaded it lists the seats, without
+records, and `cache_warm` stays false for as long as it runs.
+
 The time is measured on the monotonic clock, so setting the system clock
 forward or back changes nothing. While the node is not warm, a seat without
 a record reads "not known yet". Warm is no proof that every record arrived,

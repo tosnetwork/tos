@@ -178,10 +178,11 @@ class BuildRecordReceiver {
     return cache_;
   }
   ReceiverStats stats() const;
-  // The owner says whether the overlay the records arrive on is active, and
-  // the monotonic clock's value as it says so. To be called whenever that
-  // may have changed, and after the sets were given. The receiver receives
-  // while its sets are loaded and the overlay is active; the time it began
+  // The owner says whether the overlay the records arrive on is confirmed
+  // to be registered with its receive rules, and the monotonic clock's
+  // value as it says so. To be called whenever that may have changed, and
+  // after the sets were given. The receiver receives while its sets are
+  // loaded and the overlay is confirmed; the time it began
   // is the later of the two, and a break begins the time anew. Only the
   // monotonic clock is used, so a step of the system clock changes nothing.
   void observe_reception(bool overlay_active, double monotonic_now);

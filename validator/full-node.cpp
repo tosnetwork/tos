@@ -366,9 +366,6 @@ void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enabl
   info.active = active;
   info.enable_plumtree_broadcast = enable_plumtree_broadcast;
   info.delete_at = active ? td::Timestamp::never() : td::Timestamp::in(INACTIVE_SHARD_TTL);
-  if (shard.is_masterchain()) {
-    observe_build_record_reception();
-  }
 }
 
 void FullNodeImpl::sync_completed() {
@@ -743,21 +740,33 @@ void FullNodeImpl::receive_build_record(nodeinfo::Delivery delivery, nodeinfo::D
   build_records_.receive(delivery, build_record_clock_.system());
 }
 
+void FullNodeImpl::build_record_overlay_changed(td::uint64 generation, bool confirmed) {
+  // Word of an overlay older than the newest this node has heard of is
+  // late: that overlay is gone, and its confirmation confirms nothing.
+  if (generation < build_record_overlay_generation_) {
+    return;
+  }
+  build_record_overlay_generation_ = generation;
+  build_record_overlay_confirmed_ = confirmed;
+  observe_build_record_reception();
+}
+
 void FullNodeImpl::observe_build_record_reception() {
-  // Records arrive on the public overlay of the masterchain shard. Its shard
-  // actor creates that overlay as it starts and keeps it while it lives, so
-  // the overlay is taken to be active from the moment the actor is created
-  // active.
-  auto it = shards_.find(ShardIdFull{masterchainId});
-  const bool overlay_active = it != shards_.end() && !it->second.actor.empty() && it->second.active;
-  build_records_.observe_reception(overlay_active, td::Time::now());
+  // Records arrive on the public overlay of the masterchain shard. The node
+  // counts itself as receiving only while the newest overlay its shard has
+  // created is confirmed: registered with the overlay manager, with the
+  // receive rules of the validator keys applied. That a shard actor exists
+  // says nothing of this, and a node whose shard takes no part in the public
+  // overlay is never confirmed. A new key block calls this again and, the
+  // confirmation standing, changes nothing.
+  build_records_.observe_reception(build_record_overlay_confirmed_, build_record_clock_.monotonic());
 }
 
 void FullNodeImpl::get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) {
   // One system clock value for the whole reading: every seat of both sets is
   // fresh or stale as of the same instant. Whether the reading is warm is
   // decided by the monotonic clock alone.
-  promise.set_value(build_records_.reading(static_cast<td::int64>(td::Clocks::system()), td::Time::now()));
+  promise.set_value(build_records_.reading(build_record_clock_.system(), build_record_clock_.monotonic()));
 }
 
 void FullNodeImpl::collect(metrics::MetricsPromise promise) {
