@@ -93,6 +93,11 @@ import Transfer
 #print axioms Transfer.succeeded_is_run
 #print axioms Transfer.succeeded_is_send
 #print axioms Transfer.Printed.succeeded_is_printed
+#print axioms Transfer.carried_conserves
+#print axioms Transfer.carriedOn_conserves
+#print axioms Transfer.back_has_a_message
+#print axioms Transfer.deleted_held_none
+#print axioms Transfer.Printed.carried_is_printed
 #print axioms Transfer.Printed.due_eq
 #print axioms Transfer.Printed.gasFee_eq
 #print axioms Transfer.charged_is_accrued

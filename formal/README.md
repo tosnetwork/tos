@@ -189,6 +189,10 @@ that goes back, if what remains pays for it.
   pay are two free amounts, and money is conserved for all of them (`succeeded_conserves`). With no action and
   with one send this is the transaction of `run` (`succeeded_is_run`, `succeeded_is_send`), so the rules
   of a send give both amounts. The same printed rules make it up (`succeeded_is_printed`).
+- Every other currency goes its own way (`Extras.lean`): what a failed message brought goes back whole with a bounce
+  that is sent and stays with the account otherwise, and nothing is taken for fees (`carried_conserves`,
+  `carriedOn_conserves`). It goes back only with a message (`back_has_a_message`), and an account that is deleted for
+  its debt held none (`deleted_held_none`).
 - The definitions are printed as `rules/receive.h` and `rules/receive.rs`, as for a send
   (`received_is_printed`).
 
@@ -211,7 +215,12 @@ fees, the fees of the action phase and what goes back to the printed rules. They
 of 120 bits, where balance and value together, and debt and rent together, stay below 120 bits, and
 every price of a bounce below 2^63: the node compares that price as a signed number. They hold for both
 limits on debt, for an active, an uninitialized and a frozen account, with and without extra currencies
-on the account, and prove its state after the storage phase. The message brings TOMI only. Both callers
+on the account, and prove its state after the storage phase. The message brings any amounts of other currencies too. In the
+model a dictionary of them is two amounts below 2^120: that of one currency, whichever it is, and what the rest come to.
+This rests on what `add_extra_currency` and `sub_extra_currency` do, which was read and not proved: they add and
+subtract currency by currency and keep no entry for an amount of nothing. That needs both to have none before; the node
+checks this of an account when it unpacks it, and of a message before its transaction is made. What the actions of a success leave of them is
+an input, no more than there was. Both callers
 collect rent from a frozen account too (`force_collect`), and so the branch that spares one below the
 limit for deletion is not covered. That the actions of a success took from the balance what they
 sent and paid, and that only a send of all that there is asks for a deletion, is assumed; whether a

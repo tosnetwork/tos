@@ -142,29 +142,36 @@ Owned<T> make_unique() {
 
 #include <cap.inc>
 
-// Some extra currencies, or none.
+// The other currencies: the amount of one, whichever it is, and what all the rest come to. The dictionary
+// of the node adds and subtracts them one by one and has no entry for an amount of nothing.
 struct Extra {
-  bool there = false;
+  Int one = 0, rest = 0;
   bool is_null() const {
-    return !there;
+    return one == 0 && rest == 0;
   }
   bool not_null() const {
-    return there;
+    return !is_null();
   }
   void clear() {
-    there = false;
+    one = rest = 0;
+  }
+  bool operator==(const Extra& other) const {
+    return one == other.one && rest == other.rest;
   }
 };
+inline Extra operator+(Extra a, Extra b) {
+  return {a.one + b.one, a.rest + b.rest};
+}
 
 namespace block {
-// A message brings no extra currencies. A balance below zero is not valid.
+// A balance below zero is not valid.
 struct CurrencyCollection {
   td::RefInt256 tomis;
   Extra extra;
   CurrencyCollection() = default;
   CurrencyCollection(td::RefInt256 tomis) : tomis(tomis) {
   }
-  CurrencyCollection(int tomis, Extra) : tomis(tomis, true) {
+  CurrencyCollection(int tomis, Extra extra) : tomis(tomis, true), extra(extra) {
   }
   bool is_valid() const {
     return tomis.not_null();
@@ -177,9 +184,14 @@ struct CurrencyCollection {
     tomis.there = true;
   }
   CurrencyCollection& operator+=(const CurrencyCollection& other) {
+    extra = extra + other.extra;
     return *this += other.tomis;
   }
   CurrencyCollection& operator-=(const CurrencyCollection& other) {
+    if (extra.one < other.extra.one || extra.rest < other.extra.rest) {
+      tomis.there = false;
+    }
+    extra = {extra.one - other.extra.one, extra.rest - other.extra.rest};
     return *this -= other.tomis;
   }
   CurrencyCollection& operator+=(td::RefInt256 other) {
@@ -346,7 +358,8 @@ struct Inputs {
   td::RefInt256 gas, fine, fine_on_fail;
   // Of actions that succeeded: the fees without the fines, what is left and what is reserved.
   td::RefInt256 collected, remaining, reserved;
-  bool delete_req, extras_left;
+  bool delete_req;
+  Extra extras_left;
   unsigned out_msgs, new_code, end_lt;
   // An external message is paid for by the account, which can still refuse it.
   bool external, accepted;
@@ -448,7 +461,7 @@ struct Transaction {
     ap.need_bounce_on_fail = in.outcome == fined_and_returned && nondet_bool();
     ap.total_action_fees = in.collected;
     ap.remaining_balance = in.remaining;
-    ap.remaining_balance.extra.there = in.extras_left;
+    ap.remaining_balance.extra = in.extras_left;
     ap.reserved_balance = in.reserved;
     ap.acc_delete_req = in.delete_req;
     ap.out_msgs = in.out_msgs;
@@ -461,6 +474,7 @@ struct Transaction {
     // clang-format off
 #include <limits.inc>
     msg_balance_remaining.tomis.n = nondet_ulong();
+    msg_balance_remaining.extra = {nondet_ulong(), nondet_ulong()};
     // An action may have changed the libraries.
     new_library = changed_library = {nondet_uint()};
     if (in.outcome < outgrown) {
@@ -535,6 +549,10 @@ static td::RefInt256 coins() {
   __ESBMC_assume(n >= 0 && n < Int{kHalf} * kHalf);
   return {n, true};
 }
+// Any amounts of other currencies, or none.
+static Extra others() {
+  return {coins().n, coins().n};
+}
 static u128 amount(const td::RefInt256& x) {
   assert(x.not_null() && x.n >= 0);
   return static_cast<u128>(x.value());
@@ -543,8 +561,8 @@ static u128 amount(const td::RefInt256& x) {
 static void follows(Outcome outcome, bool bounce, bool collate, bool external = false, bool special = false) {
   const u128 limit = u128{kHalf} * kHalf;
   Transaction t{};
-  t.in = {outcome,       nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong(), coins(),       coins(),
-          coins(),       coins(),        coins(),        coins(),        nondet_bool(),  nondet_bool(), nondet_uint(),
+  t.in = {outcome,       nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong(), coins(),  coins(),
+          coins(),       coins(),        coins(),        coins(),        nondet_bool(),  others(), nondet_uint(),
           nondet_uint(), nondet_uint(),  external,       nondet_bool(),  nondet_ulong()};
   // The node compares the price of a bounce as a signed number.
   __ESBMC_assume(t.in.price <= INT64_MAX && t.in.first <= t.in.price);
@@ -557,10 +575,14 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   const unsigned now = nondet_uint(), paid_before = nondet_uint();
   __ESBMC_assume(paid_before <= now);
   t.account = {special, paid_before, accrued, 0, now};
+  // What the account has of other currencies and what the message brings.
+  const Extra had = others(), came = others();
+  __ESBMC_assume(!external || came.is_null());
   t.balance = balance;
   // Before the text above an external message has no value yet.
   if (!external) {
     t.msg_balance_remaining = value;
+    t.msg_balance_remaining.extra = came;
   }
   t.total_fees = td::zero_refint();
   t.due_payment = owed_before;
@@ -579,11 +601,11 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   const bool absent = nondet_bool();
   const int status = nondet_int();
   __ESBMC_assume(status == Account::acc_active || status == Account::acc_uninit || status == Account::acc_frozen);
-  const bool extras = nondet_bool();
-  t.balance.extra.there = extras;
+  t.balance.extra = had;
   // It holds nothing. It has never paid, or paid now and was then deleted in the same block, and so
   // accrues no rent: rent.cpp has the proof. In the second case it can owe.
-  __ESBMC_assume(!absent || (status == Account::acc_uninit && !extras && amount(balance) == 0 && amount(accrued) == 0));
+  __ESBMC_assume(!absent ||
+                 (status == Account::acc_uninit && had.is_null() && amount(balance) == 0 && amount(accrued) == 0));
   t.account.status = absent ? Account::acc_nonexist : status;
   t.account.state_hash = nondet_uint();
   t.arrive();
@@ -611,6 +633,9 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   const u128 owed = receive_rules::left(rent, paid);
   const bool active = status == Account::acc_active;
   const bool freezes = !special && active && receive_rules::freezes(owed, amount(freeze));
+  // The value is credited before the rent if the message is not to come back.
+  const Extra together = had + came;
+  const bool extras = bounce ? had.not_null() : together.not_null();
   const bool deletes = !special && !active && receive_rules::deletes(extras, owed, amount(remove));
   const u128 after_rent = receive_rules::left(has, paid);
   const u128 funds = bounce ? receive_rules::sum(after_rent, amount(value)) : after_rent;
@@ -628,6 +653,7 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
     // The books of the actions: what is not taken is still there. An account asks to be deleted only
     // by a send that takes all of it.
     __ESBMC_assume(gas + taken + kept == funds && (!t.in.delete_req || kept == 0));
+    __ESBMC_assume(t.in.extras_left.one <= together.one && t.in.extras_left.rest <= together.rest);
   }
   const bool gone = outcome == succeeded && t.in.delete_req;
   const u128 spent = receive_rules::sum(gas, fine);
@@ -651,7 +677,7 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   assert(amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owes);
   assert(t.last_paid == (special ? 0 : now) && t.storage_phase->last_paid_updated == t.last_paid);
   if (gone) {
-    assert(t.acc_status == (t.in.extras_left ? Account::acc_uninit : Account::acc_deleted));
+    assert(t.acc_status == (t.in.extras_left.not_null() ? Account::acc_uninit : Account::acc_deleted));
     assert(t.action_phase->acc_status_change == ActionPhase::acst_deleted);
   } else {
     assert(t.acc_status == (deletes ? Account::acc_deleted : freezes ? Account::acc_frozen : status));
@@ -660,7 +686,15 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   assert(t.frozen_hash == (status == Account::acc_frozen ? t.account.state_hash : 0));
   assert(t.storage_phase->frozen == freezes && t.storage_phase->deleted == deletes);
   assert(t.was_frozen == freezes && t.was_deleted == (deletes || gone));
-  assert(t.balance.extra.there == (outcome == succeeded ? t.in.extras_left : extras));
+  // The rule `carried` of every other currency: all of it goes back, or it stays. None pays a fee.
+  const u128 all = receive_rules::sum(static_cast<u128>(had.one), static_cast<u128>(came.one));
+  const u128 stays = goes_back ? receive_rules::left(all, static_cast<u128>(came.one)) : all;
+  assert(outcome == succeeded || static_cast<u128>(t.balance.extra.one) == stays);
+  assert(t.balance.extra == (outcome == succeeded ? t.in.extras_left : goes_back ? had : together));
+  assert(t.returned.extra == (goes_back ? came : Extra{}));
+  assert(t.total_fees.extra.is_null());
+  assert(t.funds.extra == together && t.value_seen.extra == came);
+  assert(external || t.credit_phase->credit.extra == came);
   assert(outcome < fined || t.action_phase->success == (outcome == succeeded));
   assert(t.out_msgs == (outcome == succeeded ? t.in.out_msgs : 0));
   if (outcome == succeeded) {
