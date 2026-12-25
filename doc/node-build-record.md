@@ -503,7 +503,7 @@ at that moment.
 There is no jitter. The phase of a node's rounds is set by the moment its
 overlay got its first neighbour, which differs from node to node; the extra
 record of newly elected validators falls together at a key block, and that is
-at most one 112-byte record per seat.
+one 112-byte record per newly eligible seat.
 
 A record that was not sent, or was sent and lost on the way, is not sent
 again. The next scheduled round follows. There is no acknowledgement: neither
@@ -598,6 +598,11 @@ It reveals no host name, no path, no operator and no configuration.
 
 ### Traffic
 
+The figures of this section are an **estimate**: what the traffic is if
+every sender keeps the schedule above. They are not a bound. Nothing in the
+network holds a sender to the schedule; what the overlay itself limits, and
+what it does not, is under "What limits the relay" below.
+
 Everything here counts per **distinct pair** (validator id, transport key),
 not per validator: one validator that sits in the current set on one
 transport key and in the next set on another holds two pairs, and each has
@@ -620,7 +625,8 @@ overlay's default.
 | a pair that becomes eligible while the node runs | 1 more, once |
 | a restart | the first hour again |
 
-**What leaves the sending node**, at 272 bytes and 5 neighbours:
+**What leaves the sending node**, at 272 bytes and 5 neighbours, on the
+schedule:
 
 | Node | Records an hour | Bytes an hour |
 | --- | --- | --- |
@@ -628,20 +634,48 @@ overlay's default.
 | one validator, different transport keys in the current and the next set, both registered | 12 | 16,320 |
 | one pair, first hour after a start | 8 | 10,880 |
 
-**What every node of the overlay relays.** Each record is passed on once, to
-at most 5 neighbours, by every node that accepts the broadcast, whether or
-not it is a validator. The number of distinct pairs in the current and the
-next set decides:
+**What every node of the overlay relays, if every sender keeps the
+schedule.** Each record is passed on once, to at most 5 neighbours, by every
+node whose overlay accepts the broadcast, whether or not it is a validator.
+With every pair of the current and the next set sending on the schedule, the
+number of distinct pairs decides:
 
-| Distinct pairs | Bytes an hour per node, steady | First hour after all restart |
+| Distinct pairs | Estimated bytes an hour per node, steady | Estimated, first hour after all restart |
 | --- | --- | --- |
 | 21 (no next set, or the same pairs in both) | 21 × 6 × 5 × 272 = 171,360 | 228,480 |
 | 42 (21 in each set, all different) | 42 × 6 × 5 × 272 = 342,720 | 456,960 |
 
 342,720 bytes an hour is under 100 bytes a second. Extra records of newly
 eligible pairs and restarts of single validators add to these by the first
-table. The cache admits at most 63 pairs, which bounds the pairs a record is
-relayed and kept for at any node.
+table.
+
+**What limits the relay.** The overlay forwards a simple broadcast to its
+neighbours first and hands it to the application afterwards. Everything this
+document says of the receive path comes after the forwarding: the rules, the
+cache's 63 pairs and the 256 permits bound what a node keeps and queues, and
+none of them bounds what it relays. A record the cache refuses, for an old
+`issued_at`, for a pair that is no seat or for any other rule, has been
+relayed all the same. What stands between an arriving broadcast and its
+forwarding is the overlay's own, in this order:
+
+| Check of the overlay | What it bounds |
+| --- | --- |
+| the broadcast's date within 20 seconds of the node's clock | how long a signed broadcast can be passed around: a copy older than that is not accepted again |
+| duplicate: the broadcast's identity is its source, the hash of its payload and its flags; the overlay remembers the last 100 simple broadcasts and the identities of 1,000 delivered broadcasts of all kinds | the same payload of the same source is forwarded once by each node while it is remembered. A different payload, such as a record with another `issued_at`, is another broadcast |
+| the source: a key the overlay's rules authorize, which for this overlay are the validators' transport keys, up to the size the rules give that key; any other source is forwarded only if the application's check of the payload accepts it, and that check accepts no record | who can have a record relayed at all: the holders of the authorized keys |
+| rate per source, in broadcasts and in bytes per window | nothing on this overlay: the limits exist in the overlay and are not configured for the shard overlays, so no source is slowed |
+| the signature of the source over the identity and the date | that the source made this broadcast |
+| the number of neighbours a broadcast is passed on to: at most 5 | the cost of one relayed broadcast at one node |
+
+What is **not** bounded follows from the fourth row. A holder of an
+authorized validator transport key can sign as many distinct simple
+broadcasts as it likes, records or anything else up to the size the rules
+give the key, and every node that receives one forwards it to up to 5
+neighbours before any rule of this document is applied. Such a sender is
+identified by its key in every node's overlay statistics, and every node's
+cache still holds at most one record for its seat; the traffic is not
+limited by anything described here. This is the overlay's behaviour for
+every broadcast of an authorized key and is not changed by the record.
 
 **Questions to the overlay.** One question for one overlay's neighbour count
 per attempt: one per round, and one more every 10 seconds only while the
