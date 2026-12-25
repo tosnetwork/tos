@@ -1061,6 +1061,7 @@ PUT_BACK = (
     "follows",
     "outcome == succeeded || (t.new_data.id == old_data && t.new_code.id == old_code)",
 )
+LIBRARIES = ("follows", "t.new_library.id == (acted && !above ? t.changed_library.id : old_library)")
 LAST_PAID = (
     "follows",
     "t.last_paid == (special ? 0 : now) && t.storage_phase->last_paid_updated == t.last_paid",
@@ -1148,6 +1149,19 @@ RECEIVING_MUTANTS = (
     ("limits", "if (account.is_special) {", "if (false) {", "outgrown_special_plain", SUCCESS),
     ("limits", "new_data = old_data;", "", "outgrown_plain_collated", PUT_BACK),
     ("limits", "new_code = old_code;", "", "outgrown_plain_checked", PUT_BACK),
+    ("limits", "      new_library = old_library;\n", "", "outgrown_plain_collated", LIBRARIES),
+    ("fine", "      if (ap.need_bounce_on_fail) {", "      new_library = old_library;\n      if (ap.need_bounce_on_fail) {",
+     "fined_plain_checked", LIBRARIES),
+    ("limits", "      new_account_storage_stat = {};\n", "", "outgrown_plain_checked", ("follows", "t.new_account_storage_stat == !above")),
+    ("fine", "      if (ap.need_bounce_on_fail) {", "      end_lt = ap.end_lt;\n      if (ap.need_bounce_on_fail) {",
+     "fined_plain_collated", ("follows", "outcome >= outgrown || t.end_lt == t.start_lt + 1")),
+    ("storage", "last_paid = res->last_paid_updated = (res->is_special ? 0 : now);",
+     "res->last_paid_updated = (res->is_special ? 0 : now);\n  if (!res->is_special) {\n    last_paid = now;\n  }",
+     "failed_special_plain", LAST_PAID),
+    ("storage", "compute_storage_fees(now, *(cfg.pricing))", "compute_storage_fees(last_paid, *(cfg.pricing))",
+     "skipped_plain_collated", ("compute_storage_fees", "time == asked")),
+    ("credit", "credit_phase->due_fees_collected = td::zero_refint();", "credit_phase->due_fees_collected = due_payment;",
+     "skipped_plain_checked", ("follows", "external || amount(t.credit_phase->due_fees_collected) == 0")),
 )  # fmt: skip
 
 

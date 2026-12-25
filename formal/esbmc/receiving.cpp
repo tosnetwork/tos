@@ -248,7 +248,9 @@ struct Account {
   unsigned last_paid;
   td::RefInt256 accrued;
   int workchain;
-  td::RefInt256 compute_storage_fees(unsigned, int) const {
+  unsigned asked;
+  td::RefInt256 compute_storage_fees(unsigned time, int) const {
+    assert(time == asked);
     return accrued;
   }
 };
@@ -378,7 +380,7 @@ struct Transaction {
   std::Owned<BouncePhase> bounce_phase;
   block::CurrencyCollection funds, value_seen, returned;
   unsigned sent, start_lt, end_lt, out_msgs;
-  Cell new_code, new_data, new_library;
+  Cell new_code, new_data, new_library, changed_library;
   int new_account_storage_stat;
 
 #include <storage.inc>
@@ -452,6 +454,8 @@ struct Transaction {
     // clang-format off
 #include <limits.inc>
     msg_balance_remaining.tomis.n = nondet_ulong();
+    // An action may have changed the libraries.
+    new_library = changed_library = {nondet_uint()};
     if (in.outcome < outgrown) {
 #include <fine.inc>
     }
@@ -545,7 +549,7 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   __ESBMC_assume(!external || amount(value) == 0);
   const unsigned now = nondet_uint(), paid_before = nondet_uint();
   __ESBMC_assume(paid_before <= now);
-  t.account = {special, paid_before, accrued, 0};
+  t.account = {special, paid_before, accrued, 0, now};
   t.balance = balance;
   // Before the text above an external message has no value yet.
   if (!external) {
@@ -554,6 +558,8 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   t.total_fees = td::zero_refint();
   t.due_payment = owed_before;
   t.now = now;
+  t.last_paid = paid_before;
+  t.new_account_storage_stat = 1;
   t.bounce_enabled = bounce;
   const unsigned old_code = nondet_uint(), old_data = nondet_uint();
   t.new_code = {old_code};
@@ -562,6 +568,7 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   t.new_library = {old_library};
   t.start_lt = nondet_uint();
   __ESBMC_assume(t.start_lt < 1000000);
+  t.end_lt = t.start_lt + 1;
   const int status = nondet_int();
   __ESBMC_assume(status == Account::acc_active || status == Account::acc_uninit || status == Account::acc_frozen);
   const bool extras = nondet_bool();
@@ -652,7 +659,13 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
     assert(t.action_phase->result_code == 50);
   }
   assert(outcome == succeeded || (t.new_data.id == old_data && t.new_code.id == old_code));
-  assert(t.new_library.id == old_library);
+  // Changed libraries stay when an action fails, unless the state is above its limits.
+  const bool acted = outcome >= fined, above = acted && t.action_phase->state_exceeds_limits;
+  assert(above == (outcome == outgrown || (outcome == fined_and_returned && !t.action_phase->need_bounce_on_fail)));
+  assert(t.new_library.id == (acted && !above ? t.changed_library.id : old_library));
+  assert(t.new_account_storage_stat == !above);
+  assert(outcome >= outgrown || t.end_lt == t.start_lt + 1);
+  assert(external || amount(t.credit_phase->due_fees_collected) == 0);
   const u128 fined_for = outcome == succeeded ? amount(t.in.fine) : fine;
   const u128 booked = outcome == succeeded ? action_fees : fine;
   assert(outcome < fined || amount(t.action_phase->action_fine) == fined_for);

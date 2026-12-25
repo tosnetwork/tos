@@ -216,7 +216,8 @@ collect rent from a frozen account too (`force_collect`), and so the branch that
 limit for deletion is not covered. That the actions of a success took from the balance what they
 sent and paid, and that only a send of all that there is asks for a deletion, is assumed; whether a
 state is above its limits is an input, and the code, data and libraries that are then put back are proved. Not covered is
-the index of an action that is told with a failure; what is written back at the end is not in them, nor how the limits are read from the configuration. They are of version 17, with
+the index of an action that is told with a failure; what is written back at the end is not in them, nor how the limits are read from the configuration, nor a check of the limits that
+fails for another reason than a state above them. They are of version 17, with
 due payments and action fines enabled. The proofs run in unbounded integers, and every amount is shown
 to stay below 124 bits, so that no sum wraps. Such integers do not see an unsigned number being cut to
 fewer bits, so seven of the proofs, which together run every part of the text except the order of the
