@@ -5838,6 +5838,32 @@ void ValidatorManagerImpl::get_validator_groups_info_for_litequery(
   td::actor::create_actor<Actor>("get-validator-groups-info", std::move(groups), std::move(promise)).release();
 }
 
+void ValidatorManagerImpl::get_node_build_records_for_litequery(td::Promise<nodeinfo::CacheReading> promise) {
+  if (!callback_) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "node build records: the full node is not attached"));
+    return;
+  }
+  // Each query is one message to the full node's actor. Past the bound a
+  // query is refused here and reaches nothing; there is no queue behind it.
+  if (node_build_records_queries_ >= MAX_NODE_BUILD_RECORDS_QUERIES) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "node build records: too many queries in flight"));
+    return;
+  }
+  node_build_records_queries_++;
+  // The wrapper runs once, with the reading or, if the full node is gone,
+  // with the error of a promise that was dropped: the count always returns.
+  callback_->get_node_build_records(td::PromiseCreator::lambda(
+      [SelfId = actor_id(this), promise = std::move(promise)](td::Result<nodeinfo::CacheReading> result) mutable {
+        td::actor::send_closure(SelfId, &ValidatorManagerImpl::node_build_records_query_done);
+        promise.set_result(std::move(result));
+      }));
+}
+
+void ValidatorManagerImpl::node_build_records_query_done() {
+  CHECK(node_build_records_queries_ > 0);
+  node_build_records_queries_--;
+}
+
 void ValidatorManagerImpl::get_pending_shard_blocks_for_litequery(
     td::optional<ShardIdFull> shard,
     td::Promise<tl_object_ptr<lite_api::liteServer_nonfinal_pendingShardBlocks>> promise) {

@@ -25,6 +25,7 @@ on:
       - 'scripts/install-llvm-toolchain.sh'
       - 'scripts/keys/apt-llvm-org.asc'
       - 'validator-engine/json-rpc-*'
+      - 'validator/nodeinfo/**'
       - 'crypto/pq/pq-launch-limits.h'
       - 'test/test-json-rpc-*'
       - 'test/json-rpc/**'
@@ -95,7 +96,8 @@ jobs:
           test-json-rpc-source-ip \
           test-json-rpc-listen-policy \
           test-json-rpc-account-capability \
-          test-json-rpc-production
+          test-json-rpc-production \
+          test-json-rpc-node-infos
 
     - name: Run under AddressSanitizer
       run: |
@@ -109,6 +111,7 @@ jobs:
         ./build-asan/test-json-rpc-listen-policy
         ./build-asan/test-json-rpc-account-capability
         ./build-asan/test-json-rpc-production
+        ./build-asan/test-json-rpc-node-infos
 
     - name: Check JSON-RPC route gating
       run: python3 scripts/check-jsonrpc-route-gating.py

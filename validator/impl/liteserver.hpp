@@ -199,6 +199,7 @@ class LiteQuery : public td::actor::Actor {
   void perform_nonfinal_getCandidate(td::Bits256 source, BlockIdExt blkid, td::Bits256 collated_data_hash);
   void perform_nonfinal_getValidatorGroups(int mode, ShardIdFull shard);
   void perform_nonfinal_getPendingShardBlocks(int mode, ShardIdFull shard);
+  void perform_getNodeBuildRecords();
 
   void load_prevKeyBlock(tos::BlockIdExt blkid, td::Promise<std::pair<BlockIdExt, Ref<BlockQ>>>);
   void continue_loadPrevKeyBlock(tos::BlockIdExt blkid, td::Result<std::pair<Ref<MasterchainState>, BlockIdExt>> res,

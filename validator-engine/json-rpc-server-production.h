@@ -53,9 +53,10 @@
 
 namespace tos::block_production {
 
-// The contract version a cached result was produced under, and the value
-// getVersion reports as `rpc_api` on a server that offers this method.
-inline constexpr int kContractVersion = 1;
+// The contract version a cached result was produced under: the version of the
+// versioned method set, which getVersion reports as `rpc_api` on a server
+// that offers all of the set.
+inline constexpr int kContractVersion = json_rpc::kRpcApiVersion;
 
 // ─── Bounds ─────────────────────────────────────────────────────────────
 // Every value below except the member bound is provisional. The byte caps

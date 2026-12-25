@@ -358,6 +358,17 @@ struct OverlayManagerBufferLimits {
   td::uint64 max_data_size = 0;
 };
 
+// What the overlay knows about a simple broadcast at the moment it hands it to
+// the application: the broadcast signature was verified with `source`, by the
+// verifier that key's type selects, and the source passed the eligibility
+// check. The short id of `source` is the sender the other callbacks report.
+struct SimpleBroadcastInfo {
+  PublicKey source;
+  std::size_t signature_size = 0;
+  td::uint32 flags = 0;
+  td::uint32 date = 0;
+};
+
 class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
  public:
   class Callback {
@@ -383,6 +394,13 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
     virtual void receive_broadcast_with_extra(PublicKeyHash src, OverlayIdShort overlay_id, td::BufferSlice data,
                                               td::BufferSlice extra) {
       receive_broadcast(src, overlay_id, std::move(data));
+    }
+    // The delivery of a simple broadcast, and of nothing else: one received
+    // from a peer or sent by this node, after its signature and its source
+    // were checked. A callback that needs none of the facts keeps the
+    // default and receives the broadcast like any other.
+    virtual void receive_simple_broadcast(SimpleBroadcastInfo info, OverlayIdShort overlay_id, td::BufferSlice data) {
+      receive_broadcast_with_extra(info.source.compute_short_id(), overlay_id, std::move(data), {});
     }
     virtual void check_broadcast(PublicKeyHash src, OverlayIdShort overlay_id, td::BufferSlice data,
                                  td::Promise<td::Unit> promise) {
@@ -494,6 +512,14 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
   virtual void get_overlay_random_peers(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, td::uint32 max_peers,
                                         td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) = 0;
   virtual void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) = 0;
+  // The number of ordinary neighbours of one overlay: the list a simple
+  // broadcast chooses its targets among, not the number it is sent to (with
+  // 8 neighbours the answer is 8, and a broadcast with the default options
+  // goes to at most 5 of them). Answered by that overlay alone, without its
+  // application callback and without any other overlay. An error for a local
+  // id or an overlay the manager does not run.
+  virtual void get_overlay_neighbours_count(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay,
+                                            td::Promise<td::uint32> promise) = 0;
 
   virtual void forget_peer(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, adnl::AdnlNodeIdShort peer_id) = 0;
   void collect(metrics::MetricsPromise promise) override {
