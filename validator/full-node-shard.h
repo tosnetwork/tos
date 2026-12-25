@@ -32,6 +32,15 @@ namespace validator {
 
 namespace fullnode {
 
+// What a shard's overlay answered when asked for its neighbours before a
+// node build record is sent: how many, and which overlay answered. A shard
+// numbers every overlay it creates; a record goes out only through the
+// overlay that was counted.
+struct BuildRecordNeighbours {
+  td::uint32 count{0};
+  td::uint64 overlay_generation{0};
+};
+
 class FullNodeShard : public td::actor::Actor {
  public:
   virtual ~FullNodeShard() = default;
@@ -50,13 +59,16 @@ class FullNodeShard : public td::actor::Actor {
                                     td::BufferSlice data) = 0;
   virtual void send_block_finality_broadcast(BlockFinalityBroadcast finality) = 0;
   // The number of neighbours this shard's overlay has now: the peers a
-  // simple broadcast sent now would go to. An error while the shard has no
-  // overlay to ask.
-  virtual void get_build_record_neighbours(td::Promise<td::uint32> promise) = 0;
+  // simple broadcast sent now would go to, with the generation of the
+  // overlay that was asked. An error while the shard has no overlay to ask,
+  // and for an answer of an overlay the shard has replaced since it asked.
+  virtual void get_build_record_neighbours(td::Promise<BuildRecordNeighbours> promise) = 0;
   // One node build record as a simple broadcast with flags 0, for the
-  // overlay to sign with the transport key `send_as`. Nothing is answered:
-  // the overlay gives no receipt.
-  virtual void send_build_record(PublicKeyHash send_as, td::BufferSlice record) = 0;
+  // overlay to sign with the transport key `send_as`. Sent only through the
+  // overlay of `overlay_generation`, the one whose neighbours were counted:
+  // if the shard has replaced that overlay, the record is dropped. Nothing
+  // is answered: the overlay gives no receipt.
+  virtual void send_build_record(td::uint64 overlay_generation, PublicKeyHash send_as, td::BufferSlice record) = 0;
 
   virtual void sign_overlay_certificate(PublicKeyHash signed_key, td::uint32 expiry_at, td::uint32 max_size,
                                         td::Promise<td::BufferSlice> promise) = 0;

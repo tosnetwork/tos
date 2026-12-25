@@ -209,6 +209,8 @@ class Overlays final : public overlay::Overlays {
     overlay::OverlayPrivacyRules rules;
     std::unique_ptr<overlay::OverlayImpl> overlay;
     bool confirmed = false;
+    // The local id the overlay was created for.
+    adnl::AdnlNodeIdShort local = adnl::AdnlNodeIdShort::zero();
   };
   enum class Count { answer, fail, silent };
 
@@ -268,11 +270,14 @@ class Overlays final : public overlay::Overlays {
     entry.overlay->receive_message(kPeer, nullptr, std::move(data));
   }
 
-  void create_public_overlay_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdFull id, std::unique_ptr<Callback> callback,
-                                overlay::OverlayPrivacyRules rules, td::string, overlay::OverlayOptions) override {
+  void create_public_overlay_ex(adnl::AdnlNodeIdShort local, overlay::OverlayIdFull id,
+                                std::unique_ptr<Callback> callback, overlay::OverlayPrivacyRules rules, td::string,
+                                overlay::OverlayOptions) override {
     auto short_id = id.compute_short_id();
-    registered_[short_id] = Registered{std::move(id), std::move(callback), std::move(rules), nullptr, false};
+    registered_[short_id] = Registered{std::move(id), std::move(callback), std::move(rules), nullptr, false, local};
+    created++;
   }
+  std::size_t created = 0;
   void delete_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id) override {
     registered_.erase(id);
   }
@@ -305,7 +310,7 @@ class Overlays final : public overlay::Overlays {
     // overlay is registered: the first question for an overlay that has such
     // rules. That one is not a question of the sender. It is answered at
     // once and counted apart.
-    if (auto it = registered_.find(id); local == kLocal && it != registered_.end() && !it->second.confirmed &&
+    if (auto it = registered_.find(id); it != registered_.end() && local == it->second.local && !it->second.confirmed &&
                                         !it->second.rules.get_authorized_keys().empty()) {
       it->second.confirmed = true;
       confirmations++;
@@ -313,7 +318,7 @@ class Overlays final : public overlay::Overlays {
       return;
     }
     asked++;
-    if (local != kLocal || !registered_.contains(id)) {
+    if (auto it = registered_.find(id); it == registered_.end() || local != it->second.local) {
       promise.set_error(td::Status::Error("no such overlay"));
       return;
     }
@@ -489,6 +494,18 @@ class Harness {
       configured_.insert(key.compute_short_id());
     }
     push_local_seats();
+  }
+  // The node is given another transport address: its shards delete their
+  // overlays and create them again.
+  void update_adnl_id(adnl::AdnlNodeIdShort id) {
+    auto done = std::make_shared<bool>(false);
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(
+          node_, &FullNodeImpl::update_adnl_id, id,
+          td::PromiseCreator::lambda([done](td::Result<td::Unit> result) { *done = result.is_ok(); }));
+    });
+    settle();
+    CHECK(*done);
   }
   // The transport key of a seat registered with the node, as the engine
   // registers the keys of its validator identity.
@@ -1099,6 +1116,53 @@ TEST(FullNodeBuildRecordSend, ADroppedRequestMakesRoomForTheNext) {
   ASSERT_EQ(4u, h.overlays().asked);
   ASSERT_EQ(1u, h.take_sent().size());
   ASSERT_EQ(2u, h.sent_count("handed_over"));
+}
+
+// The node's address changes while the overlay still owes the neighbour
+// count: the shard deletes its overlay and creates another, which starts
+// without a neighbour. The count of the overlay that is gone comes
+// afterwards, with neighbours. It is refused: no record is made for it, none
+// is counted as handed over, and nothing goes out through the replacement
+// until the replacement itself has a neighbour.
+TEST(FullNodeBuildRecordSend, ACountOfAnOverlayThatWasReplacedSendsNothing) {
+  ValidatorNode n;
+  auto &h = n.h;
+  ASSERT_EQ(1u, h.take_sent().size());
+  ASSERT_EQ(1u, h.overlays().created);
+  h.overlays().count_mode = Overlays::Count::silent;
+  h.advance(60);
+  ASSERT_EQ(1u, h.overlays().unanswered.size());
+
+  const adnl::AdnlNodeIdShort replacement{bits(0xb0, 9)};
+  h.update_adnl_id(replacement);
+  ASSERT_EQ(2u, h.overlays().created);
+  // The old overlay answers within its ten seconds: three neighbours.
+  h.overlays().neighbours = 0;
+  h.clock().mono += 2;
+  h.answer_unanswered(3);
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(1u, h.sent_count("handed_over"));
+  ASSERT_EQ(1u, h.sent_count("overlay_not_ready"));
+  ASSERT_EQ(0u, h.sent_count("no_neighbour"));
+  // The round is still due. The replacement is asked and has nobody.
+  h.overlays().count_mode = Overlays::Count::answer;
+  const auto asked = h.overlays().asked;
+  h.advance(10);
+  ASSERT_EQ(asked + 1, h.overlays().asked);
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(1u, h.sent_count("no_neighbour"));
+  ASSERT_EQ(1u, h.sent_count("handed_over"));
+  // Once it has a neighbour the record goes out, through the replacement.
+  h.overlays().neighbours = 1;
+  h.advance(10);
+  const auto sent = h.take_sent();
+  ASSERT_EQ(1u, sent.size());
+  ASSERT_TRUE(sent[0].local == replacement);
+  ASSERT_TRUE(sent[0].send_as == n.a.transport_id());
+  ASSERT_EQ(2u, h.sent_count("handed_over"));
+  // The schedule goes on from the round that was sent.
+  h.advance(60);
+  ASSERT_EQ(1u, h.take_sent().size());
 }
 
 // Two records for one seat within one second of the clock: the second is
