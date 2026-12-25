@@ -1455,7 +1455,10 @@ ENOUGH = ("ends", "room() && is_backed()")
 RECOVERED = ("ends", "was.held > 0 && (!note || is_backed())")
 PAYABLE = ("ends", "payable() && in.knows_amount && out.coins[1] == in.agreed")
 RESERVED = ("ends", "out.reserve == owed_after() + was.floor && out.mode == 17")
-MESSAGE = ("ends", "holds(m, 0, 24, 6) && holds(m, 1, out.recipient, kAddress) && holds(m, 2, out.coins[0], kCoins)")
+MESSAGE = (
+    "ends",
+    "holds(m, 0, 24, 6) && holds(m, 1, out.recipient, kAddress) && holds(m, 2, out.coins[0], kCoins)",
+)
 # File, edit, harness and required property.
 POOL_MUTANTS = (
     (MAIN, "  throw_unless(202, config_has_denomination(config, deposit_amount));\n", "", "deposit", NOTE),
@@ -1529,7 +1532,9 @@ def pool(broken: bool) -> None:
     with tempfile.TemporaryDirectory() as tmp:
 
         def run_one(harness: str, *options: str) -> tuple[int, str]:
-            return source.esbmc(harness, Path(tmp), "--bitwuzla", "--overflow-check", "--unwind", "14", *options)
+            return source.esbmc(
+                harness, Path(tmp), "--bitwuzla", "--overflow-check", "--unwind", "14", *options
+            )
 
         text = Path(tmp) / "pool.inc"
         text.write_text(pool_text())

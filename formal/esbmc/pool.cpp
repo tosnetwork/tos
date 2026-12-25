@@ -152,7 +152,8 @@ struct builder {
     builder b = *this;
     assert(b.c.pieces < kPieces);
     // The node refuses to write what does not fit.
-    assert(n >= 0 && (width == kCoins ? n < kAmount : width == kAddress || width >= 126 || n < (static_cast<num>(1) << width)));
+    assert(n >= 0 &&
+           (width == kCoins ? n < kAmount : width == kAddress || width >= 126 || n < (static_cast<num>(1) << width)));
     b.c.piece[b.c.pieces++] = {n, width};
     return b;
   }
@@ -464,7 +465,8 @@ struct imt_insert_results {
 imt_insert_results imt_insert(num root, num next, num nullifier, cell) {
   may_refuse();
   assert(out.inserted < 2 && nullifier == out.nullifier[static_cast<int>(out.inserted)]);
-  assert(root == (out.inserted ? out.null_root : was.null_root) && next == (out.inserted ? out.null_next : was.null_next));
+  assert(root == (out.inserted ? out.null_root : was.null_root) &&
+         next == (out.inserted ? out.null_next : was.null_next));
   out.inserted++;
   out.null_root = below(kWord);
   __ESBMC_assume(next < kLeaves);
@@ -536,8 +538,18 @@ void start(Order order) {
   in.knows_amount = nondet_bool();
   // The value is in the balance.
   __ESBMC_assume(in.value <= in.balance && in.most > 0);
-  was = {below(kWord),   below(kLeaves + 1), below(kLeaves), below(kWord), below(kLeaves + 1), below(kLeaves),
-         below(kAmount), below(kAmount),     11,             12,           13,                 14};
+  was = {below(kWord),
+         below(kLeaves + 1),
+         below(kLeaves),
+         below(kWord),
+         below(kLeaves + 1),
+         below(kLeaves),
+         below(kAmount),
+         below(kAmount),
+         11,
+         12,
+         13,
+         14};
   // The contract writes no other state.
   __ESBMC_assume(was.used + was.held <= kLeaves);
   cells[kState] = {{{1397773873, 32},
