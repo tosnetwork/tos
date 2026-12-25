@@ -1272,6 +1272,15 @@ bool Aug_ShardAccounts::eval_leaf(vm::CellBuilder& cb, vm::CellSlice& cs) const 
   }
 }
 
+bool Aug_ShardAccounts::eval_fork(vm::CellBuilder& cb, vm::CellSlice& left_cs, vm::CellSlice& right_cs) const {
+  // A scan of a new state adds the sums of both children before it has checked either. Subtrees of a dictionary can
+  // share cells, so a few cells can stand for any number of currencies: bound both before the addition walks them.
+  // Every currency of a child is also in the total balance of the state, so no state that passes is refused here.
+  return t_DepthBalanceInfo.validate_upto(max_extra_ops, left_cs, true) &&
+         t_DepthBalanceInfo.validate_upto(max_extra_ops, right_cs, true) &&
+         AugmentationCheckData::eval_fork(cb, left_cs, right_cs);
+}
+
 const Aug_ShardAccounts aug_ShardAccounts;
 
 const ShardAccounts t_ShardAccounts;

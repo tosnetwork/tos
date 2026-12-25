@@ -605,9 +605,15 @@ td::Result<std::pair<WorkchainSet, std::unique_ptr<vm::Dictionary>>> Config::unp
     return std::make_pair(WorkchainSet{}, std::make_unique<vm::Dictionary>(32));
   } else {
     auto wc_dict = std::make_unique<vm::Dictionary>(vm::load_cell_slice_ref(std::move(root)), 32);
+    // The configuration of a new state is unpacked before it is checked. Subtrees of a dictionary can share cells, so
+    // a few cells can stand for any number of workchains. A configuration that passes the check has fewer than this.
+    constexpr size_t max_workchains = 10000;
     WorkchainSet wc_list;
     LOG(DEBUG) << "workchain description dictionary created";
     if (!(wc_dict->check_for_each([&wc_list](Ref<vm::CellSlice> cs_ref, td::ConstBitPtr key, int n) -> bool {
+          if (wc_list.size() >= max_workchains) {
+            return false;
+          }
           tos::WorkchainId wc = tos::WorkchainId(key.get_int(32));
           Ref<WorkchainInfo> wc_info{true};
           return wc_info.unique_write().unpack(wc, cs_ref.write()) && wc_list.emplace(wc, std::move(wc_info)).second;

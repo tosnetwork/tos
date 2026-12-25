@@ -602,8 +602,11 @@ struct DepthBalanceInfo final : TLB_Complex {
 extern const DepthBalanceInfo t_DepthBalanceInfo;
 
 struct Aug_ShardAccounts final : AugmentationCheckData {
+  // The default budget of block::CurrencyCollection::validate_unpack, which reads the total balance of a state.
+  static constexpr int max_extra_ops = 1024;
   Aug_ShardAccounts() : AugmentationCheckData(t_ShardAccount, t_DepthBalanceInfo) {
   }
+  bool eval_fork(vm::CellBuilder& cb, vm::CellSlice& left_cs, vm::CellSlice& right_cs) const override;
   bool eval_leaf(vm::CellBuilder& cb, vm::CellSlice& cs) const override;
 };
 

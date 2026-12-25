@@ -6538,7 +6538,7 @@ void ValidateQuery::save_account_transactions_context(const StdSmcAddress& addre
   }
 
   for (auto& e : ctx.lib_publishers) {
-    lib_publishers_.push_back(e);
+    lib_publishers_.insert(e);
   }
 
   if (ctx.defer_all_messages) {
@@ -6908,7 +6908,16 @@ bool ValidateQuery::check_one_library_update(td::ConstBitPtr key, Ref<vm::CellSl
               return false;
             }
             REJECT_UNLESS(old_val.not_null() != new_val.not_null());
-            lib_publishers2_.emplace_back(lib_key, key, new_val.not_null());
+            // All transactions are checked by now. Subtrees of the new set can share cells, so a few cells can hold any
+            // number of publishers: the scan has to stop at the first one that no transaction accounts for.
+            std::tuple<td::Bits256, td::Bits256, bool> item(lib_key, key, new_val.not_null());
+            if (!lib_publishers_.contains(item)) {
+              return reject_query(PSTRING()
+                                  << "library " << lib_key.to_hex(256) << " has publisher " << key.to_hex(256) << " "
+                                  << (new_val.not_null() ? "added" : "removed")
+                                  << " in shard library collection, which does not correspond to the account state");
+            }
+            lib_publishers2_.insert(item);
             return true;
           },
           vm::DictionaryFixed::check_old_aug | vm::DictionaryFixed::check_new_aug)) {
@@ -6935,12 +6944,12 @@ bool ValidateQuery::check_shard_libraries() {
           vm::DictionaryFixed::check_old_aug | vm::DictionaryFixed::check_new_aug)) {
     return reject_query("invalid shard libraries dictionary in the new state");
   }
-  std::sort(lib_publishers_.begin(), lib_publishers_.end());
-  std::sort(lib_publishers2_.begin(), lib_publishers2_.end());
-  if (lib_publishers_ != lib_publishers2_) {
-    // A more diagnostic error message via element-by-element diff
-    // is tracked as V-006.
-    return reject_query("the set of public libraries and their publishing accounts has not been updated correctly");
+  for (auto& [lib_key, addr, added] : lib_publishers_) {
+    if (!lib_publishers2_.contains({lib_key, addr, added})) {
+      return reject_query(PSTRING() << "library " << lib_key.to_hex() << " has been " << (added ? "added" : "removed")
+                                    << " in public libraries of account " << addr.to_hex()
+                                    << ", but the shard library collection has not been updated accordingly");
+    }
   }
   return true;
 }
