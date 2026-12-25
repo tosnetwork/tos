@@ -7,12 +7,14 @@ on:
     paths: &paths
       - formal/**
       - tos/quorum.h
+      - tol/extra-flags-constants.h
       - crypto/block/send-settlement.h
       - crypto/block/send-adapter.h
       - crypto/block/transaction.cpp
       - crypto/block/transaction.h
       - crypto/block/mc-config.h
       - crypto/block/block.cpp
+      - crypto/block/block-parse.cpp
       - crypto/smartcont/tos-shielded-pool-v1.fc
       - crypto/smartcont/shielded/*.fc
       - crypto/common/refint.h
