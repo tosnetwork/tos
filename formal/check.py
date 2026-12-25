@@ -152,6 +152,7 @@ SOLVERS: dict[str, str] = {
     "finishing_is_the_rule": "--bitwuzla",
     # Sums and differences only, which are linear arithmetic of integers.
     **dict.fromkeys(RECEIVING, "--z3"),
+    **dict.fromkeys(("masterchain", "basechain", "other_chain"), "--z3"),
     # Products of free integers, which it brings to one form.
     "any_time": "--z3",
     "every_period": "--z3",
@@ -1548,6 +1549,240 @@ def pool(broken: bool) -> None:
                 fail(f"pool: {harness} refutes `{new or old}`", output)
 
 
+# What the validator checks of the money of a block, and the arithmetic it does it with.
+BLOCK_CPP = "crypto/block/block.cpp"
+PARSE_CPP = "crypto/block/block-parse.cpp"
+QUERY_CPP = "validator/impl/validate-query.cpp"
+CONFIG_H = "crypto/block/mc-config.h"
+CURRENCY = (
+    "bool CurrencyCollection::operator==(const CurrencyCollection& other) const {",
+    "bool CurrencyCollection::add(const CurrencyCollection& a, const CurrencyCollection& b, CurrencyCollection& c) {",
+    "bool CurrencyCollection::add(const CurrencyCollection& a, CurrencyCollection&& b, CurrencyCollection& c) {",
+    "bool CurrencyCollection::sub(const CurrencyCollection& a, const CurrencyCollection& b, CurrencyCollection& c) {",
+    "bool CurrencyCollection::sub(const CurrencyCollection& a, CurrencyCollection&& b, CurrencyCollection& c) {",
+    "CurrencyCollection& CurrencyCollection::operator+=(const CurrencyCollection& other) {",
+    "CurrencyCollection& CurrencyCollection::operator+=(CurrencyCollection&& other) {",
+    "CurrencyCollection CurrencyCollection::operator+(const CurrencyCollection& other) const {",
+    "CurrencyCollection CurrencyCollection::operator+(CurrencyCollection&& other) const {",
+    "CurrencyCollection CurrencyCollection::operator+(td::RefInt256 other_tomis) {",
+    "CurrencyCollection CurrencyCollection::operator-(const CurrencyCollection& other) const {",
+    "CurrencyCollection CurrencyCollection::operator-(CurrencyCollection&& other) const {",
+    "bool ValueFlow::validate() const {",
+)
+BLOCK = Source("block.cpp", ROOT, BLOCK_CPP, ((),), 3)
+COUNTED = Source("counted.cpp", ROOT, PARSE_CPP, ((),), 3)
+
+
+def block_texts(edit: tuple[str, str, str] | None = None) -> dict[str, str]:
+    """The pieces of the node that the proofs over a block include, with one edit in one file if there is one."""
+    texts = {}
+    for path in (BLOCK_CPP, PARSE_CPP, QUERY_CPP, CONFIG_H):
+        text = (ROOT / path).read_text()
+        if edit and edit[0] == path:
+            if text.count(edit[1]) != 1:
+                fail(f"one `{edit[1]}` in {path}")
+            text = text.replace(edit[1], edit[2])
+        texts[path] = text
+
+    def piece(path: str, start: str, stop: str, *, closing: bool = False) -> str:
+        text = texts[path]
+        if text.count(start) != 1 or stop not in text[text.index(start) :]:
+            fail(f"unique boundaries in {path}: {start.strip()}")
+        start_at = text.index(start)
+        return text[start_at : text.index(stop, start_at) + (len(stop) if closing else 0)]
+
+    def whole(path: str, start: str) -> str:
+        return piece(path, start, "\n}\n", closing=True)
+
+    def member(start: str) -> str:
+        return piece(CONFIG_H, start, "\n  }\n", closing=True)
+
+    query = "bool ValidateQuery::"
+    shards = piece(
+        QUERY_CPP,
+        "  block::gen::ShardFeeCreated::Record fc;\n  block::CurrencyCollection fees_imported;\n",
+        "  // ^[ prev_blk_signatures",
+    )
+    state = piece(
+        QUERY_CPP,
+        "  block::CurrencyCollection total_balance, total_validator_fees, old_total",
+        "  // libraries:(HashmapE 256 LibDescr)",
+    )
+    one = "  td::RefInt256 calculate_burned_fees(const td::RefInt256& x) const {"
+    return {
+        "burning.inc": member(one)
+        + member("  CurrencyCollection calculate_burned_fees(const CurrencyCollection& x) const {"),
+        "burnt.inc": member(one),
+        "flow.inc": "namespace block {\n"
+        + "".join(whole(BLOCK_CPP, start) for start in CURRENCY)
+        + "}  // namespace block\n"
+        + whole(QUERY_CPP, query + "unpack_precheck_value_flow(Ref<vm::Cell> value_flow_root) {")
+        + whole(QUERY_CPP, query + "postcheck_value_flow() {")
+        + query
+        + "shard_fees() {\n"
+        + shards
+        + "  return true;\n}\n"
+        + query
+        + "new_state(NewState info) {\n"
+        + state
+        + "  return true;\n}\n",
+        "counted.inc": whole(PARSE_CPP, "static td::RefInt256 get_ihr_fee(")
+        + whole(PARSE_CPP, "bool InMsg::get_import_fees(")
+        + whole(PARSE_CPP, "bool OutMsg::get_export_value("),
+    }
+
+
+RIGHT = ("flow", '(!taken || right) && "a block that is accepted has the flow of the rules"')
+HONEST = ("flow", '(taken || !right || !all_read) && "a block with the flow of the rules is not refused"')
+PART = ("operator/", 'p.x.value() == part.of && "what the burned part is of"')
+BLOCK_MUTANTS = (
+    (BLOCK_CPP, "imported + fees_imported + created", "imported + created", "masterchain", RIGHT),
+    (BLOCK_CPP, "created + minted + recovered ==", "created + minted ==", "masterchain", RIGHT),
+    (BLOCK_CPP, "exported + fees_collected + burned;", "exported + fees_collected;", "masterchain", RIGHT),
+    (BLOCK_CPP, "from_prev_blk + imported", "imported", "basechain", RIGHT),
+    (
+        BLOCK_CPP,
+        "(extra.is_null() || extra->get_hash() == other.extra->get_hash())",
+        "true",
+        "basechain",
+        RIGHT,
+    ),
+    (QUERY_CPP, "if (!is_masterchain() && !value_flow_.minted.is_zero()) {", "if (false) {", "basechain", RIGHT),
+    (QUERY_CPP, "if (!is_masterchain() && !value_flow_.recovered.is_zero()) {", "if (false) {", "basechain", RIGHT),
+    (QUERY_CPP, "if (!value_flow_.fees_imported.is_zero() && !is_masterchain()) {", "if (false) {", "basechain", RIGHT),
+    (
+        QUERY_CPP,
+        "if (value_flow_.minted.tomis.not_null() && td::sgn(value_flow_.minted.tomis) != 0) {",
+        "if (false) {",
+        "masterchain",
+        RIGHT,
+    ),
+    (QUERY_CPP, "if (value_flow_.minted != to_mint) {", "if (false) {", "masterchain", RIGHT),
+    (
+        QUERY_CPP,
+        "if (!value_flow_.recovered.is_zero() && recover_create_msg_.is_null()) {",
+        "if (false) {",
+        "masterchain",
+        RIGHT,
+    ),
+    (QUERY_CPP, "if (value_flow_.minted.is_zero() && mint_msg_.not_null()) {", "if (false) {", "masterchain", RIGHT),
+    (QUERY_CPP, "    create_fee = masterchain_create_fee_;", "    create_fee = basechain_create_fee_;", "masterchain", RIGHT),
+    (QUERY_CPP, "    create_fee = td::make_refint(0);", "    create_fee = basechain_create_fee_;", "other_chain", RIGHT),
+    (QUERY_CPP, "if (cc != value_flow_.from_prev_blk) {", "if (false) {", "basechain", RIGHT),
+    (QUERY_CPP, "if (cc != value_flow_.to_next_blk) {", "if (false) {", "basechain", RIGHT),
+    (QUERY_CPP, "if (cc != value_flow_.imported) {", "if (false) {", "basechain", RIGHT),
+    (QUERY_CPP, "if (cc != value_flow_.exported) {", "if (false) {", "basechain", RIGHT),
+    (QUERY_CPP, "if (fees_imported != value_flow_.fees_imported) {", "if (false) {", "masterchain", RIGHT),
+    (QUERY_CPP, "calculate_burned_fees(transaction_fees_ + import_fees_);", "calculate_burned_fees(transaction_fees_);", "masterchain", PART),
+    (QUERY_CPP, "calculate_burned_fees(fees_imported - import_created_);", "calculate_burned_fees(fees_imported);", "masterchain", PART),
+    (
+        QUERY_CPP,
+        "value_flow_.created + transaction_fees_ + import_fees_ - fees_burned_;",
+        "value_flow_.created + transaction_fees_ + import_fees_;",
+        "masterchain",
+        RIGHT,
+    ),
+    (QUERY_CPP, "if (value_flow_.fees_collected != expected_fees) {", "if (false) {", "basechain", RIGHT),
+    (QUERY_CPP, "if (total_burned_ != value_flow_.burned) {", "if (false) {", "masterchain", RIGHT),
+    (QUERY_CPP, "if (total_balance != value_flow_.to_next_blk) {", "if (false) {", "basechain", RIGHT),
+    (
+        QUERY_CPP,
+        "if (total_validator_fees + value_flow_.recovered != old_total_validator_fees + value_flow_.fees_collected) {",
+        "if (total_validator_fees != old_total_validator_fees + value_flow_.fees_collected) {",
+        "masterchain",
+        RIGHT,
+    ),
+    (QUERY_CPP, "  total_burned_ += x;\n  fees_burned_ += x;\n", "  fees_burned_ += x;\n", "masterchain", HONEST),
+)
+COUNTED_AS = ("came", 'counted == allowed && "which records are counted"')
+CAME_FEE = (
+    "came",
+    'static_cast<u128>(cb.put[0]) == block_rules::import_fee(way, left, charge) && "the fees of a message that came"',
+)
+CAME = (
+    "came",
+    'static_cast<u128>(cb.put[1]) == block_rules::imported(way, m.value, left) && "what came with a message"',
+)
+WENT = (
+    "went",
+    'static_cast<u128>(cb.put[0]) == (queued ? block_rules::exported(m.value, m.left) : 0) && "what went with a message"',
+)
+COUNTED_MUTANTS = (
+    (PARSE_CPP, "!(cmp(fwd_fee, fwd_fee_remaining)))) {", "true)) {", "came", COUNTED_AS),
+    (PARSE_CPP, "cmp(transit_fee, fwd_fee_remaining) <= 0)) {", "true)) {", "came", COUNTED_AS),
+    (PARSE_CPP, "t_Tomis.store_integer_ref(cb, std::move(transit_fee))", "t_Tomis.store_integer_ref(cb, fwd_fee_remaining)", "came", CAME_FEE),
+    (
+        PARSE_CPP,
+        "cb.append_cellslice_bool(t_Tomis.fetch(cs))  // fees_collected := fwd_fees\n               && t_CurrencyCollection.null_value(cb);",
+        "t_Tomis.fetch(cs).not_null() && t_ImportFees.null_value(cb);",
+        "came",
+        CAME_FEE,
+    ),
+    (
+        PARSE_CPP,
+        "               t_Tomis.store_integer_ref(cb, value_tomis + ihr_fee + fwd_fee_remaining) &&\n               cb.append_cellslice_bool(std::move(msg_info.value));",
+        "               t_Tomis.store_integer_ref(cb, value_tomis + ihr_fee) &&\n               cb.append_cellslice_bool(std::move(msg_info.value));",
+        "went",
+        WENT,
+    ),
+    (
+        PARSE_CPP,
+        "    case msg_export_deferred_tr:  // internal message from DispatchQueue, queued\n      int tag_len",
+        "      return cs.have(3, 2) && t_CurrencyCollection.null_value(cb);\n    case msg_export_deferred_tr:  // internal message from DispatchQueue, queued\n      int tag_len",
+        "went",
+        WENT,
+    ),
+    (PARSE_CPP, "  return global_version >= 12 ? td::zero_refint()", "  return global_version >= 13 ? td::zero_refint()", "went", WENT),
+    (
+        CONFIG_H,
+        "return x * fee_burn_num / td::make_refint(fee_burn_denom);",
+        "return (x * fee_burn_num + td::make_refint(fee_burn_denom - 1)) / td::make_refint(fee_burn_denom);",
+        "burnt",
+        (
+            "burnt",
+            "part.there && static_cast<u128>(part.n) == block_rules::burnt(config.fee_burn_num, config.fee_burn_denom, fees)"
+            ' && "what is burned"',
+        ),
+    ),
+)
+
+
+def block(broken: bool) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def write(edit: tuple[str, str, str] | None = None) -> None:
+            for name, text in block_texts(edit).items():
+                (Path(tmp) / name).write_text(text)
+
+        def run_one(source: Source, harness: str, *options: str) -> tuple[int, str]:
+            # Sums of a flow are linear arithmetic of integers; the part that is burned is a division.
+            way = ("--ir",) if source is BLOCK else ("--bitwuzla", "--overflow-check")
+            return source.esbmc(harness, Path(tmp), *way, *options)
+
+        write()
+        if not broken:
+            for source in (BLOCK, COUNTED):
+                for harness in source.harnesses():
+                    code, output = run_one(source, harness)
+                    if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                        fail(f"block: {harness}", output)
+            print("bounded: 6 proofs over the money of a block")
+            return
+        for source, harness, head in (
+            *((BLOCK, harness, "hard_case") for harness in BLOCK.harnesses()),
+            *((COUNTED, harness, "hard_case") for harness in COUNTED.harnesses()),
+        ):
+            code, output = run_one(source, harness, "-D", "REACHABLE")
+            if not refuted(code, output, source, (head, '!"reached"')):
+                fail(f"block: {harness} reaches its end", output)
+        for source, mutants in ((BLOCK, BLOCK_MUTANTS), (COUNTED, COUNTED_MUTANTS)):
+            for path, old, new, harness, expected in mutants:
+                write((path, old, new))
+                code, output = run_one(source, harness, "--multi-property")
+                if not refuted(code, output, source, expected):
+                    fail(f"block: {harness} refutes `{new or old}`", output)
+
+
 KEPT = ("deleted", "uninit", "froze", "was_frozen", "active")
 STANDING = ("leaves", "acc.status == static_cast<int>(told)")
 TOLD = ("leaves", "holds(status.id, 0, kNumber, kTold[static_cast<int>(told)], 2)")
@@ -1928,6 +2163,7 @@ def bounded() -> None:
     returned(False)
     kept(False)
     pool(False)
+    block(False)
     prices(False)
     rent(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
@@ -2022,6 +2258,7 @@ def mutants() -> None:
     returned(True)
     kept(True)
     pool(True)
+    block(True)
     prices(True)
     rent(True)
     headers = (
@@ -2072,6 +2309,8 @@ def mutants() -> None:
         + len(PRICES_MUTANTS)
         + len(RENT_MUTANTS)
         + len(POOL_MUTANTS)
+        + len(BLOCK_MUTANTS)
+        + len(COUNTED_MUTANTS)
     )
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
     extracted += sum(map(len, BUILDER_MUTANTS.values()))
