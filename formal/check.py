@@ -2814,7 +2814,9 @@ def mutants() -> None:
 def named_once() -> None:
     """A second constant of one name would change what an earlier table asks for."""
     seen: set[str] = set()
-    for name in re.findall(r"^([A-Z][A-Z0-9_]*)(?:: [^=\n]+)? = ", Path(__file__).read_text(), re.M):
+    for name in re.findall(
+        r"^([A-Z][A-Z0-9_]*)(?:: [^=\n]+)? = ", Path(__file__).read_text(), re.M
+    ):
         if name in seen:
             fail(f"{name} is defined once")
         seen.add(name)
