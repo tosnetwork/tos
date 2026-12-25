@@ -1149,7 +1149,7 @@ RECEIVING_MUTANTS = (
      "failed_special_plain", LAST_PAID),
     ("storage", "    if (!res->is_special) {", "    if (true) {", "failed_special_bounce", RENT_DUE),
     ("storage", "(res->is_special ? 0 : now)", "(res->is_special ? account.last_paid : now)", "failed_special_plain", LAST_PAID),
-    ("import", "make_refint(fees_c.first)", "make_refint(fees_c.second)", "failed_external", PAYS),
+    ("import", "make_refint(fees_c.first)", "make_refint(fees_c.second)", "failed_external", RENT_PAID),
     ("import", "make_refint(fees_c.first)", "make_refint((unsigned)fees_c.first)", "failed_external", PAYS, "--bitwuzla"),
     ("import", "msg_balance_remaining.set_zero();", "", "failed_external", KNOWN),
     ("arrives", "(account.status == Account::acc_nonexist ? Account::acc_uninit : account.status)", "account.status",
