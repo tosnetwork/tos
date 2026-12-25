@@ -1286,7 +1286,9 @@ def receiving(broken: bool) -> None:
                 fail(f"receiving: {harness} reaches the hard case", output)
         for name, old, new, harness, expected, *options in RECEIVING_MUTANTS:
             replace_once(Path(tmp) / f"{name}.inc", old, new)
-            options = options or ["--ir"]
+            # An error can break several assertions. A verdict on each of them does not depend on which one
+            # the solver finds first.
+            options = options or ["--ir", "--multi-property"]
             code, output = source.esbmc(harness, Path(tmp), *options, "-I", str(source.root))
             if not refuted(code, output, source, expected):
                 fail(f"receiving: {harness} refutes `{new or old}`", output)
