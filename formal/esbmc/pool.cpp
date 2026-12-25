@@ -174,9 +174,7 @@ struct builder {
     b.c.ref[b.c.refs++] = x.id;
     return b;
   }
-  cell end_cell() const {
-    assert(next_cell < 4);
-    Content& to = cells[next_cell];
+  void write(Content& to) const {
     for (int i = 0; i < kPieces; i++) {
       to.piece[i].n = c.piece[i].n;
       to.piece[i].width = c.piece[i].width;
@@ -186,6 +184,15 @@ struct builder {
     }
     to.pieces = c.pieces;
     to.refs = c.refs;
+  }
+  cell end_cell() const {
+    // One place for each, so that no index is left to the solver.
+    if (next_cell == 2) {
+      write(cells[2]);
+    } else {
+      assert(next_cell == 3);
+      write(cells[3]);
+    }
     return {next_cell++};
   }
 };
@@ -552,6 +559,21 @@ bool holds(const Content& c, int at, num n, int width) {
   return at < c.pieces && c.piece[at].width == width && c.piece[at].n == n;
 }
 
+void is_state(const Content& s, num leaves, num held, bool moves) {
+  assert(s.pieces == 10 && s.refs == 4);
+  assert(holds(s, 0, 1397773873, 32) && holds(s, 1, 1, 16));
+  assert(holds(s, 2, leaves ? out.root : was.root, 256));
+  assert(holds(s, 3, was.used + leaves, 64));
+  assert(holds(s, 4, held, 32));
+  assert(holds(s, 5, moves ? out.null_root : was.null_root, 256));
+  assert(holds(s, 6, moves ? out.null_next : was.null_next, 64));
+  assert(holds(s, 7, leaves ? out.epoch : was.epoch, 32));
+  assert(holds(s, 8, owed_after(), kCoins));
+  assert(holds(s, 9, was.floor, kCoins));
+  assert(s.ref[0] == (leaves ? out.frontier : was.frontier) && s.ref[1] == (leaves ? out.anchors : was.anchors));
+  assert(s.ref[2] == was.config && s.ref[3] == was.vk);
+}
+
 void ends() {
   assert(in.order != kUnknown);
   bool hard_case = false;
@@ -588,26 +610,21 @@ void ends() {
   if (in.order == kPayment) {
     assert(payable() && in.knows_amount && out.coins[1] == in.agreed);
     assert(out.reserve == owed_after() + was.floor && out.mode == 17);
-    const Content& m = cells[out.outgoing];
+    // The message is made first and the state after it.
+    assert(out.outgoing == 2 && written.id == 3);
+    const Content& m = cells[2];
     assert(m.pieces == 9 && m.refs == 1 && m.ref[0] == out.body);
     assert(holds(m, 0, 24, 6) && holds(m, 1, out.recipient, kAddress) && holds(m, 2, out.coins[0], kCoins));
     assert(holds(m, 3, 0, 1) && holds(m, 4, 3, kCoins) && holds(m, 5, 0, kCoins) && holds(m, 6, 0, 96));
     assert(holds(m, 7, 0, 1) && holds(m, 8, 1, 1));
   }
   if (out.written) {
-    const Content& s = cells[written.id];
-    assert(s.pieces == 10 && s.refs == 4);
-    assert(holds(s, 0, 1397773873, 32) && holds(s, 1, 1, 16));
-    assert(holds(s, 2, leaves ? out.root : was.root, 256));
-    assert(holds(s, 3, was.used + leaves, 64));
-    assert(holds(s, 4, held, 32));
-    assert(holds(s, 5, moves ? out.null_root : was.null_root, 256));
-    assert(holds(s, 6, moves ? out.null_next : was.null_next, 64));
-    assert(holds(s, 7, leaves ? out.epoch : was.epoch, 32));
-    assert(holds(s, 8, owed_after(), kCoins));
-    assert(holds(s, 9, was.floor, kCoins));
-    assert(s.ref[0] == (leaves ? out.frontier : was.frontier) && s.ref[1] == (leaves ? out.anchors : was.anchors));
-    assert(s.ref[2] == was.config && s.ref[3] == was.vk);
+    assert(written.id == 2 || (in.order == kPayment && written.id == 3));
+    if (written.id == 2) {
+      is_state(cells[2], leaves, held, moves);
+    } else {
+      is_state(cells[3], leaves, held, moves);
+    }
   }
   assert(!hard_case);
 }
