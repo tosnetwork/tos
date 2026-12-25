@@ -41,6 +41,7 @@ import Transfer.Printed
 import Transfer.Receive
 import Transfer.Rent
 import Transfer.Returned
+import Transfer.Kept
 
 open Simplex
 
@@ -177,6 +178,8 @@ def main (args : List String) : IO UInt32 := do
   | ["receive.rs"] => (Transfer.Printed.rustOf "Receive" Transfer.Printed.receiveRules).forM IO.println; return 0
   | ["returned.h"] => (Transfer.Printed.cppOf "Returned" "returned_rules" Transfer.Printed.returnedRules).forM IO.println; return 0
   | ["returned.rs"] => (Transfer.Printed.rustOf "Returned" Transfer.Printed.returnedRules).forM IO.println; return 0
+  | ["kept.h"] => (Transfer.Printed.cppOf "Kept" "kept_rules" Transfer.Printed.keptRules).forM IO.println; return 0
+  | ["kept.rs"] => (Transfer.Printed.rustOf "Kept" Transfer.Printed.keptRules).forM IO.println; return 0
   | ["attempts"] => attemptLines.forM IO.println; return 0
   | ["settlement"] => settlementLines.forM IO.println; return 0
-  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees | settlement | attempts | rules.h | rules.rs | receive.h | receive.rs | rent.h | rent.rs | returned.h | returned.rs"; return 2
+  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees | settlement | attempts | rules.h | rules.rs | receive.h | receive.rs | rent.h | rent.rs | returned.h | returned.rs | kept.h | kept.rs"; return 2

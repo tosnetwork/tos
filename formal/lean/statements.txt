@@ -351,6 +351,24 @@ Transfer.Printed.body_is_printed : ∀ (f : Transfer.Form) (had : Nat) (ran : Bo
     | Transfer.Form.full => Transfer.Printed.toldBits.apply [ran.toNat]
 Transfer.Printed.inside_is_printed : ∀ (h b : Transfer.Shape),
   Transfer.Printed.stays.apply [h.bits, h.refs, b.bits, b.refs] = 1 ↔ Transfer.fitsInside h b = true
+@Transfer.nothing_is_lost : ∀ {s : Transfer.Standing} {empty own : Bool},
+  Transfer.kept s empty own = Transfer.Standing.none → empty = true
+Transfer.way_back : ∀ (empty : Bool) (address hash : Nat),
+  Transfer.awaited (Transfer.kept Transfer.Standing.frozen empty (decide (hash = address))) address hash = some hash
+Transfer.active_is_kept : ∀ (empty own : Bool),
+  Transfer.kept Transfer.Standing.active empty own = Transfer.Standing.active
+@Transfer.told_is_kept : ∀ {version : Nat},
+  13 ≤ version →
+    ∀ (s : Transfer.Standing) (empty own : Bool), Transfer.told version s empty own = Transfer.kept s empty own
+Transfer.kept_again : ∀ (s : Transfer.Standing) (own : Bool),
+  Transfer.kept (Transfer.kept s false own) false own = Transfer.kept s false own
+Transfer.Printed.kept_is_printed : ∀ (s : Transfer.Standing) (empty own : Bool),
+  Transfer.Printed.standing (Transfer.kept s empty own) =
+    Transfer.Printed.keptRule.apply [Transfer.Printed.standing s, empty.toNat, own.toNat]
+Transfer.Printed.told_is_printed : ∀ (version : Nat) (s : Transfer.Standing) (empty own : Bool),
+  Transfer.Printed.standing (Transfer.told version s empty own) =
+    Transfer.Printed.toldRule.apply
+      [version, Transfer.Printed.standing s, Transfer.Printed.standing (Transfer.kept s empty own)]
 @Transfer.succeeded_conserves : ∀ {A : Type} {p : Transfer.Prices A} {balance rent : Nat} {m : Transfer.Msg A}
   {gas sent fee : Nat} {s : Transfer.Succeeded},
   Transfer.succeeded p balance rent m gas sent fee = some s → balance + m.value = s.balance + s.sent + s.fees
