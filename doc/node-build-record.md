@@ -367,9 +367,9 @@ The node's metrics endpoint carries, under the node's metric prefix:
 
 The series are fixed in number: no label carries a sender, a validator or
 anything else a peer chooses. A refusal writes no log line. The one log line
-of this feature is a warning at a key block after which the cache is
-incomplete. The counters of what the node itself sends are listed under
-"Sending".
+of receiving is a warning at a key block after which the cache is
+incomplete. The counters of what the node itself sends, and the one log line
+of sending, are listed under "Sending".
 
 Reading the counters: `not_newer` counts records that arrived after a newer
 one of the same seat, or again after the overlay had forgotten them;
@@ -472,6 +472,15 @@ at that moment.
   only after the request behind the first has completed or been destroyed.
   However long the overlay stays silent, one request exists, not one per 10
   seconds; each recheck that finds it still open is counted.
+- **Through the overlay that was counted.** The shard deletes its overlay
+  and creates another when the node's address changes or a parameter of the
+  overlay does, and a new overlay starts without neighbours. The shard
+  numbers the overlays it creates. A count comes back through the shard with
+  the number of the overlay that gave it; if the shard has replaced that
+  overlay in the meantime, the count is refused, the attempt is counted as
+  `overlay_not_ready`, and the round stays due until the new overlay has
+  been asked and has a neighbour. A record carries the same number to the
+  shard, which sends it through that overlay or not at all.
 - **Three rounds at start.** After each of the first two rounds that sent
   something, the next is due 60 seconds later. A node that has just joined
   the overlay has few neighbours, and their own neighbour tables are still
@@ -647,10 +656,10 @@ sees":
 
 | Metric | Meaning |
 | --- | --- |
-| `build_record_sent_total{result="handed_over"}` | records handed to the masterchain shard for broadcasting, counted only while that shard exists. Not broadcasts, not deliveries and not acknowledgements: the shard and the overlay may still drop the record, and neither reports back |
+| `build_record_sent_total{result="handed_over"}` | records handed to the masterchain shard for broadcasting, counted only while that shard exists and only for a count of the overlay the shard has now. Not broadcasts, not deliveries and not acknowledgements: the shard and the overlay may still drop the record, and neither reports back |
 | `build_record_sent_total{result="no_eligible_pair"}` | rounds that were due while the node had no pair to report: one per 600 seconds on a node that is no validator |
 | `build_record_sent_total{result="key_not_registered"}` | per round, the node's own seats left out because their transport key is not registered with the full node |
-| `build_record_sent_total{result="overlay_not_ready"}` | attempts at which the masterchain shard or its overlay was absent or inactive, a question that got no neighbour count within 10 seconds, and each recheck that found the request of such a question still open |
+| `build_record_sent_total{result="overlay_not_ready"}` | attempts at which the masterchain shard or its overlay was absent or inactive, a question that got no neighbour count within 10 seconds, each recheck that found the request of such a question still open, and a count that came from an overlay the shard had replaced by then |
 | `build_record_sent_total{result="no_neighbour"}` | attempts at which the overlay had no neighbour |
 | `build_record_sent_total{result="clock_behind"}` | attempts at which the next `issued_at` would lead the node's clock by more than 5 seconds (last value 100 and clock 95 already count) |
 | `build_record_sent_total{result="out_of_range"}` | attempts at which the record could not be encoded: the clock reads before second 1 or after 2^31-1 |
@@ -662,13 +671,23 @@ rotation for nothing the gauge and the node's own cache do not show. No
 metric repeats a field of a record: the `issued_at` of the node's records is
 public with the records, and the same value on a metrics endpoint would tell
 its reader which validator the endpoint belongs to, and would show attempts
-that never left the node. Sending writes no log line.
+that never left the node. Sending writes one log line, a warning, in the one
+case described next.
 
 A record that was handed over and then dropped is not seen by the sender and
 stays counted as `handed_over`: the shard drops it if it has become
-inactive, and the overlay drops it if the node's membership certificate or
-the key's authorization is missing or signing fails. The counters cannot
-show this. `build_record_received_total{result="accept"}` rises with every
+inactive, or if it replaced its overlay between answering with the count and
+receiving the record; the overlay drops it if the node's membership
+certificate or the key's authorization is missing or signing fails. The
+counters cannot show this. The replaced overlay is the rare one of these: it
+takes a change of the node's address or of an overlay parameter within the
+two messages between the count and the record. The shard then writes the
+warning "node build record not sent: the overlay it was made for has been
+replaced", once per record. The round counts as sent and is not repeated for
+it; the next round follows on schedule and asks the new overlay, 60 seconds
+later among the first three rounds and 600 seconds later after them. No
+counter is kept for this drop: it would be a series that stays at zero on
+nearly every node, and the log line and the own seat's `issued_at` show it. `build_record_received_total{result="accept"}` rises with every
 accepted record of every seat, so its rising says nothing about this node's
 own records. The check is the one of "The node's own record": the own seat's
 `issued_at` in the node's cache, read through the read interface.
