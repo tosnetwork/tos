@@ -59,9 +59,10 @@ endpoint that serves the query; see "The read path".
   there. No field states a restart; the pattern suggests one and does not
   prove it. See "What a record reveals".
 - **That no newer record of your seat reached a node.** There your seat
-  turns `stale` 1,800 seconds after the `issued_at` of the last record that
-  node holds. A stopped validator is one cause; a running one whose newer
-  broadcasts that node missed or dropped reads the same.
+  stays `fresh` through 1,800 seconds after the `issued_at` of the last
+  record that node holds and reads `stale` from 1,801 seconds on. A stopped
+  validator is one cause; a running one whose newer broadcasts that node
+  missed or dropped reads the same.
 
 Nothing else about the host is in the record: no address, no host name, no
 operating system, no path, no configuration and no operator name. The fields
@@ -121,7 +122,8 @@ What the counters on the node's metrics endpoint say, and what they do not:
     because their transport key is not registered. The same round can send
     a record for another pair.
   - `no_neighbour` and `overlay_not_ready` count attempts at which the
-    overlay had no neighbour or could not be asked; the attempt stays due.
+    overlay had no neighbour or gave no usable count in time; the attempt
+    stays due.
   - `clock_behind` and `out_of_range` count attempts at which no record
     could be made for the clock's value.
 - `build_record_received_total` by `result`, on any node: `accept` for
@@ -771,7 +773,8 @@ at that moment.
   that wait; they are not sent a second time. Such a pair's record then goes
   out sooner than 10 seconds after the pair became eligible, by as much as
   the round is earlier: on a node that has sent before, the 10 seconds are
-  the latest time of a new pair's record, not the earliest. The 10 seconds let the other
+  the latest time a new pair's record is due, not the earliest, and without a
+  neighbour it goes out later still. The 10 seconds let the other
   nodes apply the same key block, and after a start, list the node among
   their neighbours: a node that has not yet read the key block does not keep
   the record of a seat it does not know, and passes it on only if the
@@ -974,7 +977,7 @@ forwarding is the overlay's own, in this order:
 | --- | --- |
 | the broadcast's date within 20 seconds of the node's clock | how long a signed broadcast can be passed around: a copy older than that is not accepted again |
 | duplicate: the broadcast's identity is its source, the hash of its payload and its flags; the overlay remembers the last 100 simple broadcasts and the identities of 1,000 delivered broadcasts of all kinds | the same payload of the same source is forwarded once by each node while it is remembered. A different payload, such as a record with another `issued_at`, is another broadcast |
-| the source, up to a size. Allowed at once: a key the overlay's rules authorize, which for this overlay are the validators' transport keys, up to the size the rules give that key; and any other key that shows a certificate of an authorized key which has not expired, carries the trusted flag and whose signature verifies, up to the smaller of the certificate's size and the issuer's. A certificate the overlay has not checked before costs a signature check, and the overlay makes at most 60 of those in 60 seconds per issuer; past that the certificate counts for nothing at that moment. That is a limit on certificate checks and no limit on broadcasts. The application's check of the payload is invoked only for a source that is not allowed at once (no certificate, one of a key that is not authorized, one without the trusted flag) and such a broadcast is forwarded only if that check accepts it; it accepts no record | who can have a record relayed at all: the holders of the authorized keys and the holders of trusted certificates they signed. A validator's node holds such a certificate for its own overlay identity. Relayed is not kept: when a record is processed, its `validator_id` and its source must be the complete pair of one member of one of the three sets (rule 3), and a certificate changes neither |
+| the source, up to a size. Allowed at once: a key the overlay's rules authorize, which for this overlay are the validators' transport keys, up to the size the rules give that key; and any other key that shows a certificate of an authorized key which has not expired, carries the trusted flag and whose signature verifies, up to the smaller of the certificate's size and the issuer's. A certificate the overlay has not checked before costs a signature check, and the overlay admits at most 60 certificates that pass it in 60 seconds per issuer (a failed check is not counted); past that the certificate counts for nothing at that moment. That is a limit on certificate checks and no limit on broadcasts. The application's check of the payload is invoked only for a source that is not allowed at once (no certificate, one of a key that is not authorized, one without the trusted flag) and such a broadcast is forwarded only if that check accepts it; it accepts no record | who can have a record relayed at all: the holders of the authorized keys and the holders of trusted certificates they signed. A validator's node holds such a certificate for its own overlay identity. Relayed is not kept: when a record is processed, its `validator_id` and its source must be the complete pair of one member of one of the three sets (rule 3), and a certificate changes neither |
 | rate per source, in broadcasts and in bytes per window | nothing on this overlay: the limits exist in the overlay and are not configured for the shard overlays, so no source is slowed |
 | the signature of the source over the identity and the date | that the source made this broadcast |
 | the number of neighbours a broadcast is passed on to: at most 5 | the cost of one relayed broadcast at one node |
