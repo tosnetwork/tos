@@ -644,3 +644,158 @@ Transfer.Printed.burnt_is_printed : ∀ (num denom fees : Nat),
   Transfer.Block.burnt num denom fees = Transfer.Printed.burntRule.apply [num, denom, fees]
 Transfer.Printed.collected_is_printed : ∀ (i c t m b : Nat),
   Transfer.Block.collected i c t m b = Transfer.Printed.collectedRule.apply [i, c, t, m, b]
+Transfer.Queue.Record.covers_refl : ∀ (r : Transfer.Queue.Record), r.covers r
+@Transfer.Queue.Record.covers_trans : ∀ {r s t : Transfer.Queue.Record}, r.covers s → s.covers t → r.covers t
+@Transfer.Queue.Record.covers_did : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {r s : Transfer.Queue.Record},
+      r.covers s → ∀ {m : Transfer.Queue.Msg}, Transfer.Queue.Record.did ends s m → Transfer.Queue.Record.did ends r m
+@Transfer.Queue.covers_trans : ∀ {l k j : List Transfer.Queue.Record},
+  Transfer.Queue.covers l k → Transfer.Queue.covers k j → Transfer.Queue.covers l j
+@Transfer.Queue.never_undone : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {old new : List Transfer.Queue.Record},
+      Transfer.Queue.covers new old →
+        ∀ {m : Transfer.Queue.Msg}, Transfer.Queue.did ends old m → Transfer.Queue.did ends new m
+@Transfer.Queue.compact_same : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {l kept : List Transfer.Queue.Record},
+      (∀ (r : Transfer.Queue.Record), r ∈ kept → r ∈ l) →
+        Transfer.Queue.covers kept l →
+          ∀ (m : Transfer.Queue.Msg), Transfer.Queue.did ends kept m ↔ Transfer.Queue.did ends l m
+@Transfer.Queue.new_is_claimed : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {old new : List Transfer.Queue.Record} {z : Transfer.Queue.Record},
+      Transfer.Queue.Update old new z →
+        ∀ {m : Transfer.Queue.Msg}, Transfer.Queue.did ends new m → ¬Transfer.Queue.did ends old m → m.place.upTo z.upTo
+@Transfer.Queue.left_is_later : ∀ {ends : Transfer.Queue.Ends} {new : List Transfer.Queue.Record}
+  {z : Transfer.Queue.Record},
+  z ∈ new →
+    ∀ {m : Transfer.Queue.Msg},
+      z.shard.has m.next → m.queued < ends z.seqno m.now → ¬Transfer.Queue.did ends new m → ¬m.place.upTo z.upTo
+@Transfer.Queue.History.covers : ∀ {states : Nat → List Transfer.Queue.Record},
+  Transfer.Queue.History states → ∀ {n k : Nat}, n ≤ k → Transfer.Queue.covers (states k) (states n)
+@Transfer.Queue.imported_once : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {states : Nat → List Transfer.Queue.Record},
+      Transfer.Queue.History states →
+        ∀ {m : Transfer.Queue.Msg} {n k : Nat},
+          Transfer.Queue.Imported ends states n m → Transfer.Queue.Imported ends states k m → n = k
+@Transfer.Queue.processed_was_imported : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {states : Nat → List Transfer.Queue.Record},
+      Transfer.Queue.History states →
+        ∀ {m : Transfer.Queue.Msg} {n : Nat},
+          ¬Transfer.Queue.did ends (states 0) m →
+            Transfer.Queue.did ends (states n) m →
+              ∃ k,
+                k < n ∧
+                  Transfer.Queue.Imported ends states k m ∧ ∀ (j : Nat), Transfer.Queue.Imported ends states j m → j = k
+@Transfer.Queue.merge_covers : ∀ {l k kept : List Transfer.Queue.Record},
+  Transfer.Queue.covers kept (l ++ k) → Transfer.Queue.covers kept l ∧ Transfer.Queue.covers kept k
+@Transfer.Queue.split_keeps : ∀ {ends : Transfer.Queue.Ends} {r : Transfer.Queue.Record} {half : Transfer.Queue.Shard}
+  {m : Transfer.Queue.Msg},
+  Transfer.Queue.Record.did ends r m →
+    half.has m.next → m.queued < ends r.seqno m.now → Transfer.Queue.Record.did ends (r.cut half) m
+@Transfer.Queue.split_adds_none : ∀ {ends : Transfer.Queue.Ends} {r : Transfer.Queue.Record}
+  {half : Transfer.Queue.Shard} {m : Transfer.Queue.Msg},
+  r.shard.above half → Transfer.Queue.Record.did ends (r.cut half) m → Transfer.Queue.Record.did ends r m
+Transfer.Printed.has_is_printed : ∀ (free number address : Nat),
+  (Transfer.Printed.shardOf free number).has address ↔ Transfer.Printed.hasRule.apply [2 ^ free, number, address] = 1
+Transfer.Printed.above_is_printed : ∀ (free number partFree part : Nat),
+  (Transfer.Printed.shardOf free number).above (Transfer.Printed.shardOf partFree part) ↔
+    Transfer.Printed.aboveRule.apply [2 ^ free, number, 2 ^ partFree, part] = 1
+Transfer.Printed.upTo_is_printed : ∀ (x y : Transfer.Queue.Place),
+  x.upTo y ↔ Transfer.Printed.upToRule.apply [x.time, x.hash, y.time, y.hash] = 1
+@Transfer.Printed.counts_is_printed : ∀ {u n k w q e : Nat} {upTo next near now : Prop},
+  (upTo ↔ u = 1) →
+    (next ↔ n = 1) →
+      (near ↔ k = 1) →
+        (now ↔ w = 1) →
+          u ≤ 1 →
+            n ≤ 1 →
+              k ≤ 1 → (upTo ∧ next ∧ (near ∧ now ∨ q < e) ↔ Transfer.Printed.countsRule.apply [u, n, k, w, q, e] = 1)
+@Transfer.Printed.covers_is_printed : ∀ {a q r u : Nat} {above upTo : Prop},
+  (above ↔ a = 1) → (upTo ↔ u = 1) → a ≤ 1 → (above ∧ r ≤ q ∧ upTo ↔ Transfer.Printed.coversRule.apply [a, q, r, u] = 1)
+@Transfer.Encoding.bits_once : ∀ {w n m : Nat},
+  n < 2 ^ w → m < 2 ^ w → Transfer.Encoding.bits w n = Transfer.Encoding.bits w m → n = m
+@Transfer.Encoding.bytes_least : ∀ {n b : Nat},
+  n < 2 ^ (8 * b) → b = 0 ∨ 2 ^ (8 * (b - 1)) ≤ n → b = Transfer.Encoding.bytes n
+@Transfer.Encoding.label_once : ∀ {most : Nat} {l k r s : List Bool},
+  l.length ≤ most →
+    k.length ≤ most → Transfer.Encoding.label most l ++ r = Transfer.Encoding.label most k ++ s → l = k ∧ r = s
+Transfer.Encoding.label_shortest : ∀ (most : Nat) (l : List Bool),
+  (Transfer.Encoding.label most l).length ≤ (Transfer.Encoding.longLabel most l).length ∧
+    (Transfer.Encoding.label most l).length ≤ (Transfer.Encoding.shortLabel l).length ∧
+      (Transfer.Encoding.allSame l = true →
+        l ≠ [] →
+          (Transfer.Encoding.label most l).length ≤ (Transfer.Encoding.sameLabel most (l.headD false) l.length).length)
+@Transfer.Encoding.Tree.same : ∀ {α : Type} (t u : Transfer.Encoding.Tree α) {n : Nat},
+  Transfer.Encoding.Tree.fits n t →
+    Transfer.Encoding.Tree.fits n u → (∀ (key : List Bool), key.length = n → t.find key = u.find key) → t = u
+@Transfer.Encoding.Tree.once : ∀ {α ε : Type} (c : Transfer.Encoding.Codec α) (x : Transfer.Encoding.Total α ε)
+  (t u : Transfer.Encoding.Tree α) {n : Nat} {r s : Transfer.Encoding.Slice},
+  Transfer.Encoding.Tree.fits n t →
+    Transfer.Encoding.Tree.fits n u →
+      Transfer.Encoding.Tree.ok c x t →
+        Transfer.Encoding.Tree.ok c x u →
+          (Transfer.Encoding.Tree.write c x n t).then r = (Transfer.Encoding.Tree.write c x n u).then s → t = u ∧ r = s
+@Transfer.Encoding.text_once : ∀ {p q : Bool} {a b : List Bool} {c d : List (Nat × List Bool)},
+  a.length < 1024 →
+    b.length < 1024 →
+      c.length ≤ 4 →
+        d.length ≤ 4 →
+          (∀ (x : Nat × List Bool), x ∈ c → x.snd.length = 256) →
+            (∀ (x : Nat × List Bool), x ∈ d → x.snd.length = 256) →
+              Transfer.Encoding.text p a c = Transfer.Encoding.text q b d →
+                p = q ∧ a = b ∧ List.map (fun x => x.snd) c = List.map (fun x => x.snd) d
+@Transfer.Encoding.Cell.same_root : ∀ {hash : List Bool → List Bool},
+  (∀ (x : List Bool), (hash x).length = 256) →
+    ∀ (c d : Transfer.Encoding.Cell),
+      c.fits →
+        d.fits →
+          Transfer.Encoding.Cell.root hash c = Transfer.Encoding.Cell.root hash d →
+            c = d ∨ Transfer.Encoding.Collision hash
+@Transfer.Encoding.same_root_same_value : ∀ {α : Type} (x : Transfer.Encoding.Codec α) {hash : List Bool → List Bool},
+  (∀ (t : List Bool), (hash t).length = 256) →
+    ∀ {a b : α},
+      x.ok a →
+        x.ok b →
+          (Transfer.Encoding.cellOf (x.write a)).fits →
+            (Transfer.Encoding.cellOf (x.write b)).fits →
+              Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf (x.write a)) =
+                  Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf (x.write b)) →
+                a = b ∨ Transfer.Encoding.Collision hash
+Transfer.Encoding.same_root_same_state : ∀ (x : Transfer.Encoding.Adding) {hash : List Bool → List Bool},
+  (∀ (t : List Bool), (hash t).length = 256) →
+    ∀ {a b : (Transfer.Encoding.state x).Value},
+      (Transfer.Encoding.state x).ok a →
+        (Transfer.Encoding.state x).ok b →
+          (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write a)).fits →
+            (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write b)).fits →
+              Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write a)) =
+                  Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write b)) →
+                a = b ∨ Transfer.Encoding.Collision hash
+@Transfer.Encoding.same_finds_same_cells : ∀ {α ε : Type} {n : Nat} (c : Transfer.Encoding.Codec α)
+  (x : Transfer.Encoding.Total α ε) {t u : Transfer.Encoding.Tree α},
+  Transfer.Encoding.Tree.fits n t →
+    Transfer.Encoding.Tree.fits n u →
+      (∀ (key : List Bool), key.length = n → t.find key = u.find key) →
+        (Transfer.Encoding.tree n c x).write t = (Transfer.Encoding.tree n c x).write u
+Transfer.Printed.label_is_printed : ∀ (most : Nat) (l : List Bool),
+  Transfer.Encoding.label most l =
+    match
+      Transfer.Printed.labelRule.apply
+        [if Transfer.Encoding.allSame l = true then 1 else 0, l.length, Transfer.Encoding.lengthBits most] with
+    | 0 => Transfer.Encoding.shortLabel l
+    | 1 => Transfer.Encoding.longLabel most l
+    | x => Transfer.Encoding.sameLabel most (l.headD false) l.length
+Transfer.Printed.bytes_is_printed : ∀ (n : Nat),
+  Transfer.Encoding.bytes n = Transfer.Printed.bytesRule.apply [Transfer.Encoding.size n]
+Transfer.Printed.head_is_printed : ∀ (special : Bool) (data : List Bool) (inner : List (Nat × List Bool)),
+  Transfer.Encoding.text special data inner =
+    Transfer.Encoding.bits 8 (Transfer.Printed.firstRule.apply [inner.length, if special = true then 1 else 0]) ++
+            Transfer.Encoding.bits 8 (Transfer.Printed.secondRule.apply [data.length]) ++
+          Transfer.Encoding.filled data ++
+        (List.map (fun c => Transfer.Encoding.bits 16 c.fst) inner).flatten ++
+      (List.map (fun x => x.snd) inner).flatten
