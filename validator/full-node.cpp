@@ -19,6 +19,7 @@
 */
 #include "block/validator-session-members.h"
 #include "common/delay.h"
+#include "common/global-version.h"
 #include "impl/out-msg-queue-proof.hpp"
 #include "td/actor/MultiPromise.h"
 #include "td/actor/coro_utils.h"
@@ -28,6 +29,7 @@
 
 #include "full-node.h"
 #include "full-node.hpp"
+#include "git.h"
 
 namespace tos {
 
@@ -53,6 +55,7 @@ void FullNodeImpl::add_validator_adnl_id(adnl::AdnlNodeIdShort id) {
   }
   update_validator_transport_authority();
   update_private_overlays();
+  update_build_record_eligibility();
 }
 
 void FullNodeImpl::del_validator_adnl_id(adnl::AdnlNodeIdShort id) {
@@ -62,6 +65,107 @@ void FullNodeImpl::del_validator_adnl_id(adnl::AdnlNodeIdShort id) {
   update_validator_transport_authority();
   update_private_overlays();
   update_validator_telemetry_collector();
+  update_build_record_eligibility();
+}
+
+void FullNodeImpl::set_local_build_record_seats(std::vector<nodeinfo::MemberPair> seats) {
+  local_build_record_seats_ = std::move(seats);
+  update_build_record_eligibility();
+}
+
+// A record is sent for a local seat only while three things hold together:
+// the engine verified the seat as this node's, the seat is one of the current
+// or the next set as this node last read them, and the node has the seat's
+// transport key registered. Each of the three may change on its own, so the
+// pairs are listed again whenever one does, and again before every send.
+void FullNodeImpl::list_build_record_pairs() {
+  build_record_sender_.set_eligibility(
+      nodeinfo::eligible_pairs(local_build_record_seats_, build_records_.cache(),
+                               [this](const td::Bits256 &adnl_id) {
+                                 return local_validator_adnl_ids_.contains(adnl::AdnlNodeIdShort{adnl_id});
+                               }),
+      build_record_clock_.monotonic());
+}
+
+void FullNodeImpl::update_build_record_eligibility() {
+  list_build_record_pairs();
+  build_record_send_tick();
+}
+
+void FullNodeImpl::sync_build_record_question() {
+  if (build_record_sender_.question_in_flight() && build_record_question_.expired()) {
+    build_record_sender_.question_done();
+  }
+}
+
+void FullNodeImpl::build_record_send_tick() {
+  sync_build_record_question();
+  if (auto token = build_record_sender_.poll(build_record_clock_.monotonic()); token.has_value()) {
+    // The promise owns this object and nothing else does. It travels with
+    // the promise through the shard and the overlay manager to the overlay,
+    // and is gone when the last of them has answered or dropped it.
+    auto question = std::make_shared<td::Unit>();
+    build_record_question_ = question;
+    auto it = shards_.find(ShardIdFull{masterchainId});
+    if (it == shards_.end() || it->second.actor.empty()) {
+      got_build_record_neighbours(
+          *token, td::Result<BuildRecordNeighbours>{td::Status::Error(ErrorCode::notready, "no masterchain shard")},
+          std::move(question));
+      return;
+    }
+    td::actor::send_closure(
+        it->second.actor, &FullNodeShard::get_build_record_neighbours,
+        td::PromiseCreator::lambda([SelfId = actor_id(this), token = *token,
+                                    question = std::move(question)](td::Result<BuildRecordNeighbours> R) mutable {
+          td::actor::send_closure(SelfId, &FullNodeImpl::got_build_record_neighbours, token, std::move(R),
+                                  std::move(question));
+        }));
+  }
+  arm_build_record_timer();
+}
+
+void FullNodeImpl::got_build_record_neighbours(td::uint64 token, td::Result<BuildRecordNeighbours> answer,
+                                               std::shared_ptr<void> question) {
+  // The promise has completed, in time or not: its question is done.
+  question.reset();
+  sync_build_record_question();
+  // Listed again at the moment of sending.
+  list_build_record_pairs();
+  td::Result<td::uint32> neighbours = td::Status::Error(ErrorCode::notready, "no neighbour count");
+  td::uint64 overlay_generation = 0;
+  if (answer.is_error()) {
+    neighbours = answer.move_as_error();
+  } else {
+    overlay_generation = answer.ok().overlay_generation;
+    neighbours = answer.ok().count;
+  }
+  // Without the shard there is nobody to hand a record to, and none is made.
+  auto it = shards_.find(ShardIdFull{masterchainId});
+  const bool has_shard = it != shards_.end() && !it->second.actor.empty();
+  if (!has_shard && neighbours.is_ok()) {
+    neighbours = td::Status::Error(ErrorCode::notready, "no masterchain shard");
+  }
+  auto records = build_record_sender_.answer(token, std::move(neighbours), build_record_clock_.monotonic(),
+                                             build_record_clock_.system());
+  // The records go to the shard for its overlay and nowhere else, with the
+  // generation of the overlay that was counted: the shard sends them through
+  // that overlay or not at all. The node's cache gets its own record when
+  // the overlay delivers it, as it gets any other.
+  for (auto &record : records) {
+    td::actor::send_closure(it->second.actor, &FullNodeShard::send_build_record, overlay_generation,
+                            PublicKeyHash{record.pair.adnl_id}, td::BufferSlice(record.payload));
+  }
+  arm_build_record_timer();
+}
+
+void FullNodeImpl::arm_build_record_timer() {
+  const double in = build_record_sender_.next_wakeup() - build_record_clock_.monotonic();
+  alarm_timestamp() = td::Timestamp::in(in > 0 ? in : 0);
+}
+
+void FullNodeImpl::alarm() {
+  alarm_timestamp() = td::Timestamp::never();
+  build_record_send_tick();
 }
 
 void FullNodeImpl::add_collator_adnl_id(adnl::AdnlNodeIdShort id) {
@@ -262,7 +366,7 @@ void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enabl
     }
     info.actor = FullNodeShard::create(shard, info.local_id, adnl_id_, zero_state_file_hash_, opts_, limiter_,
                                        refusal_answers_, keyring_, adnl_, overlays_, validator_manager_, client_,
-                                       actor_id(this), active, enable_plumtree_broadcast);
+                                       actor_id(this), active, enable_plumtree_broadcast, build_record_budget_);
     if (!validator_transport_roots_.empty()) {
       td::actor::send_closure(info.actor, &FullNodeShard::update_validators, validator_transport_roots_, sign_cert_by_);
     }
@@ -534,7 +638,7 @@ td::actor::ActorId<FullNodeShard> FullNodeImpl::get_shard(AccountIdPrefixFull ds
   return get_shard(shard_prefix(dst, max_shard_pfx_len));
 }
 
-void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config) {
+void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config, BlockSeqno key_block_seqno) {
   std::vector<PublicKeyHash> keys;
   for (td::int32 i = -1; i <= 1; i++) {
     auto r = config->get_total_validator_set(i < 0 ? i : 1 - i);
@@ -549,8 +653,23 @@ void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config) {
 
   validator_transport_roots_ = canonical_validator_transport_roots(std::move(keys));
   CHECK(!validator_transport_roots_.empty());
+  // The same three sets, as seats: a record is kept only for a member of one
+  // of them, so they are read again at every key block. The readings of two
+  // key blocks may complete out of order; the seats take them in the order
+  // of the key blocks and ignore one that comes late.
+  const bool seats_read =
+      build_records_.set_validator_sets(key_block_seqno, config->get_total_validator_set(-1),
+                                        config->get_total_validator_set(0), config->get_total_validator_set(1));
+  observe_build_record_reception();
+  if (const auto stats = build_records_.stats(); seats_read && stats.incomplete) {
+    LOG(WARNING) << "node build records: the seats are not all the members of the validator sets: left_out="
+                 << stats.left_out << " unlisted=" << stats.unlisted;
+  }
   update_validator_transport_authority();
   update_private_overlays();
+  // After the overlays were given the transport keys of these sets: the
+  // overlay checks the source of the node's own broadcast against them.
+  update_build_record_eligibility();
 }
 
 void FullNodeImpl::new_key_block(BlockHandle handle) {
@@ -561,19 +680,21 @@ void FullNodeImpl::new_key_block(BlockHandle handle) {
       } else {
         auto s = td::Ref<MasterchainState>{R.move_as_ok()};
         CHECK(s.not_null());
-        td::actor::send_closure(SelfId, &FullNodeImpl::got_key_block_config, s->get_config_holder().move_as_ok());
+        td::actor::send_closure(SelfId, &FullNodeImpl::got_key_block_config, s->get_config_holder().move_as_ok(),
+                                BlockSeqno{0});
       }
     });
     td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::get_shard_state_from_db, handle,
                             std::move(P));
   } else {
     CHECK(handle->is_key_block());
-    auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Ref<ProofLink>> R) {
+    const auto seqno = handle->id().seqno();
+    auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), seqno](td::Result<td::Ref<ProofLink>> R) {
       if (R.is_error()) {
         VLOG(FULL_NODE_WARNING) << "failed to get key block proof: " << R.move_as_error();
       } else {
         td::actor::send_closure(SelfId, &FullNodeImpl::got_key_block_config,
-                                R.ok()->get_key_block_config().move_as_ok());
+                                R.ok()->get_key_block_config().move_as_ok(), seqno);
       }
     });
     td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::get_block_proof_link_from_db, handle,
@@ -621,6 +742,52 @@ void FullNodeImpl::get_out_msg_queue_query_token(td::Promise<std::unique_ptr<Act
 void FullNodeImpl::set_validator_telemetry_filename(std::string value) {
   validator_telemetry_filename_ = std::move(value);
   update_validator_telemetry_collector();
+}
+
+void FullNodeImpl::receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) {
+  // A refusal is counted and nothing else: no log line, no state kept for
+  // the sender. The permit returns when this function does.
+  build_records_.receive(delivery, build_record_clock_.system());
+}
+
+void FullNodeImpl::build_record_overlay_changed(td::uint64 generation, bool confirmed) {
+  // Word of an overlay older than the newest this node has heard of is
+  // late: that overlay is gone, and its confirmation confirms nothing.
+  if (generation < build_record_overlay_generation_) {
+    return;
+  }
+  build_record_overlay_generation_ = generation;
+  build_record_overlay_confirmed_ = confirmed;
+  observe_build_record_reception();
+}
+
+void FullNodeImpl::observe_build_record_reception() {
+  // Records arrive on the public overlay of the masterchain shard. The node
+  // counts itself as receiving only while the newest overlay its shard has
+  // created is confirmed: registered with the overlay manager, with the
+  // receive rules of the validator keys applied. That a shard actor exists
+  // says nothing of this, and a node whose shard takes no part in the public
+  // overlay is never confirmed. A new key block calls this again and, the
+  // confirmation standing, changes nothing.
+  build_records_.observe_reception(build_record_overlay_confirmed_, build_record_clock_.monotonic());
+}
+
+void FullNodeImpl::get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) {
+  // One system clock value for the whole reading: every seat of both sets is
+  // fresh or stale as of the same instant. Whether the reading is warm is
+  // decided by the monotonic clock alone.
+  promise.set_value(build_records_.reading(build_record_clock_.system(), build_record_clock_.monotonic()));
+}
+
+void FullNodeImpl::collect(metrics::MetricsPromise promise) {
+  // The drops are read where they are counted, now: one that happened after
+  // the last record got through is in this answer all the same.
+  auto set = nodeinfo::build_record_metrics(build_records_.stats(), build_record_budget_->dropped_total());
+  auto sent = nodeinfo::build_record_send_metrics(build_record_sender_.stats());
+  for (auto &family : sent.families) {
+    set.families.push_back(std::move(family));
+  }
+  promise.set_value(std::move(set));
 }
 
 void FullNodeImpl::update_validator_telemetry_collector() {
@@ -754,6 +921,9 @@ void FullNodeImpl::start_up() {
     void new_key_block(BlockHandle handle) override {
       td::actor::send_closure(id_, &FullNodeImpl::new_key_block, std::move(handle));
     }
+    void get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) override {
+      td::actor::send_closure(id_, &FullNodeImpl::get_node_build_records, std::move(promise));
+    }
 
     Callback(td::actor::ActorId<FullNodeImpl> id, bool relay) : id_(id), relay_(relay) {
     }
@@ -766,6 +936,7 @@ void FullNodeImpl::start_up() {
   td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::install_callback,
                           std::make_unique<Callback>(actor_id(this), opts_.public_rebroadcast_enabled_),
                           std::move(started_promise_));
+  arm_build_record_timer();
 }
 
 void FullNodeImpl::update_private_overlays() {
@@ -837,6 +1008,7 @@ FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_fi
                            td::Promise<td::Unit> started_promise)
     : adnl_id_(adnl_id)
     , zero_state_file_hash_(zero_state_file_hash)
+    , build_records_(zero_state_file_hash)
     , keyring_(keyring)
     , adnl_(adnl)
     , dht_(dht)
@@ -844,6 +1016,11 @@ FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_fi
     , validator_manager_(validator_manager)
     , client_(client)
     , db_root_(db_root)
+    , build_record_clock_{[] { return td::Time::now(); }, [] { return static_cast<td::int64>(td::Clocks::system()); }}
+    // The build is read where getVersion reads it, and the version is the one
+    // this build validates blocks against.
+    , build_record_sender_(zero_state_file_hash, nodeinfo::local_build(GitMetadata::CommitSHA1(), SUPPORTED_VERSION),
+                           td::Time::now())
     , started_promise_(std::move(started_promise))
     , opts_(opts)
     , limiter_(make_limiter(opts)) {

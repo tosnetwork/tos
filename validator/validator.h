@@ -35,6 +35,7 @@
 #include "interfaces/proof.h"
 #include "interfaces/shard.h"
 #include "metrics/metrics-collectors.h"
+#include "nodeinfo/build-record.h"
 #include "overlay/overlays.h"
 #include "td/actor/actor.h"
 #include "td/actor/coro_task.h"
@@ -415,6 +416,11 @@ class ValidatorManagerInterface : public td::actor::Actor, public metrics::Async
                                               td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise) {
     }
     virtual void new_key_block(BlockHandle handle) {
+    }
+    // The full node's reading of the node build records it holds, at its
+    // clock. The node's own view, for a read interface; nothing acts on it.
+    virtual void get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) {
+      promise.set_error(td::Status::Error(ErrorCode::notready, "node build records are not served"));
     }
   };
 

@@ -26,6 +26,7 @@
 #include "adnl/adnl.h"
 #include "dht/dht.h"
 #include "net/archive-parallel.h"
+#include "nodeinfo/build-record-receiver.h"
 #include "overlay/overlays.h"
 #include "td/actor/actor.h"
 #include "tos/tos-types.h"
@@ -84,7 +85,7 @@ struct CustomOverlayParams {
   static CustomOverlayParams fetch(const tos_api::engine_validator_customOverlay& f);
 };
 
-class FullNode : public td::actor::Actor {
+class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
  public:
   virtual ~FullNode() = default;
 
@@ -92,6 +93,11 @@ class FullNode : public td::actor::Actor {
 
   virtual void add_validator_adnl_id(adnl::AdnlNodeIdShort id) = 0;
   virtual void del_validator_adnl_id(adnl::AdnlNodeIdShort id) = 0;
+  // The seats of the current and next validator sets this node holds, each
+  // the pair of one descriptor that passed the node's own check of identity,
+  // consensus key and transport key. The node reports its build for these
+  // seats and for no other. Replaces the list given before.
+  virtual void set_local_build_record_seats(std::vector<nodeinfo::MemberPair> seats) = 0;
   virtual void add_collator_adnl_id(adnl::AdnlNodeIdShort id) = 0;
   virtual void del_collator_adnl_id(adnl::AdnlNodeIdShort id) = 0;
 
@@ -117,6 +123,24 @@ class FullNode : public td::actor::Actor {
   virtual void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) = 0;
   virtual void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) = 0;
   virtual void set_validator_telemetry_filename(std::string value) = 0;
+
+  // A simple broadcast of the masterchain's public overlay that has the shape
+  // of a node build record, with the facts of its entry. The permit returns
+  // when this call ends.
+  virtual void receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) = 0;
+  // What the node holds of node build records now, for a read interface. It
+  // is read on the full node's actor and handed over by value.
+  virtual void get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "node build records are not served"));
+  }
+  // The masterchain shard's word on the public overlay node build records
+  // arrive by. Each overlay the shard creates has a generation, greater than
+  // any before it in this process. `confirmed` false: the overlay of this
+  // generation is being created, or is withdrawn. `confirmed` true: the
+  // overlay manager has answered for it, after its creation and its receive
+  // rules.
+  virtual void build_record_overlay_changed(td::uint64 generation, bool confirmed) {
+  }
 
   virtual void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
                                                    overlay::OverlayMemberCertificate cert) = 0;

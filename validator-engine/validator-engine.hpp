@@ -208,6 +208,9 @@ class ValidatorEngine : public td::actor::Actor {
   tos::adnl::AdnlNodeIdShort full_node_id_ = tos::adnl::AdnlNodeIdShort::zero();
   tos::validator::ValidatorAdnlRefCounts local_validator_adnl_ids_;
   std::set<tos::adnl::AdnlNodeIdShort> local_pq_validator_adnl_ids_;
+  // The verified (validator id, transport key) pairs of the current and next
+  // sets, as last given to the full node.
+  std::vector<tos::nodeinfo::MemberPair> local_build_record_seats_;
   std::map<td::uint16, td::actor::ActorOwn<tos::validator::fullnode::FullNodeMaster>> full_node_masters_;
   std::set<tos::adnl::AdnlNodeIdShort> full_node_master_trusted_;
   std::shared_ptr<tos::validator::fullnode::FullNodeMasterLimiter> full_node_master_limiter_;

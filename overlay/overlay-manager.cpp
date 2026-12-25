@@ -599,6 +599,21 @@ void OverlayManager::get_overlay_random_peers(adnl::AdnlNodeIdShort local_id, Ov
   td::actor::send_closure(it2->second.overlay, &Overlay::get_overlay_random_peers, max_peers, std::move(promise));
 }
 
+void OverlayManager::get_overlay_neighbours_count(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
+                                                  td::Promise<td::uint32> promise) {
+  auto it = overlays_.find(local_id);
+  if (it == overlays_.end()) {
+    promise.set_error(td::Status::Error(PSTRING() << "no such local id " << local_id));
+    return;
+  }
+  auto it2 = it->second.find(overlay_id);
+  if (it2 == it->second.end()) {
+    promise.set_error(td::Status::Error(PSTRING() << "no such overlay " << overlay_id));
+    return;
+  }
+  td::actor::send_closure(it2->second.overlay, &Overlay::get_neighbours_count, std::move(promise));
+}
+
 td::actor::ActorOwn<Overlays> Overlays::create(std::string db_root, td::actor::ActorId<keyring::Keyring> keyring,
                                                td::actor::ActorId<adnl::Adnl> adnl,
                                                td::actor::ActorId<adnl::AdnlSenderEx> quic,
