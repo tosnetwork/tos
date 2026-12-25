@@ -135,6 +135,12 @@ struct Driver {
   void eligible(std::vector<ni::MemberPair> pairs, std::size_t key_not_registered = 0) {
     sender.set_eligibility(ni::Eligibility{std::move(pairs), key_not_registered}, mono);
   }
+  // The pairs become eligible and their kNewPairDelay passes on the
+  // schedule's clock: the next look finds their first record due.
+  void first(std::vector<ni::MemberPair> pairs, std::size_t key_not_registered = 0) {
+    eligible(std::move(pairs), key_not_registered);
+    mono += ni::kNewPairDelay;
+  }
   // One look at the schedule with an overlay that has `neighbours`. Returns
   // what was handed over, and whether the overlay was asked at all.
   std::vector<ni::Outgoing> step(td::uint32 neighbours = 3) {
@@ -310,6 +316,10 @@ TEST(BuildRecordSend, TransportKeyMustBeRegistered) {
 TEST(BuildRecordSend, NothingIsSentBeforeTheOverlayHasANeighbour) {
   Driver d;
   d.eligible({pair(1, 1)});
+  // Not yet: the pair has just become eligible.
+  ASSERT_TRUE(d.step(0).empty());
+  ASSERT_TRUE(!d.asked);
+  d.advance(ni::kNewPairDelay);
   // The overlay is asked, has nobody, and nothing is handed over.
   ASSERT_TRUE(d.step(0).empty());
   ASSERT_TRUE(d.asked);
@@ -345,8 +355,10 @@ TEST(BuildRecordSend, ThreeRoundsAtStartThenThePeriod) {
     d.step();
     d.advance(1);
   }
-  const std::vector<double> expected{start,        start + 60,   start + 120,  start + 720,  start + 1320, start + 1920,
-                                     start + 2520, start + 3120, start + 3720, start + 4320, start + 4920};
+  // The first record ten seconds after the pair became eligible, also on a
+  // node that has never sent, and nothing before it.
+  const std::vector<double> expected{start + 10,   start + 70,   start + 130,  start + 730,  start + 1330, start + 1930,
+                                     start + 2530, start + 3130, start + 3730, start + 4330, start + 4930};
   ASSERT_TRUE(d.sent_at == expected);
   // The overlay was asked once per record and never in between.
   ASSERT_EQ(expected.size(), d.asks);
@@ -363,8 +375,8 @@ TEST(BuildRecordSend, ARoundHeldForNeighboursMovesTheNextOnes) {
     d.step(second < 67 ? 0 : 2);
     d.advance(1);
   }
-  // Asked at 0, 10, ..., 60 without a neighbour; at 70 there is one.
-  ASSERT_EQ(7u, d.count(ni::SendResult::no_neighbour));
+  // Asked at 10, 20, ..., 60 without a neighbour; at 70 there is one.
+  ASSERT_EQ(6u, d.count(ni::SendResult::no_neighbour));
   const std::vector<double> expected{start + 70, start + 130, start + 190};
   ASSERT_TRUE(d.sent_at == expected);
 }
@@ -437,7 +449,7 @@ TEST(BuildRecordSend, ANewPairIsSentOnceAndAContinuingOneIsNot) {
 // and not a second time on its own.
 TEST(BuildRecordSend, ARoundTakesTheNewPairWithIt) {
   Driver d;
-  d.eligible({pair(1, 1)});
+  d.first({pair(1, 1)});
   ASSERT_EQ(1u, d.step().size());
   d.advance(55);
   d.eligible({pair(1, 1), pair(3, 3)});
@@ -529,13 +541,60 @@ TEST(BuildRecordSend, TheFirstRoundsFollowTheFirstEligiblePair) {
     d.step();
     d.advance(1);
   }
-  const std::vector<double> expected{start, start + 60, start + 120, start + 720};
+  // Ten seconds after the seat, not at once: the other nodes need the time
+  // to apply the key block that brought it.
+  const std::vector<double> expected{start + 10, start + 70, start + 130, start + 730};
   ASSERT_TRUE(d.sent_at == expected);
+  ASSERT_EQ(expected.size(), d.asks);
+}
+
+// The round a node that has nothing to report counts every period does not
+// bring a first record forward: a seat gained five seconds before that round
+// is due is still sent ten seconds after it was gained.
+TEST(BuildRecordSend, ADueRoundDoesNotBringTheFirstRecordForward) {
+  Driver d;
+  const double start = d.mono;
+  for (int second = 0; second < 595; second++) {
+    ASSERT_TRUE(d.step().empty());
+    d.advance(1);
+  }
+  ASSERT_TRUE(d.sender.next_wakeup() == start + ni::kSendPeriod);
+  d.eligible({pair(1, 1)});
+  for (int second = 595; second < 800; second++) {
+    d.step();
+    d.advance(1);
+  }
+  const std::vector<double> expected{start + 605, start + 665, start + 725};
+  ASSERT_TRUE(d.sent_at == expected);
+  ASSERT_EQ(0u, d.count(ni::SendResult::no_eligible_pair));
+}
+
+// Two pairs that become eligible five seconds apart on a node that has never
+// sent: each has its own ten seconds. The earlier is sent at its time and
+// the first round, with both, when the later has had its own.
+TEST(BuildRecordSend, TheFirstRoundWaitsForEveryNewPair) {
+  Driver d;
+  const double start = d.mono;
+  d.eligible({pair(1, 1)});
+  std::vector<std::pair<double, std::vector<ni::MemberPair>>> sent;
+  for (int second = 0; second < 200; second++) {
+    if (second == 5) {
+      d.eligible({pair(1, 1), pair(3, 3)});
+    }
+    if (auto records = d.step(); !records.empty()) {
+      sent.emplace_back(d.mono, pairs_of(records));
+    }
+    d.advance(1);
+  }
+  const auto both = sorted({pair(1, 1), pair(3, 3)});
+  const std::vector<std::pair<double, std::vector<ni::MemberPair>>> expected{
+      {start + 10, {pair(1, 1)}}, {start + 15, both}, {start + 75, both}, {start + 135, both}};
+  ASSERT_TRUE(sent == expected);
 }
 
 TEST(BuildRecordSend, AnOverlayThatCannotBeAskedIsCountedAndTriedAgain) {
   Driver d;
-  d.eligible({pair(1, 1)});
+  d.first({pair(1, 1)});
   // The overlay is absent or inactive.
   auto token = d.sender.poll(d.mono);
   ASSERT_TRUE(token.has_value());
@@ -559,7 +618,7 @@ TEST(BuildRecordSend, AnOverlayThatCannotBeAskedIsCountedAndTriedAgain) {
 // giving up frees nothing.
 TEST(BuildRecordSend, ASilentOverlayIsAskedOnce) {
   Driver d;
-  d.eligible({pair(1, 1)});
+  d.first({pair(1, 1)});
   const auto token = d.sender.poll(d.mono);
   ASSERT_TRUE(token.has_value());
   ASSERT_TRUE(d.sender.question_in_flight());
@@ -604,7 +663,7 @@ TEST(BuildRecordSend, ASilentOverlayIsAskedOnce) {
 // when its promise is destroyed: the next question follows.
 TEST(BuildRecordSend, AQuestionDroppedWithoutAnAnswerMakesRoom) {
   Driver d;
-  d.eligible({pair(1, 1)});
+  d.first({pair(1, 1)});
   ASSERT_TRUE(d.sender.poll(d.mono).has_value());
   // Dropped before the question was given up: it is still waited for until
   // its time, then given up, and the next one is asked.
@@ -624,7 +683,7 @@ TEST(BuildRecordSend, ALateAnswerIsRefusedInEitherOrder) {
   for (const bool poll_first : {true, false}) {
     for (const double late : {ni::kSendRecheck, ni::kSendRecheck + 1}) {
       Driver d;
-      d.eligible({pair(1, 1)});
+      d.first({pair(1, 1)});
       const auto token = d.sender.poll(d.mono);
       ASSERT_TRUE(token.has_value());
       d.advance(late);
@@ -642,7 +701,7 @@ TEST(BuildRecordSend, ALateAnswerIsRefusedInEitherOrder) {
   }
   // Just inside its time the answer is taken.
   Driver d;
-  d.eligible({pair(1, 1)});
+  d.first({pair(1, 1)});
   const auto token = d.sender.poll(d.mono);
   ASSERT_TRUE(token.has_value());
   d.advance(ni::kSendRecheck - 0.5);
@@ -653,7 +712,7 @@ TEST(BuildRecordSend, ALateAnswerIsRefusedInEitherOrder) {
 // postpone an earlier one.
 TEST(BuildRecordSend, EachNewPairIsSentAtItsOwnTime) {
   Driver d;
-  d.eligible({pair(1, 1)});
+  d.first({pair(1, 1)});
   for (int second = 0; second < 130; second++) {
     d.step();
     d.advance(1);
@@ -687,7 +746,7 @@ TEST(BuildRecordSend, EachNewPairIsSentAtItsOwnTime) {
 // eligible while the overlay was asked is not sent.
 TEST(BuildRecordSend, PairsAreListedAgainWhenTheOverlayAnswers) {
   Driver d;
-  d.eligible({pair(1, 1), pair(3, 3)});
+  d.first({pair(1, 1), pair(3, 3)});
   const auto token = d.sender.poll(d.mono);
   ASSERT_TRUE(token.has_value());
   d.eligible({pair(3, 3)});
@@ -695,7 +754,7 @@ TEST(BuildRecordSend, PairsAreListedAgainWhenTheOverlayAnswers) {
   ASSERT_TRUE(pairs_of(records) == std::vector{pair(3, 3)});
 
   Driver e;
-  e.eligible({pair(1, 1)});
+  e.first({pair(1, 1)});
   const auto asked = e.sender.poll(e.mono);
   ASSERT_TRUE(asked.has_value());
   e.eligible({});
@@ -731,7 +790,7 @@ TEST(BuildRecordSend, TheNextLookIsAlwaysLater) {
 
 TEST(BuildRecordSend, IssuedAtIsStrictlyNewerWithinOneSecond) {
   Driver d;
-  d.eligible({pair(1, 1)});
+  d.first({pair(1, 1)});
   ASSERT_EQ(1u, d.step().size());
   const td::int64 first = d.wall;
   ASSERT_EQ(first, d.issued[pair(1, 1)][0]);
@@ -820,7 +879,7 @@ TEST(BuildRecordSend, IssuedAtNeverRepeatsUnderAnyClock) {
 
 TEST(BuildRecordSend, AClockSetBackHoldsTheRecordsUntilItCatchesUp) {
   Driver d;
-  d.eligible({pair(1, 1)});
+  d.first({pair(1, 1)});
   ASSERT_EQ(1u, d.step().size());
   const td::int64 last = d.wall;
 
@@ -852,7 +911,7 @@ TEST(BuildRecordSend, AClockOutsideTheRangeOfARecordSendsNothing) {
   for (const td::int64 wall : {td::int64{0}, td::int64{-5}, td::int64{std::numeric_limits<td::int32>::max()} + 1,
                                std::numeric_limits<td::int64>::max(), std::numeric_limits<td::int64>::min()}) {
     Driver d(1000.0, wall);
-    d.eligible({pair(1, 1)});
+    d.first({pair(1, 1)});
     ASSERT_TRUE(d.step().empty());
     ASSERT_EQ(1u, d.count(ni::SendResult::out_of_range));
     ASSERT_EQ(0u, d.count(ni::SendResult::handed_over));
@@ -860,13 +919,13 @@ TEST(BuildRecordSend, AClockOutsideTheRangeOfARecordSendsNothing) {
   // The two ends of the range are sent.
   for (const td::int64 wall : {td::int64{1}, td::int64{std::numeric_limits<td::int32>::max()}}) {
     Driver d(1000.0, wall);
-    d.eligible({pair(1, 1)});
+    d.first({pair(1, 1)});
     ASSERT_EQ(1u, d.step().size());
     ASSERT_EQ(wall, d.issued[pair(1, 1)].back());
   }
   // At the top of the range the next value does not exist.
   Driver d(1000.0, std::numeric_limits<td::int32>::max());
-  d.eligible({pair(1, 1)});
+  d.first({pair(1, 1)});
   ASSERT_EQ(1u, d.step().size());
   d.mono += 60;
   ASSERT_TRUE(d.step().empty());
@@ -877,9 +936,9 @@ TEST(BuildRecordSend, AClockOutsideTheRangeOfARecordSendsNothing) {
   negative.supported_version = -1;
   ni::BuildRecordSender sender{kNetwork, negative, 0};
   sender.set_eligibility(ni::Eligibility{{pair(1, 1)}, 0}, 0);
-  const auto token = sender.poll(0);
+  const auto token = sender.poll(ni::kNewPairDelay);
   ASSERT_TRUE(token.has_value());
-  ASSERT_TRUE(sender.answer(*token, 3u, 0, 1'800'000'000).empty());
+  ASSERT_TRUE(sender.answer(*token, 3u, ni::kNewPairDelay, 1'800'000'000).empty());
   ASSERT_EQ(1u, sender.stats().results[static_cast<std::size_t>(ni::SendResult::out_of_range)]);
 }
 
@@ -887,7 +946,7 @@ TEST(BuildRecordSend, AClockOutsideTheRangeOfARecordSendsNothing) {
 
 TEST(BuildRecordSend, TheRecordStatesTheSeatTheNetworkAndTheBuild) {
   Driver d;
-  d.eligible({pair(1, 1), pair(3, 7)});
+  d.first({pair(1, 1), pair(3, 7)});
   const auto records = d.step();
   ASSERT_EQ(2u, records.size());
   for (const auto &record : records) {
@@ -980,7 +1039,7 @@ TEST(BuildRecordSend, TheBuildIsTheOneGetVersionReports) {
 // broadcast of 112 bytes signed with an Ed25519 key.
 TEST(BuildRecordSend, WireSize) {
   Driver d;
-  d.eligible({pair(1, 1)});
+  d.first({pair(1, 1)});
   const auto records = d.step();
   ASSERT_EQ(1u, records.size());
   const auto key = PrivateKey{privkeys::Ed25519{bits(0x70, 1)}};
@@ -1023,7 +1082,7 @@ TEST(BuildRecordSend, MetricsAreFixedInNumber) {
     }
   };
   check(d.sender.stats());
-  d.eligible({pair(1, 1), pair(3, 3)}, 1);
+  d.first({pair(1, 1), pair(3, 3)}, 1);
   d.step(0);
   d.advance(10);
   d.step();

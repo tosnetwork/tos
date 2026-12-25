@@ -163,7 +163,9 @@ struct SenderStats {
 // The schedule of one node's records.
 //
 // Rounds. A round sends one record for every eligible pair. The first round
-// is due as soon as a pair is eligible; after each of the first
+// is due kNewPairDelay after a pair became eligible, and when several did,
+// after the last of them: no pair's first record is sent sooner than
+// kNewPairDelay after the pair became eligible. After each of the first
 // kSendBurstRounds - 1 rounds that sent something the next is due
 // kSendBurstSpacing later, after every later one kSendPeriod later. A round
 // that is due while no pair is eligible is counted and the next is due
@@ -171,8 +173,9 @@ struct SenderStats {
 //
 // Extra. A pair that becomes eligible is sent once kNewPairDelay after it
 // did, each pair by its own time: a pair that becomes eligible later does not
-// postpone an earlier one. A round that is due first sends every eligible
-// pair and with them all that wait. A pair that stays eligible, for example
+// postpone an earlier one. A round after the first that is due before a
+// pair's time sends every eligible pair and with them all that wait. A pair
+// that stays eligible, for example
 // one that moves from the next set to the current one, is not sent again for
 // that.
 //

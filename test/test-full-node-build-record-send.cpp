@@ -695,6 +695,8 @@ struct ValidatorNode {
     h.register_key(a.transport);
     h.local_identity(identity_of(a), {a.transport});
     h.key_block({}, {a, b});
+    // The seat's first record is due ten seconds after the key block.
+    h.advance(ni::kNewPairDelay);
   }
 };
 
@@ -808,6 +810,39 @@ TEST(FullNodeBuildRecordSend, TheOwnRecordEntersTheCacheOnlyThroughTheEntry) {
   ASSERT_TRUE(*h.cached(n.a.pair()) == decoded(second[0]));
 }
 
+// A validator that starts: nothing goes out with the key block that lists its
+// seat, and the overlay is not asked. The first record goes out ten seconds
+// later, when the nodes that list it as a neighbour have had the time to
+// apply the same key block.
+TEST(FullNodeBuildRecordSend, TheFirstRecordAfterStartWaitsTenSeconds) {
+  const auto a = seat(1, 1);
+  const auto b = seat(2, 2);
+  Harness h;
+  h.overlays().neighbours = 3;
+  h.register_key(a.transport);
+  h.local_identity(identity_of(a), {a.transport});
+  h.key_block({}, {a, b});
+  ASSERT_EQ(1u, h.metrics().at("build_record_send_eligible_pairs"));
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(0u, h.overlays().asked);
+  for (int second = 1; second < 10; second++) {
+    h.advance(1);
+    ASSERT_TRUE(h.take_sent().empty());
+    ASSERT_EQ(0u, h.overlays().asked);
+  }
+  h.advance(1);
+  ASSERT_EQ(1u, h.take_sent().size());
+  ASSERT_EQ(1u, h.overlays().asked);
+  // The two repeats count from that record.
+  h.advance(59);
+  ASSERT_TRUE(h.take_sent().empty());
+  h.advance(1);
+  ASSERT_EQ(1u, h.take_sent().size());
+  h.advance(60);
+  ASSERT_EQ(1u, h.take_sent().size());
+  ASSERT_EQ(3u, h.sent_count("handed_over"));
+}
+
 // Three rounds a minute apart, then one every ten minutes, each a single
 // question to the overlay and a single record.
 TEST(FullNodeBuildRecordSend, ThreeRoundsThenThePeriod) {
@@ -844,6 +879,7 @@ TEST(FullNodeBuildRecordSend, ASharedTransportKeyNeverReportsAnotherSeat) {
   h.register_key(a.transport);
   h.local_identity(identity_of(a), {a.transport});
   h.key_block({}, {a, c}, {b_on_k, c});
+  h.advance(ni::kNewPairDelay);
 
   auto sent = h.take_sent();
   ASSERT_EQ(1u, sent.size());
@@ -898,6 +934,9 @@ TEST(FullNodeBuildRecordSend, ASeatOfThePreviousSetIsNotReported) {
   ASSERT_TRUE(cold.take_sent().empty());
   // The first key block that lists the seat starts the records.
   cold.key_block({}, {a, b});
+  cold.force_local_seats({a.pair()});
+  ASSERT_TRUE(cold.take_sent().empty());
+  cold.advance(ni::kNewPairDelay);
   ASSERT_EQ(1u, cold.take_sent().size());
 }
 
@@ -913,6 +952,7 @@ TEST(FullNodeBuildRecordSend, OneRecordPerEligibleSeat) {
   h.register_key(a_now.transport);
   h.local_identity(identity_of(a_now), {a_now.transport, a_next.transport});
   h.key_block({}, {a_now, b}, {a_next, b});
+  h.advance(ni::kNewPairDelay);
 
   // The key of the next set's seat is configured but not registered yet.
   auto sent = h.take_sent();
@@ -967,9 +1007,19 @@ TEST(FullNodeBuildRecordSend, ANewSeatIsSentOnceAndTheMoveToTheCurrentSetIsNot) 
   ASSERT_EQ(0u, h.overlays().asked);
   ASSERT_EQ(2u, h.sent_count("no_eligible_pair"));
 
-  // Elected: the key block that lists A in the next set.
+  // Elected: the key block that lists A in the next set. This is the node's
+  // first seat and it has never sent. Its record does not go out with the
+  // key block: the other nodes are still applying it. It goes out ten
+  // seconds later, and the overlay is not asked before.
   h.key_block({}, {b, c}, {a, b});
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(0u, h.overlays().asked);
+  h.advance(ni::kNewPairDelay - 1);
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(0u, h.overlays().asked);
+  h.advance(1);
   ASSERT_EQ(1u, h.take_sent().size());
+  ASSERT_EQ(1u, h.overlays().asked);
   h.advance(60);
   h.advance(60);
   ASSERT_EQ(2u, h.take_sent().size());
@@ -1205,7 +1255,8 @@ TEST(FullNodeBuildRecordSend, TwoRecordsInOneSecondAreBothAccepted) {
 // schedule: the scheduler's clock is moved and the scheduler runs. The retry
 // ten seconds after an attempt that found no neighbour, the next retry after
 // that, the record once there is a neighbour, and the round a minute later
-// each happen because the timer fired and was set again.
+// each happen because the timer fired and was set again. The first attempt,
+// ten seconds after the key block, is the timer's too.
 TEST(FullNodeBuildRecordSend, TheNodesTimerDrivesTheSchedule) {
   const auto a = seat(1, 1);
   const auto b = seat(2, 2);
@@ -1215,18 +1266,20 @@ TEST(FullNodeBuildRecordSend, TheNodesTimerDrivesTheSchedule) {
   h.register_key(a.transport);
   h.local_identity(identity_of(a), {a.transport});
   h.key_block({}, {a, b});
-  // The first attempt came with the key block: asked, nobody there.
+  // Nothing is asked with the key block, nor short of the seat's ten
+  // seconds.
+  ASSERT_EQ(0u, h.overlays().asked);
+  h.pass(ni::kNewPairDelay - 2);
+  ASSERT_EQ(0u, h.overlays().asked);
+  // Then the timer set at the key block fires: asked, nobody there.
+  h.pass(3);
   ASSERT_EQ(1u, h.overlays().asked);
   ASSERT_EQ(1u, h.sent_count("no_neighbour"));
-
-  // Short of the recheck nothing happens.
-  h.pass(ni::kSendRecheck - 2);
-  ASSERT_EQ(1u, h.overlays().asked);
-  // At the recheck the timer fires and the node asks again.
-  h.pass(3);
+  // At the recheck it fires again: it was set anew when it had fired.
+  h.pass(ni::kSendRecheck + 1);
   ASSERT_EQ(2u, h.overlays().asked);
   ASSERT_EQ(2u, h.sent_count("no_neighbour"));
-  // And again: the timer was set anew when it had fired.
+  // And again.
   h.pass(ni::kSendRecheck + 1);
   ASSERT_EQ(3u, h.overlays().asked);
   ASSERT_TRUE(h.take_sent().empty());
