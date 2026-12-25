@@ -699,6 +699,19 @@ class Harness {
     });
     settle();
   }
+  // The shard added last is given the validators' transport keys and the
+  // one of them this node holds, or zero when it holds none: what the full
+  // node passes on at every key block.
+  void shard_update_validators(const std::vector<Validator> &validators, PublicKeyHash local) {
+    std::vector<PublicKeyHash> keys;
+    for (const auto &validator : validators) {
+      keys.push_back(validator.public_key().compute_short_id());
+    }
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(extra_shards_.back(), &FullNodeShard::update_validators, std::move(keys), local);
+    });
+    settle();
+  }
   void shard_set_params(bool active, bool enable_plumtree_broadcast) {
     scheduler_.run_in_context([&] {
       td::actor::send_closure(extra_shards_.back(), &FullNodeShard::set_params, active, enable_plumtree_broadcast);
@@ -1417,6 +1430,70 @@ TEST(FullNodeBuildRecord, AnOverlayCreatedAgainBeginsTheTimeAnew) {
   h.monotonic = 3000 + 659;
   ASSERT_TRUE(!h.reading().warm);
   h.monotonic = 3000 + 660;
+  ASSERT_TRUE(h.reading().warm);
+}
+
+// A node that gains its first seat becomes an original sender of the
+// overlay's block broadcasts, and its masterchain shard deletes the overlay
+// and creates it again for that: the node is not warm from that key block
+// on, and warm again 660 seconds later. A key block that leaves the node's
+// own role as it was creates no overlay and leaves the time alone. Losing
+// the last seat is the same change the other way.
+//
+// The shard here is one added to the production node, with the broadcast
+// parameter a running node's masterchain shard has; it is given the keys as
+// the node gives them at a key block.
+TEST(FullNodeBuildRecord, GainingTheFirstSeatOrLosingTheLastBeginsTheTimeAnew) {
+  Harness h;
+  const auto a = make_validator(1);
+  const auto b = make_validator(2);
+  const auto c = make_validator(3);
+  const auto own = b.public_key().compute_short_id();
+  h.fake_monotonic(100);
+  h.key_block({}, {a});
+  h.add_shard(ShardIdFull{masterchainId}, h.node());
+  h.shard_set_params(true, true);
+  const auto created = h.overlays().created;
+  // No seat: the node holds none of the validators' keys.
+  h.monotonic = 1000;
+  h.shard_update_validators({a}, PublicKeyHash::zero());
+  ASSERT_EQ(created, h.overlays().created);
+  h.monotonic = 1000 + 660;
+  ASSERT_TRUE(h.reading().warm);
+
+  // A key block that is none of this node's business.
+  h.monotonic = 1700;
+  h.shard_update_validators({a, c}, PublicKeyHash::zero());
+  ASSERT_EQ(created, h.overlays().created);
+  ASSERT_TRUE(h.reading().warm);
+
+  // Elected: one of the keys is the node's own.
+  h.monotonic = 2000;
+  h.shard_update_validators({a, b}, own);
+  ASSERT_EQ(created + 1, h.overlays().created);
+  auto reading = h.reading();
+  ASSERT_TRUE(reading.sets_loaded && !reading.warm);
+  h.monotonic = 2000 + 659;
+  ASSERT_TRUE(!h.reading().warm);
+  h.monotonic = 2000 + 660;
+  ASSERT_TRUE(h.reading().warm);
+
+  // Later key blocks in which the node keeps a seat: the overlay stays and
+  // so does the time.
+  h.monotonic = 4000;
+  h.shard_update_validators({a, b}, own);
+  h.shard_update_validators({a, b, c}, own);
+  ASSERT_EQ(created + 1, h.overlays().created);
+  ASSERT_TRUE(h.reading().warm);
+
+  // The key block after which the node holds no key of any set.
+  h.monotonic = 6000;
+  h.shard_update_validators({a, c}, PublicKeyHash::zero());
+  ASSERT_EQ(created + 2, h.overlays().created);
+  ASSERT_TRUE(!h.reading().warm);
+  h.monotonic = 6000 + 659;
+  ASSERT_TRUE(!h.reading().warm);
+  h.monotonic = 6000 + 660;
   ASSERT_TRUE(h.reading().warm);
 }
 
