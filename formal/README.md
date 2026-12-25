@@ -393,11 +393,11 @@ Twenty-nine planted errors are refuted.
 
 There are up to three records, and three messages in the queues; the theory is for any number. A hash is a number of 64 bits, since only
 its order matters. The merger is a model, so three things about it are taken over: that it gives out every message of every queue that it
-was given, that it does so in order, and that no two messages have one time and one hash. The last is not true of every network: a
-message that is passed on between two shards of one parent can wait in the queues of both when they merge, which takes a route
-of two steps between siblings, so shards that are split more often than the zero state allows (`max_split`). Nor is it proved that the time of
+was given and that is not disabled, that it does so in order, and that no two messages have one time and one hash. The last is not true of every network: a
+message that goes from one shard to a second and on to the sibling of the second waits in the queue of the first and in that of the
+second. If the siblings merge then, both copies are for the merged shard. That takes a route of two steps, so shards that are split more often than the zero state allows (`max_split`). Nor is it proved that the time of
 a shard's end only grows, which the theorems assume (`Grows`). Dropping messages from the own queue is in
-the theory only.
+the theory only, and that the records left after a split, a merge or a reduction are the fewest is not proved.
 
 ## Why a green result means something
 
