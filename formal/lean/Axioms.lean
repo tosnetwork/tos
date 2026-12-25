@@ -165,6 +165,8 @@ import Transfer
 #print axioms Transfer.Queue.merge_covers
 #print axioms Transfer.Queue.split_keeps
 #print axioms Transfer.Queue.split_adds_none
+#print axioms Transfer.Queue.once_over_split
+#print axioms Transfer.Queue.once_over_merge
 #print axioms Transfer.Printed.has_is_printed
 #print axioms Transfer.Printed.above_is_printed
 #print axioms Transfer.Printed.upTo_is_printed

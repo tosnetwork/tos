@@ -380,16 +380,21 @@ each of which stands for all messages of some addresses up to a time and a hash.
   (`left_is_later`).
 - No message is imported twice (`imported_once`), and one that counts was imported by exactly one block
   (`processed_was_imported`). So a neighbour drops nothing that did not arrive.
-- This holds over a merge (`merge_covers`) and a split (`split_keeps`, `split_adds_none`).
+- What was imported before a split or a merge is not imported again after it (`once_over_split`, `once_over_merge`). For a
+  split this takes over that the masterchain knew of the block that queued a message, as it must for one of another shard.
 
 `esbmc/queue.cpp` proves over the source which addresses a shard has, what a record counts and covers, how records are
-left out, which updates of them are accepted, and what is asked of each message in a queue. `esbmc/walk.cpp` proves the
-walk over the queues: a block is accepted exactly if it brought each message that newly counts and no other.
-Twenty-four planted errors are refuted.
+left out, which updates of them are accepted, what becomes of them when a shard is split or two are merged, and what is asked of each
+message in a queue. `esbmc/walk.cpp` proves the walk over the queues: the queue of every neighbour is given to the merger, and a
+block is accepted exactly if it brought each message that the merger gives out and that newly counts, and no other.
+Twenty-nine planted errors are refuted.
 
 There are up to three records, and three messages in the queues; the theory is for any number. A hash is a number of 64 bits, since only
-its order matters. The merged queue is read in order in the model, so that the merger puts the messages in order is not proved,
-and neither is that the time of a shard's end only grows, which the theorems assume (`Grows`). Dropping messages from the own queue is in
+its order matters. The merger is a model, so three things about it are taken over: that it gives out every message of every queue that it
+was given, that it does so in order, and that no two messages have one time and one hash. The last is not true of every network: a
+message that is passed on between two shards of one parent can wait in the queues of both when they merge, which takes a route
+of two steps between siblings, so shards that are split more often than the zero state allows (`max_split`). Nor is it proved that the time of
+a shard's end only grows, which the theorems assume (`Grows`). Dropping messages from the own queue is in
 the theory only.
 
 ## Why a green result means something

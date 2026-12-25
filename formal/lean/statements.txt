@@ -699,7 +699,31 @@ Transfer.Queue.Record.covers_refl : ∀ (r : Transfer.Queue.Record), r.covers r
     half.has m.next → m.queued < ends r.seqno m.now → Transfer.Queue.Record.did ends (r.cut half) m
 @Transfer.Queue.split_adds_none : ∀ {ends : Transfer.Queue.Ends} {r : Transfer.Queue.Record}
   {half : Transfer.Queue.Shard} {m : Transfer.Queue.Msg},
-  r.shard.above half → Transfer.Queue.Record.did ends (r.cut half) m → Transfer.Queue.Record.did ends r m
+  r.shard.above half ∨ half.above r.shard →
+    Transfer.Queue.Record.did ends (r.cut half) m → Transfer.Queue.Record.did ends r m
+@Transfer.Queue.once_over_split : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {before after : Nat → List Transfer.Queue.Record},
+      Transfer.Queue.History before →
+        Transfer.Queue.History after →
+          ∀ {n : Nat} {half : Transfer.Queue.Shard},
+            (∀ (r : Transfer.Queue.Record),
+                r ∈ before n → r.shard.above half ∨ half.above r.shard → ∃ s, s ∈ after 0 ∧ s.covers (r.cut half)) →
+              ∀ {m : Transfer.Queue.Msg},
+                half.has m.next →
+                  (∀ (r : Transfer.Queue.Record),
+                      r ∈ before n → Transfer.Queue.Record.did ends r m → m.queued < ends r.seqno m.now) →
+                    ∀ {i j : Nat},
+                      i < n → Transfer.Queue.Imported ends before i m → ¬Transfer.Queue.Imported ends after j m
+@Transfer.Queue.once_over_merge : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {one other after : Nat → List Transfer.Queue.Record},
+      Transfer.Queue.History one →
+        Transfer.Queue.History after →
+          ∀ {n k : Nat},
+            Transfer.Queue.covers (after 0) (one n ++ other k) →
+              ∀ {m : Transfer.Queue.Msg} {i j : Nat},
+                i < n → Transfer.Queue.Imported ends one i m → ¬Transfer.Queue.Imported ends after j m
 Transfer.Printed.has_is_printed : ∀ (free number address : Nat),
   (Transfer.Printed.shardOf free number).has address ↔ Transfer.Printed.hasRule.apply [2 ^ free, number, address] = 1
 Transfer.Printed.above_is_printed : ∀ (free number partFree part : Nat),

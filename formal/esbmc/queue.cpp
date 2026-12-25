@@ -109,6 +109,14 @@ struct vector {
     assert(size <= this->size());
     n = static_cast<int>(size);
   }
+  // Only at the end, which is all that is asked of it.
+  void insert(T* where, const T* from, const T* to) {
+    assert(where == end());
+    for (; from < to; ++from) {
+      assert(n < kRoom);
+      at[n++] = *from;
+    }
+  }
 };
 template <class T>
 void sort(T* begin, T* end) {
@@ -169,7 +177,14 @@ using BlockSeqno = std::uint32_t;
 struct ShardIdFull {
   int workchain;
   ShardId shard;
+  bool operator==(const ShardIdFull& other) const {
+    return workchain == other.workchain && shard == other.shard;
+  }
+  bool operator!=(const ShardIdFull& other) const {
+    return !(*this == other);
+  }
 };
+#define CHECK(x) assert(x)
 struct AccountIdPrefixFull {
   int workchain;
   AccountIdPrefix account_id_prefix;
@@ -283,6 +298,8 @@ struct MsgProcessedUptoCollection {
   bool valid;
   std::vector<MsgProcessedUpto> list;
   bool compactify();
+  bool split(tos::ShardIdFull new_owner);
+  bool combine_with(const MsgProcessedUptoCollection& other);
   bool is_reduced() const;
   bool contains(const MsgProcessedUpto& other) const;
   bool contains(const MsgProcessedUptoCollection& other) const;
@@ -527,6 +544,80 @@ extern "C" void compacted() {
       }
       assert(from && "what is left was there");
     }
+  }
+}
+
+inline bool is_shard(tos::ShardId s) {
+  return s != 0;
+}
+inline block::MsgProcessedUpto cut(block::MsgProcessedUpto r, tos::ShardId half) {
+  if (!tos::shard_is_ancestor(half, r.shard)) {
+    r.shard = half;
+  }
+  return r;
+}
+
+// The records of a part of the shard: what is left covers the part of each old record, and is such a part.
+extern "C" void after_split() {
+  block::MsgProcessedUptoCollection l = any_records();
+  const block::MsgProcessedUptoCollection before = l;
+  const tos::ShardIdFull half{nondet_int(), nondet_ulong()};
+  __ESBMC_assume(is_shard(l.owner.shard) && is_shard(half.shard));
+  for (int i = 0; i < kMost; i++) {
+    __ESBMC_assume(is_shard(l.list.at[i].shard));
+  }
+  const bool part =
+      before.owner.workchain == half.workchain && tos::shard_is_ancestor(before.owner.shard, half.shard);
+  assert(l.split(half) == part && "which shard can be split into which");
+  if (!part || before.owner.shard == half.shard) {
+    return;
+  }
+  hard_case();
+  assert(l.owner == half && "whose records they are");
+  assert(l.list.n <= before.list.n);
+  bool meets[kMost];
+  for (int i = 0; i < kMost; i++) {
+    const tos::ShardId s = before.list.at[i].shard;
+    meets[i] = i < before.list.n && (tos::shard_is_ancestor(s, half.shard) || tos::shard_is_ancestor(half.shard, s));
+    assert((!meets[i] || covered(l, cut(before.list.at[i], half.shard))) && "the part of each record is covered");
+  }
+  for (int i = 0; i < kMost; i++) {
+    bool from = i >= l.list.n;
+    for (int j = 0; j < kMost; j++) {
+      from = from || (meets[j] && same(l.list.at[i], cut(before.list.at[j], half.shard)));
+    }
+    assert(from && "each is the part of a record");
+  }
+}
+
+// The records of two halves together, up to three: they cover those of both, and no other is there.
+extern "C" void after_merge() {
+  block::MsgProcessedUptoCollection l = any_records();
+  const block::MsgProcessedUptoCollection before = l, other = any_records();
+  __ESBMC_assume(before.list.n + other.list.n <= kMost);
+  const tos::ShardId a = before.owner.shard, b = other.owner.shard;
+  __ESBMC_assume(is_shard(a) && is_shard(b));
+  const tos::ShardId last = a & (~a + 1);
+  const bool halves = (a ^ b) == last << 1 && (b & (~b + 1)) == last && last << 1 != 0;
+  const bool fit = before.owner.workchain == other.owner.workchain && (a == b || halves);
+  assert(l.combine_with(other) == fit && "which shards can be merged");
+  if (!fit) {
+    return;
+  }
+  hard_case();
+  assert((a == b ? l.owner.shard == a
+                 : tos::shard_is_ancestor(l.owner.shard, a) && tos::shard_is_ancestor(l.owner.shard, b) &&
+                       (l.owner.shard & (~l.owner.shard + 1)) == last << 1) &&
+         "whose records they are");
+  for (int i = 0; i < kMost; i++) {
+    assert((i >= before.list.n || covered(l, before.list.at[i])) && "the records of the first half are covered");
+    assert((i >= other.list.n || covered(l, other.list.at[i])) && "the records of the second half are covered");
+    bool from = i >= l.list.n;
+    for (int j = 0; j < kMost; j++) {
+      from = from || (j < before.list.n && same(l.list.at[i], before.list.at[j])) ||
+             (j < other.list.n && same(l.list.at[i], other.list.at[j]));
+    }
+    assert(from && "each is a record of a half");
   }
 }
 
