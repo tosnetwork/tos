@@ -402,11 +402,12 @@ the cells in it.
 - Dictionaries that find the same under every key are the same cells (`same_finds_same_cells`), so the order in which
   the entries were put in leaves no trace.
 - Two texts are equal only if the cells are (`text_once`). So two states with one root are one state, **or two
-  different texts with one hash are known** (`same_root_same_state`). That there are none is not proved; it is what
-  one asks of the hash.
+  different texts among those that were hashed for the two roots have one hash** (`same_root_same_state`). That this
+  does not happen is not proved; it is what one asks of the hash.
 
 `esbmc/written.cpp` proves over the source which form a label is given and what is written for it, how an amount is written, and the text that a cell is
-hashed as, for every label up to 1023 bits, every amount and every cell. Eleven planted errors are refuted.
+hashed as, for every label up to 1023 bits in a cell with room for it, the amounts with a length of three, four or five bits that are below 2^128, and every cell.
+Twelve planted errors are refuted.
 
 What the proof takes over is this: that the fields of the state are written in the order of the theory, which was
 compared with the schema by reading; that the dictionary puts the edges together as the theory has it, for which only the

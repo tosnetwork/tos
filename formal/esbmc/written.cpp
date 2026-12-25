@@ -166,8 +166,11 @@ extern "C" void a_label() {
 }
 
 extern "C" void an_amount() {
-  // Up to fifteen bytes in this proof; `n` of the type and the width of the length are any that go together.
-  const VarUInteger type{16, 4};
+  // The three types of amounts in a state: how much rent was paid for, coins, and other currencies. Of the last only
+  // the amounts of up to sixteen bytes are looked at.
+  const int kind = nondet_int();
+  __ESBMC_assume(kind >= 3 && kind <= 5);
+  const VarUInteger type{kind == 3 ? 7 : kind == 4 ? 16 : 32, kind};
   const u128 n = nondet_u128();
   const int size = nondet_int();
   __ESBMC_assume(size >= 0 && size <= 128 && (size == 128 || n >> size == 0) && (size == 0 || n >> (size - 1) & 1));
@@ -175,9 +178,9 @@ extern "C" void an_amount() {
   cb.w.room = 1023;
   const bool taken = type.store_integer_value(cb, {n, size});
   const int bytes = static_cast<int>(encoding_rules::bytes(size));
-  hard_case(taken && bytes == 15);
-  assert(taken == (bytes < 16) && "which amounts are written");
-  assert((!taken || (cb.w.count == 2 && wrote(cb.w, 0, bytes, 4) && wrote(cb.w, 1, n, 8 * bytes))) &&
+  hard_case(taken && bytes == 16);
+  assert(taken == (bytes < type.n) && "which amounts are written");
+  assert((!taken || (cb.w.count == 2 && wrote(cb.w, 0, bytes, type.ln) && wrote(cb.w, 1, n, 8 * bytes))) &&
          "the length in bytes, and the bytes");
 }
 

@@ -4,7 +4,8 @@ SPDX-License-Identifier: LGPL-2.0-or-later
 
 How a state is written into cells, and what an equal root says. Every value has one way to be written, and what was
 written can be read back in one way only. So two nodes that agree on the root of a state agree on the state, unless
-two different texts with one hash are known: that is not assumed away, but stated.
+two different texts with one hash are among those that were hashed for the two roots. That is not assumed away, but
+stated. That such texts exist somewhere would say nothing: there are more texts than hashes.
 -/
 import Transfer.Queue
 
@@ -598,8 +599,23 @@ def allFit : List Cell → Prop
   | c :: refs => c.fits ∧ allFit refs
 end
 
-/-- Two different texts with one hash are known. -/
-def Collision (hash : List Bool → List Bool) : Prop := ∃ a b, a ≠ b ∧ hash a = hash b
+mutual
+/-- The texts that are hashed for the root of a cell. -/
+def Cell.texts (hash : List Bool → List Bool) : Cell → List (List Bool)
+  | .mk special data refs => text special data (inner hash refs) :: allTexts hash refs
+def allTexts (hash : List Bool → List Bool) : List Cell → List (List Bool)
+  | [] => []
+  | c :: refs => c.texts hash ++ allTexts hash refs
+end
+
+/-- A text of the first list and another one of the second have one hash. -/
+def Clash (hash : List Bool → List Bool) (l k : List (List Bool)) : Prop :=
+  ∃ s ∈ l, ∃ t ∈ k, s ≠ t ∧ hash s = hash t
+
+theorem Clash.mono {hash : List Bool → List Bool} {l k l' k' : List (List Bool)} (h : Clash hash l k)
+    (hl : ∀ x ∈ l, x ∈ l') (hk : ∀ x ∈ k, x ∈ k') : Clash hash l' k' := by
+  obtain ⟨s, hs, t, ht, e⟩ := h
+  exact ⟨s, hl s hs, t, hk t ht, e⟩
 
 theorem inner_length (hash : List Bool → List Bool) (refs : List Cell) : (inner hash refs).length = refs.length := by
   induction refs with
@@ -618,9 +634,10 @@ theorem inner_hashes {hash : List Bool → List Bool} (h256 : ∀ x, (hash x).le
     · exact ih x hx
 
 mutual
-/-- One root, one cell with all that is in it: or a collision of the hash is known. -/
+/-- One root, one cell with all that is in it: or two texts that were hashed for the two roots clash. -/
 theorem Cell.same_root {hash : List Bool → List Bool} (h256 : ∀ x, (hash x).length = 256) :
-    (c d : Cell) → c.fits → d.fits → c.root hash = d.root hash → c = d ∨ Collision hash
+    (c d : Cell) → c.fits → d.fits → c.root hash = d.root hash →
+      c = d ∨ Clash hash (c.texts hash) (d.texts hash)
   | .mk p a refs, .mk q b others, hc, hd, h => by
     simp only [Cell.root] at h
     by_cases same : text p a (inner hash refs) = text q b (inner hash others)
@@ -628,11 +645,11 @@ theorem Cell.same_root {hash : List Bool → List Bool} (h256 : ∀ x, (hash x).
         (by rw [inner_length]; exact hd.2.1) (inner_hashes h256 refs) (inner_hashes h256 others) same
       rcases same_roots h256 refs others hc.2.2 hd.2.2 hashes with e | e
       · exact .inl (by rw [kind, data, e])
-      · exact .inr e
-    · exact .inr ⟨_, _, same, h⟩
+      · exact .inr (e.mono (fun x hx => by simp [Cell.texts, hx]) (fun x hx => by simp [Cell.texts, hx]))
+    · exact .inr ⟨_, by simp [Cell.texts], _, by simp [Cell.texts], same, h⟩
 theorem same_roots {hash : List Bool → List Bool} (h256 : ∀ x, (hash x).length = 256) :
     (c d : List Cell) → allFit c → allFit d → (inner hash c).map (·.2) = (inner hash d).map (·.2) →
-      c = d ∨ Collision hash
+      c = d ∨ Clash hash (allTexts hash c) (allTexts hash d)
   | [], [], _, _, _ => .inl rfl
   | [], _ :: _, _, _, h => by simp [inner] at h
   | _ :: _, [], _, _, h => by simp [inner] at h
@@ -641,15 +658,15 @@ theorem same_roots {hash : List Bool → List Bool} (h256 : ∀ x, (hash x).leng
     rcases c.same_root h256 d hc.1 hd.1 h.1 with e | e
     · rcases same_roots h256 cs ds hc.2 hd.2 h.2 with e' | e'
       · exact .inl (by rw [e, e'])
-      · exact .inr e'
-    · exact .inr e
+      · exact .inr (e'.mono (fun x hx => by simp [allTexts, hx]) (fun x hx => by simp [allTexts, hx]))
+    · exact .inr (e.mono (fun x hx => by simp [allTexts, hx]) (fun x hx => by simp [allTexts, hx]))
 end
 
 /-- What one root says of anything that is written into a cell. -/
 theorem same_root_same_value {α : Type} (x : Codec α) {hash : List Bool → List Bool}
     (h256 : ∀ t, (hash t).length = 256) {a b : α} (ha : x.ok a) (hb : x.ok b) (fa : (cellOf (x.write a)).fits)
     (fb : (cellOf (x.write b)).fits) (h : (cellOf (x.write a)).root hash = (cellOf (x.write b)).root hash) :
-    a = b ∨ Collision hash := by
+    a = b ∨ Clash hash ((cellOf (x.write a)).texts hash) ((cellOf (x.write b)).texts hash) := by
   rcases Cell.same_root h256 _ _ fa fb h with e | e
   · exact .inl (x.once (r := ([], [])) (s := ([], [])) ha hb (by rw [cellOf_once e])).1
   · exact .inr e
@@ -727,12 +744,13 @@ def state (x : Adding) :=
     ref (nat 64 & nat 64 & currencies & currencies & dict 256 library & maybe (nat 64 & nat 32 & nat 256 & nat 256)) &
     maybe anyCell
 
-/-- Two states with one root are one state, or a collision of the hash is known. -/
+/-- **Two states with one root are one state**, or two different texts that were hashed for the two roots have one
+hash. -/
 theorem same_root_same_state (x : Adding) {hash : List Bool → List Bool} (h256 : ∀ t, (hash t).length = 256)
     {a b : (state x).Value} (ha : (state x).ok a) (hb : (state x).ok b) (fa : (cellOf ((state x).write a)).fits)
     (fb : (cellOf ((state x).write b)).fits)
     (h : (cellOf ((state x).write a)).root hash = (cellOf ((state x).write b)).root hash) :
-    a = b ∨ Collision hash :=
+    a = b ∨ Clash hash ((cellOf ((state x).write a)).texts hash) ((cellOf ((state x).write b)).texts hash) :=
   same_root_same_value (state x) h256 ha hb fa fb h
 
 /-- Dictionaries that find the same under every key are written into the same cells: neither the order in which the

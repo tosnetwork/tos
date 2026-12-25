@@ -2108,7 +2108,7 @@ BY_BIT = (
 )
 AMOUNT = (
     "an_amount",
-    '(!taken || (cb.w.count == 2 && wrote(cb.w, 0, bytes, 4) && wrote(cb.w, 1, n, 8 * bytes))) && "the length in bytes, and the bytes"',
+    '(!taken || (cb.w.count == 2 && wrote(cb.w, 0, bytes, type.ln) && wrote(cb.w, 1, n, 8 * bytes))) && "the length in bytes, and the bytes"',
 )
 FIRST = (
     "a_text",
@@ -2133,6 +2133,8 @@ WRITTEN_MUTANTS = (
      "a_label", BY_BIT),
     (PARSE_CPP, "cb.store_long_bool((k + 7) >> 3, ln) && cb.store_int256_bool(value, (k + 7) & -8, false);",
      "cb.store_long_bool((k + 8) >> 3, ln) && cb.store_int256_bool(value, (k + 8) & -8, false);", "an_amount", AMOUNT),
+    (PARSE_CPP, "cb.store_long_bool((k + 7) >> 3, ln) && cb.store_int256_bool(value, (k + 7) & -8, false);",
+     "cb.store_long_bool((k + 7) >> 3, ln == 4 ? 4 : 3) && cb.store_int256_bool(value, (k + 7) & -8, false);", "an_amount", AMOUNT),
     (CELL_CPP, "refs_cnt_ + (is_special_ << 3)", "refs_cnt_ + (is_special_ << 4)", "a_text", FIRST),
     (CELL_CPP, "((bit_length_ & 7) != 0)", "((bit_length_ & 3) != 0)", "a_text", SECOND),
     (CELL_CPP, "        last_byte |= 1;", "        last_byte |= 0;", "a_text", FILLED),
