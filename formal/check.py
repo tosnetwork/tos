@@ -24,6 +24,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+import func
+
 FORMAL = Path(__file__).resolve().parent
 ROOT = FORMAL.parent
 BUILD = FORMAL / "build"
@@ -1424,6 +1426,128 @@ def returned(broken: bool) -> None:
             write()
 
 
+# Every order that the pool can get, and what is not one.
+POOL = ("deposit", "transfer", "payment", "top_up", "came_back", "not_of_the_pool", "no_order")
+# File, constants and functions of the contract, in the order in which they are used.
+POOL_TEXT = (
+    ("shielded/state.fc", ("state_magic", "state_version", "index_sentinel"),
+     ("commitment_room_require", "recovery_reservation_consume", "state_parse", "state_build")),
+    ("shielded/transact.fc", (), ("transact_parse",)),
+    ("shielded/payout.fc", ("payout_bounce_flags",),
+     ("payout_message", "payout_forward_fee", "payout_require_solvent", "payout_new_liability")),
+    ("shielded/recovery.fc", ("recovery_envelope_tag",), ("recovery_charge_at", "recovery_note_body")),
+    ("tos-shielded-pool-v1.fc",
+     ("op_deposit", "op_transact", "op_reserve_topup", "topup_gas_ceiling", "deposit_gas_ceiling",
+      "transact_gas_ceiling", "bounce_gas_ceiling"),
+     ("handle_deposit", "handle_transact", "handle_reserve_topup", "handle_bounce", "recv_internal",
+      "recv_external", "native_liability", "reserve_floor", "reserved_recovery_leaves", "backed")),
+)  # fmt: skip
+
+
+MAIN = "tos-shielded-pool-v1.fc"
+NOTE = ("ends", "in.order != kDeposit || (in.knows_amount && out.note == out.coins[0])")
+OWED = ("ends", "holds(s, 8, owed_after(), kCoins)")
+HELD = ("ends", "holds(s, 4, held, 32)")
+ENOUGH = ("ends", "room() && is_backed()")
+RECOVERED = ("ends", "was.held > 0 && (!note || is_backed())")
+PAYABLE = ("ends", "payable() && in.knows_amount && out.coins[1] == in.agreed")
+RESERVED = ("ends", "out.reserve == owed_after() + was.floor && out.mode == 17")
+MESSAGE = ("ends", "holds(m, 0, 24, 6) && holds(m, 1, out.recipient, kAddress) && holds(m, 2, out.coins[0], kCoins)")
+# File, edit, harness and required property.
+POOL_MUTANTS = (
+    (MAIN, "  throw_unless(202, config_has_denomination(config, deposit_amount));\n", "", "deposit", NOTE),
+    (MAIN, "msg_value >= deposit_amount + get_compute_fee(0, deposit_gas_ceiling())", "msg_value >= deposit_amount", "deposit",
+     ("ends", "funded()")),
+    (MAIN, "note_body_commitment(owner_commitment, deposit_amount, data_hash)",
+     "note_body_commitment(owner_commitment, msg_value, data_hash)", "deposit", NOTE),
+    (MAIN, "native_liability + deposit_amount", "native_liability + msg_value", "deposit", OWED),
+    (MAIN, "balance - get_compute_fee(0, deposit_gas_ceiling()) >= new_liability", "balance >= new_liability", "deposit", ENOUGH),
+    ("shielded/state.fc", "    next_index + ordinary_outputs + reserved + new_reservations", "    next_index + ordinary_outputs", "deposit",
+     ("refuse", "code != 180 && code != 181 && code != 182")),
+    (MAIN, "  throw_unless(203, msg_value >= get_compute_fee(0, transact_gas_ceiling()));\n", "", "transfer", ("ends", "funded()")),
+    (MAIN, "balance - get_compute_fee(0, transact_gas_ceiling()) >= native_liability", "balance >= native_liability", "transfer", ENOUGH),
+    (MAIN, "  groth16_require_valid(vk, proof_a, proof_b, proof_c, inputs);\n", "", "transfer",
+     ("ends", "out.anchored && out.authorized && out.proved && out.inserted == 2")),
+    (MAIN, "imt_insert(temp_nullifier_root, temp_nullifier_next, nullifier_1, witness_1)",
+     "imt_insert(nullifier_root, nullifier_next_index, nullifier_1, witness_1)", "transfer",
+     ("imt_insert", "root == (out.inserted ? out.null_root : was.null_root) && next == (out.inserted ? out.null_next : was.null_next)")),
+    (MAIN, "note_commitment(note_body_2, leaf_index + 2)", "note_commitment(note_body_2, leaf_index + 1)", "transfer",
+     ("frontier_append", "index == was.used + out.appended && leaf == out.leaf && out.leaf_at == index")),
+    (MAIN, "                                  public_amount_out, withdrawal_fee,\n", "                                  withdrawal_fee, public_amount_out,\n",
+     "payment", ("public_inputs_of", "amount == out.coins[0] && fee == out.coins[1] && recipient.at == out.recipient")),
+    (MAIN, "    throw_unless(202, config_has_denomination(config, public_amount_out));\n", "", "payment", PAYABLE),
+    ("shielded/payout.fc", "withdrawal_fee == config_withdrawal_fee", "withdrawal_fee >= config_withdrawal_fee", "payment", PAYABLE),
+    ("shielded/payout.fc", "withdrawal_fee >= payout_forward_fee(body)", "withdrawal_fee >= 0", "payment", PAYABLE),
+    ("shielded/payout.fc", "native_liability >= public_amount_out + withdrawal_fee", "native_liability >= public_amount_out", "payment", PAYABLE),
+    ("shielded/payout.fc", "return native_liability - public_amount_out - withdrawal_fee;", "return native_liability - public_amount_out;",
+     "payment", OWED),
+    (MAIN, "raw_reserve(native_liability + reserve_floor, 0)", "raw_reserve(native_liability, 0)", "payment", RESERVED),
+    (MAIN, "payout), 17);", "payout), 1);", "payment", RESERVED),
+    (MAIN, "payout_message(recipient, public_amount_out, payout)", "payout_message(recipient, public_amount_out + withdrawal_fee, payout)",
+     "payment", MESSAGE),
+    ("shielded/payout.fc", ".store_uint(0x18, 6)", ".store_uint(0x10, 6)", "payment", MESSAGE),
+    (MAIN, "    reserved_recovery_leaves = reserved_recovery_leaves + new_reservations;\n", "", "payment", HELD),
+    ("shielded/state.fc", "    .store_coins(native_liability)\n    .store_coins(reserve_floor)\n",
+     "    .store_coins(reserve_floor)\n    .store_coins(native_liability)\n", "payment", OWED),
+    (MAIN, "set_gas_limit(topup_gas_ceiling())", "set_gas_limit(deposit_gas_ceiling())", "top_up",
+     ("ends", "!limited || (out.limit == out.asked && out.limit > 0)")),
+    (MAIN, "int recovered_amount = msg_value - charge;", "int recovered_amount = msg_value;", "came_back",
+     ("ends", "!note || out.note == static_cast<num>(note)")),
+    (MAIN, "if (msg_value <= charge) {", "if (msg_value < charge) {", "came_back", ("ends", "out.appended == leaves")),
+    (MAIN, "balance - get_compute_fee(0, bounce_gas_ceiling()) >= native_liability", "balance >= native_liability", "came_back", RECOVERED),
+    ("shielded/state.fc", "return reserved - 1;", "return reserved;", "came_back", HELD),
+    (MAIN, "  cell original = recovery_original_body(body);\n", "  accept_message();\n  cell original = recovery_original_body(body);\n",
+     "came_back", ("accept_message", "out.authentic && !out.accepted")),
+    (MAIN, "if (flags & 1) {", "if (flags & 2) {", "came_back", ("refuse", "code != 201 || in.order == kUnknown")),
+    (MAIN, "return balance >= liability + reserve;", "return balance >= liability;", "answers",
+     ("answers", "(backed() != 0) == rule(pool_rules::backed(in.balance, 0, was.owed, was.floor))")),
+)  # fmt: skip
+
+
+def pool_text(edit: tuple[str, str, str] | None = None) -> str:
+    """The contract as the proofs read it, with one edit in one file if there is one."""
+    whole = ""
+    for name, constants, functions in POOL_TEXT:
+        text = (ROOT / "crypto/smartcont" / name).read_text()
+        if edit and edit[0] == name:
+            if text.count(edit[1]) != 1:
+                fail(f"one `{edit[1]}` in {name}")
+            text = text.replace(edit[1], edit[2])
+        try:
+            whole += "".join(func.constant(text, constant) for constant in constants)
+            whole += "".join(func.function(text, function) for function in functions)
+        except func.NotKnown as unknown:
+            fail(f"{name} is read: {unknown}")
+    return whole
+
+
+def pool(broken: bool) -> None:
+    source = Source("pool.cpp", ROOT / "crypto", "smartcont/tos-shielded-pool-v1.fc", ((),), 10)
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def run_one(harness: str, *options: str) -> tuple[int, str]:
+            return source.esbmc(harness, Path(tmp), "--bitwuzla", "--overflow-check", "--unwind", "14", *options)
+
+        text = Path(tmp) / "pool.inc"
+        text.write_text(pool_text())
+        if not broken:
+            for harness in source.harnesses():
+                code, output = run_one(harness)
+                if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"pool: {harness}", output)
+            print("bounded: 10 proofs over the shielded pool contract")
+            return
+        for harness in POOL:
+            code, output = run_one(harness, "-D", "REACHABLE")
+            if not refuted(code, output, source, ("ends", "!hard_case")):
+                fail(f"pool: {harness} reaches its end", output)
+        for name, old, new, harness, expected in POOL_MUTANTS:
+            text.write_text(pool_text((name, old, new)))
+            code, output = run_one(harness, "--multi-property")
+            if not refuted(code, output, source, expected):
+                fail(f"pool: {harness} refutes `{new or old}`", output)
+
+
 KEPT = ("deleted", "uninit", "froze", "was_frozen", "active")
 STANDING = ("leaves", "acc.status == static_cast<int>(told)")
 TOLD = ("leaves", "holds(status.id, 0, kNumber, kTold[static_cast<int>(told)], 2)")
@@ -1803,6 +1927,7 @@ def bounded() -> None:
     receiving(False)
     returned(False)
     kept(False)
+    pool(False)
     prices(False)
     rent(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
@@ -1896,6 +2021,7 @@ def mutants() -> None:
     receiving(True)
     returned(True)
     kept(True)
+    pool(True)
     prices(True)
     rent(True)
     headers = (
@@ -1945,6 +2071,7 @@ def mutants() -> None:
         + len(RETURNED_MUTANTS)
         + len(PRICES_MUTANTS)
         + len(RENT_MUTANTS)
+        + len(POOL_MUTANTS)
     )
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
     extracted += sum(map(len, BUILDER_MUTANTS.values()))

@@ -83,6 +83,14 @@ balances, rent, gas and message sizes, and any set of different addresses:
   bounce again; a failed one that may not bounce stays with the receiver. These theorems assume the
   balance covers the rent.
 
+- **The steps fit together** (`Journey.lean`). The proofs over the source take one transaction and assume things of what it starts
+  from. If all the money of a network fits an amount, then before every transaction what the account has and what
+  the message brings fit one together (`Net.Path.fits`), and what came back never comes back again
+  (`Net.Path.returned_once`). A failed transfer from the first transaction to the last costs both accounts the fees of the
+  three transactions and what was left of the two forwarding fees, and nothing else (`failed_transfer`, `there_and_back`);
+  one that arrives costs those of two (`arrived_transfer`). Another currency is whole again at the sender (`carried_there_and_back`). These are
+  theorems of the rules. That the first transaction of the nodes follows them is only proved as far as the single send below.
+
 `Witness.lean` follows a transfer to its end on each main path, so the assumptions can be met. Conservation alone would accept a wrong fee as long
 as it is counted; what each fee is follows from the path theorems and from the replay.
 
@@ -309,6 +317,36 @@ fine and the size of the message that goes back are taken from the node and not 
 and writing the account back are not in it. Extra
 currencies, special accounts, and accounts frozen or deleted for their debt are outside of the random test.
 
+## The shielded pool
+
+`lean/Transfer/Pool.lean` states what `crypto/smartcont/tos-shielded-pool-v1.fc` owes and holds: a deposit, a move
+between notes, a payment out, a payment that comes back, and money for its floor.
+
+- After each of them that writes a state the pool has what it owes and its floor, except after a payment that came
+  back too small for a note (`deposit_backed`, `move_backed`, `withdraw_backed`, `recover_backed`). A payment out takes from what is owed
+  the sum and its fee, and the fee is no less than what sending cost.
+- Over any number of transactions in any order only rent takes from what backs the notes (`Path.covers`). This counts
+  the gas of returns that are too small for a note, which the contract does not check. It asks that a payment out leaves enough
+  of the gas that it was charged for to pay for one return.
+- There is always a leaf for a payment that comes back (`Path.room`).
+- A payment that comes back is taken exactly if the pool had, before it came, what it owes and its floor
+  (`recover_taken_iff`). So it is taken as long as the rent since a time when the pool was covered is no more than what it then had
+  beside, and the cost of one return (`recovery_is_taken`). **Beyond that it is refused, and since a returned message does not
+  return again nobody has a note for it** (`rent_can_refuse`). The contract does not know of rent; whoever runs a pool has to keep
+  it above its floor.
+
+`esbmc/pool.cpp` proves that the contract does this. `func.py` rewrites the FunC text one for one as C++ and stops at what
+it does not know. All handlers, the entry, the reading and writing of the state, the reading of an order and the message of a payment are
+that text. For every state, amount, balance and price: each refusal over money or leaves is one that the rules
+make, each order that is carried out is one that they allow, and every field of the state, the reserve, the mode and the message are as they say. A note
+is worth what is owed for it; the amounts, the fee and the receiver are those that the proof is asked about; both
+nullifiers go in one after the other; no gas is accepted before a return is known to be of the pool; and the limit
+of the gas is the one that was paid for. Thirty-one planted errors are refuted.
+
+Not covered: the trees, hashes, signatures and the circuit, which are models that can refuse; so it is assumed that a move makes no
+value and that a note is spent once. The compiler, and that a transaction uses no more gas than
+the limits allow for (`gas_ceiling_bound.rs`). Both nodes run the same code, so there is one proof.
+
 ## Why a green result means something
 
 - The assumptions can hold: `Witness.finalizes_two_slots` is a run, with a Byzantine validator,
@@ -347,7 +385,7 @@ currencies, special accounts, and accounts frozen or deleted for their debt are 
 - `checked_add_validator_weight` for a sum already above the cap. The total of a validator set
   starts at zero and grows only through it, so none is; the weights of votes are added without it
   and stay below that total because each validator counts once.
-- The signatures (ML-DSA-44), the virtual machine, the shielded pool and the cell codec. None of
+- The signatures (ML-DSA-44), the virtual machine, the notes and the circuit of the shielded pool, and the cell codec. None of
   these has a proof here.
 
 ### Dispatch of a single internal send
