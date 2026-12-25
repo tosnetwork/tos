@@ -196,8 +196,8 @@ class BuildRecordReceiver {
   std::array<td::uint64, kVerdictCount> verdicts_{};
   td::uint64 dropped_cold_{0};
   td::uint64 refreshes_{0};
-  // The key block of the sets held; absent until the first, and when the
-  // sets were given without one.
+  // The number given with the last call of set_validator_sets; absent
+  // before the first.
   std::optional<td::uint32> sets_seqno_;
   // The monotonic clock's value when the current stretch of receiving
   // began; absent while not receiving.

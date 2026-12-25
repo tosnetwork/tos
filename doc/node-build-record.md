@@ -334,15 +334,19 @@ anything, and nothing a record says changes what the node does.
    order of the key blocks: each reading carries the masterchain seqno of
    its key block, and one of an older key block than the last applied
    changes nothing at all, neither the keys the overlays authorize nor the
-   seats. Both are always those of one key block, the latest applied, so a
-   validator the overlay lets through is one the cache has a seat for, and
-   the other way round. The first reading is always applied; one of the same
-   key block is applied again, being the same configuration. A reading that
-   fails is not applied: the node keeps what it has until a later key block
-   is read, and in that time a validator that is new in the key block whose
-   read failed is neither authorized nor seated, so its seat is not shown
-   and its record is not kept. A missing record is never a statement about
-   the build.
+   seats. Each reading that is applied derives the authorized keys and the
+   seats from the same configuration. They do not take effect at the same
+   instant: the seats change at once and the overlays are given their new
+   rules by a message, so for a moment the old rules still stand. Nor are
+   the two the same test: the overlay checks a transport key, the cache the
+   whole pair. The first reading is always applied; one of the same key
+   block is applied again, being the same configuration. A reading that
+   fails is not applied and does not advance the key block the node counts
+   as applied, so an older reading that completes after it is still taken.
+   Until a reading succeeds the node keeps what it has, and in that time a
+   validator that is new in the key block whose read failed is neither
+   authorized nor seated, so its seat is not shown and its record is not
+   kept. A missing record is never a statement about the build.
 
 ### What an operator sees
 
