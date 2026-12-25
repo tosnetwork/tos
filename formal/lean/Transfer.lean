@@ -11,6 +11,7 @@ import Transfer.Succeed
 import Transfer.Extras
 import Transfer.Block
 import Transfer.Queue
+import Transfer.Encoding
 import Transfer.Journey
 import Transfer.Pool
 import Transfer.Rent

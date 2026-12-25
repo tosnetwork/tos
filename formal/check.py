@@ -93,6 +93,7 @@ def theorems(lean: Path = FORMAL / "lean") -> None:
         ("kept", "kept"),
         ("block", "block"),
         ("queue", "queue"),
+        ("encoding", "encoding"),
     ):
         printed += [(name + kind, FORMAL / "rules" / (file + kind)) for kind in (".h", ".rs")]
     # The pool is a contract: there is one source of it, which both nodes run.
@@ -170,7 +171,7 @@ SOLVERS: dict[str, str] = {
 WRAPS = (
     "nothing_wraps_unseen", "store_field", "store_bits", "copy_bits",
     # The last one of the number of a shard is found with its negation, which wraps.
-    "shards", "one_record", "update", "reduced", "compacted", "some_record", "one_message",
+    "a_label", "a_text", "shards", "one_record", "update", "reduced", "compacted", "some_record", "one_message",
 )  # fmt: skip
 
 
@@ -1898,6 +1899,11 @@ QUEUE_MUTANTS = (
 )  # fmt: skip
 
 
+def queue_way(harness: str) -> tuple[str, ...]:
+    # A shard has up to 64 lengths; there are up to three records or messages, in lists with room for four.
+    return ("--bitwuzla", "--unwind", "66" if harness == "shards" else "7")
+
+
 def queue(broken: bool) -> None:
     with tempfile.TemporaryDirectory() as tmp:
 
@@ -1909,7 +1915,7 @@ def queue(broken: bool) -> None:
             return WALK if harness == "walk" else QUEUE
 
         def run_one(harness: str, *options: str) -> tuple[int, str]:
-            return source_of(harness).esbmc(harness, Path(tmp), "--bitwuzla", *options)
+            return source_of(harness).esbmc(harness, Path(tmp), *queue_way(harness), *options)
 
         write()
         harnesses = (*QUEUE.harnesses(), *WALK.harnesses())
@@ -1932,6 +1938,109 @@ def queue(broken: bool) -> None:
             if not refuted(code, output, source_of(harness), expected):
                 fail(f"queue: {harness} refutes `{new or old}`", output)
 
+
+# How a state is written into cells: labels, amounts, and the text that a cell is hashed as.
+DICT_CPP = "crypto/vm/dict.cpp"
+CELL_CPP = "crypto/vm/cells/DataCell.cpp"
+WRITTEN = Source("written.cpp", ROOT, CELL_CPP, ((),), 3)
+
+
+def written_texts(edit: tuple[str, str, str] | None = None) -> dict[str, str]:
+    """The pieces of the node that write a state, with one edit if there is one."""
+    texts = {}
+    for path in (DICT_CPP, PARSE_CPP, CELL_CPP):
+        text = (ROOT / path).read_text()
+        if edit and edit[0] == path:
+            if text.count(edit[1]) != 1:
+                fail(f"one `{edit[1]}` in {path}")
+            text = text.replace(edit[1], edit[2])
+        texts[path] = text
+
+    def piece(path: str, start: str, stop: str) -> str:
+        text = texts[path]
+        if text.count(start) != 1:
+            fail(f"one start in {path}: {start.strip()}")
+        start_at = text.index(start)
+        return text[start_at : text.index(stop, start_at) + len(stop)]
+
+    return {
+        "label.inc": piece(DICT_CPP, "void append_dict_label_same(CellBuilder& cb, bool same, int len, int max_len) {", "\n}\n")
+        + piece(DICT_CPP, "void append_dict_label(CellBuilder& cb, td::ConstBitPtr label, int len, int max_len) {", "\n}\n"),
+        "amount.inc": piece(PARSE_CPP, "bool VarUInteger::store_integer_value(", "\n}\n"),
+        "hashed.inc": piece(CELL_CPP, "    auto add_byte_to_hash = [&](char byte) {", "    hasher.extract(hash_[level].as_slice());\n"),
+    }  # fmt: skip
+
+
+BY_ONES = ("a_label", 'wrote(w, 0, 0, 1) && wrote(w, 1, ((u128{1} << label.len) - 1) << 1, label.len + 1) && "the length in ones"')
+BY_NUMBER = ("a_label", 'wrote(w, 0, 2, 2) && wrote(w, 1, label.len, width) && "the length as a number"')
+BY_BIT = (
+    "a_label",
+    'w.count == 2 && wrote(w, 0, 6 + label.bit, 3) && wrote(w, 1, label.len, width) && w.label < 0 && "one bit and how many of it"',
+)
+AMOUNT = (
+    "an_amount",
+    '(!taken || (cb.w.count == 2 && wrote(cb.w, 0, bytes, 4) && wrote(cb.w, 1, n, 8 * bytes))) && "the length in bytes, and the bytes"',
+)
+FIRST = ("a_text", 'byte(0) == encoding_rules::first(c.refs_cnt_, c.is_special_) && "the first byte"')
+SECOND = ("a_text", 'byte(1) == encoding_rules::second(c.bit_length_) && "the second byte"')
+FILLED = ("a_text", 'byte(at) == ((kept << 1 | 1) << (7 - over)) && "the last bits are filled up"')
+DEPTH = (
+    "a_text",
+    'byte(at + 2 * i) == c.refs_[i].depth >> 8 && byte(at + 2 * i + 1) == (c.refs_[i].depth & 255) && "how deep the cells in it are"',
+)
+HASHES = (
+    "a_text",
+    'h.what == i && h.from == 0 && h.size == kHash && h.to == at + 2 * c.refs_cnt_ + kHash * i && "the hashes of the cells in it"',
+)
+WRITTEN_MUTANTS = (
+    (DICT_CPP, "if (len > 1 && k < 2 * len - 1) {", "if (len > 1 && k <= 2 * len - 1) {", "a_label", BY_ONES),
+    (DICT_CPP, "if (len > 1 && k < 2 * len - 1) {", "if (len > 2 && k < 2 * len - 1) {", "a_label", BY_BIT),
+    (DICT_CPP, "cb.store_long(6 + same, 3)", "cb.store_long(6 + !same, 3)", "a_label", BY_BIT),
+    (DICT_CPP, "  if (k < len) {\n    cb.store_long(2, 2)", "  if (k <= len) {\n    cb.store_long(2, 2)", "a_label", BY_ONES),
+    (DICT_CPP, "return append_dict_label_same(cb, *label, len, max_len);", "return append_dict_label_same(cb, *label, len, len);",
+     "a_label", BY_BIT),
+    (PARSE_CPP, "cb.store_long_bool((k + 7) >> 3, ln) && cb.store_int256_bool(value, (k + 7) & -8, false);",
+     "cb.store_long_bool((k + 8) >> 3, ln) && cb.store_int256_bool(value, (k + 8) & -8, false);", "an_amount", AMOUNT),
+    (CELL_CPP, "refs_cnt_ + (is_special_ << 3)", "refs_cnt_ + (is_special_ << 4)", "a_text", FIRST),
+    (CELL_CPP, "((bit_length_ & 7) != 0)", "((bit_length_ & 3) != 0)", "a_text", SECOND),
+    (CELL_CPP, "        last_byte |= 1;", "        last_byte |= 0;", "a_text", FILLED),
+    (CELL_CPP, "      add_byte_to_hash((depth >> 8) & 255);\n", "      add_byte_to_hash(0);\n", "a_text", DEPTH),
+    (CELL_CPP, "add_slice_to_hash(refs_[i]->get_hash(child_level).as_slice());",
+     "add_slice_to_hash(refs_[0]->get_hash(child_level).as_slice());", "a_text", HASHES),
+)  # fmt: skip
+
+
+def written(broken: bool) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def write(edit: tuple[str, str, str] | None = None) -> None:
+            for name, text in written_texts(edit).items():
+                (Path(tmp) / name).write_text(text)
+
+        def run_one(harness: str, *options: str) -> tuple[int, str]:
+            return WRITTEN.esbmc(harness, Path(tmp), *WRITTEN_WAY, *options)
+
+        write()
+        if not broken:
+            for harness in WRITTEN.harnesses():
+                code, output = run_one(harness)
+                if code != 0 or "VERIFICATION SUCCESSFUL" not in output:
+                    fail(f"written: {harness}", output)
+            print("bounded: 3 proofs over how a state is written")
+            return
+        for harness in WRITTEN.harnesses():
+            code, output = run_one(harness, "-D", "REACHABLE", "--multi-property")
+            if not refuted(code, output, WRITTEN, ("hard_case", '!now && "reached"')):
+                fail(f"written: {harness} reaches its end", output)
+        for path, old, new, harness, expected in WRITTEN_MUTANTS:
+            write((path, old, new))
+            code, output = run_one(harness, "--multi-property")
+            if not refuted(code, output, WRITTEN, expected):
+                fail(f"written: {harness} refutes `{new}`", output)
+
+
+# The longest loops are over the 128 bytes of a cell.
+WRITTEN_WAY = ("--bitwuzla", "--unwind", "130")
 
 KEPT = ("deleted", "uninit", "froze", "was_frozen", "active")
 STANDING = ("leaves", "acc.status == static_cast<int>(told)")
@@ -2315,6 +2424,7 @@ def bounded() -> None:
     pool(False)
     block(False)
     queue(False)
+    written(False)
     prices(False)
     rent(False)
     for source in (QUORUM, SETTLEMENT, ADAPTER):
@@ -2411,6 +2521,7 @@ def mutants() -> None:
     pool(True)
     block(True)
     queue(True)
+    written(True)
     prices(True)
     rent(True)
     headers = (

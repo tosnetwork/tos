@@ -168,3 +168,17 @@ import Transfer
 #print axioms Transfer.Printed.upTo_is_printed
 #print axioms Transfer.Printed.counts_is_printed
 #print axioms Transfer.Printed.covers_is_printed
+#print axioms Transfer.Encoding.bits_once
+#print axioms Transfer.Encoding.bytes_least
+#print axioms Transfer.Encoding.label_once
+#print axioms Transfer.Encoding.label_shortest
+#print axioms Transfer.Encoding.Tree.same
+#print axioms Transfer.Encoding.Tree.once
+#print axioms Transfer.Encoding.text_once
+#print axioms Transfer.Encoding.Cell.same_root
+#print axioms Transfer.Encoding.same_root_same_value
+#print axioms Transfer.Encoding.same_root_same_state
+#print axioms Transfer.Encoding.same_finds_same_cells
+#print axioms Transfer.Printed.label_is_printed
+#print axioms Transfer.Printed.bytes_is_printed
+#print axioms Transfer.Printed.head_is_printed

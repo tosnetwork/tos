@@ -37,6 +37,7 @@ rules.h, rules.rs: the same definition as source for the checkers (`Transfer/Pri
 -/
 import Transfer.Block
 import Transfer.Queue
+import Transfer.Encoding
 import Transfer.Pool
 import Simplex.Quorum
 import Simplex.Vote
@@ -184,10 +185,12 @@ def main (args : List String) : IO UInt32 := do
   | ["kept.h"] => (Transfer.Printed.cppOf "Kept" "kept_rules" Transfer.Printed.keptRules).forM IO.println; return 0
   | ["kept.rs"] => (Transfer.Printed.rustOf "Kept" Transfer.Printed.keptRules).forM IO.println; return 0
   | ["block.h"] => (Transfer.Printed.cppOf "Block" "block_rules" Transfer.Printed.blockRules).forM IO.println; return 0
+  | ["encoding.h"] => (Transfer.Printed.cppOf "Encoding" "encoding_rules" Transfer.Printed.encodingRules).forM IO.println; return 0
+  | ["encoding.rs"] => (Transfer.Printed.rustOf "Encoding" Transfer.Printed.encodingRules).forM IO.println; return 0
   | ["queue.h"] => (Transfer.Printed.cppOf "Queue" "queue_rules" Transfer.Printed.queueRules).forM IO.println; return 0
   | ["queue.rs"] => (Transfer.Printed.rustOf "Queue" Transfer.Printed.queueRules).forM IO.println; return 0
   | ["block.rs"] => (Transfer.Printed.rustOf "Block" Transfer.Printed.blockRules).forM IO.println; return 0
   | ["pool.h"] => (Transfer.Printed.cppOf "Pool" "pool_rules" Transfer.Pool.Printed.poolRules).forM IO.println; return 0
   | ["attempts"] => attemptLines.forM IO.println; return 0
   | ["settlement"] => settlementLines.forM IO.println; return 0
-  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees | settlement | attempts | rules.h | rules.rs | receive.h | receive.rs | rent.h | rent.rs | returned.h | returned.rs | kept.h | kept.rs | pool.h | block.h | block.rs | queue.h | queue.rs"; return 2
+  | _ => IO.eprintln "usage: vectors decision-log | quorum | fees | settlement | attempts | rules.h | rules.rs | receive.h | receive.rs | rent.h | rent.rs | returned.h | returned.rs | kept.h | kept.rs | pool.h | block.h | block.rs | queue.h | queue.rs | encoding.h | encoding.rs"; return 2
