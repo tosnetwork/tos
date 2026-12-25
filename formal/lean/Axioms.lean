@@ -151,6 +151,8 @@ import Transfer
 #print axioms Transfer.Printed.flow_is_printed
 #print axioms Transfer.Printed.burnt_is_printed
 #print axioms Transfer.Printed.collected_is_printed
+#print axioms Transfer.Queue.Record.covers_refl
+#print axioms Transfer.Queue.Record.covers_trans
 #print axioms Transfer.Queue.Record.covers_did
 #print axioms Transfer.Queue.covers_trans
 #print axioms Transfer.Queue.never_undone
