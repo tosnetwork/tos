@@ -454,9 +454,14 @@ Consequences:
 Sending happens in *rounds*. A round sends one record for every pair eligible
 at that moment.
 
-- **The first round** is due as soon as a pair is eligible. On a validator
-  that is just after start, once the node has read a key block's validator
-  sets.
+- **The first round** is due 10 seconds after a pair became eligible. On a
+  validator that is just after start, that is 10 seconds after the node has
+  read a key block's validator sets; on a node elected while it runs, 10
+  seconds after the key block that lists its seat. A node that has never
+  sent waits these 10 seconds like any other: its record is not sent with
+  the key block. If several pairs become eligible within the 10 seconds,
+  each is sent at its own time and the first round, with all of them, when
+  the last has had its 10 seconds.
 - **Not before a neighbour.** Nothing is sent while the masterchain overlay
   has no neighbour: a broadcast sent then reaches nobody and the overlay does
   not send it again. Before each attempt the node asks the overlay manager
@@ -473,8 +478,9 @@ at that moment.
   However long the overlay stays silent, one request exists, not one per 10
   seconds; each recheck that finds it still open is counted.
 - **Through the overlay that was counted.** The shard deletes its overlay
-  and creates another when the node's address changes or a parameter of the
-  overlay does, and a new overlay starts without neighbours. The shard
+  and creates another when the node's address changes, a parameter of the
+  overlay does, or the node gains its first seat or loses its last (see
+  "Warm"), and a new overlay starts without neighbours. The shard
   numbers the overlays it creates. A count comes back through the shard with
   the number of the overlay that gave it; if the shard has replaced that
   overlay in the meantime, the count is refused, the attempt is counted as
@@ -490,11 +496,13 @@ at that moment.
   the next set at a key block, is sent once on its own 10 seconds after it
   became eligible, without waiting for the round. Each pair has its own 10
   seconds: a pair that becomes eligible 9 seconds after another is sent 9
-  seconds after it and does not postpone it. A round that is due before a
-  pair's time sends every eligible pair, and with them all that wait; they
-  are not sent a second time. The 10 seconds let the other nodes apply the
-  same key block: a node that has not yet read it neither relays nor keeps
-  the record of a seat it does not know. A pair that merely stays eligible is
+  seconds after it and does not postpone it. A round after the first that
+  is due before a pair's time sends every eligible pair, and with them all
+  that wait; they are not sent a second time. The 10 seconds let the other
+  nodes apply the same key block, and after a start, list the node among
+  their neighbours: a node that has not yet read the key block neither
+  relays nor keeps the record of a seat it does not know. A pair that merely
+  stays eligible is
   not sent again for that: when the next set becomes the current one, nothing
   extra is sent.
 - A round that is due while no pair is eligible is counted and the next is
@@ -576,9 +584,22 @@ node received them; another node's read interface says that.
   that stopped 599 seconds after its last record turns stale 1,202 seconds
   after the stop. A running validator turns stale only when none of its
   records arrives for 1,800 seconds, which is three periods.
-- **Restarted.** The first record goes out once the overlay has a neighbour,
-  typically within a minute or two of the start, two more follow at 60-second
-  spacing, and the seat is `fresh` again at every node that receives one.
+- **Restarted.** The first record goes out 10 seconds after the node has
+  read the validator sets, or at a 10-second recheck after that once the
+  overlay has a neighbour. Two more follow at 60-second spacing, and the
+  seat is `fresh` again at every node that receives one. Measured on a
+  loopback network of a few nodes on one machine, with nothing else going
+  on: the others held the restarted validator's record about 11 to 12
+  seconds after its start.
+- **What the restarted node sees.** Nothing is kept across a restart and
+  nothing is asked for: a node that starts or restarts holds no record of
+  another validator until that validator's next round, which is up to 600
+  seconds away. Measured on the same loopback network: a restarted validator
+  held the others' records after about 210 to 220 seconds, and a full node
+  started 240 seconds after the validators after 469 seconds. The 660
+  seconds of `cache_warm` (see "Warm") are chosen to cover exactly this: one
+  full period of every sender and a margin. These figures are of that
+  loopback network and say nothing of a network over real links.
 
 ### What a record reveals
 
@@ -621,7 +642,7 @@ overlay's default.
 | Period | Records per pair |
 | --- | --- |
 | steady state, an hour | 6 |
-| the first hour after a start, no change of sets | 8: at 0, 60 and 120 seconds, then every 600 |
+| the first hour after a start, no change of sets | 8: at 10, 70 and 130 seconds after the sets were read, then every 600 |
 | a pair that becomes eligible while the node runs | 1 more, once |
 | a restart | the first hour again |
 
@@ -824,13 +845,34 @@ confirms nothing.
 Each overlay the shard creates has a generation, and the shard tells the
 full node of a new generation before it asks about it. When the shard
 deletes its overlay and creates it again -- on a new transport address of
-the node, on a change of the overlay's broadcast parameters -- or goes
+the node, on a change of the overlay's broadcast parameters, on the node's
+first seat gained or last seat lost (below) -- or goes
 away, what was confirmed is void at once: the node is not warm, and the 660
 seconds begin anew when the new overlay is confirmed. An answer for an
-older generation that arrives late is refused. A key block that rotates the
-validator sets replaces the rules of the overlay that exists and loads new
-sets into the receiver; it interrupts nothing and does not begin the time
-anew.
+older generation that arrives late is refused.
+
+A key block that rotates the validator sets, on a node whose own role does
+not change with it, replaces the rules of the overlay that exists and loads
+new sets into the receiver; it interrupts nothing and does not begin the
+time anew.
+
+A key block that changes the node's own role does. A node that holds a
+transport key of one of the three sets is an original sender of the
+overlay's block broadcasts, and a node that holds none is not; the overlay
+is created for one or the other. When that changes, the masterchain shard
+deletes its overlay and creates it again, like on a change of address:
+
+- **A newly elected validator reads not warm for 11 minutes after its
+  election.** The key block that puts its first seat into the next set (or,
+  if the node is given the key later, the moment it is given it) gives it a
+  new overlay, and `cache_warm` turns true 660 seconds after that overlay
+  is confirmed. The records it held stay; the new overlay starts without
+  neighbours, so its own first record waits for one.
+- **A validator that loses its last seat** reads not warm for the same 11
+  minutes, from the key block after which none of its keys is in the
+  previous, the current or the next set.
+- A validator that keeps a seat through a key block, in whichever of the
+  sets, keeps its overlay and its time.
 
 A node whose path for receiving on the masterchain's public overlay is never
 confirmed never reports warm. A full node that takes its blocks from an
