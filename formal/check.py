@@ -1057,6 +1057,10 @@ TAKEN_IN = ("follows", "(collate ? order.collate() : order.validate()) == taken_
 KNOWN = ("value", "there && n > -kBound && n < kBound")
 CREDITED = ("follows", "static_cast<bool>(t.credit_phase) == !external")
 SUCCESS = ("follows", "outcome < fined || t.action_phase->success == (outcome == succeeded)")
+STANDING_BEFORE = (
+    "follows",
+    "t.acc_status == (deletes ? Account::acc_deleted : freezes ? Account::acc_frozen : status)",
+)
 PUT_BACK = (
     "follows",
     "outcome == succeeded || (t.new_data.id == old_data && t.new_code.id == old_code)",
@@ -1148,6 +1152,10 @@ RECEIVING_MUTANTS = (
     ("import", "make_refint(fees_c.first)", "make_refint(fees_c.second)", "failed_external", PAYS),
     ("import", "make_refint(fees_c.first)", "make_refint((unsigned)fees_c.first)", "failed_external", PAYS, "--bitwuzla"),
     ("import", "msg_balance_remaining.set_zero();", "", "failed_external", KNOWN),
+    ("arrives", "(account.status == Account::acc_nonexist ? Account::acc_uninit : account.status)", "account.status",
+     "failed_plain_collated", STANDING_BEFORE),
+    ("arrives", "acc_status == Account::acc_frozen", "acc_status != Account::acc_frozen", "failed_plain_checked",
+     ("follows", "t.frozen_hash == (status == Account::acc_frozen ? t.account.state_hash : 0)")),
     ("credited", "!external", "true", "failed_external", CREDITED),
     ("limits", "if (account.is_special) {", "if (false) {", "outgrown_special_plain", SUCCESS),
     ("limits", "new_data = old_data;", "", "outgrown_plain_collated", PUT_BACK),
@@ -1234,6 +1242,10 @@ def receiving(broken: bool) -> None:
         ),
         "paid": between(
             node, "  total_fees += in_fwd_fee;\n", "  if (account.workchain == tos::masterchainId && cfg->mc_blackhole_addr"
+        ),
+        # The end of the constructor: what the transaction starts from.
+        "arrives": between(
+            node, "  end_lt = start_lt + 1;\n  acc_status = (account.status", "}\n\n/**\n * Unpacks the input message of a transaction.",
         ),
         "limits": between(
             node, "  CurrencyCollection msg_balance_remaining_before_actions = msg_balance_remaining;\n  td::Ref",
