@@ -622,13 +622,14 @@ class Harness {
 
   void confirm_extra(PublicKeyHash key) {
     scheduler_.run_in_context([&] {
-      td::actor::send_closure(extra_shards_.back(), &FullNodeShardImpl::update_validators, std::vector<PublicKeyHash>{key}, PublicKeyHash::zero());
+      td::actor::send_closure(extra_shards_.back(), &FullNodeShardImpl::update_validators,
+                              std::vector<PublicKeyHash>{key}, PublicKeyHash::zero());
     });
     settle();
   }
   void fail_count() {
     scheduler_.run_in_context([&] {
-      auto promise=std::move(overlays().held_counts.at(0));
+      auto promise = std::move(overlays().held_counts.at(0));
       promise.set_error(td::Status::Error("test"));
     });
     settle();
@@ -1595,45 +1596,45 @@ TEST(FullNodeBuildRecord, KeyBlockReadsCompletingInReverseKeepTheNewerSeats) {
 // A question that fails confirms nothing; the next reading of the sets asks
 // again, and the time begins at that answer.
 TEST(FullNodeBuildRecord, AFailedQuestionIsAskedAgainAtTheNextKeyBlock) {
- Harness h;
- auto a=make_validator(1);
- h.fake_monotonic(100);
- h.overlays().hold_counts=true;
- h.key_block({}, {a});
- h.fail_count();
- h.monotonic=1000;
- ASSERT_TRUE(!h.reading().warm);
- h.overlays().hold_counts=false;
- h.key_block({a},{a});
- ASSERT_EQ(2u,h.overlays().counts_asked);
- h.monotonic=1660;
- ASSERT_TRUE(h.reading().warm);
+  Harness h;
+  auto a = make_validator(1);
+  h.fake_monotonic(100);
+  h.overlays().hold_counts = true;
+  h.key_block({}, {a});
+  h.fail_count();
+  h.monotonic = 1000;
+  ASSERT_TRUE(!h.reading().warm);
+  h.overlays().hold_counts = false;
+  h.key_block({a}, {a});
+  ASSERT_EQ(2u, h.overlays().counts_asked);
+  h.monotonic = 1660;
+  ASSERT_TRUE(h.reading().warm);
 }
 // An overlay that was confirmed and warm, then withdrawn: the node is not
 // warm any more.
 TEST(FullNodeBuildRecord, AConfirmedOverlayThatIsWithdrawnTurnsTheNodeNotWarm) {
- Harness h;
- auto a=make_validator(1);
- h.fake_monotonic(100);
- h.key_block({}, {a});
- h.add_shard(ShardIdFull{masterchainId},h.node());
- h.confirm_extra(a.public_key().compute_short_id());
- h.monotonic=760;
- ASSERT_TRUE(h.reading().warm);
- h.drop_shards();
- h.monotonic=2000;
- ASSERT_TRUE(!h.reading().warm);
+  Harness h;
+  auto a = make_validator(1);
+  h.fake_monotonic(100);
+  h.key_block({}, {a});
+  h.add_shard(ShardIdFull{masterchainId}, h.node());
+  h.confirm_extra(a.public_key().compute_short_id());
+  h.monotonic = 760;
+  ASSERT_TRUE(h.reading().warm);
+  h.drop_shards();
+  h.monotonic = 2000;
+  ASSERT_TRUE(!h.reading().warm);
 }
 // A node with an external master may still create the overlay when its
 // address changes; nothing is asked of it and the node is never warm.
 TEST(FullNodeBuildRecord, AnExternalMasterNodeThatChangesItsAddressIsStillNeverWarm) {
- Harness h{true};
- auto a=make_validator(1);
- h.fake_monotonic(100);
- h.key_block({}, {a});
- h.update_adnl_id(adnl::AdnlNodeIdShort{bits(0xad,7)});
- h.monotonic=1000;
- ASSERT_TRUE(!h.reading().warm);
- ASSERT_EQ(0u,h.overlays().counts_asked);
- ASSERT_EQ(1u,h.overlays().created);
+  Harness h{true};
+  auto a = make_validator(1);
+  h.fake_monotonic(100);
+  h.key_block({}, {a});
+  h.update_adnl_id(adnl::AdnlNodeIdShort{bits(0xad, 7)});
+  h.monotonic = 1000;
+  ASSERT_TRUE(!h.reading().warm);
+  ASSERT_EQ(0u, h.overlays().counts_asked);
+  ASSERT_EQ(1u, h.overlays().created);
 }
