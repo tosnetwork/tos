@@ -42,6 +42,7 @@
 #include "validator/full-node.hpp"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
 #include "validator/impl/ext-message-pool.hpp"
+#include "validator/impl/shard.hpp"
 #include "validator/manager.hpp"
 #include "validator/nodeinfo/build-record-lite.h"
 #include "validator/nodeinfo/build-record-receiver.h"
@@ -239,20 +240,34 @@ class Overlays final : public overlay::Overlays {
 
   void create_public_overlay_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdFull id, std::unique_ptr<Callback> callback,
                                 overlay::OverlayPrivacyRules rules, td::string, overlay::OverlayOptions) override {
+    ++membership_updates;
     auto short_id = id.compute_short_id();
     registered_[short_id] = Registered{std::move(id), std::move(callback), std::move(rules), nullptr};
     created++;
   }
   void delete_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id) override {
+    ++membership_updates;
     if (!keep_callbacks) {
       registered_.erase(id);
     }
+  }
+  // What the node has asked of the overlay manager: the times it set an
+  // overlay's rules, which hold the keys the overlay authorizes, and the
+  // times it created or deleted an overlay or changed a certificate or a
+  // member list.
+  std::size_t rule_updates = 0;
+  std::size_t membership_updates = 0;
+  // How the registered rules treat a simple broadcast of a record signed
+  // with this key.
+  overlay::BroadcastCheckResult source_check(overlay::OverlayIdShort id, PublicKeyHash key) {
+    return registered_.at(id).rules.check_rules(key, static_cast<td::uint32>(ni::kRecordSize), false, false);
   }
   // Set to go on delivering through the callback of a shard that is gone, as
   // an overlay may for a moment.
   bool keep_callbacks = false;
   void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id,
                          overlay::OverlayPrivacyRules rules) override {
+    ++rule_updates;
     auto it = registered_.find(id);
     if (it == registered_.end()) {
       return;
@@ -296,18 +311,22 @@ class Overlays final : public overlay::Overlays {
   }
   void create_public_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::unique_ptr<Callback>,
                              overlay::OverlayPrivacyRules, td::string) override {
+    ++membership_updates;
   }
   void create_semiprivate_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
                                   std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                   std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, td::string,
                                   overlay::OverlayOptions) override {
+    ++membership_updates;
   }
   void create_private_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
                               std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, std::string) override {
+    ++membership_updates;
   }
   void create_private_overlay_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
                                  std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, std::string,
                                  overlay::OverlayOptions) override {
+    ++membership_updates;
   }
   void send_message(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::BufferSlice) override {
   }
@@ -341,12 +360,15 @@ class Overlays final : public overlay::Overlays {
   }
   void update_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash,
                           std::shared_ptr<overlay::Certificate>) override {
+    ++membership_updates;
   }
   void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
                                  overlay::OverlayMemberCertificate) override {
+    ++membership_updates;
   }
   void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
                                std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate) override {
+    ++membership_updates;
   }
   void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override {
     promise.set_error(td::Status::Error("no stats"));
@@ -401,9 +423,27 @@ class Manager final : public ValidatorManagerImpl {
     it->second.set_value(std::move(proof));
     proof_reads.erase(it);
   }
+  // The read of the zero state, which the node asks for when it is told of
+  // the key block at height zero. It is held like the reads of the proofs.
+  void get_shard_state_from_db(ConstBlockHandle handle, td::Promise<td::Ref<ShardState>> promise) override {
+    CHECK(handle->id().seqno() == 0);
+    state_reads.push_back(std::move(promise));
+  }
+  void complete_state_read(td::Ref<ShardState> state) {
+    CHECK(!state_reads.empty());
+    state_reads.front().set_value(std::move(state));
+    state_reads.erase(state_reads.begin());
+  }
+  void fail_proof_read(BlockSeqno seqno) {
+    auto it = proof_reads.find(seqno);
+    CHECK(it != proof_reads.end());
+    it->second.set_error(td::Status::Error("the read failed"));
+    proof_reads.erase(it);
+  }
 
   std::vector<std::string> ihr_messages;
   std::map<BlockSeqno, td::Promise<td::Ref<ProofLink>>> proof_reads;
+  std::vector<td::Promise<td::Ref<ShardState>>> state_reads;
 
  private:
   class ReadingCallback final : public Callback {
@@ -450,6 +490,20 @@ class KeyBlockProof final : public ProofLink {
 
  private:
   BlockIdExt id_;
+  td::Ref<ConfigHolder> config_;
+};
+
+// The zero state, as far as the full node reads it: its configuration.
+class ZeroState final : public MasterchainStateQ {
+ public:
+  ZeroState(BlockIdExt id, td::Ref<ConfigHolder> config)
+      : MasterchainStateQ(id, td::BufferSlice{}), config_(std::move(config)) {
+  }
+  td::Result<td::Ref<ConfigHolder>> get_config_holder() const override {
+    return config_;
+  }
+
+ private:
   td::Ref<ConfigHolder> config_;
 };
 
@@ -742,6 +796,26 @@ class Harness {
     td::Ref<ProofLink> proof{td::Ref<KeyBlockProof>{true, key_block_id(seqno), std::move(config)}};
     scheduler_.run_in_context(
         [&] { td::actor::send_closure(manager_, &Manager::complete_proof_read, seqno, std::move(proof)); });
+    settle();
+  }
+  // The manager's notice of the key block at height zero: the node asks for
+  // the zero state and the read stays open.
+  void notify_zero_state() {
+    auto handle = create_empty_block_handle(key_block_id(0));
+    handle->flushed_upto(handle->version());
+    scheduler_.run_in_context([&] { td::actor::send_closure(manager_, &Manager::notify_key_block, handle); });
+    settle();
+  }
+  // The read of the zero state completes with this configuration.
+  void complete_zero_state_read(std::vector<Validator> current) {
+    td::Ref<ConfigHolder> config{td::Ref<Config>{true, std::vector<Validator>{}, std::move(current), std::nullopt}};
+    td::Ref<ShardState> state{td::Ref<ZeroState>{true, key_block_id(0), std::move(config)}};
+    scheduler_.run_in_context(
+        [&] { td::actor::send_closure(manager_, &Manager::complete_state_read, std::move(state)); });
+    settle();
+  }
+  void fail_key_block_read(BlockSeqno seqno) {
+    scheduler_.run_in_context([&] { td::actor::send_closure(manager_, &Manager::fail_proof_read, seqno); });
     settle();
   }
   static BlockIdExt key_block_id(BlockSeqno seqno) {
@@ -1722,6 +1796,215 @@ TEST(FullNodeBuildRecord, KeyBlockReadsCompletingInReverseKeepTheNewerSeats) {
   h.complete_key_block_read(30, {a, c}, {a, b});
   h.simple(h.masterchain, b.public_key(), record(b.validator_id(), t));
   ASSERT_EQ(3u, h.counters().result("accept"));
+}
+
+// The keys the overlay authorizes and the seats come from one key block, the
+// latest applied, whatever order the reads complete in. Key block 20 brings
+// validator c in place of b. Its read completes first; that of key block 10
+// completes late and changes nothing: the node asks nothing of the overlay
+// manager, a frame from the wire signed by c is still let through by the
+// overlay and its record lands in the cache, and b, a member in key block 10
+// only, is not authorized.
+//
+// The frame enters a production overlay object built over the callback and
+// the rules the production shard registered, so the overlay's own
+// eligibility and signature checks stand before the cache, with the rules
+// the node last set.
+TEST(FullNodeBuildRecord, ALateOlderKeyBlockChangesNeitherAuthorizationNorSeats) {
+  const td::int64 t = now();
+  Harness h;
+  const auto a = make_validator(1);
+  const auto b = make_validator(2);
+  const auto c = make_validator(3);
+  const auto key = [](const Validator &v) { return v.public_key().compute_short_id(); };
+  const auto frame_of = [&](const Validator &v, td::int64 issued_at) {
+    return Harness::signed_frame(v.public_key(), v.transport, record(v.validator_id(), issued_at), t);
+  };
+  h.notify_key_block(10);
+  h.notify_key_block(20);
+
+  // The first reading to arrive is applied, whatever its key block.
+  h.complete_key_block_read(20, {}, {a, c});
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(c)) == overlay::BroadcastCheckResult::Allowed);
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(b)) != overlay::BroadcastCheckResult::Allowed);
+  const auto rule_updates = h.overlays().rule_updates;
+  const auto membership_updates = h.overlays().membership_updates;
+  ASSERT_TRUE(rule_updates > 0);
+  const auto before = h.counters();
+  // What the node answers a client: the seats of key block 20.
+  const auto answer = h.reading();
+  ASSERT_EQ(20u, answer.sets_seqno.value());
+  ASSERT_EQ(2u, answer.current.size());
+  ASSERT_TRUE(answer.current[1].member.pair.validator_id == c.validator_id());
+  const auto same_answer = [&](ni::CacheReading reading) {
+    reading.now = answer.now;
+    return ni::serialize_reading(reading).as_slice() == ni::serialize_reading(answer).as_slice();
+  };
+
+  // The late reading of the older key block.
+  h.complete_key_block_read(10, {}, {a, b});
+  // The answer is the same, key block and seats, but for its clock.
+  ASSERT_TRUE(same_answer(h.reading()));
+  ASSERT_EQ(rule_updates, h.overlays().rule_updates);
+  ASSERT_EQ(membership_updates, h.overlays().membership_updates);
+  ASSERT_TRUE(h.counters() == before);
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(c)) == overlay::BroadcastCheckResult::Allowed);
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(b)) != overlay::BroadcastCheckResult::Allowed);
+  ASSERT_EQ(1u, h.overlays().authorized_keys(h.masterchain, {key(b), key(c)}));
+
+  // From the wire, through the overlay's checks, into the cache.
+  h.frame(h.masterchain, frame_of(c, t));
+  auto counters = h.counters();
+  ASSERT_EQ(1u, counters.result("accept"));
+  ASSERT_EQ(1u, counters.judged());
+  ASSERT_EQ(1u, counters.gauge("records"));
+  ASSERT_EQ(2u, counters.gauge("seats"));
+  // b's own record, were it let through, has no seat.
+  h.simple(h.masterchain, b.public_key(), record(b.validator_id(), t));
+  ASSERT_EQ(1u, h.counters().result("unknown_member_pair"));
+
+  // A read that fails applies nothing.
+  h.notify_key_block(25);
+  h.fail_key_block_read(25);
+  ASSERT_EQ(rule_updates, h.overlays().rule_updates);
+  ASSERT_EQ(2u, h.counters().gauge("seats"));
+  ASSERT_EQ(20u, h.reading().sets_seqno.value());
+
+  // A reading of the same key block as the last applied is applied: here it
+  // is told apart by a configuration no real key block would give twice.
+  h.notify_key_block(20);
+  h.complete_key_block_read(20, {}, {a, b, c});
+  ASSERT_TRUE(h.overlays().rule_updates > rule_updates);
+  ASSERT_EQ(3u, h.counters().gauge("seats"));
+  ASSERT_EQ(2u, h.overlays().authorized_keys(h.masterchain, {key(b), key(c)}));
+  ASSERT_EQ(20u, h.reading().sets_seqno.value());
+  ASSERT_EQ(3u, h.reading().current.size());
+
+  // A later key block is applied as ever, and both views follow it: c is
+  // out, b is in, and b's frame from the wire lands.
+  h.notify_key_block(30);
+  h.complete_key_block_read(30, {}, {a, b});
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(b)) == overlay::BroadcastCheckResult::Allowed);
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(c)) != overlay::BroadcastCheckResult::Allowed);
+  counters = h.counters();
+  ASSERT_EQ(2u, counters.gauge("seats"));
+  ASSERT_EQ(0u, counters.gauge("records"));
+  const auto accepted = counters.result("accept");
+  h.frame(h.masterchain, frame_of(b, t + 1));
+  counters = h.counters();
+  ASSERT_EQ(accepted + 1, counters.result("accept"));
+  ASSERT_EQ(1u, counters.gauge("records"));
+  // And the read of key block 20, should one more complete now, is late.
+  h.notify_key_block(20);
+  h.complete_key_block_read(20, {}, {a, c});
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(b)) == overlay::BroadcastCheckResult::Allowed);
+  ASSERT_EQ(1u, h.counters().gauge("records"));
+  const auto last = h.reading();
+  ASSERT_EQ(30u, last.sets_seqno.value());
+  ASSERT_EQ(2u, last.current.size());
+  ASSERT_TRUE(last.current[1].member.pair.validator_id == b.validator_id());
+  ASSERT_TRUE(last.current[1].record.has_value());
+}
+
+// At its start the node is told of the key block at height zero and reads
+// the zero state, not a proof. When that read is the first to complete, its
+// configuration is applied: the overlay authorizes the validators of the
+// zero state, they are the seats, and a client is answered with them.
+TEST(FullNodeBuildRecord, TheZeroStateCompletingFirstSetsAuthorizationAndSeats) {
+  const td::int64 t = now();
+  Harness h;
+  const auto a = make_validator(1);
+  const auto b = make_validator(2);
+  const auto key = [](const Validator &v) { return v.public_key().compute_short_id(); };
+  ASSERT_EQ(0u, h.counters().gauge("seats"));
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(a)) != overlay::BroadcastCheckResult::Allowed);
+  const auto rule_updates = h.overlays().rule_updates;
+
+  h.notify_zero_state();
+  // The zero state is asked for, and no proof.
+  ASSERT_EQ(1u, h.manager().state_reads.size());
+  ASSERT_TRUE(h.manager().proof_reads.empty());
+  ASSERT_EQ(0u, h.counters().gauge("seats"));
+  ASSERT_EQ(rule_updates, h.overlays().rule_updates);
+
+  h.complete_zero_state_read({a, b});
+  ASSERT_TRUE(h.manager().state_reads.empty());
+  ASSERT_TRUE(h.overlays().rule_updates > rule_updates);
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(a)) == overlay::BroadcastCheckResult::Allowed);
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(b)) == overlay::BroadcastCheckResult::Allowed);
+  ASSERT_EQ(2u, h.overlays().authorized_keys(h.masterchain, {key(a), key(b)}));
+  ASSERT_EQ(2u, h.counters().gauge("seats"));
+  const auto answer = h.reading();
+  ASSERT_EQ(0u, answer.sets_seqno.value());
+  ASSERT_EQ(2u, answer.current.size());
+  ASSERT_TRUE(answer.current[0].member.pair.validator_id == a.validator_id());
+  ASSERT_TRUE(answer.current[1].member.pair.validator_id == b.validator_id());
+
+  // A record of a validator of the zero state lands.
+  h.simple(h.masterchain, b.public_key(), record(b.validator_id(), t));
+  ASSERT_EQ(1u, h.counters().result("accept"));
+  ASSERT_EQ(1u, h.counters().gauge("records"));
+
+  // The key block that follows is applied over it as ever.
+  h.notify_key_block(10);
+  h.complete_key_block_read(10, {a}, {a});
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(b)) != overlay::BroadcastCheckResult::Allowed);
+  ASSERT_EQ(10u, h.reading().sets_seqno.value());
+  ASSERT_EQ(1u, h.reading().current.size());
+}
+
+// The read of the zero state may also be the last to complete: the node is
+// told of key block 10 while it is still open, and that key block's proof
+// is read and applied first. The zero state then changes nothing: the node
+// asks nothing of the overlay manager, the keys the overlay authorizes, the
+// seats, the record held and the answer to a client stay those of key
+// block 10.
+TEST(FullNodeBuildRecord, TheZeroStateCompletingLastChangesNothing) {
+  const td::int64 t = now();
+  Harness h;
+  const auto a = make_validator(1);
+  const auto b = make_validator(2);
+  const auto c = make_validator(3);
+  const auto key = [](const Validator &v) { return v.public_key().compute_short_id(); };
+  h.notify_zero_state();
+  h.notify_key_block(10);
+  ASSERT_EQ(1u, h.manager().state_reads.size());
+  ASSERT_EQ(1u, h.manager().proof_reads.size());
+
+  h.complete_key_block_read(10, {}, {a, c});
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(c)) == overlay::BroadcastCheckResult::Allowed);
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(b)) != overlay::BroadcastCheckResult::Allowed);
+  h.simple(h.masterchain, c.public_key(), record(c.validator_id(), t));
+  const auto rule_updates = h.overlays().rule_updates;
+  const auto membership_updates = h.overlays().membership_updates;
+  ASSERT_TRUE(rule_updates > 0);
+  const auto before = h.counters();
+  ASSERT_EQ(2u, before.gauge("seats"));
+  ASSERT_EQ(1u, before.gauge("records"));
+  const auto answer = h.reading();
+  ASSERT_EQ(10u, answer.sets_seqno.value());
+  ASSERT_EQ(2u, answer.current.size());
+  ASSERT_TRUE(answer.current[1].member.pair.validator_id == c.validator_id());
+  ASSERT_TRUE(answer.current[1].record.has_value());
+  const auto same_answer = [&](ni::CacheReading reading) {
+    reading.now = answer.now;
+    return ni::serialize_reading(reading).as_slice() == ni::serialize_reading(answer).as_slice();
+  };
+
+  // The zero state, late, with the validators the chain began with.
+  h.complete_zero_state_read({a, b});
+  ASSERT_TRUE(h.manager().state_reads.empty());
+  ASSERT_TRUE(same_answer(h.reading()));
+  ASSERT_EQ(rule_updates, h.overlays().rule_updates);
+  ASSERT_EQ(membership_updates, h.overlays().membership_updates);
+  ASSERT_TRUE(h.counters() == before);
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(c)) == overlay::BroadcastCheckResult::Allowed);
+  ASSERT_TRUE(h.overlays().source_check(h.masterchain, key(b)) != overlay::BroadcastCheckResult::Allowed);
+  ASSERT_EQ(1u, h.overlays().authorized_keys(h.masterchain, {key(b), key(c)}));
+  // b, a validator of the zero state only, has no seat.
+  h.simple(h.masterchain, b.public_key(), record(b.validator_id(), t));
+  ASSERT_EQ(1u, h.counters().result("unknown_member_pair"));
+  ASSERT_EQ(1u, h.counters().gauge("records"));
 }
 
 // A question that fails confirms nothing; the next reading of the sets asks
