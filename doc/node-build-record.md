@@ -16,6 +16,208 @@ sending side is `validator/nodeinfo/build-record-sender.{h,cpp}`.
 below. A validator node sends its own: see "Sending". The cache is served
 read-only: see "The read path" below.
 
+## For operators
+
+This section is for someone who runs a validator and reads nothing else of
+this page. It adds nothing: each statement is specified in the section it
+names.
+
+### What your node publishes
+
+A node of this version that holds a validator seat publishes a record for
+that seat. There is no setting to turn this on and none to turn it off. A
+node sends only for a seat of the current or the next validator set that is
+its own; a node that holds no seat sends nothing. See "Who sends".
+
+The record states four things (see "What is sent"):
+
+- the client: 1, this implementation;
+- the commit the build was made from, the value `getVersion` reports;
+- the highest network protocol version the build supports;
+- the time the record was made, by your node's clock.
+
+It also names the network and the seat. It is sent as a broadcast signed
+with the seat's transport key and relayed to every node on the masterchain's
+public overlay. Anyone who runs a node can read it, and so can anyone with
+access to a lite server or a JSON-RPC endpoint that serves the query; see
+"The read path".
+
+### What others learn from it
+
+- Which build each seat reports and when that changed. The record is
+  self-reported: it proves what the key holder said and nothing about the
+  binary; see "What a record is, and is not".
+- **When your node restarted, to about a minute.** A new record goes out
+  about 10 seconds after the node is up, two more follow a minute apart, and
+  the 600-second rhythm afterwards starts from there. See "What a record
+  reveals".
+- **That your validator stopped.** Its seat turns `stale` 1,800 seconds
+  after the last record it sent.
+
+Nothing else about the host is in the record: no address, no host name, no
+operating system, no path, no configuration and no operator name. The fields
+are the six of "The record". The transport key that signs the broadcast is
+the one the validator set already lists for your seat.
+
+### `fresh`, `stale`, `none`
+
+A node shows each seat in one of three states, from the record it holds for
+that seat now (see "State of a seat"). They mean the same for your own seat
+and for anyone else's:
+
+- `fresh`: a record is held and is at most 1,800 seconds old;
+- `stale`: a record is held and is older; the last record is still shown;
+- `none`: this node holds no record for the seat now.
+
+`none` is not "old build" and not "down". A healthy validator's seat reads
+`none` on a node when:
+
+- the validator runs a build from before this feature, which sends nothing;
+- it started, or gained the seat, less than about 10 seconds ago: the first
+  record waits 10 seconds (see "When");
+- its masterchain overlay has no neighbour yet: nothing is sent before it
+  has one, and the node looks again every 10 seconds;
+- it was just elected: its node creates the overlay again for that and
+  starts without neighbours, and a node that has not yet applied the key
+  block of the election does not keep the record of a seat it does not
+  know;
+- its transport key for the seat is not registered with the full node yet;
+- its clock or the observer's is wrong (next section);
+- the node you are asking has not received it yet: a node that started or
+  restarted holds nothing of a validator until that validator's next round,
+  up to 600 seconds later.
+
+What to check first, on the node's metrics endpoint:
+
+- On the sending node, `build_record_send_eligible_pairs` (0 means the node
+  sees no seat of its own to report) and `build_record_sent_total` by its
+  `result` label: `handed_over` rising means records leave the node;
+  `no_neighbour`, `overlay_not_ready`, `key_not_registered`,
+  `no_eligible_pair`, `clock_behind` and `out_of_range` each name why an
+  attempt sent nothing. See "Counters".
+- On the sending node, its own seat through the read interface: a record
+  there whose `issued_at` moves on every 600 seconds says the records pass
+  the overlay and the node's own rules. See "The node's own record".
+- On a receiving node, `build_record_received_total` by `result`: `accept`
+  for records stored, and one label per refusal. See "What an operator
+  sees".
+
+### Clock
+
+Keep the node's clock right. Two checks compare a sender's clock with a
+receiver's:
+
+- the overlay drops a broadcast whose date is more than 20 seconds from the
+  receiving node's clock, before it is relayed or delivered;
+- a receiver refuses a record whose `issued_at` is more than 60 seconds
+  from its clock (rule 6 of "Acceptance").
+
+So a validator whose clock is wrong by more than 20 seconds reads `none` on
+every other node, while its own node looks healthy: it accepts its own
+broadcast by its own clock, shows its own seat `fresh` and counts
+`handed_over`. No counter on the sending node shows this. What shows it is
+another node's answer for your seat. A broadcast the overlay drops for its
+date never reaches the record counters of the receiver either;
+`issued_at_too_old` and `issued_at_too_new` count the records that passed
+the overlay and failed the 60 seconds. A node whose own clock is wrong the
+same way holds no record of anyone else. On the sending side,
+`clock_behind` counts attempts held back because the clock was set back
+behind the last record sent.
+
+### How to read it
+
+The JSON-RPC method is `getValidatorNodeInfos`, specified in
+`doc/openapi.yaml`; underneath it is the lite-server query
+`liteServer.getNodeBuildRecords`. Both take no parameter and answer with one
+node's view now, unproven. See "The read path".
+
+An answer, shortened from the stored vector `three-states` in
+`test/json-rpc/vectors/validator-node-infos` (four of its seven seats are
+left out at the dots; the summary is of all seven):
+
+```json
+{
+  "zero_state_file_hash": "Tk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OAQE=",
+  "now": 1798400000,
+  "key_block_seqno": 412345,
+  "cache_warm": true,
+  "incomplete": false,
+  "left_out": 0,
+  "unlisted": 0,
+  "current": {
+    "validators": [
+      {"validator_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10001",
+       "weight": "5", "state": "fresh",
+       "record": {"client": 1, "commit": "59ee9e7ae46a555149181bd5edd7b6f3f1cb98c6",
+                  "supported_version": 17, "issued_at": 1798399990, "received_at": 1798399992}},
+      {"validator_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10003",
+       "weight": "70", "state": "stale",
+       "record": {"client": 1, "commit": "59ee9e7ae46a555149181bd5edd7b6f3f1cb98c6",
+                  "supported_version": 17, "issued_at": 1798398199, "received_at": 1798398201}},
+      {"validator_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10004",
+       "weight": "1", "state": "none", "record": null},
+      "..."
+    ],
+    "summary": {
+      "total": {"seats": 7, "weight": "86"},
+      "none": {"seats": 1, "weight": "1"},
+      "stale": {"seats": 1, "weight": "70"},
+      "by_supported_version": [
+        {"supported_version": 17, "seats": 4, "weight": "11"},
+        {"supported_version": 18, "seats": 1, "weight": "4"}
+      ],
+      "by_build": ["..."]
+    }
+  },
+  "next": null
+}
+```
+
+The server writes the answer without whitespace; it is laid out here for
+reading.
+
+**Look at `cache_warm` first.** It is true once the node has received for
+660 seconds without a break: after its start, and on a newly elected
+validator's node, 660 seconds after its election. Before that the node has
+not had the time to hear every validator once, and a seat that reads `none`
+means "not known yet". An answer with `cache_warm` false must not be read as
+"nobody upgraded". True is no proof that every record arrived either. See
+"Warm".
+
+Behind a gateway each answer may come from a different node; see "Each
+answer is an independent snapshot".
+
+### Watching an upgrade
+
+For each set, `summary.by_supported_version` lists, per protocol version,
+the seats and the weight of the `fresh` seats that report it, and
+`summary.by_build` the same per client and commit. To see how much of a set
+reports a build that supports the next version, add the `weight` of the
+entries at or above that version and compare it with `summary.total`; the
+seats under `none` and `stale` are in no entry. In the example above,
+weight 4 of 86 reports version 18, and weight 70 is `stale`: the figure says
+little while that seat is not heard.
+
+The current and the next set are summarized apart and are never added. The
+node gives no share, no threshold and no verdict, and nothing in the node
+acts on these figures. They are what key holders reported to one node: not
+a vote and not a forecast of one. See "Summary of a set".
+
+### Measured
+
+On a network of five nodes on one machine, over loopback, with nothing else
+going on; these figures say nothing of a network over real links:
+
+- the first record went out 10 to 11 seconds after the start and was held
+  by every peer, for 42 of 42 pairs of sender and receiver;
+- a restarted validator was `fresh` at the others after about 12 seconds;
+- a node started late saw the others at their next round, up to 600 seconds
+  later;
+- a newly elected seat's record went out 10.5 seconds after the key block
+  of its election;
+- no difference in memory, processor time or block rate could be measured
+  against a build without the feature.
+
 ## What a record is, and is not
 
 A record is a statement by whoever holds a validator's transport key: "this
@@ -260,10 +462,14 @@ anything, and nothing a record says changes what the node does.
    and then hands it to the application. Whether and to whom it forwards
    does not depend on what the application does with the delivery: a node
    that has never heard of records relays them, and a node that refuses a
-   record has relayed it all the same. (A source the rules do not authorize
-   is forwarded only if the application's check of the payload accepts it,
-   as before; that check knows external messages only, so a record from such
-   a source goes nowhere.)
+   record has relayed it all the same. A source that is no authorized key
+   is forwarded without a question to the application if it shows a valid
+   trusted certificate of an authorized key, as a validator's node holds
+   for its own overlay identity; the record of such a source is relayed and
+   then refused by rule 3, which knows seats and no certificates. Only a
+   source that is neither is put to the application's check of the payload
+   before it is forwarded; that check knows external messages only, so a
+   record from such a source goes nowhere.
 3. **The dedicated entry.** A simple broadcast is handed over through an
    entry of its own (`Overlays::Callback::receive_simple_broadcast`), with
    the source's full public key, the length of the signature, the flags and
@@ -458,10 +664,11 @@ at that moment.
   validator that is just after start, that is 10 seconds after the node has
   read a key block's validator sets; on a node elected while it runs, 10
   seconds after the key block that lists its seat. A node that has never
-  sent waits these 10 seconds like any other: its record is not sent with
-  the key block. If several pairs become eligible within the 10 seconds,
-  each is sent at its own time and the first round, with all of them, when
-  the last has had its 10 seconds.
+  sent waits these 10 seconds: its record is not sent with the key block.
+  If several pairs become eligible within the 10 seconds, each is sent at
+  its own time and the first round, with all of them, when the last has had
+  its 10 seconds. The 10 seconds are a minimum only until the node's first
+  round has sent; see "A new pair" for the rounds after it.
 - **Not before a neighbour.** Nothing is sent while the masterchain overlay
   has no neighbour: a broadcast sent then reaches nobody and the overlay does
   not send it again. Before each attempt the node asks the overlay manager
@@ -498,7 +705,10 @@ at that moment.
   seconds: a pair that becomes eligible 9 seconds after another is sent 9
   seconds after it and does not postpone it. A round after the first that
   is due before a pair's time sends every eligible pair, and with them all
-  that wait; they are not sent a second time. The 10 seconds let the other
+  that wait; they are not sent a second time. Such a pair's record then goes
+  out sooner than 10 seconds after the pair became eligible, by as much as
+  the round is earlier: on a node that has sent before, the 10 seconds are
+  the latest time of a new pair's record, not the earliest. The 10 seconds let the other
   nodes apply the same key block, and after a start, list the node among
   their neighbours: a node that has not yet read the key block neither
   relays nor keeps the record of a seat it does not know. A pair that merely
@@ -683,17 +893,18 @@ forwarding is the overlay's own, in this order:
 | --- | --- |
 | the broadcast's date within 20 seconds of the node's clock | how long a signed broadcast can be passed around: a copy older than that is not accepted again |
 | duplicate: the broadcast's identity is its source, the hash of its payload and its flags; the overlay remembers the last 100 simple broadcasts and the identities of 1,000 delivered broadcasts of all kinds | the same payload of the same source is forwarded once by each node while it is remembered. A different payload, such as a record with another `issued_at`, is another broadcast |
-| the source: a key the overlay's rules authorize, which for this overlay are the validators' transport keys, up to the size the rules give that key; any other source is forwarded only if the application's check of the payload accepts it, and that check accepts no record | who can have a record relayed at all: the holders of the authorized keys |
+| the source, up to a size. Allowed at once: a key the overlay's rules authorize, which for this overlay are the validators' transport keys, up to the size the rules give that key; and any other key that shows a certificate of an authorized key which has not expired, carries the trusted flag and whose signature verifies, up to the smaller of the certificate's size and the issuer's. The application's check of the payload is invoked only for a source that is neither (no certificate, one of a key that is not authorized, or one without the trusted flag) and such a broadcast is forwarded only if that check accepts it; it accepts no record | who can have a record relayed at all: the holders of the authorized keys and the holders of trusted certificates they signed. A validator's node holds such a certificate for its own overlay identity. Relayed is not kept: the cache takes a record only from the transport identity of the seat it names (rule 3), which no certificate changes |
 | rate per source, in broadcasts and in bytes per window | nothing on this overlay: the limits exist in the overlay and are not configured for the shard overlays, so no source is slowed |
 | the signature of the source over the identity and the date | that the source made this broadcast |
 | the number of neighbours a broadcast is passed on to: at most 5 | the cost of one relayed broadcast at one node |
 
 What is **not** bounded follows from the fourth row. A holder of an
-authorized validator transport key can sign as many distinct simple
-broadcasts as it likes, records or anything else up to the size the rules
-give the key, and every node that receives one forwards it to up to 5
-neighbours before any rule of this document is applied. Such a sender is
-identified by its key in every node's overlay statistics, and every node's
+authorized validator transport key, or of a trusted certificate one of them
+signed, can sign as many distinct simple broadcasts as it likes, records or
+anything else up to the size allowed to it, and every node that receives
+one forwards it to up to 5 neighbours before any rule of this document is
+applied. Such a sender is counted under the authorized key, its own or its
+certificate's issuer, in every node's overlay statistics, and every node's
 cache still holds at most one record for its seat; the traffic is not
 limited by anything described here. This is the overlay's behaviour for
 every broadcast of an authorized key and is not changed by the record.
@@ -856,11 +1067,16 @@ not change with it, replaces the rules of the overlay that exists and loads
 new sets into the receiver; it interrupts nothing and does not begin the
 time anew.
 
-A key block that changes the node's own role does. A node that holds a
-transport key of one of the three sets is an original sender of the
-overlay's block broadcasts, and a node that holds none is not; the overlay
-is created for one or the other. When that changes, the masterchain shard
-deletes its overlay and creates it again, like on a change of address:
+A key block that changes the node's own role does. The masterchain shard
+keeps one status: whether the node holds a transport key of one of the three
+sets, which it is told with the keys at every key block and whenever the
+node is given or loses such a key. When that status changes while the
+overlay's block-broadcast parameter is on, as it is on a running node from
+its first masterchain block, the shard deletes its overlay and creates it
+again, like on a change of address. The status is what the shard looks at,
+not the option the new overlay ends up with: a node that relays public
+broadcasts creates its overlay as an original sender either way, and its
+overlay is created again all the same.
 
 - **A newly elected validator reads not warm for 11 minutes after its
   election.** The key block that puts its first seat into the next set (or,
