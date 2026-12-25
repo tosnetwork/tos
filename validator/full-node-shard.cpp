@@ -1557,9 +1557,9 @@ void FullNodeShardImpl::get_build_record_neighbours(td::Promise<td::uint32> prom
     promise.set_error(td::Status::Error(ErrorCode::notready, "the shard has no active overlay"));
     return;
   }
-  // One number from this shard's own overlay: the size of the list a simple
-  // broadcast goes to. No other overlay and no application callback is
-  // waited for.
+  // One number from this shard's own overlay: how many ordinary neighbours
+  // a simple broadcast chooses its targets among, which may be more than it
+  // is sent to. No other overlay and no application callback is waited for.
   td::actor::send_closure(overlays_, &overlay::Overlays::get_overlay_neighbours_count, adnl_id_, overlay_id_,
                           std::move(promise));
 }

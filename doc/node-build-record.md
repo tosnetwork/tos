@@ -460,8 +460,9 @@ at that moment.
 - **Not before a neighbour.** Nothing is sent while the masterchain overlay
   has no neighbour: a broadcast sent then reaches nobody and the overlay does
   not send it again. Before each attempt the node asks the overlay manager
-  for that one overlay's neighbour count, the size of the list a simple
-  broadcast goes to. The answer is one number from that overlay alone; no
+  for that one overlay's neighbour count: the number of ordinary neighbours
+  a simple broadcast chooses its targets among, which may be more than it is
+  sent to. The answer is one number from that overlay alone; no
   other overlay and no application is waited for. While the count is zero,
   or the overlay cannot be asked, the attempt stays due and is looked at
   again every 10 seconds; nothing is sent in between.
@@ -651,7 +652,7 @@ sees":
 | `build_record_sent_total{result="key_not_registered"}` | per round, the node's own seats left out because their transport key is not registered with the full node |
 | `build_record_sent_total{result="overlay_not_ready"}` | attempts at which the masterchain shard or its overlay was absent or inactive, a question that got no neighbour count within 10 seconds, and each recheck that found the request of such a question still open |
 | `build_record_sent_total{result="no_neighbour"}` | attempts at which the overlay had no neighbour |
-| `build_record_sent_total{result="clock_behind"}` | attempts at which the clock was more than 5 seconds behind the last `issued_at` |
+| `build_record_sent_total{result="clock_behind"}` | attempts at which the next `issued_at` would lead the node's clock by more than 5 seconds (last value 100 and clock 95 already count) |
 | `build_record_sent_total{result="out_of_range"}` | attempts at which the record could not be encoded: the clock reads before second 1 or after 2^31-1 |
 | `build_record_send_eligible_pairs` | pairs the node sends for now; 0 on a node that is no validator |
 
