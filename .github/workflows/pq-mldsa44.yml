@@ -92,7 +92,9 @@ jobs:
           grep -Fx 'PQ_BLOCK_SIGNATURE_VECTORS_OK rows=23' pq-results/block-signature-vectors.txt
       - name: Prepare pinned public vectors
         id: vectors
-        run: python3 test/pq-mldsa44/prepare_vectors.py --out pq-results
+        run: |
+          python3 test/pq-mldsa44/prepare_vectors_test.py
+          python3 test/pq-mldsa44/prepare_vectors.py --out pq-results
       - name: Verify wrapper vectors
         id: wrapper
         run: build/crypto/pq/test-pq-mldsa44-wrapper pq-results/vectors.tsv pq-results/wrapper.tsv

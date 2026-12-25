@@ -327,6 +327,48 @@ Transfer.Printed.fate_is_printed : ∀ (l : Transfer.DebtLimits) (active extras 
   (m : Transfer.Msg A) (gas fine : Nat) (returned : Bool) (size : Transfer.Size),
   Transfer.Printed.receiving p self balance rent m gas fine returned size =
     Transfer.received p self balance rent m gas fine returned size
+Transfer.body_fits : ∀ (f : Transfer.Form) (had : Nat) (ran : Bool), (Transfer.body f had ran).Fits
+@Transfer.always_fits : ∀ {h : Transfer.Header},
+  h.Ours → ∀ (f : Transfer.Form) (had : Nat) (ran : Bool), (Transfer.layout h.shape (Transfer.body f had ran)).Fits
+@Transfer.told_in_root : ∀ {h : Transfer.Header},
+  h.Ours →
+    ∀ (f : Transfer.Form),
+      f = Transfer.Form.root ∨ f = Transfer.Form.full →
+        ∀ (had : Nat) (ran : Bool), Transfer.fitsInside h.shape (Transfer.body f had ran) = true
+Transfer.short_may_leave : ∃ h,
+  h.Ours ∧ Transfer.fitsInside h.shape (Transfer.body Transfer.Form.short 256 true) = false
+Transfer.Printed.form_is_printed : ∀ (returnsBodies : Bool) (flags : Nat),
+  Transfer.form returnsBodies flags =
+    if Transfer.Printed.isNew.apply [flags] = 1 then
+      if Transfer.Printed.isFull.apply [flags] = 1 then Transfer.Form.full else Transfer.Form.root
+    else if returnsBodies = true then Transfer.Form.short else Transfer.Form.empty
+Transfer.Printed.body_is_printed : ∀ (f : Transfer.Form) (had : Nat) (ran : Bool),
+  (Transfer.body f had ran).bits =
+    match f with
+    | Transfer.Form.empty => 0
+    | Transfer.Form.short => Transfer.Printed.shortBits.apply [had]
+    | Transfer.Form.root => Transfer.Printed.toldBits.apply [ran.toNat]
+    | Transfer.Form.full => Transfer.Printed.toldBits.apply [ran.toNat]
+Transfer.Printed.inside_is_printed : ∀ (h b : Transfer.Shape),
+  Transfer.Printed.stays.apply [h.bits, h.refs, b.bits, b.refs] = 1 ↔ Transfer.fitsInside h b = true
+@Transfer.nothing_is_lost : ∀ {s : Transfer.Standing} {empty own : Bool},
+  Transfer.kept s empty own = Transfer.Standing.none → empty = true
+Transfer.way_back : ∀ (empty : Bool) (address hash : Nat),
+  Transfer.awaited (Transfer.kept Transfer.Standing.frozen empty (decide (hash = address))) address hash = some hash
+Transfer.active_is_kept : ∀ (empty own : Bool),
+  Transfer.kept Transfer.Standing.active empty own = Transfer.Standing.active
+@Transfer.told_is_kept : ∀ {version : Nat},
+  13 ≤ version →
+    ∀ (s : Transfer.Standing) (empty own : Bool), Transfer.told version s empty own = Transfer.kept s empty own
+Transfer.kept_again : ∀ (s : Transfer.Standing) (own : Bool),
+  Transfer.kept (Transfer.kept s false own) false own = Transfer.kept s false own
+Transfer.Printed.kept_is_printed : ∀ (s : Transfer.Standing) (empty own : Bool),
+  Transfer.Printed.standing (Transfer.kept s empty own) =
+    Transfer.Printed.keptRule.apply [Transfer.Printed.standing s, empty.toNat, own.toNat]
+Transfer.Printed.told_is_printed : ∀ (version : Nat) (s : Transfer.Standing) (empty own : Bool),
+  Transfer.Printed.standing (Transfer.told version s empty own) =
+    Transfer.Printed.toldRule.apply
+      [version, Transfer.Printed.standing s, Transfer.Printed.standing (Transfer.kept s empty own)]
 @Transfer.succeeded_conserves : ∀ {A : Type} {p : Transfer.Prices A} {balance rent : Nat} {m : Transfer.Msg A}
   {gas sent fee : Nat} {s : Transfer.Succeeded},
   Transfer.succeeded p balance rent m gas sent fee = some s → balance + m.value = s.balance + s.sent + s.fees
