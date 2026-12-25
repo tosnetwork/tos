@@ -348,6 +348,71 @@ Not covered: the trees, hashes, signatures and the circuit, which are models tha
 value and that a note is spent once. The compiler, and that a transaction uses no more gas than
 the limits allow for (`gas_ceiling_bound.rs`). Both nodes run the same code, so there is one proof.
 
+## The money of a block
+
+`lean/Transfer/Block.lean` derives the equation by which both nodes accept the money of a whole block.
+
+- What one block counts as gone with a message, the next counts as come (`queued_then_delivered`). A message that
+  passes through leaves what it brought, less the charge (`passing_conserves`).
+- A block passes the equation if its transactions conserve money and its messages are recorded as the rules
+  say (`block_balances`).
+- A block that is accepted makes no money and loses none, with what the validators are owed carried on as the nodes
+  ask (`accepted_conserves`).
+
+`esbmc/counted.cpp` proves what `InMsg::get_import_fees` and `OutMsg::get_export_value` count for each kind of
+message, at version 12 and later, and what part of a fee is burned. `esbmc/block.cpp` proves `unpack_precheck_value_flow`,
+`postcheck_value_flow` and the lines that read the fees of the shards and the totals of the new state, for a block of the
+masterchain, of the basechain and of another chain: a block is accepted exactly if its declared flow is the one of the
+rules. Thirty-five planted errors are refuted.
+
+Numbers, cells and dictionaries are models: the sum that a dictionary keeps is any sum, and that it is the sum of
+its entries is not proved here. There are two other currencies, one that is named and one for all the rest. What
+is to be minted, and what an account of the masterchain destroys, are inputs.
+
+## Messages between shards
+
+`lean/Transfer/Queue.lean` says when a shard counts a message of a neighbour as processed: by a few records,
+each of which stands for all messages of some addresses up to a time and a hash.
+
+- A message that counts keeps counting (`never_undone`), and leaving out records that others cover changes nothing
+  (`compact_same`).
+- What a block processed is at or before the place that it claims (`new_is_claimed`), and what it left comes after it
+  (`left_is_later`).
+- No message is imported twice (`imported_once`), and one that counts was imported by exactly one block
+  (`processed_was_imported`). So a neighbour drops nothing that did not arrive.
+- This holds over a merge (`merge_covers`) and a split (`split_keeps`, `split_adds_none`).
+
+`esbmc/queue.cpp` proves over the source which addresses a shard has, what a record counts and covers, how records are
+left out, which updates of them are accepted, and what is asked of each message in a queue. `esbmc/walk.cpp` proves the
+walk over the queues: a block is accepted exactly if it brought each message that newly counts and no other.
+Twenty-four planted errors are refuted.
+
+There are up to three records, and three messages in the queues; the theory is for any number. A hash is a number of 64 bits, since only
+its order matters. The merged queue is read in order in the model, so that the merger puts the messages in order is not proved,
+and neither is that the time of a shard's end only grows, which the theorems assume (`Grows`). Dropping messages from the own queue is in
+the theory only.
+
+## How a state is written
+
+`lean/Transfer/Encoding.lean` says what an equal root means. A cell is hashed as a text of its bits and the hashes of
+the cells in it.
+
+- A label, an amount, a dictionary and the whole state of a shard can each be read in one way only (`label_once`, `bytes_least`,
+  `Tree.once`). The label that is written is the shortest (`label_shortest`).
+- Dictionaries that find the same under every key are the same cells (`same_finds_same_cells`), so the order in which
+  the entries were put in leaves no trace.
+- Two texts are equal only if the cells are (`text_once`). So two states with one root are one state, **or two
+  different texts with one hash are known** (`same_root_same_state`). That there are none is not proved; it is what
+  one asks of the hash.
+
+`esbmc/written.cpp` proves over the source which form a label is given and what is written for it, how an amount is written, and the text that a cell is
+hashed as, for every label up to 1023 bits, every amount and every cell. Eleven planted errors are refuted.
+
+What the proof takes over is this: that the fields of the state are written in the order of the theory, which was
+compared with the schema by reading; that the dictionary puts the edges together as the theory has it, for which only the
+labels are proved; and cells that hold pruned ones, whose hashes have levels. What only the masterchain keeps is
+one cell in the theory. The rule by which the totals of a dictionary are added is a parameter.
+
 ## Why a green result means something
 
 - The assumptions can hold: `Witness.finalizes_two_slots` is a run, with a Byzantine validator,
@@ -386,8 +451,8 @@ the limits allow for (`gas_ceiling_bound.rs`). Both nodes run the same code, so 
 - `checked_add_validator_weight` for a sum already above the cap. The total of a validator set
   starts at zero and grows only through it, so none is; the weights of votes are added without it
   and stay below that total because each validator counts once.
-- The signatures (ML-DSA-44), the virtual machine, the notes and the circuit of the shielded pool, and the cell codec. None of
-  these has a proof here.
+- The signatures (ML-DSA-44), the virtual machine, the notes and the circuit of the shielded pool, and the
+  reading of cells. None of these has a proof here.
 
 ### Dispatch of a single internal send
 
