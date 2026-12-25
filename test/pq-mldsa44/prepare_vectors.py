@@ -37,8 +37,9 @@ SOURCES = {
 }
 
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
-# Waits before the second and later attempts. A busy host answers within a
-# minute or not for a long while, so the attempts stop after about that long.
+# Waits before the second and later attempts: at most six attempts, with 62
+# seconds of waiting between them in all. The time each request itself takes,
+# up to its own timeout, comes on top of that.
 RETRY_WAITS = (2, 4, 8, 16, 32)
 
 
