@@ -161,10 +161,11 @@ void BuildRecordSender::set_eligibility(Eligibility eligibility, double now) {
   key_not_registered_ = eligibility.key_not_registered;
   // Until a round has sent something the first round does not wait for the
   // period. It is due when every pair that waits has had its own time, and
-  // not before: a pair's first record is never sent sooner than
-  // kNewPairDelay after the pair became eligible, on a node that has never
-  // sent as on any other. Until a round has sent, every eligible pair either
-  // waits here or was sent at its own time.
+  // not before: until the first round has sent, no record is sent sooner
+  // than kNewPairDelay after its pair became eligible, because every
+  // eligible pair either waits here or was sent at its own time. Once a
+  // round has sent this no longer holds: a later round that is due takes
+  // the pairs that wait with it, whatever their own time.
   if (rounds_sent_ == 0 && !pending_.empty()) {
     double latest = -std::numeric_limits<double>::infinity();
     for (const auto &entry : pending_) {
