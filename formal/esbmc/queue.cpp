@@ -566,8 +566,7 @@ extern "C" void after_split() {
   for (int i = 0; i < kMost; i++) {
     __ESBMC_assume(is_shard(l.list.at[i].shard));
   }
-  const bool part =
-      before.owner.workchain == half.workchain && tos::shard_is_ancestor(before.owner.shard, half.shard);
+  const bool part = before.owner.workchain == half.workchain && tos::shard_is_ancestor(before.owner.shard, half.shard);
   assert(l.split(half) == part && "which shard can be split into which");
   if (!part || before.owner.shard == half.shard) {
     return;
