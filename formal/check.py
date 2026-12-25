@@ -1455,6 +1455,13 @@ POOL_TEXT = (
 )  # fmt: skip
 
 
+# These give nothing back and are models in the proof. The compiler would leave out a call if they were not impure.
+POOL_MODELS = (
+    ("shielded/auth.fc", "check_intent_validity"),
+    ("shielded/anchors.fc", "anchor_require_valid"),
+    ("shielded/groth16.fc", "groth16_require_valid"),
+    ("shielded/recovery.fc", "recovery_require_authentic"),
+)
 MAIN = "tos-shielded-pool-v1.fc"
 NOTE = ("ends", "in.order != kDeposit || (in.knows_amount && out.note == out.coins[0])")
 OWED = ("is_state", "holds(s, 8, owed_after(), kCoins)")
@@ -1463,6 +1470,14 @@ ENOUGH = ("ends", "room() && is_backed()")
 RECOVERED = ("ends", "was.held > 0 && (!note || is_backed())")
 PAYABLE = ("ends", "payable() && in.knows_amount && out.coins[1] == in.agreed")
 RESERVED = ("ends", "out.reserve == owed_after() + was.floor && out.mode == 17")
+LEAF = (
+    "note_commitment",
+    'out.appended < 3 && body == out.bodies[static_cast<int>(out.appended)] && "the note of the leaf"',
+)
+BODY = (
+    "note_body_commitment",
+    "owner == out.owner && data == (in.order == kDeposit ? out.data[0] : out.recovery_data)",
+)
 MESSAGE = (
     "ends",
     "holds(m, 0, 24, 6) && holds(m, 1, out.recipient, kAddress) && holds(m, 2, out.coins[0], kCoins)",
@@ -1515,6 +1530,32 @@ POOL_MUTANTS = (
     (MAIN, "if (flags & 1) {", "if (flags & 2) {", "came_back", ("refuse", "code != 201 || in.order == kUnknown")),
     (MAIN, "return balance >= liability + reserve;", "return balance >= liability;", "answers",
      ("answers", "(backed() != 0) == rule(pool_rules::backed(in.balance, 0, was.owed, was.floor))")),
+    # A leaf, a key, an anchor or an owner that is not the one that the proof is about.
+    (MAIN, "int leaf = note_commitment(note_body, leaf_index);", "int leaf = note_commitment(owner_commitment, leaf_index);", "deposit", LEAF),
+    (MAIN, "note_commitment(note_body_1, leaf_index + 1)", "note_commitment(note_body_0, leaf_index + 1)", "transfer", LEAF),
+    (MAIN, "note_commitment(note_body, leaf_index));\n\n  ;; 11", "note_commitment(owner_commitment, leaf_index));\n\n  ;; 11", "came_back", LEAF),
+    (MAIN, "note_body_commitment(owner_commitment, deposit_amount, data_hash)",
+     "note_body_commitment(data_hash, deposit_amount, data_hash)", "deposit", BODY),
+    (MAIN, "recovery_note_body(owner_commitment, recovered_amount", "recovery_note_body(query_id, recovered_amount", "came_back", BODY),
+    (MAIN, "anchor_require_valid(anchors, anchor_kind, anchor_id, anchor_root,",
+     "anchor_require_valid(anchors, anchor_kind, anchor_id, commitment_root,", "transfer",
+     ("anchor_require_valid", 'kind == out.word[3] && id == out.word[4] && proved == out.anchor_root && "the anchor of the proof"')),
+    (MAIN, "authorize_intent(public_key_0, signature_0, public_key_1, signature_1, intent_digest)",
+     "authorize_intent(public_key_0, signature_0, public_key_0, signature_0, intent_digest)", "transfer",
+     ("authorize_intent",
+      "key_0.id == out.keys[0] && signature_0.id == out.keys[1] && key_1.id == out.keys[2] && signature_1.id == out.keys[3]")),
+    (MAIN, "check_intent_validity(valid_until, now())", "check_intent_validity(now(), now())", "transfer",
+     ("check_intent_validity", "at == in.now && until == out.word[5]")),
+    (MAIN, "public_input_at(inputs, 16),\n                                public_input_at(inputs, 13),",
+     "public_input_at(inputs, 13),\n                                public_input_at(inputs, 16),", "payment",
+     ("payout_record", "recovery == 1016 && recipient == 1013")),
+    # Gas for what is too short to be of the pool, and one more reason to refuse a return.
+    (MAIN, "  if (body.slice_bits() < 32) {\n    return ();", "  if (body.slice_bits() < 32) {\n    accept_message();\n    return ();",
+     "not_of_the_pool", ("accept_message", "out.authentic && !out.accepted")),
+    (MAIN, "  int recovered_amount = msg_value - charge;",
+     "  throw_unless(205, msg_value > charge + charge);\n  int recovered_amount = msg_value - charge;", "came_back",
+     ("refuse",
+      "code == 1 || code == 190 || code == 191 || (code >= 200 && code <= 204) || code == 230 || code == 237 || (code >= 242 && code <= 245)")),
 )  # fmt: skip
 
 
@@ -1532,6 +1573,11 @@ def pool_text(edit: tuple[str, str, str] | None = None) -> str:
             whole += "".join(func.function(text, function) for function in functions)
         except func.NotKnown as unknown:
             fail(f"{name} is read: {unknown}")
+    for name, function in POOL_MODELS:
+        text = (ROOT / "crypto/smartcont" / name).read_text()
+        declared = re.findall(rf"^\(\) {function}\([^()]*\)([^{{;]*)\{{", text, re.M)
+        if len(declared) != 1 or "impure" not in declared[0].split():
+            fail(f"{function} in {name} is impure")
     return whole
 
 
@@ -1557,6 +1603,14 @@ def pool(broken: bool) -> None:
             code, output = run_one(harness, "-D", "REACHABLE")
             if not refuted(code, output, source, ("ends", "!hard_case")):
                 fail(f"pool: {harness} reaches its end", output)
+        payout = (ROOT / "crypto/smartcont/shielded/payout.fc").read_text()
+        silent = re.sub(r"(\(\) payout_require_solvent\([^()]*\)) impure", r"\1", payout)
+        try:
+            func.function(silent, "payout_require_solvent")
+        except func.NotKnown:
+            pass
+        else:
+            fail("pool: a check that the compiler would leave out is refused")
         for name, old, new, harness, expected in POOL_MUTANTS:
             text.write_text(pool_text((name, old, new)))
             code, output = run_one(harness, "--multi-property")
@@ -1654,6 +1708,14 @@ HONEST = (
 )
 PART = ("operator/", 'p.x.value() == part.of && "what the burned part is of"')
 BLOCK_MUTANTS = (
+    # What is less than nothing is taken for an amount.
+    (
+        BLOCK_CPP,
+        "(c.tomis = a.tomis - b.tomis).not_null() && c.tomis->is_valid() &&\n          td::sgn(c.tomis) >= 0 &&",
+        "(c.tomis = a.tomis - b.tomis).not_null() && c.tomis->is_valid() &&",
+        "masterchain",
+        RIGHT,
+    ),
     (BLOCK_CPP, "imported + fees_imported + created", "imported + created", "masterchain", RIGHT),
     (BLOCK_CPP, "created + minted + recovered ==", "created + minted ==", "masterchain", RIGHT),
     (

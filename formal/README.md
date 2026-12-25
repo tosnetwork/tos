@@ -88,7 +88,7 @@ balances, rent, gas and message sizes, and any set of different addresses:
   the message brings fit one together (`Net.Path.fits`), and what came back never comes back again
   (`Net.Path.returned_once`). A failed transfer from the first transaction to the last costs both accounts the fees of the
   three transactions and what was left of the two forwarding fees, and nothing else (`failed_transfer`, `there_and_back`);
-  one that arrives costs those of two (`arrived_transfer`). Another currency is whole again at the sender (`carried_there_and_back`). These are
+  one that arrives costs those of two (`arrived_transfer`). Another currency is whole again at the sender (`whole_again`). These are
   theorems of the rules. That the first transaction of the nodes follows them is only proved as far as the single send below.
 
 `Witness.lean` follows a transfer to its end on each main path, so the assumptions can be met. Conservation alone would accept a wrong fee as long
@@ -328,7 +328,8 @@ between notes, a payment out, a payment that comes back, and money for its floor
   the sum and its fee, and the fee is no less than what sending cost.
 - Over any number of transactions in any order only rent takes from what backs the notes (`Path.covers`). This counts
   the gas of returns that are too small for a note, which the contract does not check. It asks that a payment out leaves enough
-  of the gas that it was charged for to pay for one return.
+  of the gas that it was charged for to pay for one return. By the bounds in the contract it does: 281,579 of the 1,380,000 units are left, and
+  a return is charged 240,000. The prices of gas are the same all the way.
 - There is always a leaf for a payment that comes back (`Path.room`).
 - A payment that comes back is taken exactly if the pool had, before it came, what it owes and its floor
   (`recover_taken_iff`). So it is taken as long as the rent since a time when the pool was covered is no more than what it then had
@@ -340,13 +341,14 @@ between notes, a payment out, a payment that comes back, and money for its floor
 it does not know. All handlers, the entry, the reading and writing of the state, the reading of an order and the message of a payment are
 that text. For every state, amount, balance and price: each refusal over money or leaves is one that the rules
 make, each order that is carried out is one that they allow, and every field of the state, the reserve, the mode and the message are as they say. A note
-is worth what is owed for it; the amounts, the fee and the receiver are those that the proof is asked about; both
+is worth what is owed for it; the leaves are the notes of the owners that were named; the amounts, the fee, the receiver, the anchor and the keys are those that the proof is asked about; both
 nullifiers go in one after the other; no gas is accepted before a return is known to be of the pool; and the limit
-of the gas is the one that was paid for. Thirty-one planted errors are refuted.
+of the gas is the one that was paid for. A check that the compiler would leave out, since it is not marked, is refused. Forty-three planted errors are
+refuted.
 
 Not covered: the trees, hashes, signatures and the circuit, which are models that can refuse; so it is assumed that a move makes no
-value and that a note is spent once. The compiler, and that a transaction uses no more gas than
-the limits allow for (`gas_ceiling_bound.rs`). Both nodes run the same code, so there is one proof.
+value and that a note is spent once. Also the compiler; that a transaction uses no more gas than
+the limits allow for (`gas_ceiling_bound.rs`); and that the instruction for the fee of a message gives what the sending is charged. Both nodes run the same code, so there is one proof.
 
 ## The money of a block
 
@@ -360,10 +362,10 @@ the limits allow for (`gas_ceiling_bound.rs`). Both nodes run the same code, so 
   ask (`accepted_conserves`).
 
 `esbmc/counted.cpp` proves what `InMsg::get_import_fees` and `OutMsg::get_export_value` count for each kind of
-message, at version 12 and later, and what part of a fee is burned. `esbmc/block.cpp` proves `unpack_precheck_value_flow`,
+message but the two of discarded ones, which the nodes refuse, at version 12 and later, and what part of a fee is burned, for fees of 64 bits. `esbmc/block.cpp` proves `unpack_precheck_value_flow`,
 `postcheck_value_flow` and the lines that read the fees of the shards and the totals of the new state, for a block of the
 masterchain, of the basechain and of another chain: a block is accepted exactly if its declared flow is the one of the
-rules. Thirty-five planted errors are refuted.
+rules. Thirty-six planted errors are refuted.
 
 Numbers, cells and dictionaries are models: the sum that a dictionary keeps is any sum, and that it is the sum of
 its entries is not proved here. There are two other currencies, one that is named and one for all the rest. What

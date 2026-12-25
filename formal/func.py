@@ -78,6 +78,9 @@ def function(text: str, name: str) -> str:
             body = body.replace("return ();", "return;")
     else:
         result = TYPES[kinds[0]]
+    if result == "void" and "impure" not in head[3].split():
+        # The compiler leaves out a call of it.
+        raise NotKnown(f"{name} is not impure")
     body = SEVERAL.sub(results, "{" + body)[1:]
     whole = f"{result} {name}({head[2]}) {{{body}\n}}\n"
     whole = re.sub(r"(\w)\?(?=[\s(),;])", r"\1_q", whole).replace("~", ".")

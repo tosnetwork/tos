@@ -511,9 +511,9 @@ inline void flow(bool master, int workchain) {
                            paid = any_money(), owed = any_money(), owes = any_money(), balance = any_money(),
                            shard_paid = any_money(), shard_made = any_money();
   const Int import_fees = amount();
-  // A shard makes a part of the fees that it hands on.
-  __ESBMC_assume(shard_made.tomis.n <= shard_paid.tomis.n && shard_made.extra.one <= shard_paid.extra.one &&
-                 shard_made.extra.rest <= shard_paid.extra.rest);
+  // What the shards made is a part of the fees that they hand on, or the block is refused.
+  const bool part_of = shard_made.tomis.n <= shard_paid.tomis.n && shard_made.extra.one <= shard_paid.extra.one &&
+                       shard_made.extra.rest <= shard_paid.extra.rest;
   q.ps_ = {{{Root::Accounts, before, {}, nondet_bool(), false}}, owed};
   q.ns_ = {{{Root::Accounts, after, {}, nondet_bool(), false}}, {}};
   q.in_msg_dict_ = {{Root::Came, came, td::RefInt256{true, import_fees}, nondet_bool(), false}};
@@ -536,7 +536,7 @@ inline void flow(bool master, int workchain) {
   const Int own = master ? amount() : 0, of_shards = master ? amount() : 0;
   parts[0] = {paid.tomis.n + import_fees, own};
   parts[1] = {shard_paid.tomis.n - shard_made.tomis.n, of_shards};
-  __ESBMC_assume(own <= parts[0].of && of_shards <= parts[1].of);
+  __ESBMC_assume(own <= parts[0].of && of_shards <= (parts[1].of < 0 ? 0 : parts[1].of));
   burnt = 0;
 
   // In the order of the node. Only the masterchain destroys what an account of it gets.
@@ -564,7 +564,7 @@ inline void flow(bool master, int workchain) {
       q.recover_create_msg_.there == !nothing(declared.recovered) && q.mint_msg_.there == !nothing(declared.minted);
   const bool only_master =
       master ? declared.minted.tomis.n == 0 && q.mint.known && same(declared.minted, q.mint.amount) &&
-                   same(declared.fees_imported, shard_paid) && shards_readable
+                   same(declared.fees_imported, shard_paid) && shards_readable && part_of
              : nothing(declared.minted) && nothing(declared.recovered) && nothing(declared.fees_imported);
   const bool carried =
       same(balance, after) &&

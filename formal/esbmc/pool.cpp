@@ -43,6 +43,9 @@ struct Outcome {
   num limit, asked, coins[2], read, amount, fee, note, leaf, leaf_at, appended, digest, nullifier[2], inserted;
   num reserve, mode, out, preserved_root, preserved_epoch, owner;
   int frontier, anchors, outgoing, recipient, body, recovery_data;
+  // What arrived, by its place, and what the bundles held.
+  num word[8], anchor_root, bodies[3], returned[4];
+  int data[4], keys[4];
   num root, null_root, null_next, epoch;
 } out;
 
@@ -86,7 +89,15 @@ struct slice {
       // The last of the four bits says that the message came back.
       return from == kHeader ? 2 * below(4) + (in.order == kBack || in.order == kStray) : in.op;
     }
-    return width == 256 ? below(static_cast<num>(1) << 126) : below(static_cast<num>(1) << width);
+    num n = width == 256 ? below(static_cast<num>(1) << 126) : below(static_cast<num>(1) << width);
+    if (from == kBody) {
+      assert(at < 8);
+      out.word[at] = n;
+      if (in.order == kDeposit && width == 256) {
+        out.owner = n;
+      }
+    }
+    return n;
   }
   num load_coins() {
     if (from > kNone) {
@@ -117,7 +128,11 @@ struct slice {
       assert(ref < cells[from].refs);
       return {cells[from].ref[ref++]};
     }
-    return other();
+    cell c = other();
+    if (in.order == kDeposit) {
+      out.data[0] = c.id;
+    }
+    return c;
   }
   slice load_msg_addr() {
     // Of the header, it is who sent the message.
@@ -134,8 +149,9 @@ struct slice {
   num slice_bits() const {
     assert(from <= kNone);
     num n = below(1024);
+    // What is not of the pool may be short too.
     __ESBMC_assume(in.order != kPlain || n < 32);
-    __ESBMC_assume(in.order == kPlain || n >= 32);
+    __ESBMC_assume(in.order == kPlain || in.order == kStray || n >= 32);
     return n;
   }
   num slice_empty_q() const {
@@ -248,6 +264,9 @@ void refuse(num code) {
   assert(code != 191 || was.held == 0);
   assert(code != 180 && code != 181 && code != 182);
   assert(code != 201 || in.order == kUnknown);
+  // There is no other reason.
+  assert(code == 1 || code == 190 || code == 191 || (code >= 200 && code <= 204) || code == 230 || code == 237 ||
+         (code >= 242 && code <= 245));
   // Nothing of the pool is spent on a message that it does not know.
   assert(!out.accepted || out.authentic);
   __ESBMC_assume(false);
@@ -336,11 +355,14 @@ cell frontier_store_parse(cell store) {
 num output_data_hash(cell data) {
   return data.id;
 }
-num note_body_commitment(num, num amount, num) {
+num note_body_commitment(num owner, num amount, num data) {
+  assert(owner == out.owner && data == (in.order == kDeposit ? out.data[0] : out.recovery_data));
   out.note = amount;
-  return below(kWord);
+  out.bodies[0] = below(kWord);
+  return out.bodies[0];
 }
-num note_commitment(num, num index) {
+num note_commitment(num body, num index) {
+  assert(out.appended < 3 && body == out.bodies[static_cast<int>(out.appended)] && "the note of the leaf");
   out.leaf_at = index;
   out.leaf = below(kWord);
   return out.leaf;
@@ -384,14 +406,18 @@ proof_bundle_parse_results proof_bundle_parse(cell) {
   may_refuse();
   out.nullifier[0] = below(kWord);
   out.nullifier[1] = below(kWord);
-  return {below(kWord), out.nullifier[0], out.nullifier[1], other(), other()};
+  out.anchor_root = below(kWord);
+  return {out.anchor_root, out.nullifier[0], out.nullifier[1], other(), other()};
 }
 struct note_bodies_parse_results {
   num v0, v1, v2;
 };
 note_bodies_parse_results note_bodies_parse(cell) {
   may_refuse();
-  return {below(kWord), below(kWord), below(kWord)};
+  for (int i = 0; i < 3; i++) {
+    out.bodies[i] = below(kWord);
+  }
+  return {out.bodies[0], out.bodies[1], out.bodies[2]};
 }
 struct groth16_proof_parse_results {
   slice v0, v1;
@@ -409,14 +435,23 @@ output_bundle_parse_results output_bundle_parse(cell) {
   out.owner = below(kWord);
   cell data = other();
   out.recovery_data = data.id;
-  return {out.owner, other(), other(), other(), data};
+  cell first = other(), second = other(), third = other();
+  out.data[0] = first.id;
+  out.data[1] = second.id;
+  out.data[2] = third.id;
+  return {out.owner, first, second, third, data};
 }
 struct auth_bundle_parse_results {
   cell v0, v1, v2, v3;
 };
 auth_bundle_parse_results auth_bundle_parse(cell) {
   may_refuse();
-  return {other(), other(), other(), other()};
+  cell key_0 = other(), signature_0 = other(), key_1 = other(), signature_1 = other();
+  out.keys[0] = key_0.id;
+  out.keys[1] = signature_0.id;
+  out.keys[2] = key_1.id;
+  out.keys[3] = signature_1.id;
+  return {key_0, signature_0, key_1, signature_1};
 }
 struct witness_bundle_parse_results {
   cell v0, v1;
@@ -425,8 +460,8 @@ witness_bundle_parse_results witness_bundle_parse(cell) {
   may_refuse();
   return {other(), other()};
 }
-void check_intent_validity(num, num at) {
-  assert(at == in.now);
+void check_intent_validity(num until, num at) {
+  assert(at == in.now && until == out.word[5]);
   may_refuse();
 }
 num config_has_denomination(cell config, num amount) {
@@ -441,10 +476,15 @@ config_parse_results config_parse(cell config) {
   assert(config.id == was.config);
   return {below(kWord), below(kWord), below(kWord), in.agreed, below(17), other()};
 }
-tuple public_inputs_of(num, num first, num second, num, num, num, cell, cell, cell, cell, cell, num amount, num fee,
-                       slice recipient, num, num owner, cell recovery_data, num digest) {
+tuple public_inputs_of(num root, num first, num second, num body_0, num body_1, num body_2, cell data_0, cell data_1,
+                       cell data_2, cell key_0, cell key_1, num amount, num fee, slice recipient, num until, num owner,
+                       cell recovery_data, num digest) {
   may_refuse();
   assert(first == out.nullifier[0] && second == out.nullifier[1]);
+  assert(root == out.anchor_root && until == out.word[5]);
+  assert(body_0 == out.bodies[0] && body_1 == out.bodies[1] && body_2 == out.bodies[2]);
+  assert(data_0.id == out.data[0] && data_1.id == out.data[1] && data_2.id == out.data[2]);
+  assert(key_0.id == out.keys[0] && key_1.id == out.keys[2]);
   // What the proof is about is what is paid and to whom.
   assert(amount == out.coins[0] && fee == out.coins[1] && recipient.at == out.recipient);
   assert(owner == out.owner && recovery_data.id == out.recovery_data);
@@ -454,7 +494,8 @@ tuple public_inputs_of(num, num first, num second, num, num, num, cell, cell, ce
 num public_input_at(tuple, num index) {
   return 1000 + index;
 }
-void anchor_require_valid(cell anchors, num, num, num, num root, num at) {
+void anchor_require_valid(cell anchors, num kind, num id, num proved, num root, num at) {
+  assert(kind == out.word[3] && id == out.word[4] && proved == out.anchor_root && "the anchor of the proof");
   assert(anchors.id == was.anchors && root == was.root && at == in.now);
   may_refuse();
   out.anchored = true;
@@ -476,7 +517,9 @@ imt_insert_results imt_insert(num root, num next, num nullifier, cell) {
 struct authorize_intent_results {
   num v0, v1;
 };
-authorize_intent_results authorize_intent(cell, cell, cell, cell, num digest) {
+authorize_intent_results authorize_intent(cell key_0, cell signature_0, cell key_1, cell signature_1, num digest) {
+  assert(key_0.id == out.keys[0] && signature_0.id == out.keys[1] && key_1.id == out.keys[2] &&
+         signature_1.id == out.keys[3]);
   may_refuse();
   assert(digest == out.digest);
   out.authorized = true;
@@ -487,7 +530,9 @@ void groth16_require_valid(cell vk, slice, slice, slice, tuple) {
   may_refuse();
   out.proved = true;
 }
-cell payout_record(num digest, num, num, num owner, cell recovery_data) {
+cell payout_record(num digest, num recovery, num recipient, num owner, cell recovery_data) {
+  // The places of the two hashes among the public inputs.
+  assert(recovery == 1016 && recipient == 1013);
   assert(digest == out.digest && owner == out.owner && recovery_data.id == out.recovery_data);
   return other();
 }
@@ -510,9 +555,15 @@ recovery_parse_payout_results recovery_parse_payout(cell) {
   out.owner = below(kWord);
   cell data = other();
   out.recovery_data = data.id;
-  return {below(kWord), below(kWord), below(kWord), below(kWord), out.owner, data};
+  for (int i = 0; i < 4; i++) {
+    out.returned[i] = below(kWord);
+  }
+  return {out.returned[0], out.returned[1], out.returned[2], out.returned[3], out.owner, data};
 }
-void recovery_require_authentic(slice sender, num, num, num, num, num owner, cell recovery_data) {
+void recovery_require_authentic(slice sender, num query, num digest, num recovery, num recipient, num owner,
+                                cell recovery_data) {
+  assert(query == out.returned[0] && digest == out.returned[1] && recovery == out.returned[2] &&
+         recipient == out.returned[3]);
   assert(sender.at == out.recipient && owner == out.owner && recovery_data.id == out.recovery_data);
   may_refuse();
   out.authentic = true;
@@ -537,7 +588,7 @@ void start(Order order) {
   in.now = below(kLeaves);
   in.knows_amount = nondet_bool();
   // The value is in the balance.
-  __ESBMC_assume(in.value <= in.balance && in.most > 0);
+  __ESBMC_assume(in.value <= in.balance);
   was = {below(kWord),
          below(kLeaves + 1),
          below(kLeaves),
