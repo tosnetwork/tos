@@ -282,8 +282,10 @@ def cppOf (source space : String) (rules : List Rule) : List String :=
    "#pragma once", "", s!"namespace {space} \{", "", "using u128 = __uint128_t;"] ++
   rules.flatMap (fun r =>
     let params := ", ".intercalate (r.params.map ("u128 " ++ ·))
-    ["", s!"// {r.what}", s!"inline u128 {r.name}({params}) \{",
-     s!"  return {r.body.show cpp r.params};", "}"]) ++
+    let body := s!"  return {r.body.show cpp r.params};"
+    -- A formatter would break a longer line, and the file would no longer be what is printed.
+    let lines := if body.length ≤ 120 then [body] else ["  // clang-format off", body, "  // clang-format on"]
+    ["", s!"// {r.what}", s!"inline u128 {r.name}({params}) \{"] ++ lines ++ ["}"]) ++
   ["", s!"}  // namespace {space}"]
 
 def cppFile : List String := cppOf "Printed" "rules" rules

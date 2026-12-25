@@ -22,9 +22,9 @@ inline u128 up_to(u128 time, u128 hash, u128 to_time, u128 to_hash) {
 
 // 1: a record counts the message as processed, 0: it does not.
 inline u128 counts(u128 up_to, u128 has_next, u128 near, u128 has_now, u128 queued, u128 end) {
-  return (up_to == u128{0}
-              ? u128{0}
-              : (has_next == u128{0} ? u128{0} : (queued < end ? u128{1} : (near == u128{0} ? u128{0} : has_now))));
+  // clang-format off
+  return (up_to == u128{0} ? u128{0} : (has_next == u128{0} ? u128{0} : (queued < end ? u128{1} : (near == u128{0} ? u128{0} : has_now))));
+  // clang-format on
 }
 
 // 1: the first record says all that the second one says, 0: it does not.
