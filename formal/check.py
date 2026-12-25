@@ -2197,11 +2197,11 @@ BY_BIT = (
     "a_label",
     'w.count == 2 && wrote(w, 0, 6 + label.bit, 3) && wrote(w, 1, label.len, width) && w.label < 0 && "one bit and how many of it"',
 )
-AMOUNT = (
+BYTES_OF_AMOUNT = (
     "an_amount",
     '(!taken || (cb.w.count == 2 && wrote(cb.w, 0, bytes, type.ln) && wrote(cb.w, 1, n, 8 * bytes))) && "the length in bytes, and the bytes"',
 )
-FIRST = (
+FIRST_BYTE = (
     "a_text",
     'byte(0) == encoding_rules::first(c.refs_cnt_, c.is_special_) && "the first byte"',
 )
@@ -2223,10 +2223,10 @@ WRITTEN_MUTANTS = (
     (DICT_CPP, "return append_dict_label_same(cb, *label, len, max_len);", "return append_dict_label_same(cb, *label, len, len);",
      "a_label", BY_BIT),
     (PARSE_CPP, "cb.store_long_bool((k + 7) >> 3, ln) && cb.store_int256_bool(value, (k + 7) & -8, false);",
-     "cb.store_long_bool((k + 8) >> 3, ln) && cb.store_int256_bool(value, (k + 8) & -8, false);", "an_amount", AMOUNT),
+     "cb.store_long_bool((k + 8) >> 3, ln) && cb.store_int256_bool(value, (k + 8) & -8, false);", "an_amount", BYTES_OF_AMOUNT),
     (PARSE_CPP, "cb.store_long_bool((k + 7) >> 3, ln) && cb.store_int256_bool(value, (k + 7) & -8, false);",
-     "cb.store_long_bool((k + 7) >> 3, ln == 4 ? 4 : 3) && cb.store_int256_bool(value, (k + 7) & -8, false);", "an_amount", AMOUNT),
-    (CELL_CPP, "refs_cnt_ + (is_special_ << 3)", "refs_cnt_ + (is_special_ << 4)", "a_text", FIRST),
+     "cb.store_long_bool((k + 7) >> 3, ln == 4 ? 4 : 3) && cb.store_int256_bool(value, (k + 7) & -8, false);", "an_amount", BYTES_OF_AMOUNT),
+    (CELL_CPP, "refs_cnt_ + (is_special_ << 3)", "refs_cnt_ + (is_special_ << 4)", "a_text", FIRST_BYTE),
     (CELL_CPP, "((bit_length_ & 7) != 0)", "((bit_length_ & 3) != 0)", "a_text", SECOND),
     (CELL_CPP, "        last_byte |= 1;", "        last_byte |= 0;", "a_text", FILLED),
     (CELL_CPP, "      add_byte_to_hash((depth >> 8) & 255);\n", "      add_byte_to_hash(0);\n", "a_text", DEPTH),
