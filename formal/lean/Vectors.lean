@@ -35,6 +35,7 @@ or the code of the refusal, and NET REST what the message carries.
 
 rules.h, rules.rs: the same definition as source for the checkers (`Transfer/Printed.lean`).
 -/
+import Transfer.Pool
 import Simplex.Quorum
 import Simplex.Vote
 import Transfer.Printed

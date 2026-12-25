@@ -5,7 +5,8 @@
 
   check.py theorems   build the Lean proofs, audit their axioms, compare the exported tables
   check.py bounded    check both quorum paths, send settlement, admission, storage, trials, publication,
-                      cell construction, action completion, the receiving side, the prices and the rent
+                      cell construction, action completion, the receiving side, the prices, the rent
+                      and the shielded pool contract
   check.py mutants    break each checked piece and require the check to fail
   check.py copy       prove the cell bit copy and refute its mutations
   check.py data       verify ordinary cell payloads and no-hash serialization
@@ -92,6 +93,8 @@ def theorems(lean: Path = FORMAL / "lean") -> None:
         ("kept", "kept"),
     ):
         printed += [(name + kind, FORMAL / "rules" / (file + kind)) for kind in (".h", ".rs")]
+    # The pool is a contract: there is one source of it, which both nodes run.
+    printed.append(("pool.h", FORMAL / "rules" / "pool.h"))
     for name, file in printed:
         code, output = run(str(lean / ".lake/build/bin/vectors"), name)
         if code != 0 or output != file.read_text():

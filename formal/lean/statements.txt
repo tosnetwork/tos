@@ -435,3 +435,154 @@ Transfer.accrued_split : ∀ (ps : List Transfer.Period) (s : Transfer.Size) {pa
   Transfer.Ordered ps →
     ∀ (s : Transfer.Size) {paid now : Nat},
       paid ≤ now → Transfer.Printed.roundUp.apply [Transfer.Printed.rent s paid now ps] = Transfer.accrued ps s paid now
+@Transfer.le_sum_map : ∀ {B : Type} (f : B → Nat) {l : List B} {b : B}, b ∈ l → f b ≤ (List.map f l).sum
+@Transfer.Net.holds_within : ∀ {A : Type} {n : Transfer.Net A} {as : List A} {a : A} {m : Transfer.Msg A},
+  a ∈ as → m ∈ n.transit → n.balance a + m.value + m.fwdFee ≤ Transfer.Net.total as n
+@Transfer.Net.Path.fits : ∀ {A : Type} [inst : DecidableEq A] {p : A → Transfer.Prices A},
+  (∀ (a : A), (p a).Sane) →
+    ∀ {as : List A},
+      as.Nodup →
+        ∀ {m n : Transfer.Net A},
+          Transfer.Net.Path p as m n →
+            ∀ {limit : Nat},
+              Transfer.Net.total as m < limit →
+                ∀ {a : A}, a ∈ as → ∀ {x : Transfer.Msg A}, x ∈ n.transit → n.balance a + x.value < limit
+@Transfer.run_sends : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {b : Nat} {m : Transfer.Inbound A}
+  {o : Transfer.Observed A} {r : Transfer.Outcome A},
+  Transfer.run p self b m o = some r →
+    ∀ {x : Transfer.Msg A}, r.out = some x → x.src = self ∧ (x.bounced = true → x.bounce = false)
+@Transfer.Net.Path.returned_once : ∀ {A : Type} [inst : DecidableEq A] {p : A → Transfer.Prices A} {as : List A}
+  {m n : Transfer.Net A},
+  Transfer.Net.Path p as m n →
+    (∀ (x : Transfer.Msg A), x ∈ m.transit → x.bounced = true → x.bounce = false) →
+      ∀ (x : Transfer.Msg A), x ∈ n.transit → x.bounced = true → x.bounce = false
+@Transfer.received_sends_nothing : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {balance rent : Nat}
+  {m : Transfer.Msg A} {gas fine : Nat} {returned : Bool} {size : Transfer.Size} {r : Transfer.Received A},
+  m.bounce = false → Transfer.received p self balance rent m gas fine returned size = some r → r.out = none
+@Transfer.Stays.conserves : ∀ {A : Type} {p : Transfer.Prices A},
+  p.Sane →
+    ∀ {self : A} {balance after fees : Nat} {x : Transfer.Msg A},
+      Transfer.Stays p self balance x after fees → balance + x.value = after + fees
+@Transfer.returned_stays : ∀ {A : Type} {p : Transfer.Prices A} {self : A} {balance rent : Nat} {x : Transfer.Msg A}
+  {gas fine : Nat} {returned : Bool} {size : Transfer.Size} {r : Transfer.Received A},
+  x.bounce = false →
+    Transfer.received p self balance rent x gas fine returned size = some r →
+      Transfer.Stays p self balance x r.balance r.fees
+@Transfer.there_and_back : ∀ {A : Type} {p q : Transfer.Prices A},
+  p.Sane →
+    q.Sane →
+      ∀ {sender receiver : A} {left held rent gas fine after last : Nat} {returned : Bool} {size : Transfer.Size}
+        {m x : Transfer.Msg A} {r : Transfer.Received A},
+        m.src = sender →
+          Transfer.received q receiver held rent m gas fine returned size = some r →
+            r.out = some x →
+              Transfer.Stays p sender left x after last →
+                x.dst = sender ∧
+                  x.bounce = false ∧
+                    x.bounced = true ∧
+                      x.value + (q.route sender).forward size + gas + fine = m.value ∧
+                        r.balance = held - r.rentFee ∧
+                          left + held + m.held = after + r.balance + (m.fwdFee + r.fees + x.fwdFee + last)
+@Transfer.there_and_back_to_oneself : ∀ {A : Type} {p : Transfer.Prices A},
+  p.Sane →
+    ∀ {self : A} {left rent gas fine after last : Nat} {returned : Bool} {size : Transfer.Size} {m x : Transfer.Msg A}
+      {r : Transfer.Received A},
+      Transfer.received p self left rent m gas fine returned size = some r →
+        r.out = some x →
+          Transfer.Stays p self r.balance x after last → left + m.held = after + (m.fwdFee + r.fees + x.fwdFee + last)
+@Transfer.failed_transfer : ∀ {A : Type} {p q : Transfer.Prices A},
+  p.Sane →
+    q.Sane →
+      ∀ {sender receiver : A} {had held rent gas fine after last : Nat} {returned : Bool} {size sizeIn : Transfer.Size}
+        {o : Transfer.Observed A} {s : Transfer.Outcome A} {m x : Transfer.Msg A} {r : Transfer.Received A},
+        Transfer.run p sender had (Transfer.Inbound.external sizeIn) o = some s →
+          s.out = some m →
+            Transfer.received q receiver held rent m gas fine returned size = some r →
+              r.out = some x →
+                Transfer.Stays p sender s.balance x after last →
+                  had + held = after + r.balance + (s.fees + m.fwdFee + r.fees + x.fwdFee + last)
+@Transfer.arrived_transfer : ∀ {A : Type} {p q : Transfer.Prices A},
+  p.Sane →
+    q.Sane →
+      ∀ {sender receiver : A} {had held after last : Nat} {sizeIn : Transfer.Size} {o : Transfer.Observed A}
+        {s : Transfer.Outcome A} {m : Transfer.Msg A},
+        Transfer.run p sender had (Transfer.Inbound.external sizeIn) o = some s →
+          s.out = some m →
+            Transfer.Stays q receiver held m after last →
+              m.src = sender ∧ had + held = s.balance + after + (s.fees + m.fwdFee + last)
+@Transfer.carried_there_and_back : ∀ {had came held : Nat},
+  came ≤ had →
+    ∀ (b : Transfer.Bounce),
+      have sender := Option.map (fun x => x.kept) (Transfer.carriedOn had 0 came);
+      have receiver := Transfer.carried Transfer.Bounce.sent held came;
+      sender = some (had - came) ∧
+        receiver.kept = held ∧
+          (Transfer.carried b (had - came) receiver.back).kept + (Transfer.carried b (had - came) receiver.back).back =
+            had
+@Transfer.Pool.deposit_backed : ∀ {s : Transfer.Pool.State} {balance value amount most gas : Nat}
+  {d : Transfer.Pool.Done},
+  gas ≤ most →
+    value ≤ balance →
+      Transfer.Pool.deposit s balance value amount most gas = some d →
+        Transfer.Pool.Covers d.state d.balance 0 ∧
+          d.state.owed = s.owed + amount ∧ balance - value + amount + (most - gas) ≤ d.balance
+@Transfer.Pool.move_backed : ∀ {s : Transfer.Pool.State} {balance value most gas : Nat} {d : Transfer.Pool.Done},
+  gas ≤ most →
+    value ≤ balance →
+      Transfer.Pool.move s balance value most gas = some d →
+        Transfer.Pool.Covers d.state d.balance 0 ∧ d.state.owed = s.owed ∧ balance - value + (most - gas) ≤ d.balance
+@Transfer.Pool.withdraw_backed : ∀ {s : Transfer.Pool.State} {balance value out fee forward most gas : Nat}
+  {d : Transfer.Pool.Done},
+  gas ≤ most →
+    value ≤ balance →
+      Transfer.Pool.withdraw s balance value out fee forward most gas = some d →
+        Transfer.Pool.Covers d.state d.balance 0 ∧
+          d.sent = out ∧
+            d.state.owed + out + fee = s.owed ∧
+              d.state.held = s.held + 1 ∧ balance - value + (most - gas) ≤ d.balance + out + forward ∧ forward ≤ fee
+@Transfer.Pool.recover_backed : ∀ {s : Transfer.Pool.State} {balance value most gas : Nat} {d : Transfer.Pool.Done},
+  gas ≤ most →
+    most < value →
+      Transfer.Pool.recover s balance value most gas = some d →
+        Transfer.Pool.Covers d.state d.balance 0 ∧ d.state.owed + most = s.owed + value
+@Transfer.Pool.recover_has_room : ∀ {s : Transfer.Pool.State},
+  s.used + s.held ≤ Transfer.Pool.leaves → s.held ≠ 0 → s.used + 1 + (s.held - 1) ≤ Transfer.Pool.leaves
+@Transfer.Pool.recover_taken_iff : ∀ {s : Transfer.Pool.State} {before value most gas : Nat},
+  most < value →
+    s.held ≠ 0 →
+      ((Transfer.Pool.recover s (before + value) value most gas).isSome = true ↔ Transfer.Pool.Covers s before 0)
+@Transfer.Pool.Step.covers : ∀ {p : Transfer.Pool.Prices} {v w : Transfer.Pool.World} {more : Nat},
+  Transfer.Pool.World.Covered p v more → Transfer.Pool.Step p v w → Transfer.Pool.World.Covered p w more
+@Transfer.Pool.Path.covers : ∀ {p : Transfer.Pool.Prices} {v w : Transfer.Pool.World} {more : Nat},
+  Transfer.Pool.World.Covered p v more → Transfer.Pool.Path p v w → Transfer.Pool.World.Covered p w more
+@Transfer.Pool.recovery_is_taken : ∀ {p : Transfer.Pool.Prices} {v w : Transfer.Pool.World} {more value gas : Nat},
+  Transfer.Pool.World.Covered p v more →
+    Transfer.Pool.Path p v w →
+      0 < w.flying →
+        w.state.held ≠ 0 →
+          p.back < value →
+            w.rent ≤ more + p.back → (Transfer.Pool.recover w.state (w.balance + value) value p.back gas).isSome = true
+@Transfer.Pool.Step.room : ∀ {p : Transfer.Pool.Prices} {v w : Transfer.Pool.World},
+  v.Room → Transfer.Pool.Step p v w → w.Room
+@Transfer.Pool.Path.room : ∀ {p : Transfer.Pool.Prices} {v w : Transfer.Pool.World},
+  v.Room → Transfer.Pool.Path p v w → w.Room
+Transfer.Pool.rent_can_refuse : ∃ s d,
+  Transfer.Pool.withdraw s 1010 10 100 5 5 10 9 = some d ∧
+    Transfer.Pool.Covers d.state d.balance 0 ∧ Transfer.Pool.recover d.state (d.balance - 2 + 90) 90 1 1 = none
+Transfer.Pool.Printed.funded_is_printed : ∀ (value amount most : Nat),
+  (Transfer.Pool.Printed.fundedRule.apply [value, amount, most] = 1) = (amount + most ≤ value)
+Transfer.Pool.Printed.room_is_printed : ∀ (s : Transfer.Pool.State) (outputs holds : Nat),
+  Transfer.Pool.Printed.roomRule.apply [s.used, outputs, s.held, holds] = (Transfer.Pool.room s outputs holds).toNat
+Transfer.Pool.Printed.backed_is_printed : ∀ (balance most owed floor : Nat),
+  Transfer.Pool.Printed.backedRule.apply [balance, most, owed, floor] =
+    (Transfer.Pool.backed balance most owed floor).toNat
+Transfer.Pool.Printed.payable_is_printed : ∀ (owed out fee forward : Nat),
+  (Transfer.Pool.Printed.payableRule.apply [owed, out, fee, forward] = 1) = (forward ≤ fee ∧ out + fee ≤ owed)
+Transfer.Pool.Printed.deposit_is_printed : ∀ (s : Transfer.Pool.State) (balance value amount most gas : Nat),
+  Transfer.Pool.Printed.deposited s balance value amount most gas =
+    Transfer.Pool.deposit s balance value amount most gas
+Transfer.Pool.Printed.withdraw_is_printed : ∀ (s : Transfer.Pool.State) (balance value out fee forward most gas : Nat),
+  Transfer.Pool.Printed.withdrawn s balance value out fee forward most gas =
+    Transfer.Pool.withdraw s balance value out fee forward most gas
+Transfer.Pool.Printed.recover_is_printed : ∀ (s : Transfer.Pool.State) (balance value most gas : Nat),
+  Transfer.Pool.Printed.recovered s balance value most gas = Transfer.Pool.recover s balance value most gas
