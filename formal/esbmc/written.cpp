@@ -193,7 +193,7 @@ char text[512];
 namespace td {
 struct Slice {
   // -1: the data of the cell; 0 to 3: the hash of a cell in it.
-  int what;
+  std::int64_t what;
   std::size_t from, length;
   Slice data() const {
     return *this;
@@ -221,7 +221,7 @@ inline void memcpy(char* to, td::Slice slice, std::size_t size) {
   assert(size == slice.size());
   assert(copied < kCopies);
   copies[copied].to = static_cast<int>(to - text);
-  copies[copied].what = slice.what;
+  copies[copied].what = static_cast<int>(slice.what);
   copies[copied].from = static_cast<int>(slice.from);
   copies[copied].size = static_cast<int>(slice.size());
   copied++;
@@ -234,13 +234,12 @@ struct CellHash {
   }
 };
 struct Inner {
-  int which;
-  std::uint16_t depth;
+  int which, depth;
   const Inner* operator->() const {
     return this;
   }
   std::uint16_t get_depth(int) const {
-    return depth;
+    return static_cast<std::uint16_t>(depth);
   }
   CellHash get_hash(int) const {
     return {which};
@@ -250,8 +249,9 @@ struct Cell {
   enum class SpecialType { Ordinary, PrunnedBranch, Library, MerkleProof, MerkleUpdate };
 };
 struct Mask {
+  int none;
   Mask apply(int) const {
-    return {};
+    return *this;
   }
   int get_mask() const {
     return 0;
@@ -267,15 +267,16 @@ struct SHA256 {
   }
 };
 }  // namespace digest
+// The members are in an order that leaves no room between them, for which the solvers have no type.
 struct Checker {
   static constexpr int max_level = 3;
-  bool is_special_;
+  td::Slice data_;
+  int is_special_;
   Cell::SpecialType type_;
   Inner refs_[kCells];
-  int refs_cnt_;
-  td::Slice data_;
-  int bit_length_;
+  int refs_cnt_, bit_length_;
   Mask level_mask_;
+  int none;
   CellHash hash_[max_level + 1];
   void compute_hash(int level, int last_computed_hash) {
     int pointer = 0;

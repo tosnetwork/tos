@@ -1463,7 +1463,10 @@ ENOUGH = ("ends", "room() && is_backed()")
 RECOVERED = ("ends", "was.held > 0 && (!note || is_backed())")
 PAYABLE = ("ends", "payable() && in.knows_amount && out.coins[1] == in.agreed")
 RESERVED = ("ends", "out.reserve == owed_after() + was.floor && out.mode == 17")
-MESSAGE = ("ends", "holds(m, 0, 24, 6) && holds(m, 1, out.recipient, kAddress) && holds(m, 2, out.coins[0], kCoins)")
+MESSAGE = (
+    "ends",
+    "holds(m, 0, 24, 6) && holds(m, 1, out.recipient, kAddress) && holds(m, 2, out.coins[0], kCoins)",
+)
 # File, edit, harness and required property.
 POOL_MUTANTS = (
     (MAIN, "  throw_unless(202, config_has_denomination(config, deposit_amount));\n", "", "deposit", NOTE),
@@ -1537,7 +1540,9 @@ def pool(broken: bool) -> None:
     with tempfile.TemporaryDirectory() as tmp:
 
         def run_one(harness: str, *options: str) -> tuple[int, str]:
-            return source.esbmc(harness, Path(tmp), "--bitwuzla", "--overflow-check", "--unwind", "14", *options)
+            return source.esbmc(
+                harness, Path(tmp), "--bitwuzla", "--overflow-check", "--unwind", "14", *options
+            )
 
         text = Path(tmp) / "pool.inc"
         text.write_text(pool_text())
@@ -1643,12 +1648,21 @@ def block_texts(edit: tuple[str, str, str] | None = None) -> dict[str, str]:
 
 
 RIGHT = ("flow", '(!taken || right) && "a block that is accepted has the flow of the rules"')
-HONEST = ("flow", '(taken || !right || !all_read) && "a block with the flow of the rules is not refused"')
+HONEST = (
+    "flow",
+    '(taken || !right || !all_read) && "a block with the flow of the rules is not refused"',
+)
 PART = ("operator/", 'p.x.value() == part.of && "what the burned part is of"')
 BLOCK_MUTANTS = (
     (BLOCK_CPP, "imported + fees_imported + created", "imported + created", "masterchain", RIGHT),
     (BLOCK_CPP, "created + minted + recovered ==", "created + minted ==", "masterchain", RIGHT),
-    (BLOCK_CPP, "exported + fees_collected + burned;", "exported + fees_collected;", "masterchain", RIGHT),
+    (
+        BLOCK_CPP,
+        "exported + fees_collected + burned;",
+        "exported + fees_collected;",
+        "masterchain",
+        RIGHT,
+    ),
     (BLOCK_CPP, "from_prev_blk + imported", "imported", "basechain", RIGHT),
     (
         BLOCK_CPP,
@@ -1657,9 +1671,27 @@ BLOCK_MUTANTS = (
         "basechain",
         RIGHT,
     ),
-    (QUERY_CPP, "if (!is_masterchain() && !value_flow_.minted.is_zero()) {", "if (false) {", "basechain", RIGHT),
-    (QUERY_CPP, "if (!is_masterchain() && !value_flow_.recovered.is_zero()) {", "if (false) {", "basechain", RIGHT),
-    (QUERY_CPP, "if (!value_flow_.fees_imported.is_zero() && !is_masterchain()) {", "if (false) {", "basechain", RIGHT),
+    (
+        QUERY_CPP,
+        "if (!is_masterchain() && !value_flow_.minted.is_zero()) {",
+        "if (false) {",
+        "basechain",
+        RIGHT,
+    ),
+    (
+        QUERY_CPP,
+        "if (!is_masterchain() && !value_flow_.recovered.is_zero()) {",
+        "if (false) {",
+        "basechain",
+        RIGHT,
+    ),
+    (
+        QUERY_CPP,
+        "if (!value_flow_.fees_imported.is_zero() && !is_masterchain()) {",
+        "if (false) {",
+        "basechain",
+        RIGHT,
+    ),
     (
         QUERY_CPP,
         "if (value_flow_.minted.tomis.not_null() && td::sgn(value_flow_.minted.tomis) != 0) {",
@@ -1675,16 +1707,52 @@ BLOCK_MUTANTS = (
         "masterchain",
         RIGHT,
     ),
-    (QUERY_CPP, "if (value_flow_.minted.is_zero() && mint_msg_.not_null()) {", "if (false) {", "masterchain", RIGHT),
-    (QUERY_CPP, "    create_fee = masterchain_create_fee_;", "    create_fee = basechain_create_fee_;", "masterchain", RIGHT),
-    (QUERY_CPP, "    create_fee = td::make_refint(0);", "    create_fee = basechain_create_fee_;", "other_chain", RIGHT),
+    (
+        QUERY_CPP,
+        "if (value_flow_.minted.is_zero() && mint_msg_.not_null()) {",
+        "if (false) {",
+        "masterchain",
+        RIGHT,
+    ),
+    (
+        QUERY_CPP,
+        "    create_fee = masterchain_create_fee_;",
+        "    create_fee = basechain_create_fee_;",
+        "masterchain",
+        RIGHT,
+    ),
+    (
+        QUERY_CPP,
+        "    create_fee = td::make_refint(0);",
+        "    create_fee = basechain_create_fee_;",
+        "other_chain",
+        RIGHT,
+    ),
     (QUERY_CPP, "if (cc != value_flow_.from_prev_blk) {", "if (false) {", "basechain", RIGHT),
     (QUERY_CPP, "if (cc != value_flow_.to_next_blk) {", "if (false) {", "basechain", RIGHT),
     (QUERY_CPP, "if (cc != value_flow_.imported) {", "if (false) {", "basechain", RIGHT),
     (QUERY_CPP, "if (cc != value_flow_.exported) {", "if (false) {", "basechain", RIGHT),
-    (QUERY_CPP, "if (fees_imported != value_flow_.fees_imported) {", "if (false) {", "masterchain", RIGHT),
-    (QUERY_CPP, "calculate_burned_fees(transaction_fees_ + import_fees_);", "calculate_burned_fees(transaction_fees_);", "masterchain", PART),
-    (QUERY_CPP, "calculate_burned_fees(fees_imported - import_created_);", "calculate_burned_fees(fees_imported);", "masterchain", PART),
+    (
+        QUERY_CPP,
+        "if (fees_imported != value_flow_.fees_imported) {",
+        "if (false) {",
+        "masterchain",
+        RIGHT,
+    ),
+    (
+        QUERY_CPP,
+        "calculate_burned_fees(transaction_fees_ + import_fees_);",
+        "calculate_burned_fees(transaction_fees_);",
+        "masterchain",
+        PART,
+    ),
+    (
+        QUERY_CPP,
+        "calculate_burned_fees(fees_imported - import_created_);",
+        "calculate_burned_fees(fees_imported);",
+        "masterchain",
+        PART,
+    ),
     (
         QUERY_CPP,
         "value_flow_.created + transaction_fees_ + import_fees_ - fees_burned_;",
@@ -1692,9 +1760,21 @@ BLOCK_MUTANTS = (
         "masterchain",
         RIGHT,
     ),
-    (QUERY_CPP, "if (value_flow_.fees_collected != expected_fees) {", "if (false) {", "basechain", RIGHT),
+    (
+        QUERY_CPP,
+        "if (value_flow_.fees_collected != expected_fees) {",
+        "if (false) {",
+        "basechain",
+        RIGHT,
+    ),
     (QUERY_CPP, "if (total_burned_ != value_flow_.burned) {", "if (false) {", "masterchain", RIGHT),
-    (QUERY_CPP, "if (total_balance != value_flow_.to_next_blk) {", "if (false) {", "basechain", RIGHT),
+    (
+        QUERY_CPP,
+        "if (total_balance != value_flow_.to_next_blk) {",
+        "if (false) {",
+        "basechain",
+        RIGHT,
+    ),
     (
         QUERY_CPP,
         "if (total_validator_fees + value_flow_.recovered != old_total_validator_fees + value_flow_.fees_collected) {",
@@ -1702,7 +1782,13 @@ BLOCK_MUTANTS = (
         "masterchain",
         RIGHT,
     ),
-    (QUERY_CPP, "  total_burned_ += x;\n  fees_burned_ += x;\n", "  fees_burned_ += x;\n", "masterchain", HONEST),
+    (
+        QUERY_CPP,
+        "  total_burned_ += x;\n  fees_burned_ += x;\n",
+        "  fees_burned_ += x;\n",
+        "masterchain",
+        HONEST,
+    ),
 )
 COUNTED_AS = ("came", 'counted == allowed && "which records are counted"')
 CAME_FEE = (
@@ -1720,7 +1806,13 @@ WENT = (
 COUNTED_MUTANTS = (
     (PARSE_CPP, "!(cmp(fwd_fee, fwd_fee_remaining)))) {", "true)) {", "came", COUNTED_AS),
     (PARSE_CPP, "cmp(transit_fee, fwd_fee_remaining) <= 0)) {", "true)) {", "came", COUNTED_AS),
-    (PARSE_CPP, "t_Tomis.store_integer_ref(cb, std::move(transit_fee))", "t_Tomis.store_integer_ref(cb, fwd_fee_remaining)", "came", CAME_FEE),
+    (
+        PARSE_CPP,
+        "t_Tomis.store_integer_ref(cb, std::move(transit_fee))",
+        "t_Tomis.store_integer_ref(cb, fwd_fee_remaining)",
+        "came",
+        CAME_FEE,
+    ),
     (
         PARSE_CPP,
         "cb.append_cellslice_bool(t_Tomis.fetch(cs))  // fees_collected := fwd_fees\n               && t_CurrencyCollection.null_value(cb);",
@@ -1742,7 +1834,13 @@ COUNTED_MUTANTS = (
         "went",
         WENT,
     ),
-    (PARSE_CPP, "  return global_version >= 12 ? td::zero_refint()", "  return global_version >= 13 ? td::zero_refint()", "went", WENT),
+    (
+        PARSE_CPP,
+        "  return global_version >= 12 ? td::zero_refint()",
+        "  return global_version >= 13 ? td::zero_refint()",
+        "went",
+        WENT,
+    ),
     (
         CONFIG_H,
         "return x * fee_burn_num / td::make_refint(fee_burn_denom);",
@@ -1765,8 +1863,13 @@ def block(broken: bool) -> None:
                 (Path(tmp) / name).write_text(text)
 
         def run_one(source: Source, harness: str, *options: str) -> tuple[int, str]:
-            # Sums of a flow are linear arithmetic of integers; the part that is burned is a division.
-            way = ("--ir",) if source is BLOCK else ("--bitwuzla", "--overflow-check")
+            # Sums of a flow are linear arithmetic of integers; the part that is burned is a division, which only one
+            # of the solvers sees to be the same on both sides.
+            way = (
+                ("--ir",)
+                if source is BLOCK
+                else (*(() if harness == "burned_part" else ("--bitwuzla",)), "--overflow-check")
+            )
             return source.esbmc(harness, Path(tmp), *way, *options)
 
         write()
@@ -1831,10 +1934,17 @@ def queue_texts(edit: tuple[str, str, str] | None = None) -> dict[str, str]:
         return text[start_at : text.index(stop, start_at) + len(stop)]
 
     walk = whole(QUERY_CPP, "bool ValidateQuery::check_in_queue() {")
-    first, last = "  std::vector<block::OutputQueueMerger::Neighbor> neighbor_queues;\n", "  while (!nb_out_msgs.is_eof()) {\n"
+    first, last = (
+        "  std::vector<block::OutputQueueMerger::Neighbor> neighbor_queues;\n",
+        "  while (!nb_out_msgs.is_eof()) {\n",
+    )
     if walk.count(first) != 1 or walk.count(last) != 1:
         fail("unique boundaries of the merged queues in check_in_queue")
-    walk = walk[: walk.index(first)] + "  block::OutputQueueMerger nb_out_msgs;\n" + walk[walk.index(last) :]
+    walk = (
+        walk[: walk.index(first)]
+        + "  block::OutputQueueMerger nb_out_msgs;\n"
+        + walk[walk.index(last) :]
+    )
     return {
         "bits.inc": whole(BITS_H, "inline uint64 bits_negate64(uint64 x) {") + whole(BITS_H, "inline uint64 lower_bit64(uint64 x) {"),
         "shard.inc": whole(SHARD_H, "inline bool shard_is_ancestor(ShardId parent, ShardId child) {")
@@ -1848,11 +1958,17 @@ def queue_texts(edit: tuple[str, str, str] | None = None) -> dict[str, str]:
 
 
 HAS = ("shards", 'has == (queue_rules::has(size, p, a) == 1) && "which addresses a shard has"')
-ABOVE = ("shards", 'above == (queue_rules::above(size, p, part, c) == 1) && "which shard was split into which"')
+ABOVE = (
+    "shards",
+    'above == (queue_rules::above(size, p, part, c) == 1) && "which shard was split into which"',
+)
 COUNTS = ("one_record", 'r.already_processed(message()) == counts(r) && "what a record counts"')
 COVERS = ("one_record", 'r.contains(s) == covers(r, s) && "what a record covers"')
 UPDATE = ("update", 'ok == (all && more <= 1) && "which update is taken"')
-LEFT = ("compacted", '(i >= before.list.n || covered(l, before.list.at[i])) && "what is left covers every record"')
+LEFT = (
+    "compacted",
+    '(i >= before.list.n || covered(l, before.list.at[i])) && "what is left covers every record"',
+)
 SOME = (
     "some_record",
     'l.already_processed(message()) == (l.owner.workchain == letter.next.workchain && tos::shard_contains(l.owner.shard, letter.next.account_id_prefix) && any) && "what a shard has processed"',
@@ -1861,7 +1977,10 @@ PASSES = (
     "one_message",
     'taken == (letter.readable && letter.keyed && letter.time == time && ours && right) && "which messages of a queue pass"',
 )
-BROUGHT = ("walk", '(!taken || right) && "a block that is accepted brought each message that counts, and no other"')
+BROUGHT = (
+    "walk",
+    '(!taken || right) && "a block that is accepted brought each message that counts, and no other"',
+)
 HERE = ("one_message", 'here == (after && !before) && "what this block brought"')
 QUEUE_MUTANTS = (
     (SHARD_H, "  td::uint64 x = td::lower_bit64(parent);\n  return !((parent ^ child) & (td::bits_negate64(x) << 1));",
@@ -1928,7 +2047,11 @@ def queue(broken: bool) -> None:
             return
         for harness in harnesses:
             head = "walk" if harness == "walk" else "hard_case"
-            what = "!(taken && waiting == kMost && queue[1].brought && !queue[2].after)" if harness == "walk" else '!"reached"'
+            what = (
+                "!(taken && waiting == kMost && queue[1].brought && !queue[2].after)"
+                if harness == "walk"
+                else '!"reached"'
+            )
             code, output = run_one(harness, "-D", "REACHABLE", "--multi-property")
             if not refuted(code, output, source_of(harness), (head, what)):
                 fail(f"queue: {harness} reaches its end", output)
@@ -1971,8 +2094,14 @@ def written_texts(edit: tuple[str, str, str] | None = None) -> dict[str, str]:
     }  # fmt: skip
 
 
-BY_ONES = ("a_label", 'wrote(w, 0, 0, 1) && wrote(w, 1, ((u128{1} << label.len) - 1) << 1, label.len + 1) && "the length in ones"')
-BY_NUMBER = ("a_label", 'wrote(w, 0, 2, 2) && wrote(w, 1, label.len, width) && "the length as a number"')
+BY_ONES = (
+    "a_label",
+    'wrote(w, 0, 0, 1) && wrote(w, 1, ((u128{1} << label.len) - 1) << 1, label.len + 1) && "the length in ones"',
+)
+BY_NUMBER = (
+    "a_label",
+    'wrote(w, 0, 2, 2) && wrote(w, 1, label.len, width) && "the length as a number"',
+)
 BY_BIT = (
     "a_label",
     'w.count == 2 && wrote(w, 0, 6 + label.bit, 3) && wrote(w, 1, label.len, width) && w.label < 0 && "one bit and how many of it"',
@@ -1981,7 +2110,10 @@ AMOUNT = (
     "an_amount",
     '(!taken || (cb.w.count == 2 && wrote(cb.w, 0, bytes, 4) && wrote(cb.w, 1, n, 8 * bytes))) && "the length in bytes, and the bytes"',
 )
-FIRST = ("a_text", 'byte(0) == encoding_rules::first(c.refs_cnt_, c.is_special_) && "the first byte"')
+FIRST = (
+    "a_text",
+    'byte(0) == encoding_rules::first(c.refs_cnt_, c.is_special_) && "the first byte"',
+)
 SECOND = ("a_text", 'byte(1) == encoding_rules::second(c.bit_length_) && "the second byte"')
 FILLED = ("a_text", 'byte(at) == ((kept << 1 | 1) << (7 - over)) && "the last bits are filled up"')
 DEPTH = (
@@ -2010,6 +2142,11 @@ WRITTEN_MUTANTS = (
 )  # fmt: skip
 
 
+def written_way(harness: str) -> tuple[str, ...]:
+    # The longest loops are over the 128 bytes of a cell, whose text one of the solvers cannot take.
+    return (*(() if harness == "a_text" else ("--bitwuzla",)), "--unwind", "130")
+
+
 def written(broken: bool) -> None:
     with tempfile.TemporaryDirectory() as tmp:
 
@@ -2018,7 +2155,7 @@ def written(broken: bool) -> None:
                 (Path(tmp) / name).write_text(text)
 
         def run_one(harness: str, *options: str) -> tuple[int, str]:
-            return WRITTEN.esbmc(harness, Path(tmp), *WRITTEN_WAY, *options)
+            return WRITTEN.esbmc(harness, Path(tmp), *written_way(harness), *options)
 
         write()
         if not broken:
@@ -2038,9 +2175,6 @@ def written(broken: bool) -> None:
             if not refuted(code, output, WRITTEN, expected):
                 fail(f"written: {harness} refutes `{new}`", output)
 
-
-# The longest loops are over the 128 bytes of a cell.
-WRITTEN_WAY = ("--bitwuzla", "--unwind", "130")
 
 KEPT = ("deleted", "uninit", "froze", "was_frozen", "active")
 STANDING = ("leaves", "acc.status == static_cast<int>(told)")
