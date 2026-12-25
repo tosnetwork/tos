@@ -48,8 +48,9 @@ inline constexpr double kSendPeriod = 600.0;
 inline constexpr double kSendRecheck = 10.0;
 // How long after a pair became eligible its extra record is sent, each pair
 // counted from its own moment. A pair becomes eligible at a key block, and a
-// peer that has not applied that key block yet neither relays nor keeps a
-// record of a seat it does not know.
+// peer that has not applied that key block yet does not keep a record of a
+// seat it does not know, and relays it only if its earlier rules still let
+// the source through.
 inline constexpr double kNewPairDelay = 10.0;
 // `issued_at` is the clock's second, raised where needed to stay above the
 // last one issued. It is never raised to more than this many seconds ahead of
