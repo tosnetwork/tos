@@ -265,11 +265,12 @@ a vote and not a forecast of one. See "Summary of a set".
 
 ### Measured
 
-On a network of five nodes on one machine, over loopback, with nothing else
-going on; these figures say nothing of a network over real links:
+On a network of five nodes on one machine, over loopback, while the machine
+was also busy with other work; these figures say nothing of a network over
+real links:
 
 - the first record went out 10 to 11 seconds after the start and was held
-  by every peer, for 42 of 42 pairs of sender and receiver;
+  by every peer, for 54 of 54 pairs of sender and receiver;
 - a restarted validator was `fresh` at the others after about 12 seconds;
 - a node started late saw the others at their next round, up to 600 seconds
   later;
