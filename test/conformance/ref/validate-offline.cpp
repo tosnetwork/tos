@@ -776,6 +776,8 @@ const Pattern kPatterns[] = {
     {"previous state hash mismatch", "prev_state_mismatch"},
     {"next state hash mismatch", "new_state_mismatch"},
     {"new state contains generation", "new_state_mismatch"},
+    {"cannot unpack WorkchainDescr", "new_state_mismatch"},
+    {"in shard library collection", "new_state_mismatch"},
     // Time and logical time.
     {"larger than the hard limit", "limit_exceeded"},
     {"exceeds hard limit", "limit_exceeded"},
@@ -788,7 +790,9 @@ const Pattern kPatterns[] = {
     {"ValueFlow", "value_flow_invalid"},
     {"AccountBlock", "account_update_invalid"},
     {"HASH_UPDATE", "account_update_invalid"},
+    {"ShardAccount dictionary", "account_update_invalid"},
     {"transaction", "transaction_invalid"},
+    {"AccountDispatchQueue", "message_invalid"},
     {"OutMsg", "message_invalid"},
     {"InMsg", "message_invalid"},
     {"message", "message_invalid"},
