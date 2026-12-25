@@ -134,6 +134,12 @@ RECEIVING = [
     for flag in ("bounce", "plain")
     for order in ("collated", "checked")
 ]
+# External messages, and special accounts with either kind of internal message.
+RECEIVING += [
+    f"{ending}_{kind}"
+    for ending in ("skipped", "failed", "fined", "returned", "outgrown", "succeeded")
+    for kind in ("external", "special_bounce", "special_plain")
+]
 # Pick the solver per obligation, including the mixed-width division.
 SOLVERS: dict[str, str] = {
     "copy_bits": "--bitwuzla",
@@ -1012,7 +1018,7 @@ def completion(broken: bool) -> None:
 BIT_PRECISE = [
     (name, "--bitwuzla")
     for name in ("skipped_bounce_collated", "failed_bounce_collated", "failed_plain_collated", "fined_plain_collated",
-                 "succeeded_bounce_collated", "outgrown_plain_collated")
+                 "succeeded_bounce_collated", "outgrown_plain_collated", "failed_external")
 ]  # fmt: skip
 # Pin a complete property, even when one edit breaks several rules.
 RENT_PAID = ("follows", "amount(t.storage_phase->fees_collected) == paid")
@@ -1020,7 +1026,7 @@ VALUE_SEEN = (
     "follows",
     "amount(t.value_seen.tomis) == (bounce ? amount(value) : receive_rules::lesser(amount(value), funds))",
 )
-RENT_DUE = ("follows", "amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owed")
+RENT_DUE = ("follows", "amount(t.storage_phase->fees_due) == owed && amount(t.due_payment) == owes")
 FUNDS = ("follows", "amount(t.funds.tomis) == funds")
 SENT = (
     "follows",
@@ -1046,7 +1052,24 @@ STATUS = (
     "t.acc_status == (deletes ? Account::acc_deleted : freezes ? Account::acc_frozen : status)",
 )
 MARKED = ("follows", "t.was_frozen == freezes && t.was_deleted == (deletes || gone)")
-CREDIT = ("follows", "amount(t.credit_phase->credit.tomis) == amount(value)")
+PAYS = ("follows", "pays == (amount(balance) >= import)")
+TAKEN_IN = ("follows", "(collate ? order.collate() : order.validate()) == taken_in")
+KNOWN = ("value", "there && n > -kBound && n < kBound")
+CREDITED = ("follows", "static_cast<bool>(t.credit_phase) == !external")
+SUCCESS = ("follows", "outcome < fined || t.action_phase->success == (outcome == succeeded)")
+PUT_BACK = (
+    "follows",
+    "outcome == succeeded || (t.new_data.id == old_data && t.new_code.id == old_code)",
+)
+LIBRARIES = (
+    "follows",
+    "t.new_library.id == (acted && !above ? t.changed_library.id : old_library)",
+)
+LAST_PAID = (
+    "follows",
+    "t.last_paid == (special ? 0 : now) && t.storage_phase->last_paid_updated == t.last_paid",
+)
+CREDIT = ("follows", "external || amount(t.credit_phase->credit.tomis) == amount(value)")
 BOUNCE = ("follows", "static_cast<bool>(t.bounce_phase) == returned")
 PRICE = ("message_price", "p.compute_fwd_fees(cells, bits) == rule")
 FIRST = ("first_part", "p.get_first_part(fee) == receive_rules::first(p.first_frac, fee)")
@@ -1109,6 +1132,39 @@ RECEIVING_MUTANTS = (
     ("done", "ap.result_code = 0;", "", "succeeded_plain_checked", RESULT),
     ("collate", "trans->action_phase->state_exceeds_limits || ", "", "outgrown_bounce_collated", BOUNCE),
     ("validate", "trs->action_phase->state_exceeds_limits || ", "", "outgrown_bounce_checked", BOUNCE),
+    ("import", "balance.tomis < in_fwd_fee", "balance.tomis <= in_fwd_fee", "failed_external", PAYS),
+    ("import", "balance -= in_fwd_fee;", "", "failed_external", RENT_PAID),
+    ("import", "fees_c.first = fees_c.second = 0;", "", "succeeded_external", PAYS),
+    ("import", "make_refint(fees_c.first)", "make_refint(fees_c.first / 2)", "fined_external", PAYS),
+    ("paid", "total_fees += in_fwd_fee;", "", "failed_external", FEES),
+    ("collate", "    if (!trans->compute_phase->accepted) {\n      if (external) {",
+     "    if (!trans->compute_phase->accepted) {\n      if (external && trans->compute_phase->skip_reason == block::ComputePhase::sk_none) {",
+     "skipped_external", TAKEN_IN),
+    ("validate", "    if (external) {\n", "    if (external && trs->bounce_enabled) {\n", "skipped_external", TAKEN_IN),
+    ("storage", "last_paid = res->last_paid_updated = (res->is_special ? 0 : now);", "last_paid = res->last_paid_updated = now;",
+     "failed_special_plain", LAST_PAID),
+    ("storage", "    if (!res->is_special) {", "    if (true) {", "failed_special_bounce", RENT_DUE),
+    ("storage", "(res->is_special ? 0 : now)", "(res->is_special ? account.last_paid : now)", "failed_special_plain", LAST_PAID),
+    ("import", "make_refint(fees_c.first)", "make_refint(fees_c.second)", "failed_external", PAYS),
+    ("import", "make_refint(fees_c.first)", "make_refint((unsigned)fees_c.first)", "failed_external", PAYS, "--bitwuzla"),
+    ("import", "msg_balance_remaining.set_zero();", "", "failed_external", KNOWN),
+    ("credited", "!external", "true", "failed_external", CREDITED),
+    ("limits", "if (account.is_special) {", "if (false) {", "outgrown_special_plain", SUCCESS),
+    ("limits", "new_data = old_data;", "", "outgrown_plain_collated", PUT_BACK),
+    ("limits", "new_code = old_code;", "", "outgrown_plain_checked", PUT_BACK),
+    ("limits", "      new_library = old_library;\n", "", "outgrown_plain_collated", LIBRARIES),
+    ("fine", "      if (ap.need_bounce_on_fail) {", "      new_library = old_library;\n      if (ap.need_bounce_on_fail) {",
+     "fined_plain_checked", LIBRARIES),
+    ("limits", "      new_account_storage_stat = {};\n", "", "outgrown_plain_checked", ("follows", "t.new_account_storage_stat == !above")),
+    ("fine", "      if (ap.need_bounce_on_fail) {", "      end_lt = ap.end_lt;\n      if (ap.need_bounce_on_fail) {",
+     "fined_plain_collated", ("follows", "outcome >= outgrown || t.end_lt == t.start_lt + 1")),
+    ("storage", "last_paid = res->last_paid_updated = (res->is_special ? 0 : now);",
+     "res->last_paid_updated = (res->is_special ? 0 : now);\n  if (!res->is_special) {\n    last_paid = now;\n  }",
+     "failed_special_plain", LAST_PAID),
+    ("storage", "compute_storage_fees(now, *(cfg.pricing))", "compute_storage_fees(last_paid, *(cfg.pricing))",
+     "skipped_plain_collated", ("compute_storage_fees", "time == asked")),
+    ("credit", "credit_phase->due_fees_collected = td::zero_refint();", "credit_phase->due_fees_collected = due_payment;",
+     "skipped_plain_checked", ("follows", "external || amount(t.credit_phase->due_fees_collected) == 0")),
 )  # fmt: skip
 
 
@@ -1171,6 +1227,21 @@ def receiving(broken: bool) -> None:
         "done": actions[actions.index(done) :].removesuffix("}\n"),
         "bounce": between(
             node, "  // compute forwarding fees\n  bp.fwd_fees =", "  // serialize outbound message\n"
+        ),
+        "import": between(
+            node, "      if (account.is_special) {\n        LOG(DEBUG) << \"computed fwd fees set to zero",
+            "      // ...\n      break;\n    }\n    default:",
+        ),
+        "paid": between(
+            node, "  total_fees += in_fwd_fee;\n", "  if (account.workchain == tos::masterchainId && cfg->mc_blackhole_addr"
+        ),
+        "limits": between(
+            node, "  CurrencyCollection msg_balance_remaining_before_actions = msg_balance_remaining;\n  td::Ref",
+            "\n  int n = 0;\n  while (true) {\n    ap.action_list.push_back(list);",
+        ),
+        "credited": between(
+            "validator/impl/validate-query.cpp", "      need_credit_phase = !external;\n",
+            "      break;\n    }\n    case block::gen::TransactionDescr::trans_storage:",
         ),
         "collate": between(
             "validator/impl/collator.cpp", "    if (trans->bounce_enabled) {\n",
@@ -1403,6 +1474,8 @@ KEPT_MUTANTS = (
      ("leaves", "acc.state_hash == (active || told == 2 ? hash : acc.addr)")),
     ("state", "load_cell_slice_ref(storage)", "load_cell_slice_ref(account.total_state)", "active",
      ("leaves", "left != 3 || state.cell == storage")),
+    ("commit", "  if (was_frozen) {", "  if (true) {", "active",
+     ("leaves", "acc.state_hash == (active || told == 2 ? hash : acc.addr)")),
     ("account", "v = 1;", "v = 0;", "was_frozen", TOLD),
 )  # fmt: skip
 
@@ -1522,6 +1595,7 @@ RENT_MUTANTS = (
     ("partial", "  payment += b;", "  payment.n = static_cast<td::uint64>(payment.n) + b.n;", "any_width", AMOUNT, "--bitwuzla"),
     ("sum", "|| !last_paid", "", "every_period", SECONDS),
     ("sum", "|| is_special", "", "every_period", SECONDS),
+    ("account", "last_paid, is_special,", "last_paid, false,", "every_period", SECONDS),
     ("sum", "valid_since > last_paid", "valid_since > now", "every_period", SECONDS),
     ("sum", "if (i) {\n    --i;\n  }", "", "every_period", SECONDS),
     ("sum", "std::max(last_paid, pricing[0].valid_since)", "last_paid", "every_period", SECONDS),
@@ -1542,6 +1616,7 @@ def rent(broken: bool) -> None:
     parts = {
         "partial": function(node, "static bool add_partial_storage_payment("),
         "sum": function(node, "td::RefInt256 StoragePrices::compute_storage_fees("),
+        "account": function(node, "td::RefInt256 Account::compute_storage_fees("),
     }
     source = Source("rent.cpp", ROOT / "crypto", node, ((),), 3)
     if set(source.harnesses()) != {harness for harness, *_ in RENT}:

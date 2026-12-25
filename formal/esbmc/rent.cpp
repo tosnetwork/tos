@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
-// The rent of an account under a history of prices. The two functions are the text of
+// The rent of an account under a history of prices. The three functions are the text of
 // block/transaction.cpp; the wide number and the list of prices are models.
 //
 // It is proved in two steps, as a solver does not take the products and the times at once:
@@ -132,6 +132,17 @@ static bool any_payment(td::BigInt256& payment, tos::UnixTime delta, const Stora
 #define add_partial_storage_payment any_payment
 #include <sum.inc>
 #undef add_partial_storage_payment
+
+struct Account {
+  StorageUsed storage_used;
+  tos::UnixTime last_paid;
+  bool is_special, masterchain;
+  bool is_masterchain() const {
+    return masterchain;
+  }
+  td::RefInt256 compute_storage_fees(tos::UnixTime now, const std::vector<block::StoragePrices>& pricing) const;
+};
+#include <account.inc>
 }  // namespace block
 using block::parts;
 
@@ -202,13 +213,13 @@ extern "C" void every_period() {
     parts.seconds[i] = 0;
     parts.amount[i] = below(121);
   }
-  const StorageUsed storage{nondet_ulong(), nondet_ulong()};
   const tos::UnixTime now = nondet_uint(), paid = nondet_uint();
   const bool special = nondet_bool(), masterchain = nondet_bool();
   parts.first = prices.at;
-  parts.storage = &storage;
+  const block::Account account{{nondet_ulong(), nondet_ulong()}, paid, special, masterchain};
+  parts.storage = &account.storage_used;
   parts.masterchain = masterchain;
-  const auto fee = block::StoragePrices::compute_storage_fees(now, prices, storage, paid, special, masterchain);
+  const auto fee = account.compute_storage_fees(now, prices);
   assert(fee.present);
 
   // An account that has never paid, as a new one, starts to owe with this transaction.

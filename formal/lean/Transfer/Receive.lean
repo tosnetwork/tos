@@ -216,6 +216,21 @@ theorem received_is_printed (p : Prices A) (self : A) (balance rent : Nat) (m : 
     · simp only [fund, hb, Bool.and_self, ite_true, sendBack]
       by_cases h : m.value < gas + fine + (p.route m.src).forward size <;> simp [h]
 
+/-- An external message brings nothing: the account pays for it, and then for its rent. -/
+def importing (p : Prices A) (balance rent : Nat) (size : Size) : Option Funded :=
+  let fee := forward.apply [p.msg.lump, p.msg.bit, p.msg.cell, size.cells, size.bits]
+  if balance < fee then none
+  else
+    let has := left.apply [balance, fee]
+    let paid := lesser.apply [rent, has]
+    some ⟨left.apply [has, paid], left.apply [rent, paid], fee, paid, 0⟩
+
+/-- The printed rules are `fund` of an external message, for every input. -/
+theorem importing_is_printed (p : Prices A) (balance rent : Nat) (size : Size) :
+    importing p balance rent size = fund p balance rent (.external size) := by
+  have minus (a b : Nat) : left.apply [a, b] = a - b := rfl
+  simp only [importing, fund, lesser_eq, forward_eq, minus]
+
 end Printed
 
 end Transfer
