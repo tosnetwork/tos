@@ -23,7 +23,7 @@
 namespace tos::nodeinfo {
 
 // The fixed fields of an answer, and one seat with a record, in bytes.
-inline constexpr std::size_t kReadingHeaderBytes = 76;
+inline constexpr std::size_t kReadingHeaderBytes = 72;
 inline constexpr std::size_t kReadingSeatBytes = 96;
 // The longest answer a node can give: every seat of the cache listed in both
 // sets, each with a record. A longer one is not an answer of this query.
@@ -35,11 +35,11 @@ td::BufferSlice serialize_reading(const CacheReading &reading);
 
 // Reads an answer back. Each seat's state is computed at the answer's `now`.
 // An error for anything a node of this protocol does not send: bytes that are
-// not exactly one such object, an unknown mode bit, a negative count, a cold
-// cache that lists a seat or states a key block, a warm one that states no
-// key block or no time, a time the cache became warm that is after `now`,
-// more seats in a set than the cache has, or a record whose fields are
-// outside the ranges a record is accepted with.
+// not exactly one such object, an unknown mode bit, a negative count, an
+// answer without loaded sets that lists a seat, states a count or claims to
+// be warm, more seats in a set than the cache has, or a record whose fields
+// are outside the ranges a record is accepted with, its receive time
+// included. An answer with loaded sets that is not yet warm is a good one.
 td::Result<CacheReading> parse_reading(td::Slice answer);
 
 }  // namespace tos::nodeinfo

@@ -88,7 +88,7 @@ td::Result<nodeinfo::CacheReading> read_answer(td::Slice answer);
 
 // The result, members in this fixed order and with no whitespace:
 //   {"zero_state_file_hash":"<Base64>",
-//    "now":N,"key_block_seqno":N|null,"cache_warm":B,"cache_warm_seconds":N|null,
+//    "now":N,"key_block_seqno":N|null,"cache_warm":B,
 //    "incomplete":B,"left_out":N,"unlisted":N,"current":SET|null,"next":SET|null}
 //   SET = {"validators":[SEAT,...],"summary":
 //     {"total":TALLY,"none":TALLY,"stale":TALLY,
@@ -102,8 +102,9 @@ td::Result<nodeinfo::CacheReading> read_answer(td::Slice answer);
 // Seats keep the order of their set. `record` is null exactly for a seat in
 // state none. An all-zero commit is an unknown build and is written as null,
 // in a seat and in `by_build` alike. A seat that is not fresh is counted
-// under no version and no build. `current` is null exactly while the cache is
-// cold; `next` is null while it is cold or the next set is not decided, and
+// under no version and no build. `current` is null exactly until the node has
+// loaded its validator sets; `next` is null until then or while the next set
+// is not decided, and
 // an empty decided set is written as a set with no validators. The two sets
 // are summarized apart and nothing adds them. No share, threshold or verdict
 // is written.

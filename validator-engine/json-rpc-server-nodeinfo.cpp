@@ -171,28 +171,28 @@ td::Result<std::string> render_validator_node_infos(const nodeinfo::CacheReading
   out += td::base64_encode(reading.zero_state_file_hash.as_slice());
   out += "\",\"now\":";
   out += std::to_string(reading.now);
+  // Until the sets are loaded there is no seat to list and nothing to
+  // summarize, whatever the reading carries, and the node cannot be warm.
+  const bool loaded = reading.sets_loaded;
   out += ",\"key_block_seqno\":";
-  append_optional(out, reading.warm && reading.sets_seqno.has_value(), reading.sets_seqno.value_or(0));
+  append_optional(out, loaded && reading.sets_seqno.has_value(), reading.sets_seqno.value_or(0));
   out += ",\"cache_warm\":";
-  out += reading.warm ? "true" : "false";
-  out += ",\"cache_warm_seconds\":";
-  append_optional(out, reading.warm && reading.warm_seconds.has_value(), reading.warm_seconds.value_or(0));
+  out += loaded && reading.warm ? "true" : "false";
   out += ",\"incomplete\":";
-  out += reading.warm && reading.incomplete() ? "true" : "false";
+  out += loaded && reading.incomplete() ? "true" : "false";
   out += ",\"left_out\":";
-  out += std::to_string(reading.warm ? reading.left_out : 0);
+  out += std::to_string(loaded ? reading.left_out : 0);
   out += ",\"unlisted\":";
-  out += std::to_string(reading.warm ? reading.unlisted : 0);
-  // A cold cache has read no set. It lists no seat and summarizes nothing,
-  // whatever the reading carries.
+  out += std::to_string(loaded ? reading.unlisted : 0);
+  // Seats are listed as soon as the sets are loaded, warm or not.
   out += ",\"current\":";
-  if (reading.warm) {
+  if (loaded) {
     TRY_STATUS(append_set(out, reading.current));
   } else {
     out += "null";
   }
   out += ",\"next\":";
-  if (reading.warm && reading.next.has_value()) {
+  if (loaded && reading.next.has_value()) {
     TRY_STATUS(append_set(out, *reading.next));
   } else {
     out += "null";

@@ -11,9 +11,8 @@ namespace tos::nodeinfo {
 namespace {
 
 // Mode bits of liteServer.nodeBuildRecords and of liteServer.nodeBuildSeat.
-constexpr td::int32 kModeWarmSeconds = 1;
-constexpr td::int32 kModeSetsSeqno = 2;
-constexpr td::int32 kModeNext = 4;
+constexpr td::int32 kModeSetsLoaded = 1;
+constexpr td::int32 kModeNext = 2;
 constexpr td::int32 kSeatModeRecord = 1;
 
 // A count as the wire's signed 32-bit integer. The counts are of members of
@@ -84,6 +83,14 @@ td::Result<std::vector<Seat>> seats_from_tl(const std::vector<tl_object_ptr<lite
       stored.record.client = from.client_;
       std::memcpy(stored.record.commit.data(), commit, kCommitSize);
       stored.record.supported_version = from.supported_version_;
+      // A record is stored only when its issue time is within the allowed
+      // difference of the receiver's clock, and the two values are kept as
+      // they were then. The bounds are computed from the 32-bit issue time,
+      // so nothing here can overflow.
+      const td::int64 issued_at = from.issued_at_;
+      if (from.received_at_ < issued_at - kMaxClockDifference || from.received_at_ > issued_at + kMaxClockDifference) {
+        return malformed("a record's received_at is not within the allowed difference of its issued_at");
+      }
       stored.received_at = from.received_at_;
       seat.state = record_state(stored.record, now);
       seat.record = stored;
@@ -97,17 +104,14 @@ td::Result<std::vector<Seat>> seats_from_tl(const std::vector<tl_object_ptr<lite
 
 td::BufferSlice serialize_reading(const CacheReading &reading) {
   td::int32 mode = 0;
-  if (reading.warm_seconds.has_value()) {
-    mode |= kModeWarmSeconds;
-  }
-  if (reading.sets_seqno.has_value()) {
-    mode |= kModeSetsSeqno;
+  if (reading.sets_loaded) {
+    mode |= kModeSetsLoaded;
   }
   if (reading.next.has_value()) {
     mode |= kModeNext;
   }
   return create_serialize_tl_object<lite_api::liteServer_nodeBuildRecords>(
-      mode, reading.zero_state_file_hash, reading.now, reading.warm, reading.warm_seconds.value_or(0),
+      mode, reading.zero_state_file_hash, reading.now, reading.warm,
       static_cast<td::int32>(reading.sets_seqno.value_or(0)), count_to_tl(reading.left_out),
       count_to_tl(reading.unlisted), seats_to_tl(reading.current),
       reading.next.has_value() ? seats_to_tl(*reading.next)
@@ -123,7 +127,7 @@ td::Result<CacheReading> parse_reading(td::Slice answer) {
     return malformed("cannot be parsed");
   }
   const auto object = r_object.move_as_ok();
-  if ((object->mode_ & ~(kModeWarmSeconds | kModeSetsSeqno | kModeNext)) != 0) {
+  if ((object->mode_ & ~(kModeSetsLoaded | kModeNext)) != 0) {
     return malformed("an unknown mode bit");
   }
   if (object->left_out_ < 0 || object->unlisted_ < 0) {
@@ -132,26 +136,21 @@ td::Result<CacheReading> parse_reading(td::Slice answer) {
   CacheReading reading;
   reading.zero_state_file_hash = object->zero_state_file_hash_;
   reading.now = object->now_;
+  reading.sets_loaded = (object->mode_ & kModeSetsLoaded) != 0;
   reading.warm = object->cache_warm_;
-  if (!reading.warm) {
-    // A cold cache has read no set: it has no seat, no key block and nothing
-    // left out, and it cannot say that a next set is decided.
-    if (object->mode_ != 0 || !object->current_.empty() || object->left_out_ != 0 || object->unlisted_ != 0) {
-      return malformed("a cold cache states sets");
+  if (!reading.sets_loaded) {
+    // No set has been loaded: there is no seat, no key block and nothing
+    // left out, no next set can be decided, and the node cannot have
+    // received for any time.
+    if (object->mode_ != 0 || reading.warm || !object->current_.empty() || object->left_out_ != 0 ||
+        object->unlisted_ != 0) {
+      return malformed("sets are stated without being loaded");
     }
     return reading;
-  }
-  if ((object->mode_ & kModeWarmSeconds) == 0 || (object->mode_ & kModeSetsSeqno) == 0) {
-    return malformed("a warm cache does not state how long ago and from which key block its sets were read");
   }
   if (object->sets_seqno_ < 0) {
     return malformed("a negative key block seqno");
   }
-  if (object->cache_warm_seconds_ < 0 || object->cache_warm_seconds_ > kWarmSecondsCap ||
-      object->cache_warm_seconds_ % kWarmSecondsStep != 0) {
-    return malformed("a time warm that is not a whole number of minutes up to the cap");
-  }
-  reading.warm_seconds = object->cache_warm_seconds_;
   reading.sets_seqno = static_cast<td::uint32>(object->sets_seqno_);
   reading.left_out = static_cast<std::size_t>(object->left_out_);
   reading.unlisted = static_cast<std::size_t>(object->unlisted_);

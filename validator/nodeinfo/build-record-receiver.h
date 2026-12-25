@@ -178,10 +178,20 @@ class BuildRecordReceiver {
     return cache_;
   }
   ReceiverStats stats() const;
-  // The cache as a read interface shows it, every state computed at `now`.
-  // While cold it lists no seat. `warm_seconds` is the owner's to fill: the
-  // receiver is told no time when the sets are read.
-  CacheReading reading(td::int64 now) const;
+  // The owner says whether the overlay the records arrive on is active, and
+  // the monotonic clock's value as it says so. To be called whenever that
+  // may have changed, and after the sets were given. The receiver receives
+  // while its sets are loaded and the overlay is active; the time it began
+  // is the later of the two, and a break begins the time anew. Only the
+  // monotonic clock is used, so a step of the system clock changes nothing.
+  void observe_reception(bool overlay_active, double monotonic_now);
+  // Whether the receiver has received for kWarmAfterSeconds without a break.
+  bool received_long_enough(double monotonic_now) const;
+
+  // The cache as a read interface shows it, every state computed at the
+  // system clock's `now`; `monotonic_now` decides only whether the reading
+  // is warm. Until the sets are loaded it lists no seat.
+  CacheReading reading(td::int64 now, double monotonic_now) const;
 
  private:
   BuildRecordCache cache_;
@@ -191,6 +201,9 @@ class BuildRecordReceiver {
   td::uint64 refreshes_{0};
   td::uint64 stale_refreshes_{0};
   std::optional<td::uint32> sets_seqno_;
+  // The monotonic clock's value when the current stretch of receiving
+  // began; absent while not receiving.
+  std::optional<double> receiving_since_;
 };
 
 // The counts as metric families: `build_record_received_total` by result, and

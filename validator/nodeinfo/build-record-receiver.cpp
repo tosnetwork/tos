@@ -115,14 +115,27 @@ ReceiverStats BuildRecordReceiver::stats() const {
   return stats;
 }
 
-CacheReading BuildRecordReceiver::reading(td::int64 now) const {
+void BuildRecordReceiver::observe_reception(bool overlay_active, double monotonic_now) {
+  if (!warm_ || !overlay_active) {
+    receiving_since_.reset();
+  } else if (!receiving_since_.has_value()) {
+    receiving_since_ = monotonic_now;
+  }
+}
+
+bool BuildRecordReceiver::received_long_enough(double monotonic_now) const {
+  return receiving_since_.has_value() && monotonic_now - *receiving_since_ >= kWarmAfterSeconds;
+}
+
+CacheReading BuildRecordReceiver::reading(td::int64 now, double monotonic_now) const {
   CacheReading reading;
   reading.zero_state_file_hash = cache_.zero_state_file_hash();
   reading.now = now;
-  reading.warm = warm_;
+  reading.sets_loaded = warm_;
   if (!warm_) {
     return reading;
   }
+  reading.warm = received_long_enough(monotonic_now);
   reading.sets_seqno = sets_seqno_;
   reading.left_out = cache_.left_out();
   reading.unlisted = cache_.unlisted();
