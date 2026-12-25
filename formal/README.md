@@ -225,6 +225,8 @@ validator, are repeated with the real widths. Each proof also has to reach its h
 errors in every part have to be refuted. For each receiving and price control, ESBMC 8.9
 must exit with status 1 and report the exact expected assertion under the matching source file
 and function. Reachability requires the failure of `!hard_case` itself.
+The account may also not be there: the end of the constructor, which takes it as one without a state, is among
+the text. It then holds nothing and accrues no rent, but can owe what one that was deleted before in the block left behind.
 Eighteen more, for the same six endings by either order of the phases, take an external message and a
 special account. The account pays for an external message before its rent, which `importing_is_printed` ties to the
 rules, and a message that it cannot pay for, or does not accept, or that finds nothing to run, makes no

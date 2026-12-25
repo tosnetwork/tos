@@ -249,6 +249,8 @@ struct Account {
   td::RefInt256 accrued;
   int workchain;
   unsigned asked;
+  int status;
+  unsigned state_hash;
   td::RefInt256 compute_storage_fees(unsigned time, int) const {
     assert(time == asked);
     return accrued;
@@ -382,7 +384,12 @@ struct Transaction {
   unsigned sent, start_lt, end_lt, out_msgs;
   Cell new_code, new_data, new_library, changed_library;
   int new_account_storage_stat;
+  unsigned frozen_hash;
 
+  // The end of the constructor.
+  void arrive() {
+#include <arrives.inc>
+  }
 #include <storage.inc>
   // The default is the text of block/transaction.h.
   bool prepare_storage_phase(const StoragePhaseConfig& cfg, bool force_collect) {
@@ -568,12 +575,18 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   t.new_library = {old_library};
   t.start_lt = nondet_uint();
   __ESBMC_assume(t.start_lt < 1000000);
-  t.end_lt = t.start_lt + 1;
+  // An account that is not there is one without a state.
+  const bool absent = nondet_bool();
   const int status = nondet_int();
   __ESBMC_assume(status == Account::acc_active || status == Account::acc_uninit || status == Account::acc_frozen);
   const bool extras = nondet_bool();
   t.balance.extra.there = extras;
-  t.acc_status = status;
+  // It holds nothing. It has never paid, or paid now and was then deleted in the same block, and so
+  // accrues no rent: rent.cpp has the proof. In the second case it can owe.
+  __ESBMC_assume(!absent || (status == Account::acc_uninit && !extras && amount(balance) == 0 && amount(accrued) == 0));
+  t.account.status = absent ? Account::acc_nonexist : status;
+  t.account.state_hash = nondet_uint();
+  t.arrive();
   const int pricing = 0;
   const td::RefInt256 freeze = td::make_refint(nondet_ulong()), remove = td::make_refint(nondet_ulong());
   Order order{&t, &t, {{&pricing, freeze, remove, true, 17}, 0, {17, true, true, 0, 0}}, {}, nullptr, 0, external};
@@ -644,6 +657,7 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
     assert(t.acc_status == (deletes ? Account::acc_deleted : freezes ? Account::acc_frozen : status));
     assert(outcome < fined || t.action_phase->acc_status_change == ActionPhase::acst_unchanged);
   }
+  assert(t.frozen_hash == (status == Account::acc_frozen ? t.account.state_hash : 0));
   assert(t.storage_phase->frozen == freezes && t.storage_phase->deleted == deletes);
   assert(t.was_frozen == freezes && t.was_deleted == (deletes || gone));
   assert(t.balance.extra.there == (outcome == succeeded ? t.in.extras_left : extras));

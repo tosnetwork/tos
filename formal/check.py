@@ -1145,9 +1145,13 @@ RECEIVING_MUTANTS = (
      "failed_special_plain", LAST_PAID),
     ("storage", "    if (!res->is_special) {", "    if (true) {", "failed_special_bounce", RENT_DUE),
     ("storage", "(res->is_special ? 0 : now)", "(res->is_special ? account.last_paid : now)", "failed_special_plain", LAST_PAID),
-    ("import", "make_refint(fees_c.first)", "make_refint(fees_c.second)", "failed_external", PAYS),
+    ("import", "make_refint(fees_c.first)", "make_refint(fees_c.second)", "failed_external", RENT_PAID),
     ("import", "make_refint(fees_c.first)", "make_refint((unsigned)fees_c.first)", "failed_external", PAYS, "--bitwuzla"),
     ("import", "msg_balance_remaining.set_zero();", "", "failed_external", KNOWN),
+    ("arrives", "(account.status == Account::acc_nonexist ? Account::acc_uninit : account.status)", "account.status",
+     "failed_plain_collated", STATUS),
+    ("arrives", "acc_status == Account::acc_frozen", "acc_status != Account::acc_frozen", "failed_plain_checked",
+     ("follows", "t.frozen_hash == (status == Account::acc_frozen ? t.account.state_hash : 0)")),
     ("credited", "!external", "true", "failed_external", CREDITED),
     ("limits", "if (account.is_special) {", "if (false) {", "outgrown_special_plain", SUCCESS),
     ("limits", "new_data = old_data;", "", "outgrown_plain_collated", PUT_BACK),
@@ -1235,6 +1239,10 @@ def receiving(broken: bool) -> None:
         "paid": between(
             node, "  total_fees += in_fwd_fee;\n", "  if (account.workchain == tos::masterchainId && cfg->mc_blackhole_addr"
         ),
+        # The end of the constructor: what the transaction starts from.
+        "arrives": between(
+            node, "  end_lt = start_lt + 1;\n  acc_status = (account.status", "}\n\n/**\n * Unpacks the input message of a transaction.",
+        ),
         "limits": between(
             node, "  CurrencyCollection msg_balance_remaining_before_actions = msg_balance_remaining;\n  td::Ref",
             "\n  int n = 0;\n  while (true) {\n    ap.action_list.push_back(list);",
@@ -1280,6 +1288,11 @@ def receiving(broken: bool) -> None:
             replace_once(Path(tmp) / f"{name}.inc", old, new)
             options = options or ["--ir"]
             code, output = source.esbmc(harness, Path(tmp), *options, "-I", str(source.root))
+            if not refuted(code, output, source, expected):
+                # An error can break several assertions, and the solver may find another one first. A verdict
+                # on each of them takes longer, so it is asked for only then.
+                options = [*options, "--multi-property"]
+                code, output = source.esbmc(harness, Path(tmp), *options, "-I", str(source.root))
             if not refuted(code, output, source, expected):
                 fail(f"receiving: {harness} refutes `{new or old}`", output)
             write()
