@@ -366,6 +366,9 @@ void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enabl
   info.active = active;
   info.enable_plumtree_broadcast = enable_plumtree_broadcast;
   info.delete_at = active ? td::Timestamp::never() : td::Timestamp::in(INACTIVE_SHARD_TTL);
+  if (shard.is_masterchain()) {
+    observe_build_record_reception();
+  }
 }
 
 void FullNodeImpl::sync_completed() {
@@ -650,9 +653,7 @@ void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config, BlockSeqno
   const bool seats_read =
       build_records_.set_validator_sets(key_block_seqno, config->get_total_validator_set(-1),
                                         config->get_total_validator_set(0), config->get_total_validator_set(1));
-  if (seats_read && !build_records_warm_since_.has_value()) {
-    build_records_warm_since_ = static_cast<td::int64>(td::Clocks::system());
-  }
+  observe_build_record_reception();
   if (const auto stats = build_records_.stats(); seats_read && stats.incomplete) {
     LOG(WARNING) << "node build records: the seats are not all the members of the validator sets: left_out="
                  << stats.left_out << " unlisted=" << stats.unlisted;
@@ -742,15 +743,21 @@ void FullNodeImpl::receive_build_record(nodeinfo::Delivery delivery, nodeinfo::D
   build_records_.receive(delivery, build_record_clock_.system());
 }
 
+void FullNodeImpl::observe_build_record_reception() {
+  // Records arrive on the public overlay of the masterchain shard. Its shard
+  // actor creates that overlay as it starts and keeps it while it lives, so
+  // the overlay is taken to be active from the moment the actor is created
+  // active.
+  auto it = shards_.find(ShardIdFull{masterchainId});
+  const bool overlay_active = it != shards_.end() && !it->second.actor.empty() && it->second.active;
+  build_records_.observe_reception(overlay_active, td::Time::now());
+}
+
 void FullNodeImpl::get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) {
-  // One clock value for the whole reading: every seat of both sets is fresh
-  // or stale as of the same instant.
-  auto reading = build_records_.reading(static_cast<td::int64>(td::Clocks::system()));
-  if (reading.warm && build_records_warm_since_.has_value()) {
-    // Told coarsely: the moment itself would tell when this node started.
-    reading.warm_seconds = nodeinfo::warm_seconds(*build_records_warm_since_, reading.now);
-  }
-  promise.set_value(std::move(reading));
+  // One system clock value for the whole reading: every seat of both sets is
+  // fresh or stale as of the same instant. Whether the reading is warm is
+  // decided by the monotonic clock alone.
+  promise.set_value(build_records_.reading(static_cast<td::int64>(td::Clocks::system()), td::Time::now()));
 }
 
 void FullNodeImpl::collect(metrics::MetricsPromise promise) {

@@ -997,9 +997,9 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
 
   // Cold: no key block has been read, and the answer lists no seat.
   auto cold = h.reading();
-  ASSERT_TRUE(!cold.warm);
+  ASSERT_TRUE(!cold.sets_loaded && !cold.warm);
   ASSERT_TRUE(cold.current.empty() && !cold.next.has_value());
-  ASSERT_TRUE(!cold.sets_seqno.has_value() && !cold.warm_seconds.has_value());
+  ASSERT_TRUE(!cold.sets_seqno.has_value());
   ASSERT_TRUE(cold.zero_state_file_hash == kZeroStateFileHash);
 
   h.key_block({}, {a, b});
@@ -1007,12 +1007,11 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
   h.simple(h.masterchain, a.public_key(), record(a.validator_id(), t));
   auto reading = h.reading();
   const td::int64 after = now();
-  ASSERT_TRUE(reading.warm);
+  // The sets are loaded and the seats are listed; the node has received
+  // for a moment only, so it is not warm.
+  ASSERT_TRUE(reading.sets_loaded && !reading.warm);
   ASSERT_TRUE(reading.zero_state_file_hash == kZeroStateFileHash);
   ASSERT_TRUE(reading.now >= t && reading.now <= after);
-  // The sets were read a moment ago. The node tells that in whole minutes
-  // and never the moment itself.
-  ASSERT_EQ(0, reading.warm_seconds.value());
   ASSERT_EQ(1u, reading.sets_seqno.value());
   ASSERT_TRUE(!reading.incomplete());
   ASSERT_TRUE(!reading.next.has_value());
@@ -1037,7 +1036,6 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
   h.key_block({a, b}, {a, b}, std::vector<Validator>{c, a});
   auto later = h.reading();
   ASSERT_EQ(2u, later.sets_seqno.value());
-  ASSERT_EQ(0, later.warm_seconds.value());
   ASSERT_TRUE(later.next.has_value());
   ASSERT_EQ(2u, later.next->size());
   ASSERT_TRUE((*later.next)[0].member.pair.validator_id == c.validator_id());
@@ -1052,6 +1050,37 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
   ASSERT_TRUE(h.counters() == counters);
   again.now = later.now;
   ASSERT_TRUE(ni::serialize_reading(again).as_slice() == ni::serialize_reading(later).as_slice());
+}
+
+// The node is warm once it has received for 660 seconds: from the later of
+// its masterchain overlay being active, which it is from the start, and its
+// sets being loaded. The monotonic clock is moved; the system clock is not.
+TEST(FullNodeBuildRecord, TheNodeIsWarmAfter660SecondsOfReceiving) {
+  Harness h;
+  const auto a = make_validator(1);
+  // Long before the sets are loaded, the overlay is active and nothing is
+  // received: this time does not count.
+  td::Time::jump_in_future(td::Time::now() + 2000);
+  ASSERT_TRUE(!h.reading().sets_loaded && !h.reading().warm);
+  h.key_block({}, {a});
+  const double loaded_before = td::Time::now();
+  ASSERT_TRUE(h.reading().sets_loaded && !h.reading().warm);
+  // The harness itself takes some real time, so the two sides of the
+  // boundary are taken a little apart: surely short of 660 seconds, and
+  // surely at them.
+  td::Time::jump_in_future(loaded_before + 650);
+  auto reading = h.reading();
+  ASSERT_TRUE(td::Time::now() < loaded_before + 659);
+  ASSERT_TRUE(reading.sets_loaded && !reading.warm);
+  ASSERT_EQ(1u, reading.current.size());
+  // A later key block does not begin the time anew.
+  h.key_block({a}, {a});
+  td::Time::jump_in_future(td::Time::now() + 15);
+  reading = h.reading();
+  ASSERT_TRUE(reading.warm);
+  ASSERT_EQ(2u, reading.sets_seqno.value());
+  // The system clock was never moved: `now` is the real time.
+  ASSERT_TRUE(reading.now >= now() - 5 && reading.now <= now());
 }
 
 // A node that is not in sync refuses the query like any other, with an

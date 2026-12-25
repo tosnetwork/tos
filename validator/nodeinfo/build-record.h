@@ -314,25 +314,11 @@ td::Result<Histogram> summarize(std::span<const Seat> seats);
 
 // ─── A reading of the whole cache ───────────────────────────────────────
 
-// A reader of the cache is told how long the node has had its sets only as
-// far as it needs to know: in whole minutes, and no further than the time in
-// which every validator sends once. The moment the node started is not told.
-inline constexpr td::int32 kWarmSecondsStep = 60;
-inline constexpr td::int32 kWarmSecondsCap = 660;
-
-// The seconds from `since` to `now`, rounded down to a whole step and capped;
-// 0 if the clock went back.
-constexpr td::int32 warm_seconds(td::int64 since, td::int64 now) {
-  if (now <= since) {
-    return 0;
-  }
-  // The subtraction is done only where it cannot overflow.
-  if (since < 0 || now - since >= kWarmSecondsCap) {
-    return kWarmSecondsCap;
-  }
-  const auto elapsed = static_cast<td::int32>(now - since);
-  return elapsed - elapsed % kWarmSecondsStep;
-}
+// A node's view is warm once it has received for this long without a
+// break: the time in which every validator sends once, with its margin.
+// Receiving begins when the validator sets are loaded and the masterchain
+// overlay is active, whichever comes later.
+inline constexpr double kWarmAfterSeconds = 660;
 
 // What one node holds at one clock value, for a read interface. It is the
 // node's own view: nothing in it is proven by a block, and the records in it
@@ -342,21 +328,23 @@ struct CacheReading {
   td::Bits256 zero_state_file_hash = td::Bits256::zero();
   // The clock value every state below was computed at.
   td::int64 now{0};
-  // The validator sets have been read at least once. It says nothing about
-  // whether the node is in sync or how long it has been listening.
+  // The validator sets have been loaded at least once. Until then there is
+  // no seat to list.
+  bool sets_loaded{false};
+  // The node has received for kWarmAfterSeconds. While false, a seat without
+  // a record may only not have been heard yet. Never true before the sets
+  // are loaded.
   bool warm{false};
-  // How long ago the sets were first read, as `warm_seconds` states it;
-  // absent while cold.
-  std::optional<td::int32> warm_seconds;
   // The masterchain seqno of the key block the sets were last read from; 0
-  // is the zero state. Absent while cold, and when the sets were given
-  // without a key block.
+  // is the zero state. Absent until the sets are loaded, and when they were
+  // given without a key block.
   std::optional<td::uint32> sets_seqno;
   std::size_t left_out{0};
   std::size_t unlisted{0};
-  // The seats of the current set in the set's order; empty while cold.
+  // The seats of the current set in the set's order; empty until the sets
+  // are loaded.
   std::vector<Seat> current;
-  // Absent while cold and while the next set is not decided.
+  // Absent until the sets are loaded and while the next set is not decided.
   std::optional<std::vector<Seat>> next;
 
   bool incomplete() const {
