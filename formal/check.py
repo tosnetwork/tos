@@ -1898,6 +1898,11 @@ QUEUE_MUTANTS = (
 )  # fmt: skip
 
 
+def queue_way(harness: str) -> tuple[str, ...]:
+    # A shard has up to 64 lengths; there are up to three records or messages, in lists with room for four.
+    return ("--bitwuzla", "--unwind", "66" if harness == "shards" else "7")
+
+
 def queue(broken: bool) -> None:
     with tempfile.TemporaryDirectory() as tmp:
 
@@ -1909,7 +1914,7 @@ def queue(broken: bool) -> None:
             return WALK if harness == "walk" else QUEUE
 
         def run_one(harness: str, *options: str) -> tuple[int, str]:
-            return source_of(harness).esbmc(harness, Path(tmp), "--bitwuzla", *options)
+            return source_of(harness).esbmc(harness, Path(tmp), *queue_way(harness), *options)
 
         write()
         harnesses = (*QUEUE.harnesses(), *WALK.harnesses())

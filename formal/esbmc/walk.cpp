@@ -136,7 +136,13 @@ struct OutputQueueMerger {
   }
   Current extract_cur() const {
     assert(at < waiting);
-    return {queue[at].time, {queue[at].hash}, {at}, 0};
+    Message m{};
+    for (int i = 0; i < kMost; i++) {
+      if (i == at) {
+        m = queue[i];
+      }
+    }
+    return {m.time, {m.hash}, {at}, 0};
   }
   void next() {
     at++;
@@ -175,7 +181,13 @@ struct ValidateQuery {
   td::Bits256 claimed_proc_hash_;
   bool check_neighbor_outbound_message(Place msg, std::uint64_t, td::Bits256, Neighbour, bool& unprocessed, bool& here,
                                        td::Bits256& hash) const {
-    const Message& m = queue[msg.at];
+    // Copied from its place, so that no reference is left to the solver.
+    Message m{};
+    for (int i = 0; i < kMost; i++) {
+      if (i == msg.at) {
+        m = queue[i];
+      }
+    }
     unprocessed = !m.after;
     here = m.after && !m.before;
     hash = {m.hash};
