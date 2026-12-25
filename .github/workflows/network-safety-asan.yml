@@ -10,6 +10,8 @@ name: Network safety ASAN
 # and the node build record's decoder, acceptance rules and receiving side,
 # which read bytes a peer chose, with the overlay entry that delivers them
 # and the full node and shard actors that queue them under a fixed budget.
+# The sending side of the record runs here too: its schedule, and the one
+# request it keeps with the overlay manager however long that stays silent.
 #
 # It also checks execution completeness: every expected test must be registered
 # (a removed or relabelled test fails the gate), and the run must actually

@@ -5,9 +5,10 @@
 //
 // The production FullNodeImpl runs with its production masterchain shard
 // actor. The overlay manager is a stand-in: it keeps the callback the shard
-// registers, answers the question for the overlay's statistics with the
-// number of neighbours the test chose, and keeps every broadcast the node
-// hands it instead of sending it. It delivers nothing by itself, so a record
+// registers, answers the question for one overlay's neighbour count with the
+// number the test chose, never answers a question for the statistics of all
+// overlays, and keeps every broadcast the node hands it instead of sending
+// it. It delivers nothing by itself, so a record
 // reaches the node's cache only when the test delivers it through the
 // callback, as an overlay does with a node's own broadcast.
 //
@@ -207,16 +208,33 @@ class Overlays final : public overlay::Overlays {
     std::unique_ptr<Callback> callback;
     overlay::OverlayPrivacyRules rules;
     std::unique_ptr<overlay::OverlayImpl> overlay;
+    bool confirmed = false;
   };
-  enum class Stats { answer, fail, silent, without_overlay };
+  enum class Count { answer, fail, silent };
 
-  // What the statistics say of the masterchain overlay, and how.
-  Stats stats_mode = Stats::answer;
+  // How the masterchain overlay answers the question for its neighbour
+  // count, and with what.
+  Count count_mode = Count::answer;
   td::uint32 neighbours = 0;
-  std::size_t stats_asked = 0;
+  std::size_t asked = 0;
+  std::size_t confirmations = 0;
   std::vector<Sent> sent;
-  // Questions left without an answer while the mode is `silent`.
-  std::vector<td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>>> unanswered;
+  // Questions left without an answer while the mode is `silent`: each is the
+  // promise the node's question travels in, alive until answered or dropped.
+  std::vector<td::Promise<td::uint32>> unanswered;
+  // Questions for the statistics of all overlays. They are never answered,
+  // as when one overlay's application does not answer: nothing the node
+  // does for its records may wait for them.
+  std::vector<td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>>> statistics_asked;
+
+  void answer_unanswered(td::uint32 count) {
+    for (auto &promise : std::exchange(unanswered, {})) {
+      promise.set_value(td::uint32{count});
+    }
+  }
+  void drop_unanswered() {
+    unanswered.clear();
+  }
 
   bool has(overlay::OverlayIdShort id) const {
     return registered_.contains(id);
@@ -253,7 +271,7 @@ class Overlays final : public overlay::Overlays {
   void create_public_overlay_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdFull id, std::unique_ptr<Callback> callback,
                                 overlay::OverlayPrivacyRules rules, td::string, overlay::OverlayOptions) override {
     auto short_id = id.compute_short_id();
-    registered_[short_id] = Registered{std::move(id), std::move(callback), std::move(rules), nullptr};
+    registered_[short_id] = Registered{std::move(id), std::move(callback), std::move(rules), nullptr, false};
   }
   void delete_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id) override {
     registered_.erase(id);
@@ -278,23 +296,37 @@ class Overlays final : public overlay::Overlays {
     }
   }
   void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override {
-    stats_asked++;
-    if (stats_mode == Stats::fail) {
-      promise.set_error(td::Status::Error("no statistics"));
+    statistics_asked.push_back(std::move(promise));
+  }
+  void get_overlay_neighbours_count(adnl::AdnlNodeIdShort local, overlay::OverlayIdShort id,
+                                    td::Promise<td::uint32> promise) override {
+    // The shard asks once about each overlay it created, right after it sent
+    // the overlay its rules with the validator keys, to learn that the
+    // overlay is registered: the first question for an overlay that has such
+    // rules. That one is not a question of the sender. It is answered at
+    // once and counted apart.
+    if (auto it = registered_.find(id); local == kLocal && it != registered_.end() && !it->second.confirmed &&
+                                        !it->second.rules.get_authorized_keys().empty()) {
+      it->second.confirmed = true;
+      confirmations++;
+      promise.set_value(td::uint32{0});
       return;
     }
-    if (stats_mode == Stats::silent) {
+    asked++;
+    if (local != kLocal || !registered_.contains(id)) {
+      promise.set_error(td::Status::Error("no such overlay"));
+      return;
+    }
+    CHECK(id == shard_overlay_id(ShardIdFull{masterchainId}));
+    if (count_mode == Count::fail) {
+      promise.set_error(td::Status::Error("no count"));
+      return;
+    }
+    if (count_mode == Count::silent) {
       unanswered.push_back(std::move(promise));
       return;
     }
-    auto stats = create_tl_object<tos_api::engine_validator_overlaysStats>();
-    // Another overlay of the node, with neighbours of its own: its figure
-    // is not the masterchain overlay's.
-    stats->overlays_.push_back(entry_of(bits(0xee, 1), 7));
-    if (stats_mode == Stats::answer) {
-      stats->overlays_.push_back(entry_of(shard_overlay_id(ShardIdFull{masterchainId}).bits256_value(), neighbours));
-    }
-    promise.set_value(std::move(stats));
+    promise.set_value(td::uint32{neighbours});
   }
 
   void get_overlay_random_peers(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::uint32,
@@ -358,14 +390,6 @@ class Overlays final : public overlay::Overlays {
   }
 
  private:
-  static tl_object_ptr<tos_api::engine_validator_overlayStats> entry_of(const td::Bits256 &overlay_id,
-                                                                        td::uint32 count) {
-    auto entry = create_tl_object<tos_api::engine_validator_overlayStats>();
-    entry->adnl_id_ = kLocal.bits256_value();
-    entry->overlay_id_ = overlay_id;
-    entry->stats_.push_back(create_tl_object<tos_api::engine_validator_oneStat>("neighbours_cnt", PSTRING() << count));
-    return entry;
-  }
   std::map<overlay::OverlayIdShort, Registered> registered_;
 };
 
@@ -558,7 +582,7 @@ class Harness {
         CHECK(values.emplace(name, static_cast<td::uint64>(metric.samples.at(0).value)).second);
       }
     }
-    CHECK(values.size() == ni::kMetricResults + ni::kMetricFamilies - 1 + ni::kSendResultCount + 2);
+    CHECK(values.size() == ni::kMetricResults + ni::kMetricFamilies - 1 + ni::kSendResultCount + 1);
     return values;
   }
   td::uint64 sent_count(const std::string &result) {
@@ -579,6 +603,16 @@ class Harness {
 
   Overlays &overlays() {
     return overlays_.get_actor_unsafe();
+  }
+  // The questions the overlay left open are answered late, or their
+  // promises are destroyed unanswered.
+  void answer_unanswered(td::uint32 count) {
+    scheduler_.run_in_context([&] { td::actor::send_closure(overlays_, &Overlays::answer_unanswered, count); });
+    settle();
+  }
+  void drop_unanswered() {
+    scheduler_.run_in_context([&] { td::actor::send_closure(overlays_, &Overlays::drop_unanswered); });
+    settle();
   }
   std::vector<Sent> take_sent() {
     return std::exchange(overlays().sent, {});
@@ -646,10 +680,10 @@ TEST(FullNodeBuildRecordSend, AValidatorSendsItsRecordOnceTheOverlayHasANeighbou
   ValidatorNode n{0};
   auto &h = n.h;
   // The overlay was asked and has nobody: nothing went out.
-  ASSERT_EQ(1u, h.overlays().stats_asked);
+  ASSERT_EQ(1u, h.overlays().asked);
   ASSERT_TRUE(h.overlays().sent.empty());
   ASSERT_EQ(1u, h.sent_count("no_neighbour"));
-  ASSERT_EQ(0u, h.sent_count("sent"));
+  ASSERT_EQ(0u, h.sent_count("handed_over"));
   ASSERT_EQ(1u, h.metrics().at("build_record_send_eligible_pairs"));
 
   // Still nobody over the first minute: asked at each recheck, nothing sent.
@@ -657,10 +691,9 @@ TEST(FullNodeBuildRecordSend, AValidatorSendsItsRecordOnceTheOverlayHasANeighbou
     h.advance(5);
     h.advance(5);
   }
-  ASSERT_EQ(7u, h.overlays().stats_asked);
+  ASSERT_EQ(7u, h.overlays().asked);
   ASSERT_TRUE(h.overlays().sent.empty());
   ASSERT_EQ(7u, h.sent_count("no_neighbour"));
-  ASSERT_EQ(0u, h.metrics().at("build_record_send_last_issued_at"));
 
   // A neighbour appears.
   h.overlays().neighbours = 1;
@@ -684,8 +717,14 @@ TEST(FullNodeBuildRecordSend, AValidatorSendsItsRecordOnceTheOverlayHasANeighbou
   expected.supported_version = SUPPORTED_VERSION;
   ASSERT_TRUE(decoded(sent[0]) == expected);
 
-  ASSERT_EQ(1u, h.sent_count("sent"));
-  ASSERT_EQ(static_cast<td::uint64>(h.clock().wall), h.metrics().at("build_record_send_last_issued_at"));
+  ASSERT_EQ(1u, h.sent_count("handed_over"));
+  // Nothing in the metrics repeats the record's `issued_at`.
+  for (const auto &[name, value] : h.metrics()) {
+    if (name.starts_with("build_record_send") || name.starts_with("build_record_sent")) {
+      ASSERT_TRUE(name.find("issued") == std::string::npos);
+      ASSERT_TRUE(value != static_cast<td::uint64>(h.clock().wall));
+    }
+  }
   // The key the record is sent as is one the overlay's rules authorize.
   ASSERT_TRUE(h.overlays().authorized(h.masterchain, n.a.transport_id()));
 }
@@ -761,8 +800,8 @@ TEST(FullNodeBuildRecordSend, ThreeRoundsThenThePeriod) {
   for (std::size_t i = 1; i < issued_at.size(); i++) {
     ASSERT_TRUE(issued_at[i] > issued_at[i - 1]);
   }
-  ASSERT_EQ(expected.size(), h.overlays().stats_asked);
-  ASSERT_EQ(expected.size(), h.sent_count("sent"));
+  ASSERT_EQ(expected.size(), h.overlays().asked);
+  ASSERT_EQ(expected.size(), h.sent_count("handed_over"));
 }
 
 // One transport key K on seat A in the current set and on seat B in the next
@@ -797,7 +836,7 @@ TEST(FullNodeBuildRecordSend, ASharedTransportKeyNeverReportsAnotherSeat) {
     h.advance(10);
   }
   ASSERT_TRUE(h.take_sent().empty());
-  ASSERT_EQ(3u, h.sent_count("sent"));
+  ASSERT_EQ(3u, h.sent_count("handed_over"));
   ASSERT_TRUE(h.sent_count("no_eligible_pair") >= 3);
 }
 
@@ -818,8 +857,8 @@ TEST(FullNodeBuildRecordSend, ASeatOfThePreviousSetIsNotReported) {
     h.advance(10);
   }
   ASSERT_TRUE(h.take_sent().empty());
-  ASSERT_EQ(0u, h.overlays().stats_asked);
-  ASSERT_EQ(0u, h.sent_count("sent"));
+  ASSERT_EQ(0u, h.overlays().asked);
+  ASSERT_EQ(0u, h.sent_count("handed_over"));
   ASSERT_EQ(0u, h.metrics().at("build_record_send_eligible_pairs"));
 
   // Before the node has read any sets it reports nothing either.
@@ -897,7 +936,7 @@ TEST(FullNodeBuildRecordSend, ANewSeatIsSentOnceAndTheMoveToTheCurrentSetIsNot) 
     h.advance(10);
   }
   ASSERT_TRUE(h.take_sent().empty());
-  ASSERT_EQ(0u, h.overlays().stats_asked);
+  ASSERT_EQ(0u, h.overlays().asked);
   ASSERT_EQ(2u, h.sent_count("no_eligible_pair"));
 
   // Elected: the key block that lists A in the next set.
@@ -914,13 +953,13 @@ TEST(FullNodeBuildRecordSend, ANewSeatIsSentOnceAndTheMoveToTheCurrentSetIsNot) 
   ASSERT_TRUE(h.take_sent().empty());
   h.advance(30);
   ASSERT_TRUE(h.take_sent().empty());
-  ASSERT_EQ(3u, h.sent_count("sent"));
-  ASSERT_EQ(3u, h.overlays().stats_asked);
+  ASSERT_EQ(3u, h.sent_count("handed_over"));
+  ASSERT_EQ(3u, h.overlays().asked);
   // Re-elected for the round after: still the same seat, still nothing.
   h.key_block({b, c}, {a, b}, {a, c});
   h.advance(30);
   ASSERT_TRUE(h.take_sent().empty());
-  ASSERT_EQ(3u, h.sent_count("sent"));
+  ASSERT_EQ(3u, h.sent_count("handed_over"));
 }
 
 // A node that is no validator never sends and never asks the overlay.
@@ -942,62 +981,124 @@ TEST(FullNodeBuildRecordSend, ANonValidatorNeverSends) {
       node->advance(10);
     }
     ASSERT_TRUE(node->take_sent().empty());
-    ASSERT_EQ(0u, node->overlays().stats_asked);
-    ASSERT_EQ(0u, node->sent_count("sent"));
+    ASSERT_EQ(0u, node->overlays().asked);
+    ASSERT_EQ(0u, node->sent_count("handed_over"));
     ASSERT_EQ(12u, node->sent_count("no_eligible_pair"));
     ASSERT_EQ(0u, node->metrics().at("build_record_send_eligible_pairs"));
   }
 }
 
-// An overlay that cannot say how many neighbours it has, in each of the ways
-// it can fail to: nothing is sent, each attempt is counted, and the node goes
-// on receiving and answering as before. Once the overlay answers, the record
-// goes out.
+// An overlay that cannot say how many neighbours it has: nothing is sent,
+// each attempt is counted, and the node goes on receiving and answering as
+// before. Once the overlay answers, the record goes out.
 TEST(FullNodeBuildRecordSend, AnOverlayThatIsNotReadyIsCountedAndHarmless) {
-  for (const auto mode : {Overlays::Stats::fail, Overlays::Stats::silent, Overlays::Stats::without_overlay}) {
-    ValidatorNode n;
-    auto &h = n.h;
-    ASSERT_EQ(1u, h.take_sent().size());
-    h.overlays().stats_mode = mode;
-    h.advance(60);
-    for (int i = 0; i < 30; i++) {
-      h.advance(10);
-    }
-    ASSERT_TRUE(h.take_sent().empty());
-    ASSERT_EQ(1u, h.sent_count("sent"));
-    const auto not_ready = h.sent_count("overlay_not_ready");
-    // An overlay that fails is asked at every recheck; one that stays silent
-    // is given the recheck to answer and then one more before it is asked
-    // again.
-    ASSERT_TRUE(not_ready >= 15 && not_ready <= 31);
-    ASSERT_EQ(0u, h.sent_count("no_neighbour"));
-
-    // The rest of the node is as before: another validator's record is
-    // received and kept, and the metrics are answered.
-    ni::BuildRecord other;
-    other.network = kZeroStateFileHash;
-    other.validator_id = n.b.validator_id().value;
-    other.issued_at = static_cast<td::int32>(h.clock().wall);
-    other.client = ni::kClientRust;
-    other.supported_version = 16;
-    h.deliver(n.b.public_key(), ni::encode_build_record(other).move_as_ok());
-    ASSERT_EQ(1u, h.received_count("accept"));
-    ASSERT_TRUE(h.cached(n.b.pair()).has_value());
-
-    // The overlay answers again. Answers still owed for the old questions
-    // arrive late and send nothing by themselves.
-    h.overlays().stats_mode = Overlays::Stats::answer;
-    for (auto &promise : std::exchange(h.overlays().unanswered, {})) {
-      auto stats = create_tl_object<tos_api::engine_validator_overlaysStats>();
-      promise.set_value(std::move(stats));
-    }
-    h.settle();
-    ASSERT_TRUE(h.take_sent().empty());
+  ValidatorNode n;
+  auto &h = n.h;
+  ASSERT_EQ(1u, h.take_sent().size());
+  h.overlays().count_mode = Overlays::Count::fail;
+  h.advance(60);
+  for (int i = 0; i < 30; i++) {
     h.advance(10);
-    h.advance(10);
-    ASSERT_EQ(1u, h.take_sent().size());
-    ASSERT_EQ(2u, h.sent_count("sent"));
   }
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(1u, h.sent_count("handed_over"));
+  // Asked at every recheck, and counted each time.
+  ASSERT_EQ(31u, h.sent_count("overlay_not_ready"));
+  ASSERT_EQ(32u, h.overlays().asked);
+  ASSERT_EQ(0u, h.sent_count("no_neighbour"));
+
+  // The rest of the node is as before: another validator's record is
+  // received and kept, and the metrics are answered.
+  ni::BuildRecord other;
+  other.network = kZeroStateFileHash;
+  other.validator_id = n.b.validator_id().value;
+  other.issued_at = static_cast<td::int32>(h.clock().wall);
+  other.client = ni::kClientRust;
+  other.supported_version = 16;
+  h.deliver(n.b.public_key(), ni::encode_build_record(other).move_as_ok());
+  ASSERT_EQ(1u, h.received_count("accept"));
+  ASSERT_TRUE(h.cached(n.b.pair()).has_value());
+
+  h.overlays().count_mode = Overlays::Count::answer;
+  h.advance(10);
+  ASSERT_EQ(1u, h.take_sent().size());
+  ASSERT_EQ(2u, h.sent_count("handed_over"));
+  // The statistics of all overlays were never asked for.
+  ASSERT_TRUE(h.overlays().statistics_asked.empty());
+}
+
+// An overlay that stays silent for five minutes is asked once. The question
+// is given up after ten seconds and counted at every recheck, but the one
+// request stays the only one for as long as its promise exists: the node
+// adds no work to an overlay that does not get its work done. When the
+// answer comes late it is refused, and the next question is asked.
+TEST(FullNodeBuildRecordSend, ASilentOverlayHoldsOneRequestHoweverLongItTakes) {
+  ValidatorNode n;
+  auto &h = n.h;
+  ASSERT_EQ(1u, h.take_sent().size());
+  ASSERT_EQ(1u, h.overlays().asked);
+  h.overlays().count_mode = Overlays::Count::silent;
+  h.advance(60);
+  ASSERT_EQ(1u, h.overlays().unanswered.size());
+  for (int i = 0; i < 30; i++) {
+    h.advance(10);
+    ASSERT_EQ(1u, h.overlays().unanswered.size());
+  }
+  ASSERT_EQ(2u, h.overlays().asked);
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(30u, h.sent_count("overlay_not_ready"));
+  ASSERT_EQ(1u, h.sent_count("handed_over"));
+
+  // Receiving goes on meanwhile.
+  ni::BuildRecord other;
+  other.network = kZeroStateFileHash;
+  other.validator_id = n.b.validator_id().value;
+  other.issued_at = static_cast<td::int32>(h.clock().wall);
+  other.client = ni::kClientRust;
+  other.supported_version = 16;
+  h.deliver(n.b.public_key(), ni::encode_build_record(other).move_as_ok());
+  ASSERT_EQ(1u, h.received_count("accept"));
+
+  // The answer comes at last, with neighbours. It is late and sends nothing.
+  h.overlays().count_mode = Overlays::Count::answer;
+  h.answer_unanswered(3);
+  ASSERT_TRUE(h.take_sent().empty());
+  ASSERT_EQ(2u, h.overlays().asked);
+  // Its promise is gone, so the next recheck asks again, and sends.
+  h.advance(10);
+  ASSERT_EQ(3u, h.overlays().asked);
+  ASSERT_EQ(1u, h.take_sent().size());
+  ASSERT_EQ(2u, h.sent_count("handed_over"));
+}
+
+// The same when the overlay never answers and the promise is destroyed
+// instead, as when the actor that held it goes away: the node asks again.
+TEST(FullNodeBuildRecordSend, ADroppedRequestMakesRoomForTheNext) {
+  ValidatorNode n;
+  auto &h = n.h;
+  ASSERT_EQ(1u, h.take_sent().size());
+  h.overlays().count_mode = Overlays::Count::silent;
+  h.advance(60);
+  for (int i = 0; i < 12; i++) {
+    h.advance(10);
+  }
+  ASSERT_EQ(1u, h.overlays().unanswered.size());
+  ASSERT_EQ(2u, h.overlays().asked);
+  h.drop_unanswered();
+  ASSERT_TRUE(h.take_sent().empty());
+  // Still silent: one new request, and again only one.
+  for (int i = 0; i < 12; i++) {
+    h.advance(10);
+    ASSERT_EQ(1u, h.overlays().unanswered.size());
+  }
+  ASSERT_EQ(3u, h.overlays().asked);
+  // Dropped again, and the overlay answers from now on.
+  h.drop_unanswered();
+  h.overlays().count_mode = Overlays::Count::answer;
+  h.advance(10);
+  ASSERT_EQ(4u, h.overlays().asked);
+  ASSERT_EQ(1u, h.take_sent().size());
+  ASSERT_EQ(2u, h.sent_count("handed_over"));
 }
 
 // Two records for one seat within one second of the clock: the second is
@@ -1039,18 +1140,18 @@ TEST(FullNodeBuildRecordSend, ALateOlderKeyBlockSendsNothing) {
   h.node_reads_key_block(20, {n.a, n.b}, {n.b});
   ASSERT_EQ(0u, h.metrics().at("build_record_send_eligible_pairs"));
   ASSERT_TRUE(h.overlays().sent.empty());
-  const auto asked = h.overlays().stats_asked;
-  const auto sent = h.sent_count("sent");
+  const auto asked = h.overlays().asked;
+  const auto sent = h.sent_count("handed_over");
 
   // The reading of key block 10, in which A still sat, completes late: A's
   // seat does not come back and no record goes out for it, now or at the
   // next look at the schedule.
   h.node_reads_key_block(10, {}, {n.a, n.b});
   ASSERT_EQ(0u, h.metrics().at("build_record_send_eligible_pairs"));
-  ASSERT_EQ(asked, h.overlays().stats_asked);
+  ASSERT_EQ(asked, h.overlays().asked);
   h.advance(ni::kNewPairDelay);
   ASSERT_TRUE(h.overlays().sent.empty());
-  ASSERT_EQ(sent, h.sent_count("sent"));
+  ASSERT_EQ(sent, h.sent_count("handed_over"));
 
   // Key block 30: A sits again, and its record goes out once, after the
   // wait of a seat that has come.
@@ -1060,9 +1161,9 @@ TEST(FullNodeBuildRecordSend, ALateOlderKeyBlockSendsNothing) {
   ASSERT_EQ(1u, h.take_sent().size());
   // A late reading that lacks A takes nothing away: the seat stays and the
   // overlay is not asked again before the schedule says so.
-  const auto asked_again = h.overlays().stats_asked;
+  const auto asked_again = h.overlays().asked;
   h.node_reads_key_block(20, {n.a, n.b}, {n.b});
   ASSERT_EQ(1u, h.metrics().at("build_record_send_eligible_pairs"));
-  ASSERT_EQ(asked_again, h.overlays().stats_asked);
+  ASSERT_EQ(asked_again, h.overlays().asked);
   ASSERT_TRUE(h.overlays().sent.empty());
 }

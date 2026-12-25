@@ -242,6 +242,7 @@ class Overlays final : public overlay::Overlays {
     ++membership_updates;
     auto short_id = id.compute_short_id();
     registered_[short_id] = Registered{std::move(id), std::move(callback), std::move(rules), nullptr};
+    created++;
   }
   void delete_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id) override {
     ++membership_updates;
@@ -275,6 +276,27 @@ class Overlays final : public overlay::Overlays {
       it->second.overlay->set_privacy_rules(std::move(rules));
     }
   }
+  // Answered as the overlay manager answers: an error for an overlay that
+  // is not registered, and a count, here of no neighbour at all, for one
+  // that is. While `hold_counts` is set the answers wait in `held_counts`,
+  // each with the overlay registration it was asked about.
+  void get_overlay_neighbours_count(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id,
+                                    td::Promise<td::uint32> promise) override {
+    if (!registered_.contains(id)) {
+      promise.set_error(td::Status::Error("no such overlay"));
+      return;
+    }
+    counts_asked++;
+    if (hold_counts) {
+      held_counts.push_back(std::move(promise));
+      return;
+    }
+    promise.set_value(td::uint32{0});
+  }
+  bool hold_counts = false;
+  std::size_t counts_asked = 0;
+  std::vector<td::Promise<td::uint32>> held_counts;
+  std::size_t created = 0;
   void get_overlay_random_peers(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::uint32,
                                 td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) override {
     promise.set_value({});
@@ -541,12 +563,29 @@ struct Counters {
   bool operator==(const Counters &other) const = default;
 };
 
+// A client of an external master, which answers nothing. A full node that is
+// given one takes its blocks through it, and its shards take no part in the
+// public overlays.
+class ExternalMaster final : public adnl::AdnlExtClient {
+ public:
+  void check_ready(td::Promise<td::Unit> promise) override {
+    promise.set_value(td::Unit());
+  }
+  void send_query(std::string, td::BufferSlice, td::Timestamp, td::Promise<td::BufferSlice> promise) override {
+    promise.set_error(td::Status::Error("no external master in this test"));
+  }
+};
+
 class Harness {
  public:
   const overlay::OverlayIdShort masterchain = shard_overlay_id(ShardIdFull{masterchainId});
   const overlay::OverlayIdShort basechain = shard_overlay_id(ShardIdFull{basechainId});
 
-  Harness()
+  // The monotonic clock of the node's build records once `fake_monotonic`
+  // was called: a test moves it by hand, to the second.
+  double monotonic = 0;
+
+  explicit Harness(bool external_master = false)
       : directory_(td::mkdtemp(td::get_temporary_dir(), "full-node-build-record").move_as_ok()), scheduler_({0}, true) {
     const BlockIdExt zero{masterchainId, shardIdAll, 0, bits(0x01, 0), kZeroStateFileHash};
     bool started = false;
@@ -554,25 +593,80 @@ class Harness {
       keyring_ = keyring::Keyring::create(directory_ + "/keyring");
       overlays_ = td::actor::create_actor<Overlays>("overlays");
       manager_ = td::actor::create_actor<Manager>("manager", zero, directory_ + "/db");
+      td::actor::ActorId<adnl::AdnlExtClient> client;
+      if (external_master) {
+        external_master_ = td::actor::create_actor<ExternalMaster>("external master");
+        client = external_master_.get();
+      }
       node_ = td::actor::create_actor<FullNodeImpl>(
           "full node", kLocal, kZeroStateFileHash, FullNodeOptions{}, keyring_.get(), td::actor::ActorId<adnl::Adnl>{},
-          td::actor::ActorId<dht::Dht>{}, overlays_.get(), manager_.get(), td::actor::ActorId<adnl::AdnlExtClient>{},
-          directory_, td::PromiseCreator::lambda([&started](td::Result<td::Unit> result) {
+          td::actor::ActorId<dht::Dht>{}, overlays_.get(), manager_.get(), client, directory_,
+          td::PromiseCreator::lambda([&started](td::Result<td::Unit> result) {
             result.ensure();
             started = true;
           }));
     });
     settle();
     CHECK(started);
-    CHECK(overlays().has(masterchain));
+    CHECK(overlays().has(masterchain) == !external_master);
     CHECK(!overlays().has(basechain));
   }
 
+  // From here on the node reads `monotonic` for its build records, and the
+  // real system clock as before.
+  void fake_monotonic(double start) {
+    monotonic = start;
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(
+          node_, &FullNodeImpl::set_build_record_clock,
+          FullNodeImpl::BuildRecordClock{[this] { return monotonic; }, [] { return static_cast<td::int64>(now()); }});
+    });
+    settle();
+  }
+  // The node is given another transport address: its shards delete their
+  // overlays and create them again.
+  void update_adnl_id(adnl::AdnlNodeIdShort id) {
+    bool done = false;
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNodeImpl::update_adnl_id, id,
+                              td::PromiseCreator::lambda([&done](td::Result<td::Unit> result) {
+                                result.ensure();
+                                done = true;
+                              }));
+    });
+    settle();
+    CHECK(done);
+  }
+  // Lets the overlay manager's stand-in answer one question it held: the
+  // overlay asked about is registered and has no neighbour.
+  void answer_held_count(std::size_t index) {
+    scheduler_.run_in_context([&] {
+      auto promise = std::move(overlays().held_counts.at(index));
+      promise.set_value(td::uint32{0});
+    });
+    settle();
+  }
+
+  void confirm_extra(PublicKeyHash key) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(extra_shards_.back(), &FullNodeShardImpl::update_validators,
+                              std::vector<PublicKeyHash>{key}, PublicKeyHash::zero());
+    });
+    settle();
+  }
+  void fail_count() {
+    scheduler_.run_in_context([&] {
+      auto promise = std::move(overlays().held_counts.at(0));
+      promise.set_error(td::Status::Error("test"));
+    });
+    settle();
+  }
   ~Harness() {
     scheduler_.run_in_context([&] {
       extra_shards_.clear();
       holding_.reset();
       node_.reset();
+      external_master_.reset();
       manager_.reset();
       overlays_.reset();
       keyring_.reset();
@@ -815,6 +909,7 @@ class Harness {
   td::actor::ActorOwn<keyring::Keyring> keyring_;
   td::actor::ActorOwn<Overlays> overlays_;
   td::actor::ActorOwn<Manager> manager_;
+  td::actor::ActorOwn<ExternalMaster> external_master_;
   td::actor::ActorOwn<FullNodeImpl> node_;
   td::actor::ActorOwn<HoldingFullNode> holding_;
   std::vector<td::actor::ActorOwn<FullNodeShardImpl>> extra_shards_;
@@ -1024,9 +1119,9 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
 
   // Cold: no key block has been read, and the answer lists no seat.
   auto cold = h.reading();
-  ASSERT_TRUE(!cold.warm);
+  ASSERT_TRUE(!cold.sets_loaded && !cold.warm);
   ASSERT_TRUE(cold.current.empty() && !cold.next.has_value());
-  ASSERT_TRUE(!cold.sets_seqno.has_value() && !cold.warm_seconds.has_value());
+  ASSERT_TRUE(!cold.sets_seqno.has_value());
   ASSERT_TRUE(cold.zero_state_file_hash == kZeroStateFileHash);
 
   h.key_block({}, {a, b});
@@ -1034,12 +1129,11 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
   h.simple(h.masterchain, a.public_key(), record(a.validator_id(), t));
   auto reading = h.reading();
   const td::int64 after = now();
-  ASSERT_TRUE(reading.warm);
+  // The sets are loaded and the seats are listed; the node has received
+  // for a moment only, so it is not warm.
+  ASSERT_TRUE(reading.sets_loaded && !reading.warm);
   ASSERT_TRUE(reading.zero_state_file_hash == kZeroStateFileHash);
   ASSERT_TRUE(reading.now >= t && reading.now <= after);
-  // The sets were read a moment ago. The node tells that in whole minutes
-  // and never the moment itself.
-  ASSERT_EQ(0, reading.warm_seconds.value());
   ASSERT_EQ(1u, reading.sets_seqno.value());
   ASSERT_TRUE(!reading.incomplete());
   ASSERT_TRUE(!reading.next.has_value());
@@ -1064,7 +1158,6 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
   h.key_block({a, b}, {a, b}, std::vector<Validator>{c, a});
   auto later = h.reading();
   ASSERT_EQ(2u, later.sets_seqno.value());
-  ASSERT_EQ(0, later.warm_seconds.value());
   ASSERT_TRUE(later.next.has_value());
   ASSERT_EQ(2u, later.next->size());
   ASSERT_TRUE((*later.next)[0].member.pair.validator_id == c.validator_id());
@@ -1079,6 +1172,208 @@ TEST(FullNodeBuildRecord, ALiteServerQueryReadsTheCache) {
   ASSERT_TRUE(h.counters() == counters);
   again.now = later.now;
   ASSERT_TRUE(ni::serialize_reading(again).as_slice() == ni::serialize_reading(later).as_slice());
+}
+
+// The node is warm once it has received for 660 seconds: from the later of
+// its sets being loaded and its masterchain overlay being confirmed, which
+// here follows the first key block at once. The monotonic clock is moved;
+// the system clock is not.
+TEST(FullNodeBuildRecord, TheNodeIsWarmAfter660SecondsOfReceiving) {
+  Harness h;
+  const auto a = make_validator(1);
+  // Long before the sets are loaded, the overlay is active and nothing is
+  // received: this time does not count.
+  td::Time::jump_in_future(td::Time::now() + 2000);
+  ASSERT_TRUE(!h.reading().sets_loaded && !h.reading().warm);
+  h.key_block({}, {a});
+  const double loaded_before = td::Time::now();
+  ASSERT_TRUE(h.reading().sets_loaded && !h.reading().warm);
+  // The harness itself takes some real time, so the two sides of the
+  // boundary are taken a little apart: surely short of 660 seconds, and
+  // surely at them.
+  td::Time::jump_in_future(loaded_before + 650);
+  auto reading = h.reading();
+  ASSERT_TRUE(td::Time::now() < loaded_before + 659);
+  ASSERT_TRUE(reading.sets_loaded && !reading.warm);
+  ASSERT_EQ(1u, reading.current.size());
+  // A later key block does not begin the time anew.
+  h.key_block({a}, {a});
+  td::Time::jump_in_future(td::Time::now() + 15);
+  reading = h.reading();
+  ASSERT_TRUE(reading.warm);
+  ASSERT_EQ(2u, reading.sets_seqno.value());
+  // The system clock was never moved: `now` is the real time.
+  ASSERT_TRUE(reading.now >= now() - 5 && reading.now <= now());
+}
+
+// A node that takes its blocks from an external master creates no public
+// overlay for the masterchain and installs no receive rules: no record can
+// reach it. It has a shard actor all the same, and that actor is active. It
+// loads the sets, lists the seats and never reports warm.
+TEST(FullNodeBuildRecord, ANodeWithAnExternalMasterIsNeverWarm) {
+  Harness h{true};
+  const auto a = make_validator(1);
+  h.key_block({}, {a});
+  ASSERT_TRUE(!h.overlays().has(h.masterchain));
+  ASSERT_EQ(0u, h.overlays().counts_asked);
+  auto reading = h.reading();
+  ASSERT_TRUE(reading.sets_loaded && !reading.warm);
+  td::Time::jump_in_future(td::Time::now() + 661);
+  reading = h.reading();
+  ASSERT_TRUE(reading.sets_loaded && !reading.warm);
+  ASSERT_EQ(1u, reading.current.size());
+  // Nor after later key blocks, nor ever.
+  h.key_block({a}, {a});
+  td::Time::jump_in_future(td::Time::now() + 1000000);
+  reading = h.reading();
+  ASSERT_TRUE(reading.sets_loaded && !reading.warm);
+  ASSERT_EQ(0u, h.overlays().counts_asked);
+}
+
+// The 660 seconds begin when the overlay manager has answered for the
+// masterchain's overlay, not when the sets were loaded and not when the
+// shard set out to create the overlay. Here the answer comes 700 seconds
+// after the sets: the node is not warm before it, and is warm 660 seconds
+// after it, to the second.
+TEST(FullNodeBuildRecord, TheTimeBeginsWhenTheOverlayIsConfirmed) {
+  Harness h;
+  const auto a = make_validator(1);
+  h.fake_monotonic(1000);
+  h.overlays().hold_counts = true;
+  h.key_block({}, {a});
+  // The shard asked once, after it sent the rules with the validator keys.
+  ASSERT_EQ(1u, h.overlays().held_counts.size());
+  ASSERT_EQ(1u, h.overlays().authorized_keys(h.masterchain, {a.public_key().compute_short_id()}));
+  ASSERT_TRUE(h.reading().sets_loaded && !h.reading().warm);
+  h.monotonic = 1700;
+  ASSERT_TRUE(!h.reading().warm);
+
+  h.answer_held_count(0);
+  ASSERT_TRUE(!h.reading().warm);
+  h.monotonic = 1700 + 659;
+  ASSERT_TRUE(!h.reading().warm);
+  h.monotonic = 1700 + 659.999;
+  ASSERT_TRUE(!h.reading().warm);
+  h.monotonic = 1700 + 660;
+  auto reading = h.reading();
+  ASSERT_TRUE(reading.sets_loaded && reading.warm);
+  ASSERT_EQ(1u, reading.current.size());
+}
+
+// A key block that rotates the sets replaces the rules of the overlay and
+// does not interrupt it: the overlay is not created again, it is not asked
+// about again, and the 660 seconds run on from the first confirmation.
+TEST(FullNodeBuildRecord, OrdinaryKeyBlocksDoNotBeginTheTimeAnew) {
+  Harness h;
+  const auto a = make_validator(1);
+  const auto b = make_validator(2);
+  h.fake_monotonic(5000);
+  h.key_block({}, {a});
+  ASSERT_EQ(1u, h.overlays().counts_asked);
+  ASSERT_EQ(1u, h.overlays().created);
+  // Key blocks that rotate the sets and replace the rules of the overlay.
+  // The overlay goes on receiving; it is not asked about again.
+  h.monotonic = 5300;
+  h.key_block({a}, {a, b});
+  h.monotonic = 5600;
+  h.key_block({a, b}, {b}, std::vector<Validator>{a});
+  ASSERT_EQ(1u, h.overlays().authorized_keys(h.masterchain, {b.public_key().compute_short_id()}));
+  ASSERT_EQ(1u, h.overlays().counts_asked);
+  ASSERT_EQ(1u, h.overlays().created);
+  h.monotonic = 5000 + 659;
+  ASSERT_TRUE(h.reading().sets_loaded && !h.reading().warm);
+  h.monotonic = 5000 + 660;
+  ASSERT_TRUE(h.reading().warm);
+  h.monotonic = 5000 + 700;
+  h.key_block({b}, {a});
+  ASSERT_TRUE(h.reading().warm);
+  ASSERT_EQ(4u, h.reading().sets_seqno.value());
+}
+
+// When the shard deletes its overlay and creates it again, what was
+// confirmed of the old one is void at once, and the 660 seconds begin anew
+// when the new one is confirmed.
+TEST(FullNodeBuildRecord, AnOverlayCreatedAgainBeginsTheTimeAnew) {
+  Harness h;
+  const auto a = make_validator(1);
+  h.fake_monotonic(100);
+  h.key_block({}, {a});
+  h.monotonic = 100 + 660;
+  ASSERT_TRUE(h.reading().warm);
+
+  h.overlays().hold_counts = true;
+  h.monotonic = 2000;
+  h.update_adnl_id(adnl::AdnlNodeIdShort{bits(0xad, 7)});
+  ASSERT_EQ(2u, h.overlays().created);
+  ASSERT_TRUE(h.overlays().has(h.masterchain));
+  // Not warm from the moment the old overlay was given up, however long
+  // the new one stays unconfirmed. The seats stay listed.
+  auto reading = h.reading();
+  ASSERT_TRUE(reading.sets_loaded && !reading.warm);
+  ASSERT_EQ(1u, reading.current.size());
+  h.monotonic = 2900;
+  ASSERT_TRUE(!h.reading().warm);
+
+  ASSERT_EQ(1u, h.overlays().held_counts.size());
+  h.monotonic = 3000;
+  h.answer_held_count(0);
+  h.monotonic = 3000 + 659;
+  ASSERT_TRUE(!h.reading().warm);
+  h.monotonic = 3000 + 660;
+  ASSERT_TRUE(h.reading().warm);
+}
+
+// An answer for an overlay that has since been deleted and created again
+// comes late: it confirms nothing, whenever it comes. Only the answer for
+// the overlay that exists now begins the time.
+TEST(FullNodeBuildRecord, ALateAnswerForAnOverlayThatIsGoneIsRefused) {
+  Harness h;
+  const auto a = make_validator(1);
+  h.fake_monotonic(100);
+  h.overlays().hold_counts = true;
+  h.key_block({}, {a});
+  ASSERT_EQ(1u, h.overlays().held_counts.size());
+  h.update_adnl_id(adnl::AdnlNodeIdShort{bits(0xad, 7)});
+  ASSERT_EQ(2u, h.overlays().created);
+  ASSERT_EQ(2u, h.overlays().held_counts.size());
+
+  // The answer for the first overlay, after the second was created.
+  h.monotonic = 200;
+  h.answer_held_count(0);
+  h.monotonic = 200 + 660;
+  ASSERT_TRUE(h.reading().sets_loaded && !h.reading().warm);
+  h.monotonic = 900000;
+  ASSERT_TRUE(!h.reading().warm);
+
+  // The answer for the second.
+  h.monotonic = 1000000;
+  h.answer_held_count(1);
+  h.monotonic = 1000000 + 659;
+  ASSERT_TRUE(!h.reading().warm);
+  h.monotonic = 1000000 + 660;
+  ASSERT_TRUE(h.reading().warm);
+}
+
+// Another shard actor of the masterchain that reports to the node creates
+// the overlay over again: the node's confirmation is of an older overlay
+// from then on and is void. The newer overlay is never confirmed, and is
+// withdrawn when its shard goes: the node is not warm, and stays so.
+TEST(FullNodeBuildRecord, AnOverlayThatIsWithdrawnLeavesTheNodeNotWarm) {
+  Harness h;
+  const auto a = make_validator(1);
+  h.fake_monotonic(100);
+  h.key_block({}, {a});
+  h.monotonic = 100 + 660;
+  ASSERT_TRUE(h.reading().warm);
+
+  h.add_shard(ShardIdFull{masterchainId}, h.node());
+  ASSERT_EQ(2u, h.overlays().created);
+  ASSERT_TRUE(h.reading().sets_loaded && !h.reading().warm);
+  h.drop_shards();
+  h.monotonic = 1000000;
+  auto reading = h.reading();
+  ASSERT_TRUE(reading.sets_loaded && !reading.warm);
+  ASSERT_EQ(1u, reading.current.size());
 }
 
 // A node that is not in sync refuses the query like any other, with an
@@ -1435,4 +1730,50 @@ TEST(FullNodeBuildRecord, ALateOlderKeyBlockChangesNeitherAuthorizationNorSeats)
   ASSERT_EQ(2u, last.current.size());
   ASSERT_TRUE(last.current[1].member.pair.validator_id == b.validator_id());
   ASSERT_TRUE(last.current[1].record.has_value());
+}
+
+// A question that fails confirms nothing; the next reading of the sets asks
+// again, and the time begins at that answer.
+TEST(FullNodeBuildRecord, AFailedQuestionIsAskedAgainAtTheNextKeyBlock) {
+  Harness h;
+  auto a = make_validator(1);
+  h.fake_monotonic(100);
+  h.overlays().hold_counts = true;
+  h.key_block({}, {a});
+  h.fail_count();
+  h.monotonic = 1000;
+  ASSERT_TRUE(!h.reading().warm);
+  h.overlays().hold_counts = false;
+  h.key_block({a}, {a});
+  ASSERT_EQ(2u, h.overlays().counts_asked);
+  h.monotonic = 1660;
+  ASSERT_TRUE(h.reading().warm);
+}
+// An overlay that was confirmed and warm, then withdrawn: the node is not
+// warm any more.
+TEST(FullNodeBuildRecord, AConfirmedOverlayThatIsWithdrawnTurnsTheNodeNotWarm) {
+  Harness h;
+  auto a = make_validator(1);
+  h.fake_monotonic(100);
+  h.key_block({}, {a});
+  h.add_shard(ShardIdFull{masterchainId}, h.node());
+  h.confirm_extra(a.public_key().compute_short_id());
+  h.monotonic = 760;
+  ASSERT_TRUE(h.reading().warm);
+  h.drop_shards();
+  h.monotonic = 2000;
+  ASSERT_TRUE(!h.reading().warm);
+}
+// A node with an external master may still create the overlay when its
+// address changes; nothing is asked of it and the node is never warm.
+TEST(FullNodeBuildRecord, AnExternalMasterNodeThatChangesItsAddressIsStillNeverWarm) {
+  Harness h{true};
+  auto a = make_validator(1);
+  h.fake_monotonic(100);
+  h.key_block({}, {a});
+  h.update_adnl_id(adnl::AdnlNodeIdShort{bits(0xad, 7)});
+  h.monotonic = 1000;
+  ASSERT_TRUE(!h.reading().warm);
+  ASSERT_EQ(0u, h.overlays().counts_asked);
+  ASSERT_EQ(1u, h.overlays().created);
 }

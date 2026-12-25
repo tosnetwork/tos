@@ -373,8 +373,9 @@ one of the same seat, or again after the overlay had forgotten them;
 or no longer, a seat, among them certificate holders and members left out or
 unlisted; `issued_at_too_old` and `issued_at_too_new` point at a clock, the
 sender's or this node's. A validator's own records are counted here like
-anyone's: its `accept` rises with each record it sends, once the overlay has
-handed the record back to it.
+anyone's, once the overlay has handed them back to it, together with the
+records of every other seat: `accept` rising does not show that the node's
+own records were among them.
 
 ## Sending
 
@@ -454,10 +455,19 @@ at that moment.
   sets.
 - **Not before a neighbour.** Nothing is sent while the masterchain overlay
   has no neighbour: a broadcast sent then reaches nobody and the overlay does
-  not send it again. The node asks the overlay manager for the overlay's
-  neighbour count before each attempt. While the count is zero, or the
-  overlay cannot be asked, the attempt stays due and is looked at again every
-  10 seconds; nothing is sent in between.
+  not send it again. Before each attempt the node asks the overlay manager
+  for that one overlay's neighbour count: the number of ordinary neighbours
+  a simple broadcast chooses its targets among, which may be more than it is
+  sent to. The answer is one number from that overlay alone; no
+  other overlay and no application is waited for. While the count is zero,
+  or the overlay cannot be asked, the attempt stays due and is looked at
+  again every 10 seconds; nothing is sent in between.
+- **One question at a time.** A question that is not answered within 10
+  seconds is given up and counted, and its answer is refused if it comes
+  later. Giving up does not allow a second question: the next one is asked
+  only after the request behind the first has completed or been destroyed.
+  However long the overlay stays silent, one request exists, not one per 10
+  seconds; each recheck that finds it still open is counted.
 - **Three rounds at start.** After each of the first two rounds that sent
   something, the next is due 60 seconds later. A node that has just joined
   the overlay has few neighbours, and their own neighbour tables are still
@@ -465,11 +475,15 @@ at that moment.
 - **Then every 600 seconds**, counted from the round before.
 - **A new pair.** A pair that becomes eligible later, for example by entering
   the next set at a key block, is sent once on its own 10 seconds after it
-  became eligible, without waiting for the round. The 10 seconds let the
-  other nodes apply the same key block: a node that has not yet read it
-  neither relays nor keeps the record of a seat it does not know. A pair that
-  merely stays eligible is not sent again for that: when the next set becomes
-  the current one, nothing extra is sent.
+  became eligible, without waiting for the round. Each pair has its own 10
+  seconds: a pair that becomes eligible 9 seconds after another is sent 9
+  seconds after it and does not postpone it. A round that is due before a
+  pair's time sends every eligible pair, and with them all that wait; they
+  are not sent a second time. The 10 seconds let the other nodes apply the
+  same key block: a node that has not yet read it neither relays nor keeps
+  the record of a seat it does not know. A pair that merely stays eligible is
+  not sent again for that: when the next set becomes the current one, nothing
+  extra is sent.
 - A round that is due while no pair is eligible is counted and the next is
   due 600 seconds later.
 
@@ -479,9 +493,10 @@ record of newly elected validators falls together at a key block, and that is
 at most one 112-byte record per seat.
 
 A record that was not sent, or was sent and lost on the way, is not sent
-again. The next scheduled round follows. The overlay gives no receipt, so the
-node cannot tell a lost record from a delivered one, and `sent` below counts
-what was handed to the overlay.
+again. The next scheduled round follows. There is no acknowledgement: neither
+the shard nor the overlay gives a receipt, so the node cannot tell a lost
+record from a delivered one, and `handed_over` below counts what was handed
+to the masterchain shard for broadcasting, not what was broadcast.
 
 ### `issued_at`
 
@@ -491,32 +506,54 @@ passed it. So each record of a pair is strictly newer than the one before,
 which rule 7 of every receiver requires, also when two attempts fall into the
 same second.
 
-The value is never raised to more than 5 seconds ahead of the clock. A
-receiver accepts 60 seconds either way, so such a record is accepted wherever
-a record issued at the clock's second would be. If the clock is set back by
-more than that while the node runs, nothing is sent until the clock has come
-within 5 seconds of the last `issued_at` again; the attempts are counted as
-`clock_behind`.
+The value is never raised to more than 5 seconds ahead of the clock. If the
+last value is 100 and the clock reads 96, the next record carries 101, 5
+ahead. If the clock reads 95, 101 would be 6 ahead: nothing is sent, the
+attempt is counted as `clock_behind`, and so is every attempt until the clock
+has come within 5 seconds of the next value. A clock that jumped far ahead
+and was then set back therefore stops the records until it has caught up
+with where it had been.
+
+A raised value is not accepted everywhere a value at the clock's second
+would be. A receiver accepts `issued_at` within 60 seconds of its own clock.
+If this node's clock is already 58 seconds ahead of a receiver's, a record
+raised by 3 seconds is 61 ahead there and is refused as `issued_at_too_new`, where
+an unraised one would have been accepted. The margin a raised record uses up
+is at most 5 of the 60 seconds. Values are raised only when two attempts fall
+into one second or the clock went back; a node with a steady clock sends the
+clock's second.
 
 Nothing is kept across a restart. The first record after a restart carries
 the clock. If the clock was set back across the restart, receivers that hold
 a newer record of the seat refuse the new ones as `not_newer` until the clock
 has passed the held `issued_at`; receivers that hold none accept them.
 
-**Clock requirement.** A validator's clock has to be within 60 seconds of
-every receiver's for its records to be accepted, and within 20 seconds of
-every node on the way for the broadcast to be relayed at all. A validator
-whose clock is off shows as `none` or `stale` at the others, not as an old
-build.
+**Clock requirement.** Two windows apply, to two different values. The
+record's `issued_at` has to be within 60 seconds of a receiver's clock to be
+accepted there; a raised value counts with its raise. The broadcast's own
+date, which the overlay sets from the clock when it signs and which is never
+raised, has to be within 20 seconds of the clock of every node that receives
+the broadcast, or that node neither delivers nor relays it. The narrower
+window decides: a validator whose clock is more than 20 seconds off its
+neighbours' is not heard at all. A validator whose clock is off shows as
+`none` or `stale` at the others, not as an old build.
 
 ### The node's own record
 
-The sender hands a record to the overlay and to nothing else. The overlay
-checks the node's own broadcast as it checks a peer's and delivers it to the
-node through the dedicated entry; from there it takes the receive path above,
-permit, rules and all. There is no other way into the cache. A node whose
-overlay refuses the broadcast, for example because the overlay's rules do not
-yet list the key, holds no record of itself.
+The sender hands a record to the masterchain shard for its overlay and to
+nothing else. The overlay checks the node's own broadcast as it checks a
+peer's and delivers it to the node through the dedicated entry; from there it
+takes the receive path above, permit, rules and all. There is no other way
+into the cache. A node whose overlay refuses the broadcast, for example
+because the overlay's rules do not yet list the key, holds no record of
+itself.
+
+That makes the node's own cache the one place to check that its records get
+as far as the overlay's delivery: ask the node's read interface (see "The
+read path") for the validator sets and look at the node's own seat. A record
+there whose `issued_at` moves on every 600 seconds says the node's records
+pass the overlay's checks and its own rules. It does not say that any other
+node received them; another node's read interface says that.
 
 ### What others see of a stopped or restarted validator
 
@@ -548,20 +585,56 @@ It reveals no host name, no path, no operator and no configuration.
 
 ### Traffic
 
-A record is 112 bytes. As a simple broadcast it is 236 bytes (source key,
-flags, date and a 64-byte signature around it) and 272 bytes as an overlay
-message, before the transport's own framing. A node passes a broadcast on to
-at most 5 neighbours.
+Everything here counts per **distinct pair** (validator id, transport key),
+not per validator: one validator that sits in the current set on one
+transport key and in the next set on another holds two pairs, and each has
+its own records.
 
-Per validator seat: 6 records an hour, so at most 6 × 5 × 272 = 8,160 bytes
-an hour leave the sending node, plus 3 records in the first two minutes after
-a start and one per newly eligible pair. Every node of the overlay relays
-each record once, to at most 5 neighbours: with 21 seats that is at most
-21 × 6 × 5 × 272 = 171,360 bytes an hour per node, under 50 bytes a second.
+**One record on the wire.** A record is 112 bytes. As a simple broadcast with
+an empty certificate it is 236 bytes (source key, flags, date and a 64-byte
+signature around it) and 272 bytes as an overlay message, before the
+transport's own framing. 272 is that example, not a ceiling: the broadcast
+has a certificate field, and a broadcast sent with a certificate is larger by
+the certificate. A node passes a broadcast on to at most 5 neighbours, the
+overlay's default.
 
-Asking for the neighbour count reads the overlay manager's statistics, which
-list every peer of every overlay of the node. It is done once per attempt:
-once per round, and every 10 seconds only while an attempt is waiting.
+**Records per pair.**
+
+| Period | Records per pair |
+| --- | --- |
+| steady state, an hour | 6 |
+| the first hour after a start, no change of sets | 8: at 0, 60 and 120 seconds, then every 600 |
+| a pair that becomes eligible while the node runs | 1 more, once |
+| a restart | the first hour again |
+
+**What leaves the sending node**, at 272 bytes and 5 neighbours:
+
+| Node | Records an hour | Bytes an hour |
+| --- | --- | --- |
+| one pair | 6 | 6 × 5 × 272 = 8,160 |
+| one validator, different transport keys in the current and the next set, both registered | 12 | 16,320 |
+| one pair, first hour after a start | 8 | 10,880 |
+
+**What every node of the overlay relays.** Each record is passed on once, to
+at most 5 neighbours, by every node that accepts the broadcast, whether or
+not it is a validator. The number of distinct pairs in the current and the
+next set decides:
+
+| Distinct pairs | Bytes an hour per node, steady | First hour after all restart |
+| --- | --- | --- |
+| 21 (no next set, or the same pairs in both) | 21 × 6 × 5 × 272 = 171,360 | 228,480 |
+| 42 (21 in each set, all different) | 42 × 6 × 5 × 272 = 342,720 | 456,960 |
+
+342,720 bytes an hour is under 100 bytes a second. Extra records of newly
+eligible pairs and restarts of single validators add to these by the first
+table. The cache admits at most 63 pairs, which bounds the pairs a record is
+relayed and kept for at any node.
+
+**Questions to the overlay.** One question for one overlay's neighbour count
+per attempt: one per round, and one more every 10 seconds only while the
+overlay answers with an error or with no neighbour. While a question is not
+answered, none is added: the node looks every 10 seconds and asks again only
+after the earlier request has ended.
 
 ### Counters
 
@@ -570,27 +643,31 @@ sees":
 
 | Metric | Meaning |
 | --- | --- |
-| `build_record_sent_total{result="sent"}` | records handed to the overlay. Not deliveries |
+| `build_record_sent_total{result="handed_over"}` | records handed to the masterchain shard for broadcasting, counted only while that shard exists. Not broadcasts, not deliveries and not acknowledgements: the shard and the overlay may still drop the record, and neither reports back |
 | `build_record_sent_total{result="no_eligible_pair"}` | rounds that were due while the node had no pair to report: one per 600 seconds on a node that is no validator |
 | `build_record_sent_total{result="key_not_registered"}` | per round, the node's own seats left out because their transport key is not registered with the full node |
-| `build_record_sent_total{result="overlay_not_ready"}` | attempts at which the masterchain overlay was absent or inactive, or did not state its neighbour count within 10 seconds |
+| `build_record_sent_total{result="overlay_not_ready"}` | attempts at which the masterchain shard or its overlay was absent or inactive, a question that got no neighbour count within 10 seconds, and each recheck that found the request of such a question still open |
 | `build_record_sent_total{result="no_neighbour"}` | attempts at which the overlay had no neighbour |
-| `build_record_sent_total{result="clock_behind"}` | attempts at which the clock was more than 5 seconds behind the last `issued_at` |
+| `build_record_sent_total{result="clock_behind"}` | attempts at which the next `issued_at` would lead the node's clock by more than 5 seconds (last value 100 and clock 95 already count) |
 | `build_record_sent_total{result="out_of_range"}` | attempts at which the record could not be encoded: the clock reads before second 1 or after 2^31-1 |
 | `build_record_send_eligible_pairs` | pairs the node sends for now; 0 on a node that is no validator |
-| `build_record_send_last_issued_at` | the `issued_at` of the records sent last; 0 before the first |
 
 The series are fixed in number. No label carries a seat or a key: the node's
 own seats are few, but a label per seat would add and drop series at every
-rotation for nothing the two gauges and the node's own cache do not show.
-Sending writes no log line.
+rotation for nothing the gauge and the node's own cache do not show. No
+metric repeats a field of a record: the `issued_at` of the node's records is
+public with the records, and the same value on a metrics endpoint would tell
+its reader which validator the endpoint belongs to, and would show attempts
+that never left the node. Sending writes no log line.
 
-A sent record that the overlay then drops, because the node's membership
-certificate or the key's authorization is missing, or because signing fails,
-is not seen by the sender and is counted as `sent`. On a validator,
-`build_record_sent_total{result="sent"}` rising while
-`build_record_received_total{result="accept"}` does not is the sign of it:
-each record sent comes back through the entry and is accepted.
+A record that was handed over and then dropped is not seen by the sender and
+stays counted as `handed_over`: the shard drops it if it has become
+inactive, and the overlay drops it if the node's membership certificate or
+the key's authorization is missing or signing fails. The counters cannot
+show this. `build_record_received_total{result="accept"}` rises with every
+accepted record of every seat, so its rising says nothing about this node's
+own records. The check is the one of "The node's own record": the own seat's
+`issued_at` in the node's cache, read through the read interface.
 
 ## The read path
 
@@ -604,6 +681,22 @@ and two nodes may answer differently at the same moment. The records in it
 are self-reported (see "What a record is, and is not"). Nothing may act on
 it; it is for people who watch an upgrade.
 
+**What a reader can infer.** The answer carries no explicit identifier of
+the node or of its run. It is not anonymous for that:
+
+- `received_at` is this node's own receive time of each record. Two nodes
+  receive the same record at different seconds, so answers of different
+  nodes can be told apart, and answers of one node can be correlated.
+- `cache_warm` turns true exactly 660 seconds after the node began to
+  receive. A reader that polls across that moment dates the start of
+  reception to its poll interval.
+- A node that has just started holds few records, all received recently.
+
+**Each answer is an independent snapshot.** Consecutive answers through a
+gateway may come from different nodes, and nothing in an answer says so. A
+comparison that needs one node must use a configuration with a single
+backend.
+
 ### The lite-server query
 
 `liteServer.getNodeBuildRecords = liteServer.NodeBuildRecords`, in
@@ -615,11 +708,10 @@ writes and reads the answer is `validator/nodeinfo/build-record-lite.{h,cpp}`.
 
 | Field | Meaning |
 | --- | --- |
-| `mode` | bit 0: `cache_warm_seconds` present; bit 1: `sets_seqno` present; bit 2: `next` present. No other bit is set |
+| `mode` | bit 0: the validator sets are loaded, and `sets_seqno` is present; bit 1: `next` is present. No other bit is set |
 | `zero_state_file_hash` | the network the node is on |
-| `now` | the node's clock at the reading, Unix seconds |
-| `cache_warm` | whether the validator sets have been read |
-| `cache_warm_seconds` | how long ago they were first read, in seconds, rounded down to a whole minute and at most 660 |
+| `now` | the node's system clock at the reading, Unix seconds |
+| `cache_warm` | whether the node has received for 660 seconds; see "Warm" below |
 | `sets_seqno` | masterchain seqno of the key block the seats were last read from; 0 is the zero state |
 | `left_out`, `unlisted` | the two counts of "The cache" |
 | `current` | the seats of the current set, in the set's order |
@@ -634,18 +726,77 @@ The answer carries no state of a seat. The reader computes it from the
 record's `issued_at` and the answer's `now` by the rule of "State of a seat",
 so that one rule and one instant decide every seat of both sets.
 
-A cold node answers `cache_warm` false with `mode` 0, no seat and both counts
-zero. A warm node always sets bits 0 and 1. A reader refuses an answer that
-breaks any of this, that has a `cache_warm_seconds` other than a whole
-number of minutes from 0 to 660, more than 63 seats in one set, a record field
-outside the range a record is accepted with, or bytes left over. The largest
-answer is 12172 bytes: the fixed fields and 63 seats with records in each of
-the two sets.
+An answer is in one of three states:
+
+1. **Sets not loaded** (`mode` bit 0 clear): no seat, both counts zero,
+   `cache_warm` false, `mode` 0.
+2. **Sets loaded, not warm**: the seats are listed, `cache_warm` is false.
+3. **Warm**: the same with `cache_warm` true.
+
+A reader refuses an answer without loaded sets that lists a seat, states a
+count or a next set or says it is warm. It also refuses more than 63 seats
+in one set, a record field outside the range a record is accepted with, a
+`received_at` outside `issued_at` − 60 … `issued_at` + 60 (a record is
+stored only when the receiver's clock is that close to its issue time, and
+both values are kept as they were), and bytes left over. The largest answer
+is 12168 bytes: the fixed fields and 63 seats with records in each of the
+two sets.
+
+#### Warm
+
+The node is warm once it has received for 660 seconds without a break: the
+600 seconds in which every validator sends once, and a margin. It receives
+while its validator sets are loaded into the receiver and the public overlay
+of the masterchain shard is confirmed; the 660 seconds begin at the later of
+the two.
+
+The overlay is confirmed when the overlay manager has answered for it after
+it was created and given the receive rules that name the validators'
+transport keys. The masterchain shard sends the overlay manager the creation
+of the overlay, then the rules (with the creation, or as an update after
+it), then one question about that overlay, in this order; the overlay
+manager takes the shard's messages in the order they were sent, answers an
+error for an overlay it does not run, and otherwise passes the question to
+the overlay behind the rules it passed before. An answer without an error
+therefore says that the overlay was registered and had the rules. The
+question is the read of the overlay's neighbour count; the count itself is
+not looked at, and neither a first neighbour nor any traffic is waited for.
+That the shard's actor exists, or that it set out to create the overlay,
+confirms nothing.
+
+Each overlay the shard creates has a generation, and the shard tells the
+full node of a new generation before it asks about it. When the shard
+deletes its overlay and creates it again -- on a new transport address of
+the node, on a change of the overlay's broadcast parameters -- or goes
+away, what was confirmed is void at once: the node is not warm, and the 660
+seconds begin anew when the new overlay is confirmed. An answer for an
+older generation that arrives late is refused. A key block that rotates the
+validator sets replaces the rules of the overlay that exists and loads new
+sets into the receiver; it interrupts nothing and does not begin the time
+anew.
+
+A node whose path for receiving on the masterchain's public overlay is never
+confirmed never reports warm. A full node that takes its blocks from an
+external master through a client installs no receive rules and asks for no
+confirmation: once its sets are loaded it lists the seats and `cache_warm`
+stays false for as long as it runs. This says what the node can receive and
+nothing of how it synchronizes; such a node may still create the overlay,
+for example when its address changes.
+
+The time is measured on the monotonic clock, so setting the system clock
+forward or back changes nothing. While the node is not warm, a seat without
+a record reads "not known yet". Warm is no proof that every record arrived,
+and not warm does not mean that any is missing.
+
+The metric `build_record_cache_warm` is older than this rule and has another
+meaning: it is 1 once the validator sets are loaded.
 
 A node that is not in sync refuses the query as it refuses the others,
 unless its operator lets it serve while out of sync. The manager lets at
 most 16 of these queries be with the full node at a time and refuses the
-rest with a "not ready" error. A node of a build without the query fails it
+rest with a "not ready" error. The 16 are shared by every client of the
+lite-server, the JSON-RPC server among them, in the order they arrive: no
+share is kept for anyone, so one kind of client can leave none for another. A node of a build without the query fails it
 as an unknown query.
 
 ### The JSON-RPC method
@@ -656,19 +807,17 @@ each set with their state and record, and for each set apart the summary of
 "Summary of a set". It adds nothing of its own: no share, no threshold, no
 verdict, and no figure over both sets.
 
-- A cold cache gives `cache_warm` false and both sets null. An empty warm
-  cache gives every seat `none` and lists no version and no build.
+- Until the sets are loaded, `key_block_seqno` and both sets are null. Once
+  they are, the seats are listed whether or not `cache_warm` is true. An
+  empty cache gives every seat `none` and lists no version and no build.
 - `none` is not "old build"; it is "this node holds no record for the seat
-  now".
-- `cache_warm` true says the sets were read, not that the node has heard
-  every validator. `cache_warm_seconds` below 660 says that it has not yet:
-  a validator sends about every 600 seconds. The figure is in whole minutes
-  and stops at 660, so that it does not tell when the node started.
+  now". While `cache_warm` is false it reads "not known yet".
+- `cache_warm` is the rule of "Warm" above and nothing more.
 - `incomplete` true, with `left_out` and `unlisted`, says the lists are
   short of the sets. With members left out or unlisted, the node's
   `unknown_member_pair` counter includes their records.
-- Behind a gateway the answer is the view of the node the gateway asked.
-  Nothing in the answer names that node or tells one run of it from another.
+- Behind a gateway the answer is the view of the node the gateway asked for
+  that one call; see "Each answer is an independent snapshot" above.
 - A failure is an error and never an empty result: a node that cannot be
   reached, is not in sync or is at its bound answers a retryable error; a
   node without the query, a malformed answer, a set above the protocol's
@@ -677,8 +826,13 @@ verdict, and no figure over both sets.
 
 The server sends at most 16 of these queries that are not yet answered and
 serves at most 16 requests of the method at a time; a request past either
-bound is refused at once. A call ends 20 seconds after it began. Nothing is
-kept between calls.
+bound is refused at once. A call has a deadline 20 seconds after the server
+takes up the method. It is checked when the query is to be sent and when the
+answer is handled, and an alarm answers the call when it passes; it is not a
+bound on the whole exchange, which also includes the time before the method
+is taken up and the sending of the response. A query the call leaves behind
+keeps its slot until the path to the node is done with it. Nothing is kept
+between calls.
 
 The method is part of the versioned method set: `rpc_api` of `getVersion` is
 2 on a server that offers it.
@@ -693,10 +847,12 @@ Vectors for the method are in `test/json-rpc/vectors/validator-node-infos`.
 | admitted seats | 63 distinct pairs across the three lists | further pairs are left out and counted |
 | work per payload | a fixed-size parse and a scan of at most 3 × 63 members | — |
 | records on their way from the overlay's callback to the cache | 256, each of one fixed size | one more is dropped in the callback, before it is queued, and counted |
-| counters | 17 results and 6 gauges, whatever is received; 7 results and 2 gauges of sending | — |
-| readings asked of the full node through the lite-server query | 16 at a time, each answer at most 12172 bytes | one more is refused with an error |
+| counters | 17 results and 6 gauges, whatever is received; 7 results and 1 gauge of sending | — |
+| readings asked of the full node through the lite-server query | 16 at a time across all clients, each answer at most 12168 bytes | one more is refused with an error |
 | records sent | one per eligible pair and attempt; the pairs are a subset of the admitted seats | — |
-| questions to the overlay manager | one open at a time; given up after 10 seconds | a late answer is ignored |
+| pairs waiting for their extra record | each eligible pair at most once, so at most the admitted seats | — |
+| requests of the sender to the overlay manager for the neighbour count | one in existence at a time, until it completes or is destroyed; its answer is waited for 10 seconds | no further request is made; a late answer is refused |
+| requests to the overlay manager that confirm the masterchain overlay | one for each overlay the shard creates, with no timeout; one that fails is made again when the sets are next read | an answer for an overlay that has been replaced is refused |
 
 For one received record signed by an Ed25519 key the node does, at worst:
 one comparison of the length and of the 4-byte constructor, one copy of 112

@@ -349,6 +349,17 @@ class FullNodeShardImpl : public FullNodeShard {
   // hands its own to the shards it creates; a shard created without one has
   // its own.
   std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget_;
+  // The masterchain's public overlay as the way node build records arrive:
+  // the generation of the overlay this shard created last, zero before the
+  // first, the generation the overlay manager was last asked about, and
+  // whether the receive rules of the validator keys were set.
+  td::uint64 build_record_overlay_generation_ = 0;
+  td::uint64 build_record_overlay_asked_ = 0;
+  bool build_record_rules_set_ = false;
+  void build_record_overlay_created();
+  void build_record_overlay_withdrawn();
+  void confirm_build_record_overlay();
+  void build_record_overlay_answered(td::uint64 generation, bool registered);
 
   overlay::OverlayIdFull overlay_id_full_;
   overlay::OverlayIdShort overlay_id_;

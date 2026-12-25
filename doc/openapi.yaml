@@ -381,8 +381,13 @@ paths:
         any client, commit and version, and it is authenticated by a signature that is not post-quantum
         secure. The answer is ONE NODE'S VIEW: it is UNPROVEN, it names no block and carries no proof, two
         nodes may answer differently at the same moment, and behind a gateway it is the view of the node
-        the gateway asked; nothing in the answer names that node or tells one run of it from another.
-        Nothing may act on it. The method gives NO VERDICT: it lists and counts, and it states
+        the gateway asked. Each answer is an independent snapshot: consecutive answers through a gateway
+        may come from different nodes and nothing in an answer says so, so a comparison that needs one
+        node must use a configuration with a single backend. The answer carries no explicit identifier
+        of the node or of its run, but it is not anonymous: `received_at` is this node's own receive
+        time and differs between nodes, so answers of different nodes can be told apart and correlated,
+        and polling across the moment `cache_warm` turns true dates the start of the node's reception
+        to the poll interval. Nothing may act on it. The method gives NO VERDICT: it lists and counts, and it states
         no share, no threshold and no readiness; seats and weight are separate figures that can disagree,
         and neither forecasts a vote. The two sets are summarized apart and are never to be added. A seat
         is `fresh` while the node's clock is at most 1800 seconds past the record's `issued_at`, `stale`
@@ -390,11 +395,20 @@ paths:
         and `none` when the node holds no record for it now. `none` does NOT mean the validator runs an
         old build: it means only that this node holds nothing for that seat, as for a validator that
         sends nothing, one whose records did not reach this node, a seat that joined after its last
-        record, or a node that started a moment ago. `cache_warm` false means the node has not read the
-        validator sets yet: then both sets are null and the answer says nothing about any validator. True
-        means only that the sets have been read; it does not say that the node has listened long enough
-        to have heard every validator (`cache_warm_seconds` below 660 says it has not yet), and a node
-        that is not in sync refuses the query unless its operator lets it serve while out of sync. `incomplete`
+        record, or a node that started a moment ago. An answer is in one of three states. Until the node
+        has loaded the validator sets, `key_block_seqno`, `current` and `next` are null, `cache_warm` is
+        false and the answer says nothing about any validator. Once the sets are loaded the seats are
+        listed and summarized, and `cache_warm` stays false until the node has received for 660 seconds
+        without a break, counted on its monotonic clock from the later of the sets being loaded and its
+        masterchain public overlay being confirmed: registered with the node's overlay manager, with the
+        receive rules of the validator keys applied. No neighbour and no traffic is waited for. If the
+        node creates that overlay again the 660 seconds begin anew; a key block that only rotates the
+        sets does not interrupt them. In this state a seat that is `none` reads "not known yet".
+        From 660 seconds on `cache_warm` is true. A node that takes no part in the public overlay, such
+        as one that takes its blocks from an external master, never reports `cache_warm` true. A validator sends about every 600 seconds, which is
+        what the 660 seconds are for; true is no proof that every record reached this node, and false
+        does not mean that records are missing. A node that is not in sync refuses the query unless its
+        operator lets it serve while out of sync. `incomplete`
         true means the lists are not all the members of the node's sets -- `left_out` members found no
         room in the cache and `unlisted` members name no seat -- so no count is a share of the
         validators. `next` null means the next set is not decided, which is not the same as a set without
@@ -405,8 +419,13 @@ paths:
         EVIDENCE_INVALID; a set larger than the protocol's validator-set ceiling, an answer over its size
         bound, or a seat count or weight sum that does not fit its type answers RESOURCE_LIMIT and no
         part of a result; a request past the server's concurrency bounds answers RATE_LIMITED, and one of
-        those bounds is the number of this method's queries the node still holds; a call that does not
-        finish within its deadline answers UPSTREAM_UNAVAILABLE. Nothing is kept between calls. The exact
+        those bounds is the number of this method's queries the node still holds; a call whose
+        deadline has passed when its query is to be sent or when the answer is handled answers
+        UPSTREAM_UNAVAILABLE. The deadline is 20 seconds from the moment the server takes up the
+        method; it is not a bound on the whole exchange, which also includes the time before that and
+        the sending of the response. The node lets 16 of these queries be in work at a time, shared
+        between this server and clients that ask the node directly, with no share kept for either, so
+        this method can be refused while others hold them. Nothing is kept between calls. The exact
         commits show the patch level of every validator that reports, so a public proxy should forward
         this method only by explicit choice.
       responses:
@@ -437,8 +456,13 @@ paths:
         any client, commit and version, and it is authenticated by a signature that is not post-quantum
         secure. The answer is ONE NODE'S VIEW: it is UNPROVEN, it names no block and carries no proof, two
         nodes may answer differently at the same moment, and behind a gateway it is the view of the node
-        the gateway asked; nothing in the answer names that node or tells one run of it from another.
-        Nothing may act on it. The method gives NO VERDICT: it lists and counts, and it states
+        the gateway asked. Each answer is an independent snapshot: consecutive answers through a gateway
+        may come from different nodes and nothing in an answer says so, so a comparison that needs one
+        node must use a configuration with a single backend. The answer carries no explicit identifier
+        of the node or of its run, but it is not anonymous: `received_at` is this node's own receive
+        time and differs between nodes, so answers of different nodes can be told apart and correlated,
+        and polling across the moment `cache_warm` turns true dates the start of the node's reception
+        to the poll interval. Nothing may act on it. The method gives NO VERDICT: it lists and counts, and it states
         no share, no threshold and no readiness; seats and weight are separate figures that can disagree,
         and neither forecasts a vote. The two sets are summarized apart and are never to be added. A seat
         is `fresh` while the node's clock is at most 1800 seconds past the record's `issued_at`, `stale`
@@ -446,11 +470,20 @@ paths:
         and `none` when the node holds no record for it now. `none` does NOT mean the validator runs an
         old build: it means only that this node holds nothing for that seat, as for a validator that
         sends nothing, one whose records did not reach this node, a seat that joined after its last
-        record, or a node that started a moment ago. `cache_warm` false means the node has not read the
-        validator sets yet: then both sets are null and the answer says nothing about any validator. True
-        means only that the sets have been read; it does not say that the node has listened long enough
-        to have heard every validator (`cache_warm_seconds` below 660 says it has not yet), and a node
-        that is not in sync refuses the query unless its operator lets it serve while out of sync. `incomplete`
+        record, or a node that started a moment ago. An answer is in one of three states. Until the node
+        has loaded the validator sets, `key_block_seqno`, `current` and `next` are null, `cache_warm` is
+        false and the answer says nothing about any validator. Once the sets are loaded the seats are
+        listed and summarized, and `cache_warm` stays false until the node has received for 660 seconds
+        without a break, counted on its monotonic clock from the later of the sets being loaded and its
+        masterchain public overlay being confirmed: registered with the node's overlay manager, with the
+        receive rules of the validator keys applied. No neighbour and no traffic is waited for. If the
+        node creates that overlay again the 660 seconds begin anew; a key block that only rotates the
+        sets does not interrupt them. In this state a seat that is `none` reads "not known yet".
+        From 660 seconds on `cache_warm` is true. A node that takes no part in the public overlay, such
+        as one that takes its blocks from an external master, never reports `cache_warm` true. A validator sends about every 600 seconds, which is
+        what the 660 seconds are for; true is no proof that every record reached this node, and false
+        does not mean that records are missing. A node that is not in sync refuses the query unless its
+        operator lets it serve while out of sync. `incomplete`
         true means the lists are not all the members of the node's sets -- `left_out` members found no
         room in the cache and `unlisted` members name no seat -- so no count is a share of the
         validators. `next` null means the next set is not decided, which is not the same as a set without
@@ -461,8 +494,13 @@ paths:
         EVIDENCE_INVALID; a set larger than the protocol's validator-set ceiling, an answer over its size
         bound, or a seat count or weight sum that does not fit its type answers RESOURCE_LIMIT and no
         part of a result; a request past the server's concurrency bounds answers RATE_LIMITED, and one of
-        those bounds is the number of this method's queries the node still holds; a call that does not
-        finish within its deadline answers UPSTREAM_UNAVAILABLE. Nothing is kept between calls. The exact
+        those bounds is the number of this method's queries the node still holds; a call whose
+        deadline has passed when its query is to be sent or when the answer is handled answers
+        UPSTREAM_UNAVAILABLE. The deadline is 20 seconds from the moment the server takes up the
+        method; it is not a bound on the whole exchange, which also includes the time before that and
+        the sending of the response. The node lets 16 of these queries be in work at a time, shared
+        between this server and clients that ask the node directly, with no share kept for either, so
+        this method can be refused while others hold them. Nothing is kept between calls. The exact
         commits show the patch level of every validator that reports, so a public proxy should forward
         this method only by explicit choice.
       requestBody:
@@ -4508,7 +4546,7 @@ components:
         Result of getValidatorNodeInfos. The members are written in the order listed, with no whitespace.
         It is one node's unproven view of self-reported records, and it carries no share, threshold or
         verdict.
-      required: [zero_state_file_hash, now, key_block_seqno, cache_warm, cache_warm_seconds, incomplete, left_out, unlisted, current, next]
+      required: [zero_state_file_hash, now, key_block_seqno, cache_warm, incomplete, left_out, unlisted, current, next]
       additionalProperties: false
       properties:
         zero_state_file_hash:
@@ -4521,24 +4559,21 @@ components:
           type: [integer, 'null']
           description: >-
             Masterchain seqno of the key block the seats were last read from; 0 is the zero state. null
-            while cache_warm is false. It tells how old the membership is; the records are not of that
-            block.
+            until the node has loaded the validator sets. It tells how old the membership is; the
+            records are not of that block.
         cache_warm:
           type: boolean
           description: >-
-            false until the node has read the validator sets once: then current and next are null. true
-            says only that they were read, not that the node has heard every validator.
-        cache_warm_seconds:
-          type: [integer, 'null']
-          enum: [null, 0, 60, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660]
-          description: >-
-            How long ago the node first read the validator sets, in seconds, rounded down to a whole
-            minute and never more than 660; null while cache_warm is false. A validator sends a record
-            about every 600 seconds, so below 660 the node has not yet listened long enough to have
-            heard every validator, and a seat that is none may only not have been heard yet; 660 means
-            660 seconds or longer and says no more. The moment itself is not given, because it would
-            tell when the node started: this figure is to the minute, only during the first eleven
-            minutes, in which the few records held and their received_at show a recent start anyway.
+            true once the node has received for 660 seconds without a break, false before. Receiving
+            begins when the validator sets are loaded and the node's masterchain public overlay is
+            confirmed (registered with the node's overlay manager, with the receive rules of the
+            validator keys applied), whichever is later, and is timed on the node's monotonic clock, so
+            a step of its system clock changes nothing. It begins anew when the node creates that
+            overlay again, and not at a key block that only rotates the sets. A node that takes no part
+            in the public overlay never reports true. While false, a seat that is none reads "not known yet"; seats are
+            listed all the same once the sets are loaded. true is no proof that the node has heard
+            every validator. Two answers that straddle the change date the start of the node's
+            reception to the time between them.
         incomplete:
           type: boolean
           description: 'true when left_out or unlisted is not zero: the lists are not all the members of the node''s sets.'
@@ -4548,13 +4583,13 @@ components:
           oneOf:
             - {type: 'null'}
             - {'$ref': '#/components/schemas/ValidatorNodeInfoSet'}
-          description: 'The current set (ConfigParam 34). null exactly while cache_warm is false.'
+          description: 'The current set (ConfigParam 34). null exactly until the node has loaded the validator sets, whatever cache_warm says after that.'
         next:
           oneOf:
             - {type: 'null'}
             - {'$ref': '#/components/schemas/ValidatorNodeInfoSet'}
           description: >-
-            The next set (ConfigParam 36). null while it is not decided or cache_warm is false; a decided
+            The next set (ConfigParam 36). null while it is not decided or the sets are not loaded; a decided
             set without members is a set with no validators, not null.
     ValidatorNodeInfoSet:
       type: object
@@ -4604,7 +4639,7 @@ components:
           description: 'Commit id the build reports; null when it reports that it does not know its commit.'
         supported_version: {type: integer, minimum: 0, description: 'Highest network protocol version the build reports to support.'}
         issued_at: {type: integer, description: 'When the record was made, by its sender''s clock, Unix seconds. The age of a record is counted from it.'}
-        received_at: {type: integer, description: 'The answering node''s clock when it accepted the record, Unix seconds.'}
+        received_at: {type: integer, description: 'The answering node''s clock when it accepted the record, Unix seconds; within 60 seconds of issued_at. It is this node''s own observation and differs from node to node, so it tells answers of different nodes apart.'}
     ValidatorNodeInfoSummary:
       type: object
       description: >-

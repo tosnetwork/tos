@@ -95,8 +95,9 @@ td::Bits256 transport_id(unsigned n) {
 
 const td::Bits256 kNetwork = bits(0x4e, 0x0101);
 constexpr td::int64 kNow = 1798400000;
-// What a node says that has had its sets for the capped time or longer.
-constexpr td::int32 kWarmSeconds = 660;
+// The monotonic clock's value when the receiver of a scenario begins to
+// receive. It has nothing to do with the system clock's `now`.
+constexpr double kReceivingSince = 5000.25;
 constexpr td::uint32 kKeyBlock = 412345;
 
 const char *const kCommitA = "59ee9e7ae46a555149181bd5edd7b6f3f1cb98c6";
@@ -132,6 +133,9 @@ struct ExpectedError {
 struct Scenario {
   std::string name;
   std::string description;
+  // The validator sets are loaded. Without them nothing else below applies.
+  bool sets_loaded = true;
+  // The reading is taken 660 seconds after receiving began; if false, 659.
   bool warm = true;
   std::vector<SeatSpec> previous;
   std::vector<SeatSpec> current;
@@ -139,8 +143,6 @@ struct Scenario {
   std::size_t unlisted = 0;
   std::vector<RecordSpec> records;
   td::int64 now = kNow;
-  // How long the node says it has had its sets.
-  td::int32 warm_seconds = kWarmSeconds;
   // Set: the method answers this error and no result.
   std::optional<ExpectedError> error;
 };
@@ -167,7 +169,7 @@ ni::CommitId commit_of(const char *hex) {
 // the reading is taken as the full node takes it.
 ni::CacheReading product_reading(const Scenario &scenario) {
   ni::BuildRecordReceiver receiver(kNetwork);
-  if (scenario.warm) {
+  if (scenario.sets_loaded) {
     ni::MemberSets sets;
     sets.previous = members_of(scenario.previous);
     sets.current = members_of(scenario.current);
@@ -176,6 +178,7 @@ ni::CacheReading product_reading(const Scenario &scenario) {
     }
     sets.unlisted = scenario.unlisted;
     receiver.set_members(sets);
+    receiver.observe_reception(true, kReceivingSince);
     for (const auto &spec : scenario.records) {
       ni::BuildRecord record;
       record.network = kNetwork;
@@ -197,10 +200,9 @@ ni::CacheReading product_reading(const Scenario &scenario) {
           << scenario.name << ": record of validator " << spec.validator << " got " << ni::verdict_name(*verdict);
     }
   }
-  auto reading = receiver.reading(scenario.now);
-  // What the full node adds to the receiver's reading.
-  if (scenario.warm) {
-    reading.warm_seconds = scenario.warm_seconds;
+  auto reading = receiver.reading(scenario.now, kReceivingSince + (scenario.warm ? 660 : 659));
+  // The receiver of a scenario is given its sets without a key block.
+  if (scenario.sets_loaded) {
     reading.sets_seqno = kKeyBlock;
   }
   return reading;
@@ -312,9 +314,9 @@ std::string reference_set(const Scenario &scenario, const std::vector<SeatSpec> 
 std::string reference_result(const Scenario &scenario) {
   std::string out = "{\"zero_state_file_hash\":\"" + td::base64_encode(kNetwork.as_slice()) +
                     "\",\"now\":" + signed_decimal(scenario.now);
-  if (!scenario.warm) {
+  if (!scenario.sets_loaded) {
     return out +
-           ",\"key_block_seqno\":null,\"cache_warm\":false,\"cache_warm_seconds\":null,\"incomplete\":false,"
+           ",\"key_block_seqno\":null,\"cache_warm\":false,\"incomplete\":false,"
            "\"left_out\":0,\"unlisted\":0,\"current\":null,\"next\":null}";
   }
   // Members left out for lack of room: the distinct pairs past the first 63,
@@ -339,8 +341,7 @@ std::string reference_result(const Scenario &scenario) {
     admit(*scenario.next);
   }
   admit(scenario.previous);
-  out += ",\"key_block_seqno\":" + decimal(kKeyBlock) +
-         ",\"cache_warm\":true,\"cache_warm_seconds\":" + signed_decimal(scenario.warm_seconds) +
+  out += ",\"key_block_seqno\":" + decimal(kKeyBlock) + ",\"cache_warm\":" + (scenario.warm ? "true" : "false") +
          ",\"incomplete\":" + (left_out != 0 || scenario.unlisted != 0 ? "true" : "false") +
          ",\"left_out\":" + decimal(left_out) + ",\"unlisted\":" + decimal(scenario.unlisted) +
          ",\"current\":" + reference_set(scenario, scenario.current) +
@@ -384,10 +385,11 @@ std::vector<Scenario> scenarios() {
   }
   {
     Scenario s;
-    s.name = "cold-cache";
+    s.name = "sets-not-loaded";
     s.description =
-        "The node has not read the validator sets yet. cache_warm is false, both sets are null and nothing is "
-        "summarized: the answer says nothing about any validator.";
+        "The node has not loaded the validator sets yet. cache_warm is false, key_block_seqno and both sets are "
+        "null and nothing is summarized: the answer says nothing about any validator.";
+    s.sets_loaded = false;
     s.warm = false;
     list.push_back(std::move(s));
   }
@@ -403,14 +405,36 @@ std::vector<Scenario> scenarios() {
   }
   {
     Scenario s;
-    s.name = "recently-warm";
+    s.name = "not-yet-warm";
     s.description =
-        "The node read its sets between 120 and 179 seconds ago: cache_warm_seconds is 120, less than the 660 "
-        "seconds in which every validator sends once. One record has arrived; the seats that are none are not "
-        "yet known, and nothing here says their validators send nothing.";
+        "The sets are loaded and the node has received for 659 seconds, one short of 660: cache_warm is false. "
+        "The seats are listed and summarized all the same. One record has arrived; a seat that is none may only "
+        "not have been heard yet. The same cache read one second later is the case warm-at-660.";
     s.current = seats_from(1, 3);
-    s.warm_seconds = 120;
+    s.warm = false;
     s.records = {record_at(2, kNow - 90)};
+    list.push_back(std::move(s));
+  }
+  {
+    Scenario s;
+    s.name = "warm-at-660";
+    s.description =
+        "The cache of not-yet-warm, read when the node has received for 660 seconds: cache_warm is true and "
+        "nothing else differs.";
+    s.current = seats_from(1, 3);
+    s.records = {record_at(2, kNow - 90)};
+    list.push_back(std::move(s));
+  }
+  {
+    Scenario s;
+    s.name = "received-at-bounds";
+    s.description =
+        "A record is stored only if the receiver's clock is within 60 seconds of its issued_at. Seat 1 holds one "
+        "received exactly 60 seconds after it was issued, seat 2 one received exactly 60 seconds before. Both are "
+        "good answers; one second further on either side is not (the two error-received-at cases).";
+    s.current = seats_from(1, 2);
+    s.records = {RecordSpec{1, 1, static_cast<td::int32>(kNow - 200), kNow - 140, ni::kClientCpp, kCommitA, 17},
+                 RecordSpec{2, 2, static_cast<td::int32>(kNow - 100), kNow - 160, ni::kClientCpp, kCommitA, 17}};
     list.push_back(std::move(s));
   }
   {
@@ -812,17 +836,15 @@ VectorFiles build_vector(const Scenario &scenario) {
   out += "    \"fields\": {\n";
   out += "      \"zero_state_file_hash\": \"" + lower_hex(kNetwork.as_slice()) + "\",\n";
   out += "      \"now\": " + signed_decimal(scenario.now) + ",\n";
-  out += std::string("      \"cache_warm\": ") + (scenario.warm ? "true" : "false") + ",\n";
-  out +=
-      "      \"cache_warm_seconds\": " + (scenario.warm ? signed_decimal(scenario.warm_seconds) : std::string("null")) +
-      ",\n";
-  out += "      \"sets_seqno\": " + (scenario.warm ? decimal(kKeyBlock) : std::string("null")) + ",\n";
+  out += std::string("      \"cache_warm\": ") + (scenario.sets_loaded && scenario.warm ? "true" : "false") + ",\n";
+  out += "      \"sets_seqno\": " + (scenario.sets_loaded ? decimal(kKeyBlock) : std::string("null")) + ",\n";
   out += "      \"left_out\": " + decimal(reading.left_out) + ",\n";
   out += "      \"unlisted\": " + decimal(reading.unlisted) + ",\n";
-  out += "      \"current\": " + fields_of_set(scenario, scenario.warm ? scenario.current : std::vector<SeatSpec>{}) +
-         ",\n";
+  out += "      \"current\": " +
+         fields_of_set(scenario, scenario.sets_loaded ? scenario.current : std::vector<SeatSpec>{}) + ",\n";
   out += "      \"next\": " +
-         (scenario.warm && scenario.next.has_value() ? fields_of_set(scenario, *scenario.next) : std::string("null")) +
+         (scenario.sets_loaded && scenario.next.has_value() ? fields_of_set(scenario, *scenario.next)
+                                                            : std::string("null")) +
          "\n";
   out += "    }\n";
   out += "  },\n";
@@ -927,10 +949,8 @@ ni::CacheReading reading_of_fields(const td::JsonObject &fields) {
   reading.zero_state_file_hash = hex_member(fields, "zero_state_file_hash");
   reading.now = number_member(fields, "now");
   reading.warm = member_of(fields, "cache_warm").get_boolean();
-  if (member_of(fields, "cache_warm_seconds").type() != td::JsonValue::Type::Null) {
-    reading.warm_seconds = static_cast<td::int32>(number_member(fields, "cache_warm_seconds"));
-  }
   if (member_of(fields, "sets_seqno").type() != td::JsonValue::Type::Null) {
+    reading.sets_loaded = true;
     reading.sets_seqno = static_cast<td::uint32>(number_member(fields, "sets_seqno"));
   }
   reading.left_out = static_cast<std::size_t>(number_member(fields, "left_out"));
@@ -955,6 +975,67 @@ tos::tl_object_ptr<tos::lite_api::liteServer_nodeBuildRecords> sample_object() {
 
 std::string serialized(const tos::tl_object_ptr<tos::lite_api::liteServer_nodeBuildRecords> &object) {
   return tos::serialize_tl_object(object, true).as_slice().str();
+}
+
+// An answer no node of this protocol sends, and the error it leads to. It
+// is made from the answer of a scenario by changing one field of its bytes.
+struct MalformedCase {
+  std::string name;
+  std::string description;
+  std::string bytes;
+  ExpectedError error;
+};
+
+std::vector<MalformedCase> malformed_cases() {
+  const auto bounds = [] {
+    return must(tos::fetch_tl_object<tos::lite_api::liteServer_nodeBuildRecords>(
+                    ni::serialize_reading(product_reading(scenario_named(scenarios(), "received-at-bounds"))), true),
+                "bounds answer");
+  };
+  std::vector<MalformedCase> list;
+  {
+    auto object = bounds();
+    object->current_[0]->record_->received_at_ += 1;
+    list.push_back({"error-received-at-61-after",
+                    "The answer of received-at-bounds with the receive time of seat 1 one second later: 61 seconds "
+                    "after the record was issued. No node stores such a record, so the answer is refused whole.",
+                    serialized(object),
+                    {"EVIDENCE_INVALID", -32603, false}});
+  }
+  {
+    auto object = bounds();
+    object->current_[1]->record_->received_at_ -= 1;
+    list.push_back({"error-received-at-61-before",
+                    "The answer of received-at-bounds with the receive time of seat 2 one second earlier: 61 seconds "
+                    "before the record was issued. The answer is refused whole.",
+                    serialized(object),
+                    {"EVIDENCE_INVALID", -32603, false}});
+  }
+  return list;
+}
+
+std::string build_vector(const MalformedCase &c) {
+  std::string out = "{\n";
+  out += "  \"description\": " + td::json_encode<std::string>(td::JsonString(c.description)) + ",\n";
+  out += std::string("  \"request\": ") + kRequest + ",\n";
+  out += "  \"query\": \"liteServer.getNodeBuildRecords\",\n";
+  out += "  \"answer\": {\n";
+  out += "    \"bytes\": \"" + td::base64_encode(c.bytes) + "\"\n";
+  out += "  },\n";
+  out += "  \"error\": " + error_json(c.error) + "\n}\n";
+  return out;
+}
+
+int write_malformed_vectors(const std::string &dir) {
+  for (const auto &c : malformed_cases()) {
+    const auto json = build_vector(c);
+    if (td::write_file(dir + "/" + c.name + ".json", json).is_error()) {
+      std::fprintf(stderr, "cannot write vector %s under %s\n", c.name.c_str(), dir.c_str());
+      return 1;
+    }
+    std::printf("wrote %s (%zu bytes)\n", c.name.c_str(), json.size());
+  }
+  return 0;
 }
 
 }  // namespace
@@ -1102,78 +1183,189 @@ TEST(ValidatorNodeInfos, an_empty_cache_lists_no_version_and_no_build) {
   ASSERT_EQ(count_of(result, "\"none\":{\"seats\":3,\"weight\":\"6\"}"), 2u);
 }
 
-TEST(ValidatorNodeInfos, a_cold_cache_lists_no_seat_whatever_the_reading_carries) {
+TEST(ValidatorNodeInfos, without_loaded_sets_no_seat_is_listed_whatever_the_reading_carries) {
   const auto list = scenarios();
-  const auto cold = vni::render_validator_node_infos(product_reading(scenario_named(list, "cold-cache"))).move_as_ok();
-  ASSERT_TRUE(cold == reference_result(scenario_named(list, "cold-cache")));
-  ASSERT_TRUE(td::ends_with(cold,
-                            ",\"key_block_seqno\":null,\"cache_warm\":false,\"cache_warm_seconds\":null,"
-                            "\"incomplete\":false,\"left_out\":0,\"unlisted\":0,\"current\":null,\"next\":null}"));
-  // A reading that claims to be cold and carries sets all the same is
-  // rendered as cold.
+  const auto &scenario = scenario_named(list, "sets-not-loaded");
+  const auto rendered = vni::render_validator_node_infos(product_reading(scenario)).move_as_ok();
+  ASSERT_TRUE(rendered == reference_result(scenario));
+  const char *const tail =
+      ",\"key_block_seqno\":null,\"cache_warm\":false,\"incomplete\":false,\"left_out\":0,"
+      "\"unlisted\":0,\"current\":null,\"next\":null}";
+  ASSERT_TRUE(td::ends_with(rendered, td::Slice(tail)));
+  // A reading that says its sets are not loaded and carries sets all the
+  // same, and claims to be warm, is rendered as one without sets.
   auto contradictory = sample_reading();
-  contradictory.warm = false;
+  contradictory.sets_loaded = false;
+  contradictory.warm = true;
   contradictory.left_out = 3;
-  const auto rendered = vni::render_validator_node_infos(contradictory).move_as_ok();
-  ASSERT_TRUE(td::ends_with(rendered,
-                            ",\"key_block_seqno\":null,\"cache_warm\":false,\"cache_warm_seconds\":null,"
-                            "\"incomplete\":false,\"left_out\":0,\"unlisted\":0,\"current\":null,"
-                            "\"next\":null}"));
-  ASSERT_EQ(count_of(rendered, "validator_id"), 0u);
+  const auto shown = vni::render_validator_node_infos(contradictory).move_as_ok();
+  ASSERT_TRUE(td::ends_with(shown, td::Slice(tail)));
+  ASSERT_EQ(count_of(shown, "validator_id"), 0u);
   // And the answer of a node that says so is refused before it is rendered.
   ASSERT_TRUE(is_failure(vni::read_answer(ni::serialize_reading(contradictory).as_slice()).error(),
                          bp::Failure::evidence_invalid));
-  // The receiver itself lists nothing while cold.
+  // The receiver itself lists nothing before its sets are loaded, however
+  // long the overlay has been active.
   ni::BuildRecordReceiver receiver(kNetwork);
-  const auto reading = receiver.reading(kNow);
-  ASSERT_TRUE(!reading.warm && reading.current.empty() && !reading.next.has_value());
-  ASSERT_TRUE(!reading.sets_seqno.has_value() && !reading.warm_seconds.has_value());
+  receiver.observe_reception(true, 10);
+  const auto reading = receiver.reading(kNow, 100000);
+  ASSERT_TRUE(!reading.sets_loaded && !reading.warm && reading.current.empty() && !reading.next.has_value());
+  ASSERT_TRUE(!reading.sets_seqno.has_value());
 }
 
-TEST(ValidatorNodeInfos, the_time_warm_is_told_in_whole_minutes_up_to_660_seconds) {
-  ASSERT_EQ(ni::kWarmSecondsCap, 660);
-  ASSERT_EQ(ni::kWarmSecondsStep, 60);
-  const td::int64 since = 1798390000;
-  struct Case {
-    td::int64 elapsed;
-    td::int32 told;
-  };
-  for (const auto &c : std::vector<Case>{{0, 0},
-                                         {1, 0},
-                                         {59, 0},
-                                         {60, 60},
-                                         {61, 60},
-                                         {119, 60},
-                                         {120, 120},
-                                         {599, 540},
-                                         {600, 600},
-                                         {659, 600},
-                                         {660, 660},
-                                         {661, 660},
-                                         {86400, 660},
-                                         {-1, 0},
-                                         {-86400, 0}}) {
-    ASSERT_EQ(ni::warm_seconds(since, since + c.elapsed), c.told);
-  }
-  // No clock value overflows the subtraction.
-  ASSERT_EQ(ni::warm_seconds(std::numeric_limits<td::int64>::min(), std::numeric_limits<td::int64>::max()), 660);
-  ASSERT_EQ(ni::warm_seconds(std::numeric_limits<td::int64>::max(), std::numeric_limits<td::int64>::min()), 0);
-  ASSERT_EQ(ni::warm_seconds(0, std::numeric_limits<td::int64>::max()), 660);
-  // Two nodes that started at different seconds of the same minute say the
-  // same, and after the cap every node says the same: the start is not told.
-  ASSERT_EQ(ni::warm_seconds(since, since + 400), ni::warm_seconds(since + 39, since + 400));
-  ASSERT_EQ(ni::warm_seconds(since, since + 5000), ni::warm_seconds(since - 100000, since + 5000));
-  // The result shows the figure as the node told it.
+// The three states of a reading: no sets; sets and less than 660 seconds of
+// receiving; warm. The second lists and summarizes its seats like the third.
+TEST(ValidatorNodeInfos, seats_are_listed_before_the_cache_is_warm) {
   const auto list = scenarios();
-  const auto recent =
-      vni::render_validator_node_infos(product_reading(scenario_named(list, "recently-warm"))).move_as_ok();
-  ASSERT_TRUE(recent == reference_result(scenario_named(list, "recently-warm")));
-  ASSERT_TRUE(recent.find(",\"cache_warm\":true,\"cache_warm_seconds\":120,") != std::string::npos);
-  // Nothing in a result tells a run of a node from another.
-  for (const auto &scenario : list) {
-    ASSERT_TRUE(reference_result(scenario).find("instance") == std::string::npos);
-    ASSERT_TRUE(reference_result(scenario).find("since") == std::string::npos);
+  const auto &before = scenario_named(list, "not-yet-warm");
+  const auto &after = scenario_named(list, "warm-at-660");
+  const auto not_yet = vni::render_validator_node_infos(product_reading(before)).move_as_ok();
+  const auto warm = vni::render_validator_node_infos(product_reading(after)).move_as_ok();
+  ASSERT_TRUE(not_yet == reference_result(before));
+  ASSERT_TRUE(warm == reference_result(after));
+  ASSERT_TRUE(not_yet.find(",\"key_block_seqno\":412345,\"cache_warm\":false,\"incomplete\":false,") !=
+              std::string::npos);
+  ASSERT_TRUE(warm.find(",\"key_block_seqno\":412345,\"cache_warm\":true,\"incomplete\":false,") != std::string::npos);
+  ASSERT_EQ(count_of(not_yet, "\"validator_id\""), 3u);
+  ASSERT_TRUE(not_yet.find("\"by_supported_version\":[{\"supported_version\":17,\"seats\":1,\"weight\":\"1\"}]") !=
+              std::string::npos);
+  // The one second changes the one member and nothing else.
+  auto flipped = not_yet;
+  const std::string was = "\"cache_warm\":false";
+  flipped.replace(flipped.find(was), was.size(), "\"cache_warm\":true");
+  ASSERT_TRUE(flipped == warm);
+  // The strict reader takes the middle state as it takes the other two.
+  const auto bytes = ni::serialize_reading(product_reading(before));
+  const auto read = vni::read_answer(bytes.as_slice()).move_as_ok();
+  ASSERT_TRUE(read.sets_loaded && !read.warm && read.current.size() == 3);
+  ASSERT_TRUE(vni::render_validator_node_infos(read).ok() == not_yet);
+}
+
+ni::MemberSets one_seat_sets() {
+  ni::MemberSets sets;
+  sets.current = members_of({{1, 1, 1}});
+  return sets;
+}
+
+TEST(ValidatorNodeInfos, warm_after_660_seconds_of_receiving_and_not_at_659) {
+  ASSERT_EQ(ni::kWarmAfterSeconds, 660.0);
+  ni::BuildRecordReceiver receiver(kNetwork);
+  // Nothing is received before both the sets and the overlay are there.
+  ASSERT_TRUE(!receiver.received_long_enough(1e9));
+  receiver.observe_reception(true, 100);
+  ASSERT_TRUE(!receiver.received_long_enough(1e9));
+  receiver.set_members(one_seat_sets());
+  // Loading the sets alone starts nothing: the owner has to say so.
+  ASSERT_TRUE(!receiver.reading(kNow, 1e9).warm);
+  receiver.observe_reception(true, 1000);
+  ASSERT_TRUE(!receiver.reading(kNow, 1000).warm);
+  ASSERT_TRUE(!receiver.reading(kNow, 1659).warm);
+  ASSERT_TRUE(!receiver.reading(kNow, 1659.999).warm);
+  ASSERT_TRUE(receiver.reading(kNow, 1660).warm);
+  ASSERT_TRUE(receiver.reading(kNow, 1e9).warm);
+  // Saying again that it receives, and loading the sets again, starts
+  // nothing anew.
+  receiver.observe_reception(true, 1500);
+  receiver.set_members(one_seat_sets());
+  receiver.observe_reception(true, 1600);
+  ASSERT_TRUE(!receiver.reading(kNow, 1659).warm);
+  ASSERT_TRUE(receiver.reading(kNow, 1660).warm);
+}
+
+TEST(ValidatorNodeInfos, the_660_seconds_begin_at_the_later_of_sets_and_overlay) {
+  {
+    // The sets are loaded first and the overlay becomes active 300 seconds
+    // later: 660 seconds after the sets the node has received for 360.
+    ni::BuildRecordReceiver receiver(kNetwork);
+    receiver.set_members(one_seat_sets());
+    receiver.observe_reception(false, 1000);
+    ASSERT_TRUE(!receiver.reading(kNow, 1660).warm);
+    ASSERT_TRUE(!receiver.reading(kNow, 1e9).warm);
+    receiver.observe_reception(true, 1300);
+    ASSERT_TRUE(!receiver.reading(kNow, 1660).warm);
+    ASSERT_TRUE(!receiver.reading(kNow, 1959).warm);
+    const auto reading = receiver.reading(kNow, 1960);
+    ASSERT_TRUE(reading.warm);
+    // The seats were listed all along.
+    ASSERT_TRUE(receiver.reading(kNow, 1001).sets_loaded && receiver.reading(kNow, 1001).current.size() == 1);
   }
+  {
+    // The overlay first, the sets 300 seconds later.
+    ni::BuildRecordReceiver receiver(kNetwork);
+    receiver.observe_reception(true, 1000);
+    receiver.set_members(one_seat_sets());
+    receiver.observe_reception(true, 1300);
+    ASSERT_TRUE(!receiver.reading(kNow, 1959).warm);
+    ASSERT_TRUE(receiver.reading(kNow, 1960).warm);
+  }
+  {
+    // A break in receiving begins the time anew.
+    ni::BuildRecordReceiver receiver(kNetwork);
+    receiver.set_members(one_seat_sets());
+    receiver.observe_reception(true, 1000);
+    ASSERT_TRUE(receiver.reading(kNow, 1700).warm);
+    receiver.observe_reception(false, 1800);
+    ASSERT_TRUE(!receiver.reading(kNow, 1e9).warm);
+    receiver.observe_reception(true, 2000);
+    ASSERT_TRUE(!receiver.reading(kNow, 2659).warm);
+    ASSERT_TRUE(receiver.reading(kNow, 2660).warm);
+  }
+}
+
+// The system clock decides the state of a seat and nothing about warm; the
+// monotonic clock decides warm and nothing else.
+TEST(ValidatorNodeInfos, a_step_of_the_system_clock_does_not_change_warm) {
+  ni::BuildRecordReceiver receiver(kNetwork);
+  receiver.set_members(one_seat_sets());
+  receiver.observe_reception(true, 1000);
+  const td::int64 day = 86400;
+  for (td::int64 wall : {kNow, kNow + day, kNow - day, kNow + 100 * day, td::int64{0}, td::int64{1}}) {
+    // A second short of the time, wherever the system clock has gone.
+    const auto before = receiver.reading(wall, 1659);
+    ASSERT_TRUE(!before.warm);
+    ASSERT_EQ(before.now, wall);
+    // And at the time, wherever it has gone.
+    ASSERT_TRUE(receiver.reading(wall, 1660).warm);
+  }
+  // Two readings 1 second apart on the monotonic clock, with the system
+  // clock set back a day in between: the second is warm.
+  ASSERT_TRUE(!receiver.reading(kNow, 1659).warm);
+  ASSERT_TRUE(receiver.reading(kNow - day, 1660).warm);
+  // And forward a day in between, 600 seconds early: not warm.
+  ASSERT_TRUE(!receiver.reading(kNow + day, 1060).warm);
+}
+
+// What a reader can and cannot learn by polling. Each answer stands alone:
+// two answers of one cache differ in `now` and, across the moment the node
+// has received for 660 seconds, in cache_warm; no member names the node or
+// its run. The flip is exact on the node's clock, so two polls that straddle
+// it date the start of receiving to their distance. That is documented and
+// this test holds it in place: the flip falls between the two polls and
+// nowhere else.
+TEST(ValidatorNodeInfos, two_reads_across_the_flip_differ_in_cache_warm_and_now_only) {
+  ni::BuildRecordReceiver receiver(kNetwork);
+  receiver.set_members(one_seat_sets());
+  receiver.observe_reception(true, 1000);
+  const auto render = [&](td::int64 wall, double monotonic) {
+    auto reading = receiver.reading(wall, monotonic);
+    reading.sets_seqno = kKeyBlock;
+    return vni::render_validator_node_infos(must(vni::read_answer(ni::serialize_reading(reading).as_slice()), "own"))
+        .move_as_ok();
+  };
+  const auto first = render(kNow, 1659);
+  const auto second = render(kNow + 1, 1660);
+  ASSERT_TRUE(first != second);
+  auto expected = first;
+  const std::string was_now = "\"now\":" + signed_decimal(kNow);
+  expected.replace(expected.find(was_now), was_now.size(), "\"now\":" + signed_decimal(kNow + 1));
+  const std::string was_warm = "\"cache_warm\":false";
+  expected.replace(expected.find(was_warm), was_warm.size(), "\"cache_warm\":true");
+  ASSERT_TRUE(expected == second);
+  // Two polls on the same side of the flip differ in `now` alone.
+  auto later = render(kNow + 2, 1661);
+  const std::string second_now = "\"now\":" + signed_decimal(kNow + 1);
+  later.replace(later.find("\"now\":" + signed_decimal(kNow + 2)), second_now.size(), second_now);
+  ASSERT_TRUE(later == second);
 }
 
 TEST(ValidatorNodeInfos, incomplete_states_each_cause) {
@@ -1239,15 +1431,16 @@ TEST(ValidatorNodeInfos, the_answer_round_trips_and_has_a_fixed_largest_size) {
       ASSERT_TRUE(seat.member.pair.adnl_id.is_zero());
     }
   }
-  // A cold answer is the fixed fields and nothing else.
+  // An answer without sets is the fixed fields less the key block and the
+  // count of a next set, and nothing else.
   ni::CacheReading cold;
-  ASSERT_EQ(ni::serialize_reading(cold).size(), ni::kReadingHeaderBytes - 4 - 4 - 4);
+  ASSERT_EQ(ni::serialize_reading(cold).size(), ni::kReadingHeaderBytes - 4 - 4);
   // The largest answer: every seat of the cache in both sets, each with a
   // record. It is exactly the bound, and it parses.
   ni::CacheReading full;
+  full.sets_loaded = true;
   full.warm = true;
   full.now = kNow;
-  full.warm_seconds = kWarmSeconds;
   full.sets_seqno = kKeyBlock;
   for (unsigned i = 0; i < ni::kCacheCapacity; i++) {
     ni::Seat seat;
@@ -1299,47 +1492,72 @@ TEST(ValidatorNodeInfos, an_answer_no_node_sends_is_refused_and_never_read) {
     ASSERT_TRUE(refused(serialized(object)));
   }
   {
-    // Cold, and yet it states sets, a key block, a time or a count.
+    // No sets, and yet it lists seats, states a count, a next set or
+    // claims to be warm.
     auto object = sample_object();
-    object->cache_warm_ = false;
+    object->mode_ &= ~1;
     ASSERT_TRUE(refused(serialized(object)));
     object->mode_ = 0;
     object->next_.clear();
+    object->cache_warm_ = false;
     ASSERT_TRUE(refused(serialized(object)));
     object->current_.clear();
     ASSERT_TRUE(vni::read_answer(serialized(object)).is_ok());
+    object->cache_warm_ = true;
+    ASSERT_TRUE(refused(serialized(object)));
+    object->cache_warm_ = false;
     object->unlisted_ = 1;
     ASSERT_TRUE(refused(serialized(object)));
     object->unlisted_ = 0;
+    object->left_out_ = 1;
+    ASSERT_TRUE(refused(serialized(object)));
+    object->left_out_ = 0;
     object->mode_ = 2;
     ASSERT_TRUE(refused(serialized(object)));
     object->mode_ = 4;
     ASSERT_TRUE(refused(serialized(object)));
   }
   {
-    // Warm without the key block, or without the time it became warm.
+    // Sets loaded and not warm is a good answer; a negative key block is not.
     auto object = sample_object();
-    object->mode_ &= ~1;
-    ASSERT_TRUE(refused(serialized(object)));
-    object = sample_object();
-    object->mode_ &= ~2;
-    ASSERT_TRUE(refused(serialized(object)));
+    object->cache_warm_ = false;
+    auto reading = vni::read_answer(serialized(object)).move_as_ok();
+    ASSERT_TRUE(reading.sets_loaded && !reading.warm && !reading.current.empty());
     object = sample_object();
     object->sets_seqno_ = -1;
     ASSERT_TRUE(refused(serialized(object)));
+  }
+  {
+    // A receive time no node can have stored: the receiver's clock was
+    // within 60 seconds of the issue time when it stored the record.
+    const auto with_received_at = [](td::int64 received_at) {
+      auto object = sample_object();
+      CHECK(object->current_[0]->record_ != nullptr);
+      object->current_[0]->record_->received_at_ = received_at;
+      return serialized(object);
+    };
+    const td::int64 issued_at = sample_object()->current_[0]->record_->issued_at_;
+    ASSERT_TRUE(vni::read_answer(with_received_at(issued_at)).is_ok());
+    ASSERT_TRUE(vni::read_answer(with_received_at(issued_at + 60)).is_ok());
+    ASSERT_TRUE(vni::read_answer(with_received_at(issued_at - 60)).is_ok());
+    ASSERT_TRUE(refused(with_received_at(issued_at + 61)));
+    ASSERT_TRUE(refused(with_received_at(issued_at - 61)));
+    for (td::int64 far : {std::numeric_limits<td::int64>::max(), std::numeric_limits<td::int64>::min(), td::int64{0},
+                          td::int64{-1}, issued_at + (td::int64{1} << 32), issued_at - (td::int64{1} << 32)}) {
+      ASSERT_TRUE(refused(with_received_at(far)));
+    }
+    // The same in the next set, and with the largest issue time there is.
+    auto object = sample_object();
+    CHECK(object->next_[1]->record_ != nullptr);
+    object->next_[1]->record_->received_at_ += 100;
+    ASSERT_TRUE(refused(serialized(object)));
     object = sample_object();
-    // The time warm is a whole number of minutes from 0 to the cap and
-    // nothing finer or longer: a node of this build tells no more.
-    for (td::int32 bad : {-60, -1, 1, 59, 61, 659, 661, 720, 1798390000}) {
-      object = sample_object();
-      object->cache_warm_seconds_ = bad;
-      ASSERT_TRUE(refused(serialized(object)));
-    }
-    for (td::int32 good : {0, 60, 600, 660}) {
-      object = sample_object();
-      object->cache_warm_seconds_ = good;
-      ASSERT_TRUE(vni::read_answer(serialized(object)).is_ok());
-    }
+    object->now_ = td::int64{1} << 40;
+    object->current_[0]->record_->issued_at_ = std::numeric_limits<td::int32>::max();
+    object->current_[0]->record_->received_at_ = td::int64{std::numeric_limits<td::int32>::max()} + 60;
+    ASSERT_TRUE(vni::read_answer(serialized(object)).is_ok());
+    object->current_[0]->record_->received_at_ += 1;
+    ASSERT_TRUE(refused(serialized(object)));
   }
   {
     // A seat: an unknown mode bit, and each field of a record out of the
@@ -1430,13 +1648,15 @@ TEST(ValidatorNodeInfosServer, each_call_reads_the_cache_anew) {
   const auto list = scenarios();
   auto backend = std::make_shared<Backend>();
   Fixture fixture(backend);
-  backend->answer_reading(product_reading(scenario_named(list, "cold-cache")));
-  ASSERT_TRUE(fixture.call() == ok_body("1", reference_result(scenario_named(list, "cold-cache"))));
+  backend->answer_reading(product_reading(scenario_named(list, "sets-not-loaded")));
+  ASSERT_TRUE(fixture.call() == ok_body("1", reference_result(scenario_named(list, "sets-not-loaded"))));
+  backend->answer_reading(product_reading(scenario_named(list, "not-yet-warm")));
+  ASSERT_TRUE(fixture.call() == ok_body("1", reference_result(scenario_named(list, "not-yet-warm"))));
   backend->answer_reading(product_reading(scenario_named(list, "empty-cache")));
   ASSERT_TRUE(fixture.call() == ok_body("1", reference_result(scenario_named(list, "empty-cache"))));
   backend->answer_reading(product_reading(scenario_named(list, "three-states")));
   ASSERT_TRUE(fixture.call() == ok_body("1", reference_result(scenario_named(list, "three-states"))));
-  ASSERT_EQ(backend->queries(), 3);
+  ASSERT_EQ(backend->queries(), 4);
 }
 
 TEST(ValidatorNodeInfosServer, a_backend_that_fails_the_query_is_an_error_and_never_an_empty_success) {
@@ -1475,7 +1695,7 @@ TEST(ValidatorNodeInfosServer, a_backend_that_fails_the_query_is_an_error_and_ne
       const auto body = fixture.call();
       LOG_IF(ERROR, !has_error(body, c.error)) << c.message << ": " << body;
       ASSERT_TRUE(has_error(body, c.error));
-      // No part of a result: not a cold cache, not an empty set.
+      // No part of a result: not a cache without sets, not an empty set.
       ASSERT_EQ(count_of(body, "cache_warm"), 0u);
       ASSERT_EQ(count_of(body, "validators"), 0u);
       // The failure left nothing behind.
@@ -1495,7 +1715,11 @@ TEST(ValidatorNodeInfosServer, a_malformed_or_oversized_answer_is_an_error) {
   ASSERT_TRUE(has_error(fixture.call(), "EVIDENCE_INVALID", -32603, false));
   {
     auto object = sample_object();
-    object->cache_warm_ = false;
+    object->mode_ &= ~1;
+    backend->answer_bytes(serialized(object));
+    ASSERT_TRUE(has_error(fixture.call(), "EVIDENCE_INVALID", -32603, false));
+    object = sample_object();
+    object->current_[0]->record_->received_at_ += 61;
     backend->answer_bytes(serialized(object));
     ASSERT_TRUE(has_error(fixture.call(), "EVIDENCE_INVALID", -32603, false));
   }
@@ -1615,7 +1839,7 @@ TEST(ValidatorNodeInfosServer, get_version_states_the_method_set_on_both_roles) 
 TEST(ValidatorNodeInfosVectors, stored_files_are_what_the_scenarios_generate) {
   const std::string dir = VALIDATOR_NODE_INFOS_VECTOR_DIR;
   const auto list = scenarios();
-  ASSERT_TRUE(list.size() >= 10);
+  ASSERT_TRUE(list.size() >= 12);
   for (const auto &scenario : list) {
     const auto files = build_vector(scenario);
     auto stored_json = td::read_file_str(dir + "/" + scenario.name + ".json");
@@ -1633,6 +1857,20 @@ TEST(ValidatorNodeInfosVectors, stored_files_are_what_the_scenarios_generate) {
     auto stored_json = td::read_file_str(dir + "/" + c.name + ".json");
     ASSERT_TRUE(stored_json.is_ok());
     ASSERT_TRUE(stored_json.ok() == build_vector(c));
+  }
+  for (const auto &c : malformed_cases()) {
+    auto stored_json = td::read_file_str(dir + "/" + c.name + ".json");
+    ASSERT_TRUE(stored_json.is_ok());
+    ASSERT_TRUE(stored_json.ok() == build_vector(c));
+    // The stored bytes are refused as they stand, with the stored error.
+    auto text = stored_json.move_as_ok();
+    auto parsed = must(td::json_decode(td::MutableSlice(text)), "vector json");
+    const auto bytes =
+        must(td::base64_decode(member_of(member_of(parsed.get_object(), "answer").get_object(), "bytes").get_string()),
+             "answer bytes");
+    auto read = vni::read_answer(bytes);
+    ASSERT_TRUE(read.is_error());
+    ASSERT_TRUE(td::Slice(bp::error_kind(read.error()).reason) == td::Slice(c.error.reason));
   }
 }
 
@@ -1677,6 +1915,9 @@ TEST(ValidatorNodeInfosVectors, the_server_answers_the_stored_requests_with_the_
   for (const auto &c : backend_error_cases()) {
     names.push_back(c.name);
   }
+  for (const auto &c : malformed_cases()) {
+    names.push_back(c.name);
+  }
   for (const auto &name : names) {
     auto text = must(td::read_file_str(dir + "/" + name + ".json"), "stored vector");
     auto parsed = must(td::json_decode(td::MutableSlice(text)), "vector json");
@@ -1712,7 +1953,8 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     if (!std::strcmp(argv[i], "--write-vectors")) {
       CHECK(i + 1 < argc);
-      return write_vectors(argv[i + 1]);
+      const int status = write_vectors(argv[i + 1]);
+      return status != 0 ? status : write_malformed_vectors(argv[i + 1]);
     }
     if (!std::strcmp(argv[i], "--filter")) {
       CHECK(i + 1 < argc);

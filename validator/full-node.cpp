@@ -92,37 +92,58 @@ void FullNodeImpl::update_build_record_eligibility() {
   build_record_send_tick();
 }
 
+void FullNodeImpl::sync_build_record_question() {
+  if (build_record_sender_.question_in_flight() && build_record_question_.expired()) {
+    build_record_sender_.question_done();
+  }
+}
+
 void FullNodeImpl::build_record_send_tick() {
+  sync_build_record_question();
   if (auto token = build_record_sender_.poll(build_record_clock_.monotonic()); token.has_value()) {
+    // The promise owns this object and nothing else does. It travels with
+    // the promise through the shard and the overlay manager to the overlay,
+    // and is gone when the last of them has answered or dropped it.
+    auto question = std::make_shared<td::Unit>();
+    build_record_question_ = question;
     auto it = shards_.find(ShardIdFull{masterchainId});
     if (it == shards_.end() || it->second.actor.empty()) {
-      got_build_record_neighbours(*token, td::Status::Error(ErrorCode::notready, "no masterchain shard"));
+      got_build_record_neighbours(*token, td::Status::Error(ErrorCode::notready, "no masterchain shard"),
+                                  std::move(question));
       return;
     }
     td::actor::send_closure(
         it->second.actor, &FullNodeShard::get_build_record_neighbours,
-        td::PromiseCreator::lambda([SelfId = actor_id(this), token = *token](td::Result<td::uint32> R) {
-          td::actor::send_closure(SelfId, &FullNodeImpl::got_build_record_neighbours, token, std::move(R));
+        td::PromiseCreator::lambda([SelfId = actor_id(this), token = *token,
+                                    question = std::move(question)](td::Result<td::uint32> R) mutable {
+          td::actor::send_closure(SelfId, &FullNodeImpl::got_build_record_neighbours, token, std::move(R),
+                                  std::move(question));
         }));
   }
   arm_build_record_timer();
 }
 
-void FullNodeImpl::got_build_record_neighbours(td::uint64 token, td::Result<td::uint32> neighbours) {
+void FullNodeImpl::got_build_record_neighbours(td::uint64 token, td::Result<td::uint32> neighbours,
+                                               std::shared_ptr<void> question) {
+  // The promise has completed, in time or not: its question is done.
+  question.reset();
+  sync_build_record_question();
   // Listed again at the moment of sending.
   list_build_record_pairs();
+  // Without the shard there is nobody to hand a record to, and none is made.
+  auto it = shards_.find(ShardIdFull{masterchainId});
+  const bool has_shard = it != shards_.end() && !it->second.actor.empty();
+  if (!has_shard && neighbours.is_ok()) {
+    neighbours = td::Status::Error(ErrorCode::notready, "no masterchain shard");
+  }
   auto records = build_record_sender_.answer(token, std::move(neighbours), build_record_clock_.monotonic(),
                                              build_record_clock_.system());
-  if (!records.empty()) {
-    // The records go to the overlay and nowhere else. The node's cache gets
-    // its own record when the overlay delivers it, as it gets any other.
-    auto it = shards_.find(ShardIdFull{masterchainId});
-    if (it != shards_.end() && !it->second.actor.empty()) {
-      for (auto &record : records) {
-        td::actor::send_closure(it->second.actor, &FullNodeShard::send_build_record, PublicKeyHash{record.pair.adnl_id},
-                                td::BufferSlice(record.payload));
-      }
-    }
+  // The records go to the shard for its overlay and nowhere else. The node's
+  // cache gets its own record when the overlay delivers it, as it gets any
+  // other.
+  for (auto &record : records) {
+    td::actor::send_closure(it->second.actor, &FullNodeShard::send_build_record, PublicKeyHash{record.pair.adnl_id},
+                            td::BufferSlice(record.payload));
   }
   arm_build_record_timer();
 }
@@ -639,9 +660,7 @@ void FullNodeImpl::got_key_block_config(td::Ref<ConfigHolder> config, BlockSeqno
   // of them, so they are read again at every key block.
   build_records_.set_validator_sets(key_block_seqno, config->get_total_validator_set(-1),
                                     config->get_total_validator_set(0), config->get_total_validator_set(1));
-  if (!build_records_warm_since_.has_value()) {
-    build_records_warm_since_ = static_cast<td::int64>(td::Clocks::system());
-  }
+  observe_build_record_reception();
   if (const auto stats = build_records_.stats(); stats.incomplete) {
     LOG(WARNING) << "node build records: the seats are not all the members of the validator sets: left_out="
                  << stats.left_out << " unlisted=" << stats.unlisted;
@@ -731,15 +750,33 @@ void FullNodeImpl::receive_build_record(nodeinfo::Delivery delivery, nodeinfo::D
   build_records_.receive(delivery, build_record_clock_.system());
 }
 
-void FullNodeImpl::get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) {
-  // One clock value for the whole reading: every seat of both sets is fresh
-  // or stale as of the same instant.
-  auto reading = build_records_.reading(static_cast<td::int64>(td::Clocks::system()));
-  if (reading.warm && build_records_warm_since_.has_value()) {
-    // Told coarsely: the moment itself would tell when this node started.
-    reading.warm_seconds = nodeinfo::warm_seconds(*build_records_warm_since_, reading.now);
+void FullNodeImpl::build_record_overlay_changed(td::uint64 generation, bool confirmed) {
+  // Word of an overlay older than the newest this node has heard of is
+  // late: that overlay is gone, and its confirmation confirms nothing.
+  if (generation < build_record_overlay_generation_) {
+    return;
   }
-  promise.set_value(std::move(reading));
+  build_record_overlay_generation_ = generation;
+  build_record_overlay_confirmed_ = confirmed;
+  observe_build_record_reception();
+}
+
+void FullNodeImpl::observe_build_record_reception() {
+  // Records arrive on the public overlay of the masterchain shard. The node
+  // counts itself as receiving only while the newest overlay its shard has
+  // created is confirmed: registered with the overlay manager, with the
+  // receive rules of the validator keys applied. That a shard actor exists
+  // says nothing of this, and a node whose shard takes no part in the public
+  // overlay is never confirmed. A new key block calls this again and, the
+  // confirmation standing, changes nothing.
+  build_records_.observe_reception(build_record_overlay_confirmed_, build_record_clock_.monotonic());
+}
+
+void FullNodeImpl::get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) {
+  // One system clock value for the whole reading: every seat of both sets is
+  // fresh or stale as of the same instant. Whether the reading is warm is
+  // decided by the monotonic clock alone.
+  promise.set_value(build_records_.reading(build_record_clock_.system(), build_record_clock_.monotonic()));
 }
 
 void FullNodeImpl::collect(metrics::MetricsPromise promise) {

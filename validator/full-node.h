@@ -133,6 +133,14 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
   virtual void get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) {
     promise.set_error(td::Status::Error(ErrorCode::notready, "node build records are not served"));
   }
+  // The masterchain shard's word on the public overlay node build records
+  // arrive by. Each overlay the shard creates has a generation, greater than
+  // any before it in this process. `confirmed` false: the overlay of this
+  // generation is being created, or is withdrawn. `confirmed` true: the
+  // overlay manager has answered for it, after its creation and its receive
+  // rules.
+  virtual void build_record_overlay_changed(td::uint64 generation, bool confirmed) {
+  }
 
   virtual void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
                                                    overlay::OverlayMemberCertificate cert) = 0;

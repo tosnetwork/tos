@@ -52,7 +52,6 @@
 #include "test/plumtree/transport.h"
 #include "test/plumtree/util.h"
 #include "tl-utils/tl-utils.hpp"
-#include "validator/nodeinfo/build-record-sender.h"
 
 namespace {
 using namespace tos;
@@ -155,6 +154,22 @@ class EntryCallback final : public LegacyCallback {
     delivery.date = info.date;
     log_.deliveries.push_back(std::move(delivery));
   }
+};
+
+// An application that never answers the overlay's question for its part of
+// the statistics.
+class SilentStatsCallback final : public Overlays::Callback {
+ public:
+  explicit SilentStatsCallback(std::shared_ptr<std::vector<td::Promise<std::string>>> owed) : owed_(std::move(owed)) {
+  }
+  void receive_broadcast_with_extra(PublicKeyHash, OverlayIdShort, td::BufferSlice, td::BufferSlice) override {
+  }
+  void get_stats_extra(td::Promise<std::string> promise) override {
+    owed_->push_back(std::move(promise));
+  }
+
+ private:
+  std::shared_ptr<std::vector<td::Promise<std::string>>> owed_;
 };
 
 struct Options {
@@ -286,6 +301,7 @@ class Fixture {
 
   ~Fixture() {
     scheduler_.run_in_context([&] {
+      owed_->clear();
       manager_.reset();
       dht_.reset();
       sender_.reset();
@@ -356,19 +372,58 @@ class Fixture {
     pump();
   }
 
-  // The statistics of every overlay, as the manager gives them.
-  tl_object_ptr<tos_api::engine_validator_overlaysStats> stats() {
-    tl_object_ptr<tos_api::engine_validator_overlaysStats> result;
+  // Another overlay of a node, whose application never answers when the
+  // overlay asks it for its part of the statistics. The overlay itself is a
+  // production one, run by the same production manager.
+  OverlayIdShort add_overlay_with_silent_application(std::size_t node) {
+    auto full =
+        create_serialize_tl_object<tos_api::pub_overlay>(td::BufferSlice("an overlay that owes its statistics"));
+    const auto id = OverlayIdFull{full.clone()}.compute_short_id();
+    scheduler_.run_in_context([&] {
+      OverlayOptions overlay_options;
+      overlay_options.announce_self_ = false;
+      overlay_options.probe_node_capabilities_ = false;
+      auto actor = td::actor::create_actor<OverlayImpl>(
+          "silent overlay", keyring_.get(), adnl_.get(), sender_.get(), manager_.get(), dht_.get(), ids_.at(node),
+          OverlayIdFull{std::move(full)}, OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{},
+          std::vector<PublicKeyHash>{}, OverlayMemberCertificate{}, std::make_unique<SilentStatsCallback>(owed_),
+          OverlayPrivacyRules{}, "simple-broadcast-entry-test", overlay_options);
+      td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_.at(node), id,
+                              OverlayMemberCertificate{}, std::move(actor));
+    });
+    pump_scheduler(scheduler_, 128);
+    return id;
+  }
+  // How many questions for statistics the silent application has been asked
+  // and still owes.
+  std::size_t statistics_owed() const {
+    return owed_->size();
+  }
+  // Asks the manager for the statistics of every overlay and says whether
+  // an answer came.
+  bool statistics_answered() {
+    auto answered = std::make_shared<bool>(false);
     scheduler_.run_in_context([&] {
       td::actor::send_closure(
           manager_, &OverlayManager::get_stats,
-          td::PromiseCreator::lambda([&result](td::Result<tl_object_ptr<tos_api::engine_validator_overlaysStats>> R) {
-            result = R.move_as_ok();
+          td::PromiseCreator::lambda([answered](td::Result<tl_object_ptr<tos_api::engine_validator_overlaysStats>> R) {
+            *answered = R.is_ok();
           }));
     });
-    pump_scheduler(scheduler_, 128);
-    CHECK(result);
-    return result;
+    pump_scheduler(scheduler_, 256);
+    return *answered;
+  }
+  // Asks the manager for one overlay's neighbour count. Empty if no answer
+  // came.
+  std::optional<td::Result<td::uint32>> neighbours_count(adnl::AdnlNodeIdShort local, OverlayIdShort overlay) {
+    auto answer = std::make_shared<std::optional<td::Result<td::uint32>>>();
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(
+          manager_, &OverlayManager::get_overlay_neighbours_count, local, overlay,
+          td::PromiseCreator::lambda([answer](td::Result<td::uint32> R) { answer->emplace(std::move(R)); }));
+    });
+    pump_scheduler(scheduler_, 256);
+    return std::move(*answer);
   }
   OverlayIdShort overlay_id() const {
     return overlay_id_;
@@ -442,6 +497,8 @@ class Fixture {
   td::BufferSlice full_;
   OverlayIdShort overlay_id_;
   std::vector<Sent> sent_;
+  std::shared_ptr<std::vector<td::Promise<std::string>>> owed_ =
+      std::make_shared<std::vector<td::Promise<std::string>>>();
   std::vector<td::actor::ActorId<OverlayImpl>> actors_;
   td::actor::ActorOwn<keyring::Keyring> keyring_;
   td::actor::ActorOwn<adnl::TestLoopbackNetworkManager> net_;
@@ -635,22 +692,41 @@ TEST(SimpleBroadcastEntry, OwnSendReachesTheEntryOnce) {
   ASSERT_EQ(frames_before, f.simple_frames_from(kSender).size());
 }
 
-// The manager's statistics state, for each overlay, the number of neighbours
-// a simple broadcast goes to. The sender of node build records reads that
-// figure, with this function, before it sends.
-TEST(SimpleBroadcastEntry, StatisticsStateTheNeighboursABroadcastGoesTo) {
+// The manager answers for one overlay's neighbour count, the size of the
+// list a simple broadcast goes to, from that overlay alone. Another overlay
+// of the same node whose application owes its part of the statistics stops
+// the statistics of all overlays, and does not stop this answer. The sender
+// of node build records asks this question before it sends.
+TEST(SimpleBroadcastEntry, NeighbourCountOfOneOverlayWaitsForNoOther) {
   Fixture f;
-  const auto stats = f.stats();
+  // With every application answering, the statistics come too.
+  ASSERT_TRUE(f.statistics_answered());
+  const auto silent = f.add_overlay_with_silent_application(kSender);
+  ASSERT_TRUE(!f.statistics_answered());
+  ASSERT_EQ(1u, f.statistics_owed());
+
   for (std::size_t node : {kSender, kRelay, kThird}) {
-    ASSERT_EQ(kNodes - 1,
-              nodeinfo::overlay_neighbour_count(*stats, f.id(node).bits256_value(), f.overlay_id().bits256_value())
-                  .move_as_ok());
+    auto count = f.neighbours_count(f.id(node), f.overlay_id());
+    ASSERT_TRUE(count.has_value());
+    ASSERT_EQ(kNodes - 1, count->move_as_ok());
   }
-  // An overlay the manager does not run has no figure.
-  td::Bits256 unknown = f.overlay_id().bits256_value();
-  unknown.as_slice()[0] ^= 1;
-  ASSERT_TRUE(nodeinfo::overlay_neighbour_count(*stats, f.id(kSender).bits256_value(), unknown).is_error());
-  // The broadcast goes to that many peers.
+  // The silent overlay answers for itself as well: it has no neighbour.
+  auto none = f.neighbours_count(f.id(kSender), silent);
+  ASSERT_TRUE(none.has_value());
+  ASSERT_EQ(0u, none->move_as_ok());
+  // Its application was not asked again for any of these.
+  ASSERT_EQ(1u, f.statistics_owed());
+
+  // An overlay the manager does not run for that node, and a node it does
+  // not run, are errors, at once.
+  auto wrong_node = f.neighbours_count(f.id(kRelay), silent);
+  ASSERT_TRUE(wrong_node.has_value());
+  ASSERT_TRUE(wrong_node->is_error());
+  auto unknown = f.neighbours_count(adnl::AdnlNodeIdShort{td::sha256_bits256("nobody")}, f.overlay_id());
+  ASSERT_TRUE(unknown.has_value());
+  ASSERT_TRUE(unknown->is_error());
+
+  // The broadcast goes to as many peers as the count says.
   f.send_simple(kSender, f.validator(), kPayload);
   ASSERT_EQ(kNodes - 1, f.simple_frames_from(kSender).size());
 }

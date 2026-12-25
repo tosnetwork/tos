@@ -68,6 +68,8 @@ class FullNodeImpl : public FullNode {
   // To be called before anything is eligible: the schedule starts again at
   // the new clock's present.
   void set_build_record_clock(BuildRecordClock clock) {
+    // Before anything was asked: the schedule starts over at the new clock.
+    CHECK(build_record_question_.expired());
     build_record_clock_ = std::move(clock);
     build_record_sender_ = nodeinfo::BuildRecordSender(zero_state_file_hash_, build_record_sender_.build(),
                                                        build_record_clock_.monotonic());
@@ -140,6 +142,9 @@ class FullNodeImpl : public FullNode {
     return build_record_budget_;
   }
   void get_node_build_records(td::Promise<nodeinfo::CacheReading> promise) override;
+  // Tells the receiver whether the overlay its records arrive on is active.
+  void build_record_overlay_changed(td::uint64 generation, bool confirmed) override;
+  void observe_build_record_reception();
   void collect(metrics::MetricsPromise promise) override;
   std::optional<metrics::CollectionReservation> reservation() const override {
     return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies + nodeinfo::kSendMetricFamilies,
@@ -183,13 +188,15 @@ class FullNodeImpl : public FullNode {
   // Node build records heard on the masterchain's public overlay. Touched by
   // this actor alone.
   nodeinfo::BuildRecordReceiver build_records_;
+  // The newest generation of the masterchain's public overlay this node has
+  // heard of, and whether that one is confirmed. Word of an older one is
+  // refused.
+  td::uint64 build_record_overlay_generation_ = 0;
+  bool build_record_overlay_confirmed_ = false;
   // One budget for the node, handed to every shard it creates, so that the
   // count of drops belongs to the node and outlives any shard. Only the
   // masterchain shard's callback takes permits.
   std::shared_ptr<nodeinfo::DeliveryBudget> build_record_budget_ = std::make_shared<nodeinfo::DeliveryBudget>();
-  // The clock at which the validator sets were first read. A reader of the
-  // cache is told only how long ago that was, coarsely and up to a cap.
-  std::optional<td::int64> build_records_warm_since_;
 
   td::actor::ActorId<FullNodeShard> get_shard(AccountIdPrefixFull dst);
   td::actor::ActorId<FullNodeShard> get_shard(ShardIdFull shard, bool historical = false);
@@ -220,7 +227,13 @@ class FullNodeImpl : public FullNode {
   nodeinfo::BuildRecordSender build_record_sender_;
   void list_build_record_pairs();
   void update_build_record_eligibility();
-  void got_build_record_neighbours(td::uint64 token, td::Result<td::uint32> neighbours);
+  // Alive for as long as the promise of the one question to the overlay is:
+  // the promise holds the only strong reference, and gives it up when it
+  // completes or is destroyed. The next question waits for that, however
+  // long ago the answer was given up.
+  std::weak_ptr<void> build_record_question_;
+  void sync_build_record_question();
+  void got_build_record_neighbours(td::uint64 token, td::Result<td::uint32> neighbours, std::shared_ptr<void> question);
   void arm_build_record_timer();
   std::map<adnl::AdnlNodeIdShort, int> local_collator_nodes_;
 
