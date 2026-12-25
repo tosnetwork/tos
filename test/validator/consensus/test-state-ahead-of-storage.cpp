@@ -96,8 +96,7 @@ td::Ref<vm::Cell> gen_shard_state(BlockSeqno seqno) {
 // Basechain, or masterchain in the modes that validate masterchain blocks.
 ShardIdFull SHARD{basechainId, shardIdAll};
 const BlockIdExt MIN_MC_BLOCK_ID{masterchainId, shardIdAll, 0, fill(0xa1), fill(0xa2)};
-BlockIdExt FIRST_PARENT{basechainId, shardIdAll, 0, td::Bits256(gen_shard_state(0)->get_hash().bits()),
-                              fill(0x89)};
+BlockIdExt FIRST_PARENT{basechainId, shardIdAll, 0, td::Bits256(gen_shard_state(0)->get_hash().bits()), fill(0x89)};
 
 Ref<vm::Cell> make_ext_blk_ref(BlockIdExt block_id, LogicalTime lt) {
   vm::CellBuilder cb;
@@ -656,11 +655,10 @@ class Driver : public td::actor::Actor {
         std::scoped_lock lock(storage.mutex);
         storage.local_tip = blocks[1].id;
       }
-      start_node(td::make_ref<ChainState>(
-          ChainState::NormalTip{known_blocks.at(blocks[1].id), gen_shard_state(2)}, MIN_MC_BLOCK_ID));
+      start_node(td::make_ref<ChainState>(ChainState::NormalTip{known_blocks.at(blocks[1].id), gen_shard_state(2)},
+                                          MIN_MC_BLOCK_ID));
     } else {
-      start_node(
-          td::make_ref<ChainState>(ChainState::ZerostateTip{FIRST_PARENT, gen_shard_state(0)}, MIN_MC_BLOCK_ID));
+      start_node(td::make_ref<ChainState>(ChainState::ZerostateTip{FIRST_PARENT, gen_shard_state(0)}, MIN_MC_BLOCK_ID));
     }
 
     td::uint32 slot = 0;
@@ -826,11 +824,11 @@ int main(int argc, char** argv) {
   td::Time::allow_freezes();  // before the first clock read
   SET_VERBOSITY_LEVEL(verbosity_WARNING);
   td::set_default_failure_signal_handler().ensure();
-  const std::set<std::string> modes{"steady", "empty-run", "cold", "empty-cold", "first-block",
-                                     "evicted", "catch-up", "mc-certified", "mc-uncertified",
-                                     "newer-start"};
+  const std::set<std::string> modes{"steady",  "empty-run", "cold",         "empty-cold",     "first-block",
+                                    "evicted", "catch-up",  "mc-certified", "mc-uncertified", "newer-start"};
   if (argc != 2 || !modes.contains(argv[1])) {
-    std::fprintf(stderr, "usage: %s steady|empty-run|cold|empty-cold|first-block|evicted|catch-up|"
+    std::fprintf(stderr,
+                 "usage: %s steady|empty-run|cold|empty-cold|first-block|evicted|catch-up|"
                  "mc-certified|mc-uncertified|newer-start\n",
                  argv[0]);
     return 2;
