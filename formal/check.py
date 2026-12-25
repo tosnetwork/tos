@@ -1648,6 +1648,14 @@ HONEST = (
 )
 PART = ("operator/", 'p.x.value() == part.of && "what the burned part is of"')
 BLOCK_MUTANTS = (
+    # What is less than nothing is taken for an amount.
+    (
+        BLOCK_CPP,
+        "(c.tomis = a.tomis - b.tomis).not_null() && c.tomis->is_valid() &&\n          td::sgn(c.tomis) >= 0 &&",
+        "(c.tomis = a.tomis - b.tomis).not_null() && c.tomis->is_valid() &&",
+        "masterchain",
+        RIGHT,
+    ),
     (BLOCK_CPP, "imported + fees_imported + created", "imported + created", "masterchain", RIGHT),
     (BLOCK_CPP, "created + minted + recovered ==", "created + minted ==", "masterchain", RIGHT),
     (
