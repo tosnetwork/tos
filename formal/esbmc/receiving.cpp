@@ -561,7 +561,7 @@ static u128 amount(const td::RefInt256& x) {
 static void follows(Outcome outcome, bool bounce, bool collate, bool external = false, bool special = false) {
   const u128 limit = u128{kHalf} * kHalf;
   Transaction t{};
-  t.in = {outcome,       nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong(), coins(),       coins(),
+  t.in = {outcome,       nondet_ulong(), nondet_ulong(), nondet_ulong(), nondet_ulong(), coins(),  coins(),
           coins(),       coins(),        coins(),        coins(),        nondet_bool(),  others(), nondet_uint(),
           nondet_uint(), nondet_uint(),  external,       nondet_bool(),  nondet_ulong()};
   // The node compares the price of a bounce as a signed number.
@@ -604,7 +604,8 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   t.balance.extra = had;
   // It holds nothing. It has never paid, or paid now and was then deleted in the same block, and so
   // accrues no rent: rent.cpp has the proof. In the second case it can owe.
-  __ESBMC_assume(!absent || (status == Account::acc_uninit && had.is_null() && amount(balance) == 0 && amount(accrued) == 0));
+  __ESBMC_assume(!absent ||
+                 (status == Account::acc_uninit && had.is_null() && amount(balance) == 0 && amount(accrued) == 0));
   t.account.status = absent ? Account::acc_nonexist : status;
   t.account.state_hash = nondet_uint();
   t.arrive();
