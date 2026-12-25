@@ -1244,20 +1244,20 @@ TEST(FullNodeBuildRecordSend, TheNodesTimerDrivesTheSchedule) {
   ASSERT_EQ(1u, h.take_sent().size());
   ASSERT_EQ(2u, h.sent_count("handed_over"));
 
-  // The third round's request is never answered, so no answer sets the
-  // timer: only the look at the schedule that sent the request did. The
-  // overlay then drops the request without a word, and the node finds that
-  // out and asks again at a look of its own.
+  // The third round's request is not answered while the overlay holds it,
+  // so no answer sets the timer: only the look at the schedule that sent the
+  // request did. At that look the node gives the request up, and at the
+  // looks after it finds the request still held and asks nothing more.
   h.overlays().count_mode = Overlays::Count::silent;
   h.pass(ni::kSendBurstSpacing + 1);
   ASSERT_EQ(6u, h.overlays().asked);
   ASSERT_EQ(1u, h.overlays().unanswered.size());
-  h.drop_unanswered();
-  ASSERT_TRUE(h.overlays().unanswered.empty());
-  h.overlays().count_mode = Overlays::Count::answer;
+  ASSERT_EQ(0u, h.sent_count("overlay_not_ready"));
   h.pass(ni::kSendRecheck + 1);
+  ASSERT_EQ(1u, h.sent_count("overlay_not_ready"));
   h.pass(ni::kSendRecheck + 1);
-  ASSERT_EQ(7u, h.overlays().asked);
-  ASSERT_EQ(1u, h.take_sent().size());
-  ASSERT_EQ(3u, h.sent_count("handed_over"));
+  ASSERT_EQ(2u, h.sent_count("overlay_not_ready"));
+  ASSERT_EQ(6u, h.overlays().asked);
+  ASSERT_EQ(1u, h.overlays().unanswered.size());
+  ASSERT_TRUE(h.take_sent().empty());
 }
