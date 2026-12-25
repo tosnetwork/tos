@@ -1057,10 +1057,6 @@ TAKEN_IN = ("follows", "(collate ? order.collate() : order.validate()) == taken_
 KNOWN = ("value", "there && n > -kBound && n < kBound")
 CREDITED = ("follows", "static_cast<bool>(t.credit_phase) == !external")
 SUCCESS = ("follows", "outcome < fined || t.action_phase->success == (outcome == succeeded)")
-STANDING_BEFORE = (
-    "follows",
-    "t.acc_status == (deletes ? Account::acc_deleted : freezes ? Account::acc_frozen : status)",
-)
 PUT_BACK = (
     "follows",
     "outcome == succeeded || (t.new_data.id == old_data && t.new_code.id == old_code)",
@@ -1153,7 +1149,7 @@ RECEIVING_MUTANTS = (
     ("import", "make_refint(fees_c.first)", "make_refint((unsigned)fees_c.first)", "failed_external", PAYS, "--bitwuzla"),
     ("import", "msg_balance_remaining.set_zero();", "", "failed_external", KNOWN),
     ("arrives", "(account.status == Account::acc_nonexist ? Account::acc_uninit : account.status)", "account.status",
-     "failed_plain_collated", STANDING_BEFORE),
+     "failed_plain_collated", STATUS),
     ("arrives", "acc_status == Account::acc_frozen", "acc_status != Account::acc_frozen", "failed_plain_checked",
      ("follows", "t.frozen_hash == (status == Account::acc_frozen ? t.account.state_hash : 0)")),
     ("credited", "!external", "true", "failed_external", CREDITED),

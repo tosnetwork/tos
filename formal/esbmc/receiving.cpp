@@ -581,8 +581,8 @@ static void follows(Outcome outcome, bool bounce, bool collate, bool external = 
   __ESBMC_assume(status == Account::acc_active || status == Account::acc_uninit || status == Account::acc_frozen);
   const bool extras = nondet_bool();
   t.balance.extra.there = extras;
-  // It holds nothing; rent.cpp has the proof that it accrues no rent. It can owe, if it was deleted before
-  // in the block.
+  // It holds nothing. It has never paid, or paid now and was then deleted in the same block, and so
+  // accrues no rent: rent.cpp has the proof. In the second case it can owe.
   __ESBMC_assume(!absent || (status == Account::acc_uninit && !extras && amount(balance) == 0 && amount(accrued) == 0));
   t.account.status = absent ? Account::acc_nonexist : status;
   t.account.state_hash = nondet_uint();
