@@ -1061,7 +1061,10 @@ PUT_BACK = (
     "follows",
     "outcome == succeeded || (t.new_data.id == old_data && t.new_code.id == old_code)",
 )
-LIBRARIES = ("follows", "t.new_library.id == (acted && !above ? t.changed_library.id : old_library)")
+LIBRARIES = (
+    "follows",
+    "t.new_library.id == (acted && !above ? t.changed_library.id : old_library)",
+)
 LAST_PAID = (
     "follows",
     "t.last_paid == (special ? 0 : now) && t.storage_phase->last_paid_updated == t.last_paid",
