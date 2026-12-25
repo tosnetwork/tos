@@ -1457,6 +1457,8 @@ KEPT_MUTANTS = (
      ("leaves", "acc.state_hash == (active || told == 2 ? hash : acc.addr)")),
     ("state", "load_cell_slice_ref(storage)", "load_cell_slice_ref(account.total_state)", "active",
      ("leaves", "left != 3 || state.cell == storage")),
+    ("commit", "  if (was_frozen) {", "  if (true) {", "active",
+     ("leaves", "acc.state_hash == (active || told == 2 ? hash : acc.addr)")),
     ("account", "v = 1;", "v = 0;", "was_frozen", TOLD),
 )  # fmt: skip
 
