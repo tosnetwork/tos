@@ -690,6 +690,11 @@ bool ValidateQuery::init_parse() {
     }
     recover_create_msg_ = mc_extra.r1.recover_create_msg->prefetch_ref();
     mint_msg_ = mc_extra.r1.mint_msg->prefetch_ref();
+    // The neighbors are collected from this before the schema of the block is checked. Subtrees of it can share cells, so
+    // a few cells can stand for any number of shards. The collator asks the same of what it writes.
+    if (!block::gen::t_ShardHashes.validate_upto(10000, *shard_hashes_)) {
+      return reject_query("ShardHashes of the new masterchain block is invalid");
+    }
     new_shard_conf_ = std::make_unique<block::ShardConfig>(shard_hashes_->prefetch_ref());
     // NB: new_shard_conf_->mc_shard_hash_ is unset at this point
   } else if (extra.custom->size_refs()) {

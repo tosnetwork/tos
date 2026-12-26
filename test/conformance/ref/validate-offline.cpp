@@ -777,6 +777,7 @@ const Pattern kPatterns[] = {
     {"next state hash mismatch", "new_state_mismatch"},
     {"new state contains generation", "new_state_mismatch"},
     {"cannot unpack WorkchainDescr", "new_state_mismatch"},
+    {"ShardHashes of the new masterchain block", "new_state_mismatch"},
     {"in shard library collection", "new_state_mismatch"},
     // Time and logical time.
     {"larger than the hard limit", "limit_exceeded"},

@@ -61,14 +61,17 @@ EXPECTED_INPUT = {
     "gen_validator_list_hash_other": ("rejected", "validator_set_mismatch"),
     "prev_state_accounts_pruned": ("error", "pruned_input"),
 }
-# The same for validate/repeated-cells: every context, by its id. In the first five a few cells stand for a great
-# number of entries, which a validation that walked them all would not finish.
+# The same for validate/repeated-cells: every context, by its id. In the first seven a few cells stand for a
+# great number of entries. A validation that walked them all would give library_publishers another class and would not
+# finish the others in any useful time.
 EXPECTED_REPEATED = {
     "dispatch_queue_other_source": ("rejected", "message_invalid"),
     "dispatch_queue_not_in_descr": ("rejected", "message_invalid"),
     "account_sum_currencies": ("rejected", "account_update_invalid"),
     "workchain_list": ("rejected", "new_state_mismatch"),
     "library_publishers": ("rejected", "new_state_mismatch"),
+    "shard_table_workchains": ("rejected", "new_state_mismatch"),
+    "shard_table_shards": ("rejected", "new_state_mismatch"),
     "dispatch_queue_removed_without_in_msg": ("rejected", "message_invalid"),
     "dispatch_queue_add_and_remove": ("accepted", None),
     "dispatch_queue_remove": ("accepted", None),
@@ -210,7 +213,7 @@ class NegativeFamilyTests(unittest.TestCase):
         self.check_family("rel02-negative-input", families.INPUT_MUTATIONS, EXPECTED_INPUT)
 
     def test_repeated_cells_are_refused_early(self) -> None:
-        """The run of the vectors in ctest has a time limit, so a scan without a bound does not pass."""
+        """The frozen verdicts; the run of the vectors in ctest shows that the validation comes to them."""
         got = {}
         for fixture in family("repeated-cells").fixtures:
             effects = cast(dict[str, Any], fixture["effects"])
