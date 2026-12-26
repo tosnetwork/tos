@@ -45,6 +45,12 @@ REQUIRED_NATIVE_TARGETS = {
     "test-counted-finalizations",
     "test-unfinalized-count-resolver",
     "test-state-resolver-teardown",
+    "test-state-ahead-of-storage",
+    "test-state-ahead-of-storage-no-wait",
+    "test-state-ahead-of-storage-no-wait-start-base",
+    "test-state-ahead-of-storage-always-wait",
+    "test-state-ahead-of-storage-resolved-only",
+    "test-state-ahead-of-storage-late-backlog",
     "test-custom-overlay-relay-dedup",
     "test-pq-consensus-key-rotation",
     "test-fsync-dir-failure-shim",
@@ -81,6 +87,30 @@ BACKLOG_SKIP_MODES = (
     "race-notar-rearm",
     "bootstrap-suppressed",
     "shutdown-suppressed",
+)
+
+# The cases of a validator that goes ahead of its storage, and the resolvers with one rule
+# removed that have to fail them. A dropped registration still matches the selector.
+AHEAD_OF_STORAGE_MODES = (
+    "steady",
+    "empty-run",
+    "cold",
+    "empty-cold",
+    "first-block",
+    "evicted",
+    "catch-up",
+    "mc-certified",
+    "mc-uncertified",
+    "backlog",
+    "backlog-refused",
+    "newer-start",
+)
+AHEAD_OF_STORAGE_MUTANTS = (
+    "no-wait",
+    "no-wait-start-base",
+    "always-wait",
+    "resolved-only",
+    "late-backlog",
 )
 
 # Each runs as its own anchored CTest that must exist (--no-tests=error).
@@ -1149,6 +1179,36 @@ def main() -> int:
         is not None,
         "the four-node finalization hold CTest is absent or lost its hold or backlog limit",
     )
+    ahead_ctest = (
+        "ctest --test-dir build --output-on-failure --no-tests=error -R '^state-ahead-of-storage-'"
+    )
+    require(
+        re.search(rf"(?m)^\s*run: {re.escape(ahead_ctest)}\s*$", text) is not None,
+        "Simplex validation-ahead-of-storage behavior gate is absent",
+    )
+    for kind, expected, registration in (
+        (
+            "mode",
+            AHEAD_OF_STORAGE_MODES,
+            r"foreach\(mode (?P<names>[^)]*)\)\s*\n\s*add_test\(NAME state-ahead-of-storage-\$\{mode\} "
+            r"COMMAND test-state-ahead-of-storage \$\{mode\}\)",
+        ),
+        (
+            "mutant",
+            AHEAD_OF_STORAGE_MUTANTS,
+            r"foreach\(mutant (?P<names>[^)]*)\)\s*\n\s*set\(AHEAD_MUTANT_SOURCE ",
+        ),
+    ):
+        registered = re.search(registration, consensus_tests)
+        require(registered is not None, f"ahead-of-storage CTest {kind} registration is absent")
+        missing = sorted(set(expected) - set(registered.group("names").split()))
+        require(not missing, f"ahead-of-storage CTest {kind}s are not registered: {missing}")
+    for mutant in AHEAD_OF_STORAGE_MUTANTS:
+        require(
+            f"set_tests_properties(state-ahead-of-storage-{mutant}-red PROPERTIES PASS_REGULAR_EXPRESSION"
+            in consensus_tests,
+            f"ahead-of-storage red control does not check its failure: {mutant}",
+        )
     for test_name in RESTART_ORIGIN_TESTS:
         command = f"ctest --test-dir build --output-on-failure -R '^{test_name}$'"
         require(
@@ -1221,6 +1281,7 @@ def main() -> int:
         "the C05 parent-state retry CTest selector "
         "and its two named four-node fault controls, "
         "the skip-timeout-across-backlog actor modes and four-node finalization hold, "
+        "the validation-ahead-of-storage cases and their red controls, "
         "five named restart-origin controls, the six refusal, deadline, retirement and acceptance CTests, "
         "and the E04 Python negative-window tests; "
         "the Rust job compiles every test target and runs the E04 exact wallet confirmation group"

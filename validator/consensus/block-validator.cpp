@@ -64,6 +64,14 @@ class BlockValidatorImpl : public td::actor::SpawnsWith<Bus>, public td::actor::
   }
 
   template <>
+  void handle(BusHandle, std::shared_ptr<const MasterchainBlockCertified> event) {
+    if (last_certified_block_ < event->block) {
+      last_certified_block_ = event->block;
+      wake_validations();
+    }
+  }
+
+  template <>
   td::actor::Task<ValidateCandidateResult> process(BusHandle, std::shared_ptr<ValidationRequest> event) {
     auto& bus = *owning_bus();
 
@@ -81,7 +89,10 @@ class BlockValidatorImpl : public td::actor::SpawnsWith<Bus>, public td::actor::
     auto block_fn = [&](const BlockCandidate& block) -> td::actor::Task<ValidateCandidateResult> {
       if (bus.shard.is_masterchain()) {
         auto expected_seqno = event->state->as_normal();
-        while (last_accepted_block_ < expected_seqno) {
+        // A masterchain block is validated only on a final parent. The parent's certificate is
+        // what makes it final; waiting for FinalizeBlock instead would also wait until every
+        // block before the parent is stored, and on a slow disk the vote would come too late.
+        while (last_accepted_block_ < expected_seqno && last_certified_block_ < expected_seqno) {
           auto [awaiter, promise] = td::actor::StartedTask<>::make_bridge();
           next_block_promises_.push_back(std::move(promise));
           co_await std::move(awaiter);
@@ -133,14 +144,22 @@ class BlockValidatorImpl : public td::actor::SpawnsWith<Bus>, public td::actor::
   void on_new_accepted_block(std::optional<BlockIdExt> block) {
     if (last_accepted_block_ < block) {
       last_accepted_block_ = block;
-      auto next_block_promises = std::move(next_block_promises_);
-      for (auto& promise : next_block_promises) {
-        promise.set_value({});
-      }
+      wake_validations();
+    }
+  }
+
+  void wake_validations() {
+    auto next_block_promises = std::move(next_block_promises_);
+    next_block_promises_.clear();
+    for (auto& promise : next_block_promises) {
+      promise.set_value({});
     }
   }
 
   std::optional<BlockIdExt> last_accepted_block_;
+  // The newest masterchain block known to be final from its certificate. It only ends the wait
+  // for a parent; what is too old to validate is still decided by last_accepted_block_.
+  std::optional<BlockIdExt> last_certified_block_;
   std::vector<td::Promise<>> next_block_promises_;
 };
 

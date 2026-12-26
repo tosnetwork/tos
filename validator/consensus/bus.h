@@ -154,6 +154,15 @@ struct BlockFinalizedInMasterchain {
   std::string contents_to_string() const;
 };
 
+// This node holds a finalize certificate for the masterchain block, so the block is final. It says
+// nothing about storage: it can come before the predecessors are stored, while FinalizeBlock, which
+// asks for the block to be accepted, comes after them.
+struct MasterchainBlockCertified {
+  BlockIdExt block;
+
+  std::string contents_to_string() const;
+};
+
 struct MisbehaviorReport {
   PeerValidatorId id;
   MisbehaviorRef proof;
@@ -209,11 +218,11 @@ std::unique_ptr<Db> open_rocksdb_consensus_db(std::string path);
 
 class Bus : public td::actor::Bus {
  public:
-  using Events =
-      td::TypeList<Start, StopRequested, FinalizeBlock, OurLeaderWindowStarted, CandidateGenerated, CandidateReceived,
-                   ValidationRequest, IncomingProtocolMessage, OutgoingProtocolMessage, IncomingOverlayRequest,
-                   OutgoingOverlayRequest, BlockFinalizedInMasterchain, MisbehaviorReport, TraceEvent,
-                   NoncriticalParamsUpdated, PrecheckCandidateBroadcast, FinalizationBacklog>;
+  using Events = td::TypeList<Start, StopRequested, FinalizeBlock, OurLeaderWindowStarted, CandidateGenerated,
+                              CandidateReceived, ValidationRequest, IncomingProtocolMessage, OutgoingProtocolMessage,
+                              IncomingOverlayRequest, OutgoingOverlayRequest, BlockFinalizedInMasterchain,
+                              MisbehaviorReport, TraceEvent, NoncriticalParamsUpdated, PrecheckCandidateBroadcast,
+                              FinalizationBacklog, MasterchainBlockCertified>;
 
   Bus() = default;
   ~Bus() override {

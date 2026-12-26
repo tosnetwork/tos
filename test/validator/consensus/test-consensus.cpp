@@ -20,6 +20,7 @@
 #include "consensus/simplex/completed-lru.h"
 #include "consensus/simplex/finalized-slot-dedup.h"
 #include "consensus/simplex/votes.h"
+#include "consensus/stats.h"
 #include "consensus/utils.h"
 #include "metrics/consensus-work.h"
 #include "overlay/overlays.h"
@@ -168,6 +169,23 @@ HoldStallTimeline HOLD_STALL_TIMELINE;
 // set). Each scenario names only what it is built to cause.
 std::vector<std::pair<std::string, simplex::UnfinalizedTransition>> REQUIRED_UNFINALIZED_TRANSITIONS;
 bool EMPTY_CHAIN_RESTART_TEST = false;
+// Slow block storage on one validator: node 0 takes SLOW_STORE_SECONDS to accept every
+// SLOW_STORE_EVERY-th block. What it costs is counted on both sides: how often node 0 had
+// finished validating a block when that block's finalize certificate reached it, and how many
+// of the certificates another node assembled or received carry node 0's signature.
+double SLOW_STORE_SECONDS = 0.0;
+BlockSeqno SLOW_STORE_EVERY = 1;
+constexpr size_t SLOW_STORE_NODE = 0;
+constexpr size_t SLOW_STORE_WITNESS = 1;
+struct SlowStoreObservation {
+  std::mutex mutex;
+  std::set<CandidateId> validated;
+  size_t certificates = 0;
+  size_t validated_in_time = 0;
+  size_t witnessed = 0;
+  size_t witnessed_with_signature = 0;
+  size_t delayed = 0;
+} SLOW_STORE;
 bool VOTE_JOURNAL_TEST = false;
 bool PQ_FINALITY_E2E_TEST = false;
 // Require the leader-window external-message checks below to have run, however few candidates the run made.
@@ -748,10 +766,33 @@ class TestFinalityObserver : public td::actor::SpawnsWith<simplex::Bus>, public 
     if (!bus->local_id.has_value()) {
       return;
     }
+    if (SLOW_STORE_SECONDS > 0.0) {
+      std::scoped_lock lock(SLOW_STORE.mutex);
+      if (bus->local_id->idx.value() == SLOW_STORE_NODE) {
+        ++SLOW_STORE.certificates;
+        SLOW_STORE.validated_in_time += SLOW_STORE.validated.contains(event->id);
+      } else if (bus->local_id->idx.value() == SLOW_STORE_WITNESS) {
+        ++SLOW_STORE.witnessed;
+        for (const auto& signature : event->certificate->signatures) {
+          SLOW_STORE.witnessed_with_signature += signature.validator.value() == SLOW_STORE_NODE;
+        }
+      }
+    }
     record_finalization(ObservedFinalization{bus->local_id->idx.value(), instance_idx_, event->id, event->certificate});
     if (FINALIZATION_HOLD_STALL_TEST) {
       std::scoped_lock lock(HOLD_STALL_TIMELINE.mutex);
       HOLD_STALL_TIMELINE.finalized.emplace_back(td::Time::now(), event->id.slot);
+    }
+  }
+
+  template <>
+  void handle(simplex::BusHandle bus, std::shared_ptr<const TraceEvent> trace) {
+    if (SLOW_STORE_SECONDS <= 0.0 || !bus->local_id.has_value() || bus->local_id->idx.value() != SLOW_STORE_NODE) {
+      return;
+    }
+    if (const auto* finished = dynamic_cast<const stats::ValidationFinished*>(trace->event.get())) {
+      std::scoped_lock lock(SLOW_STORE.mutex);
+      SLOW_STORE.validated.insert(finished->id());
     }
   }
 
@@ -907,6 +948,16 @@ class TestConsensus : public td::actor::Actor {
     if (result.is_error()) {
       LOG(FATAL) << "Test consensus error: " << result.move_as_error();
     }
+    if (SLOW_STORE_SECONDS > 0.0) {
+      std::scoped_lock lock(SLOW_STORE.mutex);
+      std::printf(
+          "SLOW_STORE delayed=%zu certificates=%zu validated_in_time=%zu witnessed=%zu with_signature=%zu "
+          "over_limit_reports=%zu cleared_reports=%zu\n",
+          SLOW_STORE.delayed, SLOW_STORE.certificates, SLOW_STORE.validated_in_time, SLOW_STORE.witnessed,
+          SLOW_STORE.witnessed_with_signature, static_cast<size_t>(BACKLOG_OVER_LIMIT_REPORTS.load()),
+          static_cast<size_t>(BACKLOG_CLEARED_REPORTS.load()));
+      std::fflush(stdout);
+    }
     LOG(WARNING) << "Test finished";
     std::exit(0);
   }
@@ -943,11 +994,20 @@ class TestConsensus : public td::actor::Actor {
     }
     Instance& inst = nodes_[node_idx].instances[instance_idx];
     inst.last_accepted_block = std::max(inst.last_accepted_block, seqno);
+    // A node learns that a block is final in the masterchain from its own storage, so the
+    // slow one must not learn it from the others' (see the loop below).
+    if (SLOW_STORE_SECONDS > 0.0 && node_idx == SLOW_STORE_NODE && signatures->is_final() &&
+        inst.status == Instance::Running) {
+      inst.bus.publish<BlockFinalizedInMasterchain>(block_id);
+    }
     if (last_accepted_block_.seqno() < seqno && signatures->is_final()) {
       last_accepted_block_ = block_id;
       last_accepted_block_leader_idx_ = creator_idx;
       if (!EMPTY_CHAIN_RESTART_TEST) {
         for (Node& node : nodes_) {
+          if (SLOW_STORE_SECONDS > 0.0 && &node == &nodes_[SLOW_STORE_NODE]) {
+            continue;
+          }
           for (Instance& inst : node.instances) {
             if (inst.status == Instance::Running) {
               inst.bus.publish<BlockFinalizedInMasterchain>(block_id);
@@ -3213,6 +3273,13 @@ td::actor::Task<> TestManagerFacade::accept_block(BlockIdExt id, td::Ref<BlockDa
   LOG(WARNING) << "Accept block #" << id.seqno() << " (" << (signatures->is_final() ? "final" : "notarize")
                << " signatures), creator_idx=" << creator_idx;
   CHECK(id == data->block_id());
+  if (SLOW_STORE_SECONDS > 0.0 && node_idx_ == SLOW_STORE_NODE && id.seqno() % SLOW_STORE_EVERY == 0) {
+    {
+      std::scoped_lock lock(SLOW_STORE.mutex);
+      ++SLOW_STORE.delayed;
+    }
+    co_await td::actor::coro_sleep(td::Timestamp::in(SLOW_STORE_SECONDS));
+  }
   if (signatures->is_final()) {
     auto encoded =
         create_serialize_tl_object<tos_api::tosNode_blockFinalityBroadcast>(create_tl_block_id(id), signatures->tl());
@@ -4283,6 +4350,20 @@ int main(int argc, char* argv[]) {
   p.add_option('\0', "finalization-retry-probe",
                "refuse a finalization with the concurrency limit and require it to be tried again",
                [&]() { FINALIZATION_RETRY_PROBE = true; });
+  p.add_checked_option('\0', "slow-store-ms", "node 0 takes this long to store a block (measurement, not a gate)",
+                       [&](td::Slice arg) {
+                         TRY_RESULT(value, td::to_integer_safe<td::uint32>(arg));
+                         SLOW_STORE_SECONDS = value / 1000.0;
+                         return td::Status::OK();
+                       });
+  p.add_checked_option('\0', "slow-store-every", "only every N-th block is slow to store", [&](td::Slice arg) {
+    TRY_RESULT(value, td::to_integer_safe<td::uint32>(arg));
+    if (value == 0) {
+      return td::Status::Error("slow-store-every must be positive");
+    }
+    SLOW_STORE_EVERY = value;
+    return td::Status::OK();
+  });
   p.add_option('\0', "finalization-backpressure-test",
                "require finalization backlog throttling, recovery, and one accepted block after recovery",
                [&]() { FINALIZATION_BACKPRESSURE_TEST = true; });

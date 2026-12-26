@@ -142,6 +142,10 @@ std::string BlockFinalizedInMasterchain::contents_to_string() const {
   return PSTRING() << "{block=" << block.to_str() << "}";
 }
 
+std::string MasterchainBlockCertified::contents_to_string() const {
+  return PSTRING() << "{block=" << block.to_str() << "}";
+}
+
 std::string MisbehaviorReport::contents_to_string() const {
   return PSTRING() << "{id=" << id << "}";
 }

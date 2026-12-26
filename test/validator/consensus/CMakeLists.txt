@@ -438,6 +438,75 @@ add_test(NAME c10-state-resolver-teardown-cold-read COMMAND test-state-resolver-
 # An outer bound, so a harness deadlock fails instead of hanging the job.
 set_tests_properties(c10-state-resolver-teardown c10-state-resolver-teardown-cold-read PROPERTIES TIMEOUT 120)
 
+# When the state resolver may go ahead of a block's storage, and when it has to wait for it.
+set(AHEAD_OF_STORAGE_LIBRARIES
+    validator
+    tos_validator
+    tos_block
+    adnl
+    overlay
+    dht
+    tl_api
+    tl-utils
+    tos_crypto
+    tos_pq_consensus_signer
+    tos_pq_consensus
+    tos_mldsa44
+    tdactor
+    tdutils
+)
+add_executable(test-state-ahead-of-storage test-state-ahead-of-storage.cpp)
+target_link_libraries(test-state-ahead-of-storage PRIVATE ${AHEAD_OF_STORAGE_LIBRARIES})
+foreach(mode steady empty-run cold empty-cold first-block evicted catch-up mc-certified
+             mc-uncertified backlog backlog-refused newer-start)
+    add_test(NAME state-ahead-of-storage-${mode} COMMAND test-state-ahead-of-storage ${mode})
+    set_tests_properties(state-ahead-of-storage-${mode} PROPERTIES TIMEOUT 120)
+endforeach()
+# Red controls: the same test against resolvers whose wait was changed.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    foreach(mutant no-wait no-wait-start-base always-wait resolved-only late-backlog)
+        set(AHEAD_MUTANT_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/ahead-of-storage-${mutant}/state-resolver.cpp)
+        add_custom_command(
+            OUTPUT ${AHEAD_MUTANT_SOURCE}
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/make-ahead-of-storage-mutant.py ${mutant}
+                    ${CMAKE_SOURCE_DIR}/validator/consensus/simplex/state-resolver.cpp ${AHEAD_MUTANT_SOURCE}
+            DEPENDS ${CMAKE_SOURCE_DIR}/validator/consensus/simplex/state-resolver.cpp
+                    ${CMAKE_CURRENT_SOURCE_DIR}/make-ahead-of-storage-mutant.py
+            COMMENT "Generating the test-only ${mutant} state resolver")
+        add_executable(test-state-ahead-of-storage-${mutant} test-state-ahead-of-storage.cpp ${AHEAD_MUTANT_SOURCE})
+        target_include_directories(test-state-ahead-of-storage-${mutant} PRIVATE
+            ${CMAKE_SOURCE_DIR}/validator/consensus/simplex)
+        target_link_libraries(test-state-ahead-of-storage-${mutant} PRIVATE ${AHEAD_OF_STORAGE_LIBRARIES})
+        set(AHEAD_MUTANT_MODE newer-start)
+        if(mutant STREQUAL "always-wait")
+            set(AHEAD_MUTANT_MODE steady)
+        elseif(mutant STREQUAL "resolved-only")
+            set(AHEAD_MUTANT_MODE catch-up)
+        elseif(mutant STREQUAL "late-backlog")
+            set(AHEAD_MUTANT_MODE backlog)
+        endif()
+        add_test(NAME state-ahead-of-storage-${mutant}-red
+                 COMMAND test-state-ahead-of-storage-${mutant} ${AHEAD_MUTANT_MODE})
+        set_tests_properties(state-ahead-of-storage-${mutant}-red PROPERTIES TIMEOUT 120)
+    endforeach()
+    # Not waiting is caught, although the exact replay base still gives the correct state.
+    set_tests_properties(state-ahead-of-storage-no-wait-red PROPERTIES PASS_REGULAR_EXPRESSION
+        "did not wait for the storage; the state it resolved is correct")
+    # With the start state as the base as well, an old update meets a newer state.
+    set_tests_properties(state-ahead-of-storage-no-wait-start-base-red PROPERTIES PASS_REGULAR_EXPRESSION
+        "base state root hash")
+    # Waiting for storage that a resolved predecessor makes unnecessary.
+    set_tests_properties(state-ahead-of-storage-always-wait-red PROPERTIES PASS_REGULAR_EXPRESSION
+        "waited for the storage")
+    # One wait that makes every later block wait for its own storage too.
+    set_tests_properties(state-ahead-of-storage-resolved-only-red PROPERTIES PASS_REGULAR_EXPRESSION
+        "a later block waited for its own storage behind the first one")
+    # A backlog counted only when a finalization settles, which none does on a stuck disk.
+    set_tests_properties(state-ahead-of-storage-late-backlog-red PROPERTIES PASS_REGULAR_EXPRESSION
+        "the backlog went over the limit unreported while the storage was stuck")
+endif()
+
 add_executable(test-validator-manager-resource-policy test-validator-manager-resource-policy.cpp)
 target_link_libraries(test-validator-manager-resource-policy PRIVATE
     adnl

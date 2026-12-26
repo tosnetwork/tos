@@ -128,6 +128,9 @@ jobs:
             tos-proof-verify test-proof-verify proof-verify-fs-shim proof-persisted-fsync-shim tos-proof-embedded test-proof-verify-embedded test-proof-acquisition test-proof-readonly-query test-self-pay-simulation-context test-simulation-config test-simulation-account test-self-pay-simulation test-self-pay-simulation-live test-self-pay-simulation-json test-json-rpc-transport test-json-rpc-explorer \
             test-n5-manager-db-fixture test-consensus test-get-method-context test-control-getter test-control-getter-budget test-control-getter-query test-control-getter-transport \
             test-notarize-after-transient-resolve test-state-resolver-teardown test-late-candidate-window \
+            test-state-ahead-of-storage test-state-ahead-of-storage-no-wait test-state-ahead-of-storage-no-wait-start-base \
+            test-state-ahead-of-storage-always-wait test-state-ahead-of-storage-resolved-only \
+            test-state-ahead-of-storage-late-backlog \
             test-candidate-window-durability test-candidate-payload-budget \
             test-skip-after-finality-backlog test-counted-finalizations test-unfinalized-count-resolver \
             test-custom-overlay-relay-dedup test-pq-consensus-key-rotation test-fsync-dir-failure-shim \
@@ -405,6 +408,12 @@ jobs:
       # a waiter here; the test is built and run in the same fixed tree.
       - name: Check Simplex state-resolver teardown
         run: ctest --test-dir build --output-on-failure --no-tests=error -R '^c10-state-resolver-teardown(-cold-read)?$'
+
+      # What a validator may do before earlier blocks are stored and what has to wait, and
+      # that a stuck disk is reported while it is stuck. Each red control runs the same test
+      # against a resolver with one of these rules removed.
+      - name: Check Simplex validation ahead of the storage
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^state-ahead-of-storage-'
 
       # C03's restart-origin failure only appeared when an anchor read first
       # failed and the exact predecessor was then needed. Keep both positive
