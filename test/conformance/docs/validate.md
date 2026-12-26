@@ -85,7 +85,7 @@ keep collated data, so the exporter supplies what a collator attaches:
 
 | `repeated-cells` | 12 | authored contexts whose dictionaries share cells, and honest blocks next to them; see below |
 
-The five families take 15.4 MB, 12.4 MB of it in the blob files (mostly Merkle proofs of states).
+The five families take 15.4 MB, 12.3 MB of it in the blob files (mostly Merkle proofs of states).
 `rel02-negative-input` is exported in a run of its own: the proofs of a family are the union of what its
 contexts read, so adding contexts to `rel02-negative` would change its existing contexts.
 
