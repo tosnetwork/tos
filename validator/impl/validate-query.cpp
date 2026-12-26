@@ -690,6 +690,11 @@ bool ValidateQuery::init_parse() {
     }
     recover_create_msg_ = mc_extra.r1.recover_create_msg->prefetch_ref();
     mint_msg_ = mc_extra.r1.mint_msg->prefetch_ref();
+    // The neighbors are collected from this before the schema of the block is checked. Subtrees of it can share cells, so
+    // a few cells can stand for any number of shards. The collator asks the same of what it writes.
+    if (!block::gen::t_ShardHashes.validate_upto(10000, *shard_hashes_)) {
+      return reject_query("ShardHashes of the new masterchain block is invalid");
+    }
     new_shard_conf_ = std::make_unique<block::ShardConfig>(shard_hashes_->prefetch_ref());
     // NB: new_shard_conf_->mc_shard_hash_ is unset at this point
   } else if (extra.custom->size_refs()) {
@@ -3810,10 +3815,11 @@ bool ValidateQuery::check_account_dispatch_queue_update(td::Bits256 addr, Ref<vm
       new_dict, [&](td::ConstBitPtr key, int key_len, Ref<vm::CellSlice> old_val, Ref<vm::CellSlice> new_val) {
         REJECT_UNLESS(key_len == 64);
         REJECT_UNLESS(old_val.not_null() || new_val.not_null());
-        if (old_val.not_null() && new_val.not_null()) {
-          return false;
-        }
         td::uint64 lt = key.get_uint(64);
+        if (old_val.not_null() && new_val.not_null()) {
+          return reject_query(PSTRING() << "EnqueuedMsg in AccountDispatchQueue for " << addr.to_hex() << " with lt "
+                                        << lt << " was changed");
+        }
         block::gen::EnqueuedMsg::Record rec;
         if (old_val.not_null()) {
           LOG(DEBUG) << "removed message from DispatchQueue: account=" << addr.to_hex() << ", lt=" << lt;
@@ -3840,22 +3846,44 @@ bool ValidateQuery::check_account_dispatch_queue_update(td::Bits256 addr, Ref<vm
           return reject_query(PSTRING() << "invalid EnqueuedMsg in AccountDispatchQueue for " << addr.to_hex()
                                         << ", lt=" << lt << ": unexpected emitted_lt");
         }
-        unsigned long long created_lt;
         vm::CellSlice msg_cs = vm::load_cell_slice(env.msg);
-        if (!block::tlb::t_Message.get_created_lt(msg_cs, created_lt)) {
+        block::gen::CommonMsgInfo::Record_int_msg_info info;
+        if (!block::gen::t_CommonMsgInfo.unpack(msg_cs, info)) {
           return reject_query(PSTRING() << "invalid EnqueuedMsg in AccountDispatchQueue for " << addr.to_hex()
-                                        << ": cannot get created_lt");
+                                        << ": cannot unpack CommonMsgInfo");
         }
-        if (lt != created_lt) {
+        if (lt != info.created_lt) {
           return reject_query(PSTRING() << "invalid EnqueuedMsg in AccountDispatchQueue for " << addr.to_hex()
-                                        << ": lt mismatch (" << lt << " != " << created_lt << ")");
+                                        << ": lt mismatch (" << lt << " != " << info.created_lt << ")");
+        }
+        // The checks below are implied by those of InMsgDescr and OutMsgDescr, but those come after the whole scan.
+        // Subtrees of the new queue can share cells, so a few cells can hold any number of entries: the scan has to
+        // stop at the first one that does not belong to this account or to this block.
+        WorkchainId src_wc;
+        StdSmcAddress src_addr;
+        if (!block::tlb::t_MsgAddressInt.extract_std_address(info.src, src_wc, src_addr)) {
+          return reject_query(PSTRING() << "invalid EnqueuedMsg in AccountDispatchQueue for " << addr.to_hex()
+                                        << ": cannot parse src address");
+        }
+        if (src_wc != workchain() || src_addr != addr) {
+          return reject_query(PSTRING() << "invalid EnqueuedMsg in AccountDispatchQueue for " << addr.to_hex()
+                                        << ": src address mismatch (found " << src_wc << ":" << src_addr.to_hex()
+                                        << ")");
         }
         if (old_val.not_null()) {
           removed_dispatch_queue_messages_[{addr, lt}] = rec.out_msg;
           max_removed_lt = std::max(max_removed_lt, lt);
+          if (in_msg_dict_->lookup(env.msg->get_hash().bits(), 256).is_null()) {
+            return reject_query(PSTRING() << "EnqueuedMsg removed from AccountDispatchQueue for " << addr.to_hex()
+                                          << ", but it is not listed in InMsgDescr");
+          }
         } else {
           new_dispatch_queue_messages_[{addr, lt}] = rec.out_msg;
           min_added_lt = std::min(min_added_lt, lt);
+          if (out_msg_dict_->lookup(env.msg->get_hash().bits(), 256).is_null()) {
+            return reject_query(PSTRING() << "EnqueuedMsg added to AccountDispatchQueue for " << addr.to_hex()
+                                          << ", but it is not listed in OutMsgDescr");
+          }
         }
         return true;
       });
@@ -3906,6 +3934,7 @@ bool ValidateQuery::unpack_dispatch_queue_update() {
   try {
     REJECT_UNLESS(ps_.dispatch_queue_);
     REJECT_UNLESS(ns_.dispatch_queue_);
+    REJECT_UNLESS(in_msg_dict_);
     REJECT_UNLESS(out_msg_dict_);
     bool res = ps_.dispatch_queue_->scan_diff(
         *ns_.dispatch_queue_,
@@ -6514,7 +6543,7 @@ void ValidateQuery::save_account_transactions_context(const StdSmcAddress& addre
   }
 
   for (auto& e : ctx.lib_publishers) {
-    lib_publishers_.push_back(e);
+    lib_publishers_.insert(e);
   }
 
   if (ctx.defer_all_messages) {
@@ -6884,7 +6913,16 @@ bool ValidateQuery::check_one_library_update(td::ConstBitPtr key, Ref<vm::CellSl
               return false;
             }
             REJECT_UNLESS(old_val.not_null() != new_val.not_null());
-            lib_publishers2_.emplace_back(lib_key, key, new_val.not_null());
+            // All transactions are checked by now. Subtrees of the new set can share cells, so a few cells can hold any
+            // number of publishers: the scan has to stop at the first one that no transaction accounts for.
+            std::tuple<td::Bits256, td::Bits256, bool> item(lib_key, key, new_val.not_null());
+            if (!lib_publishers_.contains(item)) {
+              return reject_query(PSTRING()
+                                  << "library " << lib_key.to_hex(256) << " has publisher " << key.to_hex(256) << " "
+                                  << (new_val.not_null() ? "added" : "removed")
+                                  << " in shard library collection, which does not correspond to the account state");
+            }
+            lib_publishers2_.insert(item);
             return true;
           },
           vm::DictionaryFixed::check_old_aug | vm::DictionaryFixed::check_new_aug)) {
@@ -6911,12 +6949,12 @@ bool ValidateQuery::check_shard_libraries() {
           vm::DictionaryFixed::check_old_aug | vm::DictionaryFixed::check_new_aug)) {
     return reject_query("invalid shard libraries dictionary in the new state");
   }
-  std::sort(lib_publishers_.begin(), lib_publishers_.end());
-  std::sort(lib_publishers2_.begin(), lib_publishers2_.end());
-  if (lib_publishers_ != lib_publishers2_) {
-    // A more diagnostic error message via element-by-element diff
-    // is tracked as V-006.
-    return reject_query("the set of public libraries and their publishing accounts has not been updated correctly");
+  for (auto& [lib_key, addr, added] : lib_publishers_) {
+    if (!lib_publishers2_.contains({lib_key, addr, added})) {
+      return reject_query(PSTRING() << "library " << lib_key.to_hex() << " has been " << (added ? "added" : "removed")
+                                    << " in public libraries of account " << addr.to_hex()
+                                    << ", but the shard library collection has not been updated accordingly");
+    }
   }
   return true;
 }

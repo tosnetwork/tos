@@ -61,6 +61,22 @@ EXPECTED_INPUT = {
     "gen_validator_list_hash_other": ("rejected", "validator_set_mismatch"),
     "prev_state_accounts_pruned": ("error", "pruned_input"),
 }
+# The same for validate/repeated-cells: every context, by its id. In the first eight a few cells stand for a
+# great number of entries. A validation that walked them all would give another class or would not finish.
+EXPECTED_REPEATED = {
+    "dispatch_queue_other_source": ("rejected", "message_invalid"),
+    "dispatch_queue_not_in_descr": ("rejected", "message_invalid"),
+    "account_sum_currencies": ("rejected", "account_update_invalid"),
+    "workchain_list": ("rejected", "new_state_mismatch"),
+    "library_publishers": ("rejected", "new_state_mismatch"),
+    "shard_table_workchains": ("rejected", "new_state_mismatch"),
+    "shard_table_shards": ("rejected", "new_state_mismatch"),
+    "accounts_root_balance": ("rejected", "new_state_mismatch"),
+    "dispatch_queue_removed_without_in_msg": ("rejected", "message_invalid"),
+    "dispatch_queue_add_and_remove": ("accepted", None),
+    "dispatch_queue_remove": ("accepted", None),
+    "account_sum_512_currencies": ("accepted", None),
+}
 
 
 def context(**changes: Any) -> dict[str, Any]:
@@ -195,6 +211,14 @@ class NegativeFamilyTests(unittest.TestCase):
 
     def test_every_input_defect_has_its_class(self) -> None:
         self.check_family("rel02-negative-input", families.INPUT_MUTATIONS, EXPECTED_INPUT)
+
+    def test_repeated_cells_are_refused_early(self) -> None:
+        """The frozen verdicts; the run of the vectors in ctest shows that the validation comes to them."""
+        got = {}
+        for fixture in family("repeated-cells").fixtures:
+            effects = cast(dict[str, Any], fixture["effects"])
+            got[fixture["metadata"]["fixture_id"]] = (effects["outcome"], effects.get("reason"))
+        self.assertEqual(got, EXPECTED_REPEATED)
 
     def test_pruned_context_carries_a_pruned_state(self) -> None:
         """The pruned_input context is refused for a cell missing from its proof, not a missing state."""

@@ -83,7 +83,9 @@ keep collated data, so the exporter supplies what a collator attaches:
 | `rel02-negative` | 28 | authored defects of corpus blocks mc 117,752, basechain 118,284 and mc 151,331 (one with an outbound message); `runner/test_validate.py` checks each outcome and class |
 | `rel02-negative-input` | 5 | authored defects of what the validation is given, on mc 117,752 and basechain 118,284: the validator-set and served-state classes; checked the same way |
 
-The four families take 14.9 MB, 11.9 MB of it in the blob files (mostly Merkle proofs of states).
+| `repeated-cells` | 12 | authored contexts whose dictionaries share cells, and honest blocks next to them; see below |
+
+The five families take 15.4 MB, 12.3 MB of it in the blob files (mostly Merkle proofs of states).
 `rel02-negative-input` is exported in a run of its own: the proofs of a family are the union of what its
 contexts read, so adding contexts to `rel02-negative` would change its existing contexts.
 
@@ -101,6 +103,17 @@ cut off as well (`pruned_input`: the validation stops with an error when it read
 account). The same cut of a shard block's previous state fails the Merkle state update first (a message
 no rule classifies), and a cut of the referenced masterchain state's configuration or shard description
 is read by the validator set computation before `ValidateQuery` starts, so neither is a fixture.
+
+In `repeated-cells`: subtrees of a dictionary can be the same cell, so n cells can stand for 2^n entries. Eight
+contexts carry such a dictionary where the validation scans a new state: the dispatch queue (depth 40, once with
+messages of another account and once with messages missing from `OutMsgDescr`), the other currencies in the sums
+of the accounts (depth 32), the list of workchains in the configuration (depth 31), the publishers of a
+library (depth 20), the shards that a masterchain block names (depth 22, once in the dictionary of workchains and
+once in the tree of one workchain), and the balance at the root of the accounts (depth 24), which a refusal printed.
+Without a bound the scan ends with another class or does not end. The other contexts keep the
+verdicts next to them: a message that leaves the dispatch queue without an `InMsgDescr` entry is refused, and
+honest blocks that add and remove deferred messages, or whose accounts own 512 currencies, are accepted. The
+contexts were made outside of the exporter and filled with `conformance.py create`.
 
 `ctest` label `history-replay`: `conformance-validate-epoch6-slice` exports every block of epoch-6
 masterchain 1..`CONFORMANCE_ARCHIVE_SLICE` (and the shard blocks referencing them) after checking the

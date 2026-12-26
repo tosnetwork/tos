@@ -894,7 +894,8 @@ td::Status ShardState::unpack_state(tos::BlockIdExt blkid, Ref<vm::Cell> prev_st
   }
   auto accounts_extra = account_dict_->get_root_extra();
   CurrencyCollection old_total_balance;
-  if (!(accounts_extra.write().advance(5) && old_total_balance.fetch(accounts_extra.write()))) {
+  // Has to equal total_balance, so it has the same budget; the message below prints it when it does not.
+  if (!(accounts_extra.write().advance(5) && old_total_balance.validate_unpack(accounts_extra))) {
     return td::Status::Error(
         -666,
         "cannot extract total account balance from ShardAccounts contained in previous ShardState of "s + id_.to_str());
