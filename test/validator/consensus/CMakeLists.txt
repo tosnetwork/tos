@@ -458,14 +458,14 @@ set(AHEAD_OF_STORAGE_LIBRARIES
 add_executable(test-state-ahead-of-storage test-state-ahead-of-storage.cpp)
 target_link_libraries(test-state-ahead-of-storage PRIVATE ${AHEAD_OF_STORAGE_LIBRARIES})
 foreach(mode steady empty-run cold empty-cold first-block evicted catch-up mc-certified
-             mc-uncertified newer-start)
+             mc-uncertified backlog backlog-refused newer-start)
     add_test(NAME state-ahead-of-storage-${mode} COMMAND test-state-ahead-of-storage ${mode})
     set_tests_properties(state-ahead-of-storage-${mode} PROPERTIES TIMEOUT 120)
 endforeach()
 # Red controls: the same test against resolvers whose wait was changed.
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
-    foreach(mutant no-wait no-wait-start-base always-wait resolved-only)
+    foreach(mutant no-wait no-wait-start-base always-wait resolved-only late-backlog)
         set(AHEAD_MUTANT_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/ahead-of-storage-${mutant}/state-resolver.cpp)
         add_custom_command(
             OUTPUT ${AHEAD_MUTANT_SOURCE}
@@ -483,6 +483,8 @@ if(Python3_Interpreter_FOUND)
             set(AHEAD_MUTANT_MODE steady)
         elseif(mutant STREQUAL "resolved-only")
             set(AHEAD_MUTANT_MODE catch-up)
+        elseif(mutant STREQUAL "late-backlog")
+            set(AHEAD_MUTANT_MODE backlog)
         endif()
         add_test(NAME state-ahead-of-storage-${mutant}-red
                  COMMAND test-state-ahead-of-storage-${mutant} ${AHEAD_MUTANT_MODE})
@@ -500,6 +502,9 @@ if(Python3_Interpreter_FOUND)
     # One wait that makes every later block wait for its own storage too.
     set_tests_properties(state-ahead-of-storage-resolved-only-red PROPERTIES PASS_REGULAR_EXPRESSION
         "a later block waited for its own storage behind the first one")
+    # A backlog counted only when a finalization settles, which none does on a stuck disk.
+    set_tests_properties(state-ahead-of-storage-late-backlog-red PROPERTIES PASS_REGULAR_EXPRESSION
+        "the backlog went over the limit unreported while the storage was stuck")
 endif()
 
 add_executable(test-validator-manager-resource-policy test-validator-manager-resource-policy.cpp)

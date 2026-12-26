@@ -980,7 +980,7 @@ class StateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
     if (!finalized_inflight_.try_admit()) {
       ++finalized_admission_rejections_;
       ++state.attempts;
-      crosscheck_legacy_sample();
+      update_finalization_backlog();
       auto rejection =
           td::Status::Error(ErrorCode::notready,
                             PSTRING() << "Simplex state-resolver: too many concurrent finalizations ("
@@ -993,7 +993,7 @@ class StateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
     }
     set_finalization_state(state, Finalization::InFlight);
     ++state.attempts;
-    crosscheck_legacy_sample();
+    update_finalization_backlog();
     {
       SCOPE_EXIT {
         if (!stop->load(std::memory_order_acquire)) {
@@ -1047,9 +1047,12 @@ class StateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::actor::C
 
   // Count what is being held, and tell the group when that crosses the limit or clears.
   //
-  // A pending finalization is a certificate this resolver is holding because converting it
-  // has not succeeded: still being retried, or stopped for a reason retrying cannot mend.
-  // Neither is dropped, so the only lever left is to stop adding to the pile.
+  // A pending finalization is one this resolver has taken on and not completed: being stored,
+  // waiting for an earlier one to be stored, still being retried, or stopped for a reason
+  // retrying cannot mend. None is dropped, so the only lever left is to stop adding to the pile.
+  //
+  // Called whenever the count can change, when a finalization is taken on as well as when one
+  // settles. While the storage is stuck nothing settles, and that is when the pile grows.
   void update_finalization_backlog() {
     size_t pending = 0;
     size_t beyond_retrying = 0;

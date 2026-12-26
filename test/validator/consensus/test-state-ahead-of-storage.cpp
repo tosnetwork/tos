@@ -34,6 +34,11 @@
 //                 X3 still not stored, because the certificate alone makes X3 final.
 //   mc-uncertified  Masterchain. The same, but X3 has no certificate: X4 is not validated until
 //                 it has one. A masterchain block is never validated on a parent that is not final.
+//   backlog       The limit on pending finalizations is one. X2 held, X3 finalized behind it: the
+//                 group is told that it is over the limit while X2 is still held, and that the
+//                 backlog has cleared once the storage goes on.
+//   backlog-refused  The same, with room for one finalization at a time: X3 is refused by the
+//                 concurrency limit and only waits for its retry, and it counts all the same.
 //   newer-start   Catch-up after a restart: the session starts from a local tip (block 2)
 //                 newer than its first candidates, and X1..X3 are finalized again. X3 waits
 //                 for all three.
@@ -133,6 +138,8 @@ struct Storage {
   // In the order the accepter let them through.
   std::vector<BlockIdExt> stored;
   std::vector<BlockIdExt> manager_requests;
+  // Every FinalizationBacklog event, in order: over the limit or not, and how many are pending.
+  std::vector<std::pair<bool, size_t>> backlog_events;
   // A block this node had before the session started.
   std::optional<BlockIdExt> local_tip;
 };
@@ -179,6 +186,11 @@ std::vector<BlockIdExt> stored_blocks() {
   return storage.stored;
 }
 
+std::vector<std::pair<bool, size_t>> backlog_events() {
+  std::scoped_lock lock(storage.mutex);
+  return storage.backlog_events;
+}
+
 size_t manager_requests() {
   std::scoped_lock lock(storage.mutex);
   return storage.manager_requests.size();
@@ -202,6 +214,12 @@ class OverlayStub : public td::actor::SpawnsWith<simplex::Bus>, public td::actor
 
   template <>
   void handle(simplex::BusHandle, std::shared_ptr<const OutgoingProtocolMessage>) {
+  }
+
+  template <>
+  void handle(simplex::BusHandle, std::shared_ptr<const FinalizationBacklog> event) {
+    std::scoped_lock lock(storage.mutex);
+    storage.backlog_events.emplace_back(event->over_limit, event->pending);
   }
 
   template <>
@@ -757,6 +775,34 @@ class Driver : public td::actor::Actor {
       finish(0, "OK evicted");
     }
 
+    if (mode == "backlog" || mode == "backlog-refused") {
+      using Events = std::vector<std::pair<bool, size_t>>;
+      hold_storage();
+      co_await finalize_held(X2);
+      co_await settle();
+      if (!backlog_events().empty()) {
+        finish(7, "FAILED: one pending finalization was reported as over a limit of one");
+      }
+      finalize(X3);
+      co_await settle();
+      auto stuck = co_await counters();
+      if (held_blocks() != 1 || stored_blocks().size() != 1 ||
+          (stuck.finalization_retries_at_admission > 0) != (mode == "backlog-refused")) {
+        finish(1, "PRECONDITION_FAILED: X3 is not pending behind the held X2 in the way this mode needs");
+      }
+      if (backlog_events() != Events{{true, 2}} || !stuck.backlog_over_limit) {
+        finish(7, "FAILED: the backlog went over the limit unreported while the storage was stuck");
+      }
+      release_storage();
+      co_await wait_finalized(3);
+      auto drained = co_await counters();
+      if (backlog_events() != Events{{true, 2}, {false, 1}} || drained.backlog_over_limit ||
+          drained.pending_finalizations != 0) {
+        finish(7, "FAILED: the backlog did not clear once the storage went on");
+      }
+      finish(0, "OK " + mode);
+    }
+
     if (mode == "mc-certified" || mode == "mc-uncertified") {
       const bool certified = mode == "mc-certified";
       auto X4 = make_full(blocks[3], X3->id, slot++);
@@ -835,12 +881,13 @@ int main(int argc, char** argv) {
   td::Time::allow_freezes();  // before the first clock read
   SET_VERBOSITY_LEVEL(verbosity_WARNING);
   td::set_default_failure_signal_handler().ensure();
-  const std::set<std::string> modes{"steady",  "empty-run", "cold",         "empty-cold",     "first-block",
-                                    "evicted", "catch-up",  "mc-certified", "mc-uncertified", "newer-start"};
+  const std::set<std::string> modes{"steady",          "empty-run",  "cold",         "empty-cold",     "first-block",
+                                    "evicted",         "catch-up",   "mc-certified", "mc-uncertified", "backlog",
+                                    "backlog-refused", "newer-start"};
   if (argc != 2 || !modes.contains(argv[1])) {
     std::fprintf(stderr,
                  "usage: %s steady|empty-run|cold|empty-cold|first-block|evicted|catch-up|"
-                 "mc-certified|mc-uncertified|newer-start\n",
+                 "mc-certified|mc-uncertified|backlog|backlog-refused|newer-start\n",
                  argv[0]);
     return 2;
   }
@@ -851,6 +898,12 @@ int main(int argc, char** argv) {
   }
   if (mode == "evicted") {
     CHECK(setenv("TOS_SIMPLEX_STATE_CACHE_MAX_ENTRIES", "1", 1) == 0);
+  }
+  if (mode.starts_with("backlog")) {
+    CHECK(setenv("TOS_SIMPLEX_PENDING_FINALIZATIONS_MAX", "1", 1) == 0);
+  }
+  if (mode == "backlog-refused") {
+    CHECK(setenv("TOS_SIMPLEX_FINALIZED_INFLIGHT_MAX", "1", 1) == 0);
   }
   td::actor::ActorOwn<Driver> driver;
   // One thread and virtual time: when nothing is runnable, time jumps to the next alarm, so

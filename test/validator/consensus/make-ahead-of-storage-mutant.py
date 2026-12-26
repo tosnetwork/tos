@@ -17,6 +17,8 @@ what that condition, and the wait behind it, protect against:
                       This is the slow behaviour the condition replaced.
   resolved-only       Goes ahead only of a predecessor that has finished resolving. A node
                       whose storage lags by more than one block then never catches up.
+  late-backlog        Counts the pending finalizations only when one settles. While the storage
+                      is stuck none does, so the group votes on over the limit.
 
 Every replaced text must occur exactly once, so a refactor of the resolver stops this script
 instead of silently producing an unmutated copy.
@@ -25,13 +27,15 @@ instead of silently producing an unmutated copy.
 import sys
 from pathlib import Path
 
-MUTANTS = ("no-wait", "no-wait-start-base", "always-wait", "resolved-only")
+MUTANTS = ("no-wait", "no-wait-start-base", "always-wait", "resolved-only", "late-backlog")
 
 PREDECESSOR_CHECK = "state_cache_.contains(predecessor);\n"
 STORAGE_WAIT = "      if (!reconstruct_from_candidate_data && (co_await finalization_of(*id, true))"
 RESOLVED_PREDECESSOR = (
     "state_cache_.contains(predecessor) && state_cache_.at(predecessor).result.has_value();\n"
 )
+BACKLOG_ON_REFUSAL = "      ++state.attempts;\n      update_finalization_backlog();\n"
+BACKLOG_ON_START = "InFlight);\n    ++state.attempts;\n    update_finalization_backlog();\n"
 EXACT_BASE = "      if (!candidates_to_apply.empty()) {\n"
 
 
@@ -56,6 +60,9 @@ def main() -> None:
         source = replace_once(source, PREDECESSOR_CHECK, "false;\n")
     elif sys.argv[1] == "resolved-only":
         source = replace_once(source, PREDECESSOR_CHECK, RESOLVED_PREDECESSOR)
+    elif sys.argv[1] == "late-backlog":
+        source = replace_once(source, BACKLOG_ON_REFUSAL, "      ++state.attempts;\n")
+        source = replace_once(source, BACKLOG_ON_START, "InFlight);\n    ++state.attempts;\n")
     else:
         source = replace_once(
             source,
