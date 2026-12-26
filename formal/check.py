@@ -7,7 +7,9 @@
   check.py bounded    check both quorum paths, send settlement, admission, storage, trials, publication,
                       cell construction, action completion, the receiving side, the prices, the rent
                       and the shielded pool contract
-  check.py mutants    break each checked piece and require the check to fail
+  check.py mutants    break each checked piece and require the check to fail; this runs both of
+  check.py mutants-transaction   those of a transaction, the consensus rules and the theorems, and
+  check.py mutants-state         those of a block, the queues between shards and how a state is written
   check.py copy       prove the cell bit copy and refute its mutations
   check.py data       verify ordinary cell payloads and no-hash serialization
   check.py            all five
@@ -2734,7 +2736,15 @@ def replace_once(path: Path, old: str, new: str) -> None:
     path.write_text(text.replace(old, new))
 
 
-def mutants() -> None:
+def state_mutants() -> None:
+    block(True)
+    queue(True)
+    written(True)
+    count = len(BLOCK_MUTANTS) + len(COUNTED_MUTANTS) + len(QUEUE_MUTANTS) + len(WRITTEN_MUTANTS)
+    print(f"mutants of a state: {count} refused")
+
+
+def transaction_mutants() -> None:
     storage(True)
     entry(True)
     trials(True)
@@ -2746,9 +2756,6 @@ def mutants() -> None:
     returned(True)
     kept(True)
     pool(True)
-    block(True)
-    queue(True)
-    written(True)
     prices(True)
     rent(True)
     headers = (
@@ -2800,15 +2807,17 @@ def mutants() -> None:
         + len(PRICES_MUTANTS)
         + len(RENT_MUTANTS)
         + len(POOL_MUTANTS)
-        + len(BLOCK_MUTANTS)
-        + len(COUNTED_MUTANTS)
-        + len(QUEUE_MUTANTS)
-        + len(WRITTEN_MUTANTS)
     )
     extracted += sum(map(len, TRIAL_MUTANTS.values()))
     extracted += sum(map(len, BUILDER_MUTANTS.values()))
     extracted += sum(map(len, WORD_MUTANTS.values()))
-    print(f"mutants: {sum(len(broken) for _, broken in headers) + extracted + 2} refused")
+    count = sum(len(broken) for _, broken in headers) + extracted + 2
+    print(f"mutants of a transaction: {count} refused")
+
+
+def mutants() -> None:
+    transaction_mutants()
+    state_mutants()
 
 
 def named_once() -> None:
@@ -2832,6 +2841,7 @@ def main() -> None:
         "data": cell_data,
     }
     chosen = sys.argv[1:] or list(checks)
+    checks |= {"mutants-transaction": transaction_mutants, "mutants-state": state_mutants}
     if chosen == ["statements"]:
         print(statements(FORMAL / "lean"), end="")
         return

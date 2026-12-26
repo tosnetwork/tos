@@ -100,6 +100,11 @@ jobs:
         run: uv run --no-sync python formal/transfer/replay.py --partial --rules formal/lean/.lake/build/bin/transfers
 
   broken-variants:
+    name: broken-variants (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [transaction, state]
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -125,7 +130,7 @@ jobs:
           echo "$tools/esbmc/release/bin" >> "$GITHUB_PATH"
 
       - name: Require each broken variant to be refused
-        run: python3 formal/check.py mutants
+        run: python3 formal/check.py mutants-${{ matrix.part }}
 
   bit-copy:
     name: ${{ matrix.check == 'copy' && 'bit-copy' || 'cell-data' }}
