@@ -18,6 +18,7 @@
     Copyright 2025-2026 TOS Blockchain Teams
 */
 #include <cstdio>
+#include <limits>
 
 #include "adnl/adnl-test-loopback-implementation.h"
 #include "adnl/adnl.h"
@@ -56,6 +57,10 @@ class PolicyOverlay : public OverlayImpl {
   }
   void diagnostics(td::Promise<PlumtreeRepairDiagnostics> promise) {
     promise.set_value(OverlayImplPlumtreePolicyTest::diagnostics(*this));
+  }
+  // What the periodic alarm does once the test has run for a second.
+  void run_periodic_work() {
+    alarm();
   }
   void check_flags(td::uint32 expected) {
     CHECK(OverlayImplPlumtreePolicyTest::flags(*this) == expected);
@@ -335,7 +340,15 @@ TEST(Overlay, PublicPlumtreeSourcesAndObserver) {
   auto after_attempts = scrape();
   CHECK(value(after_attempts, "overlay_broadcast_bytes_total", "out") == 40700 + 4 * last_size);
   CHECK(value(after_attempts, "overlay_broadcast_bytes_total", "in") == 90100 + last_size);
+  // On a slow machine the periodic alarm fires by itself and queries random peers. Do it in every
+  // run, so that the end of the test always meets queries that the network has not delivered.
+  scheduler.run_in_context([&] { td::actor::send_closure(actors[0], &PolicyOverlay::run_periodic_work); });
+  pump_scheduler(scheduler, 64);
+  CHECK(network->next_event_time());
   scheduler.run_in_context([&] {
+    // The callbacks of undelivered queries refer to the overlays, and the network outlives the
+    // scheduler: drop them while the scheduler still runs.
+    network->pop_due_events(std::numeric_limits<double>::infinity());
     manager.reset();
     sender.reset();
     adnl.reset();
