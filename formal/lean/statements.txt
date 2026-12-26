@@ -741,3 +741,92 @@ Transfer.Printed.upTo_is_printed : ∀ (x y : Transfer.Queue.Place),
               k ≤ 1 → (upTo ∧ next ∧ (near ∧ now ∨ q < e) ↔ Transfer.Printed.countsRule.apply [u, n, k, w, q, e] = 1)
 @Transfer.Printed.covers_is_printed : ∀ {a q r u : Nat} {above upTo : Prop},
   (above ↔ a = 1) → (upTo ↔ u = 1) → a ≤ 1 → (above ∧ r ≤ q ∧ upTo ↔ Transfer.Printed.coversRule.apply [a, q, r, u] = 1)
+@Transfer.Encoding.bits_once : ∀ {w n m : Nat},
+  n < 2 ^ w → m < 2 ^ w → Transfer.Encoding.bits w n = Transfer.Encoding.bits w m → n = m
+@Transfer.Encoding.bytes_least : ∀ {n b : Nat},
+  n < 2 ^ (8 * b) → b = 0 ∨ 2 ^ (8 * (b - 1)) ≤ n → b = Transfer.Encoding.bytes n
+@Transfer.Encoding.label_once : ∀ {most : Nat} {l k r s : List Bool},
+  l.length ≤ most →
+    k.length ≤ most → Transfer.Encoding.label most l ++ r = Transfer.Encoding.label most k ++ s → l = k ∧ r = s
+Transfer.Encoding.label_shortest : ∀ (most : Nat) (l : List Bool),
+  (Transfer.Encoding.label most l).length ≤ (Transfer.Encoding.longLabel most l).length ∧
+    (Transfer.Encoding.label most l).length ≤ (Transfer.Encoding.shortLabel l).length ∧
+      (Transfer.Encoding.allSame l = true →
+        l ≠ [] →
+          (Transfer.Encoding.label most l).length ≤ (Transfer.Encoding.sameLabel most (l.headD false) l.length).length)
+@Transfer.Encoding.Tree.same : ∀ {α : Type} (t u : Transfer.Encoding.Tree α) {n : Nat},
+  Transfer.Encoding.Tree.fits n t →
+    Transfer.Encoding.Tree.fits n u → (∀ (key : List Bool), key.length = n → t.find key = u.find key) → t = u
+@Transfer.Encoding.Tree.once : ∀ {α ε : Type} (c : Transfer.Encoding.Codec α) (x : Transfer.Encoding.Total α ε)
+  (t u : Transfer.Encoding.Tree α) {n : Nat} {r s : Transfer.Encoding.Slice},
+  Transfer.Encoding.Tree.fits n t →
+    Transfer.Encoding.Tree.fits n u →
+      Transfer.Encoding.Tree.ok c x t →
+        Transfer.Encoding.Tree.ok c x u →
+          (Transfer.Encoding.Tree.write c x n t).then r = (Transfer.Encoding.Tree.write c x n u).then s → t = u ∧ r = s
+@Transfer.Encoding.text_once : ∀ {p q : Bool} {a b : List Bool} {c d : List (Nat × List Bool)},
+  a.length < 1024 →
+    b.length < 1024 →
+      c.length ≤ 4 →
+        d.length ≤ 4 →
+          (∀ (x : Nat × List Bool), x ∈ c → x.snd.length = 256) →
+            (∀ (x : Nat × List Bool), x ∈ d → x.snd.length = 256) →
+              Transfer.Encoding.text p a c = Transfer.Encoding.text q b d →
+                p = q ∧ a = b ∧ List.map (fun x => x.snd) c = List.map (fun x => x.snd) d
+@Transfer.Encoding.Cell.same_root : ∀ {hash : List Bool → List Bool},
+  (∀ (x : List Bool), (hash x).length = 256) →
+    ∀ (c d : Transfer.Encoding.Cell),
+      c.fits →
+        d.fits →
+          Transfer.Encoding.Cell.root hash c = Transfer.Encoding.Cell.root hash d →
+            c = d ∨
+              Transfer.Encoding.Clash hash (Transfer.Encoding.Cell.texts hash c) (Transfer.Encoding.Cell.texts hash d)
+@Transfer.Encoding.same_root_same_value : ∀ {α : Type} (x : Transfer.Encoding.Codec α) {hash : List Bool → List Bool},
+  (∀ (t : List Bool), (hash t).length = 256) →
+    ∀ {a b : α},
+      x.ok a →
+        x.ok b →
+          (Transfer.Encoding.cellOf (x.write a)).fits →
+            (Transfer.Encoding.cellOf (x.write b)).fits →
+              Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf (x.write a)) =
+                  Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf (x.write b)) →
+                a = b ∨
+                  Transfer.Encoding.Clash hash
+                    (Transfer.Encoding.Cell.texts hash (Transfer.Encoding.cellOf (x.write a)))
+                    (Transfer.Encoding.Cell.texts hash (Transfer.Encoding.cellOf (x.write b)))
+Transfer.Encoding.same_root_same_state : ∀ (x : Transfer.Encoding.Adding) {hash : List Bool → List Bool},
+  (∀ (t : List Bool), (hash t).length = 256) →
+    ∀ {a b : (Transfer.Encoding.state x).Value},
+      (Transfer.Encoding.state x).ok a →
+        (Transfer.Encoding.state x).ok b →
+          (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write a)).fits →
+            (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write b)).fits →
+              Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write a)) =
+                  Transfer.Encoding.Cell.root hash (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write b)) →
+                a = b ∨
+                  Transfer.Encoding.Clash hash
+                    (Transfer.Encoding.Cell.texts hash (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write a)))
+                    (Transfer.Encoding.Cell.texts hash (Transfer.Encoding.cellOf ((Transfer.Encoding.state x).write b)))
+@Transfer.Encoding.same_finds_same_cells : ∀ {α ε : Type} {n : Nat} (c : Transfer.Encoding.Codec α)
+  (x : Transfer.Encoding.Total α ε) {t u : Transfer.Encoding.Tree α},
+  Transfer.Encoding.Tree.fits n t →
+    Transfer.Encoding.Tree.fits n u →
+      (∀ (key : List Bool), key.length = n → t.find key = u.find key) →
+        (Transfer.Encoding.tree n c x).write t = (Transfer.Encoding.tree n c x).write u
+Transfer.Printed.label_is_printed : ∀ (most : Nat) (l : List Bool),
+  Transfer.Encoding.label most l =
+    match
+      Transfer.Printed.labelRule.apply
+        [if Transfer.Encoding.allSame l = true then 1 else 0, l.length, Transfer.Encoding.lengthBits most] with
+    | 0 => Transfer.Encoding.shortLabel l
+    | 1 => Transfer.Encoding.longLabel most l
+    | x => Transfer.Encoding.sameLabel most (l.headD false) l.length
+Transfer.Printed.bytes_is_printed : ∀ (n : Nat),
+  Transfer.Encoding.bytes n = Transfer.Printed.bytesRule.apply [Transfer.Encoding.size n]
+Transfer.Printed.head_is_printed : ∀ (special : Bool) (data : List Bool) (inner : List (Nat × List Bool)),
+  Transfer.Encoding.text special data inner =
+    Transfer.Encoding.bits 8 (Transfer.Printed.firstRule.apply [inner.length, if special = true then 1 else 0]) ++
+            Transfer.Encoding.bits 8 (Transfer.Printed.secondRule.apply [data.length]) ++
+          Transfer.Encoding.filled data ++
+        (List.map (fun c => Transfer.Encoding.bits 16 c.fst) inner).flatten ++
+      (List.map (fun x => x.snd) inner).flatten

@@ -399,6 +399,29 @@ second. If the siblings merge then, both copies are for the merged shard. That t
 a shard's end only grows, which the theorems assume (`Grows`). Dropping messages from the own queue is in
 the theory only, and that the records left after a split, a merge or a reduction are the fewest is not proved.
 
+## How a state is written
+
+`lean/Transfer/Encoding.lean` says what an equal root means. A cell is hashed as a text of its bits and the hashes of
+the cells in it.
+
+- A label, an amount, a dictionary and the whole state of a shard can each be read in one way only (`label_once`, `bytes_least`,
+  `Tree.once`). The label that is written is the shortest (`label_shortest`).
+- Dictionaries that find the same under every key are the same cells (`same_finds_same_cells`), so the order in which
+  the entries were put in leaves no trace.
+- Two texts are equal only if the cells are (`text_once`). So two states with one root are one state, **or two
+  different texts among those that were hashed for the two roots have one hash** (`same_root_same_state`). That this
+  does not happen is not proved; it is what one asks of the hash.
+
+`esbmc/written.cpp` proves over the source which form a label is given and what is written for it, how an amount is written, and the text that a cell is
+hashed as, for every label up to 1023 bits in a cell with room for it, the amounts with a length of three, four or five bits that are below 2^128, and
+every ordinary cell and library cell. That an amount of another currency is refused when it is too large is not proved.
+Twelve planted errors are refuted.
+
+What the proof takes over is this: that the fields of the state are written in the order of the theory, which was
+compared with the schema by reading; that the dictionary puts the edges together as the theory has it, for which only the
+labels are proved; and cells that hold pruned ones, whose hashes have levels. What only the masterchain keeps is
+one cell in the theory. The rule by which the totals of a dictionary are added is a parameter.
+
 ## Why a green result means something
 
 - The assumptions can hold: `Witness.finalizes_two_slots` is a run, with a Byzantine validator,
@@ -437,8 +460,8 @@ the theory only, and that the records left after a split, a merge or a reduction
 - `checked_add_validator_weight` for a sum already above the cap. The total of a validator set
   starts at zero and grows only through it, so none is; the weights of votes are added without it
   and stay below that total because each validator counts once.
-- The signatures (ML-DSA-44), the virtual machine, the notes and the circuit of the shielded pool, and the cell codec. None of
-  these has a proof here.
+- The signatures (ML-DSA-44), the virtual machine, the notes and the circuit of the shielded pool, and the
+  reading of cells. None of these has a proof here.
 
 ### Dispatch of a single internal send
 
