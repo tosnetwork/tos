@@ -644,3 +644,100 @@ Transfer.Printed.burnt_is_printed : ∀ (num denom fees : Nat),
   Transfer.Block.burnt num denom fees = Transfer.Printed.burntRule.apply [num, denom, fees]
 Transfer.Printed.collected_is_printed : ∀ (i c t m b : Nat),
   Transfer.Block.collected i c t m b = Transfer.Printed.collectedRule.apply [i, c, t, m, b]
+Transfer.Queue.Record.covers_refl : ∀ (r : Transfer.Queue.Record), r.covers r
+@Transfer.Queue.Record.covers_trans : ∀ {r s t : Transfer.Queue.Record}, r.covers s → s.covers t → r.covers t
+@Transfer.Queue.Record.covers_did : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {r s : Transfer.Queue.Record},
+      r.covers s → ∀ {m : Transfer.Queue.Msg}, Transfer.Queue.Record.did ends s m → Transfer.Queue.Record.did ends r m
+@Transfer.Queue.covers_trans : ∀ {l k j : List Transfer.Queue.Record},
+  Transfer.Queue.covers l k → Transfer.Queue.covers k j → Transfer.Queue.covers l j
+@Transfer.Queue.never_undone : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {old new : List Transfer.Queue.Record},
+      Transfer.Queue.covers new old →
+        ∀ {m : Transfer.Queue.Msg}, Transfer.Queue.did ends old m → Transfer.Queue.did ends new m
+@Transfer.Queue.compact_same : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {l kept : List Transfer.Queue.Record},
+      (∀ (r : Transfer.Queue.Record), r ∈ kept → r ∈ l) →
+        Transfer.Queue.covers kept l →
+          ∀ (m : Transfer.Queue.Msg), Transfer.Queue.did ends kept m ↔ Transfer.Queue.did ends l m
+@Transfer.Queue.new_is_claimed : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {old new : List Transfer.Queue.Record} {z : Transfer.Queue.Record},
+      Transfer.Queue.Update old new z →
+        ∀ {m : Transfer.Queue.Msg}, Transfer.Queue.did ends new m → ¬Transfer.Queue.did ends old m → m.place.upTo z.upTo
+@Transfer.Queue.left_is_later : ∀ {ends : Transfer.Queue.Ends} {new : List Transfer.Queue.Record}
+  {z : Transfer.Queue.Record},
+  z ∈ new →
+    ∀ {m : Transfer.Queue.Msg},
+      z.shard.has m.next → m.queued < ends z.seqno m.now → ¬Transfer.Queue.did ends new m → ¬m.place.upTo z.upTo
+@Transfer.Queue.History.covers : ∀ {states : Nat → List Transfer.Queue.Record},
+  Transfer.Queue.History states → ∀ {n k : Nat}, n ≤ k → Transfer.Queue.covers (states k) (states n)
+@Transfer.Queue.imported_once : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {states : Nat → List Transfer.Queue.Record},
+      Transfer.Queue.History states →
+        ∀ {m : Transfer.Queue.Msg} {n k : Nat},
+          Transfer.Queue.Imported ends states n m → Transfer.Queue.Imported ends states k m → n = k
+@Transfer.Queue.processed_was_imported : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {states : Nat → List Transfer.Queue.Record},
+      Transfer.Queue.History states →
+        ∀ {m : Transfer.Queue.Msg} {n : Nat},
+          ¬Transfer.Queue.did ends (states 0) m →
+            Transfer.Queue.did ends (states n) m →
+              ∃ k,
+                k < n ∧
+                  Transfer.Queue.Imported ends states k m ∧ ∀ (j : Nat), Transfer.Queue.Imported ends states j m → j = k
+@Transfer.Queue.merge_covers : ∀ {l k kept : List Transfer.Queue.Record},
+  Transfer.Queue.covers kept (l ++ k) → Transfer.Queue.covers kept l ∧ Transfer.Queue.covers kept k
+@Transfer.Queue.split_keeps : ∀ {ends : Transfer.Queue.Ends} {r : Transfer.Queue.Record} {half : Transfer.Queue.Shard}
+  {m : Transfer.Queue.Msg},
+  Transfer.Queue.Record.did ends r m →
+    half.has m.next → m.queued < ends r.seqno m.now → Transfer.Queue.Record.did ends (r.cut half) m
+@Transfer.Queue.split_adds_none : ∀ {ends : Transfer.Queue.Ends} {r : Transfer.Queue.Record}
+  {half : Transfer.Queue.Shard} {m : Transfer.Queue.Msg},
+  r.shard.above half ∨ half.above r.shard →
+    Transfer.Queue.Record.did ends (r.cut half) m → Transfer.Queue.Record.did ends r m
+@Transfer.Queue.once_over_split : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {before after : Nat → List Transfer.Queue.Record},
+      Transfer.Queue.History before →
+        Transfer.Queue.History after →
+          ∀ {n : Nat} {half : Transfer.Queue.Shard},
+            (∀ (r : Transfer.Queue.Record),
+                r ∈ before n → r.shard.above half ∨ half.above r.shard → ∃ s, s ∈ after 0 ∧ s.covers (r.cut half)) →
+              ∀ {m : Transfer.Queue.Msg},
+                half.has m.next →
+                  (∀ (r : Transfer.Queue.Record),
+                      r ∈ before n → Transfer.Queue.Record.did ends r m → m.queued < ends r.seqno m.now) →
+                    ∀ {i j : Nat},
+                      i < n → Transfer.Queue.Imported ends before i m → ¬Transfer.Queue.Imported ends after j m
+@Transfer.Queue.once_over_merge : ∀ {ends : Transfer.Queue.Ends},
+  Transfer.Queue.Grows ends →
+    ∀ {one other after : Nat → List Transfer.Queue.Record},
+      Transfer.Queue.History one →
+        Transfer.Queue.History after →
+          ∀ {n k : Nat},
+            Transfer.Queue.covers (after 0) (one n ++ other k) →
+              ∀ {m : Transfer.Queue.Msg} {i j : Nat},
+                i < n → Transfer.Queue.Imported ends one i m → ¬Transfer.Queue.Imported ends after j m
+Transfer.Printed.has_is_printed : ∀ (free number address : Nat),
+  (Transfer.Printed.shardOf free number).has address ↔ Transfer.Printed.hasRule.apply [2 ^ free, number, address] = 1
+Transfer.Printed.above_is_printed : ∀ (free number partFree part : Nat),
+  (Transfer.Printed.shardOf free number).above (Transfer.Printed.shardOf partFree part) ↔
+    Transfer.Printed.aboveRule.apply [2 ^ free, number, 2 ^ partFree, part] = 1
+Transfer.Printed.upTo_is_printed : ∀ (x y : Transfer.Queue.Place),
+  x.upTo y ↔ Transfer.Printed.upToRule.apply [x.time, x.hash, y.time, y.hash] = 1
+@Transfer.Printed.counts_is_printed : ∀ {u n k w q e : Nat} {upTo next near now : Prop},
+  (upTo ↔ u = 1) →
+    (next ↔ n = 1) →
+      (near ↔ k = 1) →
+        (now ↔ w = 1) →
+          u ≤ 1 →
+            n ≤ 1 →
+              k ≤ 1 → (upTo ∧ next ∧ (near ∧ now ∨ q < e) ↔ Transfer.Printed.countsRule.apply [u, n, k, w, q, e] = 1)
+@Transfer.Printed.covers_is_printed : ∀ {a q r u : Nat} {above upTo : Prop},
+  (above ↔ a = 1) → (upTo ↔ u = 1) → a ≤ 1 → (above ∧ r ≤ q ∧ upTo ↔ Transfer.Printed.coversRule.apply [a, q, r, u] = 1)

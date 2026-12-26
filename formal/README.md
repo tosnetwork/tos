@@ -371,6 +371,34 @@ Numbers, cells and dictionaries are models: the sum that a dictionary keeps is a
 its entries is not proved here. There are two other currencies, one that is named and one for all the rest. What
 is to be minted, and what an account of the masterchain destroys, are inputs.
 
+## Messages between shards
+
+`lean/Transfer/Queue.lean` says when a shard counts a message of a neighbour as processed: by a few records,
+each of which stands for all messages of some addresses up to a time and a hash.
+
+- A message that counts keeps counting (`never_undone`), and leaving out records that others cover changes nothing
+  (`compact_same`).
+- What a block processed is at or before the place that it claims (`new_is_claimed`), and what it left comes after it
+  (`left_is_later`).
+- No message is imported twice (`imported_once`), and one that counts was imported by exactly one block
+  (`processed_was_imported`). So a neighbour drops nothing that did not arrive.
+- What was imported before a split or a merge is not imported again after it (`once_over_split`, `once_over_merge`). For a
+  split this takes over that the masterchain knew of the block that queued a message, as it must for one of another shard.
+
+`esbmc/queue.cpp` proves over the source which addresses a shard has, what a record counts and covers, how records are
+left out, which updates of them are accepted, what becomes of them when a shard is split or two are merged, and what is asked of each
+message in a queue. `esbmc/walk.cpp` proves the walk over the queues: the queue of every neighbour is given to the merger, and a
+block is accepted exactly if it brought each message that the merger gives out and that newly counts, and no other.
+Twenty-nine planted errors are refuted.
+
+There are up to three records, and three messages in the queues; the theory is for any number. A hash is a number of 64 bits, since only
+its order matters. The merger is a model, so three things about it are taken over: that it gives out every message of every queue that it
+was given and that is not disabled, that it does so in order, and that no two messages have one time and one hash. The last is not true of every network: a
+message that goes from one shard to a second and on to the sibling of the second waits in the queue of the first and in that of the
+second. If the siblings merge then, both copies are for the merged shard. That takes a route of two steps, so shards that are split more often than the zero state allows (`max_split`). Nor is it proved that the time of
+a shard's end only grows, which the theorems assume (`Grows`). Dropping messages from the own queue is in
+the theory only, and that the records left after a split, a merge or a reduction are the fewest is not proved.
+
 ## Why a green result means something
 
 - The assumptions can hold: `Witness.finalizes_two_slots` is a run, with a Byzantine validator,
