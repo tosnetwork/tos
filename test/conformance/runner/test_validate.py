@@ -61,9 +61,8 @@ EXPECTED_INPUT = {
     "gen_validator_list_hash_other": ("rejected", "validator_set_mismatch"),
     "prev_state_accounts_pruned": ("error", "pruned_input"),
 }
-# The same for validate/repeated-cells: every context, by its id. In the first seven a few cells stand for a
-# great number of entries. A validation that walked them all would give library_publishers another class and would not
-# finish the others in any useful time.
+# The same for validate/repeated-cells: every context, by its id. In the first eight a few cells stand for a
+# great number of entries. A validation that walked them all would give another class or would not finish.
 EXPECTED_REPEATED = {
     "dispatch_queue_other_source": ("rejected", "message_invalid"),
     "dispatch_queue_not_in_descr": ("rejected", "message_invalid"),
@@ -72,6 +71,7 @@ EXPECTED_REPEATED = {
     "library_publishers": ("rejected", "new_state_mismatch"),
     "shard_table_workchains": ("rejected", "new_state_mismatch"),
     "shard_table_shards": ("rejected", "new_state_mismatch"),
+    "accounts_root_balance": ("rejected", "new_state_mismatch"),
     "dispatch_queue_removed_without_in_msg": ("rejected", "message_invalid"),
     "dispatch_queue_add_and_remove": ("accepted", None),
     "dispatch_queue_remove": ("accepted", None),
