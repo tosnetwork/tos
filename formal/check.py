@@ -66,8 +66,12 @@ def statements(lean: Path) -> str:
 
 def theorems(lean: Path = FORMAL / "lean") -> None:
     code, output = run("lake", "build", cwd=lean)
-    if code != 0 or "declaration uses" in output:
-        fail("the Lean proofs build, each with a proof", output)
+    if code != 0:
+        fail("the Lean proofs build", output)
+    # Only these lines: the modules built after them can fill the end of the output that is shown.
+    unproved = [line for line in output.splitlines() if "declaration uses" in line]
+    if unproved:
+        fail("each theorem has a proof", "\n".join(unproved))
 
     claimed = (lean / "Axioms.lean").read_text().count("#print axioms ")
     code, output = run("lake", "env", "lean", "Axioms.lean", cwd=lean)
