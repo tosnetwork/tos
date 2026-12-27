@@ -1585,7 +1585,9 @@ Set `indexer_scan.archive_checkpoints` to this catalog only after verifying its 
 and protecting it from modification. It is a trust input and may authorize archived
 history when the node cannot answer. A conflicting live block aborts publication.
 Use a seal and snapshot from the connected chain and cover the gap through the oldest height the live node can still serve. Preserve historical account state and the proof verifier's checkpoint material alongside
-the index backup. Block bodies alone do not answer historical DNS getters or prove pool
+the index backup. Take that backup with SQLite's backup command (`sqlite3 INDEX ".backup COPY"`):
+the index keeps recent commits in a `-wal` file beside it, so a copy of the main file alone may
+hold an older height. Block bodies alone do not answer historical DNS getters or prove pool
 balances. The ledger retains unresolved pool observations until the verifier can serve them.
 
 ### Default Config Example

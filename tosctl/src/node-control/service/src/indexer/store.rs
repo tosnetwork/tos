@@ -672,13 +672,32 @@ pub struct IndexerStore {
     staged_replay: bool,
 }
 
+/// `PRAGMA auto_vacuum` of a database in incremental mode.
+const INCREMENTAL_AUTO_VACUUM: i64 = 2;
+
+/// What the write-ahead log keeps on disk once it has been reused.
+const WRITE_AHEAD_LOG_KEPT_BYTES: i64 = 64 * 1024 * 1024;
+
 /// Lets another process, such as a backup, read the database while the indexer
 /// commits; with a rollback journal the reader makes the commit fail. The mode is
 /// kept in the file, and a restored copy may carry the other one, so it is set on
 /// every open. It cannot change while someone else has the database open: the
 /// indexer then runs in the old mode until its next start.
+///
+/// The log cannot be reused while a reader stays, so it grows for as long as that
+/// reader runs; the size limit gives the space back afterwards.
 fn use_write_ahead_log(conn: &Connection) {
-    match conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0)) {
+    let mode = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, String>(0));
+    let limited = conn.query_row(
+        &format!("PRAGMA journal_size_limit = {WRITE_AHEAD_LOG_KEPT_BYTES}"),
+        [],
+        |row| row.get::<_, i64>(0),
+    );
+    if let Err(error) = limited {
+        tracing::warn!(target: "indexer", %error, "the write-ahead log has no size limit");
+    }
+    // Read the mode again: the change is committed only after its own answer.
+    match mode("PRAGMA journal_mode = WAL").and_then(|_| mode("PRAGMA journal_mode")) {
         Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
         Ok(mode) => {
             tracing::warn!(target: "indexer", %mode, "the index database has no write-ahead log")
@@ -696,8 +715,13 @@ impl IndexerStore {
         // OS via `PRAGMA incremental_vacuum`. On a fresh database this must be
         // set before any table is created; on a pre-existing database it is a
         // no-op until a full VACUUM, in which case pruning still bounds row
-        // growth, only the file does not shrink.
-        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+        // growth, only the file does not shrink. Setting it again writes to the
+        // file, which a reader may block, so a database that has it is left alone.
+        if conn.query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0))?
+            != INCREMENTAL_AUTO_VACUUM
+        {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+        }
         use_write_ahead_log(&conn);
         Self::prepare_schema(&conn)?;
         Ok(Self { conn: Mutex::new(conn), staged_replay: false })
@@ -737,8 +761,15 @@ impl IndexerStore {
         Self::init_schema(conn)?;
         Self::ensure_schema_version(conn)?;
         // A row an earlier build kept for an ordering of Domain Item zone
-        // reads that no longer exists. Nothing reads it.
-        conn.execute("DELETE FROM indexer_meta WHERE key = 'dns_zone_item_turns'", [])?;
+        // reads that no longer exists. Nothing reads it. A DELETE takes the write
+        // lock even when no row matches, so it runs only for a row that is there.
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM indexer_meta WHERE key = 'dns_zone_item_turns')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute("DELETE FROM indexer_meta WHERE key = 'dns_zone_item_turns'", [])?;
+        }
         conn.execute_batch(EXPLORER_OBSERVATION_INDEX_SCHEMA)?;
         add_address_refresh_retry_column(conn)?;
         Ok(())
@@ -827,7 +858,7 @@ impl IndexerStore {
         conn.execute_batch(CANONICAL_PUBLICATION_SCHEMA)?;
         conn.execute_batch(TRAVERSAL_SCHEMA)?;
         conn.execute_batch(ADDRESS_REFRESH_SCHEMA)?;
-        conn.execute_batch(ledger::NOMINATOR_LEDGER_STATE_SCHEMA)?;
+        ledger::ensure_ledger_state(conn)?;
         Ok(())
     }
 
@@ -4332,11 +4363,9 @@ mod concurrent_reader_tests {
         drop(IndexerStore::open(&path).unwrap());
         assert_eq!(pragma(&Connection::open(&path).unwrap(), "journal_mode = DELETE"), "delete");
         let _backup = reader(&path);
-        let conn = Connection::open(&path).unwrap();
-        conn.busy_timeout(Duration::from_millis(50)).unwrap();
-        use_write_ahead_log(&conn);
-        assert_eq!(pragma(&conn, "journal_mode"), "delete");
-        assert_eq!(batches(&conn), 0);
+        let store = IndexerStore::open(&path).unwrap();
+        assert_eq!(pragma(&store.lock().unwrap(), "journal_mode"), "delete");
+        assert_eq!(batches(&store.lock().unwrap()), 0);
     }
 
     #[test]
