@@ -25,6 +25,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use anyhow::Context;
 use contracts::MasterchainCheckpoint;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -667,6 +668,78 @@ pub struct ListFilters<'a> {
 
 pub struct IndexerStore {
     conn: Mutex<Connection>,
+    /// The connection holds one transaction open from `replay_writer` to
+    /// `commit_replay`; on any other store no transaction outlives its lock.
+    staged_replay: bool,
+}
+
+/// `PRAGMA auto_vacuum` of a database in incremental mode.
+const INCREMENTAL_AUTO_VACUUM: i64 = 2;
+
+/// What the write-ahead log keeps on disk once it has been reused.
+const WRITE_AHEAD_LOG_KEPT_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Lets another process, such as a backup, read the database while the indexer
+/// commits; with a rollback journal the reader makes the commit fail. The mode is
+/// kept in the file, and a restored copy may carry the other one, so it is set on
+/// every open. It cannot change while someone else has the database open: the
+/// indexer then runs in the old mode until its next start. There a write that
+/// meets a reader fails and is undone: publication retries it, but a queued refresh
+/// of one address may be dropped until that address is touched again.
+///
+/// The log cannot be reused while a reader stays, so it grows for as long as that
+/// reader runs; the size limit gives the space back afterwards.
+fn use_write_ahead_log(conn: &Connection) {
+    limit_write_ahead_log(conn);
+    let set = || -> rusqlite::Result<String> {
+        // Read to the end: the change is committed only after its first answer.
+        let mut statement = conn.prepare("PRAGMA journal_mode = WAL")?;
+        let mut rows = statement.query([])?;
+        while rows.next()?.is_some() {}
+        conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
+    };
+    match set() {
+        Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
+        Ok(mode) => {
+            tracing::warn!(target: "indexer", %mode, "the index database has no write-ahead log")
+        }
+        Err(error) => {
+            tracing::warn!(target: "indexer", %error, "the index database has no write-ahead log")
+        }
+    }
+}
+
+/// Commits a write that changes nothing. Opening an index that is up to date writes
+/// nothing, so without this a file, log, directory or full disk that takes no writes
+/// would show only as an index that never advances. A database that is only busy can be
+/// written later.
+fn check_writable(conn: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let write = || {
+        let transaction =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        transaction.pragma_update(None, "user_version", version)?;
+        transaction.commit()
+    };
+    match write() {
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            tracing::warn!(target: "indexer", %error, "the index database is busy");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Each connection that writes has its own limit.
+fn limit_write_ahead_log(conn: &Connection) {
+    let limited = conn.query_row(
+        &format!("PRAGMA journal_size_limit = {WRITE_AHEAD_LOG_KEPT_BYTES}"),
+        [],
+        |row| row.get::<_, i64>(0),
+    );
+    if let Err(error) = limited {
+        tracing::warn!(target: "indexer", %error, "the write-ahead log has no size limit");
+    }
 }
 
 impl IndexerStore {
@@ -676,10 +749,18 @@ impl IndexerStore {
         // OS via `PRAGMA incremental_vacuum`. On a fresh database this must be
         // set before any table is created; on a pre-existing database it is a
         // no-op until a full VACUUM, in which case pruning still bounds row
-        // growth, only the file does not shrink.
-        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+        // growth, only the file does not shrink. Setting it again writes to the
+        // file, which a reader may block, so a database that has it is left alone.
+        if conn.query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0))?
+            != INCREMENTAL_AUTO_VACUUM
+        {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+        }
+        use_write_ahead_log(&conn);
+        check_writable(&conn)
+            .with_context(|| format!("the index database {} is not writable", path.display()))?;
         Self::prepare_schema(&conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), staged_replay: false })
     }
 
     /// A separate writer keeps staged replay invisible to the query connection.
@@ -687,8 +768,9 @@ impl IndexerStore {
     /// every per-block savepoint, on cancellation, errors or process exit.
     pub(super) fn replay_writer(path: &Path) -> anyhow::Result<Self> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        limit_write_ahead_log(&conn);
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), staged_replay: true })
     }
 
     pub(super) fn database_path(&self) -> anyhow::Result<Option<std::path::PathBuf>> {
@@ -705,7 +787,7 @@ impl IndexerStore {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
         Self::prepare_schema(&conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), staged_replay: false })
     }
 
     /// Creates the current layout, brings an older database forward, then
@@ -716,8 +798,15 @@ impl IndexerStore {
         Self::init_schema(conn)?;
         Self::ensure_schema_version(conn)?;
         // A row an earlier build kept for an ordering of Domain Item zone
-        // reads that no longer exists. Nothing reads it.
-        conn.execute("DELETE FROM indexer_meta WHERE key = 'dns_zone_item_turns'", [])?;
+        // reads that no longer exists. Nothing reads it. A DELETE takes the write
+        // lock even when no row matches, so it runs only for a row that is there.
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM indexer_meta WHERE key = 'dns_zone_item_turns')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute("DELETE FROM indexer_meta WHERE key = 'dns_zone_item_turns'", [])?;
+        }
         conn.execute_batch(EXPLORER_OBSERVATION_INDEX_SCHEMA)?;
         add_address_refresh_retry_column(conn)?;
         Ok(())
@@ -806,12 +895,25 @@ impl IndexerStore {
         conn.execute_batch(CANONICAL_PUBLICATION_SCHEMA)?;
         conn.execute_batch(TRAVERSAL_SCHEMA)?;
         conn.execute_batch(ADDRESS_REFRESH_SCHEMA)?;
-        conn.execute_batch(ledger::NOMINATOR_LEDGER_STATE_SCHEMA)?;
+        ledger::ensure_ledger_state(conn)?;
         Ok(())
     }
 
+    /// The connection, with no transaction left open by an earlier caller.
+    ///
+    /// An outermost savepoint whose commit fails (another process reads the
+    /// database, the disk is full) undoes its changes but stays open when it is
+    /// dropped. The connection would keep its file lock, and every later write
+    /// would fail or join that transaction and never be committed. Every
+    /// transaction ends before its lock is released, so one that is open here
+    /// is such a leftover, whose caller already got the error.
     fn lock(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
-        self.conn.lock().map_err(|_| anyhow::anyhow!("indexer store lock poisoned"))
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("indexer store lock poisoned"))?;
+        if !self.staged_replay && !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK")?;
+            tracing::warn!(target: "indexer", "rolled back a transaction that failed to commit");
+        }
+        Ok(conn)
     }
 
     /// The last completely assembled masterchain height, with its full
@@ -4224,5 +4326,174 @@ mod ledger_provenance_migration_tests {
         let store = IndexerStore::open_for_tests(&path).unwrap();
         assert_eq!(stored_version(&store.lock().unwrap()), CURRENT_SCHEMA_VERSION.to_string());
         assert_unavailable(&store, EarlyLedger::SettledAtV12(LedgerStatus::Valid));
+    }
+}
+
+#[cfg(test)]
+mod concurrent_reader_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn anchor(seqno: u32) -> MasterchainCheckpoint {
+        MasterchainCheckpoint {
+            seqno,
+            root_hash: format!("{seqno:064x}"),
+            file_hash: format!("{:064x}", u64::from(seqno) + 1_000),
+        }
+    }
+
+    fn batches(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM indexer_master_batch", [], |row| row.get(0)).unwrap()
+    }
+
+    /// Another process in the middle of reading the database, as a backup is.
+    fn reader(path: &Path) -> Connection {
+        let conn =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        conn.busy_timeout(Duration::from_millis(50)).unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        batches(&conn);
+        conn
+    }
+
+    fn pragma(conn: &Connection, name: &str) -> String {
+        conn.query_row(&format!("PRAGMA {name}"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0).map(|value| match value {
+                rusqlite::types::Value::Integer(n) => n.to_string(),
+                rusqlite::types::Value::Text(text) => text,
+                other => format!("{other:?}"),
+            })
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_reader_does_not_stop_a_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let store = IndexerStore::open(&path).unwrap();
+        let backup = reader(&path);
+        store.begin_batch(&anchor(1)).unwrap();
+        assert_eq!(batches(&backup), 0, "the reader keeps its snapshot");
+        backup.execute_batch("COMMIT").unwrap();
+        assert_eq!(batches(&backup), 1);
+    }
+
+    #[test]
+    fn every_open_restores_the_write_ahead_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        drop(IndexerStore::open(&path).unwrap());
+        let copy = Connection::open(&path).unwrap();
+        assert_eq!(pragma(&copy, "journal_mode"), "wal");
+        assert_eq!(pragma(&copy, "auto_vacuum"), "2", "a new file still returns freed pages");
+        assert_eq!(pragma(&copy, "journal_mode = DELETE"), "delete");
+        drop(copy);
+        let store = IndexerStore::open(&path).unwrap();
+        assert_eq!(pragma(&store.lock().unwrap(), "journal_mode"), "wal");
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_written_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        drop(IndexerStore::open(&path).unwrap());
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        // A privileged account may write to it all the same.
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return;
+        }
+        let error = IndexerStore::open(&path).err().unwrap();
+        assert!(error.to_string().contains("is not writable"), "{error}");
+
+        // A writable file in a directory where no log can be created.
+        let path = dir.path().join("restored.db");
+        drop(IndexerStore::open(&path).unwrap());
+        assert_eq!(pragma(&Connection::open(&path).unwrap(), "journal_mode = DELETE"), "delete");
+        let writable = std::fs::metadata(dir.path()).unwrap().permissions();
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(dir.path(), permissions).unwrap();
+        let opened = IndexerStore::open(&path);
+        std::fs::set_permissions(dir.path(), writable).unwrap();
+        let error = opened.err().unwrap();
+        assert!(error.to_string().contains("is not writable"), "{error}");
+
+        // A log left by a crash that this account may only read.
+        let path = dir.path().join("crashed.db");
+        drop(IndexerStore::open(&path).unwrap());
+        let running = Connection::open(&path).unwrap();
+        running.execute_batch("PRAGMA user_version = 7;").unwrap();
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(&path, &copy).unwrap();
+        let log = dir.path().join("copy.db-wal");
+        std::fs::copy(dir.path().join("crashed.db-wal"), &log).unwrap();
+        let mut permissions = std::fs::metadata(&log).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&log, permissions).unwrap();
+        let error = IndexerStore::open(&copy).err().unwrap();
+        assert!(error.to_string().contains("is not writable"), "{error}");
+    }
+
+    #[test]
+    fn opening_beside_a_reader_keeps_the_old_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        drop(IndexerStore::open(&path).unwrap());
+        assert_eq!(pragma(&Connection::open(&path).unwrap(), "journal_mode = DELETE"), "delete");
+        let _backup = reader(&path);
+        let store = IndexerStore::open(&path).unwrap();
+        assert_eq!(pragma(&store.lock().unwrap(), "journal_mode"), "delete");
+        assert_eq!(batches(&store.lock().unwrap()), 0);
+    }
+
+    #[test]
+    fn a_commit_that_failed_leaves_no_transaction_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let store = IndexerStore::open(&path).unwrap();
+        {
+            let conn = store.lock().unwrap();
+            assert_eq!(pragma(&conn, "journal_mode = DELETE"), "delete");
+            conn.busy_timeout(Duration::from_millis(50)).unwrap();
+        }
+        let backup = reader(&path);
+        assert!(store.begin_batch(&anchor(1)).is_err());
+        assert!(
+            !store.conn.lock().unwrap().is_autocommit(),
+            "the failed savepoint is still open: the case that lock() ends"
+        );
+        // The reader ends; the next calls work, and the failed write left nothing.
+        backup.execute_batch("COMMIT").unwrap();
+        assert_eq!(batches(&store.lock().unwrap()), 0);
+        assert!(store.lock().unwrap().is_autocommit());
+        store.begin_batch(&anchor(1)).unwrap();
+        drop(store);
+        assert_eq!(batches(&Connection::open(&path).unwrap()), 1, "and this one is on disk");
+    }
+
+    #[test]
+    fn a_staged_replay_keeps_its_transaction_and_is_dropped_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let store = IndexerStore::open(&path).unwrap();
+        let replay = IndexerStore::replay_writer(&path).unwrap();
+        replay.begin_batch(&anchor(1)).unwrap();
+        assert!(!replay.lock().unwrap().is_autocommit());
+        for writer in [&store, &replay] {
+            assert_eq!(
+                pragma(&writer.lock().unwrap(), "journal_size_limit"),
+                WRITE_AHEAD_LOG_KEPT_BYTES.to_string()
+            );
+        }
+        assert_eq!(batches(&store.lock().unwrap()), 0);
+        drop(replay);
+        assert_eq!(batches(&store.lock().unwrap()), 0);
+        let replay = IndexerStore::replay_writer(&path).unwrap();
+        replay.begin_batch(&anchor(1)).unwrap();
+        replay.commit_replay().unwrap();
+        assert_eq!(batches(&store.lock().unwrap()), 1);
     }
 }

@@ -84,15 +84,32 @@ pub fn attribution_complete(ledger_valid: bool, record: &NominatorLedgerRecord) 
     ledger_valid && record.unattributed_total == 0 && record.coverage_gap_count == 0
 }
 
-pub(super) const NOMINATOR_LEDGER_STATE_SCHEMA: &str =
-    "CREATE TABLE IF NOT EXISTS nominator_ledger_state (
+const NOMINATOR_LEDGER_STATE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS nominator_ledger_state (
         id INTEGER PRIMARY KEY CHECK(id = 1),
         status TEXT NOT NULL CHECK(status IN ('valid', 'rebuild_required', 'rebuilding')),
         as_of_mc_seqno INTEGER,
         as_of_mc_root_hash TEXT,
         as_of_mc_file_hash TEXT
-    );
-    INSERT OR IGNORE INTO nominator_ledger_state (id, status) VALUES (1, 'rebuild_required');";
+    );";
+
+/// Creates the ledger state with its one row. Even an INSERT that changes nothing
+/// takes the write lock, so a database that has the row is only read.
+pub(super) fn ensure_ledger_state(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(NOMINATOR_LEDGER_STATE_SCHEMA)?;
+    let present = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nominator_ledger_state WHERE id = 1)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !present {
+        conn.execute(
+            "INSERT OR IGNORE INTO nominator_ledger_state (id, status)
+             VALUES (1, 'rebuild_required')",
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 /// Provenance columns of `nominator_ledger`, in the order the migrations add
 /// them to a ledger created without them.
@@ -136,7 +153,7 @@ pub(super) fn migrate_nominator_ledger(conn: &Connection) -> rusqlite::Result<()
             )?;
         }
     }
-    conn.execute_batch(NOMINATOR_LEDGER_STATE_SCHEMA)?;
+    ensure_ledger_state(conn)?;
     mark_rebuild_required(conn)?;
     Ok(())
 }
@@ -172,7 +189,7 @@ pub(super) fn repair_nominator_ledger_provenance(conn: &Connection) -> rusqlite:
             added = true;
         }
     }
-    conn.execute_batch(NOMINATOR_LEDGER_STATE_SCHEMA)?;
+    ensure_ledger_state(conn)?;
     if added {
         mark_rebuild_required(conn)?;
     }
