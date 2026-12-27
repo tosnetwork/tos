@@ -1585,7 +1585,8 @@ Set `indexer_scan.archive_checkpoints` to this catalog only after verifying its 
 and protecting it from modification. It is a trust input and may authorize archived
 history when the node cannot answer. A conflicting live block aborts publication.
 Use a seal and snapshot from the connected chain and cover the gap through the oldest height the live node can still serve. Preserve historical account state and the proof verifier's checkpoint material alongside
-the index backup. Take that backup as one read (`sqlite3 -readonly INDEX "VACUUM INTO 'COPY'"`):
+the index backup. Take that backup as one read (`sqlite3 -readonly INDEX "VACUUM INTO 'COPY'"`)
+and as the service's user, because reading may have to create the `-wal` and `-shm` files again:
 the index keeps recent commits in a `-wal` file beside it, so a copy of the main file alone may
 hold an older height. To restore, stop the service and move the old index away together with its
 `-wal`, `-shm` and `-journal` files before the copy takes its place: one left behind corrupts
