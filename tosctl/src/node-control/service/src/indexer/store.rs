@@ -689,10 +689,7 @@ const WRITE_AHEAD_LOG_KEPT_BYTES: i64 = 64 * 1024 * 1024;
 ///
 /// The log cannot be reused while a reader stays, so it grows for as long as that
 /// reader runs; the size limit gives the space back afterwards.
-///
-/// Any other failure, such as a directory that cannot be written, would stop every
-/// later write too, so it is returned.
-fn use_write_ahead_log(conn: &Connection) -> anyhow::Result<()> {
+fn use_write_ahead_log(conn: &Connection) {
     limit_write_ahead_log(conn);
     let set = || -> rusqlite::Result<String> {
         // Read to the end: the change is committed only after its first answer.
@@ -706,17 +703,21 @@ fn use_write_ahead_log(conn: &Connection) -> anyhow::Result<()> {
         Ok(mode) => {
             tracing::warn!(target: "indexer", %mode, "the index database has no write-ahead log")
         }
-        Err(error)
-            if matches!(
-                error.sqlite_error_code(),
-                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-            ) =>
-        {
+        Err(error) => {
             tracing::warn!(target: "indexer", %error, "the index database has no write-ahead log")
         }
-        Err(error) => return Err(error).context("cannot set the index database's journal mode"),
     }
-    Ok(())
+}
+
+/// Writes to the database and undoes it. Opening an index that is up to date writes
+/// nothing, so without this a file, log or directory that cannot be written would show
+/// only as an index that never advances.
+fn check_writable(conn: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let transaction =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    transaction.pragma_update(None, "user_version", version ^ 1)?;
+    transaction.rollback()
 }
 
 /// Each connection that writes has its own limit.
@@ -734,11 +735,6 @@ fn limit_write_ahead_log(conn: &Connection) {
 impl IndexerStore {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let conn = Connection::open(path)?;
-        // SQLite opens a file it may not write read-only. Nothing below has to write
-        // to an index that is up to date, so refuse here instead of never advancing.
-        if conn.is_readonly(rusqlite::DatabaseName::Main)? {
-            anyhow::bail!("the index database {} is not writable", path.display());
-        }
         // Incremental auto-vacuum lets prune_history() return freed pages to the
         // OS via `PRAGMA incremental_vacuum`. On a fresh database this must be
         // set before any table is created; on a pre-existing database it is a
@@ -750,7 +746,9 @@ impl IndexerStore {
         {
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
         }
-        use_write_ahead_log(&conn)?;
+        use_write_ahead_log(&conn);
+        check_writable(&conn)
+            .with_context(|| format!("the index database {} is not writable", path.display()))?;
         Self::prepare_schema(&conn)?;
         Ok(Self { conn: Mutex::new(conn), staged_replay: false })
     }
@@ -4411,7 +4409,22 @@ mod concurrent_reader_tests {
         let opened = IndexerStore::open(&path);
         std::fs::set_permissions(dir.path(), writable).unwrap();
         let error = opened.err().unwrap();
-        assert!(error.to_string().contains("journal mode"), "{error}");
+        assert!(error.to_string().contains("is not writable"), "{error}");
+
+        // A log left by a crash that this account may only read.
+        let path = dir.path().join("crashed.db");
+        drop(IndexerStore::open(&path).unwrap());
+        let running = Connection::open(&path).unwrap();
+        running.execute_batch("PRAGMA user_version = 7;").unwrap();
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(&path, &copy).unwrap();
+        let log = dir.path().join("copy.db-wal");
+        std::fs::copy(dir.path().join("crashed.db-wal"), &log).unwrap();
+        let mut permissions = std::fs::metadata(&log).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&log, permissions).unwrap();
+        let error = IndexerStore::open(&copy).err().unwrap();
+        assert!(error.to_string().contains("is not writable"), "{error}");
     }
 
     #[test]
