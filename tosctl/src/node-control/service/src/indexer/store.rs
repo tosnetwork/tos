@@ -667,6 +667,26 @@ pub struct ListFilters<'a> {
 
 pub struct IndexerStore {
     conn: Mutex<Connection>,
+    /// The connection holds one transaction open from `replay_writer` to
+    /// `commit_replay`; on any other store no transaction outlives its lock.
+    staged_replay: bool,
+}
+
+/// Lets another process, such as a backup, read the database while the indexer
+/// commits; with a rollback journal the reader makes the commit fail. The mode is
+/// kept in the file, and a restored copy may carry the other one, so it is set on
+/// every open. It cannot change while someone else has the database open: the
+/// indexer then runs in the old mode until its next start.
+fn use_write_ahead_log(conn: &Connection) {
+    match conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0)) {
+        Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
+        Ok(mode) => {
+            tracing::warn!(target: "indexer", %mode, "the index database has no write-ahead log")
+        }
+        Err(error) => {
+            tracing::warn!(target: "indexer", %error, "the index database has no write-ahead log")
+        }
+    }
 }
 
 impl IndexerStore {
@@ -678,8 +698,9 @@ impl IndexerStore {
         // no-op until a full VACUUM, in which case pruning still bounds row
         // growth, only the file does not shrink.
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+        use_write_ahead_log(&conn);
         Self::prepare_schema(&conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), staged_replay: false })
     }
 
     /// A separate writer keeps staged replay invisible to the query connection.
@@ -688,7 +709,7 @@ impl IndexerStore {
     pub(super) fn replay_writer(path: &Path) -> anyhow::Result<Self> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), staged_replay: true })
     }
 
     pub(super) fn database_path(&self) -> anyhow::Result<Option<std::path::PathBuf>> {
@@ -705,7 +726,7 @@ impl IndexerStore {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
         Self::prepare_schema(&conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), staged_replay: false })
     }
 
     /// Creates the current layout, brings an older database forward, then
@@ -810,8 +831,21 @@ impl IndexerStore {
         Ok(())
     }
 
+    /// The connection, with no transaction left open by an earlier caller.
+    ///
+    /// An outermost savepoint whose commit fails (another process reads the
+    /// database, the disk is full) undoes its changes but stays open when it is
+    /// dropped. The connection would keep its file lock, and every later write
+    /// would fail or join that transaction and never be committed. Every
+    /// transaction ends before its lock is released, so one that is open here
+    /// is such a leftover, whose caller already got the error.
     fn lock(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
-        self.conn.lock().map_err(|_| anyhow::anyhow!("indexer store lock poisoned"))
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("indexer store lock poisoned"))?;
+        if !self.staged_replay && !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK")?;
+            tracing::warn!(target: "indexer", "rolled back a transaction that failed to commit");
+        }
+        Ok(conn)
     }
 
     /// The last completely assembled masterchain height, with its full
@@ -4224,5 +4258,126 @@ mod ledger_provenance_migration_tests {
         let store = IndexerStore::open_for_tests(&path).unwrap();
         assert_eq!(stored_version(&store.lock().unwrap()), CURRENT_SCHEMA_VERSION.to_string());
         assert_unavailable(&store, EarlyLedger::SettledAtV12(LedgerStatus::Valid));
+    }
+}
+
+#[cfg(test)]
+mod concurrent_reader_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn anchor(seqno: u32) -> MasterchainCheckpoint {
+        MasterchainCheckpoint {
+            seqno,
+            root_hash: format!("{seqno:064x}"),
+            file_hash: format!("{:064x}", u64::from(seqno) + 1_000),
+        }
+    }
+
+    fn batches(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM indexer_master_batch", [], |row| row.get(0)).unwrap()
+    }
+
+    /// Another process in the middle of reading the database, as a backup is.
+    fn reader(path: &Path) -> Connection {
+        let conn =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        conn.busy_timeout(Duration::from_millis(50)).unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        batches(&conn);
+        conn
+    }
+
+    fn pragma(conn: &Connection, name: &str) -> String {
+        conn.query_row(&format!("PRAGMA {name}"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0).map(|value| match value {
+                rusqlite::types::Value::Integer(n) => n.to_string(),
+                rusqlite::types::Value::Text(text) => text,
+                other => format!("{other:?}"),
+            })
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_reader_does_not_stop_a_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let store = IndexerStore::open(&path).unwrap();
+        let backup = reader(&path);
+        store.begin_batch(&anchor(1)).unwrap();
+        assert_eq!(batches(&backup), 0, "the reader keeps its snapshot");
+        backup.execute_batch("COMMIT").unwrap();
+        assert_eq!(batches(&backup), 1);
+    }
+
+    #[test]
+    fn every_open_restores_the_write_ahead_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        drop(IndexerStore::open(&path).unwrap());
+        let copy = Connection::open(&path).unwrap();
+        assert_eq!(pragma(&copy, "journal_mode"), "wal");
+        assert_eq!(pragma(&copy, "auto_vacuum"), "2", "a new file still returns freed pages");
+        assert_eq!(pragma(&copy, "journal_mode = DELETE"), "delete");
+        drop(copy);
+        let store = IndexerStore::open(&path).unwrap();
+        assert_eq!(pragma(&store.lock().unwrap(), "journal_mode"), "wal");
+    }
+
+    #[test]
+    fn opening_beside_a_reader_keeps_the_old_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        drop(IndexerStore::open(&path).unwrap());
+        assert_eq!(pragma(&Connection::open(&path).unwrap(), "journal_mode = DELETE"), "delete");
+        let _backup = reader(&path);
+        let conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(Duration::from_millis(50)).unwrap();
+        use_write_ahead_log(&conn);
+        assert_eq!(pragma(&conn, "journal_mode"), "delete");
+        assert_eq!(batches(&conn), 0);
+    }
+
+    #[test]
+    fn a_commit_that_failed_leaves_no_transaction_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let store = IndexerStore::open(&path).unwrap();
+        {
+            let conn = store.lock().unwrap();
+            assert_eq!(pragma(&conn, "journal_mode = DELETE"), "delete");
+            conn.busy_timeout(Duration::from_millis(50)).unwrap();
+        }
+        let backup = reader(&path);
+        assert!(store.begin_batch(&anchor(1)).is_err());
+        assert!(
+            !store.conn.lock().unwrap().is_autocommit(),
+            "the failed savepoint is still open: the case that lock() ends"
+        );
+        // The reader ends; the next calls work, and the failed write left nothing.
+        backup.execute_batch("COMMIT").unwrap();
+        assert_eq!(batches(&store.lock().unwrap()), 0);
+        assert!(store.lock().unwrap().is_autocommit());
+        store.begin_batch(&anchor(1)).unwrap();
+        drop(store);
+        assert_eq!(batches(&Connection::open(&path).unwrap()), 1, "and this one is on disk");
+    }
+
+    #[test]
+    fn a_staged_replay_keeps_its_transaction_and_is_dropped_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let store = IndexerStore::open(&path).unwrap();
+        let replay = IndexerStore::replay_writer(&path).unwrap();
+        replay.begin_batch(&anchor(1)).unwrap();
+        assert!(!replay.lock().unwrap().is_autocommit());
+        assert_eq!(batches(&store.lock().unwrap()), 0);
+        drop(replay);
+        assert_eq!(batches(&store.lock().unwrap()), 0);
+        let replay = IndexerStore::replay_writer(&path).unwrap();
+        replay.begin_batch(&anchor(1)).unwrap();
+        replay.commit_replay().unwrap();
+        assert_eq!(batches(&store.lock().unwrap()), 1);
     }
 }
