@@ -687,17 +687,15 @@ const WRITE_AHEAD_LOG_KEPT_BYTES: i64 = 64 * 1024 * 1024;
 /// The log cannot be reused while a reader stays, so it grows for as long as that
 /// reader runs; the size limit gives the space back afterwards.
 fn use_write_ahead_log(conn: &Connection) {
-    let mode = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, String>(0));
-    let limited = conn.query_row(
-        &format!("PRAGMA journal_size_limit = {WRITE_AHEAD_LOG_KEPT_BYTES}"),
-        [],
-        |row| row.get::<_, i64>(0),
-    );
-    if let Err(error) = limited {
-        tracing::warn!(target: "indexer", %error, "the write-ahead log has no size limit");
-    }
-    // Read the mode again: the change is committed only after its own answer.
-    match mode("PRAGMA journal_mode = WAL").and_then(|_| mode("PRAGMA journal_mode")) {
+    limit_write_ahead_log(conn);
+    let set = || -> rusqlite::Result<String> {
+        // Read to the end: the change is committed only after its first answer.
+        let mut statement = conn.prepare("PRAGMA journal_mode = WAL")?;
+        let mut rows = statement.query([])?;
+        while rows.next()?.is_some() {}
+        conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
+    };
+    match set() {
         Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
         Ok(mode) => {
             tracing::warn!(target: "indexer", %mode, "the index database has no write-ahead log")
@@ -705,6 +703,18 @@ fn use_write_ahead_log(conn: &Connection) {
         Err(error) => {
             tracing::warn!(target: "indexer", %error, "the index database has no write-ahead log")
         }
+    }
+}
+
+/// Each connection that writes has its own limit.
+fn limit_write_ahead_log(conn: &Connection) {
+    let limited = conn.query_row(
+        &format!("PRAGMA journal_size_limit = {WRITE_AHEAD_LOG_KEPT_BYTES}"),
+        [],
+        |row| row.get::<_, i64>(0),
+    );
+    if let Err(error) = limited {
+        tracing::warn!(target: "indexer", %error, "the write-ahead log has no size limit");
     }
 }
 
@@ -732,6 +742,7 @@ impl IndexerStore {
     /// every per-block savepoint, on cancellation, errors or process exit.
     pub(super) fn replay_writer(path: &Path) -> anyhow::Result<Self> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        limit_write_ahead_log(&conn);
         conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(Self { conn: Mutex::new(conn), staged_replay: true })
     }
@@ -4401,6 +4412,12 @@ mod concurrent_reader_tests {
         let replay = IndexerStore::replay_writer(&path).unwrap();
         replay.begin_batch(&anchor(1)).unwrap();
         assert!(!replay.lock().unwrap().is_autocommit());
+        for writer in [&store, &replay] {
+            assert_eq!(
+                pragma(&writer.lock().unwrap(), "journal_size_limit"),
+                WRITE_AHEAD_LOG_KEPT_BYTES.to_string()
+            );
+        }
         assert_eq!(batches(&store.lock().unwrap()), 0);
         drop(replay);
         assert_eq!(batches(&store.lock().unwrap()), 0);
