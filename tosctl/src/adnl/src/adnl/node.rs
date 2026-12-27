@@ -3610,7 +3610,10 @@ impl AdnlNode {
         };
         let peer = peer.val();
         if check {
-            check_signature(packet, &peer.address.key, false)?
+            // The encryption of a channel authenticates its packets. Outside of a channel anyone
+            // can encrypt a packet for this node, so only the signature proves who sent it. It is
+            // verified before anything kept about the peer changes.
+            check_signature(packet, &peer.address.key, channel.is_none())?
         }
         if let (Some(dst_reinit_date), Some(reinit_date)) = (dst_reinit_date, reinit_date) {
             let local_reinit_date = peer.recv_state.reinit_date();
@@ -4781,3 +4784,7 @@ impl AdnlNode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "node_packet_signature_tests.rs"]
+mod packet_signature_tests;
