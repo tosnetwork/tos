@@ -709,15 +709,25 @@ fn use_write_ahead_log(conn: &Connection) {
     }
 }
 
-/// Writes to the database and undoes it. Opening an index that is up to date writes
-/// nothing, so without this a file, log or directory that cannot be written would show
-/// only as an index that never advances.
+/// Commits a write that changes nothing. Opening an index that is up to date writes
+/// nothing, so without this a file, log, directory or full disk that takes no writes
+/// would show only as an index that never advances. A database that is only busy can be
+/// written later.
 fn check_writable(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let transaction =
-        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    transaction.pragma_update(None, "user_version", version ^ 1)?;
-    transaction.rollback()
+    let write = || {
+        let transaction =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        transaction.pragma_update(None, "user_version", version)?;
+        transaction.commit()
+    };
+    match write() {
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            tracing::warn!(target: "indexer", %error, "the index database is busy");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// Each connection that writes has its own limit.
