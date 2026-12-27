@@ -682,7 +682,8 @@ const WRITE_AHEAD_LOG_KEPT_BYTES: i64 = 64 * 1024 * 1024;
 /// commits; with a rollback journal the reader makes the commit fail. The mode is
 /// kept in the file, and a restored copy may carry the other one, so it is set on
 /// every open. It cannot change while someone else has the database open: the
-/// indexer then runs in the old mode until its next start.
+/// indexer then runs in the old mode until its next start, where a reader only
+/// delays publication: the writes that fail are undone and tried again.
 ///
 /// The log cannot be reused while a reader stays, so it grows for as long as that
 /// reader runs; the size limit gives the space back afterwards.
