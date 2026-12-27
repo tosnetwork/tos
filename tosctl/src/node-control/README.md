@@ -1588,7 +1588,8 @@ Use a seal and snapshot from the connected chain and cover the gap through the o
 the index backup. Take that backup as one read (`sqlite3 -readonly INDEX "VACUUM INTO 'COPY'"`):
 the index keeps recent commits in a `-wal` file beside it, so a copy of the main file alone may
 hold an older height. To restore, stop the service and move the old index away together with its
-`-wal` and `-shm` files before the copy takes its place: an old `-wal` corrupts another file. Block bodies alone do not answer historical DNS getters or prove pool
+`-wal`, `-shm` and `-journal` files before the copy takes its place: one left behind corrupts
+the restored index. Block bodies alone do not answer historical DNS getters or prove pool
 balances. The ledger retains unresolved pool observations until the verifier can serve them.
 
 ### Default Config Example
