@@ -25,6 +25,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use anyhow::Context;
 use contracts::MasterchainCheckpoint;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -688,7 +689,10 @@ const WRITE_AHEAD_LOG_KEPT_BYTES: i64 = 64 * 1024 * 1024;
 ///
 /// The log cannot be reused while a reader stays, so it grows for as long as that
 /// reader runs; the size limit gives the space back afterwards.
-fn use_write_ahead_log(conn: &Connection) {
+///
+/// Any other failure, such as a directory that cannot be written, would stop every
+/// later write too, so it is returned.
+fn use_write_ahead_log(conn: &Connection) -> anyhow::Result<()> {
     limit_write_ahead_log(conn);
     let set = || -> rusqlite::Result<String> {
         // Read to the end: the change is committed only after its first answer.
@@ -702,10 +706,17 @@ fn use_write_ahead_log(conn: &Connection) {
         Ok(mode) => {
             tracing::warn!(target: "indexer", %mode, "the index database has no write-ahead log")
         }
-        Err(error) => {
+        Err(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ) =>
+        {
             tracing::warn!(target: "indexer", %error, "the index database has no write-ahead log")
         }
+        Err(error) => return Err(error).context("cannot set the index database's journal mode"),
     }
+    Ok(())
 }
 
 /// Each connection that writes has its own limit.
@@ -739,7 +750,7 @@ impl IndexerStore {
         {
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
         }
-        use_write_ahead_log(&conn);
+        use_write_ahead_log(&conn)?;
         Self::prepare_schema(&conn)?;
         Ok(Self { conn: Mutex::new(conn), staged_replay: false })
     }
@@ -4383,10 +4394,24 @@ mod concurrent_reader_tests {
         permissions.set_readonly(true);
         std::fs::set_permissions(&path, permissions).unwrap();
         // A privileged account may write to it all the same.
-        if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
-            let error = IndexerStore::open(&path).err().unwrap();
-            assert!(error.to_string().contains("is not writable"), "{error}");
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return;
         }
+        let error = IndexerStore::open(&path).err().unwrap();
+        assert!(error.to_string().contains("is not writable"), "{error}");
+
+        // A writable file in a directory where no log can be created.
+        let path = dir.path().join("restored.db");
+        drop(IndexerStore::open(&path).unwrap());
+        assert_eq!(pragma(&Connection::open(&path).unwrap(), "journal_mode = DELETE"), "delete");
+        let writable = std::fs::metadata(dir.path()).unwrap().permissions();
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(dir.path(), permissions).unwrap();
+        let opened = IndexerStore::open(&path);
+        std::fs::set_permissions(dir.path(), writable).unwrap();
+        let error = opened.err().unwrap();
+        assert!(error.to_string().contains("journal mode"), "{error}");
     }
 
     #[test]
