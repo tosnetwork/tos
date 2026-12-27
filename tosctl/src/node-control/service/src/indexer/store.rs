@@ -723,6 +723,11 @@ fn limit_write_ahead_log(conn: &Connection) {
 impl IndexerStore {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let conn = Connection::open(path)?;
+        // SQLite opens a file it may not write read-only. Nothing below has to write
+        // to an index that is up to date, so refuse here instead of never advancing.
+        if conn.is_readonly(rusqlite::DatabaseName::Main)? {
+            anyhow::bail!("the index database {} is not writable", path.display());
+        }
         // Incremental auto-vacuum lets prune_history() return freed pages to the
         // OS via `PRAGMA incremental_vacuum`. On a fresh database this must be
         // set before any table is created; on a pre-existing database it is a
@@ -4367,6 +4372,21 @@ mod concurrent_reader_tests {
         drop(copy);
         let store = IndexerStore::open(&path).unwrap();
         assert_eq!(pragma(&store.lock().unwrap(), "journal_mode"), "wal");
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_written_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        drop(IndexerStore::open(&path).unwrap());
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        // A privileged account may write to it all the same.
+        if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
+            let error = IndexerStore::open(&path).err().unwrap();
+            assert!(error.to_string().contains("is not writable"), "{error}");
+        }
     }
 
     #[test]
