@@ -7439,7 +7439,8 @@ int main(int argc, char *argv[]) {
   std::set<tos::PublicKeyHash> approved_relays;
   p.add_checked_option(
       '\0', "public-relay",
-      "<adnl-id>: a relay this node's operator approves of, by its full-node ADNL id in hexadecimal. User messages from "
+      "<adnl-id>: a relay this node's operator approves of, by its full-node ADNL id in hexadecimal. User messages "
+      "from "
       "it have places of their own among those being checked, and the node notes when it was last seen in the internal "
       "overlay. Repeatable, at most 16.",
       [&](td::Slice arg) {

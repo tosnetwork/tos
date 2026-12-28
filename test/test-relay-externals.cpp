@@ -330,10 +330,10 @@ class Fixture {
   // What each member asks validators every second or so.
   void ask_capabilities(std::size_t from, std::size_t to) {
     scheduler_.run_in_context([&] {
-      td::actor::send_closure(manager_, &OverlayManager::send_query, ids_.at(from), ids_.at(to),
-                              overlay_name().compute_short_id(), "capabilities", [](td::Result<td::BufferSlice>) {},
-                              td::Timestamp::in(1.0), create_serialize_tl_object<tos_api::tosNode_getCapabilities>(),
-                              adnl::Adnl::get_mtu());
+      td::actor::send_closure(
+          manager_, &OverlayManager::send_query, ids_.at(to), ids_.at(from), overlay_name().compute_short_id(),
+          "capabilities", [](td::Result<td::BufferSlice>) {}, td::Timestamp::in(1.0),
+          create_serialize_tl_object<tos_api::tosNode_getCapabilities>(), adnl::Adnl::get_mtu());
     });
     settle();
   }
