@@ -35,6 +35,8 @@ struct DialPlan {
 // one that does not, whoever states it.
 struct DialMemory {
   std::optional<td::IPAddress> last_success;
+  // Whether the search gave that address. No source states it then, but it is still a known one.
+  bool last_success_was_searched = false;
   // An address only a new DHT query gave, once it has worked, and the address the search gave without
   // that query. The old one is dead, but it is what static nodes or the node cache keep answering.
   std::optional<td::IPAddress> found;

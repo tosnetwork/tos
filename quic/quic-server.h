@@ -181,9 +181,10 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // Test hook: a datagram for which this returns true is not sent. Unset in
     // production.
     std::function<bool(td::Slice datagram)> drop_outgoing_datagram = nullptr;
-    // Test hook: told what is about to be sent. While it returns true the
-    // socket counts as blocked. Unset in production.
-    std::function<bool(td::Span<td::UdpSocketFd::OutboundMessage> batch)> block_outgoing_batch_for_test = nullptr;
+    // Test hook: told what is about to be sent, returns how many messages the
+    // socket takes. After fewer than all it counts as blocked. Unset in
+    // production.
+    std::function<size_t(td::Span<td::UdpSocketFd::OutboundMessage> batch)> limit_outgoing_batch_for_test = nullptr;
     // Test hook: the source a peer address is charged under. Endpoints in one
     // process all send from the same loopback address, so a test names which
     // of them stand for other sources. Unset in production, where a peer's
