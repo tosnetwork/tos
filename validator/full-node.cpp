@@ -396,6 +396,7 @@ void FullNodeImpl::relay_external_message_to_fast_sync(ShardIdFull shard, td::Bu
     return;
   }
   auto target = fast_sync_overlays_.choose_overlay(shard).first;
+  rebroadcaster_metrics_.external_message(!target.empty());
   if (!target.empty()) {
     td::actor::send_closure(target, &FullNodeFastSyncOverlay::send_external_message, std::move(data));
   }
@@ -729,12 +730,31 @@ void FullNodeImpl::process_block_finality_broadcast(BlockFinalityBroadcast final
       .detach("full-node finality broadcast");
 }
 
+RebroadcasterMetrics::Source FullNodeImpl::rebroadcast_source(BroadcastSource source) {
+  return source == BroadcastSource::custom_overlay ? RebroadcasterMetrics::Source::custom
+                                                   : RebroadcasterMetrics::Source::fast_sync;
+}
+
+void FullNodeImpl::relay_verified_finality(BlockFinalityBroadcast finality, BroadcastSource source) {
+  const auto type = RebroadcasterMetrics::Type::finality;
+  const auto from = rebroadcast_source(source);
+  rebroadcaster_metrics_.arrived(finality.block_id, type, from);
+  if (public_relay_.offer_finality(finality)) {
+    rebroadcaster_metrics_.broadcast(finality.block_id, type, from, td::Clocks::system());
+  }
+}
+
 void FullNodeImpl::process_block_candidate_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno,
                                                      td::uint32 validator_set_hash, td::BufferSlice data,
                                                      BroadcastSource source, bool send_to_custom) {
   if (opts_.public_rebroadcast_enabled_ &&
       (source == BroadcastSource::fast_sync_overlay || source == BroadcastSource::custom_overlay)) {
-    public_relay_.offer_candidate(block_id, cc_seqno, validator_set_hash, data);
+    const auto type = RebroadcasterMetrics::Type::candidate;
+    const auto from = rebroadcast_source(source);
+    rebroadcaster_metrics_.arrived(block_id, type, from);
+    if (public_relay_.offer_candidate(block_id, cc_seqno, validator_set_hash, data)) {
+      rebroadcaster_metrics_.broadcast(block_id, type, from, td::Clocks::system());
+    }
   }
   if (send_to_custom) {
     custom_overlays_relay_.offer_candidate(block_id, cc_seqno, validator_set_hash, data);
@@ -795,6 +815,10 @@ void FullNodeImpl::collect(metrics::MetricsPromise promise) {
   auto set = nodeinfo::build_record_metrics(build_records_.stats(), build_record_budget_->dropped_total());
   auto sent = nodeinfo::build_record_send_metrics(build_record_sender_.stats());
   for (auto &family : sent.families) {
+    set.families.push_back(std::move(family));
+  }
+  auto relayed = rebroadcaster_metrics_.collect(opts_.public_rebroadcast_enabled_, opts_.public_rebroadcast_fanout_);
+  for (auto &family : relayed.families) {
     set.families.push_back(std::move(family));
   }
   promise.set_value(std::move(set));
@@ -866,7 +890,7 @@ void FullNodeImpl::start_up() {
     }
     void relay_verified_finality(const BlockFinalityBroadcast &finality, BroadcastSource source) override {
       if (relay_ && (source == BroadcastSource::fast_sync_overlay || source == BroadcastSource::custom_overlay)) {
-        td::actor::send_closure(id_, &FullNodeImpl::relay_verified_finality, finality.clone());
+        td::actor::send_closure(id_, &FullNodeImpl::relay_verified_finality, finality.clone(), source);
       }
     }
     void send_block_finality_broadcast(BlockFinalityBroadcast finality, int mode) override {
