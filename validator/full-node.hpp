@@ -336,6 +336,17 @@ class FullNodeImpl : public FullNode {
   void update_quic_endpoints();
   std::map<adnl::AdnlNodeIdShort, td::IPAddress> quic_endpoints_;  // as handed over last
   td::uint64 quic_endpoints_generation_ = 0;
+
+  // The validator registry is asked for once a second, and the addresses of the registered validators
+  // are handed over for dialling. A node in the public overlays does so too: one that has left them
+  // cannot be found in the DHT.
+  void ask_registry();
+  void got_registry_report(td::Result<RegistryReport> result);
+  void erase_local_ids(std::map<adnl::AdnlNodeIdShort, td::IPAddress>& endpoints) const;
+  td::Timestamp ask_registry_at_;
+  bool asking_registry_ = false;
+  std::map<adnl::AdnlNodeIdShort, td::IPAddress> registry_endpoints_;  // as handed over last
+  td::uint64 registry_endpoints_generation_ = 0;
   // What custom_overlays_relay_ decided to forward; nothing here decides.
   void send_block_finality_broadcast_to_custom_overlays(const BlockFinalityBroadcast& finality);
   void send_block_candidate_broadcast_to_custom_overlays(const BlockIdExt& block_id, CatchainSeqno cc_seqno,

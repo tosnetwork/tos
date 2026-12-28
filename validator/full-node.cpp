@@ -196,12 +196,16 @@ void FullNodeImpl::alarm() {
     build_record_wakeup_at_ = td::Timestamp::never();
     build_record_send_tick();
   }
+  if (ask_registry_at_ && ask_registry_at_.is_in_past()) {
+    ask_registry();
+  }
   arm_alarm();
 }
 
 void FullNodeImpl::arm_alarm() {
   alarm_timestamp() = build_record_wakeup_at_;
   alarm_timestamp().relax(sync_completed_at_);
+  alarm_timestamp().relax(ask_registry_at_);
 }
 
 void FullNodeImpl::add_collator_adnl_id(adnl::AdnlNodeIdShort id) {
@@ -1363,6 +1367,7 @@ void FullNodeImpl::start_up() {
   td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::install_callback,
                           std::make_unique<Callback>(actor_id(this), opts_.public_rebroadcast_enabled_),
                           std::move(started_promise_));
+  ask_registry();
   arm_build_record_timer();
 }
 
@@ -1412,10 +1417,7 @@ std::map<adnl::AdnlNodeIdShort, td::IPAddress> FullNodeImpl::configured_quic_end
 
 void FullNodeImpl::update_quic_endpoints() {
   auto endpoints = configured_quic_endpoints();
-  endpoints.erase(adnl_id_);
-  for (const auto &[local_id, _] : local_validator_adnl_ids_) {
-    endpoints.erase(local_id);
-  }
+  erase_local_ids(endpoints);
   if (endpoints == quic_endpoints_) {
     return;
   }
@@ -1425,6 +1427,43 @@ void FullNodeImpl::update_quic_endpoints() {
       adnl::QuicEndpointSource::custom, ++quic_endpoints_generation_, quic_endpoints_, [](td::Result<td::Unit> R) {
         LOG_IF(ERROR, R.is_error()) << "Cannot use the QUIC addresses of custom overlays: " << R.error();
       });
+}
+
+void FullNodeImpl::erase_local_ids(std::map<adnl::AdnlNodeIdShort, td::IPAddress> &endpoints) const {
+  endpoints.erase(adnl_id_);
+  for (const auto &[local_id, _] : local_validator_adnl_ids_) {
+    endpoints.erase(local_id);
+  }
+}
+
+void FullNodeImpl::ask_registry() {
+  ask_registry_at_ = td::Timestamp::in(1.0);
+  // One question at a time, however long the answer takes.
+  if (!std::exchange(asking_registry_, true)) {
+    td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::get_registry_report,
+                            [SelfId = actor_id(this)](td::Result<RegistryReport> R) {
+                              td::actor::send_closure(SelfId, &FullNodeImpl::got_registry_report, std::move(R));
+                            });
+  }
+}
+
+void FullNodeImpl::got_registry_report(td::Result<RegistryReport> result) {
+  asking_registry_ = false;
+  if (result.is_error() || !result.ok().snapshot) {
+    return;  // no state was read yet
+  }
+  auto endpoints = result.ok().snapshot->addresses();
+  erase_local_ids(endpoints);
+  if (endpoints == registry_endpoints_) {
+    return;
+  }
+  registry_endpoints_ = std::move(endpoints);
+  td::actor::send_closure(td::actor::actor_dynamic_cast<adnl::AdnlPeerTable>(adnl_),
+                          &adnl::AdnlPeerTable::set_quic_endpoints, adnl::QuicEndpointSource::registry,
+                          ++registry_endpoints_generation_, registry_endpoints_, [](td::Result<td::Unit> R) {
+                            LOG_IF(ERROR, R.is_error())
+                                << "Cannot use the addresses of the validator registry: " << R.error();
+                          });
 }
 
 void FullNodeImpl::send_block_finality_broadcast_to_custom_overlays(const BlockFinalityBroadcast &finality) {
