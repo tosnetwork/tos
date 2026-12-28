@@ -600,7 +600,9 @@ async fn an_owner_deploys_deposits_withdraws_and_changes_the_operator() {
         let pool = world.chain.get_account(&setup.pool).unwrap();
         assert_eq!(pool.get_code(), init.code);
         assert_eq!(pool.get_data(), init.data);
-        assert_eq!(world.balance(&setup.pool), u128::from(100 * TOS));
+        // The pool pays the gas of receiving from the deposit.
+        let balance = world.balance(&setup.pool);
+        assert!(balance > u128::from(99 * TOS) && balance <= u128::from(100 * TOS), "{balance}");
     }
 
     let outcome = setup.run("deposit-1", deposit(50)).await;
@@ -675,7 +677,7 @@ async fn success_is_judged_at_the_target_and_not_at_the_wallet() {
     // The wallet spends its money between the signature and the broadcast. Its own
     // transaction succeeds, the transfer is skipped.
     setup.world().advance(60);
-    setup.prepare("deposit-1", deposit(900)).await.unwrap();
+    setup.prepare("deposit-1", deposit(800)).await.unwrap();
     setup.sign("deposit-1").await.unwrap();
     {
         let mut world = setup.world();
@@ -1061,7 +1063,7 @@ async fn a_changed_field_is_shown_or_refused() {
     let path = setup.path("withdraw-1").join(REQUEST_FILE);
     let original = std::fs::read(&path).unwrap();
     type Edit = fn(&mut serde_json::Value);
-    let cases: [(&str, Edit, &str); 14] = [
+    let cases: [(&str, Edit, &str); 15] = [
         ("schema", |r| r["schema"] = "x".into(), "unsupported request format"),
         ("operation", |r| r["operation"] = "other".into(), "not the one this order produces"),
         ("operation text", |r| r["operation"] = "a\u{1b}[2J".into(), "the operation id"),
@@ -1080,7 +1082,15 @@ async fn a_changed_field_is_shown_or_refused() {
         ),
         ("extra field", |r| r["order"]["withdraw"]["memo"] = "hello".into(), "cannot read"),
         ("unknown field", |r| r["note"] = "hello".into(), "cannot read"),
-        ("role", |r| r["terms"]["rescue"] = true.into(), "not the one"),
+        ("role", |r| r["terms"]["rescue"] = true.into(), "not for the wallet state"),
+        (
+            "role with its own nonce",
+            |r| {
+                r["terms"]["rescue"] = true.into();
+                r["terms"]["nonce"] = 0.into();
+            },
+            "not the one",
+        ),
         ("nonce", |r| r["terms"]["nonce"] = 9.into(), "not for the wallet state"),
         ("deadline", |r| r["terms"]["deadline"] = (START + 1_000).into(), "not the one"),
         (

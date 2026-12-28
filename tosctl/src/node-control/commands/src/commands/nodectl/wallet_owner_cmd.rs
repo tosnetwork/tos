@@ -879,10 +879,10 @@ fn screen(
     lines.push(("wallet", trusted.wallet.address().to_string()));
     lines.push(("network", format!("{} {}", birth.global_id, hex::encode(birth.namespace))));
     lines.push(("key", if terms.rescue { "rescue" } else { "daily" }.to_owned()));
-    if terms.rescue {
-        if let Some(note) = policy_note(wallet, &birth.namespace) {
-            lines.push(("NOTE", note));
-        }
+    if terms.rescue
+        && let Some(note) = policy_note(wallet, &birth.namespace)
+    {
+        lines.push(("NOTE", note));
     }
     lines.push(("epoch and nonce", format!("{} {}", terms.epoch, terms.nonce)));
     lines.push((

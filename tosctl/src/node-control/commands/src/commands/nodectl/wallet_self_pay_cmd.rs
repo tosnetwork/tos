@@ -349,7 +349,7 @@ fn config_slice(account: &ProvenAccountState, number: u32) -> anyhow::Result<Sli
         cell.cell_type() == CellType::Ordinary && cell.level() == 0,
         "proven configuration is not an ordinary cell"
     );
-    Ok(SliceData::load_cell(cell.clone())?)
+    SliceData::load_cell(cell.clone())
 }
 
 /// The network's version, gas prices and global ID, on which every key depends.

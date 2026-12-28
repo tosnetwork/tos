@@ -39,7 +39,7 @@ pub enum TargetStep {
     Done(Verdict),
     /// The outcome lies one message further, at `account`.
     Follow {
-        account: MsgAddressInt,
+        account: Box<MsgAddressInt>,
         message: Cell,
     },
 }
@@ -206,7 +206,7 @@ pub fn target_step(
             }
             let (message, cell) = only_message(transaction)?;
             ensure!(message.dst_ref() == Some(wallet), "the pool paid somebody else");
-            Ok(TargetStep::Follow { account: wallet.clone(), message: cell })
+            Ok(TargetStep::Follow { account: Box::new(wallet.clone()), message: cell })
         }
         OwnerOrder::Register { .. } => {
             if !finished {
@@ -219,7 +219,7 @@ pub fn target_step(
                 same_content(&message, &approved)?,
                 "the pool sent another message than the approved registration"
             );
-            Ok(TargetStep::Follow { account: inner.registry.clone(), message: cell })
+            Ok(TargetStep::Follow { account: Box::new(inner.registry.clone()), message: cell })
         }
     }
 }
