@@ -852,7 +852,7 @@ TEST(RegistryStatus, exactly_one_public_address_must_be_advertised) {
   ASSERT_EQ("ambiguous_config", reason_of(chain, local_node(1, {{101, {address}}, {201, {other}}})));
   ASSERT_EQ("", reason_of(chain, local_node(1, {{101, {address}}, {201, {address}}})));
   // One that has served in the previous set need not be.
-  chain.params[36] = {};
+  chain.params.erase(36);
   chain.params[32] = validator_set({{1, 201, 10}});
   ASSERT_EQ("", reason_of(chain, local_node(1, {{101, {address}}, {201, {other}}})));
 
