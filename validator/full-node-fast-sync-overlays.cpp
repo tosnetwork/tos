@@ -210,6 +210,12 @@ void FullNodeFastSyncOverlay::receive_broadcast(PublicKeyHash src, td::BufferSli
   });
 }
 
+void FullNodeFastSyncOverlay::receive_query(adnl::AdnlNodeIdShort src, td::BufferSlice query,
+                                            td::Promise<adnl::AdnlQueryAnswer> promise) {
+  // The overlay has checked that the source is a member.
+  query_handler_.receive_query(src, std::move(query), std::move(promise));
+}
+
 void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosNode_externalMessageBroadcast &query) {
   if (src != local_id_.pubkey_hash()) {
     td::actor::send_closure(full_node_, &FullNode::receive_fast_sync_external, src, std::move(query.message_->data_));
@@ -340,15 +346,9 @@ void FullNodeFastSyncOverlay::init() {
    public:
     void receive_message(adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id, td::BufferSlice data) override {
     }
-    void receive_query(adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id, td::BufferSlice data,
-                       td::Promise<td::BufferSlice> promise) override {
-      if (fetch_tl_object<tos_api::tosNode_getCapabilities>(std::move(data), true).is_ok()) {
-        promise.set_value(create_serialize_tl_object<tos_api::tosNode_capabilities>(
-            FullNodeQueryHandler::proto_version_major(), FullNodeQueryHandler::proto_version_minor(), 0));
-        return;
-      }
-      // Match custom overlays: return an explicit unsupported-query error.
-      promise.set_error(td::Status::Error("fast-sync overlay does not support queries"));
+    void receive_query_ex(adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id, td::BufferSlice data,
+                          td::Promise<adnl::AdnlQueryAnswer> promise) override {
+      td::actor::send_closure(node_, &FullNodeFastSyncOverlay::receive_query, src, std::move(data), std::move(promise));
     }
     void receive_broadcast(PublicKeyHash src, overlay::OverlayIdShort overlay_id, td::BufferSlice data) override {
       td::actor::send_closure(node_, &FullNodeFastSyncOverlay::receive_broadcast, src, std::move(data));
@@ -389,6 +389,7 @@ void FullNodeFastSyncOverlay::init() {
   td::actor::send_closure(overlays_, &overlay::Overlays::create_semiprivate_overlay, local_id_,
                           overlay_id_full_.clone(), current_validators_adnl_, root_public_keys_, member_certificate_,
                           std::make_unique<Callback>(actor_id(this)), rules, std::move(scope), options);
+  query_handler_.start();
 
   inited_ = true;
   if (shard_.is_masterchain()) {
@@ -409,6 +410,7 @@ void FullNodeFastSyncOverlay::init() {
 }
 
 void FullNodeFastSyncOverlay::tear_down() {
+  query_handler_.stop();
   if (inited_) {
     td::actor::send_closure(overlays_, &overlay::Overlays::delete_overlay, local_id_, overlay_id_);
   }
@@ -416,6 +418,11 @@ void FullNodeFastSyncOverlay::tear_down() {
 
 void FullNodeFastSyncOverlay::set_validators(std::vector<PublicKeyHash> root_public_keys,
                                              std::vector<adnl::AdnlNodeIdShort> current_validators_adnl) {
+  // Most key blocks leave the sets as they are. The overlay then keeps what it
+  // knows of its peers.
+  if (root_public_keys == root_public_keys_ && current_validators_adnl == current_validators_adnl_) {
+    return;
+  }
   root_public_keys_ = std::move(root_public_keys);
   current_validators_adnl_ = std::move(current_validators_adnl);
   if (inited_) {
@@ -499,15 +506,14 @@ td::actor::ActorId<FullNodeFastSyncOverlay> FullNodeFastSyncOverlays::get_master
   return it2->second.get();
 }
 
-void FullNodeFastSyncOverlays::update_overlays(td::Ref<MasterchainState> state,
-                                               std::set<adnl::AdnlNodeIdShort> my_adnl_ids,
-                                               std::set<ShardIdFull> monitoring_shards,
-                                               const FileHash &zero_state_file_hash, double broadcast_speed_multiplier,
-                                               const td::actor::ActorId<keyring::Keyring> &keyring,
-                                               const td::actor::ActorId<adnl::Adnl> &adnl,
-                                               const td::actor::ActorId<overlay::Overlays> &overlays,
-                                               const td::actor::ActorId<ValidatorManagerInterface> &validator_manager,
-                                               const td::actor::ActorId<FullNode> &full_node) {
+void FullNodeFastSyncOverlays::update_overlays(
+    td::Ref<MasterchainState> state, std::set<adnl::AdnlNodeIdShort> my_adnl_ids,
+    std::set<ShardIdFull> monitoring_shards, const FileHash &zero_state_file_hash, double broadcast_speed_multiplier,
+    const td::actor::ActorId<keyring::Keyring> &keyring, const td::actor::ActorId<adnl::Adnl> &adnl,
+    const td::actor::ActorId<overlay::Overlays> &overlays,
+    const td::actor::ActorId<ValidatorManagerInterface> &validator_manager,
+    const td::actor::ActorId<FullNode> &full_node, const std::shared_ptr<FullNodeRateLimiter> &limiter,
+    const std::shared_ptr<RefusalAnswerBudget> &refusal_answers) {
   monitoring_shards.insert(ShardIdFull{masterchainId});
   std::set<ShardIdFull> all_shards;
   all_shards.insert(ShardIdFull{masterchainId});
@@ -631,7 +637,7 @@ void FullNodeFastSyncOverlays::update_overlays(td::Ref<MasterchainState> state,
             PSTRING() << "FastSyncOv" << shard.to_str(), local_id, shard, zero_state_file_hash, root_public_keys_,
             current_validators_adnl_, overlays_info.current_certificate_, receive_broadcasts, send_twostep_broadcasts,
             enable_plumtree_broadcast, broadcast_speed_multiplier, keyring, adnl, overlays, validator_manager,
-            full_node);
+            full_node, limiter, refusal_answers);
       } else {
         td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_params, receive_broadcasts,
                                 send_twostep_broadcasts, enable_plumtree_broadcast);
