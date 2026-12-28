@@ -185,6 +185,12 @@ class MasterchainStateQ : public MasterchainState, public ShardStateQ {
   block::WorkchainSet get_workchain_list() const override {
     return config_ ? config_->get_workchain_list() : block::WorkchainSet();
   }
+  td::Result<td::optional<StdSmcAddress>> get_validator_registry_address() const override {
+    if (!config_) {
+      return td::Status::Error(ErrorCode::notready, "config not found");
+    }
+    return config_->get_validator_registry_address();
+  }
 
  private:
   ZeroStateIdExt zerostate_id_;
