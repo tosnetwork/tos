@@ -22,6 +22,7 @@
 #include <any>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <set>
 #include <unordered_set>
@@ -157,6 +158,7 @@ class OverlayPeer {
   td::Timestamp last_out_query_at = td::Timestamp::now();
 
   td::string ip_addr_str = "undefined";
+  std::optional<td::uint32> admission_ipv4;
 
   td::Timestamp last_ping_at = td::Timestamp::never();
   double last_ping_time = -1.0;
@@ -483,9 +485,12 @@ class OverlayImpl : public Overlay {
                                        bool received_from_node = false);
   td::Status validate_peer_certificate(const adnl::AdnlNodeIdShort &node, const OverlayMemberCertificate *cert);
   td::Status validate_peer_certificate(const adnl::AdnlNodeIdShort &node, tos_api::overlay_MemberCertificate *cert);
-  void add_peer(OverlayNode node, bool verified, bool checked_signature = false);
+  void add_peer(OverlayNode node, bool verified, bool checked_signature = false,
+                std::optional<td::uint32> admission_ipv4 = std::nullopt);
   void add_peers(std::vector<OverlayNode> nodes, bool verified, bool checked_signature = false);
   void add_peers(const tl_object_ptr<tos_api::overlay_nodes> &nodes, bool verified, bool checked_signature = false);
+  td::actor::Task<> check_pending_peer_ip(OverlayNode node);
+  void queue_pending_peer(OverlayNode node);
   void process_pending_peers();
   td::actor::Task<> process_pending_peer(OverlayNode node);
   void del_some_peers();
@@ -599,6 +604,10 @@ class OverlayImpl : public Overlay {
     std::set<adnl::AdnlNodeIdShort> bad_peers_;
     adnl::AdnlNodeIdShort next_bad_peer_ = adnl::AdnlNodeIdShort::zero();
     td::DecTree<adnl::AdnlNodeIdShort, OverlayPeer> peers_;
+    // Peers of a public overlay by the address their connection had when they were admitted. An address holds at
+    // most max_peers_per_ipv4 of them, so that one host cannot fill the peer list with identities.
+    static constexpr size_t max_peers_per_ipv4 = 10;
+    std::map<td::uint32, size_t> admitted_per_ipv4_;
     size_t persistent_node_count_ = 0;
     std::vector<adnl::AdnlNodeIdShort> neighbours_;
     std::vector<adnl::AdnlNodeIdShort> plumtree_neighbours_;
