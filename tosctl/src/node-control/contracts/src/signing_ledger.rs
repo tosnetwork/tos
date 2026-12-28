@@ -219,8 +219,8 @@ impl SigningLedger {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 ensure!(
                     create,
-                    "there is no signing ledger at {}; restore it, or pass --new-ledger if this \
-                     machine never signed for or submitted orders of this wallet",
+                    "there is no signing ledger at {}; copy the current one there, or pass \
+                     --new-ledger if no earlier signature of this wallet can still be used",
                     path.display()
                 );
                 let contents = LedgerFile {

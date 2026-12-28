@@ -115,7 +115,8 @@ struct PrepareCmd {
     /// Ask for the rescue key's signature instead of the daily key's.
     #[arg(long)]
     rescue: bool,
-    /// Start the signing ledger of a wallet that has none on this machine.
+    /// Start a signing ledger. Only when no earlier signature of this wallet, made on any
+    /// machine, can still be used.
     #[arg(long)]
     new_ledger: bool,
     #[command(subcommand)]
@@ -132,7 +133,8 @@ struct SignCmd {
     /// New file for the signed order.
     #[arg(long)]
     output: PathBuf,
-    /// Start the signing ledger of a wallet that never signed on this machine.
+    /// Start a signing ledger. Only when no earlier signature of this wallet, made on any
+    /// machine, can still be used.
     #[arg(long)]
     new_ledger: bool,
 }
