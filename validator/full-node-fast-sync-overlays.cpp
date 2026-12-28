@@ -344,7 +344,7 @@ void FullNodeFastSyncOverlay::init() {
                        td::Promise<td::BufferSlice> promise) override {
       if (fetch_tl_object<tos_api::tosNode_getCapabilities>(std::move(data), true).is_ok()) {
         promise.set_value(create_serialize_tl_object<tos_api::tosNode_capabilities>(
-            FullNodeShardImpl::proto_version_major(), FullNodeShardImpl::proto_version_minor(), 0));
+            FullNodeQueryHandler::proto_version_major(), FullNodeQueryHandler::proto_version_minor(), 0));
         return;
       }
       // Match custom overlays: return an explicit unsupported-query error.

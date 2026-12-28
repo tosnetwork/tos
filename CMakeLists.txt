@@ -1280,6 +1280,15 @@ target_link_libraries(test-full-node-build-record PRIVATE full-node validator ov
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-full-node-build-record PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
+# The download queries the production shard actor serves: what each asks of the
+# validator manager, its answer, and what admission refuses.
+add_executable(test-full-node-downloads test/test-td-main.cpp test/test-full-node-downloads.cpp)
+target_include_directories(test-full-node-downloads PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-full-node-downloads PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
+target_compile_definitions(test-full-node-downloads PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
 # The node's own build records in the production full node and its production
 # masterchain shard actor, over a stand-in overlay manager and the test's
 # clocks: who sends, when, and that the own record reaches the cache only
@@ -2438,6 +2447,7 @@ tos_test(test-node-build-record-send)
 tos_test(test-full-node-build-record-send)
 tos_test(test-node-build-record-receive)
 tos_test(test-full-node-build-record)
+tos_test(test-full-node-downloads)
 tos_test(test-rldp-http-tunnel)
 tos_test(test-http-listen-address)
 tos_test(test-reserved-tcp-port)
@@ -2689,6 +2699,7 @@ set_tests_properties(
   test-full-node-build-record-send
   test-node-build-record-receive
   test-full-node-build-record
+  test-full-node-downloads
   test-rldp-http-tunnel
   PROPERTIES LABELS "network-safety")
 set_property(TEST test-adnl-ext-output-backpressure test-adnl-ext-refusal-close APPEND PROPERTY LABELS "network-safety")
