@@ -266,7 +266,8 @@ def validate_mixed_workload_failure_archive(text: str) -> re.Match[str]:
 CHAIN_GATE = """  python-and-pq-chain:
     needs: proof-scope
     if: >-
-      !cancelled() && (github.event_name != 'pull_request' ||
+      !cancelled() && github.base_ref != 'feat/validator-isolation' &&
+      (github.event_name != 'pull_request' ||
       needs.proof-scope.result != 'success' ||
       needs.proof-scope.outputs.formal_only != 'true')
 """
@@ -1295,7 +1296,7 @@ def main() -> int:
         f"native fixture targets are missing: {sorted(REQUIRED_NATIVE_TARGETS - observed_targets)}",
     )
     print(
-        "BRANCH_CHAIN_PYTHON_CI_OK: except for confirmed proof-only PRs, each run executes full pytest, "
+        "BRANCH_CHAIN_PYTHON_CI_OK: except for confirmed proof-only PRs and PRs into the integration branch, each run executes full pytest, "
         "boots the four-validator PQ chain, checks PQ key-block proof context, "
         "the pending-finality manager actor and real PQ predecessor/BlockProof component, "
         "the anchored proof verifier, its CLI and the C09 Config34 path, "

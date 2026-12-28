@@ -1,4 +1,5 @@
 #include <limits>
+#include <optional>
 
 #include "adnl/adnl-node-id.hpp"
 #include "overlay/broadcast-plumtree.hpp"
@@ -24,8 +25,15 @@ class OverlayImplPeerCleanupTest {
     overlay.update_neighbours(0, false);
   }
 
-  static void admit(OverlayImpl &overlay, OverlayNode node) {
-    overlay.add_peer(std::move(node), true);
+  static void admit(OverlayImpl &overlay, OverlayNode node, std::optional<td::uint32> ipv4 = 1) {
+    overlay.add_peer(std::move(node), true, false, ipv4);
+  }
+  static size_t admitted_at(const OverlayImpl &overlay, td::uint32 ipv4) {
+    auto it = overlay.peer_list_.admitted_per_ipv4_.find(ipv4);
+    return it == overlay.peer_list_.admitted_per_ipv4_.end() ? 0 : it->second;
+  }
+  static size_t counted_addresses(const OverlayImpl &overlay) {
+    return overlay.peer_list_.admitted_per_ipv4_.size();
   }
   static td::uint32 local_flags(const OverlayImpl &overlay) {
     return overlay.peer_list_.local_member_flags_;
@@ -181,6 +189,58 @@ TEST(Overlay, ReceivePolicyChangesNeedNewerSignedDescription) {
   node.update(signed_overlay_node(key, overlay, 0, 102));
   ASSERT_EQ(node.flags(), 0u);
   node.check_signature().ensure();
+}
+
+TEST(Overlay, PublicPeersPerAddress) {
+  using namespace tos::overlay;
+  using Access = OverlayImplPeerCleanupTest;
+  constexpr size_t limit = 10;
+  constexpr td::uint32 first = 1, second = 2;
+  td::Bits256 local_bits;
+  local_bits.as_slice().fill('l');
+  OverlayIdFull full{td::BufferSlice{"per-address-test"}};
+  auto short_id = full.compute_short_id();
+  OverlayOptions options;
+  options.max_peers_ = 100;
+  options.enable_plumtree_broadcast_ = false;
+  OverlayImpl overlay({}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits}, std::move(full), OverlayType::Public,
+                      {}, {}, {}, std::make_unique<Overlays::Callback>(), OverlayPrivacyRules{}, "per-address-test",
+                      std::move(options));
+  auto now = static_cast<td::int32>(td::Clocks::system());
+  std::vector<tos::PrivateKey> keys;
+  auto id = [&](size_t i) { return tos::adnl::AdnlNodeIdShort{keys[i].compute_short_id()}; };
+  auto admit_new = [&](std::optional<td::uint32> ipv4) {
+    keys.emplace_back(tos::privkeys::Ed25519::random());
+    Access::admit(overlay, signed_overlay_node(keys.back(), short_id, 0, now), ipv4);
+    return Access::has_peer(overlay, id(keys.size() - 1));
+  };
+
+  for (size_t i = 0; i < limit; ++i) {
+    ASSERT_TRUE(admit_new(first));
+  }
+  ASSERT_TRUE(!admit_new(first));
+  ASSERT_EQ(Access::admitted_at(overlay, first), limit);
+  // Another address has a budget of its own, and a peer without an address is not admitted at all.
+  ASSERT_TRUE(admit_new(second));
+  ASSERT_TRUE(!admit_new(std::nullopt));
+  ASSERT_EQ(Access::counted_addresses(overlay), 2u);
+
+  // A newer description of an admitted peer is neither refused nor counted again.
+  Access::admit(overlay, signed_overlay_node(keys[0], short_id, 2, now + 1), first);
+  ASSERT_TRUE(Access::has_peer(overlay, id(0)));
+  ASSERT_EQ(Access::admitted_at(overlay, first), limit);
+
+  // A removed peer gives its place back, once.
+  overlay.forget_peer(id(0));
+  overlay.forget_peer(id(0));
+  ASSERT_EQ(Access::admitted_at(overlay, first), limit - 1);
+  ASSERT_TRUE(admit_new(first));
+  ASSERT_TRUE(!admit_new(first));
+
+  for (size_t i = 0; i < keys.size(); ++i) {
+    overlay.forget_peer(id(i));
+  }
+  ASSERT_EQ(Access::counted_addresses(overlay), 0u);
 }
 
 TEST(Overlay, FastSyncExternalMessageNeighbours) {

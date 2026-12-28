@@ -145,7 +145,7 @@ pub struct VoteOfferCreateCmd {
     /// Do not require the new value to decode as the parameter's known type
     #[arg(long)]
     skip_value_check: bool,
-    /// Required to propose ConfigParam 49, 50 or 84: confirm that every current
+    /// Required to propose ConfigParam 46, 49, 50 or 84: confirm that every current
     /// validator runs a node that understands the parameter.
     #[arg(long)]
     assume_all_validators_upgraded: bool,
@@ -215,6 +215,7 @@ pub(crate) fn check_value_shape(param_id: i32, value: &chain_block::Cell) -> any
 /// that every validator has upgraded.
 pub(crate) fn require_schema_rollout(param_id: i32, assume_upgraded: bool) -> anyhow::Result<()> {
     if !matches!(param_id, 49 | 50)
+        && param_id != chain_block::VALIDATOR_REGISTRY_CONFIG_PARAM as i32
         && param_id != chain_block::SETTLEMENT_ASSETS_CONFIG_PARAM as i32
     {
         return Ok(());
@@ -2125,6 +2126,34 @@ mod offer_create_tests {
         // An index this tool has no type for, and a negative one, are not judged.
         assert!(check_value_shape(1000, &bad).is_ok());
         assert!(check_value_shape(-71, &bad).is_ok());
+    }
+
+    #[test]
+    fn a_validator_registry_value_must_have_the_exact_shape() {
+        let value = |tag: u8, bytes: usize, reference: bool| {
+            let mut builder = BuilderData::new();
+            builder.append_u8(tag).unwrap();
+            builder.append_raw(&vec![0x5a; bytes], bytes * 8).unwrap();
+            if reference {
+                builder.checked_append_reference(Default::default()).unwrap();
+            }
+            builder.into_cell().unwrap()
+        };
+        assert!(check_value_shape(46, &value(1, 32, false)).is_ok());
+        for bad in
+            [value(1, 33, false), value(1, 31, false), value(1, 32, true), value(2, 32, false)]
+        {
+            assert!(check_value_shape(46, &bad).is_err());
+        }
+        assert!(check_value_shape(46, &value(1, 32, false).as_library_cell()).is_err());
+    }
+
+    #[test]
+    fn a_validator_registry_value_needs_the_schema_rollout() {
+        let refused = require_schema_rollout(46, false).unwrap_err().to_string();
+        assert!(refused.contains("--assume-all-validators-upgraded"), "{refused}");
+        assert!(require_schema_rollout(46, true).is_ok());
+        assert!(require_schema_rollout(45, false).is_ok());
     }
 
     fn rules(critical: bool, mandatory: bool) -> ParameterRules {
