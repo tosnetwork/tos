@@ -68,6 +68,7 @@ VALUE_TOO_LOW = 120
 VALUE_TOO_LOW_FOR_SWEEP = 121
 CELL_UNDERFLOW = 9  # what end_parse and a short body raise
 NO_ENTRY_POINT = 11
+OUT_OF_GAS = -14
 
 MAX_ROWS = 64
 SET_SIZE = 21
@@ -77,7 +78,7 @@ SET_SIZE = 21
 GAS_PRICE = 500  # nanotos per unit of gas
 FORWARD_PRICE = 500_000  # one message whose body is in its root cell
 STORAGE_BIT_PRICE, STORAGE_CELL_PRICE = 1000, 500_000  # per 2^16 seconds
-FREEZE_DUE_LIMIT = TOS // 10
+FREEZE_DUE_LIMIT, DELETE_DUE_LIMIT = TOS // 10, TOS
 GENESIS_GAS_LINE = "32768000 1 *M 70 *M 10000 2500000 TM$0.1 TM$1.0 100 50000 config.mc_gas_prices!"
 GENESIS_FORWARD_LINE = "500000 32768000 3276800000 3/2 sg*/ 1/3 sg*/ 1/3 sg*/ config.mc_fwd_prices!"
 GENESIS_STORAGE_LINE = "0 135 1000 500000 config.storage_prices!"
@@ -181,7 +182,7 @@ def validator_set(ids, tag=0x12):
 
 def gas_prices(price=GAS_PRICE):
     c = Cell().uint(0xD1, 8).uint(100, 64).uint(100 * price, 64).uint(0xDE, 8)
-    limits = (price << 16, 10**6, 70 * 10**6, 10000, 2_500_000, FREEZE_DUE_LIMIT, TOS)
+    limits = (price << 16, 10**6, 70 * 10**6, 10000, 2_500_000, FREEZE_DUE_LIMIT, DELETE_DUE_LIMIT)
     for value in limits:
         c.uint(value, 64)
     return c
@@ -590,6 +591,18 @@ class Table(RegistryTest):
         self.assertEqual(len(chain.rows()), MAX_ROWS)
         chain.register(of(d[19]), d[19], d[19], value=MIN_VALUE, exit_code=VALUE_TOO_LOW_FOR_SWEEP)
 
+    def test_the_least_value_is_for_sets_of_up_to_21(self):
+        # The search costs gas for every member. With far larger sets the least value runs
+        # out of gas and nothing comes back; more value still works.
+        chain = self.chain(*(members(name, 50) for name in "abc"))
+        last = members("c", 50)[-1]
+        before = chain.accounts[REGISTRY]
+        tx = chain.send(message(of(last), REGISTRY, registration(last, last), MIN_VALUE))
+        self.assertTrue(tx["aborted"])
+        self.assertEqual((tx["exit"], tx["messages"], chain.rows()), (OUT_OF_GAS, [], {}))
+        chain.accounts[REGISTRY] = before
+        chain.register(of(last), last, last)
+
     def test_larger_sets_can_leave_no_room(self):
         # 21 is what isolation supports, not a rule of this contract. Above it a new row can
         # be refused; the rows that are there still work and nothing exceeds 64.
@@ -778,6 +791,79 @@ class Storage(RegistryTest):
             REPORT[f"rent of a year, {count} rows"] = rent
             self.assertLess(rent, {6: 11, 21: 23, 63: 56}[count] * TOS)
             self.assertGreater(rent, {6: 8, 21: 18, 63: 46}[count] * TOS)
+
+    def unpaid(self):
+        """21 rows and 10 TOS, which pay the rent for about 174 days."""
+        ids = members("unpaid")
+        chain = self.chain((), ids, balance=10 * TOS)
+        self.fill(chain, ids, OPERATOR[1])
+        return chain, ids
+
+    def state(self, chain):
+        return account_state(chain.accounts[REGISTRY])[0]
+
+    def test_a_message_deletes_a_frozen_registry_with_a_larger_debt(self):
+        chain, ids = self.unpaid()
+        rows, accounts, start = chain.rows(), dict(chain.accounts), chain.now
+        last_state = native.state_init(CODE, chain.data(REGISTRY))
+        empty_state = native.state_init(CODE, table())
+        anyone = account("anyone")
+
+        def frozen_after(days):
+            chain.accounts, chain.now = dict(accounts), start
+            chain.advance(days * DAY)
+            due = chain.send(message(anyone, REGISTRY, None, 0))["due"]
+            self.assertEqual(self.state(chain), "frozen")
+            return due
+
+        def restore(bounce, init=last_state):
+            return chain.send(message(anyone, REGISTRY, None, 20 * TOS, bounce, init=init))
+
+        # Up to the delete limit another message does no harm, and the last state restores.
+        self.assertLess(frozen_after(190), DELETE_DUE_LIMIT)
+        chain.send(message(anyone, REGISTRY, None, 0))
+        self.assertEqual(self.state(chain), "frozen")
+        restore(bounce=False)
+        self.assertEqual((self.state(chain), chain.rows()), ("active", rows))
+
+        # Above it, the last state still restores if it comes first and its value counts
+        # before the debt is taken, which the bounce flag prevents.
+        self.assertGreater(frozen_after(200), DELETE_DUE_LIMIT)
+        restore(bounce=False)
+        self.assertEqual((self.state(chain), chain.rows()), ("active", rows))
+        frozen_after(200)
+        restore(bounce=True)
+        self.assertEqual(self.state(chain), "none")
+
+        # Any other message deletes the account, and then the last state is refused.
+        frozen_after(200)
+        chain.send(message(anyone, REGISTRY, None, 0))
+        self.assertEqual(self.state(chain), "none")
+        self.assertIsNone(restore(bounce=False)["exit"])
+        self.assertEqual(self.state(chain), "uninit")
+        # Only the empty table fits the address, and every owner starts again.
+        self.assertEqual(restore(bounce=False, init=empty_state)["exit"], 0)
+        self.assertEqual((self.state(chain), chain.rows()), ("active", {}))
+        chain.register(OPERATOR, ids[0], OPERATOR[1], exit_code=NOT_AUTHORIZED)
+        chain.register(of(ids[0]), ids[0], OPERATOR[1])
+        chain.register(OPERATOR, ids[0], OPERATOR[1], IP + 1)
+        self.assertEqual(chain.rows(), {ids[0]: (IP + 1, PORT, OPERATOR[1])})
+
+    def test_a_plain_deposit_in_time_keeps_the_registry(self):
+        chain, ids = self.unpaid()
+        rows, before = chain.rows(), chain.accounts[REGISTRY]
+        # Long past both limits, but no message has frozen the account yet.
+        chain.advance(260 * DAY)
+        tx = chain.send(message(account("anyone"), REGISTRY, None, 20 * TOS, bounce=False))
+        self.assertEqual((tx["exit"], tx["due"]), (0, 0))
+        self.assertEqual((self.state(chain), chain.rows()), ("active", rows))
+        chain.register(OPERATOR, ids[0], OPERATOR[1], IP + 1)
+        # The same deposit with the bounce flag comes back, and the account is frozen.
+        chain.accounts[REGISTRY] = before
+        tx = chain.send(message(account("anyone"), REGISTRY, None, 20 * TOS, bounce=True))
+        self.assertEqual([m["bounced"] for m in tx["messages"]], [True])
+        self.assertGreater(tx["due"], DELETE_DUE_LIMIT)
+        self.assertEqual(self.state(chain), "frozen")
 
     def test_debt_freezes_the_account_and_a_deposit_restores_it(self):
         me, other = members("debt", 2)

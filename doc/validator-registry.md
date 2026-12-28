@@ -25,7 +25,7 @@ All accounts are on the masterchain, so only their 256-bit ids are stored. `ipv4
 | Get-method | Returns |
 | --- | --- |
 | `get_row(validator_id)` | `-1, ipv4, port, operator`; four zeros without a row |
-| `get_min_value(sweep)` | The least value of a registration at the current prices. Ask with `sweep = 0` to change a row, and with `sweep = -1` for a new row: the table can fill up before the message arrives |
+| `get_min_value(sweep)` | The least value of a registration at the current prices. Ask with `sweep = 0` to change a row, and with `sweep = -1` for a new row: the table can fill up before the message arrives. Holds for validator sets of up to 21 members |
 
 ## Who can write a row
 
@@ -40,7 +40,14 @@ The sender must be on the masterchain.
 The table has 64 rows. When it is full, a new row first removes every row whose account is
 in none of the parameters 32, 34 and 36. Three sets of 21 validators leave at most 62 rows,
 so a new one always fits. With larger sets a new row can be refused with 114; the rows that
-exist can still be changed. A row that was removed is opened again by the staking account
+exist can still be changed.
+
+The least values are for sets of up to 21 members, the cap at launch. The search for the
+account costs gas for every member, so above about 30 members a new row sent with the least
+value can run out of gas. Then nothing is written and nothing is returned. Send more than the
+least value for larger sets; the rest comes back.
+
+A row that was removed is opened again by the staking account
 only, so an operator that has been replaced does not come back.
 
 | Exit code | Meaning |
@@ -113,10 +120,30 @@ storage rent:
 | 21 | 21.0 |
 | 63 | 52.6 |
 
-An account whose debt exceeds 0.1 TOS is frozen by the next message, and the message is sent
-back. A deposit that carries the last code and data as its StateInit restores it with all
-rows. Registrations do not pay the rent. Any account can: send value with an empty body
-and without the bounce flag, which also settles a debt.
+### Paying the rent
+
+**Top up with a plain deposit before the balance runs out**: value with an empty body and
+without the bounce flag. Anyone can send it, and it also settles a debt. A registration
+does not top up the contract, and a message with the bounce flag does not pay overdue rent,
+whatever its value.
+
+The debt is checked when a message arrives, not when the balance runs out:
+
+| Debt | What a message that does not pay it does |
+| --- | --- |
+| up to 0.1 TOS | It is handled as usual |
+| above 0.1 TOS | It freezes the contract, and comes back if it has the bounce flag and enough value |
+| above 1 TOS, already frozen | It **deletes** the contract with all rows |
+
+A plain deposit that covers the debt keeps a contract that is not frozen yet, however late
+it is. A frozen one also needs its last code and data, as the StateInit of the plain deposit;
+then all rows are back. With the bounce flag the same message would delete it once the debt
+is above 1 TOS. Since any message from anyone can do that, count on restoring only up to
+1 TOS of debt. With 21 rows that is about 16 days after the freeze becomes possible: with
+10 TOS, the contract can be frozen from about day 176 and deleted from about day 192.
+
+After a deletion the last state is refused, because it does not fit the address. Only the
+empty table can be deployed there again, and every owner has to authorize an operator again.
 
 ## Address and deployment
 
