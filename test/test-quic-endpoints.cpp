@@ -40,7 +40,6 @@ using namespace tos;
 using adnl::AdnlNodeIdShort;
 using adnl::QuicEndpointSource;
 using adnl::QuicEndpointTable;
-using quic::DialMemory;
 
 AdnlNodeIdShort peer_id(int seed) {
   td::Bits256 id = td::Bits256::zero();
@@ -196,43 +195,22 @@ std::vector<int> ports(const std::vector<td::IPAddress> &addresses) {
   return result;
 }
 
-TEST(QuicDialPlan, AChangedAddressIsTriedFirstOnce) {
+TEST(QuicDialPlan, StatedAddressesInOrder) {
   QuicEndpointTable table;
-  DialMemory memory;
-  table.set(registry, 1, {{peer_id(1), address(1)}}).ensure();
+  auto order = [&] { return ports(quic::stated_addresses(table.get(peer_id(1)))); };
+  ASSERT_TRUE(order().empty());
   table.set(custom, 1, {{peer_id(1), address(11)}}).ensure();
-  auto plan = memory.plan(table.get(peer_id(1)));
-  ASSERT_TRUE((std::vector<int>{1, 11}) == ports(plan.changed));
-  ASSERT_TRUE((std::vector<int>{1, 11}) == ports(plan.listed));
-  ASSERT_TRUE(memory.plan(table.get(peer_id(1))).changed.empty());
+  table.set(registry, 1, {{peer_id(1), address(1)}}).ensure();
+  ASSERT_TRUE((std::vector<int>{1, 11}) == order());
 
+  // One that has just changed goes first, and the one it replaced last.
+  table.set(custom, 2, {{peer_id(1), address(12)}}).ensure();
+  ASSERT_TRUE((std::vector<int>{12, 1, 11}) == order());
   table.set(registry, 2, {{peer_id(1), address(2)}}).ensure();
-  plan = memory.plan(table.get(peer_id(1)));
-  ASSERT_TRUE((std::vector<int>{2}) == ports(plan.changed));
-  ASSERT_TRUE((std::vector<int>{2, 11, 1}) == ports(plan.listed));
-  ASSERT_TRUE(plan.lists(address(1)));
-  ASSERT_TRUE(!plan.lists(address(3)));
-  ASSERT_TRUE(memory.plan(table.get(peer_id(1))).changed.empty());
-}
+  ASSERT_TRUE((std::vector<int>{2, 12, 1}) == order());
 
-// An address that only a new DHT query gave replaces the dead one the search keeps answering, until it
-// fails itself or the search has news.
-TEST(QuicDialPlan, AFoundAddressStandsInForTheDeadOne) {
-  DialMemory memory;
-  ASSERT_EQ(1, memory.searched_address(address(1)).ok().get_port());
-  memory.found = address(5);
-  memory.found_instead_of = address(1);
-  ASSERT_EQ(5, memory.searched_address(address(1)).ok().get_port());
-  ASSERT_EQ(5, memory.searched_address(td::Status::Error("timeout")).ok().get_port());
-  memory.on_failure(address(1));
-  ASSERT_EQ(5, memory.searched_address(address(1)).ok().get_port());
-  memory.on_failure(address(5));
-  ASSERT_EQ(1, memory.searched_address(address(1)).ok().get_port());
-
-  memory.found = address(5);
-  memory.found_instead_of = address(1);
-  ASSERT_EQ(2, memory.searched_address(address(2)).ok().get_port());
-  ASSERT_EQ(1, memory.searched_address(address(1)).ok().get_port());
+  td::Time::jump_in_future(td::Time::now() + kPreviousLifetime + 1.0);
+  ASSERT_TRUE((std::vector<int>{2, 12}) == order());
 }
 
 // A peer table with a scripted DHT.

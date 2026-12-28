@@ -730,7 +730,6 @@ void QuicSender::alarm() {
   }
   if (next_dial_backoff_gc_.is_in_past(now)) {
     dial_backoff_.gc(now.at());
-    gc_dial_memories();
     next_dial_backoff_gc_ = td::Timestamp::in(kDialBackoffGcPeriod);
   }
   update_alarm();
@@ -1021,26 +1020,6 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
   }
 
   auto known = co_await ask(adnl_, &adnl::AdnlPeerTable::get_quic_endpoints, path.second);
-  auto memory = get_dial_memory(path);
-  auto plan = memory->plan(known);
-
-  // The address a search gives without a new DHT query. A peer with none is looked up in the DHT here.
-  auto find_searched = [&]() -> td::actor::Task<td::IPAddress> {
-    if (memory->found && !memory->found_instead_of) {
-      co_return *memory->found;
-    }
-    auto node = co_await ask(adnl_, &adnl::Adnl::get_peer_node, path.first, path.second).wrap();
-    auto address = node.is_ok() ? get_ip_address(node.ok()) : td::Result<td::IPAddress>(node.move_as_error());
-    co_return memory->searched_address(std::move(address));
-  };
-  // The search may take long, so nothing here waits for it: it is asked once these have failed.
-  std::vector<td::IPAddress> order = plan.changed;
-  if (memory->last_success &&
-      (plan.lists(*memory->last_success) || (memory->last_success_was_searched && known.search_allowed))) {
-    order.push_back(*memory->last_success);
-  }
-  order.insert(order.end(), plan.listed.begin(), plan.listed.end());
-
   std::vector<td::IPAddress> tried;
   auto last_error = td::Status::Error(kQuicDialRefused, kNoConfiguredEndpoint);
   auto try_address = [&](td::IPAddress address) -> td::actor::Task<bool> {
@@ -1050,17 +1029,15 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
     tried.push_back(address);
     auto result = co_await dial_address(path, conn, address).wrap();
     if (result.is_ok()) {
-      memory->last_success = address;
-      memory->last_success_was_searched = !plan.lists(address);
       co_return true;
     }
     LOG(DEBUG) << "Dial of " << path << " at " << address << " failed: " << result.error();
-    memory->on_failure(address);
     last_error = result.move_as_error();
     co_return false;
   };
 
-  for (const auto &address : order) {
+  // A search may take long, so the stated addresses do not wait for one.
+  for (const auto &address : stated_addresses(known)) {
     if (co_await try_address(address)) {
       co_return td::Unit{};
     }
@@ -1068,27 +1045,25 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
   if (!known.search_allowed) {
     co_return std::move(last_error);
   }
-  auto searched = co_await find_searched().wrap();
-  if (searched.is_ok()) {
-    if (co_await try_address(searched.ok())) {
+  // What this node knows of the peer otherwise. A peer with no address at all is looked up in the DHT.
+  auto node = co_await ask(adnl_, &adnl::Adnl::get_peer_node, path.first, path.second).wrap();
+  auto address = node.is_ok() ? get_ip_address(node.ok()) : td::Result<td::IPAddress>(node.move_as_error());
+  if (address.is_ok()) {
+    if (co_await try_address(address.ok())) {
       co_return td::Unit{};
     }
   }
   if (tried.empty()) {
-    co_return searched.move_as_error();
+    co_return address.move_as_error();
   }
 
   // Every address known here is dead, so the peer may have moved. Its new address is dialled within this
   // round, before the failure counts.
-  auto node = co_await ask(adnl_, &adnl::AdnlPeerTable::search_quic_peer, path.second).wrap();
+  node = co_await ask(adnl_, &adnl::AdnlPeerTable::search_quic_peer, path.second).wrap();
   if (node.is_ok()) {
-    if (auto address = get_ip_address(node.ok()); address.is_ok()) {
+    address = get_ip_address(node.ok());
+    if (address.is_ok()) {
       if (co_await try_address(address.ok())) {
-        memory->found = address.ok();
-        memory->found_instead_of.reset();
-        if (searched.is_ok()) {
-          memory->found_instead_of = searched.ok();
-        }
         co_return td::Unit{};
       }
     }
@@ -1113,26 +1088,6 @@ td::actor::Task<td::Unit> QuicSender::dial_address(AdnlPath path, std::shared_pt
   CHECK(by_cid_.emplace(connection_id, conn).second);
   // The server ends every handshake within 5 seconds, one way or the other.
   co_return co_await std::move(finished);
-}
-
-std::shared_ptr<DialMemory> QuicSender::get_dial_memory(AdnlPath path) {
-  auto it = dial_memories_.find(path);
-  if (it == dial_memories_.end()) {
-    auto memory = std::make_shared<DialMemory>();
-    if (dial_memories_.size() >= kMaxDialMemories) {
-      return memory;
-    }
-    it = dial_memories_.emplace(path, std::move(memory)).first;
-  }
-  it->second->used_at = td::Timestamp::now();
-  return it->second;
-}
-
-void QuicSender::gc_dial_memories() {
-  auto oldest = td::Time::now() - kDialMemoryLifetime;
-  std::erase_if(dial_memories_, [&](const auto &entry) {
-    return entry.second->used_at.at() < oldest && !outbound_.contains(entry.first);
-  });
 }
 
 void QuicSender::finish_connection_init(const std::shared_ptr<Connection> &connection, td::Result<td::Unit> result) {

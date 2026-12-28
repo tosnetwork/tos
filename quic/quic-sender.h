@@ -156,11 +156,6 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   // handshake with the peer or by the periodic collection below.
   DialBackoff<AdnlPath> dial_backoff_;
   static constexpr double kDialBackoffGcPeriod = 60.0;
-  // What is remembered between the dials of a path. An entry goes an hour after its last dial once the
-  // path has no connection; in a full table a new path is dialled without a memory.
-  static constexpr double kDialMemoryLifetime = 3600.0;
-  static constexpr size_t kMaxDialMemories = kDialBackoffMaxEntries;
-  std::map<AdnlPath, std::shared_ptr<DialMemory>> dial_memories_;
   td::Timestamp next_dial_backoff_gc_;
 
   void start_up() override;
@@ -191,8 +186,6 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   void on_dial_round_failed(AdnlPath path, const std::shared_ptr<Connection>& connection, td::Status status);
   td::actor::Task<td::Unit> dial_round(AdnlPath path, std::shared_ptr<Connection> conn);
   td::actor::Task<td::Unit> dial_address(AdnlPath path, std::shared_ptr<Connection> conn, td::IPAddress address);
-  std::shared_ptr<DialMemory> get_dial_memory(AdnlPath path);
-  void gc_dial_memories();
   void finish_connection_init(const std::shared_ptr<Connection>& connection, td::Result<td::Unit> result);
 
   td::Result<td::Unit> on_connected_inner(td::actor::ActorId<QuicServer> server, QuicConnectionId cid,
