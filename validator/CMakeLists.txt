@@ -147,6 +147,8 @@ set(FULL_NODE_SOURCE
   full-node.h
   full-node.hpp
   full-node.cpp
+  full-node-query-handler.h
+  full-node-query-handler.cpp
   full-node-shard.h
   full-node-shard-admission.h
   full-node-shard.hpp
