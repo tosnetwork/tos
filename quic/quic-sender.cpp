@@ -1106,18 +1106,6 @@ void QuicSender::update_replacements(const Connection *just_dialled) {
     }
     return &entry->current;
   };
-  // A dial to an address that is not stated any more ends here. The peer keeps one connection from this
-  // node, the last whose handshake completes, so this one would cost it the good one.
-  for (const auto &[path, replacement] : replacements_) {
-    const auto &dialling = replacement.dialling;
-    if (!dialling || dialling->is_ready || !by_cid_.contains(dialling->cid)) {
-      continue;
-    }
-    auto *entry = authoritative_endpoint(path.second);
-    if (entry == nullptr || entry->current.address != dialling->remote) {
-      td::actor::send_closure(dialling->server, &QuicServer::close_connection, dialling->cid);
-    }
-  }
   std::erase_if(replacements_,
                 [&](const auto &entry) { return !entry.second.dialling && target_of(entry.first) == nullptr; });
   next_replacement_at_ = {};
@@ -1174,8 +1162,9 @@ td::actor::Task<td::Unit> QuicSender::replace_connection(AdnlPath path, std::sha
       // The old connection has gone meanwhile, and callers already wait for a dial of their own.
       td::actor::send_closure(fresh->server, &QuicServer::close_connection, fresh->cid);
     } else {
-      // The peer has dropped the old connection by now, so this one is used even if the stated address
-      // changed at the last moment.
+      // A peer keeps one connection from this node, the last whose handshake completes, and drops the
+      // older one without notice. So this one is used even if the statement has changed since. It is
+      // then replaced like any other.
       std::shared_ptr<Connection> old;
       if (it != outbound_.end()) {
         old = std::move(it->second);
