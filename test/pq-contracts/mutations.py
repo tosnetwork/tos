@@ -23,11 +23,17 @@ FUNC_LIB = ROOT / "crypto/smartcont/pq-quorum-signatures.fc"
 TOL_LIB = ROOT / "crypto/smartcont/tol-stdlib/pq-quorum-signatures.tol"
 # Build-consistency checks fail on any change to the compiled source, so they are not
 # evidence that a mutant's removed guard was noticed.
-CONSISTENCY_TESTS = {"test_deploy_script_embeds_this_build"}
+CONSISTENCY_TESTS = {
+    "test_deploy_script_embeds_this_build",
+    "test_pinned_vectors_are_this_build",
+    "test_scripts_deploy_and_register_through_the_pool",
+}
 WALLET = ROOT / "crypto/smartcont/pq-highload-wallet-code.fc"
+REGISTRY = ROOT / "crypto/smartcont/validator-registry.fc"
 HIGHLOAD = ("test_pq_highload.py", ())
 QUORUM_FUNC = ("test_pq_quorum.py", ("--harness", str(HERE / "pq-quorum-harness.fc")))
 QUORUM_TOL = ("test_pq_quorum.py", ("--harness", str(HERE / "pq-quorum-harness.tol")))
+REGISTRY_SUITE = ("test_validator_registry.py", ())
 
 # (name, file, old text, replacement, suite)
 MUTATIONS = [
@@ -415,6 +421,244 @@ MUTATIONS = [
         "0x544f532d50512d51554f52554d2d7631",
         "0x544f532d50512d51554f52554d2d7632",
         QUORUM_TOL,
+    ),
+    (
+        "registry-bounced",
+        REGISTRY,
+        "  if (flags & MSG_FLAG_BOUNCED) {\n    return (); ;; this contract sends nothing bounceable, so there is nothing to restore\n  }\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-deposit",
+        REGISTRY,
+        "  if (in_msg_body.slice_empty?()) {\n    return (); ;; a deposit towards the storage rent\n  }\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-least-value",
+        REGISTRY,
+        "  throw_unless(error::value_too_low, msg_value >= required_value(gas::without_sweep));\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-operation",
+        REGISTRY,
+        "  throw_unless(error::bad_op, in_msg_body~load_uint(32) == op::register);\n",
+        "  in_msg_body~load_uint(32);\n",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-body-consumed",
+        REGISTRY,
+        "  in_msg_body.end_parse();\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-address-and-port",
+        REGISTRY,
+        "  throw_unless(error::bad_address, (ipv4 == 0) == (port == 0));\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-sender-workchain",
+        REGISTRY,
+        "  throw_unless(error::sender_workchain, sender_workchain == masterchain);\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-operator-names-itself",
+        REGISTRY,
+        "  throw_unless(error::operator_not_sender, is_staking_account | (new_operator == sender));\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-data-tag",
+        REGISTRY,
+        "  throw_unless(error::bad_data, ds~load_uint(8) == data_tag);\n",
+        "  ds~load_uint(8);\n",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-data-consumed",
+        REGISTRY,
+        "  ds.end_parse();\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-row-operator",
+        REGISTRY,
+        "    throw_unless(error::not_authorized, is_staking_account | (current_operator == sender));\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-row-opened-by-account",
+        REGISTRY,
+        "    throw_unless(error::not_authorized, is_staking_account);\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-staking-account-rights",
+        REGISTRY,
+        "is_staking_account | (current_operator == sender)",
+        "current_operator == sender",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-elected",
+        REGISTRY,
+        "      throw_unless(error::not_elected, is_member?(param::next_validators, validator_id));\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-elected-now",
+        REGISTRY,
+        "    ifnot (is_member?(param::current_validators, validator_id)) {",
+        "    ifnot (0) {",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-elected-next",
+        REGISTRY,
+        "throw_unless(error::not_elected, is_member?(param::next_validators, validator_id))",
+        "throw(error::not_elected)",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-validator-set-tag",
+        REGISTRY,
+        "  throw_unless(error::bad_validator_set, vs~load_uint(8) == validators_ext_tag);\n",
+        "  vs~load_uint(8);\n",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-sweep-value",
+        REGISTRY,
+        "      throw_unless(error::value_too_low_for_sweep, msg_value >= required_value(gas::with_sweep));\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-table-full",
+        REGISTRY,
+        "      throw_unless(error::table_full, count < max_rows);\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-table-size",
+        REGISTRY,
+        "const int max_rows = 64;",
+        "const int max_rows = 65;",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-sweep-current",
+        REGISTRY,
+        "  (cell kept, int count) = keep_members(rows, new_dict(), 0, param::current_validators);\n",
+        "  (cell kept, int count) = (new_dict(), 0);\n",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-sweep-next",
+        REGISTRY,
+        "  (kept, count) = keep_members(rows, kept, count, param::next_validators);\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-sweep-previous",
+        REGISTRY,
+        "  return keep_members(rows, kept, count, param::previous_validators);\n",
+        "  return (kept, count);\n",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-sweep-counts-once",
+        REGISTRY,
+        "        count -= added;\n",
+        "        count += 1;\n",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-row-counted",
+        REGISTRY,
+        "    count += 1;\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-gas-without-sweep",
+        REGISTRY,
+        "const int gas::without_sweep = 60000;",
+        "const int gas::without_sweep = 6000;",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-gas-with-sweep",
+        REGISTRY,
+        "const int gas::with_sweep = 500000;",
+        "const int gas::with_sweep = 300000;",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-rent-reserved",
+        REGISTRY,
+        "  raw_reserve(max(0, own_balance() - msg_value), RESERVE_AT_MOST);\n",
+        "",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-refund-carries-the-rest",
+        REGISTRY,
+        "SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS",
+        "SEND_MODE_IGNORE_ERRORS",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-refund-not-bounceable",
+        REGISTRY,
+        ".store_uint(0x10, 6)",
+        ".store_uint(0x18, 6)",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-row-written-before-failure",
+        REGISTRY,
+        "  save_data(salt, count, rows);\n",
+        "  save_data(salt, count, rows);\n  commit();\n  throw(1);\n",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-no-gas-from-balance",
+        REGISTRY,
+        "  slice sender_address = cs~load_msg_addr();\n",
+        "  slice sender_address = cs~load_msg_addr();\n  accept_message();\n",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-code-is-fixed",
+        REGISTRY,
+        "  slice sender_address = cs~load_msg_addr();\n",
+        "  slice sender_address = cs~load_msg_addr();\n  set_code(in_msg_full);\n",
+        REGISTRY_SUITE,
+    ),
+    (
+        "registry-no-external-entry",
+        REGISTRY,
+        ";; (-1, ipv4, port, operator), or four zeros",
+        "() recv_external(slice in_msg) impure {\n}\n\n;; (-1, ipv4, port, operator), or four zeros",
+        REGISTRY_SUITE,
     ),
 ]
 

@@ -1,0 +1,965 @@
+/*
+    This file is part of TOS Blockchain Library.
+
+    TOS Blockchain Library is free software: you can redistribute it and/or modify
+    it under the terms of the GNU Lesser General Public License as published by
+    the Free Software Foundation, either version 2 of the License, or
+    (at your option) any later version.
+
+    TOS Blockchain Library is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU Lesser General Public License for more details.
+
+    You should have received a copy of the GNU Lesser General Public License
+    along with TOS Blockchain Library.  If not, see <http://www.gnu.org/licenses/>.
+
+    Copyright 2025-2026 TOS Blockchain Teams
+*/
+// How the production shard actor serves download queries: what each query asks
+// of the validator manager, what it is answered, and what admission refuses.
+// The overlay manager and the validator manager are stand-ins that record what
+// they are asked.
+//
+// And how the production full node catches up with the masterchain: it takes
+// one block after another through its masterchain shard, and tells the manager
+// once that the first sync is complete.
+
+#include <atomic>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "auto/tl/tos_api.hpp"
+#include "block/workchain-execution-dispatch.h"
+#include "keyring/keyring.h"
+#include "overlay/overlays.h"
+#include "td/actor/actor.h"
+#include "td/utils/JsonBuilder.h"
+#include "td/utils/Time.h"
+#include "td/utils/port/Clocks.h"
+#include "td/utils/port/path.h"
+#include "td/utils/tests.h"
+#include "tl-utils/tl-utils.hpp"
+#include "tos/tos-tl.hpp"
+#include "validator/fabric.h"
+#include "validator/full-node-shard.hpp"
+#include "validator/full-node.hpp"
+#include "validator/impl/applied-ext-message-cleanup.hpp"
+#include "validator/impl/ext-message-pool.hpp"
+#include "validator/manager.hpp"
+
+namespace {
+
+using namespace tos;
+using namespace tos::validator;
+using namespace tos::validator::fullnode;
+
+td::Bits256 bits(td::uint8 fill) {
+  td::Bits256 value;
+  value.as_slice().fill(static_cast<char>(fill));
+  return value;
+}
+
+const adnl::AdnlNodeIdShort kLocal{bits(0xb1)};
+const adnl::AdnlNodeIdShort kPeer{bits(0xb2)};
+const adnl::AdnlNodeIdShort kOtherPeer{bits(0xb3)};
+
+BlockIdExt masterchain_block(BlockSeqno seqno) {
+  return BlockIdExt{masterchainId, shardIdAll, seqno, bits(static_cast<td::uint8>(seqno)), bits(0x5a)};
+}
+const BlockIdExt kBlock = masterchain_block(7);
+const BlockIdExt kZeroState = masterchain_block(0);
+const BlockIdExt kShardBlock{basechainId, shardIdAll, 9, bits(0x21), bits(0x22)};
+
+// The overlay manager's stand-in: it keeps the messages sent and drops the rest.
+class Overlays final : public overlay::Overlays {
+ public:
+  std::vector<std::string> messages;
+
+  void send_message(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                    td::BufferSlice data) override {
+    CHECK(dst == kPeer);
+    messages.push_back(data.as_slice().str());
+  }
+  // The peers the overlay knows, and the queries sent to them by name.
+  std::vector<adnl::AdnlNodeIdShort> peers;
+  struct Query {
+    adnl::AdnlNodeIdShort to;
+    adnl::AdnlNodeIdShort from;
+    td::int32 type;
+  };
+  std::map<std::string, std::vector<Query>> queries;
+  // The peers that say what they support, and what each of them says.
+  std::map<adnl::AdnlNodeIdShort, std::string> capabilities;
+  std::map<overlay::OverlayIdShort, std::unique_ptr<Callback>> callbacks;
+  // How often one peer was asked for, as a download without a neighbour does.
+  size_t single_lookups = 0;
+
+  void get_overlay_random_peers(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::uint32 count,
+                                td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) override {
+    single_lookups += count == 1;
+    promise.set_value(std::vector<adnl::AdnlNodeIdShort>(peers));
+  }
+  void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, overlay::OverlayIdShort, std::string name,
+                  td::Promise<td::BufferSlice> promise, td::Timestamp, td::BufferSlice query, td::uint64) override {
+    queries[name].push_back({dst, src, td::as<td::int32>(query.data())});
+    auto answer = capabilities.find(dst);
+    if (name == "get_prepare_block" && answer != capabilities.end()) {
+      promise.set_value(td::BufferSlice(answer->second));
+    } else {
+      promise.set_error(td::Status::Error("no network in this test"));
+    }
+  }
+  void update_dht_node(td::actor::ActorId<dht::Dht>) override {
+  }
+  void create_public_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::unique_ptr<Callback>,
+                             overlay::OverlayPrivacyRules, td::string) override {
+  }
+  void create_public_overlay_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdFull id, std::unique_ptr<Callback> callback,
+                                overlay::OverlayPrivacyRules, td::string, overlay::OverlayOptions) override {
+    callbacks[id.compute_short_id()] = std::move(callback);
+  }
+  void create_semiprivate_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
+                                  std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
+                                  std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, td::string,
+                                  overlay::OverlayOptions) override {
+  }
+  void create_private_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
+                              std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, std::string) override {
+  }
+  void create_private_overlay_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
+                                 std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, std::string,
+                                 overlay::OverlayOptions) override {
+  }
+  void delete_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdShort) override {
+  }
+  void send_broadcast(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::BufferSlice) override {
+  }
+  void send_broadcast_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash, td::uint32,
+                         td::BufferSlice) override {
+  }
+  void send_broadcast_fec(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, td::BufferSlice) override {
+  }
+  void send_broadcast_fec_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash, td::uint32,
+                             td::BufferSlice) override {
+  }
+  void send_broadcast_fec_with_extra(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash, td::uint32,
+                                     td::BufferSlice, td::BufferSlice) override {
+  }
+  void send_broadcast_plumtree_fec(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash, td::uint32,
+                                   td::BufferSlice) override {
+  }
+  void send_broadcast_plumtree(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash, td::uint32, td::Bits256,
+                               td::BufferSlice) override {
+  }
+  void get_plumtree_stats_records(
+      adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+      td::Promise<std::vector<tl_object_ptr<tos_api::overlay_plumtreeStatsRecord>>> promise) override {
+    promise.set_value({});
+  }
+  void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, overlay::OverlayPrivacyRules) override {
+  }
+  void update_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash,
+                          std::shared_ptr<overlay::Certificate>) override {
+  }
+  void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                 overlay::OverlayMemberCertificate) override {
+  }
+  void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
+                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate) override {
+  }
+  void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override {
+    promise.set_error(td::Status::Error("no stats"));
+  }
+  void get_overlay_neighbours_count(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                    td::Promise<td::uint32> promise) override {
+    promise.set_value(td::uint32{0});
+  }
+  void forget_peer(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, adnl::AdnlNodeIdShort) override {
+  }
+};
+
+// A stored block, as far as a download reads it.
+class StoredBlock final : public BlockData {
+ public:
+  explicit StoredBlock(BlockIdExt id) : id_(id) {
+  }
+  StoredBlock *make_copy() const override {
+    return new StoredBlock(id_);
+  }
+  td::BufferSlice data() const override {
+    return td::BufferSlice("data");
+  }
+  FileHash file_hash() const override {
+    return id_.file_hash;
+  }
+  BlockIdExt block_id() const override {
+    return id_;
+  }
+  td::Ref<vm::Cell> root_cell() const override {
+    return {};
+  }
+
+ private:
+  BlockIdExt id_;
+};
+
+// How the validator manager's stand-in answers the reads of a query.
+enum class Answers {
+  found,    // with data, and with a handle that has everything
+  missing,  // with an error
+  held,     // not until the test says so
+};
+
+// The production validator manager with its start-up suppressed. It records
+// every read a query handler asks of it, with the arguments.
+class Manager final : public ValidatorManagerImpl {
+ public:
+  Manager(BlockIdExt zero_id, std::string root)
+      : ValidatorManagerImpl(ValidatorManagerOptions::create(zero_id, zero_id), std::move(root), {}, {}, {}, {}) {
+  }
+  void start_up() override {
+  }
+
+  Answers answers = Answers::missing;
+  std::vector<std::string> calls;
+  std::vector<std::function<void()>> held;
+
+  void get_next_block(BlockIdExt id, td::Promise<BlockHandle> promise) override {
+    answer("get_next_block " + id.to_str(), std::move(promise), [id] { return full_handle(id); });
+  }
+  void get_block_handle(BlockIdExt id, bool force, td::Promise<BlockHandle> promise) override {
+    if (auto it = stored.find(id); it != stored.end()) {
+      promise.set_value(BlockHandle{it->second});
+      return;
+    }
+    answer("get_block_handle " + id.to_str() + (force ? " force" : ""), std::move(promise),
+           [id] { return full_handle(id); });
+  }
+  void get_block_data(BlockHandle handle, td::Promise<td::BufferSlice> promise) override {
+    data("get_block_data " + handle->id().to_str(), std::move(promise));
+  }
+  void get_block_proof(BlockHandle handle, td::Promise<td::BufferSlice> promise) override {
+    data("get_block_proof " + handle->id().to_str(), std::move(promise));
+  }
+  void get_block_proof_link(BlockHandle handle, td::Promise<td::BufferSlice> promise) override {
+    data("get_block_proof_link " + handle->id().to_str(), std::move(promise));
+  }
+  void get_key_block_proof(BlockIdExt id, td::Promise<td::BufferSlice> promise) override {
+    data("get_key_block_proof " + id.to_str(), std::move(promise));
+  }
+  void get_key_block_proof_link(BlockIdExt id, td::Promise<td::BufferSlice> promise) override {
+    data("get_key_block_proof_link " + id.to_str(), std::move(promise));
+  }
+  void check_zero_state_exists(BlockIdExt id, td::Promise<bool> promise) override {
+    answer("check_zero_state_exists " + id.to_str(), std::move(promise), [] { return true; });
+  }
+  void get_zero_state(BlockIdExt id, td::Promise<td::BufferSlice> promise) override {
+    data("get_zero_state " + id.to_str(), std::move(promise));
+  }
+  void get_persistent_state_size(BlockIdExt id, BlockIdExt mc_id, PersistentStateType type,
+                                 td::Promise<td::uint64> promise) override {
+    answer("get_persistent_state_size " + id.to_str() + " " + mc_id.to_str() + " " +
+               persistent_state_type_to_string(id.shard_full(), type),
+           std::move(promise), [] { return td::uint64{77}; });
+  }
+  void get_persistent_state_slice(BlockIdExt id, BlockIdExt mc_id, PersistentStateType type, td::int64 offset,
+                                  td::int64 max_length, td::Promise<td::BufferSlice> promise) override {
+    data("get_persistent_state_slice " + id.to_str() + " " + mc_id.to_str() + " " +
+             persistent_state_type_to_string(id.shard_full(), type) + " " + std::to_string(offset) + " " +
+             std::to_string(max_length),
+         std::move(promise));
+  }
+  void get_next_key_blocks(BlockIdExt id, td::uint32 count, td::Promise<std::vector<BlockIdExt>> promise) override {
+    answer("get_next_key_blocks " + id.to_str() + " " + std::to_string(count), std::move(promise),
+           [] { return std::vector<BlockIdExt>{masterchain_block(8)}; });
+  }
+  void get_archive_id(BlockSeqno seqno, ShardIdFull prefix, td::Promise<td::uint64> promise) override {
+    answer("get_archive_id " + std::to_string(seqno) + " " + prefix.to_str(), std::move(promise),
+           [] { return td::uint64{99}; });
+  }
+  void get_archive_slice(td::uint64 id, td::uint64 offset, td::uint32 limit,
+                         td::Promise<td::BufferSlice> promise) override {
+    data("get_archive_slice " + std::to_string(id) + " " + std::to_string(offset) + " " + std::to_string(limit),
+         std::move(promise));
+  }
+
+  // Blocks a download finds in the database, and the order they were taken in.
+  std::map<BlockIdExt, BlockHandle> stored;
+  std::vector<BlockSeqno> taken;
+  void get_block_data_from_db(ConstBlockHandle handle, td::Promise<td::Ref<BlockData>> promise) override {
+    promise.set_value(td::Ref<BlockData>{td::Ref<StoredBlock>{true, handle->id()}});
+  }
+  void validate_block(ReceivedBlock block, td::Promise<BlockHandle> promise) override {
+    taken.push_back(block.id.seqno());
+    promise.set_value(BlockHandle{stored.at(block.id)});
+  }
+
+  std::unique_ptr<Callback> callback;
+  size_t sync_completions = 0;
+  void install_callback(std::unique_ptr<Callback> value, td::Promise<td::Unit> promise) override {
+    callback = std::move(value);
+    promise.set_value(td::Unit());
+  }
+  void sync_complete(td::Promise<td::Unit> promise) override {
+    sync_completions++;
+    promise.set_value(td::Unit());
+  }
+  void register_stats_provider(
+      td::uint64, std::string,
+      std::function<void(td::Promise<std::vector<std::pair<std::string, std::string>>>)>) override {
+  }
+  void unregister_stats_provider(td::uint64) override {
+  }
+
+  void release() {
+    for (auto &answer : std::exchange(held, {})) {
+      answer();
+    }
+  }
+
+ private:
+  static BlockHandle full_handle(BlockIdExt id) {
+    auto handle = create_empty_block_handle(id);
+    handle->set_received();
+    handle->set_proof();
+    handle->set_proof_link();
+    // Nothing stores this handle: mark what was set as written.
+    handle->flushed_upto(handle->version());
+    return handle;
+  }
+  void data(std::string call, td::Promise<td::BufferSlice> promise) {
+    answer(std::move(call), std::move(promise), [] { return td::BufferSlice("data"); });
+  }
+  template <class T, class F>
+  void answer(std::string call, td::Promise<T> promise, F value) {
+    calls.push_back(std::move(call));
+    if (answers == Answers::missing) {
+      promise.set_error(td::Status::Error(ErrorCode::notready, "not here"));
+    } else if (answers == Answers::found) {
+      promise.set_value(value());
+    } else {
+      auto shared = std::make_shared<td::Promise<T>>(std::move(promise));
+      held.push_back([shared, value] { shared->set_value(value()); });
+    }
+  }
+};
+
+using Limiter = std::shared_ptr<FullNodeRateLimiter>;
+
+Limiter make_limiter(size_t scale) {
+  // A window that does not pass during a test. The production allowances are
+  // those of scale 1.
+  return make_full_node_rate_limiter(full_node_rate_limits(3600.0, k_default_ratelimit_global * scale,
+                                                           k_default_ratelimit_heavy * scale,
+                                                           k_default_ratelimit_medium * scale));
+}
+
+// One production shard actor between the two stand-ins.
+class Harness {
+ public:
+  explicit Harness(Limiter limiter, bool active = true)
+      : directory_(td::mkdtemp(td::get_temporary_dir(), "full-node-downloads").move_as_ok()), scheduler_({0}, true) {
+    scheduler_.run_in_context([&] {
+      overlays_ = td::actor::create_actor<Overlays>("overlays");
+      manager_ = td::actor::create_actor<Manager>("manager", kZeroState, directory_ + "/db");
+      shard_ = td::actor::create_actor<FullNodeShardImpl>(
+          "shard", ShardIdFull{basechainId}, PublicKeyHash{bits(0xc0)}, kLocal, bits(0x5a), FullNodeOptions{}, limiter,
+          std::make_shared<RefusalAnswerBudget>(), td::actor::ActorId<keyring::Keyring>{},
+          td::actor::ActorId<adnl::Adnl>{}, overlays_.get(), manager_.get(), td::actor::ActorId<adnl::AdnlExtClient>{},
+          td::actor::ActorId<FullNode>{}, active, false);
+    });
+    settle();
+  }
+  ~Harness() {
+    scheduler_.run_in_context([&] {
+      shard_.reset();
+      manager_.reset();
+      overlays_.reset();
+    });
+    settle();
+    scheduler_.stop();
+    td::rmrf(directory_).ignore();
+  }
+
+  using Answer = std::shared_ptr<std::optional<std::string>>;
+
+  // Sends the bytes of one query. The answer stays empty until one came.
+  Answer send(td::BufferSlice query, adnl::AdnlNodeIdShort from = kPeer) {
+    auto answer = std::make_shared<std::optional<std::string>>();
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(shard_, &FullNodeShardImpl::receive_query, from, std::move(query),
+                              td::PromiseCreator::lambda([answer](td::Result<adnl::AdnlQueryAnswer> R) {
+                                CHECK(!answer->has_value());
+                                *answer =
+                                    R.is_ok() ? R.ok().data.as_slice().str() : "error: " + R.error().message().str();
+                              }));
+    });
+    settle();
+    return answer;
+  }
+  template <class T, class... Args>
+  std::string ask(Args &&...args) {
+    auto answer = send(create_serialize_tl_object<T>(std::forward<Args>(args)...));
+    CHECK(answer->has_value());
+    return **answer;
+  }
+  // What the validator manager was asked since the last look.
+  std::vector<std::string> calls() {
+    return std::exchange(manager().calls, {});
+  }
+  void drop_shard() {
+    scheduler_.run_in_context([&] { shard_.reset(); });
+    settle();
+  }
+  void release() {
+    scheduler_.run_in_context([&] { manager().release(); });
+    settle();
+  }
+  Manager &manager() {
+    return manager_.get_actor_unsafe();
+  }
+  Overlays &overlays() {
+    return overlays_.get_actor_unsafe();
+  }
+  void settle() {
+    for (int i = 0; i < 64; i++) {
+      scheduler_.run(0);
+    }
+  }
+
+ private:
+  std::string directory_;
+  td::actor::Scheduler scheduler_;
+  td::actor::ActorOwn<Overlays> overlays_;
+  td::actor::ActorOwn<Manager> manager_;
+  td::actor::ActorOwn<FullNodeShardImpl> shard_;
+};
+
+// The production full node with its production masterchain shard. A worker
+// thread runs the actors, so the test looks at the stand-ins only on their own.
+class NodeHarness {
+  // Runs the function on the actor and returns what it says.
+  template <class A, class F>
+  auto on(td::actor::ActorOwn<A> &actor, F function) {
+    std::optional<decltype(function(actor.get_actor_unsafe()))> result;
+    std::atomic<bool> done{false};
+    scheduler_.run_in_context([&] {
+      td::actor::send_lambda(actor.get(), [&] {
+        result = function(actor.get_actor_unsafe());
+        done = true;
+      });
+    });
+    while (!done) {
+      scheduler_.run(0.001);
+    }
+    return std::move(*result);
+  }
+
+  NodeHarness(double initial_sync_delay, std::vector<adnl::AdnlNodeIdShort> peers,
+              std::map<adnl::AdnlNodeIdShort, std::string> capabilities)
+      : directory_(td::mkdtemp(td::get_temporary_dir(), "full-node-catch-up").move_as_ok()), scheduler_({1}) {
+    FullNodeOptions options;
+    options.initial_sync_delay_ = initial_sync_delay;
+    scheduler_.run_in_context([&] {
+      keyring_ = keyring::Keyring::create(directory_ + "/keyring");
+      overlays_ = td::actor::create_actor<Overlays>("overlays");
+      // The node looks for peers once at the start, and then not for many seconds.
+      overlays_.get_actor_unsafe().peers = std::move(peers);
+      overlays_.get_actor_unsafe().capabilities = std::move(capabilities);
+      manager_ = td::actor::create_actor<Manager>("manager", kZeroState, directory_ + "/db");
+      node_ = td::actor::create_actor<FullNodeImpl>(
+          "full node", kLocal, bits(0x5a), options, keyring_.get(), td::actor::ActorId<adnl::Adnl>{},
+          td::actor::ActorId<dht::Dht>{}, overlays_.get(), manager_.get(), td::actor::ActorId<adnl::AdnlExtClient>{},
+          directory_, [](td::Result<td::Unit> R) { R.ensure(); });
+    });
+    run_until([&] { return on(manager_, [](Manager &manager) { return manager.callback != nullptr; }); });
+  }
+
+ public:
+  // The node lives as long as its process, and catching up never ends: a node
+  // that goes away before that is a fatal error.
+  static NodeHarness &create(double initial_sync_delay, std::vector<adnl::AdnlNodeIdShort> peers = {},
+                             std::map<adnl::AdnlNodeIdShort, std::string> capabilities = {}) {
+    return *new NodeHarness(initial_sync_delay, std::move(peers), std::move(capabilities));
+  }
+  // What the node stored is not read again.
+  void finish() {
+    td::rmrf(directory_).ignore();
+  }
+
+  // Puts block `seqno`, made `age` seconds ago, into the database.
+  void store(BlockSeqno seqno, td::int32 age) {
+    on(manager_, [&](Manager &manager) {
+      auto handle = create_empty_block_handle(masterchain_block(seqno));
+      handle->set_received();
+      handle->set_proof();
+      handle->set_split(false);
+      handle->set_unix_time(static_cast<UnixTime>(td::Clocks::system()) - age);
+      handle->flushed_upto(handle->version());
+      manager.stored[handle->id()] = handle;
+      auto prev = manager.stored.find(masterchain_block(seqno - 1));
+      if (prev != manager.stored.end()) {
+        prev->second->set_next(handle->id());
+        prev->second->flushed_upto(prev->second->version());
+      }
+      return true;
+    });
+  }
+  void start_from(BlockSeqno seqno) {
+    on(manager_, [&](Manager &manager) {
+      manager.callback->initial_read_complete(manager.stored.at(masterchain_block(seqno)));
+      return true;
+    });
+  }
+  void set_peers(std::vector<adnl::AdnlNodeIdShort> peers) {
+    on(overlays_, [&](Overlays &overlays) {
+      overlays.peers = std::move(peers);
+      return true;
+    });
+  }
+  std::vector<BlockSeqno> taken() {
+    return on(manager_, [](Manager &manager) { return manager.taken; });
+  }
+  size_t sync_completions() {
+    return on(manager_, [](Manager &manager) { return manager.sync_completions; });
+  }
+  size_t single_lookups() {
+    return on(overlays_, [](Overlays &overlays) { return overlays.single_lookups; });
+  }
+  std::vector<Overlays::Query> queries(const std::string &name) {
+    return on(overlays_, [&](Overlays &overlays) { return overlays.queries[name]; });
+  }
+  // The node goes on under another address.
+  void change_local(adnl::AdnlNodeIdShort id) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNodeImpl::update_adnl_id, id, [](td::Result<td::Unit> R) { R.ensure(); });
+    });
+    run_for(0.05);
+  }
+  // A message from a peer in the masterchain overlay.
+  void send_message(adnl::AdnlNodeIdShort from, td::BufferSlice message) {
+    on(overlays_, [&](Overlays &overlays) {
+      CHECK(overlays.callbacks.size() == 1);
+      overlays.callbacks.begin()->second->receive_message(from, overlays.callbacks.begin()->first, std::move(message));
+      return true;
+    });
+  }
+  struct NeighbourStats {
+    td::int32 version_major;
+    td::int32 version_minor;
+    double unreliability;
+  };
+  // What the masterchain shard says of its neighbours.
+  std::map<adnl::AdnlNodeIdShort, NeighbourStats> neighbours() {
+    std::string json;
+    std::atomic<bool> done{false};
+    on(overlays_, [&](Overlays &overlays) {
+      CHECK(overlays.callbacks.size() == 1);
+      overlays.callbacks.begin()->second->get_stats_extra([&](td::Result<std::string> R) {
+        json = R.move_as_ok();
+        done = true;
+      });
+      return true;
+    });
+    run_until([&] { return done.load(); });
+    auto value = td::json_decode(json).move_as_ok();
+    std::map<adnl::AdnlNodeIdShort, NeighbourStats> result;
+    auto list = value.get_object().extract_required_field("neighbours", td::JsonValue::Type::Array);
+    CHECK(list.is_ok());
+    for (auto &entry : list.ok_ref().get_array()) {
+      auto &fields = entry.get_object();
+      td::Bits256 id;
+      CHECK(id.from_hex(fields.get_required_string_field("id").move_as_ok()) == 256);
+      result[adnl::AdnlNodeIdShort{id}] = {
+          fields.get_required_int_field("verison_major").move_as_ok(),
+          fields.get_required_int_field("version_minor").move_as_ok(),
+          fields.get_required_double_field("unreliability").move_as_ok(),
+      };
+    }
+    return result;
+  }
+  void run_for(double seconds) {
+    auto end = td::Timestamp::in(seconds);
+    do {
+      scheduler_.run(0.005);
+    } while (!end.is_in_past(td::Timestamp::now()));
+  }
+  // Runs until the condition holds, and says after how many seconds it did.
+  double run_until(const std::function<bool()> &condition) {
+    auto start = td::Timestamp::now();
+    while (!condition()) {
+      CHECK(td::Timestamp::now().at() < start.at() + 20.0);
+      scheduler_.run(0.005);
+    }
+    return td::Timestamp::now().at() - start.at();
+  }
+
+ private:
+  std::string directory_;
+  td::actor::Scheduler scheduler_;
+  td::actor::ActorOwn<keyring::Keyring> keyring_;
+  td::actor::ActorOwn<Overlays> overlays_;
+  td::actor::ActorOwn<Manager> manager_;
+  td::actor::ActorOwn<FullNodeImpl> node_;
+};
+
+template <class T, class... Args>
+std::string bytes(Args &&...args) {
+  return create_serialize_tl_object<T>(std::forward<Args>(args)...).as_slice().str();
+}
+
+using Calls = std::vector<std::string>;
+
+void expect(Harness &h, const std::string &answer, const std::string &expected, const Calls &calls) {
+  ASSERT_EQ(td::buffer_to_hex(expected), td::buffer_to_hex(answer));
+  auto asked = h.calls();
+  ASSERT_EQ(calls.size(), asked.size());
+  for (size_t i = 0; i < calls.size(); i++) {
+    ASSERT_EQ(calls[i], asked[i]);
+  }
+}
+
+auto state_id(ShardId effective_shard = 0) {
+  return create_tl_object<tos_api::tosNode_persistentStateIdV2>(
+      create_tl_block_id(kShardBlock), create_tl_block_id(kBlock), static_cast<td::int64>(effective_shard));
+}
+
+constexpr int kSlice = 1 << 21;
+constexpr int kLargestSlice = 1 << 24;
+
+}  // namespace
+
+// Every query the node serves, when the node has what is asked for.
+TEST(FullNodeDownloads, EveryQueryIsServed) {
+  Harness h{make_limiter(100)};
+  h.manager().answers = Answers::found;
+  const auto id = [](const BlockIdExt &block) { return create_tl_block_id(block); };
+  const std::string block = kBlock.to_str(), zero = kZeroState.to_str(), shard_block = kShardBlock.to_str();
+
+  expect(h, h.ask<tos_api::tosNode_getNextBlockDescription>(id(kBlock)),
+         bytes<tos_api::tosNode_blockDescription>(id(kBlock)), {"get_next_block " + block});
+  expect(h, h.ask<tos_api::tosNode_prepareBlock>(id(kBlock)), bytes<tos_api::tosNode_prepared>(),
+         {"get_block_handle " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadBlock>(id(kBlock)), "data",
+         {"get_block_handle " + block, "get_block_data " + block});
+  expect(h, h.ask<tos_api::tosNode_prepareBlockProof>(id(kBlock), false), bytes<tos_api::tosNode_preparedProof>(),
+         {"get_block_handle " + block});
+  expect(h, h.ask<tos_api::tosNode_prepareBlockProof>(id(kShardBlock), true),
+         bytes<tos_api::tosNode_preparedProofLink>(), {"get_block_handle " + shard_block});
+  expect(h, h.ask<tos_api::tosNode_prepareKeyBlockProof>(id(kBlock), false), bytes<tos_api::tosNode_preparedProof>(),
+         {"get_key_block_proof " + block});
+  expect(h, h.ask<tos_api::tosNode_prepareKeyBlockProof>(id(kBlock), true), bytes<tos_api::tosNode_preparedProofLink>(),
+         {"get_key_block_proof_link " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadBlockProof>(id(kBlock)), "data",
+         {"get_block_handle " + block, "get_block_proof " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadBlockProofLink>(id(kBlock)), "data",
+         {"get_block_handle " + block, "get_block_proof_link " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadKeyBlockProof>(id(kBlock)), "data", {"get_key_block_proof " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadKeyBlockProofLink>(id(kBlock)), "data",
+         {"get_key_block_proof_link " + block});
+  expect(h, h.ask<tos_api::tosNode_prepareZeroState>(id(kZeroState)), bytes<tos_api::tosNode_preparedState>(),
+         {"check_zero_state_exists " + zero});
+  expect(h, h.ask<tos_api::tosNode_downloadZeroState>(id(kZeroState)), "data", {"get_zero_state " + zero});
+  expect(h, h.ask<tos_api::tosNode_preparePersistentState>(id(kShardBlock), id(kBlock)),
+         bytes<tos_api::tosNode_preparedState>(),
+         {"get_persistent_state_size " + shard_block + " " + block + " unsplit"});
+  expect(h, h.ask<tos_api::tosNode_getPersistentStateSizeV2>(state_id()),
+         bytes<tos_api::tosNode_persistentStateSize>(77),
+         {"get_persistent_state_size " + shard_block + " " + block + " unsplit"});
+  expect(h, h.ask<tos_api::tosNode_downloadPersistentStateSliceV2>(state_id(), 5, kLargestSlice), "data",
+         {"get_persistent_state_slice " + shard_block + " " + block + " unsplit 5 16777216"});
+  // The node gives at most eight key blocks, and says when there are fewer.
+  for (auto [asked, given, incomplete] : {std::tuple{1, 1, false}, std::tuple{100, 8, true}}) {
+    std::vector<tl_object_ptr<tos_api::tosNode_blockIdExt>> next;
+    next.push_back(id(masterchain_block(8)));
+    expect(h, h.ask<tos_api::tosNode_getNextKeyBlockIds>(id(kBlock), asked),
+           bytes<tos_api::tosNode_keyBlocks>(std::move(next), incomplete, false),
+           {"get_next_key_blocks " + block + " " + std::to_string(given)});
+  }
+  expect(h, h.ask<tos_api::tosNode_getArchiveInfo>(31), bytes<tos_api::tosNode_archiveInfo>(99),
+         {"get_archive_id 31 " + ShardIdFull{masterchainId}.to_str()});
+  expect(h, h.ask<tos_api::tosNode_getShardArchiveInfo>(31, create_tl_shard_id(ShardIdFull{basechainId})),
+         bytes<tos_api::tosNode_archiveInfo>(99), {"get_archive_id 31 " + ShardIdFull{basechainId}.to_str()});
+  expect(h, h.ask<tos_api::tosNode_getArchiveSlice>(3, 4, kLargestSlice), "data", {"get_archive_slice 3 4 16777216"});
+  expect(h, h.ask<tos_api::tosNode_getCapabilities>(),
+         bytes<tos_api::tosNode_capabilities>(3, 2,
+                                              static_cast<td::int32>(block::workchain_execution_capability_flags(
+                                                  block::default_workchain_execution_registry()))),
+         {});
+}
+
+// The same queries when the node has nothing: some have an empty reply of
+// their own, the others are answered with an error.
+TEST(FullNodeDownloads, EveryQueryIsAnsweredWhenNothingIsStored) {
+  Harness h{make_limiter(100)};
+  const auto id = [](const BlockIdExt &block) { return create_tl_block_id(block); };
+  const std::string block = kBlock.to_str(), zero = kZeroState.to_str(), shard_block = kShardBlock.to_str();
+
+  expect(h, h.ask<tos_api::tosNode_getNextBlockDescription>(id(kBlock)),
+         bytes<tos_api::tosNode_blockDescriptionEmpty>(), {"get_next_block " + block});
+  expect(h, h.ask<tos_api::tosNode_prepareBlock>(id(kBlock)), bytes<tos_api::tosNode_notFound>(),
+         {"get_block_handle " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadBlock>(id(kBlock)), "error: unknown block", {"get_block_handle " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadBlockFull>(id(kBlock)), bytes<tos_api::tosNode_dataFullEmpty>(),
+         {"get_block_handle " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadNextBlockFull>(id(kBlock)), bytes<tos_api::tosNode_dataFullEmpty>(),
+         {"get_block_handle " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadNextBlocksFull>(id(kBlock), 10),
+         bytes<tos_api::tosNode_nextBlocksFull>(std::vector<tl_object_ptr<tos_api::tosNode_DataFull>>{}),
+         {"get_block_handle " + block});
+  expect(h, h.ask<tos_api::tosNode_prepareBlockProof>(id(kBlock), false), bytes<tos_api::tosNode_preparedProofEmpty>(),
+         {"get_block_handle " + block});
+  expect(h, h.ask<tos_api::tosNode_prepareKeyBlockProof>(id(kBlock), false),
+         bytes<tos_api::tosNode_preparedProofEmpty>(), {"get_key_block_proof " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadBlockProof>(id(kBlock)), "error: unknown block proof",
+         {"get_block_handle " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadBlockProofLink>(id(kBlock)), "error: unknown block proof",
+         {"get_block_handle " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadKeyBlockProof>(id(kBlock)), "error: unknown block proof",
+         {"get_key_block_proof " + block});
+  expect(h, h.ask<tos_api::tosNode_downloadKeyBlockProofLink>(id(kBlock)), "error: unknown block proof",
+         {"get_key_block_proof_link " + block});
+  expect(h, h.ask<tos_api::tosNode_prepareZeroState>(id(kZeroState)), bytes<tos_api::tosNode_notFoundState>(),
+         {"check_zero_state_exists " + zero});
+  expect(h, h.ask<tos_api::tosNode_downloadZeroState>(id(kZeroState)), "error: failed to get state from db: not here",
+         {"get_zero_state " + zero});
+  expect(h, h.ask<tos_api::tosNode_preparePersistentState>(id(kShardBlock), id(kBlock)),
+         bytes<tos_api::tosNode_notFoundState>(),
+         {"get_persistent_state_size " + shard_block + " " + block + " unsplit"});
+  expect(h, h.ask<tos_api::tosNode_getPersistentStateSizeV2>(state_id()),
+         bytes<tos_api::tosNode_persistentStateSizeNotFound>(),
+         {"get_persistent_state_size " + shard_block + " " + block + " unsplit"});
+  expect(h, h.ask<tos_api::tosNode_downloadPersistentStateSliceV2>(state_id(), 0, kSlice),
+         "error: failed to get state from db: not here",
+         {"get_persistent_state_slice " + shard_block + " " + block + " unsplit 0 2097152"});
+  expect(h, h.ask<tos_api::tosNode_getNextKeyBlockIds>(id(kBlock), 8),
+         bytes<tos_api::tosNode_keyBlocks>(std::vector<tl_object_ptr<tos_api::tosNode_blockIdExt>>{}, false, true),
+         {"get_next_key_blocks " + block + " 8"});
+  expect(h, h.ask<tos_api::tosNode_getArchiveInfo>(31), bytes<tos_api::tosNode_archiveNotFound>(),
+         {"get_archive_id 31 " + ShardIdFull{masterchainId}.to_str()});
+  expect(h, h.ask<tos_api::tosNode_getShardArchiveInfo>(31, create_tl_shard_id(ShardIdFull{basechainId})),
+         bytes<tos_api::tosNode_archiveNotFound>(), {"get_archive_id 31 " + ShardIdFull{basechainId}.to_str()});
+  expect(h, h.ask<tos_api::tosNode_getArchiveSlice>(3, 4, 5), "error: not here", {"get_archive_slice 3 4 5"});
+}
+
+// Queries refused before anything is read.
+TEST(FullNodeDownloads, BadQueriesReadNothing) {
+  Harness h{make_limiter(100)};
+  h.manager().answers = Answers::found;
+  const auto id = [](const BlockIdExt &block) { return create_tl_block_id(block); };
+  const std::string no_proof = "error: cannot download proof for zero state";
+
+  expect(h, h.ask<tos_api::tosNode_getNextBlockDescription>(id(kShardBlock)),
+         "error: next block allowed only for masterchain", {});
+  expect(h, h.ask<tos_api::tosNode_prepareBlockProof>(id(kZeroState), true), no_proof, {});
+  expect(h, h.ask<tos_api::tosNode_prepareKeyBlockProof>(id(kZeroState), true), no_proof, {});
+  expect(h, h.ask<tos_api::tosNode_downloadKeyBlockProof>(id(kZeroState)), no_proof, {});
+  expect(h, h.ask<tos_api::tosNode_downloadKeyBlockProofLink>(id(kZeroState)), no_proof, {});
+  for (int size : {-1, kLargestSlice + 1}) {
+    expect(h, h.ask<tos_api::tosNode_getArchiveSlice>(3, 4, size), "error: invalid max_size", {});
+    expect(h, h.ask<tos_api::tosNode_downloadPersistentStateSliceV2>(state_id(), 0, size), "error: invalid max_size",
+           {});
+  }
+  expect(h,
+         h.ask<tos_api::tosNode_getOutMsgQueueProof>(create_tl_shard_id(ShardIdFull{basechainId}),
+                                                     std::vector<tl_object_ptr<tos_api::tosNode_blockIdExt>>{},
+                                                     create_tl_object<tos_api::tosNode_importedMsgQueueLimits>(1, 1)),
+         "error: not supported yet", {});
+  expect(h, h.ask<tos_api::tosNode_prepareBlocks>(std::vector<tl_object_ptr<tos_api::tosNode_blockIdExt>>{}),
+         "error: unknown query", {});
+  expect(h, **h.send(td::BufferSlice("not a query")), "error: cannot parse tosnode query", {});
+}
+
+// Each source has a quarter of every allowance. What is past it reads nothing.
+TEST(FullNodeDownloads, ASourcePastItsShareIsRefused) {
+  Harness h{make_limiter(1)};
+  h.manager().answers = Answers::found;
+  const auto id = [](const BlockIdExt &block) { return create_tl_block_id(block); };
+  const std::string refused = "error: too many requests";
+
+  // A medium query, which has no empty reply.
+  for (size_t i = 0; i < k_default_ratelimit_medium / 4; i++) {
+    ASSERT_EQ("data", h.ask<tos_api::tosNode_downloadBlock>(id(kBlock)));
+  }
+  h.calls();
+  expect(h, h.ask<tos_api::tosNode_downloadBlock>(id(kBlock)), refused, {});
+  // A small one, which is answered with its empty reply.
+  for (size_t i = 0; i < k_small_request_limit / 4; i++) {
+    ASSERT_EQ(bytes<tos_api::tosNode_prepared>(), h.ask<tos_api::tosNode_prepareBlock>(id(kBlock)));
+  }
+  h.calls();
+  expect(h, h.ask<tos_api::tosNode_prepareBlock>(id(kBlock)), bytes<tos_api::tosNode_notFound>(), {});
+  // Capabilities are not limited.
+  ASSERT_TRUE(!h.ask<tos_api::tosNode_getCapabilities>().starts_with("error"));
+
+  // Another source still has its own share: here of the heavy allowance, of
+  // which a slice of the largest size takes eight units.
+  auto slice = [&] {
+    auto answer = h.send(create_serialize_tl_object<tos_api::tosNode_getArchiveSlice>(3, 4, kLargestSlice), kOtherPeer);
+    return **answer;
+  };
+  for (size_t i = 0; i < k_default_ratelimit_heavy / 4 / 8; i++) {
+    ASSERT_EQ("data", slice());
+  }
+  h.calls();
+  expect(h, slice(), refused, {});
+}
+
+// A malformed query is charged to its source like any other.
+TEST(FullNodeDownloads, MalformedQueriesAreCharged) {
+  auto limiter = make_limiter(1);
+  Harness h{limiter};
+  for (size_t i = 0; i < k_default_ratelimit_global / 4; i++) {
+    ASSERT_EQ("error: cannot parse tosnode query", **h.send(td::BufferSlice("not a query")));
+  }
+  ASSERT_EQ("error: too many requests", **h.send(td::BufferSlice("not a query")));
+  ASSERT_EQ(1u, limiter->tracked_sources());
+}
+
+// A shard that is not active refuses before admission and tells the peer.
+TEST(FullNodeDownloads, AnInactiveShardServesNothing) {
+  auto limiter = make_limiter(1);
+  Harness h{limiter, false};
+  expect(h, h.ask<tos_api::tosNode_prepareBlock>(create_tl_block_id(kBlock)), "error: shard is inactive", {});
+  ASSERT_EQ(0u, limiter->tracked_sources());
+  ASSERT_EQ(1u, h.overlays().messages.size());
+  ASSERT_EQ(bytes<tos_api::tosNode_forgetPeer>(), h.overlays().messages[0]);
+}
+
+// The shard holds its part of the reservation from its start to its end, and
+// a read under way is answered although the shard is gone.
+TEST(FullNodeDownloads, AShardThatEndsLeavesTheLimiterAndItsAnswers) {
+  auto limiter = make_limiter(1);
+  Harness h{limiter};
+  ASSERT_EQ(1u, limiter->tracked_shards());
+  h.manager().answers = Answers::held;
+  auto capabilities = h.send(create_serialize_tl_object<tos_api::tosNode_getCapabilities>());
+  ASSERT_TRUE(capabilities->has_value());
+  h.drop_shard();
+  ASSERT_EQ(0u, limiter->tracked_shards());
+
+  Harness other{make_limiter(1)};
+  other.manager().answers = Answers::held;
+  auto size = other.send(create_serialize_tl_object<tos_api::tosNode_getArchiveInfo>(31));
+  auto key_proof =
+      other.send(create_serialize_tl_object<tos_api::tosNode_downloadKeyBlockProof>(create_tl_block_id(kBlock)));
+  ASSERT_TRUE(!size->has_value() && !key_proof->has_value());
+  other.drop_shard();
+  other.release();
+  ASSERT_TRUE(size->has_value() && key_proof->has_value());
+  ASSERT_EQ(td::buffer_to_hex(bytes<tos_api::tosNode_archiveInfo>(99)), td::buffer_to_hex(**size));
+  ASSERT_EQ("data", **key_proof);
+}
+
+// The node takes the blocks one after another, says that it is in sync as soon
+// as it reaches a recent one, and goes on asking for the next.
+TEST(FullNodeCatchUp, ARecentBlockCompletesTheSync) {
+  auto &h = NodeHarness::create(3600.0);
+  h.store(1, 100000);
+  h.store(2, 90000);
+  h.store(3, 80000);
+  h.start_from(1);
+  h.run_until([&] { return h.single_lookups() >= 2; });
+  ASSERT_EQ((std::vector<BlockSeqno>{2, 3}), h.taken());
+  ASSERT_EQ(0u, h.sync_completions());
+
+  h.store(4, 10);
+  h.store(5, 5);
+  h.run_until([&] { return h.taken().size() == 4; });
+  h.run_for(0.3);
+  ASSERT_EQ((std::vector<BlockSeqno>{2, 3, 4, 5}), h.taken());
+  ASSERT_EQ(1u, h.sync_completions());
+  h.finish();
+}
+
+// Without a next block the node tries again every tenth of a second, and is
+// in sync after the initial delay.
+TEST(FullNodeCatchUp, NoNextBlockCompletesTheSyncAfterTheDelay) {
+  auto &h = NodeHarness::create(0.8);
+  h.store(1, 100000);
+  h.start_from(1);
+  auto passed = h.run_until([&] { return h.sync_completions() != 0; });
+  ASSERT_TRUE(passed > 0.75);
+  auto lookups = h.single_lookups();
+  ASSERT_TRUE(lookups >= 3 && lookups <= 10);
+  h.run_for(1.0);
+  ASSERT_EQ(1u, h.sync_completions());
+  ASSERT_TRUE(h.single_lookups() > lookups);
+  h.finish();
+}
+
+// An old block puts the end of the initial delay off.
+TEST(FullNodeCatchUp, AnOldBlockRestartsTheDelay) {
+  auto &h = NodeHarness::create(1.0);
+  h.store(1, 100000);
+  h.start_from(1);
+  h.run_for(0.6);
+  h.store(2, 90000);
+  h.run_until([&] { return h.taken().size() == 1; });
+  auto passed = h.run_until([&] { return h.sync_completions() != 0; });
+  ASSERT_TRUE(passed > 0.9);
+  h.finish();
+}
+
+// Downloads go to a known neighbour. Neighbours are pinged from the start.
+TEST(FullNodeCatchUp, DownloadsAskTheNeighbours) {
+  auto &h = NodeHarness::create(0.1, {kPeer, kOtherPeer});
+  h.run_until([&] { return !h.queries("get_prepare_block").empty(); });
+  auto lookups = h.single_lookups();
+  h.store(1, 100000);
+  h.start_from(1);
+  h.run_until([&] { return h.queries("get_next_blocks").size() >= 3; });
+  ASSERT_EQ(lookups, h.single_lookups());
+  h.run_until([&] { return h.sync_completions() != 0; });
+  h.finish();
+}
+
+// What the node keeps of a neighbour comes from the neighbour's own answers:
+// its version from a ping, how it does from every request, and whether to ask
+// it for several blocks at once from what became of the last request.
+TEST(FullNodeCatchUp, NeighboursAreKnownByTheirAnswers) {
+  auto &h = NodeHarness::create(0.1, {kPeer, kOtherPeer}, {{kPeer, bytes<tos_api::tosNode_capabilities>(3, 1, 0)}});
+  h.run_until([&] { return h.queries("get_prepare_block").size() >= 4; });
+  h.run_for(0.05);
+  auto neighbours = h.neighbours();
+  ASSERT_EQ(2u, neighbours.size());
+  ASSERT_EQ(3, neighbours[kPeer].version_major);
+  ASSERT_EQ(1, neighbours[kPeer].version_minor);
+  ASSERT_EQ(0.0, neighbours[kPeer].unreliability);
+  ASSERT_EQ(0, neighbours[kOtherPeer].version_major);
+  ASSERT_TRUE(neighbours[kOtherPeer].unreliability >= 2.0);
+
+  // One that says that it is not in the overlay is no longer a neighbour.
+  h.set_peers({kOtherPeer});
+  h.send_message(kPeer, create_serialize_tl_object<tos_api::tosNode_forgetPeer>());
+  h.run_for(0.05);
+  neighbours = h.neighbours();
+  ASSERT_EQ(1u, neighbours.size());
+  ASSERT_TRUE(neighbours.count(kOtherPeer) == 1);
+
+  // Its version is not known: it is asked for several blocks, then for one.
+  h.store(1, 100000);
+  h.start_from(1);
+  h.run_until([&] { return h.queries("get_next_blocks").size() >= 2; });
+  auto queries = h.queries("get_next_blocks");
+  ASSERT_EQ(tos_api::tosNode_downloadNextBlocksFull::ID, queries[0].type);
+  ASSERT_EQ(tos_api::tosNode_downloadNextBlockFull::ID, queries[1].type);
+  ASSERT_TRUE(queries[1].from == kLocal);
+  h.run_until([&] { return h.sync_completions() != 0; });
+
+  // Under another address of its own, the node asks from there.
+  const adnl::AdnlNodeIdShort local{bits(0xb2)};
+  h.change_local(local);
+  auto asked = h.queries("get_next_blocks").size();
+  h.run_until([&] { return h.queries("get_next_blocks").size() > asked; });
+  ASSERT_TRUE(h.queries("get_next_blocks").back().from == local);
+  auto before = neighbours[kOtherPeer].unreliability;
+  ASSERT_TRUE(h.neighbours()[kOtherPeer].unreliability > before);
+  h.finish();
+}

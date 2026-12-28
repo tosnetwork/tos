@@ -405,7 +405,16 @@ void SimulatedSender::send_query_ex(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdS
 
 void SimulatedSender::get_conn_ip_str(adnl::AdnlNodeIdShort l_id, adnl::AdnlNodeIdShort p_id,
                                       td::Promise<td::string> promise) {
-  promise.set_value("");
+  // Every simulated node has an address of its own.
+  std::lock_guard<std::mutex> lock(network_->mutex);
+  auto it = network_->node_by_adnl.find(p_id);
+  if (it == network_->node_by_adnl.end()) {
+    promise.set_value("undefined");
+    return;
+  }
+  auto index = it->second;
+  promise.set_value(PSTRING() << "10." << (index >> 16 & 255) << "." << (index >> 8 & 255) << "." << (index & 255)
+                              << ":30000");
 }
 
 void SimulatedSender::on_mtu_updated(td::optional<adnl::AdnlNodeIdShort> local_id,

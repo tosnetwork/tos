@@ -17,6 +17,7 @@ with tests; deployment records and their frozen profiles belong in `artifacts/`.
 | [DNS.md](DNS.md) | TOS DNS records and resolution |
 | [GlobalVersions.md](GlobalVersions.md) | Global protocol versions and the capabilities each enables |
 | [TosSites.md](TosSites.md) | TOS sites and the RLDP HTTP proxy |
+| [validator-registry.md](validator-registry.md) | The contract that holds the validators' transport addresses: messages, rights, amounts, deployment |
 | [Zerostate.md](Zerostate.md) | Zerostate format |
 | [openapi.yaml](openapi.yaml) | The REST surface. **Do not move or remove:** a running node advertises `https://github.com/tosnetwork/tos/blob/main/doc/openapi.yaml` from its `/api-info` endpoint |
 

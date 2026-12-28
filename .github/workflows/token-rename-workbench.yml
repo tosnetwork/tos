@@ -2,7 +2,7 @@ name: Token naming validation
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feat/validator-isolation]
     paths:
       - '.github/scripts/ubuntu-install.sh'
       - 'scripts/install-llvm-toolchain.sh'

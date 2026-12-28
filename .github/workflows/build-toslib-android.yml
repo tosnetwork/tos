@@ -10,7 +10,7 @@ name: Android toslib build (JNI)
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feat/validator-isolation]
     types: [opened, reopened, synchronize, ready_for_review]
   push:
     branches: [main]
