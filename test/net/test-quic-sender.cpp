@@ -6560,6 +6560,10 @@ class MovingRelay {
   void move() {
     moved_ = true;
   }
+  // The datagrams the server has sent so far.
+  size_t from_server() const {
+    return from_server_;
+  }
 
  private:
   void run() {
@@ -6585,6 +6589,7 @@ class MovingRelay {
           continue;
         }
         auto n = ::recv(waiting[i].fd, buffer.data(), buffer.size(), 0);
+        from_server_ += n > 0;
         if (n > 0 && client_len > 0) {
           ::sendto(client_fd_, buffer.data(), static_cast<size_t>(n), 0, reinterpret_cast<sockaddr*>(&client),
                    client_len);
@@ -6599,6 +6604,7 @@ class MovingRelay {
   int port_ = 0;
   std::atomic<bool> stop_{false};
   std::atomic<bool> moved_{false};
+  std::atomic<size_t> from_server_{0};
   std::thread thread_;
 };
 
@@ -6686,6 +6692,194 @@ TEST(QuicIpAllowlist, RemovingAnAddressClosesItsConnections) {
     MovingRelay from_again(server.port, "127.0.0.3", "127.0.0.3");
     auto again = co_await t.create_endpoint(quic_test_options());
     ASSERT_TRUE(co_await connects_from(from_again, again, server, 5.0));
+    co_return td::Unit{};
+  });
+}
+
+// What a server is about to send, seen through its test hook, which can also stop it.
+struct BlockedEgress {
+  // Destination and content of each message. A datagram sent again is never the same bytes.
+  using Batch = std::vector<std::pair<std::string, std::string>>;
+  std::mutex mutex;
+  bool blocked = false;
+  // The batch the server last tried to send while it was blocked.
+  std::optional<Batch> batch;
+
+  auto hook() {
+    return [this](td::Span<td::UdpSocketFd::OutboundMessage> messages) {
+      std::lock_guard guard(mutex);
+      if (blocked) {
+        batch.emplace();
+        for (const auto& message : messages) {
+          batch->emplace_back(message.to->get_ip_host(), message.data.str());
+        }
+      }
+      return blocked;
+    };
+  }
+  void set_blocked(bool value) {
+    std::lock_guard guard(mutex);
+    blocked = value;
+    batch.reset();
+  }
+  std::optional<Batch> take_batch() {
+    std::lock_guard guard(mutex);
+    return std::exchange(batch, std::nullopt);
+  }
+};
+
+// A blocked socket leaves a batch waiting. What it holds for an address that is taken off the list
+// meanwhile is never sent, and the rest is.
+TEST(QuicIpAllowlist, ABlockedBatchLosesTheRemovedAddresses) {
+  BlockedEgress egress;
+  run_raw_quic_test([&egress](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    const std::vector<std::string> ips{"127.0.0.2", "127.0.0.3", "127.0.0.4"};
+    auto options = with_allowlist(quic_test_options(), allow_only({"127.0.0.2", "127.0.0.3", "127.0.0.4"}));
+    options.block_outgoing_batch_for_test = egress.hook();
+    auto server = co_await t.create_endpoint(options);
+    std::vector<std::unique_ptr<MovingRelay>> relays;
+    std::vector<RawQuicEndpoint> clients;
+    std::vector<tos::quic::QuicConnectionId> cids;
+    for (const auto& ip : ips) {
+      relays.push_back(std::make_unique<MovingRelay>(server.port, ip, ip));
+      clients.push_back(co_await t.create_endpoint(quic_test_options()));
+      ASSERT_TRUE(co_await connects_from(*relays.back(), clients.back(), server, 5.0));
+      cids.push_back(*server.state->get_inbound_cid());
+    }
+    ASSERT_TRUE(cids[0] != cids[1] && cids[1] != cids[2]);
+
+    // Everything queued by one message to the server goes into one batch. Returns that batch.
+    auto send_blocked = [&](std::vector<size_t> to) -> td::actor::Task<BlockedEgress::Batch> {
+      std::vector<tos::quic::QuicConnectionId> targets;
+      for (auto i : to) {
+        targets.push_back(cids[i]);
+      }
+      // The server tries again now and then, and what it tried before does not count.
+      egress.take_batch();
+      td::actor::send_lambda(server.server, [id = server.server.get(), &egress, targets] {
+        egress.set_blocked(true);
+        for (const auto& cid : targets) {
+          id.get_actor_unsafe().send_stream(cid, tos::quic::StreamOptions{}, td::BufferSlice("waits"), true).ensure();
+        }
+      });
+      std::optional<BlockedEgress::Batch> batch;
+      co_await poll_until([&] { return (batch = egress.take_batch()).has_value(); }, 5.0, "a batch");
+      co_return std::move(*batch);
+    };
+
+    auto waiting = co_await send_blocked({0, 1, 2});
+    for (const auto& ip : ips) {
+      ASSERT_TRUE(
+          std::any_of(waiting.begin(), waiting.end(), [&](const auto& message) { return message.first == ip; }));
+    }
+    // The relays may still be reading what was sent before.
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.2));
+    auto to_removed = relays[1]->from_server();
+    auto to_kept = relays[2]->from_server();
+    co_await set_allowlist(server, 1, allow_only({"127.0.0.2", "127.0.0.4"}));
+    // The rest of the batch comes first again, whatever else is queued.
+    std::erase_if(waiting, [](const auto& message) { return message.first == "127.0.0.3"; });
+    ASSERT_TRUE(co_await send_blocked({2}) == waiting);
+
+    // Nothing is left of the batch.
+    co_await set_allowlist(server, 2, allow_only({}));
+    egress.set_blocked(false);
+    co_await set_allowlist(server, 3, allow_only({"127.0.0.2", "127.0.0.3", "127.0.0.4"}));
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.3));
+    ASSERT_EQ(to_removed, relays[1]->from_server());
+    ASSERT_EQ(to_kept, relays[2]->from_server());
+
+    // And the server can still send.
+    auto again = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(co_await connects_from(*relays[2], again, server, 5.0));
+    ASSERT_TRUE(relays[2]->from_server() > to_kept);
+    co_return td::Unit{};
+  });
+}
+
+// What stays in a blocked batch arrives once the socket takes data again.
+TEST(QuicIpAllowlist, ABlockedBatchKeepsTheListedAddresses) {
+  BlockedEgress egress;
+  run_raw_quic_test([&egress](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto options = with_allowlist(quic_test_options(), allow_only({"127.0.0.2", "127.0.0.3"}));
+    options.block_outgoing_batch_for_test = egress.hook();
+    auto server = co_await t.create_endpoint(options);
+    MovingRelay to_removed(server.port, "127.0.0.2", "127.0.0.2");
+    MovingRelay to_kept(server.port, "127.0.0.3", "127.0.0.3");
+    auto removed = co_await t.create_endpoint(quic_test_options());
+    auto kept = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(co_await connects_from(to_removed, removed, server, 5.0));
+    auto removed_cid = *server.state->get_inbound_cid();
+    ASSERT_TRUE(co_await connects_from(to_kept, kept, server, 5.0));
+    auto kept_cid = *server.state->get_inbound_cid();
+    std::optional<tos::quic::QuicStreamID> sid;
+    td::actor::send_lambda(server.server, [&, id = server.server.get()] {
+      egress.set_blocked(true);
+      auto& actor = id.get_actor_unsafe();
+      actor.send_stream(removed_cid, tos::quic::StreamOptions{}, td::BufferSlice("removed"), true).ensure();
+      sid = actor.send_stream(kept_cid, tos::quic::StreamOptions{}, td::BufferSlice("kept"), true).move_as_ok();
+    });
+    co_await poll_until([&] { return egress.take_batch().has_value(); }, 5.0, "a batch");
+    co_await set_allowlist(server, 1, allow_only({"127.0.0.3"}));
+    egress.set_blocked(false);
+    // The client answers the end of a stream it did not open with its own, which completes it.
+    co_await poll_until([&] { return server.state->has_closed_stream(*sid); }, 5.0, "the stream that waited");
+    co_return td::Unit{};
+  });
+}
+
+// The server looks into some of its batches to log them. Even those say nothing about datagrams from
+// outside the list, so nothing has parsed them.
+TEST(QuicIpAllowlist, UnlistedDatagramsAreNotParsedForTheLog) {
+  class BatchLog final : public td::LogInterface {
+   public:
+    BatchLog() : previous_(td::log_interface) {
+      td::log_interface = this;
+    }
+    ~BatchLog() override {
+      td::log_interface = previous_;
+    }
+    void append(td::CSlice line, int level) override {
+      if (line.str().find("recvmmsg batch=") != std::string::npos) {
+        std::lock_guard guard(mutex_);
+        batch_ = line.str();
+      } else if (level <= verbosity_INFO) {
+        previous_->append(line, level);
+      }
+    }
+    std::string batch() {
+      std::lock_guard guard(mutex_);
+      return batch_;
+    }
+
+   private:
+    td::LogInterface* previous_;
+    std::mutex mutex_;
+    std::string batch_;
+  };
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto server = co_await t.create_endpoint(with_allowlist(quic_test_options(), allow_only({})));
+    BatchLog log;
+    auto verbosity = GET_VERBOSITY_LEVEL();
+    SET_VERBOSITY_LEVEL(verbosity_DEBUG);
+    SCOPE_EXIT {
+      SET_VERBOSITY_LEVEL(verbosity);
+    };
+    int fd = bound_udp_socket("127.0.0.1", 0);
+    // A long header, version 1, with two connection ids of eight bytes.
+    std::string datagram =
+        std::string("\xc0\x00\x00\x00\x01\x08", 6) + std::string(8, 'd') + "\x08" + std::string(8, 's');
+    datagram.resize(1200, '\0');
+    ASSERT_TRUE(tos::quic::VersionCid::from_datagram(datagram).is_ok());
+    // One batch in 16,384 is logged, and a batch holds at most 16 datagrams.
+    for (int i = 0; i < 1000000 && log.batch().empty(); i++) {
+      send_datagram(fd, server.port, datagram);
+      if (i % 100 == 99) {
+        co_await td::actor::coro_sleep(td::Timestamp::in(0.0005));
+      }
+    }
+    ::close(fd);
+    ASSERT_TRUE(log.batch().find(" conns=0 ") != std::string::npos);
     co_return td::Unit{};
   });
 }

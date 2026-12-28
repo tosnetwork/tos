@@ -20,7 +20,6 @@
 #include <future>
 #include <memory>
 #include <netinet/in.h>
-#include <optional>
 #include <string>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -34,6 +33,8 @@
 #include "td/utils/Time.h"
 #include "td/utils/port/IPAddress.h"
 #include "td/utils/tests.h"
+
+#include "published-value.h"
 
 namespace {
 
@@ -140,13 +141,13 @@ class NetworkManagerTest {
     });
   }
   // The answer of a request, empty until it comes.
-  using Answer = std::shared_ptr<std::optional<td::Status>>;
+  using Answer = std::shared_ptr<PublishedValue<td::Status>>;
   Answer request(Node &node, td::uint64 generation, bool enabled) {
-    auto answer = std::make_shared<std::optional<td::Status>>();
+    auto answer = std::make_shared<PublishedValue<td::Status>>();
     scheduler_.run_in_context([&] {
       td::actor::send_closure(node.manager, &AdnlNetworkManager::set_enabled, generation, enabled,
                               [answer](td::Result<td::Unit> result) {
-                                *answer = result.is_ok() ? td::Status::OK() : result.move_as_error();
+                                answer->set(result.is_ok() ? td::Status::OK() : result.move_as_error());
                               });
     });
     return answer;
@@ -158,11 +159,11 @@ class NetworkManagerTest {
     (*answer)->ensure();
   }
   std::vector<AdnlNetworkManager::PortStatus> status(Node &node) {
-    std::optional<std::vector<AdnlNetworkManager::PortStatus>> status;
+    PublishedValue<std::vector<AdnlNetworkManager::PortStatus>> status;
     scheduler_.run_in_context([&] {
       td::actor::send_closure(
           node.manager, &AdnlNetworkManager::get_port_status,
-          [&](td::Result<std::vector<AdnlNetworkManager::PortStatus>> result) { status = result.move_as_ok(); });
+          [&](td::Result<std::vector<AdnlNetworkManager::PortStatus>> result) { status.set(result.move_as_ok()); });
     });
     CHECK(wait([&] { return status.has_value(); }));
     return std::move(*status);
