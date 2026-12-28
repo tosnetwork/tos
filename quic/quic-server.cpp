@@ -192,7 +192,6 @@ td::Result<std::shared_ptr<QuicServer::ConnectionState>> QuicServer::install_con
   auto state = std::make_shared<ConnectionState>(ConnectionState{
       .impl_ = std::move(p_impl),
       .remote_address = remote_address,
-      .current_address = remote_address,
       .source = std::move(source),
       .cid = initial_cid_state.primary_scid,
       .bootstrap_routed_cid = {},
@@ -965,15 +964,11 @@ class QuicServer::PImplCallback final : public QuicConnectionPImpl::Callback {
     if (status.is_error()) {
       LOG(WARNING) << "on_connected failed for " << cid_ << ": " << status;
       server_.to_erase_connections_.push_back(cid_);
-      return;
-    }
-    if (auto state = server_.find_connection(cid_)) {
-      callback_.on_remote_address(cid_, state->current_address);
     }
   }
 
   td::Status on_stream_data(StreamDataEvent event) override {
-    return callback_.on_stream(cid_, event.sid, std::move(event.data), event.fin);
+    return callback_.on_stream(cid_, event.sid, std::move(event.data), event.fin, event.from);
   }
   void on_stream_closed(QuicStreamID sid) override {
     return callback_.on_stream_closed(cid_, sid);
@@ -1071,7 +1066,7 @@ td::Result<QuicConnectionId> QuicServer::connect(td::Slice host, int port, td::E
   td::IPAddress remote_address;
   TRY_STATUS(remote_address.init_host_port(host.str(), port));
   if (!options_.ip_allowlist.value().allows(remote_address)) {
-    return td::Status::Error(kQuicOutsideAllowlist);
+    return td::Status::Error(kQuicDialRefused, kQuicOutsideAllowlist);
   }
   TRY_RESULT(local_address, fd_.get_local_address());  // TODO: we may avoid system call here
 
@@ -1086,17 +1081,6 @@ td::Result<QuicConnectionId> QuicServer::connect(td::Slice host, int port, td::E
 
   on_connection_updated(*state);
   return QuicConnectionId(state->cid);
-}
-
-void QuicServer::report_moved_peer(ConnectionState &state) {
-  auto now_at = state.impl().get_current_remote_address();
-  if (now_at.is_error() || now_at.ok() == state.current_address) {
-    return;
-  }
-  state.current_address = now_at.move_as_ok();
-  if (state.impl().is_handshake_completed()) {
-    callback_->on_remote_address(state.cid, state.current_address);
-  }
 }
 
 void QuicServer::drain_ingress() {
@@ -1222,7 +1206,6 @@ void QuicServer::drain_ingress() {
           on_connection_closed(state->cid);
           return;
         }
-        report_moved_peer(*state);
         on_connection_updated(*state);
         if (created) {
           // Only a newcomer whose first packet the transport accepted may
@@ -1262,8 +1245,12 @@ bool QuicServer::flush_pending() {
 
   auto pending = td::Span<td::UdpSocketFd::OutboundMessage>(egress_messages_.data() + pending_batch_sent_,
                                                             pending_batch_count_ - pending_batch_sent_);
-  if (options_.block_outgoing_batch_for_test && options_.block_outgoing_batch_for_test(pending)) {
-    return false;
+  if (options_.limit_outgoing_batch_for_test) {
+    auto limit = options_.limit_outgoing_batch_for_test(pending);
+    if (limit == 0 && !pending.empty()) {
+      return false;
+    }
+    pending.truncate(limit);
   }
   size_t sent_count = 0;
   auto status = fd_.send_messages(pending, sent_count);
