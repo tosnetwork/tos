@@ -55,7 +55,10 @@ struct StreamShutdownList {
   td::vector<QuicConnectionId> connections;
 };
 
-// Message of the error a dial to an address outside the allowlist fails with.
+// Code of the error a dial fails with when this node does not dial that peer now. The message alone
+// does not tell, since each step the error passes through may add to it.
+inline constexpr int kQuicDialRefused = 100002;
+// Message of that error for an address outside the allowlist.
 inline constexpr char kQuicOutsideAllowlist[] = "destination is outside the allowlist";
 
 // The addresses a server talks to: the listed IPv4 addresses while enabled, every address otherwise.
@@ -181,9 +184,10 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // Test hook: a datagram for which this returns true is not sent. Unset in
     // production.
     std::function<bool(td::Slice datagram)> drop_outgoing_datagram = nullptr;
-    // Test hook: told what is about to be sent. While it returns true the
-    // socket counts as blocked. Unset in production.
-    std::function<bool(td::Span<td::UdpSocketFd::OutboundMessage> batch)> block_outgoing_batch_for_test = nullptr;
+    // Test hook: told what is about to be sent, returns how many messages the
+    // socket takes. After fewer than all it counts as blocked. Unset in
+    // production.
+    std::function<size_t(td::Span<td::UdpSocketFd::OutboundMessage> batch)> limit_outgoing_batch_for_test = nullptr;
     // Test hook: the source a peer address is charged under. Endpoints in one
     // process all send from the same loopback address, so a test names which
     // of them stand for other sources. Unset in production, where a peer's

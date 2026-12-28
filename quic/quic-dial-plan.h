@@ -10,8 +10,8 @@
 
 namespace tos::quic {
 
-// Message of the error a dial fails with when nobody states an address of the peer and searching for
-// one is not allowed.
+// Message of the error a dial is refused with when nobody states an address of the peer and searching
+// for one is not allowed.
 inline constexpr char kNoConfiguredEndpoint[] = "no configured endpoint";
 
 // The stated addresses of a peer, in the order to dial them.
@@ -35,6 +35,8 @@ struct DialPlan {
 // one that does not, whoever states it.
 struct DialMemory {
   std::optional<td::IPAddress> last_success;
+  // Whether the search gave that address. No source states it then, but it is still a known one.
+  bool last_success_was_searched = false;
   // An address only a new DHT query gave, once it has worked, and the address the search gave without
   // that query. The old one is dead, but it is what static nodes or the node cache keep answering.
   std::optional<td::IPAddress> found;

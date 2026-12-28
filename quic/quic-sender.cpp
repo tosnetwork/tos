@@ -479,17 +479,6 @@ td::Result<td::IPAddress> QuicSender::get_ip_address(const adnl::AdnlNode &node)
   return td::Status::Error("no valid ip address");
 }
 
-namespace {
-
-// Whether a dial failed because this node does not dial that peer now, not because the peer was dead.
-bool is_refused_dial(const td::Status &status) {
-  // The reason may stand behind the step that failed.
-  return td::ends_with(status.message(), kQuicOutsideAllowlist) ||
-         td::ends_with(status.message(), kNoConfiguredEndpoint);
-}
-
-}  // namespace
-
 QuicSender::QuicSender(td::actor::ActorId<adnl::AdnlPeerTable> adnl, td::actor::ActorId<keyring::Keyring> keyring,
                        QuicServer::Options options)
     : AdnlSenderEx(adnl::AdnlSenderEx::kDefaultQuicPeerMtu)
@@ -791,7 +780,7 @@ td::actor::Task<td::Unit> QuicSender::send_message_coro(adnl::AdnlNodeIdShort sr
     // A message to a peer whose dials are backed off fails at once, once per
     // message; the failed dial itself was logged when it armed the backoff.
     if (message == "connection closed" || message == "Connection not found" ||
-        message == "dropped waiting for a connection" || is_refused_dial(R.error()) ||
+        message == "dropped waiting for a connection" || R.error().code() == kQuicDialRefused ||
         message.starts_with(kDialBackoffErrorPrefix)) {
       LOG(DEBUG) << "Failed to send message: " << src << " -> " << dst << " size=" << size
                  << " magic=" << td::format::as_hex(magic) << " " << R.error();
@@ -1009,7 +998,7 @@ void QuicSender::on_dial_round_failed(AdnlPath path, const std::shared_ptr<Conne
     if (delay > 0.0) {
       LOG(INFO) << "Outbound dial " << path << " failed: " << status << "; next dial in " << delay << "s";
     }
-  } else if (is_refused_dial(status)) {
+  } else if (status.code() == kQuicDialRefused) {
     // Every message to such a peer ends here for as long as its addresses stay out of reach.
     LOG(DEBUG) << "Failed to init connection: " << path << " " << status;
   } else {
@@ -1039,22 +1028,16 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
     auto address = node.is_ok() ? get_ip_address(node.ok()) : td::Result<td::IPAddress>(node.move_as_error());
     co_return memory->searched_address(std::move(address));
   };
-  std::optional<td::Result<td::IPAddress>> searched;
+  // The search may take long, so nothing here waits for it: it is asked once these have failed.
   std::vector<td::IPAddress> order = plan.changed;
-  if (memory->last_success) {
-    bool still_known = plan.lists(*memory->last_success);
-    if (!still_known && known.search_allowed) {
-      searched = co_await find_searched().wrap();
-      still_known = searched->is_ok() && searched->ok() == *memory->last_success;
-    }
-    if (still_known) {
-      order.push_back(*memory->last_success);
-    }
+  if (memory->last_success &&
+      (plan.lists(*memory->last_success) || (memory->last_success_was_searched && known.search_allowed))) {
+    order.push_back(*memory->last_success);
   }
   order.insert(order.end(), plan.listed.begin(), plan.listed.end());
 
   std::vector<td::IPAddress> tried;
-  auto last_error = td::Status::Error(kNoConfiguredEndpoint);
+  auto last_error = td::Status::Error(kQuicDialRefused, kNoConfiguredEndpoint);
   auto try_address = [&](td::IPAddress address) -> td::actor::Task<bool> {
     if (std::find(tried.begin(), tried.end(), address) != tried.end()) {
       co_return false;
@@ -1063,6 +1046,7 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
     auto result = co_await dial_address(path, conn, address).wrap();
     if (result.is_ok()) {
       memory->last_success = address;
+      memory->last_success_was_searched = !plan.lists(address);
       update_replacements(conn.get());
       co_return true;
     }
@@ -1080,16 +1064,14 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
   if (!known.search_allowed) {
     co_return std::move(last_error);
   }
-  if (!searched) {
-    searched = co_await find_searched().wrap();
-  }
-  if (searched->is_ok()) {
-    if (co_await try_address(searched->ok())) {
+  auto searched = co_await find_searched().wrap();
+  if (searched.is_ok()) {
+    if (co_await try_address(searched.ok())) {
       co_return td::Unit{};
     }
   }
   if (tried.empty()) {
-    co_return searched->move_as_error();
+    co_return searched.move_as_error();
   }
 
   // Every address known here is dead, so the peer may have moved. Its new address is dialled within this
@@ -1100,8 +1082,8 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
       if (co_await try_address(address.ok())) {
         memory->found = address.ok();
         memory->found_instead_of.reset();
-        if (searched->is_ok()) {
-          memory->found_instead_of = searched->ok();
+        if (searched.is_ok()) {
+          memory->found_instead_of = searched.ok();
         }
         co_return td::Unit{};
       }

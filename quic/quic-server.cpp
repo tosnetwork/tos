@@ -1071,7 +1071,7 @@ td::Result<QuicConnectionId> QuicServer::connect(td::Slice host, int port, td::E
   td::IPAddress remote_address;
   TRY_STATUS(remote_address.init_host_port(host.str(), port));
   if (!options_.ip_allowlist.value().allows(remote_address)) {
-    return td::Status::Error(kQuicOutsideAllowlist);
+    return td::Status::Error(kQuicDialRefused, kQuicOutsideAllowlist);
   }
   TRY_RESULT(local_address, fd_.get_local_address());  // TODO: we may avoid system call here
 
@@ -1262,8 +1262,12 @@ bool QuicServer::flush_pending() {
 
   auto pending = td::Span<td::UdpSocketFd::OutboundMessage>(egress_messages_.data() + pending_batch_sent_,
                                                             pending_batch_count_ - pending_batch_sent_);
-  if (options_.block_outgoing_batch_for_test && options_.block_outgoing_batch_for_test(pending)) {
-    return false;
+  if (options_.limit_outgoing_batch_for_test) {
+    auto limit = options_.limit_outgoing_batch_for_test(pending);
+    if (limit == 0 && !pending.empty()) {
+      return false;
+    }
+    pending.truncate(limit);
   }
   size_t sent_count = 0;
   auto status = fd_.send_messages(pending, sent_count);
