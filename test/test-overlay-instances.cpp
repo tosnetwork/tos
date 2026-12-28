@@ -517,9 +517,14 @@ class Fixture {
   // Everything the node does with the public overlays apart from a new block.
   void use_public_overlays() {
     const BlockIdExt block{basechainId, shardIdAll, 1, bits(3), bits(4)};
-    std::vector<BlockSignature> signatures;
-    signatures.emplace_back(NodeIdShort{bits(5)}, td::BufferSlice(std::string(64, 'x')));
-    BlockFinalityBroadcast finality{block, block::BlockSignatureSet::create_ordinary(std::move(signatures), 7, 1), 0};
+    std::vector<block::PQBlockSignature> signatures;
+    signatures.push_back({ValidatorId{bits(5)}, pq::PQAlgorithmId::mldsa87,
+                          td::BufferSlice(std::string(pq::mldsa87_signature_bytes, 's'))});
+    auto candidate = create_tl_object<tos_api::consensus_candidateHashDataEmpty>(
+        create_tl_block_id(block), create_tl_object<tos_api::consensus_candidateId>(1, block.root_hash));
+    auto set = block::BlockSignatureSet::create_simplex_pq_final(std::move(signatures), 7, 1, block.root_hash, 2,
+                                                                 std::move(candidate));
+    BlockFinalityBroadcast finality{block, set.move_as_ok(), 0};
     scheduler_.run_in_context([&] {
       td::actor::send_closure(node_, &FullNodeImpl::send_ext_message, AccountIdPrefixFull{basechainId, 0},
                               td::BufferSlice("message"));
