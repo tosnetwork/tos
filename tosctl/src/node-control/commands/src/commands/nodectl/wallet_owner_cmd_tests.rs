@@ -728,6 +728,13 @@ async fn an_unknown_result_allows_the_same_bytes_only_until_proven_expiry() {
         world.lose_broadcasts = false;
     }
     assert_result(&setup.submit("deposit-1").await, OrderResult::Expired, "never used");
+    // The proof of the expiry is on disk when `submit` reports it, not only after `prepare`.
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(setup.path("online-ledger.json")).unwrap()).unwrap();
+    let records = ledger["records"].as_array().unwrap().iter();
+    let kept: Vec<_> = records.filter(|record| record["operation"] == "deposit-1").collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["proven_expired"], true, "{kept:?}");
     let mut again = retry("deposit-1", "r6", false, deposit(5));
     again.output = setup.path("second");
     prepare(&again, setup.clock()).await.unwrap();

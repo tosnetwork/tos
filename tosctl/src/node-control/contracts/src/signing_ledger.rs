@@ -172,6 +172,10 @@ struct LedgerFile {
     records: Vec<SignedRecord>,
 }
 
+fn canonical_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[derive(Debug)]
 pub struct SigningLedger {
     path: PathBuf,
@@ -217,6 +221,16 @@ impl SigningLedger {
                 ensure!(
                     contents.wallet == *wallet,
                     "the signing ledger belongs to another wallet or network"
+                );
+                // `fate` compares this text with the proven state: another spelling of the
+                // same hash would read as an authority that was replaced.
+                ensure!(
+                    contents
+                        .records
+                        .iter()
+                        .all(|record| canonical_hash(&record.slot.authority_hash)),
+                    "the signing ledger holds an authority hash that is not 64 lowercase hex \
+                     digits; do not sign with it"
                 );
                 ensure!(
                     !create || contents.records.is_empty(),

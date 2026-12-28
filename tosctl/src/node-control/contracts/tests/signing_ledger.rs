@@ -398,3 +398,22 @@ fn an_expired_attempt_leaves_its_name_to_a_request_adopted_later() {
     assert!(ledger.stored("third", "late", &pay(4)).unwrap().unwrap().proven_expired);
     ledger.admit("late", &pay(4), &third_slot).unwrap();
 }
+
+#[test]
+fn a_ledger_with_another_spelling_of_an_authority_hash_is_refused() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let start = state(10, 1_000, (0, 0));
+    ledger.observe(&start).unwrap();
+    ledger.record(record("pay", pay(1), start.slot(SlotRole::Daily), 2_000)).unwrap();
+    drop(ledger);
+    SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    let text = std::fs::read_to_string(&at.path).unwrap();
+    let lowercase = format!("\"authority_hash\": \"{}\"", "aa".repeat(32));
+    for other in ["AA".repeat(32), "aa".repeat(31), format!("{}0x", "aa".repeat(31))] {
+        let changed = text.replace(&lowercase, &format!("\"authority_hash\": \"{other}\""));
+        assert_ne!(changed, text);
+        std::fs::write(&at.path, changed).unwrap();
+        assert_refused(SigningLedger::open(&at.path, &wallet(), false), "not 64 lowercase hex");
+    }
+}

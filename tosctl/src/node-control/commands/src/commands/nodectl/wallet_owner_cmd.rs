@@ -1145,8 +1145,12 @@ async fn step(
     let state = trusted.observation(&wallet)?;
     match fate(record, &state) {
         Fate::Expired => {
-            // Lets the ledger release the operation for a new request.
-            trusted.ledger(false)?.adopt(record.clone(), &state)?;
+            // Lets the ledger release the operation for a new request. A request that is
+            // already recorded keeps this proof only through `observe`: its nonce may be
+            // used later, and would then say that it was executed.
+            let mut ledger = trusted.ledger(false)?;
+            ledger.adopt(record.clone(), &state)?;
+            ledger.observe(&state)?;
             Ok(Some((OrderResult::Expired, EXPIRED.to_owned())))
         }
         Fate::Used | Fate::Superseded => {
