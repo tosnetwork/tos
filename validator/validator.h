@@ -221,6 +221,8 @@ struct ValidatorManagerOptions : public td::CntObject {
   virtual size_t get_max_open_archive_files() const = 0;
   virtual td::uint32 get_archive_shard_retries() const = 0;
   virtual td::uint32 get_archive_prefetch() const = 0;
+  // Whether a private or otherwise reserved address in the validator registry counts as registered.
+  virtual bool get_registry_allow_private() const = 0;
   virtual double get_archive_preload_period() const = 0;
   virtual bool get_disable_rocksdb_stats() const = 0;
   // Deletion of retired validator consensus-DB directories. Default TRUE: every
@@ -288,6 +290,7 @@ struct ValidatorManagerOptions : public td::CntObject {
   virtual void set_max_open_archive_files(size_t value) = 0;
   virtual void set_archive_shard_retries(td::uint32 value) = 0;
   virtual void set_archive_prefetch(td::uint32 value) = 0;
+  virtual void set_registry_allow_private(bool value) = 0;
   virtual void set_archive_preload_period(double value) = 0;
   virtual void set_disable_rocksdb_stats(bool value) = 0;
   virtual void set_validator_consensus_cleanup_enabled(bool value) = 0;
@@ -350,10 +353,17 @@ struct NodeConsensusStatus {
   bool is_validator{false};
 };
 
+struct RegistrySnapshot;
+
 class ValidatorManagerInterface : public td::actor::Actor, public metrics::AsyncCollector {
  public:
   void collect(metrics::MetricsPromise promise) override {
     promise.set_error(td::Status::Error("validator metrics unavailable"));
+  }
+
+  // The validator registry as the newest masterchain state that was read shows it.
+  virtual void get_registry_snapshot(td::Promise<std::shared_ptr<const RegistrySnapshot>> promise) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "this node does not read the validator registry"));
   }
 
   class Callback {

@@ -1,0 +1,768 @@
+/*
+ * Copyright (c) 2026, TOS Blockchain Teams
+ *
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <map>
+
+#include "block/block-auto.h"
+#include "block/block-parse.h"
+#include "block/block.h"
+#include "block/mc-config.h"
+#include "crypto/pq/pq-bytes.h"
+#include "crypto/pq/pq-consensus.h"
+#include "smc-envelope/SmartContract.h"
+#include "td/actor/actor.h"
+#include "td/utils/JsonBuilder.h"
+#include "td/utils/base64.h"
+#include "td/utils/filesystem.h"
+#include "td/utils/tests.h"
+#include "validator/registry-snapshot.h"
+#include "validator/registry-watcher.hpp"
+#include "vm/boc.h"
+
+using namespace tos;
+using namespace tos::validator;
+using Status = RegistryTable::Status;
+using State = RegistryRow::State;
+
+namespace {
+
+constexpr td::uint32 kPublicIp = 0x08080808, kPrivateIp = 0x0a000001;
+constexpr td::uint64 kCoin = 1000000000;
+
+td::Bits256 id(unsigned n) {
+  td::Bits256 result = td::Bits256::zero();
+  result.data()[0] = static_cast<unsigned char>(n >> 8);
+  result.data()[1] = static_cast<unsigned char>(n);
+  result.data()[2] = 0x55;
+  return result;
+}
+
+adnl::AdnlNodeIdShort adnl_id(unsigned n) {
+  return adnl::AdnlNodeIdShort{id(n)};
+}
+
+std::string source_file(const std::string &path) {
+  return (std::filesystem::path(__FILE__).parent_path().parent_path() / path).string();
+}
+
+struct Member {
+  unsigned validator;
+  unsigned adnl;
+  td::uint64 weight = 1;
+};
+
+td::Ref<vm::Cell> set_header_and_list(td::uint64 total, td::uint64 weight, td::Ref<vm::Cell> list) {
+  vm::CellBuilder cb;
+  CHECK(cb.store_long_bool(0x12, 8) && cb.store_long_bool(1, 32) && cb.store_long_bool(1 << 30, 32) &&
+        cb.store_long_bool(total, 16) && cb.store_long_bool(total, 16) && cb.store_long_bool(weight, 64) &&
+        cb.store_maybe_ref(std::move(list)));
+  return cb.finalize();
+}
+
+td::Ref<vm::Cell> validator_set(const std::vector<Member> &members) {
+  constexpr auto suite = pq::PQAlgorithmId::mldsa65;
+  vm::Dictionary list{16};
+  td::uint64 weight = 0;
+  for (unsigned i = 0; i < members.size(); i++) {
+    std::string key(pq::mldsa65_public_key_bytes, 'v');
+    key[0] = static_cast<char>(members[i].validator >> 8);
+    key[1] = static_cast<char>(members[i].validator);
+    auto key_id = pq::derive_key_id(suite, key);
+    CHECK(key_id);
+    vm::CellBuilder cb;
+    CHECK(cb.store_long_bool(0xb3, 8) && cb.store_bits_bool(id(members[i].validator).cbits(), 256) &&
+          cb.store_long_bool(static_cast<td::uint16>(suite), 16) &&
+          cb.store_bytes_bool(reinterpret_cast<const char *>(key_id->data()), key_id->size()) &&
+          cb.store_ref_bool(pq::pack_pq_bytes(td::Slice(key), key.size()).move_as_ok()) &&
+          cb.store_long_bool(members[i].weight, 64) && cb.store_bits_bool(id(members[i].adnl).cbits(), 256));
+    CHECK(list.set_builder(td::BitArray<16>{i}, cb));
+    weight += members[i].weight;
+  }
+  return set_header_and_list(members.size(), weight, list.get_root_cell());
+}
+
+td::Ref<vm::Cell> registry_param(const StdSmcAddress &address) {
+  vm::CellBuilder cb;
+  CHECK(cb.store_long_bool(1, 8) && cb.store_bits_bool(address.cbits(), 256));
+  return cb.finalize();
+}
+
+struct TableRow {
+  td::uint32 ip = 0;
+  int port = 0;
+  unsigned operator_id = 0;
+};
+
+td::Ref<vm::Cell> registry_data(const std::map<unsigned, TableRow> &rows, td::uint32 salt = 0) {
+  vm::Dictionary dict{256};
+  for (const auto &[validator, row] : rows) {
+    vm::CellBuilder cb;
+    CHECK(cb.store_long_bool(row.ip, 32) && cb.store_long_bool(row.port, 16) &&
+          cb.store_bits_bool(id(row.operator_id).cbits(), 256));
+    CHECK(dict.set_builder(id(validator), cb));
+  }
+  vm::CellBuilder cb;
+  CHECK(cb.store_long_bool(1, 8) && cb.store_long_bool(salt, 32) && cb.store_long_bool(rows.size(), 16) &&
+        cb.store_maybe_ref(dict.get_root_cell()));
+  return cb.finalize();
+}
+
+td::Ref<vm::Cell> contract_code() {
+  static const auto code = [] {
+    std::map<std::string, std::string> codes;
+    auto with_tvm_code = [&](std::string name, std::string base64) { codes[name] = std::move(base64); };
+#include "smartcont/auto/validator-registry-code.cpp"
+    return vm::std_boc_deserialize(td::base64_decode(codes.at("validator-registry")).move_as_ok()).move_as_ok();
+  }();
+  return code;
+}
+
+StdSmcAddress registry_address(td::uint32 salt = 0) {
+  auto deployment = known_registries().at(0);
+  deployment.salt = salt;
+  return deployment.address();
+}
+
+// A masterchain state as far as the reader looks at it.
+struct Chain {
+  std::map<int, td::Ref<vm::Cell>> params;
+  struct Account {
+    enum class Kind { active, uninit, frozen } kind = Kind::active;
+    td::Ref<vm::Cell> code, data;
+    td::uint64 balance = 100 * kCoin;
+  };
+  std::map<td::Bits256, Account> contracts;
+  unsigned seqno = 1;
+
+  static Chain with(const std::vector<Member> &members, const std::map<unsigned, TableRow> &rows) {
+    Chain chain;
+    chain.params[34] = validator_set(members);
+    chain.params[46] = registry_param(registry_address());
+    chain.contracts[registry_address()] = Account{Account::Kind::active, contract_code(), registry_data(rows)};
+    return chain;
+  }
+
+  Account &registry() {
+    return contracts.at(registry_address());
+  }
+
+  BlockIdExt block() const {
+    return BlockIdExt{BlockId{masterchainId, shardIdAll, seqno}, id(seqno), id(seqno)};
+  }
+
+  td::Ref<vm::Cell> config_root() const {
+    static const auto base = [] {
+      auto file = td::read_file(source_file("tosctl/src/executor/real_boc/default_config.boc")).move_as_ok();
+      auto cs = vm::load_cell_slice(vm::std_boc_deserialize(std::move(file)).move_as_ok());
+      return cs.prefetch_ref();
+    }();
+    vm::Dictionary dict{base, 32};
+    for (int param : {32, 34, 35, 36, 37, 46}) {
+      dict.lookup_delete(td::BitArray<32>{param});
+    }
+    for (const auto &[param, value] : params) {
+      CHECK(dict.set_ref(td::BitArray<32>{param}, value));
+    }
+    return dict.get_root_cell();
+  }
+
+  std::unique_ptr<block::Config> config(int mode = 0) const {
+    return block::Config::unpack_config(config_root(), td::Bits256::ones(), mode).move_as_ok();
+  }
+
+  vm::AugmentedDictionary accounts() const {
+    vm::AugmentedDictionary result{256, block::tlb::aug_ShardAccounts};
+    for (const auto &[address, contract] : contracts) {
+      vm::CellBuilder account;
+      CHECK(account.store_bool_bool(true));
+      CHECK(block::tlb::t_MsgAddressInt.store_std_address(account, block::StdAddress{masterchainId, address}));
+      // Zero storage statistics, last payment and transaction LT.
+      account.store_zeroes(3 + 3 + 3 + 32 + 1 + 64);
+      CHECK(block::CurrencyCollection{td::make_refint(contract.balance)}.store(account));
+      switch (contract.kind) {
+        case Account::Kind::active:
+          CHECK(account.store_long_bool(1, 1) && account.store_long_bool(0, 2) &&
+                account.store_maybe_ref(contract.code) && account.store_maybe_ref(contract.data) &&
+                account.store_bool_bool(false));
+          break;
+        case Account::Kind::uninit:
+          CHECK(account.store_long_bool(0, 2));
+          break;
+        case Account::Kind::frozen:
+          CHECK(account.store_long_bool(1, 2) && account.store_bits_bool(id(0xdead).cbits(), 256));
+          break;
+      }
+      vm::CellBuilder entry;
+      CHECK(entry.store_ref_bool(account.finalize()));
+      entry.store_zeroes(320);
+      CHECK(result.set_builder(address, entry));
+    }
+    return result;
+  }
+
+  // The root cell of the state, as the node stores it.
+  td::Ref<vm::Cell> root() const {
+    auto bits = [](unsigned count) {
+      vm::CellBuilder cb;
+      cb.store_zeroes(count);
+      return cb.as_cellslice_ref();
+    };
+    vm::CellBuilder config;
+    CHECK(config.store_bits_bool(td::Bits256::ones().cbits(), 256) && config.store_ref_bool(config_root()));
+    block::gen::McStateExtra::Record extra;
+    extra.shard_hashes = bits(1);
+    extra.config = config.as_cellslice_ref();
+    extra.r1.flags = 0;
+    extra.r1.validator_info = bits(65);
+    extra.r1.prev_blocks = bits(1 + 65);
+    extra.r1.after_key_block = false;
+    extra.r1.last_key_block = bits(1);
+    extra.r1.block_create_stats = bits(0);
+    extra.global_balance = bits(5);
+    td::Ref<vm::Cell> extra_cell, result;
+    CHECK(block::gen::t_McStateExtra.cell_pack(extra_cell, extra));
+
+    block::gen::ShardStateUnsplit::Record state;
+    state.global_id = 3;
+    vm::CellBuilder shard;
+    CHECK(shard.store_zeroes_bool(2 + 6) && shard.store_long_bool(masterchainId, 32) && shard.store_zeroes_bool(64));
+    state.shard_id = shard.as_cellslice_ref();
+    state.seq_no = seqno;
+    state.vert_seq_no = 0;
+    state.gen_utime = 1000 + seqno;
+    state.gen_lt = 1;
+    state.min_ref_mc_seqno = 0;
+    state.out_msg_queue_info = vm::CellBuilder{}.finalize();
+    state.before_split = false;
+    auto accounts_dict = accounts();
+    vm::CellBuilder accounts_cell;
+    CHECK(accounts_cell.append_cellslice_bool(accounts_dict.get_root()));
+    state.accounts = accounts_cell.finalize();
+    state.r1.overload_history = state.r1.underload_history = 0;
+    state.r1.total_balance = bits(5);
+    state.r1.total_validator_fees = bits(5);
+    state.r1.libraries = bits(1);
+    state.r1.master_ref = bits(1);
+    vm::CellBuilder custom;
+    CHECK(custom.store_maybe_ref(extra_cell));
+    state.custom = custom.as_cellslice_ref();
+    CHECK(block::gen::t_ShardStateUnsplit.cell_pack(result, state));
+    return result;
+  }
+
+  RegistrySnapshot read(RegistryReader &reader, bool dial_only = false, double now = 1) const {
+    auto accounts_dict = accounts();
+    return reader.read(*config(), accounts_dict, block(), 1000 + seqno, dial_only, td::Timestamp::at(now));
+  }
+  RegistrySnapshot read(RegistryReadOptions options = {}) const {
+    RegistryReader reader{std::move(options)};
+    return read(reader);
+  }
+};
+
+const std::vector<Member> kFour = {{1, 101, 10}, {2, 102, 20}, {3, 103, 30}, {4, 104, 40}};
+const std::map<unsigned, TableRow> kFourRows = {
+    {1, {kPublicIp, 1001, 11}}, {2, {kPublicIp, 1002, 12}}, {3, {kPublicIp, 1003, 13}}, {4, {kPublicIp, 1004, 14}}};
+
+State state_of(const RegistrySnapshot &snapshot, unsigned validator) {
+  auto row = snapshot.find(ValidatorId{id(validator)});
+  CHECK(row);
+  return row->state;
+}
+
+// Runs the compiled contract on the TVM with the configuration of `chain`.
+void send_register(Chain &chain, unsigned sender, unsigned validator, unsigned operator_id, td::uint32 ip, int port) {
+  auto &account = chain.registry();
+  vm::CellBuilder body;
+  CHECK(body.store_long_bool(0x52454731, 32) && body.store_long_bool(7, 64) &&
+        body.store_bits_bool(id(validator).cbits(), 256) && body.store_bits_bool(id(operator_id).cbits(), 256) &&
+        body.store_long_bool(ip, 32) && body.store_long_bool(port, 16));
+  std::shared_ptr<const block::Config> config = chain.config(block::Config::needCapabilities);
+  auto contract = SmartContract::create({account.code, account.data});
+  auto answer = contract.write().send_internal_message(
+      body.finalize(), SmartContract::Args{}
+                           .set_now(2000)
+                           .set_config(config)
+                           .set_amount(kCoin)
+                           .set_balance(account.balance + kCoin)
+                           .set_address(block::StdAddress{masterchainId, registry_address()})
+                           .set_sender_address(block::StdAddress{masterchainId, id(sender)}));
+  LOG_CHECK(answer.success) << "exit code " << answer.code;
+  account.data = answer.new_state.data;
+}
+
+}  // namespace
+
+TEST(RegistrySnapshot, addresses_follow_from_the_compiled_contract) {
+  auto text = td::read_file_str(source_file("crypto/smartcont/validator-registry-vectors.json")).move_as_ok();
+  auto json = td::json_decode(td::MutableSlice(text)).move_as_ok();
+  auto &vectors = json.get_object();
+  auto hash = [](td::JsonObject &object, td::Slice name) {
+    td::Bits256 result;
+    CHECK(result.from_hex(object.get_required_string_field(name).move_as_ok()) == 256);
+    return result;
+  };
+  const auto &known = known_registries();
+  ASSERT_EQ(1u, known.size());
+  ASSERT_EQ(hash(vectors, "code_hash"), known[0].code_hash);
+  ASSERT_EQ(vectors.get_required_int_field("code_depth").move_as_ok(), known[0].code_depth);
+  ASSERT_EQ(known[0].code_hash, td::Bits256{contract_code()->get_hash().bits()});
+  ASSERT_EQ(known[0].code_depth, contract_code()->get_depth());
+  auto states = vectors.extract_required_field("initial_states", td::JsonValue::Type::Array).move_as_ok();
+  ASSERT_EQ(2u, states.get_array().size());
+  for (auto &state : states.get_array()) {
+    auto salt = state.get_object().get_required_int_field("salt").move_as_ok();
+    ASSERT_EQ(hash(state.get_object(), "address"), registry_address(salt));
+  }
+  ASSERT_EQ(0u, known[0].salt);
+}
+
+TEST(RegistrySnapshot, registered_members_are_read) {
+  auto chain = Chain::with(kFour, kFourRows);
+  auto snapshot = chain.read();
+  ASSERT_TRUE(snapshot.status == Status::ok);
+  ASSERT_EQ(registry_address(), snapshot.registry_address.value());
+  ASSERT_EQ(100 * kCoin, snapshot.balance);
+  ASSERT_EQ(4u, snapshot.rows.size());
+  ASSERT_EQ(chain.block(), snapshot.mc_block);
+  ASSERT_EQ(1001u, snapshot.mc_time);
+  for (unsigned i = 1; i <= 4; i++) {
+    auto row = snapshot.find(ValidatorId{id(i)});
+    ASSERT_TRUE(row && row->state == State::ok);
+    ASSERT_EQ(id(10 + i), row->operator_id);
+    ASSERT_EQ(PSTRING() << "8.8.8.8:" << 1000 + i,
+              PSTRING() << row->endpoint->get_ip_str() << ":" << row->endpoint->get_port());
+    ASSERT_TRUE(row->seats[1] && row->seats[1]->adnl_id == adnl_id(100 + i) && row->seats[1]->weight == 10 * i);
+    ASSERT_TRUE(!row->seats[0] && !row->seats[2]);
+  }
+  const auto &totals = snapshot.totals_of(RegistrySet::current);
+  ASSERT_EQ(100u, totals.total);
+  ASSERT_EQ(100u, totals.registered);
+  ASSERT_EQ(4u, totals.members);
+  ASSERT_EQ(4u, totals.registered_members);
+  ASSERT_EQ(0u, snapshot.totals_of(RegistrySet::next).members);
+  ASSERT_TRUE(snapshot.usable_for(chain.block()));
+  ASSERT_TRUE(snapshot.find(ValidatorId{id(5)}) == nullptr);
+}
+
+// A network without parameter 46 behaves as before: nothing is read, nobody has an address.
+TEST(RegistrySnapshot, nothing_is_read_while_the_parameter_is_absent) {
+  auto chain = Chain::with(kFour, kFourRows);
+  chain.params.erase(46);
+  auto absent = chain.read();
+  chain.params[46] = registry_param(StdSmcAddress::zero());
+  auto zero = chain.read();
+  for (const auto &snapshot : {absent, zero}) {
+    ASSERT_TRUE(snapshot.status == Status::unset);
+    ASSERT_TRUE(!snapshot.usable_for(chain.block()));
+    ASSERT_TRUE(!snapshot.registry_address);
+    ASSERT_EQ(0u, snapshot.balance);
+    ASSERT_EQ(4u, snapshot.rows.size());
+    ASSERT_TRUE(state_of(snapshot, 1) == State::missing);
+    ASSERT_TRUE(snapshot.addresses().empty());
+    ASSERT_EQ(4u, snapshot.totals_of(RegistrySet::current).members);
+    ASSERT_EQ(0u, snapshot.totals_of(RegistrySet::current).registered);
+  }
+}
+
+// The code is right in every one of these, so checking the code hash alone would accept them.
+TEST(RegistrySnapshot, a_contract_at_another_address_is_refused) {
+  auto expect_refused = [](Chain chain, const StdSmcAddress &address, td::Ref<vm::Cell> data) {
+    chain.contracts[address] = Chain::Account{Chain::Account::Kind::active, contract_code(), std::move(data)};
+    chain.params[46] = registry_param(address);
+    auto snapshot = chain.read();
+    ASSERT_TRUE(snapshot.status == Status::wrong_contract);
+    ASSERT_EQ(address, snapshot.registry_address.value());
+    ASSERT_EQ(0u, snapshot.balance);
+    ASSERT_TRUE(snapshot.addresses().empty());
+  };
+  auto chain = Chain::with(kFour, {});
+  td::Bits256 prefilled;
+  CHECK(prefilled.from_hex("a18eb229ab9fb6d712080370dbb1c514e4d8b9b72f9b7b9734d29a5a5c404a1e") == 256);
+  expect_refused(chain, prefilled, registry_data(kFourRows));
+  // A salt that this version does not know yet.
+  expect_refused(chain, registry_address(1), registry_data(kFourRows, 1));
+}
+
+TEST(RegistrySnapshot, every_known_deployment_is_accepted) {
+  RegistryReadOptions options;
+  options.deployments.push_back(options.deployments[0]);
+  options.deployments[1].salt = 1;
+  auto chain = Chain::with(kFour, kFourRows);
+  chain.contracts[registry_address(1)] =
+      Chain::Account{Chain::Account::Kind::active, contract_code(), registry_data({{2, {kPublicIp, 5, 12}}}, 1)};
+  ASSERT_EQ(4u, chain.read(options).totals_of(RegistrySet::current).registered_members);
+  chain.params[46] = registry_param(registry_address(1));
+  auto second = chain.read(options);
+  ASSERT_TRUE(second.status == Status::ok);
+  ASSERT_EQ(1u, second.totals_of(RegistrySet::current).registered_members);
+}
+
+TEST(RegistrySnapshot, a_contract_that_does_not_run_is_not_active) {
+  auto chain = Chain::with(kFour, kFourRows);
+  for (auto kind : {Chain::Account::Kind::uninit, Chain::Account::Kind::frozen}) {
+    chain.registry().kind = kind;
+    ASSERT_TRUE(chain.read().status == Status::not_active);
+  }
+  chain.contracts.clear();
+  ASSERT_TRUE(chain.read().status == Status::not_active);
+}
+
+TEST(RegistrySnapshot, an_unreadable_state_never_stops_the_node) {
+  auto good = Chain::with(kFour, kFourRows);
+  RegistryReader reader{{}};
+  auto expect_unreadable = [&](Chain chain, const char *what) {
+    auto snapshot = chain.read(reader);
+    LOG_CHECK(snapshot.status == Status::unreadable) << what << ": " << registry_status_name(snapshot.status);
+    ASSERT_TRUE(snapshot.addresses().empty());
+    ASSERT_EQ(0u, snapshot.totals_of(RegistrySet::current).registered);
+    // The next good state is read again.
+    ASSERT_TRUE(good.read(reader).status == Status::ok);
+  };
+  auto with_data = [&](td::Ref<vm::Cell> data) {
+    auto chain = good;
+    chain.registry().data = std::move(data);
+    return chain;
+  };
+  auto cell = [](std::function<void(vm::CellBuilder &)> fill, bool special = false) {
+    vm::CellBuilder cb;
+    fill(cb);
+    return cb.finalize(special);
+  };
+  auto header = [](vm::CellBuilder &cb, int tag, int salt) {
+    CHECK(cb.store_long_bool(tag, 8) && cb.store_long_bool(salt, 32) && cb.store_long_bool(4, 16));
+  };
+  auto empty = cell([](auto &) {});
+  auto library = cell([](auto &cb) { CHECK(cb.store_long_bool(2, 8) && cb.store_zeroes_bool(256)); }, true);
+  expect_unreadable(with_data(empty), "empty data");
+  expect_unreadable(with_data(library), "library data");
+  expect_unreadable(with_data(vm::CellBuilder::do_create_pruned_branch(registry_data(kFourRows), 1)), "pruned data");
+  expect_unreadable(with_data({}), "no data");
+  expect_unreadable(with_data(cell([&](auto &cb) {
+                      header(cb, 2, 0);
+                      cb.store_long(0, 1);
+                    })),
+                    "tag");
+  expect_unreadable(with_data(registry_data(kFourRows, 1)), "salt");
+  expect_unreadable(with_data(cell([&](auto &cb) {
+                      header(cb, 1, 0);
+                      cb.store_long(0, 2);
+                    })),
+                    "trailing bit");
+  for (const auto &rows : {empty, library, cell([](auto &cb) { cb.store_ones(700); })}) {
+    expect_unreadable(with_data(cell([&](auto &cb) {
+                        header(cb, 1, 0);
+                        cb.store_maybe_ref(rows);
+                      })),
+                      "dictionary");
+  }
+  vm::Dictionary long_row{256};
+  CHECK(long_row.set_builder(id(2), vm::CellBuilder{}.store_zeroes(305)));
+  expect_unreadable(with_data(cell([&](auto &cb) {
+                      header(cb, 1, 0);
+                      cb.store_maybe_ref(long_row.get_root_cell());
+                    })),
+                    "row size");
+  auto code = good;
+  code.registry().code = empty;
+  expect_unreadable(code, "code");
+  code.registry().code = {};
+  expect_unreadable(code, "no code");
+  auto param = good;
+  param.params[46] = empty;
+  expect_unreadable(param, "parameter 46");
+  for (const auto &set : std::vector<td::Ref<vm::Cell>>{empty, library, set_header_and_list(4, 4, {})}) {
+    for (int number : {32, 34, 36}) {
+      auto sets = good;
+      sets.params[number] = set;
+      expect_unreadable(sets, "validator set");
+    }
+  }
+  ASSERT_TRUE(reader.read(td::Ref<vm::Cell>{empty}, good.block(), 1, false, td::Timestamp::at(1)).status ==
+              Status::unreadable);
+  ASSERT_TRUE(reader.read(td::Ref<vm::Cell>{}, good.block(), 1, false, td::Timestamp::at(1)).status ==
+              Status::unreadable);
+  ASSERT_TRUE(reader.read(library, good.block(), 1, false, td::Timestamp::at(1)).status == Status::unreadable);
+}
+
+TEST(RegistrySnapshot, a_set_that_is_too_large_is_refused_by_its_header) {
+  // The list is garbage: a reader that unpacked the set first would report it as unreadable.
+  auto garbage = vm::CellBuilder{}.store_ones(9).finalize();
+  for (int number : {32, 34, 36}) {
+    auto chain = Chain::with(kFour, kFourRows);
+    chain.params[number] = set_header_and_list(22, 22, garbage);
+    auto snapshot = chain.read();
+    ASSERT_TRUE(snapshot.status == Status::too_many_members);
+    ASSERT_TRUE(snapshot.rows.empty());
+    ASSERT_EQ(registry_address(), snapshot.registry_address.value());
+    ASSERT_TRUE(!snapshot.usable_for(chain.block()));
+  }
+  std::vector<Member> members;
+  for (unsigned i = 1; i <= 21; i++) {
+    members.push_back({i, 100 + i});
+  }
+  auto chain = Chain::with(members, kFourRows);
+  for (unsigned i = 0; i < 21; i++) {
+    members[i].validator += 21;
+    members[i].adnl += 21;
+  }
+  chain.params[32] = validator_set(members);
+  for (unsigned i = 0; i < 21; i++) {
+    members[i].validator += 21;
+    members[i].adnl += 21;
+  }
+  chain.params[36] = validator_set(members);
+  auto largest = chain.read();
+  ASSERT_TRUE(largest.status == Status::ok);
+  ASSERT_EQ(63u, largest.rows.size());
+  ASSERT_EQ(4u, largest.totals_of(RegistrySet::current).registered_members);
+}
+
+TEST(RegistrySnapshot, an_alternate_set_makes_it_unusable_but_leaves_the_rows) {
+  for (const auto &numbers : std::vector<std::vector<int>>{{35}, {37}, {35, 37}}) {
+    auto chain = Chain::with(kFour, kFourRows);
+    RegistryReader reader{{}};
+    ASSERT_TRUE(chain.read(reader).usable_for(chain.block()));
+    for (int number : numbers) {
+      chain.params[number] = validator_set({{9, 109}});
+    }
+    auto snapshot = chain.read(reader);
+    ASSERT_TRUE(snapshot.status == Status::ok);
+    ASSERT_TRUE(snapshot.alternate_set);
+    ASSERT_TRUE(!snapshot.usable_for(chain.block()));
+    ASSERT_EQ(4u, snapshot.addresses().size());
+    chain.params.erase(35);
+    chain.params.erase(37);
+    ASSERT_TRUE(chain.read(reader).usable_for(chain.block()));
+  }
+}
+
+TEST(RegistrySnapshot, row_states) {
+  auto chain = Chain::with(kFour, {{1, {0, 0, 11}}, {2, {kPrivateIp, 1, 12}}, {3, {kPublicIp, 0, 13}}});
+  auto snapshot = chain.read();
+  ASSERT_TRUE(state_of(snapshot, 1) == State::no_address);
+  ASSERT_EQ(id(11), snapshot.find(ValidatorId{id(1)})->operator_id);
+  ASSERT_TRUE(state_of(snapshot, 2) == State::bad_address);
+  ASSERT_TRUE(bool(snapshot.find(ValidatorId{id(2)})->endpoint));
+  ASSERT_TRUE(state_of(snapshot, 3) == State::bad_address);
+  ASSERT_TRUE(state_of(snapshot, 4) == State::missing);
+  ASSERT_EQ(0u, snapshot.totals_of(RegistrySet::current).registered);
+  ASSERT_TRUE(snapshot.addresses().empty());
+
+  RegistryReadOptions options;
+  options.allow_private = true;
+  auto local = chain.read(options);
+  ASSERT_TRUE(state_of(local, 2) == State::ok);
+  ASSERT_TRUE(state_of(local, 3) == State::bad_address);
+  ASSERT_EQ(20u, local.totals_of(RegistrySet::current).registered);
+  ASSERT_EQ(1u, local.addresses().size());
+}
+
+TEST(RegistrySnapshot, a_deposit_or_a_freeze_alone_is_seen) {
+  auto chain = Chain::with(kFour, kFourRows);
+  RegistryReader reader{{}};
+  chain.read(reader);
+  chain.seqno++;
+  chain.read(reader);
+  ASSERT_EQ(1u, reader.decoded());
+  chain.registry().balance += 5;
+  ASSERT_EQ(100 * kCoin + 5, chain.read(reader).balance);
+  chain.registry().kind = Chain::Account::Kind::frozen;
+  ASSERT_TRUE(chain.read(reader).status == Status::not_active);
+  chain.params.erase(46);
+  ASSERT_TRUE(chain.read(reader).status == Status::unset);
+}
+
+TEST(RegistrySnapshot, catching_up_is_seen_without_a_change_on_the_chain) {
+  auto chain = Chain::with(kFour, kFourRows);
+  RegistryReader reader{{}};
+  auto before = chain.read(reader, true, 5);
+  ASSERT_TRUE(before.dial_only && !before.usable_for(chain.block()));
+  ASSERT_EQ(4u, before.addresses().size());
+  auto after = chain.read(reader, false, 9);
+  ASSERT_TRUE(!after.dial_only && after.usable_for(chain.block()));
+  ASSERT_EQ(1u, reader.decoded());
+  // The same block: it was read at 5, not at 9.
+  ASSERT_EQ(5.0, after.confirmed_at.at());
+  chain.seqno++;
+  ASSERT_EQ(12.0, chain.read(reader, false, 12).confirmed_at.at());
+}
+
+TEST(RegistrySnapshot, usable_for_one_block_only) {
+  auto chain = Chain::with(kFour, kFourRows);
+  auto snapshot = chain.read();
+  ASSERT_TRUE(snapshot.usable_for(chain.block()));
+  chain.seqno++;
+  ASSERT_TRUE(!snapshot.usable_for(chain.block()));
+  auto fork = snapshot.mc_block;
+  fork.root_hash = id(77);
+  ASSERT_TRUE(!snapshot.usable_for(fork));
+}
+
+TEST(RegistrySnapshot, an_older_snapshot_keeps_the_address_it_was_read_from) {
+  auto chain = Chain::with(kFour, kFourRows);
+  RegistryReader reader{{}};
+  auto before = chain.read(reader);
+  for (const auto &address : {registry_address(1), StdSmcAddress::zero(), registry_address()}) {
+    chain.seqno++;
+    chain.params[46] = registry_param(address);
+    auto after = chain.read(reader);
+    ASSERT_EQ(before.rows.size(), after.rows.size());
+    ASSERT_EQ(!address.is_zero(), bool(after.registry_address));
+    if (after.registry_address) {
+      ASSERT_EQ(address, after.registry_address.value());
+    }
+    ASSERT_EQ(registry_address(), before.registry_address.value());
+  }
+}
+
+TEST(RegistrySnapshot, new_transport_identities_keep_the_registered_address) {
+  auto chain = Chain::with(kFour, kFourRows);
+  chain.params[36] = validator_set({{1, 201}, {2, 202}, {3, 203}, {4, 204}, {5, 205}});
+  auto snapshot = chain.read();
+  ASSERT_EQ(5u, snapshot.rows.size());
+  auto addresses = snapshot.addresses();
+  ASSERT_EQ(8u, addresses.size());
+  for (unsigned i = 1; i <= 4; i++) {
+    ASSERT_EQ(static_cast<int>(1000 + i), addresses.at(adnl_id(100 + i)).get_port());
+    ASSERT_EQ(static_cast<int>(1000 + i), addresses.at(adnl_id(200 + i)).get_port());
+  }
+  ASSERT_EQ(5u, snapshot.totals_of(RegistrySet::next).members);
+  ASSERT_EQ(4u, snapshot.totals_of(RegistrySet::next).registered_members);
+}
+
+TEST(RegistrySnapshot, a_shared_transport_identity_goes_to_the_current_holder) {
+  auto chain = Chain::with({{1, 100}}, kFourRows);
+  chain.params[36] = validator_set({{2, 100}, {4, 110}});
+  chain.params[32] = validator_set({{3, 110}});
+  auto addresses = chain.read().addresses();
+  ASSERT_EQ(2u, addresses.size());
+  ASSERT_EQ(1001, addresses.at(adnl_id(100)).get_port());
+  ASSERT_EQ(1004, addresses.at(adnl_id(110)).get_port());
+}
+
+TEST(RegistrySnapshot, what_the_contract_writes_is_what_is_read) {
+  auto chain = Chain::with(kFour, {});
+  // Two staking accounts open their rows for an operator; the first operator then registers.
+  send_register(chain, 1, 1, 11, 0, 0);
+  send_register(chain, 2, 2, 12, kPublicIp, 65535);
+  auto opened = chain.read();
+  ASSERT_TRUE(opened.status == Status::ok);
+  ASSERT_TRUE(state_of(opened, 1) == State::no_address);
+  ASSERT_TRUE(state_of(opened, 2) == State::ok);
+  send_register(chain, 11, 1, 11, kPublicIp + 1, 30303);
+  auto registered = chain.read();
+  auto row = registered.find(ValidatorId{id(1)});
+  ASSERT_TRUE(row->state == State::ok);
+  ASSERT_EQ(id(11), row->operator_id);
+  ASSERT_EQ("8.8.8.9", row->endpoint->get_ip_str().str());
+  ASSERT_EQ(30303, row->endpoint->get_port());
+  ASSERT_EQ(30u, registered.totals_of(RegistrySet::current).registered);
+  send_register(chain, 11, 1, 11, 0, 0);
+  ASSERT_TRUE(state_of(chain.read(), 1) == State::no_address);
+}
+
+TEST(RegistrySnapshot, a_whole_state_is_read_like_its_parts) {
+  auto chain = Chain::with(kFour, kFourRows);
+  RegistryReader reader{{}};
+  auto snapshot = reader.read(chain.root(), chain.block(), 1001, false, td::Timestamp::at(1));
+  ASSERT_TRUE(snapshot.status == Status::ok);
+  ASSERT_EQ(4u, snapshot.addresses().size());
+  ASSERT_TRUE(snapshot.usable_for(chain.block()));
+}
+
+TEST(RegistryCatchUp, a_standing_chain_is_not_falling_behind) {
+  using startup_catchup::SyncReason;
+  RegistryCatchUp catch_up;
+  for (auto reason : {SyncReason::BelowSyncUpto, SyncReason::ShardClientLag, SyncReason::NewerKeyBlock,
+                      SyncReason::StaleNonValidator}) {
+    ASSERT_TRUE(catch_up.dial_only(reason, false));
+  }
+  ASSERT_TRUE(catch_up.dial_only(SyncReason::StaleValidator, true));
+  ASSERT_TRUE(!catch_up.dial_only(SyncReason::Fresh, false));
+  for (auto reason : {SyncReason::StaleNonValidator, SyncReason::StaleValidator, SyncReason::ShardClientLag}) {
+    ASSERT_TRUE(!catch_up.dial_only(reason, false));
+  }
+  ASSERT_TRUE(catch_up.dial_only(SyncReason::NewerKeyBlock, false));
+  ASSERT_TRUE(catch_up.dial_only(SyncReason::ShardClientLag, false));
+  ASSERT_TRUE(!catch_up.dial_only(SyncReason::Fresh, false));
+}
+
+TEST(LatestOnly, a_reader_is_woken_once_and_finds_the_newest) {
+  LatestOnly<int> slot;
+  ASSERT_TRUE(!slot.take());
+  ASSERT_TRUE(slot.put(1));
+  ASSERT_TRUE(!slot.put(2));
+  ASSERT_TRUE(!slot.put(3));
+  ASSERT_EQ(3, *slot.take());
+  ASSERT_TRUE(!slot.take());
+  ASSERT_TRUE(slot.put(4));
+}
+
+TEST(RegistryWatcher, snapshots_are_given_out_and_repeated) {
+  auto chain = Chain::with(kFour, kFourRows);
+  td::actor::Scheduler scheduler({0});
+  td::actor::ActorOwn<RegistryWatcher> watcher;
+  auto states = std::make_shared<RegistryWatcher::States>();
+  auto snapshots = std::make_shared<RegistryWatcher::Snapshots>();
+  int woken = 0;
+  std::vector<bool> answers;
+  auto run_until = [&](const std::function<bool()> &done) {
+    auto deadline = td::Timestamp::in(20);
+    while (!done()) {
+      CHECK(!deadline.is_in_past());
+      scheduler.run(0.001);
+    }
+  };
+  auto put = [&](bool dial_only) {
+    if (states->put({chain.root(), chain.block(), 1000 + chain.seqno, dial_only})) {
+      td::actor::send_closure(watcher, &RegistryWatcher::state_changed);
+    }
+  };
+  auto ask = [&] {
+    td::actor::send_closure(watcher, &RegistryWatcher::get_snapshot,
+                            [&](td::Result<RegistryWatcher::Snapshot> R) { answers.push_back(R.is_ok()); });
+  };
+  scheduler.run_in_context([&] {
+    watcher = td::actor::create_actor<RegistryWatcher>("registry", RegistryReadOptions{}, states, 0.05);
+    td::actor::send_closure(watcher, &RegistryWatcher::subscribe, snapshots, std::function<void()>([&] { woken++; }));
+    ask();
+  });
+  run_until([&] { return answers.size() == 1; });
+  ASSERT_TRUE(!answers[0]);
+  ASSERT_EQ(0, woken);
+
+  // Three states come before the watcher runs: only the last one is read.
+  scheduler.run_in_context([&] {
+    put(true);
+    chain.seqno++;
+    put(true);
+    chain.seqno++;
+    put(false);
+    ask();
+  });
+  run_until([&] { return woken == 1 && answers.size() == 2; });
+  ASSERT_TRUE(answers[1]);
+  auto first = snapshots->take();
+  ASSERT_TRUE(first && (*first)->usable_for(chain.block()));
+
+  // No new block: the same snapshot again, with the time it was read at.
+  run_until([&] { return woken == 3 || (woken == 2 && (snapshots->take(), false)); });
+  auto repeated = snapshots->take();
+  ASSERT_TRUE(repeated && *repeated == *first);
+
+  // A reader that does not take what it was woken for is not woken again.
+  run_until([&] { return woken == 4; });
+  auto later = td::Timestamp::in(0.3);
+  run_until([&] { return later.is_in_past(); });
+  ASSERT_EQ(4, woken);
+  scheduler.run_in_context([&] { watcher.reset(); });
+  for (int i = 0; i < 10; i++) {
+    scheduler.run(0.001);
+  }
+}

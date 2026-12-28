@@ -945,6 +945,11 @@ class Fixture {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::advance, std::move(s), height, age, std::move(p));
     });
   }
+  RegistryWatcher::Snapshot registry_snapshot() {
+    return ask<RegistryWatcher::Snapshot>([&](td::Promise<RegistryWatcher::Snapshot> p) {
+      td::actor::send_closure(manager_, &ValidatorManagerInterface::get_registry_snapshot, std::move(p));
+    });
+  }
   void archive_block(BlockIdExt id, UnixTime unix_time, LogicalTime lt) {
     ask<td::Unit>([&](td::Promise<td::Unit> p) {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::archive_block, id, unix_time, lt, std::move(p));
@@ -1352,6 +1357,34 @@ TEST(StartupCatchupManager, PrestartCompletesOnce) {
   f.complete_prestart();
   f.run_for(1.0);
   ASSERT_EQ(1u, f.journal->count("shard client start"));
+}
+
+// Every applied state reaches the registry watcher, and so does the end of the catch-up, which can
+// come without a new block. The states of this test have no registry.
+TEST(StartupCatchupManager, RegistryWatcherFollowsTheLastState) {
+  Fixture f;
+  f.hold(f.current, 0);
+  auto snapshot = f.snapshot(f.current, 1);
+  f.set_tip(snapshot, 1000, kStale);
+  f.known_key_block(1005);
+  f.advance(snapshot, 1000, kStale);
+  auto behind = f.registry_snapshot();
+  ASSERT_EQ(1000u, behind->mc_block.seqno());
+  ASSERT_TRUE(behind->dial_only);
+  ASSERT_TRUE(!behind->registry_address);
+  f.advance_key(snapshot, 1005, kFresh);
+  auto fresh = f.registry_snapshot();
+  ASSERT_EQ(1005u, fresh->mc_block.seqno());
+  ASSERT_TRUE(!fresh->dial_only);
+  // The chain stands still: that is not falling behind.
+  f.advance(snapshot, 1006, kStale);
+  ASSERT_TRUE(!f.registry_snapshot()->dial_only);
+  f.set_tip(snapshot, 1006, kStale);
+  f.known_key_block(1010);
+  f.run_for(5.0);
+  auto again = f.registry_snapshot();
+  ASSERT_EQ(1006u, again->mc_block.seqno());
+  ASSERT_TRUE(again->dial_only);
 }
 
 // T15 (without the cleanup checkpoint). The group predicate is the fence alone while
