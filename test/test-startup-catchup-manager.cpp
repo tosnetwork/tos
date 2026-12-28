@@ -1386,12 +1386,27 @@ TEST(StartupCatchupManager, RegistryWatcherFollowsTheLastState) {
   // The chain stands still: that is not falling behind.
   f.advance(snapshot, 1006, kStale);
   ASSERT_TRUE(!f.registry_snapshot()->dial_only);
-  f.set_tip(snapshot, 1006, kStale);
-  f.known_key_block(1010);
-  f.run_alarm();
-  auto again = f.registry_snapshot();
-  ASSERT_EQ(1006u, again->mc_block.seqno());
-  ASSERT_TRUE(again->dial_only);
+
+  // A key block is known before it is applied. That is normal for a while, also beside a fresh block
+  // and with a shard client that lags.
+  for (bool shard_client_lags : {false, true}) {
+    const BlockSeqno height = shard_client_lags ? 1100 : 1007;
+    f.advance(snapshot, height, kFresh);
+    ASSERT_TRUE(!f.registry_snapshot()->dial_only);
+    if (shard_client_lags) {
+      f.set_shard_client(height - startup_catchup::kMaxShardClientGapAfterCatchup - 1);
+    }
+    f.known_key_block(height + 5);
+    f.run_alarm();
+    f.run_for(RegistryCatchUp::kKeyBlockSeconds - 5);
+    ASSERT_TRUE(!f.registry_snapshot()->dial_only);
+    f.run_for(10.0);
+    auto again = f.registry_snapshot();
+    ASSERT_EQ(height, again->mc_block.seqno());
+    ASSERT_TRUE(again->dial_only);
+    f.advance_key(snapshot, height + 5, kFresh);
+    ASSERT_TRUE(!f.registry_snapshot()->dial_only);
+  }
 }
 
 // T15 (without the cleanup checkpoint). The group predicate is the fence alone while

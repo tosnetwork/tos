@@ -3744,7 +3744,7 @@ void ValidatorManagerImpl::update_registry_watcher() {
     registry_watcher_ =
         td::actor::create_actor<RegistryWatcher>("registrywatcher", std::move(options), registry_states_);
   }
-  registry_dial_only_ = registry_catch_up_.dial_only(classify_startup_sync(), startup_catchup_.active());
+  registry_dial_only_ = registry_catching_up();
   if (registry_states_->put(RegistryWatcher::State{last_masterchain_state_->root_cell(), last_masterchain_block_id_,
                                                    last_masterchain_state_->get_unix_time(), registry_dial_only_})) {
     td::actor::send_closure(registry_watcher_, &RegistryWatcher::state_changed);
@@ -3759,9 +3759,13 @@ void ValidatorManagerImpl::get_registry_snapshot(td::Promise<std::shared_ptr<con
   td::actor::send_closure(registry_watcher_, &RegistryWatcher::get_snapshot, std::move(promise));
 }
 
+bool ValidatorManagerImpl::registry_catching_up() {
+  return registry_catch_up_.dial_only(classify_startup_sync(), startup_catchup_.active(), last_masterchain_seqno_,
+                                      last_known_key_block_handle_->id().seqno(), td::Timestamp::now());
+}
+
 void ValidatorManagerImpl::check_registry_catch_up() {
-  if (!registry_watcher_.empty() &&
-      registry_catch_up_.dial_only(classify_startup_sync(), startup_catchup_.active()) != registry_dial_only_) {
+  if (!registry_watcher_.empty() && registry_catching_up() != registry_dial_only_) {
     update_registry_watcher();
   }
 }

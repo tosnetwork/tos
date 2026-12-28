@@ -451,6 +451,7 @@ class ValidatorManagerImpl : public ValidatorManager {
   void get_registry_snapshot(td::Promise<std::shared_ptr<const RegistrySnapshot>> promise) override;
   // Tells the watcher when the node has caught up, or fallen behind, without a new block.
   void check_registry_catch_up();
+  bool registry_catching_up();
   BlockIdExt last_masterchain_block_id_;
   BlockHandle last_masterchain_block_handle_;
 
