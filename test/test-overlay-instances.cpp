@@ -247,6 +247,14 @@ class Fixture {
   }
 
   ~Fixture() {
+    // The overlays may still wait for an answer. They get it before they go.
+    // The network never answers a query here, and keeps it longer than the
+    // scheduler lives, so it gives up its queries first.
+    drain_scheduler(scheduler_);
+    while (!network_->events.empty()) {
+      scheduler_.run_in_context([&] { auto dropped = std::exchange(network_->events, {}); });
+      drain_scheduler(scheduler_);
+    }
     scheduler_.run_in_context([&] {
       shards_.clear();
       internal_.clear();
@@ -337,6 +345,17 @@ class Fixture {
       }
     }
     return true;
+  }
+
+  // Something for the overlay to do, begun but for `steps` turns only: a
+  // message, and the alarms that are due after two seconds.
+  void leave_work(OverlayIdShort overlay, std::size_t steps) {
+    td::Time::jump_in_future(td::Time::now() + 2);
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(manager_, &NotingManager::receive_message, id(kPeer), id(kLocal),
+                              frame(overlay, keys_[kPeer], "unprocessed"));
+    });
+    pump_scheduler(scheduler_, steps);
   }
 
   // The shard actor of the masterchain's public overlay, as the full node
@@ -521,6 +540,15 @@ class Fixture {
 };
 
 }  // namespace
+
+// The fixture can end while an overlay still has work, at any step of it.
+TEST(OverlayFixture, EndsWithWorkLeft) {
+  for (std::size_t steps = 0; steps < 8; steps++) {
+    Fixture f;
+    f.create(Kind::Internal, "busy", 1);
+    f.leave_work(Fixture::short_id("busy"), steps);
+  }
+}
 
 // A delete removes the overlay of the number it names and no other.
 TEST(OverlayNumber, DeleteChecksNumber) {
