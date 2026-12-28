@@ -70,6 +70,7 @@ struct Net {
     PublicKeyHash relay{number(500)};
     in.relays[relay] = 0;
     in.custom_addresses[adnl::AdnlNodeIdShort{relay}] = address(100);
+    step();  // the first one makes the shards known, and only then do their sources count
   }
 
   void add_member(td::uint32 n, std::vector<size_t> sets) {
@@ -126,7 +127,11 @@ struct Net {
   Action step() {
     auto action = policy.update(inputs());
     if (sources_answer) {
-      policy.on_internal_sources(sources, in.now);
+      std::map<ShardIdFull, std::optional<td::Timestamp>> answers;
+      for (const auto &[shard, online] : sources) {
+        answers[shard] = online ? std::optional{in.now} : std::nullopt;
+      }
+      policy.on_internal_sources(answers);
     }
     if (action != Action::none) {
       actions.push_back(action);
@@ -149,7 +154,7 @@ struct Net {
     return actions.empty() ? Action::none : actions.back();
   }
   void leave() {
-    ASSERT_TRUE(run(1000) <= 601);
+    ASSERT_TRUE(run(1000) <= 602);
     ASSERT_TRUE(last() == Action::leave);
     ASSERT_TRUE(policy.state() == State::leaving);
   }
@@ -397,6 +402,13 @@ TEST(IsolationPolicy, ReturnsWithoutInternalSources) {
   unanswered.isolate();
   unanswered.sources_answer = false;
   ASSERT_EQ(60.0, unanswered.run(100));
+
+  // Before the node has isolated itself, no answer yet is none.
+  Net never;
+  never.policy = IsolationPolicy{false};
+  never.sources_answer = false;
+  ASSERT_EQ(1.0, never.run(1));
+  ASSERT_TRUE(never.lacks(Condition::internal_sources));
 
   // One round without anybody online.
   Net net;

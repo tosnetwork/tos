@@ -109,9 +109,9 @@ class IsolationPolicy {
   // The operator allows it again. This also ends the hold after a lag.
   void turn_on();
 
-  // The internal overlays of this node, by shard, and whether each has a source online. A query without
-  // an answer is simply not reported.
-  void on_internal_sources(const std::map<ShardIdFull, bool> &overlays, td::Timestamp now);
+  // The internal overlays of this node, by shard, and when a member of each last answered; empty for one
+  // in which nobody does. A query without an answer is simply not reported.
+  void on_internal_sources(const std::map<ShardIdFull, std::optional<td::Timestamp>> &overlays);
 
   // As of the last `update`. The first one is the reason of an `open`.
   const std::vector<IsolationUnmet> &unmet() const {
@@ -119,6 +119,9 @@ class IsolationPolicy {
   }
   State state() const {
     return state_;
+  }
+  bool is_off() const {
+    return off_;
   }
   // As IPAddress::get_ipv4 returns them.
   const std::set<td::uint32> &allowed() const {
@@ -146,9 +149,13 @@ class IsolationPolicy {
   // that stands still shows only here.
   UnixTime oldest_time_ = 0;
   td::Timestamp oldest_since_;
-  // For the masterchain and every active shard, when a source was last online, at first when the shard
-  // appeared.
-  std::map<ShardIdFull, td::Timestamp> source_at_;
+  // For the masterchain and every active shard. While isolated, a shard that has just appeared is given
+  // time to find a source.
+  struct Sources {
+    td::Timestamp appeared;
+    std::optional<td::Timestamp> last_answer;
+  };
+  std::map<ShardIdFull, Sources> sources_;
 };
 
 // Whom an isolated node talks to: the registered members of the three sets and the members of the custom

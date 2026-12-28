@@ -208,24 +208,25 @@ std::optional<std::string> IsolationPolicy::lag(const IsolationInputs &in) const
 
 void IsolationPolicy::follow_shards(const IsolationInputs &in) {
   ShardIdFull masterchain{masterchainId};
-  std::erase_if(source_at_,
+  std::erase_if(sources_,
                 [&](const auto &entry) { return entry.first != masterchain && !in.shards.contains(entry.first); });
-  source_at_.emplace(masterchain, in.now);
+  sources_.emplace(masterchain, Sources{in.now, {}});
   for (const auto &[shard, _] : in.shards) {
-    source_at_.emplace(shard, in.now);
+    sources_.emplace(shard, Sources{in.now, {}});
   }
 }
 
-void IsolationPolicy::on_internal_sources(const std::map<ShardIdFull, bool> &overlays, td::Timestamp now) {
-  for (auto &[shard, at] : source_at_) {
+void IsolationPolicy::on_internal_sources(const std::map<ShardIdFull, std::optional<td::Timestamp>> &overlays) {
+  for (auto &[shard, sources] : sources_) {
     // An overlay serves its shard and all shards below it that have none of their own.
     auto overlay = overlays.find(shard);
     for (auto above = shard; overlay == overlays.end() && above.pfx_len() != 0;) {
       above = shard_parent(above);
       overlay = overlays.find(above);
     }
-    if (overlay != overlays.end() && overlay->second) {
-      at = now;
+    if (overlay != overlays.end() && overlay->second &&
+        (!sources.last_answer || *sources.last_answer < *overlay->second)) {
+      sources.last_answer = overlay->second;
     }
   }
 }
@@ -253,8 +254,9 @@ void IsolationPolicy::examine(const IsolationInputs &in) {
   check(IsolationCondition::in_step, lag(in));
   check(IsolationCondition::relay, no_relay(in));
   std::vector<std::string> without_source;
-  for (const auto &[shard, at] : source_at_) {
-    if (!is_fresh(at, in.now)) {
+  for (const auto &[shard, sources] : sources_) {
+    bool answered = sources.last_answer && is_fresh(*sources.last_answer, in.now);
+    if (!answered && (state_ != State::isolated || !is_fresh(sources.appeared, in.now))) {
       without_source.push_back(shard.to_str());
     }
   }
