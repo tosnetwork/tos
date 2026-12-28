@@ -49,6 +49,7 @@ on:
       - 'test/test-adnl-peer-pair-hardening.cpp'
       - 'test/test-overlay-broadcast-capacity.cpp'
       - 'test/test-overlay-simple-broadcast-entry.cpp'
+      - 'test/test-overlay-instances.cpp'
       - 'test/plumtree/**'
       - 'test/net/test-quic-sender.cpp'
       - 'test/net/quic-test-ports.py'
@@ -140,6 +141,7 @@ jobs:
           test-adnl-peer-pair-hardening \
           test-overlay-broadcast-capacity \
           test-overlay-simple-broadcast-entry \
+          test-overlay-instances \
           test-http-server-limits \
           test-json-rpc-transport \
           test-adnl-ext-output-backpressure \
@@ -175,6 +177,7 @@ jobs:
             "test-adnl-peer-pair-hardening",
             "test-overlay-broadcast-capacity",
             "test-overlay-simple-broadcast-entry",
+            "test-overlay-instances",
             "test-http-server-limits",
             "test-json-rpc-transport",
             "test-adnl-ext-output-backpressure",

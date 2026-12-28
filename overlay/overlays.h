@@ -296,6 +296,10 @@ class OverlayMemberCertificate {
 };
 
 struct OverlayOptions {
+  // The number of the actor this overlay is created for. An overlay with a
+  // lower number does not take the place of this one, and
+  // `delete_numbered_overlay` deletes only the number it names.
+  td::uint64 owner_number_ = 0;
   // Framing added to the authorized broadcast size by the transport.
   static constexpr td::uint64 peer_mtu_envelope() {
     return 1024;
@@ -466,6 +470,11 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
                                          std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
                                          OverlayPrivacyRules rules, std::string scope, OverlayOptions opts) = 0;
   virtual void delete_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id) = 0;
+  // Deletes the overlay only if it was created with this number.
+  virtual void delete_numbered_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
+                                       td::uint64 owner_number) {
+    delete_overlay(local_id, overlay_id);
+  }
 
   virtual void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id,
                           std::string name, td::Promise<td::BufferSlice> promise, td::Timestamp timeout,

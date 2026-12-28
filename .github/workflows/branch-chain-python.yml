@@ -139,7 +139,7 @@ jobs:
             test-rate-limiter test-security-boundaries test-full-node-shard-admission test-full-node-master-admission \
             test-rldp2-inbound-budget test-rldp2-inbound-transfer-bound test-rldp2-decoder-heap \
             test-download-refusal-answers test-archive-prefetch test-consensus-retry-backoff test-bridge-retirement \
-            test-block-accepter test-rldp2-refusal-lifetime \
+            test-block-accepter test-rldp2-refusal-lifetime test-overlay-instances \
             test-startup-catchup-policy test-startup-catchup-importer test-startup-catchup-driver \
             test-startup-catchup-probe test-startup-catchup-manager test-startup-orphan-reconcile \
             test-liteserver-cache test-tl-cli-fixtures test-signing-ledger test-decision-log-restart
@@ -159,6 +159,11 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error -R '^test-bridge-retirement-nonzero$'
           ctest --test-dir build --output-on-failure --no-tests=error -R '^test-block-accepter$'
           ctest --test-dir build --output-on-failure --no-tests=error -R '^test-rldp2-refusal-lifetime$'
+
+      # A create or a delete of an overlay that comes late must not touch the
+      # overlay that has taken its place.
+      - name: Verify numbered creation and deletion of overlays
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^test-overlay-instances$'
 
       # The lite-server query cache bounds the memory it owns: entry count,
       # private copies instead of slab views, idle expiry, oversized bypass.
