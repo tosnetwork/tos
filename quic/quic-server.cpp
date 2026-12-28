@@ -1,5 +1,7 @@
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <utility>
 
 #include "td/actor/actor.h"
@@ -756,6 +758,65 @@ void QuicServer::get_conn_ip_str(QuicConnectionId cid, td::Promise<td::string> p
   promise.set_value(PSTRING() << address.get_ip_str().str() << ":" << address.get_port());
 }
 
+namespace {
+
+// The IPv4 address behind `address`, also when a dual-stack socket reports it as an IPv4-mapped one.
+std::optional<td::uint32> ipv4_of(const td::IPAddress &address) {
+  if (address.is_ipv4()) {
+    return address.get_ipv4();
+  }
+  if (!address.is_ipv6()) {
+    return std::nullopt;
+  }
+  static constexpr std::array<unsigned char, 12> kMappedPrefix{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+  auto raw = address.get_ipv6();
+  if (raw.size() != 16 || std::memcmp(raw.data(), kMappedPrefix.data(), kMappedPrefix.size()) != 0) {
+    return std::nullopt;
+  }
+  td::uint32 result = 0;
+  for (size_t i = kMappedPrefix.size(); i < raw.size(); i++) {
+    result = (result << 8) | static_cast<unsigned char>(raw[i]);
+  }
+  return result;
+}
+
+}  // namespace
+
+bool QuicIpAllowlist::allows(const td::IPAddress &address) const {
+  if (!enabled) {
+    return true;
+  }
+  auto ip = ipv4_of(address);
+  return ip.has_value() && ipv4.contains(*ip);
+}
+
+void QuicServer::set_ip_allowlist(td::uint64 generation, QuicIpAllowlist allowlist, td::Promise<td::Unit> done) {
+  TRY_RESULT_PROMISE(done, is_new, options_.ip_allowlist.request(generation, std::move(allowlist)));
+  if (is_new) {
+    const auto &current = options_.ip_allowlist.value();
+    for (const auto &[cid, state] : connections_) {
+      // The peer may have moved since it connected, and what is sent goes to where it is now.
+      auto now_at = state->impl().get_current_remote_address();
+      if (!current.allows(state->remote_address) || now_at.is_error() || !current.allows(now_at.ok())) {
+        to_erase_connections_.push_back(cid);
+      }
+    }
+    erase_pending_connections();
+    update_alarm();
+  }
+  done.set_value(td::Unit());
+}
+
+void QuicServer::log_unlisted_summary() {
+  constexpr double kSummaryInterval = 60.0;
+  if (unlisted_dropped_unlogged_ == 0 || !unlisted_log_at_.is_in_past()) {
+    return;
+  }
+  LOG(INFO) << "dropped " << unlisted_dropped_unlogged_ << " inbound datagram(s) from outside the allowlist";
+  unlisted_dropped_unlogged_ = 0;
+  unlisted_log_at_ = td::Timestamp::in(kSummaryInterval);
+}
+
 void QuicServer::alarm() {
   loop();
 }
@@ -783,6 +844,7 @@ void QuicServer::handle_timeouts() {
     conn_rate_limiters_.cleanup();
   }
   log_half_open_summary();
+  log_unlisted_summary();
   expire_evicted_sources();
 }
 
@@ -985,6 +1047,9 @@ td::Result<QuicConnectionId> QuicServer::connect(td::Slice host, int port, td::E
                                                  td::Slice alpn, td::Slice sni) {
   td::IPAddress remote_address;
   TRY_STATUS(remote_address.init_host_port(host.str(), port));
+  if (!options_.ip_allowlist.value().allows(remote_address)) {
+    return td::Status::Error(kQuicOutsideAllowlist);
+  }
   TRY_RESULT(local_address, fd_.get_local_address());  // TODO: we may avoid system call here
 
   // Do not check flood here, because connect is initiated by us
@@ -1061,6 +1126,11 @@ void QuicServer::drain_ingress() {
       bytes_budget -= std::max<size_t>(ingress_messages_[i].data.size(), 256);
       if (ingress_errors_[i].is_error()) {
         LOG(DEBUG) << "dropping inbound packet from " << ingress_msg_[i].address << ": " << ingress_errors_[i];
+        continue;
+      }
+      if (!options_.ip_allowlist.value().allows(ingress_msg_[i].address)) {
+        unlisted_dropped_unlogged_++;
+        log_unlisted_summary();
         continue;
       }
       ingress_msg_[i].storage = ingress_messages_[i].data;
@@ -1299,6 +1369,9 @@ void QuicServer::update_alarm() {
   if (half_open_evicted_unlogged_ > 0 || refused_half_open_share_unlogged_ > 0 ||
       refused_recently_evicted_unlogged_ > 0 || refused_half_open_full_unlogged_ > 0) {
     alarm_ts.relax(half_open_eviction_log_at_);
+  }
+  if (unlisted_dropped_unlogged_ > 0) {
+    alarm_ts.relax(unlisted_log_at_);
   }
   if (!refused_source_expiry_.empty()) {
     alarm_ts.relax(td::Timestamp::at(refused_source_expiry_.begin()->first));

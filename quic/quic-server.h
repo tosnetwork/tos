@@ -14,6 +14,7 @@
 
 #include "adnl/adnl-node-id.hpp"
 #include "adnl/utils.hpp"
+#include "common/numbered-setting.h"
 #include "td/actor/ActorOwn.h"
 #include "td/actor/core/Actor.h"
 #include "td/utils/HashMap.h"
@@ -52,6 +53,19 @@ struct StreamShutdownList {
   };
   td::vector<Entry> entries;
   td::vector<QuicConnectionId> connections;
+};
+
+// Message of the error a dial to an address outside the allowlist fails with.
+inline constexpr char kQuicOutsideAllowlist[] = "destination is outside the allowlist";
+
+// The addresses a server talks to: the listed IPv4 addresses while enabled, every address otherwise.
+struct QuicIpAllowlist {
+  bool enabled = false;
+  // As IPAddress::get_ipv4 returns them.
+  std::set<td::uint32> ipv4 = {};
+
+  bool allows(const td::IPAddress &address) const;
+  bool operator==(const QuicIpAllowlist &) const = default;
 };
 
 class QuicServer : public td::actor::Actor, public td::ObserverBase {
@@ -162,6 +176,8 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // initial source's share (one eighth by default). Unset means the process-wide
     // default; there is no unlimited setting.
     std::shared_ptr<QuicTransportMemoryBudget> transport_budget = nullptr;
+    // The allowlist a new server starts with, see set_ip_allowlist.
+    NumberedSetting<QuicIpAllowlist> ip_allowlist = {};
     // Test hook: a datagram for which this returns true is not sent. Unset in
     // production.
     std::function<bool(td::Slice datagram)> drop_outgoing_datagram = nullptr;
@@ -261,6 +277,13 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   void set_default_mtu(adnl::AdnlNodeIdShort local_id, td::uint64 mtu);
   void set_peer_mtu(adnl::AdnlNodeIdShort local_id, adnl::AdnlNodeIdShort peer_id, td::uint64 mtu);
   void add_identity(adnl::AdnlNodeIdShort local_id, td::Ed25519::PrivateKey key);
+
+  // Replaces the allowlist, see NumberedSetting for the generation. For an address outside an enabled
+  // list this server does not exist: a datagram from there is dropped before anything parses it,
+  // answers it or counts it against an admission limit, a dial to it fails at once, and a connection
+  // with it is closed without a word to the peer. An enabled empty list allows nobody. `done` is
+  // answered once that is so.
+  void set_ip_allowlist(td::uint64 generation, QuicIpAllowlist allowlist, td::Promise<td::Unit> done);
 
   constexpr static size_t DEFAULT_FLOOD_CONTROL = 1000;
 
@@ -371,6 +394,8 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
                                                                   const td::IPAddress &remote_address,
                                                                   std::string source, bool is_outbound,
                                                                   std::optional<QuicConnectionId> bootstrap_routed_cid);
+  // Reports datagrams dropped by the allowlist, at most once per interval.
+  void log_unlisted_summary();
   // The source a peer address is charged under in every per-source share.
   std::string source_of(const td::IPAddress &peer) const;
   void on_local_cid_issued(const QuicConnectionId &primary_cid, const QuicConnectionId &cid);
@@ -458,6 +483,10 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   std::unordered_map<std::string, double> refused_source_until_;
   std::set<std::pair<double, std::string>> refused_source_expiry_;
   td::uint64 refused_after_eviction_total_ = 0;
+
+  // Datagrams dropped by the allowlist and not reported yet, and when the next report is due.
+  td::uint64 unlisted_dropped_unlogged_ = 0;
+  td::Timestamp unlisted_log_at_;
 
   std::unique_ptr<Callback> callback_;
   td::actor::ActorId<QuicServer> self_id_;

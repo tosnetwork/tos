@@ -516,8 +516,62 @@ void QuicSender::get_conn_ip_str(adnl::AdnlNodeIdShort l_id, adnl::AdnlNodeIdSho
 }
 
 void QuicSender::set_quic_options(QuicServer::Options options) {
-  server_options_ = options;
-  dial_backoff_.configure(options.dial_backoff_initial, options.dial_backoff_max);
+  options.ip_allowlist = std::move(server_options_.ip_allowlist);
+  server_options_ = std::move(options);
+  dial_backoff_.configure(server_options_.dial_backoff_initial, server_options_.dial_backoff_max);
+}
+
+void QuicSender::set_ip_allowlist(td::uint64 generation, QuicIpAllowlist allowlist, td::Promise<td::Unit> done) {
+  TRY_RESULT_PROMISE(done, is_new, server_options_.ip_allowlist.request(generation, std::move(allowlist)));
+  const auto &current = server_options_.ip_allowlist.value();
+  if (is_new) {
+    allowlist_waiters_.cancel();
+    if (!current.enabled) {
+      dial_backoff_.clear();
+    }
+  }
+  allowlist_waiters_.add(std::move(done));
+  for (auto &[port, server] : servers_by_port_) {
+    if (server.confirmed_allowlist == generation) {
+      continue;
+    }
+    td::actor::send_closure(server.actor, &QuicServer::set_ip_allowlist, generation, current,
+                            [self = actor_id(this), port = port, generation](td::Result<td::Unit> result) {
+                              if (result.is_ok()) {
+                                td::actor::send_closure(self, &QuicSender::on_allowlist_confirmed, port, generation);
+                              } else {
+                                LOG(WARNING) << "QUIC server on port " << port << " did not take allowlist "
+                                             << generation << ": " << result.error();
+                              }
+                            });
+  }
+  finish_allowlist_if_confirmed();
+}
+
+void QuicSender::on_allowlist_confirmed(int port, td::uint64 generation) {
+  // A late answer to an earlier request says nothing about the one in force.
+  if (auto it = servers_by_port_.find(port);
+      it != servers_by_port_.end() && generation == server_options_.ip_allowlist.generation()) {
+    it->second.confirmed_allowlist = generation;
+    finish_allowlist_if_confirmed();
+  }
+}
+
+void QuicSender::finish_allowlist_if_confirmed() {
+  for (const auto &[_, server] : servers_by_port_) {
+    if (server.confirmed_allowlist != server_options_.ip_allowlist.generation()) {
+      return;
+    }
+  }
+  allowlist_waiters_.finish();
+}
+
+void QuicSender::get_allowlist_status(td::Promise<std::vector<ServerAllowlistStatus>> promise) {
+  std::vector<ServerAllowlistStatus> result;
+  for (const auto &[port, server] : servers_by_port_) {
+    result.push_back({.port = port, .confirmed_generation = server.confirmed_allowlist});
+  }
+  promise.set_value(std::move(result));
 }
 
 void QuicSender::add_id(adnl::AdnlNodeIdShort local_id) {
@@ -526,7 +580,7 @@ void QuicSender::add_id(adnl::AdnlNodeIdShort local_id) {
 
 void QuicSender::log_stats(std::string reason) {
   for (auto &it : servers_by_port_) {
-    td::actor::send_closure(it.second.get(), &QuicServer::log_stats, reason);
+    td::actor::send_closure(it.second.actor, &QuicServer::log_stats, reason);
   }
 }
 
@@ -562,7 +616,8 @@ td::actor::Task<QuicSender::Stats> QuicSender::collect_stats() {
 td::actor::Task<QuicSender::Stats> QuicSender::collect_stats_mode(bool build_per_path) {
   Stats stats;
   stats.dial_backoffs = dial_backoff_.size();
-  for (auto &[_, server] : servers_by_port_) {
+  for (auto &[_, entry] : servers_by_port_) {
+    auto &server = entry.actor;
     auto serv_stats = co_await td::actor::ask(server, &QuicServer::collect_stats_mode, build_per_path);
     stats.summary = stats.summary + Stats::Entry{.server_stats = serv_stats.summary};
     stats.inbound_streams += serv_stats.callback_memory.inbound_streams;
@@ -700,7 +755,8 @@ td::actor::Task<td::Unit> QuicSender::send_message_coro(adnl::AdnlNodeIdShort sr
     // A message to a peer whose dials are backed off fails at once, once per
     // message; the failed dial itself was logged when it armed the backoff.
     if (message == "connection closed" || message == "Connection not found" ||
-        message == "dropped waiting for a connection" || message.starts_with(kDialBackoffErrorPrefix)) {
+        message == "dropped waiting for a connection" || message == kQuicOutsideAllowlist ||
+        message.starts_with(kDialBackoffErrorPrefix)) {
       LOG(DEBUG) << "Failed to send message: " << src << " -> " << dst << " size=" << size
                  << " magic=" << td::format::as_hex(magic) << " " << R.error();
     } else {
@@ -787,7 +843,7 @@ td::actor::Task<> QuicSender::add_local_id_coro(adnl::AdnlNodeIdShort local_id) 
   auto server_it = servers_by_port_.find(port);
   td::actor::ActorId<QuicServer> server;
   if (server_it != servers_by_port_.end()) {
-    server = server_it->second.get();
+    server = server_it->second.actor.get();
     td::actor::send_closure(server, &QuicServer::set_default_mtu, local_id, get_local_id_mtu(local_id));
     for (const auto &[peer_id, mtu] : get_local_id_peers_mtu(local_id)) {
       td::actor::send_closure(server, &QuicServer::set_peer_mtu, local_id, peer_id, mtu);
@@ -804,7 +860,10 @@ td::actor::Task<> QuicSender::add_local_id_coro(adnl::AdnlNodeIdShort local_id) 
                                         server_options_.inbound_stream_lifetime, server_options_.inbound_stream_budget),
                                     get_local_id_mtu(local_id), std::move(identity), "tos", "0.0.0.0", server_options_);
     server = owned.get();
-    servers_by_port_[port] = std::move(owned);
+    // It starts with the options read when it was created, just above, so with the allowlist in force.
+    servers_by_port_[port] =
+        Server{.actor = std::move(owned), .confirmed_allowlist = server_options_.ip_allowlist.generation()};
+    finish_allowlist_if_confirmed();
     for (const auto &[peer_id, mtu] : get_local_id_peers_mtu(local_id)) {
       td::actor::send_closure(server, &QuicServer::set_peer_mtu, local_id, peer_id, mtu);
     }
@@ -898,7 +957,12 @@ td::actor::Task<td::Unit> QuicSender::init_connection(AdnlPath path, std::shared
   auto result = co_await init_connection_inner(path, connection).wrap();
   if (result.is_error()) {
     // failed before any quic connection has been created
-    LOG(WARNING) << "Failed to init connection: " << path << " " << result.error();
+    if (result.error().message() == kQuicOutsideAllowlist) {
+      // Every message to such a peer ends here for as long as the allowlist stands.
+      LOG(DEBUG) << "Failed to init connection: " << path << " " << result.error();
+    } else {
+      LOG(WARNING) << "Failed to init connection: " << path << " " << result.error();
+    }
     CHECK(outbound_.erase(path) == 1);
     finish_connection_init(connection, result.move_as_error());
   }
@@ -927,6 +991,7 @@ td::actor::Task<td::Unit> QuicSender::init_connection_inner(AdnlPath path, std::
 
   auto server = server_iter->second;
   auto sni = ServerIdentity::sni(path.second);
+  conn->allowlist_generation = server_options_.ip_allowlist.generation();
   auto connection_id =
       co_await ask(server, &QuicServer::connect, peer_host, peer_port, std::move(client_key), td::Slice("tos"),
                    td::Slice(sni))
@@ -1106,8 +1171,10 @@ void QuicSender::on_closed(QuicConnectionId cid) {
   // An outbound connection that closes before it became ready is a failed dial
   // (handshake timeout, peer close or identity mismatch mid-handshake). A ready
   // connection closing later is not. A dial starts at most once per window, so
-  // this logs at most once per path and window.
-  if (connection->is_outbound && !connection->is_ready) {
+  // this logs at most once per path and window. A dial the allowlist may have cut
+  // short, since it changed after the dial started, does not count.
+  if (connection->is_outbound && !connection->is_ready &&
+      connection->allowlist_generation == server_options_.ip_allowlist.generation()) {
     auto delay = dial_backoff_.on_failure(path, status, td::Time::now());
     if (delay > 0.0) {
       LOG(INFO) << "Outbound dial " << path << " closed before its handshake completed: " << status << "; next dial in "
