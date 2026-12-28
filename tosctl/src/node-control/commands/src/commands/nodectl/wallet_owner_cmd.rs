@@ -25,10 +25,10 @@ use contracts::{
         TargetStep, Verdict, WalletStep, follow_step, target_step, wallet_step,
     },
     owner_orders::{
-        BuiltOrder, DEFAULT_CHANGE_ATTACH, DEFAULT_REGISTER_ATTACH, DEFAULT_VALIDITY_SECONDS,
-        DEFAULT_WITHDRAW_ATTACH, MAX_CLOCK_SKEW_SECONDS, OwnerOrder, OwnerWallet, PoolState,
-        RequestTerms, check_against_pool, check_name, check_signing_time, describe, new_deadline,
-        pool_state, require_same_request, tos,
+        BuiltOrder, DEFAULT_CHANGE_ATTACH, DEFAULT_VALIDITY_SECONDS, DEFAULT_WITHDRAW_ATTACH,
+        MAX_CLOCK_SKEW_SECONDS, OwnerOrder, OwnerWallet, PoolState, RequestTerms,
+        check_against_pool, check_name, check_signing_time, describe, new_deadline, pool_state,
+        require_same_request, tos,
     },
     proven_getters::{LocalClock, ProvenAccountState, ProvenGetterProvider, ReadPolicy},
     proven_transactions::ProvenTransaction,
@@ -40,7 +40,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::File,
     io::{BufRead, IsTerminal, Read, Write},
-    net::SocketAddrV4,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -178,22 +177,6 @@ enum OrderArgs {
         #[arg(long, default_value_t = DEFAULT_CHANGE_ATTACH)]
         attach_nanotos: u64,
     },
-    /// Authorize an operator in the validator registry, through the pool
-    #[command(group(clap::ArgGroup::new("where").required(true).args(["address", "no_address"])))]
-    Register {
-        #[arg(long)]
-        pool: String,
-        #[arg(long, allow_hyphen_values = true)]
-        operator: String,
-        /// The node's public IPv4 address and QUIC port.
-        #[arg(long)]
-        address: Option<SocketAddrV4>,
-        /// Leave the address to the operator.
-        #[arg(long)]
-        no_address: bool,
-        #[arg(long, default_value_t = DEFAULT_REGISTER_ATTACH)]
-        attach_nanotos: u64,
-    },
     /// Pay an account in workchain 0
     Transfer {
         #[arg(long)]
@@ -216,9 +199,6 @@ impl From<&OrderArgs> for OwnerOrder {
             OrderArgs::ChangeOperator { pool, new_operator, attach_nanotos } => {
                 Self::ChangeOperator { pool, new_operator, attach_nanotos }
             }
-            OrderArgs::Register { pool, operator, address, no_address: _, attach_nanotos } => {
-                Self::Register { pool, operator, address, attach_nanotos }
-            }
             OrderArgs::Transfer { to, amount_nanotos } => {
                 Self::Transfer { recipient: to, amount_nanotos }
             }
@@ -233,8 +213,6 @@ struct OwnerConfig {
     schema: String,
     global_id: i32,
     namespace: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    registry: Option<String>,
     ledger: PathBuf,
     proof: ProofSection,
     /// Only on the online machine. Its presence makes `sign` refuse the configuration.
@@ -402,7 +380,7 @@ impl Trusted {
                 && birth.namespace == fixed_hex(&config.namespace, "namespace")?,
             "the identity file and the owner configuration name different networks"
         );
-        let wallet = OwnerWallet::new(birth, identity.pools, config.registry.as_deref())?;
+        let wallet = OwnerWallet::new(birth, identity.pools)?;
         ensure!(
             wallet.address().to_string() == identity.address,
             "the identity file names another wallet"
@@ -703,15 +681,6 @@ async fn check_destination(
         OwnerOrder::DeployPool { .. } => {
             let read = trusted.online()?.read_account(&planned.destination, at).await;
             ensure!(read.is_err(), "this pool is already deployed; use a deposit");
-        }
-        OwnerOrder::Register { .. } => {
-            let registry =
-                planned.registration.as_ref().context("the order has no registration")?;
-            trusted
-                .online()?
-                .read_account(&registry.registry, at)
-                .await
-                .context("the validator registry is not proven to be deployed")?;
         }
         OwnerOrder::Deposit { .. }
         | OwnerOrder::Withdraw { .. }
@@ -1202,13 +1171,13 @@ async fn receipts(
     let arrival = find(&target, &sent, "the target account").await?;
     let step =
         target_step(built, trusted.wallet.address(), arrival.transaction(), target.account())?;
-    let (account, message) = match step {
+    let payment = match step {
         TargetStep::Done(verdict) => return Ok(verdict),
-        TargetStep::Follow { account, message } => (account, message),
+        TargetStep::Follow(payment) => payment,
     };
-    let last = read(&account).await?;
-    let end = find(&last, &message, "the last account").await?;
-    follow_step(built, arrival.transaction(), end.transaction(), last.account())
+    let wallet = read(trusted.wallet.address()).await?;
+    let end = find(&wallet, &payment, "the wallet's receipt").await?;
+    follow_step(built, arrival.transaction(), end.transaction())
 }
 
 #[cfg(test)]

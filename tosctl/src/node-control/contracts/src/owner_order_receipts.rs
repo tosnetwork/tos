@@ -6,15 +6,12 @@
 //! nothing about the order. Each order is judged at the account it was meant for. What
 //! cannot be read stays unknown: an error of these functions is never a failed order.
 
-use crate::owner_orders::{BuiltOrder, OwnerOrder, REGISTER_OPCODE, pool_state, registry_row, tos};
+use crate::owner_orders::{BuiltOrder, OwnerOrder, pool_state, tos};
 use anyhow::{Context, bail, ensure};
 use chain_block::{
-    Account, Cell, Deserializable, Message, MsgAddressInt, SliceData, TrBouncePhase,
-    TrComputePhase, Transaction, TransactionDescr, TransactionDescrOrdinary,
+    Account, Cell, Message, MsgAddressInt, SliceData, TrBouncePhase, TrComputePhase, Transaction,
+    TransactionDescr, TransactionDescrOrdinary,
 };
-
-/// The answer of the registry to an accepted registration.
-const REGISTERED_OPCODE: u32 = REGISTER_OPCODE + 1;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Verdict {
@@ -37,11 +34,8 @@ pub enum WalletStep {
 #[derive(Debug)]
 pub enum TargetStep {
     Done(Verdict),
-    /// The outcome lies one message further, at `account`.
-    Follow {
-        account: Box<MsgAddressInt>,
-        message: Cell,
-    },
+    /// The pool paid with this message. The outcome lies where it arrives, at the wallet.
+    Follow(Cell),
 }
 
 fn ordinary(transaction: &Transaction) -> anyhow::Result<TransactionDescrOrdinary> {
@@ -206,20 +200,7 @@ pub fn target_step(
             }
             let (message, cell) = only_message(transaction)?;
             ensure!(message.dst_ref() == Some(wallet), "the pool paid somebody else");
-            Ok(TargetStep::Follow { account: Box::new(wallet.clone()), message: cell })
-        }
-        OwnerOrder::Register { .. } => {
-            if !finished {
-                return Ok(TargetStep::Done(not_executed(&description)));
-            }
-            let inner = built.registration.as_ref().context("the order has no registration")?;
-            let (message, cell) = only_message(transaction)?;
-            let approved = Message::construct_from_cell(inner.message.clone())?;
-            ensure!(
-                same_content(&message, &approved)?,
-                "the pool sent another message than the approved registration"
-            );
-            Ok(TargetStep::Follow { account: Box::new(inner.registry.clone()), message: cell })
+            Ok(TargetStep::Follow(cell))
         }
     }
 }
@@ -235,13 +216,11 @@ fn only_message(transaction: &Transaction) -> anyhow::Result<(Message, Cell)> {
     Ok(message)
 }
 
-/// Read the transaction at the end of an order that takes one message more: the payment
-/// arriving at the wallet, or the registration at the registry.
+/// Read the transaction in which a withdrawal's payment arrived at the wallet.
 pub fn follow_step(
     built: &BuiltOrder,
     pool_transaction: &Transaction,
     transaction: &Transaction,
-    account: &Account,
 ) -> anyhow::Result<Verdict> {
     let description = ordinary(transaction)?;
     match &built.order {
@@ -262,39 +241,6 @@ pub fn follow_step(
                 text.push_str("; the pool had no more above its reserve");
             }
             Ok(Verdict::Confirmed(text))
-        }
-        OwnerOrder::Register { .. } => {
-            let inner = built.registration.as_ref().context("the order has no registration")?;
-            if !complete(&description) {
-                return Ok(Verdict::Failed(format!(
-                    "the registry refused it: {}",
-                    failure(&description)
-                )));
-            }
-            ensure!(
-                account.get_addr() == Some(&inner.registry),
-                "the proven account is not the registry"
-            );
-            let row = registry_row(
-                account.get_data().context("the registry has no data")?,
-                &built.destination,
-            )?;
-            let expected: [u8; 32] = inner.operator.address().clone().get_next_u256()?;
-            Ok(match row {
-                Some(row) if row.operator == expected && row.address == inner.address => {
-                    Verdict::Confirmed(format!(
-                        "the registry names the operator {} for this pool",
-                        inner.operator
-                    ))
-                }
-                Some(_) | None => Verdict::Unknown(if answered(transaction)? {
-                    "the registry accepted the order, but its row is another one now; it was \
-                     changed again"
-                        .to_owned()
-                } else {
-                    "the registry did not answer as it does to a registration".to_owned()
-                }),
-            })
         }
         OwnerOrder::DeployPool { .. }
         | OwnerOrder::Deposit { .. }
@@ -318,14 +264,4 @@ fn withdrawn(transaction: &Transaction, attached: u64) -> anyhow::Result<u128> {
         .and_then(|sum| sum.checked_add(forward))
         .and_then(|sum| sum.checked_sub(u128::from(attached)))
         .context("the pool's payment is smaller than the value sent with the order")
-}
-
-fn answered(transaction: &Transaction) -> anyhow::Result<bool> {
-    for (message, _) in outgoing(transaction)? {
-        let Some(mut body) = message.body().cloned() else { continue };
-        if body.remaining_bits() >= 32 && body.get_next_u32()? == REGISTERED_OPCODE {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }

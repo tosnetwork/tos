@@ -1,5 +1,5 @@
 // Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
-//! The three commands against the real wallet, pool and registry code on the real
+//! The three commands against the real wallet and pool code on the real
 //! executor. Only the proof verifier and the RPC endpoint are stand-ins.
 #![allow(clippy::await_holding_lock, reason = "the guard keeps forks apart from file locks")]
 
@@ -11,7 +11,7 @@ use chain_block::{
 };
 use contracts::{
     nominator::NominatorWrapperImpl,
-    owner_orders::{PoolRecord, WALLET_SEND_MODE, query_id},
+    owner_orders::{PoolRecord, WALLET_SEND_MODE},
 };
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -29,7 +29,6 @@ const NAMESPACE: [u8; 32] = [0x42; 32];
 const START: u32 = 1_800_000_000;
 const OPERATOR: [u8; 32] = [0x0a; 32];
 const NEW_OPERATOR: [u8; 32] = [0x0b; 32];
-const REGISTRY: [u8; 32] = [0x2e; 32];
 
 fn account(workchain: i32, id: [u8; 32]) -> MsgAddressInt {
     MsgAddressInt::with_params(workchain, id).unwrap()
@@ -354,7 +353,6 @@ impl Setup {
                 schema: CONFIG_SCHEMA.to_owned(),
                 global_id: GLOBAL_ID,
                 namespace: hex::encode(NAMESPACE),
-                registry: Some(account(-1, REGISTRY).to_string()),
                 ledger: path(&format!("{name}-ledger.json")),
                 proof: ProofSection {
                     executable: Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -497,52 +495,6 @@ impl Setup {
         change(&mut request);
         std::fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
     }
-
-    /// Give the registry a row for the pool, as after an earlier registration.
-    fn install_registry(&self, rows: Option<Cell>) {
-        let code = read_single_root_boc(include_bytes!(
-            "../../../../contracts/tests/fixtures/validator-registry/code.boc"
-        ))
-        .unwrap();
-        let mut data = BuilderData::new();
-        data.append_u8(1).unwrap();
-        data.append_u32(0).unwrap();
-        data.append_u16(u16::from(rows.is_some())).unwrap();
-        data.append_bit_bool(rows.is_some()).unwrap();
-        if let Some(rows) = rows {
-            data.checked_append_reference(rows).unwrap();
-        }
-        let address = account(-1, REGISTRY);
-        let mut world = self.world();
-        let now = world.chain.now();
-        let init = StateInit::with_code_and_data(code, data.into_cell().unwrap());
-        world.chain.set_account(
-            address.clone(),
-            Account::active(
-                address.clone(),
-                CurrencyCollection::with_coins(10 * TOS),
-                0,
-                now,
-                init,
-                0,
-            )
-            .unwrap(),
-        );
-        // A first transaction, so that the account has a proven history.
-        world.fund(&address, TOS);
-        world.publish();
-    }
-
-    fn registry_rows(&self) -> Cell {
-        use chain_block::{HashmapE, HashmapType};
-        let mut row = BuilderData::new();
-        row.append_u32(0).unwrap();
-        row.append_u16(0).unwrap();
-        row.append_raw(&[0x77; 32], 256).unwrap();
-        let mut rows = HashmapE::with_bit_len(256);
-        rows.set(self.pool.address().clone(), &SliceData::load_builder(row).unwrap()).unwrap();
-        rows.data().unwrap().clone()
-    }
 }
 
 fn deploy(tos: u64) -> OrderArgs {
@@ -566,16 +518,6 @@ fn change_operator(id: [u8; 32]) -> OrderArgs {
         pool: "main".to_owned(),
         new_operator: account(-1, id).to_string(),
         attach_nanotos: DEFAULT_CHANGE_ATTACH,
-    }
-}
-
-fn register() -> OrderArgs {
-    OrderArgs::Register {
-        pool: "main".to_owned(),
-        operator: account(-1, NEW_OPERATOR).to_string(),
-        address: Some("203.0.113.7:30303".parse().unwrap()),
-        no_address: false,
-        attach_nanotos: DEFAULT_REGISTER_ATTACH,
     }
 }
 
@@ -640,33 +582,6 @@ async fn the_other_wallet_versions_pay_and_deploy() {
         let outcome = setup.run("pay-1", transfer(&recipient, 3)).await;
         assert_result(&outcome, OrderResult::Confirmed, "received 3.000000000 TOS");
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_registration_goes_through_the_pool_to_the_registry() {
-    let setup = Setup::new(Profile::MlDsa87).await;
-    setup.deploy().await;
-    setup.install_registry(Some(setup.registry_rows()));
-    let pool_before = setup.world().balance(&setup.pool);
-    let outcome = setup.run("register-1", register()).await;
-    assert_result(&outcome, OrderResult::Confirmed, &account(-1, NEW_OPERATOR).to_string());
-    let world = setup.world();
-    let data = world.chain.get_account(&account(-1, REGISTRY)).unwrap().get_data().unwrap();
-    let row = contracts::owner_orders::registry_row(data, &setup.pool).unwrap().unwrap();
-    assert_eq!(row.address, Some("203.0.113.7:30303".parse().unwrap()));
-    assert_eq!(row.operator, NEW_OPERATOR);
-    // The registration was paid from the attached value; principal was not touched.
-    assert!(world.balance(&setup.pool) + 1_000_000 > pool_before);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_registration_the_registry_refuses_is_a_failure() {
-    let setup = Setup::new(Profile::MlDsa87).await;
-    setup.deploy().await;
-    // No row and no election: only an elected pool may open one.
-    setup.install_registry(None);
-    let outcome = setup.run("register-1", register()).await;
-    assert_result(&outcome, OrderResult::Failed, "the registry refused it: exit code 113");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -942,66 +857,16 @@ fn altered_requests(
         .collect()
 }
 
-/// The registration with one field of its inner layer replaced.
-fn altered_registrations(pool: &MsgAddressInt) -> Vec<(&'static str, Cell)> {
-    let registry = account(-1, REGISTRY);
-    let query = query_id("register-1");
-    let operator = account(-1, NEW_OPERATOR);
-    let address = Some("203.0.113.7:30303".parse().unwrap());
-    let body = |id: &MsgAddressInt| {
-        contracts::owner_orders::registration_body(query, id, &operator, address).unwrap()
-    };
-    let inner = |bounce: usize, to: &MsgAddressInt, value: u64, init: bool, body: Cell| {
-        let mut message = BuilderData::new();
-        message.append_bits(0b0100 | (bounce << 1), 4).unwrap();
-        message.append_bits(0, 2).unwrap();
-        to.write_to(&mut message).unwrap();
-        CurrencyCollection::with_coins(value).write_to(&mut message).unwrap();
-        message.append_raw(&[0; 13], 4 + 4 + 64 + 32).unwrap();
-        message.append_bit_bool(init).unwrap();
-        if init {
-            message.append_bit_one().unwrap();
-            message.checked_append_reference(Cell::default()).unwrap();
-        }
-        message.append_bit_one().unwrap();
-        message.checked_append_reference(body).unwrap();
-        message.into_cell().unwrap()
-    };
-    let wrap = |mode, message| contracts::nominator::raw_msg(query, mode, message).unwrap();
-    let right = || inner(1, &registry, 0, false, body(pool));
-    vec![
-        ("unchanged", wrap(64, right())),
-        ("inner mode 0", wrap(0, right())),
-        ("inner mode 128", wrap(128, right())),
-        ("inner value", wrap(64, inner(1, &registry, TOS, false, body(pool)))),
-        ("inner bounce", wrap(64, inner(0, &registry, 0, false, body(pool)))),
-        ("inner StateInit", wrap(64, inner(1, &registry, 0, true, body(pool)))),
-        ("another registry", wrap(64, inner(1, &account(-1, [0x33; 32]), 0, false, body(pool)))),
-        (
-            "another validator id",
-            wrap(64, inner(1, &registry, 0, false, body(&account(-1, [0x55; 32])))),
-        ),
-        ("another message", {
-            let mut other = BuilderData::new();
-            other.append_u32(0x4765_7424).unwrap();
-            other.append_u64(query).unwrap();
-            wrap(64, inner(1, &registry, 0, false, other.into_cell().unwrap()))
-        }),
-    ]
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn the_signer_refuses_every_request_it_did_not_rebuild() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
-    setup.install_registry(Some(setup.registry_rows()));
     setup.world().advance(60);
     let trusted = Trusted::load(&setup.files("offline"), setup.clock()).unwrap();
     for (operation, args) in [
         ("deposit-1", deposit(5)),
         ("withdraw-1", withdraw(5)),
         ("operator-1", change_operator(NEW_OPERATOR)),
-        ("register-1", register()),
         ("pay-1", transfer(&setup.friend(), 5)),
     ] {
         setup.prepare(operation, args).await.unwrap();
@@ -1009,33 +874,7 @@ async fn the_signer_refuses_every_request_it_did_not_rebuild() {
         let original = std::fs::read(&path).unwrap();
         let request: RequestFile = read_json(&path).unwrap();
         let terms = request.terms.parse().unwrap();
-        let mut variants = altered_requests(&trusted, operation, &request.order, &terms);
-        if operation == "register-1" {
-            for (name, body) in altered_registrations(&setup.pool) {
-                let mut message = trusted.wallet.build(operation, &request.order).unwrap().payment;
-                message.set_body(SliceData::load_cell(body).unwrap());
-                let mut actions = OutActions::new();
-                actions.push_back(OutAction::new_send(WALLET_SEND_MODE, message));
-                let rebuilt = wallet_self_pay::execute(
-                    trusted.wallet.birth(),
-                    terms.role,
-                    trusted.wallet.address(),
-                    &terms.authority_hash,
-                    terms.epoch,
-                    terms.nonce,
-                    terms.deadline,
-                    actions.serialize().unwrap(),
-                )
-                .unwrap();
-                if name == "unchanged" {
-                    // This hand-written layout is the approved one, so each other variant
-                    // differs from it in the named field only.
-                    assert_eq!(STANDARD.encode(write_boc(&rebuilt).unwrap()), request.request_boc);
-                } else {
-                    variants.push((name, rebuilt));
-                }
-            }
-        }
+        let variants = altered_requests(&trusted, operation, &request.order, &terms);
         for (name, cell) in variants {
             setup.edit_request(operation, |request| {
                 request["request_boc"] = STANDARD.encode(write_boc(&cell).unwrap()).into();
@@ -1453,18 +1292,13 @@ fn the_commands_parse_as_documented() {
         "deposit --pool main --amount-nanotos 5".to_owned(),
         "withdraw --pool main --amount-nanotos 5 --attach-nanotos 6".to_owned(),
         format!("change-operator --pool main --new-operator {zero}"),
-        format!("register --pool main --operator {zero} --address 203.0.113.7:30303"),
-        format!("register --pool main --operator {zero} --no-address"),
         "transfer --to 0:aa --amount-nanotos 5".to_owned(),
     ] {
         assert!(parse(&tail).is_ok(), "{tail}");
     }
-    for tail in [
-        "deposit --pool main --amount-nanotos 0".to_owned(),
-        format!("register --pool main --operator {zero}"),
-        format!("register --pool main --operator {zero} --no-address --address 1.2.3.4:5"),
-        "upgrade --pool main".to_owned(),
-    ] {
+    for tail in
+        ["deposit --pool main --amount-nanotos 0".to_owned(), "upgrade --pool main".to_owned()]
+    {
         assert!(parse(&tail).is_err(), "{tail}");
     }
 }
@@ -1487,7 +1321,6 @@ fn a_transaction_with_a_foreign_message_is_not_this_order() {
         destination: account(-1, [2; 32]),
         value: TOS,
         pool: None,
-        registration: None,
     };
     assert!(matches!(
         wallet_step(&built(message([2; 32])), &transaction).unwrap(),

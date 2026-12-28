@@ -157,8 +157,7 @@ signing machine that has no network and an encrypted disk. Keep the 24 words on 
 | `submit` | online | Sends exactly the signed bytes and reads the result at the target account |
 
 The orders are `deploy-pool` (with the first deposit), `deposit`, `withdraw`,
-`change-operator`, `register` (the validator registry, through the pool) and `transfer`
-(to an active account in workchain 0).
+`change-operator` and `transfer` (to an active account in workchain 0).
 
 ### Files to provision
 
@@ -180,7 +179,6 @@ with a request.
   "schema": "tos-owner-config-v1",
   "global_id": 0,
   "namespace": "<ConfigParam 48 tag, 64 hex digits>",
-  "registry": "-1:<64 hex digits>",
   "ledger": "/absolute/path/owner-ledger.json",
   "proof": {
     "executable": "/absolute/path/tos-proof-verify",
@@ -195,8 +193,7 @@ with a request.
 }
 ```
 
-The signing machine's file must not have the `online` section; `sign` refuses it. `registry`
-is needed only for `register`.
+The signing machine's file must not have the `online` section; `sign` refuses it.
 
 The daily key comes from the vault that `VAULT_URL` names. These commands accept only a
 vault in a local file (`file://`) and refuse a remote one.
@@ -224,8 +221,6 @@ The other orders replace the last line of `prepare`:
 deploy-pool --pool main --amount-nanotos 250000000000000
 withdraw --pool main --amount-nanotos 1000000000000
 change-operator --pool main --new-operator "$NEW_OPERATOR"
-register --pool main --operator "$OPERATOR" --address 203.0.113.7:30303
-register --pool main --operator "$OPERATOR" --no-address
 transfer --to "$RECIPIENT_RAW_ADDRESS" --amount-nanotos 1000000000
 ```
 
@@ -247,8 +242,7 @@ It trusts its own identity file and configuration and nothing that is written in
 request. It verifies the proofs against its own zerostate anchor, takes the authority, the
 epoch and the nonce from them, builds the complete request again, and signs only when the
 received bytes are identical. A different destination, amount, mode or flag, a second action,
-attached code, another currency or a trailing byte is refused. For `register` this covers the
-message inside the pool's message as well.
+attached code, another currency or a trailing byte is refused.
 
 ### Results
 
@@ -292,7 +286,6 @@ the order. The daily key requires a matching policy.
   pool of yours adds a deposit to it.
 - The orders work only while the wallet has the keys of its identity file. A wallet whose
   keys were replaced is refused.
-- `register` depends on the validator registry contract being deployed.
 
 ## Identity and wire format
 
