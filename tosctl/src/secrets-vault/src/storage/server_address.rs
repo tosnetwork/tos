@@ -11,8 +11,8 @@
 //! Every request carries the access token and many carry key material, so
 //! plain HTTP is accepted only when the server is on this machine. The rule is
 //! applied to the parsed host of the URL that is requested, never to the
-//! text, and again to every redirect. No error repeats the address: it can
-//! hold credentials.
+//! text. A redirect is followed only within the same server. No error repeats
+//! the address: it can hold credentials.
 use crate::errors::error::VaultError;
 use reqwest::{redirect, ClientBuilder, Url};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -22,6 +22,8 @@ const LOCALHOST: &str = "localhost";
 const MAX_REDIRECTS: usize = 10;
 const PLAIN_HTTP_REFUSED: &str = "plain HTTP is accepted only for a vault server on this machine \
      (localhost or a loopback address); use https:// for any other server";
+const REDIRECT_REFUSED: &str = "the vault server redirected to another address; use the address \
+     of the active server in the vault URL";
 
 /// The parsed server address. Without a scheme, HTTPS is used.
 pub fn parse_server_address(address: &str) -> Result<Url, VaultError> {
@@ -50,35 +52,24 @@ pub fn parse_server_address(address: &str) -> Result<Url, VaultError> {
 
 /// The HTTP client for the server at `address`.
 pub fn build_client(address: &Url) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().redirect(redirect::Policy::custom(|attempt| {
-        // The first of the previous URLs is the original request.
-        if attempt.previous().len() > MAX_REDIRECTS {
-            return attempt.error("the vault server redirected too many times");
-        }
-        match check_redirect(attempt.previous(), attempt.url()) {
-            Ok(()) => attempt.follow(),
-            Err(reason) => attempt.error(reason),
-        }
-    }));
+    let server = address.origin();
+    let mut builder =
+        reqwest::Client::builder().redirect(redirect::Policy::custom(move |attempt| {
+            // The first of the previous URLs is the original request.
+            if attempt.previous().len() > MAX_REDIRECTS {
+                return attempt.error("the vault server redirected too many times");
+            }
+            // Every request carries the token, so the scheme, host and port must
+            // stay the same.
+            if attempt.url().origin() != server {
+                return attempt.error(REDIRECT_REFUSED);
+            }
+            attempt.follow()
+        }));
     if address.scheme() != "https" {
         builder = stay_on_this_machine(builder, LOCALHOST);
     }
     builder.build().map_err(|error| error.without_url().into())
-}
-
-/// A server reached over HTTPS must not send the token on over plain HTTP, and
-/// one on this machine must not send it over plain HTTP to another machine.
-fn check_redirect(previous: &[Url], next: &Url) -> Result<(), &'static str> {
-    if next.scheme() == "https" {
-        return Ok(());
-    }
-    if previous.iter().any(|url| url.scheme() == "https") {
-        return Err("the vault server redirected from HTTPS to plain HTTP");
-    }
-    if !is_plain_http_to_this_machine(next) {
-        return Err("the vault server redirected to plain HTTP on another machine");
-    }
-    Ok(())
 }
 
 /// Keeps plain HTTP on this machine: a proxy from the environment would
@@ -182,22 +173,6 @@ mod tests {
             let error = parse_server_address(address).expect_err(address);
             assert!(!format!("{error} {error:?}").contains("hidden"), "{error:?}");
         }
-    }
-
-    #[test]
-    fn a_redirect_never_leads_to_plain_http_elsewhere() {
-        let url = |text: &str| Url::parse(text).expect(text);
-        let check = |from: &[&str], to: &str| {
-            check_redirect(&from.iter().map(|text| url(text)).collect::<Vec<_>>(), &url(to))
-        };
-        assert!(check(&["https://a.example"], "https://b.example").is_ok());
-        assert!(check(&["http://localhost"], "http://127.0.0.1:8200").is_ok());
-        assert!(check(&["http://localhost"], "https://a.example").is_ok());
-
-        assert!(check(&["https://a.example"], "http://a.example").is_err());
-        assert!(check(&["https://a.example"], "http://localhost").is_err());
-        assert!(check(&["http://localhost"], "http://a.example").is_err());
-        assert!(check(&["http://localhost", "https://a.example"], "http://localhost").is_err());
     }
 
     #[tokio::test]

@@ -23,6 +23,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
+use tokio::sync::oneshot::{channel, Receiver, Sender};
 
 pub const TOKEN: &str = "hidden-access-token";
 
@@ -38,6 +39,7 @@ pub enum Fault {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransitKey {
+    pub kind: String,
     pub exportable: bool,
     pub imported: bool,
     pub seeds: Vec<[u8; 32]>,
@@ -58,8 +60,10 @@ struct State {
     fault: Option<(usize, Fault)>,
     /// Sent instead of handling any request.
     fixed_answer: Option<(u16, String, String)>,
-    /// A key that another client imports while an import is being prepared.
-    other_import: Option<(String, TransitKey)>,
+    /// The request to hold back, by a part of its "METHOD path".
+    pause: Option<(&'static str, Sender<()>, Receiver<()>)>,
+    /// Requests that are refused, by a part of their "METHOD path".
+    forbidden: Option<&'static str>,
     requests: Vec<String>,
 }
 
@@ -109,10 +113,21 @@ impl Server {
         self.state().fault.is_some()
     }
 
-    /// Another client imports a key just before the next import request.
-    pub fn import_first(&self, name: &str, seed: [u8; 32]) {
-        let key = TransitKey { exportable: true, imported: true, seeds: vec![seed] };
-        self.state().other_import = Some((name.to_owned(), key));
+    /// Holds back the next request with this part in its "METHOD path". The
+    /// receiver tells when it has arrived, the sender lets it go on.
+    pub fn pause(&self, part: &'static str) -> (Receiver<()>, Sender<()>) {
+        let (arrived, on_arrival) = channel();
+        let (go_on, on_release) = channel();
+        self.state().pause = Some((part, arrived, on_release));
+        (on_arrival, go_on)
+    }
+
+    pub fn change_type(&self, name: &str, kind: &str) {
+        self.state().stored.keys.get_mut(name).expect("stored key").kind = kind.to_owned();
+    }
+
+    pub fn forbid(&self, part: &'static str) {
+        self.state().forbidden = Some(part);
     }
 
     pub fn answer_always(&self, status: u16, headers: &str, body: &str) {
@@ -123,11 +138,19 @@ impl Server {
         let Some((method, path, token, body)) = read_request(&stream) else {
             return;
         };
+        let line = format!("{method} {path}");
+        let pause = self.state().pause.take_if(|(part, ..)| line.contains(*part));
+        if let Some((_, arrived, on_release)) = pause {
+            let _ = arrived.send(());
+            let _ = on_release.blocking_recv();
+        }
         let answer = {
             let mut state = self.state();
             state.requests.push(format!("{method} {path} {token}"));
             if let Some(answer) = state.fixed_answer.clone() {
                 Some(answer)
+            } else if state.forbidden.is_some_and(|part| line.contains(part)) {
+                Some(error(403, "permission denied"))
             } else {
                 state.answer(&method, &path, &body)
             }
@@ -211,9 +234,6 @@ impl State {
 
     fn transit(&mut self, method: &str, path: &str, body: &Value) -> Answer {
         let keys = &mut self.stored.keys;
-        if path == "wrapping_key" {
-            keys.extend(self.other_import.take());
-        }
         let exportable = body["exportable"].as_bool().unwrap_or(false);
         match (method, path.split('/').collect::<Vec<_>>().as_slice()) {
             ("GET", ["wrapping_key"]) => ok(json!({ "public_key": wrapping_key_pem() })),
@@ -223,19 +243,22 @@ impl State {
                 None => error(404, ""),
             },
             ("POST", ["keys", name]) => {
-                keys.entry((*name).to_owned()).or_insert_with(|| TransitKey {
-                    exportable,
-                    imported: false,
-                    seeds: vec![rand::random()],
-                });
+                if keys.contains_key(*name) {
+                    let warning = format!("key {name} already existed");
+                    return (200, String::new(), json!({ "warnings": [warning] }).to_string());
+                }
+                let (kind, seeds) = ("ed25519".to_owned(), vec![rand::random()]);
+                let key = TransitKey { kind, exportable, imported: false, seeds };
+                keys.insert((*name).to_owned(), key);
                 ok(json!({}))
             }
             ("POST", ["keys", name, "import"]) => {
                 if keys.contains_key(*name) {
                     return error(500, "the import path cannot be used with an existing key");
                 }
-                let seeds = vec![unwrap_import(body)];
-                keys.insert((*name).to_owned(), TransitKey { exportable, imported: true, seeds });
+                let (kind, seeds) = ("ed25519".to_owned(), vec![unwrap_import(body)]);
+                let key = TransitKey { kind, exportable, imported: true, seeds };
+                keys.insert((*name).to_owned(), key);
                 ok(json!({}))
             }
             ("POST", ["keys", name, "import_version"]) => match keys.get_mut(*name) {
@@ -244,6 +267,14 @@ impl State {
                     ok(json!({}))
                 }
                 _ => error(500, "import_version can only be used with an imported key"),
+            },
+            ("POST", ["keys", name, "config"]) => match keys.get(*name) {
+                Some(_) => ok(json!({})),
+                None => error(400, "no existing key could be found"),
+            },
+            ("DELETE", ["keys", name]) => match keys.remove(*name) {
+                Some(_) => (204, String::new(), String::new()),
+                None => error(400, "could not delete key; not found"),
             },
             ("GET", ["export", "signing-key", name]) => match keys.get(*name) {
                 Some(key) if key.exportable => ok(json!({ "keys": versions(key, |seed| {
@@ -279,6 +310,11 @@ impl State {
                 versions.push(body["data"].clone());
                 ok(json!({}))
             }
+            // Removes every version, so that the next write is the first.
+            ("DELETE", Some(("metadata", path))) => {
+                values.remove(path);
+                (204, String::new(), String::new())
+            }
             _ => error(405, "unsupported operation"),
         }
     }
@@ -291,7 +327,7 @@ fn versions(key: &TransitKey, value: impl Fn(&[u8; 32]) -> Value) -> Value {
 
 fn describe(key: &TransitKey) -> Value {
     json!({
-        "type": "ed25519",
+        "type": key.kind,
         "exportable": key.exportable,
         "imported_key": key.imported,
         "latest_version": key.seeds.len(),

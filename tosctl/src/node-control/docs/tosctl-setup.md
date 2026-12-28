@@ -158,7 +158,12 @@ export VAULT_URL="hashicorp://$VAULT_ADDR?api_key=$VAULT_TOKEN&namespace=$VAULT_
 
 The address must use `https://`. `tosctl` and its service accept plain `http://` only for a server on the same machine (`localhost` or a loopback address) and refuse every other plain HTTP address, also on a private network and for the name of another container. Set up TLS on such a server before you upgrade `tosctl`.
 
-If a command is interrupted while it stores a key, repeat the same command: it finishes the entry when the key is the same and never replaces a different one. See [Interrupted writes](../../secrets-vault/README.md#hashicorp-vault-backend-hashicorp).
+If a command is interrupted while it stores a secret, what to do depends on the command:
+
+- Commands that store a given key, such as `key import`: repeat the same command. It finishes the entry when the key is the same and never replaces a different one.
+- Commands that make a new random secret each time, such as key and wallet creation, registry controller creation and adding a user with a password: a repeated command makes another secret and is refused under the same name. Remove the unfinished entry with the server's own tools and repeat the command, or use another name. The same applies when the service was interrupted while it created its token signing key (`auth.jwt-signing-key`): it does not start until that entry is removed.
+
+See [Interrupted writes](../../secrets-vault/README.md#hashicorp-vault-backend-hashicorp) for the commands that remove an entry.
 
 ---
 

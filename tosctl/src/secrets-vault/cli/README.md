@@ -71,6 +71,8 @@ secrets-vault-cli --url='hashicorp://https://vault.example.com:8200?api_key=<API
 
 ### Import a Secret
 
+Without `--overwrite`, the import refuses an ID that is already in use, for every backend.
+
 ```bash
 # Import an Ed25519 key pair
 secrets-vault-cli --url='file://vault.json?master_key=<KEY_HEX>' import \

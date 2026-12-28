@@ -150,8 +150,6 @@ pub struct KeyInfoData {
     pub keys: HashMap<String, KeyInfo>,
     #[serde(default)]
     pub latest_version: i32,
-    #[serde(default)]
-    pub imported_key: bool,
 }
 
 impl KeyInfoData {
@@ -264,6 +262,12 @@ impl Client {
         let response_payload = response.text().await?;
 
         if res_status.is_success() {
+            // For a used name the server keeps the old key and only warns.
+            if response_payload.contains("already existed") {
+                anyhow::bail!(VaultError::already_exists(format!(
+                    "Key '{secret_name}' was stored by another call at the same time"
+                )));
+            }
             Ok(())
         } else if res_status.as_u16() == 400 {
             if response_payload.contains("already exists") {
@@ -339,17 +343,6 @@ impl Client {
         let response: Option<KeyInfoResponse> =
             self.do_request_no_body(reqwest::Method::GET, &url).await?;
         Ok(response.map(|response| response.data))
-    }
-
-    pub async fn get_key_info(&self, secret_name: &str) -> anyhow::Result<(KeyInfo, bool)> {
-        let mut data = self
-            .find_key(secret_name)
-            .await?
-            .ok_or_else(|| VaultError::not_found(format!("Key '{}' not found", secret_name)))?;
-        let key_id = data.latest_version.to_string();
-        let key_info = data.keys.remove(&key_id).ok_or(anyhow::anyhow!(VaultError::NOT_FOUND))?;
-
-        Ok((key_info, data.exportable))
     }
 
     pub async fn import_secret_ed25519(
@@ -449,7 +442,7 @@ impl Client {
         // A new version would replace the key in use, so a new-only import
         // always asks for a new key, which the server refuses for a used name.
         let key_exists =
-            mode != StoreMode::NewOnly && self.get_key_info(secret_id.as_str()).await.is_ok();
+            mode != StoreMode::NewOnly && self.find_key(secret_id.as_str()).await?.is_some();
         let url = if key_exists {
             format!(
                 "{}/transit/keys/{}/import_version",
@@ -591,7 +584,8 @@ impl Client {
             let error_text = response.text().await?;
             if status.as_u16() == 400 && error_text.contains("check-and-set") {
                 anyhow::bail!(VaultError::already_exists(format!(
-                    "Metadata for '{}' already exists",
+                    "Metadata for '{}' was stored by another call, or the server still keeps a \
+                     deleted version of it",
                     secret_name
                 )));
             }
@@ -645,19 +639,7 @@ impl Client {
         secret_name: &str,
         data_b64: &str,
         mode: StoreMode,
-        exists: Option<bool>,
     ) -> anyhow::Result<()> {
-        // For ReplaceExists, we still need the existence check (non-critical race).
-        if mode == StoreMode::ReplaceExists {
-            let exists = match exists {
-                Some(e) => e,
-                None => self.get_metadata(secret_name).await?.is_some(),
-            };
-            if !exists {
-                anyhow::bail!(VaultError::not_found(format!("Secret '{}' not found", secret_name)));
-            }
-        }
-
         let url = format!("{}/secret/data/blobs/{}", &self.addr, Self::escape(secret_name));
 
         let blob_data =
@@ -688,25 +670,18 @@ impl Client {
         }
     }
 
-    pub async fn read_blob(&self, secret_name: &str) -> anyhow::Result<BlobData> {
+    /// The stored blob, or `None` when the server says there is none. Every
+    /// other failure is an error.
+    pub async fn find_blob(&self, secret_name: &str) -> anyhow::Result<Option<ProtectedMemory>> {
         let url = format!("{}/secret/data/blobs/{}", &self.addr, Self::escape(secret_name));
-
-        let response = self.do_request_raw_rs::<()>(reqwest::Method::GET, &url, None).await?;
-
-        let status = response.status();
-        if status.as_u16() == 404 {
-            anyhow::bail!(VaultError::not_found(format!("Blob '{}' not found", secret_name)));
-        }
-
-        if !status.is_success() {
-            let error_text = response.text().await?;
-            anyhow::bail!("Failed to read blob: {}", error_text);
-        }
-
-        let response_text = response.text().await?;
-        let result: KVReadResponse<BlobData> =
-            json::parse("vault secret response", response_text.as_bytes())?;
-        Ok(result.data.data)
+        let response: Option<KVReadResponse<BlobData>> =
+            self.do_request_no_body(reqwest::Method::GET, &url).await?;
+        let Some(response) = response else {
+            return Ok(None);
+        };
+        let bytes = utils::b64::decode(&response.data.data.data)
+            .map_err(|reason| anyhow::anyhow!("data of secret '{secret_name}': {reason}"))?;
+        Ok(Some(ProtectedMemory::from_slice(&bytes).await?))
     }
 
     pub async fn delete_blob(&self, secret_name: &str) -> anyhow::Result<()> {

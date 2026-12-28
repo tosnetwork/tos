@@ -19,7 +19,7 @@ use secrets_vault::{
     vault::SecretVault,
     vault_builder::SecretVaultBuilder,
 };
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 use support::{Fault, Server, TOKEN};
 
 const NAME: &str = "wallet";
@@ -105,52 +105,268 @@ async fn an_interrupted_store_is_completed_by_a_retry() {
 }
 
 #[tokio::test]
-async fn an_interrupted_generation_is_completed_with_the_stored_secret() {
+async fn generation_never_takes_over_a_stored_secret() {
     let id = SecretId::new(NAME);
     for kind in KINDS {
+        // What an interrupted generation leaves, by the write it was cut at.
         for write in [1, 2] {
             for fault in FAULTS {
                 let case = format!("{kind}, write {write}, {fault:?}");
                 let server = Server::start();
+                let vault = open(&server).await;
                 server.fail_write(write, fault);
-                let first = open(&server).await.generate_secret(&spec(kind), &id).await;
-                assert!(first.is_err(), "{case}: the fault went unnoticed");
+                assert!(vault.generate_secret(&spec(kind), &id).await.is_err(), "{case}");
                 assert!(!server.fault_is_pending(), "{case}: the fault was not reached");
-                let before = server.stored();
-                let secret_was_stored = write == 2 || fault == Fault::AnswerLost;
-                assert_eq!(secret_versions(&server), usize::from(secret_was_stored), "{case}");
+                let nothing_stored = write == 1 && fault != Fault::AnswerLost;
+                assert_eq!(secret_versions(&server), usize::from(!nothing_stored), "{case}");
+                if nothing_stored {
+                    vault.generate_secret(&spec(kind), &id).await.expect(&case);
+                }
+                assert_generation_refused(&server, kind, &case).await;
+            }
+        }
+        // What an interrupted store leaves, also of the other kind.
+        for stored in KINDS {
+            let case = format!("{kind} over a half-written {stored}");
+            let server = half_written(stored, 7).await;
+            let text = assert_generation_refused(&server, kind, &case).await;
+            assert!(text.contains("remove it with the server's own tools"), "{text}");
+        }
+    }
+}
 
-                let retry = open(&server).await.generate_secret(&spec(kind), &id).await;
-                if write == 2 && fault == Fault::AnswerLost {
-                    let error = retry.expect_err(&case);
-                    assert_eq!(code(&error), Some(VaultError::ALREADY_EXISTS), "{case}");
-                    assert_eq!(server.stored(), before, "{case}");
+async fn assert_generation_refused(server: &Server, kind: Algorithm, case: &str) -> String {
+    let writes = || server.requests().iter().filter(|line| line.starts_with("POST")).count();
+    let before = (server.stored(), writes());
+    let result = open(server).await.generate_secret(&spec(kind), &SecretId::new(NAME)).await;
+    let error = result.expect_err(case);
+    assert_eq!(code(&error), Some(VaultError::ALREADY_EXISTS), "{case}: {error:#}");
+    assert_eq!((server.stored(), writes()), before, "{case}: a refused call wrote");
+    error.to_string()
+}
+
+/// Runs `call`, and `other` while the request of `call` with `part` in its
+/// "METHOD path" is held back.
+async fn with_other_call<T>(
+    server: &Server,
+    part: &'static str,
+    call: impl Future<Output = T>,
+    other: impl Future<Output = ()>,
+) -> T {
+    let (arrived, go_on) = server.pause(part);
+    let other = async {
+        arrived.await.expect("the request arrives");
+        other.await;
+        go_on.send(()).expect("the request waits");
+    };
+    let both = async { tokio::join!(call, other).0 };
+    // A call that never sends the request must fail the test, not stop it.
+    let limit = std::time::Duration::from_secs(60);
+    tokio::time::timeout(limit, both).await.expect("the request was not sent")
+}
+
+const METADATA_WRITE: &str = "POST /v1/secret/data/transit-metadata";
+
+#[tokio::test]
+async fn completion_fails_when_the_secret_was_completed_and_replaced_meanwhile() {
+    for kind in KINDS {
+        for mode in [StoreMode::NewOnly, StoreMode::CreateOrReplace] {
+            let server = half_written(kind, 7).await;
+            let (vault, other) = (open(&server).await, open(&server).await);
+            let (first, second) = (secret(kind, 7).await, secret(kind, 8).await);
+            let mut stored = None;
+            let result = with_other_call(&server, METADATA_WRITE, vault.put(&first, mode), async {
+                other.put(&first, StoreMode::NewOnly).await.expect("complete");
+                other.put(&second, StoreMode::CreateOrReplace).await.expect("replace");
+                stored = Some(server.stored());
+            })
+            .await;
+            let error = result.expect_err("success for a secret that is not stored");
+            assert_eq!(code(&error), Some(VaultError::ALREADY_EXISTS), "{error:#}");
+            assert_eq!(Some(server.stored()), stored, "{kind} {mode}: the metadata was replaced");
+        }
+    }
+}
+
+#[tokio::test]
+async fn completion_fails_when_the_secret_was_deleted_and_stored_anew_meanwhile() {
+    for kind in KINDS {
+        let server = half_written(kind, 7).await;
+        let (vault, other) = (open(&server).await, open(&server).await);
+        let (first, second) = (secret(kind, 7).await, secret(kind, 8).await);
+        let call = vault.put(&first, StoreMode::NewOnly);
+        let result = with_other_call(&server, METADATA_WRITE, call, async {
+            other.put(&first, StoreMode::NewOnly).await.expect("complete");
+            other.delete(&SecretId::new(NAME)).await.expect("delete");
+            server.fail_write(2, Fault::RequestLost);
+            assert!(other.put(&second, StoreMode::NewOnly).await.is_err());
+        })
+        .await;
+        let error = result.expect_err("success for a secret that is not stored");
+        assert!(error.to_string().contains("the given secret is not stored"), "{error:#}");
+        assert_eq!(secret_versions(&server), 1);
+    }
+}
+
+#[tokio::test]
+async fn generation_does_not_replace_metadata_that_is_stored_meanwhile() {
+    let id = SecretId::new(NAME);
+    let server = Server::start();
+    let (vault, other) = (open(&server).await, open(&server).await);
+    let spec = spec(Algorithm::Ed25519);
+    let mut stored = None;
+    let call = vault.generate_secret(&spec, &id);
+    let result = with_other_call(&server, METADATA_WRITE, call, async {
+        // The other client takes the generated key and completes the entry.
+        let seed = server.stored().keys[NAME].seeds[0];
+        let metadata = Metadata::new(Some(&id), Algorithm::Ed25519, true).with_tag(TAG, "other");
+        let crypto = AutoCryptoFactory {}.new_crypto().expect("crypto");
+        let same = Secret::from_raw_data(&seed, metadata, crypto).await.expect("secret");
+        other.put(&same, StoreMode::NewOnly).await.expect("complete");
+        stored = Some(server.stored());
+    })
+    .await;
+    assert_eq!(code(&result.expect_err("replaced")), Some(VaultError::ALREADY_EXISTS));
+    assert_eq!(Some(server.stored()), stored);
+}
+
+#[tokio::test]
+async fn a_new_entry_does_not_replace_one_that_is_stored_meanwhile() {
+    let id = SecretId::new(NAME);
+    for kind in KINDS {
+        // The request that is held back comes after the check of the name.
+        let parts: &[&str] = match kind {
+            Algorithm::Ed25519 => &["wrapping_key", "POST /v1/transit/keys/wallet/import"],
+            _ => &["POST /v1/secret/data/blobs"],
+        };
+        for part in parts {
+            for mode in [StoreMode::NewOnly, StoreMode::CreateOrReplace] {
+                let server = Server::start();
+                let (vault, other) = (open(&server).await, open(&server).await);
+                let (first, second) = (secret(kind, 7).await, secret(kind, 8).await);
+                let result = with_other_call(&server, part, vault.put(&first, mode), async {
+                    other.put(&second, StoreMode::NewOnly).await.expect("store");
+                })
+                .await;
+                assert!(result.is_err(), "{kind} {mode}");
+                assert_eq!(secret_versions(&server), 1, "{kind} {mode}");
+                assert_complete(&server, &second, "stored meanwhile").await;
+            }
+        }
+
+        let server = Server::start();
+        let (vault, other) = (open(&server).await, open(&server).await);
+        let part = match kind {
+            Algorithm::Ed25519 => "POST /v1/transit/keys/wallet",
+            _ => "POST /v1/secret/data/blobs",
+        };
+        let spec = spec(kind);
+        let mut stored = None;
+        let result = with_other_call(&server, part, vault.generate_secret(&spec, &id), async {
+            server.fail_write(2, Fault::RequestLost);
+            assert!(other.put(&secret(kind, 8).await, StoreMode::NewOnly).await.is_err());
+            stored = Some(server.stored());
+        })
+        .await;
+        let error = result.expect_err("another secret was taken over");
+        assert_eq!(code(&error), Some(VaultError::ALREADY_EXISTS), "{error:#}");
+        assert_eq!(Some(server.stored()), stored, "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn keys_and_blobs_do_not_share_a_name() {
+    for (stored, given) in [KINDS, [KINDS[1], KINDS[0]]].map(|[a, b]| (a, b)) {
+        for finished in [true, false] {
+            let server = half_written(stored, 7).await;
+            let vault = open(&server).await;
+            let first = secret(stored, 7).await;
+            if finished {
+                vault.put(&first, StoreMode::NewOnly).await.expect("complete");
+            }
+            let before = server.stored();
+            for mode in [StoreMode::NewOnly, StoreMode::CreateOrReplace, StoreMode::ReplaceExists] {
+                let case = format!("{given} over {stored}, {mode}, finished: {finished}");
+                let error = vault.put(&secret(given, 8).await, mode).await.expect_err(&case);
+                let expected = if finished || mode != StoreMode::ReplaceExists {
+                    VaultError::ALREADY_EXISTS
                 } else {
-                    let secret = retry.unwrap_or_else(|error| panic!("{case}: {error:#}"));
-                    assert_complete(&server, &secret, &case).await;
-                }
-                let after = server.stored();
-                assert_eq!(secret_versions(&server), 1, "{case}");
-                if secret_was_stored {
-                    assert_eq!(after.keys, before.keys, "{case}");
-                    assert_eq!(
-                        after.values.get("blobs/wallet"),
-                        before.values.get("blobs/wallet"),
-                        "{case}"
-                    );
-                }
-                assert_eq!(after.values[KEY_METADATA][0]["tags"][TAG], "primary", "{case}");
+                    VaultError::NOT_FOUND
+                };
+                assert_eq!(code(&error), Some(expected), "{case}: {error:#}");
+                assert_eq!(server.stored(), before, "{case}");
+            }
+            vault.put(&first, StoreMode::CreateOrReplace).await.expect("the first one is usable");
+        }
+    }
+}
 
-                let writes =
-                    || server.requests().iter().filter(|line| line.starts_with("POST")).count();
-                let writes_before = writes();
-                let again = open(&server).await.generate_secret(&spec(kind), &id).await;
-                let error = again.expect_err(&case);
-                assert_eq!(code(&error), Some(VaultError::ALREADY_EXISTS), "{case}");
-                assert_eq!(writes(), writes_before, "{case}: a refused call sent a write");
+#[tokio::test]
+async fn delete_finishes_an_interrupted_delete() {
+    let id = SecretId::new(NAME);
+    for kind in KINDS {
+        let server = Server::start();
+        let vault = open(&server).await;
+        vault.put(&secret(kind, 7).await, StoreMode::NewOnly).await.expect("store");
+        server.forbid("DELETE /v1/secret/metadata/transit-metadata");
+        assert!(vault.delete(&id).await.is_err());
+        server.forbid("nothing");
+        assert_eq!(secret_versions(&server), 0, "{kind}: the secret is gone");
+
+        let read = match vault.get(&id).await {
+            Ok(blob) => blob.as_blob().expect("blob").data().await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        let stored = vault.put(&secret(kind, 7).await, StoreMode::NewOnly).await;
+        let generated = vault.generate_secret(&spec(kind), &id).await.map(|_| ());
+        for result in [read, stored, generated] {
+            let text = result.expect_err("used without a secret").to_string();
+            assert!(text.contains("Only the metadata") && text.contains("delete the"), "{text}");
+        }
+
+        vault.delete(&id).await.expect("delete the metadata");
+        assert_eq!(server.stored(), Default::default());
+        vault.generate_secret(&spec(kind), &id).await.expect("the name is free again");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_read_does_not_mean_that_nothing_is_stored() {
+    let id = SecretId::new(NAME);
+    for stored in KINDS {
+        let part = match stored {
+            Algorithm::Ed25519 => "GET /v1/transit/keys",
+            _ => "GET /v1/secret/data/blobs",
+        };
+        for (part, finished) in [("GET /v1/secret/data/transit-metadata", true), (part, false)] {
+            let server = half_written(stored, 7).await;
+            let vault = open(&server).await;
+            if finished {
+                vault.put(&secret(stored, 7).await, StoreMode::NewOnly).await.expect("complete");
+            }
+            let before = server.stored();
+            server.forbid(part);
+            for given in KINDS {
+                let mut results = vec![vault.generate_secret(&spec(given), &id).await.map(|_| ())];
+                for mode in [StoreMode::NewOnly, StoreMode::CreateOrReplace] {
+                    results.push(vault.put(&secret(given, 7).await, mode).await);
+                }
+                for result in results {
+                    let error = result.expect_err("a refused read was ignored");
+                    assert!(error.to_string().contains("permission denied"), "{error:#}");
+                    assert_eq!(server.stored(), before, "{given} over {stored}, {part}");
+                }
             }
         }
     }
+    // The read that decides between a new key and a new version.
+    let server = half_written(Algorithm::Ed25519, 7).await;
+    let vault = open(&server).await;
+    let first = secret(Algorithm::Ed25519, 7).await;
+    vault.put(&first, StoreMode::NewOnly).await.expect("complete");
+    server.forbid("GET /v1/transit/keys");
+    let error = vault.put(&first, StoreMode::CreateOrReplace).await.expect_err("replaced");
+    assert!(error.to_string().contains("permission denied"), "{error:#}");
 }
 
 #[tokio::test]
@@ -165,7 +381,7 @@ async fn a_different_secret_never_replaces_a_half_written_one() {
                 .await
                 .expect_err("a different secret was accepted");
             assert_eq!(code(&error), Some(VaultError::ALREADY_EXISTS), "{kind} {mode}");
-            assert!(error.to_string().contains("a different"), "{error}");
+            assert!(error.to_string().contains("a different secret"), "{error}");
             assert_eq!(server.stored(), before, "{kind} {mode}: the server changed");
 
             // The secret that was first stored is still accepted.
@@ -177,31 +393,7 @@ async fn a_different_secret_never_replaces_a_half_written_one() {
 }
 
 #[tokio::test]
-async fn generation_does_not_take_over_a_secret_it_cannot_have_made() {
-    let id = SecretId::new(NAME);
-
-    let imported = half_written(Algorithm::Ed25519, 7).await;
-    let internal = Server::start();
-    internal.fail_write(2, Fault::RequestLost);
-    let not_exportable = spec(Algorithm::Ed25519).extractable(false);
-    assert!(open(&internal).await.generate_secret(&not_exportable, &id).await.is_err());
-    let blob = half_written(Algorithm::None, 7).await;
-
-    for (server, spec) in [
-        (imported, spec(Algorithm::Ed25519)),
-        (internal, spec(Algorithm::Ed25519)),
-        (blob, spec(Algorithm::None).size(48)),
-    ] {
-        let before = server.stored();
-        let error = open(&server).await.generate_secret(&spec, &id).await.expect_err("taken over");
-        assert_eq!(code(&error), Some(VaultError::ALREADY_EXISTS), "{error:#}");
-        assert!(error.to_string().contains("without its metadata"), "{error}");
-        assert_eq!(server.stored(), before);
-    }
-}
-
-#[tokio::test]
-async fn a_half_written_key_keeps_its_export_setting() {
+async fn a_half_written_key_keeps_its_type_and_export_setting() {
     let server = Server::start();
     server.fail_write(2, Fault::RequestLost);
     let vault = open(&server).await;
@@ -217,6 +409,16 @@ async fn a_half_written_key_keeps_its_export_setting() {
     let before = server.stored();
     let error = vault.put(&same_key, StoreMode::NewOnly).await.expect_err("completed");
     assert!(error.to_string().contains("export setting"), "{error}");
+    assert_eq!(server.stored(), before);
+
+    // The same public key, but the server uses it for something else.
+    let server = half_written(Algorithm::Ed25519, 7).await;
+    server.change_type(NAME, "managed_key");
+    let before = server.stored();
+    let result =
+        open(&server).await.put(&secret(Algorithm::Ed25519, 7).await, StoreMode::NewOnly).await;
+    let error = result.expect_err("completed a key of another type");
+    assert_eq!(code(&error), Some(VaultError::ALREADY_EXISTS), "{error:#}");
     assert_eq!(server.stored(), before);
 }
 
@@ -246,22 +448,14 @@ async fn a_complete_entry_keeps_the_rule_of_each_mode() {
         vault.put(&first, StoreMode::ReplaceExists).await.expect("replace an existing one");
         assert_complete(&server, &first, "replaced again").await;
     }
-    let missing = open(&Server::start()).await;
-    let error = missing
-        .put(&secret(Algorithm::None, 7).await, StoreMode::ReplaceExists)
-        .await
-        .expect_err("replaced nothing");
-    assert_eq!(code(&error), Some(VaultError::NOT_FOUND));
-}
-
-#[tokio::test]
-async fn a_new_only_import_adds_no_version_to_a_key_stored_meanwhile() {
-    let server = Server::start();
-    server.import_first(NAME, [8; 32]);
-    let result =
-        open(&server).await.put(&secret(Algorithm::Ed25519, 7).await, StoreMode::NewOnly).await;
-    assert!(result.is_err());
-    assert_eq!(server.stored().keys[NAME].seeds, vec![[8; 32]]);
+    for kind in KINDS {
+        let server = Server::start();
+        let missing =
+            open(&server).await.put(&secret(kind, 7).await, StoreMode::ReplaceExists).await;
+        let error = missing.expect_err("replaced nothing");
+        assert_eq!(code(&error), Some(VaultError::NOT_FOUND));
+        assert_eq!(server.stored(), Default::default());
+    }
 }
 
 #[tokio::test]
@@ -281,28 +475,29 @@ async fn plain_http_to_another_machine_is_refused_before_any_request() {
 }
 
 #[tokio::test]
-async fn the_token_does_not_follow_a_redirect_to_plain_http_elsewhere() {
+async fn a_redirect_is_followed_within_the_same_server_only() {
     let target = Server::start();
     let id = SecretId::new(NAME);
-    let redirecting = |host: &str| {
+    for location in [
+        format!("http://127.0.0.1:{}", target.port),
+        format!("http://localhost:{}", target.port),
+        format!("http://0.0.0.0:{}", target.port),
+        format!("https://127.0.0.1:{}", target.port),
+    ] {
         let server = Server::start();
-        let location = format!("Location: http://{host}:{}/v1/x\r\n", target.port);
-        server.answer_always(307, &location, "");
-        server
-    };
-
-    // This address reaches the same machine but is not a loopback address,
-    // so a followed redirect would arrive and be seen.
-    let server = redirecting("0.0.0.0");
-    let error = open(&server).await.get(&id).await.expect_err("redirect followed");
-    let text = format!("{error:#} {error:?}");
-    assert!(text.contains("redirected to plain HTTP on another machine"), "{text}");
-    assert!(!text.contains("0.0.0.0") && !text.contains(TOKEN), "{text}");
+        server.answer_always(307, &format!("Location: {location}/v1/x\r\n"), "");
+        let error = open(&server).await.get(&id).await.expect_err("redirect followed");
+        let text = format!("{error:#} {error:?}");
+        assert!(text.contains("use the address of the active server"), "{text}");
+        assert!(!text.contains(&target.port.to_string()) && !text.contains(TOKEN), "{text}");
+        assert_eq!(server.requests().len(), 1);
+    }
     assert_eq!(target.requests(), Vec::<String>::new());
-
-    let server = redirecting("localhost");
+    // The host alone does not decide, nor does the port.
+    let server = Server::start();
+    server.answer_always(307, &format!("Location: http://0.0.0.0:{}/v1/x\r\n", server.port), "");
     assert!(open(&server).await.get(&id).await.is_err());
-    assert_eq!(target.requests(), [format!("GET /v1/x {TOKEN}")]);
+    assert_eq!(server.requests().len(), 1);
 
     // A server that redirects to itself does not keep the client busy.
     let server = Server::start();

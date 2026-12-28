@@ -55,9 +55,11 @@ impl KeyPairHashicorp {
             .secret_id
             .as_ref()
             .ok_or_else(|| VaultError::empty_secret_id("Failed to load keys"))?;
-        let (key_info, _) = client.get_key_info(secret_id.as_string()).await?;
-        let public_key = utils::b64::decode(key_info.public_key)
-            .map_err(|reason| anyhow::anyhow!("public key of secret '{secret_id}': {reason}"))?;
+        let public_key = client
+            .find_key(secret_id.as_str())
+            .await?
+            .ok_or_else(|| only_metadata_left(secret_id))?
+            .latest_public_key()?;
         let private_key = if metadata.extractable && prefer_local_crypto {
             let private_key = client.export_key(secret_id.as_str(), KeyMode::Signing).await?;
             Some(private_key)
@@ -186,15 +188,16 @@ impl Blob for BlobHashicorp {
             .secret_id
             .as_ref()
             .ok_or_else(|| VaultError::empty_secret_id("Failed to read blob data"))?;
-        read_blob_data(&self.client, secret_id).await
+        let blob = self.client.find_blob(secret_id.as_str()).await?;
+        blob.ok_or_else(|| only_metadata_left(secret_id).into())
     }
 }
 
-async fn read_blob_data(client: &Client, secret_id: &SecretId) -> anyhow::Result<ProtectedMemory> {
-    let blob_data = client.read_blob(secret_id.as_str()).await?;
-    let bytes = utils::b64::decode(&blob_data.data)
-        .map_err(|reason| anyhow::anyhow!("data of secret '{secret_id}': {reason}"))?;
-    ProtectedMemory::from_slice(&bytes).await
+/// The secret itself is gone. An interrupted `delete` leaves this behind.
+fn only_metadata_left(secret_id: &SecretId) -> VaultError {
+    VaultError::not_found(format!(
+        "Only the metadata of secret '{secret_id}' is left; delete the secret to remove it"
+    ))
 }
 
 pub struct HashicorpStorage {
@@ -231,97 +234,76 @@ impl HashicorpStorage {
         }
     }
 
-    fn already_exists(secret_id: &SecretId) -> VaultError {
-        VaultError::already_exists(format!("Secret with id '{secret_id}' already exists"))
-    }
-
-    /// Refusal to complete an entry that an earlier call did not finish.
-    fn other_key(secret_id: &SecretId, found: &str) -> VaultError {
+    /// Refusal to use or replace a secret that has no metadata. No listing
+    /// shows it, so nobody can have chosen to replace it.
+    fn unfinished(secret_id: &SecretId) -> VaultError {
         VaultError::already_exists(format!(
-            "Secret with id '{secret_id}' is stored without its metadata and holds {found}; \
-             it was not changed. Use another id, or retry with the secret that was first stored"
+            "The server holds a different secret or export setting for '{secret_id}' without its \
+             metadata, as after an interrupted call; nothing was replaced. Store the first secret \
+             again to finish it, remove it with the server's own tools, or use another id"
         ))
     }
 
-    /// An entry with metadata is complete and must not be generated again.
-    async fn refuse_complete_entry(&self, secret_id: &SecretId) -> anyhow::Result<()> {
-        if self.load_metadata(secret_id).await?.is_some() {
-            anyhow::bail!(Self::already_exists(secret_id));
-        }
-        Ok(())
+    async fn holds(&self, secret_id: &SecretId, is_blob: bool) -> anyhow::Result<bool> {
+        let name = secret_id.as_str();
+        Ok(if is_blob {
+            self.client.find_blob(name).await?.is_some()
+        } else {
+            self.client.find_key(name).await?.is_some()
+        })
     }
 
-    /// The stored blob, whether or not it has metadata.
-    async fn find_blob(&self, secret_id: &SecretId) -> anyhow::Result<Option<ProtectedMemory>> {
-        match read_blob_data(&self.client, secret_id).await {
-            Ok(data) => Ok(Some(data)),
-            Err(error)
-                if error
-                    .downcast_ref::<VaultError>()
-                    .is_some_and(|e| e.code() == VaultError::NOT_FOUND) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Whether an earlier call stored exactly `data` and only the metadata is
-    /// missing. Another secret without metadata is refused in the modes that
-    /// create entries: no listing shows it, so nobody chose to replace it.
-    async fn is_unfinished_blob(
+    /// Why an entry with this metadata cannot be created again.
+    async fn already_exists(
         &self,
         secret_id: &SecretId,
-        data: &ProtectedMemory,
-        mode: StoreMode,
-    ) -> anyhow::Result<bool> {
-        if mode == StoreMode::ReplaceExists || self.load_metadata(secret_id).await?.is_some() {
-            return Ok(false);
-        }
-        let Some(stored) = self.find_blob(secret_id).await? else {
-            return Ok(false);
-        };
-        if !stored.eq_pm(data).await? {
-            anyhow::bail!(Self::other_key(secret_id, "a different secret"));
-        }
-        Ok(true)
+        metadata: &Metadata,
+    ) -> anyhow::Result<VaultError> {
+        Ok(VaultError::already_exists(if self.holds(secret_id, metadata.is_blob()).await? {
+            format!("Secret with id '{secret_id}' already exists")
+        } else {
+            only_metadata_left(secret_id).message().to_owned()
+        }))
     }
 
-    /// The same rule for a key pair, which is compared by its public key.
-    async fn is_unfinished_key(
+    /// Whether the stored secret is this one, or `None` when there is none of
+    /// its kind. A key pair is compared by its public key.
+    async fn is_stored(
+        &self,
+        secret_id: &SecretId,
+        secret: &Secret,
+    ) -> anyhow::Result<Option<bool>> {
+        let name = secret_id.as_str();
+        if let Secret::Blob { blob } = secret {
+            return match self.client.find_blob(name).await? {
+                Some(stored) => Ok(Some(stored.eq_pm(&blob.data().await?).await?)),
+                None => Ok(None),
+            };
+        }
+        let Some(stored) = self.client.find_key(name).await? else {
+            return Ok(None);
+        };
+        let metadata = secret.metadata();
+        let public_key = secret.as_keypair()?.public_key().await?;
+        Ok(Some(
+            stored.key_type == Self::algorithm_to_key_type(metadata.algorithm)?
+                && stored.exportable == metadata.extractable
+                && Some(stored.latest_public_key()?) == public_key,
+        ))
+    }
+
+    async fn write(
         &self,
         secret_id: &SecretId,
         secret: &Secret,
         mode: StoreMode,
-    ) -> anyhow::Result<bool> {
-        if mode == StoreMode::ReplaceExists {
-            return Ok(false);
+    ) -> anyhow::Result<()> {
+        if let Secret::Blob { blob } = secret {
+            let data_b64 = utils::b64::encode(&blob.data().await?.lock().await?);
+            self.client.write_blob(secret_id.as_str(), &data_b64, mode).await
+        } else {
+            self.client.import_secret_ed25519(secret, mode).await
         }
-        let Some(stored) = self.client.find_key(secret_id.as_str()).await? else {
-            return Ok(false);
-        };
-        if self.load_metadata(secret_id).await?.is_some() {
-            if mode == StoreMode::NewOnly {
-                anyhow::bail!(Self::already_exists(secret_id));
-            }
-            return Ok(false);
-        }
-
-        let public_key = secret
-            .as_keypair()?
-            .public_key()
-            .await?
-            .ok_or_else(|| VaultError::empty_public_key("Failed to store secret"))?;
-        let metadata = secret.metadata();
-        if stored.key_type != Self::algorithm_to_key_type(metadata.algorithm)?
-            || stored.latest_public_key()? != public_key
-        {
-            anyhow::bail!(Self::other_key(secret_id, "a different key"));
-        }
-        if stored.exportable != metadata.extractable {
-            anyhow::bail!(Self::other_key(secret_id, "the same key with another export setting"));
-        }
-        Ok(true)
     }
 }
 
@@ -337,72 +319,38 @@ impl Storage for HashicorpStorage {
         secret_id: &SecretId,
     ) -> anyhow::Result<Secret> {
         let metadata = Metadata::from_spec(Some(secret_id), spec);
-
-        match spec.algorithm {
-            Algorithm::Aes256Gcm => {
-                anyhow::bail!(VaultError::unsupported_algorithm(spec.algorithm));
-            }
-            Algorithm::Ed25519 => {
-                self.refuse_complete_entry(secret_id).await?;
-                let key_type = HashicorpStorage::algorithm_to_key_type(spec.algorithm)?;
-                let name = secret_id.as_str();
-                if self.client.find_key(name).await?.is_none() {
-                    self.client.create_key(name, &key_type, spec.extractable).await?;
-                }
-                // The server answers a create request for a used name with
-                // success and keeps the old key, so the key is read back.
-                let stored = self
-                    .client
-                    .find_key(name)
-                    .await?
-                    .ok_or_else(|| VaultError::not_found(format!("Key '{name}' not found")))?;
-                if stored.imported_key
-                    || stored.key_type != key_type
-                    || stored.exportable != spec.extractable
-                {
-                    anyhow::bail!(Self::other_key(
-                        secret_id,
-                        "a key that was imported or has another type or export setting"
-                    ));
-                }
-                // cas=0: only write metadata if it doesn't exist yet
-                self.client.set_metadata(secret_id.as_str(), &metadata, Some(0)).await?;
-                self.load(secret_id).await
-            }
-            Algorithm::None => {
-                let key_material = KeyMaterial::generate_new(
-                    spec.algorithm,
-                    spec.size,
-                    self.crypto_factory.new_crypto()?.as_ref(),
-                )
-                .await?;
-
-                let pvt_key = key_material
-                    .secret_key
-                    .as_ref()
-                    .ok_or_else(|| VaultError::empty_secret_key("Failed to generate secret"))?;
-
-                self.refuse_complete_entry(secret_id).await?;
-                match self.find_blob(secret_id).await? {
-                    // Stored by a call that did not finish and so never
-                    // returned it. It is kept as the generated secret.
-                    Some(stored) if stored.len().await == pvt_key.len().await => {}
-                    Some(_) => {
-                        anyhow::bail!(Self::other_key(secret_id, "a secret of another size"))
-                    }
-                    None => {
-                        let data_b64 = utils::b64::encode(&pvt_key.lock().await?);
-                        // write_blob() with NewOnly uses cas=0 internally for atomic create
-                        self.client
-                            .write_blob(secret_id.as_str(), &data_b64, StoreMode::NewOnly, None)
-                            .await?;
-                    }
-                }
-                // cas=0: only write metadata if it doesn't exist yet.
-                self.client.set_metadata(secret_id.as_str(), &metadata, Some(0)).await?;
-                self.load(secret_id).await
-            }
+        if spec.algorithm == Algorithm::Aes256Gcm {
+            anyhow::bail!(VaultError::unsupported_algorithm(spec.algorithm));
         }
+
+        // Nothing that is stored is taken over: whether an interrupted call
+        // generated it cannot be told from the server's answers.
+        if let Some(existing) = self.load_metadata(secret_id).await? {
+            anyhow::bail!(self.already_exists(secret_id, &existing).await?);
+        }
+        if self.holds(secret_id, false).await? || self.holds(secret_id, true).await? {
+            anyhow::bail!(Self::unfinished(secret_id));
+        }
+
+        if metadata.is_blob() {
+            let key_material = KeyMaterial::generate_new(
+                spec.algorithm,
+                spec.size,
+                self.crypto_factory.new_crypto()?.as_ref(),
+            )
+            .await?;
+            let pvt_key = key_material
+                .secret_key
+                .as_ref()
+                .ok_or_else(|| VaultError::empty_secret_key("Failed to generate secret"))?;
+            let data_b64 = utils::b64::encode(&pvt_key.lock().await?);
+            self.client.write_blob(secret_id.as_str(), &data_b64, StoreMode::NewOnly).await?;
+        } else {
+            let key_type = Self::algorithm_to_key_type(spec.algorithm)?;
+            self.client.create_key(secret_id.as_str(), &key_type, spec.extractable).await?;
+        }
+        self.client.set_metadata(secret_id.as_str(), &metadata, Some(0)).await?;
+        self.load(secret_id).await
     }
 
     async fn store(&self, secret: &Secret, mode: StoreMode) -> anyhow::Result<()> {
@@ -411,32 +359,46 @@ impl Storage for HashicorpStorage {
             .secret_id
             .as_ref()
             .ok_or_else(|| VaultError::empty_secret_id("Failed to store secret"))?;
-
-        // The secret is written first and its metadata second. When only the
-        // first write of an earlier call took place, the metadata is added
-        // and the stored secret is left as it is.
-        match metadata.algorithm {
-            Algorithm::None => {
-                let blob = secret.as_blob()?;
-                let data = blob.data().await?;
-
-                if !self.is_unfinished_blob(secret_id, &data, mode).await? {
-                    let data_b64 = utils::b64::encode(&data.lock().await?);
-                    self.client.write_blob(secret_id.as_str(), &data_b64, mode, None).await?;
-                }
-                self.client.set_metadata(secret_id.as_str(), metadata, None).await?;
-            }
-            Algorithm::Ed25519 => {
-                if !self.is_unfinished_key(secret_id, secret, mode).await? {
-                    self.client.import_secret_ed25519(secret, mode).await?;
-                }
-                self.client.set_metadata(secret_id.as_str(), metadata, None).await?;
-            }
-            _ => {
-                anyhow::bail!(VaultError::unsupported_algorithm(metadata.algorithm));
-            }
+        if metadata.is_symmetric() {
+            anyhow::bail!(VaultError::unsupported_algorithm(metadata.algorithm));
         }
 
+        // Keys and blobs share one metadata record for each name.
+        if let Some(existing) = self.load_metadata(secret_id).await? {
+            if mode == StoreMode::NewOnly {
+                anyhow::bail!(self.already_exists(secret_id, &existing).await?);
+            }
+            if existing.is_blob() != metadata.is_blob() {
+                anyhow::bail!(VaultError::already_exists(format!(
+                    "Secret with id '{secret_id}' is of another kind; delete it first or use \
+                     another id"
+                )));
+            }
+            self.write(secret_id, secret, mode).await?;
+            return self.client.set_metadata(secret_id.as_str(), metadata, None).await;
+        }
+        if mode == StoreMode::ReplaceExists {
+            anyhow::bail!(VaultError::not_found(format!("Secret '{secret_id}' not found")));
+        }
+
+        // The secret is written first and its metadata second. When only the
+        // first write of an earlier call took place, the second one is added.
+        if self.holds(secret_id, !metadata.is_blob()).await? {
+            anyhow::bail!(Self::unfinished(secret_id));
+        }
+        match self.is_stored(secret_id, secret).await? {
+            Some(true) => {}
+            Some(false) => anyhow::bail!(Self::unfinished(secret_id)),
+            None => self.write(secret_id, secret, StoreMode::NewOnly).await?,
+        }
+        self.client.set_metadata(secret_id.as_str(), metadata, Some(0)).await?;
+        // Another client may have replaced the secret since it was compared.
+        if self.is_stored(secret_id, secret).await? != Some(true) {
+            anyhow::bail!(VaultError::already_exists(format!(
+                "Secret with id '{secret_id}' was changed by another call at the same time; the \
+                 given secret is not stored"
+            )));
+        }
         Ok(())
     }
 
@@ -493,7 +455,8 @@ impl Storage for HashicorpStorage {
 
         if metadata.is_blob() {
             self.client.delete_blob(secret_id.as_str()).await?;
-        } else {
+        } else if self.holds(secret_id, false).await? {
+            // The server refuses to delete a key that is already gone.
             self.client.delete_key(secret_id.as_str()).await?;
         }
 

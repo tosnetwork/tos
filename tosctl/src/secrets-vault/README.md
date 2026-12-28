@@ -103,16 +103,33 @@ hashicorp://<vault_address>?api_key=<token>[&namespace=<ns>][&prefer_local_crypt
 
 Ed25519 keys are managed via Transit engine. Blobs are stored in KV v2 engine.
 
-**The address needs HTTPS.** `<vault_address>` may leave out the scheme, and HTTPS is then used. Plain `http://` is accepted only when the server runs on this machine: the host is `localhost` or a loopback address (`127.0.0.0/8` or `[::1]`). Any other plain HTTP address is refused before a request is sent, also a private network address, a container or service name, and `0.0.0.0`. Requests to a local plain HTTP server never go through a proxy from the environment. A redirect from HTTPS to plain HTTP, or from a local server to plain HTTP on another machine, ends with an error.
+**The address needs HTTPS.** `<vault_address>` may leave out the scheme, and HTTPS is then used. Plain `http://` is accepted only when the server runs on this machine: the host is `localhost` or a loopback address (`127.0.0.0/8` or `[::1]`). Any other plain HTTP address is refused before a request is sent, also a private network address, a container or service name, and `0.0.0.0`. Requests to a local plain HTTP server never go through a proxy from the environment. A redirect is followed only within the same server: another scheme, host or port ends with an error. If a standby server redirects to the active one, configure the address of the active server.
 
-**Interrupted writes.** An entry is written in two steps, first the secret and then its metadata. If the second step is missing, the entry does not appear in listings and does not load. Repeat the same call to finish it:
+**One name, one entry.** A key pair and a blob cannot have the same ID. `NewOnly` and `generate_secret()` refuse every ID that is in use. The other modes refuse to replace a key pair by a blob or a blob by a key pair.
 
-- `put()` with `NewOnly` or `CreateOrReplace` compares the stored secret (a key pair by its public key) with the one given. If they are the same, it adds the metadata. If they differ, it fails with "already exists" (code 101) and changes nothing.
-- `generate_secret()` keeps the secret that is already stored and adds the metadata. It refuses a stored key that was imported or has another type or export setting, and a stored blob of another size.
+**Interrupted writes.** An entry is written in two steps, first the secret and then its metadata. If the second step is missing, the entry does not appear in listings and does not load.
 
-If the secret that was first stored is lost, use another ID, or remove the unfinished entry with the server's own tools: `transit/keys/<id>` for a key pair, `secret/blobs/<id>` for a blob. `delete()` needs the metadata and cannot remove it. If the call failed after both steps, the entry is complete, and a repeated `NewOnly` or `generate_secret()` reports that it already exists.
+- Repeat `put()` (`NewOnly` or `CreateOrReplace`) with the same secret to finish the entry. The stored secret is compared with the given one, a key pair by its public key. If they differ, the call fails with "already exists" (code 101) and changes nothing.
+- `generate_secret()` never uses what is already stored. After an interrupted generation, use another ID or remove the unfinished entry.
+- If the call failed after both steps, the entry is complete, and a repeated `NewOnly` or `generate_secret()` reports that it already exists.
 
-The token needs read access to `transit/keys/<id>`, `secret/data/transit-metadata/<id>` and `secret/data/blobs/<id>` to store or generate secrets.
+`delete()` needs the metadata, so remove an unfinished entry with the server's own tools. Make sure first that nothing uses the secret:
+
+```bash
+# A blob. A plain "vault kv delete" is not enough: it keeps the old versions,
+# and the server then refuses the ID as already used.
+vault kv metadata delete secret/blobs/<id>
+
+# A key pair
+vault write transit/keys/<id>/config deletion_allowed=true
+vault delete transit/keys/<id>
+```
+
+An interrupted `delete()` can leave the metadata without the secret. Call `delete()` again to remove it.
+
+**Calls at the same time.** A new entry never replaces one that another client stores meanwhile, and the call that comes too late fails. If another client deletes an entry and stores a new one under the same ID while a `put()` or `generate_secret()` is still running, the new secret can end up with the metadata of the older call.
+
+The token needs read access to `transit/keys/<id>`, `secret/data/transit-metadata/<id>` and `secret/data/blobs/<id>` to store or generate secrets of either kind.
 
 ## Core API
 
@@ -151,7 +168,7 @@ Controls `put()` behavior:
 |-------------------|-----------------------------------|
 | `NewOnly`         | Fail if secret already exists     |
 | `ReplaceExists`   | Fail if secret does not exist     |
-| `CreateOrReplace` | Always write (see "Interrupted writes" for an entry without metadata) |
+| `CreateOrReplace` | Always write (exceptions for the HashiCorp backend: see above) |
 
 ### Secret Types
 

@@ -406,9 +406,17 @@ export VAULT_ADDR="https://your-cluster.hashicorp.cloud:8200"
 
 `tosctl` refuses `http://` for every server that is not `localhost` or a loopback address. Use the `https://` address of the server in `VAULT_ADDR` and in `VAULT_URL`.
 
-### Error: "is stored without its metadata"
+### Error: "the vault server redirected to another address"
 
-An earlier call was interrupted between its two writes, and the key it stored is not the one given now. See [Interrupted writes](../../secrets-vault/README.md#hashicorp-vault-backend-hashicorp).
+`tosctl` follows a redirect only within the same server. Another scheme, host or port is refused. If your address belongs to a standby server that redirects to the active one, put the address of the active server, or of a load balancer that forwards to it, in `VAULT_ADDR` and in `VAULT_URL`.
+
+### Error: "without its metadata, as after an interrupted call"
+
+An earlier call was interrupted between its two writes, and the secret it stored is not the one given now. See [Interrupted writes](../../secrets-vault/README.md#hashicorp-vault-backend-hashicorp).
+
+### Error: "Only the metadata of secret ... is left"
+
+An earlier deletion was interrupted. Delete the secret again, for example with `tosctl key rm`, and then repeat your command.
 
 ### Error: "permission denied"
 
