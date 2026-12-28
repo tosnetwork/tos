@@ -755,7 +755,7 @@ td::actor::Task<td::Unit> QuicSender::send_message_coro(adnl::AdnlNodeIdShort sr
     // A message to a peer whose dials are backed off fails at once, once per
     // message; the failed dial itself was logged when it armed the backoff.
     if (message == "connection closed" || message == "Connection not found" ||
-        message == "dropped waiting for a connection" || message == kQuicOutsideAllowlist ||
+        message == "dropped waiting for a connection" || R.error().code() == kQuicDialRefused ||
         message.starts_with(kDialBackoffErrorPrefix)) {
       LOG(DEBUG) << "Failed to send message: " << src << " -> " << dst << " size=" << size
                  << " magic=" << td::format::as_hex(magic) << " " << R.error();
@@ -957,7 +957,7 @@ td::actor::Task<td::Unit> QuicSender::init_connection(AdnlPath path, std::shared
   auto result = co_await init_connection_inner(path, connection).wrap();
   if (result.is_error()) {
     // failed before any quic connection has been created
-    if (result.error().message() == kQuicOutsideAllowlist) {
+    if (result.error().code() == kQuicDialRefused) {
       // Every message to such a peer ends here for as long as the allowlist stands.
       LOG(DEBUG) << "Failed to init connection: " << path << " " << result.error();
     } else {

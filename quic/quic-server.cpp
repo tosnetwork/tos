@@ -1066,7 +1066,7 @@ td::Result<QuicConnectionId> QuicServer::connect(td::Slice host, int port, td::E
   td::IPAddress remote_address;
   TRY_STATUS(remote_address.init_host_port(host.str(), port));
   if (!options_.ip_allowlist.value().allows(remote_address)) {
-    return td::Status::Error(kQuicOutsideAllowlist);
+    return td::Status::Error(kQuicDialRefused, kQuicOutsideAllowlist);
   }
   TRY_RESULT(local_address, fd_.get_local_address());  // TODO: we may avoid system call here
 
