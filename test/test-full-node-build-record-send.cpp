@@ -675,9 +675,14 @@ class Harness {
   }
   // Finality the manager has verified.
   void finality(const BlockIdExt &id, BroadcastSource source) {
-    std::vector<BlockSignature> signatures;
-    signatures.emplace_back(NodeIdShort{bits(0x71, 1)}, td::BufferSlice(std::string(64, 'x')));
-    BlockFinalityBroadcast finality{id, block::BlockSignatureSet::create_ordinary(std::move(signatures), 7, 1), 0};
+    std::vector<block::PQBlockSignature> signatures;
+    signatures.push_back({ValidatorId{bits(0x71, 1)}, pq::PQAlgorithmId::mldsa87,
+                          td::BufferSlice(std::string(pq::mldsa87_signature_bytes, 's'))});
+    auto candidate = create_tl_object<tos_api::consensus_candidateHashDataEmpty>(
+        create_tl_block_id(id), create_tl_object<tos_api::consensus_candidateId>(1, id.root_hash));
+    auto set = block::BlockSignatureSet::create_simplex_pq_final(std::move(signatures), 7, 1, id.root_hash, 2,
+                                                                 std::move(candidate));
+    BlockFinalityBroadcast finality{id, set.move_as_ok(), 0};
     scheduler_.run_in_context([&] { manager_.get_actor_unsafe().verified_finality(std::move(finality), source); });
     settle();
   }
