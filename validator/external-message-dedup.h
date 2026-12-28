@@ -22,10 +22,8 @@
 #include <cstddef>
 #include <deque>
 #include <map>
-#include <optional>
 #include <set>
 #include <utility>
-#include <vector>
 
 #include "keys/keys.hpp"
 #include "td/actor/PromiseFuture.h"
@@ -37,12 +35,14 @@ namespace tos::validator::fullnode {
 // hash of their content. The same message sent by two relays is two different
 // broadcasts, which the overlay cannot tell to be one; here it is checked once.
 //
-// A message is either being checked or has passed. A check that fails, or
-// gives no answer in time, leaves no record: the reason may be the node's own,
-// such as not being in sync yet, and the message must be able to come again.
+// A message is either being checked or has passed. A check that fails leaves no
+// record: the reason may be the node's own, such as not being in sync yet, and
+// the message must be able to come again.
 //
 // Checks in progress are limited for each kind of sender on its own, so that
 // one who sends messages that take long to check takes no place from others.
+// A place is taken until the check has ended, however long it lasts, so there
+// are never more checks than places.
 // The clock is given by the caller, in seconds that do not go back.
 class ExternalMessageDedup {
  public:
@@ -66,9 +66,6 @@ class ExternalMessageDedup {
   static constexpr std::size_t max_passed() {
     return 65536;
   }
-  static constexpr double check_timeout() {
-    return 10.0;
-  }
   // Longer than a broadcast can be on its way: the overlay takes one that is
   // dated up to 20 seconds before or after its own time.
   static constexpr double passed_ttl() {
@@ -77,8 +74,8 @@ class ExternalMessageDedup {
 
   using Token = td::uint64;
 
-  // Answer::Check: the caller checks the message and calls `finish` with the
-  // token. Otherwise `promise` is left as it was.
+  // Answer::Check: the caller checks the message and calls `finish` once with
+  // the token, whatever becomes of the check. Otherwise `promise` is left as it was.
   std::pair<Answer, Token> begin(const td::Bits256 &hash, Sender sender, PublicKeyHash source, double now,
                                  td::Promise<td::Unit> &promise) {
     forget_passed(now);
@@ -94,18 +91,15 @@ class ExternalMessageDedup {
     }
     ++checks;
     const auto token = ++last_token_;
-    checking_.emplace(token, Checking{hash, {sender, source}, now + check_timeout(), std::move(promise)});
+    checking_.emplace(token, Checking{hash, {sender, source}, std::move(promise)});
     by_hash_.emplace(hash, token);
     return {Answer::Check, token};
   }
 
-  // The promise of the check, or nothing if it has been given up in between:
-  // the late result then changes nothing.
-  std::optional<td::Promise<td::Unit>> finish(Token token, bool passed, double now) {
+  // Returns the promise that `begin` took.
+  td::Promise<td::Unit> finish(Token token, bool passed, double now) {
     auto it = checking_.find(token);
-    if (it == checking_.end()) {
-      return std::nullopt;
-    }
+    CHECK(it != checking_.end());
     const auto hash = it->second.hash;
     auto promise = take(it);
     if (passed) {
@@ -117,22 +111,6 @@ class ExternalMessageDedup {
       passed_order_.emplace_back(now + passed_ttl(), hash);
     }
     return promise;
-  }
-
-  // Gives up the checks that have had their time.
-  std::vector<td::Promise<td::Unit>> take_expired(double now) {
-    std::vector<td::Promise<td::Unit>> result;
-    while (!checking_.empty() && checking_.begin()->second.deadline <= now) {
-      result.push_back(take(checking_.begin()));
-    }
-    return result;
-  }
-  // When the next check has had its time, if there is one.
-  std::optional<double> next_deadline() const {
-    if (checking_.empty()) {
-      return std::nullopt;
-    }
-    return checking_.begin()->second.deadline;
   }
 
   bool has_passed(const td::Bits256 &hash, double now) {
@@ -151,7 +129,6 @@ class ExternalMessageDedup {
   struct Checking {
     td::Bits256 hash;
     Account account;
-    double deadline;
     td::Promise<td::Unit> promise;
   };
 
@@ -187,7 +164,6 @@ class ExternalMessageDedup {
     }
   }
 
-  // By token, which is also the order of the deadlines.
   std::map<Token, Checking> checking_;
   std::map<td::Bits256, Token> by_hash_;
   // Only senders that have a check in progress.
@@ -202,8 +178,8 @@ class ExternalMessageDedup {
 // What became of the user messages for and from the internal overlays, as
 // counted since the node started.
 struct ExternalMessageStats {
-  enum class Refusal { Duplicate, NoPlace, CheckFailed, Timeout, Disabled, NotUserMessage, NoInternalOverlay };
-  static constexpr std::size_t kRefusals = 7;
+  enum class Refusal { Duplicate, NoPlace, CheckFailed, Disabled, NotUserMessage, NoInternalOverlay };
+  static constexpr std::size_t kRefusals = 6;
 
   td::uint64 from_relays = 0;
   std::array<td::uint64, kRefusals> refused{};
@@ -222,8 +198,6 @@ struct ExternalMessageStats {
         return "no_place";
       case Refusal::CheckFailed:
         return "check_failed";
-      case Refusal::Timeout:
-        return "timeout";
       case Refusal::Disabled:
         return "disabled";
       case Refusal::NotUserMessage:

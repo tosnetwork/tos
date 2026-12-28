@@ -258,10 +258,13 @@ class Fixture {
   }
 
   ~Fixture() {
+    // What still waits for an answer gets it before it goes: the checks that a
+    // test holds are dropped first.
+    scheduler_.run_in_context([&] { checkers_.clear(); });
+    drain_scheduler(scheduler_);
     scheduler_.run_in_context([&] {
       nodes_.clear();
       manager_.reset();
-      checkers_.clear();
       dht_.reset();
       wire_.reset();
       adnl_.reset();
@@ -395,6 +398,15 @@ class Fixture {
     td::Time::jump_in_future(td::Time::now() + seconds);
     settle();
   }
+  // Alarms that are due and a message, begun but for `steps` turns only.
+  void leave_work(std::size_t steps) {
+    td::Time::jump_in_future(td::Time::now() + 2);
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(manager_, &OverlayManager::send_broadcast_ex, ids_[kRelay],
+                              overlay_name().compute_short_id(), source(kRelay), 0, wrap("left"));
+    });
+    pump_scheduler(scheduler_, steps);
+  }
   // A message of more than one packet goes out in parts, a few every 10 ms.
   bool wait(const std::function<bool()> &done, double seconds = 20.0) {
     const auto end = td::Clocks::monotonic() + seconds;
@@ -421,6 +433,14 @@ class Fixture {
       }
       checker(node).held.clear();
     });
+    settle();
+  }
+  void drop_held(std::size_t node) {
+    scheduler_.run_in_context([&] { checker(node).held.clear(); });
+    settle();
+  }
+  void stop_checker(std::size_t node) {
+    scheduler_.run_in_context([&] { checkers_.at(node).reset(); });
     settle();
   }
 
@@ -484,6 +504,17 @@ std::optional<td::int32> part_number(td::Slice data) {
 }
 
 }  // namespace
+
+// The fixture can end while the nodes still have work, at any step of it, and
+// while checks have no answer.
+TEST(RelayExternals, EndsWithWorkLeft) {
+  for (std::size_t steps = 0; steps < 12; steps++) {
+    Fixture f;
+    f.checker(kValidator).mode = Mode::Hold;
+    f.send_internal(kRelay, "held");
+    f.leave_work(steps);
+  }
+}
 
 // What fits in one packet goes in one; more goes in parts, up to the size the
 // chain allows with 1024 bytes for what is around it, and no further. The
@@ -637,7 +668,7 @@ TEST(RelayExternals, EntriesExpireOneByOne) {
     auto promise = ignored();
     auto [answer, token] = dedup.begin(bits(content), Sender::Other, key(1), now, promise);
     ASSERT_TRUE(answer == Admission::Check);
-    ASSERT_TRUE(dedup.finish(token, true, now).has_value());
+    ASSERT_TRUE(static_cast<bool>(dedup.finish(token, true, now)));
   };
   pass(1, 100);
   pass(2, 159);
@@ -657,8 +688,8 @@ TEST(RelayExternals, EntriesExpireOneByOne) {
   ASSERT_TRUE(dedup.has_passed(bits(1010), 300));
 }
 
-// Checks that give no answer use up the places of their sender only, and those
-// for ten seconds. A late answer has no effect.
+// Checks that give no answer use up the places of their sender only, and keep
+// them for as long as it takes: there are never more checks than places.
 TEST(RelayExternals, StuckChecksDoNotBlockRelays) {
   ExternalMessageDedup dedup;
   td::uint64 content = 0;
@@ -677,11 +708,14 @@ TEST(RelayExternals, StuckChecksDoNotBlockRelays) {
   fill(Sender::ApprovedRelay, 2, 512);
   fill(Sender::Validator, 5000, 1024);
   ASSERT_EQ(2560u, dedup.checking_count());
-  ASSERT_TRUE(dedup.next_deadline() == std::optional<double>{20.0});
-  ASSERT_TRUE(dedup.take_expired(19.9).empty());
-  ASSERT_EQ(2560u, dedup.take_expired(20).size());
-  ASSERT_TRUE(!dedup.next_deadline());
-  fill(Sender::Other, 1000, 512);
+  for (double now : {30.0, 1000.0, 1e6}) {
+    for (auto [sender, source] : {std::pair{Sender::Other, 1000}, std::pair{Sender::ApprovedRelay, 1},
+                                  std::pair{Sender::ApprovedRelay, 2}, std::pair{Sender::Validator, 5000}}) {
+      auto promise = ignored();
+      ASSERT_TRUE(dedup.begin(bits(++content), sender, key(source), now, promise).first == Admission::NoPlace);
+    }
+    ASSERT_EQ(2560u, dedup.checking_count());
+  }
 
   Fixture f;
   f.hold_back(kRelay, kOtherValidator);
@@ -698,13 +732,48 @@ TEST(RelayExternals, StuckChecksDoNotBlockRelays) {
   f.send_internal(kSecondRelay, "still no place");
   ASSERT_EQ(0u, f.times_checked(kValidator, "still no place"));
 
-  f.jump(11);
-  ASSERT_EQ(512u, f.refused(kValidator, Refusal::Timeout));
+  // Rounds of new messages while the first ones stay unanswered.
+  f.checker(kValidator).mode = Mode::Hold;
+  for (int round = 0; round < 3; round++) {
+    f.jump(100);
+    const auto refused = f.refused(kValidator, Refusal::NoPlace);
+    const auto checked = f.checker(kValidator).checked.size();
+    for (int i = 0; i < 20; i++) {
+      f.send_internal(kSecondRelay, PSTRING() << "round " << round << " message " << i);
+    }
+    ASSERT_EQ(refused + 20, f.refused(kValidator, Refusal::NoPlace));
+    ASSERT_EQ(checked, f.checker(kValidator).checked.size());
+    ASSERT_EQ(512u, f.checker(kValidator).held.size());
+  }
+
+  // Each kind of answer gives the places back.
   f.answer_held(kValidator, true);
-  ASSERT_EQ(0u, f.times_checked(kOtherValidator, "stuck 0"));
-  f.send_internal(kRelay, "stuck 0");
-  ASSERT_EQ(2u, f.times_checked(kValidator, "stuck 0"));
-  ASSERT_EQ(1u, f.times_checked(kOtherValidator, "stuck 0"));
+  f.checker(kValidator).mode = Mode::Pass;
+  f.send_internal(kSecondRelay, "a place again");
+  ASSERT_EQ(1u, f.times_checked(kValidator, "a place again"));
+}
+
+// A promise that the manager drops without an answer gives the place back, and
+// so does a manager that is gone.
+TEST(RelayExternals, DroppedChecksGiveThePlaceBack) {
+  Fixture f;
+  f.hold_back(kSecondRelay, kOtherValidator);
+  f.checker(kValidator).mode = Mode::Hold;
+  for (int round = 0; round < 2; round++) {
+    for (int i = 0; i < 513; i++) {
+      f.send_internal(kSecondRelay, PSTRING() << "round " << round << " message " << i);
+    }
+    ASSERT_EQ(512u * (round + 1), f.checker(kValidator).checked.size());
+    ASSERT_EQ(1u * (round + 1), f.refused(kValidator, Refusal::NoPlace));
+    f.drop_held(kValidator);
+    ASSERT_EQ(512u * (round + 1), f.refused(kValidator, Refusal::CheckFailed));
+  }
+  f.stop_checker(kValidator);
+  for (int i = 0; i < 600; i++) {
+    f.send_internal(kSecondRelay, PSTRING() << "nobody checks " << i);
+  }
+  ASSERT_EQ(1024u + 600u, f.refused(kValidator, Refusal::CheckFailed));
+  ASSERT_EQ(2u, f.refused(kValidator, Refusal::NoPlace));
 }
 
 // A relay sends what its own clients gave it into the internal overlay, with

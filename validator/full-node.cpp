@@ -122,7 +122,7 @@ void FullNodeImpl::build_record_send_tick() {
                                   std::move(question));
         }));
   }
-  arm_timer();
+  arm_build_record_timer();
 }
 
 void FullNodeImpl::got_build_record_neighbours(td::uint64 token, td::Result<BuildRecordNeighbours> answer,
@@ -156,24 +156,16 @@ void FullNodeImpl::got_build_record_neighbours(td::uint64 token, td::Result<Buil
     td::actor::send_closure(it->second.actor, &FullNodeShard::send_build_record, overlay_generation,
                             PublicKeyHash{record.pair.adnl_id}, td::BufferSlice(record.payload));
   }
-  arm_timer();
+  arm_build_record_timer();
 }
 
-void FullNodeImpl::arm_timer() {
+void FullNodeImpl::arm_build_record_timer() {
   const double in = build_record_sender_.next_wakeup() - build_record_clock_.monotonic();
   alarm_timestamp() = td::Timestamp::in(in > 0 ? in : 0);
-  if (auto deadline = external_messages_.next_deadline()) {
-    alarm_timestamp().relax(td::Timestamp::at(*deadline));
-  }
 }
 
 void FullNodeImpl::alarm() {
   alarm_timestamp() = td::Timestamp::never();
-  for (auto &promise : external_messages_.take_expired(td::Time::now())) {
-    external_message_stats_.refuse(ExternalMessageStats::Refusal::Timeout);
-    promise.set_error(td::Status::Error(ErrorCode::timeout, "the check of the external message took too long"));
-  }
-  // It also sets the timer again.
   build_record_send_tick();
 }
 
@@ -473,7 +465,8 @@ void FullNodeImpl::admit_external_message(PublicKeyHash src, td::BufferSlice dat
     case ExternalMessageDedup::Answer::Check:
       break;
   }
-  arm_timer();
+  // The manager answers, or drops the promise, which answers with an error. So
+  // the place is given back in every case.
   td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::new_external_message_broadcast,
                           std::move(data), 0, td::optional<PublicKeyHash>{src},
                           td::PromiseCreator::lambda([SelfId = actor_id(this), token = token](td::Result<td::Unit> R) {
@@ -486,13 +479,10 @@ void FullNodeImpl::external_message_checked(ExternalMessageDedup::Token token, t
   // The message is recorded as passed before the overlay hears of it: the
   // overlay then delivers it here.
   auto promise = external_messages_.finish(token, result.is_ok(), td::Time::now());
-  if (!promise) {
-    return;
-  }
   if (result.is_error()) {
     external_message_stats_.refuse(ExternalMessageStats::Refusal::CheckFailed);
   }
-  promise->set_result(std::move(result));
+  promise.set_result(std::move(result));
 }
 
 void FullNodeImpl::send_ext_message(AccountIdPrefixFull dst, td::BufferSlice data) {
@@ -1046,7 +1036,7 @@ void FullNodeImpl::start_up() {
   td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::install_callback,
                           std::make_unique<Callback>(actor_id(this), opts_.public_rebroadcast_enabled_),
                           std::move(started_promise_));
-  arm_timer();
+  arm_build_record_timer();
 }
 
 void FullNodeImpl::update_private_overlays() {

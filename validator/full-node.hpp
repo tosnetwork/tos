@@ -76,7 +76,7 @@ class FullNodeImpl : public FullNode {
     build_record_clock_ = std::move(clock);
     build_record_sender_ = nodeinfo::BuildRecordSender(zero_state_file_hash_, build_record_sender_.build(),
                                                        build_record_clock_.monotonic());
-    arm_timer();
+    arm_build_record_timer();
   }
   const nodeinfo::BuildRecordReceiver& build_records() const {
     return build_records_;
@@ -243,7 +243,7 @@ class FullNodeImpl : public FullNode {
   void sync_build_record_question();
   void got_build_record_neighbours(td::uint64 token, td::Result<BuildRecordNeighbours> answer,
                                    std::shared_ptr<void> question);
-  void arm_timer();
+  void arm_build_record_timer();
   std::map<adnl::AdnlNodeIdShort, int> local_collator_nodes_;
 
   td::Promise<td::Unit> started_promise_;
