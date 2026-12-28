@@ -595,6 +595,7 @@ class ValidatorEngine : public td::actor::Actor {
 
   void start_quic();
   void started_quic();
+  void add_quic_id(tos::adnl::AdnlNodeIdShort id);
 
   void start_overlays();
   void started_overlays();
