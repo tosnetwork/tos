@@ -70,8 +70,6 @@ class FullNodeShard : public td::actor::Actor {
   // is answered: the overlay gives no receipt.
   virtual void send_build_record(td::uint64 overlay_generation, PublicKeyHash send_as, td::BufferSlice record) = 0;
 
-  virtual void sign_overlay_certificate(PublicKeyHash signed_key, td::uint32 expiry_at, td::uint32 max_size,
-                                        td::Promise<td::BufferSlice> promise) = 0;
   virtual void import_overlay_certificate(PublicKeyHash signed_key, std::shared_ptr<tos::overlay::Certificate> cert,
                                           td::Promise<td::Unit> promise) = 0;
 
