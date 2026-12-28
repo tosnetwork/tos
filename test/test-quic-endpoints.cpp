@@ -207,7 +207,7 @@ TEST(QuicEndpointTable, AnAddressStandsForTheVersionOfItsEntry) {
   // A new port: the two differ as addresses to dial, but not as the source of a peer's own dials.
   table.set(registry, 2, {{peer_id(1), address(2)}}).ensure();
   auto second = table.get(peer_id(1)).registry->current.version;
-  ASSERT_EQ(first, table.get(peer_id(1)).version_of(address(1)));
+  ASSERT_EQ(0u, table.get(peer_id(1)).version_of(address(1)));
   ASSERT_EQ(second, table.get(peer_id(1)).version_of(address(2)));
   ASSERT_EQ(second, table.get(peer_id(1)).version_of_source(address(1)));
   ASSERT_EQ(second, table.get(peer_id(1)).version_of_source(address(999)));

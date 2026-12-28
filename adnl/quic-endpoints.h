@@ -68,10 +68,11 @@ struct QuicEndpoints {
 
   // The entry that says where the peer is: the registry's, or the custom one if the registry has none.
   const QuicEndpointEntry *authoritative() const;
-  // The version of that entry `address` stands for: its current one, or the one before while that one
-  // lives. 0 for any other address, which proves nothing about the entry.
+  // The version of that entry if `address` is the one it states now. 0 for any other address, which
+  // proves nothing about the entry.
   td::uint64 version_of(const td::IPAddress &address) const;
-  // The same for where a peer dials from: its port says nothing, so only the IP address counts.
+  // The same for where a peer dials from. Its port says nothing, so only the IP address counts. The
+  // address before stands for its own version while it lives.
   td::uint64 version_of_source(const td::IPAddress &address) const;
 };
 

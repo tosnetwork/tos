@@ -7300,6 +7300,15 @@ td::actor::Task<std::string> outbound_address(TestNode& from, TestNode& to) {
   co_return result;
 }
 
+td::actor::Task<std::string> outbound_cid(TestNode& from, TestNode& to) {
+  std::string result;
+  td::actor::send_lambda(from.quic_sender, [&] {
+    result = tos::quic::QuicSenderTest::outbound_cid(from.quic_sender.get_actor_unsafe(), {from.id, to.id});
+  });
+  co_await sender_barrier(from);
+  co_return result;
+}
+
 td::actor::Task<td::Unit> wait_outbound_address(TestNode& from, TestNode& to, std::string expected) {
   auto deadline = td::Timestamp::in(10.0);
   while (co_await outbound_address(from, to) != expected) {
@@ -7415,7 +7424,8 @@ TEST(QuicReplace, ANewAddressMayBeStatedBeforeThePeerIsThere) {
         ASSERT_TRUE(attempts >= 9 && attempts <= 22);  // each dial sends in one or two of the ten-second steps
         auto record = co_await path_record(a, a.id, b.id);
         ASSERT_TRUE(record.current_version > old_version);
-        ASSERT_EQ(old_version, record.out->version);
+        ASSERT_EQ(0u, record.out->version);
+        ASSERT_TRUE(record.out->remote == quic_address(b));
         ASSERT_EQ(0u, co_await dial_backoffs(a));
 
         empty = nullptr;
@@ -7574,6 +7584,102 @@ TEST(QuicPathRecord, IdentitiesAreNotMixed) {
   });
 }
 
+// At start a node often reaches its peers before it knows the stated addresses. A connection from then
+// proves the stated address with its next answer, if that is where it goes.
+TEST(QuicPathRecord, AConnectionFromBeforeTheTableProvesItsAddress) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("before-a", next_free_port());
+    auto b = co_await t.create_node("before-b", next_free_port());
+    auto c = co_await t.create_node("before-c", next_free_port());
+    t.add_peer(a, b);
+    t.add_peer(a, c);
+    for (auto* peer : {&b, &c}) {
+      ASSERT_EQ((co_await t.send_query_ex(a, *peer, "early", 20.0, 1024)).as_slice(), td::Slice("Qearly"));
+    }
+    auto cid_to_b = co_await outbound_cid(a, b);
+
+    // The registry says where b really is, and another place for c.
+    DeadEnd elsewhere(next_free_port());
+    co_await set_endpoints(a, EndpointSource::registry, 1, {{b.id, quic_address(b)}, {c.id, elsewhere.address()}});
+    ASSERT_TRUE(!(co_await path_record(a, a.id, b.id)).out);
+    ASSERT_TRUE(!(co_await path_record(a, a.id, c.id)).out);
+    for (auto* peer : {&b, &c}) {
+      ASSERT_EQ((co_await t.send_query_ex(a, *peer, "next", 5.0, 1024)).as_slice(), td::Slice("Qnext"));
+    }
+    ASSERT_EQ(cid_to_b, co_await outbound_cid(a, b));
+    auto of_b = co_await path_record(a, a.id, b.id);
+    ASSERT_TRUE(of_b.current_version > 0);
+    ASSERT_EQ(of_b.current_version, of_b.out->version);
+    ASSERT_TRUE(of_b.out->remote == quic_address(b));
+    auto of_c = co_await path_record(a, a.id, c.id);
+    ASSERT_TRUE(of_c.current_version > 0);
+    ASSERT_EQ(0u, of_c.out->version);
+    ASSERT_TRUE(of_c.out->remote == quic_address(c));
+    co_return td::Unit{};
+  });
+}
+
+// The stated address changes and changes back while the first connection lives. That one goes to the
+// right place all the time, but proves it only while it is the stated one.
+TEST(QuicPathRecord, AnAddressThatReturnsIsProvenByTheFirstConnection) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("returns-a", next_free_port());
+    auto b = co_await t.create_node("returns-b", next_free_port());
+    co_await wait_local_id_registered(t, a, "returns-ready");
+    DeadEnd elsewhere(next_free_port());
+    std::string first_cid;
+    td::uint64 last_version = 0;
+    td::uint64 generation = 0;
+    for (bool is_there : {true, false, true}) {
+      co_await set_endpoints(a, EndpointSource::registry, ++generation,
+                             {{b.id, is_there ? quic_address(b) : elsewhere.address()}});
+      if (last_version != 0) {
+        // What was proven before is no proof of the new version.
+        auto record = co_await path_record(a, a.id, b.id);
+        ASSERT_TRUE(record.out->version != record.current_version);
+      }
+      ASSERT_EQ((co_await t.send_query_ex(a, b, "again", 20.0, 1024)).as_slice(), td::Slice("Qagain"));
+      auto record = co_await path_record(a, a.id, b.id);
+      ASSERT_TRUE(record.current_version > last_version);
+      last_version = record.current_version;
+      ASSERT_EQ(is_there ? record.current_version : 0, record.out->version);
+      ASSERT_TRUE(record.out->remote == quic_address(b));
+      auto cid = co_await outbound_cid(a, b);
+      first_cid = first_cid.empty() ? cid : first_cid;
+      ASSERT_EQ(first_cid, cid);
+    }
+    co_return td::Unit{};
+  });
+}
+
+// The table changes between a question and its answer. The table at the time of the answer counts.
+TEST(QuicPathRecord, TheTableAtTheTimeOfTheAnswerCounts) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("between-a", next_free_port());
+    auto b = co_await t.create_node("between-b", next_free_port());
+    auto held = std::make_shared<HeldQueries>();
+    td::actor::send_closure(b.adnl, &tos::adnl::Adnl::subscribe, b.id, "S", std::make_unique<HoldingCallback>(held));
+    co_await wait_local_id_registered(t, a, "between-ready");
+    DeadEnd elsewhere(next_free_port());
+    td::uint64 generation = 0;
+    co_await set_endpoints(a, EndpointSource::registry, ++generation, {{b.id, quic_address(b)}});
+    for (bool is_there : {false, true}) {
+      auto query = t.send_slow_query_ex(a, b, "held", 20.0, 1024).start_immediate();
+      co_await poll_until([&] { return held->count() == 1; }, 10.0, "the question");
+      co_await set_endpoints(a, EndpointSource::registry, ++generation,
+                             {{b.id, is_there ? quic_address(b) : elsewhere.address()}});
+      auto version = (co_await path_record(a, a.id, b.id)).current_version;
+      held->release_all();
+      ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Sheld"));
+      auto record = co_await path_record(a, a.id, b.id);
+      ASSERT_EQ(version, record.current_version);
+      ASSERT_EQ(is_there ? version : 0, record.out->version);
+      ASSERT_TRUE(record.out->remote == quic_address(b));
+    }
+    co_return td::Unit{};
+  });
+}
+
 TEST(QuicPathRecord, AOneWayMessageIsNoProof) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     auto a = co_await t.create_node("message-a", next_free_port());
@@ -7603,11 +7709,7 @@ TEST(QuicPathRecord, ALongConnectionKeepsItsRecordFresh) {
         std::string first_cid;
         while (td::Time::now() < started + 40 * 60) {
           ASSERT_EQ((co_await t.send_query_ex(a, b, "tick", 5.0, 1024)).as_slice(), td::Slice("Qtick"));
-          std::string cid;
-          td::actor::send_lambda(a.quic_sender, [&] {
-            cid = tos::quic::QuicSenderTest::outbound_cid(a.quic_sender.get_actor_unsafe(), {a.id, b.id});
-          });
-          co_await sender_barrier(a);
+          auto cid = co_await outbound_cid(a, b);
           first_cid = first_cid.empty() ? cid : first_cid;
           ASSERT_EQ(first_cid, cid);
           ASSERT_TRUE((co_await path_record(a, a.id, b.id)).out->at.at() > td::Time::now() - 5.0);
