@@ -90,7 +90,7 @@ class IsolationPolicy {
   enum class Action {
     none,
     leave,     // leave the public overlays and report to `left`
-    restrict,  // limit the transport to `allowed()`
+    restrict,  // limit the transport to `allowed()` and report a refusal to `restrict_failed`
     open       // open the transport, then join the public overlays
   };
 
@@ -100,10 +100,11 @@ class IsolationPolicy {
 
   // To be called every second, and when an input has changed.
   Action update(const IsolationInputs &in);
-  // The public overlays are left, or that failed. Too late an answer is ignored.
-  Action left(bool success, const IsolationInputs &in);
-  // The transport refused the last request.
-  Action restrict_failed();
+  // The public overlays are left, or that failed. `number` is the one of the action it answers; an answer
+  // to an action that is not the latest one is ignored.
+  Action left(td::uint64 number, bool success, const IsolationInputs &in);
+  // The transport refused.
+  Action restrict_failed(td::uint64 number);
   // The operator turns isolation off. It needs no inputs, and may be repeated to open everything again.
   Action turn_off();
   // The operator allows it again. This also ends the hold after a lag.
@@ -116,6 +117,10 @@ class IsolationPolicy {
   // As of the last `update`. The first one is the reason of an `open`.
   const std::vector<IsolationUnmet> &unmet() const {
     return unmet_;
+  }
+  // Of the last action other than `none`. Rises with each.
+  td::uint64 action_number() const {
+    return action_number_;
   }
   State state() const {
     return state_;
@@ -135,10 +140,12 @@ class IsolationPolicy {
   std::optional<std::string> lag(const IsolationInputs &in) const;
   bool may_stay() const;
   bool may_enter() const;
+  Action act(Action action);
   Action open();
 
   bool off_;
   State state_ = State::open;
+  td::uint64 action_number_ = 0;
   std::vector<IsolationUnmet> unmet_;
   std::set<td::uint32> allowed_;
 

@@ -103,8 +103,11 @@ std::optional<std::string> no_relay(const IsolationInputs &in) {
 
 std::optional<std::string> not_reachable(const IsolationInputs &in) {
   auto self = seat(*in.registry.row, RegistrySet::current)->adnl_id;
-  auto proves = [&](const auto &proof, td::uint64 version) {
-    return version != 0 && proof && proof->version == version && is_fresh(proof->at, in.now);
+  // The answer about the paths may be older than the snapshot. So a proof has to be of the address that is
+  // registered now, and not only of the one the transport went by.
+  auto proves = [&](const auto &proof, td::uint64 version, const RegistryRow &row) {
+    return version != 0 && proof && proof->version == version && is_fresh(proof->at, in.now) && row.endpoint &&
+           proof->remote.get_ipv4() == row.endpoint->get_ipv4();
   };
   std::vector<std::string> names;
   for (const auto &row : in.registry.snapshot->rows) {
@@ -114,8 +117,9 @@ std::optional<std::string> not_reachable(const IsolationInputs &in) {
     }
     auto record = std::ranges::find_if(
         in.paths, [&](const auto &path) { return path.local == self && path.peer == member->adnl_id; });
-    bool out = record != in.paths.end() && proves(record->out, record->current_version);
-    bool back = record != in.paths.end() && proves(record->in, record->current_version);
+    bool out = record != in.paths.end() && proves(record->out, record->current_version, row) &&
+               record->out->remote.get_port() == row.endpoint->get_port();
+    bool back = record != in.paths.end() && proves(record->in, record->current_version, row);
     if (!out || !back) {
       names.push_back(name(row) + (out ? " (inbound)" : back ? " (outbound)" : ""));
     }
@@ -288,11 +292,16 @@ bool IsolationPolicy::may_enter() const {
   return unmet_.empty();
 }
 
+IsolationPolicy::Action IsolationPolicy::act(Action action) {
+  action_number_++;
+  return action;
+}
+
 IsolationPolicy::Action IsolationPolicy::open() {
   state_ = State::open;
   allowed_.clear();
   holds_since_ = {};
-  return Action::open;
+  return act(Action::open);
 }
 
 IsolationPolicy::Action IsolationPolicy::update(const IsolationInputs &in) {
@@ -302,7 +311,7 @@ IsolationPolicy::Action IsolationPolicy::update(const IsolationInputs &in) {
       return Action::none;
     }
     state_ = State::leaving;
-    return Action::leave;
+    return act(Action::leave);
   }
   if (state_ == State::leaving ? !may_enter() : !may_stay()) {
     if (lag(in)) {
@@ -314,14 +323,14 @@ IsolationPolicy::Action IsolationPolicy::update(const IsolationInputs &in) {
     auto allowed = isolation_allowlist(*in.registry.snapshot, in.custom_addresses);
     if (allowed != allowed_) {
       allowed_ = std::move(allowed);
-      return Action::restrict;
+      return act(Action::restrict);
     }
   }
   return Action::none;
 }
 
-IsolationPolicy::Action IsolationPolicy::left(bool success, const IsolationInputs &in) {
-  if (state_ != State::leaving) {
+IsolationPolicy::Action IsolationPolicy::left(td::uint64 number, bool success, const IsolationInputs &in) {
+  if (state_ != State::leaving || number != action_number_) {
     return Action::none;
   }
   auto action = update(in);
@@ -333,11 +342,11 @@ IsolationPolicy::Action IsolationPolicy::left(bool success, const IsolationInput
   }
   state_ = State::isolated;
   allowed_ = isolation_allowlist(*in.registry.snapshot, in.custom_addresses);
-  return Action::restrict;
+  return act(Action::restrict);
 }
 
-IsolationPolicy::Action IsolationPolicy::restrict_failed() {
-  return state_ == State::isolated ? open() : Action::none;
+IsolationPolicy::Action IsolationPolicy::restrict_failed(td::uint64 number) {
+  return state_ == State::isolated && number == action_number_ ? open() : Action::none;
 }
 
 IsolationPolicy::Action IsolationPolicy::turn_off() {

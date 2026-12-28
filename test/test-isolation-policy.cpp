@@ -110,8 +110,12 @@ struct Net {
     in.paths.clear();
     for (const auto &row : table.rows) {
       if (row.seats[kCurrent] && row.seats[kCurrent]->adnl_id != adnl_id(0)) {
-        quic::QuicSender::PathProof proof{7, *row.endpoint, in.now};
-        in.paths.push_back({adnl_id(0), row.seats[kCurrent]->adnl_id, 7, proof, proof});
+        // Others dial from any port.
+        auto from = *row.endpoint;
+        from.set_port(40000);
+        in.paths.push_back({adnl_id(0), row.seats[kCurrent]->adnl_id, 7,
+                            quic::QuicSender::PathProof{7, *row.endpoint, in.now},
+                            quic::QuicSender::PathProof{7, from, in.now}});
       }
     }
     in.registry = {};
@@ -138,6 +142,10 @@ struct Net {
     }
     return action;
   }
+  // The answer to the latest action.
+  Action left(bool success) {
+    return policy.left(policy.action_number(), success, inputs());
+  }
   // Until an action or until the time is over; returns the seconds that passed.
   double run(double seconds) {
     actions.clear();
@@ -160,7 +168,7 @@ struct Net {
   }
   void isolate() {
     leave();
-    ASSERT_TRUE(policy.left(true, inputs()) == Action::restrict);
+    ASSERT_TRUE(left(true) == Action::restrict);
     ASSERT_TRUE(policy.state() == State::isolated);
   }
   bool lacks(Condition condition) const {
@@ -207,7 +215,7 @@ TEST(IsolationPolicy, EntersAndStays) {
   ASSERT_TRUE(net.run(2) <= 2);
   ASSERT_TRUE(net.last() == Action::leave);
   ASSERT_EQ(5.0, net.run(5));
-  ASSERT_TRUE(net.policy.left(true, net.inputs()) == Action::restrict);
+  ASSERT_TRUE(net.left(true) == Action::restrict);
   ASSERT_EQ(kMembers + 1, net.policy.allowed().size());
   ASSERT_TRUE(net.policy.allowed().contains(address(100).get_ipv4()));
   ASSERT_EQ(1800.0, net.run(1800));
@@ -267,6 +275,9 @@ TEST(IsolationPolicy, WhatProvesReachability) {
        [](Path &path, td::Timestamp) { path.current_version = path.in->version = path.out->version = 0; }},
       {"outbound to the address before", [](Path &path, td::Timestamp) { path.out->version = 6; }},
       {"inbound from the address before", [](Path &path, td::Timestamp) { path.in->version = 6; }},
+      {"outbound to another address", [](Path &path, td::Timestamp) { path.out->remote = address(99); }},
+      {"outbound to another port", [](Path &path, td::Timestamp) { path.out->remote.set_port(1001); }},
+      {"inbound from another address", [](Path &path, td::Timestamp) { path.in->remote = address(99); }},
       {"old outbound", [](Path &path, td::Timestamp now) { path.out->at = now - 60.0; }},
       {"old inbound", [](Path &path, td::Timestamp now) { path.in->at = now - 60.0; }},
       {"identity of the set before", [](Path &path, td::Timestamp) { path.peer = adnl_id(77); }},
@@ -410,6 +421,15 @@ TEST(IsolationPolicy, ReturnsWithoutInternalSources) {
   ASSERT_EQ(1.0, never.run(1));
   ASSERT_TRUE(never.lacks(Condition::internal_sources));
 
+  // A report that knows only of an older answer takes nothing back.
+  Net older;
+  older.isolate();
+  older.run(1);
+  auto before = td::Timestamp::at(older.now - 50);
+  older.sources_answer = false;
+  older.policy.on_internal_sources({{kMasterchain, before}, {kBasechain, before}});
+  ASSERT_EQ(59.0, older.run(59));
+
   // One round without anybody online.
   Net net;
   net.isolate();
@@ -496,7 +516,7 @@ TEST(IsolationPolicy, ANewMemberHasToBeRegistered) {
 TEST(IsolationPolicy, LeavingCanFailOrComeLate) {
   Net failed;
   failed.leave();
-  ASSERT_TRUE(failed.policy.left(false, failed.inputs()) == Action::open);
+  ASSERT_TRUE(failed.left(false) == Action::open);
   // It waits before it tries again.
   ASSERT_EQ(601.0, failed.run(1000));
 
@@ -505,22 +525,78 @@ TEST(IsolationPolicy, LeavingCanFailOrComeLate) {
   late.leave();
   late.in.relays.clear();
   ASSERT_EQ(1.0, late.run(5));
-  ASSERT_TRUE(late.policy.left(true, late.inputs()) == Action::none);
+  ASSERT_TRUE(late.left(true) == Action::none);
   ASSERT_TRUE(late.policy.state() == State::open);
 
   // It fails without a second in between.
   Net same;
   same.leave();
   same.in.relays.clear();
-  ASSERT_TRUE(same.policy.left(true, same.inputs()) == Action::open);
+  ASSERT_TRUE(same.left(true) == Action::open);
   ASSERT_TRUE(same.policy.state() == State::open);
+}
+
+// The answer to an attempt that was given up comes during the next one.
+TEST(IsolationPolicy, AnAnswerToAnEarlierActionIsIgnored) {
+  for (bool success : {true, false}) {
+    Net net;
+    net.leave();
+    auto earlier = net.policy.action_number();
+    ASSERT_TRUE(net.policy.turn_off() == Action::open);
+    net.policy.turn_on();
+    net.leave();
+    ASSERT_TRUE(net.policy.left(earlier, success, net.inputs()) == Action::none);
+    ASSERT_TRUE(net.policy.state() == State::leaving);
+    ASSERT_TRUE(net.left(true) == Action::restrict);
+
+    // A list that was replaced meanwhile was refused.
+    earlier = net.policy.action_number();
+    net.in.custom_addresses[adnl_id(60)] = address(60);
+    ASSERT_EQ(1.0, net.run(5));
+    ASSERT_TRUE(net.policy.restrict_failed(earlier) == Action::none);
+    ASSERT_TRUE(net.policy.state() == State::isolated);
+    ASSERT_TRUE(net.policy.restrict_failed(net.policy.action_number()) == Action::open);
+  }
+}
+
+// A member registers another address. The snapshot says so before the paths are asked for again.
+TEST(IsolationPolicy, AProofOfTheAddressBeforeDoesNotCount) {
+  auto moves = [](Net &net) {
+    auto before = net.in.paths;
+    net.table.rows[3].endpoint = address(50);
+    net.change = [before](Net &n) {
+      n.in.paths = before;
+      for (auto &path : n.in.paths) {
+        path.out->at = path.in->at = n.in.now;
+      }
+    };
+  };
+  Net open;
+  ASSERT_EQ(595.0, open.run(595));
+  moves(open);
+  ASSERT_EQ(1300.0, open.run(1300));
+  ASSERT_TRUE(open.policy.unmet().front().condition == Condition::reachable);
+  // The paths to the new address are known.
+  open.change = [](Net &) {};
+  ASSERT_EQ(601.0, open.run(1300));
+
+  // Between the decision and its completion, noticed by the answer or by the clock.
+  Net completed;
+  completed.leave();
+  moves(completed);
+  ASSERT_TRUE(completed.left(true) == Action::open);
+  Net leaving;
+  leaving.leave();
+  moves(leaving);
+  ASSERT_EQ(1.0, leaving.run(5));
+  ASSERT_TRUE(leaving.last() == Action::open);
 }
 
 TEST(IsolationPolicy, ReturnsWhenTheTransportRefuses) {
   Net net;
   net.isolate();
-  ASSERT_TRUE(net.policy.restrict_failed() == Action::open);
-  ASSERT_TRUE(net.policy.restrict_failed() == Action::none);
+  ASSERT_TRUE(net.policy.restrict_failed(net.policy.action_number()) == Action::open);
+  ASSERT_TRUE(net.policy.restrict_failed(net.policy.action_number()) == Action::none);
   ASSERT_TRUE(net.policy.state() == State::open);
 }
 
@@ -536,7 +612,7 @@ TEST(IsolationPolicy, OffWorksAlways) {
   for (auto net : {&leaving, &isolated}) {
     ASSERT_TRUE(net->policy.turn_off() == Action::open);
     ASSERT_TRUE(net->policy.state() == State::open);
-    ASSERT_TRUE(net->policy.left(true, net->inputs()) == Action::none);
+    ASSERT_TRUE(net->left(true) == Action::none);
     ASSERT_EQ(1300.0, net->run(1300));
     ASSERT_TRUE(net->policy.unmet().front().condition == Condition::not_off);
     net->policy.turn_on();
@@ -605,7 +681,7 @@ TEST(IsolationPolicy, NeverCutsOffARegisteredNode) {
           net.policy.turn_on();
           break;
         case 4:
-          net.policy.left(random.fast(0, 3) != 0, net.inputs());
+          net.left(random.fast(0, 3) != 0);
           break;
         default:
           net.run(random.fast(1, 700));
