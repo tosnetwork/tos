@@ -5536,7 +5536,7 @@ td::actor::Task<metrics::MetricSet> ValidatorManagerImpl::collect_pool_metrics()
     // An error only before the first state is read.
     auto report = co_await td::actor::ask(registry_watcher_.get(), &RegistryWatcher::get_report).wrap();
     if (report.is_ok()) {
-      result = std::move(result).join(registry_metrics(report.ok(), td::Timestamp::now()));
+      result = std::move(result).join(registry_metrics(report.ok()));
     }
   }
   co_return result;

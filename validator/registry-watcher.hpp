@@ -106,7 +106,6 @@ class RegistryWatcher : public td::actor::Actor {
   const double repeat_;
   Snapshot snapshot_;
   RegistryLocal local_;
-  RegistryAlarms alarms_;
   std::vector<Subscriber> subscribers_;
 };
 

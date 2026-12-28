@@ -825,12 +825,10 @@ engine.validator.overlayStats overlay_id:int256 overlay_id_full:PublicKey adnl_i
     broadcasts:(vector engine.validator.overlayStatsBroadcasts)
     extra:string = engine.validator.OverlayStats;
 // The validator registry as this node reads it (doc/validator-registry.md), and what is wrong with
-// the node's own row: `reason` is empty when nothing is. members and registered hold the counts of
-// the previous, the current and the next validator set.
-engine.validator.addressStatus status:string usable:Bool alternate_set:Bool dial_only:Bool
-    contract:int256 balance:long mc_seqno:int mc_time:int validator_id:int256 row_state:string
-    operator:int256 registered_ip:int registered_port:int configured_ip:int configured_port:int
-    reason:string members:(vector int) registered:(vector int) not_registered:(vector int256)
+// the node's own row: `reason` is empty when nothing is.
+engine.validator.addressStatus status:string contract:int256 balance:long mc_seqno:int dial_only:Bool
+    not_registered:(vector int256) validator_id:int256 operator:int256
+    registered_ip:int registered_port:int configured_ip:int configured_port:int reason:string
     = engine.validator.AddressStatus;
 engine.validator.overlaysStats overlays:(vector engine.validator.overlayStats) = engine.validator.OverlaysStats;
 

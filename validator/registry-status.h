@@ -57,28 +57,6 @@ std::string registry_reason_name(const RegistryReport &report);
 
 tl_object_ptr<tos_api::engine_validator_addressStatus> create_address_status(const RegistryReport &report);
 
-metrics::MetricSet registry_metrics(const RegistryReport &report, td::Timestamp now);
-
-// Decides what to log: a line when a problem starts and one when it ends, never one per block.
-// Nothing is a problem while the network has no registry.
-class RegistryAlarms {
- public:
-  struct Line {
-    bool alarm;
-    std::string text;
-  };
-  // A registration takes a while after an election or a move, so the own row may be wrong this long.
-  static constexpr double kOwnRowSeconds = 600.0;
-  static constexpr td::uint64 kLowBalance = 25000000000;
-
-  std::vector<Line> update(const RegistryReport &report, td::Timestamp now);
-
- private:
-  std::optional<RegistryTable::Status> status_;
-  RegistryReport::Reason pending_ = RegistryReport::Reason::none;
-  td::Timestamp pending_since_;
-  RegistryReport::Reason reported_ = RegistryReport::Reason::none;
-  bool low_balance_ = false;
-};
+metrics::MetricSet registry_metrics(const RegistryReport &report);
 
 }  // namespace tos::validator

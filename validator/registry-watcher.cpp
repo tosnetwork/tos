@@ -21,14 +21,6 @@ void RegistryWatcher::state_changed() {
 
 void RegistryWatcher::publish() {
   alarm_timestamp() = td::Timestamp::in(repeat_);
-  for (const auto &line :
-       alarms_.update(make_registry_report(snapshot_, local_, allow_private_), td::Timestamp::now())) {
-    if (line.alarm) {
-      LOG(ERROR) << "validator registry: " << line.text;
-    } else {
-      LOG(WARNING) << "validator registry: " << line.text;
-    }
-  }
   for (auto &subscriber : subscribers_) {
     if (subscriber.snapshots->put(snapshot_)) {
       subscriber.wake();
@@ -54,9 +46,6 @@ void RegistryWatcher::get_snapshot(td::Promise<Snapshot> promise) {
 
 void RegistryWatcher::set_local(RegistryLocal local) {
   local_ = std::move(local);
-  if (snapshot_) {
-    publish();
-  }
 }
 
 void RegistryWatcher::get_report(td::Promise<RegistryReport> promise) {

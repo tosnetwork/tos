@@ -961,7 +961,7 @@ TEST(RegistryStatus, a_port_that_wraps_to_zero_is_no_address) {
 TEST(RegistryStatus, the_own_row_is_shown_but_not_judged_while_catching_up) {
   auto chain = Chain::with(kFour, {{1, {kPublicIp, 1001, 11}}, {2, {0, 0, 12}}, {4, {kPrivateIp, 1004, 14}}});
   auto metric = [](const RegistryReport &report) {
-    auto text = registry_metrics(report, td::Timestamp::at(8)).render();
+    auto text = registry_metrics(report).render();
     return text.find("registry_own_mismatch 1") != std::string::npos;
   };
   const auto other = ip4(kPublicIp, 7);
@@ -971,14 +971,13 @@ TEST(RegistryStatus, the_own_row_is_shown_but_not_judged_while_catching_up) {
     const auto behind = report_of(chain, local, false, true);
     auto answer = create_address_status(behind);
     ASSERT_EQ("catching_up", answer->reason_);
-    ASSERT_TRUE(answer->dial_only_ && !answer->usable_);
+    ASSERT_TRUE(answer->dial_only_);
     ASSERT_TRUE(!metric(behind));
     const auto after = report_of(chain, local);
     ASSERT_EQ(reason, registry_reason_name(after));
     ASSERT_TRUE(metric(after));
     // Everything that was read is the same in both answers.
     auto judged = create_address_status(after);
-    ASSERT_EQ(judged->row_state_, answer->row_state_);
     ASSERT_EQ(judged->operator_, answer->operator_);
     ASSERT_EQ(judged->registered_ip_, answer->registered_ip_);
     ASSERT_EQ(judged->registered_port_, answer->registered_port_);
@@ -1013,21 +1012,17 @@ TEST(RegistryStatus, the_answer_holds_what_was_read) {
   auto wire = serialize_tl_object(answer, true);
   answer = fetch_tl_object<tos_api::engine_validator_addressStatus>(wire.as_slice(), true).move_as_ok();
   ASSERT_EQ("ok", answer->status_);
-  ASSERT_TRUE(answer->usable_ && !answer->alternate_set_ && !answer->dial_only_);
+  ASSERT_TRUE(!answer->dial_only_);
   ASSERT_EQ(registry_address(), answer->contract_);
   ASSERT_EQ(static_cast<td::int64>(100 * kCoin), answer->balance_);
   ASSERT_EQ(1, answer->mc_seqno_);
-  ASSERT_EQ(1001, answer->mc_time_);
   ASSERT_EQ(id(1), answer->validator_id_);
-  ASSERT_EQ("ok", answer->row_state_);
   ASSERT_EQ(id(11), answer->operator_);
   ASSERT_EQ(static_cast<td::int32>(kPublicIp), answer->registered_ip_);
   ASSERT_EQ(1001, answer->registered_port_);
   ASSERT_EQ(static_cast<td::int32>(kPublicIp), answer->configured_ip_);
   ASSERT_EQ(1002, answer->configured_port_);
   ASSERT_EQ("mismatch", answer->reason_);
-  ASSERT_TRUE((answer->members_ == std::vector<td::int32>{0, 4, 0}));
-  ASSERT_TRUE((answer->registered_ == std::vector<td::int32>{0, 1, 0}));
   std::set<td::Bits256> missing(answer->not_registered_.begin(), answer->not_registered_.end());
   ASSERT_TRUE((missing == std::set<td::Bits256>{id(2), id(3), id(4)}));
 
@@ -1035,84 +1030,26 @@ TEST(RegistryStatus, the_answer_holds_what_was_read) {
   chain.params.erase(46);
   answer = create_address_status(report_of(chain, RegistryLocal{}));
   ASSERT_EQ("unset", answer->status_);
-  ASSERT_TRUE(!answer->usable_ && answer->contract_.is_zero() && answer->validator_id_.is_zero());
-  ASSERT_EQ("", answer->row_state_);
+  ASSERT_TRUE(answer->contract_.is_zero() && answer->validator_id_.is_zero());
   ASSERT_EQ("", answer->reason_);
 }
 
-TEST(RegistryStatus, metrics_have_fixed_labels_and_no_addresses) {
+TEST(RegistryStatus, metrics_name_no_addresses) {
   auto chain = Chain::with(kFour, {{1, {kPublicIp, 1001, 11}}});
   auto report = report_of(chain, local_node(1, {{101, {ip4(kPublicIp, 1002)}}}));
-  auto text = registry_metrics(report, td::Timestamp::at(8)).render();
-  for (const char *line : {"registry_status{status=\"ok\"} 1", "registry_status{status=\"unset\"} 0",
-                           "registry_usable 1", "registry_members{set=\"current\"} 4",
-                           "registry_members{set=\"next\"} 0", "registry_registered_members{set=\"current\"} 1",
-                           "registry_own_mismatch 1", "registry_confirm_age_seconds 7"}) {
-    LOG_CHECK(text.find(line) != std::string::npos) << line << " is not in\n" << text;
-  }
+  auto text = registry_metrics(report).render();
+  ASSERT_TRUE(text.find("registry_own_mismatch 1") != std::string::npos);
+  ASSERT_TRUE(text.find("registry_contract_balance " + std::to_string(100 * kCoin)) != std::string::npos);
   ASSERT_TRUE(text.find("8.8.8.8") == std::string::npos);
   ASSERT_TRUE(text.find(id(1).to_hex()) == std::string::npos);
-  chain.params.erase(46);
-  text = registry_metrics(report_of(chain, local_node(1, {})), td::Timestamp::at(8)).render();
-  ASSERT_TRUE(text.find("registry_own_mismatch 0") != std::string::npos);
-}
-
-TEST(RegistryStatus, a_lasting_problem_is_told_once_and_so_is_its_end) {
-  auto chain = Chain::with(kFour, kFourRows);
-  const auto good = local_node(1, {{101, {ip4(kPublicIp, 1001)}}}), bad = local_node(1, {{101, {ip4(kPublicIp, 7)}}});
-  RegistryAlarms alarms;
-  auto told = [&](const RegistryReport &report, double now) {
-    std::string result;
-    for (const auto &line : alarms.update(report, td::Timestamp::at(now))) {
-      result += line.alarm ? '!' : '.';
-    }
-    return result;
-  };
-  ASSERT_EQ(".", told(report_of(chain, good), 1000));
-  ASSERT_EQ("", told(report_of(chain, good), 1001));
-  // Shorter than the time a move takes.
-  ASSERT_EQ("", told(report_of(chain, bad), 1002));
-  ASSERT_EQ("", told(report_of(chain, bad), 1601));
-  ASSERT_EQ("", told(report_of(chain, good), 1602));
-  ASSERT_EQ("", told(report_of(chain, bad), 1700));
-  ASSERT_EQ("", told(report_of(chain, bad), 2299));
-  ASSERT_EQ("!", told(report_of(chain, bad), 2300));
-  ASSERT_EQ("", told(report_of(chain, bad), 9000));
-  ASSERT_EQ(".", told(report_of(chain, good), 9001));
-  // While the node is behind, the registry it sees is an old one.
-  ASSERT_EQ("", told(report_of(chain, bad, false, true), 9002));
-  ASSERT_EQ("", told(report_of(chain, bad, false, true), 19002));
-
-  // Falling behind does not end a problem that was told, and the waiting starts again after it.
-  ASSERT_EQ("", told(report_of(chain, bad), 20000));
-  ASSERT_EQ("", told(report_of(chain, bad, false, true), 20500));
-  ASSERT_EQ("", told(report_of(chain, bad), 20700));
-  ASSERT_EQ("!", told(report_of(chain, bad), 21300));
-  ASSERT_EQ("", told(report_of(chain, bad, false, true), 21400));
-  ASSERT_EQ("", told(report_of(chain, bad), 22100));
-  ASSERT_EQ(".", told(report_of(chain, good), 22101));
-
-  chain.registry().balance = RegistryAlarms::kLowBalance - 1;
-  ASSERT_EQ("!", told(report_of(chain, good), 23003));
-  ASSERT_EQ("", told(report_of(chain, good), 23004));
-  chain.registry().balance = RegistryAlarms::kLowBalance;
-  ASSERT_EQ(".", told(report_of(chain, good), 23005));
-
+  // A registry that cannot be read is a problem of every member, and its balance is unknown.
   chain.registry().kind = Chain::Account::Kind::frozen;
-  ASSERT_EQ("!", told(report_of(chain, good), 23006));
-  ASSERT_EQ("", told(report_of(chain, good), 23007));
-  chain.registry().kind = Chain::Account::Kind::active;
-  ASSERT_EQ(".", told(report_of(chain, good), 23008));
-}
-
-// A network without a registry is as quiet as before, whatever the node's configuration.
-TEST(RegistryStatus, nothing_is_told_without_the_parameter) {
-  auto chain = Chain::with(kFour, kFourRows);
+  text = registry_metrics(report_of(chain, local_node(1, {{101, {ip4(kPublicIp, 1001)}}}))).render();
+  ASSERT_TRUE(text.find("registry_own_mismatch 1") != std::string::npos);
+  ASSERT_TRUE(text.find("registry_contract_balance") == std::string::npos);
   chain.params.erase(46);
-  RegistryAlarms alarms;
-  for (double now : {1000.0, 2000.0, 9000.0}) {
-    ASSERT_TRUE(alarms.update(report_of(chain, local_node(1, {})), td::Timestamp::at(now)).empty());
-  }
+  text = registry_metrics(report_of(chain, local_node(1, {}))).render();
+  ASSERT_TRUE(text.find("registry_own_mismatch 0") != std::string::npos);
 }
 
 TEST(RegistryWatcher, the_report_follows_the_configuration) {

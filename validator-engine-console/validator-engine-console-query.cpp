@@ -866,20 +866,11 @@ td::Status ShowRegistryQuery::receive(td::BufferSlice data) {
     return port == 0 ? std::string("none")
                      : PSTRING() << td::IPAddress::ipv4_to_str(static_cast<td::uint32>(ip)) << ":" << port;
   };
-  auto yes = [](bool value) { return value ? "yes" : "no"; };
   auto out = td::TerminalIO::out();
-  out << "status=" << f->status_ << " usable=" << yes(f->usable_) << " alternate_set=" << yes(f->alternate_set_)
-      << " dial_only=" << yes(f->dial_only_) << "\n";
+  out << "status=" << f->status_ << " block=" << static_cast<td::uint32>(f->mc_seqno_)
+      << " dial_only=" << (f->dial_only_ ? "yes" : "no") << "\n";
   out << "contract=" << (f->contract_.is_zero() ? std::string("none") : "-1:" + f->contract_.to_hex())
       << " balance=" << f->balance_ << "\n";
-  out << "block=" << static_cast<td::uint32>(f->mc_seqno_) << " time=" << static_cast<td::uint32>(f->mc_time_) << "\n";
-  if (f->members_.size() != 3 || f->registered_.size() != 3) {
-    return td::Status::Error("received incorrect answer: three validator sets expected");
-  }
-  const char *const sets[] = {"previous", "current", "next"};
-  for (std::size_t i = 0; i < 3; i++) {
-    out << "set=" << sets[i] << " members=" << f->members_[i] << " registered=" << f->registered_[i] << "\n";
-  }
   for (const auto &id : f->not_registered_) {
     out << "not_registered=" << id.to_hex() << "\n";
   }
@@ -888,7 +879,6 @@ td::Status ShowRegistryQuery::receive(td::BufferSlice data) {
     return td::Status::OK();
   }
   out << "validator=" << f->validator_id_.to_hex()
-      << " row=" << (f->row_state_.empty() ? "not_in_a_set" : f->row_state_)
       << " operator=" << (f->operator_.is_zero() ? std::string("none") : "-1:" + f->operator_.to_hex()) << "\n";
   out << "registered=" << address(f->registered_ip_, f->registered_port_)
       << " configured=" << address(f->configured_ip_, f->configured_port_)

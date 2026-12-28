@@ -216,14 +216,10 @@ networks on one host or in one private network only.
 for the node itself. It needs no right to change the node.
 
 ```
-status=ok usable=yes alternate_set=no dial_only=no
+status=ok block=1234 dial_only=no
 contract=-1:2E234BC2454284B725A7CB54CA8CB0A42431EB113726CD05B268FD207B341DD3 balance=99000000000
-block=1234 time=1800000000
-set=previous members=21 registered=21
-set=current members=21 registered=20
-set=next members=0 registered=0
 not_registered=5500000000000000000000000000000000000000000000000000000000000000
-validator=5500000000000000000000000000000000000000000000000000000000000000 row=no_address operator=-1:6600000000000000000000000000000000000000000000000000000000000000
+validator=5500000000000000000000000000000000000000000000000000000000000000 operator=-1:6600000000000000000000000000000000000000000000000000000000000000
 registered=none configured=8.8.8.8:30303 reason=no_address
 ```
 
@@ -241,21 +237,14 @@ others dial the node's transport identities in parameters 34 and 36. That is the
 | `no_address`, `mismatch` | The operator sets the address |
 | another status | The registry itself is not usable |
 
-The node writes one line to its log when a problem starts and one when it ends: the registry
-stops being `ok`; its balance is below 25 TOS; the node's own row has been wrong for ten
-minutes. It writes nothing while parameter 46 is absent, and does not judge its own row while
-it is catching up.
+`not_registered` lists every member of the three sets without a usable address.
 
-Metrics, with fixed labels and without accounts or addresses:
+Two metrics, without labels, accounts or addresses, tell the operator to act:
 
-| Metric | Value |
-| --- | --- |
-| `registry_status{status}` | 1 for the present status, 0 for the others |
-| `registry_usable` | 1 if the snapshot is usable for the block it was read at |
-| `registry_members{set}`, `registry_registered_members{set}` | Counts of the `previous`, `current` and `next` set |
-| `registry_contract_balance` | Nanotos |
-| `registry_own_mismatch` | 1 if the node's own row is wrong now; 0 while the node is catching up |
-| `registry_confirm_age_seconds` | Time since the last new block was read |
+| Metric | Value | What to do |
+| --- | --- | --- |
+| `registry_own_mismatch` | 1 if `reason` is anything but `none`; 0 while the node is catching up and while parameter 46 is absent | See the table above. A registration takes a few minutes, so alert after ten |
+| `registry_contract_balance` | Nanotos; absent unless the status is `ok` | Top it up below 25 TOS |
 
 ## Limits
 
