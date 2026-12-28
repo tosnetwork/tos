@@ -33,6 +33,8 @@
 #include "tl-utils/tl-utils.hpp"
 #include "validator-engine/transport-isolation.h"
 
+#include "published-value.h"
+
 namespace {
 
 using tos::TransportIsolation;
@@ -458,8 +460,8 @@ class NodesTest {
 
   template <class T, class F>
   td::Result<T> ask(F &&send) {
-    auto answer = std::make_shared<std::optional<td::Result<T>>>();
-    scheduler_.run_in_context([&] { send([answer](td::Result<T> result) { *answer = std::move(result); }); });
+    auto answer = std::make_shared<PublishedValue<td::Result<T>>>();
+    scheduler_.run_in_context([&] { send([answer](td::Result<T> result) { answer->set(std::move(result)); }); });
     CHECK(wait_for([&] { return answer->has_value(); }));
     return std::move(**answer);
   }
@@ -478,16 +480,24 @@ class NodesTest {
         .move_as_status();
   }
 
+  // Whether each of the two promises of one request has been confirmed.
   struct Done {
-    bool quic = false;
-    bool all = false;
+    PublishedValue<bool> quic_answer;
+    PublishedValue<bool> all_answer;
+    bool quic() {
+      return quic_answer.has_value() && *quic_answer;
+    }
+    bool all() {
+      return all_answer.has_value() && *all_answer;
+    }
   };
   std::shared_ptr<Done> set(Node &node, TransportIsolation want) {
     auto done = std::make_shared<Done>();
     scheduler_.run_in_context([&] {
       td::actor::send_closure(
-          node.owner, &NodeOwner::set, std::move(want), [done](td::Result<td::Unit> r) { done->quic = r.is_ok(); },
-          [done](td::Result<td::Unit> r) { done->all = r.is_ok(); });
+          node.owner, &NodeOwner::set, std::move(want),
+          [done](td::Result<td::Unit> r) { done->quic_answer.set(r.is_ok()); },
+          [done](td::Result<td::Unit> r) { done->all_answer.set(r.is_ok()); });
     });
     return done;
   }
@@ -536,8 +546,8 @@ TEST(TransportIsolation, ANodeIsolatesAndReturns) {
   ASSERT_TRUE(test.wait_for([&] { return test.find(b, a.identity.id).is_ok(); }));
 
   auto done = test.set(a, {.generation = 1, .enabled = true, .ipv4 = {loopback(1).get_ipv4()}});
-  ASSERT_TRUE(test.wait_for([&] { return done->all; }));
-  ASSERT_TRUE(done->quic);
+  ASSERT_TRUE(test.wait_for([&] { return done->all(); }));
+  ASSERT_TRUE(done->quic());
   auto status = test.status(a);
   ASSERT_EQ(1u, status.quic_servers.at(0).confirmed_generation);
   ASSERT_TRUE(status.adnl_ports.at(0).state == tos::adnl::AdnlNetworkManager::PortStatus::State::closed);
@@ -553,9 +563,9 @@ TEST(TransportIsolation, ANodeIsolatesAndReturns) {
 
   // Back again: open for QUIC at once, and complete when the port is free.
   done = test.set(a, {.generation = 2, .enabled = false, .ipv4 = {}});
-  ASSERT_TRUE(test.wait_for([&] { return done->quic; }));
+  ASSERT_TRUE(test.wait_for([&] { return done->quic(); }));
   test.run_for(1.5);
-  ASSERT_TRUE(!done->all);
+  ASSERT_TRUE(!done->all());
   status = test.status(a);
   ASSERT_TRUE(status.adnl_ports.at(0).state == tos::adnl::AdnlNetworkManager::PortStatus::State::retrying);
   ASSERT_TRUE(status.adnl_ports.at(0).failed_attempts >= 2);
@@ -563,7 +573,7 @@ TEST(TransportIsolation, ANodeIsolatesAndReturns) {
   ASSERT_EQ(2u, status.quic_servers.at(0).confirmed_generation);
 
   other_program = nullptr;
-  ASSERT_TRUE(test.wait_for([&] { return done->all; }));
+  ASSERT_TRUE(test.wait_for([&] { return done->all(); }));
   ASSERT_TRUE(test.status(a).dht_enabled);
   // The address is published at once, not with the next regular round minutes later.
   ASSERT_TRUE(test.wait_for([&] { return test.find(b, late.id).is_ok(); }, 10.0));
@@ -578,10 +588,10 @@ TEST(TransportIsolation, FiftyTurns) {
     }
     auto done = test.set(test.a, std::move(want));
     // Every third request is overtaken by the next one before it can finish.
-    ASSERT_TRUE(generation % 3 == 1 || test.wait_for([&] { return done->all; }));
+    ASSERT_TRUE(generation % 3 == 1 || test.wait_for([&] { return done->all(); }));
   }
   auto done = test.set(test.a, {.generation = 101, .enabled = false, .ipv4 = {}});
-  ASSERT_TRUE(test.wait_for([&] { return done->all; }));
+  ASSERT_TRUE(test.wait_for([&] { return done->all(); }));
   ASSERT_TRUE(test.wait_for([&] { return test.find(test.b, test.a.identity.id).is_ok(); }));
 }
 
