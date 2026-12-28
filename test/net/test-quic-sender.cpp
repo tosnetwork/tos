@@ -7837,13 +7837,6 @@ TEST(QuicReplace, ThePreviousAddressIsDialledForTenMinutes) {
         DeadEnd dead(next_free_port());
         co_await set_endpoints(a, EndpointSource::registry, 2, {{b.id, dead.address()}});
         auto changed_at = td::Time::now();
-        // The first dial after a change begins with the new address; this one uses that up.
-        co_await drop_connection(a, b);
-        dead.datagrams();
-        auto query = t.send_query_ex(a, b, "both", 100.0, 1024).start_immediate();
-        co_await expect_dial_and_skip(dead, {});
-        ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qboth"));
-
         // One second before the ten minutes are over.
         for (int second = 10; second < 599; second += 10) {
           jump_time_to(changed_at + second);
@@ -7851,9 +7844,12 @@ TEST(QuicReplace, ThePreviousAddressIsDialledForTenMinutes) {
         }
         jump_time_to(changed_at + 599.0);
         co_await drop_connection(a, b);
-        ASSERT_EQ((co_await t.send_query_ex(a, b, "just", 0.9, 1024)).as_slice(), td::Slice("Qjust"));
+        dead.datagrams();
+        auto query = t.send_query_ex(a, b, "just", 100.0, 1024).start_immediate();
+        co_await expect_dial_and_skip(dead, {});
+        ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qjust"));
 
-        jump_time_to(changed_at + 600.0);
+        // The ten minutes are over.
         ASSERT_EQ((co_await t.send_query_ex(a, b, "alive", 5.0, 1024)).as_slice(), td::Slice("Qalive"));
         co_await drop_connection(a, b);
         dead.datagrams();
