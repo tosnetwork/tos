@@ -755,10 +755,8 @@ void FullNodeImpl::leave_public_overlays(td::Promise<td::Unit> done) {
     done.set_error(td::Status::Error(ErrorCode::notready, "the network has no validator registry"));
     return;
   }
-  if (leave_done_) {
-    leave_done_.set_error(td::Status::Error(ErrorCode::cancelled, "asked to leave the public overlays again"));
-  }
   public_overlays_left_ = true;
+  // An earlier caller still waiting gets an error: its promise is dropped.
   leave_done_ = std::move(done);
   for (auto &[_, info] : shards_) {
     info.actor = {};
@@ -771,10 +769,7 @@ void FullNodeImpl::join_public_overlays() {
     return;
   }
   public_overlays_left_ = false;
-  if (leave_done_) {
-    leave_done_.set_error(td::Status::Error(ErrorCode::cancelled, "joining the public overlays again"));
-    leave_done_ = {};
-  }
+  leave_done_ = {};
   // The masterchain is the first in the order of shards.
   for (auto &[shard, info] : shards_) {
     if (info.active || !sign_cert_by_.is_zero()) {
