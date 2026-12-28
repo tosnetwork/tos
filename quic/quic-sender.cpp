@@ -476,17 +476,6 @@ td::Result<td::IPAddress> QuicSender::get_ip_address(const adnl::AdnlNode &node)
   return td::Status::Error("no valid ip address");
 }
 
-namespace {
-
-// Whether a dial failed because this node does not dial that peer now, not because the peer was dead.
-bool is_refused_dial(const td::Status &status) {
-  // The reason may stand behind the step that failed.
-  return td::ends_with(status.message(), kQuicOutsideAllowlist) ||
-         td::ends_with(status.message(), kNoConfiguredEndpoint);
-}
-
-}  // namespace
-
 QuicSender::QuicSender(td::actor::ActorId<adnl::AdnlPeerTable> adnl, td::actor::ActorId<keyring::Keyring> keyring,
                        QuicServer::Options options)
     : AdnlSenderEx(adnl::AdnlSenderEx::kDefaultQuicPeerMtu)
@@ -778,7 +767,7 @@ td::actor::Task<td::Unit> QuicSender::send_message_coro(adnl::AdnlNodeIdShort sr
     // A message to a peer whose dials are backed off fails at once, once per
     // message; the failed dial itself was logged when it armed the backoff.
     if (message == "connection closed" || message == "Connection not found" ||
-        message == "dropped waiting for a connection" || is_refused_dial(R.error()) ||
+        message == "dropped waiting for a connection" || R.error().code() == kQuicDialRefused ||
         message.starts_with(kDialBackoffErrorPrefix)) {
       LOG(DEBUG) << "Failed to send message: " << src << " -> " << dst << " size=" << size
                  << " magic=" << td::format::as_hex(magic) << " " << R.error();
@@ -996,7 +985,7 @@ void QuicSender::on_dial_round_failed(AdnlPath path, const std::shared_ptr<Conne
     if (delay > 0.0) {
       LOG(INFO) << "Outbound dial " << path << " failed: " << status << "; next dial in " << delay << "s";
     }
-  } else if (is_refused_dial(status)) {
+  } else if (status.code() == kQuicDialRefused) {
     // Every message to such a peer ends here for as long as its addresses stay out of reach.
     LOG(DEBUG) << "Failed to init connection: " << path << " " << status;
   } else {
@@ -1035,7 +1024,7 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
   order.insert(order.end(), plan.listed.begin(), plan.listed.end());
 
   std::vector<td::IPAddress> tried;
-  auto last_error = td::Status::Error(kNoConfiguredEndpoint);
+  auto last_error = td::Status::Error(kQuicDialRefused, kNoConfiguredEndpoint);
   auto try_address = [&](td::IPAddress address) -> td::actor::Task<bool> {
     if (std::find(tried.begin(), tried.end(), address) != tried.end()) {
       co_return false;

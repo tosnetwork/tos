@@ -10,8 +10,8 @@
 
 namespace tos::quic {
 
-// Message of the error a dial fails with when nobody states an address of the peer and searching for
-// one is not allowed.
+// Message of the error a dial is refused with when nobody states an address of the peer and searching
+// for one is not allowed.
 inline constexpr char kNoConfiguredEndpoint[] = "no configured endpoint";
 
 // The stated addresses of a peer, in the order to dial them.

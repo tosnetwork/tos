@@ -55,7 +55,10 @@ struct StreamShutdownList {
   td::vector<QuicConnectionId> connections;
 };
 
-// Message of the error a dial to an address outside the allowlist fails with.
+// Code of the error a dial fails with when this node does not dial that peer now. The message alone
+// does not tell, since each step the error passes through may add to it.
+inline constexpr int kQuicDialRefused = 100002;
+// Message of that error for an address outside the allowlist.
 inline constexpr char kQuicOutsideAllowlist[] = "destination is outside the allowlist";
 
 // The addresses a server talks to: the listed IPv4 addresses while enabled, every address otherwise.

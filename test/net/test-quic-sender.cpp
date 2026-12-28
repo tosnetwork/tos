@@ -6886,42 +6886,44 @@ TEST(QuicIpAllowlist, ABlockedBatchKeepsTheListedAddresses) {
   });
 }
 
+// Remembers the log lines with a given text, while it stands and at whatever level they have. Created
+// and destroyed while no server runs.
+class LinesWith final : public td::LogInterface {
+ public:
+  explicit LinesWith(std::string text)
+      : text_(std::move(text)), previous_(td::log_interface), verbosity_(GET_VERBOSITY_LEVEL()) {
+    td::log_interface = this;
+    SET_VERBOSITY_LEVEL(verbosity_DEBUG);
+  }
+  ~LinesWith() override {
+    SET_VERBOSITY_LEVEL(verbosity_);
+    td::log_interface = previous_;
+  }
+  void append(td::CSlice line, int level) override {
+    if (line.str().find(text_) != std::string::npos) {
+      std::lock_guard guard(mutex_);
+      lines_.emplace_back(level, line.str());
+    } else if (level <= verbosity_INFO) {
+      previous_->append(line, level);
+    }
+  }
+  std::vector<std::pair<int, std::string>> lines() {
+    std::lock_guard guard(mutex_);
+    return lines_;
+  }
+
+ private:
+  std::string text_;
+  td::LogInterface* previous_;
+  int verbosity_;
+  std::mutex mutex_;
+  std::vector<std::pair<int, std::string>> lines_;
+};
+
 // The server looks into some of its batches to log them. Even those say nothing about datagrams from
 // outside the list, so nothing has parsed them.
 TEST(QuicIpAllowlist, UnlistedDatagramsAreNotParsedForTheLog) {
-  class BatchLog final : public td::LogInterface {
-   public:
-    BatchLog() : previous_(td::log_interface) {
-      td::log_interface = this;
-    }
-    ~BatchLog() override {
-      td::log_interface = previous_;
-    }
-    void append(td::CSlice line, int level) override {
-      if (line.str().find("recvmmsg batch=") != std::string::npos) {
-        std::lock_guard guard(mutex_);
-        batch_ = line.str();
-      } else if (level <= verbosity_INFO) {
-        previous_->append(line, level);
-      }
-    }
-    std::string batch() {
-      std::lock_guard guard(mutex_);
-      return batch_;
-    }
-
-   private:
-    td::LogInterface* previous_;
-    std::mutex mutex_;
-    std::string batch_;
-  };
-  // Both are changed while no server runs.
-  BatchLog log;
-  auto verbosity = GET_VERBOSITY_LEVEL();
-  SET_VERBOSITY_LEVEL(verbosity_DEBUG);
-  SCOPE_EXIT {
-    SET_VERBOSITY_LEVEL(verbosity);
-  };
+  LinesWith log("recvmmsg batch=");
   run_raw_quic_test([&log](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
     auto server = co_await t.create_endpoint(with_allowlist(quic_test_options(), allow_only({})));
     int fd = bound_udp_socket("127.0.0.1", 0);
@@ -6931,14 +6933,15 @@ TEST(QuicIpAllowlist, UnlistedDatagramsAreNotParsedForTheLog) {
     datagram.resize(1200, '\0');
     ASSERT_TRUE(tos::quic::VersionCid::from_datagram(datagram).is_ok());
     // One batch in 16,384 is logged, and a batch holds at most 16 datagrams.
-    for (int i = 0; i < 1000000 && log.batch().empty(); i++) {
+    for (int i = 0; i < 1000000 && log.lines().empty(); i++) {
       send_datagram(fd, server.port, datagram);
       if (i % 100 == 99) {
         co_await td::actor::coro_sleep(td::Timestamp::in(0.0005));
       }
     }
     ::close(fd);
-    ASSERT_TRUE(log.batch().find(" conns=0 ") != std::string::npos);
+    auto lines = log.lines();
+    ASSERT_TRUE(!lines.empty() && lines[0].second.find(" conns=0 ") != std::string::npos);
     co_return td::Unit{};
   });
 }
@@ -7193,6 +7196,27 @@ TEST(QuicIpAllowlist, RefusedDialsAreNotBackedOff) {
     ASSERT_EQ(0u, co_await dial_backoffs(a));
     ASSERT_EQ((co_await t.send_query(a, b, "again")).as_slice(), td::Slice("Qagain"));
     ::close(silent_fd);
+    co_return td::Unit{};
+  });
+}
+
+// Every query and message to a peer outside the list is refused, so none of them is worth a warning.
+TEST(QuicIpAllowlist, RefusedDialsAreNoWarnings) {
+  LinesWith log(tos::quic::kQuicOutsideAllowlist);
+  run_test([&log](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("quiet-a", next_port());
+    auto b = co_await t.create_node("quiet-b", next_port());
+    t.add_peer(a, b);
+    ASSERT_EQ((co_await t.send_query(a, b, "open")).as_slice(), td::Slice("Qopen"));
+    co_await set_allowlist(a, 1, allow_only({}));
+    ASSERT_TRUE((co_await t.send_query_ex(a, b, "refused", 10.0, 1024).wrap()).is_error());
+    td::actor::send_closure(a.quic_sender, &tos::quic::QuicSender::send_message, a.id, b.id, td::BufferSlice("News"));
+    // One line for the dial of the query, one for that of the message, and one for the message.
+    co_await poll_until([&] { return log.lines().size() >= 3; }, 5.0, "the lines about both");
+    for (const auto& [level, _] : log.lines()) {
+      // Not with the line itself, which `log` would keep instead of failing the test.
+      ASSERT_TRUE(level > verbosity_WARNING);
+    }
     co_return td::Unit{};
   });
 }
@@ -7470,6 +7494,26 @@ TEST(QuicDial, AStatedAddressDoesNotWaitForTheSearch) {
     co_await drop_connection(a.node, b);
     ASSERT_EQ((co_await t.send_query_ex(a.node, b, "now", 4.0, 1024)).as_slice(), td::Slice("Qnow"));
     a.dht->set_hold(false);
+    co_return td::Unit{};
+  });
+}
+
+// A peer without a stated address is refused while searching is off, which is no more worth a warning
+// than one outside the list.
+TEST(QuicDial, NoStatedAddressIsNoWarning) {
+  LinesWith log(tos::quic::kNoConfiguredEndpoint);
+  run_test([&log](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("unstated-a", next_free_port());
+    auto b = co_await t.create_node("unstated-b", next_free_port());
+    co_await wait_local_id_registered(t, a, "unstated-ready");
+    co_await allow_search(a, 1, false);
+    ASSERT_TRUE((co_await t.send_query_ex(a, b, "refused", 10.0, 1024).wrap()).is_error());
+    td::actor::send_closure(a.quic_sender, &tos::quic::QuicSender::send_message, a.id, b.id, td::BufferSlice("News"));
+    // One line for the dial of the query, one for that of the message, and one for the message.
+    co_await poll_until([&] { return log.lines().size() >= 3; }, 5.0, "the lines about both");
+    for (const auto& [level, _] : log.lines()) {
+      ASSERT_TRUE(level > verbosity_WARNING);
+    }
     co_return td::Unit{};
   });
 }
