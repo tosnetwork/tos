@@ -817,7 +817,7 @@ impl RestoreCmd {
 }
 
 /// Enroll a wallet from a fixed test master key: its identity file and its vault records.
-#[cfg(test)]
+#[cfg(all(test, feature = "owner-order-tests"))]
 pub(super) async fn enroll_fixture(
     vault_url: &str,
     identity_path: &Path,

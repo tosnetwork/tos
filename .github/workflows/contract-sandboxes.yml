@@ -510,7 +510,7 @@ jobs:
       - name: Pool orders of a Quantum wallet owner, signed offline
         run: |
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p commands \
-            --features pq-wallet --lib wallet_owner_cmd::tests
+            --features owner-order-tests --lib wallet_owner_cmd::tests
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
             --features native-wallet-vault --lib owner_orders::tests
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \

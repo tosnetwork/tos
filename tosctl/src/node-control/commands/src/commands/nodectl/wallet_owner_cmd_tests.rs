@@ -1525,6 +1525,21 @@ async fn names_from_the_request_directory_cannot_control_the_terminal() {
     let missing = SignCmd { request: hidden, ..setup.sign_cmd("deploy-1", "x.signed") };
     let error = sign(&missing, setup.clock(), &setup.vault_url, |_| Ok(())).await.unwrap_err();
     messages.push(format!("{error:#}"));
+    let inside = missing.request.join(REQUEST_FILE);
+    std::fs::create_dir(&inside).unwrap();
+    for (content, reason) in [
+        (None, "is not a regular file"),
+        (Some(b"{".to_vec()), "cannot read"),
+        (Some(vec![b' '; MAX_JSON_BYTES as usize + 1]), "is too large"),
+    ] {
+        if let Some(content) = content {
+            let _ = std::fs::remove_dir(&inside);
+            std::fs::write(&inside, content).unwrap();
+        }
+        let error = sign(&missing, setup.clock(), &setup.vault_url, |_| Ok(())).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{error:?}");
+        messages.push(format!("{error:#}"));
+    }
     let original = std::fs::read(setup.path("deploy-1").join(REQUEST_FILE)).unwrap();
     for pointer in [
         "/schema",
@@ -1708,4 +1723,79 @@ async fn a_wallet_with_other_code_is_refused() {
         let error = prepare(&cmd, setup.clock()).await.unwrap_err().to_string();
         assert!(error.contains("unexpected deployed Quantum wallet code"), "{error}");
     }
+}
+
+/// A copy of a signed file under another operation id.
+fn rename_signed(setup: &Setup, from: &str, to: &str) {
+    let mut signed: SignedFile = read_json(&setup.path(&format!("{from}.signed"))).unwrap();
+    signed.operation = to.to_owned();
+    let text = serde_json::to_vec(&signed).unwrap();
+    std::fs::write(setup.path(&format!("{to}.signed")), text).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_payment_has_one_operation_id() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    let friend = setup.friend();
+    // The signatures of these three orders do not contain the operation id.
+    for (operation, order) in
+        [("deploy-1", deploy(100)), ("deposit-1", deposit(5)), ("pay-1", transfer(&friend, 5))]
+    {
+        setup.world().advance(60);
+        setup.prepare(operation, order).await.unwrap();
+        setup.sign(operation).await.unwrap();
+        let named = format!("already signed as the operation {operation};");
+        setup.edit_request(operation, |request| request["operation"] = "other".into());
+        let cmd = setup.sign_cmd(operation, "other.signed");
+        let records = setup.records("offline");
+        let error = sign(&cmd, setup.clock(), &setup.vault_url, |_| Ok(())).await.unwrap_err();
+        assert!(error.to_string().contains(&named), "{error}");
+        assert!(!cmd.output.exists());
+        assert_eq!(setup.records("offline"), records);
+
+        assert_eq!(setup.submit(operation).await.result, OrderResult::Confirmed);
+        let renamed = format!("other-{operation}");
+        rename_signed(&setup, operation, &renamed);
+        let error = setup.submit_for(&renamed, 1).await.unwrap_err().to_string();
+        assert!(error.contains(&named), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_name_submitted_for_a_payment_binds() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    for (operation, expected) in [
+        ("used", OrderResult::Confirmed),
+        ("open", OrderResult::Unknown),
+        ("expired", OrderResult::Expired),
+    ] {
+        setup.world().advance(DEFAULT_VALIDITY_SECONDS);
+        setup.world().lose_broadcasts = expected != OrderResult::Confirmed;
+        setup.prepare(operation, transfer(&friend, 5)).await.unwrap();
+        setup.sign(operation).await.unwrap();
+        match expected {
+            // Somebody else sent it, so this machine's ledger does not know the request.
+            OrderResult::Confirmed => {
+                let message = signed_message(&setup, &format!("{operation}.signed"));
+                let mut world = setup.world();
+                assert!(world.deliver(message));
+                world.publish();
+            }
+            OrderResult::Expired => setup.world().advance(DEFAULT_VALIDITY_SECONDS),
+            OrderResult::Unknown | OrderResult::Failed => {}
+        }
+        let first = format!("first-{operation}");
+        rename_signed(&setup, operation, &first);
+        let outcome = setup.submit_for(&first, 1).await.unwrap();
+        assert_eq!(outcome.result, expected, "{outcome:?}");
+        let error = setup.submit_for(operation, 1).await.unwrap_err().to_string();
+        assert!(error.contains(&format!("signed as the operation {first};")), "{error}");
+        assert_eq!(setup.submit_for(&first, 1).await.unwrap().result, expected);
+    }
+    // The name of the executed payment is used up; the one of the expired payment is free.
+    let error = setup.prepare("first-used", transfer(&friend, 6)).await.unwrap_err().to_string();
+    assert!(error.contains("already executed"), "{error}");
+    setup.prepare("first-expired", transfer(&friend, 5)).await.unwrap();
 }

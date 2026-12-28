@@ -103,7 +103,8 @@ struct TrustedFiles {
 struct PrepareCmd {
     #[command(flatten)]
     files: TrustedFiles,
-    /// Your name for this piece of business. One operation is never paid twice.
+    /// Your name for this piece of business. The signing ledger never pays one operation
+    /// twice; the name is bound by the ledger, not by the signature.
     #[arg(long)]
     operation: String,
     /// New directory for the request.
@@ -795,7 +796,7 @@ async fn sign(
     require_same_request(&received, &evaluated.request)?;
 
     let request_hash = hash_text(&evaluated.request);
-    if let Some(record) = ledger.stored(&request_hash) {
+    if let Some(record) = ledger.stored(&request_hash, &request.operation, &request.order)? {
         // The same bytes again, whatever the clock says: they add no new authority.
         let signed = signed_file(&request, record.message_boc.clone());
         write_private_atomic(&output, &serde_json::to_vec_pretty(&signed)?)?;
@@ -1070,8 +1071,13 @@ async fn submit(
         result,
         detail,
     };
-    // Another request may use the nonce of one that expired, so the ledger is asked first.
-    if trusted.ledger(false)?.stored(&record.request_hash).is_some_and(|r| r.proven_expired) {
+    // The ledger is asked first. It refuses a file that gives a known payment another name,
+    // and it knows a request that expired, whose nonce another request may have used.
+    let known = trusted
+        .ledger(false)?
+        .stored(&record.request_hash, &record.operation, &record.order)?
+        .is_some_and(|stored| stored.proven_expired);
+    if known {
         return Ok(outcome(OrderResult::Expired, EXPIRED.to_owned()));
     }
     let started = Instant::now();
@@ -1132,11 +1138,15 @@ async fn step(
     match fate(record, &state) {
         Fate::Expired => {
             // Lets the ledger release the operation for a new request.
-            trusted.ledger(false)?.observe(&state)?;
+            let mut ledger = trusted.ledger(false)?;
+            ledger.adopt(record.clone())?;
+            ledger.observe(&state)?;
             Ok(Some((OrderResult::Expired, EXPIRED.to_owned())))
         }
         Fate::Used | Fate::Superseded => {
             *sent = true;
+            // Before a result is given: a file with another name for it is refused from now on.
+            trusted.ledger(false)?.adopt(record.clone())?;
             let (result, detail) = match receipts(trusted, provider, rpc, rebuilt, &wallet).await? {
                 Verdict::Confirmed(detail) => (OrderResult::Confirmed, detail),
                 Verdict::Failed(detail) => (OrderResult::Failed, detail),
@@ -1151,7 +1161,7 @@ async fn step(
             let now = seconds(&trusted.clock)?;
             let mut ledger = trusted.ledger(false)?;
             ledger.observe(&state)?;
-            match ledger.stored(&record.request_hash) {
+            match ledger.stored(&record.request_hash, &record.operation, &record.order)? {
                 Some(stored) => ensure!(
                     stored.message_boc == record.message_boc,
                     "this request was sent with another signature; send that signed file"
@@ -1214,6 +1224,6 @@ async fn receipts(
     follow_step(built, arrival.transaction(), end.transaction())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "owner-order-tests"))]
 #[path = "wallet_owner_cmd_tests.rs"]
 mod tests;

@@ -96,6 +96,16 @@
       "file": "tosctl/src/node-control/service/src/indexer/archive_tests.rs",
       "target": "test/pq-native/x02-config34-fixtures/z01-seq12-block.boc",
       "reason": "The service archive replay tests load this retained native masterchain block under cfg(test). The Nix package tests tosctl and commands."
+    },
+    {
+      "file": "tosctl/src/executor/src/blockchain_config.rs",
+      "target": "crypto/smartcont/gen-zerostate.fif",
+      "reason": "cfg(test) tests module of tos_executor, reached only by commands' optional owner-order-tests feature, which the package leaves off"
+    },
+    {
+      "file": "tosctl/src/executor/src/tests/test_storage_fees.rs",
+      "target": "crypto/block/storage-fee-vectors.tsv",
+      "reason": "cfg(test) module of tos_executor, reached only by commands' optional owner-order-tests feature, which the package leaves off"
     }
   ]
 }

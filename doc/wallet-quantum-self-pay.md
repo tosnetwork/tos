@@ -242,7 +242,10 @@ transfer --to "$RECIPIENT_RAW_ADDRESS" --amount-nanotos 1000000000
 
 `--operation` is your own name for one piece of business, up to 64 letters, digits, dots,
 underscores and dashes. Keep the same name when you prepare the same business again: the
-ledger uses it to stop a second payment.
+ledger uses it to stop a second payment. The ledger binds the name, not the signature: the
+signed message of a deployment, a deposit or a transfer does not contain it. One signed
+request belongs to one name. `sign` and `submit` refuse a request that their ledger knows
+under another name, and the first name that `submit` sees for a request stays with it.
 
 `sign` prints every value it is about to sign: the order, the destination, the amounts, the
 key, the nonce, the deadline and the age of the state. Compare them with what you intended,

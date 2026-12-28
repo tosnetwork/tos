@@ -209,7 +209,15 @@ fn one_operation_is_never_signed_twice_while_it_may_execute() {
     let first = record("one", pay(1), daily.clone(), 2_000);
     ledger.record(first.clone()).unwrap();
     assert_refused(ledger.record(first.clone()), "already in the signing ledger");
-    assert_eq!(ledger.stored(&first.request_hash), Some(&first));
+    assert_eq!(ledger.stored(&first.request_hash, "one", &pay(1)).unwrap(), Some(&first));
+    // The same request belongs to its operation and order only.
+    for (operation, order) in [("two", pay(1)), ("one", pay(2))] {
+        let reason = "already signed as the operation one";
+        assert_refused(ledger.stored(&first.request_hash, operation, &order), reason);
+        let renamed = SignedRecord { operation: operation.to_owned(), order, ..first.clone() };
+        assert_refused(ledger.adopt(renamed), reason);
+    }
+    ledger.adopt(first.clone()).unwrap();
 
     // The same slot, the same operation, and the same order under a new name.
     assert_refused(ledger.admit("two", &pay(2), &daily), "next nonce is signed");
@@ -283,7 +291,9 @@ fn a_record_that_cannot_be_stored_is_not_accepted() {
     std::fs::rename(&at.path, &kept).unwrap();
     std::fs::create_dir(&at.path).unwrap();
     assert_refused(ledger.record(signed.clone()), "cannot store the signing ledger");
-    assert!(ledger.stored(&signed.request_hash).is_none());
+    assert!(
+        ledger.stored(&signed.request_hash, &signed.operation, &signed.order).unwrap().is_none()
+    );
     std::fs::remove_dir(&at.path).unwrap();
     std::fs::rename(&kept, &at.path).unwrap();
     ledger.record(signed).unwrap();

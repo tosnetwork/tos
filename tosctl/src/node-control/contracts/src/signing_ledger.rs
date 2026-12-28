@@ -9,6 +9,8 @@
 //!   that request is proven to have expired unused;
 //! - one operation is signed again, by either key, only after every earlier request for it
 //!   is proven to have expired unused;
+//! - one request belongs to one operation. The signature of a deployment, a deposit or a
+//!   transfer does not contain the operation id, so only this record binds the two;
 //! - an order that may still execute is not signed a second time under another name;
 //! - a proven state older than one seen before is not signed for.
 //!
@@ -291,9 +293,38 @@ impl SigningLedger {
         Ok(())
     }
 
-    /// The signed message already recorded for exactly this request.
-    pub fn stored(&self, request_hash: &str) -> Option<&SignedRecord> {
+    fn find(&self, request_hash: &str) -> Option<&SignedRecord> {
         self.contents.records.iter().find(|record| record.request_hash == request_hash)
+    }
+
+    /// The signed message already recorded for exactly this request, or an error when it was
+    /// recorded for another operation or order: one payment must not count as two.
+    pub fn stored(
+        &self,
+        request_hash: &str,
+        operation: &str,
+        order: &OwnerOrder,
+    ) -> anyhow::Result<Option<&SignedRecord>> {
+        let record = self.find(request_hash);
+        if let Some(record) = record {
+            ensure!(
+                record.operation == operation && record.order == *order,
+                "this request is already signed as the operation {}; its signature serves only \
+                 that operation and order",
+                record.operation
+            );
+        }
+        Ok(record)
+    }
+
+    /// Take in a request that the wallet may already have used, so nothing is left to admit.
+    /// From now on it belongs to the operation it is recorded with here.
+    pub fn adopt(&mut self, record: SignedRecord) -> anyhow::Result<()> {
+        check_name(&record.operation, "the operation id")?;
+        if self.stored(&record.request_hash, &record.operation, &record.order)?.is_some() {
+            return Ok(());
+        }
+        self.append(record)
     }
 
     /// Whether a new request may be signed in `slot`, judged by the latest proven state.
@@ -341,10 +372,14 @@ impl SigningLedger {
     /// signature be handed out or sent.
     pub fn record(&mut self, record: SignedRecord) -> anyhow::Result<()> {
         ensure!(
-            self.stored(&record.request_hash).is_none() && !record.proven_expired,
+            self.find(&record.request_hash).is_none() && !record.proven_expired,
             "this request is already in the signing ledger"
         );
         self.admit(&record.operation, &record.order, &record.slot)?;
+        self.append(record)
+    }
+
+    fn append(&mut self, record: SignedRecord) -> anyhow::Result<()> {
         let mut next = self.contents.clone();
         next.records.push(record);
         self.store(&next)?;

@@ -7,6 +7,10 @@ license = 'GPL-3.0'
 [features]
 node-data-sync-native = ["node-data-sync/native"]
 pq-wallet = ["dep:wallet-pq-signer", "contracts/native-wallet-vault"]
+# Only for `cargo test`: the tests of `wallet owner` run on the sandbox executor. A feature
+# instead of a dev-dependency keeps the executor and its native code out of the tests that
+# the Nix package runs.
+owner-order-tests = ["pq-wallet", "dep:tos_sandbox"]
 # The shielded-pool client (`tosctl shield`). Off by default: it pulls in the
 # proving-system field arithmetic and the post-quantum primitives.
 shielded = ["dep:shielded-pool-wallet", "dep:shielded-pool-circuit", "dep:shielded-pool-prover", "dep:shielded-pool-ceremony", "dep:br1-client", "dep:chacha20poly1305", "dep:sha3"]
@@ -60,6 +64,7 @@ secrets-vault = { path = '../../secrets-vault', default-features = false, featur
 scopeguard = "1"
 rpassword = "7"
 tempfile = "3"
+tos_sandbox = { path = "../../sandbox", optional = true }
 
 # TODO: remove after debug
 tokio = { version = "1.48.0", features = ["full"] }
@@ -70,4 +75,3 @@ fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44
 tl_api = { path = "../../tl/api" }
 adnl = { path = "../../adnl", features = ["server"] }
 async-trait = "0.1"
-tos_sandbox = { path = "../../sandbox" }
