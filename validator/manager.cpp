@@ -3728,10 +3728,50 @@ void ValidatorManagerImpl::new_masterchain_block() {
     td::actor::send_closure(actor, &ShardBlockRetainer::update_masterchain_state, last_masterchain_state_);
   }
   td::actor::send_closure(ext_message_pool_, &ExtMessagePool::update_last_masterchain_state, last_masterchain_state_);
+  update_registry_watcher();
   if (last_masterchain_seqno_ % 1024 == 0) {
     LOG(WARNING) << "applied masterchain block " << last_masterchain_block_id_.to_str();
   } else {
     LOG(DEBUG) << "applied masterchain block " << last_masterchain_block_id_.to_str();
+  }
+}
+
+void ValidatorManagerImpl::update_registry_watcher() {
+  if (registry_watcher_.empty()) {
+    RegistryReadOptions options;
+    options.allow_private = opts_->get_registry_allow_private();
+    registry_states_ = std::make_shared<RegistryWatcher::States>();
+    registry_watcher_ =
+        td::actor::create_actor<RegistryWatcher>("registrywatcher", std::move(options), registry_states_);
+  }
+  registry_dial_only_ = registry_catching_up();
+  if (registry_states_->put(RegistryWatcher::State{last_masterchain_state_->root_cell(), last_masterchain_block_id_,
+                                                   last_masterchain_state_->get_unix_time(), registry_dial_only_})) {
+    td::actor::send_closure(registry_watcher_, &RegistryWatcher::state_changed);
+  }
+}
+
+void ValidatorManagerImpl::get_registry_snapshot(td::Promise<std::shared_ptr<const RegistrySnapshot>> promise) {
+  if (registry_watcher_.empty()) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "no masterchain state was applied yet"));
+    return;
+  }
+  td::actor::send_closure(registry_watcher_, &RegistryWatcher::get_snapshot, std::move(promise));
+}
+
+bool ValidatorManagerImpl::registry_catching_up() {
+  // Startup sets both before it applies a block. The registry must not be what depends on that order:
+  // a manager that has no block of the shard client yet is not in sync.
+  if (!shard_client_handle_ || !last_known_key_block_handle_) {
+    return true;
+  }
+  return registry_catch_up_.dial_only(classify_startup_sync(), startup_catchup_.active(), last_masterchain_seqno_,
+                                      last_known_key_block_handle_->id().seqno(), td::Timestamp::now());
+}
+
+void ValidatorManagerImpl::check_registry_catch_up() {
+  if (!registry_watcher_.empty() && registry_catching_up() != registry_dial_only_) {
+    update_registry_watcher();
   }
 }
 
@@ -5182,6 +5222,7 @@ void ValidatorManagerImpl::alarm() {
   }
   alarm_timestamp().relax(log_status_at_);
   check_masterchain_lag();
+  check_registry_catch_up();
   if (check_waiters_at_.is_in_past()) {
     check_waiters_at_ = td::Timestamp::in(1.0);
     // The health sample is taken inside the timer sweep's own pass over each

@@ -5,8 +5,8 @@ transport address (IPv4 address and QUIC port) for each account that stakes. A v
 registers once and again only when it changes hosts: the key of a row is `validator_id`,
 the staking account, which stays the same while the ADNL id changes with every election.
 
-The contract is not deployed on any network yet, and no node reads it. Configuration
-parameter 46, which will name it, and the node and operator commands are separate changes.
+The contract is not deployed on any network yet. Every node reads the one that configuration
+parameter 46 names ([Reading](#reading)); while the parameter is absent, it reads nothing.
 
 ## Messages and state
 
@@ -171,6 +171,44 @@ writes the StateInit and the address. Anyone can deploy it, with the same result
   the parameter, and let every owner register again.
 - **Never point the parameter back to an earlier registry.** It still lists operators that
   have been replaced since. To go back, deploy the earlier code with a new salt.
+
+## Reading
+
+A node reads the registry from every masterchain state it applies and keeps the result as one
+snapshot. It uses nothing from it yet, and it never writes: it signs nothing, sends nothing and
+pays for nothing.
+
+The first condition that holds gives the status:
+
+| Status | Meaning |
+| --- | --- |
+| `too_many_members` | The header of a validator set names more than 21 validators |
+| `unset` | Parameter 46 is absent or zero |
+| `wrong_contract` | Parameter 46 is not the address of a deployment this node knows |
+| `not_active` | There is no such account, or it is not deployed or frozen |
+| `unreadable` | The code, the data or the row of a member cannot be read |
+| `ok` | The rows of the members were read |
+
+A node computes the addresses it accepts from the code hash, the code depth and the salts
+compiled into it, so parameter 46 alone cannot make it trust another contract. A replacement
+with a new salt needs a release that knows the salt first.
+
+Only the rows of the members of parameters 32, 34 and 36 are read. A row counts as registered
+when it holds a public IPv4 address and a port. The snapshot also says:
+
+- the block it was read at, and the value of parameter 46 there;
+- whether parameter 35 or 37 is present. Such a set replaces the members the rows were read
+  for, so the snapshot is not usable then;
+- whether the node is still catching up, from its start until it is first in sync, and again
+  when it has known of a key block for 60 seconds without applying it. The addresses may then
+  be old. A key block that is applied in time changes nothing, and a chain that stands still
+  is not this case.
+
+While no block comes, the snapshot is given out again every 30 seconds with the same block and
+the same time of reading.
+
+`--registry-allow-private` makes the node accept private addresses in rows. It is for test
+networks on one host or in one private network only.
 
 ## Limits
 
