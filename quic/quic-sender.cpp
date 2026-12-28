@@ -1125,8 +1125,6 @@ td::actor::Task<td::Unit> QuicSender::dial_address(AdnlPath path, std::shared_pt
   conn->cid = connection_id;
   conn->server = server;
   conn->remote = address;
-  auto known = endpoints_.find(path.second);
-  conn->remote_version = known == endpoints_.end() ? 0 : known->second.version_of(address);
   CHECK(by_cid_.emplace(connection_id, conn).second);
   // The server ends every handshake within 5 seconds, one way or the other.
   co_return co_await std::move(finished);
@@ -1233,9 +1231,11 @@ void QuicSender::on_remote_address(QuicConnectionId cid, td::IPAddress address) 
 }
 
 void QuicSender::record_answer(const Connection &connection) {
-  if (endpoints_.contains(connection.path.second)) {
-    path_proofs_[connection.path].out =
-        PathProof{.version = connection.remote_version, .remote = connection.remote, .at = td::Timestamp::now()};
+  // The table may have come, or changed, since the dial. What the answer proves is the address the
+  // connection goes to, so it counts for the present version only if that is the address stated now.
+  if (auto it = endpoints_.find(connection.path.second); it != endpoints_.end()) {
+    path_proofs_[connection.path].out = PathProof{
+        .version = it->second.version_of(connection.remote), .remote = connection.remote, .at = td::Timestamp::now()};
   }
 }
 

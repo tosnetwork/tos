@@ -52,8 +52,8 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   };
   // The last proof that a pair of identities can reach each other in one direction.
   struct PathProof {
-    // Which address of the peer it is about, see adnl::QuicEndpoints::version_of. 0: not one its entry
-    // states.
+    // Which address of the peer it is about, see version_of and version_of_source of
+    // adnl::QuicEndpoints. 0: not one its entry states.
     td::uint64 version;
     // The address of the peer that was actually used.
     td::IPAddress remote;
@@ -64,7 +64,8 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     adnl::AdnlNodeIdShort peer;
     // The version of the peer's address now. A proof of a lower or other version is out of date.
     td::uint64 current_version;
-    // We asked, the peer answered, on a connection we dialled. The version is the one of that dial.
+    // We asked, the peer answered, on a connection we dialled. The version is the one the dialled
+    // address had when the answer came.
     std::optional<PathProof> out;
     // The peer asked, on a connection it dialled. A one-way message proves nothing, since it is not
     // answered.
@@ -134,9 +135,8 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     AdnlPath path{};
     // The allowlist in force when the running dial attempt started.
     td::uint64 allowlist_generation = 0;
-    // Outbound: the address dialled, and its version when it was. Inbound: where the peer is now.
+    // Outbound: the address dialled. Inbound: where the peer is now.
     td::IPAddress remote{};
-    td::uint64 remote_version = 0;
     // Answered when the running dial attempt has completed its handshake or closed.
     td::Promise<td::Unit> dial_attempt{};
     // The allowlist in force when an attempt last failed for a reason that counts against the peer.

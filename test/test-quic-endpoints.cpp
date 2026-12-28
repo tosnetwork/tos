@@ -19,6 +19,7 @@
 // The stated QUIC addresses of peers, the order in which a dial tries them, and the DHT search a dial
 // that found them all dead may force.
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -32,6 +33,8 @@
 #include "td/utils/Time.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
+
+#include "published-value.h"
 
 namespace {
 using namespace tos;
@@ -207,7 +210,7 @@ TEST(QuicEndpointTable, AnAddressStandsForTheVersionOfItsEntry) {
   // A new port: the two differ as addresses to dial, but not as the source of a peer's own dials.
   table.set(registry, 2, {{peer_id(1), address(2)}}).ensure();
   auto second = table.get(peer_id(1)).registry->current.version;
-  ASSERT_EQ(first, table.get(peer_id(1)).version_of(address(1)));
+  ASSERT_EQ(0u, table.get(peer_id(1)).version_of(address(1)));
   ASSERT_EQ(second, table.get(peer_id(1)).version_of(address(2)));
   ASSERT_EQ(second, table.get(peer_id(1)).version_of_source(address(1)));
   ASSERT_EQ(second, table.get(peer_id(1)).version_of_source(address(999)));
@@ -296,12 +299,12 @@ class SearchTest {
     td::rmrf(db_root_).ignore();
   }
 
-  using Answer = std::shared_ptr<std::optional<td::Result<adnl::AdnlNode>>>;
+  using Answer = std::shared_ptr<PublishedValue<td::Result<adnl::AdnlNode>>>;
   Answer search(AdnlNodeIdShort peer, bool wait = true) {
-    auto answer = std::make_shared<std::optional<td::Result<adnl::AdnlNode>>>();
+    auto answer = std::make_shared<PublishedValue<td::Result<adnl::AdnlNode>>>();
     scheduler_.run_in_context([&] {
       td::actor::send_closure(table_, &adnl::AdnlPeerTable::search_quic_peer, peer,
-                              [answer](td::Result<adnl::AdnlNode> result) { answer->emplace(std::move(result)); });
+                              [answer](td::Result<adnl::AdnlNode> result) { answer->set(std::move(result)); });
     });
     if (wait) {
       run();
@@ -309,24 +312,43 @@ class SearchTest {
     return answer;
   }
   td::Status allow_search(td::uint64 generation, bool allowed) {
-    td::Status status = td::Status::Error("no answer");
+    PublishedValue<td::Status> status;
     scheduler_.run_in_context([&] {
       td::actor::send_closure(
           table_, &adnl::AdnlPeerTable::set_quic_search_allowed, generation, allowed,
-          [&](td::Result<td::Unit> result) { status = result.is_ok() ? td::Status::OK() : result.move_as_error(); });
+          [&](td::Result<td::Unit> result) { status.set(result.is_ok() ? td::Status::OK() : result.move_as_error()); });
     });
     run();
-    return status;
+    return std::move(*status);
   }
   void release_held() {
     scheduler_.run_in_context([&] { dht->set_hold(false); });
   }
-  // The tables a watcher is told, in order.
-  std::shared_ptr<std::vector<adnl::QuicEndpointMap>> watch() {
-    auto seen = std::make_shared<std::vector<adnl::QuicEndpointMap>>();
+  // The tables a watcher is told, in order. They come on a thread of the scheduler.
+  class Seen {
+   public:
+    void add(adnl::QuicEndpointMap all) {
+      std::lock_guard guard(mutex_);
+      tables_.push_back(std::move(all));
+    }
+    size_t size() {
+      std::lock_guard guard(mutex_);
+      return tables_.size();
+    }
+    adnl::QuicEndpointMap back() {
+      std::lock_guard guard(mutex_);
+      return tables_.back();
+    }
+
+   private:
+    std::mutex mutex_;
+    std::vector<adnl::QuicEndpointMap> tables_;
+  };
+  std::shared_ptr<Seen> watch() {
+    auto seen = std::make_shared<Seen>();
     scheduler_.run_in_context([&] {
       td::actor::send_closure(table_, &adnl::AdnlPeerTable::watch_quic_endpoints,
-                              [seen](adnl::QuicEndpointMap all) { seen->push_back(std::move(all)); });
+                              [seen](adnl::QuicEndpointMap all) { seen->add(std::move(all)); });
     });
     run();
     return seen;

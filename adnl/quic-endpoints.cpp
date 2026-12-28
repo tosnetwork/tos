@@ -40,32 +40,22 @@ const QuicEndpointEntry *QuicEndpoints::authoritative() const {
   return custom ? &*custom : nullptr;
 }
 
-namespace {
+td::uint64 QuicEndpoints::version_of(const td::IPAddress &address) const {
+  auto *entry = authoritative();
+  return entry != nullptr && entry->current.address == address ? entry->current.version : 0;
+}
 
-template <class Same>
-td::uint64 version_where(const QuicEndpointEntry *entry, Same &&same) {
-  if (entry == nullptr) {
+td::uint64 QuicEndpoints::version_of_source(const td::IPAddress &address) const {
+  auto *entry = authoritative();
+  if (entry == nullptr || !address.is_ipv4()) {
     return 0;
   }
+  auto same = [&](const td::IPAddress &known) { return known.get_ipv4() == address.get_ipv4(); };
   if (same(entry->current.address)) {
     return entry->current.version;
   }
   auto previous = entry->live_previous();
   return previous && same(previous->address) ? previous->version : 0;
-}
-
-}  // namespace
-
-td::uint64 QuicEndpoints::version_of(const td::IPAddress &address) const {
-  return version_where(authoritative(), [&](const td::IPAddress &known) { return known == address; });
-}
-
-td::uint64 QuicEndpoints::version_of_source(const td::IPAddress &address) const {
-  if (!address.is_ipv4()) {
-    return 0;
-  }
-  return version_where(authoritative(),
-                       [&](const td::IPAddress &known) { return known.get_ipv4() == address.get_ipv4(); });
 }
 
 td::Status QuicEndpointTable::set(QuicEndpointSource source_id, td::uint64 generation, Addresses all) {
