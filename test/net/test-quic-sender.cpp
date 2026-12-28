@@ -7484,9 +7484,10 @@ TEST(QuicDial, AStatedAddressDoesNotWaitForTheSearch) {
     a.dht->set_hold(true);
     co_await set_endpoints(a.node, EndpointSource::registry, 1, {{b.id, old}});
     ASSERT_EQ((co_await t.send_query_ex(a.node, b, "old", 4.0, 1024)).as_slice(), td::Slice("Qold"));
+    // Dropped first: a live connection would be replaced in the background.
+    co_await drop_connection(a.node, b);
     co_await set_endpoints(a.node, EndpointSource::registry, 2, {});
     co_await set_endpoints(a.node, EndpointSource::registry, 3, {{b.id, quic_address(b)}});
-    co_await drop_connection(a.node, b);
     ASSERT_EQ((co_await t.send_query_ex(a.node, b, "now", 4.0, 1024)).as_slice(), td::Slice("Qnow"));
     a.dht->set_hold(false);
     co_return td::Unit{};
