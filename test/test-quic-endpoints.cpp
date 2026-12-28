@@ -33,6 +33,8 @@
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
 
+#include "published-value.h"
+
 namespace {
 using namespace tos;
 using adnl::AdnlNodeIdShort;
@@ -258,12 +260,12 @@ class SearchTest {
     td::rmrf(db_root_).ignore();
   }
 
-  using Answer = std::shared_ptr<std::optional<td::Result<adnl::AdnlNode>>>;
+  using Answer = std::shared_ptr<PublishedValue<td::Result<adnl::AdnlNode>>>;
   Answer search(AdnlNodeIdShort peer, bool wait = true) {
-    auto answer = std::make_shared<std::optional<td::Result<adnl::AdnlNode>>>();
+    auto answer = std::make_shared<PublishedValue<td::Result<adnl::AdnlNode>>>();
     scheduler_.run_in_context([&] {
       td::actor::send_closure(table_, &adnl::AdnlPeerTable::search_quic_peer, peer,
-                              [answer](td::Result<adnl::AdnlNode> result) { answer->emplace(std::move(result)); });
+                              [answer](td::Result<adnl::AdnlNode> result) { answer->set(std::move(result)); });
     });
     if (wait) {
       run();
@@ -271,14 +273,14 @@ class SearchTest {
     return answer;
   }
   td::Status allow_search(td::uint64 generation, bool allowed) {
-    td::Status status = td::Status::Error("no answer");
+    PublishedValue<td::Status> status;
     scheduler_.run_in_context([&] {
       td::actor::send_closure(
           table_, &adnl::AdnlPeerTable::set_quic_search_allowed, generation, allowed,
-          [&](td::Result<td::Unit> result) { status = result.is_ok() ? td::Status::OK() : result.move_as_error(); });
+          [&](td::Result<td::Unit> result) { status.set(result.is_ok() ? td::Status::OK() : result.move_as_error()); });
     });
     run();
-    return status;
+    return std::move(*status);
   }
   void release_held() {
     scheduler_.run_in_context([&] { dht->set_hold(false); });
