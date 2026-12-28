@@ -70,8 +70,6 @@ class FullNodeShard : public td::actor::Actor {
   // is answered: the overlay gives no receipt.
   virtual void send_build_record(td::uint64 overlay_generation, PublicKeyHash send_as, td::BufferSlice record) = 0;
 
-  virtual void sign_overlay_certificate(PublicKeyHash signed_key, td::uint32 expiry_at, td::uint32 max_size,
-                                        td::Promise<td::BufferSlice> promise) = 0;
   virtual void import_overlay_certificate(PublicKeyHash signed_key, std::shared_ptr<tos::overlay::Certificate> cert,
                                           td::Promise<td::Unit> promise) = 0;
 
@@ -116,7 +114,7 @@ class FullNodeShard : public td::actor::Actor {
       td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
       td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlExtClient> client,
       td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast,
-      std::shared_ptr<nodeinfo::DeliveryBudget> build_records = nullptr);
+      std::shared_ptr<nodeinfo::DeliveryBudget> build_records = nullptr, td::uint64 overlay_owner_number = 0);
 };
 
 }  // namespace fullnode

@@ -266,10 +266,14 @@ class Adnl final : public adnl::Adnl {
 // shard, and the validators by their transport keys.
 class OverlayState final : public MasterchainStateQ {
  public:
-  OverlayState(BlockSeqno key_block, std::vector<adnl::AdnlNodeIdShort> validators)
+  OverlayState(BlockSeqno key_block, std::vector<adnl::AdnlNodeIdShort> validators, td::uint32 max_user_message_size)
       : MasterchainStateQ(masterchain_block(key_block), td::BufferSlice{})
       , key_block_(key_block)
-      , validators_(std::move(validators)) {
+      , validators_(std::move(validators))
+      , max_user_message_size_(max_user_message_size) {
+  }
+  block::SizeLimitsConfig::ExtMsgLimits get_ext_msg_limits() const override {
+    return {.max_size = max_user_message_size_};
   }
   std::vector<td::Ref<McShardHash>> get_shards() const override {
     return {td::Ref<McShardHash>{td::make_ref<block::McShardHash>(kShardBlock, 0, 0)}};
@@ -297,6 +301,7 @@ class OverlayState final : public MasterchainStateQ {
  private:
   BlockSeqno key_block_;
   std::vector<adnl::AdnlNodeIdShort> validators_;
+  td::uint32 max_user_message_size_;
 };
 
 // A stored block, as far as a download reads it.
@@ -493,7 +498,7 @@ class Harness {
             "own overlay", kLocal, ShardIdFull{basechainId}, bits(0x5a), std::vector<PublicKeyHash>{},
             std::vector<adnl::AdnlNodeIdShort>{kLocal, kPeer, kOtherPeer}, overlay::OverlayMemberCertificate{}, false,
             false, true, 1.0, td::actor::ActorId<keyring::Keyring>{}, adnl_.get(), overlays_.get(), manager_.get(),
-            td::actor::ActorId<FullNode>{}, limiter, std::make_shared<RefusalAnswerBudget>());
+            td::actor::ActorId<FullNode>{}, 65535, 1, limiter, std::make_shared<RefusalAnswerBudget>());
         return;
       }
       shard_ = td::actor::create_actor<FullNodeShardImpl>(
@@ -684,11 +689,12 @@ class NodeHarness {
     run_for(0.05);
   }
   // The masterchain goes on, with these validators.
-  void new_state(BlockSeqno key_block, std::vector<adnl::AdnlNodeIdShort> validators) {
+  void new_state(BlockSeqno key_block, std::vector<adnl::AdnlNodeIdShort> validators,
+                 td::uint32 max_user_message_size = 65535) {
     on(manager_, [&](Manager &manager) {
-      manager.callback->on_new_masterchain_block(
-          td::Ref<MasterchainState>{td::Ref<OverlayState>{true, key_block, std::move(validators)}},
-          {ShardIdFull{masterchainId}, ShardIdFull{basechainId}});
+      manager.callback->on_new_masterchain_block(td::Ref<MasterchainState>{td::Ref<OverlayState>{
+                                                     true, key_block, std::move(validators), max_user_message_size}},
+                                                 {ShardIdFull{masterchainId}, ShardIdFull{basechainId}});
       return true;
     });
     run_for(0.05);
@@ -1083,8 +1089,36 @@ TEST(InternalAnswers, AllOverlaysShareTheLimitOfTheNode) {
   h.finish();
 }
 
-// A key block that leaves the validators as they are leaves their overlays
-// alone. One that changes them makes the overlays anew.
+// They also spend one budget for the empty answers that tell a peer that it was
+// refused.
+TEST(InternalAnswers, AllOverlaysShareTheRefusalAnswersOfTheNode) {
+  auto &h = NodeHarness::create(3600.0);
+  h.add_validator_identity(kPeer);
+  h.new_state(1, {kLocal, kPeer, kOtherPeer});
+  h.serve_everything();
+  td::uint8 peer = 0;
+  // A raw block has no empty answer: this spends the medium allowance only.
+  auto block = bytes<tos_api::tosNode_downloadBlock>(create_tl_block_id(kBlock));
+  while (h.ask_everywhere(peer, block).second != 0) {
+  }
+  const auto limits = default_refusal_answer_limits();
+  auto full_block = bytes<tos_api::tosNode_downloadBlockFull>(create_tl_block_id(kBlock));
+  auto start = td::Timestamp::now();
+  size_t asked = 0, answered = 0;
+  for (int i = 0; i < 60; i++) {
+    auto [overlays, now] = h.ask_everywhere(peer, full_block);
+    asked += overlays;
+    answered += now;
+  }
+  const double most = limits.global_burst + limits.global_rate * (td::Timestamp::now().at() - start.at());
+  ASSERT_EQ(60u * 6u, asked);
+  ASSERT_TRUE(static_cast<double>(answered) >= limits.global_burst);
+  ASSERT_TRUE(static_cast<double>(answered) <= most + 1);
+  h.finish();
+}
+
+// A key block that leaves the validators and the size of user messages as they
+// are leaves their overlays alone. One that changes them makes the overlays anew.
 TEST(InternalAnswers, UnchangedMembersKeepTheOverlay) {
   auto &h = NodeHarness::create(3600.0);
   auto created = [&](size_t times) {
@@ -1100,6 +1134,10 @@ TEST(InternalAnswers, UnchangedMembersKeepTheOverlay) {
   created(1);
   h.new_state(3, {kLocal, kPeer, kOtherPeer});
   created(2);
+  h.new_state(4, {kLocal, kPeer, kOtherPeer}, 1000);
+  created(3);
+  h.new_state(5, {kLocal, kPeer, kOtherPeer}, 1000);
+  created(3);
   h.finish();
 }
 

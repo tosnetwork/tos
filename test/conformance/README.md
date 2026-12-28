@@ -82,9 +82,9 @@ every digest to match its content.
 
 ## Coverage gate
 
-The line measurements for `overlay/overlay-peers.cpp` and `overlay/overlay.cpp`
-also include the peer cleanup and Plumtree policy actor tests. Other files
-use the original profiles. The two-step header contains only declarations
+The line measurements for `adnl/adnl-sender-ex.h`, `overlay/overlay-peers.cpp`
+and `overlay/overlay.cpp` also include the peer cleanup and Plumtree policy
+actor tests. Other files use the original profiles. The two-step header contains only declarations
 after the sender setter was removed and has no executable line to measure.
 
 `coverage/handlers.py` measures what the vectors execute in the C++ reference: an instrumented build
@@ -139,7 +139,7 @@ All vectors live in this tree, under `vectors/<harness>/fixtures/`:
 | Harness | Families | Fixtures | Size |
 |---|---|---|---|
 | `block` | 1 | 26 | 0.6 MB |
-| `codec` | 13 | 5,040 | 9.2 MB |
+| `codec` | 14 | 5,054 | 9.2 MB |
 | `consensus` | 17 | 268 | 3.2 MB |
 | `crypto` | 20 | 9,508 | 10.0 MB |
 | `fee` | 3 | 6,723 | 3.6 MB |
@@ -149,7 +149,7 @@ All vectors live in this tree, under `vectors/<harness>/fixtures/`:
 | `txn` | 56 | 62,054 | 177.9 MB |
 | `validate` | 4 | 643 | 14.9 MB |
 | `vm` | 34 | 163,788 | 118.1 MB |
-| total | 181 | 252,254 | 350.4 MB |
+| total | 182 | 252,268 | 350.4 MB |
 
 Families whose name starts with `rtos-` (and the get_method families rebuilt from that implementation's
 test parameters) hold contexts converted from another implementation's tests; their effects come from the C++

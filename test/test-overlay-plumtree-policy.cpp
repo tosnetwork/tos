@@ -19,6 +19,8 @@
 */
 #include <cstdio>
 #include <limits>
+#include <map>
+#include <set>
 
 #include "adnl/adnl-test-loopback-implementation.h"
 #include "adnl/adnl.h"
@@ -38,7 +40,14 @@ namespace tos::overlay {
 class OverlayImplPlumtreePolicyTest {
  public:
   static void admit(OverlayImpl &overlay, OverlayNode node) {
-    overlay.add_peer(std::move(node), true);
+    overlay.add_peer(std::move(node), true, false, /* admission_ipv4 = */ 1);
+  }
+  static void learn(OverlayImpl &overlay, OverlayNode node) {
+    overlay.next_dht_query_ = td::Timestamp::never();
+    overlay.add_peer(std::move(node), false);
+  }
+  static size_t peer_count(const OverlayImpl &overlay) {
+    return overlay.peer_list_.peers_.size();
   }
   static PlumtreeRepairDiagnostics diagnostics(OverlayImpl &overlay) {
     return overlay.broadcasts_plumtree_.repair_diagnostics_for_test();
@@ -54,6 +63,13 @@ class PolicyOverlay : public OverlayImpl {
   using OverlayImpl::OverlayImpl;
   void admit(OverlayNode node) {
     OverlayImplPlumtreePolicyTest::admit(*this, std::move(node));
+  }
+  // What a peer exchange or a discovery answer does with a node description.
+  void learn(OverlayNode node) {
+    OverlayImplPlumtreePolicyTest::learn(*this, std::move(node));
+  }
+  void peer_count(td::Promise<size_t> promise) {
+    promise.set_value(OverlayImplPlumtreePolicyTest::peer_count(*this));
   }
   void diagnostics(td::Promise<PlumtreeRepairDiagnostics> promise) {
     promise.set_value(OverlayImplPlumtreePolicyTest::diagnostics(*this));
@@ -156,7 +172,7 @@ TEST(Overlay, PublicPlumtreeSourcesAndObserver) {
           rules, "policy-test", opts);
       actors.push_back(own.get());
       td::actor::send_closure(manager, &OverlayManager::register_overlay, ids[i], overlay_id,
-                              OverlayMemberCertificate{}, std::move(own));
+                              OverlayMemberCertificate{}, std::move(own), td::uint64{0});
     }
     for (size_t i = 0; i < 3; ++i) {
       td::actor::send_closure(actors[i], &PolicyOverlay::check_flags, i < 2 ? 2u : 0u);
@@ -358,5 +374,171 @@ TEST(Overlay, PublicPlumtreeSourcesAndObserver) {
   pump_scheduler(scheduler, 64);
   network->overlay_manager = {};
   actors.clear();
+  td::rmrf(db).ensure();
+}
+
+// Every peer answers its probe. The address of a peer is known once it has been probed, or before that
+// when the node has it from elsewhere.
+class AddressedSender : public tos::overlay::plumtree_sim::SimulatedSender {
+ public:
+  using SimulatedSender::SimulatedSender;
+  void set_address(tos::adnl::AdnlNodeIdShort peer, std::string address, bool known) {
+    addresses_[peer] = std::move(address);
+    if (known) {
+      known_.insert(peer);
+    }
+  }
+  void probes(td::Promise<size_t> promise) {
+    promise.set_value(probed_.size());
+  }
+  void send_query_ex(tos::adnl::AdnlNodeIdShort, tos::adnl::AdnlNodeIdShort dst, std::string name,
+                     td::Promise<td::BufferSlice> promise, td::Timestamp, td::BufferSlice, td::uint64) override {
+    if (name != "overlay peer probe") {
+      promise.set_error(td::Status::Error("not served"));
+      return;
+    }
+    probed_.insert(dst);
+    promise.set_value(tos::create_serialize_tl_object<tos::tos_api::overlay_pong>());
+  }
+  void get_conn_ip_str(tos::adnl::AdnlNodeIdShort, tos::adnl::AdnlNodeIdShort peer,
+                       td::Promise<td::string> promise) override {
+    promise.set_value(probed_.count(peer) ? addresses_.at(peer) : std::string("undefined"));
+  }
+  void get_known_peer_ip_str(tos::adnl::AdnlNodeIdShort, tos::adnl::AdnlNodeIdShort peer,
+                             td::Promise<td::string> promise) override {
+    promise.set_value(known_.count(peer) ? addresses_.at(peer) : std::string("undefined"));
+  }
+
+ private:
+  std::map<tos::adnl::AdnlNodeIdShort, std::string> addresses_;
+  std::set<tos::adnl::AdnlNodeIdShort> known_, probed_;
+};
+
+// A transport that knows no address besides that of its connections.
+class ConnectionOnlySender : public tos::overlay::plumtree_sim::SimulatedSender {
+ public:
+  using SimulatedSender::SimulatedSender;
+  void get_conn_ip_str(tos::adnl::AdnlNodeIdShort, tos::adnl::AdnlNodeIdShort peer,
+                       td::Promise<td::string> promise) override {
+    if (peer.is_zero()) {
+      promise.set_error(td::Status::Error("no connection"));
+    } else {
+      promise.set_value("192.0.2.7:30000");
+    }
+  }
+};
+
+TEST(Overlay, KnownPeerAddressDefaultsToTheConnection) {
+  using namespace tos;
+  td::actor::ActorOwn<ConnectionOnlySender> sender;
+  td::actor::Scheduler scheduler({0}, true);
+  td::Result<td::string> connected = td::Status::Error("no answer"), missing = std::string("no answer");
+  scheduler.run_in_context([&] {
+    sender = td::actor::create_actor<ConnectionOnlySender>("connection only sender",
+                                                           std::make_shared<overlay::plumtree_sim::SimNetwork>());
+    // Asked through the interface, as an overlay does.
+    td::actor::ActorId<adnl::AdnlSenderEx> transport = sender.get();
+    td::Bits256 peer = td::Bits256::zero();
+    td::actor::send_closure(transport, &adnl::AdnlSenderEx::get_known_peer_ip_str, adnl::AdnlNodeIdShort::zero(),
+                            adnl::AdnlNodeIdShort{peer}, [&](td::Result<td::string> r) { missing = std::move(r); });
+    peer.as_slice()[0] = 1;
+    td::actor::send_closure(transport, &adnl::AdnlSenderEx::get_known_peer_ip_str, adnl::AdnlNodeIdShort::zero(),
+                            adnl::AdnlNodeIdShort{peer}, [&](td::Result<td::string> r) { connected = std::move(r); });
+  });
+  overlay::plumtree_sim::pump_scheduler(scheduler, 16);
+  ASSERT_TRUE(connected.is_ok());
+  ASSERT_EQ(connected.ok(), "192.0.2.7:30000");
+  ASSERT_TRUE(missing.is_error());
+  ASSERT_EQ(missing.error().message(), "no connection");
+  scheduler.run_in_context([&] { sender.reset(); });
+  overlay::plumtree_sim::pump_scheduler(scheduler, 16);
+}
+
+TEST(Overlay, PublicPeersPerAddressAreCountedAtTheConnection) {
+  using namespace tos;
+  using namespace tos::overlay;
+  using plumtree_sim::pump_scheduler;
+  auto db = td::mkdtemp("/tmp", "overlay-address").move_as_ok();
+  td::actor::ActorOwn<keyring::Keyring> keyring;
+  td::actor::ActorOwn<adnl::Adnl> adnl;
+  td::actor::ActorOwn<AddressedSender> sender;
+  td::actor::ActorOwn<OverlayManager> manager;
+  td::actor::ActorId<PolicyOverlay> overlay;
+  td::actor::Scheduler scheduler({0}, true);
+  OverlayIdFull full{create_serialize_tl_object<tos_api::pub_overlay>(td::BufferSlice("peers-per-address"))};
+  auto overlay_id = full.compute_short_id();
+  scheduler.run_in_context([&] {
+    errorlog::ErrorLog::create(db);
+    keyring = keyring::Keyring::create(db);
+    adnl = adnl::Adnl::create(db, keyring.get());
+    sender = td::actor::create_actor<AddressedSender>("addressed sender", std::make_shared<plumtree_sim::SimNetwork>());
+    manager = td::actor::create_actor<OverlayManager>("address overlays", db, keyring.get(), adnl.get(), sender.get(),
+                                                      td::actor::ActorId<dht::Dht>{});
+    auto key = PrivateKey{privkeys::Ed25519::random()};
+    td::actor::send_closure(keyring, &keyring::Keyring::add_key, key, true, [](td::Result<>) {});
+    auto local = adnl::AdnlNodeIdShort{key.compute_short_id()};
+    td::actor::send_closure(adnl, &adnl::Adnl::add_id, adnl::AdnlNodeIdFull{key.compute_public_key()},
+                            adnl::TestLoopbackNetworkManager::generate_dummy_addr_list(), static_cast<td::uint8>(0));
+    OverlayOptions opts;
+    opts.enable_plumtree_broadcast_ = false;
+    opts.max_peers_ = 100;
+    opts.probe_node_capabilities_ = false;
+    auto own = td::actor::create_actor<PolicyOverlay>(
+        "address overlay", keyring.get(), adnl.get(), sender.get(), manager.get(), td::actor::ActorId<dht::Dht>{},
+        local, std::move(full), OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{}, std::vector<PublicKeyHash>{},
+        OverlayMemberCertificate{}, std::make_unique<Overlays::Callback>(), OverlayPrivacyRules{}, "address-test",
+        opts);
+    overlay = own.get();
+    td::actor::send_closure(manager, &OverlayManager::register_overlay, local, overlay_id, OverlayMemberCertificate{},
+                            std::move(own), td::uint64{0});
+  });
+  pump_scheduler(scheduler, 64);
+  // Learns `count` new peers at one host, each with a port of its own.
+  auto learn = [&](size_t count, std::string host, bool known) {
+    scheduler.run_in_context([&] {
+      for (size_t i = 0; i < count; ++i) {
+        auto key = PrivateKey{privkeys::Ed25519::random()};
+        OverlayNode node{adnl::AdnlNodeIdFull{key.compute_public_key()}, overlay_id, 0,
+                         static_cast<td::int32>(td::Clocks::system()), td::Slice{}};
+        node.update_signature(
+            key.create_decryptor().move_as_ok()->sign(node.to_sign().as_slice()).move_as_ok().as_slice());
+        auto address = host == "undefined" ? host : PSTRING() << host << ":" << 30000 + i;
+        td::actor::send_closure(sender, &AddressedSender::set_address, node.adnl_id_short(), address, known);
+        td::actor::send_closure(overlay, &PolicyOverlay::learn, std::move(node));
+      }
+    });
+    pump_scheduler(scheduler, 256);
+  };
+  auto check = [&](size_t peers, size_t probes) {
+    size_t got_peers = 0, got_probes = 0;
+    scheduler.run_in_context([&] {
+      td::actor::send_closure(overlay, &PolicyOverlay::peer_count,
+                              td::PromiseCreator::lambda([&](td::Result<size_t> r) { got_peers = r.move_as_ok(); }));
+      td::actor::send_closure(sender, &AddressedSender::probes,
+                              td::PromiseCreator::lambda([&](td::Result<size_t> r) { got_probes = r.move_as_ok(); }));
+    });
+    pump_scheduler(scheduler, 64);
+    ASSERT_EQ(got_peers, peers);
+    ASSERT_EQ(got_probes, probes);
+  };
+  // Addresses unknown at first: all are probed, and the address of the connection decides.
+  learn(14, "192.0.2.1", false);
+  check(10, 14);
+  // An address known to be full is not even probed.
+  learn(5, "192.0.2.1", true);
+  check(10, 14);
+  learn(3, "192.0.2.2", true);
+  check(13, 17);
+  // A peer whose connection has no address is not admitted.
+  learn(2, "undefined", false);
+  check(13, 19);
+  scheduler.run_in_context([&] {
+    manager.reset();
+    sender.reset();
+    adnl.reset();
+    keyring.reset();
+  });
+  pump_scheduler(scheduler, 64);
+  overlay = {};
   td::rmrf(db).ensure();
 }

@@ -114,6 +114,7 @@ void FullNodeShardImpl::create_overlay() {
   };
   overlay::OverlayOptions opts;
   opts.name_ = "shard" + shard_.to_str();
+  opts.owner_number_ = overlay_owner_number_;
   opts.announce_self_ = active_;
   opts.broadcast_speed_multiplier_ = opts_.public_broadcast_speed_multiplier_;
   opts.enable_plumtree_broadcast_ = enable_plumtree_broadcast_;
@@ -187,7 +188,8 @@ void FullNodeShardImpl::process_external_message_broadcast(PublicKeyHash src,
 }
 
 void FullNodeShardImpl::update_adnl_id(adnl::AdnlNodeIdShort adnl_id, td::Promise<td::Unit> promise) {
-  td::actor::send_closure(overlays_, &tos::overlay::Overlays::delete_overlay, adnl_id_, overlay_id_);
+  td::actor::send_closure(overlays_, &tos::overlay::Overlays::delete_numbered_overlay, adnl_id_, overlay_id_,
+                          overlay_owner_number_);
   adnl_id_ = adnl_id;
   route_.set_local_id(adnl_id);
   adnl_source_cert_.reset();
@@ -212,7 +214,8 @@ void FullNodeShardImpl::set_params(bool active, bool enable_plumtree_broadcast) 
   if (!changed) {
     return;
   }
-  td::actor::send_closure(overlays_, &tos::overlay::Overlays::delete_overlay, adnl_id_, overlay_id_);
+  td::actor::send_closure(overlays_, &tos::overlay::Overlays::delete_numbered_overlay, adnl_id_, overlay_id_,
+                          overlay_owner_number_);
   create_overlay();
 }
 
@@ -519,7 +522,8 @@ void FullNodeShardImpl::start_up() {
 void FullNodeShardImpl::tear_down() {
   query_handler_.stop();
   build_record_overlay_withdrawn();
-  td::actor::send_closure(overlays_, &tos::overlay::Overlays::delete_overlay, adnl_id_, overlay_id_);
+  td::actor::send_closure(overlays_, &tos::overlay::Overlays::delete_numbered_overlay, adnl_id_, overlay_id_,
+                          overlay_owner_number_);
 }
 
 void FullNodeShardImpl::sign_new_certificate(PublicKeyHash sign_by) {
@@ -579,35 +583,6 @@ PublicKeyHash FullNodeShardImpl::choose_outbound_source(td::uint32 payload_size,
     return adnl_source;
   }
   return local_id_;
-}
-
-void FullNodeShardImpl::sign_overlay_certificate(PublicKeyHash signed_key, td::uint32 expire_at, td::uint32 max_size,
-                                                 td::Promise<td::BufferSlice> promise) {
-  auto sign_by = sign_cert_by_;
-  if (sign_by.is_zero()) {
-    promise.set_error(td::Status::Error("Node has no key with signing authority"));
-    return;
-  }
-
-  tos::overlay::Certificate cert{sign_by, static_cast<td::int32>(expire_at), max_size,
-                                 overlay::CertificateFlags::Trusted | overlay::CertificateFlags::AllowFec,
-                                 td::BufferSlice{}};
-  auto to_sign = cert.to_sign(overlay_id_, signed_key);
-
-  auto P = td::PromiseCreator::lambda(
-      [SelfId = actor_id(this), expire_at = expire_at, max_size = max_size,
-       promise = std::move(promise)](td::Result<std::pair<td::BufferSlice, PublicKey>> R) mutable {
-        if (R.is_error()) {
-          promise.set_error(R.move_as_error_prefix("failed to create certificate: failed to sign: "));
-        } else {
-          auto p = R.move_as_ok();
-          auto c = tos::create_serialize_tl_object<tos::tos_api::overlay_certificate>(
-              p.second.tl(), static_cast<td::int32>(expire_at), max_size, std::move(p.first));
-          promise.set_value(std::move(c));
-        }
-      });
-  td::actor::send_closure(keyring_, &tos::keyring::Keyring::sign_add_get_public_key, sign_by, std::move(to_sign),
-                          std::move(P));
 }
 
 void FullNodeShardImpl::import_overlay_certificate(PublicKeyHash signed_key,
@@ -800,7 +775,8 @@ void FullNodeShardImpl::update_validators(std::vector<PublicKeyHash> public_key_
   rules_ = overlay::OverlayPrivacyRules{overlay::Overlays::max_fec_broadcast_size(),
                                         overlay::CertificateFlags::AllowFec, std::move(authorized_keys)};
   if (recreate_overlay) {
-    td::actor::send_closure(overlays_, &tos::overlay::Overlays::delete_overlay, adnl_id_, overlay_id_);
+    td::actor::send_closure(overlays_, &tos::overlay::Overlays::delete_numbered_overlay, adnl_id_, overlay_id_,
+                            overlay_owner_number_);
     create_overlay();
   } else {
     td::actor::send_closure(overlays_, &overlay::Overlays::set_privacy_rules, adnl_id_, overlay_id_, rules_);
@@ -840,7 +816,7 @@ FullNodeShardImpl::FullNodeShardImpl(
     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
     td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlExtClient> client,
     td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast,
-    std::shared_ptr<nodeinfo::DeliveryBudget> build_records)
+    std::shared_ptr<nodeinfo::DeliveryBudget> build_records, td::uint64 overlay_owner_number)
     : shard_(shard)
     , local_id_(local_id)
     , adnl_id_(adnl_id)
@@ -850,6 +826,7 @@ FullNodeShardImpl::FullNodeShardImpl(
     , validator_manager_(validator_manager)
     , client_(client)
     , full_node_(full_node)
+    , overlay_owner_number_(overlay_owner_number)
     , build_record_budget_(build_records ? std::move(build_records) : std::make_shared<nodeinfo::DeliveryBudget>())
     , active_(active)
     , enable_plumtree_broadcast_(enable_plumtree_broadcast)
@@ -865,11 +842,11 @@ td::actor::ActorOwn<FullNodeShard> FullNodeShard::create(
     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
     td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<adnl::AdnlExtClient> client,
     td::actor::ActorId<FullNode> full_node, bool active, bool enable_plumtree_broadcast,
-    std::shared_ptr<nodeinfo::DeliveryBudget> build_records) {
+    std::shared_ptr<nodeinfo::DeliveryBudget> build_records, td::uint64 overlay_owner_number) {
   return td::actor::create_actor<FullNodeShardImpl>(
       PSTRING() << "tosnode" << shard.to_str(), shard, local_id, adnl_id, zero_state_file_hash, opts,
       std::move(limiter), std::move(refusal_answers), keyring, adnl, overlays, validator_manager, client, full_node,
-      active, enable_plumtree_broadcast, std::move(build_records));
+      active, enable_plumtree_broadcast, std::move(build_records), overlay_owner_number);
 }
 
 }  // namespace fullnode

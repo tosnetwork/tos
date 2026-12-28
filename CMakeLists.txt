@@ -1289,6 +1289,30 @@ target_link_libraries(test-full-node-downloads PRIVATE full-node validator overl
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-full-node-downloads PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
+# Numbered creation and deletion of overlays: the production overlay manager
+# over a simulated transport, called directly and through the actors of the
+# public and the internal overlays.
+add_executable(test-overlay-instances test/test-td-main.cpp test/test-overlay-instances.cpp
+  test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
+target_include_directories(test-overlay-instances PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-overlay-instances PRIVATE full-node validator overlay adnl adnltest dht tos_block tos_crypto
+                      tos_mldsa44 tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common
+                      git)
+target_compile_definitions(test-overlay-instances PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+# User messages of relays in the internal overlays: production full nodes and
+# overlay actors over the production overlay manager, with messages handed over
+# in memory.
+add_executable(test-relay-externals test/test-td-main.cpp test/test-relay-externals.cpp
+  test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
+target_include_directories(test-relay-externals PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-relay-externals PRIVATE full-node validator overlay adnl adnltest dht tos_block tos_crypto
+                      tos_mldsa44 tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common
+                      git)
+target_compile_definitions(test-relay-externals PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
 # The node's own build records in the production full node and its production
 # masterchain shard actor, over a stand-in overlay manager and the test's
 # clocks: who sends, when, and that the own record reaches the cache only
@@ -1934,6 +1958,8 @@ tos_test(test-current-validator-adnl-ids)
 tos_test(test-overlay-plumtree-repair)
 tos_test(test-overlay-broadcast-capacity)
 tos_test(test-overlay-simple-broadcast-entry)
+tos_test(test-overlay-instances)
+tos_test(test-relay-externals)
 tos_test(test-download-state-budget)
 if (NOT USE_EMSCRIPTEN AND NOT EMSCRIPTEN)
   add_test(NAME streaming-boc-cell-bounds COMMAND test-download-state-budget --cell-bounds)
@@ -2660,6 +2686,8 @@ add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
   -p 9000 -d tmp-dir-test-quic-response-timeouts -f ResponseTimeout)
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
+add_test(NAME quic-sender-known-peer-address COMMAND test-quic-sender
+  -p 17000 -d tmp-dir-test-quic-known-peer-address -f KnownPeerAddress)
 add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
   -p 13000 -d tmp-dir-test-quic-dial-backoff -f DialBackoff)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
@@ -2682,6 +2710,7 @@ set_tests_properties(
   quic-half-open
   quic-retry-first
   quic-sender-basic
+  quic-sender-known-peer-address
   quic-sender-wrong-public-key
   quic-sender-default-mtu
   quic-sender-tls-key-mismatch
@@ -2692,6 +2721,8 @@ set_tests_properties(
   test-adnl-peer-pair-hardening
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
+  test-overlay-instances
+  test-relay-externals
   test-http-server-limits
   test-json-rpc-transport
   test-node-build-record

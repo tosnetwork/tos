@@ -995,6 +995,11 @@ impl StateParser {
             Ok(ConfigParamEnum::ConfigParam45(pl))
         })?;
 
+        self.parse_parameter(config, 46, |p46| {
+            let contract_address = p46.get_uint256("contract_address")?;
+            Ok(ConfigParamEnum::ConfigParam46(ValidatorRegistryConfig { contract_address }))
+        })?;
+
         self.parse_parameter(config, 49, |p| {
             let suites = p
                 .get_item("suites")?

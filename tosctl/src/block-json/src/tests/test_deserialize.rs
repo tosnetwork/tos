@@ -591,6 +591,9 @@ fn prepare_config_params() -> ConfigParams {
     let c45 = get_config_param45();
     cp.set_config(ConfigParamEnum::ConfigParam45(c45)).unwrap();
 
+    let c46 = ValidatorRegistryConfig { contract_address: UInt256::from([0x46; 32]) };
+    cp.set_config(ConfigParamEnum::ConfigParam46(c46)).unwrap();
+
     let c30 = get_config_param30();
     cp.set_config(ConfigParamEnum::ConfigParam30(c30)).unwrap();
 
@@ -617,7 +620,7 @@ fn test_config_params() {
     let cp = prepare_config_params();
 
     let check_params = |old: &ConfigParams, new: &ConfigParams| {
-        for i in 0..45 {
+        for i in 0..=46 {
             if old.config_present(i).unwrap() {
                 let old_conf = old.config(i).unwrap().unwrap();
                 let new_conf = new.config(i).unwrap().unwrap();
@@ -841,4 +844,31 @@ fn test_parse_block_proof_with_simplex_signatures() {
 
     // Verify proof_for matches
     assert_eq!(parsed_proof.proof_for, proof.proof_for);
+}
+
+// The vectors are the conformance family that pins the node's own verdicts.
+#[test]
+fn config_param_46_is_decoded_exactly_when_the_node_admits_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../test/conformance/vectors/codec/fixtures/config-param-46.jsonl");
+    let mut verdicts = [0, 0];
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        let context = &row["context"];
+        let boc = base64_decode(context["boc"].as_str().unwrap()).unwrap();
+        let mut cell = chain_block::read_single_root_boc(boc).unwrap();
+        if context["proof_child"] == true {
+            cell = cell.reference(0).unwrap();
+        }
+        let admitted = row["effects"]["outcome"] == "accepted";
+        let decoded = ConfigParamEnum::construct_from_cell_and_number(cell.clone(), 46);
+        assert_eq!(decoded.is_ok(), admitted, "{}", row["metadata"]["fixture_id"]);
+        if let Ok(param) = decoded {
+            let mut builder = BuilderData::new();
+            assert_eq!(param.write_to_cell(&mut builder).unwrap(), 46);
+            assert_eq!(builder.into_cell().unwrap().reference(0).unwrap(), cell);
+        }
+        verdicts[usize::from(admitted)] += 1;
+    }
+    assert_eq!(verdicts, [10, 4]);
 }

@@ -863,6 +863,12 @@ precompiled_smc#b0 gas_usage:uint64 = PrecompiledSmc;
 precompiled_contracts_config#c0 list:(HashmapE 256 PrecompiledSmc) = PrecompiledContractsConfig;
 _ PrecompiledContractsConfig = ConfigParam 45;
 
+// The masterchain contract in which validators register their network addresses.
+// Readers take the zero address as no registry. Every validator must run a node
+// with this schema before any value is proposed.
+val_registry_config_v1#01 contract_address:bits256 = ValRegistryConfig;
+_ ValRegistryConfig = ConfigParam 46;
+
 // Mandatory Quantum daily-auth retirement policy. Semantic checks enforce profile,
 // admitted suites and monotonic transitions in addition to this wire shape.
 auth_policy_v1#a1 network_tag:bits256 policy_sequence:uint64

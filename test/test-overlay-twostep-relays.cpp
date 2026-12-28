@@ -171,7 +171,7 @@ class Fixture {
             "relay-test", options);
         actors_.push_back(actor.get());
         td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_[i], overlay_id_,
-                                OverlayMemberCertificate{}, std::move(actor));
+                                OverlayMemberCertificate{}, std::move(actor), td::uint64{0});
       }
     });
     pump_scheduler(scheduler_, 128);

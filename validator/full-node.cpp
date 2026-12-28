@@ -18,6 +18,7 @@
     Copyright 2025-2026 TOS Blockchain Teams
 */
 #include "block/validator-session-members.h"
+#include "common/checksum.h"
 #include "common/delay.h"
 #include "common/global-version.h"
 #include "impl/out-msg-queue-proof.hpp"
@@ -195,13 +196,36 @@ void FullNodeImpl::del_collator_adnl_id(adnl::AdnlNodeIdShort id) {
 
 void FullNodeImpl::sign_shard_overlay_certificate(ShardIdFull shard_id, PublicKeyHash signed_key, td::uint32 expiry_at,
                                                   td::uint32 max_size, td::Promise<td::BufferSlice> promise) {
-  auto it = shards_.find(shard_id);
-  if (it == shards_.end() || it->second.actor.empty()) {
+  if (!shards_.contains(shard_id)) {
     promise.set_error(td::Status::Error(ErrorCode::error, "shard not found"));
     return;
   }
-  td::actor::send_closure(it->second.actor, &FullNodeShard::sign_overlay_certificate, signed_key, expiry_at, max_size,
-                          std::move(promise));
+  if (sign_cert_by_.is_zero()) {
+    promise.set_error(td::Status::Error("Node has no key with signing authority"));
+    return;
+  }
+
+  auto id = create_hash_tl_object<tos_api::tosNode_shardPublicOverlayId>(shard_id.workchain, shard_id.shard,
+                                                                         zero_state_file_hash_);
+  td::BufferSlice id_data{32};
+  id_data.as_slice().copy_from(as_slice(id));
+  auto overlay_id = overlay::OverlayIdFull{std::move(id_data)}.compute_short_id();
+  tos::overlay::Certificate cert{sign_cert_by_, static_cast<td::int32>(expiry_at), max_size,
+                                 overlay::CertificateFlags::Trusted | overlay::CertificateFlags::AllowFec,
+                                 td::BufferSlice{}};
+  auto to_sign = cert.to_sign(overlay_id, signed_key);
+  td::actor::send_closure(
+      keyring_, &tos::keyring::Keyring::sign_add_get_public_key, sign_cert_by_, std::move(to_sign),
+      [expiry_at, max_size,
+       promise = std::move(promise)](td::Result<std::pair<td::BufferSlice, PublicKey>> result) mutable {
+        if (result.is_error()) {
+          promise.set_error(result.move_as_error_prefix("failed to create certificate: failed to sign: "));
+          return;
+        }
+        auto [signature, public_key] = result.move_as_ok();
+        promise.set_value(create_serialize_tl_object<tos_api::overlay_certificate>(
+            public_key.tl(), static_cast<td::int32>(expiry_at), max_size, std::move(signature)));
+      });
 }
 
 void FullNodeImpl::import_shard_overlay_certificate(ShardIdFull shard_id, PublicKeyHash signed_key,
@@ -424,9 +448,10 @@ void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enabl
       td::actor::send_closure(keyring_, &tos::keyring::Keyring::add_key, std::move(private_key), true,
                               [](td::Result<>) {});
     }
-    info.actor = FullNodeShard::create(shard, info.local_id, adnl_id_, zero_state_file_hash_, opts_, limiter_,
-                                       refusal_answers_, keyring_, adnl_, overlays_, validator_manager_, client_,
-                                       actor_id(this), active, enable_plumtree_broadcast, build_record_budget_);
+    info.actor =
+        FullNodeShard::create(shard, info.local_id, adnl_id_, zero_state_file_hash_, opts_, limiter_, refusal_answers_,
+                              keyring_, adnl_, overlays_, validator_manager_, client_, actor_id(this), active,
+                              enable_plumtree_broadcast, build_record_budget_, ++last_shard_actor_number_);
     if (!validator_transport_roots_.empty()) {
       td::actor::send_closure(info.actor, &FullNodeShard::update_validators, validator_transport_roots_, sign_cert_by_);
     }
@@ -455,18 +480,93 @@ void FullNodeImpl::relay_external_message_to_fast_sync(ShardIdFull shard, td::Bu
   if (!opts_.public_rebroadcast_enabled_ || opts_.config_.ext_messages_broadcast_disabled_) {
     return;
   }
-  auto target = fast_sync_overlays_.choose_overlay(shard).first;
-  if (!target.empty()) {
-    td::actor::send_closure(target, &FullNodeFastSyncOverlay::send_external_message, std::move(data));
+  send_external_message_to_fast_sync(shard, std::move(data));
+}
+
+void FullNodeImpl::send_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) {
+  // For user messages a member certificate is enough. Blocks and finality are
+  // sent by validators only.
+  auto target = fast_sync_overlays_.choose_overlay(shard, /*require_validator=*/false).first;
+  if (target.empty()) {
+    external_message_stats_.refuse(ExternalMessageStats::Refusal::NoInternalOverlay);
+    return;
   }
+  td::actor::send_closure(target, &FullNodeFastSyncOverlay::send_external_message, std::move(data));
+}
+
+ExternalMessageDedup::Sender FullNodeImpl::external_message_sender(PublicKeyHash src) const {
+  if (fast_sync_overlays_.is_validator(src)) {
+    return ExternalMessageDedup::Sender::Validator;
+  }
+  return opts_.approved_relays_.contains(src) ? ExternalMessageDedup::Sender::ApprovedRelay
+                                              : ExternalMessageDedup::Sender::Other;
 }
 
 void FullNodeImpl::receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) {
-  if (!opts_.config_.ext_messages_broadcast_disabled_) {
-    td::actor::ask(validator_manager_, &ValidatorManagerInterface::new_external_message_broadcast, std::move(data), 0,
-                   td::optional<PublicKeyHash>{src})
-        .detach();
+  // The overlay delivers what has just passed the check below. That is not
+  // another message.
+  if (external_message_sender(src) != ExternalMessageDedup::Sender::Validator &&
+      external_messages_.has_passed(td::sha256_bits256(data.as_slice()), td::Time::now())) {
+    return;
   }
+  admit_external_message(src, std::move(data), [](td::Result<td::Unit>) {});
+}
+
+void FullNodeImpl::check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast,
+                                             td::Promise<td::Unit> promise) {
+  auto message = fetch_tl_object<tos_api::tosNode_externalMessageBroadcast>(std::move(broadcast), true);
+  if (message.is_error()) {
+    external_message_stats_.refuse(ExternalMessageStats::Refusal::NotUserMessage);
+    promise.set_error(td::Status::Error(ErrorCode::notready, "only validators send this kind of broadcast"));
+    return;
+  }
+  admit_external_message(src, std::move(message.move_as_ok()->message_->data_), std::move(promise));
+}
+
+void FullNodeImpl::admit_external_message(PublicKeyHash src, td::BufferSlice data, td::Promise<td::Unit> promise) {
+  const auto sender = external_message_sender(src);
+  const auto hash = td::sha256_bits256(data.as_slice());
+  VLOG(FULL_NODE_DEBUG) << "Received external message in internal overlay from " << src << ", hash=" << hash.to_hex()
+                        << ", size=" << data.size();
+  if (sender == ExternalMessageDedup::Sender::ApprovedRelay) {
+    ++external_message_stats_.from_relays;
+  }
+  if (opts_.config_.ext_messages_broadcast_disabled_) {
+    external_message_stats_.refuse(ExternalMessageStats::Refusal::Disabled);
+    promise.set_error(td::Status::Error(ErrorCode::notready, "rebroadcasting external messages is disabled"));
+    return;
+  }
+  auto [answer, token] = external_messages_.begin(hash, sender, src, td::Time::now(), promise);
+  switch (answer) {
+    case ExternalMessageDedup::Answer::Duplicate:
+      external_message_stats_.refuse(ExternalMessageStats::Refusal::Duplicate);
+      promise.set_error(td::Status::Error(ErrorCode::notready, "duplicate external message"));
+      return;
+    case ExternalMessageDedup::Answer::NoPlace:
+      external_message_stats_.refuse(ExternalMessageStats::Refusal::NoPlace);
+      promise.set_error(td::Status::Error(ErrorCode::notready, "too many external messages are being checked"));
+      return;
+    case ExternalMessageDedup::Answer::Check:
+      break;
+  }
+  // The manager answers, or drops the promise, which answers with an error. So
+  // the place is given back in every case.
+  td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::new_external_message_broadcast,
+                          std::move(data), 0, td::optional<PublicKeyHash>{src},
+                          td::PromiseCreator::lambda([SelfId = actor_id(this), token = token](td::Result<td::Unit> R) {
+                            td::actor::send_closure(SelfId, &FullNodeImpl::external_message_checked, token,
+                                                    std::move(R));
+                          }));
+}
+
+void FullNodeImpl::external_message_checked(ExternalMessageDedup::Token token, td::Result<td::Unit> result) {
+  // The message is recorded as passed before the overlay hears of it: the
+  // overlay then delivers it here.
+  auto promise = external_messages_.finish(token, result.is_ok(), td::Time::now());
+  if (result.is_error()) {
+    external_message_stats_.refuse(ExternalMessageStats::Refusal::CheckFailed);
+  }
+  promise.set_result(std::move(result));
 }
 
 void FullNodeImpl::send_ext_message(AccountIdPrefixFull dst, td::BufferSlice data) {
@@ -483,6 +583,9 @@ void FullNodeImpl::send_ext_message(AccountIdPrefixFull dst, td::BufferSlice dat
       }
     }
   }
+
+  // A relay hands what its own clients send to the validators directly too.
+  relay_external_message_to_fast_sync(dst.as_leaf_shard(), data.clone());
 
   if (!skip_public) {
     auto shard = get_shard(dst);
@@ -857,6 +960,17 @@ void FullNodeImpl::collect(metrics::MetricsPromise promise) {
   for (auto &family : sent.families) {
     set.families.push_back(std::move(family));
   }
+  set.families.push_back(metrics::MetricFamily::make_scalar("externals_from_relays_total", "counter",
+                                                            static_cast<double>(external_message_stats_.from_relays)));
+  metrics::MetricFamily refused{.name = "externals_refused", .type = "counter", .help = std::nullopt, .metrics = {}};
+  for (std::size_t i = 0; i < ExternalMessageStats::kRefusals; i++) {
+    const auto reason = static_cast<ExternalMessageStats::Refusal>(i);
+    refused.metrics.push_back(metrics::Metric{
+        .suffix = "total",
+        .label_set = {{{"reason", ExternalMessageStats::name(reason).str()}}},
+        .samples = {{.label_set = {}, .value = static_cast<double>(external_message_stats_.refused_for(reason))}}});
+  }
+  set.families.push_back(std::move(refused));
   promise.set_value(std::move(set));
 }
 
