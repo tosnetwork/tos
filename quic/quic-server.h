@@ -217,11 +217,9 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // connection's life (see network_source_key and QuicBudgetSource).
     virtual td::Status on_connected(QuicConnectionId cid, td::SecureString local_public_key,
                                     td::SecureString peer_public_key, bool is_outbound, const std::string &source) = 0;
-    virtual td::Status on_stream(QuicConnectionId cid, QuicStreamID sid, td::BufferSlice data, bool is_end) = 0;
-    // Where the peer of an established connection is: told after on_connected,
-    // and again each time the transport has accepted that the peer moved.
-    virtual void on_remote_address(QuicConnectionId cid, const td::IPAddress &address) {
-    }
+    // `from` is where the datagram that brought the data came from.
+    virtual td::Status on_stream(QuicConnectionId cid, QuicStreamID sid, td::BufferSlice data, bool is_end,
+                                 const td::IPAddress &from) = 0;
     virtual void on_closed(QuicConnectionId cid) = 0;
     virtual void on_stream_closed(QuicConnectionId cid, QuicStreamID sid) = 0;
     virtual void set_stream_options(QuicConnectionId cid, QuicStreamID sid, StreamOptions options) {
@@ -371,8 +369,6 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     }
     std::unique_ptr<QuicConnectionPImpl> impl_;
     td::IPAddress remote_address;
-    // Where the peer is now, as last told to the callback.
-    td::IPAddress current_address;
     // The connection's initial-source allowance: the source key of the
     // address it was established from, which its inbound slot and transport
     // memory are counted under. Never recomputed from remote_address, so a
@@ -461,7 +457,6 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
   size_t max_refused_sources() const;
   QuicConnectionOptions build_connection_options(std::string source) const;
   bool handle_expiry(ConnectionState &state);
-  void report_moved_peer(ConnectionState &state);
   void log_conn_stats(ConnectionState &state, const char *reason);
 
   td::UdpSocketFd fd_;

@@ -57,7 +57,8 @@ class QuicSender::ServerCallback final : public QuicServer::Callback {
     return td::Status::OK();
   }
 
-  td::Status on_stream(QuicConnectionId cid, QuicStreamID sid, td::BufferSlice data, bool is_end) override {
+  td::Status on_stream(QuicConnectionId cid, QuicStreamID sid, td::BufferSlice data, bool is_end,
+                       const td::IPAddress &from) override {
     TRY_RESULT(r, get_or_admit_stream(cid, sid));
     auto [state_ptr, inserted, local_id, peer_id] = r;
     auto &state = *state_ptr;
@@ -130,14 +131,11 @@ class QuicSender::ServerCallback final : public QuicServer::Callback {
     // The payload carries its charge with it, through the sender's mailbox
     // and on until it is consumed.
     auto charge = state.take_byte_charge();
-    td::actor::send_closure(sender_, &QuicSender::on_stream_complete, cid, sid, std::move(complete_data),
+    td::actor::send_closure(sender_, &QuicSender::on_stream_complete, cid, sid, from, std::move(complete_data),
                             std::move(memory_token), std::move(charge));
     return td::Status::OK();
   }
 
-  void on_remote_address(QuicConnectionId cid, const td::IPAddress &address) override {
-    td::actor::send_closure(sender_, &QuicSender::on_remote_address, cid, address);
-  }
   void on_closed(QuicConnectionId cid) override {
     erase_connection(cid);
     td::actor::send_closure(sender_, &QuicSender::on_closed, cid);
@@ -453,8 +451,8 @@ class QuicSender::ServerCallback final : public QuicServer::Callback {
       // peer withholding it cannot keep the slot after its stream failed.
       timeout_heap_.insert(td::Timestamp::in(2.0).at(), &state);
     }
-    td::actor::send_closure(sender_, &QuicSender::on_stream_complete, state.cid, state.sid, std::move(error),
-                            td::MemoryTrackerToken{}, QuicInboundByteCharge{});
+    td::actor::send_closure(sender_, &QuicSender::on_stream_complete, state.cid, state.sid, td::IPAddress{},
+                            std::move(error), td::MemoryTrackerToken{}, QuicInboundByteCharge{});
   }
 };
 
@@ -1133,6 +1131,18 @@ void QuicSender::update_replacements(const Connection *just_dialled) {
     }
     return &entry->current;
   };
+  // A dial to an address that is not stated any more ends here. The peer keeps one connection from this
+  // node, the last whose handshake completes, so this one would cost it the good one.
+  for (const auto &[path, replacement] : replacements_) {
+    const auto &dialling = replacement.dialling;
+    if (!dialling || dialling->is_ready || !by_cid_.contains(dialling->cid)) {
+      continue;
+    }
+    auto *entry = authoritative_endpoint(path.second);
+    if (entry == nullptr || entry->current.address != dialling->remote) {
+      td::actor::send_closure(dialling->server, &QuicServer::close_connection, dialling->cid);
+    }
+  }
   std::erase_if(replacements_,
                 [&](const auto &entry) { return !entry.second.dialling && target_of(entry.first) == nullptr; });
   next_replacement_at_ = {};
@@ -1189,6 +1199,8 @@ td::actor::Task<td::Unit> QuicSender::replace_connection(AdnlPath path, std::sha
       // The old connection has gone meanwhile, and callers already wait for a dial of their own.
       td::actor::send_closure(fresh->server, &QuicServer::close_connection, fresh->cid);
     } else {
+      // The peer has dropped the old connection by now, so this one is used even if the stated address
+      // changed at the last moment.
       std::shared_ptr<Connection> old;
       if (it != outbound_.end()) {
         old = std::move(it->second);
@@ -1206,12 +1218,6 @@ td::actor::Task<td::Unit> QuicSender::replace_connection(AdnlPath path, std::sha
   co_return td::Unit{};
 }
 
-void QuicSender::on_remote_address(QuicConnectionId cid, td::IPAddress address) {
-  if (auto it = by_cid_.find(cid); it != by_cid_.end() && !it->second->is_outbound) {
-    it->second->remote = address;
-  }
-}
-
 void QuicSender::record_answer(const Connection &connection) {
   // The table may have come, or changed, since the dial. What the answer proves is the address the
   // connection goes to, so it counts for the present version only if that is the address stated now.
@@ -1221,11 +1227,10 @@ void QuicSender::record_answer(const Connection &connection) {
   }
 }
 
-void QuicSender::record_query(const Connection &connection) {
-  if (auto it = endpoints_.find(connection.path.second); it != endpoints_.end()) {
-    path_proofs_[connection.path].in = PathProof{.version = it->second.version_of_source(connection.remote),
-                                                 .remote = connection.remote,
-                                                 .at = td::Timestamp::now()};
+void QuicSender::record_query(const AdnlPath &path, const td::IPAddress &from) {
+  if (auto it = endpoints_.find(path.second); it != endpoints_.end()) {
+    path_proofs_[path].in =
+        PathProof{.version = it->second.version_of_source(from), .remote = from, .at = td::Timestamp::now()};
   }
 }
 
@@ -1348,8 +1353,9 @@ void QuicSender::on_connected(td::actor::ActorId<QuicServer> server, QuicConnect
   }
 }
 
-void QuicSender::on_stream_complete(QuicConnectionId cid, QuicStreamID stream_id, td::Result<td::BufferSlice> r_data,
-                                    td::MemoryTrackerToken memory_token, QuicInboundByteCharge charge) {
+void QuicSender::on_stream_complete(QuicConnectionId cid, QuicStreamID stream_id, td::IPAddress from,
+                                    td::Result<td::BufferSlice> r_data, td::MemoryTrackerToken memory_token,
+                                    QuicInboundByteCharge charge) {
   (void)memory_token;
   auto it = by_cid_.find(cid);
   if (it == by_cid_.end()) {
@@ -1387,6 +1393,9 @@ void QuicSender::on_stream_complete(QuicConnectionId cid, QuicStreamID stream_id
     auto req_R = fetch_tl_object<tos_api::quic_Request>(data.clone(), true);
     if (req_R.is_ok()) {
       auto request = req_R.move_as_ok();
+      if (request->get_id() == tos_api::quic_query::ID) {
+        record_query(connection->path, from);
+      }
       tos_api::downcast_call(*request, [&](auto &query) { on_request(connection, stream_id, query, charge); });
       return;
     }
@@ -1449,7 +1458,6 @@ void QuicSender::on_closed(QuicConnectionId cid) {
 
 void QuicSender::on_request(std::shared_ptr<Connection> connection, QuicStreamID stream_id, tos_api::quic_query &query,
                             QuicInboundByteCharge &charge) {
-  record_query(*connection);
   on_inbound_query(connection, stream_id, std::move(query.data_), std::move(charge)).start_immediate().detach();
 }
 
