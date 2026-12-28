@@ -584,16 +584,18 @@ TEST(AuthPolicy, schema_admits_the_frozen_record) {
   ASSERT_TRUE(!block::gen::ConfigParam{48}.validate_ref(1024, vm::CellBuilder{}.finalize()));
 }
 
-TEST(AuthPolicy, full_configuration_installation) {
+namespace {
+
+// A complete configuration that valid_config_data accepts, and the address of its configuration contract.
+vm::Dictionary full_configuration(td::Bits256& address) {
   auto path =
       std::filesystem::path(__FILE__).parent_path().parent_path() / "tosctl/src/executor/real_boc/default_config.boc";
   auto file = td::read_file(path.string());
-  ASSERT_TRUE(file.is_ok());
+  CHECK(file.is_ok());
   auto decoded = vm::std_boc_deserialize(file.move_as_ok());
-  ASSERT_TRUE(decoded.is_ok());
+  CHECK(decoded.is_ok());
   auto wrapper = vm::load_cell_slice(decoded.move_as_ok());
-  td::Bits256 address;
-  ASSERT_TRUE(wrapper.fetch_bits_to(address));
+  CHECK(wrapper.fetch_bits_to(address));
   vm::Dictionary configuration{wrapper.fetch_ref(), 32};
   vm::CellBuilder addr;
   addr.store_bits(address.cbits(), 256);
@@ -630,6 +632,14 @@ TEST(AuthPolicy, full_configuration_installation) {
         set.store_long_bool(1, 16) && set.store_long_bool(1, 16) && set.store_long_bool(1, 64) &&
         set.store_long_bool(1, 1) && set.store_ref_bool(validators.get_root_cell()));
   CHECK(configuration.set_ref(td::BitArray<32>{34}, set.finalize()));
+  return configuration;
+}
+
+}  // namespace
+
+TEST(AuthPolicy, full_configuration_installation) {
+  td::Bits256 address;
+  auto configuration = full_configuration(address);
   ASSERT_TRUE(block::valid_config_data(configuration.get_root_cell(), address));
   auto candidate = auth_config(auth_policy_cell());
   vm::Dictionary additions{candidate, 32};
@@ -788,6 +798,96 @@ TEST(GasPrices, trailing_data_is_not_admitted) {
           }
         }
       }
+    }
+  }
+}
+
+namespace {
+
+// val_registry_config_v1#01 contract_address:bits256
+td::Ref<vm::Cell> registry_value(int fill, int tag = 1, int address_bits = 256, int refs = 0) {
+  vm::CellBuilder cb;
+  CHECK(cb.store_long_bool(tag, 8));
+  for (int i = 0; i < address_bits; i++) {
+    CHECK(cb.store_long_bool(fill, 1));
+  }
+  for (int i = 0; i < refs; i++) {
+    CHECK(cb.store_ref_bool(vm::CellBuilder{}.finalize()));
+  }
+  return cb.finalize();
+}
+
+// Every value differs in one place from an accepted one. The last two are special cells: a library cell,
+// which has exactly the size of the value, and a pruned branch that stands for an accepted value.
+std::vector<std::pair<std::string, td::Ref<vm::Cell>>> malformed_registry_values() {
+  vm::CellBuilder library;
+  CHECK(library.store_long_bool(2, 8) && library.store_bits_bool(registry_value(1)->get_hash().bits(), 256));
+  return {{"one bit more", registry_value(1, 1, 257)},
+          {"one bit less", registry_value(1, 1, 255)},
+          {"no address", registry_value(1, 1, 0)},
+          {"empty cell", vm::CellBuilder{}.finalize()},
+          {"a reference", registry_value(1, 1, 256, 1)},
+          {"tag 0", registry_value(1, 0)},
+          {"tag 2", registry_value(1, 2)},
+          {"library cell", library.finalize(true)},
+          {"pruned branch", vm::CellBuilder::do_create_pruned_branch(registry_value(1), 1)}};
+}
+
+td::Ref<vm::Cell> with_registry(vm::Dictionary configuration, td::Ref<vm::Cell> value) {
+  if (value.not_null()) {
+    CHECK(configuration.set_ref(td::BitArray<32>{46}, std::move(value)));
+  }
+  return configuration.get_root_cell();
+}
+
+}  // namespace
+
+// The collator and the validator refuse a whole block when either check fails.
+TEST(ValidatorRegistry, address_can_be_absent_added_changed_and_removed) {
+  td::Bits256 address;
+  auto configuration = full_configuration(address);
+  auto absent = with_registry(configuration, {});
+  auto zero = with_registry(configuration, registry_value(0));
+  auto set = with_registry(configuration, registry_value(1));
+  for (const auto& root : {absent, zero, set}) {
+    ASSERT_TRUE(block::valid_config_data(root, address));
+  }
+  expect_ok(block::valid_config_transition(absent, set));
+  expect_ok(block::valid_config_transition(set, zero));
+  expect_ok(block::valid_config_transition(set, absent));
+}
+
+TEST(ValidatorRegistry, malformed_values_are_refused) {
+  td::Bits256 address;
+  auto configuration = full_configuration(address);
+  for (const auto& [what, value] : malformed_registry_values()) {
+    if (block::gen::ConfigParam{46}.validate_ref(1024, value) ||
+        block::valid_config_data(with_registry(configuration, value), address)) {
+      LOG(FATAL) << "accepted: " << what;
+    }
+  }
+}
+
+TEST(ValidatorRegistry, reader_returns_the_address_or_nothing_or_an_error) {
+  td::Bits256 address;
+  auto configuration = full_configuration(address);
+  auto read = [&](td::Ref<vm::Cell> value) {
+    auto config = block::Config::unpack_config(with_registry(configuration, std::move(value)), address);
+    CHECK(config.is_ok());
+    return config.ok()->get_validator_registry_address();
+  };
+  for (const auto& value : {td::Ref<vm::Cell>{}, registry_value(0)}) {
+    auto unset = read(value);
+    ASSERT_TRUE(unset.is_ok());
+    ASSERT_TRUE(!unset.ok());
+  }
+  auto set = read(registry_value(1));
+  ASSERT_TRUE(set.is_ok());
+  ASSERT_TRUE(bool(set.ok()));
+  ASSERT_EQ(td::Bits256::ones(), set.ok().value());
+  for (const auto& [what, value] : malformed_registry_values()) {
+    if (read(value).is_ok()) {
+      LOG(FATAL) << "read: " << what;
     }
   }
 }
