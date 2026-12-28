@@ -44,14 +44,19 @@ std::optional<td::IPAddress> advertised_address(const std::vector<adnl::AdnlNode
   return result;
 }
 
-Reason own_reason(const RegistryReport &report) {
+// What is wrong before a row is looked at: without a readable table there may be no rows at all.
+Reason table_reason(const RegistrySnapshot &snapshot) {
   // An old state says little about the addresses of today.
-  if (report.snapshot->dial_only) {
+  if (snapshot.dial_only) {
     return Reason::catching_up;
   }
-  if (report.snapshot->status != Status::ok) {
+  if (snapshot.status != Status::ok) {
     return Reason::table;
   }
+  return snapshot.alternate_set ? Reason::alternate_set : Reason::none;
+}
+
+Reason own_reason(const RegistryReport &report) {
   if (report.row->state == RegistryRow::State::missing) {
     return Reason::no_row;
   }
@@ -73,7 +78,11 @@ RegistryReport make_registry_report(std::shared_ptr<const RegistrySnapshot> snap
   RegistryReport report;
   report.snapshot = std::move(snapshot);
   report.validator_id = local.validator_id;
-  const auto *row = local.validator_id ? report.snapshot->find(*local.validator_id) : nullptr;
+  if (!local.validator_id) {
+    return report;
+  }
+  report.reason = table_reason(*report.snapshot);
+  const auto *row = report.snapshot->find(*local.validator_id);
   if (row == nullptr) {
     return report;
   }
@@ -83,7 +92,9 @@ RegistryReport make_registry_report(std::shared_ptr<const RegistrySnapshot> snap
     return report;
   }
   report.configured = advertised_address(ids, local, allow_private);
-  report.reason = own_reason(report);
+  if (report.reason == Reason::none) {
+    report.reason = own_reason(report);
+  }
   return report;
 }
 
@@ -95,6 +106,8 @@ std::string registry_reason_name(const RegistryReport &report) {
       return "catching_up";
     case Reason::table:
       return registry_status_name(report.snapshot->status);
+    case Reason::alternate_set:
+      return "alternate_set";
     case Reason::ambiguous_config:
       return "ambiguous_config";
     case Reason::no_row:

@@ -32,9 +32,10 @@ struct RegistryLocal {
 // The registry as this node sees it, together with what is wrong with its own row.
 struct RegistryReport {
   enum class Reason {
-    none,              // registered as configured, or not a member of the current or the next set
-    catching_up,       // the state is an old one, so the row is shown and not judged
+    none,              // registered as configured, not a member of the current or the next set, or no validator
+    catching_up,       // the state is an old one, so it is shown and not judged
     table,             // the registry itself is not usable; the status says why
+    alternate_set,     // parameter 35 or 37 is present, so no node uses the registry
     ambiguous_config,  // the node does not advertise exactly one public QUIC address
     no_row,            // the owner has not named an operator
     no_address,        // the operator has not set an address

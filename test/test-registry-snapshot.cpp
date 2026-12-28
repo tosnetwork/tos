@@ -894,6 +894,10 @@ RegistryReport report_of(const Chain &chain, const RegistryLocal &local, bool al
   return make_registry_report(std::make_shared<RegistrySnapshot>(chain.read(reader, dial_only)), local, allow_private);
 }
 
+bool shows_mismatch(const RegistryReport &report) {
+  return registry_metrics(report).render().find("registry_own_mismatch 1") != std::string::npos;
+}
+
 std::string reason_of(const Chain &chain, const RegistryLocal &local, bool allow_private = false) {
   return registry_reason_name(report_of(chain, local, allow_private));
 }
@@ -960,10 +964,6 @@ TEST(RegistryStatus, a_port_that_wraps_to_zero_is_no_address) {
 // The state may be from before the address was registered.
 TEST(RegistryStatus, the_own_row_is_shown_but_not_judged_while_catching_up) {
   auto chain = Chain::with(kFour, {{1, {kPublicIp, 1001, 11}}, {2, {0, 0, 12}}, {4, {kPrivateIp, 1004, 14}}});
-  auto metric = [](const RegistryReport &report) {
-    auto text = registry_metrics(report).render();
-    return text.find("registry_own_mismatch 1") != std::string::npos;
-  };
   const auto other = ip4(kPublicIp, 7);
   const std::map<unsigned, std::string> reasons{{1, "mismatch"}, {2, "no_address"}, {3, "no_row"}, {4, "mismatch"}};
   for (const auto &[validator, reason] : reasons) {
@@ -972,10 +972,10 @@ TEST(RegistryStatus, the_own_row_is_shown_but_not_judged_while_catching_up) {
     auto answer = create_address_status(behind);
     ASSERT_EQ("catching_up", answer->reason_);
     ASSERT_TRUE(answer->dial_only_);
-    ASSERT_TRUE(!metric(behind));
+    ASSERT_TRUE(!shows_mismatch(behind));
     const auto after = report_of(chain, local);
     ASSERT_EQ(reason, registry_reason_name(after));
-    ASSERT_TRUE(metric(after));
+    ASSERT_TRUE(shows_mismatch(after));
     // Everything that was read is the same in both answers.
     auto judged = create_address_status(after);
     ASSERT_EQ(judged->operator_, answer->operator_);
@@ -988,7 +988,7 @@ TEST(RegistryStatus, the_own_row_is_shown_but_not_judged_while_catching_up) {
   chain.registry().kind = Chain::Account::Kind::frozen;
   const auto behind = report_of(chain, local_node(1, {{101, {other}}}), false, true);
   ASSERT_EQ("catching_up", registry_reason_name(behind));
-  ASSERT_TRUE(!metric(behind));
+  ASSERT_TRUE(!shows_mismatch(behind));
 }
 
 TEST(RegistryStatus, a_member_of_the_previous_set_alone_has_nothing_to_register) {
@@ -1003,6 +1003,57 @@ TEST(RegistryStatus, the_state_of_the_table_comes_first) {
   auto chain = Chain::with(kFour, kFourRows);
   chain.registry().kind = Chain::Account::Kind::frozen;
   ASSERT_EQ("not_active", reason_of(chain, local_node(1, {{101, {ip4(kPublicIp, 7)}}})));
+}
+
+// A table that cannot be read has no rows, and that must not look like a node without a problem.
+TEST(RegistryStatus, a_table_without_rows_is_a_problem_of_every_validator) {
+  const auto local = local_node(1, {{101, {ip4(kPublicIp, 1001)}}});
+  auto check = [&](const std::string &expected, const RegistrySnapshot &snapshot) {
+    ASSERT_TRUE(snapshot.rows.empty());
+    auto shared = std::make_shared<RegistrySnapshot>(snapshot);
+    const auto report = make_registry_report(shared, local, false);
+    ASSERT_EQ(expected, registry_reason_name(report));
+    ASSERT_EQ(expected, create_address_status(report)->reason_);
+    ASSERT_TRUE(shows_mismatch(report));
+    // A node that does not validate cannot do anything about it.
+    ASSERT_TRUE(!shows_mismatch(make_registry_report(shared, RegistryLocal{}, false)));
+    // An old state is no reason for an alert.
+    shared->dial_only = true;
+    const auto behind = make_registry_report(shared, local, false);
+    ASSERT_EQ("catching_up", registry_reason_name(behind));
+    ASSERT_TRUE(!shows_mismatch(behind));
+  };
+  RegistryReader reader{{}};
+  auto chain = Chain::with(kFour, kFourRows);
+  // The state, a validator set, and a set that is too large.
+  check("unreadable", reader.read(vm::CellBuilder().finalize(), chain.block(), 1001, false, td::Timestamp::now()));
+  chain.params[34] = vm::CellBuilder().store_long(0, 8).finalize();
+  check("unreadable", chain.read(reader));
+  std::vector<Member> many;
+  for (unsigned i = 1; i <= 22; i++) {
+    many.push_back({i, 100 + i, 10});
+  }
+  chain.params[34] = validator_set(many);
+  check("too_many_members", chain.read(reader));
+}
+
+TEST(RegistryStatus, a_matching_row_is_not_enough_with_an_alternate_set) {
+  const auto local = local_node(1, {{101, {ip4(kPublicIp, 1001)}}});
+  for (int number : {35, 37}) {
+    auto chain = Chain::with(kFour, kFourRows);
+    ASSERT_EQ("", reason_of(chain, local));
+    chain.params[number] = validator_set({{9, 109}});
+    auto report = report_of(chain, local);
+    ASSERT_EQ("alternate_set", registry_reason_name(report));
+    ASSERT_TRUE(shows_mismatch(report));
+    // What is wrong with the registry itself comes first, and without one nothing is wrong.
+    chain.registry().kind = Chain::Account::Kind::frozen;
+    ASSERT_EQ("not_active", reason_of(chain, local));
+    chain.params.erase(46);
+    report = report_of(chain, local);
+    ASSERT_EQ("unset", registry_reason_name(report));
+    ASSERT_TRUE(!shows_mismatch(report));
+  }
 }
 
 TEST(RegistryStatus, the_answer_holds_what_was_read) {

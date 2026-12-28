@@ -231,11 +231,12 @@ others dial the node's transport identities in parameters 34 and 36. That is the
 | Reason | What to do |
 | --- | --- |
 | `none` | Nothing: it is registered as configured, or the account is in neither set |
-| `catching_up` | Wait: `dial_only=yes`, the state is an old one. The row is shown and not judged |
+| `catching_up` | Wait: `dial_only=yes`, the state is an old one. It is shown and not judged |
 | `no_row` | The owner names an operator |
 | `ambiguous_config` | Correct the node's configuration: these identities must advertise exactly one address, the same for all, and a public one with a port. An address whose port plus 1000 is 65536 has none |
 | `no_address`, `mismatch` | The operator sets the address |
-| another status | The registry itself is not usable |
+| `alternate_set` | Wait: parameter 35 or 37 is present, so no node relies on the registry until it is gone |
+| another status | The registry itself is not usable, whether or not the account has a row. `unset`: this network has none |
 
 `not_registered` lists every member of the three sets without a usable address.
 
