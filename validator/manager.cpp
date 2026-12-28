@@ -3771,6 +3771,11 @@ void ValidatorManagerImpl::get_registry_snapshot(td::Promise<std::shared_ptr<con
 }
 
 bool ValidatorManagerImpl::registry_catching_up() {
+  // Startup sets both before it applies a block. The registry must not be what depends on that order:
+  // a manager that has no block of the shard client yet is not in sync.
+  if (!shard_client_handle_ || !last_known_key_block_handle_) {
+    return true;
+  }
   return registry_catch_up_.dial_only(classify_startup_sync(), startup_catchup_.active(), last_masterchain_seqno_,
                                       last_known_key_block_handle_->id().seqno(), td::Timestamp::now());
 }
