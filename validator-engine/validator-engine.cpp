@@ -3723,8 +3723,8 @@ void ValidatorEngine::issue_shard_overlay_certificates() {
     auto signed_key = target.pubkey_hash();
     for (auto shard : shards) {
       td::actor::send_closure(
-          full_node_, &tos::validator::fullnode::FullNode::sign_shard_overlay_certificate, shard, signed_key,
-          expire_at, max_size,
+          full_node_, &tos::validator::fullnode::FullNode::sign_shard_overlay_certificate, shard, signed_key, expire_at,
+          max_size,
           [src, target, shard, signed_key, issue_by, expire_at, max_size,
            quic = quic_.get()](td::Result<td::BufferSlice> R) mutable {
             if (R.is_error()) {
