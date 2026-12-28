@@ -161,12 +161,27 @@ void FullNodeImpl::got_build_record_neighbours(td::uint64 token, td::Result<Buil
 
 void FullNodeImpl::arm_build_record_timer() {
   const double in = build_record_sender_.next_wakeup() - build_record_clock_.monotonic();
-  alarm_timestamp() = td::Timestamp::in(in > 0 ? in : 0);
+  build_record_wakeup_at_ = td::Timestamp::in(in > 0 ? in : 0);
+  arm_alarm();
 }
 
 void FullNodeImpl::alarm() {
-  alarm_timestamp() = td::Timestamp::never();
-  build_record_send_tick();
+  if (sync_completed_at_ && sync_completed_at_.is_in_past()) {
+    if (sync_promise_) {
+      sync_promise_.set_value(td::Unit());
+    }
+    sync_completed_at_ = td::Timestamp::never();
+  }
+  if (build_record_wakeup_at_ && build_record_wakeup_at_.is_in_past()) {
+    build_record_wakeup_at_ = td::Timestamp::never();
+    build_record_send_tick();
+  }
+  arm_alarm();
+}
+
+void FullNodeImpl::arm_alarm() {
+  alarm_timestamp() = build_record_wakeup_at_;
+  alarm_timestamp().relax(sync_completed_at_);
 }
 
 void FullNodeImpl::add_collator_adnl_id(adnl::AdnlNodeIdShort id) {
@@ -262,13 +277,58 @@ void FullNodeImpl::del_custom_overlay(std::string name, td::Promise<td::Unit> pr
 }
 
 void FullNodeImpl::initial_read_complete(BlockHandle top_handle) {
-  auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Unit> R) {
-    R.ensure();
-    td::actor::send_closure(SelfId, &FullNodeImpl::sync_completed);
-  });
-  auto it = shards_.find(ShardIdFull{masterchainId});
-  CHECK(it != shards_.end() && !it->second.actor.empty());
-  td::actor::send_closure(it->second.actor, &FullNodeShard::set_handle, top_handle, std::move(P));
+  CHECK(!handle_);
+  handle_ = std::move(top_handle);
+  // Without a value the promise was dropped together with this actor.
+  sync_promise_ = [SelfId = actor_id(this)](td::Result<td::Unit> R) {
+    if (R.is_ok()) {
+      td::actor::send_closure(SelfId, &FullNodeImpl::sync_completed);
+    }
+  };
+  get_next_blocks_loop().start().detach_ensure("get_next_blocks_loop");
+
+  sync_completed_at_ = td::Timestamp::in(opts_.initial_sync_delay_);
+  alarm_timestamp().relax(sync_completed_at_);
+}
+
+td::actor::Task<> FullNodeImpl::get_next_blocks_loop() {
+  CHECK(handle_);
+  td::uint32 attempt = 0;
+  while (true) {
+    ++attempt;
+    auto [task, promise] = td::actor::StartedTask<BlockHandle>::make_bridge();
+    auto shard = get_shard(ShardIdFull{masterchainId});
+    if (shard.empty()) {
+      promise.set_error(td::Status::Error(ErrorCode::notready, "masterchain shard not ready"));
+    } else {
+      td::actor::send_closure(shard, &FullNodeShard::download_next_blocks, handle_, std::move(promise));
+    }
+    auto R = co_await std::move(task).wrap();
+    if (R.is_error()) {
+      auto S = R.move_as_error();
+      if (S.code() != ErrorCode::notready && S.code() != ErrorCode::timeout) {
+        VLOG(FULL_NODE_WARNING) << "failed to download next block after " << handle_->id() << ": " << S;
+      } else {
+        if ((attempt % 128) == 0) {
+          VLOG(FULL_NODE_INFO) << "failed to download next block after " << handle_->id() << ": " << S;
+        } else {
+          VLOG(FULL_NODE_DEBUG) << "failed to download next block after " << handle_->id() << ": " << S;
+        }
+      }
+      co_await td::actor::coro_sleep(td::Timestamp::in(0.1));
+      continue;
+    }
+    attempt = 0;
+    handle_ = R.move_as_ok();
+    if (sync_promise_) {
+      if (handle_->unix_time() > td::Clocks::system() - 300) {
+        sync_promise_.set_value(td::Unit());
+      } else {
+        sync_completed_at_ = td::Timestamp::in(opts_.initial_sync_delay_);
+        alarm_timestamp().relax(sync_completed_at_);
+      }
+    }
+  }
 }
 
 void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std::set<ShardIdFull> shards_to_monitor) {
