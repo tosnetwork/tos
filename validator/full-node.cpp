@@ -413,7 +413,7 @@ void FullNodeImpl::send_external_message_to_fast_sync(ShardIdFull shard, td::Buf
 
 td::Status FullNodeOptions::add_approved_relay(std::set<PublicKeyHash> &relays, td::Slice id) {
   td::Bits256 value;
-  if (id.size() != 64 || value.from_hex(id) != 256) {
+  if (value.from_hex(id) != 256) {
     return td::Status::Error("a relay is named by its ADNL id, 64 hexadecimal digits");
   }
   const PublicKeyHash relay{value};
