@@ -107,6 +107,8 @@ Ed25519 keys are managed via Transit engine. Blobs are stored in KV v2 engine.
 
 **One name, one entry.** A key pair and a blob cannot have the same ID. `NewOnly` and `generate_secret()` refuse every ID that is in use. The other modes refuse to replace a key pair by a blob or a blob by a key pair.
 
+**Import and replace.** A key pair that is not extractable is imported as a key that the server never exports. `CreateOrReplace` and `ReplaceExists` add a new version to an imported key. The server cannot replace a key that it generated, or change the export setting of a key. Such a call fails and changes nothing: delete the key first or use another ID.
+
 **Interrupted writes.** An entry is written in two steps, first the secret and then its metadata. If the second step is missing, the entry does not appear in listings and does not load.
 
 - Repeat `put()` (`NewOnly` or `CreateOrReplace`) with the same secret to finish the entry. The stored secret is compared with the given one, a key pair by its public key. If they differ, the call fails with "already exists" (code 101) and changes nothing.
