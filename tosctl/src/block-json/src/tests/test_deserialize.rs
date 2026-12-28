@@ -591,6 +591,9 @@ fn prepare_config_params() -> ConfigParams {
     let c45 = get_config_param45();
     cp.set_config(ConfigParamEnum::ConfigParam45(c45)).unwrap();
 
+    let c46 = ValidatorRegistryConfig { contract_address: UInt256::from([0x46; 32]) };
+    cp.set_config(ConfigParamEnum::ConfigParam46(c46)).unwrap();
+
     let c30 = get_config_param30();
     cp.set_config(ConfigParamEnum::ConfigParam30(c30)).unwrap();
 
@@ -617,7 +620,7 @@ fn test_config_params() {
     let cp = prepare_config_params();
 
     let check_params = |old: &ConfigParams, new: &ConfigParams| {
-        for i in 0..45 {
+        for i in 0..=46 {
             if old.config_present(i).unwrap() {
                 let old_conf = old.config(i).unwrap().unwrap();
                 let new_conf = new.config(i).unwrap().unwrap();
