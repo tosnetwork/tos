@@ -745,6 +745,10 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
     last_known_key_block_handle_ = handle;
     promise.set_value(td::Unit());
   }
+  // The periodic alarm. In a running node the first waiter starts it, and it then repeats itself.
+  void run_alarm() {
+    alarm();
+  }
   // Applies a masterchain key block at `height`, as block application does.
   void advance_key(Snapshot snapshot, BlockSeqno height, double age, td::Promise<td::Unit> promise) {
     install_tip(std::move(snapshot), height, age, true);
@@ -1099,6 +1103,9 @@ class Fixture {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::key_block, seqno, std::move(p));
     });
   }
+  void run_alarm() {
+    scheduler_.step([&] { td::actor::send_closure(manager_, &StartupCatchupManagerProbe::run_alarm); });
+  }
   void known_key_block(BlockSeqno seqno) {
     ask<td::Unit>([&](td::Promise<td::Unit> p) {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::known_key_block, seqno, std::move(p));
@@ -1391,7 +1398,7 @@ TEST(StartupCatchupManager, RegistryWatcherFollowsTheLastState) {
   ASSERT_TRUE(!f.registry_snapshot()->dial_only);
   f.set_tip(snapshot, 1006, kStale);
   f.known_key_block(1010);
-  f.run_for(5.0);
+  f.run_alarm();
   auto again = f.registry_snapshot();
   ASSERT_EQ(1006u, again->mc_block.seqno());
   ASSERT_TRUE(again->dial_only);
