@@ -70,3 +70,4 @@ fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44
 tl_api = { path = "../../tl/api" }
 adnl = { path = "../../adnl", features = ["server"] }
 async-trait = "0.1"
+tos_sandbox = { path = "../../sandbox" }

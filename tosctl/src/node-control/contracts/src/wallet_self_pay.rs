@@ -121,6 +121,37 @@ pub fn address(init: &StateInit) -> anyhow::Result<MsgAddressInt> {
     Ok(MsgAddressInt::with_params(0, cell.repr_hash())?)
 }
 
+/// The stored fields of an active wallet. Its message counter is not part of a signed
+/// request and is not returned.
+pub struct WalletState {
+    pub version: u8,
+    pub wallet_id: u32,
+    pub retired: u16,
+    pub epoch: u64,
+    pub primary_nonce: u64,
+    pub rescue_nonce: u64,
+    pub authority: Cell,
+}
+
+impl WalletState {
+    pub fn read(data: Cell) -> anyhow::Result<Self> {
+        let mut state = SliceData::load_cell(data)?;
+        let version = state.get_next_byte()?;
+        let _seqno = state.get_next_u32()?;
+        let state_fields = Self {
+            version,
+            wallet_id: state.get_next_u32()?,
+            retired: state.get_next_u16()?,
+            epoch: state.get_next_u64()?,
+            primary_nonce: state.get_next_u64()?,
+            rescue_nonce: state.get_next_u64()?,
+            authority: state.checked_drain_reference()?,
+        };
+        ensure!(state.is_empty_cell(), "unexpected self-pay wallet state fields");
+        Ok(state_fields)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum PaymentRole {

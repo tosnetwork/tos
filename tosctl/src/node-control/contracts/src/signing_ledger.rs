@@ -1,0 +1,350 @@
+// Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
+//! The record of every request a Quantum self-pay wallet has signed.
+//!
+//! A signature stays usable until its deadline whether or not anybody remembers it, so
+//! the record is on disk before a signature leaves this machine. The rules here decide
+//! when another signature is allowed:
+//!
+//! - one slot (network, wallet, authority, epoch, role, nonce) carries one request, until
+//!   that request is proven to have expired unused;
+//! - one operation is signed again, by either key, only after every earlier request for it
+//!   is proven to have expired unused;
+//! - an order that may still execute is not signed a second time under another name;
+//! - a proven state older than one seen before is not signed for.
+//!
+//! The file holds no secrets. All of its users must share one file per wallet; an
+//! exclusive lock keeps two of them from signing at the same time.
+
+use crate::MasterchainCheckpoint;
+use crate::owner_orders::{OwnerOrder, check_name};
+use crate::wallet_self_pay::PaymentRole;
+use anyhow::{Context, ensure};
+use fs2::FileExt;
+use secrets_vault::private_file::{prepare_parent, read_regular, write_private_atomic};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+const SCHEMA: &str = "tos-owner-ledger-v1";
+const MAX_LEDGER_BYTES: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotRole {
+    Daily,
+    Rescue,
+}
+
+impl From<PaymentRole> for SlotRole {
+    fn from(role: PaymentRole) -> Self {
+        match role {
+            PaymentRole::Primary => Self::Daily,
+            PaymentRole::Rescue => Self::Rescue,
+        }
+    }
+}
+
+/// The one place in the wallet's history a request can be used at. The network and the
+/// wallet are the same for the whole file.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slot {
+    pub authority_hash: String,
+    pub epoch: u64,
+    pub role: SlotRole,
+    pub nonce: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedRecord {
+    pub operation: String,
+    pub order: OwnerOrder,
+    pub slot: Slot,
+    pub deadline: u32,
+    pub request_hash: String,
+    /// The complete signed message, in base64. After an unknown result only these bytes
+    /// may be sent again.
+    pub message_boc: String,
+    /// Set once a proven state showed that the request expired unused. Its slot may be
+    /// used by another request afterwards, and the nonce alone would then mislead.
+    pub proven_expired: bool,
+}
+
+/// The wallet as one proof showed it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalletObservation {
+    pub seqno: u32,
+    pub root_hash: String,
+    pub file_hash: String,
+    /// Time of the block that holds the wallet's state. The wallet's later transactions
+    /// all have this time or a later one.
+    pub account_utime: u32,
+    pub active: bool,
+    pub authority_hash: String,
+    pub epoch: u64,
+    pub primary_nonce: u64,
+    pub rescue_nonce: u64,
+}
+
+impl WalletObservation {
+    pub fn checkpoint(&self) -> MasterchainCheckpoint {
+        MasterchainCheckpoint {
+            seqno: self.seqno,
+            root_hash: self.root_hash.clone(),
+            file_hash: self.file_hash.clone(),
+        }
+    }
+
+    fn nonce(&self, role: SlotRole) -> u64 {
+        match role {
+            SlotRole::Daily => self.primary_nonce,
+            SlotRole::Rescue => self.rescue_nonce,
+        }
+    }
+
+    pub fn slot(&self, role: SlotRole) -> Slot {
+        Slot {
+            authority_hash: self.authority_hash.clone(),
+            epoch: self.epoch,
+            role,
+            nonce: self.nonce(role),
+        }
+    }
+}
+
+/// What a proven state says about an earlier request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fate {
+    /// It can still execute, or may have done so after the proven state.
+    Open,
+    /// The wallet moved past its nonce: a request of this slot was executed.
+    Used,
+    /// The authority changed. It cannot execute any more, but may have done so before.
+    Superseded,
+    /// It was never executed, and never will be.
+    Expired,
+}
+
+pub fn fate(record: &SignedRecord, state: &WalletObservation) -> Fate {
+    let slot = &record.slot;
+    if record.proven_expired {
+        return Fate::Expired;
+    }
+    if slot.epoch != state.epoch || slot.authority_hash != state.authority_hash {
+        return Fate::Superseded;
+    }
+    match state.nonce(slot.role).cmp(&slot.nonce) {
+        std::cmp::Ordering::Greater => Fate::Used,
+        // The contract accepts a request only while its deadline is later than the block.
+        std::cmp::Ordering::Equal if state.account_utime >= record.deadline => Fate::Expired,
+        std::cmp::Ordering::Equal | std::cmp::Ordering::Less => Fate::Open,
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerWallet {
+    pub address: String,
+    pub global_id: i32,
+    pub namespace: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LedgerFile {
+    schema: String,
+    wallet: LedgerWallet,
+    latest: Option<WalletObservation>,
+    records: Vec<SignedRecord>,
+}
+
+#[derive(Debug)]
+pub struct SigningLedger {
+    path: PathBuf,
+    contents: LedgerFile,
+    /// Held for as long as this value lives.
+    _lock: File,
+}
+
+impl SigningLedger {
+    /// Open the ledger of `wallet` and lock it. A missing file is an error unless the
+    /// caller says that this wallet has never signed here: starting over silently would
+    /// forget requests that can still execute.
+    pub fn open(path: &Path, wallet: &LedgerWallet, create: bool) -> anyhow::Result<Self> {
+        ensure!(path.is_absolute(), "the ledger path must be absolute");
+        let name = path.file_name().context("the ledger path names no file")?;
+        let path = prepare_parent(path)?.join(name);
+        let mut lock_name = name.to_os_string();
+        lock_name.push(".lock");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path.with_file_name(lock_name))
+            .context("cannot open the ledger's lock file")?;
+        FileExt::try_lock_exclusive(&lock)
+            .context("another process is using this wallet's signing ledger")?;
+        let contents = match path.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(!create, "the signing ledger {} already exists", path.display());
+                ensure!(meta.len() <= MAX_LEDGER_BYTES, "the signing ledger is too large");
+                // The parser's own message can quote the file; the path may name a wrong one.
+                let contents: LedgerFile =
+                    serde_json::from_str(&read_regular(&path)?).map_err(|error| {
+                        anyhow::anyhow!(
+                            "the signing ledger is damaged at line {}; do not sign without it",
+                            error.line()
+                        )
+                    })?;
+                ensure!(contents.schema == SCHEMA, "unsupported signing ledger format");
+                ensure!(
+                    contents.wallet == *wallet,
+                    "the signing ledger belongs to another wallet or network"
+                );
+                contents
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(
+                    create,
+                    "there is no signing ledger at {}; restore it, or pass --new-ledger if this \
+                     machine never signed for or submitted orders of this wallet",
+                    path.display()
+                );
+                LedgerFile {
+                    schema: SCHEMA.to_owned(),
+                    wallet: wallet.clone(),
+                    latest: None,
+                    records: Vec::new(),
+                }
+            }
+            Err(error) => return Err(error).context("cannot read the signing ledger"),
+        };
+        let ledger = Self { path, contents, _lock: lock };
+        if create {
+            ledger.store(&ledger.contents)?;
+        }
+        Ok(ledger)
+    }
+
+    fn store(&self, contents: &LedgerFile) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec_pretty(contents)?;
+        ensure!(
+            u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_LEDGER_BYTES),
+            "the signing ledger is full"
+        );
+        write_private_atomic(&self.path, &bytes).context("cannot store the signing ledger")
+    }
+
+    pub fn latest(&self) -> Option<&WalletObservation> {
+        self.contents.latest.as_ref()
+    }
+
+    /// Take over a newly proven state, or refuse one that is older than, or in conflict
+    /// with, what this ledger has already seen.
+    pub fn observe(&mut self, state: &WalletObservation) -> anyhow::Result<()> {
+        if let Some(latest) = &self.contents.latest {
+            ensure!(
+                state.seqno >= latest.seqno,
+                "the proven state is older than one this ledger has seen; prepare a new request"
+            );
+            ensure!(
+                state.seqno != latest.seqno || state.checkpoint() == latest.checkpoint(),
+                "the proof names another block at a height this ledger has seen"
+            );
+            ensure!(
+                state.active || !latest.active,
+                "this wallet was active and is not initialized now. Its first keys could take it \
+                 over again: do not sign, and check the account"
+            );
+            ensure!(
+                state.account_utime >= latest.account_utime && state.epoch >= latest.epoch,
+                "the proven wallet state went back"
+            );
+            if state.epoch == latest.epoch {
+                ensure!(
+                    state.authority_hash == latest.authority_hash
+                        && state.primary_nonce >= latest.primary_nonce
+                        && state.rescue_nonce >= latest.rescue_nonce,
+                    "the proven wallet state went back"
+                );
+            }
+        }
+        let mut next = self.contents.clone();
+        for record in &mut next.records {
+            record.proven_expired = fate(record, state) == Fate::Expired;
+        }
+        next.latest = Some(state.clone());
+        self.store(&next)?;
+        self.contents = next;
+        Ok(())
+    }
+
+    /// The signed message already recorded for exactly this request.
+    pub fn stored(&self, request_hash: &str) -> Option<&SignedRecord> {
+        self.contents.records.iter().find(|record| record.request_hash == request_hash)
+    }
+
+    /// Whether a new request may be signed in `slot`, judged by the latest proven state.
+    pub fn admit(&self, operation: &str, order: &OwnerOrder, slot: &Slot) -> anyhow::Result<()> {
+        check_name(operation, "the operation id")?;
+        let state = self.contents.latest.as_ref().context("the ledger has seen no wallet state")?;
+        ensure!(*slot == state.slot(slot.role), "the request is not for the wallet's next nonce");
+        for record in &self.contents.records {
+            let fate = fate(record, state);
+            if record.operation == operation {
+                match fate {
+                    Fate::Expired => {}
+                    Fate::Used => anyhow::bail!(
+                        "the operation {operation} was already executed by the wallet; look at \
+                         its result, and use a new operation id for a new order"
+                    ),
+                    Fate::Superseded => anyhow::bail!(
+                        "the operation {operation} was signed under an earlier wallet authority \
+                         and may have been executed; look at its result first"
+                    ),
+                    Fate::Open => anyhow::bail!(
+                        "the operation {operation} is signed and its result is not known; send \
+                         the same signed file again, or wait until it is proven expired"
+                    ),
+                }
+            }
+            if fate == Fate::Open {
+                ensure!(
+                    record.slot != *slot,
+                    "the wallet's next nonce is signed for the operation {}; send that signed \
+                     file again, or wait until it is proven expired",
+                    record.operation
+                );
+                ensure!(
+                    record.order != *order,
+                    "the same order is signed as the operation {} and its result is not known",
+                    record.operation
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Store a signed request. When this returns, the record is on disk; only then may the
+    /// signature be handed out or sent.
+    pub fn record(&mut self, record: SignedRecord) -> anyhow::Result<()> {
+        ensure!(
+            self.stored(&record.request_hash).is_none() && !record.proven_expired,
+            "this request is already in the signing ledger"
+        );
+        self.admit(&record.operation, &record.order, &record.slot)?;
+        let mut next = self.contents.clone();
+        next.records.push(record);
+        self.store(&next)?;
+        self.contents = next;
+        Ok(())
+    }
+}

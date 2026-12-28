@@ -210,6 +210,7 @@ pub struct ProvenGetterProvider {
     config: ProofVerifierConfig,
     anchor: AnchorRecord,
     clock: LocalClock,
+    save_material: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ProvenGetterProvider {
@@ -262,12 +263,24 @@ impl ProvenGetterProvider {
         let anchor: AnchorRecord =
             serde_json::from_slice(&text).context("proof anchor file is malformed")?;
         anchor.validate().context("proof anchor file is invalid")?;
-        Ok(Self { config: config.clone(), anchor, clock: Arc::new(system_clock) })
+        Ok(Self {
+            config: config.clone(),
+            anchor,
+            clock: Arc::new(system_clock),
+            save_material: None,
+        })
     }
 
     /// Replaces the local clock live reads are judged against.
     pub fn with_clock(mut self, clock: LocalClock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Keep the proof material of the next read in `directory`, which must not exist yet.
+    /// Another machine can then repeat the read at the same block without a network.
+    pub fn saving_material_to(mut self, directory: PathBuf) -> Self {
+        self.save_material = Some(directory);
         self
     }
 
@@ -439,6 +452,9 @@ impl ProvenGetterProvider {
                 .as_deref()
                 .context("live proven reads need a configured live state file")?;
             command.arg("--state").arg(state);
+        }
+        if let Some(directory) = &self.save_material {
+            command.arg("--save-material").arg(directory);
         }
         command
             .arg("--min-interval-ms")

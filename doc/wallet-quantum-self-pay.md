@@ -140,6 +140,160 @@ zerostate. It restores the backup into a second vault before broadcasting the
 next payment. The retained evidence binds both exact CLI messages to the
 finalized wallet transactions and the recipients' balances.
 
+## Order a staking pool from an offline machine
+
+A self-pay wallet can own a single-nominator pool. The pool knows only the owner's
+address: whoever holds the wallet's daily key can withdraw the principal, name another
+operator and replace the pool's code. Use a separate wallet for this purpose. Do not pay
+everyday bills with it, do not install it on a phone, and keep its daily key only on a
+signing machine that has no network and an encrypted disk. Keep the 24 words on paper.
+
+`wallet owner` splits an order into three commands:
+
+| Command | Machine | What it does |
+| --- | --- | --- |
+| `prepare` | online | Reads proven state and writes a request directory with its proofs |
+| `sign` | offline | Checks the proofs, rebuilds the request, shows it, asks, and signs |
+| `submit` | online | Sends exactly the signed bytes and reads the result at the target account |
+
+The orders are `deploy-pool` (with the first deposit), `deposit`, `withdraw`,
+`change-operator`, `register` (the validator registry, through the pool) and `transfer`
+(to an active account in workchain 0).
+
+### Files to provision
+
+Add the pools to the wallet's public identity file, on both machines:
+
+```json
+"pools": [{ "name": "main", "initial_operator": "-1:<64 hex digits>" }]
+```
+
+`initial_operator` is the operator the pool was, or will be, created with. It fixes the
+pool's address together with the wallet address and the pool code, so do not change it when
+the operator changes later. The commands compute the address and never read it from a file.
+
+Write an owner configuration on each machine. Copy it by a trusted way, never together
+with a request.
+
+```json
+{
+  "schema": "tos-owner-config-v1",
+  "global_id": 0,
+  "namespace": "<ConfigParam 48 tag, 64 hex digits>",
+  "registry": "-1:<64 hex digits>",
+  "ledger": "/absolute/path/owner-ledger.json",
+  "proof": {
+    "executable": "/absolute/path/tos-proof-verify",
+    "anchor_file": "/absolute/path/anchor.json",
+    "timeout_seconds": 60
+  },
+  "online": {
+    "liteserver_config": "/absolute/path/global.config.json",
+    "live_state_file": "/absolute/path/live-state.json",
+    "live_max_age_seconds": 60
+  }
+}
+```
+
+The signing machine's file must not have the `online` section; `sign` refuses it. `registry`
+is needed only for `register`.
+
+The daily key comes from the vault that `VAULT_URL` names. These commands accept only a
+vault in a local file (`file://`) and refuse a remote one.
+
+### One order from start to end
+
+```sh
+# Online. The first use on a machine needs --new-ledger once.
+"$wallet_tosctl" wallet owner prepare --quantum-identity wallet-identity.json \
+  --owner-config owner-online.json --operation 2027-01-deposit-1 --output request-1 \
+  deposit --pool main --amount-nanotos 250000000000000
+
+# Offline, with the directory request-1 on removable media.
+"$wallet_tosctl" wallet owner sign --quantum-identity wallet-identity.json \
+  --owner-config owner-offline.json --request request-1 --output signed-1.json
+
+# Online, with signed-1.json.
+"$wallet_tosctl" wallet owner submit --quantum-identity wallet-identity.json \
+  --owner-config owner-online.json --signed signed-1.json
+```
+
+The other orders replace the last line of `prepare`:
+
+```sh
+deploy-pool --pool main --amount-nanotos 250000000000000
+withdraw --pool main --amount-nanotos 1000000000000
+change-operator --pool main --new-operator "$NEW_OPERATOR"
+register --pool main --operator "$OPERATOR" --address 203.0.113.7:30303
+register --pool main --operator "$OPERATOR" --no-address
+transfer --to "$RECIPIENT_RAW_ADDRESS" --amount-nanotos 1000000000
+```
+
+`--operation` is your own name for one piece of business, up to 64 letters, digits, dots,
+underscores and dashes. Keep the same name when you prepare the same business again: the
+ledger uses it to stop a second payment.
+
+`sign` prints every value it is about to sign: the order, the destination, the amounts, the
+key, the nonce, the deadline and the age of the state. Compare them with what you intended,
+then type the operation name. No option skips this step.
+
+A signature is valid for 1,800 seconds after the proven state unless `--valid-for` says
+otherwise (600 to 3,600). `sign` refuses when fewer than 300 seconds are left, so carry the
+request to the signing machine without delay and keep that machine's clock right.
+
+### What the signing machine checks
+
+It trusts its own identity file and configuration and nothing that is written in the
+request. It verifies the proofs against its own zerostate anchor, takes the authority, the
+epoch and the nonce from them, builds the complete request again, and signs only when the
+received bytes are identical. A different destination, amount, mode or flag, a second action,
+attached code, another currency or a trailing byte is refused. For `register` this covers the
+message inside the pool's message as well.
+
+### Results
+
+`submit` prints one JSON line. Only `confirmed` ends with exit status 0.
+
+| Result | Meaning | What to do |
+| --- | --- | --- |
+| `confirmed` | The target account shows the effect | Nothing |
+| `failed` | The wallet used the request, and the target shows that the order did not happen | Read `detail`; give a new order under a new name |
+| `expired` | The deadline passed and the wallet never used the request | Prepare it again under the same name |
+| `unknown` | The evidence does not decide it | Run `submit` again with the same signed file |
+
+After `unknown`, never prepare the business under another name. The pool pays at most its
+balance less 1 TOS, so `detail` of a withdrawal shows the amount that really arrived.
+
+### The signing ledger
+
+Each machine records every signed request before the signature leaves it, and the newest
+wallet state it has seen. The ledger refuses:
+
+- an older state than one it has seen;
+- a second request for a nonce until the first one has provably expired;
+- an operation that was used, or that may still be used, also through the other key;
+- the same order under another name while the first is open;
+- a second process at the same time.
+
+A missing ledger is an error, because an empty one would forget these facts. Give
+`--new-ledger` only for a wallet that never signed on that machine. Do not use
+`self-pay-send` for a wallet with a ledger: the ledger does not see its payments.
+
+### The rescue key
+
+`--rescue` on `prepare` asks for the rescue key's signature. v2 and v3 wallets support it
+here; v1 wallets are refused. The wallet contract does not read the network's AUTH policy
+(ConfigParam 48) for this key, so a missing or different policy is shown and does not stop
+the order. The daily key requires a matching policy.
+
+### Limits
+
+- `sign` cannot prove that a pool does not exist yet. A `deploy-pool` order for an existing
+  pool of yours adds a deposit to it.
+- The orders work only while the wallet has the keys of its identity file. A wallet whose
+  keys were replaced is refused.
+- `register` depends on the validator registry contract being deployed.
+
 ## Identity and wire format
 
 All integers use big-endian bit encoding. Every listed cell is ordinary and
