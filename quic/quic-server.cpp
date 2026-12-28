@@ -803,9 +803,27 @@ void QuicServer::set_ip_allowlist(td::uint64 generation, QuicIpAllowlist allowli
       }
     }
     erase_pending_connections();
+    drop_unlisted_egress();
     update_alarm();
   }
   done.set_value(td::Unit());
+}
+
+void QuicServer::drop_unlisted_egress() {
+  size_t kept = pending_batch_sent_;
+  for (size_t i = pending_batch_sent_; i < pending_batch_count_; i++) {
+    if (!options_.ip_allowlist.value().allows(*egress_messages_[i].to)) {
+      egress_batch_owners_[i].reset();
+      continue;
+    }
+    if (kept != i) {
+      // A message refers to its address and data, which stay where they are until the batch is over.
+      egress_messages_[kept] = egress_messages_[i];
+      egress_batch_owners_[kept] = std::move(egress_batch_owners_[i]);
+    }
+    kept++;
+  }
+  pending_batch_count_ = kept;
 }
 
 void QuicServer::log_unlisted_summary() {
@@ -1108,13 +1126,26 @@ void QuicServer::drain_ingress() {
     }
     ingress_stats_.syscalls++;
 
+    // Nothing below looks into a datagram from outside the allowlist.
+    std::array<bool, kIngressBatch> is_listed{};
+    for (size_t i = 0; i < cnt; i++) {
+      if (ingress_errors_[i].is_error()) {
+        continue;
+      }
+      is_listed[i] = options_.ip_allowlist.value().allows(ingress_msg_[i].address);
+      if (!is_listed[i]) {
+        unlisted_dropped_unlogged_++;
+        log_unlisted_summary();
+      }
+    }
+
     // Debug: log recvmmsg batch details periodically
     static std::atomic<size_t> ingress_log_counter = 0;
     if ((ingress_log_counter.fetch_add(1, std::memory_order_relaxed) & 0x3FFF) == 0) {
       std::map<QuicConnectionId, size_t> conn_to_idx;
       std::vector<size_t> packet_conn_idx(cnt);
       for (size_t i = 0; i < cnt; i++) {
-        if (ingress_errors_[i].is_ok()) {
+        if (is_listed[i]) {
           auto vc = VersionCid::from_datagram(ingress_messages_[i].data);
           if (vc.is_ok()) {
             auto [it, inserted] = conn_to_idx.try_emplace(vc.ok().dcid, conn_to_idx.size());
@@ -1144,9 +1175,7 @@ void QuicServer::drain_ingress() {
         LOG(DEBUG) << "dropping inbound packet from " << ingress_msg_[i].address << ": " << ingress_errors_[i];
         continue;
       }
-      if (!options_.ip_allowlist.value().allows(ingress_msg_[i].address)) {
-        unlisted_dropped_unlogged_++;
-        log_unlisted_summary();
+      if (!is_listed[i]) {
         continue;
       }
       ingress_msg_[i].storage = ingress_messages_[i].data;
@@ -1231,11 +1260,13 @@ bool QuicServer::flush_pending() {
     return true;
   }
 
+  auto pending = td::Span<td::UdpSocketFd::OutboundMessage>(egress_messages_.data() + pending_batch_sent_,
+                                                            pending_batch_count_ - pending_batch_sent_);
+  if (options_.block_outgoing_batch_for_test && options_.block_outgoing_batch_for_test(pending)) {
+    return false;
+  }
   size_t sent_count = 0;
-  auto status =
-      fd_.send_messages(td::Span<td::UdpSocketFd::OutboundMessage>(egress_messages_.data() + pending_batch_sent_,
-                                                                   pending_batch_count_ - pending_batch_sent_),
-                        sent_count);
+  auto status = fd_.send_messages(pending, sent_count);
 
   egress_stats_.syscalls++;
   for (size_t i = pending_batch_sent_; i < pending_batch_sent_ + sent_count; i++) {
