@@ -454,25 +454,31 @@ class QuicSender::ServerCallback final : public QuicServer::Callback {
   }
 };
 
-td::Result<td::IPAddress> QuicSender::get_ip_address(const adnl::AdnlNode &node) {
-  const adnl::AdnlAddressList &addr_list = node.addr_list();
+std::vector<td::IPAddress> QuicSender::dialed_addresses(const adnl::AdnlAddressList &addr_list) {
   if (!addr_list.quic_addrs().empty()) {
-    td::IPAddress ip = addr_list.quic_addrs()[0];
-    LOG(DEBUG) << "Quic addr of " << node.compute_short_id() << " is " << ip.get_ip_str() << ":" << ip.get_port();
-    return ip;
+    return addr_list.quic_addrs();
   }
+  std::vector<td::IPAddress> result;
   for (const auto &addr : addr_list.adnl_addrs()) {
     auto r_ip = addr->to_ip_address();
     if (r_ip.is_ok() && r_ip.ok().get_port() != 0) {
       td::IPAddress ip = r_ip.move_as_ok();
       ip.set_port((ip.get_port() + NODE_PORT_OFFSET) % 65536);
-      LOG(DEBUG) << "Quic addr of " << node.compute_short_id() << " is " << ip.get_ip_str() << ":" << ip.get_port()
-                 << " (computed from adnl addr)";
-      return ip;
+      result.push_back(ip);
     }
   }
-  LOG(DEBUG) << "No quic addr for " << node.compute_short_id();
-  return td::Status::Error("no valid ip address");
+  return result;
+}
+
+td::Result<td::IPAddress> QuicSender::get_ip_address(const adnl::AdnlNode &node) {
+  auto addresses = dialed_addresses(node.addr_list());
+  if (addresses.empty()) {
+    LOG(DEBUG) << "No quic addr for " << node.compute_short_id();
+    return td::Status::Error("no valid ip address");
+  }
+  const auto &ip = addresses[0];
+  LOG(DEBUG) << "Quic addr of " << node.compute_short_id() << " is " << ip.get_ip_str() << ":" << ip.get_port();
+  return ip;
 }
 
 QuicSender::QuicSender(td::actor::ActorId<adnl::AdnlPeerTable> adnl, td::actor::ActorId<keyring::Keyring> keyring,

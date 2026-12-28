@@ -5173,10 +5173,9 @@ void ValidatorEngine::update_registry_local() {
   }
   for (const auto &[id, cat] : config_.adnl_ids) {
     auto &addresses = local.quic_addresses[tos::adnl::AdnlNodeIdShort{id}];
-    for (const auto &[_, addr] : config_.quic_addrs) {
-      if (addr.cats.contains(cat) || addr.priority_cats.contains(cat)) {
-        addresses.push_back(addr.in_addr);
-      }
+    // The list this identity announces, as add_adnl() hands it over.
+    if (auto it = addr_lists_.find(cat); it != addr_lists_.end()) {
+      addresses = tos::quic::QuicSender::dialed_addresses(it->second);
     }
   }
   if (!(local == registry_local_)) {

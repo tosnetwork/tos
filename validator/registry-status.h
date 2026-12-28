@@ -21,7 +21,7 @@ namespace tos::validator {
 struct RegistryLocal {
   // The staking account the node is bound to; empty on a node that does not validate.
   std::optional<ValidatorId> validator_id;
-  // For each configured transport identity, the QUIC addresses it advertises.
+  // For each configured transport identity, the addresses other nodes dial it at over QUIC.
   std::map<adnl::AdnlNodeIdShort, std::vector<td::IPAddress>> quic_addresses;
 
   bool operator==(const RegistryLocal &other) const {

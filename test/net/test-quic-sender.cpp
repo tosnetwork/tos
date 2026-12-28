@@ -1332,6 +1332,24 @@ void jump_time_by(double dt) {
 
 }  // namespace
 
+// The rule by which a node is dialed. The registry status compares it with the registered address.
+TEST(QuicSender, DialedAddresses) {
+  auto ip = [](int port) {
+    td::IPAddress address;
+    address.init_ipv4_port("8.8.8.8", port).ensure();
+    return address;
+  };
+  adnl::AdnlAddressList list;
+  ASSERT_TRUE(QuicSender::dialed_addresses(list).empty());
+  list.add_udp_adnl_address(ip(30001)).ensure();
+  ASSERT_TRUE(QuicSender::dialed_addresses(list) == std::vector<td::IPAddress>{ip(31001)});
+  list.add_udp_adnl_address(ip(30002)).ensure();
+  ASSERT_TRUE((QuicSender::dialed_addresses(list) == std::vector<td::IPAddress>{ip(31001), ip(31002)}));
+  // An explicit address replaces the computed ones.
+  list.add_quic_addr(ip(5)).ensure();
+  ASSERT_TRUE(QuicSender::dialed_addresses(list) == std::vector<td::IPAddress>{ip(5)});
+}
+
 TEST(QuicSender, BasicQuery) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     auto a = co_await t.create_node("a", next_port());

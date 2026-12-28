@@ -226,8 +226,10 @@ validator=5500000000000000000000000000000000000000000000000000000000000000 row=n
 registered=none configured=8.8.8.8:30303 reason=no_address
 ```
 
-`reason` compares the row of the node's own staking account with the QUIC address the node
-advertises for its transport identities in parameters 34 and 36:
+`reason` compares the row of the node's own staking account with the QUIC address at which
+others dial the node's transport identities in parameters 34 and 36. That is the address of
+`add-quic-addr` when one is configured, and otherwise the node's address with its port plus
+1000:
 
 | Reason | What to do |
 | --- | --- |

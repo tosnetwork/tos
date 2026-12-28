@@ -2660,6 +2660,8 @@ add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
 add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
   -p 13000 -d tmp-dir-test-quic-dial-backoff -f DialBackoff)
+add_test(NAME quic-sender-dialed-addresses COMMAND test-quic-sender
+  -p 13500 -d tmp-dir-test-quic-dialed-addresses -f DialedAddresses)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
 set_tests_properties(
   quic-test-ports
@@ -2686,6 +2688,7 @@ set_tests_properties(
   quic-sender-response-timeouts
   quic-sender-restart
   quic-sender-dial-backoff
+  quic-sender-dialed-addresses
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
   test-overlay-broadcast-capacity
