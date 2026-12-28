@@ -138,6 +138,7 @@ jobs:
           test-adnl-peer-pair-hardening \
           test-adnl-network-manager \
           test-quic-endpoints \
+          test-transport-isolation \
           test-overlay-broadcast-capacity \
           test-overlay-simple-broadcast-entry \
           test-http-server-limits \
@@ -181,6 +182,7 @@ jobs:
             "test-adnl-peer-pair-hardening",
             "test-adnl-network-manager",
             "test-quic-endpoints",
+            "test-transport-isolation",
             "test-overlay-broadcast-capacity",
             "test-overlay-simple-broadcast-entry",
             "test-http-server-limits",

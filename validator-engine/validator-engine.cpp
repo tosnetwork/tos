@@ -2466,16 +2466,17 @@ void ValidatorEngine::started_adnl() {
 
 void ValidatorEngine::add_dht(tos::PublicKeyHash id) {
   if (dht_server_) {
-    dht_nodes_[id] =
-        tos::dht::Dht::create(tos::adnl::AdnlNodeIdShort{id}, db_root_, dht_config_, keyring_.get(), adnl_.get())
-            .ensure()
-            .move_as_ok();
+    dht_nodes_[id] = tos::dht::Dht::create(tos::adnl::AdnlNodeIdShort{id}, db_root_, dht_config_, keyring_.get(),
+                                           adnl_.get(), transport_isolation_.dht_setting())
+                         .ensure()
+                         .move_as_ok();
   } else {
-    dht_nodes_[id] = tos::dht::Dht::create_client(tos::adnl::AdnlNodeIdShort{id}, db_root_, dht_config_,
-                                                  keyring_.get(), adnl_.get())
+    dht_nodes_[id] = tos::dht::Dht::create_client(tos::adnl::AdnlNodeIdShort{id}, db_root_, dht_config_, keyring_.get(),
+                                                  adnl_.get(), transport_isolation_.dht_setting())
                          .ensure()
                          .move_as_ok();
   }
+  transport_parts_.add_dht_node(dht_nodes_[id].get());
 
   if (default_dht_node_.is_zero()) {
     default_dht_node_ = id;
@@ -2491,6 +2492,7 @@ void ValidatorEngine::start_dht() {
     LOG(ERROR) << "trying to work without DHT";
   } else {
     td::actor::send_closure(adnl_, &tos::adnl::Adnl::register_dht_node, dht_nodes_[default_dht_node_].get());
+    transport_parts_.set_default_dht_node(dht_nodes_[default_dht_node_].get());
   }
 
   started_dht();
@@ -2508,7 +2510,39 @@ void ValidatorEngine::start_quic() {
   td::actor::send_closure(quic_.get(), &tos::quic::QuicSender::set_quic_options, quic_options_);
   td::actor::send_closure(exporter_.get(), &tos::PrometheusExporter::register_collector<tos::quic::QuicSender>, "quic",
                           quic_.get());
+  transport_parts_.start(quic_.get(), adnl_network_manager_.get(), peer_table,
+                         [SelfId = actor_id(this)](tos::TransportParts::Part part, td::uint64 generation) {
+                           td::actor::send_closure(SelfId, &ValidatorEngine::transport_part_confirmed, part,
+                                                   generation);
+                         });
   started_quic();
+}
+
+void ValidatorEngine::set_transport_isolation(tos::TransportIsolation want, td::Promise<td::Unit> quic_done,
+                                              td::Promise<td::Unit> all_done) {
+  if (!transport_parts_.is_started()) {
+    quic_done.set_error(td::Status::Error(tos::ErrorCode::notready, "not started"));
+    all_done.set_error(td::Status::Error(tos::ErrorCode::notready, "not started"));
+    return;
+  }
+  transport_isolation_.set(std::move(want), std::move(quic_done), std::move(all_done));
+}
+
+void ValidatorEngine::get_transport_isolation(td::Promise<tos::TransportIsolationStatus> promise) {
+  if (!transport_parts_.is_started()) {
+    promise.set_error(td::Status::Error(tos::ErrorCode::notready, "not started"));
+    return;
+  }
+  transport_parts_.get_status(tos::TransportIsolationStatus{.generation = transport_isolation_.generation(),
+                                                            .enabled = transport_isolation_.enabled(),
+                                                            .quic_servers = {},
+                                                            .adnl_ports = {},
+                                                            .dht_enabled = transport_isolation_.dht_enabled()},
+                              std::move(promise));
+}
+
+void ValidatorEngine::transport_part_confirmed(tos::TransportParts::Part part, td::uint64 generation) {
+  transport_isolation_.confirmed(part, generation);
 }
 
 void ValidatorEngine::started_quic() {
@@ -3137,12 +3171,16 @@ void ValidatorEngine::try_del_dht_node(tos::PublicKeyHash pub, td::Promise<> pro
     auto d = dht_nodes_[default_dht_node_].get();
     CHECK(!d.empty());
     td::actor::send_closure(adnl_, &tos::adnl::Adnl::register_dht_node, d);
+    transport_parts_.set_default_dht_node(d);
     td::actor::send_closure(overlay_manager_, &tos::overlay::Overlays::update_dht_node, d);
     if (!full_node_.empty()) {
       td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::update_dht_node, d);
     }
   }
-  dht_nodes_.erase(pub);
+  if (auto it = dht_nodes_.find(pub); it != dht_nodes_.end()) {
+    transport_parts_.del_dht_node(it->second.get());
+    dht_nodes_.erase(it);
+  }
 
   write_config(std::move(promise));
 }
