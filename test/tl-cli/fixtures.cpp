@@ -547,6 +547,8 @@ auto make_tos_api_engine_validator_customoverlaynode(std::size_t length)
   out->msg_sender_ = false;
   out->msg_sender_priority_ = 6;
   out->block_sender_ = true;
+  out->quic_ip_ = std::string("192.0.2.7");
+  out->quic_port_ = 31000;
   return out;
 }
 auto make_tos_api_engine_validator_customoverlaysconfig(std::size_t length)

@@ -256,6 +256,13 @@ class FullNodeImpl : public FullNode {
 
   void update_private_overlays();
   void update_custom_overlay(CustomOverlayInfo& overlay);
+
+  // The configured addresses of all custom overlays together.
+  std::map<adnl::AdnlNodeIdShort, td::IPAddress> configured_quic_endpoints() const;
+  // Hands them over for dialling, without those of this node.
+  void update_quic_endpoints();
+  std::map<adnl::AdnlNodeIdShort, td::IPAddress> quic_endpoints_;  // as handed over last
+  td::uint64 quic_endpoints_generation_ = 0;
   // What custom_overlays_relay_ decided to forward; nothing here decides.
   void send_block_finality_broadcast_to_custom_overlays(const BlockFinalityBroadcast& finality);
   void send_block_candidate_broadcast_to_custom_overlays(const BlockIdExt& block_id, CatchainSeqno cc_seqno,

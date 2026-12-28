@@ -618,6 +618,8 @@ fn custom_overlay_config_to_tl(
             msg_sender: bool_to_tl(node.msg_sender),
             msg_sender_priority: node.msg_sender_priority,
             block_sender: bool_to_tl(node.block_sender),
+            quic_ip: node.quic_ip.clone(),
+            quic_port: node.quic_port,
         });
     }
     let sender_shards = config
@@ -646,6 +648,8 @@ fn tl_to_custom_overlay_config(
             msg_sender: tl_to_bool(&n.msg_sender),
             msg_sender_priority: n.msg_sender_priority,
             block_sender: tl_to_bool(&n.block_sender),
+            quic_ip: n.quic_ip.clone(),
+            quic_port: n.quic_port,
         })
         .collect();
     let sender_shards = tl

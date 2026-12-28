@@ -20,6 +20,11 @@ pub struct CustomOverlayNode {
     pub msg_sender_priority: i32,
     #[serde(default)]
     pub block_sender: bool,
+    /// Where the node listens for QUIC. Empty and 0: it is looked up.
+    #[serde(default)]
+    pub quic_ip: String,
+    #[serde(default)]
+    pub quic_port: i32,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

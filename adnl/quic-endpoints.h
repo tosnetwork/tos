@@ -31,6 +31,10 @@ namespace tos {
 
 namespace adnl {
 
+// Whether an address, as IPAddress::get_ipv4 returns it, can be the one of a single host: not
+// unspecified, multicast or broadcast.
+bool is_single_host_ipv4(td::uint32 ipv4);
+
 // Who states where a peer listens for QUIC.
 enum class QuicEndpointSource {
   registry,  // the on-chain validator registry

@@ -17,6 +17,7 @@
     Copyright 2017-2020 Telegram Systems LLP
     Copyright 2025-2026 TOS Blockchain Teams
 */
+#include "adnl/adnl-peer-table.h"
 #include "block/validator-session-members.h"
 #include "common/delay.h"
 #include "common/global-version.h"
@@ -217,6 +218,7 @@ void FullNodeImpl::update_adnl_id(adnl::AdnlNodeIdShort adnl_id, td::Promise<td:
   for (auto &p : custom_overlays_) {
     update_custom_overlay(p.second);
   }
+  update_quic_endpoints();
 }
 
 void FullNodeImpl::set_config(FullNodeConfig config) {
@@ -243,10 +245,26 @@ void FullNodeImpl::add_custom_overlay(CustomOverlayParams params, td::Promise<td
     promise.set_error(td::Status::Error(PSTRING() << "duplicate custom overlay name \"" << name << "\""));
     return;
   }
+  // Connections are shared by all networks, so a peer has one address in all of them.
+  auto endpoints = configured_quic_endpoints();
+  for (const auto &[id, address] : params.quic_endpoints_) {
+    if (auto [it, inserted] = endpoints.emplace(id, address); !inserted && it->second != address) {
+      promise.set_error(td::Status::Error(PSTRING() << "another custom overlay states the QUIC address " << it->second
+                                                    << " for " << id << ", not " << address));
+      return;
+    }
+  }
+  if (endpoints.size() > adnl::QuicEndpointTable::MAX_CUSTOM_ENTRIES) {
+    promise.set_error(td::Status::Error(PSTRING()
+                                        << "custom overlays state QUIC addresses for " << endpoints.size()
+                                        << " nodes, more than " << adnl::QuicEndpointTable::MAX_CUSTOM_ENTRIES));
+    return;
+  }
   VLOG(FULL_NODE_WARNING) << "Adding custom overlay \"" << name << "\", " << params.nodes_.size() << " nodes";
   auto &p = custom_overlays_[name];
   p.params_ = std::move(params);
   update_custom_overlay(p);
+  update_quic_endpoints();
   promise.set_result(td::Unit());
 }
 
@@ -257,6 +275,7 @@ void FullNodeImpl::del_custom_overlay(std::string name, td::Promise<td::Unit> pr
     return;
   }
   custom_overlays_.erase(it);
+  update_quic_endpoints();
   promise.set_result(td::Unit());
 }
 
@@ -953,6 +972,7 @@ void FullNodeImpl::update_private_overlays() {
   for (auto &p : custom_overlays_) {
     update_custom_overlay(p.second);
   }
+  update_quic_endpoints();
 
   update_validator_telemetry_collector();
   if (local_validator_adnl_ids_.empty()) {
@@ -981,6 +1001,32 @@ void FullNodeImpl::update_custom_overlay(CustomOverlayInfo &overlay) {
   for (const auto &[local_id, _] : local_validator_adnl_ids_) {
     try_local_id(local_id);
   }
+}
+
+std::map<adnl::AdnlNodeIdShort, td::IPAddress> FullNodeImpl::configured_quic_endpoints() const {
+  std::map<adnl::AdnlNodeIdShort, td::IPAddress> result;
+  for (const auto &[_, overlay] : custom_overlays_) {
+    const auto &stated = overlay.params_.quic_endpoints_;
+    result.insert(stated.begin(), stated.end());
+  }
+  return result;
+}
+
+void FullNodeImpl::update_quic_endpoints() {
+  auto endpoints = configured_quic_endpoints();
+  endpoints.erase(adnl_id_);
+  for (const auto &[local_id, _] : local_validator_adnl_ids_) {
+    endpoints.erase(local_id);
+  }
+  if (endpoints == quic_endpoints_) {
+    return;
+  }
+  quic_endpoints_ = std::move(endpoints);
+  td::actor::send_closure(
+      td::actor::actor_dynamic_cast<adnl::AdnlPeerTable>(adnl_), &adnl::AdnlPeerTable::set_quic_endpoints,
+      adnl::QuicEndpointSource::custom, ++quic_endpoints_generation_, quic_endpoints_, [](td::Result<td::Unit> R) {
+        LOG_IF(ERROR, R.is_error()) << "Cannot use the QUIC addresses of custom overlays: " << R.error();
+      });
 }
 
 void FullNodeImpl::send_block_finality_broadcast_to_custom_overlays(const BlockFinalityBroadcast &finality) {
@@ -1062,11 +1108,24 @@ bool CustomOverlayParams::send_shard(const ShardIdFull &shard) const {
                      [&](const ShardIdFull &our_shard) { return shard_intersects(shard, our_shard); });
 }
 
-CustomOverlayParams CustomOverlayParams::fetch(const tos_api::engine_validator_customOverlay &f) {
+td::Result<CustomOverlayParams> CustomOverlayParams::fetch(const tos_api::engine_validator_customOverlay &f) {
   CustomOverlayParams c;
   c.name_ = f.name_;
   for (const auto &node : f.nodes_) {
-    c.nodes_.emplace_back(node->adnl_id_);
+    adnl::AdnlNodeIdShort id{node->adnl_id_};
+    c.nodes_.push_back(id);
+    if (!node->quic_ip_.empty() || node->quic_port_ != 0) {
+      td::IPAddress address;
+      TRY_STATUS_PREFIX(address.init_ipv4_port(node->quic_ip_, node->quic_port_),
+                        PSTRING() << "invalid QUIC address of " << id << ": ");
+      if (!adnl::is_single_host_ipv4(address.get_ipv4())) {
+        return td::Status::Error(PSTRING() << "QUIC address of " << id << " is not one of a single host: " << address);
+      }
+      if (auto [it, inserted] = c.quic_endpoints_.emplace(id, address); !inserted && it->second != address) {
+        return td::Status::Error(PSTRING()
+                                 << "different QUIC addresses for " << id << ": " << it->second << " and " << address);
+      }
+    }
     if (node->msg_sender_) {
       c.msg_senders_[adnl::AdnlNodeIdShort{node->adnl_id_}] = node->msg_sender_priority_;
     }

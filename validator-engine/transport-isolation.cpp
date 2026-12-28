@@ -32,10 +32,7 @@ td::Status check_isolation(const TransportIsolation &want) {
     return td::Status::Error(ErrorCode::error, "too many addresses");
   }
   for (auto ipv4 : want.ipv4) {
-    constexpr td::uint32 kFirstMulticast = 0xe0000000;  // 224.0.0.0
-    constexpr td::uint32 kFirstReserved = 0xf0000000;   // 240.0.0.0
-    constexpr td::uint32 kBroadcast = 0xffffffff;
-    if (ipv4 == 0 || ipv4 == kBroadcast || (ipv4 >= kFirstMulticast && ipv4 < kFirstReserved)) {
+    if (!adnl::is_single_host_ipv4(ipv4)) {
       return td::Status::Error(ErrorCode::error, "an address is not one of a single host");
     }
   }

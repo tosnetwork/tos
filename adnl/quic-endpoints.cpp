@@ -22,6 +22,13 @@ namespace tos {
 
 namespace adnl {
 
+bool is_single_host_ipv4(td::uint32 ipv4) {
+  constexpr td::uint32 kFirstMulticast = 0xe0000000;  // 224.0.0.0
+  constexpr td::uint32 kFirstReserved = 0xf0000000;   // 240.0.0.0
+  constexpr td::uint32 kBroadcast = 0xffffffff;
+  return ipv4 != 0 && ipv4 != kBroadcast && (ipv4 < kFirstMulticast || ipv4 >= kFirstReserved);
+}
+
 std::optional<QuicEndpoint> QuicEndpoints::previous() const {
   const QuicEndpointEntry *latest = nullptr;
   for (const auto *entry : {&registry, &custom}) {

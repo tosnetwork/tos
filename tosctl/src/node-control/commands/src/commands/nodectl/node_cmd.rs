@@ -978,11 +978,13 @@ impl NodeOverlayCmd {
                         );
                         for node in &overlay.nodes {
                             println!(
-                                "    - {}  msg_sender={}  priority={}  block_sender={}",
+                                "    - {}  msg_sender={}  priority={}  block_sender={}  quic={}:{}",
                                 node.adnl_id,
                                 node.msg_sender,
                                 node.msg_sender_priority,
                                 node.block_sender,
+                                node.quic_ip,
+                                node.quic_port,
                             );
                         }
                     }

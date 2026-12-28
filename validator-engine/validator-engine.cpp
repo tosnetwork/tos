@@ -3907,9 +3907,17 @@ void ValidatorEngine::load_custom_overlays_config() {
   }
 
   for (auto &overlay : custom_overlays_config_->overlays_) {
-    td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::add_custom_overlay,
-                            tos::validator::fullnode::CustomOverlayParams::fetch(*overlay),
-                            [](td::Result<> R) { R.ensure(); });
+    // One wrong entry must not keep the node from starting.
+    auto promise = td::PromiseCreator::lambda([name = overlay->name_](td::Result<> R) {
+      LOG_IF(ERROR, R.is_error()) << "Custom overlay \"" << name << "\" of the config is skipped: " << R.error();
+    });
+    auto params = tos::validator::fullnode::CustomOverlayParams::fetch(*overlay);
+    if (params.is_error()) {
+      promise.set_error(params.move_as_error());
+      continue;
+    }
+    td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::add_custom_overlay, params.move_as_ok(),
+                            std::move(promise));
   }
 }
 
@@ -3921,7 +3929,10 @@ td::Status ValidatorEngine::write_custom_overlays_config() {
 
 void ValidatorEngine::add_custom_overlay_to_config(
     tos::tl_object_ptr<tos::tos_api::engine_validator_customOverlay> overlay, td::Promise<> promise) {
-  custom_overlays_config_->overlays_.push_back(std::move(overlay));
+  // The full node has no overlay of this name, so one in the config was skipped at the start.
+  auto &overlays = custom_overlays_config_->overlays_;
+  std::erase_if(overlays, [&](const auto &other) { return other->name_ == overlay->name_; });
+  overlays.push_back(std::move(overlay));
   TRY_STATUS_PROMISE(promise, write_custom_overlays_config());
   promise.set_result({});
 }
@@ -5612,8 +5623,12 @@ void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_addCustom
     }
   }
   auto params = tos::validator::fullnode::CustomOverlayParams::fetch(*query.overlay_);
+  if (params.is_error()) {
+    promise.set_value(create_control_query_error(params.move_as_error()));
+    return;
+  }
   td::actor::send_closure(
-      full_node_, &tos::validator::fullnode::FullNode::add_custom_overlay, std::move(params),
+      full_node_, &tos::validator::fullnode::FullNode::add_custom_overlay, params.move_as_ok(),
       [SelfId = actor_id(this), overlay = std::move(query.overlay_),
        promise = std::move(promise)](td::Result<> R) mutable {
         if (R.is_error()) {

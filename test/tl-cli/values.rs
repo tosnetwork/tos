@@ -375,6 +375,8 @@ pub(crate) fn make_tos_api_engine_validator_customoverlaynode(
         msg_sender: tl_api::tos::Bool::BoolFalse,
         msg_sender_priority: 6,
         block_sender: tl_api::tos::Bool::BoolTrue,
+        quic_ip: "192.0.2.7".to_string(),
+        quic_port: 31000,
     }
 }
 pub(crate) fn make_tos_api_engine_validator_customoverlaysconfig(

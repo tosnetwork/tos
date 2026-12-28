@@ -1286,6 +1286,14 @@ target_link_libraries(test-full-node-build-record PRIVATE full-node validator ov
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-full-node-build-record PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
+# The QUIC addresses of custom overlays, from the configuration to the peer table.
+add_executable(test-custom-overlay-addresses test/test-td-main.cpp test/test-custom-overlay-addresses.cpp)
+target_include_directories(test-custom-overlay-addresses PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-custom-overlay-addresses PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
+target_compile_definitions(test-custom-overlay-addresses PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
 # The node's own build records in the production full node and its production
 # masterchain shard actor, over a stand-in overlay manager and the test's
 # clocks: who sends, when, and that the own record reaches the cache only
@@ -2444,6 +2452,7 @@ tos_test(test-json-rpc-production)
 tos_test(test-json-rpc-node-infos)
 tos_test(test-node-build-record)
 tos_test(test-node-build-record-send)
+tos_test(test-custom-overlay-addresses)
 tos_test(test-full-node-build-record-send)
 tos_test(test-node-build-record-receive)
 tos_test(test-full-node-build-record)
@@ -2720,6 +2729,7 @@ set_tests_properties(
   test-json-rpc-transport
   test-node-build-record
   test-node-build-record-send
+  test-custom-overlay-addresses
   test-full-node-build-record-send
   test-node-build-record-receive
   test-full-node-build-record
