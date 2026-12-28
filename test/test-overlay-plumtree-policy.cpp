@@ -490,7 +490,7 @@ TEST(Overlay, PublicPeersPerAddressAreCountedAtTheConnection) {
         opts);
     overlay = own.get();
     td::actor::send_closure(manager, &OverlayManager::register_overlay, local, overlay_id, OverlayMemberCertificate{},
-                            std::move(own));
+                            std::move(own), td::uint64{0});
   });
   pump_scheduler(scheduler, 64);
   // Learns `count` new peers at one host, each with a port of its own.
