@@ -950,6 +950,16 @@ class Fixture {
       td::actor::send_closure(manager_, &ValidatorManagerInterface::get_registry_snapshot, std::move(p));
     });
   }
+  RegistryReport registry_report() {
+    return ask<RegistryReport>([&](td::Promise<RegistryReport> p) {
+      td::actor::send_closure(manager_, &ValidatorManagerInterface::get_registry_report, std::move(p));
+    });
+  }
+  void set_registry_local(RegistryLocal local) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(manager_, &ValidatorManagerInterface::set_registry_local, std::move(local));
+    });
+  }
   void archive_block(BlockIdExt id, UnixTime unix_time, LogicalTime lt) {
     ask<td::Unit>([&](td::Promise<td::Unit> p) {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::archive_block, id, unix_time, lt, std::move(p));
@@ -1385,6 +1395,13 @@ TEST(StartupCatchupManager, RegistryWatcherFollowsTheLastState) {
   auto again = f.registry_snapshot();
   ASSERT_EQ(1006u, again->mc_block.seqno());
   ASSERT_TRUE(again->dial_only);
+  // What the engine says about the node arrives at the same watcher.
+  RegistryLocal local;
+  local.validator_id = ValidatorId{td::Bits256::ones()};
+  f.set_registry_local(local);
+  auto report = f.registry_report();
+  ASSERT_EQ(1006u, report.snapshot->mc_block.seqno());
+  ASSERT_TRUE(report.validator_id == local.validator_id);
 }
 
 // T15 (without the cleanup checkpoint). The group predicate is the fence alone while
