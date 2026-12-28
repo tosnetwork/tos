@@ -956,64 +956,85 @@ async fn print_wallets_table(
 
 impl WalletImportCmd {
     pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
-        // Read the key before opening the configuration or vault, so a
-        // refused or unreadable input changes nothing.
-        let private_key_bytes = self.private_key.read()?;
+        // Read and check everything that was given before opening the
+        // configuration or vault, so a refused input changes nothing.
+        let private_key = self.private_key.read()?;
+        anyhow::ensure!(self.name != "master_wallet", "'master_wallet' is a reserved name");
+        let wallet = parse_wallet_identity(&self.version, self.workchain, self.subwallet_id)?;
         let path = Path::new(config_path);
-        let (mut config, vault) = super::utils::load_config_vault(path).await?;
+        let (config, vault) = super::utils::load_config_vault(path).await?;
 
-        if config.wallets.contains_key(&self.name) {
-            anyhow::bail!("Wallet '{}' already exists in config", self.name);
+        let address = self.store(path, config, &vault, wallet, &private_key).await?;
+        println!("\n{} Wallet '{}' imported\n", "OK".green().bold(), self.name);
+        println!("  Address:  {}", address);
+        println!("  Version:  {}", self.version);
+        println!("  Key:      wallet-{} (in vault)", self.name);
+        println!();
+        Ok(())
+    }
+
+    /// Stores the key and adds the wallet to the configuration. A key that the
+    /// vault already holds may be the only copy, so it is never replaced.
+    async fn store(
+        &self,
+        path: &Path,
+        mut config: common::app_config::AppConfig,
+        vault: &SecretVault,
+        mut wallet: WalletConfig,
+        private_key: &[u8],
+    ) -> anyhow::Result<MsgAddressInt> {
+        let name = &self.name;
+        if config.wallets.contains_key(name) {
+            anyhow::bail!("Wallet '{name}' already exists in config");
         }
 
-        let secret_name = format!("wallet-{}", self.name);
-        let secret_id = secret_name.as_str().into();
+        let secret_name = format!("wallet-{name}");
         let metadata = secrets_vault::types::metadata::Metadata::new(
-            Some(&secret_id),
+            Some(&secret_name.as_str().into()),
             secrets_vault::types::algorithm::Algorithm::Ed25519,
             false,
         );
         let secret = secrets_vault::types::secret::Secret::from_raw_data(
-            &private_key_bytes,
+            private_key,
             metadata,
             AutoCryptoFactory {}.new_crypto()?,
         )
         .await?;
-        vault.put(&secret, secrets_vault::types::store_mode::StoreMode::CreateOrReplace).await?;
+        let public_key =
+            secret.as_keypair()?.public_key().await?.context("Public key not available")?;
+        let address = super::utils::calculate_wallet_address(&wallet, &public_key)?;
+
+        if let Err(error) =
+            vault.put(&secret, secrets_vault::types::store_mode::StoreMode::NewOnly).await
+        {
+            let exists = error
+                .downcast_ref::<VaultError>()
+                .is_some_and(|e| e.code() == VaultError::ALREADY_EXISTS);
+            return Err(if exists {
+                error.context(format!(
+                    "The vault already has an entry '{secret_name}', which may be the only copy \
+                     of a key; nothing was replaced. Import under another --name, or delete the \
+                     entry on purpose first: with `tosctl key rm --name {secret_name}`, or with \
+                     the vault server's own tools if that command does not find it. To use the \
+                     stored key instead, see `tosctl config wallet add --secret-name`"
+                ))
+            } else {
+                error
+            });
+        }
         vault.flush().await?;
 
-        // Parse version
-        let version: common::wallet_version::WalletVersion =
-            self.version.parse().map_err(|_| {
-                anyhow::anyhow!(
-                    "Invalid wallet version '{}'. Use V1R3, V3R2, V4R2, or V5R1",
-                    self.version
-                )
-            })?;
-
-        // Add wallet to config
-        let wallet_config = common::app_config::WalletConfig {
-            key: common::app_config::KeyConfig::VaultKey { name: secret_name.clone() },
-            version,
-            subwallet_id: self.subwallet_id,
-            workchain: self.workchain,
-        };
-        config.wallets.insert(self.name.clone(), wallet_config.clone());
-        super::utils::save_config(&config, path)?;
-
-        // Calculate and display address
-        let imported_secret = vault.get(&secret_id).await?;
-        if let secrets_vault::types::secret::Secret::KeyPair { keypair } = &imported_secret {
-            if let Some(pub_key) = keypair.public_key().await? {
-                let address = super::utils::calculate_wallet_address(&wallet_config, &pub_key)?;
-                println!("\n{} Wallet '{}' imported\n", "OK".green().bold(), self.name);
-                println!("  Address:  {}", address);
-                println!("  Version:  {}", self.version);
-                println!("  Key:      {} (in vault)", secret_name);
-            }
-        }
-        println!();
-        Ok(())
+        wallet.key = common::app_config::KeyConfig::VaultKey { name: secret_name.clone() };
+        config.wallets.insert(name.clone(), wallet);
+        super::utils::save_config(&config, path).with_context(|| {
+            format!(
+                "The key is stored in the vault as '{secret_name}', but the wallet was not added \
+                 to the configuration. Add it with `tosctl config wallet add --name {name} \
+                 --secret-name {secret_name} --version {} --subwallet-id {} --workchain {}`",
+                self.version, self.subwallet_id, self.workchain
+            )
+        })?;
+        Ok(address)
     }
 }
 
@@ -2136,6 +2157,206 @@ mod wallet_secret_input_tests {
         let text = format!("{:#}", cmd.private_key.read().expect_err("must refuse"));
         assert!(text.contains("--private-key-file"), "{text}");
         assert!(!text.contains(key), "{text}");
+    }
+}
+
+/// `wallet import` stores the key only after every check, and never replaces
+/// an entry of the vault.
+#[cfg(test)]
+mod wallet_import_store_tests {
+    use super::{AutoCryptoFactory, CryptoFactory, WalletImportCmd, parse_wallet_identity};
+    use crate::commands::nodectl::utils::{calculate_wallet_address, save_config, test_vault};
+    use clap::{Args, Command, FromArgMatches};
+    use common::app_config::{AppConfig, KeyConfig};
+    use secrets_vault::{
+        errors::error::VaultError,
+        types::{
+            algorithm::Algorithm, metadata::Metadata, secret::Secret, secret_id::SecretId,
+            store_mode::StoreMode,
+        },
+        vault::SecretVault,
+    };
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
+
+    const KEY: [u8; 32] = [7; 32];
+
+    fn import(args: &[&str]) -> WalletImportCmd {
+        let mut argv = vec!["import"];
+        argv.extend_from_slice(args);
+        let matches = WalletImportCmd::augment_args(Command::new("import"))
+            .try_get_matches_from(argv)
+            .expect("parse");
+        WalletImportCmd::from_arg_matches(&matches).expect("args")
+    }
+
+    fn saved_config(dir: &tempfile::TempDir) -> PathBuf {
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "nodes": {},
+            "wallets": {},
+            "pools": {},
+            "bindings": {},
+            "chain_rpc": {"urls": ["http://127.0.0.1:3301/"]},
+            "http": {},
+            "master_wallet": null,
+        }))
+        .expect("config");
+        let path = dir.path().join("config.json");
+        save_config(&config, &path).expect("save config");
+        path
+    }
+
+    async fn store(
+        args: &[&str],
+        path: &Path,
+        config: AppConfig,
+        vault: &SecretVault,
+    ) -> anyhow::Result<String> {
+        let cmd = import(args);
+        let wallet = parse_wallet_identity(&cmd.version, cmd.workchain, cmd.subwallet_id)?;
+        cmd.store(path, config, vault, wallet, &KEY).await.map(|address| address.to_string())
+    }
+
+    async fn public_key(vault: &SecretVault, name: &str) -> Vec<u8> {
+        let secret = vault.get(&SecretId::new(name)).await.expect("stored key");
+        secret.as_keypair().expect("key pair").public_key().await.expect("read").expect("present")
+    }
+
+    #[tokio::test]
+    async fn an_imported_key_is_stored_and_configured() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = saved_config(&dir);
+        let test_vault = test_vault::with_ed25519_keys(&[]).await;
+        let vault = test_vault.open().await;
+        let config = AppConfig::load(&path).expect("load");
+        let address =
+            store(&["-n", "w", "-v", "V4R2"], &path, config, &vault).await.expect("import");
+
+        let config = AppConfig::load(&path).expect("load");
+        let wallet = config.wallets.get("w").expect("configured");
+        assert!(matches!(&wallet.key, KeyConfig::VaultKey { name } if name == "wallet-w"));
+        let stored = public_key(&vault, "wallet-w").await;
+        let expected = calculate_wallet_address(wallet, &stored).expect("address");
+        assert_eq!(address, expected.to_string());
+        let metadata = vault.load_metadata(&SecretId::new("wallet-w")).await.expect("metadata");
+        assert!(!metadata.extractable);
+    }
+
+    #[tokio::test]
+    async fn import_never_replaces_a_stored_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = saved_config(&dir);
+        let before_config = std::fs::read(&path).expect("config");
+        let test_vault =
+            test_vault::with_ed25519_keys(&[("wallet-sealed", false), ("wallet-open", true)]).await;
+        let vault = test_vault.open().await;
+        for name in ["sealed", "open"] {
+            let entry = format!("wallet-{name}");
+            let before = public_key(&vault, &entry).await;
+            let config = AppConfig::load(&path).expect("load");
+            let error = store(&["-n", name, "-v", "V4R2"], &path, config, &vault)
+                .await
+                .expect_err("must refuse");
+            assert_eq!(
+                error.downcast_ref::<VaultError>().map(|e| e.code()),
+                Some(VaultError::ALREADY_EXISTS)
+            );
+            let text = format!("{error:#}");
+            assert!(text.contains("nothing was replaced"), "{text}");
+            assert!(text.contains("another --name"), "{text}");
+            assert!(text.contains(&format!("`tosctl key rm --name {entry}`")), "{text}");
+            assert_eq!(public_key(&vault, &entry).await, before);
+        }
+        assert_eq!(std::fs::read(&path).expect("config"), before_config);
+    }
+
+    #[tokio::test]
+    async fn import_never_replaces_another_kind_of_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = saved_config(&dir);
+        let test_vault = test_vault::with_ed25519_keys(&[]).await;
+        let vault = test_vault.open().await;
+        let id = SecretId::new("wallet-blob");
+        let blob = Secret::from_raw_data(
+            b"other secret",
+            Metadata::new(Some(&id), Algorithm::None, true),
+            AutoCryptoFactory {}.new_crypto().expect("crypto"),
+        )
+        .await
+        .expect("blob");
+        vault.put(&blob, StoreMode::NewOnly).await.expect("store blob");
+
+        let config = AppConfig::load(&path).expect("load");
+        let error = store(&["-n", "blob", "-v", "V4R2"], &path, config, &vault)
+            .await
+            .expect_err("must refuse");
+        assert!(format!("{error:#}").contains("nothing was replaced"), "{error:#}");
+        let stored = vault.get(&id).await.expect("blob is still there");
+        let data = stored.as_blob().expect("blob").data().await.expect("data");
+        assert_eq!(&data.lock().await.expect("lock")[..], b"other secret");
+    }
+
+    #[tokio::test]
+    async fn an_address_that_cannot_be_made_stores_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = saved_config(&dir);
+        let before_config = std::fs::read(&path).expect("config");
+        let test_vault = test_vault::with_ed25519_keys(&[]).await;
+        let vault = test_vault.open().await;
+        let config = AppConfig::load(&path).expect("load");
+        store(&["-n", "w", "-v", "V4R2", "-w", "-2"], &path, config, &vault)
+            .await
+            .expect_err("no such workchain");
+        assert!(vault.list_metadata().await.expect("list").is_empty());
+        assert_eq!(std::fs::read(&path).expect("config"), before_config);
+    }
+
+    /// The configuration does not exist, so an error about the arguments shows
+    /// that they were checked before the configuration and vault were opened.
+    #[tokio::test]
+    async fn arguments_are_checked_before_the_vault_is_opened() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = dir.path().join("key");
+        std::fs::write(&key, "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=").expect("write");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let key = key.to_str().expect("utf8");
+        let missing = dir.path().join("missing.json");
+        for (name, version, expected) in [
+            ("w", "V9", "Invalid wallet version 'V9'"),
+            ("master_wallet", "V4R2", "reserved name"),
+            ("w", "V4R2", "not found"),
+        ] {
+            let error = import(&["-n", name, "-v", version, "--private-key-file", key])
+                .run(missing.to_str().expect("utf8"))
+                .await
+                .expect_err("must fail");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_configuration_that_cannot_be_saved_names_the_stored_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = saved_config(&dir);
+        let test_vault = test_vault::with_ed25519_keys(&[]).await;
+        let vault = test_vault.open().await;
+        let config = AppConfig::load(&path).expect("load");
+        let mut changed = std::fs::read(&path).expect("config");
+        changed.push(b'\n');
+        std::fs::write(&path, changed).expect("another writer");
+        let error = store(&["-n", "w", "-v", "V4R2"], &path, config, &vault)
+            .await
+            .expect_err("the configuration changed");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(
+                "tosctl config wallet add --name w --secret-name wallet-w --version V4R2 \
+                 --subwallet-id 42 --workchain 0"
+            ),
+            "{text}"
+        );
     }
 }
 
