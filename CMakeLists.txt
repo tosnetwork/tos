@@ -2650,6 +2650,8 @@ add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
   -p 9000 -d tmp-dir-test-quic-response-timeouts -f ResponseTimeout)
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
+add_test(NAME quic-sender-known-peer-address COMMAND test-quic-sender
+  -p 17000 -d tmp-dir-test-quic-known-peer-address -f KnownPeerAddress)
 add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
   -p 13000 -d tmp-dir-test-quic-dial-backoff -f DialBackoff)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
@@ -2672,6 +2674,7 @@ set_tests_properties(
   quic-half-open
   quic-retry-first
   quic-sender-basic
+  quic-sender-known-peer-address
   quic-sender-wrong-public-key
   quic-sender-default-mtu
   quic-sender-tls-key-mismatch

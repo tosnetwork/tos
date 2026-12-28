@@ -46,12 +46,17 @@ protocol 3.2 or newer. Fast-sync overlays instead require a typed
 A successful probe proves stream reachability only.
 The probe has a 1,024-byte answer limit and up to three five-second attempts
 on transport errors. A malformed reply or unsupported version ends that probe.
-A public overlay admits at most 10 peers per IPv4 address. The address is that
-of the QUIC connection that answered the probe, so a peer cannot choose it by
-what it announces. Peers at an address already known to be full are not probed.
-A removed peer frees its place. A peer whose connection has no IPv4 address is
-not admitted. The limit also holds on loopback, which matters for local
-networks with more than eleven nodes on one host.
+A public overlay admits at most 10 peers per IPv4 address. Over QUIC the
+address is that of the connection that answered the probe, so a peer cannot
+choose it by what it announces. The storage service uses RLDP over ADNL, where
+the address comes from the address list of the peer, so the limit does not bind
+a peer that lies about it. Peers at an address already known to be full are not
+probed. A removed peer frees its place. A peer whose connection has no IPv4
+address is not admitted.
+Broadcasts are pushed only to admitted peers. With more than eleven nodes behind
+one address, or on one host, a node that joins late may be admitted by none of
+the others there. It then receives few or no broadcasts from them and follows by
+downloading blocks.
 Pinned private members keep their configured membership. The storage service
 uses a typed ping/pong exchange because it does not implement node queries.
 
