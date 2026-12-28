@@ -44,8 +44,9 @@ std::optional<td::IPAddress> advertised_address(const std::vector<adnl::AdnlNode
       return std::nullopt;
     }
     const auto &address = it->second[0];
-    if (!address.is_valid() || !address.is_ipv4() || (address.is_reserved() && !allow_private) ||
-        (result && !(*result == address))) {
+    // An address can be valid without a port: a UDP port plus the QUIC offset may wrap to zero.
+    if (!address.is_valid() || !address.is_ipv4() || address.get_port() == 0 ||
+        (address.is_reserved() && !allow_private) || (result && !(*result == address))) {
       return std::nullopt;
     }
     result = address;
@@ -54,6 +55,10 @@ std::optional<td::IPAddress> advertised_address(const std::vector<adnl::AdnlNode
 }
 
 Reason own_reason(const RegistryReport &report) {
+  // An old state says little about the addresses of today.
+  if (report.snapshot->dial_only) {
+    return Reason::catching_up;
+  }
   if (report.snapshot->status != Status::ok) {
     return Reason::table;
   }
@@ -75,6 +80,7 @@ Reason own_reason(const RegistryReport &report) {
 std::string advice(const RegistryReport &report) {
   switch (report.reason) {
     case Reason::none:
+    case Reason::catching_up:
       return "";
     case Reason::table:
       return PSTRING() << "the registry is " << registry_status_name(report.snapshot->status);
@@ -91,6 +97,13 @@ std::string advice(const RegistryReport &report) {
                        << ": run tosctl registry set-address";
   }
   return "";
+}
+
+// The reason as far as it is a problem now: a network without a registry has none, and a node that is
+// catching up does not know.
+Reason own_problem(const RegistryReport &report) {
+  const bool judged = report.reason != Reason::catching_up && report.snapshot->status != Status::unset;
+  return judged ? report.reason : Reason::none;
 }
 
 metrics::MetricFamily per_set(std::string name, const std::function<double(const RegistryTotals &)> &value,
@@ -129,6 +142,8 @@ std::string registry_reason_name(const RegistryReport &report) {
   switch (report.reason) {
     case Reason::none:
       return "";
+    case Reason::catching_up:
+      return "catching_up";
     case Reason::table:
       return registry_status_name(report.snapshot->status);
     case Reason::ambiguous_config:
@@ -200,9 +215,7 @@ metrics::MetricSet registry_metrics(const RegistryReport &report, td::Timestamp 
   result.families.push_back(per_set(
       "registry_registered_members", [](const RegistryTotals &totals) { return totals.registered_members; }, snapshot));
   scalar("registry_contract_balance", static_cast<double>(snapshot.balance));
-  // As for the alarms: a network without a registry is not a mismatch.
-  scalar("registry_own_mismatch",
-         report.reason != Reason::none && snapshot.status != RegistryTable::Status::unset ? 1 : 0);
+  scalar("registry_own_mismatch", own_problem(report) == Reason::none ? 0 : 1);
   scalar("registry_confirm_age_seconds", now.at() - snapshot.confirmed_at.at());
   return result;
 }
@@ -221,14 +234,14 @@ std::vector<RegistryAlarms::Line> RegistryAlarms::update(const RegistryReport &r
     status_ = snapshot.status;
   }
 
-  // An old state says little about the addresses of today.
-  const auto reason = snapshot.dial_only || snapshot.status == Status::unset ? Reason::none : report.reason;
+  const auto reason = own_problem(report);
   if (reason != pending_) {
     pending_ = reason;
     pending_since_ = now;
   }
   if (reason == Reason::none) {
-    if (reported_ != Reason::none) {
+    // Not knowing is not the end of a problem.
+    if (reported_ != Reason::none && report.reason != Reason::catching_up) {
       lines.push_back({false, "the address of this validator is registered correctly again, or is not needed"});
       reported_ = Reason::none;
     }

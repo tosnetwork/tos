@@ -235,8 +235,9 @@ others dial the node's transport identities in parameters 34 and 36. That is the
 | Reason | What to do |
 | --- | --- |
 | `none` | Nothing: it is registered as configured, or the account is in neither set |
+| `catching_up` | Wait: `dial_only=yes`, the state is an old one. The row is shown and not judged |
 | `no_row` | The owner names an operator |
-| `ambiguous_config` | Correct the node's configuration: these identities must advertise exactly one address, the same for all, and a public one |
+| `ambiguous_config` | Correct the node's configuration: these identities must advertise exactly one address, the same for all, and a public one with a port. An address whose port plus 1000 is 65536 has none |
 | `no_address`, `mismatch` | The operator sets the address |
 | another status | The registry itself is not usable |
 
@@ -253,7 +254,7 @@ Metrics, with fixed labels and without accounts or addresses:
 | `registry_usable` | 1 if the snapshot is usable for the block it was read at |
 | `registry_members{set}`, `registry_registered_members{set}` | Counts of the `previous`, `current` and `next` set |
 | `registry_contract_balance` | Nanotos |
-| `registry_own_mismatch` | 1 if the node's own row is wrong now |
+| `registry_own_mismatch` | 1 if the node's own row is wrong now; 0 while the node is catching up |
 | `registry_confirm_age_seconds` | Time since the last new block was read |
 
 ## Limits

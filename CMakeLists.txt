@@ -875,7 +875,7 @@ target_link_libraries(test-config-transition PRIVATE tos_block tos_crypto tdutil
 add_executable(test-registry-snapshot test/test-td-main.cpp test/test-registry-snapshot.cpp)
 target_include_directories(test-registry-snapshot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${CMAKE_CURRENT_SOURCE_DIR}/crypto ${CMAKE_CURRENT_BINARY_DIR}/crypto)
-target_link_libraries(test-registry-snapshot PRIVATE validator-registry smc-envelope tos_block tos_crypto tdactor tdutils)
+target_link_libraries(test-registry-snapshot PRIVATE validator-registry quic adnl smc-envelope tos_block tos_crypto tdactor tdutils)
 add_dependencies(test-registry-snapshot gen_fif)
 
 add_executable(test-consensus-db-path test/test-td-main.cpp test/test-consensus-db-path.cpp)

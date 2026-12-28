@@ -33,6 +33,7 @@ struct RegistryLocal {
 struct RegistryReport {
   enum class Reason {
     none,              // registered as configured, or not a member of the current or the next set
+    catching_up,       // the state is an old one, so the row is shown and not judged
     table,             // the registry itself is not usable; the status says why
     ambiguous_config,  // the node does not advertise exactly one public QUIC address
     no_row,            // the owner has not named an operator

@@ -15,6 +15,7 @@
 #include "block/mc-config.h"
 #include "crypto/pq/pq-bytes.h"
 #include "crypto/pq/pq-consensus.h"
+#include "quic/quic-sender.h"
 #include "smc-envelope/SmartContract.h"
 #include "td/actor/actor.h"
 #include "td/utils/JsonBuilder.h"
@@ -938,6 +939,59 @@ TEST(RegistryStatus, exactly_one_public_address_must_be_advertised) {
   ASSERT_EQ("", reason_of(chain, local_node(1, {{101, {reserved}}}), true));
 }
 
+// 64536 plus the offset of the QUIC port wraps to port 0, which cannot be registered.
+TEST(RegistryStatus, a_port_that_wraps_to_zero_is_no_address) {
+  auto chain = Chain::with(kFour, kFourRows);
+  auto reason_with = [&](int udp_port) {
+    adnl::AdnlAddressList list;
+    list.add_udp_adnl_address(ip4(kPublicIp, udp_port)).ensure();
+    auto addresses = quic::QuicSender::dialed_addresses(list);
+    CHECK(addresses.size() == 1);
+    ASSERT_EQ((udp_port + 1000) % 65536, addresses[0].get_port());
+    auto report = report_of(chain, local_node(1, {{101, addresses}}));
+    ASSERT_EQ(udp_port != 64536, report.configured.has_value());
+    return registry_reason_name(report);
+  };
+  ASSERT_EQ("mismatch", reason_with(64535));
+  ASSERT_EQ("ambiguous_config", reason_with(64536));
+  ASSERT_EQ("mismatch", reason_with(64537));
+}
+
+// The state may be from before the address was registered.
+TEST(RegistryStatus, the_own_row_is_shown_but_not_judged_while_catching_up) {
+  auto chain = Chain::with(kFour, {{1, {kPublicIp, 1001, 11}}, {2, {0, 0, 12}}, {4, {kPrivateIp, 1004, 14}}});
+  auto metric = [](const RegistryReport &report) {
+    auto text = registry_metrics(report, td::Timestamp::at(8)).render();
+    return text.find("registry_own_mismatch 1") != std::string::npos;
+  };
+  const auto other = ip4(kPublicIp, 7);
+  const std::map<unsigned, std::string> reasons{{1, "mismatch"}, {2, "no_address"}, {3, "no_row"}, {4, "mismatch"}};
+  for (const auto &[validator, reason] : reasons) {
+    const auto local = local_node(validator, {{100 + validator, {other}}});
+    const auto behind = report_of(chain, local, false, true);
+    auto answer = create_address_status(behind);
+    ASSERT_EQ("catching_up", answer->reason_);
+    ASSERT_TRUE(answer->dial_only_ && !answer->usable_);
+    ASSERT_TRUE(!metric(behind));
+    const auto after = report_of(chain, local);
+    ASSERT_EQ(reason, registry_reason_name(after));
+    ASSERT_TRUE(metric(after));
+    // Everything that was read is the same in both answers.
+    auto judged = create_address_status(after);
+    ASSERT_EQ(judged->row_state_, answer->row_state_);
+    ASSERT_EQ(judged->operator_, answer->operator_);
+    ASSERT_EQ(judged->registered_ip_, answer->registered_ip_);
+    ASSERT_EQ(judged->registered_port_, answer->registered_port_);
+    ASSERT_EQ(7, answer->configured_port_);
+  }
+  // Neither is a node without a configured address, nor a registry of an old state.
+  ASSERT_EQ("catching_up", registry_reason_name(report_of(chain, local_node(1, {}), false, true)));
+  chain.registry().kind = Chain::Account::Kind::frozen;
+  const auto behind = report_of(chain, local_node(1, {{101, {other}}}), false, true);
+  ASSERT_EQ("catching_up", registry_reason_name(behind));
+  ASSERT_TRUE(!metric(behind));
+}
+
 TEST(RegistryStatus, a_member_of_the_previous_set_alone_has_nothing_to_register) {
   auto chain = Chain::with(kFour, kFourRows);
   chain.params[32] = validator_set({{5, 105, 10}});
@@ -1029,17 +1083,26 @@ TEST(RegistryStatus, a_lasting_problem_is_told_once_and_so_is_its_end) {
   ASSERT_EQ("", told(report_of(chain, bad, false, true), 9002));
   ASSERT_EQ("", told(report_of(chain, bad, false, true), 19002));
 
+  // Falling behind does not end a problem that was told, and the waiting starts again after it.
+  ASSERT_EQ("", told(report_of(chain, bad), 20000));
+  ASSERT_EQ("", told(report_of(chain, bad, false, true), 20500));
+  ASSERT_EQ("", told(report_of(chain, bad), 20700));
+  ASSERT_EQ("!", told(report_of(chain, bad), 21300));
+  ASSERT_EQ("", told(report_of(chain, bad, false, true), 21400));
+  ASSERT_EQ("", told(report_of(chain, bad), 22100));
+  ASSERT_EQ(".", told(report_of(chain, good), 22101));
+
   chain.registry().balance = RegistryAlarms::kLowBalance - 1;
-  ASSERT_EQ("!", told(report_of(chain, good), 19003));
-  ASSERT_EQ("", told(report_of(chain, good), 19004));
+  ASSERT_EQ("!", told(report_of(chain, good), 23003));
+  ASSERT_EQ("", told(report_of(chain, good), 23004));
   chain.registry().balance = RegistryAlarms::kLowBalance;
-  ASSERT_EQ(".", told(report_of(chain, good), 19005));
+  ASSERT_EQ(".", told(report_of(chain, good), 23005));
 
   chain.registry().kind = Chain::Account::Kind::frozen;
-  ASSERT_EQ("!", told(report_of(chain, good), 19006));
-  ASSERT_EQ("", told(report_of(chain, good), 19007));
+  ASSERT_EQ("!", told(report_of(chain, good), 23006));
+  ASSERT_EQ("", told(report_of(chain, good), 23007));
   chain.registry().kind = Chain::Account::Kind::active;
-  ASSERT_EQ(".", told(report_of(chain, good), 19008));
+  ASSERT_EQ(".", told(report_of(chain, good), 23008));
 }
 
 // A network without a registry is as quiet as before, whatever the node's configuration.
