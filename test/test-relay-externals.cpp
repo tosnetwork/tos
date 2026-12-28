@@ -81,6 +81,9 @@ struct FastSyncSelectionTest {
     own.overlays_[ShardIdFull{masterchainId}] = std::move(actor);
     node.fast_sync_overlays_.current_validators_adnl_ = std::move(validators);
   }
+  static std::size_t members_noted(const FullNodeImpl &node) {
+    return node.relays_seen_at_.size();
+  }
   static td::actor::ActorId<FullNodeFastSyncOverlay> overlay(FullNodeImpl &node) {
     return node.fast_sync_overlays_.choose_overlay(ShardIdFull{masterchainId}, false).first;
   }
@@ -326,6 +329,9 @@ class Fixture {
 
   std::map<PublicKeyHash, std::optional<double>> relay_status(std::size_t node) {
     return nodes_.at(node).get_actor_unsafe().relay_status();
+  }
+  std::size_t members_noted(std::size_t node) {
+    return FastSyncSelectionTest::members_noted(nodes_.at(node).get_actor_unsafe());
   }
   // What each member asks validators every second or so.
   void ask_capabilities(std::size_t from, std::size_t to) {
@@ -877,6 +883,7 @@ TEST(Relays, OnlyListedMembersAreSeen) {
   f.ask_capabilities(kOtherValidator, kValidator);
   status = f.relay_status(kValidator);
   ASSERT_EQ(1u, status.size());
+  ASSERT_EQ(1u, f.members_noted(kValidator));
   ASSERT_TRUE(status.at(relay).has_value());
   ASSERT_TRUE(*status.at(relay) < 1.0);
   // It has shown itself to one validator, not to the other.
