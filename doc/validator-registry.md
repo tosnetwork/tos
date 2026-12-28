@@ -209,6 +209,50 @@ the same time of reading.
 `--registry-allow-private` makes the node accept private addresses in rows. It is for test
 networks on one host or in one private network only.
 
+## Status of a node
+
+`show-registry` in `validator-engine-console` prints what the node has read and what it means
+for the node itself. It needs no right to change the node.
+
+```
+status=ok usable=yes alternate_set=no dial_only=no
+contract=-1:2E234BC2454284B725A7CB54CA8CB0A42431EB113726CD05B268FD207B341DD3 balance=99000000000
+block=1234 time=1800000000
+set=previous members=21 registered=21
+set=current members=21 registered=20
+set=next members=0 registered=0
+not_registered=5500000000000000000000000000000000000000000000000000000000000000
+validator=5500000000000000000000000000000000000000000000000000000000000000 row=no_address operator=-1:6600000000000000000000000000000000000000000000000000000000000000
+registered=none configured=8.8.8.8:30303 reason=no_address
+```
+
+`reason` compares the row of the node's own staking account with the QUIC address the node
+advertises for its transport identities in parameters 34 and 36:
+
+| Reason | What to do |
+| --- | --- |
+| `none` | Nothing: it is registered as configured, or the account is in neither set |
+| `no_row` | The owner names an operator |
+| `ambiguous_config` | Correct the node's configuration: these identities must advertise exactly one address, the same for all, and a public one |
+| `no_address`, `mismatch` | The operator sets the address |
+| another status | The registry itself is not usable |
+
+The node writes one line to its log when a problem starts and one when it ends: the registry
+stops being `ok`; its balance is below 25 TOS; the node's own row has been wrong for ten
+minutes. It writes nothing while parameter 46 is absent, and does not judge its own row while
+it is catching up.
+
+Metrics, with fixed labels and without accounts or addresses:
+
+| Metric | Value |
+| --- | --- |
+| `registry_status{status}` | 1 for the present status, 0 for the others |
+| `registry_usable` | 1 if the snapshot is usable for the block it was read at |
+| `registry_members{set}`, `registry_registered_members{set}` | Counts of the `previous`, `current` and `next` set |
+| `registry_contract_balance` | Nanotos |
+| `registry_own_mismatch` | 1 if the node's own row is wrong now |
+| `registry_confirm_age_seconds` | Time since the last new block was read |
+
 ## Limits
 
 - The rows are as safe as the wallets that write them. Those are Ed25519 wallets, which a
