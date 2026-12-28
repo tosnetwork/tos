@@ -19,6 +19,7 @@
 // The stated QUIC addresses of peers, the order in which a dial tries them, and the DHT search a dial
 // that found them all dead may force.
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -323,12 +324,31 @@ class SearchTest {
   void release_held() {
     scheduler_.run_in_context([&] { dht->set_hold(false); });
   }
-  // The tables a watcher is told, in order.
-  std::shared_ptr<std::vector<adnl::QuicEndpointMap>> watch() {
-    auto seen = std::make_shared<std::vector<adnl::QuicEndpointMap>>();
+  // The tables a watcher is told, in order. They come on a thread of the scheduler.
+  class Seen {
+   public:
+    void add(adnl::QuicEndpointMap all) {
+      std::lock_guard guard(mutex_);
+      tables_.push_back(std::move(all));
+    }
+    size_t size() {
+      std::lock_guard guard(mutex_);
+      return tables_.size();
+    }
+    adnl::QuicEndpointMap back() {
+      std::lock_guard guard(mutex_);
+      return tables_.back();
+    }
+
+   private:
+    std::mutex mutex_;
+    std::vector<adnl::QuicEndpointMap> tables_;
+  };
+  std::shared_ptr<Seen> watch() {
+    auto seen = std::make_shared<Seen>();
     scheduler_.run_in_context([&] {
       td::actor::send_closure(table_, &adnl::AdnlPeerTable::watch_quic_endpoints,
-                              [seen](adnl::QuicEndpointMap all) { seen->push_back(std::move(all)); });
+                              [seen](adnl::QuicEndpointMap all) { seen->add(std::move(all)); });
     });
     run();
     return seen;
