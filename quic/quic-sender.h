@@ -3,9 +3,11 @@
 #include <list>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "adnl/adnl-peer-table.h"
 #include "adnl/adnl-sender-ex.h"
+#include "common/numbered-setting.h"
 #include "keyring/keyring.h"
 #include "metrics/metrics-collectors.h"
 #include "td/actor/coro_task.h"
@@ -14,6 +16,7 @@
 #include "td/utils/Timer.h"
 #include "td/utils/memory-tracker.h"
 
+#include "quic-dial-plan.h"
 #include "quic-server.h"
 
 namespace tos::quic {
@@ -37,7 +40,19 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   void get_known_peer_ip_str(adnl::AdnlNodeIdShort local_id, adnl::AdnlNodeIdShort peer_id,
                              td::Promise<td::string> promise) override;
 
+  // Options of the servers created from now on. The allowlist in force is kept.
   void set_quic_options(QuicServer::Options options);
+  // Applies the allowlist to every QUIC server, existing or created later, see
+  // QuicServer::set_ip_allowlist. `done` is answered once every server has confirmed it; repeating the
+  // request asks those that have not again. Dials the allowlist refuses, or cuts short, are not failures
+  // of the peer and arm no backoff; one that is not enabled also ends every backoff.
+  void set_ip_allowlist(td::uint64 generation, QuicIpAllowlist allowlist, td::Promise<td::Unit> done);
+  struct ServerAllowlistStatus {
+    int port;
+    // The last allowlist generation this server has confirmed.
+    td::uint64 confirmed_generation;
+  };
+  void get_allowlist_status(td::Promise<std::vector<ServerAllowlistStatus>> promise);
   void add_id(adnl::AdnlNodeIdShort local_id) override;
   void log_stats(std::string reason = "stats");
 
@@ -96,6 +111,12 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     adnl::AdnlNodeIdShort local_id;
     QuicConnectionId cid{};
     AdnlPath path{};
+    // The allowlist in force when the running dial attempt started.
+    td::uint64 allowlist_generation = 0;
+    // Answered when the running dial attempt has completed its handshake or closed.
+    td::Promise<td::Unit> dial_attempt{};
+    // The allowlist in force when an attempt last failed for a reason that counts against the peer.
+    std::optional<td::uint64> peer_failed_under{};
     td::actor::ActorId<QuicServer> server;
     // Live callers only; overflow evicts the oldest.
     static constexpr size_t MAX_WAITERS = 1024;
@@ -121,7 +142,12 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   td::KHeap<td::Timestamp> waiter_timeouts_;
   td::Timestamp next_memory_diagnostics_;
 
-  std::map<int, td::actor::ActorOwn<QuicServer>> servers_by_port_;
+  struct Server {
+    td::actor::ActorOwn<QuicServer> actor;
+    td::uint64 confirmed_allowlist;
+  };
+  std::map<int, Server> servers_by_port_;
+  GenerationWaiters allowlist_waiters_;
   std::map<adnl::AdnlNodeIdShort, td::actor::ActorId<QuicServer>> servers_by_id_;
   std::map<adnl::AdnlNodeIdShort, td::Ed25519::PrivateKey> local_keys_;
 
@@ -130,9 +156,15 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   // handshake with the peer or by the periodic collection below.
   DialBackoff<AdnlPath> dial_backoff_;
   static constexpr double kDialBackoffGcPeriod = 60.0;
+  // What is remembered between the dials of a path. An entry goes an hour after its last dial once the
+  // path has no connection; in a full table a new path is dialled without a memory.
+  static constexpr double kDialMemoryLifetime = 3600.0;
+  static constexpr size_t kMaxDialMemories = kDialBackoffMaxEntries;
+  std::map<AdnlPath, std::shared_ptr<DialMemory>> dial_memories_;
   td::Timestamp next_dial_backoff_gc_;
 
   void start_up() override;
+  void tear_down() override;
   void alarm() override;
   td::actor::Task<> log_memory_diagnostics();
 
@@ -145,13 +177,22 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
                                                    std::optional<td::uint64> limit);
   td::actor::Task<> add_local_id_coro(adnl::AdnlNodeIdShort local_id);
 
+  void on_allowlist_confirmed(int port, td::uint64 generation);
+  void finish_allowlist_if_confirmed();
+
   std::shared_ptr<Connection> get_or_create_connection(AdnlPath path);
   td::actor::Task<std::shared_ptr<Connection>> wait_connection_ready(std::shared_ptr<Connection> connection,
                                                                      td::Timestamp timeout = {});
   td::Promise<td::Unit> take_waiter(Waiter& waiter);
   void update_alarm();
+  // Dials the peer's addresses one after the other until one completes its handshake. One such round is
+  // independent of the callers that wait for it: they may come and go, and it counts as one failure.
   td::actor::Task<td::Unit> init_connection(AdnlPath path, std::shared_ptr<Connection> connection);
-  td::actor::Task<td::Unit> init_connection_inner(AdnlPath path, std::shared_ptr<Connection> conn);
+  void on_dial_round_failed(AdnlPath path, const std::shared_ptr<Connection>& connection, td::Status status);
+  td::actor::Task<td::Unit> dial_round(AdnlPath path, std::shared_ptr<Connection> conn);
+  td::actor::Task<td::Unit> dial_address(AdnlPath path, std::shared_ptr<Connection> conn, td::IPAddress address);
+  std::shared_ptr<DialMemory> get_dial_memory(AdnlPath path);
+  void gc_dial_memories();
   void finish_connection_init(const std::shared_ptr<Connection>& connection, td::Result<td::Unit> result);
 
   td::Result<td::Unit> on_connected_inner(td::actor::ActorId<QuicServer> server, QuicConnectionId cid,

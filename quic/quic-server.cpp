@@ -1,5 +1,7 @@
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <utility>
 
 #include "td/actor/actor.h"
@@ -756,6 +758,83 @@ void QuicServer::get_conn_ip_str(QuicConnectionId cid, td::Promise<td::string> p
   promise.set_value(PSTRING() << address.get_ip_str().str() << ":" << address.get_port());
 }
 
+namespace {
+
+// The IPv4 address behind `address`, also when a dual-stack socket reports it as an IPv4-mapped one.
+std::optional<td::uint32> ipv4_of(const td::IPAddress &address) {
+  if (address.is_ipv4()) {
+    return address.get_ipv4();
+  }
+  if (!address.is_ipv6()) {
+    return std::nullopt;
+  }
+  static constexpr std::array<unsigned char, 12> kMappedPrefix{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+  auto raw = address.get_ipv6();
+  if (raw.size() != 16 || std::memcmp(raw.data(), kMappedPrefix.data(), kMappedPrefix.size()) != 0) {
+    return std::nullopt;
+  }
+  td::uint32 result = 0;
+  for (size_t i = kMappedPrefix.size(); i < raw.size(); i++) {
+    result = (result << 8) | static_cast<unsigned char>(raw[i]);
+  }
+  return result;
+}
+
+}  // namespace
+
+bool QuicIpAllowlist::allows(const td::IPAddress &address) const {
+  if (!enabled) {
+    return true;
+  }
+  auto ip = ipv4_of(address);
+  return ip.has_value() && ipv4.contains(*ip);
+}
+
+void QuicServer::set_ip_allowlist(td::uint64 generation, QuicIpAllowlist allowlist, td::Promise<td::Unit> done) {
+  TRY_RESULT_PROMISE(done, is_new, options_.ip_allowlist.request(generation, std::move(allowlist)));
+  if (is_new) {
+    const auto &current = options_.ip_allowlist.value();
+    for (const auto &[cid, state] : connections_) {
+      // The peer may have moved since it connected, and what is sent goes to where it is now.
+      auto now_at = state->impl().get_current_remote_address();
+      if (!current.allows(state->remote_address) || now_at.is_error() || !current.allows(now_at.ok())) {
+        to_erase_connections_.push_back(cid);
+      }
+    }
+    erase_pending_connections();
+    drop_unlisted_egress();
+    update_alarm();
+  }
+  done.set_value(td::Unit());
+}
+
+void QuicServer::drop_unlisted_egress() {
+  size_t kept = pending_batch_sent_;
+  for (size_t i = pending_batch_sent_; i < pending_batch_count_; i++) {
+    if (!options_.ip_allowlist.value().allows(*egress_messages_[i].to)) {
+      egress_batch_owners_[i].reset();
+      continue;
+    }
+    if (kept != i) {
+      // A message refers to its address and data, which stay where they are until the batch is over.
+      egress_messages_[kept] = egress_messages_[i];
+      egress_batch_owners_[kept] = std::move(egress_batch_owners_[i]);
+    }
+    kept++;
+  }
+  pending_batch_count_ = kept;
+}
+
+void QuicServer::log_unlisted_summary() {
+  constexpr double kSummaryInterval = 60.0;
+  if (unlisted_dropped_unlogged_ == 0 || !unlisted_log_at_.is_in_past()) {
+    return;
+  }
+  LOG(INFO) << "dropped " << unlisted_dropped_unlogged_ << " inbound datagram(s) from outside the allowlist";
+  unlisted_dropped_unlogged_ = 0;
+  unlisted_log_at_ = td::Timestamp::in(kSummaryInterval);
+}
+
 void QuicServer::alarm() {
   loop();
 }
@@ -783,6 +862,7 @@ void QuicServer::handle_timeouts() {
     conn_rate_limiters_.cleanup();
   }
   log_half_open_summary();
+  log_unlisted_summary();
   expire_evicted_sources();
 }
 
@@ -985,6 +1065,9 @@ td::Result<QuicConnectionId> QuicServer::connect(td::Slice host, int port, td::E
                                                  td::Slice alpn, td::Slice sni) {
   td::IPAddress remote_address;
   TRY_STATUS(remote_address.init_host_port(host.str(), port));
+  if (!options_.ip_allowlist.value().allows(remote_address)) {
+    return td::Status::Error(kQuicDialRefused, kQuicOutsideAllowlist);
+  }
   TRY_RESULT(local_address, fd_.get_local_address());  // TODO: we may avoid system call here
 
   // Do not check flood here, because connect is initiated by us
@@ -1027,13 +1110,26 @@ void QuicServer::drain_ingress() {
     }
     ingress_stats_.syscalls++;
 
+    // Nothing below looks into a datagram from outside the allowlist.
+    std::array<bool, kIngressBatch> is_listed{};
+    for (size_t i = 0; i < cnt; i++) {
+      if (ingress_errors_[i].is_error()) {
+        continue;
+      }
+      is_listed[i] = options_.ip_allowlist.value().allows(ingress_msg_[i].address);
+      if (!is_listed[i]) {
+        unlisted_dropped_unlogged_++;
+        log_unlisted_summary();
+      }
+    }
+
     // Debug: log recvmmsg batch details periodically
     static std::atomic<size_t> ingress_log_counter = 0;
     if ((ingress_log_counter.fetch_add(1, std::memory_order_relaxed) & 0x3FFF) == 0) {
       std::map<QuicConnectionId, size_t> conn_to_idx;
       std::vector<size_t> packet_conn_idx(cnt);
       for (size_t i = 0; i < cnt; i++) {
-        if (ingress_errors_[i].is_ok()) {
+        if (is_listed[i]) {
           auto vc = VersionCid::from_datagram(ingress_messages_[i].data);
           if (vc.is_ok()) {
             auto [it, inserted] = conn_to_idx.try_emplace(vc.ok().dcid, conn_to_idx.size());
@@ -1061,6 +1157,9 @@ void QuicServer::drain_ingress() {
       bytes_budget -= std::max<size_t>(ingress_messages_[i].data.size(), 256);
       if (ingress_errors_[i].is_error()) {
         LOG(DEBUG) << "dropping inbound packet from " << ingress_msg_[i].address << ": " << ingress_errors_[i];
+        continue;
+      }
+      if (!is_listed[i]) {
         continue;
       }
       ingress_msg_[i].storage = ingress_messages_[i].data;
@@ -1144,11 +1243,17 @@ bool QuicServer::flush_pending() {
     return true;
   }
 
+  auto pending = td::Span<td::UdpSocketFd::OutboundMessage>(egress_messages_.data() + pending_batch_sent_,
+                                                            pending_batch_count_ - pending_batch_sent_);
+  if (options_.limit_outgoing_batch_for_test) {
+    auto limit = options_.limit_outgoing_batch_for_test(pending);
+    if (limit == 0 && !pending.empty()) {
+      return false;
+    }
+    pending.truncate(limit);
+  }
   size_t sent_count = 0;
-  auto status =
-      fd_.send_messages(td::Span<td::UdpSocketFd::OutboundMessage>(egress_messages_.data() + pending_batch_sent_,
-                                                                   pending_batch_count_ - pending_batch_sent_),
-                        sent_count);
+  auto status = fd_.send_messages(pending, sent_count);
 
   egress_stats_.syscalls++;
   for (size_t i = pending_batch_sent_; i < pending_batch_sent_ + sent_count; i++) {
@@ -1299,6 +1404,9 @@ void QuicServer::update_alarm() {
   if (half_open_evicted_unlogged_ > 0 || refused_half_open_share_unlogged_ > 0 ||
       refused_recently_evicted_unlogged_ > 0 || refused_half_open_full_unlogged_ > 0) {
     alarm_ts.relax(half_open_eviction_log_at_);
+  }
+  if (unlisted_dropped_unlogged_ > 0) {
+    alarm_ts.relax(unlisted_log_at_);
   }
   if (!refused_source_expiry_.empty()) {
     alarm_ts.relax(td::Timestamp::at(refused_source_expiry_.begin()->first));

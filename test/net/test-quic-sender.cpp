@@ -70,6 +70,8 @@
 #include "td/utils/tests.h"
 #include "tl-utils/common-utils.hpp"
 
+#include "scripted-dht.h"
+
 namespace tos::quic {
 
 struct QuicSenderTest : QuicSender {
@@ -160,6 +162,10 @@ struct QuicSenderTest : QuicSender {
     by_cid_.emplace(connection->cid, connection);
     (is_outbound ? outbound_ : inbound_)[path] = connection;
     on_closed(connection->cid);
+    if (is_outbound && !is_ready) {
+      // Its dial round ends once no address is left.
+      on_dial_round_failed(path, connection, td::Status::Error("connection closed"));
+    }
     if (by_cid_.contains(connection->cid) || outbound_.contains(path) || inbound_.contains(path)) {
       return td::Status::Error("closed connection still tracked");
     }
@@ -227,6 +233,106 @@ struct QuicSenderTest : QuicSender {
     sender.on_closed(connection->cid);
     sender.dial_backoff_.on_success(other);
     co_return td::Unit{};
+  }
+
+  // The answer of a request, empty until it comes.
+  using Answer = std::shared_ptr<std::optional<td::Status>>;
+  Answer request_allowlist(td::uint64 generation, bool enabled) {
+    auto answer = std::make_shared<std::optional<td::Status>>();
+    set_ip_allowlist(generation, QuicIpAllowlist{.enabled = enabled}, [answer](td::Result<td::Unit> result) {
+      *answer = result.is_ok() ? td::Status::OK() : result.move_as_error();
+    });
+    return answer;
+  }
+
+  // A server that has stopped, so it answers nothing.
+  static td::actor::ActorOwn<QuicServer> dead_server() {
+    class NoCallback final : public QuicServer::Callback {
+      td::Status on_connected(QuicConnectionId, td::SecureString, td::SecureString, bool, const std::string&) override {
+        return td::Status::OK();
+      }
+      td::Status on_stream(QuicConnectionId, QuicStreamID, td::BufferSlice, bool) override {
+        return td::Status::OK();
+      }
+      void on_closed(QuicConnectionId) override {
+      }
+      void on_stream_closed(QuicConnectionId, QuicStreamID) override {
+      }
+      void set_peer_mtu_callback(std::function<td::uint64(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort)>) override {
+      }
+    };
+    auto key = td::Ed25519::generate_private_key().move_as_ok();
+    auto server = QuicServer::create(0, std::make_unique<NoCallback>(), 4096,
+                                     ServerIdentity{.local_id = adnl::AdnlNodeIdShort::zero(), .key = std::move(key)})
+                      .move_as_ok();
+    auto id = server.get();
+    server.reset();
+    return td::actor::ActorOwn<QuicServer>(std::move(id));
+  }
+
+  // The servers of this test are dead, so every confirmation is lost unless the test gives it.
+  td::actor::Task<td::Unit> allowlist_confirmations() {
+    auto error = [](const Answer& answer) {
+      CHECK(answer->has_value());
+      return (*answer)->is_ok() ? std::string("ok") : (*answer)->message().str();
+    };
+    servers_by_port_[1] = Server{.actor = dead_server(), .confirmed_allowlist = 0};
+    servers_by_port_[2] = Server{.actor = dead_server(), .confirmed_allowlist = 0};
+
+    auto first = request_allowlist(1, true);
+    ASSERT_TRUE(!first->has_value());
+    on_allowlist_confirmed(1, 1);
+    ASSERT_TRUE(!first->has_value());
+    on_allowlist_confirmed(2, 1);
+    ASSERT_EQ("ok", error(first));
+    ASSERT_EQ("ok", error(request_allowlist(1, true)));
+    ASSERT_EQ(kGenerationConflict, error(request_allowlist(1, false)));
+
+    // Turned off, then on again before either server has answered. The late answers to the first of
+    // the two say nothing about the second.
+    auto off = request_allowlist(2, false);
+    auto on = request_allowlist(3, true);
+    ASSERT_EQ(kSupersededGeneration, error(off));
+    ASSERT_EQ(kStaleGeneration, error(request_allowlist(2, false)));
+    on_allowlist_confirmed(1, 2);
+    on_allowlist_confirmed(2, 2);
+    ASSERT_TRUE(!on->has_value());
+    ASSERT_EQ(1u, servers_by_port_[1].confirmed_allowlist);
+    on_allowlist_confirmed(1, 3);
+    on_allowlist_confirmed(2, 3);
+    ASSERT_EQ("ok", error(on));
+
+    // A server that is gone is not waited for.
+    off = request_allowlist(4, false);
+    on_allowlist_confirmed(1, 4);
+    ASSERT_TRUE(!off->has_value());
+    servers_by_port_.erase(2);
+    on_allowlist_confirmed(2, 4);
+    ASSERT_EQ("ok", error(request_allowlist(4, false)));
+    ASSERT_EQ("ok", error(off));
+    servers_by_port_.clear();
+    co_return td::Unit{};
+  }
+
+  // Runs on the sender's own actor.
+  static void forget_confirmations(QuicSender& sender) {
+    for (auto& [_, server] : sender.servers_by_port_) {
+      server.confirmed_allowlist = 0;
+    }
+  }
+  static double backoff_delay(QuicSender& sender, AdnlPath path) {
+    return sender.dial_backoff_.delay(path);
+  }
+  // Closes every connection of the path without telling the peer.
+  static void close_path(QuicSender& sender, AdnlPath path) {
+    for (auto* connections : {&sender.outbound_, &sender.inbound_}) {
+      if (auto it = connections->find(path); it != connections->end() && it->second->is_ready) {
+        td::actor::send_closure(it->second->server, &QuicServer::on_connection_closed, it->second->cid);
+      }
+    }
+  }
+  static void arm_backoff(QuicSender& sender, AdnlPath path) {
+    sender.dial_backoff_.on_failure(path, td::Status::Error("handshake failed"), td::Time::now());
   }
 };
 
@@ -326,6 +432,8 @@ struct Config {
   int large_nodes{5};
   int large_queries{1000};
   int large_size{131072};
+  // Every server starts with an enabled allowlist that holds the loopback addresses the tests use.
+  bool with_allowlist{false};
 };
 
 Config g_config;
@@ -366,6 +474,13 @@ tos::quic::QuicServer::Options quic_test_options() {
   tos::quic::QuicServer::Options options;
   options.flood_control.reset();
   options.new_connection_rate_limit_capacity = 0;
+  if (g_config.with_allowlist) {
+    tos::quic::QuicIpAllowlist list{.enabled = true};
+    for (td::uint32 i = 0; i < 256; i++) {
+      list.ipv4.insert((127u << 24) + i);
+    }
+    options.ip_allowlist = tos::NumberedSetting<tos::quic::QuicIpAllowlist>(std::move(list));
+  }
   return options;
 }
 
@@ -773,14 +888,15 @@ class TestRunner : public td::actor::Actor {
   TestFunc test_;
 };
 
-void run_test(TestRunner::TestFunc test) {
+// `timeout` is by the clock the test may move, so one that skips a long time needs a longer one.
+void run_test(TestRunner::TestFunc test, double timeout = g_config.timeout) {
   std::string db_root = g_config.db_root + "-adnl";
   td::rmrf(db_root).ignore();
   td::mkdir(db_root).ensure();
 
   td::actor::Scheduler scheduler({g_config.threads});
   scheduler.run_in_context(
-      [&] { td::actor::create_actor<TestRunner>("test", db_root, g_config.timeout, std::move(test)).release(); });
+      [&] { td::actor::create_actor<TestRunner>("test", db_root, timeout, std::move(test)).release(); });
   scheduler.run();
 
   td::rmrf(db_root).ignore();
@@ -1308,14 +1424,14 @@ class RawQuicTestRunner final : public td::actor::Actor {
   TestFunc test_;
 };
 
-void run_raw_quic_test(RawQuicTestRunner::TestFunc test) {
+void run_raw_quic_test(RawQuicTestRunner::TestFunc test, double timeout = g_config.timeout) {
   std::string db_root = g_config.db_root + "-raw";
   td::rmrf(db_root).ignore();
   td::mkdir(db_root).ensure();
 
   td::actor::Scheduler scheduler({g_config.threads});
   scheduler.run_in_context([&] {
-    td::actor::create_actor<RawQuicTestRunner>("raw quic test", db_root, g_config.timeout, std::move(test)).release();
+    td::actor::create_actor<RawQuicTestRunner>("raw quic test", db_root, timeout, std::move(test)).release();
   });
   scheduler.run();
 
@@ -2470,6 +2586,17 @@ TEST(QuicDialBackoff, SuccessClearsOnlyItsKey) {
   ASSERT_EQ(1u, backoff.size());
   // A failure after a success starts again from the initial delay.
   ASSERT_EQ(1.0, backoff.on_failure(1, td::Status::Error("down"), 0.0));
+}
+
+TEST(QuicDialBackoff, ClearForgetsEveryFailure) {
+  tos::quic::DialBackoff<int> backoff(1.0, 60.0);
+  backoff.on_failure(1, td::Status::Error("a"), 100.0);
+  backoff.on_failure(2, td::Status::Error("b"), 100.0);
+  backoff.clear();
+  ASSERT_EQ(0u, backoff.size());
+  ASSERT_TRUE(backoff.check(1, 100.0).is_ok());
+  // It starts over with the shortest window.
+  ASSERT_EQ(1.0, backoff.on_failure(1, td::Status::Error("a"), 100.0));
 }
 
 TEST(QuicDialBackoff, GcKeepsAGrownDelayUntilIdleForTheMax) {
@@ -5781,9 +5908,11 @@ td::actor::Task<std::string> capture_token_initial(RawQuicTestRunner& t, TokenCa
 
 // Starts a handshake from `client` and reports whether the server completes it
 // within `timeout`.
-td::actor::Task<bool> handshake_completes(RawQuicEndpoint& client, RawQuicEndpoint& server, double timeout) {
+td::actor::Task<bool> handshake_completes(RawQuicEndpoint& client, RawQuicEndpoint& server, double timeout,
+                                          std::optional<int> through_port = std::nullopt) {
   auto started = co_await td::actor::ask(client.server, &tos::quic::QuicServer::connect, td::Slice("127.0.0.1"),
-                                         server.port, clone_quic_key(client.key), td::Slice("tos"), td::Slice(""))
+                                         through_port.value_or(server.port), clone_quic_key(client.key),
+                                         td::Slice("tos"), td::Slice(""))
                      .wrap();
   LOG_CHECK(started.is_ok()) << "connect failed before handshake: " << started.error();
   auto peer = pubkey_bytes(client.key);
@@ -6374,6 +6503,1135 @@ TEST(QuicRetryFirst, TheGlobalGateWithholdsRetriesWithoutSpendingTokens) {
   });
 }
 
+using Allowlist = tos::quic::QuicIpAllowlist;
+
+td::uint32 ipv4(const std::string& ip) {
+  td::IPAddress address;
+  address.init_ipv4_port(ip, 1).ensure();
+  return address.get_ipv4();
+}
+
+Allowlist allow_only(std::vector<std::string> ips) {
+  Allowlist list{.enabled = true};
+  for (const auto& ip : ips) {
+    list.ipv4.insert(ipv4(ip));
+  }
+  return list;
+}
+
+tos::quic::QuicServer::Options with_allowlist(tos::quic::QuicServer::Options options, Allowlist list) {
+  options.ip_allowlist = tos::NumberedSetting<Allowlist>(std::move(list));
+  return options;
+}
+
+td::actor::Task<td::Unit> set_allowlist(RawQuicEndpoint& endpoint, td::uint64 generation, Allowlist list) {
+  co_return co_await td::actor::ask(endpoint.server, &tos::quic::QuicServer::set_ip_allowlist, generation,
+                                    std::move(list));
+}
+
+td::actor::Task<td::Unit> set_allowlist(TestNode& node, td::uint64 generation, Allowlist list) {
+  co_return co_await td::actor::ask(node.quic_sender, &tos::quic::QuicSender::set_ip_allowlist, generation,
+                                    std::move(list));
+}
+
+// A dual-stack socket reports an IPv4 peer as an IPv4-mapped address: it is the same peer. No other
+// IPv6 address is ever listed.
+TEST(QuicIpAllowlist, MappedAddressesAreTheirIpv4Address) {
+  auto address = [](td::CSlice ip) {
+    td::IPAddress result;
+    result.init_ipv6_port(ip, 1).ensure();
+    return result;
+  };
+  auto list = allow_only({"127.0.0.2", "0.0.0.1"});
+  ASSERT_TRUE(list.allows(address("::ffff:127.0.0.2")));
+  ASSERT_TRUE(!list.allows(address("::ffff:127.0.0.3")));
+  ASSERT_TRUE(!list.allows(address("::1")));
+  ASSERT_TRUE(!list.allows(address("2001:db8::7f00:2")));
+  ASSERT_TRUE(!list.allows(td::IPAddress{}));
+  ASSERT_TRUE(Allowlist{}.allows(address("2001:db8::7f00:2")));
+}
+
+td::actor::Task<size_t> connection_count(RawQuicEndpoint& endpoint) {
+  co_return (co_await admission_counts(endpoint, "")).connections;
+}
+
+td::actor::Task<td::Result<tos::quic::QuicConnectionId>> dial(RawQuicEndpoint& from, td::Slice ip, int port) {
+  co_return co_await td::actor::ask(from.server, &tos::quic::QuicServer::connect, ip, port, clone_quic_key(from.key),
+                                    td::Slice("tos"), td::Slice(""))
+      .wrap();
+}
+
+// Stands between one client and a server and forwards datagrams both ways. After move() the client's
+// datagrams reach the server from another address, as they do when a peer's own address changes.
+class MovingRelay {
+ public:
+  MovingRelay(int server_port, const std::string& first_ip, const std::string& second_ip)
+      : server_port_(server_port)
+      , client_fd_(bound_udp_socket("127.0.0.1", 0))
+      , server_fds_{bound_udp_socket(first_ip, 0), bound_udp_socket(second_ip, 0)} {
+    port_ = local_port(client_fd_);
+    thread_ = std::thread([this] { run(); });
+  }
+  ~MovingRelay() {
+    stop_ = true;
+    thread_.join();
+    for (int fd : {client_fd_, server_fds_[0], server_fds_[1]}) {
+      ::close(fd);
+    }
+  }
+  MovingRelay(const MovingRelay&) = delete;
+  MovingRelay& operator=(const MovingRelay&) = delete;
+  int port() const {
+    return port_;
+  }
+  void move() {
+    moved_ = true;
+  }
+  // The datagrams the server has sent so far.
+  size_t from_server() const {
+    return from_server_;
+  }
+
+ private:
+  void run() {
+    std::string buffer(65536, '\0');
+    sockaddr_in client{};
+    socklen_t client_len = 0;
+    while (!stop_) {
+      std::array<pollfd, 3> waiting{pollfd{client_fd_, POLLIN, 0}, pollfd{server_fds_[0], POLLIN, 0},
+                                    pollfd{server_fds_[1], POLLIN, 0}};
+      if (::poll(waiting.data(), waiting.size(), 10) <= 0) {
+        continue;
+      }
+      if (waiting[0].revents != 0) {
+        client_len = sizeof(client);
+        auto n =
+            ::recvfrom(client_fd_, buffer.data(), buffer.size(), 0, reinterpret_cast<sockaddr*>(&client), &client_len);
+        if (n > 0) {
+          send_datagram(server_fds_[moved_ ? 1 : 0], server_port_, buffer.substr(0, static_cast<size_t>(n)));
+        }
+      }
+      for (size_t i : {1, 2}) {
+        if (waiting[i].revents == 0) {
+          continue;
+        }
+        auto n = ::recv(waiting[i].fd, buffer.data(), buffer.size(), 0);
+        from_server_ += n > 0;
+        if (n > 0 && client_len > 0) {
+          ::sendto(client_fd_, buffer.data(), static_cast<size_t>(n), 0, reinterpret_cast<sockaddr*>(&client),
+                   client_len);
+        }
+      }
+    }
+  }
+
+  int server_port_;
+  int client_fd_;
+  std::array<int, 2> server_fds_;
+  int port_ = 0;
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> moved_{false};
+  std::atomic<size_t> from_server_{0};
+  std::thread thread_;
+};
+
+// Whether `client` can connect to `server` through `relay`, so from the relay's address.
+td::actor::Task<bool> connects_from(MovingRelay& relay, RawQuicEndpoint& client, RawQuicEndpoint& server,
+                                    double timeout) {
+  co_return co_await handshake_completes(client, server, timeout, relay.port());
+}
+
+// An address outside the list gets no answer at all, not even the stateless Retry that anyone else
+// draws, and cannot be dialled. A listed one works in both directions.
+TEST(QuicIpAllowlist, OnlyListedAddressesExist) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto events = std::make_shared<HalfOpenEvents>();
+    auto options = with_allowlist(quic_test_options(), allow_only({"127.0.0.2"}));
+    options.half_open_event_for_test = events->recorder();
+    auto server = co_await t.create_endpoint(options);
+
+    auto stranger = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(!co_await handshake_completes(stranger, server, 1.0));
+    ASSERT_EQ(0u, events->total("retry"));
+    ASSERT_EQ(0u, co_await connection_count(server));
+    ASSERT_TRUE((co_await dial(server, "127.0.0.1", stranger.port)).is_error());
+    ASSERT_EQ(0u, co_await connection_count(server));
+
+    MovingRelay from_listed(server.port, "127.0.0.2", "127.0.0.2");
+    auto listed = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(co_await connects_from(from_listed, listed, server, 5.0));
+    ASSERT_TRUE(events->total("retry") > 0);
+
+    co_await set_allowlist(server, 1, allow_only({"127.0.0.1"}));
+    ASSERT_TRUE((co_await dial(server, "127.0.0.1", stranger.port)).is_ok());
+    co_await poll_until([&] { return stranger.state->get_inbound_cid().has_value(); }, 5.0, "dial to a listed address");
+    co_return td::Unit{};
+  });
+}
+
+// An empty list allows nobody while it is enabled, and any list allows everybody while it is not.
+TEST(QuicIpAllowlist, AnEmptyListAllowsNobody) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto server = co_await t.create_endpoint(quic_test_options());
+    auto client = co_await t.create_endpoint(quic_test_options());
+    co_await set_allowlist(server, 1, Allowlist{.enabled = false, .ipv4 = {ipv4("127.0.0.9")}});
+    ASSERT_TRUE(co_await handshake_completes(client, server, 5.0));
+
+    co_await set_allowlist(server, 2, allow_only({}));
+    ASSERT_EQ(0u, co_await connection_count(server));
+    ASSERT_TRUE((co_await dial(server, "127.0.0.1", client.port)).is_error());
+    auto late = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(!co_await handshake_completes(late, server, 1.0));
+
+    co_await set_allowlist(server, 3, Allowlist{});
+    auto after = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(co_await handshake_completes(after, server, 5.0));
+    co_return td::Unit{};
+  });
+}
+
+// Taking an address off the list closes its connections, established or still in the handshake, and
+// only those. Once the address is back, its peer can connect again.
+TEST(QuicIpAllowlist, RemovingAnAddressClosesItsConnections) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto all = allow_only({"127.0.0.2", "127.0.0.3", "127.0.0.4"});
+    auto server = co_await t.create_endpoint(with_allowlist(quic_test_options(), all));
+    MovingRelay from_kept(server.port, "127.0.0.2", "127.0.0.2");
+    MovingRelay from_removed(server.port, "127.0.0.3", "127.0.0.3");
+    MovingRelay from_stalled(server.port, "127.0.0.4", "127.0.0.4");
+    auto kept = co_await t.create_endpoint(quic_test_options());
+    auto removed = co_await t.create_endpoint(quic_test_options());
+    auto stalled = co_await t.create_endpoint(stalled_client_options());
+    ASSERT_TRUE(co_await connects_from(from_kept, kept, server, 5.0));
+    ASSERT_TRUE(co_await connects_from(from_removed, removed, server, 5.0));
+    ASSERT_TRUE((co_await dial(stalled, "127.0.0.1", from_stalled.port())).is_ok());
+    co_await wait_admission_counts(
+        server, "", [](const auto& c) { return c.connections == 3 && c.half_open == 1; }, "a half-open connection");
+
+    co_await set_allowlist(server, 1, allow_only({"127.0.0.2"}));
+    auto counts = co_await admission_counts(server, "");
+    ASSERT_EQ(1u, counts.connections);
+    ASSERT_EQ(0u, counts.half_open);
+    auto sid = co_await t.send_and_fin_stream(kept, *kept.state->get_outbound_cid(), 'k');
+    co_await poll_until([&] { return kept.state->has_closed_stream(sid); }, 5.0, "a stream of the peer still listed");
+
+    co_await set_allowlist(server, 2, all);
+    MovingRelay from_again(server.port, "127.0.0.3", "127.0.0.3");
+    auto again = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(co_await connects_from(from_again, again, server, 5.0));
+    co_return td::Unit{};
+  });
+}
+
+// What a server is about to send, seen through its test hook, which can also stop it.
+struct BlockedEgress {
+  // Destination and content of each message. A datagram sent again is never the same bytes.
+  using Batch = std::vector<std::pair<std::string, std::string>>;
+  std::mutex mutex;
+  bool blocked = false;
+  // The messages a blocked socket still takes.
+  size_t takes = 0;
+  // The batch it takes them from.
+  std::optional<Batch> partly_sent;
+  // The batch the server last tried to send while it was blocked.
+  std::optional<Batch> batch;
+
+  auto hook() {
+    return [this](td::Span<td::UdpSocketFd::OutboundMessage> messages) {
+      std::lock_guard guard(mutex);
+      if (blocked) {
+        batch.emplace();
+        for (const auto& message : messages) {
+          batch->emplace_back(message.to->get_ip_host(), message.data.str());
+        }
+        if (takes > 0) {
+          partly_sent = std::exchange(batch, std::nullopt);
+        }
+      }
+      return blocked ? std::exchange(takes, 0) : messages.size();
+    };
+  }
+  void set_blocked(bool value, size_t still_takes = 0) {
+    std::lock_guard guard(mutex);
+    blocked = value;
+    takes = still_takes;
+    batch.reset();
+  }
+  std::optional<Batch> take_batch() {
+    std::lock_guard guard(mutex);
+    return std::exchange(batch, std::nullopt);
+  }
+};
+
+// A blocked socket leaves a batch waiting. What it holds for an address that is taken off the list
+// meanwhile is never sent, and the rest is.
+TEST(QuicIpAllowlist, ABlockedBatchLosesTheRemovedAddresses) {
+  BlockedEgress egress;
+  run_raw_quic_test([&egress](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    const std::vector<std::string> ips{"127.0.0.2", "127.0.0.3", "127.0.0.4"};
+    auto options = with_allowlist(quic_test_options(), allow_only({"127.0.0.2", "127.0.0.3", "127.0.0.4"}));
+    options.limit_outgoing_batch_for_test = egress.hook();
+    auto server = co_await t.create_endpoint(options);
+    std::vector<std::unique_ptr<MovingRelay>> relays;
+    std::vector<RawQuicEndpoint> clients;
+    std::vector<tos::quic::QuicConnectionId> cids;
+    for (const auto& ip : ips) {
+      relays.push_back(std::make_unique<MovingRelay>(server.port, ip, ip));
+      clients.push_back(co_await t.create_endpoint(quic_test_options()));
+      ASSERT_TRUE(co_await connects_from(*relays.back(), clients.back(), server, 5.0));
+      cids.push_back(*server.state->get_inbound_cid());
+    }
+    ASSERT_TRUE(cids[0] != cids[1] && cids[1] != cids[2]);
+
+    // Everything queued by one message to the server goes into one batch. Returns that batch.
+    auto send_blocked = [&](std::vector<size_t> to) -> td::actor::Task<BlockedEgress::Batch> {
+      std::vector<tos::quic::QuicConnectionId> targets;
+      for (auto i : to) {
+        targets.push_back(cids[i]);
+      }
+      // The server tries again now and then, and what it tried before does not count.
+      egress.take_batch();
+      td::actor::send_lambda(server.server, [id = server.server.get(), &egress, targets] {
+        egress.set_blocked(true);
+        for (const auto& cid : targets) {
+          id.get_actor_unsafe().send_stream(cid, tos::quic::StreamOptions{}, td::BufferSlice("waits"), true).ensure();
+        }
+      });
+      std::optional<BlockedEgress::Batch> batch;
+      co_await poll_until([&] { return (batch = egress.take_batch()).has_value(); }, 5.0, "a batch");
+      co_return std::move(*batch);
+    };
+
+    auto waiting = co_await send_blocked({0, 1, 2});
+    for (const auto& ip : ips) {
+      ASSERT_TRUE(
+          std::any_of(waiting.begin(), waiting.end(), [&](const auto& message) { return message.first == ip; }));
+    }
+    // The relays may still be reading what was sent before.
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.2));
+    auto to_removed = relays[1]->from_server();
+    auto to_kept = relays[2]->from_server();
+    co_await set_allowlist(server, 1, allow_only({"127.0.0.2", "127.0.0.4"}));
+    // The rest of the batch comes first again, whatever else is queued.
+    std::erase_if(waiting, [](const auto& message) { return message.first == "127.0.0.3"; });
+    ASSERT_TRUE(co_await send_blocked({2}) == waiting);
+
+    // Nothing is left of the batch.
+    co_await set_allowlist(server, 2, allow_only({}));
+    egress.set_blocked(false);
+    co_await set_allowlist(server, 3, allow_only({"127.0.0.2", "127.0.0.3", "127.0.0.4"}));
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.3));
+    ASSERT_EQ(to_removed, relays[1]->from_server());
+    ASSERT_EQ(to_kept, relays[2]->from_server());
+
+    // And the server can still send.
+    auto again = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(co_await connects_from(*relays[2], again, server, 5.0));
+    ASSERT_TRUE(relays[2]->from_server() > to_kept);
+    co_return td::Unit{};
+  });
+}
+
+// The socket has taken the first message of a batch when the list changes. The rest loses the messages
+// to removed addresses and no others, also when the one already sent went to a removed address.
+TEST(QuicIpAllowlist, APartlySentBatchLosesTheRemovedAddresses) {
+  BlockedEgress egress;
+  run_raw_quic_test([&egress](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    const std::vector<std::string> ips{"127.0.0.2", "127.0.0.3", "127.0.0.4"};
+    auto options = with_allowlist(quic_test_options(), allow_only(ips));
+    options.limit_outgoing_batch_for_test = egress.hook();
+    auto server = co_await t.create_endpoint(options);
+    std::vector<std::unique_ptr<MovingRelay>> relays;
+    std::vector<RawQuicEndpoint> clients;
+    std::vector<tos::quic::QuicConnectionId> cids;
+    for (const auto& ip : ips) {
+      relays.push_back(std::make_unique<MovingRelay>(server.port, ip, ip));
+      clients.push_back(co_await t.create_endpoint(quic_test_options()));
+      ASSERT_TRUE(co_await connects_from(*relays.back(), clients.back(), server, 5.0));
+      cids.push_back(*server.state->get_inbound_cid());
+    }
+    td::actor::send_lambda(server.server, [id = server.server.get(), &egress, &cids] {
+      egress.set_blocked(true, 1);
+      for (const auto& cid : cids) {
+        id.get_actor_unsafe().send_stream(cid, tos::quic::StreamOptions{}, td::BufferSlice("waits"), true).ensure();
+      }
+    });
+    std::optional<BlockedEgress::Batch> batch;
+    auto next_batch = [&] { return (batch = egress.take_batch()).has_value(); };
+    co_await poll_until(next_batch, 5.0, "the batch without its first message");
+    auto rest = std::move(*egress.partly_sent);
+    auto sent_to = rest.front().first;
+    rest.erase(rest.begin());
+    ASSERT_TRUE(*batch == rest);
+
+    auto kept = rest.back().first;
+    ASSERT_TRUE(kept != sent_to && rest.size() >= 2);
+    co_await set_allowlist(server, 1, allow_only({kept}));
+    egress.take_batch();
+    std::erase_if(rest, [&](const auto& message) { return message.first != kept; });
+    co_await poll_until(next_batch, 5.0, "what is left of the batch");
+    ASSERT_TRUE(*batch == rest);
+
+    // Nothing is left behind the message already sent, and the server can still send.
+    co_await set_allowlist(server, 2, allow_only({}));
+    egress.set_blocked(false);
+    co_await set_allowlist(server, 3, allow_only(ips));
+    auto again = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(co_await connects_from(*relays[0], again, server, 5.0));
+    co_return td::Unit{};
+  });
+}
+
+// What stays in a blocked batch arrives once the socket takes data again.
+TEST(QuicIpAllowlist, ABlockedBatchKeepsTheListedAddresses) {
+  BlockedEgress egress;
+  run_raw_quic_test([&egress](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto options = with_allowlist(quic_test_options(), allow_only({"127.0.0.2", "127.0.0.3"}));
+    options.limit_outgoing_batch_for_test = egress.hook();
+    auto server = co_await t.create_endpoint(options);
+    MovingRelay to_removed(server.port, "127.0.0.2", "127.0.0.2");
+    MovingRelay to_kept(server.port, "127.0.0.3", "127.0.0.3");
+    auto removed = co_await t.create_endpoint(quic_test_options());
+    auto kept = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE(co_await connects_from(to_removed, removed, server, 5.0));
+    auto removed_cid = *server.state->get_inbound_cid();
+    ASSERT_TRUE(co_await connects_from(to_kept, kept, server, 5.0));
+    auto kept_cid = *server.state->get_inbound_cid();
+    std::optional<tos::quic::QuicStreamID> sid;
+    td::actor::send_lambda(server.server, [&, id = server.server.get()] {
+      egress.set_blocked(true);
+      auto& actor = id.get_actor_unsafe();
+      actor.send_stream(removed_cid, tos::quic::StreamOptions{}, td::BufferSlice("removed"), true).ensure();
+      sid = actor.send_stream(kept_cid, tos::quic::StreamOptions{}, td::BufferSlice("kept"), true).move_as_ok();
+    });
+    co_await poll_until([&] { return egress.take_batch().has_value(); }, 5.0, "a batch");
+    co_await set_allowlist(server, 1, allow_only({"127.0.0.3"}));
+    egress.set_blocked(false);
+    // The client answers the end of a stream it did not open with its own, which completes it.
+    co_await poll_until([&] { return server.state->has_closed_stream(*sid); }, 5.0, "the stream that waited");
+    co_return td::Unit{};
+  });
+}
+
+// Remembers the log lines with a given text, while it stands and at whatever level they have. Created
+// and destroyed while no server runs.
+class LinesWith final : public td::LogInterface {
+ public:
+  explicit LinesWith(std::string text)
+      : text_(std::move(text)), previous_(td::log_interface), verbosity_(GET_VERBOSITY_LEVEL()) {
+    td::log_interface = this;
+    SET_VERBOSITY_LEVEL(verbosity_DEBUG);
+  }
+  ~LinesWith() override {
+    SET_VERBOSITY_LEVEL(verbosity_);
+    td::log_interface = previous_;
+  }
+  void append(td::CSlice line, int level) override {
+    if (line.str().find(text_) != std::string::npos) {
+      std::lock_guard guard(mutex_);
+      lines_.emplace_back(level, line.str());
+    } else if (level <= verbosity_INFO) {
+      previous_->append(line, level);
+    }
+  }
+  std::vector<std::pair<int, std::string>> lines() {
+    std::lock_guard guard(mutex_);
+    return lines_;
+  }
+
+ private:
+  std::string text_;
+  td::LogInterface* previous_;
+  int verbosity_;
+  std::mutex mutex_;
+  std::vector<std::pair<int, std::string>> lines_;
+};
+
+// The server looks into some of its batches to log them. Even those say nothing about datagrams from
+// outside the list, so nothing has parsed them.
+TEST(QuicIpAllowlist, UnlistedDatagramsAreNotParsedForTheLog) {
+  LinesWith log("recvmmsg batch=");
+  run_raw_quic_test([&log](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto server = co_await t.create_endpoint(with_allowlist(quic_test_options(), allow_only({})));
+    int fd = bound_udp_socket("127.0.0.1", 0);
+    // A long header, version 1, with two connection ids of eight bytes.
+    std::string datagram =
+        std::string("\xc0\x00\x00\x00\x01\x08", 6) + std::string(8, 'd') + "\x08" + std::string(8, 's');
+    datagram.resize(1200, '\0');
+    ASSERT_TRUE(tos::quic::VersionCid::from_datagram(datagram).is_ok());
+    // One batch in 16,384 is logged, and a batch holds at most 16 datagrams.
+    for (int i = 0; i < 1000000 && log.lines().empty(); i++) {
+      send_datagram(fd, server.port, datagram);
+      if (i % 100 == 99) {
+        co_await td::actor::coro_sleep(td::Timestamp::in(0.0005));
+      }
+    }
+    ::close(fd);
+    auto lines = log.lines();
+    ASSERT_TRUE(!lines.empty() && lines[0].second.find(" conns=0 ") != std::string::npos);
+    co_return td::Unit{};
+  });
+}
+
+// A connection is judged both by where its peer is now and by where it connected from: one that moved
+// from a listed address to another closes when either of them leaves the list.
+void check_moved_connection(std::string still_listed) {
+  run_raw_quic_test([still_listed](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto server =
+        co_await t.create_endpoint(with_allowlist(quic_test_options(), allow_only({"127.0.0.2", "127.0.0.3"})));
+    auto relay = std::make_unique<MovingRelay>(server.port, "127.0.0.2", "127.0.0.3");
+    auto client = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE((co_await dial(client, "127.0.0.1", relay->port())).is_ok());
+    co_await poll_until([&] { return server.state->get_inbound_cid().has_value(); }, 5.0, "handshake by the relay");
+
+    // A stream that completes after the move has been answered to the new address.
+    relay->move();
+    for (char byte : {'a', 'b', 'c'}) {
+      auto sid = co_await t.send_and_fin_stream(client, *client.state->get_outbound_cid(), byte);
+      co_await poll_until([&] { return client.state->has_closed_stream(sid); }, 5.0, "a stream after the move");
+    }
+    ASSERT_EQ(1u, co_await connection_count(server));
+
+    co_await set_allowlist(server, 1, allow_only({still_listed}));
+    ASSERT_EQ(0u, co_await connection_count(server));
+    co_return td::Unit{};
+  });
+}
+
+TEST(QuicIpAllowlist, AMovedConnectionIsClosedWithItsNewAddress) {
+  check_moved_connection("127.0.0.2");
+}
+
+TEST(QuicIpAllowlist, AMovedConnectionIsClosedWithItsFirstAddress) {
+  check_moved_connection("127.0.0.3");
+}
+
+// A peer that moves to an address outside the list is cut off there, whatever it sends.
+TEST(QuicIpAllowlist, AConnectionCannotMoveToAnUnlistedAddress) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    auto server = co_await t.create_endpoint(with_allowlist(quic_test_options(), allow_only({"127.0.0.2"})));
+    auto relay = std::make_unique<MovingRelay>(server.port, "127.0.0.2", "127.0.0.3");
+    auto client = co_await t.create_endpoint(quic_test_options());
+    ASSERT_TRUE((co_await dial(client, "127.0.0.1", relay->port())).is_ok());
+    co_await poll_until([&] { return server.state->get_inbound_cid().has_value(); }, 5.0, "handshake by the relay");
+    auto sid = co_await t.send_and_fin_stream(client, *client.state->get_outbound_cid(), 'a');
+    co_await poll_until([&] { return client.state->has_closed_stream(sid); }, 5.0, "a stream before the move");
+
+    relay->move();
+    sid = co_await t.send_and_fin_stream(client, *client.state->get_outbound_cid(), 'b');
+    co_await td::actor::coro_sleep(td::Timestamp::in(1.0));
+    ASSERT_TRUE(!client.state->has_closed_stream(sid));
+    co_return td::Unit{};
+  });
+}
+
+TEST(QuicIpAllowlist, SenderWaitsForEveryServer) {
+  run_test([](TestRunner&) -> td::actor::Task<td::Unit> {
+    auto sender = td::actor::create_actor<tos::quic::QuicSenderTest>("quic-allowlist-confirmations");
+    co_await td::actor::ask(sender, &tos::quic::QuicSenderTest::allowlist_confirmations);
+    co_return td::Unit{};
+  });
+}
+
+td::actor::Task<bool> connected(TestNode& from, TestNode& to) {
+  co_return co_await td::actor::ask(from.quic_sender, &tos::quic::QuicSender::get_conn_ip_str, from.id, to.id) !=
+      "undefined";
+}
+
+td::actor::Task<td::Unit> wait_disconnected(TestNode& from, TestNode& to) {
+  auto deadline = td::Timestamp::in(3.0);
+  while (co_await connected(from, to)) {
+    ASSERT_TRUE(!deadline.is_in_past());
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.01));
+  }
+  co_return td::Unit{};
+}
+
+// Gives `node` a second local id on a port of its own, so its sender creates another QUIC server.
+td::actor::Task<TestNode> add_second_id(TestNode& node) {
+  TestNode second;
+  second.port = next_port();
+  second.key = make_key(second.port);
+  auto full = tos::adnl::AdnlNodeIdFull{second.key.compute_public_key()};
+  second.id = full.compute_short_id();
+  co_await td::actor::ask(node.keyring, &tos::keyring::Keyring::add_key, second.key, true);
+  td::actor::send_closure(node.adnl, &tos::adnl::Adnl::add_id, full, make_addr_list(second.ip, second.port),
+                          td::uint8(0));
+  td::actor::send_closure(node.adnl, &tos::adnl::Adnl::subscribe, second.id, "Q", std::make_unique<EchoCallback>());
+  td::actor::send_closure(node.quic_sender, &tos::quic::QuicSender::add_id, second.id);
+  co_return second;
+}
+
+// The sender applies its allowlist to the servers it has and to those it creates later, and new
+// server options leave it in force. A node drops the list, or gets an address back, without a restart.
+TEST(QuicIpAllowlist, SenderAppliesItToEveryServer) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("list-a", next_port());
+    auto b = co_await t.create_node("list-b", next_port());
+    t.add_peer(a, b);
+    t.add_peer(b, a);
+    ASSERT_EQ((co_await t.send_query(a, b, "open")).as_slice(), td::Slice("Qopen"));
+    ASSERT_TRUE(co_await connected(b, a));
+
+    // The dialling side: its connection goes, a new dial fails at once, and the address comes back.
+    co_await set_allowlist(a, 1, allow_only({}));
+    co_await wait_disconnected(a, b);
+    td::Timer timer;
+    auto refused = co_await t.send_query_ex(a, b, "refused", 10.0, 1024).wrap();
+    ASSERT_TRUE(refused.is_error());
+    ASSERT_TRUE(td::ends_with(refused.error().message(), tos::quic::kQuicOutsideAllowlist));
+    ASSERT_TRUE(timer.elapsed() < 5.0);
+    co_await set_allowlist(a, 2, allow_only({"127.0.0.1"}));
+    ASSERT_EQ((co_await t.send_query(a, b, "back")).as_slice(), td::Slice("Qback"));
+
+    // The accepting side: its existing connection goes too.
+    co_await set_allowlist(b, 1, allow_only({}));
+    co_await wait_disconnected(b, a);
+
+    // A server created now, after the options were replaced, has the list as well.
+    co_await td::actor::ask(b.quic_sender, &tos::quic::QuicSender::set_quic_options, quic_test_options());
+    auto second = co_await add_second_id(b);
+    t.add_peer(a, second);
+    auto shut_out = co_await t.send_query_ex(a, second, "shut out", 2.0, 1024).wrap();
+    ASSERT_TRUE(shut_out.is_error());
+    auto status = co_await td::actor::ask(b.quic_sender, &tos::quic::QuicSender::get_allowlist_status);
+    ASSERT_EQ(2u, status.size());
+    ASSERT_EQ(1u, status[0].confirmed_generation);
+    ASSERT_EQ(1u, status[1].confirmed_generation);
+
+    co_await set_allowlist(b, 2, Allowlist{});
+    auto resumed = co_await t.send_query_ex(a, second, "resumed", 20.0, 1024);
+    ASSERT_EQ(resumed.as_slice(), td::Slice("Qresumed"));
+    co_return td::Unit{};
+  });
+}
+
+// A confirmation that got lost comes with the next request of the same generation: a server confirms
+// what it has already done.
+TEST(QuicIpAllowlist, ALostConfirmationIsRepeated) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("lost-a", next_port());
+    co_await wait_local_id_registered(t, a, "lost-peer");
+    co_await set_allowlist(a, 1, allow_only({}));
+    td::actor::send_lambda(a.quic_sender,
+                           [&] { tos::quic::QuicSenderTest::forget_confirmations(a.quic_sender.get_actor_unsafe()); });
+    co_await set_allowlist(a, 1, allow_only({}));
+    auto status = co_await td::actor::ask(a.quic_sender, &tos::quic::QuicSender::get_allowlist_status);
+    ASSERT_EQ(1u, status.size());
+    ASSERT_EQ(1u, status[0].confirmed_generation);
+    co_return td::Unit{};
+  });
+}
+
+// Holds the answer the sender needs before it can create a server for a local id.
+class HeldSelfNodeTable final : public tos::adnl::AdnlPeerTableImpl {
+ public:
+  using AdnlPeerTableImpl::AdnlPeerTableImpl;
+  void get_self_node(tos::adnl::AdnlNodeIdShort id, td::Promise<tos::adnl::AdnlNode> promise) override {
+    AdnlPeerTableImpl::get_self_node(id, [this, promise = std::move(promise)](auto result) mutable {
+      held_.emplace_back(std::move(promise), std::move(result));
+    });
+  }
+  void release() {
+    for (auto& [promise, result] : std::exchange(held_, {})) {
+      promise.set_result(std::move(result));
+    }
+  }
+  td::Result<size_t> held() {
+    return held_.size();
+  }
+
+ private:
+  std::vector<std::pair<td::Promise<tos::adnl::AdnlNode>, td::Result<tos::adnl::AdnlNode>>> held_;
+};
+
+// The list changes between the start of a server's creation and its end. The server must open with the
+// list in force at its end, not with the one from its start.
+TEST(QuicIpAllowlist, AServerCreatedDuringTheChangeHasTheNewList) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto client = co_await t.create_node("held-client", next_port());
+    TestNode node;
+    node.port = next_port();
+    node.key = make_key(node.port);
+    auto full = tos::adnl::AdnlNodeIdFull{node.key.compute_public_key()};
+    node.id = full.compute_short_id();
+    auto db = g_config.db_root + "-adnl/held";
+    td::mkdir(db).ensure();
+    node.keyring = tos::keyring::Keyring::create(db);
+    co_await td::actor::ask(node.keyring, &tos::keyring::Keyring::add_key, node.key, true);
+    auto table = td::actor::create_actor<HeldSelfNodeTable>("held-table", db, node.keyring.get());
+    td::actor::send_closure(table, &tos::adnl::Adnl::add_id, full, make_addr_list(node.ip, node.port), td::uint8(0));
+    td::actor::send_closure(table, &tos::adnl::Adnl::subscribe, node.id, "Q", std::make_unique<EchoCallback>());
+    node.quic_sender = td::actor::create_actor<tos::quic::QuicSender>(
+        "quic-held", td::actor::actor_dynamic_cast<tos::adnl::AdnlPeerTable>(table.get()), node.keyring.get(),
+        quic_test_options());
+    td::actor::send_closure(node.quic_sender, &tos::quic::QuicSender::add_id, node.id);
+    while (co_await td::actor::ask(table, &HeldSelfNodeTable::held) == 0) {
+      co_await td::actor::coro_sleep(td::Timestamp::in(0.01));
+    }
+
+    co_await set_allowlist(node, 1, allow_only({}));
+    td::actor::send_closure(table, &HeldSelfNodeTable::release);
+    std::vector<tos::quic::QuicSender::ServerAllowlistStatus> status;
+    auto deadline = td::Timestamp::in(5.0);
+    while (status.empty()) {
+      ASSERT_TRUE(!deadline.is_in_past());
+      co_await td::actor::coro_sleep(td::Timestamp::in(0.01));
+      status = co_await td::actor::ask(node.quic_sender, &tos::quic::QuicSender::get_allowlist_status);
+    }
+    ASSERT_EQ(1u, status[0].confirmed_generation);
+    t.add_peer(client, node);
+    ASSERT_TRUE((co_await t.send_query_ex(client, node, "early", 2.0, 1024).wrap()).is_error());
+    co_await set_allowlist(node, 2, Allowlist{});
+    ASSERT_EQ((co_await t.send_query_ex(client, node, "late", 20.0, 1024)).as_slice(), td::Slice("Qlate"));
+    co_return td::Unit{};
+  });
+}
+
+// What the allowlist refuses says nothing about the peer: neither dials it refuses nor one it cuts
+// short arm the backoff, and dropping the list ends the backoffs of the time before.
+TEST(QuicIpAllowlist, RefusedDialsAreNotBackedOff) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("refused-a", next_port());
+    auto b = co_await t.create_node("refused-b", next_port());
+    t.add_peer(a, b);
+    ASSERT_EQ((co_await t.send_query(a, b, "open")).as_slice(), td::Slice("Qopen"));
+
+    // Nobody answers on this socket, so a dial to it stays in its handshake.
+    TestNode silent;
+    silent.port = next_port();
+    silent.key = make_key(silent.port);
+    silent.id = tos::adnl::AdnlNodeIdShort{silent.key.compute_public_key().compute_short_id()};
+    int silent_fd = bound_udp_socket("127.0.0.1", silent.port + kQuicPortOffset);
+    t.add_peer(a, silent);
+    auto cut_short = t.send_query_ex(a, silent, "cut", 30.0, 1024).start_immediate();
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.5));
+
+    co_await set_allowlist(a, 1, allow_only({}));
+    ASSERT_TRUE((co_await std::move(cut_short).wrap()).is_error());
+    for (int i = 0; i < 10; i++) {
+      auto refused = co_await t.send_query_ex(a, b, "refused", 10.0, 1024).wrap();
+      ASSERT_TRUE(refused.is_error());
+      ASSERT_TRUE(td::ends_with(refused.error().message(), tos::quic::kQuicOutsideAllowlist));
+    }
+    ASSERT_EQ(0u, co_await dial_backoffs(a));
+
+    td::actor::send_lambda(
+        a.quic_sender, [&] { tos::quic::QuicSenderTest::arm_backoff(a.quic_sender.get_actor_unsafe(), {a.id, b.id}); });
+    ASSERT_EQ(1u, co_await dial_backoffs(a));
+    co_await set_allowlist(a, 2, Allowlist{});
+    ASSERT_EQ(0u, co_await dial_backoffs(a));
+    ASSERT_EQ((co_await t.send_query(a, b, "again")).as_slice(), td::Slice("Qagain"));
+    ::close(silent_fd);
+    co_return td::Unit{};
+  });
+}
+
+// Every query and message to a peer outside the list is refused, so none of them is worth a warning.
+TEST(QuicIpAllowlist, RefusedDialsAreNoWarnings) {
+  LinesWith log(tos::quic::kQuicOutsideAllowlist);
+  run_test([&log](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("quiet-a", next_port());
+    auto b = co_await t.create_node("quiet-b", next_port());
+    t.add_peer(a, b);
+    ASSERT_EQ((co_await t.send_query(a, b, "open")).as_slice(), td::Slice("Qopen"));
+    co_await set_allowlist(a, 1, allow_only({}));
+    ASSERT_TRUE((co_await t.send_query_ex(a, b, "refused", 10.0, 1024).wrap()).is_error());
+    td::actor::send_closure(a.quic_sender, &tos::quic::QuicSender::send_message, a.id, b.id, td::BufferSlice("News"));
+    // One line for the dial of the query, one for that of the message, and one for the message.
+    co_await poll_until([&] { return log.lines().size() >= 3; }, 5.0, "the lines about both");
+    for (const auto& [level, _] : log.lines()) {
+      // Not with the line itself, which `log` would keep instead of failing the test.
+      ASSERT_TRUE(level > verbosity_WARNING);
+    }
+    co_return td::Unit{};
+  });
+}
+
+// Remembers the lines that report dropped datagrams.
+class DroppedDatagramLog final : public td::LogInterface {
+ public:
+  DroppedDatagramLog() : previous_(td::log_interface) {
+    td::log_interface = this;
+  }
+  ~DroppedDatagramLog() override {
+    td::log_interface = previous_;
+  }
+  void append(td::CSlice line, int level) override {
+    constexpr td::Slice prefix = "dropped ";
+    if (auto text = line.str(); text.find("outside the allowlist") != std::string::npos) {
+      auto at = text.find(prefix.str());
+      CHECK(at != std::string::npos);
+      dropped += std::stoull(text.substr(at + prefix.size()));
+      lines++;
+    }
+    previous_->append(line, level);
+  }
+  std::atomic<size_t> lines{0};
+  std::atomic<size_t> dropped{0};
+
+ private:
+  td::LogInterface* previous_;
+};
+
+// Strangers cannot fill the log: a minute of their datagrams is one line.
+TEST(QuicIpAllowlist, DroppedDatagramsAreLoggedOncePerMinute) {
+  // Installed while no server runs.
+  DroppedDatagramLog log;
+  run_raw_quic_test(
+      [&log](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+        auto server = co_await t.create_endpoint(with_allowlist(quic_test_options(), allow_only({})));
+        int fd = bound_udp_socket("127.0.0.1", 0);
+        std::string datagram(64, 'x');
+        for (int i = 0; i < 100000; i++) {
+          send_datagram(fd, server.port, datagram);
+          if (i % 100 == 99) {
+            // Lets the server empty its socket, so that few datagrams are lost before it sees them.
+            co_await td::actor::coro_sleep(td::Timestamp::in(0.0005));
+          }
+        }
+        co_await td::actor::coro_sleep(td::Timestamp::in(0.2));
+        ASSERT_EQ(1u, log.lines.load());
+        jump_time_by(61.0);
+        co_await poll_until([&] { return log.lines.load() == 2; }, 5.0, "the second report");
+        LOG(INFO) << "the server dropped " << log.dropped.load() << " datagrams";
+        ASSERT_TRUE(log.dropped.load() > 50000);
+        ::close(fd);
+        co_return td::Unit{};
+      },
+      200.0);
+}
+
+// A UDP socket where nobody answers. It remembers that somebody dialled it.
+class DeadEnd {
+ public:
+  explicit DeadEnd(int port) : port_(port), fd_(bound_udp_socket("127.0.0.1", port)) {
+    CHECK(::fcntl(fd_, F_SETFL, O_NONBLOCK) == 0);
+  }
+  ~DeadEnd() {
+    ::close(fd_);
+  }
+  DeadEnd(const DeadEnd&) = delete;
+  DeadEnd& operator=(const DeadEnd&) = delete;
+
+  // The datagrams that came since the last call.
+  size_t datagrams() {
+    size_t count = 0;
+    char buffer[2048];
+    while (::recv(fd_, buffer, sizeof(buffer), 0) >= 0) {
+      count++;
+    }
+    return count;
+  }
+  td::IPAddress address() const {
+    td::IPAddress result;
+    result.init_ipv4_port("127.0.0.1", port_).ensure();
+    return result;
+  }
+  int port() const {
+    return port_;
+  }
+
+ private:
+  int port_;
+  int fd_;
+};
+
+td::IPAddress quic_address(const TestNode& node) {
+  td::IPAddress result;
+  result.init_ipv4_port(node.ip, node.port + kQuicPortOffset).ensure();
+  return result;
+}
+
+using QuicAddresses = std::map<tos::adnl::AdnlNodeIdShort, td::IPAddress>;
+using EndpointSource = tos::adnl::QuicEndpointSource;
+
+td::actor::ActorId<tos::adnl::AdnlPeerTable> peer_table(const TestNode& node) {
+  return td::actor::actor_dynamic_cast<tos::adnl::AdnlPeerTable>(node.adnl.get());
+}
+
+td::actor::Task<td::Unit> set_endpoints(TestNode& node, EndpointSource source, td::uint64 generation,
+                                        QuicAddresses all) {
+  co_return co_await td::actor::ask(peer_table(node), &tos::adnl::AdnlPeerTable::set_quic_endpoints, source, generation,
+                                    std::move(all));
+}
+
+td::actor::Task<td::Unit> allow_search(TestNode& node, td::uint64 generation, bool allowed) {
+  co_return co_await td::actor::ask(peer_table(node), &tos::adnl::AdnlPeerTable::set_quic_search_allowed, generation,
+                                    allowed);
+}
+
+// A dial that nobody answers ends after 5 seconds. Waits for its first datagram, then skips the rest.
+td::actor::Task<td::Unit> expect_dial_and_skip(DeadEnd& expected, const std::vector<DeadEnd*>& others) {
+  co_await poll_until([&] { return expected.datagrams() > 0; }, 10.0, "a dial of the next address");
+  for (auto* other : others) {
+    if (other != &expected) {
+      ASSERT_EQ(0u, other->datagrams());
+    }
+  }
+  jump_time_by(5.1);
+  co_return td::Unit{};
+}
+
+// Drops the connection between two nodes on both sides, as a restart of the path would.
+td::actor::Task<td::Unit> drop_connection(TestNode& from, TestNode& to) {
+  for (auto [node, path] : {std::pair{&from, std::pair{from.id, to.id}}, std::pair{&to, std::pair{to.id, from.id}}}) {
+    td::actor::send_lambda(node->quic_sender, [node = node, path = path] {
+      tos::quic::QuicSenderTest::close_path(node->quic_sender.get_actor_unsafe(), path);
+    });
+  }
+  co_await wait_disconnected(from, to);
+  co_await wait_disconnected(to, from);
+  co_return td::Unit{};
+}
+
+// A node with a scripted DHT.
+struct DhtNode {
+  TestNode node;
+  std::shared_ptr<tos::test::ScriptedDht::State> dht = std::make_shared<tos::test::ScriptedDht::State>();
+  td::actor::ActorOwn<tos::test::ScriptedDht> dht_actor;
+
+  void publish(const TestNode& peer, int adnl_port) {
+    dht->put({tos::adnl::AdnlNodeIdFull{peer.key.compute_public_key()}, make_addr_list("127.0.0.1", adnl_port)});
+  }
+};
+
+td::actor::Task<DhtNode> create_dht_node(TestRunner& t, std::string name) {
+  DhtNode result;
+  result.node = co_await t.create_node(name, next_free_port());
+  result.dht_actor = td::actor::create_actor<tos::test::ScriptedDht>("scripted-dht", result.dht);
+  td::actor::send_closure(result.node.adnl, &tos::adnl::Adnl::register_dht_node, result.dht_actor.get());
+  co_await wait_local_id_registered(t, result.node, name + "-ready");
+  co_return std::move(result);
+}
+
+// Every known address of the peer is dead, and only the DHT has the new one. The dial tries the known
+// ones in order, then looks the peer up again and dials what it finds, all in one round.
+TEST(QuicDial, CandidatesInOrderThenTheForcedSearch) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await create_dht_node(t, "order-a");
+    auto b = co_await t.create_node("order-b", next_free_port());
+    DeadEnd previous(next_free_port()), registry(next_free_port()), custom(next_free_port());
+    int cached_adnl_port = next_free_port();
+    DeadEnd cached(cached_adnl_port + kQuicPortOffset);
+    std::vector<DeadEnd*> all{&previous, &registry, &custom, &cached};
+    a.node.received_messages->clear();
+    t.add_peer(a.node, [&] {
+      TestNode old;
+      old.key = b.key;
+      old.port = cached_adnl_port;
+      return old;
+    }());
+    a.publish(b, b.port);
+    co_await set_endpoints(a.node, EndpointSource::registry, 1, {{b.id, previous.address()}});
+    co_await set_endpoints(a.node, EndpointSource::registry, 2, {{b.id, registry.address()}});
+    co_await set_endpoints(a.node, EndpointSource::custom, 1, {{b.id, custom.address()}});
+    auto lookups = a.dht->lookups_of(b.id);
+
+    auto query = t.send_query_ex(a.node, b, "found", 100.0, 1024).start_immediate();
+    for (auto* expected : {&registry, &custom, &previous, &cached}) {
+      ASSERT_EQ(lookups, a.dht->lookups_of(b.id));
+      co_await expect_dial_and_skip(*expected, all);
+    }
+    ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qfound"));
+    ASSERT_EQ(lookups + 1, a.dht->lookups_of(b.id));
+
+    // The address that worked is remembered: the next dial goes there at once.
+    co_await drop_connection(a.node, b);
+    for (auto* dead : all) {
+      dead->datagrams();
+    }
+    ASSERT_EQ((co_await t.send_query_ex(a.node, b, "again", 4.0, 1024)).as_slice(), td::Slice("Qagain"));
+    for (auto* dead : all) {
+      ASSERT_EQ(0u, dead->datagrams());
+    }
+    ASSERT_EQ(lookups + 1, a.dht->lookups_of(b.id));
+    co_return td::Unit{};
+  });
+}
+
+// While searching is off, neither the DHT nor what the node remembers of the peer is used.
+TEST(QuicDial, NoSearchWhileItIsOff) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await create_dht_node(t, "nosearch-a");
+    auto b = co_await t.create_node("nosearch-b", next_free_port());
+    t.add_peer(a.node, b);
+    a.publish(b, b.port);
+    auto lookups = a.dht->total_lookups();
+    co_await allow_search(a.node, 1, false);
+    td::Timer timer;
+    auto refused = co_await t.send_query_ex(a.node, b, "off", 10.0, 1024).wrap();
+    ASSERT_TRUE(refused.is_error());
+    ASSERT_TRUE(td::ends_with(refused.error().message(), tos::quic::kNoConfiguredEndpoint));
+    ASSERT_TRUE(timer.elapsed() < 3.0);
+    ASSERT_EQ(0u, co_await dial_backoffs(a.node));
+    ASSERT_TRUE(!co_await connected(b, a.node));
+    ASSERT_EQ(lookups, a.dht->total_lookups());
+
+    // A stated address works meanwhile, and a dead one starts no search.
+    co_await set_endpoints(a.node, EndpointSource::custom, 1, {{b.id, quic_address(b)}});
+    ASSERT_EQ((co_await t.send_query_ex(a.node, b, "stated", 10.0, 1024)).as_slice(), td::Slice("Qstated"));
+    co_await drop_connection(a.node, b);
+    DeadEnd dead(next_free_port());
+    co_await set_endpoints(a.node, EndpointSource::custom, 2, {});
+    co_await set_endpoints(a.node, EndpointSource::custom, 3, {{b.id, dead.address()}});
+    auto query = t.send_query_ex(a.node, b, "dead", 100.0, 1024).start_immediate();
+    co_await expect_dial_and_skip(dead, {});
+    ASSERT_TRUE((co_await std::move(query).wrap()).is_error());
+    ASSERT_EQ(lookups, a.dht->total_lookups());
+
+    co_await allow_search(a.node, 2, true);
+    jump_time_by(2.0);
+    dead.datagrams();
+    auto searched = t.send_query_ex(a.node, b, "on", 100.0, 1024).start_immediate();
+    co_await expect_dial_and_skip(dead, {});
+    ASSERT_EQ((co_await std::move(searched)).as_slice(), td::Slice("Qon"));
+
+    // An address that the search gave is not dialled either once searching is off again.
+    co_await allow_search(a.node, 3, false);
+    co_await drop_connection(a.node, b);
+    dead.datagrams();
+    auto stated_only = t.send_query_ex(a.node, b, "off again", 100.0, 1024).start_immediate();
+    co_await expect_dial_and_skip(dead, {});
+    ASSERT_TRUE((co_await std::move(stated_only).wrap()).is_error());
+    co_return td::Unit{};
+  });
+}
+
+// The address that worked last is no longer stated, and the DHT does not answer. The address stated now
+// is dialled at once: nothing waits for the search first.
+TEST(QuicDial, AStatedAddressDoesNotWaitForTheSearch) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await create_dht_node(t, "hanging-a");
+    auto b = co_await t.create_node("hanging-b", next_free_port());
+    MovingRelay relay(b.port + kQuicPortOffset, "127.0.0.1", "127.0.0.1");
+    td::IPAddress old;
+    old.init_ipv4_port("127.0.0.1", static_cast<td::uint16>(relay.port())).ensure();
+    a.dht->set_hold(true);
+    // Both addresses have been stated before, so neither is new to the next dial.
+    co_await set_endpoints(a.node, EndpointSource::registry, 1, {{b.id, quic_address(b)}});
+    co_await set_endpoints(a.node, EndpointSource::custom, 1, {{b.id, old}});
+    ASSERT_EQ((co_await t.send_query_ex(a.node, b, "first", 10.0, 1024)).as_slice(), td::Slice("Qfirst"));
+    co_await set_endpoints(a.node, EndpointSource::registry, 2, {});
+    co_await drop_connection(a.node, b);
+    ASSERT_EQ((co_await t.send_query_ex(a.node, b, "old", 10.0, 1024)).as_slice(), td::Slice("Qold"));
+
+    co_await set_endpoints(a.node, EndpointSource::custom, 2, {});
+    co_await set_endpoints(a.node, EndpointSource::custom, 3, {{b.id, quic_address(b)}});
+    co_await drop_connection(a.node, b);
+    ASSERT_EQ((co_await t.send_query_ex(a.node, b, "now", 4.0, 1024)).as_slice(), td::Slice("Qnow"));
+    a.dht->set_hold(false);
+    co_return td::Unit{};
+  });
+}
+
+// A peer without a stated address is refused while searching is off, which is no more worth a warning
+// than one outside the list.
+TEST(QuicDial, NoStatedAddressIsNoWarning) {
+  LinesWith log(tos::quic::kNoConfiguredEndpoint);
+  run_test([&log](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("unstated-a", next_free_port());
+    auto b = co_await t.create_node("unstated-b", next_free_port());
+    co_await wait_local_id_registered(t, a, "unstated-ready");
+    co_await allow_search(a, 1, false);
+    ASSERT_TRUE((co_await t.send_query_ex(a, b, "refused", 10.0, 1024).wrap()).is_error());
+    td::actor::send_closure(a.quic_sender, &tos::quic::QuicSender::send_message, a.id, b.id, td::BufferSlice("News"));
+    // One line for the dial of the query, one for that of the message, and one for the message.
+    co_await poll_until([&] { return log.lines().size() >= 3; }, 5.0, "the lines about both");
+    for (const auto& [level, _] : log.lines()) {
+      ASSERT_TRUE(level > verbosity_WARNING);
+    }
+    co_return td::Unit{};
+  });
+}
+
+// Each caller gives up before one handshake can time out. The round goes on without them, so a later
+// caller joins it further down the list instead of starting it again.
+TEST(QuicDial, ImpatientCallersDoNotRestartTheRound) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("impatient-a", next_free_port());
+    auto b = co_await t.create_node("impatient-b", next_free_port());
+    co_await wait_local_id_registered(t, a, "impatient-ready");
+    DeadEnd first(next_free_port()), second(next_free_port());
+    t.add_peer(a, b);
+    co_await set_endpoints(a, EndpointSource::registry, 1, {{b.id, first.address()}});
+    co_await set_endpoints(a, EndpointSource::custom, 1, {{b.id, second.address()}});
+
+    int failed = 0;
+    while (true) {
+      auto query = t.send_query_ex(a, b, "patience", 4.0, 1024).start_immediate();
+      co_await td::actor::coro_sleep(td::Timestamp::in(0.3));
+      if (query.await_ready()) {
+        ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qpatience"));
+        break;
+      }
+      jump_time_by(4.0);
+      ASSERT_TRUE((co_await std::move(query).wrap()).is_error());
+      ASSERT_TRUE(++failed <= 4);
+    }
+    ASSERT_TRUE(first.datagrams() > 0);
+    ASSERT_TRUE(second.datagrams() > 0);
+    ASSERT_EQ(0u, co_await dial_backoffs(a));
+    co_return td::Unit{};
+  });
+}
+
+// However many addresses fail, the round counts as one failure of the peer.
+TEST(QuicDial, ADeadRoundIsOneFailure) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("round-a", next_free_port());
+    co_await wait_local_id_registered(t, a, "round-ready");
+    TestNode peer;
+    peer.port = next_free_port();
+    peer.key = make_key(peer.port);
+    peer.id = tos::adnl::AdnlNodeIdShort{peer.key.compute_public_key().compute_short_id()};
+    DeadEnd first(next_free_port()), second(next_free_port());
+    co_await allow_search(a, 1, false);
+    co_await set_endpoints(a, EndpointSource::registry, 1, {{peer.id, first.address()}});
+    co_await set_endpoints(a, EndpointSource::custom, 1, {{peer.id, second.address()}});
+    auto query = t.send_query_ex(a, peer, "dead", 100.0, 1024).start_immediate();
+    co_await expect_dial_and_skip(first, {&first, &second});
+    ASSERT_EQ(0u, co_await dial_backoffs(a));
+    co_await expect_dial_and_skip(second, {&first, &second});
+    ASSERT_TRUE((co_await std::move(query).wrap()).is_error());
+    ASSERT_EQ(1u, co_await dial_backoffs(a));
+    double delay = 0.0;
+    td::actor::send_lambda(a.quic_sender, [&] {
+      delay = tos::quic::QuicSenderTest::backoff_delay(a.quic_sender.get_actor_unsafe(), {a.id, peer.id});
+    });
+    co_await sender_barrier(a);
+    ASSERT_EQ(quic_test_options().dial_backoff_initial, delay);
+    co_return td::Unit{};
+  });
+}
+
+// The registry states a wrong address for a peer that another source reaches. The wrong one costs one
+// attempt after it was stated, and no later dial tries it before the one that works.
+TEST(QuicDial, AWrongStatedAddressCostsOneAttempt) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await create_dht_node(t, "wrong-a");
+    auto b = co_await t.create_node("wrong-b", next_free_port());
+    a.publish(b, b.port);
+    ASSERT_EQ((co_await t.send_query_ex(a.node, b, "one", 20.0, 1024)).as_slice(), td::Slice("Qone"));
+
+    DeadEnd wrong(next_free_port());
+    co_await set_endpoints(a.node, EndpointSource::registry, 1, {{b.id, wrong.address()}});
+    co_await drop_connection(a.node, b);
+    wrong.datagrams();
+    auto query = t.send_query_ex(a.node, b, "two", 100.0, 1024).start_immediate();
+    co_await expect_dial_and_skip(wrong, {});
+    ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qtwo"));
+
+    for (int i = 0; i < 2; i++) {
+      co_await drop_connection(a.node, b);
+      wrong.datagrams();
+      ASSERT_EQ((co_await t.send_query_ex(a.node, b, "three", 4.0, 1024)).as_slice(), td::Slice("Qthree"));
+      ASSERT_EQ(0u, wrong.datagrams());
+    }
+    co_return td::Unit{};
+  });
+}
+
 int main(int argc, char* argv[]) {
   SET_VERBOSITY_LEVEL(verbosity_INFO);
   td::set_default_failure_signal_handler().ensure();
@@ -6395,6 +7653,8 @@ int main(int argc, char* argv[]) {
   });
   p.add_option('T', "timeout", "test timeout in seconds (default 60)",
                [](td::Slice arg) { g_config.timeout = td::to_double(arg); });
+  p.add_option('A', "with-allowlist", "start every QUIC server with an allowlist of the addresses the tests use",
+               [] { g_config.with_allowlist = true; });
   bool filter_set = false;
   p.add_option('f', "filter", "run only tests matching filter", [&filter_set](td::Slice arg) {
     filter_set = true;
