@@ -587,6 +587,17 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawal_needs_something_above_the_reserve() {
+        let order =
+            OwnerOrder::Withdraw { pool: "main".to_owned(), amount_nanotos: 1, attach_nanotos: 1 };
+        let reserve = u128::from(POOL_RESERVE_NANOTOS);
+        for (balance, allowed) in [(0, false), (reserve, false), (reserve + 1, true)] {
+            let pool = PoolState { operator: account(0x0a), balance };
+            assert_eq!(check_against_pool(&order, &pool).is_ok(), allowed, "{balance}");
+        }
+    }
+
+    #[test]
     fn only_a_deployment_carries_code_and_does_not_come_back() {
         let ours = wallet(vec![pool()]).unwrap();
         let main = || "main".to_owned();

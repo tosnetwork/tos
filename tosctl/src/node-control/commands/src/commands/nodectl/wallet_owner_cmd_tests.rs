@@ -7,7 +7,7 @@ use super::super::{utils::test_vault::process_test_guard, wallet_self_pay_cmd::e
 use super::*;
 use chain_block::{
     Account, BuilderData, ConfigParamEnum, CurrencyCollection, HashUpdate, IBitstring, OutAction,
-    OutActions, Serializable, StateInit, Transaction,
+    OutActions, Serializable, Transaction,
 };
 use contracts::{
     nominator::NominatorWrapperImpl,
@@ -617,6 +617,25 @@ async fn success_is_judged_at_the_target_and_not_at_the_wallet() {
     }
     let outcome = setup.submit("withdraw-1").await;
     assert_result(&outcome, OrderResult::Failed, "exit code 8196; the value was returned");
+
+    // A recipient whose code refuses the payment.
+    setup.world().advance(60);
+    let friend = setup.friend();
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    setup.sign("pay-1").await.unwrap();
+    {
+        let mut world = setup.world();
+        let old = world.chain.get_account(&friend).unwrap().clone();
+        let mut init = old.state_init().unwrap().clone();
+        let refuse = BuilderData::with_raw(vec![0xf2, 0x23], 16).unwrap(); // THROW 35
+        init.set_code(refuse.into_cell().unwrap());
+        let now = world.chain.now();
+        let value = CurrencyCollection::with_coins(10 * TOS);
+        let account = Account::active(friend.clone(), value, 0, now, init, 0).unwrap();
+        world.chain.set_account(friend.clone(), account);
+    }
+    let outcome = setup.submit("pay-1").await;
+    assert_result(&outcome, OrderResult::Failed, "exit code 35; the value was returned");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -663,6 +682,17 @@ async fn an_unknown_result_allows_the_same_bytes_only_until_proven_expiry() {
         assert_eq!(first, second);
     }
 
+    // Signed once more without the ledger, the request has another signature. That file is
+    // not sent while the first one may still execute.
+    let ledger = setup.path("offline-ledger.json");
+    std::fs::rename(&ledger, setup.path("kept.json")).unwrap();
+    let cmd = SignCmd { new_ledger: true, ..setup.sign_cmd("deposit-1", "resigned.signed") };
+    sign(&cmd, setup.clock(), &setup.vault_url, |_| Ok(())).await.unwrap();
+    std::fs::rename(setup.path("kept.json"), &ledger).unwrap();
+    let error = setup.submit_for("resigned", 1).await.unwrap_err().to_string();
+    assert!(error.contains("another signature"), "{error}");
+    assert_eq!(setup.world().broadcasts.len(), 3);
+
     // Neither a new request for the operation, nor another order in the same slot, nor
     // the same order under another name through the other key.
     setup.world().advance(60);
@@ -707,6 +737,20 @@ async fn an_unknown_result_allows_the_same_bytes_only_until_proven_expiry() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_sent_after_the_deadline() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.world().advance(60);
+    setup.prepare("deploy-1", deploy(100)).await.unwrap();
+    setup.sign("deploy-1").await.unwrap();
+    // The chain is 30 s before the deadline, this machine's clock is at it.
+    setup.world().advance(DEFAULT_VALIDITY_SECONDS - 30);
+    setup.world().clock.fetch_add(30, Ordering::SeqCst);
+    let outcome = setup.submit_for("deploy-1", 1).await.unwrap();
+    assert_eq!(outcome.result, OrderResult::Unknown, "{outcome:?}");
+    assert!(setup.world().broadcasts.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rescue_payment_leaves_an_open_daily_request_valid() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -748,7 +792,6 @@ async fn the_rescue_key_does_not_need_the_auth_policy() {
             match installed {
                 Some(cell) => config.set_config(ConfigParamEnum::ConfigParamAny(48, cell)).unwrap(),
                 None => {
-                    use chain_block::HashmapType;
                     let key = 48u32.write_to_new_cell().unwrap();
                     config.config_params.remove(SliceData::load_builder(key).unwrap()).unwrap();
                 }
@@ -1040,8 +1083,10 @@ async fn the_signer_needs_a_true_clock_and_enough_time() {
         (validity + 10_000, "less than 300 s are left"),
     ] {
         let cmd = setup.sign_cmd("deploy-1", "late.signed");
+        // Nobody is asked to approve a request that is refused anyway.
+        let asked = |_: &str| -> anyhow::Result<()> { bail!("the owner was asked") };
         let error =
-            sign(&cmd, at(offset), &setup.vault_url, |_| Ok(())).await.expect_err("it was signed");
+            sign(&cmd, at(offset), &setup.vault_url, asked).await.expect_err("it was signed");
         assert!(format!("{error:#}").contains(reason), "{offset}: {error:#}");
     }
     // The person takes too long at the confirmation.
@@ -1127,6 +1172,66 @@ async fn money_network_and_wallet_state_are_checked_before_signing() {
     }
     let error = setup.prepare("deposit-3", deposit(5)).await.unwrap_err().to_string();
     assert!(error.contains("was active and is not initialized now"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_network_or_replaced_keys_are_refused() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let set_global_id = |id: i32| {
+        let mut world = setup.world();
+        let mut config = world.chain.config_params().clone();
+        config.set_config(ConfigParamEnum::ConfigParam19(id as u32)).unwrap();
+        world.chain.set_config(config).unwrap();
+        world.advance(60);
+    };
+    set_global_id(GLOBAL_ID + 1);
+    for rescue in [false, true] {
+        let cmd = PrepareCmd { rescue, ..setup.prepare_cmd("other", "other", deposit(5)) };
+        let error = prepare(&cmd, setup.clock()).await.unwrap_err().to_string();
+        assert!(error.contains("another network"), "{error}");
+    }
+    set_global_id(GLOBAL_ID);
+
+    // The wallet's keys were replaced; this identity file still has the first ones.
+    let trusted = Trusted::load(&setup.files("offline"), setup.clock()).unwrap();
+    let birth = trusted.wallet.birth();
+    let replaced = wallet_self_pay::Birth {
+        profile: birth.profile,
+        global_id: birth.global_id,
+        namespace: birth.namespace,
+        wallet_id: birth.wallet_id,
+        primary_key: vec![7; birth.primary_key.len()],
+        rescue_key: [7; 32],
+    };
+    let authority = replaced.build().unwrap().data().unwrap().reference(0).unwrap();
+    {
+        let mut world = setup.world();
+        let old = world.chain.get_account(&setup.wallet).unwrap().clone();
+        let stored = WalletState::read(old.get_data().unwrap()).unwrap();
+        let mut data = BuilderData::new();
+        data.append_u8(stored.version).unwrap();
+        data.append_u32(9).unwrap();
+        data.append_u32(stored.wallet_id).unwrap();
+        data.append_u16(stored.retired).unwrap();
+        data.append_u64(stored.epoch + 1).unwrap();
+        data.append_u64(0).unwrap();
+        data.append_u64(0).unwrap();
+        data.checked_append_reference(authority).unwrap();
+        let mut init = old.state_init().unwrap().clone();
+        init.set_data(data.into_cell().unwrap());
+        let now = world.chain.now();
+        let address = setup.wallet.clone();
+        let value = CurrencyCollection::with_coins(500 * TOS);
+        let account = Account::active(address.clone(), value, 0, now, init, 0).unwrap();
+        world.chain.set_account(address, account);
+        world.advance(60);
+    }
+    for rescue in [false, true] {
+        let cmd = PrepareCmd { rescue, ..setup.prepare_cmd("new", "new", deposit(5)) };
+        let error = prepare(&cmd, setup.clock()).await.unwrap_err().to_string();
+        assert!(error.contains("enrolled"), "{error}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
