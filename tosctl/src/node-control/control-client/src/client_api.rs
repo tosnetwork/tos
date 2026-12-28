@@ -8,6 +8,7 @@
  */
 use chain_block::AccountStatus;
 use common::serde_utils;
+use std::net::SocketAddrV4;
 
 // --- Custom overlay types ---
 
@@ -290,6 +291,8 @@ pub trait ClientAPI: Send + Sync {
     ) -> anyhow::Result<()>;
     async fn collator_node_set_whitelist_enabled(&mut self, enabled: bool) -> anyhow::Result<()>;
     async fn get_stats(&mut self) -> anyhow::Result<NodeStats>;
+    /// The one QUIC address the node advertises for its validator, when there is exactly one.
+    async fn get_advertised_address(&mut self) -> anyhow::Result<Option<SocketAddrV4>>;
     async fn add_liteserver(&mut self, rq: &AddLiteserverRq) -> anyhow::Result<()>;
     async fn add_quic_addr(
         &mut self,
