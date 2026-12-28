@@ -235,7 +235,7 @@ class FullNodeImpl : public FullNode {
 
   std::string db_root_;
 
-  PublicKeyHash sign_cert_by_;
+  PublicKeyHash sign_cert_by_ = PublicKeyHash::zero();
   std::vector<PublicKeyHash> validator_transport_roots_;
   // The key block whose configuration the roots above, and everything else
   // got_key_block_config derives, were last taken from.
