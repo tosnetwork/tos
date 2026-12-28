@@ -83,7 +83,16 @@ fn a_missing_ledger_is_not_silently_replaced() {
     assert!(!at.path.exists());
     drop(new_ledger(&at.path));
     assert_eq!(at.path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-    assert_refused(SigningLedger::open(&at.path, &wallet(), true), "already exists");
+    // Repeating the first command is harmless until something was signed.
+    let mut ledger = new_ledger(&at.path);
+    ledger.observe(&state(10, 1_000, (0, 0))).unwrap();
+    drop(ledger);
+    let mut ledger = new_ledger(&at.path);
+    assert_eq!(ledger.latest(), Some(&state(10, 1_000, (0, 0))));
+    let slot = state(10, 1_000, (0, 0)).slot(SlotRole::Daily);
+    ledger.record(record("pay-1", pay(1), slot, 2_000)).unwrap();
+    drop(ledger);
+    assert_refused(SigningLedger::open(&at.path, &wallet(), true), "already has signed orders");
     drop(SigningLedger::open(&at.path, &wallet(), false).unwrap());
 
     for other in [

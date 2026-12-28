@@ -521,9 +521,24 @@ fn refusal_reason(output: &[u8]) -> String {
         reason: String,
     }
     match serde_json::from_slice::<Refusal>(output) {
-        Ok(refusal) => refusal.reason.chars().take(MAX_REFUSAL_REASON_CHARS).collect(),
+        Ok(refusal) => printable(refusal.reason.chars().take(MAX_REFUSAL_REASON_CHARS)),
         Err(_) => "no readable refusal".to_owned(),
     }
+}
+
+/// Text for a terminal. A refusal can quote a file name that another machine chose, and
+/// control or direction characters in it could change what a person sees.
+fn printable(text: impl Iterator<Item = char>) -> String {
+    let mut shown = String::new();
+    for character in text {
+        match character {
+            '"' | '\'' => shown.push(character),
+            // Escapes everything that is not visible: control, direction and other format
+            // characters, line separators and private or unassigned code points.
+            other => shown.extend(other.escape_debug()),
+        }
+    }
+    shown
 }
 
 /// `workchain:hex` for a standard address on a workchain the verifier serves.
@@ -1031,6 +1046,16 @@ fn stack_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_cannot_control_the_terminal() {
+        let reason = "entry \u{1b}[2J\u{9b}\u{7}\n\r\t\\ \u{202e}\u{2066}\u{200f}\u{feff}\u{2028} \"it's\" é";
+        let answer = serde_json::to_vec(&serde_json::json!({ "reason": reason })).unwrap();
+        assert_eq!(
+            refusal_reason(&answer),
+            r#"entry \u{1b}[2J\u{9b}\u{7}\n\r\t\\ \u{202e}\u{2066}\u{200f}\u{feff}\u{2028} "it's" é"#
+        );
+    }
 
     #[test]
     fn method_ids_match_the_vm() {

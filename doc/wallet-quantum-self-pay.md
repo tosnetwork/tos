@@ -196,12 +196,28 @@ with a request.
 The signing machine's file must not have the `online` section; `sign` refuses it.
 
 The daily key comes from the vault that `VAULT_URL` names. These commands accept only a
-vault in a local file (`file://`) and refuse a remote one.
+vault in a local file (`file://`) and refuse a remote one. The directories that hold the vault
+and the ledger, and those above them, must not be writable by other users or by a group; use
+`chmod go-w` where needed.
+
+`submit` also needs the general `tosctl` configuration on the online machine:
+`tosctl-config.json` in the current directory, or the file named by `--config` or
+`CONFIG_PATH`. `tosctl config generate` writes one. Its `chain_rpc` section must name an
+endpoint of the same network that serves the transaction history of the wallet, the pool
+and the recipients of transfers:
+
+```json
+"chain_rpc": { "endpoints": ["https://<your endpoint>/"] }
+```
+
+Check that this file is there and that the endpoint answers before you sign, because the
+validity of a signature runs from the moment of the proven state. Without the endpoint the
+signed order cannot be sent and its result cannot be read.
 
 ### One order from start to end
 
 ```sh
-# Online. The first use on a machine needs --new-ledger once.
+# Online. The first use on a machine needs --new-ledger once, here and at sign.
 "$wallet_tosctl" wallet owner prepare --quantum-identity wallet-identity.json \
   --owner-config owner-online.json --operation 2027-01-deposit-1 --output request-1 \
   deposit --pool main --amount-nanotos 250000000000000
@@ -230,7 +246,8 @@ ledger uses it to stop a second payment.
 
 `sign` prints every value it is about to sign: the order, the destination, the amounts, the
 key, the nonce, the deadline and the age of the state. Compare them with what you intended,
-then type the operation name. No option skips this step.
+then type the operation name. No option skips this step. `--new-ledger` asks one more
+question first; read [the signing ledger](#the-signing-ledger) before you answer it.
 
 A signature is valid for 1,800 seconds after the proven state unless `--valid-for` says
 otherwise (600 to 3,600). `sign` refuses when fewer than 300 seconds are left, so carry the
@@ -255,6 +272,14 @@ attached code, another currency or a trailing byte is refused.
 | `expired` | The deadline passed and the wallet never used the request | Prepare it again under the same name |
 | `unknown` | The evidence does not decide it | Run `submit` again with the same signed file |
 
+`submit` finds the wallet's transaction by the signed request, also when somebody sent a
+copy of the message under another message hash. It looks at the newest 256 transactions of
+each account. If the order is older than that, the result stays `unknown`. Then look at the
+accounts in a block explorer: first the wallet, for the external message whose body holds
+the `request_hash` that `prepare` printed, then the pool or recipient, for the message the
+wallet sent in that transaction. While the wallet's nonce of that key is still the one in the
+signed file, the request was not used.
+
 After `unknown`, never prepare the business under another name. The pool pays at most its
 balance less 1 TOS, so `detail` of a withdrawal shows the amount that really arrived.
 
@@ -269,9 +294,22 @@ wallet state it has seen. The ledger refuses:
 - the same order under another name while the first is open;
 - a second process at the same time.
 
-A missing ledger is an error, because an empty one would forget these facts. Give
-`--new-ledger` only for a wallet that never signed on that machine. Do not use
+A missing ledger is an error, because an empty one would forget these facts. Do not use
 `self-pay-send` for a wallet with a ledger: the ledger does not see its payments.
+
+These rules hold within one ledger. A second signing machine, a replacement machine or an
+old copy of the ledger does not know what the first machine signed. If the daily key signs a
+payment on one machine and the rescue key signs the same payment on another, both can be
+executed. So use one signing machine for both keys of a wallet. When you must change it:
+
+1. Copy the current ledger file to the new machine, and stop using the old machine.
+2. If the current ledger is lost, wait until the deadline of every earlier signature has
+   passed, which is at most 3,600 seconds after it was made. Then check on the chain what
+   was executed. Only then start a ledger with `--new-ledger`.
+
+`sign --new-ledger` shows this warning and asks you to type `new ledger`. If the first order
+is refused before it is signed, repeat the same command. Once a ledger holds a signed order,
+`--new-ledger` is refused.
 
 ### The rescue key
 

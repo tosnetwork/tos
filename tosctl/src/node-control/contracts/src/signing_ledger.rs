@@ -174,7 +174,8 @@ pub struct SigningLedger {
 impl SigningLedger {
     /// Open the ledger of `wallet` and lock it. A missing file is an error unless the
     /// caller says that this wallet has never signed here: starting over silently would
-    /// forget requests that can still execute.
+    /// forget requests that can still execute. Saying so again is accepted while nothing
+    /// was signed, because a refused first order leaves a ledger without records behind.
     pub fn open(path: &Path, wallet: &LedgerWallet, create: bool) -> anyhow::Result<Self> {
         ensure!(path.is_absolute(), "the ledger path must be absolute");
         let name = path.file_name().context("the ledger path names no file")?;
@@ -194,7 +195,6 @@ impl SigningLedger {
             .context("another process is using this wallet's signing ledger")?;
         let contents = match path.symlink_metadata() {
             Ok(meta) => {
-                ensure!(!create, "the signing ledger {} already exists", path.display());
                 ensure!(meta.len() <= MAX_LEDGER_BYTES, "the signing ledger is too large");
                 // The parser's own message can quote the file; the path may name a wrong one.
                 let contents: LedgerFile =
@@ -209,6 +209,11 @@ impl SigningLedger {
                     contents.wallet == *wallet,
                     "the signing ledger belongs to another wallet or network"
                 );
+                ensure!(
+                    !create || contents.records.is_empty(),
+                    "the signing ledger {} already has signed orders; leave out --new-ledger",
+                    path.display()
+                );
                 contents
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -218,20 +223,19 @@ impl SigningLedger {
                      machine never signed for or submitted orders of this wallet",
                     path.display()
                 );
-                LedgerFile {
+                let contents = LedgerFile {
                     schema: SCHEMA.to_owned(),
                     wallet: wallet.clone(),
                     latest: None,
                     records: Vec::new(),
-                }
+                };
+                let ledger = Self { path, contents, _lock: lock };
+                ledger.store(&ledger.contents)?;
+                return Ok(ledger);
             }
             Err(error) => return Err(error).context("cannot read the signing ledger"),
         };
-        let ledger = Self { path, contents, _lock: lock };
-        if create {
-            ledger.store(&ledger.contents)?;
-        }
-        Ok(ledger)
+        Ok(Self { path, contents, _lock: lock })
     }
 
     fn store(&self, contents: &LedgerFile) -> anyhow::Result<()> {

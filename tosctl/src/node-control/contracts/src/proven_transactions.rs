@@ -5,7 +5,8 @@
 use crate::proven_getters::ProvenAccountState;
 use base64::Engine as _;
 use chain_block::{
-    Cell, CellType, Deserializable, MsgAddressInt, TrComputePhase, Transaction, TransactionDescr,
+    Cell, CellType, Deserializable, Message, MsgAddressInt, TrComputePhase, Transaction,
+    TransactionDescr,
 };
 use chain_rpc_client::v2::client_json_rpc::ClientJsonRpc;
 use std::time::{Duration, Instant};
@@ -27,6 +28,35 @@ pub struct ProvenTransaction {
     address: MsgAddressInt,
     anchor_id: [u8; 32],
     checkpoint: crate::MasterchainCheckpoint,
+}
+
+/// What identifies the inbound message a history lookup is for.
+#[derive(Clone, Copy)]
+enum Wanted {
+    /// The complete message, by its representation hash.
+    Message([u8; 32]),
+    /// An external message of a Quantum self-pay wallet with this request in its body.
+    Request([u8; 32]),
+}
+
+impl Wanted {
+    fn is(&self, message: &Cell) -> bool {
+        match self {
+            Self::Message(hash) => message.repr_hash().as_array() == hash,
+            Self::Request(hash) => Message::construct_from_cell(message.clone())
+                .is_ok_and(|message| carries_request(&message, hash)),
+        }
+    }
+}
+
+/// Anybody may send the wallet an internal message with a copy of the request, which does
+/// nothing. An external message leaves a transaction only when the wallet accepted it.
+fn carries_request(message: &Message, request: &[u8; 32]) -> bool {
+    message.ext_in_header().is_some()
+        && message.body().is_some_and(|body| {
+            body.remaining_references() == 2
+                && body.reference(0).is_ok_and(|cell| cell.repr_hash().as_array() == request)
+        })
 }
 
 impl ProvenTransaction {
@@ -59,6 +89,30 @@ impl ProvenTransaction {
         timeout: Duration,
         rpc: &ClientJsonRpc,
     ) -> anyhow::Result<Self> {
+        Self::find_rpc(account, Wanted::Message(expected), maximum, timeout, rpc).await
+    }
+
+    /// The same authenticated lookup for the external message with which a Quantum self-pay
+    /// wallet used a request. Anybody who saw the message can put its body into another
+    /// envelope, so the hash of the message that was sent may never appear in the history.
+    pub async fn find_request_rpc(
+        account: &ProvenAccountState,
+        request: &Cell,
+        maximum: u32,
+        timeout: Duration,
+        rpc: &ClientJsonRpc,
+    ) -> anyhow::Result<Self> {
+        let request = *request.repr_hash().as_array();
+        Self::find_rpc(account, Wanted::Request(request), maximum, timeout, rpc).await
+    }
+
+    async fn find_rpc(
+        account: &ProvenAccountState,
+        wanted: Wanted,
+        maximum: u32,
+        timeout: Duration,
+        rpc: &ClientJsonRpc,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !timeout.is_zero() && timeout <= Duration::from_secs(300),
             "invalid receipt lookup timeout"
@@ -66,38 +120,37 @@ impl ProvenTransaction {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| anyhow::anyhow!("receipt deadline overflow"))?;
-        let lookup =
-            Self::find_inbound_hash(account, expected, maximum, |address, lt, hash| async move {
-                let page = rpc
-                    .get_transactions(
-                        &address,
-                        lt,
-                        &base64::engine::general_purpose::STANDARD.encode(hash),
-                        1,
-                    )
-                    .await?;
-                anyhow::ensure!(
-                    page.transactions.len() == 1,
-                    "receipt RPC must return one transaction"
-                );
-                let raw = page
-                    .transactions
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("receipt RPC transaction missing"))?;
-                // Bound allocation before base64 decoding. Other RPC fields are
-                // deliberately ignored; authenticated transaction fields prevail.
-                anyhow::ensure!(raw.data.len() <= (1 << 20), "receipt BOC encoding too large");
-                let bytes = base64::engine::general_purpose::STANDARD.decode(raw.data)?;
-                let abort = || Instant::now() >= deadline;
-                let root = chain_block::BocReader::new()
-                    .set_abort(&abort)
-                    .set_max_cell_depth(1024)
-                    .read(&mut std::io::Cursor::new(bytes))?
-                    .withdraw_single_root()?;
-                anyhow::ensure!(Instant::now() < deadline, "receipt lookup deadline exceeded");
-                Ok(root)
-            });
+        let lookup = Self::find_wanted(account, wanted, maximum, |address, lt, hash| async move {
+            let page = rpc
+                .get_transactions(
+                    &address,
+                    lt,
+                    &base64::engine::general_purpose::STANDARD.encode(hash),
+                    1,
+                )
+                .await?;
+            anyhow::ensure!(
+                page.transactions.len() == 1,
+                "receipt RPC must return one transaction"
+            );
+            let raw = page
+                .transactions
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("receipt RPC transaction missing"))?;
+            // Bound allocation before base64 decoding. Other RPC fields are
+            // deliberately ignored; authenticated transaction fields prevail.
+            anyhow::ensure!(raw.data.len() <= (1 << 20), "receipt BOC encoding too large");
+            let bytes = base64::engine::general_purpose::STANDARD.decode(raw.data)?;
+            let abort = || Instant::now() >= deadline;
+            let root = chain_block::BocReader::new()
+                .set_abort(&abort)
+                .set_max_cell_depth(1024)
+                .read(&mut std::io::Cursor::new(bytes))?
+                .withdraw_single_root()?;
+            anyhow::ensure!(Instant::now() < deadline, "receipt lookup deadline exceeded");
+            Ok(root)
+        });
         let result = tokio::time::timeout(timeout, lookup)
             .await
             .map_err(|_| anyhow::anyhow!("receipt lookup deadline exceeded"))??;
@@ -129,6 +182,19 @@ impl ProvenTransaction {
         account: &ProvenAccountState,
         expected: [u8; 32],
         maximum: u32,
+        fetch: F,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnMut(MsgAddressInt, u64, [u8; 32]) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<Cell>>,
+    {
+        Self::find_wanted(account, Wanted::Message(expected), maximum, fetch).await
+    }
+
+    async fn find_wanted<F, Fut>(
+        account: &ProvenAccountState,
+        wanted: Wanted,
+        maximum: u32,
         mut fetch: F,
     ) -> anyhow::Result<Self>
     where
@@ -151,11 +217,7 @@ impl ProvenTransaction {
                 Some(previous) => previous.previous(root)?,
                 None => Self::latest(account, root)?,
             };
-            if next
-                .transaction
-                .in_msg_cell()
-                .is_some_and(|cell| cell.repr_hash().as_array() == &expected)
-            {
+            if next.transaction.in_msg_cell().is_some_and(|cell| wanted.is(&cell)) {
                 return Ok(next);
             }
             lt = next.transaction.prev_trans_lt();

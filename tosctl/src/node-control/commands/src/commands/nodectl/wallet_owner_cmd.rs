@@ -26,9 +26,8 @@ use contracts::{
     },
     owner_orders::{
         BuiltOrder, DEFAULT_CHANGE_ATTACH, DEFAULT_VALIDITY_SECONDS, DEFAULT_WITHDRAW_ATTACH,
-        MAX_CLOCK_SKEW_SECONDS, OwnerOrder, OwnerWallet, PoolState, RequestTerms,
-        check_against_pool, check_name, check_signing_time, describe, new_deadline, pool_state,
-        require_same_request, tos,
+        OwnerOrder, OwnerWallet, PoolState, RequestTerms, check_against_pool, check_name,
+        check_signing_time, describe, new_deadline, pool_state, require_same_request, tos,
     },
     proven_getters::{LocalClock, ProvenAccountState, ProvenGetterProvider, ReadPolicy},
     proven_transactions::ProvenTransaction,
@@ -40,6 +39,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::File,
     io::{BufRead, IsTerminal, Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -62,6 +62,14 @@ const CONFIG_PARAMS: [u32; 6] = [8, 18, 19, 21, 24, 25];
 const CONFIG_PARAMS_WITH_POLICY: [u32; 7] = [8, 18, 19, 21, 24, 25, 48];
 const EXPIRED: &str = "the deadline passed and the wallet never used the request; prepare it again";
 const HISTORY_LIMIT: u32 = 256;
+/// What the owner types to start a ledger. It is not a possible operation id.
+const NEW_LEDGER_ANSWER: &str = "new ledger";
+const NEW_LEDGER_WARNING: &str = "\
+This machine has no record of what was signed for this wallet. If its orders were signed on
+another machine, or with a ledger that is lost, stop and copy the current ledger to this
+machine. Without that ledger, wait until the deadline of every earlier signature has passed
+(at most 3600 s after it was made), and check on the chain what was executed. Otherwise one
+payment can be made twice.";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, clap::Args)]
@@ -303,18 +311,21 @@ fn payment_role(rescue: bool) -> PaymentRole {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+    // Without O_NONBLOCK, opening a pipe would wait for its other end.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot open {path:?}"))?;
+    ensure!(file.metadata()?.is_file(), "{path:?} is not a regular file");
     let mut bytes = Vec::new();
-    File::open(path)
-        .with_context(|| format!("cannot open {}", path.display()))?
-        .take(MAX_JSON_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    file.take(MAX_JSON_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
     ensure!(
         u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_JSON_BYTES),
-        "{} is too large",
-        path.display()
+        "{path:?} is too large"
     );
     serde_json::from_slice(&bytes)
-        .map_err(|error| anyhow::anyhow!("cannot read {}: {}", path.display(), place(&error)))
+        .map_err(|error| anyhow::anyhow!("cannot read {path:?}: {}", place(&error)))
 }
 
 /// Where a file does not parse. The parser's own message can quote the file, and a file
@@ -326,8 +337,12 @@ fn place(error: &serde_json::Error) -> String {
 /// These orders take keys from a vault in a local file only. The URL holds the vault's
 /// password, so no message repeats any part of it.
 fn require_file_vault(url: &str) -> anyhow::Result<()> {
-    let paths = SecretVaultBuilder::file_persistence_paths(url)
-        .map_err(|_| anyhow::anyhow!("VAULT_URL is not a valid vault address"))?;
+    let paths = SecretVaultBuilder::file_persistence_paths(url).map_err(|_| {
+        anyhow::anyhow!(
+            "VAULT_URL is not a valid vault address, or the vault's directory or one above \
+                 it can be written by other users"
+        )
+    })?;
     ensure!(
         paths.is_some(),
         "VAULT_URL must name a vault in a local file (file://) for owner orders"
@@ -565,7 +580,14 @@ fn hash_text(cell: &Cell) -> String {
 
 impl OwnerCmd {
     pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
-        let url = vault_url()?;
+        self.run_with(config_path, vault_url()?).await
+    }
+
+    async fn run_with(
+        &self,
+        config_path: &str,
+        url: Option<Zeroizing<String>>,
+    ) -> anyhow::Result<()> {
         if let Some(url) = &url {
             require_file_vault(url)?;
         }
@@ -596,6 +618,10 @@ async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
     let order = OwnerOrder::from(&cmd.order);
     let planned = trusted.wallet.build(&cmd.operation, &order)?;
     let output = unused_output(&cmd.output)?;
+    if cmd.new_ledger {
+        // Nothing is signed here, so this machine is only told what it does not know.
+        eprintln!("{NEW_LEDGER_WARNING}");
+    }
     let mut ledger = trusted.ledger(cmd.new_ledger)?;
     let address = trusted.wallet.address();
 
@@ -689,15 +715,15 @@ async fn check_destination(
     Ok(())
 }
 
-/// Read the operation id from the terminal. There is no option that replaces this.
-fn confirm_at_terminal(operation: &str) -> anyhow::Result<()> {
+/// Read the expected answer from the terminal. There is no option that replaces this.
+fn confirm_at_terminal(expected: &str) -> anyhow::Result<()> {
     let stdin = std::io::stdin();
     ensure!(stdin.is_terminal(), "signing needs a person at a terminal");
-    print!("Type the operation id to sign, or anything else to stop: ");
+    print!("> ");
     std::io::stdout().flush()?;
     let mut line = String::new();
     stdin.lock().take(256).read_line(&mut line)?;
-    ensure!(line.trim_end_matches(['\r', '\n']) == operation, "not confirmed; nothing was signed");
+    ensure!(line.trim_end_matches(['\r', '\n']) == expected, "not confirmed; nothing was signed");
     Ok(())
 }
 
@@ -705,7 +731,7 @@ async fn sign(
     cmd: &SignCmd,
     clock: LocalClock,
     vault_url: &str,
-    confirm: impl FnOnce(&str) -> anyhow::Result<()>,
+    mut confirm: impl FnMut(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let trusted = Trusted::load(&cmd.files, clock)?;
     ensure!(
@@ -714,16 +740,23 @@ async fn sign(
     );
     require_file_vault(vault_url)?;
     let output = unused_output(&cmd.output)?;
-    let request: RequestFile = read_json(&cmd.request.join(REQUEST_FILE))?;
+    // The verifier takes absolute paths only.
+    let directory = cmd.request.canonicalize().context("cannot open the request directory")?;
+    let request: RequestFile = read_json(&directory.join(REQUEST_FILE))?;
     ensure!(request.schema == REQUEST_SCHEMA, "unsupported request format");
     check_name(&request.operation, "the operation id")?;
     let received = STANDARD.decode(&request.request_boc).context("invalid request encoding")?;
+    if cmd.new_ledger {
+        println!("\n{NEW_LEDGER_WARNING}\n");
+        println!("Type '{NEW_LEDGER_ANSWER}' to start a ledger, or anything else to stop.");
+        confirm(NEW_LEDGER_ANSWER)?;
+    }
     let mut ledger = trusted.ledger(cmd.new_ledger)?;
 
     let at = ReadPolicy::Historical((&request.checkpoint).into());
     let read = async |params: &[u32]| {
         trusted
-            .offline(cmd.request.join(WALLET_PROOF))?
+            .offline(directory.join(WALLET_PROOF))?
             .read_funded_account_with_config(trusted.wallet.address(), params, &at)
             .await
             .context("the proof of the wallet does not hold")
@@ -739,7 +772,7 @@ async fn sign(
     };
     let pool = if request.order.needs_deployed_pool() {
         let address = trusted.wallet.build(&request.operation, &request.order)?.destination;
-        let provider = trusted.offline(cmd.request.join(POOL_PROOF))?;
+        let provider = trusted.offline(directory.join(POOL_PROOF))?;
         let pool = provider.read_account(&address, &at).await;
         Some(pool.context("the proof of the pool does not hold")?)
     } else {
@@ -776,6 +809,7 @@ async fn sign(
     let now = seconds(&trusted.clock)?;
     check_signing_time(request.terms.deadline, time, now)?;
     print!("{}", screen(&trusted, &request.operation, &evaluated, &wallet, &request_hash, now));
+    println!("Type the operation id to sign, or anything else to stop.");
     confirm(&request.operation)?;
     // The person may have taken a while.
     check_signing_time(request.terms.deadline, time, seconds(&trusted.clock)?)?;
@@ -786,9 +820,9 @@ async fn sign(
         PaymentRole::Primary => birth.primary_key.as_slice(),
         PaymentRole::Rescue => birth.rescue_key.as_slice(),
     };
-    let store = SecretVaultBuilder::from_url(vault_url)
-        .await
-        .map_err(|_| anyhow::anyhow!("cannot open the vault"))?;
+    let store = SecretVaultBuilder::from_url(vault_url).await.map_err(|_| {
+        anyhow::anyhow!("cannot open the vault: wrong password, damaged file, or in use")
+    })?;
     let signature = {
         let id = role_id(&trusted.wallet.address().to_string(), signer_role);
         let mut signer = vault::load_bound(&store, &id, signer_role, key).await?;
@@ -964,12 +998,18 @@ struct Outcome {
     detail: String,
 }
 
+/// A signed order as this machine built it again.
+struct Rebuilt {
+    built: BuiltOrder,
+    request: Cell,
+    message: Cell,
+    /// The message as it is sent.
+    bytes: Vec<u8>,
+}
+
 /// Rebuild the complete signed message from the order and its signature, and refuse a
 /// file whose message is not exactly that.
-fn check_signed(
-    trusted: &Trusted,
-    signed: &SignedFile,
-) -> anyhow::Result<(BuiltOrder, Cell, Vec<u8>)> {
+fn check_signed(trusted: &Trusted, signed: &SignedFile) -> anyhow::Result<Rebuilt> {
     ensure!(signed.schema == SIGNED_SCHEMA, "unsupported signed order format");
     let terms = signed.terms.parse()?;
     let (built, request) = trusted.wallet.request(&signed.operation, &signed.order, &terms)?;
@@ -994,7 +1034,7 @@ fn check_signed(
         bytes == write_boc(&rebuilt)?,
         "the signed message is not the one this order produces; nothing was sent"
     );
-    Ok((built, rebuilt, bytes))
+    Ok(Rebuilt { built, request, message: rebuilt, bytes })
 }
 
 async fn submit(
@@ -1005,12 +1045,7 @@ async fn submit(
 ) -> anyhow::Result<Outcome> {
     let trusted = Trusted::load(&cmd.files, clock)?;
     let signed: SignedFile = read_json(&cmd.signed)?;
-    let (built, message, bytes) = check_signed(&trusted, &signed)?;
-    let request_hash = {
-        let (_, request) =
-            trusted.wallet.request(&signed.operation, &signed.order, &signed.terms.parse()?)?;
-        hash_text(&request)
-    };
+    let rebuilt = check_signed(&trusted, &signed)?;
     let provider = trusted.online()?;
     let pin = network_pin(&trusted, &provider)?;
     let record = SignedRecord {
@@ -1023,13 +1058,13 @@ async fn submit(
             nonce: signed.terms.nonce,
         },
         deadline: signed.terms.deadline,
-        request_hash,
+        request_hash: hash_text(&rebuilt.request),
         message_boc: signed.message_boc.clone(),
         proven_expired: false,
     };
     let outcome = |result, detail| Outcome {
         operation: signed.operation.clone(),
-        message_hash: hash_text(&message),
+        message_hash: hash_text(&rebuilt.message),
         result,
         detail,
     };
@@ -1042,9 +1077,7 @@ async fn submit(
     let mut sent = false;
     loop {
         let mut reason = "the wallet has not used the request yet".to_owned();
-        match step(&trusted, &provider, rpc, &pin, &built, &message, &bytes, &record, &mut sent)
-            .await
-        {
+        match step(&trusted, &provider, rpc, &pin, &rebuilt, &record, &mut sent).await {
             Ok(Some((result, detail))) => return Ok(outcome(result, detail)),
             Ok(None) => {}
             // Before anything was sent an error means that this file must not be sent.
@@ -1082,15 +1115,12 @@ fn network_pin(
 
 /// One look at the chain: send the message while the wallet's nonce is free, or read the
 /// result once it is used. `None` means that nothing is decided yet.
-#[allow(clippy::too_many_arguments)]
 async fn step(
     trusted: &Trusted,
     provider: &ProvenGetterProvider,
     rpc: &ClientJsonRpc,
     pin: &RelayNetworkDomainPin,
-    built: &BuiltOrder,
-    message: &Cell,
-    bytes: &[u8],
+    rebuilt: &Rebuilt,
     record: &SignedRecord,
     sent: &mut bool,
 ) -> anyhow::Result<Option<(OrderResult, String)>> {
@@ -1105,12 +1135,11 @@ async fn step(
         }
         Fate::Used | Fate::Superseded => {
             *sent = true;
-            let (result, detail) =
-                match receipts(trusted, provider, rpc, built, message, &wallet).await? {
-                    Verdict::Confirmed(detail) => (OrderResult::Confirmed, detail),
-                    Verdict::Failed(detail) => (OrderResult::Failed, detail),
-                    Verdict::Unknown(detail) => (OrderResult::Unknown, detail),
-                };
+            let (result, detail) = match receipts(trusted, provider, rpc, rebuilt, &wallet).await? {
+                Verdict::Confirmed(detail) => (OrderResult::Confirmed, detail),
+                Verdict::Failed(detail) => (OrderResult::Failed, detail),
+                Verdict::Unknown(detail) => (OrderResult::Unknown, detail),
+            };
             Ok(Some((result, detail)))
         }
         Fate::Open => {
@@ -1118,11 +1147,6 @@ async fn step(
                 return Ok(None);
             }
             let now = seconds(&trusted.clock)?;
-            ensure!(
-                now.saturating_add(u64::from(MAX_CLOCK_SKEW_SECONDS))
-                    >= u64::from(wallet.evidence().block_gen_utime),
-                "this machine's clock is behind the chain"
-            );
             let mut ledger = trusted.ledger(false)?;
             ledger.observe(&state)?;
             match ledger.stored(&record.request_hash) {
@@ -1136,7 +1160,7 @@ async fn step(
             if now < u64::from(record.deadline) {
                 // An error here means that nothing was sent. The endpoint's answer decides
                 // nothing: the wallet's state does.
-                let answer = rpc.submit_exact_boc_pinned(bytes, pin).await?;
+                let answer = rpc.submit_exact_boc_pinned(&rebuilt.bytes, pin).await?;
                 eprintln!("{}", serde_json::to_string(&answer)?);
             }
             // After the deadline the next blocks prove whether it was used.
@@ -1150,10 +1174,10 @@ async fn receipts(
     trusted: &Trusted,
     provider: &ProvenGetterProvider,
     rpc: &ClientJsonRpc,
-    built: &BuiltOrder,
-    message: &Cell,
+    rebuilt: &Rebuilt,
     wallet: &ProvenAccountState,
 ) -> anyhow::Result<Verdict> {
+    let built = &rebuilt.built;
     let find = async |state: &ProvenAccountState, message: &Cell, what: &str| {
         ProvenTransaction::find_inbound_rpc(state, message, HISTORY_LIMIT, LOOKUP_TIMEOUT, rpc)
             .await
@@ -1162,7 +1186,15 @@ async fn receipts(
     let read = async |account: &MsgAddressInt| {
         provider.read_funded_account_with_config(account, &[], &ReadPolicy::Live).await
     };
-    let transaction = find(wallet, message, "the wallet").await?;
+    let transaction = ProvenTransaction::find_request_rpc(
+        wallet,
+        &rebuilt.request,
+        HISTORY_LIMIT,
+        LOOKUP_TIMEOUT,
+        rpc,
+    )
+    .await
+    .context("the transaction of the wallet is not found")?;
     let sent = match wallet_step(built, transaction.transaction())? {
         WalletStep::Sent(cell) => cell,
         WalletStep::NotSent(reason) => return Ok(Verdict::Failed(reason)),

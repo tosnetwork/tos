@@ -30,6 +30,10 @@ def main():
 
     if "--material" in options:
         path = os.path.join(options["--material"], "answer.tl")
+        if os.path.isdir(options["--material"]):
+            for name in sorted(os.listdir(options["--material"])):
+                if name != "answer.tl":
+                    refuse("material directory has an unexpected entry " + name)
     elif request["mode"] == "live":
         path = os.path.join(home, "world.json")
     else:
@@ -68,7 +72,7 @@ def main():
             account,
             address=request["account"],
             exists=True,
-            gen_utime=block["gen_utime"],
+            gen_utime=block["gen_utime"] - (world["shard_age"] if basechain else 0),
             shard_block=dict(ids, workchain=0) if basechain else ids,
         ),
     }

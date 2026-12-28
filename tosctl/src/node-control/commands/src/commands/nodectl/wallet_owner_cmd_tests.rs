@@ -55,6 +55,8 @@ struct World {
     broadcasts: Vec<Vec<u8>>,
     /// Accounts whose transactions the endpoint does not serve.
     hidden: HashSet<String>,
+    /// How much older the wallet's shard block is than the masterchain block.
+    shard_age: u32,
     zerostate: ([u8; 32], [u8; 32]),
 }
 
@@ -103,6 +105,7 @@ impl World {
             broadcasts: Vec::new(),
             hidden: HashSet::new(),
             zerostate: ([0x11; 32], [0x22; 32]),
+            shard_age: 0,
         }
     }
 
@@ -204,6 +207,7 @@ impl World {
                 "gen_utime": self.chain.now(),
             },
             "accounts": accounts,
+            "shard_age": self.shard_age,
             "config": config,
         });
         let text = serde_json::to_vec(&world).unwrap();
@@ -1432,6 +1436,9 @@ fn a_transaction_with_a_foreign_message_is_not_this_order() {
         WalletStep::NotSent(_)
     ));
     transaction.add_out_message(&message([2; 32])).unwrap();
+    // The value is compared with the approved one, not taken from the chain.
+    let other_value = BuiltOrder { value: TOS + 1, ..built(message([2; 32])) };
+    assert!(wallet_step(&other_value, &transaction).is_err());
     assert!(matches!(
         wallet_step(&built(message([2; 32])), &transaction).unwrap(),
         WalletStep::Sent(_)
@@ -1439,4 +1446,266 @@ fn a_transaction_with_a_foreign_message_is_not_this_order() {
     assert!(wallet_step(&built(message([3; 32])), &transaction).is_err());
     transaction.add_out_message(&message([2; 32])).unwrap();
     assert!(wallet_step(&built(message([2; 32])), &transaction).is_err());
+}
+
+/// The same place as a path that starts at the current directory.
+fn relative(path: &Path) -> PathBuf {
+    let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let up: PathBuf = here.components().skip(1).map(|_| "..").collect();
+    up.join(path.canonicalize().unwrap().strip_prefix("/").unwrap())
+}
+
+fn signed_message(setup: &Setup, name: &str) -> Message {
+    let signed: SignedFile = read_json(&setup.path(name)).unwrap();
+    let bytes = STANDARD.decode(&signed.message_boc).unwrap();
+    Message::construct_from_cell(read_single_root_boc(bytes).unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_ledger_is_asked_for_and_survives_a_refused_first_order() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.world().advance(60);
+    setup.prepare("deploy-1", deploy(100)).await.unwrap();
+    let ledger = setup.path("offline-ledger.json");
+    std::fs::rename(&ledger, setup.path("kept.json")).unwrap();
+    let cmd = SignCmd {
+        new_ledger: true,
+        request: relative(&setup.path("deploy-1")),
+        ..setup.sign_cmd("deploy-1", "deploy-1.signed")
+    };
+    assert!(cmd.request.is_relative());
+    let answers = |given: &'static [&'static str]| {
+        let mut left = given.iter();
+        move |expected: &str| -> anyhow::Result<()> {
+            ensure!(left.next() == Some(&expected), "not confirmed");
+            Ok(())
+        }
+    };
+    // Without its own confirmation no ledger is started.
+    let error = sign(&cmd, setup.clock(), &setup.vault_url, answers(&["deploy-1"])).await;
+    assert!(error.unwrap_err().to_string().contains("not confirmed"));
+    assert!(!ledger.exists());
+
+    // Refused before a signature: by the proof, and by the person.
+    let proof = setup.path("deploy-1").join(WALLET_PROOF);
+    std::fs::rename(&proof, setup.path("moved")).unwrap();
+    let error = sign(&cmd, setup.clock(), &setup.vault_url, answers(&["new ledger"])).await;
+    assert!(error.unwrap_err().to_string().contains("the proof of the wallet does not hold"));
+    std::fs::rename(setup.path("moved"), &proof).unwrap();
+    let error = sign(&cmd, setup.clock(), &setup.vault_url, answers(&["new ledger"])).await;
+    assert!(error.unwrap_err().to_string().contains("not confirmed"));
+
+    // The very same command works afterwards.
+    let both = answers(&["new ledger", "deploy-1"]);
+    sign(&cmd, setup.clock(), &setup.vault_url, both).await.unwrap();
+    assert_eq!(setup.records("offline"), 1);
+    // A ledger with a signature in it is not started again.
+    let again = SignCmd { output: setup.path("again.signed"), ..cmd };
+    let error = sign(&again, setup.clock(), &setup.vault_url, |_| Ok(())).await.unwrap_err();
+    assert!(error.to_string().contains("already has signed orders"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_from_the_request_directory_cannot_control_the_terminal() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.world().advance(60);
+    setup.prepare("deploy-1", deploy(100)).await.unwrap();
+    let name = "\u{1b}[2J\u{7}\n\u{202e}\u{2066}\u{200b}x";
+    let entry = setup.path("deploy-1").join(WALLET_PROOF).join(name);
+    std::fs::write(&entry, b"").unwrap();
+    let error = setup.refused("deploy-1").await;
+    let shown = r"unexpected entry \u{1b}[2J\u{7}\n\u{202e}\u{2066}\u{200b}x";
+    assert!(error.contains(shown), "{error:?}");
+    std::fs::rename(&entry, setup.path("moved")).unwrap();
+
+    // The directory itself, and texts inside the request.
+    let hidden = setup.path(name);
+    std::fs::create_dir(&hidden).unwrap();
+    let mut messages = Vec::new();
+    let missing = SignCmd { request: hidden, ..setup.sign_cmd("deploy-1", "x.signed") };
+    let error = sign(&missing, setup.clock(), &setup.vault_url, |_| Ok(())).await.unwrap_err();
+    messages.push(format!("{error:#}"));
+    let original = std::fs::read(setup.path("deploy-1").join(REQUEST_FILE)).unwrap();
+    for pointer in [
+        "/schema",
+        "/operation",
+        "/order/deploy_pool/pool",
+        "/terms/authority_hash",
+        "/checkpoint/root_hash",
+        "/checkpoint/file_hash",
+        "/request_boc",
+    ] {
+        setup.edit_request("deploy-1", |request| {
+            *request.pointer_mut(pointer).unwrap() = name.into();
+        });
+        messages.push(setup.refused("deploy-1").await);
+        std::fs::write(setup.path("deploy-1").join(REQUEST_FILE), &original).unwrap();
+    }
+    setup.edit_request("deploy-1", |request| request[name] = 1.into());
+    messages.push(setup.refused("deploy-1").await);
+    for message in messages {
+        let visible = |c: char| !c.is_control() && !"\u{202e}\u{2066}\u{200b}".contains(c);
+        assert!(message.chars().all(visible), "{message:?}");
+    }
+}
+
+#[test]
+fn only_a_regular_file_is_read() {
+    let _guard = process_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join(REQUEST_FILE);
+    let status = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(status.success());
+    let (send, receive) = std::sync::mpsc::channel();
+    for path in [pipe, dir.path().to_owned(), PathBuf::from("/dev/zero")] {
+        let send = send.clone();
+        std::thread::spawn(move || send.send(read_json::<serde_json::Value>(&path)));
+        let answer = receive.recv_timeout(Duration::from_secs(20)).expect("the read is blocked");
+        let error = answer.unwrap_err().to_string();
+        assert!(error.contains("is not a regular file"), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_arrived_in_another_envelope_is_found() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.world().advance(60);
+    setup.prepare("deposit-1", deposit(5)).await.unwrap();
+    setup.sign("deposit-1").await.unwrap();
+    // Somebody who saw the message sends its body again under another message hash.
+    let mut copy = signed_message(&setup, "deposit-1.signed");
+    let original = copy.serialize().unwrap().repr_hash();
+    let chain_block::CommonMsgInfo::ExtInMsgInfo(header) = copy.header_mut() else { panic!() };
+    header.import_fee = 1u64.into();
+    assert_ne!(copy.serialize().unwrap().repr_hash(), original);
+    let body = copy.body().unwrap().clone();
+    let sent = setup.world().broadcasts.len();
+    assert!(setup.world().deliver(copy));
+    // A later internal message with the same body did not use the request.
+    let mut internal = MessageBuilder::internal(&setup.friend(), &setup.wallet, TOS).build();
+    internal.set_body(body);
+    assert!(setup.world().deliver(internal));
+    setup.world().publish();
+    assert_result(&setup.submit("deposit-1").await, OrderResult::Confirmed, "received 5.0");
+    assert_eq!(setup.world().broadcasts.len(), sent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_that_was_changed_again_is_not_confirmed() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.world().advance(60);
+    setup.prepare("operator-1", change_operator(NEW_OPERATOR)).await.unwrap();
+    setup.sign("operator-1").await.unwrap();
+    let message = signed_message(&setup, "operator-1.signed");
+    assert!(setup.world().deliver(message));
+    let outcome = setup.run("operator-2", change_operator([0x0c; 32])).await;
+    assert_result(&outcome, OrderResult::Confirmed, &account(-1, [0x0c; 32]).to_string());
+    let outcome = setup.submit_for("operator-1", 2).await.unwrap();
+    assert_result(&outcome, OrderResult::Unknown, "it was changed again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_clock_sends_nothing() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.world().advance(60);
+    setup.prepare("deploy-1", deploy(100)).await.unwrap();
+    setup.sign("deploy-1").await.unwrap();
+    setup.world().clock.fetch_sub(61, Ordering::SeqCst);
+    let error = setup.submit_for("deploy-1", 1).await.unwrap_err();
+    assert!(format!("{error:#}").contains("future of the local clock"), "{error:#}");
+    assert!(setup.world().broadcasts.is_empty());
+    setup.world().clock.fetch_add(61, Ordering::SeqCst);
+    assert_result(&setup.submit("deploy-1").await, OrderResult::Confirmed, "received");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_command_refuses_a_remote_vault_first() {
+    let nowhere = PathBuf::from("/nonexistent");
+    let files = TrustedFiles { quantum_identity: nowhere.clone(), owner_config: nowhere.clone() };
+    let actions = [
+        OwnerAction::Prepare(PrepareCmd {
+            files: files.clone(),
+            operation: "deposit-1".to_owned(),
+            output: nowhere.clone(),
+            valid_for: DEFAULT_VALIDITY_SECONDS,
+            rescue: false,
+            new_ledger: false,
+            order: deposit(5),
+        }),
+        OwnerAction::Sign(SignCmd {
+            files: files.clone(),
+            request: nowhere.clone(),
+            output: nowhere.clone(),
+            new_ledger: false,
+        }),
+        OwnerAction::Submit(SubmitCmd { files, signed: nowhere, wait_seconds: 1 }),
+    ];
+    for action in actions {
+        let url = Zeroizing::new("hashicorp://127.0.0.1:1?api_token=secret".to_owned());
+        let result = OwnerCmd { action }.run_with("/nonexistent", Some(url)).await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("a vault in a local file") && !error.contains("secret"), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_above_the_pools_balance_is_announced() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.world().advance(60);
+    let trusted = Trusted::load(&setup.files("offline"), setup.clock()).unwrap();
+    for (operation, amount, less) in [("withdraw-1", 90, false), ("withdraw-2", 500, true)] {
+        setup.prepare(operation, withdraw(amount)).await.unwrap();
+        let path = setup.path(operation);
+        let request: RequestFile = read_json(&path.join(REQUEST_FILE)).unwrap();
+        let at = ReadPolicy::Historical((&request.checkpoint).into());
+        let read = async |name: &str, address: &MsgAddressInt, params: &[u32]| {
+            let provider = trusted.offline(path.join(name)).unwrap();
+            provider.read_funded_account_with_config(address, params, &at).await.unwrap()
+        };
+        let wallet = read(WALLET_PROOF, &setup.wallet, &CONFIG_PARAMS_WITH_POLICY).await;
+        let pool = read(POOL_PROOF, &setup.pool, &[]).await;
+        let deadline = request.terms.deadline;
+        let evaluated = trusted
+            .evaluate(operation, &request.order, false, deadline, &wallet, Some(&pool))
+            .unwrap();
+        let now = seconds(&setup.clock()).unwrap();
+        let text = screen(&trusted, operation, &evaluated, &wallet, "hash", now);
+        assert_eq!(text.contains("the pool will pay less than requested"), less, "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_validity_starts_at_the_older_block_of_the_proof() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.world().shard_age = 40;
+    setup.world().advance(60);
+    setup.prepare("deploy-1", deploy(100)).await.unwrap();
+    let request: RequestFile = read_json(&setup.path("deploy-1").join(REQUEST_FILE)).unwrap();
+    let block = setup.world().chain.now();
+    assert_eq!(request.terms.deadline, block - 40 + DEFAULT_VALIDITY_SECONDS);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_with_other_code_is_refused() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    {
+        let mut world = setup.world();
+        let old = world.chain.get_account(&setup.wallet).unwrap().clone();
+        let mut init = old.state_init().unwrap().clone();
+        init.set_code(BuilderData::with_raw(vec![1], 8).unwrap().into_cell().unwrap());
+        let now = world.chain.now();
+        let value = CurrencyCollection::with_coins(500 * TOS);
+        let other = Account::active(setup.wallet.clone(), value, 0, now, init, 0).unwrap();
+        world.chain.set_account(setup.wallet.clone(), other);
+        world.advance(60);
+    }
+    for rescue in [false, true] {
+        let cmd = PrepareCmd { rescue, ..setup.prepare_cmd("other", "other", deposit(5)) };
+        let error = prepare(&cmd, setup.clock()).await.unwrap_err().to_string();
+        assert!(error.contains("unexpected deployed Quantum wallet code"), "{error}");
+    }
 }
