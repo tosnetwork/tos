@@ -28,9 +28,14 @@
 
 #include "adnl-packet.h"
 #include "adnl.h"
+#include "quic-endpoints.h"
 #include "utils.hpp"
 
 namespace tos {
+
+namespace dht {
+class DhtValue;
+}
 
 namespace adnl {
 
@@ -122,7 +127,21 @@ class AdnlPeerTable : public Adnl {
   virtual void decrypt_message(AdnlNodeIdShort dst, td::BufferSlice data, td::Promise<td::BufferSlice> promise) = 0;
 
   virtual void set_peer_pair_idle(AdnlNodeIdShort l_id, AdnlNodeIdShort p_id, bool value) = 0;
+
+  // The QUIC addresses `source` states for its peers, see QuicEndpointTable. Replaces all of them.
+  virtual void set_quic_endpoints(QuicEndpointSource source, td::uint64 generation,
+                                  std::map<AdnlNodeIdShort, td::IPAddress> all, td::Promise<td::Unit> done) = 0;
+  // While it is not allowed, only stated addresses are dialled, and nothing looks for others. See
+  // NumberedSetting for the generation. It is allowed from the start.
+  virtual void set_quic_search_allowed(td::uint64 generation, bool allowed, td::Promise<td::Unit> done) = 0;
+  virtual void get_quic_endpoints(AdnlNodeIdShort peer_id, td::Promise<QuicEndpoints> promise) = 0;
+  // Asks the DHT for the peer's address even if one is known. For a caller that has found the known
+  // ones dead. A peer is searched for once in 30 seconds; other requests in that time share the result.
+  virtual void search_quic_peer(AdnlNodeIdShort peer_id, td::Promise<AdnlNode> promise) = 0;
 };
+
+// The address record of `peer` as the DHT returned it.
+td::Result<AdnlNode> parse_node_from_dht(AdnlNodeIdShort peer, const dht::DhtValue &value);
 
 }  // namespace adnl
 

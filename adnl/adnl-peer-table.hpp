@@ -123,6 +123,12 @@ class AdnlPeerTableImpl : public AdnlPeerTable {
 
   void set_peer_pair_idle(AdnlNodeIdShort l_id, AdnlNodeIdShort p_id, bool value) override;
 
+  void set_quic_endpoints(QuicEndpointSource source, td::uint64 generation,
+                          std::map<AdnlNodeIdShort, td::IPAddress> all, td::Promise<td::Unit> done) override;
+  void set_quic_search_allowed(td::uint64 generation, bool allowed, td::Promise<td::Unit> done) override;
+  void get_quic_endpoints(AdnlNodeIdShort peer_id, td::Promise<QuicEndpoints> promise) override;
+  void search_quic_peer(AdnlNodeIdShort peer_id, td::Promise<AdnlNode> promise) override;
+
   void set_max_peer_pairs(size_t value) override {
     max_peer_pairs_ = value;
   }
@@ -176,6 +182,22 @@ class AdnlPeerTableImpl : public AdnlPeerTable {
   td::actor::ActorOwn<AdnlExtServer> ext_server_;
 
   AdnlNodeIdShort proxy_addr_;
+
+  QuicEndpointTable quic_endpoints_;
+  NumberedSetting<bool> quic_search_allowed_{true};
+  // DHT searches running or finished less than QUIC_SEARCH_INTERVAL ago.
+  struct QuicSearch {
+    td::Timestamp repeat_at;
+    std::optional<td::Result<AdnlNode>> result;
+    std::vector<td::Promise<AdnlNode>> waiting;
+  };
+  static constexpr double QUIC_SEARCH_INTERVAL = 30.0;
+  static constexpr size_t MAX_RUNNING_QUIC_SEARCHES = 16;
+  static constexpr size_t MAX_KEPT_QUIC_SEARCHES = 1024;
+  static constexpr size_t MAX_QUIC_SEARCH_WAITERS = 64;
+  std::map<AdnlNodeIdShort, QuicSearch> quic_searches_;
+  size_t running_quic_searches_ = 0;
+  void on_quic_search_finished(AdnlNodeIdShort peer_id, td::Result<AdnlNode> result);
 
   void set_peer_pair_idle(AdnlNodeIdShort l_id, AdnlNodeIdShort p_id, PeerPair &peer_pair, bool value);
   void gc_peer_pairs(AdnlNodeIdShort local_id, LocalIdInfo &local_id_info);

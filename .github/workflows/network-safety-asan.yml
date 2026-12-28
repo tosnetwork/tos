@@ -137,6 +137,7 @@ jobs:
           test-adnl-peer-pair-cap \
           test-adnl-peer-pair-hardening \
           test-adnl-network-manager \
+          test-quic-endpoints \
           test-overlay-broadcast-capacity \
           test-overlay-simple-broadcast-entry \
           test-http-server-limits \
@@ -173,9 +174,11 @@ jobs:
             "quic-half-open-allowlist",
             "quic-retry-first-allowlist",
             "quic-source-share-allowlist",
+            "quic-dial",
             "test-adnl-peer-pair-cap",
             "test-adnl-peer-pair-hardening",
             "test-adnl-network-manager",
+            "test-quic-endpoints",
             "test-overlay-broadcast-capacity",
             "test-overlay-simple-broadcast-entry",
             "test-http-server-limits",
