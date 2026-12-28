@@ -414,6 +414,46 @@ class AddressedSender : public tos::overlay::plumtree_sim::SimulatedSender {
   std::set<tos::adnl::AdnlNodeIdShort> known_, probed_;
 };
 
+// A transport that knows no address besides that of its connections.
+class ConnectionOnlySender : public tos::overlay::plumtree_sim::SimulatedSender {
+ public:
+  using SimulatedSender::SimulatedSender;
+  void get_conn_ip_str(tos::adnl::AdnlNodeIdShort, tos::adnl::AdnlNodeIdShort peer,
+                       td::Promise<td::string> promise) override {
+    if (peer.is_zero()) {
+      promise.set_error(td::Status::Error("no connection"));
+    } else {
+      promise.set_value("192.0.2.7:30000");
+    }
+  }
+};
+
+TEST(Overlay, KnownPeerAddressDefaultsToTheConnection) {
+  using namespace tos;
+  td::actor::ActorOwn<ConnectionOnlySender> sender;
+  td::actor::Scheduler scheduler({0}, true);
+  td::Result<td::string> connected = td::Status::Error("no answer"), missing = std::string("no answer");
+  scheduler.run_in_context([&] {
+    sender = td::actor::create_actor<ConnectionOnlySender>("connection only sender",
+                                                           std::make_shared<overlay::plumtree_sim::SimNetwork>());
+    // Asked through the interface, as an overlay does.
+    td::actor::ActorId<adnl::AdnlSenderEx> transport = sender.get();
+    td::Bits256 peer = td::Bits256::zero();
+    td::actor::send_closure(transport, &adnl::AdnlSenderEx::get_known_peer_ip_str, adnl::AdnlNodeIdShort::zero(),
+                            adnl::AdnlNodeIdShort{peer}, [&](td::Result<td::string> r) { missing = std::move(r); });
+    peer.as_slice()[0] = 1;
+    td::actor::send_closure(transport, &adnl::AdnlSenderEx::get_known_peer_ip_str, adnl::AdnlNodeIdShort::zero(),
+                            adnl::AdnlNodeIdShort{peer}, [&](td::Result<td::string> r) { connected = std::move(r); });
+  });
+  overlay::plumtree_sim::pump_scheduler(scheduler, 16);
+  ASSERT_TRUE(connected.is_ok());
+  ASSERT_EQ(connected.ok(), "192.0.2.7:30000");
+  ASSERT_TRUE(missing.is_error());
+  ASSERT_EQ(missing.error().message(), "no connection");
+  scheduler.run_in_context([&] { sender.reset(); });
+  overlay::plumtree_sim::pump_scheduler(scheduler, 16);
+}
+
 TEST(Overlay, PublicPeersPerAddressAreCountedAtTheConnection) {
   using namespace tos;
   using namespace tos::overlay;
