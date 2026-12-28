@@ -956,7 +956,7 @@ class Fixture {
     });
   }
   void set_registry_local(RegistryLocal local) {
-    scheduler_.run_in_context([&] {
+    scheduler_.step([&] {
       td::actor::send_closure(manager_, &ValidatorManagerInterface::set_registry_local, std::move(local));
     });
   }
