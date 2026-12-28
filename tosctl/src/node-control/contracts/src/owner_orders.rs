@@ -587,6 +587,32 @@ mod tests {
     }
 
     #[test]
+    fn the_first_wallet_version_has_no_rescue_orders() {
+        let birth = Birth {
+            profile: Profile::MlDsa44,
+            global_id: 42,
+            namespace: [0x42; 32],
+            wallet_id: 7,
+            primary_key: vec![1; 1312],
+            rescue_key: [3; 32],
+        };
+        let first = OwnerWallet::new(birth, vec![pool()]).unwrap();
+        let order = OwnerOrder::Deposit { pool: "main".to_owned(), amount_nanotos: 1 };
+        let terms = |role| RequestTerms {
+            role,
+            authority_hash: [1; 32],
+            epoch: 0,
+            nonce: 0,
+            deadline: 1_000,
+        };
+        assert!(first.request("one", &order, &terms(PaymentRole::Primary)).is_ok());
+        let refused = first.request("one", &order, &terms(PaymentRole::Rescue)).err().unwrap();
+        assert!(refused.to_string().contains("cannot sign an order with the rescue key"));
+        let second = wallet(vec![pool()]).unwrap();
+        assert!(second.request("one", &order, &terms(PaymentRole::Rescue)).is_ok());
+    }
+
+    #[test]
     fn a_withdrawal_needs_something_above_the_reserve() {
         let order =
             OwnerOrder::Withdraw { pool: "main".to_owned(), amount_nanotos: 1, attach_nanotos: 1 };
