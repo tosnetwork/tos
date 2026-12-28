@@ -136,6 +136,7 @@ jobs:
           test-quic-sender \
           test-adnl-peer-pair-cap \
           test-adnl-peer-pair-hardening \
+          test-adnl-network-manager \
           test-overlay-broadcast-capacity \
           test-overlay-simple-broadcast-entry \
           test-http-server-limits \
@@ -170,6 +171,7 @@ jobs:
             "quic-retry-first",
             "test-adnl-peer-pair-cap",
             "test-adnl-peer-pair-hardening",
+            "test-adnl-network-manager",
             "test-overlay-broadcast-capacity",
             "test-overlay-simple-broadcast-entry",
             "test-http-server-limits",
