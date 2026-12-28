@@ -325,6 +325,9 @@ void RegistryReader::refresh(const block::Config &config, vm::AugmentedDictionar
   source.alternate_set = alternate_current.not_null() || alternate_next.not_null();
   auto param = config.get_config_param(46);
   source.contract = config.get_validator_registry_address();
+  if (source.contract.is_ok()) {
+    named_ = source.contract.ok();
+  }
   if (source.contract.is_ok() && source.contract.ok()) {
     for (const auto &deployment : options_.deployments) {
       if (deployment.address() == source.contract.ok().value()) {
@@ -339,12 +342,11 @@ void RegistryReader::refresh(const block::Config &config, vm::AugmentedDictionar
   if (inputs_ && *inputs_ == inputs) {
     return;
   }
-  inputs_.reset();
   decoded_++;
   table_ = decode(source);
-  if (table_.status != RegistryTable::Status::unreadable) {
-    inputs_ = inputs;
-  }
+  // Not reached when a cell is missing: that is an exception, and read() forgets the inputs. Data
+  // that is complete but malformed stays so.
+  inputs_ = inputs;
 }
 
 RegistrySnapshot RegistryReader::publish(const BlockIdExt &block, UnixTime time, bool dial_only, td::Timestamp now) {
@@ -366,7 +368,9 @@ RegistrySnapshot RegistryReader::read(const block::Config &config, vm::Augmented
   auto unreadable = [&] {
     inputs_.reset();
     table_ = RegistryTable{};
+    table_.registry_address = named_;
   };
+  named_ = {};
   try {
     refresh(config, accounts);
   } catch (vm::VmError &) {

@@ -580,6 +580,27 @@ TEST(RegistrySnapshot, a_deposit_or_a_freeze_alone_is_seen) {
   ASSERT_TRUE(chain.read(reader).status == Status::unset);
 }
 
+// The hashes are the same, so what could not be read must not be remembered.
+TEST(RegistrySnapshot, an_incomplete_state_is_read_again) {
+  auto chain = Chain::with(kFour, kFourRows);
+  RegistryReader reader{{}};
+  auto data = chain.registry().data;
+  ASSERT_TRUE(chain.read(reader).status == Status::ok);
+  // The next state has a deposit, and of the data only the hash, as when it is not complete on disk.
+  for (td::uint64 balance_after : {100 * kCoin, 100 * kCoin + 1}) {
+    chain.registry().balance = 100 * kCoin + 1;
+    chain.registry().data = vm::CellBuilder::create_pruned_branch(data, 1)->virtualize(0);
+    ASSERT_EQ(data->get_hash(), chain.registry().data->get_hash());
+    auto snapshot = chain.read(reader);
+    ASSERT_TRUE(snapshot.status == Status::unreadable && !snapshot.usable_for(chain.block()));
+    ASSERT_EQ(registry_address(), snapshot.registry_address.value());
+    // Neither what was read before nor what could not be read is taken for this state.
+    chain.registry().balance = balance_after;
+    chain.registry().data = data;
+    ASSERT_TRUE(chain.read(reader).status == Status::ok);
+  }
+}
+
 TEST(RegistrySnapshot, catching_up_is_seen_without_a_change_on_the_chain) {
   auto chain = Chain::with(kFour, kFourRows);
   RegistryReader reader{{}};
