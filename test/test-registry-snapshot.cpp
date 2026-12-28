@@ -699,21 +699,98 @@ TEST(RegistrySnapshot, a_whole_state_is_read_like_its_parts) {
   ASSERT_TRUE(snapshot.usable_for(chain.block()));
 }
 
-TEST(RegistryCatchUp, a_standing_chain_is_not_falling_behind) {
+namespace {
+
+// A node with the heights and block age given, classified as the manager classifies it.
+struct SyncedNode {
+  RegistryCatchUp catch_up;
+  startup_catchup::SyncInputs in{.masterchain_seqno = 1000, .shard_client_seqno = 1000, .known_key_block_seqno = 900};
+  bool validates = true;
+
+  bool dial_only(double now, double block_age = 1) {
+    in.now = 1'000'000 + now;
+    in.block_unix_time = in.now - block_age;
+    auto reason = startup_catchup::classify_sync_after_catchup(in, true, [&] { return validates; });
+    return catch_up.dial_only(reason, false, in.masterchain_seqno, in.known_key_block_seqno, td::Timestamp::at(now));
+  }
+  void apply(BlockSeqno seqno) {
+    in.masterchain_seqno = in.shard_client_seqno = seqno;
+  }
+};
+
+constexpr double kStaleAge = 100;
+
+}  // namespace
+
+TEST(RegistryCatchUp, true_until_the_node_is_first_in_sync) {
+  SyncedNode node;
+  node.validates = false;
+  ASSERT_TRUE(node.dial_only(1, kStaleAge));
+  // Fresh, but below a key block that is known.
+  node.in.known_key_block_seqno = 1005;
+  ASSERT_TRUE(node.dial_only(2));
+  node.apply(1005);
+  ASSERT_TRUE(!node.dial_only(3));
+
   using startup_catchup::SyncReason;
   RegistryCatchUp catch_up;
-  for (auto reason : {SyncReason::BelowSyncUpto, SyncReason::ShardClientLag, SyncReason::NewerKeyBlock,
-                      SyncReason::StaleNonValidator}) {
-    ASSERT_TRUE(catch_up.dial_only(reason, false));
+  auto of = [&](SyncReason reason, bool active) {
+    return catch_up.dial_only(reason, active, 10, 10, td::Timestamp::at(1));
+  };
+  ASSERT_TRUE(of(SyncReason::StaleValidator, true));
+  ASSERT_TRUE(!of(SyncReason::StaleValidator, false));
+}
+
+TEST(RegistryCatchUp, a_standing_chain_is_not_falling_behind) {
+  SyncedNode node;
+  ASSERT_TRUE(!node.dial_only(1));
+  ASSERT_TRUE(!node.dial_only(10'000, kStaleAge));
+  node.validates = false;
+  ASSERT_TRUE(!node.dial_only(20'000, kStaleAge));
+  node.in.shard_client_seqno = 900;
+  ASSERT_TRUE(!node.dial_only(30'000));
+}
+
+// At every election a healthy node hears of the key block before it has applied it.
+TEST(RegistryCatchUp, a_key_block_applied_in_time_changes_nothing) {
+  SyncedNode node;
+  ASSERT_TRUE(!node.dial_only(1));
+  for (unsigned i = 1; i <= 20; i++) {
+    const double now = 40 * i;
+    node.in.known_key_block_seqno = 1000 + 10 * i;
+    // Also when the chain stood still before it.
+    ASSERT_TRUE(!node.dial_only(now, i % 2 ? 1 : kStaleAge));
+    ASSERT_TRUE(!node.dial_only(now + 30));
+    node.apply(1000 + 10 * i);
+    ASSERT_TRUE(!node.dial_only(now + 31));
   }
-  ASSERT_TRUE(catch_up.dial_only(SyncReason::StaleValidator, true));
-  ASSERT_TRUE(!catch_up.dial_only(SyncReason::Fresh, false));
-  for (auto reason : {SyncReason::StaleNonValidator, SyncReason::StaleValidator, SyncReason::ShardClientLag}) {
-    ASSERT_TRUE(!catch_up.dial_only(reason, false));
+}
+
+TEST(RegistryCatchUp, a_key_block_that_stays_missing_counts_whatever_else_is_true) {
+  for (bool shard_client_lags : {false, true}) {
+    for (double age : {1.0, kStaleAge}) {
+      SyncedNode node;
+      ASSERT_TRUE(!node.dial_only(1));
+      node.in.known_key_block_seqno = 1005;
+      if (shard_client_lags) {
+        node.in.shard_client_seqno = 1000 - startup_catchup::kMaxShardClientGapAfterCatchup - 1;
+      }
+      ASSERT_TRUE(!node.dial_only(100, age));
+      ASSERT_TRUE(!node.dial_only(159, age));
+      ASSERT_TRUE(node.dial_only(160, age));
+      // Blocks below it are applied and later ones become known: the node is still behind.
+      node.apply(1004);
+      node.in.known_key_block_seqno = 1050;
+      ASSERT_TRUE(node.dial_only(161, age));
+      node.apply(1050);
+      ASSERT_TRUE(!node.dial_only(162));
+      // The time is counted anew.
+      node.in.known_key_block_seqno = 1060;
+      ASSERT_TRUE(!node.dial_only(163));
+      ASSERT_TRUE(!node.dial_only(222));
+      ASSERT_TRUE(node.dial_only(223));
+    }
   }
-  ASSERT_TRUE(catch_up.dial_only(SyncReason::NewerKeyBlock, false));
-  ASSERT_TRUE(catch_up.dial_only(SyncReason::ShardClientLag, false));
-  ASSERT_TRUE(!catch_up.dial_only(SyncReason::Fresh, false));
 }
 
 TEST(LatestOnly, a_reader_is_woken_once_and_finds_the_newest) {

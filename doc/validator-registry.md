@@ -200,8 +200,9 @@ when it holds a public IPv4 address and a port. The snapshot also says:
 - whether parameter 35 or 37 is present. Such a set replaces the members the rows were read
   for, so the snapshot is not usable then;
 - whether the node is still catching up, from its start until it is first in sync, and again
-  when it learns of a key block it does not have. The addresses may then be old. A chain that
-  stands still is not this case.
+  when it has known of a key block for 60 seconds without applying it. The addresses may then
+  be old. A key block that is applied in time changes nothing, and a chain that stands still
+  is not this case.
 
 While no block comes, the snapshot is given out again every 30 seconds with the same block and
 the same time of reading.

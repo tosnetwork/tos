@@ -455,6 +455,7 @@ class ValidatorManagerImpl : public ValidatorManager {
   void create_registry_watcher();
   // Tells the watcher when the node has caught up, or fallen behind, without a new block.
   void check_registry_catch_up();
+  bool registry_catching_up();
   BlockIdExt last_masterchain_block_id_;
   BlockHandle last_masterchain_block_handle_;
 

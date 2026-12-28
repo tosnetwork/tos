@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "td/actor/actor.h"
@@ -18,14 +19,24 @@
 namespace tos::validator {
 
 // Whether the addresses of the registry may be old because this node is still catching up. That is so
-// from the start until the node first is in sync, and again when it learns of a key block it does not
-// have. A chain that stands still is not this case: every node then works with the same state.
+// from the start until the node first is in sync, and again when it has known of a key block for
+// kKeyBlockSeconds without applying one at that height. A healthy node also hears of a key block a
+// moment before it applies it, so knowing of one says nothing by itself. A chain that stands still is
+// not this case either: every node then works with the same state.
 class RegistryCatchUp {
  public:
-  bool dial_only(startup_catchup::SyncReason reason, bool catchup_active) {
-    if (!startup_catchup::out_of_sync_value(reason, catchup_active)) {
-      caught_up_ = true;
-    } else if (reason == startup_catchup::SyncReason::NewerKeyBlock) {
+  static constexpr double kKeyBlockSeconds = 60;
+
+  // `reason` does not tell of the key block in every case: a fresh block or a lag of the shard client
+  // decides it first. So the two heights are given as well.
+  bool dial_only(startup_catchup::SyncReason reason, bool catchup_active, BlockSeqno applied,
+                 BlockSeqno known_key_block, td::Timestamp now) {
+    if (known_key_block <= applied) {
+      missing_since_ = {};
+      caught_up_ = caught_up_ || !startup_catchup::out_of_sync_value(reason, catchup_active);
+    } else if (!missing_since_) {
+      missing_since_ = now;
+    } else if (now.at() - missing_since_->at() >= kKeyBlockSeconds) {
       caught_up_ = false;
     }
     return !caught_up_;
@@ -33,6 +44,8 @@ class RegistryCatchUp {
 
  private:
   bool caught_up_ = false;
+  // Since when a key block above the applied state is known.
+  std::optional<td::Timestamp> missing_since_;
 };
 
 // Reads the validator registry from every applied masterchain state and hands out the snapshots. It
