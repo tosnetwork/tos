@@ -20,6 +20,7 @@
 // does, with post-quantum descriptors, and the node's own seats are derived
 // from them by the function the engine calls.
 
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -38,6 +39,7 @@
 #include "overlay/overlays.h"
 #include "td/actor/actor.h"
 #include "td/utils/crypto.h"
+#include "td/utils/filesystem.h"
 #include "td/utils/port/Clocks.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
@@ -47,8 +49,10 @@
 #include "validator/full-node.hpp"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
 #include "validator/impl/ext-message-pool.hpp"
+#include "validator/impl/shard.hpp"
 #include "validator/manager.hpp"
 #include "validator/nodeinfo/build-record-sender.h"
+#include "vm/boc.h"
 
 #include "git.h"
 
@@ -542,6 +546,33 @@ class Harness {
       td::actor::send_closure(node_, &FullNode::del_validator_adnl_id, adnl::AdnlNodeIdShort{key.compute_short_id()});
     });
     settle();
+  }
+  // The masterchain's state at genesis, of a node that follows no other shard.
+  void genesis() {
+    auto file =
+        td::read_file((std::filesystem::path(__FILE__).parent_path() / "pq-native/data/c04-pq-genesis.boc").string());
+    auto root = vm::std_boc_deserialize(file.move_as_ok()).move_as_ok();
+    const BlockIdExt id{masterchainId, shardIdAll, 0, root->get_hash().bits(), FileHash::zero()};
+    td::Ref<MasterchainState> state = MasterchainStateQ::fetch(id, td::BufferSlice{}, root).move_as_ok();
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNodeImpl::on_new_masterchain_block, std::move(state),
+                              std::set<ShardIdFull>{ShardIdFull{masterchainId}});
+    });
+    settle();
+  }
+  // The answer to a request for a certificate that lets `signed_key` publish
+  // in the public overlay of a shard.
+  td::Result<td::BufferSlice> sign_certificate(ShardIdFull shard, PublicKeyHash signed_key, td::uint32 expire_at,
+                                               td::uint32 max_size) {
+    std::optional<td::Result<td::BufferSlice>> answer;
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(
+          node_, &FullNode::sign_shard_overlay_certificate, shard, signed_key, expire_at, max_size,
+          td::PromiseCreator::lambda([&answer](td::Result<td::BufferSlice> result) { answer = std::move(result); }));
+    });
+    settle();
+    CHECK(answer.has_value());
+    return std::move(*answer);
   }
   // The seats given to the node directly, whatever the sets say: what a
   // faulty derivation might hand over.
@@ -1365,4 +1396,45 @@ TEST(FullNodeBuildRecordSend, TheNodesTimerDrivesTheSchedule) {
   ASSERT_EQ(6u, h.overlays().asked);
   ASSERT_EQ(1u, h.overlays().unanswered.size());
   ASSERT_TRUE(h.take_sent().empty());
+}
+
+// A certificate to publish in a shard's public overlay is signed with the
+// transport key of a validator, whether or not this node has joined that
+// overlay. Without such a key, or for a shard the chain does not have, there
+// is none.
+TEST(RelayCertificates, SignedWithoutShardActor) {
+  Harness h;
+  const auto relay = transport_key(9).compute_public_key().compute_short_id();
+  const auto now = static_cast<td::int32>(td::Clocks::system());
+  const auto expire_at = static_cast<td::uint32>(now + 3600);
+  const td::uint32 max_size = 1 << 20;
+  const ShardIdFull masterchain{masterchainId};
+  const ShardIdFull not_joined{basechainId};
+  h.genesis();
+  ASSERT_TRUE(h.sign_certificate(masterchain, relay, expire_at, max_size).is_error());
+
+  const Seat a = seat(1, 1);
+  const Seat b = seat(2, 2);
+  h.register_key(a.transport);
+  h.key_block({}, {a, b});
+  ASSERT_TRUE(h.overlays().has(shard_overlay_id(masterchain)));
+  ASSERT_TRUE(!h.overlays().has(shard_overlay_id(not_joined)));
+  for (const auto &shard : {masterchain, not_joined}) {
+    auto parsed = fetch_tl_object<tos_api::overlay_Certificate>(
+        h.sign_certificate(shard, relay, expire_at, max_size).move_as_ok(), true);
+    auto certificate = overlay::Certificate::create(parsed.move_as_ok()).move_as_ok();
+    ASSERT_TRUE(certificate->issuer_hash() == a.transport_id());
+    const auto check = [&](PublicKeyHash key, ShardIdFull where, td::uint32 size) {
+      return certificate->check(key, shard_overlay_id(where), now, size, /* is_fec = */ true,
+                                /* skip_check_signature = */ false) == overlay::BroadcastCheckResult::Allowed;
+    };
+    ASSERT_TRUE(check(relay, shard, max_size));
+    ASSERT_TRUE(!check(relay, shard, max_size + 1));
+    ASSERT_TRUE(!check(b.transport_id(), shard, max_size));
+    ASSERT_TRUE(!check(relay, shard == masterchain ? not_joined : masterchain, max_size));
+  }
+  ASSERT_TRUE(h.sign_certificate(ShardIdFull{basechainId + 7}, relay, expire_at, max_size).is_error());
+
+  h.unregister_key(a.transport);
+  ASSERT_TRUE(h.sign_certificate(masterchain, relay, expire_at, max_size).is_error());
 }
