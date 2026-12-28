@@ -40,6 +40,11 @@ namespace {
 
 constexpr const char *k_called_from_fast_sync = "fast-sync";
 
+// User messages of more than one packet that one peer may have in progress
+// here. An honest peer passes on only what it has checked itself, and one
+// message is complete within half a second.
+constexpr td::uint32 kMaxUncheckedUserMessagesPerPeer = 64;
+
 }  // namespace
 
 void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosNode_blockFinalityBroadcast &query,
@@ -210,6 +215,22 @@ void FullNodeFastSyncOverlay::receive_broadcast(PublicKeyHash src, td::BufferSli
   });
 }
 
+void FullNodeFastSyncOverlay::check_broadcast(PublicKeyHash src, td::BufferSlice broadcast,
+                                              td::Promise<td::Unit> promise) {
+  if (src == local_id_.pubkey_hash()) {
+    // The overlay asks about what this node sends as well. The node sends only
+    // user messages that it has checked.
+    if (fetch_tl_object<tos_api::tosNode_externalMessageBroadcast>(std::move(broadcast), true).is_ok()) {
+      promise.set_value(td::Unit());
+    } else {
+      promise.set_error(td::Status::Error(ErrorCode::notready, "only validators send this kind of broadcast"));
+    }
+    return;
+  }
+  td::actor::send_closure(full_node_, &FullNode::check_fast_sync_broadcast, src, std::move(broadcast),
+                          std::move(promise));
+}
+
 void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosNode_externalMessageBroadcast &query) {
   if (src != local_id_.pubkey_hash()) {
     td::actor::send_closure(full_node_, &FullNode::receive_fast_sync_external, src, std::move(query.message_->data_));
@@ -355,23 +376,33 @@ void FullNodeFastSyncOverlay::init() {
     }
     void check_broadcast(PublicKeyHash src, overlay::OverlayIdShort overlay_id, td::BufferSlice data,
                          td::Promise<td::Unit> promise) override {
+      td::actor::send_closure(node_, &FullNodeFastSyncOverlay::check_broadcast, src, std::move(data),
+                              std::move(promise));
+    }
+    void precheck_broadcast(PublicKeyHash src, overlay::OverlayIdShort overlay_id, td::Bits256 broadcast_id,
+                            td::BufferSlice extra, bool signature_checked, td::Promise<> promise) override {
+      // Two-step broadcasts carry blocks. User messages do not come that way,
+      // so for anybody but a validator it ends here, before any part is kept.
+      if (!std::binary_search(validators_.begin(), validators_.end(), adnl::AdnlNodeIdShort{src})) {
+        promise.set_error(td::Status::Error(ErrorCode::notready, "only validators send this kind of broadcast"));
+        return;
+      }
+      promise.set_value(td::Unit());
     }
     void get_stats_extra(td::Promise<std::string> promise) override {
       td::actor::send_closure(node_, &FullNodeFastSyncOverlay::get_stats_extra, std::move(promise));
     }
-    explicit Callback(td::actor::ActorId<FullNodeFastSyncOverlay> node) : node_(node) {
+    Callback(td::actor::ActorId<FullNodeFastSyncOverlay> node, std::vector<adnl::AdnlNodeIdShort> validators)
+        : node_(node), validators_(std::move(validators)) {
+      std::sort(validators_.begin(), validators_.end());
     }
 
    private:
     td::actor::ActorId<FullNodeFastSyncOverlay> node_;
+    std::vector<adnl::AdnlNodeIdShort> validators_;
   };
 
-  std::map<PublicKeyHash, td::uint32> authorized_keys;
-  // FIXME: allow broadcasts from non-validators when needed
-  for (auto id : current_validators_adnl_) {
-    authorized_keys[id.pubkey_hash()] = overlay::Overlays::max_fec_broadcast_size();
-  }
-  overlay::OverlayPrivacyRules rules{0, 0, std::move(authorized_keys)};
+  auto rules = fast_sync_privacy_rules(current_validators_adnl_, max_user_message_size_);
   std::string scope = PSTRING() << R"({ "type": "fast-sync", "shard_id": )" << shard_.shard
                                 << ", \"workchain_id\": " << shard_.workchain << " }";
   auto local_validator_it = std::find(current_validators_adnl_.begin(), current_validators_adnl_.end(), local_id_);
@@ -385,10 +416,12 @@ void FullNodeFastSyncOverlay::init() {
   options.send_twostep_broadcast_ = send_twostep_broadcasts_;
   options.enable_plumtree_broadcast_ = enable_plumtree_broadcast_;
   options.is_original_sender_ = is_original_sender;
+  options.max_unchecked_fec_broadcasts_per_peer_ = kMaxUncheckedUserMessagesPerPeer;
   set_fast_sync_broadcast_policy(options, receive_broadcasts_);
   td::actor::send_closure(overlays_, &overlay::Overlays::create_semiprivate_overlay, local_id_,
                           overlay_id_full_.clone(), current_validators_adnl_, root_public_keys_, member_certificate_,
-                          std::make_unique<Callback>(actor_id(this)), rules, std::move(scope), options);
+                          std::make_unique<Callback>(actor_id(this), current_validators_adnl_), rules, std::move(scope),
+                          options);
 
   inited_ = true;
   if (shard_.is_masterchain()) {
@@ -415,9 +448,11 @@ void FullNodeFastSyncOverlay::tear_down() {
 }
 
 void FullNodeFastSyncOverlay::set_validators(std::vector<PublicKeyHash> root_public_keys,
-                                             std::vector<adnl::AdnlNodeIdShort> current_validators_adnl) {
+                                             std::vector<adnl::AdnlNodeIdShort> current_validators_adnl,
+                                             td::uint32 max_user_message_size) {
   root_public_keys_ = std::move(root_public_keys);
   current_validators_adnl_ = std::move(current_validators_adnl);
+  max_user_message_size_ = max_user_message_size;
   if (inited_) {
     td::actor::send_closure(overlays_, &overlay::Overlays::delete_overlay, local_id_, overlay_id_);
     init();
@@ -484,6 +519,11 @@ std::pair<td::actor::ActorId<FullNodeFastSyncOverlay>, adnl::AdnlNodeIdShort> Fu
     }
   }
   return {td::actor::ActorId<FullNodeFastSyncOverlay>{}, adnl::AdnlNodeIdShort::zero()};
+}
+
+bool FullNodeFastSyncOverlays::is_validator(PublicKeyHash key) const {
+  return std::binary_search(current_validators_adnl_.begin(), current_validators_adnl_.end(),
+                            adnl::AdnlNodeIdShort{key});
 }
 
 td::actor::ActorId<FullNodeFastSyncOverlay> FullNodeFastSyncOverlays::get_masterchain_overlay_for(
@@ -555,13 +595,14 @@ void FullNodeFastSyncOverlays::update_overlays(td::Ref<MasterchainState> state,
     auto authority = fast_sync_validator_transport_authority(validators);
     root_public_keys_ = std::move(authority.roots);
     current_validators_adnl_ = std::move(authority.validator_adnl_ids);
+    max_user_message_size_ = state->get_ext_msg_limits().max_size;
 
     for (auto &[local_id, overlays_info] : id_to_overlays_) {
       overlays_info.is_validator_ =
           std::binary_search(current_validators_adnl_.begin(), current_validators_adnl_.end(), local_id);
       for (auto &[shard, overlay] : overlays_info.overlays_) {
         td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_validators, root_public_keys_,
-                                current_validators_adnl_);
+                                current_validators_adnl_, max_user_message_size_);
       }
     }
   }
@@ -631,7 +672,7 @@ void FullNodeFastSyncOverlays::update_overlays(td::Ref<MasterchainState> state,
             PSTRING() << "FastSyncOv" << shard.to_str(), local_id, shard, zero_state_file_hash, root_public_keys_,
             current_validators_adnl_, overlays_info.current_certificate_, receive_broadcasts, send_twostep_broadcasts,
             enable_plumtree_broadcast, broadcast_speed_multiplier, keyring, adnl, overlays, validator_manager,
-            full_node);
+            full_node, max_user_message_size_);
       } else {
         td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_params, receive_broadcasts,
                                 send_twostep_broadcasts, enable_plumtree_broadcast);

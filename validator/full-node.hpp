@@ -33,6 +33,7 @@
 #include "nodeinfo/build-record-sender.h"
 #include "td/utils/LRUCache.h"
 
+#include "external-message-dedup.h"
 #include "full-node-custom-overlays.hpp"
 #include "full-node-fast-sync-overlays.hpp"
 #include "full-node-relay-dedup.h"
@@ -46,6 +47,8 @@ namespace validator {
 namespace fullnode {
 
 class FullNodeImpl : public FullNode {
+  friend struct FastSyncSelectionTest;
+
  public:
   void update_dht_node(td::actor::ActorId<dht::Dht> dht) override {
     dht_ = dht;
@@ -73,7 +76,7 @@ class FullNodeImpl : public FullNode {
     build_record_clock_ = std::move(clock);
     build_record_sender_ = nodeinfo::BuildRecordSender(zero_state_file_hash_, build_record_sender_.build(),
                                                        build_record_clock_.monotonic());
-    arm_build_record_timer();
+    arm_timer();
   }
   const nodeinfo::BuildRecordReceiver& build_records() const {
     return build_records_;
@@ -134,6 +137,10 @@ class FullNodeImpl : public FullNode {
 
   void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) override;
   void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) override;
+  void check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) override;
+  const ExternalMessageStats& external_message_stats() const {
+    return external_message_stats_;
+  }
   void set_validator_telemetry_filename(std::string value) override;
 
   void receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) override;
@@ -147,10 +154,11 @@ class FullNodeImpl : public FullNode {
   void observe_build_record_reception();
   void collect(metrics::MetricsPromise promise) override;
   std::optional<metrics::CollectionReservation> reservation() const override {
-    return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies + nodeinfo::kSendMetricFamilies,
-                                                 nodeinfo::kMetricResults + nodeinfo::kMetricFamilies +
-                                                     nodeinfo::kSendResultCount + nodeinfo::kSendMetricFamilies,
-                                                 1, 64, 96);
+    return metrics::labelled_metrics_reservation(
+        nodeinfo::kMetricFamilies + nodeinfo::kSendMetricFamilies + kExternalMessageMetricFamilies,
+        nodeinfo::kMetricResults + nodeinfo::kMetricFamilies + nodeinfo::kSendResultCount +
+            nodeinfo::kSendMetricFamilies + ExternalMessageStats::kRefusals + kExternalMessageMetricFamilies,
+        1, 64, 96);
   }
 
   void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
@@ -235,13 +243,21 @@ class FullNodeImpl : public FullNode {
   void sync_build_record_question();
   void got_build_record_neighbours(td::uint64 token, td::Result<BuildRecordNeighbours> answer,
                                    std::shared_ptr<void> question);
-  void arm_build_record_timer();
+  void arm_timer();
   std::map<adnl::AdnlNodeIdShort, int> local_collator_nodes_;
 
   td::Promise<td::Unit> started_promise_;
   FullNodeOptions opts_;
 
   FullNodeFastSyncOverlays fast_sync_overlays_;
+
+  static constexpr std::size_t kExternalMessageMetricFamilies = 2;
+  ExternalMessageDedup external_messages_;
+  ExternalMessageStats external_message_stats_;
+  ExternalMessageDedup::Sender external_message_sender(PublicKeyHash src) const;
+  void admit_external_message(PublicKeyHash src, td::BufferSlice data, td::Promise<td::Unit> promise);
+  void external_message_checked(ExternalMessageDedup::Token token, td::Result<td::Unit> result);
+  void send_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data);
 
   struct CustomOverlayInfo {
     CustomOverlayParams params_;

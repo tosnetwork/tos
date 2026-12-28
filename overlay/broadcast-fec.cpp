@@ -174,6 +174,8 @@ class BroadcastFec : public td::ListNode {
   std::set<td::uint32> received_parts_;
   std::map<td::uint32, std::pair<td::BufferSlice, td::BufferSlice>> parts_;
   std::vector<adnl::AdnlNodeIdShort> fixed_neighbours_;
+  // The peer this broadcast is counted for among the unchecked ones, if any.
+  adnl::AdnlNodeIdShort unchecked_peer_ = adnl::AdnlNodeIdShort::zero();
   adnl::AdnlNodeIdShort src_peer_id_ = adnl::AdnlNodeIdShort::zero();
   td::BufferSlice data_;
 };
@@ -532,9 +534,28 @@ td::Status BroadcastsFec::process_broadcast(OverlayImpl *overlay, adnl::AdnlNode
 
 void BroadcastsFec::checked(OverlayImpl *overlay, Overlay::BroadcastHash &&hash, td::Result<td::Unit> &&R) {
   auto it = broadcasts_.find(hash);
-  if (it != broadcasts_.end()) {
-    it->second->broadcast_checked(overlay, std::move(R));
+  if (it == broadcasts_.end()) {
+    return;
   }
+  const bool drop = R.is_error() && !it->second->unchecked_peer_.is_zero();
+  release_unchecked(*it->second);
+  it->second->broadcast_checked(overlay, std::move(R));
+  if (drop) {
+    broadcasts_.erase(it);
+    overlay->register_delivered_broadcast(hash);
+  }
+}
+
+void BroadcastsFec::release_unchecked(BroadcastFec &bcast) {
+  if (bcast.unchecked_peer_.is_zero()) {
+    return;
+  }
+  auto it = unchecked_.find(bcast.unchecked_peer_);
+  CHECK(it != unchecked_.end());
+  if (--it->second == 0) {
+    unchecked_.erase(it);
+  }
+  bcast.unchecked_peer_ = adnl::AdnlNodeIdShort::zero();
 }
 
 void BroadcastsFec::gc(OverlayImpl *overlay) {
@@ -546,6 +567,7 @@ void BroadcastsFec::gc(OverlayImpl *overlay) {
     }
     auto hash = bcast->hash_;
     CHECK(broadcasts_.count(hash) == 1);
+    release_unchecked(*bcast);
     broadcasts_.erase(hash);
     overlay->register_delivered_broadcast(hash);
   }
@@ -562,11 +584,23 @@ td::Status BroadcastsFec::process(OverlayImpl *overlay, BroadcastFecPart &part, 
       TRY_STATUS(limiter.precheck_new_broadcast(part.broadcast_size_));
     }
     TRY_STATUS(part.run_checks(overlay, nullptr));
+    const auto max_unchecked = overlay->max_unchecked_fec_broadcasts_per_peer();
+    const bool count_unchecked = part.untrusted_ && !is_ours && max_unchecked != 0;
+    if (count_unchecked) {
+      auto held = unchecked_.find(part.src_peer_id_);
+      if (held != unchecked_.end() && held->second >= max_unchecked) {
+        return td::Status::Error(ErrorCode::notready, "too many unchecked fec broadcasts from this peer");
+      }
+    }
     auto bcast = std::make_unique<BroadcastFec>(part.broadcast_hash_, part.broadcast_data_hash_, part.flags_,
                                                 part.date_, part.source_, part.cert_, part.fec_type_);
     limiter.register_broadcast(part.broadcast_size_);
     TRY_STATUS(bcast->run_checks());
     TRY_STATUS(bcast->init_fec_type());
+    if (count_unchecked) {
+      bcast->unchecked_peer_ = part.src_peer_id_;
+      ++unchecked_[part.src_peer_id_];
+    }
     lru_.put(bcast.get());
     it = broadcasts_.emplace(part.broadcast_hash_, std::move(bcast)).first;
   } else {

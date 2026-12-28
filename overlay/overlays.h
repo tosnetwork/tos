@@ -322,6 +322,11 @@ struct OverlayOptions {
   double broadcast_speed_multiplier_ = 1.0;
   bool private_ping_peers_ = false;
   td::uint32 max_pending_peers_ = 100;
+  // FEC broadcasts of senders that need the application's check, held for one
+  // peer: those it began that lack parts or wait for the answer to the check.
+  // Zero is no limit. With a limit, a broadcast that fails the check is also
+  // dropped at once instead of after its lifetime.
+  td::uint32 max_unchecked_fec_broadcasts_per_peer_ = 0;
 
   // Empty: all permanent peers. Non-empty: restrict to these permanent peers.
   std::set<adnl::AdnlNodeIdShort> twostep_intermediate_nodes_ = {};

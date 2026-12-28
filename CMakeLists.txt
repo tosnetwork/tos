@@ -1289,6 +1289,18 @@ target_link_libraries(test-full-node-downloads PRIVATE full-node validator overl
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-full-node-downloads PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
+# User messages of relays in the internal overlays: production full nodes and
+# overlay actors over the production overlay manager, with messages handed over
+# in memory.
+add_executable(test-relay-externals test/test-td-main.cpp test/test-relay-externals.cpp
+  test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
+target_include_directories(test-relay-externals PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-relay-externals PRIVATE full-node validator overlay adnl adnltest dht tos_block tos_crypto
+                      tos_mldsa44 tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common
+                      git)
+target_compile_definitions(test-relay-externals PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
 # The node's own build records in the production full node and its production
 # masterchain shard actor, over a stand-in overlay manager and the test's
 # clocks: who sends, when, and that the own record reaches the cache only
@@ -1934,6 +1946,7 @@ tos_test(test-current-validator-adnl-ids)
 tos_test(test-overlay-plumtree-repair)
 tos_test(test-overlay-broadcast-capacity)
 tos_test(test-overlay-simple-broadcast-entry)
+tos_test(test-relay-externals)
 tos_test(test-download-state-budget)
 if (NOT USE_EMSCRIPTEN AND NOT EMSCRIPTEN)
   add_test(NAME streaming-boc-cell-bounds COMMAND test-download-state-budget --cell-bounds)
@@ -2692,6 +2705,7 @@ set_tests_properties(
   test-adnl-peer-pair-hardening
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
+  test-relay-externals
   test-http-server-limits
   test-json-rpc-transport
   test-node-build-record
