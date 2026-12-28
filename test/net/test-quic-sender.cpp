@@ -6865,14 +6865,15 @@ TEST(QuicIpAllowlist, UnlistedDatagramsAreNotParsedForTheLog) {
     std::mutex mutex_;
     std::string batch_;
   };
-  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+  // Both are changed while no server runs.
+  BatchLog log;
+  auto verbosity = GET_VERBOSITY_LEVEL();
+  SET_VERBOSITY_LEVEL(verbosity_DEBUG);
+  SCOPE_EXIT {
+    SET_VERBOSITY_LEVEL(verbosity);
+  };
+  run_raw_quic_test([&log](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
     auto server = co_await t.create_endpoint(with_allowlist(quic_test_options(), allow_only({})));
-    BatchLog log;
-    auto verbosity = GET_VERBOSITY_LEVEL();
-    SET_VERBOSITY_LEVEL(verbosity_DEBUG);
-    SCOPE_EXIT {
-      SET_VERBOSITY_LEVEL(verbosity);
-    };
     int fd = bound_udp_socket("127.0.0.1", 0);
     // A long header, version 1, with two connection ids of eight bytes.
     std::string datagram =
@@ -7174,9 +7175,10 @@ class DroppedDatagramLog final : public td::LogInterface {
 
 // Strangers cannot fill the log: a minute of their datagrams is one line.
 TEST(QuicIpAllowlist, DroppedDatagramsAreLoggedOncePerMinute) {
+  // Installed while no server runs.
+  DroppedDatagramLog log;
   run_raw_quic_test(
-      [](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
-        DroppedDatagramLog log;
+      [&log](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
         auto server = co_await t.create_endpoint(with_allowlist(quic_test_options(), allow_only({})));
         int fd = bound_udp_socket("127.0.0.1", 0);
         std::string datagram(64, 'x');
