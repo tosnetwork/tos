@@ -1362,6 +1362,33 @@ TEST(QuicSender, BasicQuery) {
   });
 }
 
+// The address of a peer that the node knows is available before any connection exists, asking for it starts
+// neither a connection nor a search, and a live connection takes precedence over the known address.
+TEST(QuicSender, KnownPeerAddress) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("a", next_port());
+    auto b = co_await t.create_node("b", next_port());
+    auto known = [&]() {
+      return td::actor::ask(a.quic_sender, &tos::quic::QuicSender::get_known_peer_ip_str, a.id, b.id).wrap();
+    };
+    ASSERT_TRUE((co_await known()).is_error());
+
+    // First an address that is not the peer's, so that the source of the answer can be told.
+    auto old_addr_list = make_addr_list(b.ip, static_cast<td::uint16>(b.port + 1));
+    td::actor::send_closure(a.adnl, &tos::adnl::Adnl::add_peer, a.id,
+                            tos::adnl::AdnlNodeIdFull{b.key.compute_public_key()}, old_addr_list);
+    co_await td::actor::ask(a.adnl, &tos::adnl::Adnl::get_peer_node, a.id, b.id);
+    ASSERT_EQ((co_await known()).move_as_ok(), PSTRING() << b.ip << ":" << b.port + 1 + kQuicPortOffset);
+    auto live = co_await td::actor::ask(a.quic_sender, &tos::quic::QuicSender::get_conn_ip_str, a.id, b.id);
+    ASSERT_EQ(live, "undefined");
+
+    t.add_peer(b, a);
+    co_await t.send_query(b, a, "b-to-a");
+    ASSERT_EQ((co_await known()).move_as_ok(), PSTRING() << b.ip << ":" << b.port + kQuicPortOffset);
+    co_return td::Unit{};
+  });
+}
+
 TEST(QuicSender, ManyNodes) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     constexpr int n = 5;

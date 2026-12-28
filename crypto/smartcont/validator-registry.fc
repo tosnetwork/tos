@@ -1,0 +1,236 @@
+;; Transport addresses of the masterchain validators, one row per staking account.
+;; doc/validator-registry.md describes the flows, the costs and the deployment.
+;;
+;; registry_data#01 salt:uint32 count:uint16 rows:(HashmapE 256 RegistryRow) = RegistryData;
+;; registry_row$_ ipv4:uint32 port:uint16 operator:bits256 = RegistryRow;
+;; register#52454731 query_id:uint64 validator_id:bits256 operator:bits256
+;;   ipv4:uint32 port:uint16 = InternalMsgBody;
+;; register_ok#52454732 query_id:uint64 = InternalMsgBody;
+;;
+;; The key of a row is validator_id: the masterchain account that staked, which stays the
+;; same from one validator set to the next. Every account in this contract is on the
+;; masterchain, so only its 256-bit id is stored. ipv4 and port are both zero when a row
+;; names an operator but no address.
+;;
+;; Readers trust the rows because of the address. A reader computes it from this code and
+;; an empty table (count 0, no rows, a known salt), and the contract has no instruction that
+;; replaces its code. So every row at that address was written by the rules below, and a
+;; contract deployed with rows already in it has another address. The salt only gives a
+;; later deployment of the same code a new address; nothing here reads its value.
+;;
+;; There is no external entry point and no ACCEPT: the value of the message pays for its
+;; own gas, and a caller cannot spend the balance that pays the storage rent.
+
+const int op::register = 0x52454731; ;; "REG1"
+const int op::register_ok = 0x52454732; ;; "REG2"
+
+const int error::bad_op = 100;
+const int error::bad_address = 102;
+const int error::bad_data = 103;
+const int error::bad_validator_set = 105;
+const int error::not_authorized = 110;
+const int error::not_elected = 113;
+const int error::table_full = 114;
+const int error::sender_workchain = 115;
+const int error::operator_not_sender = 116;
+const int error::value_too_low = 120;
+const int error::value_too_low_for_sweep = 121;
+
+const int masterchain = -1;
+const int data_tag = 1;
+const int max_rows = 64;
+
+const int param::previous_validators = 32;
+const int param::current_validators = 34;
+const int param::next_validators = 36;
+const int validators_ext_tag = 0x12;
+;; validators_ext#12: utime_since:uint32 utime_until:uint32 total:uint16 main:uint16
+;; total_weight:uint64, then the list
+const int validators_ext_header_bits = 32 + 32 + 16 + 16 + 64;
+
+;; What a message has to pay for in advance, so that it is refused before it has cost the
+;; sender much, and never runs out of gas half way. Measured with 21 validators in each
+;; set: 46,085 gas at most without a sweep and about 367,000 with one. The unused part is
+;; returned.
+const int gas::without_sweep = 60000;
+const int gas::with_sweep = 500000;
+
+const int MSG_FLAG_BOUNCED = 1;
+const int RESERVE_AT_MOST = 2;
+const int SEND_MODE_IGNORE_ERRORS = 2;
+const int SEND_MODE_CARRY_ALL_BALANCE = 128;
+
+int own_balance() asm "BALANCE" "FIRST";
+
+;; The refund is a message whose body fits in its root cell, so it pays the fixed part of
+;; the forwarding price only.
+int required_value(int gas) inline {
+  return get_compute_fee(masterchain, gas) + get_forward_fee(masterchain, 0, 0);
+}
+
+(int, int, cell) load_data() inline {
+  slice ds = get_data().begin_parse();
+  throw_unless(error::bad_data, ds~load_uint(8) == data_tag);
+  int salt = ds~load_uint(32);
+  int count = ds~load_uint(16);
+  cell rows = ds~load_dict();
+  ds.end_parse();
+  return (salt, count, rows);
+}
+
+() save_data(int salt, int count, cell rows) impure inline {
+  set_data(begin_cell()
+    .store_uint(data_tag, 8)
+    .store_uint(salt, 32)
+    .store_uint(count, 16)
+    .store_dict(rows)
+    .end_cell());
+}
+
+;; The members of a validator set, by position; null when the parameter is not set.
+cell validator_list(int param) inline_ref {
+  cell validator_set = config_param(param);
+  if (cell_null?(validator_set)) {
+    return null();
+  }
+  slice vs = validator_set.begin_parse();
+  throw_unless(error::bad_validator_set, vs~load_uint(8) == validators_ext_tag);
+  return vs.skip_bits(validators_ext_header_bits).preload_dict();
+}
+
+;; validator_pq#b3 validator_id:bits256 ...; the only form an election writes.
+int validator_id_of(slice descriptor) inline {
+  return descriptor.skip_bits(8).preload_uint(256);
+}
+
+int is_member?(int param, int validator_id) inline_ref {
+  cell list = validator_list(param);
+  int index = -1;
+  int found = 0;
+  int match = 0;
+  do {
+    (index, slice descriptor, found) = list.udict_get_next?(16, index);
+    if (found) {
+      match = validator_id_of(descriptor) == validator_id;
+    }
+  } until (match | (~ found));
+  return match;
+}
+
+;; Copies the rows of one validator set into `kept`. An account that is in two sets is
+;; counted once, because the second insertion adds nothing.
+(cell, int) keep_members(cell rows, cell kept, int count, int param) inline_ref {
+  cell list = validator_list(param);
+  int index = -1;
+  int found = 0;
+  do {
+    (index, slice descriptor, found) = list.udict_get_next?(16, index);
+    if (found) {
+      int id = validator_id_of(descriptor);
+      (slice row, int has_row) = rows.udict_get?(256, id);
+      if (has_row) {
+        int added = kept~udict_add?(256, id, row);
+        count -= added;
+      }
+    }
+  } until (~ found);
+  return (kept, count);
+}
+
+;; Drops every row whose account is in none of the three validator sets. The previous set
+;; counts as well, so a validator that sits out one round keeps its row.
+(cell, int) sweep(cell rows) inline_ref {
+  (cell kept, int count) = keep_members(rows, new_dict(), 0, param::current_validators);
+  (kept, count) = keep_members(rows, kept, count, param::next_validators);
+  return keep_members(rows, kept, count, param::previous_validators);
+}
+
+() recv_internal(int msg_value, cell in_msg_full, slice in_msg_body) impure {
+  slice cs = in_msg_full.begin_parse();
+  int flags = cs~load_uint(4);
+  if (flags & MSG_FLAG_BOUNCED) {
+    return (); ;; this contract sends nothing bounceable, so there is nothing to restore
+  }
+  if (in_msg_body.slice_empty?()) {
+    return (); ;; a deposit towards the storage rent
+  }
+  slice sender_address = cs~load_msg_addr();
+
+  throw_unless(error::value_too_low, msg_value >= required_value(gas::without_sweep));
+
+  throw_unless(error::bad_op, in_msg_body~load_uint(32) == op::register);
+  int query_id = in_msg_body~load_uint(64);
+  int validator_id = in_msg_body~load_uint(256);
+  int new_operator = in_msg_body~load_uint(256);
+  int ipv4 = in_msg_body~load_uint(32);
+  int port = in_msg_body~load_uint(16);
+  in_msg_body.end_parse();
+  throw_unless(error::bad_address, (ipv4 == 0) == (port == 0));
+
+  ;; The same 256-bit id on another workchain is another account, with another owner.
+  (int sender_workchain, int sender) = parse_std_addr(sender_address);
+  throw_unless(error::sender_workchain, sender_workchain == masterchain);
+  int is_staking_account = sender == validator_id;
+  ;; An operator cannot pass the row on. Only the staking account chooses the operator.
+  throw_unless(error::operator_not_sender, is_staking_account | (new_operator == sender));
+
+  (int salt, int count, cell rows) = load_data();
+  (slice row, int has_row) = rows.udict_get?(256, validator_id);
+  if (has_row) {
+    ;; Membership is not checked here: a row that is there takes no further space, and a
+    ;; validator may have to change hosts while it sits out a round.
+    int current_operator = row.skip_bits(32 + 16).preload_uint(256);
+    throw_unless(error::not_authorized, is_staking_account | (current_operator == sender));
+  } else {
+    ;; Also after a sweep: an operator that has been replaced must not come back because
+    ;; the row that recorded its successor is gone.
+    throw_unless(error::not_authorized, is_staking_account);
+    ;; Without this anyone could fill the table.
+    ifnot (is_member?(param::current_validators, validator_id)) {
+      throw_unless(error::not_elected, is_member?(param::next_validators, validator_id));
+    }
+    if (count >= max_rows) {
+      throw_unless(error::value_too_low_for_sweep, msg_value >= required_value(gas::with_sweep));
+      (rows, count) = sweep(rows);
+      ;; Three sets of 21 leave 62 rows at most, as the new account has none yet. With
+      ;; larger sets the table can stay full; existing rows can still be changed then.
+      throw_unless(error::table_full, count < max_rows);
+    }
+    count += 1;
+  }
+
+  rows~udict_set_builder(256, validator_id, begin_cell()
+    .store_uint(ipv4, 32)
+    .store_uint(port, 16)
+    .store_uint(new_operator, 256));
+  save_data(salt, count, rows);
+
+  ;; Keep the balance from before this message and return the rest. The value was checked to
+  ;; cover the reply, so neither action should fail. If one does under later prices, the row
+  ;; still stays written and the value stays here: max and the two "+2" modes see to that.
+  raw_reserve(max(0, own_balance() - msg_value), RESERVE_AT_MOST);
+  send_raw_message(begin_cell()
+    .store_uint(0x10, 6) ;; not bounceable
+    .store_slice(sender_address)
+    .store_tomis(0)
+    .store_uint(0, 1 + 4 + 4 + 64 + 32 + 1 + 1)
+    .store_uint(op::register_ok, 32)
+    .store_uint(query_id, 64)
+    .end_cell(), SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
+}
+
+;; (-1, ipv4, port, operator), or four zeros when the account has no row.
+(int, int, int, int) get_row(int validator_id) method_id {
+  (_, _, cell rows) = load_data();
+  (slice row, int has_row) = rows.udict_get?(256, validator_id);
+  ifnot (has_row) {
+    return (0, 0, 0, 0);
+  }
+  return (-1, row~load_uint(32), row~load_uint(16), row~load_uint(256));
+}
+
+;; The least value a registration must carry at the current prices. A new row can meet a full
+;; table by the time it arrives, so its sender should ask with sweep = -1.
+int get_min_value(int sweep?) method_id {
+  return required_value(sweep? ? gas::with_sweep : gas::without_sweep);
+}
