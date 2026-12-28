@@ -252,7 +252,8 @@ class Fixture {
             validator ? receiver_limit : kMaxUserMessage, i + 1,
             make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global,
                                                               k_default_ratelimit_heavy, k_default_ratelimit_medium)),
-            std::make_shared<RefusalAnswerBudget>());
+            std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},
+            ArchiveBudget<adnl::AdnlNodeIdShort>{}, std::make_shared<std::atomic<size_t>>(0));
         FastSyncSelectionTest::install(nodes_[i].get_actor_unsafe(), ids_[i], std::move(actor), validators());
       });
       settle();

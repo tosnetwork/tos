@@ -154,8 +154,14 @@ td::Timestamp DownloadRoute::alarm() {
   return next;
 }
 
+void DownloadRoute::log_download(td::Slice what, const std::string &id, adnl::AdnlNodeIdShort from) const {
+  VLOG(FULL_NODE_DEBUG) << "asking for " << what << " " << id << " in the " << (on_timeout_ ? "internal" : "public")
+                        << " network from " << from;
+}
+
 void DownloadRoute::download_next_blocks(BlockHandle handle, td::Promise<BlockHandle> promise) {
   auto &b = choose_neighbour();
+  log_download("the blocks after", handle->id().to_str(), b.adnl_id);
   // An external master has no neighbour entry for capability discovery or fallback.
   bool allow_many = client_.empty() && b.request_many();
   auto reply = [this, self = owner(), id = b.adnl_id, allow_many](td::Result<NextBlocksReply> R) {
@@ -175,6 +181,7 @@ void DownloadRoute::download_next_blocks(BlockHandle handle, td::Promise<BlockHa
 void DownloadRoute::download_block(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
                                    td::Promise<ReceivedBlock> promise) {
   auto &b = choose_neighbour();
+  log_download("block", id.to_str(), b.adnl_id);
   td::actor::create_actor<DownloadBlockNew>("downloadreq", id, local_id_, overlay_id_, b.adnl_id, priority, timeout,
                                             validator_manager_, overlays_, adnl_, client_,
                                             create_neighbour_promise(b, std::move(promise)))
@@ -183,10 +190,14 @@ void DownloadRoute::download_block(BlockIdExt id, td::uint32 priority, td::Times
 
 void DownloadRoute::download_zero_state(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
                                         td::Promise<DownloadedPersistentState> promise) {
+  auto &b = on_timeout_ ? choose_neighbour() : Neighbour::zero;
+  log_download("zero state", id.to_str(), b.adnl_id);
+  if (on_timeout_) {
+    promise = create_neighbour_promise(b, std::move(promise));
+  }
   td::actor::create_actor<DownloadState>(PSTRING() << "downloadstatereq" << id.id.to_str(), id, BlockIdExt{},
-                                         UnsplitStateType{}, local_id_, overlay_id_, adnl::AdnlNodeIdShort::zero(),
-                                         priority, timeout, validator_manager_, overlays_, adnl_, client_,
-                                         std::move(promise))
+                                         UnsplitStateType{}, local_id_, overlay_id_, b.adnl_id, priority, timeout,
+                                         validator_manager_, overlays_, adnl_, client_, std::move(promise))
       .release();
 }
 
@@ -194,6 +205,10 @@ void DownloadRoute::download_persistent_state(BlockIdExt id, BlockIdExt masterch
                                               td::uint32 priority, td::Timestamp timeout,
                                               td::Promise<DownloadedPersistentState> promise) {
   auto &b = choose_neighbour();
+  log_download("persistent state", id.to_str(), b.adnl_id);
+  if (on_timeout_) {
+    promise = create_neighbour_promise(b, std::move(promise));
+  }
   td::actor::create_actor<DownloadState>(PSTRING() << "downloadstatereq" << id.id.to_str(), id, masterchain_block_id,
                                          type, local_id_, overlay_id_, b.adnl_id, priority, timeout, validator_manager_,
                                          overlays_, adnl_, client_, std::move(promise))
@@ -203,6 +218,7 @@ void DownloadRoute::download_persistent_state(BlockIdExt id, BlockIdExt masterch
 void DownloadRoute::download_block_proof(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
                                          td::Promise<td::BufferSlice> promise) {
   auto &b = choose_neighbour();
+  log_download("proof", block_id.to_str(), b.adnl_id);
   td::actor::create_actor<DownloadProof>("downloadproofreq", block_id, false, false, local_id_, overlay_id_, b.adnl_id,
                                          priority, timeout, validator_manager_, overlays_, adnl_, client_,
                                          create_neighbour_promise(b, std::move(promise)))
@@ -212,6 +228,7 @@ void DownloadRoute::download_block_proof(BlockIdExt block_id, td::uint32 priorit
 void DownloadRoute::download_block_proof_link(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
                                               td::Promise<td::BufferSlice> promise) {
   auto &b = choose_neighbour();
+  log_download("proof link", block_id.to_str(), b.adnl_id);
   td::actor::create_actor<DownloadProof>("downloadproofreq", block_id, true, false, local_id_, overlay_id_, b.adnl_id,
                                          priority, timeout, validator_manager_, overlays_, adnl_, client_,
                                          create_neighbour_promise(b, std::move(promise)))
@@ -221,6 +238,7 @@ void DownloadRoute::download_block_proof_link(BlockIdExt block_id, td::uint32 pr
 void DownloadRoute::get_next_key_blocks(BlockIdExt block_id, td::Timestamp timeout,
                                         td::Promise<std::vector<BlockIdExt>> promise) {
   auto &b = choose_neighbour();
+  log_download("the key blocks after", block_id.to_str(), b.adnl_id);
   td::actor::create_actor<GetNextKeyBlocks>("next", block_id, 16, local_id_, overlay_id_, b.adnl_id, 1, timeout,
                                             validator_manager_, overlays_, adnl_, client_,
                                             create_neighbour_promise(b, std::move(promise)))
@@ -259,6 +277,7 @@ void DownloadRoute::download_archive(BlockSeqno masterchain_seqno, ShardIdFull s
     return;
   }
   const auto &b = select_neighbour(neighbours_, 0, 0, &request);
+  log_download("archive", PSTRING() << masterchain_seqno << " " << shard_prefix.to_str(), b.adnl_id);
   auto missing = [this, self = owner(), id = b.adnl_id, shard_prefix, masterchain_seqno] {
     td::actor::send_lambda_later(self, [this, id, shard_prefix, masterchain_seqno] {
       note_missing_archive(id, shard_prefix, masterchain_seqno);
@@ -357,6 +376,9 @@ void DownloadRoute::download_parallel_archive(BlockSeqno masterchain_seqno, Shar
     });
   };
   auto primary = plan.sources.front().id;
+  for (const auto &source : plan.sources) {
+    log_download("archive", PSTRING() << masterchain_seqno << " " << shard_prefix.to_str(), source.id);
+  }
   if (track) {
     const td::uint64 generation = attempt ? attempt->generation + 1 : 1;
     if (!retry) {

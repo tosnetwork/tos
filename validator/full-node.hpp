@@ -33,6 +33,7 @@
 #include "nodeinfo/build-record-sender.h"
 #include "td/utils/LRUCache.h"
 
+#include "download-memory.h"
 #include "external-message-dedup.h"
 #include "full-node-custom-overlays.hpp"
 #include "full-node-fast-sync-overlays.hpp"
@@ -48,6 +49,7 @@ namespace fullnode {
 
 class FullNodeImpl : public FullNode {
   friend struct FastSyncSelectionTest;
+  friend struct FullNodeDownloadTest;
 
  public:
   void update_dht_node(td::actor::ActorId<dht::Dht> dht) override {
@@ -125,6 +127,10 @@ class FullNodeImpl : public FullNode {
   void download_out_msg_queue_proof(ShardIdFull dst_shard, std::vector<BlockIdExt> blocks,
                                     block::ImportedMsgQueueLimits limits, td::Timestamp timeout,
                                     td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise);
+
+  // The members that answer in the own overlays of a local identity.
+  void get_internal_sources(adnl::AdnlNodeIdShort local_id,
+                            td::Promise<std::map<ShardIdFull, std::vector<InternalSource>>> promise);
 
   void got_key_block_config(td::Ref<ConfigHolder> config, BlockSeqno key_block_seqno);
   void new_key_block(BlockHandle handle);
@@ -210,6 +216,16 @@ class FullNodeImpl : public FullNode {
   td::actor::ActorId<FullNodeShard> get_shard(ShardIdFull shard, bool historical = false);
   std::map<ShardIdFull, ShardInfo> shards_;
   td::uint64 last_shard_actor_number_ = 0;
+
+  // Each download takes one way for all of its time: through an own overlay, or
+  // through the public one. The way is chosen here, anew for every download; an
+  // empty answer is the public one.
+  using SmallDownload = std::pair<DownloadMemory::Kind, BlockIdExt>;
+  td::actor::ActorId<FullNodeShard> get_public_shard(ShardIdFull shard, bool historical = false);
+  td::actor::ActorId<FullNodeFastSyncOverlay> choose_own_overlay(ShardIdFull shard, bool no_public_overlay,
+                                                                 std::optional<SmallDownload> small = {});
+  DownloadMemory download_memory_;
+  std::set<adnl::AdnlNodeIdShort> local_adnl_ids() const;
   int wc_monitor_min_split_ = 0;
 
   td::actor::ActorId<keyring::Keyring> keyring_;
