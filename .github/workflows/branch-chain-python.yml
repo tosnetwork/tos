@@ -5,6 +5,10 @@ name: Branch PQ chain and Python tests
 # complete Python suite on pushes to main, manual runs and all PRs except
 # confirmed proof-only changes. Keep the required job visible on every PR.
 #
+# Pull requests into the integration branch feat/validator-isolation skip the long
+# job. The open pull request from that branch to main runs it on every merge, so
+# the steps are tested together. The exception goes when that branch is merged.
+#
 # Pushes to other branches do not trigger it: with an open pull request they
 # would run it a second time on the same change, since the two events fall in
 # different concurrency groups. A pull request run tests the synthetic merge
@@ -37,7 +41,8 @@ jobs:
   python-and-pq-chain:
     needs: proof-scope
     if: >-
-      !cancelled() && (github.event_name != 'pull_request' ||
+      !cancelled() && github.base_ref != 'feat/validator-isolation' &&
+      (github.event_name != 'pull_request' ||
       needs.proof-scope.result != 'success' ||
       needs.proof-scope.outputs.formal_only != 'true')
     runs-on: ubuntu-24.04

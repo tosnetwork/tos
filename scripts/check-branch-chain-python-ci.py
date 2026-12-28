@@ -264,7 +264,8 @@ def validate_mixed_workload_failure_archive(text: str) -> re.Match[str]:
 CHAIN_GATE = """  python-and-pq-chain:
     needs: proof-scope
     if: >-
-      !cancelled() && (github.event_name != 'pull_request' ||
+      !cancelled() && github.base_ref != 'feat/validator-isolation' &&
+      (github.event_name != 'pull_request' ||
       needs.proof-scope.result != 'success' ||
       needs.proof-scope.outputs.formal_only != 'true')
 """
