@@ -249,7 +249,7 @@ class Fixture {
             "internal", ids_[i], ShardIdFull{masterchainId}, kZeroStateFileHash, validator_keys(), validators(),
             validator ? OverlayMemberCertificate{} : certificate(i), !validator, true, false, 1.0, keyring_.get(),
             adnl_.get(), manager_.get(), checkers_[i].get(), nodes_[i].get(),
-            validator ? receiver_limit : kMaxUserMessage);
+            validator ? receiver_limit : kMaxUserMessage, i + 1);
         FastSyncSelectionTest::install(nodes_[i].get_actor_unsafe(), ids_[i], std::move(actor), validators());
       });
       settle();

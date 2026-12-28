@@ -1289,6 +1289,18 @@ target_link_libraries(test-full-node-downloads PRIVATE full-node validator overl
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-full-node-downloads PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
+# Numbered creation and deletion of overlays: the production overlay manager
+# over a simulated transport, called directly and through the actors of the
+# public and the internal overlays.
+add_executable(test-overlay-instances test/test-td-main.cpp test/test-overlay-instances.cpp
+  test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
+target_include_directories(test-overlay-instances PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-overlay-instances PRIVATE full-node validator overlay adnl adnltest dht tos_block tos_crypto
+                      tos_mldsa44 tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common
+                      git)
+target_compile_definitions(test-overlay-instances PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
 # User messages of relays in the internal overlays: production full nodes and
 # overlay actors over the production overlay manager, with messages handed over
 # in memory.
@@ -1946,6 +1958,7 @@ tos_test(test-current-validator-adnl-ids)
 tos_test(test-overlay-plumtree-repair)
 tos_test(test-overlay-broadcast-capacity)
 tos_test(test-overlay-simple-broadcast-entry)
+tos_test(test-overlay-instances)
 tos_test(test-relay-externals)
 tos_test(test-download-state-budget)
 if (NOT USE_EMSCRIPTEN AND NOT EMSCRIPTEN)
@@ -2705,6 +2718,7 @@ set_tests_properties(
   test-adnl-peer-pair-hardening
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
+  test-overlay-instances
   test-relay-externals
   test-http-server-limits
   test-json-rpc-transport

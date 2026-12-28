@@ -35,4 +35,11 @@ namespace tos::overlay::plumtree_sim {
 
 void pump_scheduler(td::actor::Scheduler &scheduler, std::size_t iterations = 16);
 
+// Runs what is queued, with every alarm switched off, so that nothing new
+// begins and nothing is left half done. For the end of a test whose scheduler
+// has no CPU thread: there the answer to a coroutine of an actor that is gone
+// has no queue to go to, and the process crashes. Drain before the actors that
+// ask are destroyed. Alarms stay off, so the test cannot go on after this.
+void drain_scheduler(td::actor::Scheduler &scheduler);
+
 }  // namespace tos::overlay::plumtree_sim
