@@ -342,12 +342,11 @@ void RegistryReader::refresh(const block::Config &config, vm::AugmentedDictionar
   if (inputs_ && *inputs_ == inputs) {
     return;
   }
-  inputs_.reset();
   decoded_++;
   table_ = decode(source);
-  if (table_.status != RegistryTable::Status::unreadable) {
-    inputs_ = inputs;
-  }
+  // Not reached when a cell is missing: that is an exception, and read() forgets the inputs. Data
+  // that is complete but malformed stays so.
+  inputs_ = inputs;
 }
 
 RegistrySnapshot RegistryReader::publish(const BlockIdExt &block, UnixTime time, bool dial_only, td::Timestamp now) {
