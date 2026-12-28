@@ -363,6 +363,10 @@ void FullNodeFastSyncOverlay::init() {
     }
     void receive_query(adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id, td::BufferSlice data,
                        td::Promise<td::BufferSlice> promise) override {
+      // The overlay has checked that `src` is a member now.
+      if (masterchain_) {
+        td::actor::send_closure(full_node_, &FullNode::internal_member_seen, src.pubkey_hash());
+      }
       if (fetch_tl_object<tos_api::tosNode_getCapabilities>(std::move(data), true).is_ok()) {
         promise.set_value(create_serialize_tl_object<tos_api::tosNode_capabilities>(
             FullNodeQueryHandler::proto_version_major(), FullNodeQueryHandler::proto_version_minor(), 0));
@@ -392,13 +396,16 @@ void FullNodeFastSyncOverlay::init() {
     void get_stats_extra(td::Promise<std::string> promise) override {
       td::actor::send_closure(node_, &FullNodeFastSyncOverlay::get_stats_extra, std::move(promise));
     }
-    Callback(td::actor::ActorId<FullNodeFastSyncOverlay> node, std::vector<adnl::AdnlNodeIdShort> validators)
-        : node_(node), validators_(std::move(validators)) {
+    Callback(td::actor::ActorId<FullNodeFastSyncOverlay> node, td::actor::ActorId<FullNode> full_node,
+             bool masterchain, std::vector<adnl::AdnlNodeIdShort> validators)
+        : node_(node), full_node_(full_node), masterchain_(masterchain), validators_(std::move(validators)) {
       std::sort(validators_.begin(), validators_.end());
     }
 
    private:
     td::actor::ActorId<FullNodeFastSyncOverlay> node_;
+    td::actor::ActorId<FullNode> full_node_;
+    bool masterchain_;
     std::vector<adnl::AdnlNodeIdShort> validators_;
   };
 
@@ -421,7 +428,7 @@ void FullNodeFastSyncOverlay::init() {
   set_fast_sync_broadcast_policy(options, receive_broadcasts_);
   td::actor::send_closure(overlays_, &overlay::Overlays::create_semiprivate_overlay, local_id_,
                           overlay_id_full_.clone(), current_validators_adnl_, root_public_keys_, member_certificate_,
-                          std::make_unique<Callback>(actor_id(this), current_validators_adnl_), rules, std::move(scope),
+                          std::make_unique<Callback>(actor_id(this), full_node_, shard_.is_masterchain(), current_validators_adnl_), rules, std::move(scope),
                           options);
 
   inited_ = true;

@@ -411,6 +411,34 @@ void FullNodeImpl::send_external_message_to_fast_sync(ShardIdFull shard, td::Buf
   td::actor::send_closure(target, &FullNodeFastSyncOverlay::send_external_message, std::move(data));
 }
 
+td::Status FullNodeOptions::add_approved_relay(std::set<PublicKeyHash> &relays, td::Slice id) {
+  td::Bits256 value;
+  if (id.size() != 64 || value.from_hex(id) != 256) {
+    return td::Status::Error("a relay is named by its ADNL id, 64 hexadecimal digits");
+  }
+  const PublicKeyHash relay{value};
+  if (!relays.contains(relay) && relays.size() >= ExternalMessageDedup::max_approved_relays()) {
+    return td::Status::Error(PSTRING() << "more than " << ExternalMessageDedup::max_approved_relays() << " relays");
+  }
+  relays.insert(relay);
+  return td::Status::OK();
+}
+
+void FullNodeImpl::internal_member_seen(PublicKeyHash member) {
+  if (opts_.approved_relays_.contains(member)) {
+    relays_seen_at_[member] = td::Time::now();
+  }
+}
+
+std::map<PublicKeyHash, std::optional<double>> FullNodeImpl::relay_status() const {
+  std::map<PublicKeyHash, std::optional<double>> status;
+  for (const auto &relay : opts_.approved_relays_) {
+    auto it = relays_seen_at_.find(relay);
+    status[relay] = it == relays_seen_at_.end() ? std::nullopt : std::optional<double>{td::Time::now() - it->second};
+  }
+  return status;
+}
+
 ExternalMessageDedup::Sender FullNodeImpl::external_message_sender(PublicKeyHash src) const {
   if (fast_sync_overlays_.is_validator(src)) {
     return ExternalMessageDedup::Sender::Validator;

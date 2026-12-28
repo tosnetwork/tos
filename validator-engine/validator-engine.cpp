@@ -7436,6 +7436,21 @@ int main(int argc, char *argv[]) {
                          });
                          return td::Status::OK();
                        });
+  std::set<tos::PublicKeyHash> approved_relays;
+  p.add_checked_option(
+      '\0', "public-relay",
+      "<adnl-id>: a relay this node's operator approves of, by its full-node ADNL id in hexadecimal. User messages from "
+      "it have places of their own among those being checked, and the node notes when it was last seen in the internal "
+      "overlay. Repeatable, at most 16.",
+      [&](td::Slice arg) {
+        TRY_STATUS_PREFIX(tos::validator::fullnode::FullNodeOptions::add_approved_relay(approved_relays, arg),
+                          "public-relay: ");
+        // Runs after parsing; the last one hands over the whole list.
+        acts.push_back([&x, &approved_relays] {
+          td::actor::send_closure(x, &ValidatorEngine::set_approved_relays, approved_relays);
+        });
+        return td::Status::OK();
+      });
   p.add_checked_option(
       '\0', "quic-flood-control", "per-IP limit for QUIC connections (-1 to disable)", [&](td::Slice arg) {
         TRY_RESULT(l, td::to_integer_safe<int64_t>(arg));
