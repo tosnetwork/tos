@@ -1,0 +1,618 @@
+/*
+ * Copyright (c) 2026, TOS Blockchain Teams
+ *
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+#include <functional>
+
+#include "td/utils/Random.h"
+#include "td/utils/tests.h"
+#include "validator/isolation-policy.h"
+
+using namespace tos;
+using namespace tos::validator;
+
+namespace {
+
+using State = IsolationPolicy::State;
+using Action = IsolationPolicy::Action;
+using Condition = IsolationCondition;
+
+constexpr UnixTime kChainStart = 1800000000;
+constexpr size_t kMembers = 6;
+constexpr auto kPrevious = static_cast<size_t>(RegistrySet::previous);
+constexpr auto kCurrent = static_cast<size_t>(RegistrySet::current);
+constexpr auto kNext = static_cast<size_t>(RegistrySet::next);
+
+td::Bits256 number(td::uint32 n) {
+  td::Bits256 result = td::Bits256::zero();
+  result.as_slice().copy_from(td::Slice(reinterpret_cast<const char *>(&n), sizeof(n)));
+  return result;
+}
+
+adnl::AdnlNodeIdShort adnl_id(td::uint32 n) {
+  return adnl::AdnlNodeIdShort{number(1000 + n)};
+}
+
+td::IPAddress address(td::uint32 n) {
+  td::IPAddress result;
+  result.init_ipv4_port(PSTRING() << "192.0.2." << n, 1000).ensure();
+  return result;
+}
+
+const ShardIdFull kMasterchain{masterchainId};
+const ShardIdFull kBasechain{basechainId, shardIdAll};
+
+// A network on which everything is as it should be, seen by its first member. Its clocks and blocks
+// advance with `run`; what a test changes in `table` or through `change` stays changed.
+struct Net {
+  IsolationPolicy policy{false};
+  RegistrySnapshot table;
+  IsolationInputs in;
+  std::function<void(Net &)> change = [](Net &) {};
+  double now = 1000;
+  double clock_error = 0;
+  // When each kind of block stopped, as a value of `now`.
+  std::optional<double> chain_stops, shard_client_stops, shard_stops;
+  std::map<ShardIdFull, bool> sources{{kMasterchain, true}, {kBasechain, true}};
+  bool sources_answer = true;
+  std::set<ShardIdFull> shards{kBasechain};
+  std::vector<Action> actions;
+
+  Net() {
+    table.status = RegistryTable::Status::ok;
+    table.dial_only = false;
+    for (td::uint32 i = 0; i < kMembers; i++) {
+      add_member(i, {kCurrent});
+    }
+    in.option = true;
+    in.current_set_until = kChainStart + 1000000;
+    PublicKeyHash relay{number(500)};
+    in.relays[relay] = 0;
+    in.custom_addresses[adnl::AdnlNodeIdShort{relay}] = address(100);
+  }
+
+  void add_member(td::uint32 n, std::vector<size_t> sets) {
+    RegistryRow row;
+    row.validator_id = ValidatorId{number(n + 1)};
+    row.state = RegistryRow::State::ok;
+    row.endpoint = address(n + 1);
+    for (auto set : sets) {
+      row.seats[set] = RegistrySeat{adnl_id(n), 1};
+      table.totals[set].members++;
+    }
+    table.rows.push_back(row);
+  }
+  void set_next(std::set<size_t> members) {
+    table.totals[kNext].members = static_cast<td::uint32>(members.size());
+    for (size_t i = 0; i < table.rows.size(); i++) {
+      table.rows[i].seats[kNext].reset();
+      if (members.contains(i)) {
+        table.rows[i].seats[kNext] = RegistrySeat{adnl_id(static_cast<td::uint32>(i)), 1};
+      }
+    }
+  }
+
+  UnixTime chain_time(std::optional<double> stops) const {
+    return kChainStart + static_cast<UnixTime>(std::min(stops.value_or(now), now) - 1000);
+  }
+
+  const IsolationInputs &inputs() {
+    in.now = td::Timestamp::at(now);
+    in.unix_now = kChainStart + now - 1000 + clock_error;
+    table.mc_time = chain_time(chain_stops);
+    in.shard_client_time = std::min(chain_time(shard_client_stops), table.mc_time);
+    in.shards.clear();
+    for (auto shard : shards) {
+      in.shards[shard] = std::min(chain_time(shard_stops), table.mc_time);
+    }
+    in.paths.clear();
+    for (const auto &row : table.rows) {
+      if (row.seats[kCurrent] && row.seats[kCurrent]->adnl_id != adnl_id(0)) {
+        quic::QuicSender::PathProof proof{7, *row.endpoint, in.now};
+        in.paths.push_back({adnl_id(0), row.seats[kCurrent]->adnl_id, 7, proof, proof});
+      }
+    }
+    in.registry = {};
+    change(*this);
+    in.registry.snapshot = std::make_shared<RegistrySnapshot>(table);
+    in.registry.validator_id = table.rows[0].validator_id;
+    if (table.rows[0].seats[kCurrent] || table.rows[0].seats[kNext]) {
+      in.registry.row = table.rows[0];
+    }
+    return in;
+  }
+
+  Action step() {
+    auto action = policy.update(inputs());
+    if (sources_answer) {
+      policy.on_internal_sources(sources, in.now);
+    }
+    if (action != Action::none) {
+      actions.push_back(action);
+    }
+    return action;
+  }
+  // Until an action or until the time is over; returns the seconds that passed.
+  double run(double seconds) {
+    actions.clear();
+    for (double passed = 0; passed < seconds;) {
+      now += 1;
+      passed += 1;
+      if (step() != Action::none) {
+        return passed;
+      }
+    }
+    return seconds;
+  }
+  Action last() const {
+    return actions.empty() ? Action::none : actions.back();
+  }
+  void leave() {
+    ASSERT_TRUE(run(1000) <= 601);
+    ASSERT_TRUE(last() == Action::leave);
+    ASSERT_TRUE(policy.state() == State::leaving);
+  }
+  void isolate() {
+    leave();
+    ASSERT_TRUE(policy.left(true, inputs()) == Action::restrict);
+    ASSERT_TRUE(policy.state() == State::isolated);
+  }
+  bool lacks(Condition condition) const {
+    return std::ranges::any_of(policy.unmet(), [&](const auto &unmet) { return unmet.condition == condition; });
+  }
+};
+
+struct Case {
+  const char *name;
+  Condition condition;
+  std::function<void(Net &)> change;
+};
+
+const std::vector<Case> kCases = {
+    {"option", Condition::option, [](Net &net) { net.in.option = false; }},
+    {"public forwarding", Condition::no_public_duty, [](Net &net) { net.in.public_forwarding = true; }},
+    {"external nodes", Condition::no_public_duty, [](Net &net) { net.in.external_masterchain_nodes = true; }},
+    {"archive", Condition::no_public_duty, [](Net &net) { net.in.keeps_long_history = true; }},
+    {"no parameter 46", Condition::registry, [](Net &net) { net.table.status = RegistryTable::Status::unset; }},
+    {"parameter 35", Condition::registry, [](Net &net) { net.table.alternate_set = true; }},
+    {"catching up", Condition::registry, [](Net &net) { net.table.dial_only = true; }},
+    {"no member", Condition::member, [](Net &net) { net.table.rows[0].seats[kCurrent].reset(); }},
+    {"member without an address", Condition::registered,
+     [](Net &net) { net.table.rows[3].state = RegistryRow::State::no_address; }},
+    {"own row differs", Condition::registered,
+     [](Net &net) { net.in.registry.reason = RegistryReport::Reason::mismatch; }},
+    {"old snapshot", Condition::in_step, [](Net &net) { net.table.mc_time = kChainStart - 100; }},
+    {"shard client unknown", Condition::in_step, [](Net &net) { net.in.shard_client_time = 0; }},
+    {"shards unknown", Condition::in_step, [](Net &net) { net.in.shards.clear(); }},
+    {"relay not seen", Condition::relay, [](Net &net) { net.in.relays.begin()->second = 60; }},
+    {"relay never seen", Condition::relay, [](Net &net) { net.in.relays.begin()->second = std::nullopt; }},
+    {"no relay", Condition::relay, [](Net &net) { net.in.relays.clear(); }},
+    // It would be cut off by the isolation, and then seen again after the return.
+    {"relay without an address", Condition::relay, [](Net &net) { net.in.custom_addresses.clear(); }},
+};
+
+}  // namespace
+
+TEST(IsolationPolicy, EntersAndStays) {
+  Net net;
+  ASSERT_EQ(599.0, net.run(599));
+  ASSERT_TRUE(net.last() == Action::none);
+  ASSERT_TRUE(net.lacks(Condition::waiting));
+  ASSERT_TRUE(net.run(2) <= 2);
+  ASSERT_TRUE(net.last() == Action::leave);
+  ASSERT_EQ(5.0, net.run(5));
+  ASSERT_TRUE(net.policy.left(true, net.inputs()) == Action::restrict);
+  ASSERT_EQ(kMembers + 1, net.policy.allowed().size());
+  ASSERT_TRUE(net.policy.allowed().contains(address(100).get_ipv4()));
+  ASSERT_EQ(1800.0, net.run(1800));
+  ASSERT_TRUE(net.policy.unmet().empty());
+}
+
+TEST(IsolationPolicy, EveryConditionIsNeeded) {
+  for (const auto &c : kCases) {
+    LOG(INFO) << c.name;
+    Net open;
+    open.change = c.change;
+    ASSERT_EQ(1300.0, open.run(1300));
+    ASSERT_TRUE(open.policy.state() == State::open);
+    ASSERT_TRUE(open.policy.unmet().front().condition == c.condition);
+
+    Net leaving;
+    leaving.leave();
+    leaving.change = c.change;
+    ASSERT_EQ(1.0, leaving.run(5));
+    ASSERT_TRUE(leaving.last() == Action::open);
+
+    Net isolated;
+    isolated.isolate();
+    isolated.change = c.change;
+    ASSERT_EQ(1.0, isolated.run(5));
+    ASSERT_TRUE(isolated.last() == Action::open);
+    ASSERT_TRUE(isolated.policy.state() == State::open);
+    ASSERT_TRUE(isolated.policy.allowed().empty());
+    ASSERT_TRUE(isolated.policy.unmet().front().condition == c.condition);
+  }
+}
+
+TEST(IsolationPolicy, ReachabilityIsNeededToEnterOnly) {
+  auto lost = [](Net &net) { net.in.paths.pop_back(); };
+  Net open;
+  open.change = lost;
+  ASSERT_EQ(1300.0, open.run(1300));
+  ASSERT_TRUE(open.policy.unmet().front().condition == Condition::reachable);
+  Net leaving;
+  leaving.leave();
+  leaving.change = lost;
+  ASSERT_EQ(1.0, leaving.run(5));
+  ASSERT_TRUE(leaving.last() == Action::open);
+  // Another member restarts.
+  Net isolated;
+  isolated.isolate();
+  isolated.change = lost;
+  ASSERT_EQ(1200.0, isolated.run(1200));
+}
+
+TEST(IsolationPolicy, WhatProvesReachability) {
+  using Path = quic::QuicSender::PathRecord;
+  std::vector<std::pair<const char *, std::function<void(Path &, td::Timestamp)>>> insufficient = {
+      {"outbound only", [](Path &path, td::Timestamp) { path.in.reset(); }},
+      {"inbound only", [](Path &path, td::Timestamp) { path.out.reset(); }},
+      {"no stated address",
+       [](Path &path, td::Timestamp) { path.current_version = path.in->version = path.out->version = 0; }},
+      {"outbound to the address before", [](Path &path, td::Timestamp) { path.out->version = 6; }},
+      {"inbound from the address before", [](Path &path, td::Timestamp) { path.in->version = 6; }},
+      {"old outbound", [](Path &path, td::Timestamp now) { path.out->at = now - 60.0; }},
+      {"old inbound", [](Path &path, td::Timestamp now) { path.in->at = now - 60.0; }},
+      {"identity of the set before", [](Path &path, td::Timestamp) { path.peer = adnl_id(77); }},
+      {"another identity of this node", [](Path &path, td::Timestamp) { path.local = adnl_id(77); }},
+  };
+  for (const auto &[name, spoil] : insufficient) {
+    LOG(INFO) << name;
+    Net net;
+    net.change = [&](Net &n) { spoil(n.in.paths[2], n.in.now); };
+    ASSERT_EQ(1300.0, net.run(1300));
+    ASSERT_TRUE(net.lacks(Condition::reachable));
+  }
+  Net net;
+  net.change = [](Net &n) { n.in.paths[2].in->at = n.in.now - 59.0; };
+  net.isolate();
+}
+
+TEST(IsolationPolicy, ReturnsWhenBlocksStop) {
+  for (auto stops : {&Net::chain_stops, &Net::shard_client_stops, &Net::shard_stops}) {
+    Net net;
+    net.isolate();
+    net.*stops = net.now;
+    ASSERT_EQ(59.0, net.run(59));
+    ASSERT_EQ(1.0, net.run(1));
+    ASSERT_TRUE(net.last() == Action::open);
+    ASSERT_TRUE(net.policy.unmet().front().condition == Condition::in_step);
+  }
+}
+
+// One shard of two stands while everything else, the other shard included, goes on.
+TEST(IsolationPolicy, ReturnsWhenOneShardStops) {
+  Net net;
+  ShardIdFull left{basechainId, 0x4000000000000000}, right{basechainId, 0xc000000000000000};
+  net.shards = {left, right};
+  net.isolate();
+  auto stopped = net.chain_time({});
+  net.change = [=](Net &n) { n.in.shards[right] = stopped; };
+  ASSERT_EQ(60.0, net.run(100));
+  ASSERT_TRUE(net.last() == Action::open);
+  ASSERT_TRUE(net.policy.unmet().front().detail.find(right.to_str()) != std::string::npos);
+}
+
+// The system clock is ten minutes slow, so no block looks old.
+TEST(IsolationPolicy, ReturnsWithASlowClock) {
+  Net net;
+  net.clock_error = -600;
+  net.isolate();
+  net.chain_stops = net.now;
+  ASSERT_EQ(60.0, net.run(1000));
+  ASSERT_TRUE(net.last() == Action::open);
+}
+
+TEST(IsolationPolicy, ReturnsWhenItFallsBehindSlowly) {
+  Net net;
+  net.isolate();
+  double start = net.now;
+  net.change = [=](Net &n) { n.in.shard_client_time = n.chain_time({}) - static_cast<UnixTime>((n.now - start) / 2); };
+  ASSERT_EQ(120.0, net.run(1000));
+  ASSERT_TRUE(net.last() == Action::open);
+}
+
+TEST(IsolationPolicy, StaysAFewBlocksBehind) {
+  Net net;
+  net.change = [](Net &n) { n.in.shard_client_time = n.chain_time({}) - 2; };
+  net.isolate();
+  ASSERT_EQ(1800.0, net.run(1800));
+}
+
+TEST(IsolationPolicy, HoldsAfterALag) {
+  Net net;
+  net.isolate();
+  net.chain_stops = net.now;
+  ASSERT_EQ(60.0, net.run(100));
+  net.chain_stops = {};
+  ASSERT_EQ(6 * 3600.0, net.run(7 * 3600));
+  ASSERT_TRUE(net.last() == Action::leave);
+
+  // The command ends the hold, but not the ten minutes.
+  Net again;
+  again.isolate();
+  again.chain_stops = again.now;
+  ASSERT_EQ(60.0, again.run(100));
+  again.chain_stops = {};
+  again.policy.turn_on();
+  ASSERT_EQ(601.0, again.run(7 * 3600));
+
+  // Any other return is not held.
+  Net other;
+  other.isolate();
+  auto change = std::exchange(other.change, [](Net &n) { n.in.public_forwarding = true; });
+  ASSERT_EQ(1.0, other.run(5));
+  other.change = change;
+  other.in.public_forwarding = false;
+  ASSERT_EQ(601.0, other.run(7 * 3600));
+}
+
+// The registry may be the first thing to fail when the node lags; it is a lag all the same.
+TEST(IsolationPolicy, HoldsAfterALagSeenLater) {
+  Net net;
+  net.isolate();
+  net.change = [](Net &n) {
+    n.table.dial_only = true;
+    n.in.shard_client_time -= 100;
+  };
+  ASSERT_EQ(1.0, net.run(5));
+  net.change = [](Net &) {};
+  net.table.dial_only = false;
+  ASSERT_EQ(6 * 3600.0, net.run(7 * 3600));
+}
+
+TEST(IsolationPolicy, AnInterruptionStartsTheWaitAgain) {
+  Net net;
+  ASSERT_EQ(500.0, net.run(500));
+  net.in.relays.begin()->second = 60;
+  ASSERT_EQ(1.0, net.run(1));
+  net.in.relays.begin()->second = 0;
+  ASSERT_EQ(601.0, net.run(1000));
+}
+
+TEST(IsolationPolicy, ReturnsWithoutInternalSources) {
+  for (auto lost : {kMasterchain, kBasechain}) {
+    Net net;
+    net.isolate();
+    // The last report counts from the second it was made in.
+    net.sources[lost] = false;
+    ASSERT_EQ(59.0, net.run(59));
+    ASSERT_EQ(1.0, net.run(1));
+    ASSERT_TRUE(net.last() == Action::open);
+    ASSERT_TRUE(net.policy.unmet().front().condition == Condition::internal_sources);
+    ASSERT_EQ(lost.to_str(), net.policy.unmet().front().detail);
+  }
+  Net unanswered;
+  unanswered.isolate();
+  unanswered.sources_answer = false;
+  ASSERT_EQ(60.0, unanswered.run(100));
+
+  // One round without anybody online.
+  Net net;
+  net.isolate();
+  net.sources[kBasechain] = false;
+  ASSERT_EQ(30.0, net.run(30));
+  net.sources[kBasechain] = true;
+  ASSERT_EQ(1800.0, net.run(1800));
+}
+
+// The internal overlays are cut off at a depth, so a shard may only have the one above it.
+TEST(IsolationPolicy, FollowsSplitsAndMerges) {
+  Net net;
+  net.isolate();
+  ShardIdFull left{basechainId, 0x4000000000000000}, right{basechainId, 0xc000000000000000};
+  net.shards = {left, right};
+  ASSERT_EQ(300.0, net.run(300));
+  // Its own overlay counts and not the one above.
+  net.sources[left] = false;
+  ASSERT_EQ(60.0, net.run(300));
+  ASSERT_EQ(left.to_str(), net.policy.unmet().front().detail);
+
+  Net merged;
+  merged.shards = {left, right};
+  merged.sources = {{kMasterchain, true}, {left, true}, {right, true}};
+  merged.isolate();
+  merged.shards = {kBasechain};
+  merged.sources = {{kMasterchain, true}, {kBasechain, true}};
+  ASSERT_EQ(300.0, merged.run(300));
+
+  // A workchain that is gone needs no source.
+  Net gone;
+  ShardIdFull other{1, shardIdAll};
+  gone.shards.insert(other);
+  gone.sources[other] = true;
+  gone.isolate();
+  gone.shards.erase(other);
+  gone.sources.erase(other);
+  ASSERT_EQ(300.0, gone.run(300));
+}
+
+TEST(IsolationPolicy, ReturnsBeforeItsTermEnds) {
+  Net net;
+  net.set_next({1, 2, 3, 4, 5});
+  net.isolate();
+  net.in.current_set_until = net.chain_time({}) + 1000;
+  ASSERT_EQ(399.0, net.run(399));
+  ASSERT_EQ(1.0, net.run(1));
+  ASSERT_TRUE(net.last() == Action::open);
+  ASSERT_TRUE(net.policy.unmet().front().condition == Condition::member);
+
+  // The next set is not elected, or this node is in it.
+  for (auto next : {std::set<size_t>{}, std::set<size_t>{0, 1, 2}}) {
+    Net stays;
+    stays.set_next(next);
+    stays.isolate();
+    stays.in.current_set_until = stays.chain_time({}) + 1000;
+    ASSERT_EQ(1200.0, stays.run(1200));
+  }
+}
+
+// Elected for the first time: its term has not begun.
+TEST(IsolationPolicy, AMemberOfTheNextSetOnlyStaysOpen) {
+  Net net;
+  net.set_next({0, 1, 2, 3, 4, 5});
+  net.table.rows[0].seats[kCurrent].reset();
+  ASSERT_EQ(1300.0, net.run(1300));
+  ASSERT_TRUE(net.policy.unmet().front().condition == Condition::member);
+}
+
+TEST(IsolationPolicy, ANewMemberHasToBeRegistered) {
+  Net net;
+  net.add_member(kMembers, {kNext});
+  net.set_next({0, 1, 2, 3, 4, 5, 6});
+  net.table.rows.back().state = RegistryRow::State::missing;
+  net.isolate();
+  ASSERT_EQ(1200.0, net.run(1200));
+  net.table.rows.back().seats[kCurrent] = net.table.rows.back().seats[kNext];
+  ASSERT_EQ(1.0, net.run(5));
+  ASSERT_TRUE(net.last() == Action::open);
+  ASSERT_TRUE(net.policy.unmet().front().detail.find(net.table.rows.back().validator_id.value.to_hex()) !=
+              std::string::npos);
+}
+
+TEST(IsolationPolicy, LeavingCanFailOrComeLate) {
+  Net failed;
+  failed.leave();
+  ASSERT_TRUE(failed.policy.left(false, failed.inputs()) == Action::open);
+  // It waits before it tries again.
+  ASSERT_EQ(601.0, failed.run(1000));
+
+  // A condition fails first, and then the overlays are left.
+  Net late;
+  late.leave();
+  late.in.relays.clear();
+  ASSERT_EQ(1.0, late.run(5));
+  ASSERT_TRUE(late.policy.left(true, late.inputs()) == Action::none);
+  ASSERT_TRUE(late.policy.state() == State::open);
+
+  // It fails without a second in between.
+  Net same;
+  same.leave();
+  same.in.relays.clear();
+  ASSERT_TRUE(same.policy.left(true, same.inputs()) == Action::open);
+  ASSERT_TRUE(same.policy.state() == State::open);
+}
+
+TEST(IsolationPolicy, ReturnsWhenTheTransportRefuses) {
+  Net net;
+  net.isolate();
+  ASSERT_TRUE(net.policy.restrict_failed() == Action::open);
+  ASSERT_TRUE(net.policy.restrict_failed() == Action::none);
+  ASSERT_TRUE(net.policy.state() == State::open);
+}
+
+TEST(IsolationPolicy, OffWorksAlways) {
+  // Without any input, and more than once.
+  IsolationPolicy blind{false};
+  ASSERT_TRUE(blind.turn_off() == Action::open);
+  ASSERT_TRUE(blind.turn_off() == Action::open);
+
+  Net leaving, isolated;
+  leaving.leave();
+  isolated.isolate();
+  for (auto net : {&leaving, &isolated}) {
+    ASSERT_TRUE(net->policy.turn_off() == Action::open);
+    ASSERT_TRUE(net->policy.state() == State::open);
+    ASSERT_TRUE(net->policy.left(true, net->inputs()) == Action::none);
+    ASSERT_EQ(1300.0, net->run(1300));
+    ASSERT_TRUE(net->policy.unmet().front().condition == Condition::not_off);
+    net->policy.turn_on();
+    ASSERT_EQ(601.0, net->run(1300));
+  }
+
+  // Off since before the restart.
+  Net restarted;
+  restarted.policy = IsolationPolicy{true};
+  ASSERT_EQ(1300.0, restarted.run(1300));
+}
+
+TEST(IsolationPolicy, TheAllowlistFollows) {
+  Net net;
+  net.isolate();
+  ASSERT_EQ(100.0, net.run(100));
+  net.table.rows[2].endpoint = address(50);
+  ASSERT_EQ(1.0, net.run(5));
+  ASSERT_TRUE(net.last() == Action::restrict);
+  ASSERT_TRUE(net.policy.allowed().contains(address(50).get_ipv4()));
+  ASSERT_TRUE(!net.policy.allowed().contains(address(3).get_ipv4()));
+  ASSERT_EQ(100.0, net.run(100));
+  net.in.custom_addresses[adnl_id(60)] = address(60);
+  ASSERT_EQ(1.0, net.run(5));
+  ASSERT_TRUE(net.policy.allowed().contains(address(60).get_ipv4()));
+  ASSERT_EQ(100.0, net.run(100));
+}
+
+// Members of all three sets, and no row that cannot be dialled.
+TEST(IsolationPolicy, Allowlist) {
+  Net net;
+  net.add_member(20, {kPrevious});
+  net.add_member(21, {kNext});
+  net.add_member(22, {kPrevious});
+  net.table.rows.back().state = RegistryRow::State::bad_address;
+  auto allowed = isolation_allowlist(net.table, {});
+  ASSERT_EQ(kMembers + 2, allowed.size());
+  ASSERT_TRUE(allowed.contains(address(21).get_ipv4()));
+  ASSERT_TRUE(allowed.contains(address(22).get_ipv4()));
+  ASSERT_TRUE(!allowed.contains(address(23).get_ipv4()));
+}
+
+// Whatever happens in whatever order, an isolated node lets in everybody who is registered, so that two
+// nodes that can reach each other are never cut off by the isolation of one of them or of both.
+TEST(IsolationPolicy, NeverCutsOffARegisteredNode) {
+  td::Random::Xorshift128plus random{123};
+  size_t isolated = 0, moved = 0;
+  for (int round = 0; round < 50; round++) {
+    Net net;
+    net.add_member(20, {kPrevious});
+    net.add_member(21, {kNext});
+    for (int i = 0; i < 200; i++) {
+      auto &row = net.table.rows[random.fast(1, static_cast<int>(net.table.rows.size()) - 1)];
+      switch (random.fast(0, 7)) {
+        case 0:
+          row.endpoint = address(static_cast<td::uint32>(random.fast(110, 250)));
+          moved += net.policy.state() == State::isolated;
+          break;
+        case 1:
+          row.state = random.fast(0, 3) ? RegistryRow::State::ok : RegistryRow::State::no_address;
+          break;
+        case 2:
+          net.policy.turn_off();
+          break;
+        case 3:
+          net.policy.turn_on();
+          break;
+        case 4:
+          net.policy.left(random.fast(0, 3) != 0, net.inputs());
+          break;
+        default:
+          net.run(random.fast(1, 700));
+          break;
+      }
+      net.step();
+      if (net.policy.state() != State::isolated) {
+        ASSERT_TRUE(net.policy.allowed().empty());
+        continue;
+      }
+      isolated++;
+      for (const auto &member : net.table.rows) {
+        if (member.state == RegistryRow::State::ok) {
+          ASSERT_TRUE(net.policy.allowed().contains(member.endpoint->get_ipv4()));
+        } else {
+          ASSERT_TRUE(!member.seats[kCurrent]);
+        }
+      }
+    }
+  }
+  ASSERT_TRUE(isolated > 100 && moved > 20);
+}

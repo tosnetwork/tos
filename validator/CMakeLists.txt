@@ -261,6 +261,13 @@ target_include_directories(validator-registry PUBLIC
 )
 target_link_libraries(validator-registry PUBLIC tos_block keys tl_api metrics-core tdactor tdutils)
 
+# When a validator leaves the public network and when it returns. It decides only and has no actor.
+add_library(validator-isolation-policy STATIC
+  isolation-policy.cpp
+  isolation-policy.h
+)
+target_link_libraries(validator-isolation-policy PUBLIC validator-registry adnl quic)
+
 # Which seats this node reports its build for, and when: the eligibility of
 # the node's own seats and the schedule of its records. No actor, no clock.
 add_library(validator-nodeinfo-sender STATIC

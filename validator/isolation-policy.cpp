@@ -1,0 +1,351 @@
+/*
+ * Copyright (c) 2026, TOS Blockchain Teams
+ *
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+#include <algorithm>
+
+#include "tos/tos-shard.h"
+
+#include "isolation-policy.h"
+
+namespace tos::validator {
+
+namespace {
+
+bool is_fresh(td::Timestamp at, td::Timestamp now) {
+  return now.at() - at.at() < IsolationPolicy::kFreshSeconds;
+}
+
+std::string list(const std::vector<std::string> &names) {
+  std::string result;
+  for (const auto &name : names) {
+    result += (result.empty() ? "" : ", ") + name;
+  }
+  return result;
+}
+
+std::string name(const RegistryRow &row) {
+  return row.validator_id.value.to_hex();
+}
+
+std::optional<std::string> public_duty(const IsolationInputs &in) {
+  if (in.public_forwarding) {
+    return "forwards to the public";
+  }
+  if (in.external_masterchain_nodes) {
+    return "uses external masterchain nodes";
+  }
+  if (in.keeps_long_history) {
+    return "keeps more history than usual";
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> unusable_registry(const RegistryReport &report) {
+  if (!report.snapshot) {
+    return "no snapshot";
+  }
+  const auto &snapshot = *report.snapshot;
+  if (snapshot.usable_for(snapshot.mc_block)) {
+    return std::nullopt;
+  }
+  if (snapshot.status != RegistryTable::Status::ok) {
+    return registry_status_name(snapshot.status);
+  }
+  return snapshot.alternate_set ? "parameter 35 or 37 is present" : "still catching up";
+}
+
+const std::optional<RegistrySeat> &seat(const RegistryRow &row, RegistrySet set) {
+  return row.seats[static_cast<std::size_t>(set)];
+}
+
+std::optional<std::string> no_member(const IsolationInputs &in) {
+  const auto &row = in.registry.row;
+  if (!row || !seat(*row, RegistrySet::current)) {
+    return "not in the current validator set";
+  }
+  bool next_is_known = in.registry.snapshot->totals_of(RegistrySet::next).members != 0;
+  if (next_is_known && !seat(*row, RegistrySet::next) &&
+      in.unix_now + IsolationPolicy::kReturnBeforeEndSeconds >= in.current_set_until) {
+    return "not in the next validator set, which begins soon";
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> not_registered(const RegistryReport &report) {
+  std::vector<std::string> names;
+  for (const auto &row : report.snapshot->rows) {
+    if (seat(row, RegistrySet::current) && row.state != RegistryRow::State::ok) {
+      names.push_back(name(row));
+    }
+  }
+  if (!names.empty()) {
+    return "without an address: " + list(names);
+  }
+  if (report.reason != RegistryReport::Reason::none) {
+    return "this node: " + registry_reason_name(report);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> no_relay(const IsolationInputs &in) {
+  std::vector<std::string> names;
+  for (const auto &[id, seen_ago] : in.relays) {
+    bool can_be_dialled = in.custom_addresses.contains(adnl::AdnlNodeIdShort{id});
+    if (can_be_dialled && seen_ago && *seen_ago < IsolationPolicy::kFreshSeconds) {
+      return std::nullopt;
+    }
+    names.push_back(id.bits256_value().to_hex() + (can_be_dialled ? " not seen" : " without an address"));
+  }
+  return names.empty() ? "none configured" : list(names);
+}
+
+std::optional<std::string> not_reachable(const IsolationInputs &in) {
+  auto self = seat(*in.registry.row, RegistrySet::current)->adnl_id;
+  auto proves = [&](const auto &proof, td::uint64 version) {
+    return version != 0 && proof && proof->version == version && is_fresh(proof->at, in.now);
+  };
+  std::vector<std::string> names;
+  for (const auto &row : in.registry.snapshot->rows) {
+    const auto &member = seat(row, RegistrySet::current);
+    if (!member || row.validator_id == in.registry.row->validator_id) {
+      continue;
+    }
+    auto record = std::ranges::find_if(
+        in.paths, [&](const auto &path) { return path.local == self && path.peer == member->adnl_id; });
+    bool out = record != in.paths.end() && proves(record->out, record->current_version);
+    bool back = record != in.paths.end() && proves(record->in, record->current_version);
+    if (!out || !back) {
+      names.push_back(name(row) + (out ? " (inbound)" : back ? " (outbound)" : ""));
+    }
+  }
+  return names.empty() ? std::nullopt : std::optional{list(names)};
+}
+
+}  // namespace
+
+const char *isolation_condition_name(IsolationCondition condition) {
+  switch (condition) {
+    case IsolationCondition::option:
+      return "option";
+    case IsolationCondition::not_off:
+      return "not-off";
+    case IsolationCondition::no_public_duty:
+      return "no-public-duty";
+    case IsolationCondition::registry:
+      return "registry";
+    case IsolationCondition::member:
+      return "member";
+    case IsolationCondition::registered:
+      return "registered";
+    case IsolationCondition::in_step:
+      return "in-step";
+    case IsolationCondition::relay:
+      return "relay";
+    case IsolationCondition::internal_sources:
+      return "internal-sources";
+    case IsolationCondition::reachable:
+      return "reachable";
+    case IsolationCondition::waiting:
+      return "waiting";
+  }
+  return "unknown";
+}
+
+std::set<td::uint32> isolation_allowlist(const RegistryTable &registry,
+                                         const adnl::QuicEndpointTable::Addresses &custom_addresses) {
+  std::set<td::uint32> result;
+  for (const auto &row : registry.rows) {
+    if (row.state == RegistryRow::State::ok && row.endpoint) {
+      result.insert(row.endpoint->get_ipv4());
+    }
+  }
+  for (const auto &[_, address] : custom_addresses) {
+    result.insert(address.get_ipv4());
+  }
+  return result;
+}
+
+void IsolationPolicy::follow_blocks(const IsolationInputs &in) {
+  UnixTime oldest = in.shard_client_time;
+  if (in.registry.snapshot) {
+    oldest = std::min(oldest, in.registry.snapshot->mc_time);
+  }
+  for (const auto &[_, time] : in.shards) {
+    oldest = std::min(oldest, time);
+  }
+  if (!oldest_since_ || oldest != oldest_time_) {
+    oldest_time_ = oldest;
+    oldest_since_ = in.now;
+  }
+}
+
+// Whatever stops, from the registry's reader to a single shard, leaves its block behind, so one limit on
+// the oldest of them is enough. When a query is not answered the caller keeps the last answer, which ages
+// as well.
+std::optional<std::string> IsolationPolicy::lag(const IsolationInputs &in) const {
+  auto old = [&](UnixTime time) { return time == 0 || in.unix_now - time >= kFreshSeconds; };
+  if (!in.registry.snapshot || old(in.registry.snapshot->mc_time)) {
+    return "the snapshot of the registry is old";
+  }
+  if (old(in.shard_client_time)) {
+    return "the shard client is behind";
+  }
+  if (in.shards.empty()) {
+    return "the shards are not known";
+  }
+  for (const auto &[shard, time] : in.shards) {
+    if (old(time)) {
+      return "no new block in " + shard.to_str();
+    }
+  }
+  if (!is_fresh(oldest_since_, in.now)) {
+    return "no new block";
+  }
+  return std::nullopt;
+}
+
+void IsolationPolicy::follow_shards(const IsolationInputs &in) {
+  ShardIdFull masterchain{masterchainId};
+  std::erase_if(source_at_,
+                [&](const auto &entry) { return entry.first != masterchain && !in.shards.contains(entry.first); });
+  source_at_.emplace(masterchain, in.now);
+  for (const auto &[shard, _] : in.shards) {
+    source_at_.emplace(shard, in.now);
+  }
+}
+
+void IsolationPolicy::on_internal_sources(const std::map<ShardIdFull, bool> &overlays, td::Timestamp now) {
+  for (auto &[shard, at] : source_at_) {
+    // An overlay serves its shard and all shards below it that have none of their own.
+    auto overlay = overlays.find(shard);
+    for (auto above = shard; overlay == overlays.end() && above.pfx_len() != 0;) {
+      above = shard_parent(above);
+      overlay = overlays.find(above);
+    }
+    if (overlay != overlays.end() && overlay->second) {
+      at = now;
+    }
+  }
+}
+
+void IsolationPolicy::examine(const IsolationInputs &in) {
+  follow_blocks(in);
+  follow_shards(in);
+  unmet_.clear();
+  auto check = [&](IsolationCondition condition, std::optional<std::string> problem) {
+    if (problem) {
+      unmet_.push_back(IsolationUnmet{condition, std::move(*problem)});
+    }
+    return !problem;
+  };
+  auto unless = [](bool good, std::string problem) { return good ? std::nullopt : std::optional{std::move(problem)}; };
+
+  check(IsolationCondition::option, unless(in.option, "not enabled at the start"));
+  check(IsolationCondition::not_off, unless(!off_, "turned off by command"));
+  check(IsolationCondition::no_public_duty, public_duty(in));
+  bool registry = check(IsolationCondition::registry, unusable_registry(in.registry));
+  bool member = registry && check(IsolationCondition::member, no_member(in));
+  if (registry) {
+    check(IsolationCondition::registered, not_registered(in.registry));
+  }
+  check(IsolationCondition::in_step, lag(in));
+  check(IsolationCondition::relay, no_relay(in));
+  std::vector<std::string> without_source;
+  for (const auto &[shard, at] : source_at_) {
+    if (!is_fresh(at, in.now)) {
+      without_source.push_back(shard.to_str());
+    }
+  }
+  check(IsolationCondition::internal_sources, unless(without_source.empty(), list(without_source)));
+  if (member) {
+    check(IsolationCondition::reachable, not_reachable(in));
+  }
+
+  if (!unmet_.empty()) {
+    holds_since_ = {};
+  } else if (!holds_since_) {
+    holds_since_ = in.now;
+  }
+  if (state_ == State::open) {
+    double left = holds_since_ ? holds_since_->at() + kSettleSeconds - in.now.at() : kSettleSeconds;
+    if (hold_until_) {
+      left = std::max(left, hold_until_->at() - in.now.at());
+    }
+    check(IsolationCondition::waiting, unless(left <= 0, PSTRING() << static_cast<td::int64>(left + 1) << " s"));
+  }
+}
+
+bool IsolationPolicy::may_stay() const {
+  return std::ranges::all_of(unmet_,
+                             [](const auto &unmet) { return unmet.condition >= IsolationCondition::reachable; });
+}
+
+bool IsolationPolicy::may_enter() const {
+  return unmet_.empty();
+}
+
+IsolationPolicy::Action IsolationPolicy::open() {
+  state_ = State::open;
+  allowed_.clear();
+  holds_since_ = {};
+  return Action::open;
+}
+
+IsolationPolicy::Action IsolationPolicy::update(const IsolationInputs &in) {
+  examine(in);
+  if (state_ == State::open) {
+    if (!may_enter()) {
+      return Action::none;
+    }
+    state_ = State::leaving;
+    return Action::leave;
+  }
+  if (state_ == State::leaving ? !may_enter() : !may_stay()) {
+    if (lag(in)) {
+      hold_until_ = in.now + kHoldSeconds;
+    }
+    return open();
+  }
+  if (state_ == State::isolated) {
+    auto allowed = isolation_allowlist(*in.registry.snapshot, in.custom_addresses);
+    if (allowed != allowed_) {
+      allowed_ = std::move(allowed);
+      return Action::restrict;
+    }
+  }
+  return Action::none;
+}
+
+IsolationPolicy::Action IsolationPolicy::left(bool success, const IsolationInputs &in) {
+  if (state_ != State::leaving) {
+    return Action::none;
+  }
+  auto action = update(in);
+  if (action != Action::none) {
+    return action;
+  }
+  if (!success) {
+    return open();
+  }
+  state_ = State::isolated;
+  allowed_ = isolation_allowlist(*in.registry.snapshot, in.custom_addresses);
+  return Action::restrict;
+}
+
+IsolationPolicy::Action IsolationPolicy::restrict_failed() {
+  return state_ == State::isolated ? open() : Action::none;
+}
+
+IsolationPolicy::Action IsolationPolicy::turn_off() {
+  off_ = true;
+  return open();
+}
+
+void IsolationPolicy::turn_on() {
+  off_ = false;
+  hold_until_ = {};
+}
+
+}  // namespace tos::validator
