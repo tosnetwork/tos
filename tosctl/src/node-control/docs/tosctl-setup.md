@@ -156,6 +156,10 @@ Set the `VAULT_URL` environment variable:
 export VAULT_URL="hashicorp://$VAULT_ADDR?api_key=$VAULT_TOKEN&namespace=$VAULT_NAMESPACE"
 ```
 
+The address must use `https://`. `tosctl` and its service accept plain `http://` only for a server on the same machine (`localhost` or a loopback address) and refuse every other plain HTTP address, also on a private network and for the name of another container. Set up TLS on such a server before you upgrade `tosctl`.
+
+If a command is interrupted while it stores a key, repeat the same command: it finishes the entry when the key is the same and never replaces a different one. See [Interrupted writes](../../secrets-vault/README.md#hashicorp-vault-backend-hashicorp).
+
 ---
 
 ## Step 3: Create tosctl Configuration

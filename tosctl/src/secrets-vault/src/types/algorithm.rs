@@ -101,7 +101,7 @@ impl FromStr for Algorithm {
             "none" => Ok(Algorithm::None),
             "aes256gcm" | "aes-256-gcm" => Ok(Algorithm::Aes256Gcm),
             "ed25519" => Ok(Algorithm::Ed25519),
-            _ => anyhow::bail!("Unknown algorithm name '{}'", s),
+            _ => anyhow::bail!("unknown algorithm name; use None, Aes256Gcm or Ed25519"),
         }
     }
 }

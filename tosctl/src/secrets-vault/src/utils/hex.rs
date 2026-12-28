@@ -18,6 +18,8 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Decodes hexadecimal text. The input may be a key, so an error gives the
+/// position of the refused character and never the character itself.
 pub fn hex_decode(input_hex_str: &[u8], output: &mut [u8]) -> anyhow::Result<()> {
     let in_len = input_hex_str.len();
 
@@ -29,12 +31,10 @@ pub fn hex_decode(input_hex_str: &[u8], output: &mut [u8]) -> anyhow::Result<()>
     }
 
     for (i, pair) in input_hex_str.chunks_exact(2).enumerate() {
-        let hi = hex_val(pair[0]).ok_or_else(|| {
-            anyhow::anyhow!("invalid hex char at index {}: 0x{:02x}", 2 * i, pair[0])
-        })?;
-        let lo = hex_val(pair[1]).ok_or_else(|| {
-            anyhow::anyhow!("invalid hex char at index {}: 0x{:02x}", 2 * i + 1, pair[1])
-        })?;
+        let hi = hex_val(pair[0])
+            .ok_or_else(|| anyhow::anyhow!("invalid hex char at index {}", 2 * i))?;
+        let lo = hex_val(pair[1])
+            .ok_or_else(|| anyhow::anyhow!("invalid hex char at index {}", 2 * i + 1))?;
 
         output[i] = (hi << 4) | lo;
     }
@@ -46,7 +46,8 @@ pub async fn hex_val_to_pm(name: &str, val: &str) -> anyhow::Result<ProtectedMem
     let hex_data = val_to_pm(name, val).await?;
     let mut data = ProtectedMemory::new(hex_data.len().await / 2)?;
 
-    hex_decode(hex_data.lock().await?.as_ref(), data.lock_mut().await?.as_mut())?;
+    hex_decode(hex_data.lock().await?.as_ref(), data.lock_mut().await?.as_mut())
+        .map_err(|error| anyhow::anyhow!("{name}: {error}"))?;
 
     Ok(data)
 }

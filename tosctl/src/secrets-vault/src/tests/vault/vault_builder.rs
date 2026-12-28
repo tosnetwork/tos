@@ -329,3 +329,79 @@ async fn test_from_url_env_variable_not_set() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn configuration_errors_name_the_field_and_never_the_value() -> anyhow::Result<()> {
+    let dir = private_tempdir()?;
+    let file = dir.path().join("vault.json");
+    let file = file.to_str().ok_or_else(|| anyhow::anyhow!("test path"))?;
+    // "zq" stands for a secret: it is in every URL and is not hexadecimal.
+    for (url, expected) in [
+        ("zqzq".to_string(), "No delimiter found '://'"),
+        ("zqzq://zqzq?master_key=zqzq".to_string(), "storage type before '://' is not supported"),
+        (format!("file://{file}?auto_migrate=true&zqzq"), "query parameter 2 has no '='"),
+        (format!("file://{file}?masterkey=zqzq"), "missing parameter `master_key`"),
+        (format!("file://{file}?master_key=zqzq"), "master_key: invalid hex char at index 0"),
+        (format!("file://{file}?master_key=0zqzq0"), "master_key: invalid hex char at index 1"),
+        (format!("file://{file}?master_key=zqz"), "master_key: Size of input hex string"),
+    ] {
+        let error = SecretVaultBuilder::from_url(&url).await.err();
+        let error = error.ok_or_else(|| anyhow::anyhow!("accepted a URL for: {expected}"))?;
+        let text = format!("{error:#} {error:?}");
+        assert!(text.contains(expected), "{text}");
+        // 0x7a and 0x71 are the same characters as numbers.
+        for value in ["zq", "0x7a", "0x71"] {
+            assert!(!text.contains(value), "{text}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unreadable_environment_variable_is_not_repeated() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let value = std::ffi::OsStr::from_bytes(b"file://vault.json?master_key=hidden\xff");
+    let result = with_env_var!("VAULT_URL", value, SecretVaultBuilder::read_url_from_env());
+    let error = result.expect_err("accepted a value that is not text");
+    let text = format!("{error:#} {error:?}");
+    assert!(text.contains("VAULT_URL") && !text.contains("hidden"), "{text}");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn vault_file_errors_do_not_repeat_the_file() -> anyhow::Result<()> {
+    let dir = private_tempdir()?;
+    let file = dir.path().join("vault.json");
+    let url = format!("file://{}?master_key={}", file.display(), "11".repeat(32));
+    for (content, expected) in [
+        (r#"{"version":"hidden","tree":{}}"#, "wrong type or value"),
+        (r#"{"version":2,"tree":{"secret":{"encrypted_data":"hidden"}}}"#, "wrong type or value"),
+        (r#"{"version":2}"#, "missing field `tree`"),
+        (r#"{"version":2,"tree":hidden}"#, "not valid JSON"),
+        (r#"{"version":2,"tree":"#, "ends too early"),
+    ] {
+        crate::private_file::write_private_atomic(&file, content.as_bytes())?;
+        let error = SecretVaultBuilder::from_url(&url).await.err();
+        let error = error.ok_or_else(|| anyhow::anyhow!("opened: {content}"))?;
+        let text = format!("{error:#} {error:?}");
+        assert!(text.contains("vault file: ") && text.contains(expected), "{text}");
+        assert!(!text.contains("hidden"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn field_errors_name_the_field_and_never_the_value() {
+    let metadata = crate::types::metadata::Metadata::new(None, Algorithm::None, true)
+        .with_tag("key", "hidden-value");
+    let hex = metadata.get_tag_blob_hex("key").expect_err("not hex");
+    assert_eq!(format!("{hex:#}"), "Tag `key` is not valid hex");
+    let base64 = metadata.get_tag_blob_b64("key").expect_err("not base64");
+    assert_eq!(format!("{base64:#}"), "Tag `key` is not valid base64");
+    let algorithm = "hidden-value".parse::<Algorithm>().expect_err("not an algorithm");
+    assert_eq!(format!("{algorithm:#}"), "unknown algorithm name; use None, Aes256Gcm or Ed25519");
+}

@@ -103,6 +103,17 @@ hashicorp://<vault_address>?api_key=<token>[&namespace=<ns>][&prefer_local_crypt
 
 Ed25519 keys are managed via Transit engine. Blobs are stored in KV v2 engine.
 
+**The address needs HTTPS.** `<vault_address>` may leave out the scheme, and HTTPS is then used. Plain `http://` is accepted only when the server runs on this machine: the host is `localhost` or a loopback address (`127.0.0.0/8` or `[::1]`). Any other plain HTTP address is refused before a request is sent, also a private network address, a container or service name, and `0.0.0.0`. Requests to a local plain HTTP server never go through a proxy from the environment. A redirect from HTTPS to plain HTTP, or from a local server to plain HTTP on another machine, ends with an error.
+
+**Interrupted writes.** An entry is written in two steps, first the secret and then its metadata. If the second step is missing, the entry does not appear in listings and does not load. Repeat the same call to finish it:
+
+- `put()` with `NewOnly` or `CreateOrReplace` compares the stored secret (a key pair by its public key) with the one given. If they are the same, it adds the metadata. If they differ, it fails with "already exists" (code 101) and changes nothing.
+- `generate_secret()` keeps the secret that is already stored and adds the metadata. It refuses a stored key that was imported or has another type or export setting, and a stored blob of another size.
+
+If the secret that was first stored is lost, use another ID, or remove the unfinished entry with the server's own tools: `transit/keys/<id>` for a key pair, `secret/blobs/<id>` for a blob. `delete()` needs the metadata and cannot remove it. If the call failed after both steps, the entry is complete, and a repeated `NewOnly` or `generate_secret()` reports that it already exists.
+
+The token needs read access to `transit/keys/<id>`, `secret/data/transit-metadata/<id>` and `secret/data/blobs/<id>` to store or generate secrets.
+
 ## Core API
 
 ### SecretVault
@@ -140,7 +151,7 @@ Controls `put()` behavior:
 |-------------------|-----------------------------------|
 | `NewOnly`         | Fail if secret already exists     |
 | `ReplaceExists`   | Fail if secret does not exist     |
-| `CreateOrReplace` | Always write                      |
+| `CreateOrReplace` | Always write (see "Interrupted writes" for an entry without metadata) |
 
 ### Secret Types
 
@@ -218,6 +229,8 @@ Errors are categorized by numeric code ranges:
 | 6xx     | Internal errors  | serialization, deserialization               |
 
 All errors implement `std::error::Error` with `.code()` for the numeric code and `.message()` for context.
+
+Errors about the vault URL, `VAULT_URL`, keys and stored records name the field and the reason. They never repeat the URL, a query parameter, a key or the refused text.
 
 ## CLI
 

@@ -402,6 +402,14 @@ This occurs when `VAULT_ADDR` is not set or is using the wrong protocol. Ensure 
 export VAULT_ADDR="https://your-cluster.hashicorp.cloud:8200"
 ```
 
+### Error: "plain HTTP is accepted only for a vault server on this machine"
+
+`tosctl` refuses `http://` for every server that is not `localhost` or a loopback address. Use the `https://` address of the server in `VAULT_ADDR` and in `VAULT_URL`.
+
+### Error: "is stored without its metadata"
+
+An earlier call was interrupted between its two writes, and the key it stored is not the one given now. See [Interrupted writes](../../secrets-vault/README.md#hashicorp-vault-backend-hashicorp).
+
 ### Error: "permission denied"
 
 Ensure you're using the correct token with appropriate permissions and the correct namespace:

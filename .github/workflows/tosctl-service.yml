@@ -102,6 +102,11 @@ jobs:
         run: cargo fmt -p secrets-vault --check
       - name: Vault tests
         run: cargo test -p secrets-vault --lib --locked
+      # The remote backend is not a default feature, so the step above does not
+      # compile it. These tests start their own server; naming the test target
+      # makes the step fail if the target is ever missing.
+      - name: Remote vault backend tests
+        run: cargo test -p secrets-vault --features hashicorp-storage --test hashicorp_vault --locked
 
   # The RaptorQ codec decodes symbols chosen by remote peers for the Rust RLDP
   # and broadcast paths. Its suite pins byte-for-byte agreement with golden
