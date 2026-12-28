@@ -207,7 +207,7 @@ endpoint of the same network that serves the transaction history of the wallet, 
 and the recipients of transfers:
 
 ```json
-"chain_rpc": { "endpoints": ["https://<your endpoint>/"] }
+"chain_rpc": { "urls": ["https://<your endpoint>/"] }
 ```
 
 Check that this file is there and that the endpoint answers before you sign, because the
