@@ -1498,6 +1498,7 @@ void ValidatorEngine::alarm() {
           });
       td::actor::send_closure(validator_manager_, &tos::validator::ValidatorManagerInterface::get_top_masterchain_state,
                               std::move(P));
+      update_registry_local();
     }
     if (state_.not_null()) {
       bool need_write = false;
@@ -5163,6 +5164,47 @@ void ValidatorEngine::finish_del_pq_consensus_key(tos::ConsensusKeyId key_id, td
     return;
   }
   promise.set_value(tos::create_serialize_tl_object<tos::tos_api::engine_validator_success>());
+}
+
+void ValidatorEngine::update_registry_local() {
+  tos::validator::RegistryLocal local;
+  if (config_.pq_consensus) {
+    local.validator_id = config_.pq_consensus->validator_id;
+  }
+  for (const auto &[id, cat] : config_.adnl_ids) {
+    auto &addresses = local.quic_addresses[tos::adnl::AdnlNodeIdShort{id}];
+    for (const auto &[_, addr] : config_.quic_addrs) {
+      if (addr.cats.contains(cat) || addr.priority_cats.contains(cat)) {
+        addresses.push_back(addr.in_addr);
+      }
+    }
+  }
+  if (!(local == registry_local_)) {
+    registry_local_ = local;
+    td::actor::send_closure(validator_manager_, &tos::validator::ValidatorManagerInterface::set_registry_local,
+                            std::move(local));
+  }
+}
+
+void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_getAddressStatus &query, td::BufferSlice data,
+                                        tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
+  if (!(perm & ValidatorEnginePermissions::vep_default)) {
+    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::error, "not authorized")));
+    return;
+  }
+  if (validator_manager_.empty()) {
+    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
+    return;
+  }
+  td::actor::send_closure(validator_manager_, &tos::validator::ValidatorManagerInterface::get_registry_report,
+                          [promise = std::move(promise)](td::Result<tos::validator::RegistryReport> R) mutable {
+                            if (R.is_error()) {
+                              promise.set_value(create_control_query_error(R.move_as_error()));
+                              return;
+                            }
+                            promise.set_value(
+                                tos::serialize_tl_object(tos::validator::create_address_status(R.ok()), true));
+                          });
 }
 
 void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_checkDhtServers &query, td::BufferSlice data,
