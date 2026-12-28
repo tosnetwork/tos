@@ -6538,9 +6538,9 @@ td::actor::Task<td::Result<tos::quic::QuicConnectionId>> dial(RawQuicEndpoint& f
 // datagrams reach the server from another address, as they do when a peer's own address changes.
 class MovingRelay {
  public:
-  MovingRelay(int server_port, const std::string& first_ip, const std::string& second_ip)
+  MovingRelay(int server_port, const std::string& first_ip, const std::string& second_ip, int port = 0)
       : server_port_(server_port)
-      , client_fd_(bound_udp_socket("127.0.0.1", 0))
+      , client_fd_(bound_udp_socket("127.0.0.1", port))
       , server_fds_{bound_udp_socket(first_ip, 0), bound_udp_socket(second_ip, 0)} {
     port_ = local_port(client_fd_);
     thread_ = std::thread([this] { run(); });
@@ -7408,17 +7408,6 @@ TEST(QuicDial, CandidatesInOrderThenTheForcedSearch) {
     }
     ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qfound"));
     ASSERT_EQ(lookups + 1, a.dht->lookups_of(b.id));
-
-    // The address that worked is remembered: the next dial goes there at once.
-    co_await drop_connection(a.node, b);
-    for (auto* dead : all) {
-      dead->datagrams();
-    }
-    ASSERT_EQ((co_await t.send_query_ex(a.node, b, "again", 4.0, 1024)).as_slice(), td::Slice("Qagain"));
-    for (auto* dead : all) {
-      ASSERT_EQ(0u, dead->datagrams());
-    }
-    ASSERT_EQ(lookups + 1, a.dht->lookups_of(b.id));
     co_return td::Unit{};
   });
 }
@@ -7471,8 +7460,8 @@ TEST(QuicDial, NoSearchWhileItIsOff) {
   });
 }
 
-// The address that worked last is no longer stated, and the DHT does not answer. The address stated now
-// is dialled at once: nothing waits for the search first.
+// The DHT does not answer. The address stated now is dialled at once: nothing waits for a search first,
+// whichever address worked before.
 TEST(QuicDial, AStatedAddressDoesNotWaitForTheSearch) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     auto a = co_await create_dht_node(t, "hanging-a");
@@ -7481,19 +7470,41 @@ TEST(QuicDial, AStatedAddressDoesNotWaitForTheSearch) {
     td::IPAddress old;
     old.init_ipv4_port("127.0.0.1", static_cast<td::uint16>(relay.port())).ensure();
     a.dht->set_hold(true);
-    // Both addresses have been stated before, so neither is new to the next dial.
-    co_await set_endpoints(a.node, EndpointSource::registry, 1, {{b.id, quic_address(b)}});
-    co_await set_endpoints(a.node, EndpointSource::custom, 1, {{b.id, old}});
-    ASSERT_EQ((co_await t.send_query_ex(a.node, b, "first", 10.0, 1024)).as_slice(), td::Slice("Qfirst"));
+    co_await set_endpoints(a.node, EndpointSource::registry, 1, {{b.id, old}});
+    ASSERT_EQ((co_await t.send_query_ex(a.node, b, "old", 4.0, 1024)).as_slice(), td::Slice("Qold"));
     co_await set_endpoints(a.node, EndpointSource::registry, 2, {});
-    co_await drop_connection(a.node, b);
-    ASSERT_EQ((co_await t.send_query_ex(a.node, b, "old", 10.0, 1024)).as_slice(), td::Slice("Qold"));
-
-    co_await set_endpoints(a.node, EndpointSource::custom, 2, {});
-    co_await set_endpoints(a.node, EndpointSource::custom, 3, {{b.id, quic_address(b)}});
+    co_await set_endpoints(a.node, EndpointSource::registry, 3, {{b.id, quic_address(b)}});
     co_await drop_connection(a.node, b);
     ASSERT_EQ((co_await t.send_query_ex(a.node, b, "now", 4.0, 1024)).as_slice(), td::Slice("Qnow"));
     a.dht->set_hold(false);
+    co_return td::Unit{};
+  });
+}
+
+// Nobody states an address. What the node knows of the peer changes after a connection to its old
+// address, and the next dial goes to the new one only.
+TEST(QuicDial, WithoutStatedAddressesTheKnownOneIsDialled) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("known-a", next_free_port());
+    auto b = co_await t.create_node("known-b", next_free_port());
+    co_await wait_local_id_registered(t, a, "known-ready");
+    TestNode old;
+    old.key = b.key;
+    old.port = next_free_port();
+    int old_quic_port = old.port + kQuicPortOffset;
+    auto relay = std::make_unique<MovingRelay>(b.port + kQuicPortOffset, "127.0.0.1", "127.0.0.1", old_quic_port);
+    t.add_peer(a, old);
+    ASSERT_EQ((co_await t.send_query_ex(a, b, "old", 4.0, 1024)).as_slice(), td::Slice("Qold"));
+    ASSERT_TRUE(relay->from_server() > 0);
+
+    co_await drop_connection(a, b);
+    relay = nullptr;
+    DeadEnd dead(old_quic_port);
+    // Address lists are told apart by the second they were made in.
+    co_await td::actor::coro_sleep(td::Timestamp::in(1.1));
+    t.add_peer(a, b);
+    ASSERT_EQ((co_await t.send_query_ex(a, b, "new", 4.0, 1024)).as_slice(), td::Slice("Qnew"));
+    ASSERT_EQ(0u, dead.datagrams());
     co_return td::Unit{};
   });
 }
@@ -7578,28 +7589,21 @@ TEST(QuicDial, ADeadRoundIsOneFailure) {
   });
 }
 
-// The registry states a wrong address for a peer that another source reaches. The wrong one costs one
-// attempt after it was stated, and no later dial tries it before the one that works.
+// The registry states a wrong address for a peer that only the search reaches. The wrong one costs one
+// attempt at each new connection, and the peer is reached all the same.
 TEST(QuicDial, AWrongStatedAddressCostsOneAttempt) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     auto a = co_await create_dht_node(t, "wrong-a");
     auto b = co_await t.create_node("wrong-b", next_free_port());
     a.publish(b, b.port);
-    ASSERT_EQ((co_await t.send_query_ex(a.node, b, "one", 20.0, 1024)).as_slice(), td::Slice("Qone"));
-
     DeadEnd wrong(next_free_port());
     co_await set_endpoints(a.node, EndpointSource::registry, 1, {{b.id, wrong.address()}});
-    co_await drop_connection(a.node, b);
-    wrong.datagrams();
-    auto query = t.send_query_ex(a.node, b, "two", 100.0, 1024).start_immediate();
-    co_await expect_dial_and_skip(wrong, {});
-    ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qtwo"));
-
     for (int i = 0; i < 2; i++) {
+      auto query = t.send_query_ex(a.node, b, "two", 100.0, 1024).start_immediate();
+      co_await expect_dial_and_skip(wrong, {});
+      ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qtwo"));
       co_await drop_connection(a.node, b);
       wrong.datagrams();
-      ASSERT_EQ((co_await t.send_query_ex(a.node, b, "three", 4.0, 1024)).as_slice(), td::Slice("Qthree"));
-      ASSERT_EQ(0u, wrong.datagrams());
     }
     co_return td::Unit{};
   });
