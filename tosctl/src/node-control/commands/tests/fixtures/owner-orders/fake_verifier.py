@@ -61,7 +61,9 @@ def main():
         "anchor": anchor,
         "target": block,
         "request_sha256": hashlib.sha256(request_bytes).hexdigest(),
-        "config_params": [world["config"][str(index)] for index in request.get("config_params", [])],
+        "config_params": [
+            world["config"][str(index)] for index in request.get("config_params", [])
+        ],
         "account": dict(
             account,
             address=request["account"],
