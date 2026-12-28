@@ -206,6 +206,8 @@ fn one_operation_is_never_signed_twice_while_it_may_execute() {
     assert_refused(ledger.admit("two", &pay(2), &daily), "next nonce is signed");
     assert_refused(ledger.admit("one", &pay(1), &rescue), "its result is not known");
     assert_refused(ledger.admit("two", &pay(1), &rescue), "the same order is signed");
+    // The name alone is enough: another amount through the other key is the same business.
+    assert_refused(ledger.admit("one", &pay(3), &rescue), "the operation one is signed");
     // `record` applies the same rules by itself.
     assert_refused(ledger.record(record("one", pay(1), rescue.clone(), 3_000)), "not known");
     // Other business may go through the other key meanwhile.
