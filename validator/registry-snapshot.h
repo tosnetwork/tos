@@ -160,6 +160,8 @@ class RegistryReader {
 
   const RegistryReadOptions options_;
   std::optional<Inputs> inputs_;
+  // The value of parameter 46 in the state being read, kept when the rest of it cannot be read.
+  td::optional<StdSmcAddress> named_;
   RegistryTable table_;
   td::uint64 decoded_ = 0;
   BlockIdExt block_;
