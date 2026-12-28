@@ -678,15 +678,7 @@ class Harness {
     std::vector<BlockSignature> signatures;
     signatures.emplace_back(NodeIdShort{bits(0x71, 1)}, td::BufferSlice(std::string(64, 'x')));
     BlockFinalityBroadcast finality{id, block::BlockSignatureSet::create_ordinary(std::move(signatures), 7, 1), 0};
-    scheduler_.run_in_context(
-        [&] { manager_.get_actor_unsafe().verified_finality(std::move(finality), source); });
-    settle();
-  }
-  void external_from_public(ShardIdFull shard) {
-    scheduler_.run_in_context([&] {
-      td::actor::send_closure(node_, &FullNodeImpl::relay_external_message_to_fast_sync, shard,
-                              td::BufferSlice("message"));
-    });
+    scheduler_.run_in_context([&] { manager_.get_actor_unsafe().verified_finality(std::move(finality), source); });
     settle();
   }
   // The record the node's cache holds for a seat, if any. One scheduler
@@ -1428,8 +1420,7 @@ TEST(FullNodeBuildRecordSend, TheNodesTimerDrivesTheSchedule) {
 }
 
 // What a relay's operator reads: how much arrived from which side, how much of
-// it went on to the public overlays and when the last one did, and how many
-// user messages found an internal overlay.
+// it went on to the public overlays and when the last one did.
 TEST(FullNodeRebroadcaster, CountsWhatArrivesAndWhatIsPassedOn) {
   FullNodeOptions options;
   options.public_rebroadcast_enabled_ = true;
@@ -1454,7 +1445,6 @@ TEST(FullNodeRebroadcaster, CountsWhatArrivesAndWhatIsPassedOn) {
   h.candidate(block(masterchainId, 2), data, BroadcastSource::public_overlay);
   h.finality(block(basechainId, 1), BroadcastSource::custom_overlay);
   h.finality(block(basechainId, 1), BroadcastSource::fast_sync_overlay);
-  h.external_from_public(ShardIdFull{basechainId});
 
   auto after = h.rebroadcaster_metrics();
   ASSERT_EQ(1.0, after.at("arrivals:master:candidate:fast_sync"));
@@ -1471,8 +1461,6 @@ TEST(FullNodeRebroadcaster, CountsWhatArrivesAndWhatIsPassedOn) {
   ASSERT_TRUE(after.at("last_broadcast_timestamp_seconds:shard:finality") >= start);
   ASSERT_EQ(0.0, after.at("last_broadcast_timestamp_seconds:shard:candidate"));
   ASSERT_EQ(0.0, after.at("last_broadcast_timestamp_seconds:master:finality"));
-  ASSERT_EQ(1.0, after.at("external_messages:no_fast_sync_route"));
-  ASSERT_EQ(0.0, after.at("external_messages:relayed"));
 }
 
 // A node that is no relay counts nothing and says so.
@@ -1482,7 +1470,6 @@ TEST(FullNodeRebroadcaster, ANodeThatIsNoRelayCountsNothing) {
   const BlockIdExt id{masterchainId, shardIdAll, 1, bits(0x02, 1), block::compute_file_hash(td::Slice(data))};
   h.candidate(id, data, BroadcastSource::fast_sync_overlay);
   h.finality(id, BroadcastSource::fast_sync_overlay);
-  h.external_from_public(ShardIdFull{basechainId});
   for (const auto &[name, value] : h.rebroadcaster_metrics()) {
     ASSERT_EQ(name == "configured_fanout" ? 50.0 : 0.0, value);
   }

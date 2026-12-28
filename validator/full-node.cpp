@@ -396,7 +396,6 @@ void FullNodeImpl::relay_external_message_to_fast_sync(ShardIdFull shard, td::Bu
     return;
   }
   auto target = fast_sync_overlays_.choose_overlay(shard).first;
-  rebroadcaster_metrics_.external_message(!target.empty());
   if (!target.empty()) {
     td::actor::send_closure(target, &FullNodeFastSyncOverlay::send_external_message, std::move(data));
   }
