@@ -278,9 +278,15 @@ struct Terms {
 
 impl Terms {
     fn parse(&self) -> anyhow::Result<RequestTerms> {
+        let authority_hash = fixed_hex(&self.authority_hash, "authority hash")?;
+        // The ledger and the proven state compare this text: one hash has one spelling.
+        ensure!(
+            self.authority_hash == hex::encode(authority_hash),
+            "authority hash must be in lowercase hex"
+        );
         Ok(RequestTerms {
             role: payment_role(self.rescue),
-            authority_hash: fixed_hex(&self.authority_hash, "authority hash")?,
+            authority_hash,
             epoch: self.epoch,
             nonce: self.nonce,
             deadline: self.deadline,
@@ -848,6 +854,7 @@ async fn sign(
         request_hash,
         message_boc: message_boc.clone(),
         proven_expired: false,
+        adopted: false,
     })?;
     write_private_atomic(
         &output,
@@ -1064,6 +1071,7 @@ async fn submit(
         request_hash: hash_text(&rebuilt.request),
         message_boc: signed.message_boc.clone(),
         proven_expired: false,
+        adopted: false,
     };
     let outcome = |result, detail| Outcome {
         operation: signed.operation.clone(),
@@ -1138,15 +1146,14 @@ async fn step(
     match fate(record, &state) {
         Fate::Expired => {
             // Lets the ledger release the operation for a new request.
-            let mut ledger = trusted.ledger(false)?;
-            ledger.adopt(record.clone())?;
-            ledger.observe(&state)?;
+            trusted.ledger(false)?.adopt(record.clone(), &state)?;
             Ok(Some((OrderResult::Expired, EXPIRED.to_owned())))
         }
         Fate::Used | Fate::Superseded => {
+            // Before a result is given: a file with another name for it is refused from now
+            // on, and so is this file when its name belongs to another payment.
+            trusted.ledger(false)?.adopt(record.clone(), &state)?;
             *sent = true;
-            // Before a result is given: a file with another name for it is refused from now on.
-            trusted.ledger(false)?.adopt(record.clone())?;
             let (result, detail) = match receipts(trusted, provider, rpc, rebuilt, &wallet).await? {
                 Verdict::Confirmed(detail) => (OrderResult::Confirmed, detail),
                 Verdict::Failed(detail) => (OrderResult::Failed, detail),
@@ -1161,7 +1168,7 @@ async fn step(
             let now = seconds(&trusted.clock)?;
             let mut ledger = trusted.ledger(false)?;
             ledger.observe(&state)?;
-            match ledger.stored(&record.request_hash, &record.operation, &record.order)? {
+            match ledger.admitted(&record.request_hash, &record.operation, &record.order)? {
                 Some(stored) => ensure!(
                     stored.message_boc == record.message_boc,
                     "this request was sent with another signature; send that signed file"

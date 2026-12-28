@@ -1799,3 +1799,55 @@ async fn the_first_name_submitted_for_a_payment_binds() {
     assert!(error.contains("already executed"), "{error}");
     setup.prepare("first-expired", transfer(&friend, 5)).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_sent_elsewhere_is_not_taken_under_the_name_of_another() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    assert_eq!(setup.run("pay-1", transfer(&friend, 5)).await.result, OrderResult::Confirmed);
+    // A second payment is signed, and somebody else sends it.
+    setup.world().advance(60);
+    setup.prepare("pay-2", transfer(&friend, 7)).await.unwrap();
+    setup.sign("pay-2").await.unwrap();
+    {
+        let message = signed_message(&setup, "pay-2.signed");
+        let mut world = setup.world();
+        assert!(world.deliver(message));
+        world.publish();
+    }
+    let (records, sent) = (setup.records("online"), setup.world().broadcasts.len());
+    let unchanged = || {
+        assert_eq!(setup.records("online"), records);
+        assert_eq!(setup.world().broadcasts.len(), sent);
+    };
+
+    // Its signed file under the name of the first payment: two payments, one name.
+    rename_signed(&setup, "pay-2", "pay-1");
+    let error = format!("{:#}", setup.submit_for("pay-1", 1).await.unwrap_err());
+    assert!(error.contains("the operation pay-1 already names another request"), "{error}");
+    unchanged();
+
+    // One hash has one spelling: another one would not be compared with the proven state.
+    let mut signed: SignedFile = read_json(&setup.path("pay-2.signed")).unwrap();
+    let lowercase = signed.terms.authority_hash.clone();
+    signed.terms.authority_hash = lowercase.to_uppercase();
+    assert_ne!(signed.terms.authority_hash, lowercase);
+    std::fs::write(setup.path("shouted.signed"), serde_json::to_vec(&signed).unwrap()).unwrap();
+    for name in ["pay-1", "pay-2"] {
+        signed.operation = name.to_owned();
+        std::fs::write(setup.path("shouted.signed"), serde_json::to_vec(&signed).unwrap()).unwrap();
+        let error = format!("{:#}", setup.submit_for("shouted", 1).await.unwrap_err());
+        assert!(error.contains("authority hash must be in lowercase hex"), "{error}");
+        unchanged();
+    }
+
+    // Under its own name it is taken in as history, and its result is read.
+    assert_eq!(setup.submit_for("pay-2", 1).await.unwrap().result, OrderResult::Confirmed);
+    assert_eq!(setup.records("online"), records + 1);
+    assert_eq!(setup.world().broadcasts.len(), sent);
+    // Its name is used up on this machine as well.
+    std::fs::remove_dir_all(setup.path("pay-2")).unwrap();
+    let error = setup.prepare("pay-2", transfer(&friend, 7)).await.unwrap_err().to_string();
+    assert!(error.contains("already executed"), "{error}");
+}

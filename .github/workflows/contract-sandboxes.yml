@@ -29,6 +29,7 @@ on:
       - "tosctl/src/node-control/contracts/**"
       # The Quantum wallet commands, whose tests run on the sandbox.
       - "tosctl/src/node-control/commands/src/commands/nodectl/wallet_*.rs"
+      - "tosctl/src/node-control/commands/Cargo.toml"
       - "tosctl/src/node-control/commands/tests/fixtures/owner-orders/**"
       # The shard bench contract's sandbox suite compiles it from here.
       - "bench/shard/hop.fc"
@@ -116,6 +117,7 @@ on:
       - "tosctl/src/node-control/contracts/**"
       # The Quantum wallet commands, whose tests run on the sandbox.
       - "tosctl/src/node-control/commands/src/commands/nodectl/wallet_*.rs"
+      - "tosctl/src/node-control/commands/Cargo.toml"
       - "tosctl/src/node-control/commands/tests/fixtures/owner-orders/**"
       # The shard bench contract's sandbox suite compiles it from here.
       - "bench/shard/hop.fc"

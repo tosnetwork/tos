@@ -11,6 +11,9 @@
 //!   is proven to have expired unused;
 //! - one request belongs to one operation. The signature of a deployment, a deposit or a
 //!   transfer does not contain the operation id, so only this record binds the two;
+//! - a request that the wallet had already moved past when this ledger first saw it is
+//!   kept as history only. It is never taken under an operation id that names another
+//!   request which may have executed, and it gives no leave to send anything;
 //! - an order that may still execute is not signed a second time under another name;
 //! - a proven state older than one seen before is not signed for.
 //!
@@ -74,6 +77,10 @@ pub struct SignedRecord {
     /// Set once a proven state showed that the request expired unused. Its slot may be
     /// used by another request afterwards, and the nonce alone would then mislead.
     pub proven_expired: bool,
+    /// Set for a request that `adopt` took in after the wallet had moved past it. Such a
+    /// record was never admitted, so it must not be sent on its strength.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
 }
 
 /// The wallet as one proof showed it.
@@ -317,13 +324,50 @@ impl SigningLedger {
         Ok(record)
     }
 
-    /// Take in a request that the wallet may already have used, so nothing is left to admit.
-    /// From now on it belongs to the operation it is recorded with here.
-    pub fn adopt(&mut self, record: SignedRecord) -> anyhow::Result<()> {
+    /// The record on whose strength this request may be sent again: one that `record`
+    /// admitted. A request taken in by `adopt` is history and is refused here.
+    pub fn admitted(
+        &self,
+        request_hash: &str,
+        operation: &str,
+        order: &OwnerOrder,
+    ) -> anyhow::Result<Option<&SignedRecord>> {
+        let record = self.stored(request_hash, operation, order)?;
+        ensure!(
+            record.is_none_or(|record| !record.adopted),
+            "this request is in the signing ledger as history only: the wallet had moved past it \
+             when it was first seen here. It is not sent again"
+        );
+        Ok(record)
+    }
+
+    /// Take in a request that the wallet has moved past in the proven `state`: it was used,
+    /// its authority was replaced, or it expired. Nothing is left to admit for it, and from
+    /// now on it belongs to the operation it is recorded with here. Refused when that
+    /// operation already names another request that may have executed: two payments must
+    /// not share one name.
+    pub fn adopt(
+        &mut self,
+        mut record: SignedRecord,
+        state: &WalletObservation,
+    ) -> anyhow::Result<()> {
         check_name(&record.operation, "the operation id")?;
         if self.stored(&record.request_hash, &record.operation, &record.order)?.is_some() {
             return Ok(());
         }
+        self.observe(state)?;
+        let fate = fate(&record, state);
+        ensure!(fate != Fate::Open, "a request that can still execute is recorded, not adopted");
+        for other in &self.contents.records {
+            ensure!(
+                other.operation != record.operation || other.proven_expired,
+                "the operation {} already names another request in this signing ledger, which \
+                 may have executed; this signed file is not accepted under that name",
+                record.operation
+            );
+        }
+        record.proven_expired = fate == Fate::Expired;
+        record.adopted = true;
         self.append(record)
     }
 

@@ -245,7 +245,10 @@ underscores and dashes. Keep the same name when you prepare the same business ag
 ledger uses it to stop a second payment. The ledger binds the name, not the signature: the
 signed message of a deployment, a deposit or a transfer does not contain it. One signed
 request belongs to one name. `sign` and `submit` refuse a request that their ledger knows
-under another name, and the first name that `submit` sees for a request stays with it.
+under another name, and the first name that `submit` records for a request on a machine
+stays with it there. `submit` also refuses a signed file whose name already belongs to
+another request that may have executed. Each machine has its own ledger; one ledger cannot
+check a name that only the other one has recorded.
 
 `sign` prints every value it is about to sign: the order, the destination, the amounts, the
 key, the nonce, the deadline and the age of the state. Compare them with what you intended,

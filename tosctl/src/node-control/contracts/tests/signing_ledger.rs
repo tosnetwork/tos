@@ -49,6 +49,7 @@ fn record(operation: &str, order: OwnerOrder, slot: Slot, deadline: u32) -> Sign
         request_hash,
         message_boc: "AAAA".to_owned(),
         proven_expired: false,
+        adopted: false,
     }
 }
 
@@ -211,13 +212,16 @@ fn one_operation_is_never_signed_twice_while_it_may_execute() {
     assert_refused(ledger.record(first.clone()), "already in the signing ledger");
     assert_eq!(ledger.stored(&first.request_hash, "one", &pay(1)).unwrap(), Some(&first));
     // The same request belongs to its operation and order only.
+    let now = state(10, 1_000, (0, 0));
     for (operation, order) in [("two", pay(1)), ("one", pay(2))] {
         let reason = "already signed as the operation one";
         assert_refused(ledger.stored(&first.request_hash, operation, &order), reason);
+        assert_refused(ledger.admitted(&first.request_hash, operation, &order), reason);
         let renamed = SignedRecord { operation: operation.to_owned(), order, ..first.clone() };
-        assert_refused(ledger.adopt(renamed), reason);
+        assert_refused(ledger.adopt(renamed, &now), reason);
     }
-    ledger.adopt(first.clone()).unwrap();
+    ledger.adopt(first.clone(), &now).unwrap();
+    assert_eq!(ledger.admitted(&first.request_hash, "one", &pay(1)).unwrap(), Some(&first));
 
     // The same slot, the same operation, and the same order under a new name.
     assert_refused(ledger.admit("two", &pay(2), &daily), "next nonce is signed");
@@ -297,4 +301,100 @@ fn a_record_that_cannot_be_stored_is_not_accepted() {
     std::fs::remove_dir(&at.path).unwrap();
     std::fs::rename(&kept, &at.path).unwrap();
     ledger.record(signed).unwrap();
+}
+
+/// A request of another machine, as `submit` sees it first: the wallet has moved past it.
+fn foreign(operation: &str, order: OwnerOrder, slot: Slot, deadline: u32) -> SignedRecord {
+    let request_hash = format!("foreign-{operation}-{:?}-{}", slot.role, slot.nonce);
+    SignedRecord { request_hash, ..record(operation, order, slot, deadline) }
+}
+
+#[test]
+fn an_adopted_request_is_history_and_never_shares_a_name_that_may_have_executed() {
+    let at = scratch();
+    let mut ledger = SigningLedger::open(&at.path, &wallet(), true).unwrap();
+    let start = state(10, 1_000, (0, 0));
+    ledger.observe(&start).unwrap();
+    let paid = record("paid", pay(1), start.slot(SlotRole::Daily), 2_000);
+    ledger.record(paid.clone()).unwrap();
+
+    // A request that can still execute goes through `record`, which admits it or refuses.
+    let open = foreign("fresh", pay(9), start.slot(SlotRole::Daily), 2_000);
+    assert_refused(ledger.adopt(open, &start), "is recorded, not adopted");
+
+    // The second payment was signed and sent from elsewhere. Whatever became of the first
+    // one, short of a proven expiry, the second is refused under its name and not stored.
+    let later = state(11, 1_500, (2, 0));
+    let second_slot = Slot { nonce: 1, ..start.slot(SlotRole::Daily) };
+    let elsewhere = foreign("paid", pay(2), second_slot, 2_000);
+    let by_rescue = foreign("paid", pay(2), start.slot(SlotRole::Rescue), 2_000);
+    let replaced =
+        WalletObservation { epoch: 1, authority_hash: "bb".repeat(32), ..state(11, 1_500, (0, 0)) };
+    let base = std::fs::read(&at.path).unwrap();
+    for (theirs, seen, first) in [
+        (&elsewhere, &later, Fate::Used),
+        (&by_rescue, &state(11, 1_500, (0, 1)), Fate::Open),
+        (&elsewhere, &replaced, Fate::Superseded),
+    ] {
+        let copy = scratch();
+        std::fs::write(&copy.path, &base).unwrap();
+        std::fs::set_permissions(&copy.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut ledger = SigningLedger::open(&copy.path, &wallet(), false).unwrap();
+        assert_eq!(fate(&paid, seen), first);
+        assert_refused(
+            ledger.adopt(theirs.clone(), seen),
+            "the operation paid already names another request",
+        );
+        assert!(ledger.stored(&theirs.request_hash, "paid", &pay(2)).unwrap().is_none());
+    }
+
+    // Under its own name it is taken in, marked, and found again.
+    let own = SignedRecord { operation: "other".to_owned(), ..elsewhere.clone() };
+    ledger.adopt(own.clone(), &later).unwrap();
+    let kept = ledger.stored(&own.request_hash, "other", &pay(2)).unwrap().unwrap().clone();
+    assert!(kept.adopted && !kept.proven_expired);
+    ledger.adopt(own.clone(), &later).unwrap();
+    assert_refused(ledger.adopt(elsewhere, &later), "already signed as the operation other");
+    // It was never admitted: it gives no leave to send, and its name is used up.
+    assert_refused(ledger.admitted(&own.request_hash, "other", &pay(2)), "as history only");
+    assert_refused(
+        ledger.admit("other", &pay(3), &later.slot(SlotRole::Daily)),
+        "was already executed",
+    );
+    drop(ledger);
+    let ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    assert!(ledger.stored(&own.request_hash, "other", &pay(2)).unwrap().unwrap().adopted);
+}
+
+#[test]
+fn an_expired_attempt_leaves_its_name_to_a_request_adopted_later() {
+    let at = scratch();
+    let mut ledger = SigningLedger::open(&at.path, &wallet(), true).unwrap();
+    let start = state(10, 1_000, (0, 0));
+    ledger.observe(&start).unwrap();
+    let attempt = record("pay", pay(1), start.slot(SlotRole::Daily), 2_000);
+    ledger.record(attempt.clone()).unwrap();
+    // Proven expired and unused: nonce 0 is free again and the deadline has passed.
+    ledger.observe(&state(11, 2_000, (0, 0))).unwrap();
+
+    // The second attempt was signed and sent elsewhere; here it is seen after it executed.
+    let used = state(12, 2_500, (1, 0));
+    let second = SignedRecord {
+        request_hash: "second".to_owned(),
+        ..record("pay", pay(1), start.slot(SlotRole::Daily), 3_000)
+    };
+    ledger.adopt(second.clone(), &used).unwrap();
+    assert!(ledger.stored("second", "pay", &pay(1)).unwrap().unwrap().adopted);
+    assert_refused(ledger.admit("pay", &pay(1), &used.slot(SlotRole::Daily)), "already executed");
+
+    // An adopted request that expired unused frees its name at once.
+    let third_slot = used.slot(SlotRole::Daily);
+    let third = SignedRecord {
+        request_hash: "third".to_owned(),
+        ..record("late", pay(4), third_slot.clone(), 2_600)
+    };
+    let after = state(13, 2_600, (1, 0));
+    ledger.adopt(third, &after).unwrap();
+    assert!(ledger.stored("third", "late", &pay(4)).unwrap().unwrap().proven_expired);
+    ledger.admit("late", &pay(4), &third_slot).unwrap();
 }
