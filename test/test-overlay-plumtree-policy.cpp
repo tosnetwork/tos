@@ -431,8 +431,7 @@ TEST(Overlay, PublicPeersPerAddressAreCountedAtTheConnection) {
     errorlog::ErrorLog::create(db);
     keyring = keyring::Keyring::create(db);
     adnl = adnl::Adnl::create(db, keyring.get());
-    sender = td::actor::create_actor<AddressedSender>("addressed sender",
-                                                      std::make_shared<plumtree_sim::SimNetwork>());
+    sender = td::actor::create_actor<AddressedSender>("addressed sender", std::make_shared<plumtree_sim::SimNetwork>());
     manager = td::actor::create_actor<OverlayManager>("address overlays", db, keyring.get(), adnl.get(), sender.get(),
                                                       td::actor::ActorId<dht::Dht>{});
     auto key = PrivateKey{privkeys::Ed25519::random()};
@@ -446,9 +445,9 @@ TEST(Overlay, PublicPeersPerAddressAreCountedAtTheConnection) {
     opts.probe_node_capabilities_ = false;
     auto own = td::actor::create_actor<PolicyOverlay>(
         "address overlay", keyring.get(), adnl.get(), sender.get(), manager.get(), td::actor::ActorId<dht::Dht>{},
-        local, std::move(full), OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{},
-        std::vector<PublicKeyHash>{}, OverlayMemberCertificate{}, std::make_unique<Overlays::Callback>(),
-        OverlayPrivacyRules{}, "address-test", opts);
+        local, std::move(full), OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{}, std::vector<PublicKeyHash>{},
+        OverlayMemberCertificate{}, std::make_unique<Overlays::Callback>(), OverlayPrivacyRules{}, "address-test",
+        opts);
     overlay = own.get();
     td::actor::send_closure(manager, &OverlayManager::register_overlay, local, overlay_id, OverlayMemberCertificate{},
                             std::move(own));
