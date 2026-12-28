@@ -127,6 +127,12 @@ vault delete transit/keys/<id>
 
 An interrupted `delete()` can leave the metadata without the secret. Call `delete()` again to remove it.
 
+If the metadata was removed with a plain `vault kv delete`, the server keeps its old versions, and this ID can no longer be stored, generated or deleted. Remove the rest of the metadata. If the secret is still there, the entry is then an unfinished one, as described above:
+
+```bash
+vault kv metadata delete secret/transit-metadata/<id>
+```
+
 **Calls at the same time.** A new entry never replaces one that another client stores meanwhile, and the call that comes too late fails. If another client deletes an entry and stores a new one under the same ID while a `put()` or `generate_secret()` is still running, the new secret can end up with the metadata of the older call.
 
 The token needs read access to `transit/keys/<id>`, `secret/data/transit-metadata/<id>` and `secret/data/blobs/<id>` to store or generate secrets of either kind.
