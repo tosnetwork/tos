@@ -61,6 +61,29 @@ To propose either value, use `tosctl vote offer create --param 49` or
 To inspect the adopted value, use `tosctl config-param 49` or
 `tosctl config-param 50` against a verified masterchain state.
 
+## ConfigParam 46
+
+`val_registry_config_v1#01 contract_address:bits256` holds the account id, on the
+masterchain, of the contract in which validators register their network addresses.
+
+The parameter is optional. It is absent at genesis and is listed neither as mandatory
+(ConfigParam 9) nor as critical (ConfigParam 10), so an ordinary vote adds, changes or
+removes it. The zero address is a valid value that readers treat like an absent
+parameter: `block::Config::get_validator_registry_address` returns no address for both.
+The node does not check that the address holds a contract, and the value has no effect
+on the validity of any other data.
+
+Every validator must run a node with this schema before a value is proposed. A node
+without it finds no constructor for 46 and refuses the whole configuration, so once the
+parameter is set that validator can neither produce masterchain blocks nor accept those
+of others. No validator reports its schema, so `tosctl vote offer create --param 46`
+refuses unless the operator passes `--assume-all-validators-upgraded`.
+
+The configuration contract does not check the shape of a proposed value. A value with
+another size, tag or number of references fails validation at the moment it is
+installed, and the masterchain block that would install it cannot be produced. `tosctl
+vote offer create` refuses such a value.
+
 ## ConfigParam 8
 
 `ConfigParam 8` is the `GlobalVersion`: `version:uint32 capabilities:uint64`. It is
@@ -356,6 +379,7 @@ of the same document gives the bound and the order the two move in.
 | 43 | `SizeLimitsConfig` | account/message/state size limits; v3 also carries `out_msg_queue_size_hard_limit` / `out_msg_queue_size_soft_limit`, the outbound message queue bounds of a shard (genesis 18000 / 12000, see [GlobalVersions.md](GlobalVersions.md)) |
 | 44 | `SuspendedAddressList` | suspended (blocked) addresses |
 | 45 | `PrecompiledContractsConfig` | precompiled-contract registry |
+| 46 | `ValRegistryConfig` | address of the validator registry contract, see [ConfigParam 46](#configparam-46) |
 
 ### Queue-limit proposals and collator settings
 

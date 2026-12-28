@@ -399,7 +399,7 @@ class RecordingPeerPair : public adnl::AdnlPeerPair {
   }
   void send_messages(std::vector<adnl::OutboundAdnlMessage>) override {
   }
-  void get_peer_node(td::Promise<adnl::AdnlNode> promise) override {
+  void get_peer_node(bool, td::Promise<adnl::AdnlNode> promise) override {
     promise.set_error(td::Status::Error("not available in the test double"));
   }
   void send_query(std::string, td::Promise<td::BufferSlice> promise, td::Timestamp, td::BufferSlice,
