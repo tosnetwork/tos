@@ -41,6 +41,7 @@
 #include <malloc.h>
 #endif
 
+#include "../published-value.h"
 #include "adnl/adnl-network-manager.h"
 #include "adnl/adnl-peer-table.h"
 #include "adnl/adnl-peer-table.hpp"
@@ -6865,14 +6866,15 @@ TEST(QuicIpAllowlist, UnlistedDatagramsAreNotParsedForTheLog) {
     std::mutex mutex_;
     std::string batch_;
   };
-  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+  // Both are changed while no server runs.
+  BatchLog log;
+  auto verbosity = GET_VERBOSITY_LEVEL();
+  SET_VERBOSITY_LEVEL(verbosity_DEBUG);
+  SCOPE_EXIT {
+    SET_VERBOSITY_LEVEL(verbosity);
+  };
+  run_raw_quic_test([&log](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
     auto server = co_await t.create_endpoint(with_allowlist(quic_test_options(), allow_only({})));
-    BatchLog log;
-    auto verbosity = GET_VERBOSITY_LEVEL();
-    SET_VERBOSITY_LEVEL(verbosity_DEBUG);
-    SCOPE_EXIT {
-      SET_VERBOSITY_LEVEL(verbosity);
-    };
     int fd = bound_udp_socket("127.0.0.1", 0);
     // A long header, version 1, with two connection ids of eight bytes.
     std::string datagram =
@@ -7174,9 +7176,10 @@ class DroppedDatagramLog final : public td::LogInterface {
 
 // Strangers cannot fill the log: a minute of their datagrams is one line.
 TEST(QuicIpAllowlist, DroppedDatagramsAreLoggedOncePerMinute) {
+  // Installed while no server runs.
+  DroppedDatagramLog log;
   run_raw_quic_test(
-      [](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
-        DroppedDatagramLog log;
+      [&log](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
         auto server = co_await t.create_endpoint(with_allowlist(quic_test_options(), allow_only({})));
         int fd = bound_udp_socket("127.0.0.1", 0);
         std::string datagram(64, 'x');
@@ -7875,6 +7878,21 @@ TEST(QuicPathRecord, TheTableAtTheTimeOfTheAnswerCounts) {
 }
 
 TEST(QuicPathRecord, AOneWayMessageIsNoProof) {
+  class MessageCallback final : public tos::adnl::Adnl::Callback {
+   public:
+    explicit MessageCallback(std::shared_ptr<PublishedValue<std::string>> message) : message_(std::move(message)) {
+    }
+    void receive_message(tos::adnl::AdnlNodeIdShort, tos::adnl::AdnlNodeIdShort, td::BufferSlice data) override {
+      message_->set(data.as_slice().str());
+    }
+    void receive_query(tos::adnl::AdnlNodeIdShort, tos::adnl::AdnlNodeIdShort, td::BufferSlice,
+                       td::Promise<td::BufferSlice> promise) override {
+      promise.set_error(td::Status::Error("only messages are expected"));
+    }
+
+   private:
+    std::shared_ptr<PublishedValue<std::string>> message_;
+  };
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     auto a = co_await t.create_node("message-a", next_free_port());
     auto b = co_await t.create_node("message-b", next_free_port());
@@ -7882,8 +7900,13 @@ TEST(QuicPathRecord, AOneWayMessageIsNoProof) {
     t.add_peer(a, b);
     co_await set_endpoints(a, EndpointSource::registry, 1, {{b.id, quic_address(b)}});
     co_await set_endpoints(b, EndpointSource::registry, 1, {{a.id, quic_address(a)}});
-    t.send_message(a, b, "news");
-    co_await poll_until([&] { return !b.received_messages->empty(); }, 10.0, "the message");
+    auto message = std::make_shared<PublishedValue<std::string>>();
+    td::actor::send_closure(b.adnl, &tos::adnl::Adnl::subscribe, b.id, "N", std::make_unique<MessageCallback>(message));
+    // Answered once the subscription is in place.
+    co_await td::actor::ask(peer_table(b), &tos::adnl::AdnlPeerTable::set_quic_search_allowed, 1, true);
+    td::actor::send_closure(a.quic_sender, &tos::quic::QuicSender::send_message, a.id, b.id, td::BufferSlice("News"));
+    co_await poll_until([&] { return message->has_value(); }, 10.0, "the message");
+    ASSERT_EQ("News", **message);
     ASSERT_TRUE(!(co_await path_record(a, a.id, b.id)).out);
     ASSERT_TRUE(!(co_await path_record(b, b.id, a.id)).in);
     co_return td::Unit{};
