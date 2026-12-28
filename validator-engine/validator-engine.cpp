@@ -2511,21 +2511,7 @@ void ValidatorEngine::start_quic() {
   started_quic();
 }
 
-// Overlay certificates are pushed over QUIC between identities of this engine and of its peers. Overlays register
-// the identities they use, but the pushes must work whether or not an overlay of that identity exists, so the engine
-// registers its own: full node, collators and validators. Registering twice is harmless. The identity must have been
-// added to ADNL before.
-void ValidatorEngine::add_quic_id(tos::adnl::AdnlNodeIdShort id) {
-  if (!quic_.empty()) {
-    td::actor::send_closure(quic_, &tos::quic::QuicSender::add_id, id);
-  }
-}
-
 void ValidatorEngine::started_quic() {
-  // Validator identities of the local configuration are known before QUIC exists.
-  for (const auto &[id, _] : local_validator_adnl_ids_) {
-    add_quic_id(id);
-  }
   start_overlays();
 }
 
@@ -3359,9 +3345,6 @@ void ValidatorEngine::register_fast_sync_certificate_callback(tos::adnl::AdnlNod
   if (registered_fast_sync_certificate_callback_[adnl_id]++ > 0) {
     return;
   }
-  // Every identity certificates are pushed to passes here: the full node's, also for shard certificates, and the
-  // collators'.
-  add_quic_id(adnl_id);
   class Callback : public tos::adnl::Adnl::Callback {
    public:
     explicit Callback(td::actor::ActorId<ValidatorEngine> validator_engine)
@@ -3639,8 +3622,6 @@ void ValidatorEngine::issue_fast_sync_overlay_certificates() {
   // Receivers accept pushed certificates only from validator transport identities, and the issuer
   // key is this validator's transport identity, so the certificate is sent from it.
   auto src = tos::adnl::AdnlNodeIdShort{issue_by};
-  // Repeated with every push, in case the registration failed before.
-  add_quic_id(src);
   td::int32 expire_at = static_cast<td::int32>(td::Clocks::system()) + 3600;
   for (auto &client : config_.fast_sync_overlay_clients) {
     issue_fast_sync_overlay_certificate(
@@ -3734,8 +3715,6 @@ void ValidatorEngine::issue_shard_overlay_certificates() {
   // Sent from this validator's transport identity, which receivers in accept-from-any-validator
   // mode require.
   auto src = tos::adnl::AdnlNodeIdShort{issue_by};
-  // Repeated with every push, in case the registration failed before.
-  add_quic_id(src);
   auto expire_at = static_cast<td::uint32>(td::Clocks::system() + 3600);
   auto max_size = tos::overlay::Overlays::max_fec_broadcast_size();
   LOG(INFO) << "shard overlay cert issue scan issuer=" << issue_by << " targets=" << auto_sign_adnls_.size()
@@ -3744,8 +3723,8 @@ void ValidatorEngine::issue_shard_overlay_certificates() {
     auto signed_key = target.pubkey_hash();
     for (auto shard : shards) {
       td::actor::send_closure(
-          full_node_, &tos::validator::fullnode::FullNode::sign_shard_overlay_certificate, shard, signed_key, expire_at,
-          max_size,
+          full_node_, &tos::validator::fullnode::FullNode::sign_shard_overlay_certificate, shard, signed_key,
+          expire_at, max_size,
           [src, target, shard, signed_key, issue_by, expire_at, max_size,
            quic = quic_.get()](td::Result<td::BufferSlice> R) mutable {
             if (R.is_error()) {
@@ -3842,7 +3821,6 @@ void ValidatorEngine::update_local_pq_validator_adnl_ids() {
 
 void ValidatorEngine::add_local_validator_adnl_id(tos::adnl::AdnlNodeIdShort id) {
   tos::validator::add_validator_adnl_reference(local_validator_adnl_ids_, id);
-  add_quic_id(id);
   if (!full_node_.empty()) {
     td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::add_validator_adnl_id, id);
   }
