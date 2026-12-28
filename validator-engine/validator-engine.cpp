@@ -5195,15 +5195,15 @@ void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_getAddres
     promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
     return;
   }
-  td::actor::send_closure(validator_manager_, &tos::validator::ValidatorManagerInterface::get_registry_report,
-                          [promise = std::move(promise)](td::Result<tos::validator::RegistryReport> R) mutable {
-                            if (R.is_error()) {
-                              promise.set_value(create_control_query_error(R.move_as_error()));
-                              return;
-                            }
-                            promise.set_value(
-                                tos::serialize_tl_object(tos::validator::create_address_status(R.ok()), true));
-                          });
+  td::actor::send_closure(
+      validator_manager_, &tos::validator::ValidatorManagerInterface::get_registry_report,
+      [promise = std::move(promise)](td::Result<tos::validator::RegistryReport> R) mutable {
+        if (R.is_error()) {
+          promise.set_value(create_control_query_error(R.move_as_error()));
+          return;
+        }
+        promise.set_value(tos::serialize_tl_object(tos::validator::create_address_status(R.ok()), true));
+      });
 }
 
 void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_checkDhtServers &query, td::BufferSlice data,

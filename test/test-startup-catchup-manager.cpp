@@ -960,9 +960,8 @@ class Fixture {
     });
   }
   void set_registry_local(RegistryLocal local) {
-    scheduler_.step([&] {
-      td::actor::send_closure(manager_, &ValidatorManagerInterface::set_registry_local, std::move(local));
-    });
+    scheduler_.step(
+        [&] { td::actor::send_closure(manager_, &ValidatorManagerInterface::set_registry_local, std::move(local)); });
   }
   void archive_block(BlockIdExt id, UnixTime unix_time, LogicalTime lt) {
     ask<td::Unit>([&](td::Promise<td::Unit> p) {

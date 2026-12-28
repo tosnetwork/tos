@@ -887,7 +887,8 @@ td::Status ShowRegistryQuery::receive(td::BufferSlice data) {
     out << "this node is not bound to a validator\n";
     return td::Status::OK();
   }
-  out << "validator=" << f->validator_id_.to_hex() << " row=" << (f->row_state_.empty() ? "not_in_a_set" : f->row_state_)
+  out << "validator=" << f->validator_id_.to_hex()
+      << " row=" << (f->row_state_.empty() ? "not_in_a_set" : f->row_state_)
       << " operator=" << (f->operator_.is_zero() ? std::string("none") : "-1:" + f->operator_.to_hex()) << "\n";
   out << "registered=" << address(f->registered_ip_, f->registered_port_)
       << " configured=" << address(f->configured_ip_, f->configured_port_)
