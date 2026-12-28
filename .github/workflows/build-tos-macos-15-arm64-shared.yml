@@ -4,7 +4,7 @@ name: MacOS-15 TOS build (shared, arm64)
 # The Linux shared and integration workflows cover validator operation.
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feat/validator-isolation]
     types: [opened, reopened, synchronize, ready_for_review]
   push:
     branches: [main]

@@ -24,7 +24,7 @@ name: Network safety ASAN
 
 on:
   pull_request:
-    branches: [master, testnet, main]
+    branches: [master, testnet, main, feat/validator-isolation]
     types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - '.github/scripts/ubuntu-install.sh'
