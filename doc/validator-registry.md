@@ -137,7 +137,8 @@ The debt is checked when a message arrives, not when the balance runs out:
 
 A plain deposit that covers the debt keeps a contract that is not frozen yet, however late
 it is. A frozen one also needs its last code and data, as the StateInit of the plain deposit;
-then all rows are back. With the bounce flag the same message would delete it once the debt
+then all rows are back. That deposit must also leave something for gas: exactly the debt
+clears it but leaves the contract frozen. With the bounce flag the same message would delete it once the debt
 is above 1 TOS. Since any message from anyone can do that, count on restoring only up to
 1 TOS of debt. With 21 rows that is about 16 days after the freeze becomes possible: with
 10 TOS, the contract can be frozen from about day 176 and deleted from about day 192.
