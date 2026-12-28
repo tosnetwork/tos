@@ -126,6 +126,8 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
 
   virtual void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) = 0;
   virtual void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) = 0;
+  // The shard actor of this number has stopped, and its public overlay is deleted.
+  virtual void shard_actor_gone(td::uint64 number) = 0;
   // A whole broadcast in an internal overlay whose sender is no validator. The
   // answer says whether it may be delivered and passed on.
   virtual void check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) {

@@ -565,6 +565,8 @@ class HoldingFullNode final : public FullNode {
   }
   void receive_fast_sync_external(PublicKeyHash, td::BufferSlice) override {
   }
+  void shard_actor_gone(td::uint64) override {
+  }
   void set_validator_telemetry_filename(std::string) override {
   }
   void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayMemberCertificate) override {

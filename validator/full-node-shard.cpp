@@ -524,6 +524,12 @@ void FullNodeShardImpl::tear_down() {
   build_record_overlay_withdrawn();
   td::actor::send_closure(overlays_, &tos::overlay::Overlays::delete_numbered_overlay, adnl_id_, overlay_id_,
                           overlay_owner_number_);
+  if (!full_node_.empty()) {
+    td::actor::send_closure(overlays_, &tos::overlay::Overlays::confirm_previous,
+                            [full_node = full_node_, number = overlay_owner_number_](td::Result<td::Unit>) {
+                              td::actor::send_closure(full_node, &FullNode::shard_actor_gone, number);
+                            });
+  }
 }
 
 void FullNodeShardImpl::sign_new_certificate(PublicKeyHash sign_by) {

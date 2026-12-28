@@ -137,6 +137,17 @@ class FullNodeImpl : public FullNode {
 
   void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) override;
   void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) override;
+  void shard_actor_gone(td::uint64 number) override;
+
+  // The node starts in the public overlays. After `leave_public_overlays` it is
+  // in none of them until `join_public_overlays`. `done` is answered once every
+  // overlay is deleted; an error means that the node has not left, has been told
+  // to join again, or has been asked to leave once more. A network without a
+  // validator registry has no other way to reach the validators, so there the
+  // node does not leave. Joining starts at once and has no answer.
+  void leave_public_overlays(td::Promise<td::Unit> done);
+  void join_public_overlays();
+
   void check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) override;
   const ExternalMessageStats& external_message_stats() const {
     return external_message_stats_;
@@ -210,6 +221,12 @@ class FullNodeImpl : public FullNode {
   td::actor::ActorId<FullNodeShard> get_shard(ShardIdFull shard, bool historical = false);
   std::map<ShardIdFull, ShardInfo> shards_;
   td::uint64 last_shard_actor_number_ = 0;
+  // Every shard actor whose overlay may still exist: running or stopping.
+  std::set<td::uint64> shard_actors_;
+  bool public_overlays_left_ = false;
+  td::Promise<td::Unit> leave_done_;
+  void finish_leaving();
+  bool has_validator_registry_ = false;
   int wc_monitor_min_split_ = 0;
 
   td::actor::ActorId<keyring::Keyring> keyring_;
