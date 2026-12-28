@@ -1334,6 +1334,8 @@ void jump_time_by(double dt) {
 
 // The rule by which a node is dialed. The registry status compares it with the registered address.
 TEST(QuicSender, DialedAddresses) {
+  using namespace tos;
+  using quic::QuicSender;
   auto ip = [](int port) {
     td::IPAddress address;
     address.init_ipv4_port("8.8.8.8", port).ensure();
