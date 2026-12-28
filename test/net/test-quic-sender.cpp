@@ -7744,6 +7744,8 @@ TEST(QuicReplace, ADialThatIsNotWantedAnyMoreEnds) {
       ASSERT_EQ(1u, co_await connections_between(a, a, b));
       ASSERT_EQ(1u, co_await connections_between(b, a, b));
       ASSERT_EQ((co_await t.send_query_ex(a, b, "still", 5.0, 1024)).as_slice(), td::Slice("Qstill"));
+      co_await drop_connection(a, b);
+      ASSERT_TRUE((co_await std::move(unanswered).wrap()).is_error());
       co_return td::Unit{};
     });
   }
