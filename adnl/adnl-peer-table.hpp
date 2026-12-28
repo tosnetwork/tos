@@ -127,6 +127,7 @@ class AdnlPeerTableImpl : public AdnlPeerTable {
                           std::map<AdnlNodeIdShort, td::IPAddress> all, td::Promise<td::Unit> done) override;
   void set_quic_search_allowed(td::uint64 generation, bool allowed, td::Promise<td::Unit> done) override;
   void get_quic_endpoints(AdnlNodeIdShort peer_id, td::Promise<QuicEndpoints> promise) override;
+  void watch_quic_endpoints(std::function<void(QuicEndpointMap)> on_change) override;
   void search_quic_peer(AdnlNodeIdShort peer_id, td::Promise<AdnlNode> promise) override;
 
   void set_max_peer_pairs(size_t value) override {
@@ -184,6 +185,7 @@ class AdnlPeerTableImpl : public AdnlPeerTable {
   AdnlNodeIdShort proxy_addr_;
 
   QuicEndpointTable quic_endpoints_;
+  std::vector<std::function<void(QuicEndpointMap)>> quic_endpoint_watchers_;
   NumberedSetting<bool> quic_search_allowed_{true};
   // DHT searches running or finished less than QUIC_SEARCH_INTERVAL ago.
   struct QuicSearch {

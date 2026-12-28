@@ -135,6 +135,9 @@ class AdnlPeerTable : public Adnl {
   // NumberedSetting for the generation. It is allowed from the start.
   virtual void set_quic_search_allowed(td::uint64 generation, bool allowed, td::Promise<td::Unit> done) = 0;
   virtual void get_quic_endpoints(AdnlNodeIdShort peer_id, td::Promise<QuicEndpoints> promise) = 0;
+  // Calls `on_change` with every stated address now and after each change of one. The watcher is kept for
+  // the life of the table, so it is for the senders of this node, of which there is a fixed number.
+  virtual void watch_quic_endpoints(std::function<void(QuicEndpointMap)> on_change) = 0;
   // Asks the DHT for the peer's address even if one is known. For a caller that has found the known
   // ones dead. A peer is searched for once in 30 seconds; other requests in that time share the result.
   virtual void search_quic_peer(AdnlNodeIdShort peer_id, td::Promise<AdnlNode> promise) = 0;

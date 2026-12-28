@@ -65,7 +65,17 @@ struct QuicEndpoints {
 
   // The replaced address that is still worth a dial. Of two, the one replaced last.
   std::optional<QuicEndpoint> previous() const;
+
+  // The entry that says where the peer is: the registry's, or the custom one if the registry has none.
+  const QuicEndpointEntry *authoritative() const;
+  // The version of that entry `address` stands for: its current one, or the one before while that one
+  // lives. 0 for any other address, which proves nothing about the entry.
+  td::uint64 version_of(const td::IPAddress &address) const;
+  // The same for where a peer dials from: its port says nothing, so only the IP address counts.
+  td::uint64 version_of_source(const td::IPAddress &address) const;
 };
+
+using QuicEndpointMap = std::map<AdnlNodeIdShort, QuicEndpoints>;
 
 // The stated QUIC addresses of peers. Each source replaces its whole table at once, and each has its
 // own generations, see NumberedSetting. An address here tells where to dial, never who belongs to a
@@ -84,6 +94,11 @@ class QuicEndpointTable {
   td::Status set(QuicEndpointSource source, td::uint64 generation, Addresses all);
 
   QuicEndpoints get(AdnlNodeIdShort peer) const;
+  QuicEndpointMap get_all() const;
+  // Rises whenever an entry is added, changed or removed.
+  td::uint64 revision() const {
+    return revision_;
+  }
 
  private:
   struct Source {
@@ -97,6 +112,7 @@ class QuicEndpointTable {
   // One counter for both sources and all peers, so an entry that comes back later, or one that takes
   // over from the other source, never reuses a version.
   td::uint64 last_version_ = 0;
+  td::uint64 revision_ = 0;
 };
 
 }  // namespace adnl

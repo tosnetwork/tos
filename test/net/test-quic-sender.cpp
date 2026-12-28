@@ -323,6 +323,14 @@ struct QuicSenderTest : QuicSender {
   static double backoff_delay(QuicSender& sender, AdnlPath path) {
     return sender.dial_backoff_.delay(path);
   }
+  static std::string outbound_address(QuicSender& sender, AdnlPath path) {
+    auto it = sender.outbound_.find(path);
+    return it == sender.outbound_.end() || !it->second->is_ready ? "" : PSTRING() << it->second->remote;
+  }
+  static std::string outbound_cid(QuicSender& sender, AdnlPath path) {
+    auto it = sender.outbound_.find(path);
+    return it == sender.outbound_.end() ? "" : PSTRING() << it->second->cid;
+  }
   // Closes every connection of the path without telling the peer.
   static void close_path(QuicSender& sender, AdnlPath path) {
     for (auto* connections : {&sender.outbound_, &sender.inbound_}) {
@@ -6538,9 +6546,9 @@ td::actor::Task<td::Result<tos::quic::QuicConnectionId>> dial(RawQuicEndpoint& f
 // datagrams reach the server from another address, as they do when a peer's own address changes.
 class MovingRelay {
  public:
-  MovingRelay(int server_port, const std::string& first_ip, const std::string& second_ip)
+  MovingRelay(int server_port, const std::string& first_ip, const std::string& second_ip, int port = 0)
       : server_port_(server_port)
-      , client_fd_(bound_udp_socket("127.0.0.1", 0))
+      , client_fd_(bound_udp_socket("127.0.0.1", port))
       , server_fds_{bound_udp_socket(first_ip, 0), bound_udp_socket(second_ip, 0)} {
     port_ = local_port(client_fd_);
     thread_ = std::thread([this] { run(); });
@@ -7270,6 +7278,345 @@ TEST(QuicDial, AWrongStatedAddressCostsOneAttempt) {
     }
     co_return td::Unit{};
   });
+}
+
+using PathRecord = tos::quic::QuicSender::PathRecord;
+
+td::actor::Task<PathRecord> path_record(TestNode& node, tos::adnl::AdnlNodeIdShort local,
+                                        tos::adnl::AdnlNodeIdShort peer) {
+  auto records = co_await td::actor::ask(node.quic_sender, &tos::quic::QuicSender::get_path_records, local,
+                                         std::vector<tos::adnl::AdnlNodeIdShort>{peer});
+  ASSERT_EQ(1u, records.size());
+  ASSERT_TRUE(records[0].local == local && records[0].peer == peer);
+  co_return std::move(records[0]);
+}
+
+td::actor::Task<std::string> outbound_address(TestNode& from, TestNode& to) {
+  std::string result;
+  td::actor::send_lambda(from.quic_sender, [&] {
+    result = tos::quic::QuicSenderTest::outbound_address(from.quic_sender.get_actor_unsafe(), {from.id, to.id});
+  });
+  co_await sender_barrier(from);
+  co_return result;
+}
+
+td::actor::Task<td::Unit> wait_outbound_address(TestNode& from, TestNode& to, std::string expected) {
+  auto deadline = td::Timestamp::in(10.0);
+  while (co_await outbound_address(from, to) != expected) {
+    ASSERT_TRUE(!deadline.is_in_past());
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.01));
+  }
+  co_return td::Unit{};
+}
+
+std::string address_str(const td::IPAddress& address) {
+  return PSTRING() << address;
+}
+
+td::IPAddress loopback_address(const std::string& ip, int port) {
+  td::IPAddress result;
+  result.init_ipv4_port(ip, port).ensure();
+  return result;
+}
+
+// The peer's address changes while a connection to the old one is alive. The new address is dialled
+// beside it, takes over once it works, and the old connection closes on both sides. A query the peer has
+// not answered there fails, and asking again works.
+TEST(QuicReplace, ALiveConnectionMovesToTheNewAddress) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("move-a", next_free_port());
+    auto b = co_await t.create_node("move-b", next_free_port());
+    t.set_never_respond(b);
+    co_await wait_local_id_registered(t, a, "move-ready");
+    co_await set_endpoints(a, EndpointSource::registry, 1, {{b.id, quic_address(b)}});
+    ASSERT_EQ((co_await t.send_query_ex(a, b, "old", 20.0, 1024)).as_slice(), td::Slice("Qold"));
+    auto unanswered = t.send_never_respond_query(a, b, "waits", 1000.0, 1024).start_immediate();
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.2));
+    ASSERT_TRUE(!unanswered.await_ready());
+
+    // The same peer behind another port.
+    MovingRelay relay(b.port + kQuicPortOffset, "127.0.0.1", "127.0.0.1");
+    auto new_address = loopback_address("127.0.0.1", relay.port());
+    co_await set_endpoints(a, EndpointSource::registry, 2, {{b.id, new_address}});
+    co_await wait_outbound_address(a, b, address_str(new_address));
+    ASSERT_TRUE((co_await std::move(unanswered).wrap()).is_error());
+    for (int i = 0; i < 5; i++) {
+      ASSERT_EQ((co_await t.send_query_ex(a, b, "new", 5.0, 1024)).as_slice(), td::Slice("Qnew"));
+      co_await td::actor::coro_sleep(td::Timestamp::in(0.05));
+    }
+    ASSERT_EQ(address_str(new_address), co_await outbound_address(a, b));
+    auto record = co_await path_record(a, a.id, b.id);
+    ASSERT_EQ(record.current_version, record.out->version);
+    ASSERT_TRUE(record.out->remote == new_address);
+    // One connection is left on each side.
+    for (auto* node : {&a, &b}) {
+      auto stats = co_await td::actor::ask(node->quic_sender, &tos::quic::QuicSender::collect_stats);
+      size_t between = 0;
+      for (const auto& [path, entry] : stats.per_path) {
+        if (path == std::pair{a.id, b.id} || path == std::pair{b.id, a.id}) {
+          between += entry.server_stats.total_conns;
+        }
+      }
+      ASSERT_EQ(1u, between);
+    }
+    co_return td::Unit{};
+  });
+}
+
+// The old address is dead, so the peer cannot tell this node that the old connection is over. It closes
+// here all the same as soon as the new one is up, and does not keep its queries until they time out.
+TEST(QuicReplace, TheOldConnectionClosesWithoutThePeer) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("alone-a", next_free_port());
+    auto b = co_await t.create_node("alone-b", next_free_port());
+    t.set_never_respond(b);
+    co_await wait_local_id_registered(t, a, "alone-ready");
+    auto relay = std::make_unique<MovingRelay>(b.port + kQuicPortOffset, "127.0.0.1", "127.0.0.1");
+    co_await set_endpoints(a, EndpointSource::registry, 1, {{b.id, loopback_address("127.0.0.1", relay->port())}});
+    ASSERT_EQ((co_await t.send_query_ex(a, b, "old", 20.0, 1024)).as_slice(), td::Slice("Qold"));
+    auto unanswered = t.send_never_respond_query(a, b, "waits", 1000.0, 1024).start_immediate();
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.2));
+
+    relay = nullptr;
+    co_await set_endpoints(a, EndpointSource::registry, 2, {{b.id, quic_address(b)}});
+    td::Timer timer;
+    ASSERT_TRUE((co_await std::move(unanswered).wrap()).is_error());
+    ASSERT_TRUE(timer.elapsed() < 3.0);
+    ASSERT_EQ(address_str(quic_address(b)), co_await outbound_address(a, b));
+    co_return td::Unit{};
+  });
+}
+
+// The peer registers its new address five minutes before it moves there. Nothing breaks meanwhile: the
+// old connection stays in use, and the new address is tried every 30 seconds. An answer on the old
+// connection is no proof of the new address.
+TEST(QuicReplace, ANewAddressMayBeStatedBeforeThePeerIsThere) {
+  run_test(
+      [](TestRunner& t) -> td::actor::Task<td::Unit> {
+        auto a = co_await t.create_node("early-a", next_free_port());
+        auto b = co_await t.create_node("early-b", next_free_port());
+        co_await wait_local_id_registered(t, a, "early-ready");
+        co_await set_endpoints(a, EndpointSource::registry, 1, {{b.id, quic_address(b)}});
+        ASSERT_EQ((co_await t.send_query_ex(a, b, "old", 20.0, 1024)).as_slice(), td::Slice("Qold"));
+        auto old_version = (co_await path_record(a, a.id, b.id)).current_version;
+
+        int new_port = next_free_port();
+        auto empty = std::make_unique<DeadEnd>(new_port);
+        auto new_address = empty->address();
+        co_await set_endpoints(a, EndpointSource::registry, 2, {{b.id, new_address}});
+        size_t attempts = 0;
+        for (int elapsed = 0; elapsed < 300; elapsed += 10) {
+          co_await td::actor::coro_sleep(td::Timestamp::in(0.05));
+          attempts += empty->datagrams() > 0;
+          ASSERT_EQ((co_await t.send_query_ex(a, b, "meanwhile", 5.0, 1024)).as_slice(), td::Slice("Qmeanwhile"));
+          ASSERT_EQ(address_str(quic_address(b)), co_await outbound_address(a, b));
+          jump_time_by(10.0);
+        }
+        ASSERT_TRUE(attempts >= 9 && attempts <= 22);  // each dial sends in one or two of the ten-second steps
+        auto record = co_await path_record(a, a.id, b.id);
+        ASSERT_TRUE(record.current_version > old_version);
+        ASSERT_EQ(old_version, record.out->version);
+        ASSERT_EQ(0u, co_await dial_backoffs(a));
+
+        empty = nullptr;
+        MovingRelay relay(b.port + kQuicPortOffset, "127.0.0.1", "127.0.0.1", new_port);
+        for (int i = 0; i < 5; i++) {
+          jump_time_by(10.0);
+          co_await td::actor::coro_sleep(td::Timestamp::in(0.2));
+          ASSERT_EQ((co_await t.send_query_ex(a, b, "alive", 5.0, 1024).wrap()).is_ok(), true);
+        }
+        co_await wait_outbound_address(a, b, address_str(new_address));
+        ASSERT_EQ((co_await t.send_query_ex(a, b, "moved", 5.0, 1024)).as_slice(), td::Slice("Qmoved"));
+        record = co_await path_record(a, a.id, b.id);
+        ASSERT_EQ(record.current_version, record.out->version);
+        co_return td::Unit{};
+      },
+      5000.0);
+}
+
+// The old address is dialled for ten minutes after it was replaced, and a connection to it outlives
+// that time: only new dials stop.
+TEST(QuicReplace, ThePreviousAddressIsDialledForTenMinutes) {
+  run_test(
+      [](TestRunner& t) -> td::actor::Task<td::Unit> {
+        auto a = co_await t.create_node("previous-a", next_free_port());
+        auto b = co_await t.create_node("previous-b", next_free_port());
+        co_await wait_local_id_registered(t, a, "previous-ready");
+        co_await allow_search(a, 1, false);
+        co_await set_endpoints(a, EndpointSource::registry, 1, {{b.id, quic_address(b)}});
+        ASSERT_EQ((co_await t.send_query_ex(a, b, "old", 20.0, 1024)).as_slice(), td::Slice("Qold"));
+        DeadEnd dead(next_free_port());
+        co_await set_endpoints(a, EndpointSource::registry, 2, {{b.id, dead.address()}});
+        auto changed_at = td::Time::now();
+        // The first dial after a change begins with the new address; this one uses that up.
+        co_await drop_connection(a, b);
+        dead.datagrams();
+        auto query = t.send_query_ex(a, b, "both", 100.0, 1024).start_immediate();
+        co_await expect_dial_and_skip(dead, {});
+        ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qboth"));
+
+        // One second before the ten minutes are over.
+        for (int second = 10; second < 599; second += 10) {
+          jump_time_to(changed_at + second);
+          ASSERT_EQ((co_await t.send_query_ex(a, b, "keep", 5.0, 1024)).as_slice(), td::Slice("Qkeep"));
+        }
+        jump_time_to(changed_at + 599.0);
+        co_await drop_connection(a, b);
+        ASSERT_EQ((co_await t.send_query_ex(a, b, "just", 0.9, 1024)).as_slice(), td::Slice("Qjust"));
+
+        jump_time_to(changed_at + 600.0);
+        ASSERT_EQ((co_await t.send_query_ex(a, b, "alive", 5.0, 1024)).as_slice(), td::Slice("Qalive"));
+        co_await drop_connection(a, b);
+        dead.datagrams();
+        query = t.send_query_ex(a, b, "late", 100.0, 1024).start_immediate();
+        co_await expect_dial_and_skip(dead, {});
+        ASSERT_TRUE((co_await std::move(query).wrap()).is_error());
+        co_return td::Unit{};
+      },
+      5000.0);
+}
+
+// What the peer asked before its address changed proves nothing about the new address, and what it asks
+// afterwards does, if it comes from there.
+TEST(QuicPathRecord, AnInboundProofIsAboutTheAddressOfItsTime) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("in-a", next_free_port());
+    auto b = co_await t.create_node("in-b", next_free_port());
+    t.add_peer(a, b);
+    co_await set_endpoints(b, EndpointSource::registry, 1, {{a.id, loopback_address("127.0.0.1", 1111)}});
+    auto record = co_await path_record(b, b.id, a.id);
+    ASSERT_TRUE(!record.in && !record.out);
+    ASSERT_EQ((co_await t.send_query(a, b, "one")).as_slice(), td::Slice("Qone"));
+    record = co_await path_record(b, b.id, a.id);
+    ASSERT_EQ(record.current_version, record.in->version);
+    ASSERT_TRUE(!record.out);
+
+    // Another port.
+    co_await set_endpoints(b, EndpointSource::registry, 2, {{a.id, loopback_address("127.0.0.1", 2222)}});
+    record = co_await path_record(b, b.id, a.id);
+    ASSERT_TRUE(record.in->version < record.current_version);
+    ASSERT_EQ((co_await t.send_query(a, b, "two")).as_slice(), td::Slice("Qtwo"));
+    record = co_await path_record(b, b.id, a.id);
+    ASSERT_EQ(record.current_version, record.in->version);
+
+    // Another IP address, from which nothing has come yet.
+    auto before = record.current_version;
+    co_await set_endpoints(b, EndpointSource::registry, 3, {{a.id, loopback_address("127.0.0.9", 2222)}});
+    ASSERT_EQ((co_await t.send_query(a, b, "three")).as_slice(), td::Slice("Qthree"));
+    record = co_await path_record(b, b.id, a.id);
+    ASSERT_TRUE(record.current_version > before);
+    ASSERT_EQ(before, record.in->version);
+
+    // A peer that leaves the table takes its record along.
+    co_await set_endpoints(b, EndpointSource::registry, 4, {});
+    auto none = co_await td::actor::ask(b.quic_sender, &tos::quic::QuicSender::get_path_records, b.id,
+                                        std::vector<tos::adnl::AdnlNodeIdShort>{a.id});
+    ASSERT_TRUE(none.empty());
+    co_await set_endpoints(b, EndpointSource::registry, 5, {{a.id, loopback_address("127.0.0.1", 1111)}});
+    ASSERT_TRUE(!(co_await path_record(b, b.id, a.id)).in);
+    co_return td::Unit{};
+  });
+}
+
+// The source of a query is where the peer is now, not where it connected from.
+TEST(QuicPathRecord, AMovedPeerIsRecordedAtItsNewAddress) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("moved-a", next_free_port());
+    auto b = co_await t.create_node("moved-b", next_free_port());
+    co_await wait_local_id_registered(t, a, "moved-ready");
+    MovingRelay relay(b.port + kQuicPortOffset, "127.0.0.2", "127.0.0.3");
+    co_await set_endpoints(a, EndpointSource::custom, 1, {{b.id, loopback_address("127.0.0.1", relay.port())}});
+    co_await set_endpoints(b, EndpointSource::registry, 1, {{a.id, loopback_address("127.0.0.3", 3333)}});
+    ASSERT_EQ((co_await t.send_query_ex(a, b, "from two", 20.0, 1024)).as_slice(), td::Slice("Qfrom two"));
+    auto record = co_await path_record(b, b.id, a.id);
+    ASSERT_EQ(0u, record.in->version);
+    ASSERT_EQ("127.0.0.2", record.in->remote.get_ip_host());
+
+    relay.move();
+    for (int i = 0; i < 3; i++) {
+      ASSERT_EQ((co_await t.send_query_ex(a, b, "from three", 5.0, 1024)).as_slice(), td::Slice("Qfrom three"));
+    }
+    record = co_await path_record(b, b.id, a.id);
+    ASSERT_EQ(record.current_version, record.in->version);
+    ASSERT_EQ("127.0.0.3", record.in->remote.get_ip_host());
+    co_return td::Unit{};
+  });
+}
+
+// Two identities of one node share an address, but not their proofs.
+TEST(QuicPathRecord, IdentitiesAreNotMixed) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("ids-a", next_free_port());
+    auto b = co_await t.create_node("ids-b", next_free_port());
+    auto second = co_await add_second_id(b);
+    t.add_peer(a, b);
+    co_await set_endpoints(b, EndpointSource::registry, 1, {{a.id, quic_address(a)}});
+    // The first identity is asked, the second one asks.
+    ASSERT_EQ((co_await t.send_query(a, b, "asked")).as_slice(), td::Slice("Qasked"));
+    auto deadline = td::Timestamp::in(5.0);
+    while (true) {
+      auto [future, promise] = td::actor::StartedTask<td::BufferSlice>::make_bridge();
+      td::actor::send_closure(b.quic_sender, &tos::quic::QuicSender::send_query, second.id, a.id, std::string("Q"),
+                              std::move(promise), td::Timestamp::in(20.0), td::BufferSlice("Qasks"));
+      auto answer = co_await std::move(future).wrap();
+      if (answer.is_ok()) {
+        break;
+      }
+      ASSERT_TRUE(TestRunner::local_id_registration_pending(answer.error()) && !deadline.is_in_past());
+      co_await td::actor::coro_sleep(td::Timestamp::in(0.02));
+    }
+    auto of_first = co_await path_record(b, b.id, a.id);
+    ASSERT_TRUE(of_first.in.has_value() && !of_first.out.has_value());
+    auto of_second = co_await path_record(b, second.id, a.id);
+    ASSERT_TRUE(!of_second.in.has_value() && of_second.out.has_value());
+    ASSERT_EQ(of_second.current_version, of_second.out->version);
+    co_return td::Unit{};
+  });
+}
+
+TEST(QuicPathRecord, AOneWayMessageIsNoProof) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("message-a", next_free_port());
+    auto b = co_await t.create_node("message-b", next_free_port());
+    co_await wait_local_id_registered(t, a, "message-ready");
+    t.add_peer(a, b);
+    co_await set_endpoints(a, EndpointSource::registry, 1, {{b.id, quic_address(b)}});
+    co_await set_endpoints(b, EndpointSource::registry, 1, {{a.id, quic_address(a)}});
+    t.send_message(a, b, "news");
+    co_await poll_until([&] { return !b.received_messages->empty(); }, 10.0, "the message");
+    ASSERT_TRUE(!(co_await path_record(a, a.id, b.id)).out);
+    ASSERT_TRUE(!(co_await path_record(b, b.id, a.id)).in);
+    co_return td::Unit{};
+  });
+}
+
+// A record is as fresh as the last answer, not as old as the connection.
+TEST(QuicPathRecord, ALongConnectionKeepsItsRecordFresh) {
+  run_test(
+      [](TestRunner& t) -> td::actor::Task<td::Unit> {
+        auto a = co_await t.create_node("long-a", next_free_port());
+        auto b = co_await t.create_node("long-b", next_free_port());
+        co_await wait_local_id_registered(t, a, "long-ready");
+        co_await set_endpoints(a, EndpointSource::registry, 1, {{b.id, quic_address(b)}});
+        co_await set_endpoints(b, EndpointSource::registry, 1, {{a.id, quic_address(a)}});
+        auto started = td::Time::now();
+        std::string first_cid;
+        while (td::Time::now() < started + 40 * 60) {
+          ASSERT_EQ((co_await t.send_query_ex(a, b, "tick", 5.0, 1024)).as_slice(), td::Slice("Qtick"));
+          std::string cid;
+          td::actor::send_lambda(a.quic_sender, [&] {
+            cid = tos::quic::QuicSenderTest::outbound_cid(a.quic_sender.get_actor_unsafe(), {a.id, b.id});
+          });
+          co_await sender_barrier(a);
+          first_cid = first_cid.empty() ? cid : first_cid;
+          ASSERT_EQ(first_cid, cid);
+          ASSERT_TRUE((co_await path_record(a, a.id, b.id)).out->at.at() > td::Time::now() - 5.0);
+          ASSERT_TRUE((co_await path_record(b, b.id, a.id)).in->at.at() > td::Time::now() - 5.0);
+          jump_time_by(10.0);
+        }
+        co_return td::Unit{};
+      },
+      5000.0);
 }
 
 int main(int argc, char* argv[]) {

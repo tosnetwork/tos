@@ -135,6 +135,9 @@ class QuicSender::ServerCallback final : public QuicServer::Callback {
     return td::Status::OK();
   }
 
+  void on_remote_address(QuicConnectionId cid, const td::IPAddress &address) override {
+    td::actor::send_closure(sender_, &QuicSender::on_remote_address, cid, address);
+  }
   void on_closed(QuicConnectionId cid) override {
     erase_connection(cid);
     td::actor::send_closure(sender_, &QuicSender::on_closed, cid);
@@ -696,6 +699,12 @@ QuicSender::Connection::~Connection() {
 
 void QuicSender::start_up() {
   AdnlSenderInterface::start_up();
+  if (!adnl_.empty()) {
+    td::actor::send_closure(adnl_, &adnl::AdnlPeerTable::watch_quic_endpoints,
+                            [self = actor_id(this)](adnl::QuicEndpointMap endpoints) {
+                              td::actor::send_closure(self, &QuicSender::on_endpoints_changed, std::move(endpoints));
+                            });
+  }
   next_memory_diagnostics_ = td::Timestamp::now();
   next_dial_backoff_gc_ = td::Timestamp::in(kDialBackoffGcPeriod);
   update_alarm();
@@ -726,6 +735,9 @@ void QuicSender::alarm() {
     gc_dial_memories();
     next_dial_backoff_gc_ = td::Timestamp::in(kDialBackoffGcPeriod);
   }
+  if (next_replacement_at_ && next_replacement_at_.is_in_past(now)) {
+    update_replacements();
+  }
   update_alarm();
   for (auto &promise : expired) {
     promise.set_error(connection_wait_timeout());
@@ -738,6 +750,7 @@ void QuicSender::alarm() {
 void QuicSender::update_alarm() {
   auto next = next_memory_diagnostics_;
   next.relax(next_dial_backoff_gc_);
+  next.relax(next_replacement_at_);
   if (!waiter_timeouts_.empty() && waiter_timeouts_.top_key() < next) {
     next = waiter_timeouts_.top_key();
   }
@@ -1050,6 +1063,7 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
     auto result = co_await dial_address(path, conn, address).wrap();
     if (result.is_ok()) {
       memory->last_success = address;
+      update_replacements(conn.get());
       co_return true;
     }
     LOG(DEBUG) << "Dial of " << path << " at " << address << " failed: " << result.error();
@@ -1110,9 +1124,145 @@ td::actor::Task<td::Unit> QuicSender::dial_address(AdnlPath path, std::shared_pt
   conn->dial_attempt = std::move(promise);
   conn->cid = connection_id;
   conn->server = server;
+  conn->remote = address;
+  auto known = endpoints_.find(path.second);
+  conn->remote_version = known == endpoints_.end() ? 0 : known->second.version_of(address);
   CHECK(by_cid_.emplace(connection_id, conn).second);
   // The server ends every handshake within 5 seconds, one way or the other.
   co_return co_await std::move(finished);
+}
+
+void QuicSender::on_endpoints_changed(adnl::QuicEndpointMap endpoints) {
+  endpoints_ = std::move(endpoints);
+  std::erase_if(path_proofs_, [&](const auto &entry) { return !endpoints_.contains(entry.first.second); });
+  update_replacements();
+}
+
+const adnl::QuicEndpointEntry *QuicSender::authoritative_endpoint(const adnl::AdnlNodeIdShort &peer) const {
+  auto it = endpoints_.find(peer);
+  return it == endpoints_.end() ? nullptr : it->second.authoritative();
+}
+
+void QuicSender::update_replacements(const Connection *just_dialled) {
+  auto target_of = [&](const AdnlPath &path) -> const adnl::QuicEndpoint * {
+    auto it = outbound_.find(path);
+    auto *entry = authoritative_endpoint(path.second);
+    if (it == outbound_.end() || !it->second->is_ready || entry == nullptr ||
+        it->second->remote == entry->current.address) {
+      return nullptr;
+    }
+    return &entry->current;
+  };
+  std::erase_if(replacements_,
+                [&](const auto &entry) { return !entry.second.dialling && target_of(entry.first) == nullptr; });
+  next_replacement_at_ = {};
+  if (endpoints_.empty()) {
+    return;
+  }
+  for (const auto &[path, connection] : outbound_) {
+    auto *target = target_of(path);
+    if (target == nullptr) {
+      continue;
+    }
+    auto [it, inserted] = replacements_.try_emplace(path);
+    auto &replacement = it->second;
+    if (connection.get() == just_dialled) {
+      replacement.next_dial_at = td::Timestamp::in(kReplacementRetryPeriod);
+    } else if (inserted || replacement.version != target->version) {
+      replacement.next_dial_at = td::Timestamp::now();
+    }
+    replacement.version = target->version;
+    if (replacement.dialling) {
+      continue;
+    }
+    // Several local identities may wait for one peer, so there can be more of them than addresses.
+    if (replacement.next_dial_at.is_in_past() && running_replacements_ < endpoints_.size()) {
+      running_replacements_++;
+      replacement.next_dial_at = td::Timestamp::in(kReplacementRetryPeriod);
+      replacement.dialling = std::make_shared<Connection>();
+      replacement.dialling->init_started = true;
+      replacement.dialling->is_outbound = true;
+      replacement.dialling->path = path;
+      replace_connection(path, replacement.dialling, target->address).start().detach("replace connection");
+      continue;
+    }
+    // One that is due but found no free slot is looked at again when a running one ends.
+    if (!replacement.next_dial_at.is_in_past()) {
+      next_replacement_at_.relax(replacement.next_dial_at);
+    }
+  }
+  update_alarm();
+}
+
+td::actor::Task<td::Unit> QuicSender::replace_connection(AdnlPath path, std::shared_ptr<Connection> fresh,
+                                                         td::IPAddress address) {
+  auto result = co_await dial_address(path, fresh, address).wrap();
+  running_replacements_--;
+  if (auto it = replacements_.find(path); it != replacements_.end() && it->second.dialling == fresh) {
+    it->second.dialling = nullptr;
+  }
+  if (result.is_error()) {
+    LOG(INFO) << "Background dial of " << path << " at " << address << " failed: " << result.error();
+  } else if (by_cid_.contains(fresh->cid)) {
+    auto it = outbound_.find(path);
+    if (it != outbound_.end() && !it->second->is_ready) {
+      // The old connection has gone meanwhile, and callers already wait for a dial of their own.
+      td::actor::send_closure(fresh->server, &QuicServer::close_connection, fresh->cid);
+    } else {
+      std::shared_ptr<Connection> old;
+      if (it != outbound_.end()) {
+        old = std::move(it->second);
+      }
+      outbound_[path] = fresh;
+      get_dial_memory(path)->last_success = address;
+      if (old) {
+        LOG(INFO) << "Connection " << path << " moved from " << old->remote << " to " << address;
+        // What still waits on the old connection fails, and its caller asks again.
+        td::actor::send_closure(old->server, &QuicServer::close_connection, old->cid);
+      }
+    }
+  }
+  update_replacements();
+  co_return td::Unit{};
+}
+
+void QuicSender::on_remote_address(QuicConnectionId cid, td::IPAddress address) {
+  if (auto it = by_cid_.find(cid); it != by_cid_.end() && !it->second->is_outbound) {
+    it->second->remote = address;
+  }
+}
+
+void QuicSender::record_answer(const Connection &connection) {
+  if (endpoints_.contains(connection.path.second)) {
+    path_proofs_[connection.path].out =
+        PathProof{.version = connection.remote_version, .remote = connection.remote, .at = td::Timestamp::now()};
+  }
+}
+
+void QuicSender::record_query(const Connection &connection) {
+  if (auto it = endpoints_.find(connection.path.second); it != endpoints_.end()) {
+    path_proofs_[connection.path].in = PathProof{.version = it->second.version_of_source(connection.remote),
+                                                 .remote = connection.remote,
+                                                 .at = td::Timestamp::now()};
+  }
+}
+
+void QuicSender::get_path_records(adnl::AdnlNodeIdShort local, std::vector<adnl::AdnlNodeIdShort> peers,
+                                  td::Promise<std::vector<PathRecord>> promise) {
+  std::vector<PathRecord> result;
+  for (const auto &peer : peers) {
+    auto *entry = authoritative_endpoint(peer);
+    if (entry == nullptr) {
+      continue;
+    }
+    PathRecord record{.local = local, .peer = peer, .current_version = entry->current.version, .out = {}, .in = {}};
+    if (auto it = path_proofs_.find({local, peer}); it != path_proofs_.end()) {
+      record.out = it->second.out;
+      record.in = it->second.in;
+    }
+    result.push_back(std::move(record));
+  }
+  promise.set_value(std::move(result));
 }
 
 std::shared_ptr<DialMemory> QuicSender::get_dial_memory(AdnlPath path) {
@@ -1317,6 +1467,7 @@ void QuicSender::on_closed(QuicConnectionId cid) {
 
 void QuicSender::on_request(std::shared_ptr<Connection> connection, QuicStreamID stream_id, tos_api::quic_query &query,
                             QuicInboundByteCharge &charge) {
+  record_query(*connection);
   on_inbound_query(connection, stream_id, std::move(query.data_), std::move(charge)).start_immediate().detach();
 }
 
@@ -1360,6 +1511,7 @@ void QuicSender::on_answer(Connection &connection, QuicStreamID stream_id, tos_a
     LOG(ERROR) << "Answer from unknown stream_id";
     return;
   }
+  record_answer(connection);
   it->second.set_result(std::move(answer.data_));
   connection.responses.erase(it);
 }
