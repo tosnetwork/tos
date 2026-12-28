@@ -127,6 +127,7 @@ jobs:
         integration_tests=(
           test/integration/test_basic.py
           test/integration/test_manager_session_identity.py
+          test/integration/test_custom_overlays_config.py
         )
         for script in "${integration_tests[@]}"; do
           echo "$script"

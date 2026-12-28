@@ -240,6 +240,8 @@ class Node {
 TEST(CustomOverlayAddresses, OnlyACompleteAddressOfOneHostIsAccepted) {
   for (const auto &[ip, port] : std::vector<std::pair<std::string, int>>{{"192.0.2.1", 0},
                                                                          {"", 1000},
+                                                                         {std::string("192.0.2.1\0", 10), 1000},
+                                                                         {std::string("192.0.2.1\0x", 11), 1000},
                                                                          {"192.0.2.1", 65536},
                                                                          {"192.0.2.1", -1},
                                                                          {"192.0.2", 1000},

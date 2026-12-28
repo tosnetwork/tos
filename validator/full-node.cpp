@@ -1116,6 +1116,9 @@ td::Result<CustomOverlayParams> CustomOverlayParams::fetch(const tos_api::engine
     c.nodes_.push_back(id);
     if (!node->quic_ip_.empty() || node->quic_port_ != 0) {
       td::IPAddress address;
+      if (node->quic_ip_.find('\0') != std::string::npos) {
+        return td::Status::Error(PSTRING() << "invalid QUIC address of " << id << ": it contains a NUL");
+      }
       TRY_STATUS_PREFIX(address.init_ipv4_port(node->quic_ip_, node->quic_port_),
                         PSTRING() << "invalid QUIC address of " << id << ": ");
       if (!adnl::is_single_host_ipv4(address.get_ipv4())) {
