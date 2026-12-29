@@ -28,6 +28,13 @@ from typing import Any, BinaryIO
 # which a counter or a state may go unread.
 INTERVAL = 5
 LONGEST_GAP = 10
+# After the validators have returned because no relay is left, in seconds: from when on every message
+# sent through a public node has to arrive, and the longest time that such a node has no new block.
+# Laid down before the first run of a node that keeps them.
+WAY_IN = 10
+NEXT_BLOCK = 30
+# So many messages have to be sent through each public node after that.
+ENOUGH = 10
 # Of a log, what is compared at each look to see that it is still the same.
 KNOWN_BYTES = 4096
 # Heights of two nodes are compared only if they were read within this time.
@@ -144,6 +151,64 @@ def keep_failures(row: Row, judge: Callable[[Row], object]):
         for check in trial.checks
         if check.good is False and not check.red
     ]
+
+
+@dataclass
+class Sent:
+    """A user message through one public node: when it went out, and when the chain had it."""
+
+    at: float
+    took: float | None = None
+    known: bool = False
+
+
+@dataclass
+class PublicNode:
+    """What was seen of one public node after all relays were gone."""
+
+    name: str
+    # From when on it has to work: the last return, or for a node that was started after that, the
+    # moment when it is in step with the chain.
+    ready: float | None = None
+    sent: list[Sent] = field(default_factory=list)
+    # When it had a new block of the masterchain.
+    blocks: list[float] = field(default_factory=list)
+    in_step: bool | None = None
+
+    def longest_without_a_block(self, until: float) -> float | None:
+        if self.ready is None:
+            return None
+        times = [self.ready, *(at for at in self.blocks if self.ready < at < until), until]
+        return max(after - before for before, after in pairwise(times))
+
+
+def judge_way_in(row: Row, node: PublicNode, back: float, now: float):
+    """Whether users get in and see the chain through this node, though there is no relay. A message
+    goes out once, so those before the return are lost. That is so by design: they are counted."""
+    early = [m for m in node.sent if m.at < back]
+    soon = [m for m in node.sent if back <= m.at and (not node.ready or m.at < node.ready + WAY_IN)]
+    counted = [m for m in node.sent if node.ready and m.at >= max(node.ready + WAY_IN, back)]
+    for what, some in (
+        ("before the last return, lost by design", early),
+        ("after it and before the limit", soon),
+    ):
+        arrived = sum(m.took is not None for m in some)
+        row.tell(f"{node.name}: messages sent {what}", f"{arrived} of {len(some)} arrived")
+    arrived = [m.took for m in counted if m.took is not None]
+    lost = any(m.known and m.took is None for m in counted)
+    whole = len(counted) >= ENOUGH and all(m.known for m in counted)
+    row.check(
+        f"{node.name}: messages sent from {WAY_IN} s after it has to work on",
+        f"{len(arrived)} of {len(counted)} on chain, slowest {max(arrived, default=0):.0f} s",
+        f"all, and at least {ENOUGH}",
+        False if lost else True if whole else None,
+    )
+    row.at_most(
+        f"{node.name}: longest time without a new block",
+        node.longest_without_a_block(now),
+        NEXT_BLOCK,
+    )
+    row.check(f"{node.name}: in step with the chain at the end", node.in_step, "yes", node.in_step)
 
 
 def judge_single(row: Row, took: Sequence[float | None], limit: float):

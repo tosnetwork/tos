@@ -55,6 +55,30 @@ class Clock:
         await self.real_sleep(0)
 
 
+class SharedClock(Clock):
+    """For several tasks at once: it goes on to the end of the shortest sleep, when all others have
+    had their turn."""
+
+    def __init__(self):
+        super().__init__()
+        self.ends: list[tuple[float, int]] = []
+        self.count: int = 0
+
+    @override
+    async def sleep(self, seconds: float):
+        self.count += 1
+        mine = (self.now + seconds, self.count)
+        self.ends.append(mine)
+        try:
+            turns = 0
+            while turns < 5:
+                await self.real_sleep(0)
+                turns = turns + 1 if min(self.ends) == mine else 0
+            self.now = max(self.now, mine[0])
+        finally:
+            self.ends.remove(mine)
+
+
 class Wallet:
     """The chain does not take the first `lost` messages. It is asked for them, and answers after
     `delay` seconds; the public node takes a message after `slow` seconds."""
@@ -66,6 +90,7 @@ class Wallet:
         self.slow: float = slow
         self.sent: list[float] = []
         self.address: str = ""
+        self.key: str = ""
 
     async def number(self) -> int:
         if self.sent:
@@ -86,6 +111,19 @@ class Wallet:
 
     async def send(self, message: object, seqno: int):
         await self.send_external(self.sign(message, seqno))
+
+
+class UserWallet(Wallet):
+    """Sends one message after the other. The chain does not take the first `lost` ones."""
+
+    @override
+    async def number(self) -> int:
+        return max(0, len(self.sent) - self.lost)
+
+    @override
+    async def send_external(self, body: int):
+        assert body == await self.number()
+        self.sent.append(self.clock.now)
 
 
 class Stages(unittest.IsolatedAsyncioTestCase):
@@ -213,7 +251,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 for number, seat in enumerate(seats, 1)
             }
             driver = self.driver("a", nodes)
-            driver.relays = ["r1", "r2"]
+            driver.relays, driver.users = ["r1", "r2"], []
             for row in ("A4", "A6", "A7", "A8", "A9"):
                 driver.rows_by_name[row] = evidence.Row(row, "")
             driver.chain.grew[-1] = [clock.now]
@@ -229,6 +267,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(rehearsal, "time", clock),
                 mock.patch.object(asyncio, "sleep", clock.sleep),
                 mock.patch.multiple(driver, halt=halt, start=ended, in_dht=ended),
+                mock.patch.object(driver, "through", mock.AsyncMock()),
                 self.assertRaises(evidence.NoRoom),
             ):
                 await (driver.a8_no_relay() if name == "A8" else driver.a9_halt())
@@ -292,6 +331,63 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 late = Wallet(clock, lost, slow=slow)
                 verdict, _ = await self.register(clock, late, Wallet(clock))
                 self.assertEqual(verdict, wanted)
+
+    async def a8_public_nodes(
+        self, lost: int = 0, stands: float = 0, level: bool = True
+    ) -> tuple[str, evidence.Row]:
+        """The last validator is back now. p has blocks again after `stands` seconds, p2 is started
+        and is in step or not. Each wallet loses its first `lost` messages through p."""
+        clock = SharedClock()
+        back = clock.now
+
+        class Public(Node):
+            def __init__(self, late: float, in_step: bool):
+                super().__init__()
+                self.late: float = late
+                self.in_step: bool = in_step
+                self.client_lock: asyncio.Lock = asyncio.Lock()
+                self.node: Any = mock.Mock(toslib_client=mock.AsyncMock())
+
+            def fresh_height(self) -> tuple[float, int, int]:
+                past = clock.now - back
+                height = 1000 + int(past) if past >= self.late else 1000
+                return clock.now, height if self.in_step else 1, 0
+
+        driver: Any = self.driver("a", {"p": Public(stands, True), "p2": Public(0, level)})
+        row = driver.rows_by_name["A8"] = evidence.Row("A8", "")
+        driver.chain.best[-1] = 1000
+        wallets = [UserWallet(clock, lost if i < 12 else 0) for i in range(24)]
+        driver.users = wallets
+
+        async def start(*_: object) -> float:
+            return clock.now
+
+        with (
+            mock.patch.object(rehearsal, "time", clock),
+            mock.patch.object(asyncio, "sleep", clock.sleep),
+            mock.patch.object(rehearsal, "transfer"),
+            mock.patch.object(rehearsal, "WalletV1", lambda *_: UserWallet(clock)),
+            mock.patch.object(rehearsal, "CATCH_UP", 100),
+            mock.patch.multiple(driver, start=start, on_chain=lambda wallet: wallet.number()),
+        ):
+            old = evidence.PublicNode("p")
+            watching = asyncio.create_task(driver.through(old, "p", wallets[:12]))
+            await driver.way_in_without_a_relay(row, back, old, watching)
+        row.finished = True
+        return row.verdict(with_red=False), row
+
+    async def test_both_public_nodes_have_to_work_without_a_relay(self):
+        cases: list[tuple[dict[str, Any], str]] = [
+            ({}, "PASS"),
+            ({"lost": 1}, "FAIL"),
+            ({"stands": 29}, "PASS"),
+            ({"stands": 31}, "FAIL"),
+            ({"level": False}, "FAIL"),
+        ]
+        for case, wanted in cases:
+            with self.subTest(case):
+                verdict, row = await self.a8_public_nodes(**case)
+                self.assertEqual(verdict, wanted, row.checks)
 
     async def test_a_round_does_not_count_an_answer_that_comes_too_late(self):
         for delay, wanted in ((59, 59), (61, None)):

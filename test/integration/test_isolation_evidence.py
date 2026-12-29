@@ -1160,5 +1160,55 @@ class AnswersOfMembers(unittest.TestCase):
         self.assertIsNone(evidence.read_downloads(line + "\n{}\n"))
 
 
+class TheWayInWithoutARelay(unittest.TestCase):
+    """The last validator is back at 100."""
+
+    def judge(self, node: evidence.PublicNode, now: float = 200) -> list[bool | None]:
+        row = evidence.Row("A8", "")
+        evidence.judge_way_in(row, node, 100, now)
+        return [check.good for check in row.checks if "without a limit" not in check.limit]
+
+    def node(self, sent: list[evidence.Sent], **more: Any) -> evidence.PublicNode:
+        good: dict[str, Any] = {"ready": 100, "blocks": list(range(100, 200)), "in_step": True}
+        return evidence.PublicNode("p", sent=sent, **{**good, **more})
+
+    def messages(self, first: float, took: float | None = 1) -> list[evidence.Sent]:
+        return [evidence.Sent(first + 5 * i, took, True) for i in range(evidence.ENOUGH)]
+
+    def test_only_messages_after_the_limit_have_to_arrive(self):
+        early = [evidence.Sent(at, None, True) for at in (60, 99, 101, 109)]
+        self.assertEqual(self.judge(self.node(early + self.messages(110))), [True] * 3)
+        lost = evidence.Sent(110, None, True)
+        self.assertEqual(self.judge(self.node([lost, *self.messages(115)])), [False, True, True])
+
+    def test_the_lost_ones_before_the_return_are_counted(self):
+        row = evidence.Row("A8", "")
+        early = [evidence.Sent(60, None, True), evidence.Sent(99, 12, True)]
+        evidence.judge_way_in(row, self.node(early), 100, 200)
+        self.assertIn("lost by design", row.checks[0].what)
+        self.assertEqual(row.checks[0].measured, "1 of 2 arrived")
+
+    def test_too_few_messages_or_an_open_one_decide_nothing(self):
+        self.assertIsNone(self.judge(self.node(self.messages(110)[1:]))[0])
+        open_one = [*self.messages(110), evidence.Sent(165)]
+        self.assertIsNone(self.judge(self.node(open_one))[0])
+
+    def test_a_node_that_stands_still(self):
+        sent = self.messages(110)
+        for first, wanted in ((130, True), (131, False)):
+            node = self.node(sent, blocks=[50, *range(first, 200)])
+            self.assertEqual(self.judge(node), [True, wanted, True])
+        # It stands still again later, and never comes back.
+        node = self.node(sent, blocks=list(range(100, 160)), in_step=False)
+        self.assertEqual(self.judge(node), [True, False, False])
+
+    def test_a_node_that_is_started_later_has_its_limits_from_then_on(self):
+        before = [evidence.Sent(at, None, True) for at in (110, 140, 159)]
+        node = self.node([*before, *self.messages(160)], ready=150, blocks=list(range(150, 230)))
+        self.assertEqual(self.judge(node, now=230), [True] * 3)
+        never = self.node(before, ready=None, in_step=None)
+        self.assertEqual(self.judge(never), [None] * 3)
+
+
 if __name__ == "__main__":
     unittest.main()
