@@ -5,7 +5,10 @@
 
 use super::super::{
     utils::test_vault::process_test_guard,
-    wallet_self_pay_cmd::{enroll_fixture, successor_fixture},
+    wallet_self_pay_cmd::{
+        CreateOptions, OnlyKey, RestoreCmd, Restored, RestoredAs, enroll_fixture, role_id,
+        successor_fixture,
+    },
 };
 use super::*;
 use chain_block::{
@@ -436,6 +439,48 @@ impl Setup {
         let identity = self.path("offline-identity.json");
         successor_fixture(&self.vault_url, &identity, &output, [seed; 32]).await.unwrap();
         output
+    }
+
+    /// Another signing machine: its own configuration, ledger, empty vault, and a copy of
+    /// the identity file of `from`.
+    fn machine(&self, name: &str, from: &str) -> (TrustedFiles, String) {
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(self.path("offline.json")).unwrap()).unwrap();
+        config["ledger"] = self.path(&format!("{name}-ledger.json")).to_str().unwrap().into();
+        std::fs::write(self.path(&format!("{name}.json")), serde_json::to_vec(&config).unwrap())
+            .unwrap();
+        let identity = self.path(&format!("{name}-identity.json"));
+        std::fs::copy(self.path(&format!("{from}-identity.json")), &identity).unwrap();
+        let vault = self.path(&format!("{name}-vault.json"));
+        let url = format!("file://{}?master_key={}", vault.display(), "cd".repeat(32));
+        (self.files(name), url)
+    }
+
+    /// Sign on a machine made by `machine`. Its first signature starts its ledger.
+    async fn sign_on(
+        &self,
+        (files, vault): &(TrustedFiles, String),
+        operation: &str,
+    ) -> anyhow::Result<()> {
+        let config: OwnerConfig = read_json(&files.owner_config).unwrap();
+        let cmd = SignCmd {
+            files: files.clone(),
+            request: self.path(operation),
+            output: self.path(&format!("{operation}.signed")),
+            new_ledger: !config.ledger.exists(),
+        };
+        sign(&cmd, self.clock(), vault, |_| Ok(())).await
+    }
+
+    /// The real `new-keys` command on the signing machine: the words and the public file.
+    async fn make_keys(&self, name: &str) -> (PathBuf, PathBuf) {
+        let cmd = NewKeysCmd {
+            quantum_identity: self.path("offline-identity.json"),
+            mnemonic_backup_file: self.path(&format!("{name}.words")),
+            output: self.path(name),
+        };
+        new_keys(&cmd, &self.vault_url).await.unwrap();
+        (cmd.mnemonic_backup_file, cmd.output)
     }
 
     /// The wallet's stored fields, straight from the chain.
@@ -2022,7 +2067,16 @@ fn assert_authority(identity: &serde_json::Value, section: &str, keys: &Path, po
 
 #[tokio::test(flavor = "multi_thread")]
 async fn new_keys_take_over_at_the_same_address_and_withdraw() {
-    let setup = Setup::new(Profile::MlDsa87).await;
+    new_keys_take_over_at_the_same_address_and_withdraw_with(Profile::MlDsa87).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_keys_take_over_at_the_same_address_and_withdraw_mldsa65() {
+    new_keys_take_over_at_the_same_address_and_withdraw_with(Profile::MlDsa65).await;
+}
+
+async fn new_keys_take_over_at_the_same_address_and_withdraw_with(profile: Profile) {
+    let setup = Setup::new(profile).await;
     setup.deploy().await;
     let before = setup.stored();
     let first = setup.identity("online");
@@ -2108,7 +2162,16 @@ async fn the_new_keys_command_makes_keys_that_a_migration_installs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_daily_key_comes_back_only_with_a_migration() {
-    let setup = Setup::new(Profile::MlDsa87).await;
+    a_paused_daily_key_comes_back_only_with_a_migration_with(Profile::MlDsa87).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_daily_key_comes_back_only_with_a_migration_mldsa65() {
+    a_paused_daily_key_comes_back_only_with_a_migration_with(Profile::MlDsa65).await;
+}
+
+async fn a_paused_daily_key_comes_back_only_with_a_migration_with(profile: Profile) {
+    let setup = Setup::new(profile).await;
     setup.deploy().await;
     let before = setup.stored();
     let outcome = setup.run("pause-1", OrderArgs::Pause).await;
@@ -2144,10 +2207,19 @@ async fn a_paused_daily_key_comes_back_only_with_a_migration() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_locked_wallet_takes_only_a_rescue_only_migration() {
-    let setup = Setup::new(Profile::MlDsa87).await;
+    a_locked_wallet_takes_only_a_rescue_only_migration_with(Profile::MlDsa87).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_wallet_takes_only_a_rescue_only_migration_mldsa65() {
+    a_locked_wallet_takes_only_a_rescue_only_migration_with(Profile::MlDsa65).await;
+}
+
+async fn a_locked_wallet_takes_only_a_rescue_only_migration_with(profile: Profile) {
+    let setup = Setup::new(profile).await;
     setup.deploy().await;
     let before = setup.stored();
-    let bit = Profile::MlDsa87.retired_bit();
+    let bit = profile.retired_bit();
     let outcome = setup.run("lock-1", OrderArgs::Lock).await;
     assert_result(&outcome, OrderResult::Confirmed, "locked for good");
     let after = setup.stored();
@@ -2531,4 +2603,327 @@ async fn a_change_of_authority_voids_the_requests_signed_before_it() {
     rename_signed(&setup, "pause-1", "pause-9");
     let error = setup.submit_for("pause-9", 1).await.unwrap_err().to_string();
     assert!(error.contains("already signed as the operation pause-1;"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_migrated_wallet_is_restored_on_a_new_machine_from_the_new_words() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let (words, keys) = setup.make_keys("keys-2").await;
+    let outcome = setup.run("migrate-1", migrate(&keys, 1)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
+
+    // The signing machine and its vault are gone. What is left: the new words, and the
+    // identity file that names the new keys as the current ones.
+    let third = setup.machine("third", "online");
+    let restored = Restored::read(&third.0.quantum_identity, &words).unwrap();
+    assert_eq!(restored.matched, RestoredAs::Current);
+    // The address is that of the first keys, not one the new keys would give.
+    assert_eq!(restored.address, setup.wallet.to_string());
+    {
+        let vault = SecretVaultBuilder::from_url(&third.1).await.unwrap();
+        restored.store(&vault, None).await.unwrap();
+        // Restoring twice changes nothing.
+        restored.store(&vault, None).await.unwrap();
+        // The records have the names of later keys; the names of the first keys are free.
+        let address = setup.wallet.to_string();
+        for role in [Role::Primary87, Role::Rescue] {
+            assert!(!vault.exists(&role_id(&address, role)).await.unwrap());
+        }
+    }
+    // Words of other keys are not taken for this wallet.
+    let (other_words, _) = setup.make_keys("keys-3").await;
+    let error = Restored::read(&third.0.quantum_identity, &other_words).err().unwrap();
+    assert!(error.to_string().contains("derive neither the first keys"), "{error}");
+    // Nor the right words with an identity file that does not name their keys.
+    let error = Restored::read(&setup.path("identity.json"), &words).err().unwrap();
+    assert!(error.to_string().contains("derive neither the first keys"), "{error}");
+
+    // The new machine withdraws with the daily key, and pays with the rescue key.
+    let wallet = setup.world().balance(&setup.wallet);
+    setup.world().advance(60);
+    setup.prepare("withdraw-1", withdraw(30)).await.unwrap();
+    setup.sign_on(&third, "withdraw-1").await.unwrap();
+    let outcome = setup.submit("withdraw-1").await;
+    assert_result(&outcome, OrderResult::Confirmed, "the pool paid 30.000000000 TOS");
+    assert!(setup.world().balance(&setup.wallet) > wallet + u128::from(29 * TOS));
+
+    setup.world().advance(60);
+    let friend = setup.friend();
+    let cmd =
+        PrepareCmd { rescue: true, ..setup.prepare_cmd("pay-1", "pay-1", transfer(&friend, 3)) };
+    prepare(&cmd, setup.clock()).await.unwrap();
+    setup.sign_on(&third, "pay-1").await.unwrap();
+    assert_result(&setup.submit("pay-1").await, OrderResult::Confirmed, "received 3.0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_machine_can_hold_one_key_of_the_new_pair() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let (words, keys) = setup.make_keys("keys-2").await;
+    setup.world().advance(60);
+    setup.prepare("migrate-1", migrate(&keys, 1)).await.unwrap();
+    setup.sign("migrate-1").await.unwrap();
+
+    // The daily machine takes the new daily key while the change is only recorded.
+    let daily = setup.machine("daily", "offline");
+    let restored = Restored::read(&daily.0.quantum_identity, &words).unwrap();
+    assert_eq!(restored.matched, RestoredAs::Candidate);
+    let address = setup.wallet.to_string();
+    let new: Successor = read_json(&keys).unwrap();
+    let new_daily = hex::decode(&new.primary_key).unwrap();
+    let new_rescue = hex::decode(&new.rescue_key).unwrap();
+    let trusted = Trusted::load(&setup.files("online"), setup.clock()).unwrap();
+    let birth = trusted.wallet.birth();
+    let daily_id = key_id(&address, Role::Primary87, &new_daily, &birth.primary_key);
+    let rescue_id = key_id(&address, Role::Rescue, &new_rescue, &birth.rescue_key);
+    {
+        let vault = SecretVaultBuilder::from_url(&daily.1).await.unwrap();
+        restored.store(&vault, Some(OnlyKey::Daily)).await.unwrap();
+        assert!(vault.exists(&daily_id).await.unwrap());
+        assert!(!vault.exists(&rescue_id).await.unwrap());
+    }
+    assert_eq!(setup.submit("migrate-1").await.result, OrderResult::Confirmed);
+
+    // A rescue machine takes the new rescue key, and that key only.
+    let rescue = setup.machine("rescue", "online");
+    let restored = Restored::read(&rescue.0.quantum_identity, &words).unwrap();
+    assert_eq!(restored.matched, RestoredAs::Current);
+    {
+        let vault = SecretVaultBuilder::from_url(&rescue.1).await.unwrap();
+        restored.store(&vault, Some(OnlyKey::Rescue)).await.unwrap();
+        assert!(vault.exists(&rescue_id).await.unwrap());
+        assert!(!vault.exists(&daily_id).await.unwrap());
+    }
+
+    // The daily machine signs a daily order, and no order of the rescue key.
+    setup.world().advance(60);
+    setup.prepare("withdraw-1", withdraw(30)).await.unwrap();
+    let error = setup.sign_on(&rescue, "withdraw-1").await.unwrap_err().to_string();
+    assert!(error.contains("does not hold the wallet's current daily key"), "{error}");
+    setup.sign_on(&daily, "withdraw-1").await.unwrap();
+    let outcome = setup.submit("withdraw-1").await;
+    assert_result(&outcome, OrderResult::Confirmed, "the pool paid 30.000000000 TOS");
+    // Its copy of the identity file took the recorded change over from the proof.
+    let identity: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&daily.0.quantum_identity).unwrap()).unwrap();
+    assert_authority(&identity, "current", &keys, 1);
+
+    setup.world().advance(60);
+    let friend = setup.friend();
+    let cmd =
+        PrepareCmd { rescue: true, ..setup.prepare_cmd("pay-1", "pay-1", transfer(&friend, 3)) };
+    prepare(&cmd, setup.clock()).await.unwrap();
+    let error = setup.sign_on(&daily, "pay-1").await.unwrap_err().to_string();
+    assert!(error.contains("does not hold the wallet's current rescue key"), "{error}");
+    setup.sign_on(&rescue, "pay-1").await.unwrap();
+    assert_result(&setup.submit("pay-1").await, OrderResult::Confirmed, "received 3.0");
+    // With the rescue key alone no pause is refused for want of the daily key.
+    setup.world().advance(60);
+    setup.prepare("pause-1", OrderArgs::Pause).await.unwrap();
+    setup.sign_on(&rescue, "pause-1").await.unwrap();
+    assert_eq!(setup.submit("pause-1").await.result, OrderResult::Confirmed);
+}
+
+#[test]
+fn restore_and_create_take_one_key_only() {
+    use clap::Parser;
+    #[derive(clap::Parser)]
+    struct Restore {
+        #[command(flatten)]
+        restore: RestoreCmd,
+    }
+    let head = "restore --quantum-identity i --mnemonic-backup-file w";
+    for (tail, ok) in
+        [("", true), (" --only daily", true), (" --only rescue", true), (" --only both", false)]
+    {
+        let parsed = Restore::try_parse_from(format!("{head}{tail}").split_whitespace());
+        assert_eq!(parsed.is_ok(), ok, "{tail}");
+    }
+    #[derive(clap::Parser)]
+    struct Create {
+        #[arg(long)]
+        version: Option<String>,
+        #[command(flatten)]
+        create: CreateOptions,
+    }
+    let head = "create --type quantum --quantum-global-id 1 --quantum-namespace 42 \
+                --quantum-identity i --mnemonic-backup-file w";
+    for (tail, ok) in [("", true), (" --only daily", true), (" --only rescue", true)] {
+        let parsed = Create::try_parse_from(format!("{head}{tail}").split_whitespace());
+        assert_eq!(parsed.is_ok(), ok, "{tail}");
+    }
+    assert!(Create::try_parse_from("create --only daily".split_whitespace()).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authority_that_changed_again_drops_nothing() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let second = setup.new_keys("keys-2", 0x71).await;
+    let outcome = setup.run("migrate-1", migrate(&second, 1)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
+    // The signing machine's file has the change as a candidate; it was installed. Then
+    // another request, which neither file here has seen, installs third keys.
+    let third = setup.new_keys("keys-3", 0x72).await;
+    setup.world().advance(60);
+    let message = setup.forced("elsewhere", &migration(&third, 1), PaymentRole::Rescue).await;
+    {
+        let mut world = setup.world();
+        assert!(world.deliver(message));
+        world.advance(60);
+    }
+    let kept = |machine: &str| std::fs::read(setup.path(&format!("{machine}-identity.json")));
+    let (online, offline) = (kept("online").unwrap(), kept("offline").unwrap());
+    assert_authority(&setup.identity("offline"), "candidate", &second, 1);
+
+    // The file that names the second keys as current.
+    let error = setup.not_prepared("deposit-1", deposit(5), false).await;
+    assert!(error.contains("obeys other keys than the current ones"), "{error}");
+    assert!(error.contains("nothing was removed"), "{error}");
+    // The file that has them as a candidate: it cannot know whether they were installed,
+    // and does not say that they were not.
+    let cmd = PrepareCmd {
+        files: TrustedFiles {
+            quantum_identity: setup.path("offline-identity.json"),
+            ..setup.files("online")
+        },
+        ..setup.prepare_cmd("deposit-2", "deposit-2", deposit(5))
+    };
+    let error = format!("{:#}", prepare(&cmd, setup.clock()).await.unwrap_err());
+    assert!(error.contains("changed again by another request"), "{error}");
+    assert!(error.contains("the recorded candidate stay"), "{error}");
+    for claim in ["did not take", "never", "not installed", "drops"] {
+        assert!(!error.contains(claim), "{claim}: {error}");
+    }
+    // Both files are as they were, candidate included, and every key is in the vault.
+    assert_eq!(kept("online").unwrap(), online);
+    assert_eq!(kept("offline").unwrap(), offline);
+    let trusted = Trusted::load(&setup.files("offline"), setup.clock()).unwrap();
+    let birth = trusted.wallet.birth();
+    let address = setup.wallet.to_string();
+    let vault = SecretVaultBuilder::from_url(&setup.vault_url).await.unwrap();
+    let mut held = vec![(birth.primary_key.clone(), birth.rescue_key.to_vec())];
+    for file in [&second, &third] {
+        let keys: Successor = read_json(file).unwrap();
+        held.push((hex::decode(keys.primary_key).unwrap(), hex::decode(keys.rescue_key).unwrap()));
+    }
+    for (daily, rescue) in held {
+        let id = key_id(&address, Role::Primary87, &daily, &birth.primary_key);
+        vault::load_bound(&vault, &id, Role::Primary87, &daily).await.unwrap();
+        let id = key_id(&address, Role::Rescue, &rescue, &birth.rescue_key);
+        vault::load_bound(&vault, &id, Role::Rescue, &rescue).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_proof_does_not_settle_a_candidate() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let keys = setup.new_keys("keys-2", 0x73).await;
+    assert_eq!(setup.run("migrate-1", migrate(&keys, 1)).await.result, OrderResult::Confirmed);
+    // Two requests, each with a proof that shows the new keys installed.
+    setup.world().advance(60);
+    setup.prepare("older", deposit(5)).await.unwrap();
+    setup.world().advance(60);
+    setup.prepare("newer", deposit(6)).await.unwrap();
+    let path = setup.path("offline-identity.json");
+    let with_candidate = std::fs::read(&path).unwrap();
+    assert_authority(&setup.identity("offline"), "candidate", &keys, 1);
+    setup.sign("newer").await.unwrap();
+    assert_authority(&setup.identity("offline"), "current", &keys, 1);
+
+    // An earlier copy of the identity file comes back. The older proof is behind what the
+    // ledger has seen, so it decides nothing about the candidate.
+    std::fs::write(&path, &with_candidate).unwrap();
+    let error = setup.refused("older").await;
+    assert!(error.contains("older than the newest state this machine has seen"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), with_candidate);
+    // A proof that is not older does.
+    assert_eq!(setup.submit("newer").await.result, OrderResult::Confirmed);
+    let outcome = setup.run("deposit-3", deposit(7)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 7.0");
+    assert_authority(&setup.identity("offline"), "current", &keys, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_candidate_without_a_signature_gives_no_authority() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let keys = setup.new_keys("keys-2", 0x74).await;
+    let new: Successor = read_json(&keys).unwrap();
+    // A signing run stopped after it had written the candidate and before it signed:
+    // the file names a change that no signature and no ledger record exists for.
+    let path = setup.path("offline-identity.json");
+    let mut identity = setup.identity("offline");
+    identity["candidate"] = serde_json::json!({
+        "operation": "migrate-0",
+        "request_hash": "ab".repeat(32),
+        "epoch": setup.stored().epoch,
+        "authority": { "primary_key": new.primary_key, "rescue_key": new.rescue_key, "policy": 1 },
+    });
+    std::fs::write(&path, serde_json::to_vec(&identity).unwrap()).unwrap();
+    let records = setup.records("offline");
+
+    // Orders are signed by the current keys as before, daily and rescue, and the
+    // candidate stays what it is.
+    let outcome = setup.run("deposit-1", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    let friend = setup.friend();
+    let outcome = setup.run_rescue("pay-1", transfer(&friend, 3)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+    let now = setup.identity("offline");
+    assert!(now.get("current").is_none(), "{now}");
+    assert_eq!(now["candidate"]["operation"], "migrate-0");
+    assert_eq!(setup.records("offline"), records + 2);
+    // The wallet has its first keys, whatever the file holds as a candidate.
+    let trusted = Trusted::load(&setup.files("offline"), setup.clock()).unwrap();
+    assert_eq!(trusted.current, trusted.wallet.birth().authority());
+    assert_eq!(setup.stored().authority, trusted.current.cell().unwrap());
+
+    // The next change that is signed takes its place, and is settled by its own proof.
+    let outcome = setup.run("migrate-1", migrate(&keys, 2)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
+    let now = setup.identity("offline");
+    assert_eq!(now["candidate"]["operation"], "migrate-1");
+    assert_ne!(now["candidate"]["request_hash"], "ab".repeat(32));
+    assert_authority(&now, "candidate", &keys, 2);
+    let outcome = setup.run_rescue("pay-2", transfer(&friend, 3)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+    let now = setup.identity("offline");
+    assert_authority(&now, "current", &keys, 2);
+    assert!(now.get("candidate").is_none(), "{now}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_keys_are_made_only_in_the_vault_that_holds_the_rescue_key() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    let cmd = NewKeysCmd {
+        quantum_identity: setup.path("offline-identity.json"),
+        mnemonic_backup_file: setup.path("words"),
+        output: setup.path("keys"),
+    };
+    let nothing_written = || {
+        assert!(!cmd.mnemonic_backup_file.exists(), "words without keys");
+        assert!(!cmd.output.exists());
+    };
+    let url = |name: &str| {
+        format!("file://{}?master_key={}", setup.path(name).display(), "cd".repeat(32))
+    };
+    // A path where no vault is: none is made there.
+    let error = new_keys(&cmd, &url("mistyped.json")).await.unwrap_err().to_string();
+    assert!(error.contains("there is no vault at"), "{error}");
+    assert!(error.contains("nothing was written"), "{error}");
+    assert!(!setup.path("mistyped.json").exists());
+    nothing_written();
+    // A vault of something else.
+    drop(SecretVaultBuilder::from_url_reserving_file(&url("other.json")).await.unwrap());
+    assert!(setup.path("other.json").exists());
+    let error = new_keys(&cmd, &url("other.json")).await.unwrap_err().to_string();
+    assert!(error.contains("does not hold the wallet's current rescue key"), "{error}");
+    nothing_written();
+    // The right vault.
+    new_keys(&cmd, &setup.vault_url).await.unwrap();
+    assert!(cmd.mnemonic_backup_file.exists() && cmd.output.exists());
 }

@@ -66,6 +66,16 @@ pub(super) fn primary_role(profile: Profile) -> Role {
     }
 }
 
+/// One key of a wallet, for a vault that is to hold that key and not the other.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub enum OnlyKey {
+    /// The key that signs everyday orders.
+    Daily,
+    /// The key that pauses, locks and migrates the wallet, and signs when the daily key
+    /// must not.
+    Rescue,
+}
+
 #[derive(Clone, clap::Args)]
 pub struct CreateOptions {
     #[arg(long = "type", value_enum, conflicts_with = "version")]
@@ -90,16 +100,25 @@ pub struct CreateOptions {
     /// New private file containing the recoverable 24 words. Keep it offline.
     #[arg(long, requires = "wallet_type", required_if_eq("wallet_type", "quantum"))]
     mnemonic_backup_file: Option<PathBuf>,
+    /// Store only this key in the vault. The other one stays in the 24 words alone, to be
+    /// restored on another machine.
+    #[arg(long, value_enum, requires = "wallet_type")]
+    only: Option<OnlyKey>,
 }
 
 #[derive(Clone, clap::Args)]
-#[command(about = "Restore the enrolled keys for a Quantum self-pay wallet")]
+#[command(about = "Restore keys of a Quantum self-pay wallet from their 24 words")]
 pub struct RestoreCmd {
-    /// The originally enrolled public identity from a trusted copy.
+    /// The wallet's public identity file from a trusted copy. After a pause or a
+    /// migration, the copy that names the wallet's current keys or the recorded change.
     #[arg(long)]
     quantum_identity: PathBuf,
+    /// The 24 words of the first keys, of the current keys, or of a recorded change.
     #[arg(long)]
     mnemonic_backup_file: PathBuf,
+    /// Store only this key in the vault.
+    #[arg(long, value_enum)]
+    only: Option<OnlyKey>,
 }
 
 #[derive(Clone, clap::Args)]
@@ -386,25 +405,36 @@ async fn store_roles(
     birth: &Birth,
     master: &[u8; 32],
     address: &str,
+    only: Option<OnlyKey>,
 ) -> anyhow::Result<()> {
-    store_keys(vault, birth, birth, master, address).await
+    store_keys(vault, birth, birth, master, address, only).await
 }
 
-/// Store both keys that `master` derives for this wallet. `keys` holds their public keys;
-/// `initial` holds those the wallet was created with, which decide the record names.
+/// Store the keys that `master` derives for this wallet: both, or the one that `only`
+/// names. `keys` holds their public keys; `initial` holds those the wallet was created
+/// with, which decide the record names.
 async fn store_keys(
     vault: &SecretVault,
     initial: &Birth,
     keys: &Birth,
     master: &[u8; 32],
     address: &str,
+    only: Option<OnlyKey>,
 ) -> anyhow::Result<()> {
     let birth = keys;
     let context = derive_context(birth.global_id, birth.namespace, birth.wallet_id);
-    for (role, key, initial_key) in [
-        (primary_role(birth.profile), birth.primary_key.as_slice(), initial.primary_key.as_slice()),
-        (Role::Rescue, birth.rescue_key.as_slice(), initial.rescue_key.as_slice()),
+    for (which, role, key, initial_key) in [
+        (
+            OnlyKey::Daily,
+            primary_role(birth.profile),
+            birth.primary_key.as_slice(),
+            initial.primary_key.as_slice(),
+        ),
+        (OnlyKey::Rescue, Role::Rescue, birth.rescue_key.as_slice(), initial.rescue_key.as_slice()),
     ] {
+        if only.is_some_and(|only| only != which) {
+            continue;
+        }
         let id = key_id(address, role, key, initial_key);
         if vault.exists(&id).await? {
             vault::load_bound(vault, &id, role, key)
@@ -885,7 +915,7 @@ impl CreateOptions {
         // Preserve recovery inputs before the first vault write. A restore can retry
         // after a partially completed enrollment without replacing any existing key.
         save_enrollment(&identity_path, &backup_path, &identity, &phrase)?;
-        store_roles(&vault, &birth, &master, &identity.address).await?;
+        store_roles(&vault, &birth, &master, &identity.address, self.only).await?;
         println!("{}", serde_json::to_string_pretty(&identity)?);
         Ok(())
     }
@@ -893,26 +923,100 @@ impl CreateOptions {
 
 impl RestoreCmd {
     pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
-        let identity = read_identity(&self.quantum_identity)?;
-        let enrolled = identity.birth()?;
-        let phrase = read_secret(&SecretSource::File(self.mnemonic_backup_file.clone()))?;
+        // Nothing is opened or created for words that do not belong to this wallet.
+        let restored = Restored::read(&self.quantum_identity, &self.mnemonic_backup_file)?;
+        let (_, vault) = super::utils::load_config_vault(Path::new(config_path)).await?;
+        restored.store(&vault, self.only).await?;
+        eprintln!("{}", restored.note());
+        println!("{}", restored.address);
+        Ok(())
+    }
+}
+
+/// Which authority of the identity file a set of 24 words belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RestoredAs {
+    /// The wallet's first keys, which it still obeys as far as this file knows.
+    Initial,
+    Current,
+    /// The keys of a recorded change that no proof has shown installed yet.
+    Candidate,
+}
+
+/// The keys that 24 words derive for a wallet, matched against its identity file.
+pub(super) struct Restored {
+    pub(super) address: String,
+    pub(super) matched: RestoredAs,
+    initial: Birth,
+    keys: Birth,
+    master: Zeroizing<[u8; 32]>,
+}
+
+impl Restored {
+    /// Derive both keys from the words and find the authority they belong to. The address
+    /// is checked from the wallet's first keys, whatever keys the words derive. Words that
+    /// match neither the first keys, nor the current ones, nor a recorded change are
+    /// refused.
+    pub(super) fn read(identity_path: &Path, words_path: &Path) -> anyhow::Result<Self> {
+        let identity = read_identity(identity_path)?;
+        let initial = identity.birth()?;
+        let phrase = read_secret(&SecretSource::File(words_path.to_path_buf()))?;
         let phrase = std::str::from_utf8(&phrase).context("mnemonic backup is not UTF-8")?;
         let master = Zeroizing::new(tos_native_mnemonic::private_seed(phrase, "")?);
-        let birth = birth_from_master(
-            enrolled.profile,
+        let keys = birth_from_master(
+            initial.profile,
             &master,
-            derive_context(enrolled.global_id, enrolled.namespace, enrolled.wallet_id),
+            derive_context(initial.global_id, initial.namespace, initial.wallet_id),
         )?;
-        ensure!(
-            birth.primary_key == enrolled.primary_key
-                && birth.rescue_key == enrolled.rescue_key
-                && identity_address(&birth)? == identity.address,
-            "mnemonic does not match the enrolled identity"
-        );
-        let (_, vault) = super::utils::load_config_vault(Path::new(config_path)).await?;
-        store_roles(&vault, &birth, &master, &identity.address).await?;
-        println!("{}", identity.address);
-        Ok(())
+        let same = |record: &AuthorityRecord| {
+            record.primary_key == hex::encode(&keys.primary_key)
+                && record.rescue_key == hex::encode(keys.rescue_key)
+        };
+        let first =
+            keys.primary_key == initial.primary_key && keys.rescue_key == initial.rescue_key;
+        let current = identity.current.as_ref();
+        let candidate = identity.candidate.as_ref().map(|candidate| &candidate.authority);
+        let matched = if current.is_some_and(same) {
+            RestoredAs::Current
+        } else if candidate.is_some_and(same) {
+            RestoredAs::Candidate
+        } else if first && current.is_some() {
+            anyhow::bail!(
+                "these words derive the wallet's first keys, and the identity file names other \
+                 keys as the current ones. The wallet does not obey the first keys any more; \
+                 they are not restored. Use the words of the current keys"
+            )
+        } else if first {
+            RestoredAs::Initial
+        } else {
+            anyhow::bail!(
+                "these words derive neither the first keys of this wallet, nor the current keys \
+                 of the identity file, nor those of a change recorded in it. Use the identity \
+                 file that names the keys of these words"
+            )
+        };
+        Ok(Self { address: identity.address, matched, initial, keys, master })
+    }
+
+    /// Store both keys, or the one that `only` names, under the names the signing
+    /// commands look for. A record that is already there is checked and left as it is.
+    pub(super) async fn store(
+        &self,
+        vault: &SecretVault,
+        only: Option<OnlyKey>,
+    ) -> anyhow::Result<()> {
+        store_keys(vault, &self.initial, &self.keys, &self.master, &self.address, only).await
+    }
+
+    fn note(&self) -> &'static str {
+        match self.matched {
+            RestoredAs::Initial => "restored the wallet's first keys",
+            RestoredAs::Current => "restored the current keys of the identity file",
+            RestoredAs::Candidate => {
+                "restored the keys of a change that is recorded in the identity file and not \
+                 proven installed yet. Keep the earlier keys and words until it is"
+            }
+        }
     }
 }
 
@@ -929,9 +1033,30 @@ pub(super) async fn create_successor(
     let initial = identity.birth()?;
     // The vault is the one that holds the wallet's present keys; the two files are new.
     let (output_path, backup_path) = enrollment_paths(output_path, backup_path, vault_url)?;
+    // Opening a vault creates its file. A path that names no vault is a mistake, and no
+    // vault is made there.
+    let (vault_file, _) = SecretVaultBuilder::file_persistence_paths(vault_url)?
+        .context("new keys are made in a vault in a local file")?;
+    ensure!(
+        vault_file.symlink_metadata().is_ok_and(|meta| meta.is_file()),
+        "there is no vault at {}. New keys are made in the vault that holds the wallet's rescue \
+         key; nothing was written",
+        vault_file.display()
+    );
     let vault = SecretVaultBuilder::from_url(vault_url).await.map_err(|_| {
         anyhow::anyhow!("cannot open the vault: wrong password, damaged file, or in use")
     })?;
+    // The migration is signed where the rescue key is, and both new keys must be there.
+    let rescue = match &identity.current {
+        Some(current) => fixed_hex::<32>(&current.rescue_key, "rescue key")?,
+        None => initial.rescue_key,
+    };
+    let rescue_id = key_id(&identity.address, Role::Rescue, &rescue, &initial.rescue_key);
+    ensure!(
+        vault.exists(&rescue_id).await?,
+        "this vault does not hold the wallet's current rescue key. New keys are made on the \
+         machine that signs the migration; nothing was written"
+    );
     let words = Zeroizing::new(tos_native_mnemonic::generate(24)?);
     let phrase = Zeroizing::new(words.join(" "));
     let master = Zeroizing::new(tos_native_mnemonic::private_seed(&phrase, "")?);
@@ -941,8 +1066,24 @@ pub(super) async fn create_successor(
         derive_context(initial.global_id, initial.namespace, initial.wallet_id),
     )?;
     super::wallet_pq_cmd::save_new_backup(&backup_path, &phrase)?;
-    store_keys(&vault, &initial, &keys, &master, &identity.address).await?;
-    write_successor(&output_path, &identity.address, &keys)
+    // From here on a failure leaves something behind, and says what.
+    store_keys(&vault, &initial, &keys, &master, &identity.address, None).await.with_context(
+        || {
+            format!(
+                "the new words are in {}, but their keys are not both in the vault. Destroy \
+                 that file and start again with new file names",
+                backup_path.display()
+            )
+        },
+    )?;
+    write_successor(&output_path, &identity.address, &keys).with_context(|| {
+        format!(
+            "the new words are in {} and both keys are in the vault, but the public file was \
+             not written. Destroy the words file and start again with new file names; the \
+             unused keys in the vault do no harm",
+            backup_path.display()
+        )
+    })
 }
 
 fn write_successor(path: &Path, address: &str, keys: &Birth) -> anyhow::Result<Successor> {
@@ -979,7 +1120,7 @@ pub(super) async fn successor_fixture(
         derive_context(initial.global_id, initial.namespace, initial.wallet_id),
     )?;
     let vault = SecretVaultBuilder::from_url(vault_url).await?;
-    store_keys(&vault, &initial, &keys, &master, &identity.address).await?;
+    store_keys(&vault, &initial, &keys, &master, &identity.address, None).await?;
     write_successor(output_path, &identity.address, &keys)
 }
 
@@ -1008,7 +1149,7 @@ pub(super) async fn enroll_fixture(
         candidate: None,
     };
     let vault = SecretVaultBuilder::from_url(vault_url).await?;
-    store_roles(&vault, &birth, &master, &identity.address).await?;
+    store_roles(&vault, &birth, &master, &identity.address, None).await?;
     write_identity(identity_path, &identity)
 }
 

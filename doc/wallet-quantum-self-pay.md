@@ -75,12 +75,34 @@ identity with it, including the public keys and the network and subwallet IDs
 that reproduce the same address. Protect the backup from other users and
 processes. The command saves it to a new private file.
 
-To rebuild the encrypted vault records, use the original identity and words
+To rebuild the encrypted vault records, use the identity file and the words
 with the same wallet command and the configuration for the replacement vault.
 
 ```sh
 "$wallet_tosctl" wallet self-pay-restore --quantum-identity wallet-identity.json \
   --mnemonic-backup-file wallet-words.txt
+```
+
+The command checks the address from the wallet's first keys in the identity
+file, and takes the words when they derive the first keys, the keys of the
+file's `current` section, or those of a change recorded in its `candidate`
+section (see [the identity file after a change](#the-identity-file-after-a-change)).
+After a migration, use the new words with the identity file that names the new
+keys. The first words are refused with such a file: they derive keys that the
+wallet no longer obeys. Words that fit none of the three are refused. The
+command compares with the identity file and not with the chain; `prepare` and
+`sign` check the keys the wallet really has, by proof, before every signature. A restore
+never replaces or removes a record that is already in the vault.
+
+`wallet create` and `self-pay-restore` store both keys unless `--only daily`
+or `--only rescue` is given. With it the vault receives that one key; the
+other exists in the 24 words alone until it is restored somewhere. Use this
+to keep the daily key and the rescue key on different machines:
+
+```sh
+# On the daily signing machine.
+"$wallet_tosctl" wallet self-pay-restore --quantum-identity wallet-identity.json \
+  --mnemonic-backup-file wallet-words.txt --only daily
 ```
 
 Send funds to the printed basechain address and leave a balance for fees.
@@ -381,6 +403,14 @@ new authority, and verifies both. So `sign` for a migration runs on the machine 
 **A wrong rescue key is the loss of rescue for good.** The wallet does not check it; these
 commands do. Do not build a migration by any other tool.
 
+This check on the signing machine is the only proof of possession that these commands use.
+They do not deploy or read the on-chain possession probe that
+[Deployment, possession and recovery](#deployment-possession-and-recovery) describes: the
+person who signs the migration here is the person who made the new keys, on the same
+machine, so the machine can try both private keys itself, at no fee and without publishing
+the new public keys before the migration. The probe serves a client that must convince
+somebody else, or that cannot bring both new private keys to one place.
+
 **A lock is permanent.** `sign` shows what it disables and asks for the words
 `lock for good` before it asks for the operation name. After a lock only
 `migrate --policy 2` is possible, and the wallet is run by its rescue key alone from then
@@ -392,7 +422,7 @@ printed.
 
 #### The identity file after a change
 
-The identity file has two parts. The fields that `self-pay-enroll` wrote are the wallet's
+The identity file has two parts. The fields that `wallet create` wrote are the wallet's
 first keys. They fix the address and never change; do not edit them. After a confirmed
 pause or migration the commands add a `current` section with the keys and the policy the
 wallet obeys now, and they sign and check by that section. Each machine rewrites its own
@@ -414,6 +444,57 @@ and the wallet keeps its old keys. `submit` answers `failed` then, the candidate
 dropped, and the old keys remain the current ones. Until a candidate is decided, the old
 keys stay in the vault and in the file; the commands never delete a key.
 
+When a proof shows the wallet with keys that are neither the current ones nor the
+candidate's, the commands refuse the wallet and change nothing: the file cannot tell whether
+the recorded change was installed and then replaced by another request, or never installed.
+The current section, the candidate and every key stay. To go on you need the identity file
+of the machine that made the later change, and the words of the wallet's present keys.
+
+A signing run that is interrupted can leave a candidate that no signature exists for. It
+gives no authority: orders are still signed by the current keys, and the entry is replaced
+by the next pause or migration that is signed, or dropped once a proof shows a later epoch
+with the current keys.
+
+#### Machines and keys after a migration
+
+The design keeps the daily key and the rescue key apart: the daily signing machine holds the
+daily key only, and the rescue key is restored on another offline machine when it is needed.
+A migration touches both, in this order.
+
+1. **Rescue machine, before.** Restore the wallet's present rescue key there if it is not
+   there (`self-pay-restore --only rescue` with the present words). Run `new-keys`. This
+   vault now holds the present rescue key and both new keys; `new-keys` refuses a path
+   without a vault and a vault without the wallet's rescue key, and writes nothing then.
+   Copy the new words to paper.
+2. **Online, rescue machine, online.** `prepare ... migrate`, `sign`, `submit`, until
+   `submit` answers `confirmed`. Take the identity file of the online machine, which now
+   names the new keys as `current`, as the trusted copy from here on, and keep a copy of it
+   with the new words. The new words are useless for a restore without an identity file
+   that names their keys.
+3. **Daily machine.** Copy that identity file to it and run
+   `self-pay-restore --only daily` with the new words. Its vault then holds the old daily
+   key and the new one; it signs with the new one. This step may also be done before
+   `submit`, with the identity file of the rescue machine, which has the change as a
+   `candidate`; the daily machine's file then follows at its first request.
+4. **Check.** Sign and submit one small order with the new daily key. Only then is the new
+   daily key known to work where it will be used.
+5. **What may go, and when.** Nothing before `submit` has answered `confirmed` and step 4
+   has worked. After that: the old words and the old identity copies give no power over the
+   wallet any more, and may be destroyed, together with the vault records of the old keys
+   (the commands leave them where they are; they do no harm). The rescue machine's vault
+   holds the new daily key beside the new rescue key. To return to one key per machine,
+   destroy that vault file after step 4 and restore the rescue key from the new words with
+   `--only rescue` when it is next needed. Never destroy the new words: they are then the
+   only backup of both keys.
+
+If the migration fails or expires, the old keys remain the wallet's keys. Destroy nothing;
+the unused new keys and words may be kept for the next attempt or destroyed.
+
+A wallet whose signing machine is lost after a migration is restored the same way: the new
+words and an identity file that names the new keys, on a new machine with a new vault and,
+as [the signing ledger](#the-signing-ledger) describes, a ledger started with
+`--new-ledger` after the deadlines of all earlier signatures have passed.
+
 When the wallet was already in the state the operation leads to, `prepare` refuses with
 `already in that state`, and `submit` answers `already` for a request that executed all
 the same. Neither is a confirmation of a change.
@@ -424,10 +505,9 @@ the same. Neither is a confirmation of a change.
   pool of yours adds a deposit to it.
 - The commands work for a wallet whose keys are the `current` ones of the identity file,
   or its `candidate`. A wallet whose keys were replaced without this file is refused.
-- After a migration the new daily key exists only in the vault of the machine where
-  `new-keys` ran, and in the new words. Bringing the wallet to another machine after a key
-  change, importing one key alone into a vault, and restoring a frozen account are not
-  supported by these commands yet.
+- A restore needs an identity file that names the keys of the given words. Reading the
+  wallet's present keys from the chain when every such file is lost, and restoring a frozen
+  account, are not supported by these commands yet.
 - `pause`, `lock` and `migrate` need a v2 or v3 wallet; v1 wallets are refused.
 - `submit` can confirm a pause, a lock or a migration only on the machine that sent it,
   because it compares with the state it read before sending. Elsewhere the answer is
@@ -504,6 +584,12 @@ Generate and back up the original StateInit/address before receiving funds.
 Pre-fund that address, then submit a signed external message with StateInit;
 the account pays its deployment and execution fees. No fee vault is involved.
 
+The `wallet owner` commands of this guide prove possession of new keys on the
+signing machine itself and do not use the probe described here; see
+[Pause, lock and new keys](#pause-lock-and-new-keys). `tosctl` has no command
+that deploys or reads the probe. The following paragraphs specify the probe
+contract for clients that need a proof that others can check on the chain.
+
 The separate immutable possession probe demonstrates that both successor
 keys work. Its state is `version:uint8=1, verified:bit, immutable:^Cell`.
 The immutable cell contains `magic:uint32=0x51505031, global_id:int32,
@@ -531,7 +617,10 @@ additional wallet authority.
 After same-address rotation, backup must retain the **original** StateInit,
 address and network alongside current recovery keys/authority. New keys
 alone derive a different address. Restoration must authenticate the current
-installed authority and refuse stale recovery material.
+installed authority and refuse stale recovery material. `self-pay-restore`
+does the first half from the identity file, which keeps the original keys and
+names the current ones, and refuses the first words once other keys are
+current; the signing commands authenticate the installed authority by proof.
 
 The public mobile identity envelope is `magic:uint32=0x51534931,
 address_hash:bits256, birth_state_init:^Cell`; the workchain is always zero.

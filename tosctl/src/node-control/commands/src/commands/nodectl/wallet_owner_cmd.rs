@@ -598,31 +598,60 @@ impl Trusted {
     ) -> anyhow::Result<()> {
         let newest =
             ledger.latest().is_none_or(|latest| state.evidence().checkpoint.seqno >= latest.seqno);
-        if let Some(candidate) = &self.candidate
-            && newest
-            && proven.epoch > candidate.record.epoch
-        {
-            let operation = candidate.record.operation.clone();
-            if proven.authority == candidate.authority {
-                self.current = candidate.authority.clone();
+        if !newest {
+            ensure!(
+                proven.authority == self.current,
+                "this proof is older than the newest state this machine has seen, and shows \
+                 the wallet with other keys than the current ones of this identity file. An \
+                 old proof decides nothing; prepare a new request"
+            );
+            return Ok(());
+        }
+        let decided = self
+            .candidate
+            .as_ref()
+            .filter(|candidate| proven.epoch > candidate.record.epoch)
+            .map(|candidate| (candidate.record.operation.clone(), candidate.authority.clone()));
+        if let Some((operation, authority)) = decided {
+            if proven.authority == authority {
+                self.current = authority;
+                self.candidate = None;
+                self.store_identity()?;
                 eprintln!(
                     "The wallet holds the authority of the operation {operation}. The identity \
                      file names it as the current one from now on."
                 );
-            } else {
+            } else if proven.authority == self.current {
+                // Whatever happened to the request, the wallet obeys the current keys now
+                // and the request belongs to an epoch that is over.
+                self.candidate = None;
+                self.store_identity()?;
                 eprintln!(
-                    "The wallet did not take the authority of the operation {operation}, and \
-                     its request cannot execute any more. The identity file drops that \
-                     candidate; the current authority stays."
+                    "The wallet is in a later epoch and holds the current authority of this \
+                     identity file, not that of the operation {operation}, whose request \
+                     cannot execute any more. The identity file drops that candidate. No key \
+                     was removed."
+                );
+            } else {
+                // Neither: this file cannot tell whether the candidate was installed and
+                // replaced, or never installed. Nothing is dropped.
+                bail!(
+                    "the wallet obeys keys that are neither the current ones of this identity \
+                     file nor those of the operation {operation} recorded in it. Its authority \
+                     was changed again by another request, before or after that operation. \
+                     Nothing is signed or sent here, and nothing was removed: all keys in the \
+                     vault, the current authority and the recorded candidate stay as they are. \
+                     To go on you need the identity file of the machine that made the later \
+                     change, which names the wallet's present keys, and the words of those keys"
                 );
             }
-            self.candidate = None;
-            self.store_identity()?;
         }
         ensure!(
             proven.authority == self.current,
             "the wallet obeys other keys than the current ones of this identity file. Its keys \
-             were replaced without this file: nothing is signed or sent for it here"
+             were replaced without this file: nothing is signed or sent for it here, and \
+             nothing was removed. To go on you need the identity file that names the wallet's \
+             present keys, and the words of those keys"
         );
         Ok(())
     }
@@ -1177,23 +1206,33 @@ async fn sign(
     // The person may have taken a while.
     check_signing_time(request.terms.deadline, time, seconds(&trusted.clock)?)?;
 
+    let profile = trusted.wallet.birth().profile;
+    let (signer_role, purpose, key) = {
+        let (signer_role, purpose, key, _) = trusted.signing_key(role)?;
+        (signer_role, purpose, key.to_vec())
+    };
+    let mut signer = {
+        let (_, _, _, initial) = trusted.signing_key(role)?;
+        let id = key_id(&trusted.wallet.address().to_string(), signer_role, &key, initial);
+        vault::load_bound(&store, &id, signer_role, &key).await.map_err(|_| {
+            anyhow::anyhow!(
+                "this machine's vault does not hold the wallet's current {} key",
+                if request.terms.rescue { "rescue" } else { "daily" }
+            )
+        })?
+    };
     if let Built::Control { after, .. } = &evaluated.built
         && after.authority != trusted.current
     {
-        // The ledger admitted this request, so no earlier one of the rescue key can still
-        // execute. The new authority is on disk before a signature for it exists.
+        // The key that signs is at hand, and the ledger admitted this request, so no
+        // earlier one of the rescue key can still execute. The new authority is on disk
+        // before a signature for it exists.
         let epoch = request.terms.epoch;
         trusted.keep_candidate(&request.operation, &request_hash, epoch, &after.authority)?;
     }
-    let profile = trusted.wallet.birth().profile;
-    let signature = {
-        let (signer_role, purpose, key, initial) = trusted.signing_key(role)?;
-        let id = key_id(&trusted.wallet.address().to_string(), signer_role, key, initial);
-        let mut signer = vault::load_bound(&store, &id, signer_role, key).await.map_err(|_| {
-            anyhow::anyhow!("this machine's vault does not hold the wallet's current key")
-        })?;
-        signer.sign_bound(signer_role, key, purpose, evaluated.request.repr_hash().as_array())?
-    };
+    let signature =
+        signer.sign_bound(signer_role, &key, purpose, evaluated.request.repr_hash().as_array())?;
+    drop(signer);
     let message = wallet_self_pay::external(
         profile,
         role,
