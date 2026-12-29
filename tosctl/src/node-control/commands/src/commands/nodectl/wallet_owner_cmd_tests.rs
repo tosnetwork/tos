@@ -36,6 +36,43 @@ const START: u32 = 1_800_000_000;
 const OPERATOR: [u8; 32] = [0x0a; 32];
 const NEW_OPERATOR: [u8; 32] = [0x0b; 32];
 
+/// The attribute of every asynchronous test in this file: a runtime with a fixed number of
+/// worker threads. The default is one worker per core, and a runtime starts its workers before
+/// the test waits for `process_test_guard`, so on a host with many cores the waiting tests
+/// together run the process out of memory mappings and it aborts at a thread start.
+const TEST_RUNTIME: &str = r#"#[tokio::test(flavor = "multi_thread", worker_threads = 2)]"#;
+
+/// The lines of `source` that start a runtime in another way than `TEST_RUNTIME`, by line
+/// number. Runtimes built by hand are refused as well: their default is the same.
+fn other_runtimes(source: &str) -> Vec<String> {
+    let by_hand = [["Runtime", "::new"].concat(), ["runtime", "::Builder"].concat()];
+    let mut found = Vec::new();
+    for (index, line) in source.lines().enumerate() {
+        let line = line.trim();
+        let attribute = line.starts_with("#[") && line.contains("tokio::");
+        if (attribute && line != TEST_RUNTIME) || by_hand.iter().any(|call| line.contains(call)) {
+            found.push(format!("line {}: {line}", index.saturating_add(1)));
+        }
+    }
+    found
+}
+
+#[test]
+fn every_test_runtime_has_a_fixed_number_of_workers() {
+    // The check itself tells the forms apart.
+    let default_workers = "#[tokio::test(flavor = \"multi_thread\")]";
+    let by_hand = ["let runtime = tokio::runtime::", "Runtime", "::new().unwrap();"].concat();
+    let sample = format!("{TEST_RUNTIME}\n  {default_workers}\n#[tokio::test]\n{by_hand}\n");
+    let found = other_runtimes(&sample);
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert!(found[0].starts_with("line 2: ") && found[2].starts_with("line 4: "), "{found:?}");
+
+    let source = include_str!("wallet_owner_cmd_tests.rs");
+    assert!(source.lines().any(|line| line == TEST_RUNTIME), "no test has the attribute");
+    let found = other_runtimes(source);
+    assert!(found.is_empty(), "use {TEST_RUNTIME} for these tests:\n{}", found.join("\n"));
+}
+
 fn account(workchain: i32, id: [u8; 32]) -> MsgAddressInt {
     MsgAddressInt::with_params(workchain, id).unwrap()
 }
@@ -880,7 +917,7 @@ fn assert_result(outcome: &Outcome, result: OrderResult, detail: &str) {
     assert!(outcome.detail.contains(detail), "{outcome:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owner_deploys_deposits_withdraws_and_changes_the_operator() {
     let setup = Setup::new(Profile::MlDsa87).await;
     assert_result(&setup.deploy().await, OrderResult::Confirmed, "received 100.000000000 TOS");
@@ -922,7 +959,7 @@ async fn an_owner_deploys_deposits_withdraws_and_changes_the_operator() {
     assert_eq!(world.broadcasts.len(), 5);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_other_wallet_versions_pay_and_deploy() {
     for profile in [Profile::MlDsa44, Profile::MlDsa65] {
         let setup = Setup::new(profile).await;
@@ -933,7 +970,7 @@ async fn the_other_wallet_versions_pay_and_deploy() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn success_is_judged_at_the_target_and_not_at_the_wallet() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -987,7 +1024,7 @@ async fn success_is_judged_at_the_target_and_not_at_the_wallet() {
     assert_result(&outcome, OrderResult::Failed, "exit code 35; the value was returned");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_cannot_be_read_stays_unknown() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1004,7 +1041,7 @@ async fn what_cannot_be_read_stays_unknown() {
     assert_eq!(setup.world().broadcasts.len(), sent);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_result_allows_the_same_bytes_only_until_proven_expiry() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1092,7 +1129,7 @@ async fn an_unknown_result_allows_the_same_bytes_only_until_proven_expiry() {
     assert!(error.unwrap_err().to_string().contains("already executed"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_is_sent_after_the_deadline() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.world().advance(60);
@@ -1106,7 +1143,7 @@ async fn nothing_is_sent_after_the_deadline() {
     assert!(setup.world().broadcasts.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rescue_payment_leaves_an_open_daily_request_valid() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1129,7 +1166,7 @@ async fn a_rescue_payment_leaves_an_open_daily_request_valid() {
     assert!(setup.world().balance(&setup.pool) > pool + u128::from(4 * TOS));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_rescue_key_does_not_need_the_auth_policy() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1256,7 +1293,7 @@ fn altered_requests(
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_signer_refuses_every_request_it_did_not_rebuild() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1292,7 +1329,7 @@ async fn the_signer_refuses_every_request_it_did_not_rebuild() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_changed_field_is_shown_or_refused() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1372,7 +1409,7 @@ async fn a_changed_field_is_shown_or_refused() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proofs_must_be_for_this_wallet_and_this_pool() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1386,7 +1423,7 @@ async fn proofs_must_be_for_this_wallet_and_this_pool() {
     assert!(setup.refused("deposit-1").await.contains("the proof of the pool does not hold"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pool_of_somebody_else_is_refused() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1425,7 +1462,7 @@ async fn a_pool_of_somebody_else_is_refused() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_signer_needs_a_true_clock_and_enough_time() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.world().advance(60);
@@ -1472,7 +1509,7 @@ async fn the_signer_needs_a_true_clock_and_enough_time() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_state_is_not_signed_for() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1489,7 +1526,7 @@ async fn an_older_state_is_not_signed_for() {
     assert!(setup.refused("old").await.contains("older than one this ledger has seen"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn money_network_and_wallet_state_are_checked_before_signing() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1530,7 +1567,7 @@ async fn money_network_and_wallet_state_are_checked_before_signing() {
     assert!(error.contains("was active and is not initialized now"), "{error}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_network_or_replaced_keys_are_refused() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1575,7 +1612,7 @@ async fn another_network_or_replaced_keys_are_refused() {
     assert!(setup.identity("online").get("current").is_none());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_offline_machine_has_no_way_to_the_network() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.world().advance(60);
@@ -1637,7 +1674,7 @@ async fn the_offline_machine_has_no_way_to_the_network() {
     assert!(error.contains("already exists"), "{error}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_record_is_stored_before_the_signature_leaves() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.world().advance(60);
@@ -1677,7 +1714,7 @@ async fn the_record_is_stored_before_the_signature_leaves() {
     assert!(!setup.path("deposit-1.signed").exists());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submit_sends_only_the_signed_order_to_the_pinned_network() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.world().advance(60);
@@ -1821,7 +1858,7 @@ fn signed_message(setup: &Setup, name: &str) -> Message {
     Message::construct_from_cell(read_single_root_boc(bytes).unwrap()).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_ledger_is_asked_for_and_survives_a_refused_first_order() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.world().advance(60);
@@ -1865,7 +1902,7 @@ async fn a_new_ledger_is_asked_for_and_survives_a_refused_first_order() {
     assert!(error.to_string().contains("already has signed orders"), "{error}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn names_from_the_request_directory_cannot_control_the_terminal() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.world().advance(60);
@@ -1941,7 +1978,7 @@ fn only_a_regular_file_is_read() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_that_arrived_in_another_envelope_is_found() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1966,7 +2003,7 @@ async fn a_request_that_arrived_in_another_envelope_is_found() {
     assert_eq!(setup.world().broadcasts.len(), sent);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_operator_that_was_changed_again_is_not_confirmed() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -1981,7 +2018,7 @@ async fn an_operator_that_was_changed_again_is_not_confirmed() {
     assert_result(&outcome, OrderResult::Unknown, "it was changed again");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_clock_sends_nothing() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.world().advance(60);
@@ -1995,7 +2032,7 @@ async fn a_slow_clock_sends_nothing() {
     assert_result(&setup.submit("deploy-1").await, OrderResult::Confirmed, "received");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_command_refuses_a_remote_vault_first() {
     let nowhere = PathBuf::from("/nonexistent");
     let files = TrustedFiles { quantum_identity: nowhere.clone(), owner_config: nowhere.clone() };
@@ -2034,7 +2071,7 @@ async fn every_command_refuses_a_remote_vault_first() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawal_above_the_pools_balance_is_announced() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2061,7 +2098,7 @@ async fn a_withdrawal_above_the_pools_balance_is_announced() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_validity_starts_at_the_older_block_of_the_proof() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.world().shard_age = 40;
@@ -2072,7 +2109,7 @@ async fn the_validity_starts_at_the_older_block_of_the_proof() {
     assert_eq!(request.terms.deadline, block - 40 + DEFAULT_VALIDITY_SECONDS);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wallet_with_other_code_is_refused() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2102,7 +2139,7 @@ fn rename_signed(setup: &Setup, from: &str, to: &str) {
     std::fs::write(setup.path(&format!("{to}.signed")), text).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_payment_has_one_operation_id() {
     let setup = Setup::new(Profile::MlDsa87).await;
     let friend = setup.friend();
@@ -2130,7 +2167,7 @@ async fn one_payment_has_one_operation_id() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_name_submitted_for_a_payment_binds() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2174,7 +2211,7 @@ async fn the_first_name_submitted_for_a_payment_binds() {
     setup.prepare("first-expired", transfer(&friend, 5)).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_payment_sent_elsewhere_is_not_taken_under_the_name_of_another() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2239,12 +2276,12 @@ fn assert_authority(identity: &serde_json::Value, section: &str, keys: &Path, po
     assert_eq!(authority["policy"], policy, "{identity}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_keys_take_over_at_the_same_address_and_withdraw() {
     new_keys_take_over_at_the_same_address_and_withdraw_with(Profile::MlDsa87).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_keys_take_over_at_the_same_address_and_withdraw_mldsa65() {
     new_keys_take_over_at_the_same_address_and_withdraw_with(Profile::MlDsa65).await;
 }
@@ -2299,7 +2336,7 @@ async fn new_keys_take_over_at_the_same_address_and_withdraw_with(profile: Profi
     assert_authority(&setup.identity("online"), "current", &keys, 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_new_keys_command_makes_keys_that_a_migration_installs() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2334,12 +2371,12 @@ async fn the_new_keys_command_makes_keys_that_a_migration_installs() {
     assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_paused_daily_key_comes_back_only_with_a_migration() {
     a_paused_daily_key_comes_back_only_with_a_migration_with(Profile::MlDsa87).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_paused_daily_key_comes_back_only_with_a_migration_mldsa65() {
     a_paused_daily_key_comes_back_only_with_a_migration_with(Profile::MlDsa65).await;
 }
@@ -2379,12 +2416,12 @@ async fn a_paused_daily_key_comes_back_only_with_a_migration_with(profile: Profi
     assert_authority(&setup.identity("offline"), "current", &keys, 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_wallet_takes_only_a_rescue_only_migration() {
     a_locked_wallet_takes_only_a_rescue_only_migration_with(Profile::MlDsa87).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_wallet_takes_only_a_rescue_only_migration_mldsa65() {
     a_locked_wallet_takes_only_a_rescue_only_migration_with(Profile::MlDsa65).await;
 }
@@ -2438,7 +2475,7 @@ async fn a_locked_wallet_takes_only_a_rescue_only_migration_with(profile: Profil
     assert_authority(&setup.identity("offline"), "current", &keys, 2);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_migration_promotes_nothing_and_keeps_the_old_keys() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2483,7 +2520,7 @@ async fn a_failed_migration_promotes_nothing_and_keeps_the_old_keys() {
     assert!(error.contains("needs the network's AUTH policy"), "{error}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_candidate_is_kept_before_anything_is_sent_and_dropped_on_expiry() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2517,7 +2554,7 @@ async fn a_candidate_is_kept_before_anything_is_sent_and_dropped_on_expiry() {
     assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keys_that_cannot_sign_are_not_installed() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2591,7 +2628,7 @@ async fn keys_that_cannot_sign_are_not_installed() {
     assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_rescue_key_changes_the_wallet() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2624,7 +2661,7 @@ async fn only_the_rescue_key_changes_the_wallet() {
     assert_eq!(setup.stored().epoch, before.epoch + 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lock_asks_for_its_own_words() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2664,7 +2701,7 @@ async fn a_lock_asks_for_its_own_words() {
     assert_eq!(*asked.lock().unwrap(), ["pause-1"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wallet_that_was_there_already_is_not_confirmed() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2702,7 +2739,7 @@ async fn a_wallet_that_was_there_already_is_not_confirmed() {
     assert_result(&outcome, OrderResult::Already, "already in that state before this request");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_the_state_from_before_the_next_proof_decides() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2747,7 +2784,7 @@ async fn without_the_state_from_before_the_next_proof_decides() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_of_authority_voids_the_requests_signed_before_it() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2781,7 +2818,7 @@ async fn a_change_of_authority_voids_the_requests_signed_before_it() {
     assert!(error.contains("already signed as the operation pause-1;"), "{error}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_migrated_wallet_is_restored_on_a_new_machine_from_the_new_words() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2833,7 +2870,7 @@ async fn a_migrated_wallet_is_restored_on_a_new_machine_from_the_new_words() {
     assert_result(&setup.submit("pay-1").await, OrderResult::Confirmed, "received 3.0");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_machine_can_hold_one_key_of_the_new_pair() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2933,7 +2970,7 @@ fn restore_and_create_take_one_key_only() {
     assert!(Create::try_parse_from("create --only daily".split_whitespace()).is_err());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_authority_that_changed_again_drops_nothing() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -2993,7 +3030,7 @@ async fn an_authority_that_changed_again_drops_nothing() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_proof_does_not_settle_a_candidate() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -3023,7 +3060,7 @@ async fn an_older_proof_does_not_settle_a_candidate() {
     assert_authority(&setup.identity("offline"), "current", &keys, 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_candidate_without_a_signature_gives_no_authority() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -3072,7 +3109,7 @@ async fn a_candidate_without_a_signature_gives_no_authority() {
     assert!(now.get("candidate").is_none(), "{now}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_keys_are_made_only_in_the_vault_that_holds_the_rescue_key() {
     let setup = Setup::new(Profile::MlDsa87).await;
     let cmd = NewKeysCmd {
@@ -3104,7 +3141,7 @@ async fn new_keys_are_made_only_in_the_vault_that_holds_the_rescue_key() {
     assert!(cmd.mnemonic_backup_file.exists() && cmd.output.exists());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_keeps_the_name_it_was_prepared_under() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -3149,7 +3186,7 @@ async fn a_request_keeps_the_name_it_was_prepared_under() {
     assert_result(&outcome, OrderResult::Confirmed, "received 8.0");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expired_request_points_to_the_request_that_replaced_it() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -3324,12 +3361,12 @@ async fn look_both_ways(setup: &Setup, operation: &str) -> Outcome {
     signed
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_observation_sends_nothing_and_reads_the_same_from_either_file() {
     an_observation_sends_nothing_and_reads_the_same_from_either_file_with(Profile::MlDsa87).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_observation_sends_nothing_and_reads_the_same_from_either_file_mldsa65() {
     an_observation_sends_nothing_and_reads_the_same_from_either_file_with(Profile::MlDsa65).await;
 }
@@ -3408,7 +3445,7 @@ async fn an_observation_sends_nothing_and_reads_the_same_from_either_file_with(p
     assert_eq!(setup.sent(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_in_the_place_of_another_is_refused_before_anything_is_sent() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -3490,7 +3527,7 @@ async fn a_file_in_the_place_of_another_is_refused_before_anything_is_sent() {
     assert_eq!(setup.sent(), sent + 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_file_counts_only_as_the_request_it_stores() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -3561,7 +3598,7 @@ async fn a_request_file_counts_only_as_the_request_it_stores() {
     assert_eq!((setup.kept(), setup.sent()), (kept.clone(), sent));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expiry_seen_without_the_signature_is_kept_when_the_nonce_is_used_later() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -3625,7 +3662,7 @@ async fn an_expiry_seen_without_the_signature_is_kept_when_the_nonce_is_used_lat
     assert!(error.contains("recorded as expired under the operation pay-1"), "{error}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_a_change_of_authority_only_a_found_transaction_decides() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -3712,7 +3749,7 @@ async fn after_a_change_of_authority_only_a_found_transaction_decides() {
     assert_eq!(names, ["confirmed", "failed", "already", "expired", "unknown", "open"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unsigned_look_at_a_change_of_the_keys_records_no_authority() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -3735,12 +3772,12 @@ async fn an_unsigned_look_at_a_change_of_the_keys_records_no_authority() {
     assert_eq!(setup.identity("online")["candidate"]["operation"], "migrate-1");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_result_line_carries_the_amounts_of_each_order() {
     the_result_line_carries_the_amounts_of_each_order_with(Profile::MlDsa87).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_result_line_carries_the_amounts_of_each_order_mldsa65() {
     the_result_line_carries_the_amounts_of_each_order_with(Profile::MlDsa65).await;
 }
@@ -3908,7 +3945,7 @@ fn the_submit_options_parse_as_documented() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_frozen_wallet_takes_no_order_and_is_restored_with_its_kept_state() {
     for profile in [Profile::MlDsa44, Profile::MlDsa87, Profile::MlDsa65] {
         let setup = Setup::new(profile).await;
@@ -3976,7 +4013,7 @@ async fn a_frozen_wallet_takes_no_order_and_is_restored_with_its_kept_state() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_frozen_wallet_is_restored_only_with_the_state_it_was_frozen_with() {
     let setup = Setup::new(Profile::MlDsa87).await;
     // Before the first order there is no state to keep.
@@ -4077,7 +4114,7 @@ async fn a_frozen_wallet_is_restored_only_with_the_state_it_was_frozen_with() {
     assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wallet_that_is_gone_is_never_deployed_with_its_first_keys() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4141,7 +4178,7 @@ async fn a_wallet_that_is_gone_is_never_deployed_with_its_first_keys() {
     assert_eq!(setup.wallet_status(), AccountStatus::AccStateUninit);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_wallet_version_obeys_its_rescue_key() {
     let setup = Setup::new(Profile::MlDsa44).await;
     setup.deploy().await;
@@ -4188,7 +4225,7 @@ async fn the_first_wallet_version_obeys_its_rescue_key() {
     assert_eq!(setup.run("lock-1", OrderArgs::Lock).await.result, OrderResult::Confirmed);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_rescue_key_changes_the_wallet_without_the_auth_policy() {
     for profile in [Profile::MlDsa44, Profile::MlDsa87] {
         let setup = Setup::new(profile).await;
@@ -4227,7 +4264,7 @@ async fn the_rescue_key_changes_the_wallet_without_the_auth_policy() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_signed_elsewhere_stops_the_signer_until_the_owner_decides() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4289,7 +4326,7 @@ async fn a_request_signed_elsewhere_stops_the_signer_until_the_owner_decides() {
     assert_eq!(setup.ledger_json("offline")["adoptions"].as_array().unwrap().len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_of_the_wallet_made_elsewhere_stops_the_signer() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4317,7 +4354,7 @@ async fn a_change_of_the_wallet_made_elsewhere_stops_the_signer() {
     assert_eq!(ledger["adoptions"][0]["gaps"][0]["epochs"]["unsigned"], 1, "{ledger}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_ledger_on_a_used_wallet_records_where_it_started() {
     let setup = Setup::new(Profile::MlDsa87).await;
     // On a wallet that was never used there is nothing to record.
@@ -4352,7 +4389,7 @@ async fn a_new_ledger_on_a_used_wallet_records_where_it_started() {
     assert_eq!(setup.ledger_json("offline")["adoptions"].as_array().unwrap().len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_this_machine_signed_is_never_taken_for_a_request_made_elsewhere() {
     let setup = Setup::new(Profile::MlDsa87).await;
     // The first use, which activates the wallet, and an order whose result the signing
@@ -4387,7 +4424,7 @@ async fn what_this_machine_signed_is_never_taken_for_a_request_made_elsewhere() 
 
 /// `prepare` run with the signing machine's own ledger sees what another machine did. It
 /// signs nothing, so it answers for nothing: `sign` still stops.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_look_at_the_wallet_with_the_signing_ledger_answers_for_nothing() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4428,7 +4465,7 @@ async fn a_look_at_the_wallet_with_the_signing_ledger_answers_for_nothing() {
 /// A signing run with a vault that lacks the key of the order is not asked about that
 /// key, and fails at the key. It has seen the newer state all the same; the run with the
 /// right vault is asked.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signing_run_without_the_key_answers_nothing_for_it() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4482,7 +4519,7 @@ async fn a_signing_run_without_the_key_answers_nothing_for_it() {
 /// The ledger of the machine that prepares and submits has seen every state and signed
 /// nothing. Put in the place of the signing machine's ledger, it answers only as far as
 /// the requests in it show.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_online_ledger_does_not_answer_for_the_wallet_on_the_signing_machine() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4518,7 +4555,7 @@ async fn the_online_ledger_does_not_answer_for_the_wallet_on_the_signing_machine
 /// A signed file that `submit` takes into the signing machine's ledger explains no use of
 /// the wallet, whether the wallet had executed it already or `submit` sent it: `sign`
 /// still asks.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_payment_taken_in_by_submit_explains_nothing_at_sign() {
     // How the file reaches the ledger: sent from here, read after it executed, looked at
     // without sending after it executed. The last runs once more with a ledger file that
@@ -4582,7 +4619,7 @@ async fn a_payment_taken_in_by_submit_explains_nothing_at_sign() {
 
 /// The same for a pause that another machine signed: taken in by `submit`, it ends no
 /// epoch for this ledger.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_of_the_wallet_taken_in_by_submit_explains_nothing_at_sign() {
     for (case, before_execution, no_broadcast) in
         [("sent", true, false), ("read", false, false), ("looked", false, true)]
@@ -4636,7 +4673,7 @@ async fn a_change_of_the_wallet_taken_in_by_submit_explains_nothing_at_sign() {
 /// A request that this ledger signed, that expired unused, and whose expiry was proven by
 /// a look without the signed file, explains nothing: when another machine then uses the
 /// same nonce, `sign` asks.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_payment_proven_expired_by_a_look_explains_no_later_use() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4680,7 +4717,7 @@ async fn a_payment_proven_expired_by_a_look_explains_no_later_use() {
 
 /// The same for a pause: one that this ledger signed and that expired unused does not
 /// explain the end of the epoch when another machine's pause ends it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_of_the_wallet_proven_expired_by_a_look_explains_no_later_use() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4716,7 +4753,7 @@ async fn a_change_of_the_wallet_proven_expired_by_a_look_explains_no_later_use()
 
 /// A look at the outcome answers for nothing and keeps the wallet's state only where it
 /// may write: with the signed file. Without it the ledger stays as it was.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_look_moves_no_mark_and_keeps_a_state_only_with_the_signed_file() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4758,7 +4795,7 @@ async fn a_look_moves_no_mark_and_keeps_a_state_only_with_the_signed_file() {
 
 /// A frozen account and an account that is gone are named by a look as by every other
 /// command. Neither reads as a request that is still open.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_look_at_a_frozen_or_deleted_wallet_is_refused_and_never_open() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4783,7 +4820,7 @@ async fn a_look_at_a_frozen_or_deleted_wallet_is_refused_and_never_open() {
 
 /// A look that stops after it stored the proof of an expiry gives the same answer when
 /// it is run again, from either file.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expiry_seen_without_the_signature_reads_the_same_after_a_stop() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4806,7 +4843,7 @@ async fn an_expiry_seen_without_the_signature_reads_the_same_after_a_stop() {
 }
 
 /// A look sends nothing, so it passes none of the places where sending can stop.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_look_reaches_no_stop_of_sending() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4932,7 +4969,7 @@ async fn rerun_after_a_stop(
     outcome
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_payment_is_made_once_wherever_a_command_stops() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -4952,7 +4989,7 @@ async fn a_payment_is_made_once_wherever_a_command_stops() {
     assert!(setup.ledger_json("offline").get("adoptions").is_none());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_keys_are_installed_once_wherever_a_command_stops() {
     let stops = CONTROL_STOPS.iter().chain(&["sign-recorded", "submit-sent", "submit-judged"]);
     for (index, point) in stops.copied().enumerate() {
@@ -4971,7 +5008,7 @@ async fn new_keys_are_installed_once_wherever_a_command_stops() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_observation_does_not_judge_by_a_state_behind_the_ledger() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -5193,12 +5230,12 @@ fn assert_credit_only(outcome: &Outcome, status: &str, executed: bool) {
     assert!(line.get("pool_paid_nanotos").is_none() && line.get("arrived_nanotos").is_none());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wallet_without_an_account_is_paid_by_its_identity_and_settled_by_its_credit() {
     a_wallet_without_an_account_is_paid_with(Profile::MlDsa87, Profile::MlDsa65).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wallet_without_an_account_is_paid_by_its_identity_and_settled_by_its_credit_mldsa65() {
     a_wallet_without_an_account_is_paid_with(Profile::MlDsa65, Profile::MlDsa87).await;
 }
@@ -5319,7 +5356,7 @@ async fn a_wallet_without_an_account_is_paid_with(payer: Profile, theirs: Profil
     look_both_ways(&setup, "second").await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_storage_debt_is_reported_apart_from_the_credit() {
     let setup = Setup::new(Profile::MlDsa87).await;
     let limit = {
@@ -5420,12 +5457,12 @@ async fn a_storage_debt_is_reported_apart_from_the_credit() {
     keep_line("credit-only-unknown-account-deleted", &outcome);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_active_wallet_is_paid_by_its_identity_under_its_birth_keys() {
     an_active_wallet_is_paid_with(Profile::MlDsa87, Profile::MlDsa65).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_active_wallet_is_paid_by_its_identity_under_its_birth_keys_mldsa65() {
     an_active_wallet_is_paid_with(Profile::MlDsa65, Profile::MlDsa87).await;
 }
@@ -5501,7 +5538,7 @@ async fn an_active_wallet_is_paid_with(payer: Profile, theirs: Profile) {
     look_both_ways(&setup, "pay").await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_frozen_recipient_is_refused_and_one_frozen_later_is_a_failed_payment() {
     let setup = Setup::new(Profile::MlDsa87).await;
     let payee = setup.payee("frozen.json", Profile::MlDsa65, 0x71);
@@ -5535,7 +5572,7 @@ async fn a_frozen_recipient_is_refused_and_one_frozen_later_is_a_failed_payment(
     assert_credit_only(&seen, "frozen", false);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_missing_receipt_or_a_grown_balance_confirms_nothing() {
     let setup = Setup::new(Profile::MlDsa87).await;
     // The recipient's history cannot be read: unknown, and later the same file is read
@@ -5598,12 +5635,12 @@ async fn a_missing_receipt_or_a_grown_balance_confirms_nothing() {
     keep_line("credit-only-failed-not-sent", &outcome);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_signing_machine_pays_only_the_wallet_it_computed_and_compared() {
     the_signing_machine_pays_only_the_wallet_it_computed_with(Profile::MlDsa87).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_signing_machine_pays_only_the_wallet_it_computed_and_compared_mldsa65() {
     the_signing_machine_pays_only_the_wallet_it_computed_with(Profile::MlDsa65).await;
 }
@@ -5785,7 +5822,7 @@ async fn the_signing_machine_pays_only_the_wallet_it_computed_with(payer: Profil
     assert!(error.contains("it is not a payment to an identity"), "{error}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_identity_file_is_read_for_its_birth_identity_only() {
     let setup = Setup::new(Profile::MlDsa87).await;
     let payee = setup.payee("payee.json", Profile::MlDsa65, 0x31);
@@ -5882,12 +5919,12 @@ async fn an_identity_file_is_read_for_its_birth_identity_only() {
     setup.prepare("by-identity", pay_identity(&payee.file, TOS)).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_typed_recipient_is_an_active_account_of_workchain_0_or_the_masterchain() {
     a_typed_recipient_is_an_active_account_with(Profile::MlDsa87).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_typed_recipient_is_an_active_account_of_workchain_0_or_the_masterchain_mldsa65() {
     a_typed_recipient_is_an_active_account_with(Profile::MlDsa65).await;
 }
@@ -6002,7 +6039,7 @@ fn the_recipient_options_parse_as_documented() {
     assert!(Cli::try_parse_from(line.split_whitespace()).is_err());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expired_request_reads_the_same_after_a_stop() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -6030,7 +6067,7 @@ async fn an_expired_request_reads_the_same_after_a_stop() {
     assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ledger_that_was_started_and_not_used_is_no_trap() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -6049,7 +6086,7 @@ async fn a_ledger_that_was_started_and_not_used_is_no_trap() {
     assert_result(&setup.submit("deposit-1").await, OrderResult::Confirmed, "received 5.0");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_of_the_wallet_warns_about_an_open_daily_request_and_is_not_refused() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
