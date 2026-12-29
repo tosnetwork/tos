@@ -948,6 +948,14 @@ class Growing:
                     yield name, content
 
 
+def whole_archives(names: Iterable[str], after: int, blocks: int) -> list[int]:
+    """The first blocks of the packages that begin after this one and hold so many blocks of the
+    masterchain. Each key block begins a new package, so they do not begin at round numbers."""
+    found = (re.fullmatch(r"archive\.(\d+)\.pack", name) for name in names)
+    starts = sorted(int(match[1]) for match in found if match)
+    return [a for a, b in pairwise(starts) if a > after and b - a == blocks]
+
+
 def block_ids(data: bytes) -> list[str]:
     found = (BLOCK_NAME.fullmatch(name) for name, _ in package(data))
     return [match[1] for match in found if match]

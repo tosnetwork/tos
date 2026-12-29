@@ -848,6 +848,15 @@ class PackagesThatGrow(unittest.TestCase):
 
 
 class Archives(unittest.TestCase):
+    def test_whole_ones_begin_where_a_key_block_was(self):
+        starts = (0, 100, 146, 246, 346, 446)
+        names = [f"archive.{n:05}{of}.pack" for n in starts for of in ("", ".0_8000000000000000")]
+        whole = evidence.whole_archives([*names[::-1], "archive.00546.index", "key.pack"], 0, 100)
+        # The one from 100 has only 46 blocks, and the last one may still grow.
+        self.assertEqual(whole, [146, 246, 346])
+        self.assertEqual(evidence.whole_archives(names, 146, 100), [246, 346])
+        self.assertEqual(evidence.whole_archives([], 0, 100), [])
+
     @staticmethod
     def packed(*contents: bytes) -> tuple[bytes, list[str]]:
         data, names = struct.pack("<I", evidence.PACKAGE), []

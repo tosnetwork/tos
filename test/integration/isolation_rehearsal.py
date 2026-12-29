@@ -103,6 +103,7 @@ from isolation_evidence import (
     signature_loss,
     space_needed,
     tally,
+    whole_archives,
 )
 from pq_mixed_election_rehearsal import (
     ROOT,
@@ -970,19 +971,37 @@ class IsolationRehearsal(Rehearsal):
         return dict(zip(names, await asyncio.gather(*map(one, names)), strict=True))
 
     async def relayed(self, name: str) -> float:
-        """User messages this validator got from relays since its start."""
+        """User messages this validator got from relays since its start, not before now."""
 
-        def fetch() -> str:
+        def fetch() -> tuple[str | None, str]:
             with urllib.request.urlopen(
                 f"http://{self.ip(name)}:{METRICS_PORT}/metrics", timeout=5
             ) as answer:
-                return answer.read().decode()
+                return answer.headers["X-TOS-Snapshot-Generation"], answer.read().decode()
 
-        text = await asyncio.to_thread(fetch)
+        # The node counts at most every 15 s and answers from its last count until then. So the
+        # first answer may be old. The next count begins after it.
+        old: str | None = None
+
+        async def new() -> str | None:
+            nonlocal old
+            try:
+                generation, text = await asyncio.to_thread(fetch)
+            except OSError:
+                return None
+            if old is None:
+                old = generation
+            return text if generation != old else None
+
+        text = await eventually(f"a new count of {name}", new)
         values = re.findall(r"^\S*externals_from_relays_total\S* (\S+)", text, re.MULTILINE)
         if len(values) != 1:
             raise Stopped(f"{name} does not count the messages of relays")
         return float(values[0])
+
+    async def relayed_to_all(self) -> dict[str, float]:
+        counts = await asyncio.gather(*map(self.relayed, self.genesis_seats))
+        return dict(zip(self.genesis_seats, counts, strict=True))
 
     async def on_chain(self, wallet: WalletV1) -> int:
         """The number of messages of a wallet, as a validator has it."""
@@ -1026,7 +1045,7 @@ class IsolationRehearsal(Rehearsal):
         return list(await asyncio.gather(*map(one, self.users)))
 
     async def check_messages(self, row: Row, small_rounds: int):
-        before = {name: await self.relayed(name) for name in self.genesis_seats}
+        before = await self.relayed_to_all()
         for large, rounds in ((False, small_rounds), (True, 1)):
             took = [time for _ in range(rounds) for time in await self.send_round(large)]
             arrived = [t for t in took if t is not None]
@@ -1036,7 +1055,8 @@ class IsolationRehearsal(Rehearsal):
                 "all",
                 len(arrived) == len(took),
             )
-        grew = {name: await self.relayed(name) - before[name] for name in self.genesis_seats}
+        after = await self.relayed_to_all()
+        grew = {name: after[name] - before[name] for name in self.genesis_seats}
         row.check(
             "messages from relays, by validator", grew, "each above 0", min(grew.values()) > 0
         )
@@ -1061,12 +1081,55 @@ class IsolationRehearsal(Rehearsal):
     @override
     async def vote(self, index, value, label):
         """Five of the six votes are enough, and the sixth would find nothing to vote on."""
+        await self.until_all_know()
         nodes, owners = self.nodes, self.owners
         self.nodes, self.owners = nodes[:5], owners[:5]
         try:
             await super().vote(index, value, label)
         finally:
             self.nodes, self.owners = nodes, owners
+
+    @override
+    async def fund(self, blueprint, amount):
+        await self.until_all_know()
+        await super().fund(blueprint, amount)
+
+    async def until_all_know(self):
+        """A wallet that sends again as soon as the public node has its last message can be ahead
+        of the validators: they refuse the new one by its number, and nobody sends it again. So
+        all of them first have to have what the public node has."""
+        head = (await self.client.get_masterchain_info()).last
+        assert head is not None
+
+        async def known():
+            for name in self.seats:
+                machine = self.machines[name]
+                if machine.running:
+                    progress = machine.fresh_progress()
+                    if progress is None or min(progress.masterchain, progress.shards) < head.seqno:
+                        return None
+            return True
+
+        await eventually(f"all validators have block {head.seqno}", known)
+
+    async def until_the_chain_hears(self):
+        """A node that has just started may send its messages to nobody yet. So the first one goes
+        out until it has arrived. All of them have one number, so the chain takes only one."""
+        first, tries = (await self.faucet.current).seqno, 0
+
+        async def heard():
+            nonlocal tries
+            if (await self.faucet.current).seqno > first:
+                return True
+            if tries % 6 == 0:
+                body = begin_cell().store_bytes(secrets.token_bytes(8)).end_cell()
+                message = transfer(self.faucet, self.faucet.address, body, TOS // 100)
+                await self.faucet.send(message, first)
+            tries += 1
+            return None
+
+        await eventually("the chain hears the public node", heard, 120)
+        self.note(f"the chain hears the public node, after {(tries + 5) // 6} messages")
 
     async def stake_for(self, seats: Sequence[int], election: int):
         for seat in seats:
@@ -1198,6 +1261,7 @@ class IsolationRehearsal(Rehearsal):
         async with self.machines["p"].client_lock:
             self._client = await self.machines["p"].node.toslib_client()
         self._faucet = net.zerostate.main_wallet(self.client)
+        await self.until_the_chain_hears()
         for blueprints, wallets in ((owners, self.owners), (operators, self.wallets)):
             for blueprint in blueprints:
                 await self.fund(blueprint, 100 * TOS)
@@ -1220,7 +1284,7 @@ class IsolationRehearsal(Rehearsal):
         address = await self.deploy(StateInit(code=code, data=empty.end_cell()), 20 * TOS)
         assert address == self.registry
         await self.vote(46, parameter_46(self.registry), "parameter 46")
-        for seat in range(len(self.seats)):
+        for seat in range(len(self.genesis_seats)):
             await self.owner_registers(seat, self.operators[seat])
 
     # The rows. A stage fills one or several of them.
@@ -1228,7 +1292,7 @@ class IsolationRehearsal(Rehearsal):
     async def a1_all_off(self, name: str = "A1"):
         row = self.row(name)
         last = self.seat("v6")
-        for seat in range(len(self.seats)):
+        for seat in range(len(self.genesis_seats)):
             if seat != last:
                 await self.set_address(seat, self.address(seat))
         if self.with_red:
@@ -1803,12 +1867,27 @@ class IsolationRehearsal(Rehearsal):
         await self.stake_for(seats, election)
         return election, ends
 
+    async def register_elected(self, name: str):
+        """The registry takes a new account only if it is in the current set or in the next one."""
+        seat = self.seat(name)
+        account = self.pools[seat].hash_part.hex()
+
+        async def elected():
+            value = await read_parameter(self.client, 36)
+            members = decode_validator_set(value)["validators"] if value is not None else ()
+            return True if account in {m["controller_id_hex"] for m in members} else None
+
+        await eventually(f"{name} is in the next set", elected, ELECTION_OPENS)
+        await self.owner_registers(seat, self.operators[seat])
+        await self.set_address(seat, self.address(seat))
+
     async def b6_new_member(self):
         row, stay = self.row("B6"), self.others("v1")
         await self.isolated(self.genesis_seats, 0, 900)
         begun = time.time()
         _ = self.meanwhile(row, stay, begun)
         election, ends = await self.change_the_set(range(1, 7))
+        await self.register_elected("v7")
         back = await self.return_of("v1", begun, ends + 60 - time.time())
         early = back and ends - back[0]
         row.within("v1 returns before the end of its set", early, SETTLE - 10, SETTLE + 5)
@@ -1873,11 +1952,11 @@ class IsolationRehearsal(Rehearsal):
         row = self.row(name)
         for seat in range(len(self.seats)):
             await self.set_address(seat, self.address(seat))
-        first = self.chain.best[-1] // ARCHIVE + 1
+        after = self.chain.best[-1]
         since = await self.set_isolation(True, *self.seats)
 
         async def fill():
-            while self.chain.best[-1] < (first + ARCHIVES + 2) * ARCHIVE:
+            while len(self.whole_archives("p", after)) < ARCHIVES:
                 with suppress(Exception):
                     await self.send_round(True, 30)
                 await asyncio.sleep(0.1)
@@ -1890,7 +1969,7 @@ class IsolationRehearsal(Rehearsal):
             filling.cancel()
         for seat_name, (left, _) in times.items():
             row.within(f"{seat_name}, from auto to leaving", left - since, SETTLE - 5, SETTLE + 60)
-        self.full = [n * ARCHIVE for n in range(first, first + ARCHIVES)]
+        self.full = self.whole_archives("p", after)[:ARCHIVES]
 
         async def stored():
             chains = ((name, chain) for name in ("v1", "p") for chain in (-1, 0))
@@ -1902,6 +1981,11 @@ class IsolationRehearsal(Rehearsal):
         # If they were smaller the load would not fill the uplink, whatever the validator did.
         good = True if min(sizes) >= SLICE else None
         row.check("bytes in the shard archives", sizes, f"at least {SLICE} each", good)
+
+    def whole_archives(self, name: str, after: int) -> list[int]:
+        directory = self.machines[name].node.directory / "archive/packages"
+        found = (path.name for path in directory.glob("arch[0-9]*/archive.*.pack"))
+        return whole_archives(found, after, ARCHIVE)
 
     def archive_of(self, name: str, chain: int, seqno: int) -> Path:
         directory = self.machines[name].node.directory / "archive/packages"
