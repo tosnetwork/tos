@@ -311,6 +311,9 @@ class RoleTest(unittest.TestCase):
         config["extraconfig"] = {
             "@type": "engine.validator.extraConfig",
             "state_serializer_enabled": False,
+            # Earlier engines wrote these two, and nothing reads them any more.
+            "fast_sync_member_certificates": [],
+            "fast_sync_overlay_clients": [],
             "collator_node_whitelist": {
                 "@type": "engine.validator.collatorNodeWhitelist",
                 "enabled": True,
@@ -325,6 +328,8 @@ class RoleTest(unittest.TestCase):
         self.assertEqual(
             extra["collator_node_whitelist"], config["extraconfig"]["collator_node_whitelist"]
         )
+        self.assertNotIn("fast_sync_member_certificates", extra)
+        self.assertNotIn("fast_sync_overlay_clients", extra)
         self.assertIn("pq_consensus", extra)
 
     @requires_bind_node

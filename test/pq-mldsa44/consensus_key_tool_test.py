@@ -581,6 +581,46 @@ def check_bind_node(tool: Path, work: Path, home: Path, shim: Path | None) -> No
     if kept != node_config({**extra, "pq_consensus": pq_consensus(VALIDATOR_HEX, key)}):
         raise Failure(f"bind-node lost configuration: {json.dumps(kept, indent=1)}")
 
+    # Earlier engines wrote two lists that have no meaning any more, empty or not.
+    # They are dropped, with a word about it when something was in them.
+    lists: dict[str, list[object]] = {
+        "fast_sync_member_certificates": [
+            {
+                "@type": "engine.validator.fastSyncMemberCertificate",
+                "adnl_id": b64(bytes([10]) * 32),
+                "certificate": {
+                    "@type": "overlay.memberCertificate",
+                    "issued_by": {"@type": "pub.ed25519", "key": b64(bytes([11]) * 32)},
+                    "flags": 0,
+                    "slot": 1,
+                    "expire_at": 1798761600,
+                    "signature": b64(bytes([12]) * 64),
+                },
+            }
+        ],
+        "fast_sync_overlay_clients": [
+            {
+                "@type": "engine.validator.fastSyncOverlayClient",
+                "adnl_id": b64(bytes([9]) * 32),
+                "slot": 2,
+            }
+        ],
+    }
+    for filled in (False, True):
+        db_old = private_dir(work, f"db-old-{filled}")
+        old_path = write_config(
+            db_old,
+            node_config({**extra, **{k: v if filled else [] for k, v in lists.items()}}),
+        )
+        bound = run(tool, ["bind-node", str(db_old), str(key), VALIDATOR_HEX])
+        if bound.returncode != 0:
+            raise Failure(f"bind-node refused the retired lists: {bound.stderr!r}")
+        if json.loads(old_path.read_text()) != kept:
+            raise Failure("bind-node did not drop exactly the retired lists")
+        notes = bound.stderr.decode().splitlines()
+        if len(notes) != filled or any(name not in note for note in notes for name in lists):
+            raise Failure(f"bind-node said the wrong thing about the retired lists: {notes!r}")
+
     # Refusals, each naming its reason (a crash also exits non-zero and says something)
     # and each leaving the configuration as it was.
     db3 = private_dir(work, "db3")
@@ -683,6 +723,11 @@ def check_bind_node(tool: Path, work: Path, home: Path, shim: Path | None) -> No
                     "dht": [{"@type": "engine.dht", "id": b64(bytes([2]) * 32), "x": 1}],
                 },
                 b"$.dht[0].x",
+            ),
+            (
+                "a retired list in another place",
+                {**node_config(), "fast_sync_overlay_clients": []},
+                b"$.fast_sync_overlay_clients",
             ),
         )
     ):

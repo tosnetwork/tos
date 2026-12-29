@@ -662,6 +662,9 @@ sets and no other relay has registered the same address and no custom overlay na
 > certificates of these overlays are gone, with the console commands `add-fast-sync-overlay-client`,
 > `del-fast-sync-overlay-client`, `import-fast-sync-member-certificate` and
 > `sign-overlay-member-certificate`. A node that had one needs a place in the registry.
+> The lists `fast_sync_member_certificates` and `fast_sync_overlay_clients` in `config.json` are read
+> without effect and are gone when the node or `tos-pq-consensus-key` next writes the file; the operator
+> has nothing to do.
 
 ## Limits
 
