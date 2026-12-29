@@ -7724,6 +7724,35 @@ TEST(QuicDial, ASilentSearchDoesNotHoldTheRound) {
   });
 }
 
+// Searching is switched off while the first of two addresses is dialled again. The second one is only
+// remembered, not stated, so it is not dialled any more.
+TEST(QuicDial, SearchSwitchedOffWhileDiallingAgain) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto net = co_await create_silent_search(t, "off-again");
+    auto& a = net.a;
+    auto& remembered = *net.dead;
+    DeadEnd stated(next_free_port());
+    co_await set_endpoints(a.node, EndpointSource::registry, 1, {{net.b.id, stated.address()}});
+    auto query = t.send_query_ex(a.node, net.b, "again", 100.0, 1024).start_immediate();
+    co_await expect_dial_and_skip(stated, {&remembered});
+    co_await expect_dial_and_skip(remembered, {});
+    co_await poll_until([&] { return a.dht->lookups_of(net.b.id) == 1; }, 10.0, "the search");
+    stated.datagrams();
+    remembered.datagrams();
+
+    auto b = co_await t.create_node("off-again-b", next_free_port(), net.b.key);
+    t.add_peer(b, a.node);
+    ASSERT_EQ((co_await t.send_query_ex(b, a.node, "here", 4.0, 1024)).as_slice(), td::Slice("Qhere"));
+    co_await poll_until([&] { return stated.datagrams() > 0; }, 10.0, "the second dial of the stated address");
+    co_await allow_search(a.node, 1, false);
+    jump_time_by(5.1);
+    co_await expect_no_search_error(std::move(query), true);
+    ASSERT_EQ(0u, remembered.datagrams());
+    a.dht->set_hold(false);
+    co_return td::Unit{};
+  });
+}
+
 // The sender stops while a round waits for its search. The round ends with it, and so does the caller's wait.
 TEST(QuicDial, ASearchEndsWithTheSender) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
