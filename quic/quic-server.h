@@ -195,7 +195,10 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     virtual td::Status on_connected(QuicConnectionId cid, td::SecureString local_public_key,
                                     td::SecureString peer_public_key, bool is_outbound, const std::string &source) = 0;
     virtual td::Status on_stream(QuicConnectionId cid, QuicStreamID sid, td::BufferSlice data, bool is_end) = 0;
-    virtual void on_closed(QuicConnectionId cid) = 0;
+    // `idle` is true when the connection expired because the peer went silent,
+    // and false for every close with a cause of its own (a protocol failure, a
+    // close by either side, a handshake that did not complete).
+    virtual void on_closed(QuicConnectionId cid, bool idle) = 0;
     virtual void on_stream_closed(QuicConnectionId cid, QuicStreamID sid) = 0;
     virtual void set_stream_options(QuicConnectionId cid, QuicStreamID sid, StreamOptions options) {
     }
@@ -346,6 +349,7 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     std::optional<QuicConnectionId> bootstrap_routed_cid;
     std::set<QuicConnectionId> routed_cids;
     bool is_outbound;
+    bool idle_expired = false;
     // Set while the connection is an inbound one whose handshake has not
     // completed: its place in half_open_order_.
     std::optional<std::list<QuicConnectionId>::iterator> half_open_pos;

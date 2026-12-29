@@ -670,6 +670,7 @@ bool QuicServer::handle_expiry(ConnectionState &state) {
       return false;
     case QuicConnectionPImpl::ExpiryAction::IdleClose:
       LOG(INFO) << "expiry IdleClose for " << state.remote_address;
+      state.idle_expired = true;
       return true;
     case QuicConnectionPImpl::ExpiryAction::HandshakeTimeout:
       LOG(INFO) << "expiry HandshakeTimeout for " << state.remote_address;
@@ -743,7 +744,7 @@ void QuicServer::on_connection_closed(QuicConnectionId cid) {
     flood_on_inbound_connection_closed(state->remote_address.get_ip_host(), state->source);
   }
   connections_.erase(it);
-  callback_->on_closed(cid);
+  callback_->on_closed(cid, state->idle_expired);
 }
 
 void QuicServer::get_conn_ip_str(QuicConnectionId cid, td::Promise<td::string> promise) {
