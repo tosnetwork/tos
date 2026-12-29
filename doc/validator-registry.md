@@ -589,9 +589,10 @@ echo '<fullnode>' | base64 -d | xxd -p -c 32
 3. Let the validators add the relay to the registry, with its address: `tosctl registry relay
    propose`, `sign` and `submit`. The address is the relay's IPv4 address and its QUIC port, which
    is its own port plus 1000 unless `add-quic-addr` set another one there. From then on each
-   validator can dial it, and signs the certificates with which it may publish in the public
-   overlays, see [overlay/README.md](../overlay/README.md#optional-public-relay). `show-registry`
-   shows the relay. No option and no custom overlay is needed for that.
+   validator can dial it. **Every validator then also signs the certificates with which the relay may
+   publish in the public overlays**, without any option and whether or not it uses isolation, see
+   [overlay/README.md](../overlay/README.md#optional-public-relay). `show-registry` shows the relay.
+   No custom overlay is needed.
 4. Make the relay a member of the internal overlays: on a validator,
    `add-fast-sync-overlay-client <relay id> <slot>`. A validator has five slots, 0 to 4, and each
    relay needs one of its own there. From then on, also after a restart, the validator sends the
