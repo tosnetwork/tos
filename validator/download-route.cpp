@@ -38,9 +38,6 @@
 
 #include "download-route.h"
 #include "full-node-query-handler.h"
-#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
-#include "validator/test-downloads.h"
-#endif
 
 namespace tos {
 
@@ -160,9 +157,6 @@ td::Timestamp DownloadRoute::alarm() {
 void DownloadRoute::log_download(td::Slice what, const std::string &id, adnl::AdnlNodeIdShort from) const {
   VLOG(FULL_NODE_DEBUG) << "asking for " << what << " " << id << " in the " << (on_timeout_ ? "internal" : "public")
                         << " network from " << from;
-#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
-  note_download_route_for_test(overlay_id_.bits256_value(), static_cast<bool>(on_timeout_));
-#endif
 }
 
 void DownloadRoute::download_next_blocks(BlockHandle handle, td::Promise<BlockHandle> promise) {
@@ -180,7 +174,12 @@ void DownloadRoute::download_next_blocks(BlockHandle handle, td::Promise<BlockHa
   td::actor::create_actor<DownloadNextBlocks>(
       PSTRING() << "downloadnextblocks" << handle->id().id, local_id_, overlay_id_, handle, b.adnl_id,
       download_next_priority(), allow_many, validator_manager_, overlays_, client_,
-      create_neighbour_promise<BlockHandle>(b, std::move(promise)), td::Promise<NextBlocksReply>(std::move(reply)))
+      create_neighbour_promise<BlockHandle>(b, std::move(promise)), td::Promise<NextBlocksReply>(std::move(reply))
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+                                                                        ,
+      static_cast<bool>(on_timeout_)
+#endif
+          )
       .release();
 }
 
@@ -190,7 +189,12 @@ void DownloadRoute::download_block(BlockIdExt id, td::uint32 priority, td::Times
   log_download("block", id.to_str(), b.adnl_id);
   td::actor::create_actor<DownloadBlockNew>("downloadreq", id, local_id_, overlay_id_, b.adnl_id, priority, timeout,
                                             validator_manager_, overlays_, adnl_, client_,
-                                            create_neighbour_promise(b, std::move(promise)))
+                                            create_neighbour_promise(b, std::move(promise))
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+                                                ,
+                                            static_cast<bool>(on_timeout_)
+#endif
+                                                )
       .release();
 }
 

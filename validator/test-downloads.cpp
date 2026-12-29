@@ -16,6 +16,7 @@
 
     Copyright 2025-2026 TOS Blockchain Teams
 */
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <map>
@@ -32,50 +33,52 @@ namespace tos::validator {
 namespace {
 
 struct Download {
-  // Copies of a buffer share its memory, so the address says whether it is the same one.
-  const char *data;
+  // The same memory as that of the block. It must not be freed before this entry is.
+  td::BufferSlice data;
   bool internal;
+  td::uint64 number;
   double downloaded, stored;
 };
 
-// What is forgotten here is missing in the file, and the test then decides nothing.
-constexpr std::size_t kMostDownloads = 4096;
-
 std::mutex mutex;
-std::map<td::Bits256, bool> routes;
 std::map<BlockIdExt, Download> downloads;
+std::size_t bytes = 0;
+td::uint64 last_number = 0;
 
 const char *file_name() {
   return std::getenv("TOS_TEST_INTERNAL_ANSWERS");
 }
 
-}  // namespace
-
-void note_download_route_for_test(td::Bits256 overlay_id, bool internal) {
-  if (file_name() == nullptr) {
-    return;
-  }
-  std::lock_guard lock{mutex};
-  routes[overlay_id] = internal;
+void forget(std::map<BlockIdExt, Download>::iterator it) {
+  bytes -= it->second.data.size();
+  downloads.erase(it);
 }
 
-void note_downloaded_for_test(const BlockIdExt &id, td::Bits256 overlay_id, td::Slice data) {
+}  // namespace
+
+void note_downloaded_for_test(const BlockIdExt &id, bool internal, td::BufferSlice &data) {
   if (file_name() == nullptr) {
     return;
   }
   std::lock_guard lock{mutex};
-  auto route = routes.find(overlay_id);
-  if (route == routes.end()) {
+  if (auto it = downloads.find(id); it != downloads.end()) {
+    if (it->second.stored != 0) {
+      // An earlier download is stored already. This one is not used.
+      return;
+    }
+    forget(it);
+  }
+  if (data.empty() || data.size() > kMostDownloadedBytesForTest) {
     return;
   }
-  if (auto it = downloads.find(id); it != downloads.end() && it->second.stored != 0) {
-    // An earlier download is stored already. This one is not used.
-    return;
+  while (downloads.size() >= kMostDownloadsForTest || bytes + data.size() > kMostDownloadedBytesForTest) {
+    forget(std::min_element(downloads.begin(), downloads.end(),
+                            [](const auto &a, const auto &b) { return a.second.number < b.second.number; }));
   }
-  if (downloads.size() >= kMostDownloads) {
-    downloads.clear();
-  }
-  downloads[id] = Download{data.data(), route->second, td::Clocks::system(), 0};
+  // Until now it may be a part of a larger answer, and that would be kept as a whole.
+  data = data.copy();
+  bytes += data.size();
+  downloads.emplace(id, Download{data.clone(), internal, ++last_number, td::Clocks::system(), 0});
 }
 
 void note_storing_for_test(const BlockIdExt &id, td::Slice data) {
@@ -87,11 +90,11 @@ void note_storing_for_test(const BlockIdExt &id, td::Slice data) {
   if (it == downloads.end()) {
     return;
   }
-  if (it->second.data == data.data()) {
+  if (it->second.data.as_slice().data() == data.data() && it->second.data.size() == data.size()) {
     it->second.stored = td::Clocks::system();
   } else {
     // The block came in another way.
-    downloads.erase(it);
+    forget(it);
   }
 }
 
@@ -114,7 +117,7 @@ void note_applied_for_test(const BlockIdExt &id) {
         << std::flush;
     LOG_IF(ERROR, !log) << "Downloads of a test: cannot write what was applied";
   }
-  downloads.erase(it);
+  forget(it);
 }
 
 }  // namespace tos::validator

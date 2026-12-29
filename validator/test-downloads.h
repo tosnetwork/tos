@@ -19,6 +19,7 @@
 #pragma once
 
 #include "td/utils/Slice.h"
+#include "td/utils/buffer.h"
 #include "tos/tos-types.h"
 
 // Compiled only with TOS_INTERNAL_ANSWER_FAULT_INJECTION, for a test: which blocks this node applied
@@ -26,13 +27,17 @@
 // from a candidate or through the consensus is not among them, even if it was downloaded as well.
 //
 // Of use only if TOS_TEST_INTERNAL_ANSWERS names a file. Each such block becomes one line in
-// <file>.applied. It changes nothing in the node.
+// <file>.applied. The node does nothing else because of it; the bytes are only copied once.
 namespace tos::validator {
 
-// Downloads in this overlay are internal ones, or public ones.
-void note_download_route_for_test(td::Bits256 overlay_id, bool internal);
-// These bytes came from another node and are the block.
-void note_downloaded_for_test(const BlockIdExt &id, td::Bits256 overlay_id, td::Slice data);
+// A download is kept until its block is applied, up to these limits for all of them together. The
+// oldest ones are given up first. Nothing is written about a block whose download was given up.
+constexpr std::size_t kMostDownloadsForTest = 1024;
+constexpr std::size_t kMostDownloadedBytesForTest = 64 << 20;
+
+// These bytes came from another node and are the block. They get a buffer of their own that is kept
+// here too: while it is, no other data can have its address, so the address says whose bytes they are.
+void note_downloaded_for_test(const BlockIdExt &id, bool internal, td::BufferSlice &data);
 // The node does not have the block and is about to store these bytes as the block.
 void note_storing_for_test(const BlockIdExt &id, td::Slice data);
 void note_applied_for_test(const BlockIdExt &id);

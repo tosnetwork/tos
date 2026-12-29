@@ -334,10 +334,9 @@ if (TOS_INTERNAL_ANSWER_FAULT_INJECTION)
   add_library(validator-test-downloads STATIC test-downloads.cpp)
   target_include_directories(validator-test-downloads PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>)
   target_link_libraries(validator-test-downloads PUBLIC tdutils tos_crypto)
+  # The download actors have a member more with it, so whoever includes them needs it as well.
+  target_compile_definitions(validator-test-downloads PUBLIC TOS_INTERNAL_ANSWER_FAULT_INJECTION)
   target_link_libraries(validator-common PUBLIC validator-test-downloads)
-  set_property(SOURCE full-node-fast-sync-overlays.cpp download-route.cpp net/download-block-new.cpp
-               net/download-next-blocks.cpp apply-block.cpp downloaders/wait-block-data.cpp APPEND PROPERTY
-               COMPILE_DEFINITIONS TOS_INTERNAL_ANSWER_FAULT_INJECTION)
 endif()
 add_library(validator-disk STATIC ${DISK_VALIDATOR_SOURCE})
 add_library(validator-hardfork STATIC ${HARDFORK_VALIDATOR_SOURCE})

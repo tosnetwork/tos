@@ -19,6 +19,8 @@
 */
 #pragma once
 
+#include <optional>
+
 #include "adnl/adnl-ext-client.h"
 #include "overlay/overlays.h"
 #include "tos/tos-types.h"
@@ -54,7 +56,12 @@ class DownloadNextBlocks : public td::actor::Actor {
                      adnl::AdnlNodeIdShort download_from, td::uint32 priority, bool allow_many,
                      td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                      td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::AdnlExtClient> client,
-                     td::Promise<BlockHandle> promise, td::Promise<NextBlocksReply> reply = {});
+                     td::Promise<BlockHandle> promise, td::Promise<NextBlocksReply> reply = {}
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+                     ,
+                     std::optional<bool> internal_for_test = {}
+#endif
+  );
 
   void start_up() override;
   td::actor::Task<> run();
@@ -82,6 +89,11 @@ class DownloadNextBlocks : public td::actor::Actor {
 
   bool success_ = false;
   bool success_local_ = false;
+
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+  // Whether it downloads from inside. Not known: nothing is noted about it.
+  std::optional<bool> internal_for_test_;
+#endif
 
   static constexpr td::uint32 MAX_BLOCKS = 10;
   static constexpr size_t MAX_SIZE_MANY = (1 << 20) + 128;

@@ -19,6 +19,8 @@
 */
 #pragma once
 
+#include <optional>
+
 #include "adnl/adnl-ext-client.h"
 #include "overlay/overlays.h"
 #include "tos/tos-types.h"
@@ -36,7 +38,12 @@ class DownloadBlockNew : public td::actor::Actor {
                    adnl::AdnlNodeIdShort download_from, td::uint32 priority, td::Timestamp timeout,
                    td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                    td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::Adnl> adnl,
-                   td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<ReceivedBlock> promise);
+                   td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<ReceivedBlock> promise
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+                   ,
+                   std::optional<bool> internal_for_test = {}
+#endif
+  );
 
   void abort_query(td::Status reason);
   void alarm() override;
@@ -75,6 +82,11 @@ class DownloadBlockNew : public td::actor::Actor {
   bool allow_partial_proof_ = false;
 
   std::unique_ptr<ActionToken> token_;
+
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+  // Whether it downloads from inside. Not known: nothing is noted about it.
+  std::optional<bool> internal_for_test_;
+#endif
 };
 
 }  // namespace fullnode
