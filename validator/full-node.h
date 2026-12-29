@@ -132,6 +132,8 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
   // `member` has shown a valid certificate, or is a validator, and has asked
   // this node something in the internal masterchain overlay.
   virtual void internal_member_seen(PublicKeyHash member) = 0;
+  // The shard actor of this number has stopped, and its public overlay is deleted.
+  virtual void shard_actor_gone(td::uint64 number) = 0;
   // A whole broadcast in an internal overlay whose sender is no validator. The
   // answer says whether it may be delivered and passed on.
   virtual void check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) {

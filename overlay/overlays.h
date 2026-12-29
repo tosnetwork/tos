@@ -480,6 +480,10 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
                                        td::uint64 owner_number) {
     delete_overlay(local_id, overlay_id);
   }
+  // Answers once everything the caller has asked for before is done.
+  virtual void confirm_previous(td::Promise<td::Unit> done) {
+    done.set_value(td::Unit());
+  }
 
   virtual void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id,
                           std::string name, td::Promise<td::BufferSlice> promise, td::Timestamp timeout,

@@ -84,6 +84,10 @@ struct FastSyncSelectionTest {
   static std::size_t members_noted(const FullNodeImpl &node) {
     return node.relays_seen_at_.size();
   }
+  // As a network that has a validator registry.
+  static void allow_leaving(FullNodeImpl &node) {
+    node.has_validator_registry_ = true;
+  }
   static td::actor::ActorId<FullNodeFastSyncOverlay> overlay(FullNodeImpl &node) {
     return node.fast_sync_overlays_.choose_overlay(ShardIdFull{masterchainId}, false).first;
   }
@@ -320,6 +324,17 @@ class Fixture {
                               td::BufferSlice(message));
     });
     settle();
+  }
+  bool leave_public_overlays(std::size_t node) {
+    bool left = false;
+    scheduler_.run_in_context([&] {
+      FastSyncSelectionTest::allow_leaving(nodes_.at(node).get_actor_unsafe());
+      td::actor::send_closure(
+          nodes_.at(node), &FullNodeImpl::leave_public_overlays,
+          td::PromiseCreator::lambda([&left](td::Result<td::Unit> result) { left = result.is_ok(); }));
+    });
+    settle();
+    return left;
   }
   // The overlay actor of that node sends it, without the full node.
   void send_internal(std::size_t node, td::Slice message) {
@@ -924,4 +939,15 @@ TEST(Relays, MoreThanSixteenAreRefused) {
     ASSERT_TRUE(FullNodeOptions::add_approved_relay(none, bad).is_error());
   }
   ASSERT_TRUE(none.empty());
+}
+
+// A validator that is no relay gives its clients' messages to the public
+// overlay alone. Once it has left that, they go to the validators directly.
+TEST(PublicOverlaySwitch, OwnClientsStillReachTheValidators) {
+  Fixture f;
+  f.submit(kValidator, "before");
+  ASSERT_EQ(0u, f.times_checked(kOtherValidator, "before"));
+  ASSERT_TRUE(f.leave_public_overlays(kValidator));
+  f.submit(kValidator, "after");
+  ASSERT_TRUE(f.wait([&] { return f.times_checked(kOtherValidator, "after") == 1; }));
 }
