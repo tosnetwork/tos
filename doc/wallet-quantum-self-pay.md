@@ -58,6 +58,17 @@ intended chain's signed global ID (ConfigParam 19), AUTH namespace
 (ConfigParam 48), independently verified zerostate, and lite-server
 configuration before creating an address.
 
+The AUTH namespace is the field `network_tag` of ConfigParam 48: the 32 bytes
+that follow the one-byte constructor tag of that parameter's cell, written as
+64 hex digits. The lite client prints the parameter with its fields:
+
+```sh
+./lite-client/lite-client -C global.config.json -c "getconfig 48"
+```
+
+Take the digits after `network_tag:x`. Read the global ID in the same way with
+`getconfig 19`.
+
 ```sh
 "$wallet_tosctl" wallet create --name my-quantum-wallet --type quantum --algorithm mldsa44 \
   --quantum-global-id "$GLOBAL_ID" --quantum-namespace "$AUTH_NAMESPACE_HEX" \
@@ -146,7 +157,20 @@ key remains installed.
 
 To submit immediately, add `--broadcast --network-pin network-pin.json` when
 building the payment. Use a new output filename and a network pin that matches
-the trusted zerostate. The command saves the exact BOC before submitting and
+the trusted zerostate. The pin is a JSON file with these five fields; the two
+hashes are those of the zerostate anchor, in hex:
+
+```json
+{
+  "network_id": "tos:<your name for the network>",
+  "global_id": 0,
+  "zero_state_root_hash": "sha256:<64 hex digits>",
+  "zero_state_file_hash": "sha256:<64 hex digits>",
+  "workchain_id": 0
+}
+```
+
+ The command saves the exact BOC before submitting and
 prints the message hash. Verify the finalized transfer by that hash before
 preparing another payment. The signed payment expires 120 seconds after the
 proven checkpoint. Keep the live proof verifier's maximum age below that
@@ -169,6 +193,10 @@ address: whoever holds the wallet's daily key can withdraw the principal, name a
 operator and replace the pool's code. Use a separate wallet for this purpose. Do not pay
 everyday bills with it, do not install it on a phone, and keep its daily key only on a
 signing machine that has no network and an encrypted disk. Keep the 24 words on paper.
+
+A new owner wallet needs no step of its own to become active. Send it funds; its first
+owner order carries the wallet's code and deploys it. Do not use `self-pay-send` to
+activate it: that payment is unknown to the signing ledger.
 
 `wallet owner` splits an order into three commands:
 
@@ -222,11 +250,18 @@ The signing machine's file must not have the `online` section; `sign` refuses it
 The daily key comes from the vault that `VAULT_URL` names. These commands accept only a
 vault in a local file (`file://`) and refuse a remote one. The directories that hold the vault
 and the ledger, and those above them, must not be writable by other users or by a group; use
-`chmod go-w` where needed.
+`chmod go-w` where needed. Each of these directories must also belong to root or to the user
+who runs the command. A refusal names the directory, its mode and its owner.
+
+This rules out some places to run the signing machine's commands. Inside an unprivileged
+user namespace, and in containers set up that way, the directories above the working
+directory appear to belong to an unmapped user, and the check refuses them. Run `sign`
+and `new-keys` as an ordinary user on the machine itself.
 
 `submit` also needs the general `tosctl` configuration on the online machine:
 `tosctl-config.json` in the current directory, or the file named by `--config` or
-`CONFIG_PATH`. `tosctl config generate` writes one. Its `chain_rpc` section must name an
+`CONFIG_PATH`. `tosctl config generate` writes one, with a placeholder address in its
+`chain_rpc` section. Replace the placeholder: the section must name an
 endpoint of the same network that serves the transaction history of the wallet, the pool
 and the recipients of transfers:
 
@@ -242,6 +277,7 @@ signed order cannot be sent and its result cannot be read.
 
 ```sh
 # Online. The first use on a machine needs --new-ledger once, here and at sign.
+# Here it prints a warning; at sign it asks for the words "new ledger".
 "$wallet_tosctl" wallet owner prepare --quantum-identity wallet-identity.json \
   --owner-config owner-online.json --operation 2027-01-deposit-1 --output request-1 \
   deposit --pool main --amount-nanotos 250000000000000
@@ -274,6 +310,17 @@ stays with it there. `submit` also refuses a signed file whose name already belo
 another request that may have executed. Each machine has its own ledger; one ledger cannot
 check a name that only the other one has recorded.
 
+`prepare` prints the path of the request, then for an order to a pool a line
+`pool <name> <address>` with the address it computed, then `request_hash`. Look at that
+address in a block explorer before you carry the request to the signing machine. `sign`
+shows the same address again, computed on the signing machine.
+
+`prepare` also notes in its ledger under which name it prepared the request. `submit` on
+that machine refuses a signed file that gives the request another name. Such a note is not a
+signature: it takes no nonce, it does not stop another request, and preparing the name again
+replaces it. A request that was prepared on another machine has no note and is treated as
+before.
+
 `sign` prints every value it is about to sign: the order, the destination, the amounts, the
 key, the nonce, the deadline and the age of the state. Compare them with what you intended,
 then type the operation name. No option skips this step. `--new-ledger` asks one more
@@ -293,14 +340,17 @@ attached code, another currency or a trailing byte is refused.
 
 ### Results
 
-`submit` prints one JSON line. Only `confirmed` ends with exit status 0.
+`submit` prints one JSON line on standard output: the result. Only `confirmed` ends with
+exit status 0. Standard error carries the rest: when the message is sent for the first time,
+the answer of the endpoint, and after every result other than `confirmed` a line that the
+command failed, with the reason. A script reads the result from standard output alone.
 
 | Result | Meaning | What to do |
 | --- | --- | --- |
 | `confirmed` | The target account shows the effect | Nothing |
 | `failed` | The wallet used the request, and the target shows that the order did not happen | Read `detail`; give a new order under a new name |
 | `already` | The wallet was in the state the operation leads to before the request ran (`pause`, `lock`, `migrate` only) | Nothing; the request changed only the epoch |
-| `expired` | The deadline passed and the wallet never used the request | Prepare it again under the same name |
+| `expired` | The deadline passed and the wallet never used the request | Prepare it again under the same name, unless `detail` says that the operation went on with another request; then submit that request's signed file |
 | `unknown` | The evidence does not decide it | Run `submit` again with the same signed file |
 
 `submit` finds the wallet's transaction by the signed request, also when somebody sent a
@@ -338,7 +388,8 @@ executed. So use one signing machine for both keys of a wallet. When you must ch
    passed, which is at most 3,600 seconds after it was made. Then check on the chain what
    was executed. Only then start a ledger with `--new-ledger`.
 
-`sign --new-ledger` shows this warning and asks you to type `new ledger`. If the first order
+`prepare --new-ledger` only prints this warning, because it signs nothing.
+`sign --new-ledger` shows the warning and asks you to type `new ledger`. If the first order
 is refused before it is signed, repeat the same command. Once a ledger holds a signed order,
 `--new-ledger` is refused.
 
