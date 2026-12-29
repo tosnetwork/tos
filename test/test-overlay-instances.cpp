@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -511,11 +512,23 @@ class Fixture {
     });
     settle();
   }
+  // Runs on the node's own actor, as a callback that answers there does.
+  void in_node(std::function<void(FullNodeImpl &)> f) {
+    scheduler_.run_in_context([&] { td::actor::send_lambda(node_, [this, f] { f(node_.get_actor_unsafe()); }); });
+    settle();
+  }
+  // From here on nobody receives what is sent to the manager.
+  void stop_manager() {
+    scheduler_.run_in_context([&] { manager_.reset(); });
+    settle();
+  }
   FullNodeImpl &node() {
     return node_.get_actor_unsafe();
   }
   // Everything the node does with the public overlays apart from a new block.
-  void use_public_overlays() {
+  // Returns the error code of the download, or 0 while it has no answer.
+  int use_public_overlays() {
+    auto download = std::make_shared<int>(0);
     const BlockIdExt block{basechainId, shardIdAll, 1, bits(3), bits(4)};
     std::vector<block::PQBlockSignature> signatures;
     signatures.push_back({ValidatorId{bits(5)}, pq::PQAlgorithmId::mldsa87,
@@ -533,10 +546,13 @@ class Fixture {
       td::actor::send_closure(node_, &FullNodeImpl::send_block_finality_broadcast, std::move(finality),
                               FullNode::broadcast_mode_public);
       td::actor::send_closure(node_, &FullNodeImpl::download_block, block, 1, td::Timestamp::in(1.0),
-                              [](td::Result<ReceivedBlock>) {});
+                              td::PromiseCreator::lambda([download](td::Result<ReceivedBlock> R) {
+                                *download = R.is_error() ? R.error().code() : -1;
+                              }));
       td::actor::send_closure(node_, &FullNodeImpl::update_adnl_id, id(kLocal), [](td::Result<td::Unit>) {});
     });
     settle();
+    return *download;
   }
   // The node is told to use another identity and to leave before it has done so.
   Answer change_identity_and_leave(std::size_t node) {
@@ -909,9 +925,9 @@ TEST(PublicOverlaySwitch, NothingRecreatesAfterLeave) {
   auto left = f.leave();
   ASSERT_TRUE(left->has_value() && **left);
   const auto creates = f.creates().size();
-  f.use_public_overlays();
+  ASSERT_EQ(static_cast<int>(ErrorCode::notready), f.use_public_overlays());
   f.node_shards(kBothShards, true);
-  f.use_public_overlays();
+  ASSERT_EQ(static_cast<int>(ErrorCode::notready), f.use_public_overlays());
   ASSERT_EQ(creates, f.creates().size());
   f.join();
   ASSERT_TRUE(f.runs(Fixture::public_overlay_id()) && f.runs(Fixture::public_overlay_id(basechainId)));
@@ -976,6 +992,102 @@ TEST(PublicOverlaySwitch, TheNewCallerReplacesTheOld) {
   ASSERT_TRUE(!second->has_value());
   f.confirm(0, f.held_confirmations());
   ASSERT_TRUE(second->has_value() && **second);
+}
+
+// The replaced caller joins on its error, at once. It asked last, so the node
+// is back, and the caller that replaced it gets an error too.
+TEST(PublicOverlaySwitch, TheReplacedCallerJoins) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  f.hold_confirmations(true);
+  std::optional<bool> second;
+  f.in_node([&](FullNodeImpl &node) {
+    node.leave_public_overlays(td::PromiseCreator::lambda([&](td::Result<td::Unit> R) {
+      if (R.is_error()) {
+        node.join_public_overlays();
+      }
+    }));
+  });
+  f.in_node([&](FullNodeImpl &node) {
+    node.leave_public_overlays(td::PromiseCreator::lambda([&](td::Result<td::Unit> R) { second = R.is_ok(); }));
+  });
+  ASSERT_TRUE(second.has_value() && !*second);
+  ASSERT_TRUE(f.runs(Fixture::public_overlay_id()) && f.runs(Fixture::public_overlay_id(basechainId)));
+}
+
+// The caller joins and leaves again as soon as it has its answer. The second
+// leave gets one of its own, after its own deletions.
+TEST(PublicOverlaySwitch, TheAnsweredCallerLeavesAgain) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  f.hold_confirmations(true);
+  std::optional<bool> second;
+  f.in_node([&](FullNodeImpl &node) {
+    node.leave_public_overlays(td::PromiseCreator::lambda([&](td::Result<td::Unit>) {
+      node.join_public_overlays();
+      node.leave_public_overlays(td::PromiseCreator::lambda([&](td::Result<td::Unit> R) { second = R.is_ok(); }));
+    }));
+  });
+  f.confirm(0, 2);
+  ASSERT_TRUE(!second.has_value());
+  ASSERT_EQ(2u, f.held_confirmations());
+  f.confirm(0, 2);
+  ASSERT_TRUE(second.has_value() && *second);
+}
+
+// Shards and the identity change while the deletions are not confirmed. The
+// node comes back with what holds then.
+TEST(PublicOverlaySwitch, ShardsAndIdentityChangeWhileLeaving) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  const auto master = Fixture::public_overlay_id();
+  const auto base = Fixture::public_overlay_id(basechainId);
+  f.hold_confirmations(true);
+  auto left = f.leave();
+  f.node_shards({ShardIdFull{masterchainId}}, true);
+  f.change_node_identity(kPeer);
+  f.node_shards(kBothShards, true);
+  for (auto node : {kLocal, kPeer}) {
+    ASSERT_TRUE(!f.runs(master, node) && !f.runs(base, node));
+  }
+  ASSERT_TRUE(!left->has_value());
+  f.confirm(0, 2);
+  ASSERT_TRUE(left->has_value() && **left);
+  f.join();
+  ASSERT_TRUE(f.runs(master, kPeer) && f.runs(base, kPeer) && !f.runs(master) && !f.runs(base));
+}
+
+// A change of identity comes between a join and the next leave, while the
+// first stay is not confirmed.
+TEST(PublicOverlaySwitch, IdentityChangesBeforeTheNextLeave) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  f.hold_confirmations(true);
+  auto first = f.leave();
+  f.join();
+  auto second = f.change_identity_and_leave(kPeer);
+  ASSERT_TRUE(first->has_value() && !**first);
+  ASSERT_TRUE(!second->has_value());
+  for (auto node : {kLocal, kPeer}) {
+    ASSERT_TRUE(!f.runs(Fixture::public_overlay_id(), node));
+    ASSERT_TRUE(!f.runs(Fixture::public_overlay_id(basechainId), node));
+  }
+  f.confirm(0, f.held_confirmations());
+  ASSERT_TRUE(second->has_value() && **second);
+}
+
+// A request to a manager that is gone is dropped. The caller is answered.
+TEST(PublicOverlaySwitch, LeaveEndsWithoutTheManager) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  f.stop_manager();
+  auto left = f.leave();
+  ASSERT_TRUE(left->has_value() && **left);
 }
 
 TEST(PublicOverlaySwitch, RepeatedSwitch) {

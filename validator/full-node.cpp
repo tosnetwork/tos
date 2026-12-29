@@ -779,11 +779,12 @@ void FullNodeImpl::leave_public_overlays(td::Promise<td::Unit> done) {
     return;
   }
   public_overlays_left_ = true;
-  // An earlier caller still waiting gets an error: its promise is dropped.
-  leave_done_ = std::move(done);
   for (auto &[_, info] : shards_) {
     info.actor = {};
   }
+  // An earlier caller still waiting gets an error: its promise is dropped here,
+  // at the end, because its callback may join or leave at once.
+  auto replaced = std::exchange(leave_done_, std::move(done));
   finish_leaving();
 }
 
@@ -810,8 +811,8 @@ void FullNodeImpl::finish_leaving() {
   // An actor of an earlier stay may still be stopping, so it is not enough
   // that no shard has an actor now.
   if (leave_done_ && shard_actors_.empty()) {
+    // The callback may leave again, and then leave_done_ is that caller's.
     leave_done_.set_value(td::Unit());
-    leave_done_ = {};
   }
 }
 
