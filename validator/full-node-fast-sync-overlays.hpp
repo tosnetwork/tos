@@ -195,10 +195,8 @@ class FullNodeFastSyncOverlays {
       ShardIdFull shard, bool require_validator = true);
   td::actor::ActorId<FullNodeFastSyncOverlay> get_masterchain_overlay_for(adnl::AdnlNodeIdShort adnl_id);
   // Where to download from, for this shard or its nearest parent: an overlay of
-  // any local identity in which enough members answer. One is enough when there
-  // is no public overlay to turn to; otherwise it takes more than half of the
-  // members, or more than kManySources.
-  td::actor::ActorId<FullNodeFastSyncOverlay> choose_download_overlay(ShardIdFull shard, bool one_is_enough);
+  // any local identity in which a member answers.
+  td::actor::ActorId<FullNodeFastSyncOverlay> choose_download_overlay(ShardIdFull shard);
   // The sources of one local identity, by the shards of its overlays. A shard
   // of the chain may be served by the overlay of a parent.
   void get_sources(adnl::AdnlNodeIdShort local_id,
@@ -237,7 +235,6 @@ class FullNodeFastSyncOverlays {
   td::uint32 max_user_message_size_ = 0;
   td::uint64 last_actor_number_ = 0;
   std::set<adnl::AdnlNodeIdShort> local_ids_;
-  static constexpr size_t kManySources = 20;
 };
 
 }  // namespace tos::validator::fullnode

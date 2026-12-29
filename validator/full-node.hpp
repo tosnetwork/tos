@@ -33,7 +33,6 @@
 #include "nodeinfo/build-record-sender.h"
 #include "td/utils/LRUCache.h"
 
-#include "download-memory.h"
 #include "external-message-dedup.h"
 #include "full-node-custom-overlays.hpp"
 #include "full-node-fast-sync-overlays.hpp"
@@ -50,7 +49,6 @@ namespace fullnode {
 
 class FullNodeImpl : public FullNode {
   friend struct FastSyncSelectionTest;
-  friend struct FullNodeDownloadTest;
 
  public:
   void update_dht_node(td::actor::ActorId<dht::Dht> dht) override {
@@ -244,14 +242,11 @@ class FullNodeImpl : public FullNode {
   void finish_leaving();
   bool has_validator_registry_ = false;
 
-  // Each download takes one way for all of its time: through an own overlay, or
-  // through the public one. The way is chosen here, anew for every download; an
-  // empty answer is the public one.
-  using SmallDownload = std::pair<DownloadMemory::Kind, BlockIdExt>;
+  // Each download takes one way for all of its time, chosen anew for every
+  // download: through the public overlay, or, if the shard asked for has none,
+  // through an own one. An empty answer is the public one.
   td::actor::ActorId<FullNodeShard> get_public_shard(ShardIdFull shard, bool historical = false);
-  td::actor::ActorId<FullNodeFastSyncOverlay> choose_own_overlay(ShardIdFull shard, bool no_public_overlay,
-                                                                 std::optional<SmallDownload> small = {});
-  DownloadMemory download_memory_;
+  td::actor::ActorId<FullNodeFastSyncOverlay> choose_own_overlay(ShardIdFull shard, bool no_public_overlay);
   std::set<adnl::AdnlNodeIdShort> local_adnl_ids() const;
   int wc_monitor_min_split_ = 0;
 
