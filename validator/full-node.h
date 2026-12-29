@@ -63,6 +63,12 @@ struct FullNodeConfig {
 
 // What the full node needs from the engine to decide whether it leaves the public network.
 struct IsolationOptions {
+  // --validator-isolation is set.
+  bool enabled_ = false;
+  // Limits the transport to these addresses, as IPAddress::get_ipv4 returns them, or opens it to all if
+  // there is no list. The number rises with each call. An error means that it is refused.
+  std::function<void(td::uint64 number, std::optional<std::set<td::uint32>> only, td::Promise<td::Unit>)>
+      set_transport_;
   // The default of --archive-ttl.
   static constexpr double kUsualArchiveTtl = 86400 * 7;
   // The node keeps archived blocks for longer than that, so others may depend on it.

@@ -62,6 +62,8 @@ Useful flags from the current binary:
 - `--parallel-validation`: enable parallel validation across accounts
 - `--permanent-celldb`: archival-style cell retention
 - `--unsynced-liteserver`: allow liteserver queries before full sync
+- `--validator-isolation`: let a validator leave the public network, see
+  [Isolation](validator-registry.md#isolation)
 
 ## Database Lock
 

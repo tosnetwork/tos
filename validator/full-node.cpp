@@ -1559,6 +1559,7 @@ IsolationInputs FullNodeImpl::isolation_inputs() const {
   IsolationInputs in;
   in.now = td::Timestamp::now();
   in.unix_now = td::Clocks::system();
+  in.option = opts_.isolation_.enabled_ && opts_.isolation_.set_transport_;
   in.public_forwarding = opts_.public_rebroadcast_enabled_;
   in.external_masterchain_nodes = !client_.empty();
   in.keeps_long_history = opts_.isolation_.keeps_long_history_;
@@ -1573,7 +1574,55 @@ IsolationInputs FullNodeImpl::isolation_inputs() const {
 }
 
 void FullNodeImpl::update_isolation() {
-  isolation_.update(isolation_inputs());
+  carry_out(isolation_.update(isolation_inputs()));
+}
+
+void FullNodeImpl::carry_out(IsolationPolicy::Action action, std::string reason) {
+  auto number = isolation_.action_number();
+  switch (action) {
+    case IsolationPolicy::Action::none:
+      return;
+    case IsolationPolicy::Action::leave:
+      LOG(WARNING) << "Isolation: every condition is met, leaving the public overlays";
+      leave_public_overlays([SelfId = actor_id(this), number](td::Result<td::Unit> R) {
+        td::actor::send_closure(SelfId, &FullNodeImpl::left_public_overlays, number, std::move(R));
+      });
+      return;
+    case IsolationPolicy::Action::restrict:
+      LOG(WARNING) << "Isolation: the transport is limited to " << isolation_.allowed().size() << " addresses";
+      opts_.isolation_.set_transport_(
+          number, isolation_.allowed(), [SelfId = actor_id(this), number](td::Result<td::Unit> R) {
+            td::actor::send_closure(SelfId, &FullNodeImpl::transport_limited, number, std::move(R));
+          });
+      return;
+    case IsolationPolicy::Action::open:
+      if (reason.empty() && !isolation_.unmet().empty()) {
+        const auto &unmet = isolation_.unmet().front();
+        reason = PSTRING() << isolation_condition_name(unmet.condition) << ": " << unmet.detail;
+      }
+      LOG(WARNING) << "Isolation: back to the public network, " << reason;
+      // First the transport: the overlays that are joined need it.
+      if (opts_.isolation_.set_transport_) {
+        opts_.isolation_.set_transport_(number, std::nullopt, [](td::Result<td::Unit> R) {
+          if (R.is_error()) {
+            LOG(WARNING) << "Isolation: the transport is not open yet: " << R.error();
+          }
+        });
+      }
+      join_public_overlays();
+      return;
+  }
+}
+
+void FullNodeImpl::left_public_overlays(td::uint64 number, td::Result<td::Unit> result) {
+  auto reason = result.is_ok() ? std::string{} : "cannot leave it: " + result.error().to_string();
+  carry_out(isolation_.left(number, result.is_ok(), isolation_inputs()), std::move(reason));
+}
+
+void FullNodeImpl::transport_limited(td::uint64 number, td::Result<td::Unit> result) {
+  if (result.is_error()) {
+    carry_out(isolation_.restrict_failed(number), "the transport cannot be limited: " + result.error().to_string());
+  }
 }
 
 namespace {
@@ -1612,7 +1661,7 @@ void FullNodeImpl::set_isolation(bool allowed, td::Promise<td::Unit> promise) {
     TRY_STATUS_PROMISE(promise, store_isolation_on(db_root_, isolation_off_file()));
     isolation_.turn_on();
   } else {
-    isolation_.turn_off();
+    carry_out(isolation_.turn_off(), "turned off by command");
     TRY_STATUS_PROMISE_PREFIX(promise, store_isolation_off(db_root_, isolation_off_file()),
                               "the node is open, but a restart may isolate it again: ");
   }
