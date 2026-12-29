@@ -104,13 +104,13 @@ class Wallet:
     def sign(self, _message: object, number: int) -> int:
         return number
 
-    async def send_external(self, body: int):
+    async def send_external(self, *, body: int):
         assert body == 0
         self.sent.append(self.clock.now)
         self.clock.now += self.slow
 
     async def send(self, message: object, seqno: int):
-        await self.send_external(self.sign(message, seqno))
+        await self.send_external(body=self.sign(message, seqno))
 
 
 class UserWallet(Wallet):
@@ -121,7 +121,7 @@ class UserWallet(Wallet):
         return max(0, len(self.sent) - self.lost)
 
     @override
-    async def send_external(self, body: int):
+    async def send_external(self, *, body: int):
         assert body == await self.number()
         self.sent.append(self.clock.now)
 

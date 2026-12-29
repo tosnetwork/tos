@@ -1705,7 +1705,7 @@ class IsolationRehearsal(Rehearsal):
                 message.at = time.time()
                 node.sent.append(message)
                 async with asyncio.timeout(SINGLE):
-                    await wallet.send_external(body)
+                    await wallet.send_external(body=body)
                 message.took = await self.arrival(wallet, number, message.at, SINGLE)
             except Exception as error:
                 self.note(f"a message through {name} is refused: {error!r}")
