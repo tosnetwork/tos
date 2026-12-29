@@ -297,6 +297,12 @@ impl OwnerWallet {
         &self.pools
     }
 
+    /// The address of a pool of the identity file: it follows from the pool code, this
+    /// wallet's address and the pool's initial operator.
+    pub fn pool_address(&self, name: &str) -> anyhow::Result<MsgAddressInt> {
+        Ok(self.pool(name)?.0.address)
+    }
+
     fn pool(&self, name: &str) -> anyhow::Result<(BuiltPool, StateInit)> {
         let record = self
             .pools

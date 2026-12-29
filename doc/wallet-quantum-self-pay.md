@@ -279,6 +279,118 @@ Check that this file is there and that the endpoint answers before you sign, bec
 validity of a signature runs from the moment of the proven state. Without the endpoint the
 signed order cannot be sent and its result cannot be read.
 
+### Check an identity file before funding
+
+A wallet's address follows from its birth identity: the format of the identity file (which
+fixes the wallet code and the daily algorithm), `global_id`, `namespace`, `wallet_id`, and
+the first daily and rescue keys. The `address` written in the file is a statement, and
+money sent to a stated address that the keys do not give is out of reach of those keys.
+Before anybody pays a new wallet, check its public identity file:
+
+```sh
+"$wallet_tosctl" wallet owner check-identity --quantum-identity wallet-identity.json
+```
+
+The command reads that one file and nothing else. It needs no configuration, no
+`VAULT_URL`, no ledger, no keys and no network, and it writes nothing, so it runs on any
+machine that has the file. It applies the checks that `prepare`, `sign` and `submit` apply
+to the identity file itself, with the same code: the format, the sizes of the keys and of
+the namespace, the pools, the `current` and `candidate` sections, and that the stated
+address is the one the birth identity produces. It does not compare the file with an
+owner configuration, and it proves nothing about the chain or about who holds the keys.
+
+| Exit status | Meaning | Output |
+| --- | --- | --- |
+| 0 | Every check passed, and the stated address is the derived one | One line of JSON on standard output |
+| 3 | Every other check passed, and the stated address alone is wrong: it is not the one the birth identity gives | One line on standard error with both addresses |
+| 1 | Any other refusal, whatever the stated address is: the line cannot be written (its reader has gone), no file, not a regular file, an empty, cut or oversized file (more than 32,768 bytes), not JSON, missing or unknown fields, an unsupported format, a key or namespace of the wrong size, an invalid pool or authority | One line on standard error with the reason |
+| 2 | The command line is wrong | The usage text on standard error |
+
+Status 3 is given only after the pools and the `current` and `candidate` sections have
+passed as well, so it says that nothing but the stated address is wrong. A file with a
+wrong address and another defect is refused with status 1 for that defect.
+
+Pay only after status 0, and pay the `derived_address` of the line:
+
+```json
+{
+  "report": "tos-owner-identity-check-v1",
+  "result": "ok",
+  "schema": "tos-quantum-self-pay-identity-v2",
+  "wallet_version": 2,
+  "algorithm": "ML-DSA-87",
+  "rescue_algorithm": "SLH-DSA-SHA2-128s",
+  "global_id": 42,
+  "namespace": "4242424242424242424242424242424242424242424242424242424242424242",
+  "workchain": 0,
+  "wallet_id": 49,
+  "derived_address": "0:aa3d42414bfe467e815b6883a61b08123717690b7d37df2ade54b2ab863862a8",
+  "stated_address": "0:aa3d42414bfe467e815b6883a61b08123717690b7d37df2ade54b2ab863862a8",
+  "primary_key_sha256": "647ec2aec95bda92a029f97cb433bf9c16ff5afd7b780779f0b1499139a98d03",
+  "rescue_key_sha256": "0d6ba19b62531ccb0deb8804313eca283c69560f66f1b7b8a2c1592ae8c35c6b",
+  "initial_authority": true,
+  "current_authority": {
+    "primary_key_sha256": "647ec2aec95bda92a029f97cb433bf9c16ff5afd7b780779f0b1499139a98d03",
+    "rescue_key_sha256": "0d6ba19b62531ccb0deb8804313eca283c69560f66f1b7b8a2c1592ae8c35c6b",
+    "policy": 1
+  },
+  "candidate": false,
+  "pools": [
+    {
+      "name": "main",
+      "initial_operator": "-1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+      "address": "-1:2bd28917e6d25ab55e2dc77835b3acd2f857450a116513ed5b9544b635e58c2a"
+    }
+  ]
+}
+```
+
+The command prints this as a single line, with the fields in this order; it is spread
+out here for reading. The example is a throw-away test identity of no network.
+
+| Field | Content |
+| --- | --- |
+| `report` | `tos-owner-identity-check-v1`, the format of this line. Fields are only ever added |
+| `result` | `ok`. A refusal prints no such line |
+| `schema` | The format of the identity file |
+| `wallet_version`, `algorithm`, `rescue_algorithm` | What that format fixes: version 1, 2 or 3 with `ML-DSA-44`, `ML-DSA-87` or `ML-DSA-65`, and `SLH-DSA-SHA2-128s` |
+| `global_id`, `namespace`, `wallet_id` | As in the file; `namespace` is the network tag in lowercase hex |
+| `workchain` | The workchain of the derived address, always 0 |
+| `derived_address` | The address computed from the birth identity |
+| `stated_address` | The `address` of the file, equal to `derived_address` on this line |
+| `primary_key_sha256`, `rescue_key_sha256` | SHA-256 of the first daily key and of the first rescue key, in lowercase hex |
+| `initial_authority` | `true` when the keys the file names as obeyed now are the birth keys with policy 1: the file has no `current` section, or one that repeats exactly those. `false` when its `current` section names other keys or policy 2, that is, the file records a pause or a migration |
+| `current_authority` | The fingerprints and the policy of the keys the file says the wallet obeys now; with `initial_authority` `true` they are the birth fingerprints and policy 1. Nothing proves them here |
+| `candidate` | `true` when the file has a `candidate` section: a pause or a migration was signed or sent from a machine with this file and no proof has decided it yet. `false` when there is none |
+| `pools` | Each pool of the file with its `name`, its `initial_operator` and the pool `address` computed from the pool code, the derived wallet address and that operator |
+
+The refusal with status 3 reads, on one line:
+
+```text
+command failed: the identity file states the address "<as in the file>" but its wallet id, network and birth keys give <derived address>
+```
+
+It repeats at most 128 characters of the stated address. `name`, `pools`, `current` and
+`candidate` do not enter the address; every other field of the file does.
+
+The command makes no decision about `initial_authority` and `candidate`; both only repeat
+what the file holds. The file of a wallet that was never used has `initial_authority`
+`true` and `candidate` `false`. Any other pair means that this copy of the file has been
+through a pause or a migration, or was written by hand; the address is the same either
+way, and whoever pays decides what to make of it.
+
+Hex in the file is read by its bytes. The birth keys and the namespace may be written with
+capital letters, and the file then passes with the same address; the line prints
+`namespace`, the addresses and every fingerprint in lowercase whatever the file's
+spelling, so they can be compared as text. The stated `address` and the keys of the
+`current` and `candidate` sections have one spelling, lowercase, and are refused otherwise
+(a stated address in capitals with status 3).
+
+Only a regular file is read, directly or through a symbolic link. A pipe, a directory or a
+device is refused with status 1 at once, and the command never waits for one. The two keys
+have different sizes, so a file with the keys in each other's place is refused with
+status 1 for the size of a key, not with status 3.
+
 ### One order from start to end
 
 ```sh

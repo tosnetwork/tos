@@ -180,7 +180,7 @@ fn identity_schema(profile: Profile) -> &'static str {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Identity {
-    schema: String,
+    pub(super) schema: String,
     name: String,
     pub(super) address: String,
     global_id: i32,
@@ -241,12 +241,21 @@ pub(super) fn fixed_hex<const N: usize>(value: &str, field: &str) -> anyhow::Res
 }
 
 pub(super) fn read_identity(path: &Path) -> anyhow::Result<Identity> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Without O_NONBLOCK, opening a pipe would wait for its other end.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    // Only a regular file has an end that the size limit below can rely on.
+    ensure!(file.metadata()?.is_file(), "Quantum identity file is not a regular file");
     let mut bytes = Vec::new();
-    File::open(path)?.take(MAX_IDENTITY_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
+    file.take(MAX_IDENTITY_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
     ensure!(
         u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_IDENTITY_BYTES),
         "Quantum identity file exceeds {MAX_IDENTITY_BYTES} bytes"
     );
+    ensure!(!bytes.is_empty(), "Quantum identity file is empty");
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -359,28 +368,54 @@ fn birth_from_master(
     })
 }
 
+/// An identity file whose stated address is not the one its birth identity produces.
+#[derive(Debug)]
+pub(super) struct AddressMismatch {
+    /// The address that the wallet id, the network and the two birth keys produce.
+    pub(super) derived: String,
+    /// The address as the file states it. Nothing has checked its form.
+    pub(super) stated: String,
+}
+
+impl std::fmt::Display for AddressMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Quantum identity address mismatch")
+    }
+}
+
+impl std::error::Error for AddressMismatch {}
+
 fn identity_address(birth: &Birth) -> anyhow::Result<String> {
     Ok(wallet_self_pay::address(&birth.build()?)?.to_string())
 }
 
 impl Identity {
-    pub(super) fn birth(&self) -> anyhow::Result<Birth> {
-        let profile = match self.schema.as_str() {
-            SCHEMA_V1 => Profile::MlDsa44,
-            SCHEMA_V2 => Profile::MlDsa87,
-            SCHEMA_V3 => Profile::MlDsa65,
-            _ => anyhow::bail!("unsupported Quantum identity format"),
-        };
+    /// The birth identity as the file gives it, and the address it produces. Whether the
+    /// file states that address is not looked at here.
+    pub(super) fn derivation(&self) -> anyhow::Result<(Birth, String)> {
         let birth = Birth {
-            profile,
+            profile: schema_profile(&self.schema)?,
             global_id: self.global_id,
             namespace: fixed_hex(&self.namespace, "AUTH namespace")?,
             wallet_id: self.wallet_id,
             primary_key: hex::decode(&self.primary_key).context("invalid PRIMARY key hex")?,
             rescue_key: fixed_hex(&self.rescue_key, "rescue key")?,
         };
-        ensure!(identity_address(&birth)? == self.address, "Quantum identity address mismatch");
-        Ok(birth)
+        let derived = identity_address(&birth)?;
+        Ok((birth, derived))
+    }
+
+    /// The refusal for a file that states another address than `derived`.
+    pub(super) fn address_mismatch(&self, derived: String) -> Option<AddressMismatch> {
+        (derived != self.address).then(|| AddressMismatch { derived, stated: self.address.clone() })
+    }
+
+    pub(super) fn birth(&self) -> anyhow::Result<Birth> {
+        let (birth, derived) = self.derivation()?;
+        match self.address_mismatch(derived) {
+            Some(mismatch) => Err(mismatch.into()),
+            None => Ok(birth),
+        }
     }
 }
 
