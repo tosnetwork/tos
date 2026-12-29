@@ -6,8 +6,8 @@
 use super::super::{
     utils::test_vault::process_test_guard,
     wallet_self_pay_cmd::{
-        CreateOptions, OnlyKey, RestoreCmd, Restored, RestoredAs, enroll_fixture, role_id,
-        successor_fixture,
+        CreateOptions, OnlyKey, RestoreCmd, Restored, RestoredAs, check_network, enroll_fixture,
+        role_id, send_config_params, successor_fixture,
     },
 };
 use super::*;
@@ -130,7 +130,13 @@ impl World {
         while let Some(message) = queue.pop_front() {
             let address = message.dst().unwrap();
             let before = self.chain.get_account(&address).cloned().unwrap_or_default();
-            let Ok((_, mut transaction, out)) = self.chain.execute_one(message) else { continue };
+            let (_, mut transaction, out) = match self.chain.execute_one(message) {
+                Ok(executed) => executed,
+                Err(error) => {
+                    eprintln!("not accepted: {error:?}");
+                    continue;
+                }
+            };
             accepted = true;
             let after = self.chain.get_account(&address).unwrap();
             transaction
@@ -175,13 +181,13 @@ impl World {
         for (address, past) in &self.history {
             let last = past.last().unwrap();
             let state = self.chain.get_account(&address.parse().unwrap()).unwrap();
-            if !matches!(
-                state.status(),
+            // A frozen account is proven like any other; one that does not exist is left
+            // out, and the verifier answers that it does not exist.
+            match state.status() {
                 AccountStatus::AccStateActive
-                    | AccountStatus::AccStateUninit
-                    | AccountStatus::AccStateFrozen
-            ) {
-                continue;
+                | AccountStatus::AccStateUninit
+                | AccountStatus::AccStateFrozen => {}
+                AccountStatus::AccStateNonexist => continue,
             }
             let root = state.serialize().unwrap();
             let hash = |cell: Option<Cell>| {
@@ -342,6 +348,7 @@ struct Setup {
 impl Setup {
     async fn new(profile: Profile) -> Self {
         let guard = process_test_guard();
+        crash::reset();
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -478,6 +485,7 @@ impl Setup {
             output: self.path(&format!("{operation}.signed")),
             new_ledger: !config.ledger.exists(),
             recipient_identity: None,
+            adopt_chain_state: false,
         };
         sign(&cmd, self.clock(), vault, |_| Ok(())).await
     }
@@ -639,6 +647,90 @@ impl Setup {
         world.advance(60);
     }
 
+    /// Freeze the wallet's account as the storage phase does when the fees it owes exceed
+    /// what it holds: the chain keeps only the hash of its state, which is returned.
+    fn freeze_wallet(&self) -> String {
+        let mut world = self.world();
+        let mut account = world.chain.get_account(&self.wallet).unwrap().clone();
+        account.try_freeze_for_transaction().unwrap();
+        let hash = hex::encode(account.frozen_hash().unwrap().as_array());
+        world.chain.set_account(self.wallet.clone(), account);
+        world.advance(60);
+        hash
+    }
+
+    /// Delete the wallet's account, as the storage phase does to a frozen account that
+    /// owes too much.
+    fn delete(&self) {
+        let mut world = self.world();
+        world.chain.set_account(self.wallet.clone(), Account::default());
+        world.advance(60);
+    }
+
+    fn wallet_status(&self) -> AccountStatus {
+        self.world().chain.get_account(&self.wallet).unwrap().status()
+    }
+
+    fn ledger_json(&self, machine: &str) -> serde_json::Value {
+        let text = std::fs::read(self.path(&format!("{machine}-ledger.json"))).unwrap();
+        serde_json::from_slice(&text).unwrap()
+    }
+
+    fn edit_ledger(&self, machine: &str, change: impl FnOnce(&mut serde_json::Value)) {
+        let mut ledger = self.ledger_json(machine);
+        change(&mut ledger);
+        let path = self.path(&format!("{machine}-ledger.json"));
+        std::fs::write(path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+    }
+
+    /// The real `restore-state` command, with the kept file or from the online ledger.
+    async fn restore_state(&self, kept: Option<&str>, output: &str) -> anyhow::Result<()> {
+        let cmd = RestoreStateCmd {
+            files: self.files("online"),
+            wallet_state: kept.map(|name| self.path(name)),
+            output: self.path(output),
+        };
+        restore_state(&cmd, self.clock()).await
+    }
+
+    /// Send funds to the wallet from another account, with the state that `restore-state`
+    /// wrote. Whether the chain executed the message is returned.
+    fn send_state(&self, file: &str) -> bool {
+        let text = std::fs::read_to_string(self.path(file)).unwrap();
+        let root = read_single_root_boc(STANDARD.decode(text).unwrap()).unwrap();
+        let init = chain_block::StateInit::construct_from_cell(root).unwrap();
+        let mut world = self.world();
+        let (friend, wallet) = (world.friend.clone(), self.wallet.clone());
+        let message =
+            MessageBuilder::internal(&friend, &wallet, TOS).bounce(false).state_init(init);
+        let executed = world.deliver(message.build());
+        world.advance(60);
+        executed
+    }
+
+    async fn keep_state(&self, name: &str) -> anyhow::Result<()> {
+        let cmd = KeepStateCmd { files: self.files("online"), output: self.path(name) };
+        keep_state(&cmd, self.clock()).await
+    }
+
+    /// A machine "shared": the online machine's configuration and identity file with the
+    /// signing machine's ledger, for the commands that prepare and submit.
+    fn share_the_signing_ledger(&self) {
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(self.path("online.json")).unwrap()).unwrap();
+        config["ledger"] = self.path("offline-ledger.json").to_str().unwrap().into();
+        std::fs::write(self.path("shared.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        std::fs::copy(self.path("online-identity.json"), self.path("shared-identity.json"))
+            .unwrap();
+    }
+
+    /// Sign after the owner has decided to go on from the state the chain shows.
+    async fn sign_adopting(&self, operation: &str) -> anyhow::Result<()> {
+        let output = format!("{operation}.signed");
+        let cmd = SignCmd { adopt_chain_state: true, ..self.sign_cmd(operation, &output) };
+        sign(&cmd, self.clock(), &self.vault_url, |_| Ok(())).await
+    }
+
     fn clock(&self) -> LocalClock {
         let clock = self.world().clock.clone();
         Arc::new(move || clock.load(Ordering::SeqCst))
@@ -663,6 +755,7 @@ impl Setup {
             output: self.path(output),
             new_ledger: false,
             recipient_identity: None,
+            adopt_chain_state: false,
         }
     }
 
@@ -711,6 +804,22 @@ impl Setup {
         self.world().advance(60);
         self.prepare(operation, order).await.unwrap();
         self.sign(operation).await.unwrap();
+        self.submit(operation).await
+    }
+
+    /// The whole way of one order after a request that was signed past this machine's
+    /// ledger: the signer stops, and goes on when the owner has decided.
+    async fn run_after_a_request_made_elsewhere(
+        &self,
+        operation: &str,
+        order: OrderArgs,
+    ) -> Outcome {
+        self.world().advance(60);
+        self.prepare(operation, order).await.unwrap();
+        let error = self.refused(operation).await;
+        assert!(error.contains("were not signed with this ledger"), "{error}");
+        assert!(error.contains("--adopt-chain-state"), "{error}");
+        self.sign_adopting(operation).await.unwrap();
         self.submit(operation).await
     }
 
@@ -1649,6 +1758,18 @@ fn the_commands_parse_as_documented() {
     }
     let keys = "owner new-keys --quantum-identity i --mnemonic-backup-file w --output k";
     assert!(Cli::try_parse_from(keys.split_whitespace()).is_ok());
+    let keep = "owner keep-state --quantum-identity i --owner-config c --output s";
+    assert!(Cli::try_parse_from(keep.split_whitespace()).is_ok());
+    let restore = "owner restore-state --quantum-identity i --owner-config c --output s";
+    assert!(Cli::try_parse_from(restore.split_whitespace()).is_ok());
+    let with = format!("{restore} --wallet-state kept.json");
+    assert!(Cli::try_parse_from(with.split_whitespace()).is_ok());
+    let sign = "owner sign --quantum-identity i --owner-config c --request d --output s";
+    let parse = |tail: &str| Cli::try_parse_from(format!("{sign} {tail}").split_whitespace());
+    assert!(parse("--adopt-chain-state").is_ok());
+    assert!(parse("--new-ledger").is_ok());
+    // A new ledger starts from the chain's state by itself.
+    assert!(parse("--new-ledger --adopt-chain-state").is_err());
 }
 
 #[test]
@@ -1894,6 +2015,7 @@ async fn every_command_refuses_a_remote_vault_first() {
             output: nowhere.clone(),
             new_ledger: false,
             recipient_identity: None,
+            adopt_chain_state: false,
         }),
         OwnerAction::Submit(SubmitCmd {
             files,
@@ -2303,7 +2425,8 @@ async fn a_locked_wallet_takes_only_a_rescue_only_migration_with(profile: Profil
     let online = setup.identity("online");
     assert!(online.get("current").is_none() && online.get("candidate").is_none(), "{online}");
 
-    let outcome = setup.run("migrate-2", migrate(&keys, 2)).await;
+    // The refused migration was signed past the ledger, so the signer asks first.
+    let outcome = setup.run_after_a_request_made_elsewhere("migrate-2", migrate(&keys, 2)).await;
     assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
     assert_authority(&setup.identity("online"), "current", &keys, 2);
     assert_eq!(setup.stored().retired, before.retired | bit);
@@ -2554,7 +2677,8 @@ async fn a_wallet_that_was_there_already_is_not_confirmed() {
     assert_result(&outcome, OrderResult::Already, "already in that state before this request");
     assert_eq!(setup.identity("online")["current"]["policy"], 2);
 
-    assert_eq!(setup.run("lock-1", OrderArgs::Lock).await.result, OrderResult::Confirmed);
+    let locked = setup.run_after_a_request_made_elsewhere("lock-1", OrderArgs::Lock).await;
+    assert_eq!(locked.result, OrderResult::Confirmed);
     setup.world().advance(60);
     setup.forced("lock-2", &OwnerOrder::Lock, PaymentRole::Rescue).await;
     let outcome = setup.submit("lock-2").await;
@@ -3785,6 +3909,1069 @@ fn the_submit_options_parse_as_documented() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_wallet_takes_no_order_and_is_restored_with_its_kept_state() {
+    for profile in [Profile::MlDsa44, Profile::MlDsa87, Profile::MlDsa65] {
+        let setup = Setup::new(profile).await;
+        setup.deploy().await;
+        // Signed while the wallet was active, and not sent yet.
+        setup.world().advance(60);
+        setup.prepare("deposit-1", deposit(5)).await.unwrap();
+        setup.sign("deposit-1").await.unwrap();
+        let before = setup.stored();
+        let sent = setup.world().broadcasts.len();
+        let frozen = setup.freeze_wallet();
+        assert_eq!(setup.wallet_status(), AccountStatus::AccStateFrozen);
+
+        // Nothing is prepared or sent for a frozen wallet, and each command says what to do.
+        let error = setup.not_prepared("deposit-2", deposit(5), false).await;
+        assert!(error.contains("is frozen") && error.contains("restore-state"), "{error}");
+        assert!(error.contains(&frozen), "{error}");
+        let error = format!("{:#}", setup.submit_for("deposit-1", 1).await.unwrap_err());
+        assert!(error.contains("is frozen") && error.contains("restore-state"), "{error}");
+        assert_eq!(setup.world().broadcasts.len(), sent);
+        // A read for an account that may be new does not take a frozen one for it.
+        {
+            let trusted = Trusted::load(&setup.files("online"), setup.clock()).unwrap();
+            let provider = trusted.online().unwrap();
+            let live = ReadPolicy::Live;
+            let read = provider.read_funded_account_with_config(&setup.wallet, &[], &live).await;
+            let error = format!("{:#}", read.err().unwrap());
+            assert!(error.contains("raw funded account is not uninitialized"), "{error}");
+        }
+
+        // The chain itself takes no later state from an owner-signed message: it would
+        // have to give the address, which only the first state does.
+        let trusted = Trusted::load(&setup.files("online"), setup.clock()).unwrap();
+        let kept = setup.ledger_json("online")["states"].as_array().unwrap().clone();
+        let kept = kept.iter().find(|kept| kept["state_hash"] == frozen.as_str()).unwrap();
+        let data = read_state_boc(kept["data_boc"].as_str().unwrap()).unwrap();
+        let state = wallet_self_pay::state_init(profile, data).unwrap();
+        assert_ne!(&state, trusted.wallet.init());
+        let mut signed = signed_message(&setup, "deposit-1.signed");
+        signed.set_state_init(state);
+        assert!(!setup.world().deliver(signed));
+        assert_eq!(setup.wallet_status(), AccountStatus::AccStateFrozen);
+
+        // The online ledger kept the state when it read the wallet last. A transfer from
+        // any account carries it, and the account is as it was.
+        setup.restore_state(None, "state.boc").await.unwrap();
+        assert!(setup.send_state("state.boc"));
+        assert_eq!(setup.wallet_status(), AccountStatus::AccStateActive);
+        let after = setup.stored();
+        assert_eq!(
+            (after.epoch, after.primary_nonce, after.rescue_nonce, after.seqno, after.retired),
+            (before.epoch, before.primary_nonce, before.rescue_nonce, before.seqno, before.retired)
+        );
+        assert_eq!(after.authority, before.authority);
+        let error = format!("{:#}", setup.restore_state(None, "again.boc").await.unwrap_err());
+        assert!(error.contains("there is nothing to restore"), "{error}");
+
+        // The order that was signed before goes on, and so do new ones of either key.
+        assert_result(&setup.submit("deposit-1").await, OrderResult::Confirmed, "received 5.0");
+        let outcome = setup.run("deposit-2", deposit(5)).await;
+        assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+        let friend = setup.friend();
+        let outcome = setup.run_rescue("pay-1", transfer(&friend, 3)).await;
+        assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_wallet_is_restored_only_with_the_state_it_was_frozen_with() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    // Before the first order there is no state to keep.
+    let error = format!("{:#}", setup.keep_state("early.json").await.unwrap_err());
+    assert!(error.contains("no state to keep yet"), "{error}");
+    let error = format!("{:#}", setup.restore_state(None, "early.boc").await.unwrap_err());
+    assert!(error.contains("No kept state restores it"), "{error}");
+    setup.deploy().await;
+    setup.keep_state("old.json").await.unwrap();
+    let outcome = setup.run("deposit-1", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    setup.keep_state("kept.json").await.unwrap();
+    // A file that is there is not replaced.
+    assert!(setup.keep_state("kept.json").await.is_err());
+    let refused = async |kept: Option<&str>, output: &str| {
+        let result = setup.restore_state(kept, output).await;
+        let error = format!("{:#}", result.expect_err("a state was written"));
+        assert!(!setup.path(output).exists());
+        error
+    };
+    let error = refused(Some("kept.json"), "bad-0").await;
+    assert!(error.contains("there is nothing to restore"), "{error}");
+
+    let frozen = setup.freeze_wallet();
+    let kept: StateFile = read_json(&setup.path("kept.json")).unwrap();
+    assert_eq!(kept.state_hash, frozen);
+    let error = format!("{:#}", setup.keep_state("late.json").await.unwrap_err());
+    assert!(error.contains("there is nothing to keep"), "{error}");
+    // A read that expects a new or an active account does not take a frozen one.
+    {
+        let trusted = Trusted::load(&setup.files("online"), setup.clock()).unwrap();
+        let provider = trusted.online().unwrap();
+        let live = ReadPolicy::Live;
+        let read = provider.read_funded_account_with_config(&setup.wallet, &[], &live).await;
+        let error = format!("{:#}", read.err().unwrap());
+        assert!(error.contains("raw funded account is not uninitialized"), "{error}");
+    }
+
+    // Both sources give the same state.
+    setup.restore_state(None, "ledger.boc").await.unwrap();
+    setup.restore_state(Some("kept.json"), "file.boc").await.unwrap();
+    assert_eq!(
+        std::fs::read(setup.path("ledger.boc")).unwrap(),
+        std::fs::read(setup.path("file.boc")).unwrap()
+    );
+    // A file that is there is not replaced.
+    assert!(setup.restore_state(None, "ledger.boc").await.is_err());
+
+    // A machine whose ledger never saw the wallet's last state has nothing to restore
+    // it with, and says what is needed.
+    setup.edit_ledger("online", |ledger| {
+        ledger.as_object_mut().unwrap().remove("states");
+    });
+    let error = refused(None, "bad-1").await;
+    assert!(error.contains(&frozen) && error.contains("--wallet-state"), "{error}");
+
+    // Not an older state, not the first one, not another wallet's file, not rubbish.
+    let error = refused(Some("old.json"), "bad-2").await;
+    assert!(error.contains("not the one this account was frozen with"), "{error}");
+    let trusted = Trusted::load(&setup.files("online"), setup.clock()).unwrap();
+    let first = trusted.wallet.init().data().cloned().unwrap();
+    let write = |name: &str, file: &StateFile| {
+        std::fs::write(setup.path(name), serde_json::to_vec(file).unwrap()).unwrap();
+    };
+    let first = StateFile { data_boc: STANDARD.encode(write_boc(&first).unwrap()), ..kept.clone() };
+    write("first.json", &first);
+    let error = refused(Some("first.json"), "bad-3").await;
+    assert!(error.contains("not the one this account was frozen with"), "{error}");
+    write("other.json", &StateFile { address: setup.friend().to_string(), ..kept.clone() });
+    let error = refused(Some("other.json"), "bad-4").await;
+    assert!(error.contains("written for another wallet"), "{error}");
+    write("format.json", &StateFile { schema: "other".to_owned(), ..kept.clone() });
+    let error = refused(Some("format.json"), "bad-5").await;
+    assert!(error.contains("unsupported wallet state format"), "{error}");
+    for (data, expected) in [
+        ("AAAA".to_owned(), "invalid wallet state"),
+        ("A".repeat((16 << 10) + 4), "empty or too large"),
+        (String::new(), "empty or too large"),
+    ] {
+        write("rubbish.json", &StateFile { data_boc: data, ..kept.clone() });
+        let error = refused(Some("rubbish.json"), "bad-6").await;
+        assert!(error.contains(expected), "{error}");
+    }
+    assert_eq!(setup.wallet_status(), AccountStatus::AccStateFrozen);
+
+    // A state that is not the frozen one restores nothing on the chain either.
+    let wrong =
+        wallet_self_pay::state_init(Profile::MlDsa87, read_state_boc(&first.data_boc).unwrap())
+            .unwrap();
+    let boc = write_boc(&wrong.write_to_new_cell().unwrap().into_cell().unwrap()).unwrap();
+    std::fs::write(setup.path("wrong.boc"), STANDARD.encode(boc)).unwrap();
+    setup.send_state("wrong.boc");
+    assert_eq!(setup.wallet_status(), AccountStatus::AccStateFrozen);
+
+    assert!(setup.send_state("file.boc"));
+    assert_eq!(setup.wallet_status(), AccountStatus::AccStateActive);
+    let outcome = setup.run("deposit-2", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_that_is_gone_is_never_deployed_with_its_first_keys() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let keys = setup.new_keys("keys-2", 0x73).await;
+    let outcome = setup.run("migrate-1", migrate(&keys, 1)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
+    // An order that was signed before the account went away.
+    setup.world().advance(60);
+    setup.prepare("deposit-1", deposit(5)).await.unwrap();
+    setup.sign("deposit-1").await.unwrap();
+    let sent = setup.world().broadcasts.len();
+
+    // Deleted: there is nothing to prepare for, to send to, or to keep.
+    setup.delete();
+    let error = setup.not_prepared("deposit-2", deposit(5), false).await;
+    assert!(error.contains("does not exist on the chain"), "{error}");
+    let error = format!("{:#}", setup.submit_for("deposit-1", 1).await.unwrap_err());
+    assert!(error.contains("does not exist on the chain"), "{error}");
+    let error = format!("{:#}", setup.keep_state("gone.json").await.unwrap_err());
+    assert!(error.contains("does not exist on the chain"), "{error}");
+    // Only a read of the wallet in any condition answers that; the others fail as before.
+    {
+        let trusted = Trusted::load(&setup.files("online"), setup.clock()).unwrap();
+        let provider = trusted.online().unwrap();
+        let live = ReadPolicy::Live;
+        let read = provider.read_funded_account_with_config(&setup.wallet, &[], &live).await;
+        let error = format!("{:#}", read.err().unwrap());
+        assert!(error.contains("proven account is not active"), "{error}");
+    }
+
+    // Funded again, the chain would take the wallet's first state, and with it the first
+    // keys. A machine that knows the later keys does not help with that.
+    {
+        let mut world = setup.world();
+        let wallet = setup.wallet.clone();
+        world.fund(&wallet, 100 * TOS);
+        world.advance(60);
+    }
+    assert_eq!(setup.wallet_status(), AccountStatus::AccStateUninit);
+    let error = setup.not_prepared("deposit-3", deposit(5), false).await;
+    assert!(error.contains("FIRST keys") && error.contains("nothing is prepared"), "{error}");
+    let error = format!("{:#}", setup.submit_for("deposit-1", 1).await.unwrap_err());
+    assert!(error.contains("FIRST keys"), "{error}");
+
+    // A request from a machine that knows nothing of the wallet's history: the signing
+    // machine, which knows the later keys, refuses it.
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(setup.path("online.json")).unwrap()).unwrap();
+    config["ledger"] = setup.path("blank-ledger.json").to_str().unwrap().into();
+    std::fs::write(setup.path("blank.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    std::fs::copy(setup.path("identity.json"), setup.path("blank-identity.json")).unwrap();
+    let cmd = PrepareCmd {
+        files: setup.files("blank"),
+        new_ledger: true,
+        ..setup.prepare_cmd("fresh-1", "fresh-1", deposit(5))
+    };
+    prepare(&cmd, setup.clock()).await.unwrap();
+    let error = setup.refused("fresh-1").await;
+    assert!(error.contains("FIRST keys"), "{error}");
+    assert_eq!(setup.world().broadcasts.len(), sent);
+    assert_eq!(setup.wallet_status(), AccountStatus::AccStateUninit);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_wallet_version_obeys_its_rescue_key() {
+    let setup = Setup::new(Profile::MlDsa44).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    let credit = |credit: u64| {
+        let mut world = setup.world();
+        let mut config = world.chain.config_params().clone();
+        let mut prices = config.gas_prices(false).unwrap();
+        prices.gas_credit = credit;
+        config.set_config(ConfigParamEnum::ConfigParam21(prices)).unwrap();
+        world.chain.set_config(config).unwrap();
+    };
+    // Its rescue check costs what the later versions' costs: the default credit is not
+    // enough for it, and nothing is prepared that the chain would drop.
+    credit(20_000);
+    let error = setup.not_prepared("early", transfer(&friend, 1), true).await;
+    assert!(error.contains("gas credit"), "{error}");
+    credit(32_000);
+
+    let before = setup.world().balance(&friend);
+    let outcome = setup.run_rescue("pay-1", transfer(&friend, 3)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+    assert!(setup.world().balance(&friend) > before + u128::from(2 * TOS));
+    let stored = setup.stored();
+    assert_eq!((stored.primary_nonce, stored.rescue_nonce), (1, 1));
+    // Without the network's AUTH policy too.
+    setup.set_auth_policy(false);
+    let outcome = setup.run_rescue("pay-2", transfer(&friend, 3)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+    setup.set_auth_policy(true);
+
+    // The rescue key pauses the daily key, pays while it is paused, and installs new keys.
+    assert_eq!(setup.run("pause-1", OrderArgs::Pause).await.result, OrderResult::Confirmed);
+    setup.not_prepared("deposit-1", deposit(5), false).await;
+    let outcome = setup.run_rescue("deposit-2", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    let keys = setup.new_keys("keys-2", 0x44).await;
+    let outcome = setup.run("migrate-1", migrate(&keys, 1)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
+    let outcome = setup.run("deposit-3", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    let outcome = setup.run_rescue("pay-3", transfer(&friend, 3)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+    assert_eq!(setup.run("lock-1", OrderArgs::Lock).await.result, OrderResult::Confirmed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rescue_key_changes_the_wallet_without_the_auth_policy() {
+    for profile in [Profile::MlDsa44, Profile::MlDsa87] {
+        let setup = Setup::new(profile).await;
+        setup.deploy().await;
+        setup.set_auth_policy(false);
+        // The daily key depends on the parameter; nothing is prepared for it.
+        setup.not_prepared("deposit-1", deposit(5), false).await;
+        assert_eq!(setup.run("pause-1", OrderArgs::Pause).await.result, OrderResult::Confirmed);
+        let friend = setup.friend();
+        let outcome = setup.run_rescue("pay-1", transfer(&friend, 3)).await;
+        assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+        // `self-pay-send --rescue` proves the wallet without the parameter, and its check
+        // of the network asks for it for the daily key only.
+        {
+            let trusted = Trusted::load(&setup.files("online"), setup.clock()).unwrap();
+            let provider = trusted.online().unwrap();
+            let params = send_config_params(true, false);
+            let live = ReadPolicy::Live;
+            let read = provider.read_funded_account_with_config(&setup.wallet, &params, &live);
+            let state = read.await.unwrap();
+            let birth = trusted.wallet.birth();
+            let deadline = state.evidence().block_gen_utime + 600;
+            check_network(&state, birth, deadline, PaymentRole::Rescue).unwrap();
+            assert!(check_network(&state, birth, deadline, PaymentRole::Primary).is_err());
+        }
+        // New keys with a working daily key need the parameter, and the contract would
+        // refuse them; a rescue-only authority does not.
+        let keys = setup.new_keys("keys-2", 0x48).await;
+        let error = setup.not_prepared("migrate-1", migrate(&keys, 1), false).await;
+        assert!(error.contains("needs the network's AUTH policy"), "{error}");
+        let outcome = setup.run("migrate-2", migrate(&keys, 2)).await;
+        assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
+        let outcome = setup.run_rescue("pay-2", transfer(&friend, 3)).await;
+        assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+        assert_eq!(setup.run("lock-1", OrderArgs::Lock).await.result, OrderResult::Confirmed);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_signed_elsewhere_stops_the_signer_until_the_owner_decides() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    // A second machine signs with a copy of this ledger; this one never hears of it.
+    let ledger = setup.path("offline-ledger.json");
+    std::fs::copy(&ledger, setup.path("copy.json")).unwrap();
+    let outcome = setup.run("deposit-1", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    std::fs::copy(setup.path("copy.json"), &ledger).unwrap();
+
+    setup.world().advance(60);
+    setup.prepare("deposit-2", deposit(5)).await.unwrap();
+    let error = setup.refused("deposit-2").await;
+    assert!(error.contains("the daily key's nonce went from 0 to 2"), "{error}");
+    assert!(error.contains("1 of these requests were not signed with this ledger"), "{error}");
+    assert!(error.contains("--adopt-chain-state"), "{error}");
+    assert_eq!(std::fs::read(&ledger).unwrap(), std::fs::read(setup.path("copy.json")).unwrap());
+
+    // The option alone decides nothing: the words must be typed.
+    let cmd =
+        SignCmd { adopt_chain_state: true, ..setup.sign_cmd("deposit-2", "deposit-2.signed") };
+    let no = |_: &str| -> anyhow::Result<()> { bail!("not confirmed") };
+    let error = sign(&cmd, setup.clock(), &setup.vault_url, no).await.unwrap_err();
+    assert!(error.to_string().contains("not confirmed"), "{error}");
+    assert_eq!(std::fs::read(&ledger).unwrap(), std::fs::read(setup.path("copy.json")).unwrap());
+    assert!(!setup.path("deposit-2.signed").exists());
+    let mut asked = Vec::new();
+    let yes = |expected: &str| {
+        asked.push(expected.to_owned());
+        Ok(())
+    };
+    sign(&cmd, setup.clock(), &setup.vault_url, yes).await.unwrap();
+    assert_eq!(asked, ["adopt chain state", "deposit-2"]);
+
+    // The decision is in the ledger, with what it was about.
+    let recorded = setup.ledger_json("offline");
+    let adoption = &recorded["adoptions"][0];
+    assert_eq!(adoption["new_ledger"], false, "{adoption}");
+    assert_eq!(adoption["before"]["primary_nonce"], 0, "{adoption}");
+    assert_eq!(adoption["after"]["primary_nonce"], 2, "{adoption}");
+    assert_eq!(adoption["gaps"][0]["nonces"]["unsigned"], 1, "{adoption}");
+    // For both keys of this vault, each from where the ledger answered before.
+    let roles = adoption["roles"].as_array().unwrap();
+    assert_eq!(roles.len(), 2, "{adoption}");
+    assert_eq!(roles[0]["role"], "daily", "{adoption}");
+    assert_eq!(roles[0]["before"]["nonce"], 0, "{adoption}");
+    assert_eq!(roles[0]["after"]["nonce"], 2, "{adoption}");
+    assert_eq!(roles[1]["role"], "rescue", "{adoption}");
+    assert_eq!(roles[1]["after"]["nonce"], 0, "{adoption}");
+    assert_eq!(recorded["adoptions"].as_array().unwrap().len(), 1);
+    assert_result(&setup.submit("deposit-2").await, OrderResult::Confirmed, "received 5.0");
+
+    // From here on the ledger accounts for the wallet again, and the option is refused.
+    setup.world().advance(60);
+    setup.prepare("deposit-3", deposit(5)).await.unwrap();
+    let error = format!("{:#}", setup.sign_adopting("deposit-3").await.unwrap_err());
+    assert!(error.contains("there is nothing to adopt"), "{error}");
+    setup.sign("deposit-3").await.unwrap();
+    assert_eq!(setup.ledger_json("offline")["adoptions"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_wallet_made_elsewhere_stops_the_signer() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    // A pause that the rescue key signed outside this machine's ledger.
+    setup.world().advance(60);
+    setup.forced("pause-9", &OwnerOrder::Pause, PaymentRole::Rescue).await;
+    assert_eq!(setup.submit("pause-9").await.result, OrderResult::Confirmed);
+    let friend = setup.friend();
+    setup.world().advance(60);
+    let cmd =
+        PrepareCmd { rescue: true, ..setup.prepare_cmd("pay-1", "pay-1", transfer(&friend, 3)) };
+    prepare(&cmd, setup.clock()).await.unwrap();
+    // The identity file of the signing machine names the authority from before.
+    let error = setup.refused("pay-1").await;
+    assert!(error.contains("obeys other keys than the current ones"), "{error}");
+    // With the file that names the present authority, the ledger still has no request
+    // that ended the epoch.
+    std::fs::copy(setup.path("online-identity.json"), setup.path("offline-identity.json")).unwrap();
+    let error = setup.refused("pay-1").await;
+    assert!(error.contains("the wallet went from epoch 0 to epoch 1"), "{error}");
+    assert!(error.contains("--adopt-chain-state"), "{error}");
+    setup.sign_adopting("pay-1").await.unwrap();
+    assert_result(&setup.submit("pay-1").await, OrderResult::Confirmed, "received 3.0");
+    let ledger = setup.ledger_json("offline");
+    assert_eq!(ledger["adoptions"][0]["gaps"][0]["epochs"]["unsigned"], 1, "{ledger}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_ledger_on_a_used_wallet_records_where_it_started() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    // On a wallet that was never used there is nothing to record.
+    setup.world().advance(60);
+    setup.prepare("deploy-1", deploy(100)).await.unwrap();
+    setup.sign("deploy-1").await.unwrap();
+    assert!(setup.ledger_json("offline").get("adoptions").is_none());
+    assert_result(&setup.submit("deploy-1").await, OrderResult::Confirmed, "received 100.0");
+
+    // The ledger is lost. A new one starts from the chain's state, on the answer that
+    // starts it, and says so in its first entry.
+    let ledger = setup.path("offline-ledger.json");
+    std::fs::rename(&ledger, setup.path("lost.json")).unwrap();
+    setup.world().advance(60);
+    setup.prepare("deposit-1", deposit(5)).await.unwrap();
+    let cmd = SignCmd { new_ledger: true, ..setup.sign_cmd("deposit-1", "deposit-1.signed") };
+    let mut asked = Vec::new();
+    let yes = |expected: &str| {
+        asked.push(expected.to_owned());
+        Ok(())
+    };
+    sign(&cmd, setup.clock(), &setup.vault_url, yes).await.unwrap();
+    assert_eq!(asked, ["new ledger", "deposit-1"]);
+    let recorded = setup.ledger_json("offline");
+    let adoption = &recorded["adoptions"][0];
+    assert_eq!(adoption["new_ledger"], true, "{adoption}");
+    assert!(adoption["before"].is_null(), "{adoption}");
+    assert_eq!(adoption["gaps"][0]["history"]["primary_nonce"], 1, "{adoption}");
+    assert_result(&setup.submit("deposit-1").await, OrderResult::Confirmed, "received 5.0");
+    let outcome = setup.run("deposit-2", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    assert_eq!(setup.ledger_json("offline")["adoptions"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_this_machine_signed_is_never_taken_for_a_request_made_elsewhere() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    // The first use, which activates the wallet, and an order whose result the signing
+    // machine never sees: it sees no result at all.
+    setup.deploy().await;
+    let outcome = setup.run("deposit-1", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    // A request that was signed and never sent, and the one that took its nonce later.
+    setup.world().advance(60);
+    setup.prepare("deposit-2", deposit(5)).await.unwrap();
+    setup.sign("deposit-2").await.unwrap();
+    setup.world().advance(2 * DEFAULT_VALIDITY_SECONDS);
+    let outcome = setup.run("deposit-3", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    // The other key, operations on the wallet itself, and the epochs they start.
+    let friend = setup.friend();
+    let outcome = setup.run_rescue("pay-1", transfer(&friend, 3)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+    assert_eq!(setup.run("pause-1", OrderArgs::Pause).await.result, OrderResult::Confirmed);
+    let outcome = setup.run_rescue("pay-2", transfer(&friend, 3)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+    let keys = setup.new_keys("keys-2", 0x74).await;
+    let outcome = setup.run("migrate-1", migrate(&keys, 1)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
+    let outcome = setup.run("deposit-4", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    let outcome = setup.run_rescue("pay-3", transfer(&friend, 3)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+    let ledger = setup.ledger_json("offline");
+    assert!(ledger.get("adoptions").is_none(), "{ledger}");
+}
+
+/// `prepare` run with the signing machine's own ledger sees what another machine did. It
+/// signs nothing, so it answers for nothing: `sign` still stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_at_the_wallet_with_the_signing_ledger_answers_for_nothing() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    // A second machine signs with a copy of this ledger; this one never hears of it.
+    let ledger = setup.path("offline-ledger.json");
+    std::fs::copy(&ledger, setup.path("copy.json")).unwrap();
+    let outcome = setup.run("deposit-1", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    std::fs::copy(setup.path("copy.json"), &ledger).unwrap();
+
+    // The next request is prepared with this very ledger.
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(setup.path("online.json")).unwrap()).unwrap();
+    config["ledger"] = ledger.to_str().unwrap().into();
+    std::fs::write(setup.path("shared.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    std::fs::copy(setup.path("online-identity.json"), setup.path("shared-identity.json")).unwrap();
+    setup.world().advance(60);
+    let cmd = PrepareCmd {
+        files: setup.files("shared"),
+        ..setup.prepare_cmd("deposit-2", "deposit-2", deposit(5))
+    };
+    prepare(&cmd, setup.clock()).await.unwrap();
+    let seen = setup.ledger_json("offline");
+    assert_eq!(seen["latest"]["primary_nonce"], 2, "{seen}");
+
+    let error = setup.refused("deposit-2").await;
+    assert!(error.contains("the daily key's nonce went from 0 to 2"), "{error}");
+    assert!(error.contains("--adopt-chain-state"), "{error}");
+    // Neither does a second look, nor the refusal itself.
+    let error = setup.refused("deposit-2").await;
+    assert!(error.contains("the daily key's nonce went from 0 to 2"), "{error}");
+    setup.sign_adopting("deposit-2").await.unwrap();
+    let recorded = setup.ledger_json("offline");
+    assert_eq!(recorded["adoptions"][0]["gaps"][0]["nonces"]["unsigned"], 1, "{recorded}");
+    assert_eq!(recorded["adoptions"].as_array().unwrap().len(), 1);
+}
+
+/// A signing run with a vault that lacks the key of the order is not asked about that
+/// key, and fails at the key. It has seen the newer state all the same; the run with the
+/// right vault is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signing_run_without_the_key_answers_nothing_for_it() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let (words, keys) = setup.make_keys("keys-2").await;
+    let outcome = setup.run("migrate-1", migrate(&keys, 1)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
+    let outcome = setup.run("deposit-1", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    // A second vault for this machine, with the rescue key only.
+    let vault = format!(
+        "file://{}?master_key={}",
+        setup.path("rescue-only-vault.json").display(),
+        "cd".repeat(32)
+    );
+    {
+        let restored = Restored::read(&setup.path("offline-identity.json"), &words).unwrap();
+        assert_eq!(restored.matched, RestoredAs::Current);
+        let store = SecretVaultBuilder::from_url(&vault).await.unwrap();
+        restored.store(&store, Some(OnlyKey::Rescue)).await.unwrap();
+    }
+    // Another machine uses the daily key with a copy of this ledger.
+    let ledger = setup.path("offline-ledger.json");
+    std::fs::copy(&ledger, setup.path("copy.json")).unwrap();
+    let outcome = setup.run("deposit-2", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    std::fs::copy(setup.path("copy.json"), &ledger).unwrap();
+
+    setup.world().advance(60);
+    setup.prepare("deposit-3", deposit(5)).await.unwrap();
+    let cmd = setup.sign_cmd("deposit-3", "deposit-3.signed");
+    let error = sign(&cmd, setup.clock(), &vault, |_| Ok(())).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("does not hold the wallet's current daily key"), "{error}");
+    let seen = setup.ledger_json("offline");
+    assert_eq!(seen["latest"]["primary_nonce"], 2, "{seen}");
+    assert!(seen.get("adoptions").is_none(), "{seen}");
+
+    let error = setup.refused("deposit-3").await;
+    assert!(error.contains("the daily key's nonce went from 0 to 2"), "{error}");
+    setup.sign_adopting("deposit-3").await.unwrap();
+    // The decision was made with both keys at hand, and says so for each.
+    let recorded = setup.ledger_json("offline");
+    let roles = recorded["adoptions"][0]["roles"].as_array().unwrap().clone();
+    assert_eq!(roles.len(), 2, "{recorded}");
+    assert_eq!(roles[0]["before"]["nonce"], 0, "{recorded}");
+    assert_eq!(roles[0]["after"]["nonce"], 2, "{recorded}");
+    assert_eq!(roles[1]["before"], roles[1]["after"], "{recorded}");
+    assert_result(&setup.submit("deposit-3").await, OrderResult::Confirmed, "received 5.0");
+}
+
+/// The ledger of the machine that prepares and submits has seen every state and signed
+/// nothing. Put in the place of the signing machine's ledger, it answers only as far as
+/// the requests in it show.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_online_ledger_does_not_answer_for_the_wallet_on_the_signing_machine() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let online = setup.path("online-ledger.json");
+    let offline = setup.path("offline-ledger.json");
+    std::fs::copy(&online, setup.path("online-before.json")).unwrap();
+    let outcome = setup.run("deposit-1", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+
+    // As it was before a request that it never saw.
+    std::fs::copy(setup.path("online-before.json"), &offline).unwrap();
+    setup.world().advance(60);
+    setup.prepare("deposit-2", deposit(5)).await.unwrap();
+    let error = setup.refused("deposit-2").await;
+    assert!(error.contains("this ledger has no record from before"), "{error}");
+    setup.sign_adopting("deposit-2").await.unwrap();
+    let recorded = setup.ledger_json("offline");
+    // Every request in it came in a signed file, so it answers for no key at all.
+    let gaps = recorded["adoptions"][0]["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1, "{recorded}");
+    assert_eq!(gaps[0]["history"]["primary_nonce"], 2, "{recorded}");
+    assert_result(&setup.submit("deposit-2").await, OrderResult::Confirmed, "received 5.0");
+
+    // As it is now, with every request of the wallet in it: none was signed with it.
+    std::fs::copy(&online, &offline).unwrap();
+    setup.world().advance(60);
+    setup.prepare("deposit-3", deposit(5)).await.unwrap();
+    let error = setup.refused("deposit-3").await;
+    assert!(error.contains("this ledger has no record from before"), "{error}");
+    assert!(!error.contains("more)"), "{error}");
+}
+
+/// A signed file that `submit` takes into the signing machine's ledger explains no use of
+/// the wallet, whether the wallet had executed it already or `submit` sent it: `sign`
+/// still asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_taken_in_by_submit_explains_nothing_at_sign() {
+    // How the file reaches the ledger: sent from here, read after it executed, looked at
+    // without sending after it executed. The last runs once more with a ledger file that
+    // holds no marks.
+    for (case, before_execution, no_broadcast, strip) in [
+        ("sent", true, false, false),
+        ("read", false, false, false),
+        ("looked", false, true, false),
+        ("old file", false, true, true),
+    ] {
+        let setup = Setup::new(Profile::MlDsa87).await;
+        setup.deploy().await;
+        setup.share_the_signing_ledger();
+        // Another machine signs with a copy of this ledger; this one never hears of it.
+        let ledger = setup.path("offline-ledger.json");
+        std::fs::copy(&ledger, setup.path("copy.json")).unwrap();
+        setup.world().advance(60);
+        setup.prepare("deposit-1", deposit(5)).await.unwrap();
+        setup.sign("deposit-1").await.unwrap();
+        std::fs::copy(setup.path("copy.json"), &ledger).unwrap();
+        if !before_execution {
+            assert_result(&setup.submit("deposit-1").await, OrderResult::Confirmed, "received");
+        }
+        // `submit` with the signing machine's ledger.
+        let cmd = SubmitCmd {
+            files: setup.files("shared"),
+            wait_seconds: 60,
+            ..setup.given("deposit-1", Look::Signed, no_broadcast)
+        };
+        let outcome = setup.submit_as(&cmd).await.unwrap();
+        assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+        let taken = setup.ledger_json("offline");
+        let record = taken["records"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(record["operation"], "deposit-1", "{case}");
+        assert_eq!(record["relayed"], true, "{case}: {record}");
+        assert_eq!(record.get("adopted").is_some(), !before_execution, "{case}: {record}");
+        if strip {
+            setup.edit_ledger("offline", |ledger| {
+                ledger.as_object_mut().unwrap().remove("accounted").unwrap();
+            });
+        }
+
+        setup.world().advance(60);
+        setup.prepare("deposit-2", deposit(5)).await.unwrap();
+        let error = setup.refused("deposit-2").await;
+        assert!(error.contains("--adopt-chain-state"), "{case}: {error}");
+        setup.sign_adopting("deposit-2").await.unwrap();
+        let recorded = setup.ledger_json("offline");
+        let gaps = recorded["adoptions"][0]["gaps"].as_array().unwrap().clone();
+        let nonces = gaps.iter().find(|gap| gap.get("nonces").is_some()).unwrap();
+        // The request of the first deposit, which this ledger signed, counts; the one
+        // that came in the file does not.
+        assert_eq!(nonces["nonces"]["from"], 0, "{case}: {recorded}");
+        assert_eq!(nonces["nonces"]["to"], 2, "{case}: {recorded}");
+        assert_eq!(nonces["nonces"]["unsigned"], 1, "{case}: {recorded}");
+        // A file without marks holds no request of the rescue key, and is asked for it too.
+        assert_eq!(gaps.len(), if strip { 2 } else { 1 }, "{case}: {recorded}");
+        assert_result(&setup.submit("deposit-2").await, OrderResult::Confirmed, "received 5.0");
+    }
+}
+
+/// The same for a pause that another machine signed: taken in by `submit`, it ends no
+/// epoch for this ledger.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_wallet_taken_in_by_submit_explains_nothing_at_sign() {
+    for (case, before_execution, no_broadcast) in
+        [("sent", true, false), ("read", false, false), ("looked", false, true)]
+    {
+        let setup = Setup::new(Profile::MlDsa87).await;
+        setup.deploy().await;
+        setup.share_the_signing_ledger();
+        setup.world().advance(60);
+        setup.forced("pause-9", &OwnerOrder::Pause, PaymentRole::Rescue).await;
+        // The machine that prepares the next order is the one whose identity file saw
+        // the pause confirmed.
+        let online = if before_execution { "shared" } else { "online" };
+        if !before_execution {
+            assert_eq!(setup.submit("pause-9").await.result, OrderResult::Confirmed, "{case}");
+        }
+        let cmd = SubmitCmd {
+            files: setup.files("shared"),
+            wait_seconds: 60,
+            ..setup.given("pause-9", Look::Signed, no_broadcast)
+        };
+        let outcome = setup.submit_as(&cmd).await.unwrap();
+        if before_execution {
+            assert_eq!(outcome.result, OrderResult::Confirmed, "{case}: {outcome:?}");
+        }
+        let taken = setup.ledger_json("offline");
+        let record = taken["records"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(record["operation"], "pause-9", "{case}");
+        assert_eq!(record["relayed"], true, "{case}: {record}");
+
+        let friend = setup.friend();
+        setup.world().advance(60);
+        let cmd = PrepareCmd {
+            files: setup.files(online),
+            rescue: true,
+            ..setup.prepare_cmd("pay-1", "pay-1", transfer(&friend, 3))
+        };
+        prepare(&cmd, setup.clock()).await.unwrap();
+        std::fs::copy(
+            setup.path(&format!("{online}-identity.json")),
+            setup.path("offline-identity.json"),
+        )
+        .unwrap();
+        let error = setup.refused("pay-1").await;
+        assert!(error.contains("the wallet went from epoch 0 to epoch 1"), "{case}: {error}");
+        setup.sign_adopting("pay-1").await.unwrap();
+        let ledger = setup.ledger_json("offline");
+        assert_eq!(ledger["adoptions"][0]["gaps"][0]["epochs"]["unsigned"], 1, "{case}: {ledger}");
+    }
+}
+
+/// A request that this ledger signed, that expired unused, and whose expiry was proven by
+/// a look without the signed file, explains nothing: when another machine then uses the
+/// same nonce, `sign` asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_proven_expired_by_a_look_explains_no_later_use() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.share_the_signing_ledger();
+    setup.world().advance(60);
+    setup.prepare("deposit-1", deposit(5)).await.unwrap();
+    setup.sign("deposit-1").await.unwrap();
+    // It is never sent. After its deadline, a look with the request file and the signing
+    // machine's ledger proves the expiry.
+    setup.world().advance(DEFAULT_VALIDITY_SECONDS);
+    let look =
+        SubmitCmd { files: setup.files("shared"), ..setup.given("deposit-1", Look::Request, true) };
+    let outcome = setup.submit_as(&look).await.unwrap();
+    assert_eq!(outcome.result, OrderResult::Expired, "{outcome:?}");
+    let ledger = setup.ledger_json("offline");
+    assert_eq!(ledger["expired"].as_array().unwrap().len(), 1, "{ledger}");
+    let record = ledger["records"].as_array().unwrap().last().unwrap();
+    assert_eq!(record["operation"], "deposit-1");
+    assert!(record.get("proven_expired").is_none_or(|flag| flag == false), "{record}");
+    // Another machine signs for the same nonce with a copy of the ledger, and the wallet
+    // executes that request. This ledger never hears of it.
+    let at = setup.path("offline-ledger.json");
+    std::fs::copy(&at, setup.path("copy.json")).unwrap();
+    setup.prepare("deposit-2", deposit(5)).await.unwrap();
+    setup.sign("deposit-2").await.unwrap();
+    assert_result(&setup.submit("deposit-2").await, OrderResult::Confirmed, "received 5.0");
+    std::fs::copy(setup.path("copy.json"), &at).unwrap();
+
+    setup.world().advance(60);
+    setup.prepare("deposit-3", deposit(5)).await.unwrap();
+    let error = setup.refused("deposit-3").await;
+    assert!(error.contains("were not signed with this ledger"), "{error}");
+    assert!(error.contains("--adopt-chain-state"), "{error}");
+    setup.sign_adopting("deposit-3").await.unwrap();
+    let ledger = setup.ledger_json("offline");
+    let gap = &ledger["adoptions"][0]["gaps"][0]["nonces"];
+    assert_eq!(gap["unsigned"], 1, "{ledger}");
+    assert_eq!(gap["to"].as_u64().unwrap() - gap["from"].as_u64().unwrap(), 1, "{ledger}");
+    assert_result(&setup.submit("deposit-3").await, OrderResult::Confirmed, "received 5.0");
+}
+
+/// The same for a pause: one that this ledger signed and that expired unused does not
+/// explain the end of the epoch when another machine's pause ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_wallet_proven_expired_by_a_look_explains_no_later_use() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.share_the_signing_ledger();
+    setup.world().advance(60);
+    setup.prepare("pause-1", OrderArgs::Pause).await.unwrap();
+    setup.sign("pause-1").await.unwrap();
+    setup.world().advance(DEFAULT_VALIDITY_SECONDS);
+    let look =
+        SubmitCmd { files: setup.files("shared"), ..setup.given("pause-1", Look::Request, true) };
+    let outcome = setup.submit_as(&look).await.unwrap();
+    assert_eq!(outcome.result, OrderResult::Expired, "{outcome:?}");
+    let ledger = setup.ledger_json("offline");
+    assert_eq!(ledger["expired"].as_array().unwrap().len(), 1, "{ledger}");
+    // A pause that the rescue key signed outside this ledger ends the epoch.
+    setup.forced("pause-9", &OwnerOrder::Pause, PaymentRole::Rescue).await;
+    assert_eq!(setup.submit("pause-9").await.result, OrderResult::Confirmed);
+
+    let friend = setup.friend();
+    setup.world().advance(60);
+    let cmd =
+        PrepareCmd { rescue: true, ..setup.prepare_cmd("pay-1", "pay-1", transfer(&friend, 3)) };
+    prepare(&cmd, setup.clock()).await.unwrap();
+    std::fs::copy(setup.path("online-identity.json"), setup.path("offline-identity.json")).unwrap();
+    let error = setup.refused("pay-1").await;
+    assert!(error.contains("the wallet went from epoch 0 to epoch 1"), "{error}");
+    assert!(error.contains("--adopt-chain-state"), "{error}");
+    setup.sign_adopting("pay-1").await.unwrap();
+    let ledger = setup.ledger_json("offline");
+    assert_eq!(ledger["adoptions"][0]["gaps"][0]["epochs"]["unsigned"], 1, "{ledger}");
+    assert_result(&setup.submit("pay-1").await, OrderResult::Confirmed, "received 3.0");
+}
+
+/// A look at the outcome answers for nothing and keeps the wallet's state only where it
+/// may write: with the signed file. Without it the ledger stays as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_moves_no_mark_and_keeps_a_state_only_with_the_signed_file() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    setup.world().advance(60);
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    setup.sign("pay-1").await.unwrap();
+    // Somebody else sends it; the online machine has not seen the wallet since.
+    setup.deliver_signed("pay-1");
+
+    // Looked at with the signing machine's own ledger, which holds the marks.
+    setup.share_the_signing_ledger();
+    let marks = setup.ledger_json("offline")["accounted"].clone();
+    assert!(marks["daily"].is_object() && marks["rescue"].is_object(), "{marks}");
+    for look in [Look::Request, Look::Signed] {
+        let cmd = SubmitCmd { files: setup.files("shared"), ..setup.given("pay-1", look, true) };
+        let outcome = setup.submit_as(&cmd).await.unwrap();
+        assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+        let ledger = setup.ledger_json("offline");
+        assert_eq!(ledger["accounted"], marks, "{look:?}");
+        assert!(ledger.get("adoptions").is_none(), "{look:?}");
+    }
+
+    // With the online machine's ledger: the look without the signed file writes nothing,
+    // the look with it keeps the state the wallet has now.
+    let before = setup.ledger_json("online");
+    let states = |ledger: &serde_json::Value| {
+        ledger.get("states").and_then(|list| list.as_array()).map_or(0, Vec::len)
+    };
+    let outcome = setup.observe("pay-1", Look::Request).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    assert_eq!(setup.ledger_json("online"), before);
+    let outcome = setup.observe("pay-1", Look::Signed).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    let after = setup.ledger_json("online");
+    assert_eq!(states(&after), states(&before) + 1, "{after}");
+    assert!(after.get("accounted").is_none() && after.get("adoptions").is_none(), "{after}");
+}
+
+/// A frozen account and an account that is gone are named by a look as by every other
+/// command. Neither reads as a request that is still open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_at_a_frozen_or_deleted_wallet_is_refused_and_never_open() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.world().advance(60);
+    setup.prepare("deposit-1", deposit(5)).await.unwrap();
+    setup.sign("deposit-1").await.unwrap();
+    let (kept, sent) = (setup.kept(), setup.sent());
+    setup.freeze_wallet();
+    for look in [Look::Request, Look::Signed] {
+        let cmd = setup.given("deposit-1", look, true);
+        let error = format!("{:#}", setup.submit_as(&cmd).await.unwrap_err());
+        assert!(error.contains("is frozen") && error.contains("restore-state"), "{error}");
+    }
+    setup.delete();
+    for look in [Look::Request, Look::Signed] {
+        let cmd = setup.given("deposit-1", look, true);
+        let error = format!("{:#}", setup.submit_as(&cmd).await.unwrap_err());
+        assert!(error.contains("does not exist on the chain"), "{error}");
+    }
+    assert_eq!((setup.kept(), setup.sent()), (kept, sent));
+}
+
+/// A look that stops after it stored the proof of an expiry gives the same answer when
+/// it is run again, from either file.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_seen_without_the_signature_reads_the_same_after_a_stop() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    setup.world().advance(60);
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    setup.sign("pay-1").await.unwrap();
+    setup.world().advance(DEFAULT_VALIDITY_SECONDS);
+    let cmd = setup.given("pay-1", Look::Request, true);
+    stopped("submit-expiry-noted", setup.submit_as(&cmd)).await;
+    assert_eq!(setup.expiries().len(), 1);
+    let kept = setup.kept();
+    let again = setup.observe("pay-1", Look::Request).await;
+    assert_result(&again, OrderResult::Expired, "prepare it again");
+    assert_eq!(setup.kept(), kept);
+    let signed = setup.observe("pay-1", Look::Signed).await;
+    assert_eq!(signed.result, again.result);
+    assert_eq!(signed.detail, again.detail);
+    assert_eq!(setup.expiries().len(), 1);
+}
+
+/// A look sends nothing, so it passes none of the places where sending can stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_reaches_no_stop_of_sending() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let keys = setup.new_keys("keys-2", 0x7b).await;
+    setup.world().advance(60);
+    setup.prepare("migrate-1", migrate(&keys, 1)).await.unwrap();
+    setup.sign("migrate-1").await.unwrap();
+    let sending = [
+        "submit-observed",
+        "submit-candidate",
+        "submit-recorded",
+        "submit-before-kept",
+        "submit-sent",
+    ];
+    for point in sending {
+        for look in [Look::Request, Look::Signed] {
+            crash::arm(point);
+            let outcome = setup.observe("migrate-1", look).await;
+            assert_eq!(outcome.result, OrderResult::Open, "{point} {look:?}");
+            assert!(crash::armed(), "{point} was reached by a look");
+            crash::reset();
+        }
+    }
+}
+
+/// Every place where a command can stop between its first write and its last. The tests
+/// below stop a command there and run it again.
+const PREPARE_STOPS: &[&str] = &["prepare-observed", "prepare-noted", "prepare-placed"];
+const SIGN_STOPS: &[&str] = &["sign-observed", "sign-signed", "sign-recorded", "sign-written"];
+const SUBMIT_STOPS: &[&str] = &[
+    "submit-observed",
+    "submit-recorded",
+    "submit-sent",
+    "submit-adopted",
+    "submit-judged",
+    "submit-settled",
+];
+/// Stops that only an operation on the wallet itself reaches.
+const CONTROL_STOPS: &[&str] = &["sign-candidate", "submit-candidate", "submit-before-kept"];
+const OTHER_STOPS: &[&str] = &["sign-ledger-opened", "submit-expired", "submit-expiry-noted"];
+
+#[test]
+fn every_stop_in_the_commands_has_a_test() {
+    let source = include_str!("wallet_owner_cmd.rs");
+    let mut named: Vec<&str> =
+        source.split("crash::at(\"").skip(1).map(|rest| rest.split('"').next().unwrap()).collect();
+    named.sort_unstable();
+    let mut tested = [PREPARE_STOPS, SIGN_STOPS, SUBMIT_STOPS, CONTROL_STOPS, OTHER_STOPS].concat();
+    tested.sort_unstable();
+    assert_eq!(named, tested);
+}
+
+/// Run a command that stops at `point`, as a crash there would stop it.
+async fn stopped<T: std::fmt::Debug>(
+    point: &'static str,
+    command: impl Future<Output = anyhow::Result<T>>,
+) {
+    crash::arm(point);
+    let error = command.await.expect_err("the command did not stop");
+    assert!(crash::is(&error), "{point}: {error:#}");
+    assert!(!crash::armed(), "{point} was not reached");
+}
+
+/// One order with a stop at `point`, and every command run again after it stopped. One
+/// request is signed for it, its message goes out once, and no record of it is lost.
+async fn rerun_after_a_stop(
+    setup: &Setup,
+    point: &'static str,
+    operation: &str,
+    order: OrderArgs,
+) -> Outcome {
+    setup.world().advance(60);
+    let cmd = setup.prepare_cmd(operation, operation, order);
+    let signed = format!("{operation}.signed");
+    let records = setup.records("offline");
+    if point.starts_with("prepare-") {
+        stopped(point, prepare(&cmd, setup.clock())).await;
+        // Once the directory is in place it is the request, and no second one is made.
+        let again = prepare(&cmd, setup.clock()).await;
+        assert_eq!(again.is_err(), point == "prepare-placed", "{point}");
+    } else {
+        prepare(&cmd, setup.clock()).await.unwrap();
+    }
+    assert!(setup.path(operation).join(REQUEST_FILE).exists(), "{point}");
+
+    if point.starts_with("sign-") {
+        stopped(point, setup.sign(operation)).await;
+        let written = setup.path(&signed).exists();
+        let recorded = setup.records("offline") - records;
+        match point {
+            // No signature left the machine, and nothing says that one did.
+            "sign-observed" | "sign-candidate" | "sign-signed" => {
+                assert_eq!((written, recorded), (false, 0), "{point}");
+            }
+            // The record is there before the file is.
+            "sign-recorded" => assert_eq!((written, recorded), (false, 1), "{point}"),
+            "sign-written" => assert_eq!((written, recorded), (true, 1), "{point}"),
+            other => panic!("{other} is no stop of sign"),
+        }
+        // A file that is there is the signed order, and is not written again.
+        assert_eq!(setup.sign(operation).await.is_err(), written, "{point}");
+    } else {
+        setup.sign(operation).await.unwrap();
+    }
+    // One record for the request, and the file holds exactly the recorded signature.
+    assert_eq!(setup.records("offline"), records + 1, "{point}");
+    let file: SignedFile = read_json(&setup.path(&signed)).unwrap();
+    let ledger = std::fs::read_to_string(setup.path("offline-ledger.json")).unwrap();
+    assert!(ledger.contains(&file.message_boc), "{point}");
+
+    let sent = setup.world().broadcasts.len();
+    if point.starts_with("submit-") {
+        stopped(point, setup.submit_for(operation, 60)).await;
+    }
+    let outcome = setup.submit(operation).await;
+    // The message went out once, whichever run sent it, and a further run sends nothing
+    // and reads the same result.
+    assert_eq!(setup.world().broadcasts.len(), sent + 1, "{point}");
+    let again = setup.submit(operation).await;
+    assert_eq!(again.result, outcome.result, "{point}");
+    assert_eq!(again.detail, outcome.detail, "{point}");
+    assert_eq!(setup.world().broadcasts.len(), sent + 1, "{point}");
+    outcome
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_is_made_once_wherever_a_command_stops() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let stops = PREPARE_STOPS.iter().chain(SIGN_STOPS).chain(SUBMIT_STOPS);
+    for (index, point) in stops.copied().enumerate() {
+        let before = setup.stored();
+        let pool = setup.world().balance(&setup.pool);
+        let name = format!("deposit-{index}");
+        let outcome = rerun_after_a_stop(&setup, point, &name, deposit(5)).await;
+        assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+        let after = setup.stored();
+        assert_eq!(after.primary_nonce, before.primary_nonce + 1, "{point}");
+        assert_eq!(after.rescue_nonce, before.rescue_nonce, "{point}");
+        let paid = setup.world().balance(&setup.pool) - pool;
+        assert!(paid > u128::from(4 * TOS) && paid <= u128::from(5 * TOS), "{point}: {paid}");
+    }
+    assert!(setup.ledger_json("offline").get("adoptions").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_keys_are_installed_once_wherever_a_command_stops() {
+    let stops = CONTROL_STOPS.iter().chain(&["sign-recorded", "submit-sent", "submit-judged"]);
+    for (index, point) in stops.copied().enumerate() {
+        let setup = Setup::new(Profile::MlDsa65).await;
+        setup.deploy().await;
+        let before = setup.stored();
+        let keys = setup.new_keys("keys-2", 0x80 + index as u8).await;
+        let outcome = rerun_after_a_stop(&setup, point, "migrate-1", migrate(&keys, 1)).await;
+        assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
+        assert_eq!(setup.stored().epoch, before.epoch + 1, "{point}");
+        assert_authority(&setup.identity("online"), "current", &keys, 1);
+        // The new daily key signs: neither machine lost the keys it had made.
+        let outcome = setup.run("deposit-1", deposit(5)).await;
+        assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+        assert_authority(&setup.identity("offline"), "current", &keys, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_observation_does_not_judge_by_a_state_behind_the_ledger() {
     let setup = Setup::new(Profile::MlDsa87).await;
     setup.deploy().await;
@@ -3923,6 +5110,28 @@ impl Setup {
             let balance = old.balance().cloned().unwrap_or_default();
             Account::frozen(address.clone(), balance, 0, now, None, [0x77; 32].into())
         });
+    }
+
+    /// `sign --new-ledger --recipient-identity` on a machine without a ledger, refused:
+    /// the refusal comes before a ledger is started, and the stop after opening one is
+    /// not reached.
+    async fn refused_before_the_ledger(&self, operation: &str, reference: &Path) -> String {
+        let ledger = self.path("offline-ledger.json");
+        std::fs::rename(&ledger, self.path("aside.json")).unwrap();
+        let cmd = SignCmd {
+            new_ledger: true,
+            recipient_identity: Some(reference.to_owned()),
+            ..self.sign_cmd(operation, &format!("{operation}.signed"))
+        };
+        crash::arm("sign-ledger-opened");
+        let refusal = sign(&cmd, self.clock(), &self.vault_url, |_| Ok(())).await;
+        let reached = !crash::armed();
+        crash::reset();
+        let refusal = format!("{:#}", refusal.expect_err("it was signed"));
+        assert!(!reached, "the ledger was opened before the refusal: {refusal}");
+        assert!(!ledger.exists(), "{refusal}");
+        std::fs::rename(self.path("aside.json"), &ledger).unwrap();
+        refusal
     }
 
     async fn sign_with(&self, operation: &str, reference: Option<&Path>) -> anyhow::Result<()> {
@@ -4513,6 +5722,10 @@ async fn the_signing_machine_pays_only_the_wallet_it_computed_with(payer: Profil
     assert!(!setup.path("swapped.signed").exists());
     assert_eq!(setup.records("offline"), before);
     keep_sample("refused-another-wallet-than-the-trusted-file.stderr", &error);
+    // The refusal comes before the ledger is opened: with `--new-ledger` it leaves no
+    // empty ledger behind.
+    let refusal = setup.refused_before_the_ledger("swapped", &meant.file).await;
+    assert!(refusal.contains("pays another wallet than the trusted recipient"), "{refusal}");
     // Without the trusted file the screen shows the other address, and says what to do.
     let text = setup.shown("swapped", None).await.unwrap();
     assert!(text.contains(&format!("           recipient  {}", other.address)), "{text}");
@@ -4565,6 +5778,8 @@ async fn the_signing_machine_pays_only_the_wallet_it_computed_with(payer: Profil
     );
     assert!(!setup.path("typed.signed").exists());
     keep_sample("refused-recipient-identity-for-a-typed-transfer.stderr", &format!("{error:#}"));
+    let refusal = setup.refused_before_the_ledger("typed", &meant.file).await;
+    assert!(refusal.contains("--recipient-identity belongs to a transfer made with"), "{refusal}");
     setup.edit_request("typed", |r| r["recipient_reported"] = "active".into());
     let error = setup.refused("typed").await;
     assert!(error.contains("it is not a payment to an identity"), "{error}");
@@ -4785,4 +6000,71 @@ fn the_recipient_options_parse_as_documented() {
     }
     let line = format!("{sign} --recipient-identity");
     assert!(Cli::try_parse_from(line.split_whitespace()).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_request_reads_the_same_after_a_stop() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let keys = setup.new_keys("keys-2", 0x7a).await;
+    let before = setup.stored();
+    setup.world().advance(60);
+    setup.world().lose_broadcasts = true;
+    setup.prepare("migrate-1", migrate(&keys, 1)).await.unwrap();
+    setup.sign("migrate-1").await.unwrap();
+    let outcome = setup.submit_for("migrate-1", 1).await.unwrap();
+    assert_eq!(outcome.result, OrderResult::Unknown, "{outcome:?}");
+    assert_authority(&setup.identity("online"), "candidate", &keys, 1);
+    setup.world().advance(2 * DEFAULT_VALIDITY_SECONDS);
+    // The proof of expiry is in the ledger; the candidate is still in the identity file.
+    stopped("submit-expired", setup.submit_for("migrate-1", 1)).await;
+    assert_authority(&setup.identity("online"), "candidate", &keys, 1);
+    let outcome = setup.submit_for("migrate-1", 1).await.unwrap();
+    assert_eq!(outcome.result, OrderResult::Expired, "{outcome:?}");
+    let online = setup.identity("online");
+    assert!(online.get("current").is_none() && online.get("candidate").is_none(), "{online}");
+    let after = setup.stored();
+    assert_eq!((after.epoch, after.rescue_nonce), (before.epoch, before.rescue_nonce));
+    setup.world().lose_broadcasts = false;
+    let outcome = setup.run("deposit-1", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ledger_that_was_started_and_not_used_is_no_trap() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.world().advance(60);
+    setup.prepare("deposit-1", deposit(5)).await.unwrap();
+    std::fs::rename(setup.path("offline-ledger.json"), setup.path("lost.json")).unwrap();
+    let cmd = SignCmd { new_ledger: true, ..setup.sign_cmd("deposit-1", "deposit-1.signed") };
+    stopped("sign-ledger-opened", sign(&cmd, setup.clock(), &setup.vault_url, |_| Ok(()))).await;
+    assert_eq!(setup.records("offline"), 0);
+    // Without the option, the empty ledger does not pass for the wallet's history.
+    let error = setup.refused("deposit-1").await;
+    assert!(error.contains("this ledger has no record from before"), "{error}");
+    // The same command again starts from the chain's state and records the answer.
+    sign(&cmd, setup.clock(), &setup.vault_url, |_| Ok(())).await.unwrap();
+    assert_eq!(setup.ledger_json("offline")["adoptions"][0]["new_ledger"], true);
+    assert_result(&setup.submit("deposit-1").await, OrderResult::Confirmed, "received 5.0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_wallet_warns_about_an_open_daily_request_and_is_not_refused() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.world().advance(60);
+    setup.prepare("deposit-1", deposit(5)).await.unwrap();
+    setup.sign("deposit-1").await.unwrap();
+    let ledger = Trusted::load(&setup.files("offline"), setup.clock()).unwrap().ledger(false);
+    let ledger = ledger.unwrap();
+    let warnings = open_request_warnings(&ledger, &OwnerOrder::Pause);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("deposit-1") && warnings[0].contains("not known"));
+    // An order that leaves the keys alone has nothing to warn about.
+    let order = OwnerOrder::Deposit { pool: "main".to_owned(), amount_nanotos: 1 };
+    assert!(open_request_warnings(&ledger, &order).is_empty());
+    drop(ledger);
+    // The pause is signed and executes all the same.
+    assert_eq!(setup.run("pause-1", OrderArgs::Pause).await.result, OrderResult::Confirmed);
 }

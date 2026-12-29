@@ -157,6 +157,8 @@ const MLDSA87_MIN_PAYMENT_GAS_LIMIT: u64 = 34_000;
 // limit. Reserve headroom in both separate budgets.
 const MLDSA65_MIN_GAS_CREDIT: u64 = 26_000;
 const MLDSA65_MIN_PAYMENT_GAS_LIMIT: u64 = 29_000;
+/// The global version from which the rescue check has its higher base charge.
+const RESCUE_BUDGET_FROM_VERSION: u32 = 17;
 // A v17 SLH-DSA single transfer requires 25,094 credit and a 28,536 paid
 // limit; the costliest measured RESCUE operation, configure with StateInit,
 // requires 25,416 credit. Reserve headroom in both separate budgets.
@@ -459,14 +461,34 @@ async fn store_keys(
     Ok(())
 }
 
-fn check_network(
+/// What a payment of `payment_role` needs from the network. The wallet contract reads
+/// the AUTH policy (ConfigParam 48) for the daily key only: the rescue key signs under
+/// the network tag in the wallet's own authority, with or without that parameter.
+pub(super) fn check_network(
     account: &ProvenAccountState,
     birth: &Birth,
     deadline_for_payment: u32,
     payment_role: PaymentRole,
 ) -> anyhow::Result<()> {
     check_chain(account, birth, payment_role)?;
-    check_auth_policy(account, birth, deadline_for_payment)
+    match payment_role {
+        PaymentRole::Primary => check_auth_policy(account, birth, deadline_for_payment),
+        PaymentRole::Rescue => Ok(()),
+    }
+}
+
+/// The configuration parameters `self-pay-send` proves with the wallet. A proven read
+/// fails as a whole when one of them is absent, so the AUTH policy is asked for only
+/// when the signing key depends on it.
+pub(super) fn send_config_params(rescue: bool, masterchain_recipient: bool) -> Vec<u32> {
+    let mut params = vec![8, 18, 19, 21, 25];
+    if !rescue {
+        params.push(48);
+    }
+    if masterchain_recipient {
+        params.push(24);
+    }
+    params
 }
 
 fn config_slice(account: &ProvenAccountState, number: u32) -> anyhow::Result<SliceData> {
@@ -486,11 +508,20 @@ pub(super) fn check_chain(
 ) -> anyhow::Result<()> {
     let mut version = config_slice(account, 8)?;
     let minimum_version = birth.profile.min_global_version();
+    ensure!(version.get_next_byte()? == 0xc4, "unexpected global version format");
+    let version = version.get_next_u32()?;
     ensure!(
-        version.get_next_byte()? == 0xc4 && version.get_next_u32()? >= minimum_version,
+        version >= minimum_version,
         "this Quantum wallet requires VM version {minimum_version} or later"
     );
-    if birth.profile.supports_rescue_payment() {
+    let own_budget = match (birth.profile, payment_role) {
+        // The daily key of the first wallet version fits the default budget.
+        (Profile::MlDsa44, PaymentRole::Primary) => false,
+        // So does its rescue key, until the rescue check costs more from version 17 on.
+        (Profile::MlDsa44, PaymentRole::Rescue) => version >= RESCUE_BUDGET_FROM_VERSION,
+        (Profile::MlDsa87 | Profile::MlDsa65, PaymentRole::Primary | PaymentRole::Rescue) => true,
+    };
+    if own_budget {
         let gas = account.config_param(21).context("missing proven basechain gas prices")?;
         check_payment_gas(gas, birth.profile, payment_role)?;
     }
@@ -653,10 +684,14 @@ fn check_payment_gas(gas: &Cell, profile: Profile, role: PaymentRole) -> anyhow:
         (Profile::MlDsa65, PaymentRole::Primary) => {
             ("ML-DSA-65 PRIMARY", MLDSA65_MIN_GAS_CREDIT, MLDSA65_MIN_PAYMENT_GAS_LIMIT)
         }
-        (Profile::MlDsa87 | Profile::MlDsa65, PaymentRole::Rescue) => {
+        // The first wallet version runs the same rescue check, and from version 17 on it
+        // costs the same there.
+        (Profile::MlDsa44 | Profile::MlDsa87 | Profile::MlDsa65, PaymentRole::Rescue) => {
             ("SLH-DSA RESCUE", V17_RESCUE_MIN_GAS_CREDIT, V17_RESCUE_MIN_PAYMENT_GAS_LIMIT)
         }
-        (Profile::MlDsa44, _) => anyhow::bail!("the v1 gas policy is checked separately"),
+        (Profile::MlDsa44, PaymentRole::Primary) => {
+            anyhow::bail!("the daily key of the first wallet version has no budget of its own")
+        }
     };
     ensure!(
         prices.gas_credit >= credit,
@@ -752,7 +787,8 @@ impl SendCmd {
         let birth = identity.birth()?;
         ensure!(
             !self.rescue || birth.profile.supports_rescue_payment(),
-            "--rescue requires a v2 or v3 wallet"
+            "--rescue of this command requires a v2 or v3 wallet. For a v1 wallet use \
+             `wallet owner prepare --rescue ... transfer`, which signs with its rescue key"
         );
         let (payment_role, role, key, purpose) = if self.rescue {
             (
@@ -779,10 +815,7 @@ impl SendCmd {
         let authority = init.data().context("birth state has no data")?.reference(0)?;
         let proof: ProofVerifierConfig = serde_json::from_reader(File::open(&self.proof_config)?)?;
         let provider = ProvenGetterProvider::new(&proof)?;
-        let mut params = vec![8, 18, 19, 21, 25, 48];
-        if self.recipient.workchain_id() == -1 {
-            params.push(24);
-        }
+        let params = send_config_params(self.rescue, self.recipient.workchain_id() == -1);
         let state =
             provider.read_funded_account_with_config(&address, &params, &ReadPolicy::Live).await?;
         let checkpoint_time = state.evidence().block_gen_utime;
@@ -1209,13 +1242,24 @@ mod tests {
                 GasLimitsPrices { gas_credit: credit, gas_limit: limit, ..Default::default() }
                     .serialize()
                     .unwrap();
-            let outcome = check_payment_gas(&gas, Profile::MlDsa87, PaymentRole::Rescue);
-            if let Some(expected) = error {
-                assert!(outcome.unwrap_err().to_string().contains(expected));
-            } else {
-                outcome.unwrap();
+            // The first wallet version has the same rescue budget.
+            for profile in [Profile::MlDsa87, Profile::MlDsa44] {
+                let outcome = check_payment_gas(&gas, profile, PaymentRole::Rescue);
+                if let Some(expected) = error {
+                    assert!(outcome.unwrap_err().to_string().contains(expected));
+                } else {
+                    outcome.unwrap();
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_rescue_payment_does_not_ask_for_the_auth_policy() {
+        assert_eq!(send_config_params(false, false), [8, 18, 19, 21, 25, 48]);
+        assert_eq!(send_config_params(false, true), [8, 18, 19, 21, 25, 48, 24]);
+        assert_eq!(send_config_params(true, false), [8, 18, 19, 21, 25]);
+        assert_eq!(send_config_params(true, true), [8, 18, 19, 21, 25, 24]);
     }
 
     #[test]
