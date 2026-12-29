@@ -89,7 +89,7 @@ struct FullNodeOptions {
   // The relays the operator approves of, by the transport key they sign with:
   // user messages from each have places of their own among the checks in
   // progress. At most ExternalMessageDedup::max_approved_relays().
-  std::set<PublicKeyHash> approved_relays_;
+  std::set<PublicKeyHash> approved_relays_{};
   // Adds one relay, named by its full-node ADNL id in hexadecimal. The same
   // relay twice counts once.
   static td::Status add_approved_relay(std::set<PublicKeyHash>& relays, td::Slice id);

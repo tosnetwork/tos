@@ -2,8 +2,8 @@
 # Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: LGPL-2.0-or-later
 """Out-of-bound net contexts are refused (harness_error), never a crash: a zero symbol size for every FEC
 code; an overlay broadcast at a time before 1970; overlay broadcasts among more than two members whose send would leave the two-step path (a simple
-send, a FEC send with the no-two-step flag) or that also receive a message, since those paths pick
-neighbours at random; then one valid context that must still be answered by the same process.
+send, a FEC send with the no-two-step flag) or that also receive a message, and one that would relay a
+broadcast its application accepts, since those paths pick neighbours at random; then one valid context that must still be answered by the same process.
 Usage: net_bounds.py <target> (a line-protocol net target)."""
 
 from __future__ import annotations
@@ -40,7 +40,9 @@ def multi_member_contexts() -> list[dict[str, object]]:
     receiving["inbound"] = copy.deepcopy(inbound)
     late = copy.deepcopy(base)
     late["now"] = -5
-    return [simple, old_fec, receiving, late]
+    relaying = frozen_context("overlay-broadcast-inbound", "fec/unchecked-other-peer")
+    relaying["checks"] = [{"at": 0, "accept": True}]
+    return [simple, old_fec, receiving, late, relaying]
 
 
 def refused_contexts() -> list[dict[str, object]]:

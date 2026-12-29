@@ -43,7 +43,7 @@ harnesses.
 | `overlay_member_certificate` | `certificate`, `node`, `now` | fields, `to_sign`, the issuer's signature check, `expired` at `now` | `OverlayMemberCertificate(tl)`, `to_sign_data`, `is_expired(now)` (expiry at most 1000000000 or never, so the verdict cannot change with the clock) |
 | `overlay_member_flags` | `flags`, `plumtree_enabled`, `original_sender` | validity, receive predicates, `public_flags` | `OverlayMemberFlags` |
 | `overlay_privacy_rules` | unauthenticated size limit, flags, authorized keys, source, size, `is_fec`, `is_any_sender` | `allowed`/`need_check`/`forbidden`, largest broadcast | `OverlayPrivacyRules::check_rules`, `max_broadcast_size` |
-| `overlay_broadcast` | `now`, overlay `name`, `members` (Ed25519 keys), `mode` (`simple`, `fec`, `twostep`, `plumtree`), privacy rules; optional `broadcast` member 0 sends (`data`, `flags`, `fec`); optional `inbound` messages (`src` id, `dst` member, `message`) | every message the members emitted (source, destination, transport, TL type, bytes), what each member's application received (source key, data digest, extra), the drops the overlay logged | `OverlayManager` and one `OverlayImpl` per member, run in-process (see below) |
+| `overlay_broadcast` | `now`, overlay `name`, `members` (Ed25519 keys), `mode` (`simple`, `fec`, `twostep`, `plumtree`), privacy rules; optional `broadcast` member 0 sends (`data`, `flags`, `fec`); optional `inbound` messages (`src` id, `dst` member, `message`, optional time `at`); optional `checks` (the applications' answers, each `at` a time and `accept` or not) and `max_unchecked_fec` | every message the members emitted (source, destination, transport, TL type, bytes), what each member's application received (source key, data digest, extra) or, with `checks`, was asked to check, the drops the overlay logged | `OverlayManager` and one `OverlayImpl` per member, run in-process (see below) |
 | `fec_type` | `fec_type` (TL `fec.Type`) | parameters, whether its decoder can be created, canonical bytes | `fec::FecType::create`, `create_decoder` |
 | `fec_encode` | `algorithm` (raptorq, online, round_robin), `data`, `symbol_size`, `symbol_ids` | parameters, the symbols | `td::fec::*Encoder` |
 | `fec_decode` | `algorithm`, parameters, `symbols`, optional `regenerate` ids | per-symbol verdict, decoded data (digest; bytes up to 4 KiB) or the refusal, symbols of the returned encoder | `td::fec::*Decoder` (`add_symbol`, `try_decode`) |
@@ -67,7 +67,18 @@ through `send_broadcast_ex` (or `send_broadcast_fec_ex` with `fec`, `send_broadc
 `plumtree` mode, where the simple broadcast's id is the SHA-256 of its data, the caller's choice); the
 `inbound` messages are handed to their member as from the given ADNL id. Every emitted message is
 delivered in order until the members are idle. The members' applications accept every broadcast they are
-asked to check.
+asked to check, unless the context has `checks`.
+
+With `checks` the n-th check the applications are asked for gets the n-th answer, at its time, or at once
+when it is asked later; one without an answer stays open. `delivered` then also lists every check asked
+(kind `check`). `max_unchecked_fec` is the member option that limits the FEC broadcasts of one peer (the
+one that hands them over, not the source) which wait for an answer; 0 is no limit. The refusal for this
+limit is a not-ready one and is not logged, so it shows as a check that is not asked.
+
+A message or an answer with an `at` above 0 (at most 3600 seconds) follows once everything before it has
+settled: the wall clock moves to `now` + `at`, the node's timers move by the same time, the members run
+until they are idle (a due timer forgets broadcasts 60 seconds old), then the answers and the messages
+of that time are given.
 
 `now` is an explicit input of every `overlay_broadcast` context (a positive unix time: the node turns
 the clock into an unsigned date, and a time before 1970 has no defined conversion): while the context runs, the reference
@@ -84,7 +95,8 @@ and an id the receiver recomputes is checked through the signature it verifies.
 Bounds, from what the node itself fixes rather than the context: with more than one neighbour the
 simple, old FEC and Plumtree paths choose neighbours at random (also when relaying a received
 broadcast), so a context takes exactly two members unless it sends a two-step broadcast and receives
-nothing (two-step broadcasts go to every member in a fixed order: two to eight members). The bounds
+nothing (two-step broadcasts go to every member in a fixed order: two to eight members), or it
+sends nothing, has `checks` and no member relays anything (no broadcast is accepted). The bounds
 follow the path the node takes, not the declared mode: a simple send is always the simple path, and a
 FEC send is two-step only in the two-step mode without `BroadcastFlagNoTwostep` (256), the old FEC path
 otherwise. The old FEC sender emits four symbols at once and the rest on a 10 ms timer, so a broadcast on
@@ -182,7 +194,7 @@ decoder size overflows` (the part size check before them already bounds the part
 
 ## Families (`vectors/net/fixtures/`)
 
-1,290 fixtures, 5.5 MB. Every context is built by `migrate/net_contexts.py contexts`; signatures,
+1,299 fixtures, 5.5 MB. Every context is built by `migrate/net_contexts.py contexts`; signatures,
 ciphertexts, channel datagrams, the bytes a packet signs and FEC symbols come from the reference itself,
 so a context is valid or invalid exactly where it is written to be. Randomness is a fixed seed: running
 `contexts` twice gives byte-identical files.
@@ -212,7 +224,7 @@ so a context is valid or invalid exactly where it is written to be. Randomness i
 | `fec-online` | authored | 58 | as `fec-raptorq`, with more symbols, since the online code needs more than K |
 | `fec-round-robin` | authored | 42 | as `fec-raptorq` |
 | `overlay-broadcast` | authored | 18 | member 0's simple broadcasts (4096 bytes, empty, over the unauthenticated size, an authorized key, AnySender with and without authorization, a source the application checks), FEC broadcasts of 50 and 1500 bytes and without the FEC flag, two-step broadcasts to 2, 6 and 8 members (simple and FEC, 512 bytes just below the FEC threshold), an old broadcast in a two-step overlay, Plumtree simple and FEC announcements |
-| `overlay-broadcast-inbound` | authored | 27 | messages a member receives, built from what the node sent: simple broadcasts replayed (once and twice), with a flipped signature, data or source key, from a non-member, re-dated 19/20/21 seconds off and re-signed, re-signed as AnySender, with 4096- and 4097-byte data, truncated, into a two-step overlay; FEC parts replayed, with a flipped signature or data hash, to an overlay without the FEC flag; two-step broadcasts replayed, tampered, into a simple overlay, from a non-member; Plumtree announcements replayed, tampered, into a simple overlay |
+| `overlay-broadcast-inbound` | authored | 36 | messages a member receives, built from what the node sent: simple broadcasts replayed (once and twice), with a flipped signature, data or source key, from a non-member, re-dated 19/20/21 seconds off and re-signed, re-signed as AnySender, with 4096- and 4097-byte data, truncated, into a two-step overlay; FEC parts replayed, with a flipped signature or data hash, to an overlay without the FEC flag; FEC broadcasts of an unchecked source without a limit, at a limit of 1 and 2, from another peer, after an accepted and a refused check, 59 and 60 seconds later, and from a trusted source; two-step broadcasts replayed, tampered, into a simple overlay, from a non-member; Plumtree announcements replayed, tampered, into a simple overlay |
 | `rldp2` | authored | 45 | FEC helper and budget arithmetic; the sender's first run for 1..7680 bytes; the receiver on in-order, reversed and repair-only symbols, duplicates after completion, two transfers, the default MTU and a raised one, request limits, other codes, symbol sizes, part indices, negative fields, short symbols, out-of-range ids, stray complete/confirm datagrams, garbage, an exhausted budget |
 
 Cross-checks (`migrate/net_contexts.py check`, ctest `conformance-net-crosscheck`): every expectation in
@@ -222,8 +234,8 @@ toSign framing apart from the id it signs for; AES ciphertexts decrypt to what w
 a channel agree on its ids and the packet one end receives is the one the other sent; decoding returns the
 encoded data and a decoder's encoder regenerates the encoder's symbols; each RLDP2 datagram built for the
 receiver is byte-identical to the one the node's sender emits, and the transfer arrives intact; every
-broadcast reaches exactly the members its note names (once each) with the digest of the data sent, and
-an inbound replay is byte-identical to the message the sending fixture emitted.
+broadcast reaches exactly the members its note names with the digest of the data sent, the application is
+asked to check exactly the broadcasts its note names, and an inbound replay is byte-identical to the message the sending fixture emitted.
 
 Regenerating (from a clean, committed reference build; `create` runs `runner/conformance.py create` per
 family with its source and keeps every hex field inline):
@@ -265,8 +277,9 @@ are built together).
 ## Not covered, and why
 
 - Broadcasts between more than two members on the simple, FEC and Plumtree paths (random neighbour
-  choice), FEC broadcasts above four symbols and Plumtree repair (timers), the overlay's not-ready
-  refusals (not logged), certificate-carrying broadcasts in public overlays and the FEC short form.
+  choice), FEC broadcasts above four symbols and Plumtree repair (timers), the reason of the overlay's
+  not-ready refusals (not logged), certificate-carrying broadcasts in public overlays and the FEC short
+  form.
 - The peer pair's acceptance of a checked packet (reinit dates, seqno windows, address-list updates),
   `adnl.message.part` reassembly and the split of large messages into parts: state of
   `AdnlPeerPairImpl`, an actor bound to a network manager and a DHT. Message part decoding is covered.

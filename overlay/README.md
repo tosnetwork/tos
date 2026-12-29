@@ -136,6 +136,10 @@ matches both messages by full block ID against the common feed for both
 masterchain and shard, rejects publications by the disabled control and
 checks convergence across all eight nodes after removing the delay.
 
+`python test/integration/certificate_push_over_quic.py build /tmp/certificates` checks that shard
+and membership certificates reach their receivers over QUIC, also after the receivers have moved
+to another address. No workflow runs it.
+
 ## Node description compatibility
 
 Peers must support the signed `overlay.node` format described above, including
