@@ -137,6 +137,7 @@ from registry_rehearsal import (
     Rehearsal,
     WalletV3Blueprint,
     parameter_46,
+    relays_of,
 )
 from tosapi import tos_api
 from tostester.network import DHTNode, FullNode, Network, StartOptions
@@ -157,8 +158,11 @@ ANSWERS = "TOS_TEST_INTERNAL_ANSWERS"
 SWITCHES = {"a": (SOURCES,), "b": (), "c": (LOAD,), "d": (LOAD,), "e": (LOAD, ANSWERS)}
 SUBNET = "10.77.0"
 DRIVER = f"{SUBNET}.254"
-MOVED = f"{SUBNET}.33"
 MOVER = "v3"
+# In run A one relay gets another address, and later the other one is removed.
+RELAY_MOVER = "r2"
+REMOVED = "r1"
+MOVED_TO = {MOVER: f"{SUBNET}.33", RELAY_MOVER: f"{SUBNET}.34"}
 METRICS_PORT = 9100
 RPC_PORT = 9200
 
@@ -186,6 +190,12 @@ ELECTION_CLOSES = 780
 SINGLE = 60
 # The longest single question, to the public node or to the chain.
 LOOK = 10
+# How long the validators may need until they have a change of the registry, and a relay until all of
+# them see it at its new address. After the first of the two an isolated validator has closed the way
+# of a relay that was removed, but for the last packets of the old connections.
+TAKEN_OVER = 60
+SEEN_AGAIN = 120
+LAST_PACKETS = 10
 # Without a relay: a message through each public node every so many seconds, for a minute after the
 # moment from which on they have to arrive.
 EVERY = 5
@@ -360,19 +370,25 @@ class Namespaces(LocalProcessBackend):
         )
 
 
-def count_packets(name: str, members: Iterable[str]):
-    """Counts, in the namespace of a validator, the UDP packets to and from everybody else."""
+def count_packets(name: str, members: Iterable[str], removed: str):
+    """Counts, in the namespace of a validator, the UDP packets to and from everybody else, to the
+    new addresses, and to the relay that will be removed."""
+    moved, relay_moved = MOVED_TO[MOVER], MOVED_TO[RELAY_MOVER]
     ruleset = f"""
 table inet watch {{
   counter outside {{ }}
   counter moved {{ }}
+  counter relay_moved {{ }}
+  counter removed {{ }}
   counter answers {{ }}
   set members {{ type ipv4_addr; elements = {{ {", ".join(members)} }}; }}
   chain sent {{
     type filter hook output priority 0; policy accept;
     oifname "lo" accept
     meta l4proto != udp accept
-    ip daddr {MOVED} counter name moved accept
+    ip daddr {moved} counter name moved accept
+    ip daddr {relay_moved} counter name relay_moved accept
+    ip daddr {removed} counter name removed accept
     ip daddr @members accept
     counter name outside
   }}
@@ -380,7 +396,7 @@ table inet watch {{
     type filter hook input priority 20; policy accept;
     iifname "lo" accept
     meta l4proto != udp accept
-    ip saddr {{ {MOVED}, {DRIVER} }} accept
+    ip saddr {{ {moved}, {relay_moved}, {DRIVER} }} accept
     ip saddr @members accept
     counter name answers
   }}
@@ -561,7 +577,9 @@ class IsolationRehearsal(Rehearsal):
         # Where a validator may send packets. The seventh one belongs to it, because the others
         # talk to it as soon as it is in the next set.
         self.members: list[str] = [self.space.ip(name) for name in (*self.seats, *self.outsiders)]
-        self.moved: bool = False
+        self.moved: set[str] = set()
+        # The relays that the registry is to have now, with their addresses.
+        self.listed: dict[str, str] = {}
         self.refused: int = 0
         self.watchers: list[asyncio.Task[None]] = []
         self.last_unmet: dict[str, list[str]] = {}
@@ -609,11 +627,18 @@ class IsolationRehearsal(Rehearsal):
         return self.rows_by_name[name]
 
     def ip(self, name: str) -> str:
-        return MOVED if name == MOVER and self.moved else self.space.ip(name)
+        return MOVED_TO[name] if name in self.moved else self.space.ip(name)
 
     @override
     def address(self, seat: int) -> str:
         return f"{self.ip(self.seats[seat])}:{self.quic_ports[seat]}"
+
+    def relay_id(self, name: str) -> str:
+        return self.machines[name].node._fullnode_key.id.hex()
+
+    def relay_address(self, name: str) -> str:
+        port = self.machines[name].node.transport_ports[0] + QUIC_PORT_OFFSET
+        return f"{self.ip(name)}:{port}"
 
     def seat(self, name: str) -> int:
         return self.seats.index(name)
@@ -624,7 +649,6 @@ class IsolationRehearsal(Rehearsal):
     # Starting and stopping.
 
     def options(self, name: str) -> StartOptions:
-        relay_ids = [self.machines[relay].node._fullnode_key.id.hex() for relay in self.relays]
         args = ["--registry-allow-private"]
         env: dict[str, str] = {}
         if name in self.seats:
@@ -633,8 +657,8 @@ class IsolationRehearsal(Rehearsal):
                 "--exporter-address",
                 f"{self.ip(name)}:{METRICS_PORT}",
             ]
-            for relay in relay_ids:
-                args += ["--public-relay", relay, "--auto-sign", relay]
+            for relay in self.relays:
+                args += ["--public-relay", self.relay_id(relay)]
             if name == "v4" and self.kind == "a":
                 env[SOURCES] = str(self.sources_file)
         elif name in self.relays:
@@ -1356,32 +1380,6 @@ class IsolationRehearsal(Rehearsal):
         await eventually(f"stakes of election {election}", accepted, 180)
         self.staked.add(election)
 
-    def write_custom_overlay(self):
-        """The validators have no address in it: theirs come from the registry."""
-        nodes: list[dict[str, object]] = []
-        for name in (*self.seats, *self.outsiders):
-            node = self.machines[name].node
-            entry: dict[str, object] = {
-                "adnl_id": base64.b64encode(node._fullnode_key.id).decode(),
-                "msg_sender": False,
-                "msg_sender_priority": 0,
-                "block_sender": name in self.seats,
-            }
-            if name in self.outsiders:
-                entry["quic_ip"] = self.space.ip(name)
-                entry["quic_port"] = node.transport_ports[0] + QUIC_PORT_OFFSET
-            nodes.append(entry)
-        overlay = {
-            "name": "relays",
-            "nodes": nodes,
-            "sender_shards": [],
-            "skip_public_msg_send": False,
-            "use_quic": True,
-        }
-        for name in (*self.seats, *self.outsiders):
-            path = self.machines[name].node.directory / "custom-overlays.json"
-            path.write_text(json.dumps({"overlays": [overlay]}))
-
     def write_sources(self, *names: str):
         """The members that v4 may use as download sources."""
         ids = [self.machines[name].node.adnl_identity.hex() for name in names]
@@ -1434,10 +1432,9 @@ class IsolationRehearsal(Rehearsal):
                 make(node, seat, validator_id=self.pools[seat].hash_part, algorithm_id=MLDSA44)
                 self.nodes.append(node)
                 self.quic_ports.append(node.transport_ports[0] + QUIC_PORT_OFFSET)
-                count_packets(name, self.members)
+                count_packets(name, self.members, self.space.ip(self.relays[0]))
             else:
                 node._local_config.validators = []
-        self.write_custom_overlay()
         if self.kind == "a" and self.test_engine is not None:
             self.space.engines["v4"] = self.test_engine
             self.write_sources(*self.seats)
@@ -1465,7 +1462,7 @@ class IsolationRehearsal(Rehearsal):
             await self.set_isolation(False, name)
             console = self.machines[name].node.engine_console
             for slot, member in enumerate(self.outsiders):
-                key = self.machines[member].node._fullnode_key.id
+                key = bytes.fromhex(self.relay_id(member))
                 async with self.machines[name].console_lock:
                     await console.request(
                         tos_api.Engine_validator_addFastSyncClientRequest(adnl_id=key, slot=slot)
@@ -1481,6 +1478,9 @@ class IsolationRehearsal(Rehearsal):
                 await self.fund(blueprint, 100 * TOS)
                 wallets.append(blueprint.materialize(self.client))
         self.operators = list(self.wallets)
+        relay_operator = WalletV3Blueprint(wallet_code)
+        await self.fund(relay_operator, 100 * TOS)
+        self._relay_operator = relay_operator.materialize(self.client)
         for pool in pools:
             await self.deploy(pool.state_init, POOL_FUNDS)
         for blueprint in [WalletV1Blueprint(0) for _ in range(6 if self.kind == "b" else 24)]:
@@ -1491,6 +1491,7 @@ class IsolationRehearsal(Rehearsal):
         for seat, wallet in enumerate(self.operators):
             await self.import_operator(f"operator-{seat + 1}", wallet)
             self.bind(seat, f"operator-{seat + 1}")
+        await self.import_relay_operator()
 
         code = self.code("validator-registry")
         empty = begin_cell().store_uint(2, 8).store_uint(0, 32).store_uint(0, 16).store_uint(0, 2)
@@ -1501,10 +1502,97 @@ class IsolationRehearsal(Rehearsal):
         for seat in range(len(self.genesis_seats)):
             await self.owner_registers(seat, self.operators[seat])
 
+    # The list of relays.
+
+    async def sign_and_submit(self, name: str, address: str | None):
+        """A change that as many validators have signed as it needs, and no more: more than two
+        thirds to give a relay an address, more than half to remove it. All have equal weight."""
+        count = len(self.genesis_seats)
+        change = await self.propose(self.relay_id(name), address)
+        needed = count // 2 + 1 if address is None else 2 * count // 3 + 1
+        signatures = [await self.sign(change, seat) for seat in range(needed)]
+        # The wallet may have sent the change before this one.
+        await self.until_all_know()
+        output = await self.submit(change, signatures)
+        assert "Done" in output, output
+        if address is None:
+            del self.listed[name]
+        else:
+            self.listed[name] = address
+
+    async def check_the_list(self, row: Row, what: str, since: float):
+        """How long it takes until every validator has read the present list in the registry."""
+        wanted = {self.relay_id(name): (at, True) for name, at in self.listed.items()}
+        names = [name for name in self.seats if self.machines[name].running]
+        read: dict[str, bool] = {}
+        last = since
+
+        async def everywhere():
+            nonlocal last
+            for name in names:
+                if not read.get(name):
+                    with suppress(Exception):
+                        async with self.machines[name].console_lock, asyncio.timeout(4):
+                            answer = await self.status(self.machines[name].node)
+                        read[name] = relays_of(answer) == wanted
+                        last = time.time()
+            return True if len(read) == len(names) and all(read.values()) else None
+
+        def judge(row: Row, late: bool = True):
+            done = len(read) == len(names) and all(read.values())
+            took = last - since if done else math.inf if late and False in read.values() else None
+            row.at_most(what, took, TAKEN_OVER)
+
+        with self.if_stopped(row, lambda trial: judge(trial, time.time() > since + TAKEN_OVER)):
+            with suppress(AssertionError):
+                _ = await eventually(what, everywhere, 2 * TAKEN_OVER)
+        judge(row)
+
+    async def list_the_relays(self, row: Row):
+        """The validators give every relay, and every client that makes load, its place in the
+        registry. Nothing else says where one is."""
+        if self.with_red:
+            unlisted = [
+                f"{self.relay_id(name)} without a registered address" for name in self.relays
+            ]
+            details: dict[str, str] = {}
+
+            async def all_say_so():
+                for name in self.genesis_seats:
+                    unmet = {u.condition: u.detail for u in (await self.isolation(name)).unmet}
+                    details[name] = unmet.get("relay", "met").lower()
+                    if not all(text in details[name] for text in unlisted):
+                        return None
+                return True
+
+            try:
+                caught = await eventually("nobody has a relay", all_say_so, 60)
+            except AssertionError:
+                caught = False
+            row.red("a relay while the registry has none", details, caught)
+        for name in self.outsiders:
+            await self.sign_and_submit(name, self.relay_address(name))
+        await self.check_the_list(row, "until all have the relays in their list", time.time())
+
+    async def limited_again(self, names: Sequence[str], since: float) -> float | None:
+        """When the last of them had limited its transport to a new list of addresses."""
+        lines: list[float | None] = []
+
+        async def all_of_them():
+            lines[:] = [self.machines[name].limited(since) for name in names]
+            return True if all(lines) else None
+
+        try:
+            _ = await eventually("a new list of addresses", all_of_them, TAKEN_OVER)
+        except AssertionError:
+            return None
+        return max(line for line in lines if line)
+
     # The rows. A stage fills one or several of them.
 
     async def a1_all_off(self, name: str = "A1"):
         row = self.row(name)
+        await self.list_the_relays(row)
         last = self.seat("v6")
         for seat in range(len(self.genesis_seats)):
             if seat != last:
@@ -1633,21 +1721,23 @@ class IsolationRehearsal(Rehearsal):
         good = False if any(found.values()) else None if unknown else True
         a5.check("addresses in the DHT 61 min after the last entry", found, "none", good)
 
-    def move(self):
-        """Gives the namespace and the configuration of v3 another address."""
-        old, node = self.ip(MOVER), self.machines[MOVER].node
-        self.moved = True
-        sh(*inside(MOVER, "ip", "addr", "add", f"{MOVED}/24", "dev", "eth0"))
-        sh(*inside(MOVER, "ip", "addr", "del", f"{old}/24", "dev", "eth0"))
+    def move(self, name: str):
+        """Gives the namespace and the configuration of a stopped node another address."""
+        old, node = self.ip(name), self.machines[name].node
+        self.moved.add(name)
+        sh(*inside(name, "ip", "addr", "add", f"{self.ip(name)}/24", "dev", "eth0"))
+        sh(*inside(name, "ip", "addr", "del", f"{old}/24", "dev", "eth0"))
         path = node.directory / "config.json"
         document = json.loads(path.read_text())
-        value = int(IPv4Address(MOVED))
+        value = int(IPv4Address(self.ip(name)))
         document["addrs"][0]["ip"] = value - 2**32 if value >= 2**31 else value
         path.write_text(json.dumps(document))
         for address in (node._addr, node._liteserver_addr, node._engine_console_addr):
-            address.ip = IPv4Address(MOVED)
+            address.ip = IPv4Address(self.ip(name))
+        if name not in self.seats:
+            return
         document = json.loads(self.config.read_text())
-        server = f"node-{self.seat(MOVER) + 1}"
+        server = f"node-{self.seat(name) + 1}"
         document["nodes"][server]["server_address"] = node._engine_console_addr.address
         self.write_config(document)
 
@@ -1655,7 +1745,7 @@ class IsolationRehearsal(Rehearsal):
         row, others, seat = self.row("A11"), self.others(MOVER), self.seat(MOVER)
         begun = await self.halt(MOVER)
         _ = self.meanwhile(row, others, begun)
-        self.move()
+        self.move(MOVER)
         await self.start(MOVER)
 
         async def mismatch():
@@ -1679,18 +1769,12 @@ class IsolationRehearsal(Rehearsal):
             await asyncio.sleep(5)
         written = await self.counted(*others)
         await self.set_address(seat, self.address(seat))
-        lines = {n: self.machines[n].limited(written) for n in others}
-        for _ in range(60):
-            if all(lines.values()):
-                break
-            await asyncio.sleep(1)
-            lines = {n: self.machines[n].limited(written) for n in others}
-        took = max(t - written for t in lines.values() if t) if all(lines.values()) else None
+        last = await self.limited_again(others, written)
         row.check(
             "until all five have a new list of addresses",
-            f"{took:.0f} s" if took is not None else "never",
+            f"{last - written:.0f} s" if last is not None else "never",
             "at most 60 s after the command",
-            took is not None,
+            last is not None,
         )
         made = await self.own_block(MOVER, written, 180)
         shown = "never" if made is None else f"{made - written:.0f} s"
@@ -1707,6 +1791,69 @@ class IsolationRehearsal(Rehearsal):
         row.check(what, sent, "0", none_sent(sent.values()))
         gone = self.leavers(others, begun)
         row.check("returns of the others", gone, "none", gone.none)
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+
+    async def a13_relay_moves(self):
+        """Its operator says where it is now, and no validator has to sign that."""
+        row, names = self.row("A13"), self.genesis_seats
+        begun = await self.halt(RELAY_MOVER)
+        _ = self.meanwhile(row, names, begun)
+        self.move(RELAY_MOVER)
+        await self.start(RELAY_MOVER)
+        if self.with_red:
+            waited = await self.counted(*names)
+            await self.until(waited + 60)
+            sent = await self.sent("relay_moved", dict.fromkeys(names, waited))
+            row.red("packets to its new address without it", sent, none_sent(sent.values()))
+        written = await self.counted(*names)
+        address = self.relay_address(RELAY_MOVER)
+        output = await self.set_relay_address(self.relay_id(RELAY_MOVER), address)
+        assert "Done" in output, output
+        self.listed[RELAY_MOVER] = address
+        await self.check_the_list(row, "from the command until all have its new address", written)
+        await self.until(written + SEEN_AGAIN)
+        sent = await self.sent("relay_moved", dict.fromkeys(names, written))
+        row.check("packets to its new address", sent, "above 0 for each", all_sent(sent.values()))
+        # Whoever does not see it at its new address by now has no relay any more in a minute.
+        stopped = await self.halt(*self.others_of(RELAY_MOVER))
+        await self.until(stopped + 90)
+        await self.check_messages(row, 1)
+        await self.until(stopped + 150)
+        gone = self.leavers(names, begun)
+        row.check("returns, at last with this relay alone", gone, "none", gone.none)
+        await self.start(*self.others_of(RELAY_MOVER))
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+
+    def others_of(self, relay: str) -> list[str]:
+        return [name for name in self.relays if name != relay]
+
+    async def a14_relay_removed(self):
+        """It goes on running, and is a member of the internal overlays as before."""
+        row, names = self.row("A14"), self.genesis_seats
+        begun = await self.counted(*names)
+        _ = self.meanwhile(row, names, begun)
+        if self.with_red:
+            await self.until(begun + 60)
+            sent = await self.sent("removed", dict.fromkeys(names, begun))
+            row.red("packets to it before that", sent, all_sent(sent.values()))
+        written = time.time()
+        await self.sign_and_submit(REMOVED, None)
+        done = time.time()
+        await self.check_the_list(row, "until it is in the list of none", done)
+        last = await self.limited_again(names, written)
+        took = math.inf if last is None else max(0, last - done)
+        row.at_most("until all let in only the addresses of a new list", took, TAKEN_OVER)
+        since = await self.counted(*names) if last is None else last
+        await self.until(since + LAST_PACKETS)
+        since = await self.counted(*names)
+        await self.until(since + 60)
+        sent = await self.sent("removed", dict.fromkeys(names, since))
+        row.check("packets to it afterwards", sent, "0 for each", none_sent(sent.values()))
+        await self.check_messages(row, 1)
+        gone = self.leavers(names, begun)
+        row.check("returns with the other relay", gone, "none", gone.none)
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
 
@@ -2345,6 +2492,7 @@ class IsolationRehearsal(Rehearsal):
     async def c0_enter(self, name: str = "C0"):
         """Isolates all, and meanwhile fills the chain: an empty block gives no full slices."""
         row = self.row(name)
+        await self.list_the_relays(row)
         for seat in range(len(self.seats)):
             await self.set_address(seat, self.address(seat))
         after = self.chain.best[-1]
@@ -3179,10 +3327,12 @@ class IsolationRehearsal(Rehearsal):
                         "A7": "one relay away",
                     },
                 ),
+                (self.a13_relay_moves, {"A13": "a relay moves while all are isolated"}),
                 (self.a11_move, {"A11": "a validator moves while the others are isolated"}),
                 (self.a12_sources, {"A12": "no download source while consensus goes on"}),
                 (self.a8_no_relay, {"A8": "both relays away"}),
                 (self.a9_halt, {"A9": "a halted chain"}),
+                (self.a14_relay_removed, {"A14": "a relay is removed while all are isolated"}),
                 (self.a10_off, {"A10": "off"}),
             ]
         if self.kind == "c":

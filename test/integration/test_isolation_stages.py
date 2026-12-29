@@ -221,6 +221,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 driver,
                 isolated=isolated,
                 set_isolation=begun,
+                list_the_relays=nothing,
                 set_address=nothing,
                 address=lambda _: "",
                 send_round=nothing,
@@ -359,6 +360,210 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 late = Wallet(clock, lost, slow=slow)
                 verdict, _ = await self.register(clock, late, Wallet(clock))
                 self.assertEqual(verdict, wanted)
+
+    async def test_a_change_has_as_many_signatures_as_it_needs_and_no_more(self):
+        # More than two thirds to give a relay an address, more than half to remove it.
+        for seats, to_add, to_remove in ((4, 3, 3), (6, 5, 4)):
+            driver: Any = self.driver("a", {f"v{i + 1}": Node() for i in range(seats)})
+            driver.listed = {}
+            asked: list[tuple[str, str | None]] = []
+            sent: list[tuple[int, list[int]]] = []
+
+            async def propose(relay: str, address: str | None, asked: Any = asked) -> int:
+                asked.append((relay, address))
+                return len(asked)
+
+            async def sign(_: int, seat: int) -> int:
+                return seat
+
+            async def submit(change: int, signatures: list[int], sent: Any = sent) -> str:
+                sent.append((change, signatures))
+                return "Done: the registry holds the new entry."
+
+            with mock.patch.multiple(
+                driver,
+                relay_id=lambda name: f"id of {name}",
+                propose=propose,
+                sign=sign,
+                submit=submit,
+                until_all_know=mock.AsyncMock(),
+            ):
+                await driver.sign_and_submit("r1", "10.77.0.9:1")
+                self.assertEqual(driver.listed, {"r1": "10.77.0.9:1"})
+                await driver.sign_and_submit("r1", None)
+            self.assertEqual(driver.listed, {})
+            self.assertEqual(asked, [("id of r1", "10.77.0.9:1"), ("id of r1", None)])
+            self.assertEqual(sent, [(1, list(range(to_add))), (2, list(range(to_remove)))])
+
+    @staticmethod
+    def answer_with(address: tuple[str, int] | None, usable: bool = True) -> Any:
+        """What a node says of the registry: one relay, or none."""
+        ip, port = address or ("", 0)
+        relay = mock.Mock(adnl_id=b"\x0a" * 32, port=port, usable=usable)
+        relay.ip = int.from_bytes(bytes(map(int, ip.split(".")))) if ip else 0
+        return mock.Mock(relays=[relay] if address else [])
+
+    async def test_all_validators_have_to_read_the_list_in_time(self):
+        right, old = self.answer_with(("10.77.0.9", 7)), self.answer_with(("10.77.0.8", 7))
+        cases: list[tuple[str, Callable[[float], Any], bool, str]] = [
+            ("at once", lambda _: right, True, "PASS"),
+            ("just in time", lambda past: right if past >= 58 else old, True, "PASS"),
+            ("too late", lambda past: right if past >= 62 else old, True, "FAIL"),
+            ("never", lambda _: old, True, "FAIL"),
+            ("cannot use it", lambda _: self.answer_with(("10.77.0.9", 7), False), True, "FAIL"),
+            ("does not answer", lambda _: None, True, "NOT DECIDED"),
+            ("it is still there", lambda _: right, False, "FAIL"),
+            ("it is gone", lambda _: self.answer_with(None), False, "PASS"),
+        ]
+        for name, second, listed, wanted in cases:
+            clock = SharedClock()
+            begun = clock.now
+            nodes: Any = {n: Node() for n in ("v1", "v2")}
+            for node_name, node in nodes.items():
+                node.running, node.console_lock, node.node = True, asyncio.Lock(), node_name
+            driver: Any = self.driver("a", nodes)
+            driver.listed = {"r1": "10.77.0.9:7"} if listed else {}
+            first = right if listed else self.answer_with(None)
+
+            async def status(
+                node: str,
+                first: Any = first,
+                second: Any = second,
+                clock: Clock = clock,
+                begun: float = begun,
+            ):
+                answer = first if node == "v1" else second(clock.now - begun)
+                if answer is None:
+                    raise ConnectionError
+                return answer
+
+            row = evidence.Row("A13", "")
+            with (
+                self.subTest(name),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
+                mock.patch.object(asyncio, "timeout", clock.timeout),
+                mock.patch.multiple(driver, status=status, relay_id=lambda _: "0a" * 32),
+            ):
+                await driver.check_the_list(row, "the list", begun)
+                row.finished = True
+                self.assertEqual(row.verdict(with_red=False), wanted, row.checks)
+
+    async def relay_stage(
+        self,
+        name: str,
+        packets: Callable[[str, bool], int | None] = lambda *_: 1,
+        back: float | None = None,
+        new_list: float | None = 5,
+    ) -> tuple[str, evidence.Row, list[str]]:
+        """Row A13 or A14 with two validators. `packets` says what one of them sent to the relay,
+        before and after the change of the registry. v2 goes back `back` seconds after the start,
+        and both limit their transport again `new_list` seconds after the change."""
+        clock = SharedClock()
+        begun = clock.now
+        changed = math.inf
+        done: list[str] = []
+
+        class Validator(Node):
+            def limited(self, _since: float) -> float | None:
+                at = changed + (math.inf if new_list is None else new_list)
+                return at if clock.now >= at else None
+
+        returned = None if back is None else (begun + back, "relay: not seen")
+        driver: Any = self.driver("a", {"v1": Validator(), "v2": Validator(back=returned)})
+        driver.with_red, driver.relays = True, ["r1", "r2"]
+        driver.listed = {"r1": "one", "r2": "old"}
+        row = driver.rows_by_name[name] = evidence.Row(name, "")
+
+        async def sent(_: str, start: Mapping[str, float]) -> dict[str, int | None]:
+            return {seat: packets(seat, clock.now > changed) for seat in start}
+
+        async def change(what: str) -> str:
+            nonlocal changed
+            changed = clock.now
+            done.append(what)
+            return "Done"
+
+        async def when(what: str) -> float:
+            done.append(what)
+            return clock.now
+
+        async def counted(*_: str) -> float:
+            await clock.sleep(1)
+            return clock.now
+
+        async def messages(row: evidence.Row, _: int):
+            done.append("messages")
+            row.check("messages", "all", "all", True)
+
+        class Steady(evidence.Chain):
+            @override
+            def interval(self, start: float, end: float) -> float | None:
+                return 1.0
+
+        driver.chain = Steady()
+        with (
+            mock.patch.object(rehearsal, "time", clock),
+            mock.patch.object(asyncio, "sleep", clock.sleep),
+            mock.patch.object(asyncio, "timeout", clock.timeout),
+            mock.patch.multiple(
+                driver,
+                halt=lambda *names: when(f"stop {' '.join(names)}"),
+                start=lambda *names: when(f"start {' '.join(names)}"),
+                move=lambda name: done.append(f"move {name}"),
+                relay_id=str,
+                relay_address=lambda _: "new",
+                set_relay_address=lambda relay, at: change(f"{relay} is at {at}"),
+                sign_and_submit=lambda relay, at: change(f"{relay} is at {at}"),
+                sent=sent,
+                counted=counted,
+                check_the_list=mock.AsyncMock(),
+                check_messages=messages,
+            ),
+        ):
+            stage = driver.a13_relay_moves if name == "A13" else driver.a14_relay_removed
+            await asyncio.wait_for(stage(), 20)
+        row.finished = True
+        return row.verdict(with_red=True), row, done
+
+    async def test_a_relay_moves(self):
+        def only_after(_: str, after: bool) -> int:
+            return int(after)
+
+        cases: list[tuple[str, dict[str, Any], str]] = [
+            ("as it has to be", {"packets": only_after}, "PASS"),
+            ("nobody sends to it", {"packets": lambda *_: 0}, "FAIL"),
+            ("one does not", {"packets": lambda seat, after: after and seat == "v1"}, "FAIL"),
+            ("they did before", {}, "FAIL"),
+            ("no readings", {"packets": lambda *_: None}, "NOT DECIDED"),
+            ("one returns", {"packets": only_after, "back": 200}, "FAIL"),
+        ]
+        for name, case, wanted in cases:
+            with self.subTest(name):
+                verdict, row, done = await self.relay_stage("A13", **case)
+                self.assertEqual(verdict, wanted, row.checks)
+                # At the end the moved one is alone, and that is when the messages are sent.
+                first = ["stop r2", "move r2", "start r2", "r2 is at new"]
+                self.assertEqual(done, [*first, "stop r1", "messages", "start r1"])
+
+    async def test_a_relay_is_removed(self):
+        def only_before(_: str, after: bool) -> int:
+            return int(not after)
+
+        cases: list[tuple[str, dict[str, Any], str]] = [
+            ("as it has to be", {"packets": only_before}, "PASS"),
+            ("they go on sending", {}, "FAIL"),
+            ("one goes on", {"packets": lambda seat, after: not after or seat == "v1"}, "FAIL"),
+            ("nobody sent before", {"packets": lambda *_: 0}, "FAIL"),
+            ("no readings", {"packets": lambda *_: None}, "NOT DECIDED"),
+            ("no new list of addresses", {"packets": only_before, "new_list": None}, "FAIL"),
+            ("one returns", {"packets": only_before, "back": 100}, "FAIL"),
+        ]
+        for name, case, wanted in cases:
+            with self.subTest(name):
+                verdict, row, done = await self.relay_stage("A14", **case)
+                self.assertEqual(verdict, wanted, row.checks)
+                self.assertEqual(done, ["r1 is at None", "messages"])
 
     async def a8_public_nodes(
         self,
