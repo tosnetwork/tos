@@ -91,6 +91,9 @@ class ScriptedDht final : public dht::Dht {
   adnl::AdnlNodeIdShort get_id() const override {
     return adnl::AdnlNodeIdShort::zero();
   }
+  void set_enabled(td::uint64, bool, td::Promise<td::Unit> done) override {
+    done.set_value(td::Unit());
+  }
   void set_value(dht::DhtValue, td::Promise<td::Unit> result) override {
     result.set_value(td::Unit());
   }
