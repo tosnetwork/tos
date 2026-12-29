@@ -4,11 +4,13 @@ The driver is the real one, with made-up nodes. Needs the bindings, but no node 
 """
 
 import asyncio
+import math
 import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Awaitable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast, override
@@ -78,6 +80,28 @@ class SharedClock(Clock):
         finally:
             self.ends.remove(mine)
 
+    @asynccontextmanager
+    async def timeout(self, seconds: float) -> AsyncGenerator[None]:
+        task, over = asyncio.current_task(), False
+        assert task is not None
+
+        async def alarm():
+            nonlocal over
+            await self.sleep(seconds)
+            over = True
+            _ = task.cancel()
+
+        waiting = asyncio.create_task(alarm())
+        try:
+            yield
+        except asyncio.CancelledError:
+            if over:
+                _ = task.uncancel()
+                raise TimeoutError from None
+            raise
+        finally:
+            _ = waiting.cancel()
+
 
 class Wallet:
     """The chain does not take the first `lost` messages. It is asked for them, and answers after
@@ -124,6 +148,10 @@ class UserWallet(Wallet):
     async def send_external(self, *, body: int):
         assert body == await self.number()
         self.sent.append(self.clock.now)
+        await self.answer()
+
+    async def answer(self):
+        """What the public node says to a message."""
 
 
 class Stages(unittest.IsolatedAsyncioTestCase):
@@ -318,7 +346,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 driver.set_address.assert_awaited_once()
 
     async def test_a_single_message_has_sixty_seconds(self):
-        for delay, wanted in ((59, "PASS"), (61, "FAIL")):
+        for delay, wanted in ((59, "PASS"), (61, "NOT DECIDED")):
             clock = Clock()
             with self.subTest(delay):
                 verdict, _ = await self.register(clock, Wallet(clock, delay=delay), Wallet(clock))
@@ -333,10 +361,18 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(verdict, wanted)
 
     async def a8_public_nodes(
-        self, lost: int = 0, stands: float = 0, level: bool = True
+        self,
+        lost: int = 0,
+        stands: float = 0,
+        level: bool = True,
+        unseen: tuple[float, float] = (0, 0),
+        answer: Callable[[float], Awaitable[None]] | None = None,
+        look: Callable[[float], Awaitable[None]] | None = None,
     ) -> tuple[str, evidence.Row]:
         """The last validator is back now. p has blocks again after `stands` seconds, p2 is started
-        and is in step or not. Each wallet loses its first `lost` messages through p."""
+        and is in step or not. Each wallet loses its first `lost` messages through p. Nobody can ask
+        p how high it is in the time `unseen`. What p says to a message, and what happens when the
+        chain is asked for one that was sent through p, are given by the time."""
         clock = SharedClock()
         back = clock.now
 
@@ -348,8 +384,10 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.client_lock: asyncio.Lock = asyncio.Lock()
                 self.node: Any = mock.Mock(toslib_client=mock.AsyncMock())
 
-            def fresh_height(self) -> tuple[float, int, int]:
+            def fresh_height(self) -> tuple[float, int, int] | None:
                 past = clock.now - back
+                if self is driver.machines["p"] and unseen[0] <= past < unseen[1]:
+                    return None
                 height = 1000 + int(past) if past >= self.late else 1000
                 return clock.now, height if self.in_step else 1, 0
 
@@ -358,6 +396,15 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         driver.chain.best[-1] = 1000
         wallets = [UserWallet(clock, lost if i < 12 else 0) for i in range(24)]
         driver.users = wallets
+        if answer is not None:
+            for wallet in wallets[:12]:
+                said = answer
+                cast(Any, wallet).answer = lambda said=said: said(clock.now - back)
+
+        async def on_chain(wallet: UserWallet) -> int:
+            if look is not None and wallet in wallets[:12]:
+                await look(clock.now - back)
+            return await wallet.number()
 
         async def start(*_: object) -> float:
             return clock.now
@@ -365,14 +412,24 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch.object(rehearsal, "time", clock),
             mock.patch.object(asyncio, "sleep", clock.sleep),
+            mock.patch.object(asyncio, "timeout", clock.timeout),
             mock.patch.object(rehearsal, "transfer"),
             mock.patch.object(rehearsal, "WalletV1", lambda *_: UserWallet(clock)),
             mock.patch.object(rehearsal, "CATCH_UP", 100),
-            mock.patch.multiple(driver, start=start, on_chain=lambda wallet: wallet.number()),
+            mock.patch.multiple(driver, start=start, on_chain=on_chain),
         ):
+            before = asyncio.all_tasks()
             old = evidence.PublicNode("p")
             watching = asyncio.create_task(driver.through(old, "p", wallets[:12]))
             await driver.way_in_without_a_relay(row, back, old, watching)
+            await clock.real_sleep(0)
+            self.assertEqual(asyncio.all_tasks(), before)
+            # Everything goes out in time, and it ends by itself.
+            if level:
+                self.assertLess(max(m.at for m in old.sent), old.until)
+            self.assertLessEqual(
+                clock.now, max(old.until, back + 100) + rehearsal.SINGLE + 3 * rehearsal.LOOK
+            )
         row.finished = True
         return row.verdict(with_red=False), row
 
@@ -414,6 +471,91 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(found, wanted)
                 self.assertLessEqual(clock.now, begun + limit + 10)
 
+    async def test_a_message_that_is_refused_at_the_very_end_counts(self):
+        async def answer(at: float):
+            if at >= rehearsal.WAY_IN + rehearsal.LASTS - rehearsal.EVERY - 1:
+                raise RuntimeError("LITE_SERVER_NOTREADY: node not synced")
+
+        verdict, row = await self.a8_public_nodes(answer=answer)
+        self.assertEqual(verdict, "FAIL", row.checks)
+
+    async def test_a_public_node_that_could_not_be_asked_decides_nothing(self):
+        # It has blocks all the time, and nobody sees them for 40 s.
+        verdict, row = await self.a8_public_nodes(unseen=(20, 60))
+        self.assertEqual(verdict, "NOT DECIDED", row.checks)
+        # At the end nobody knows how high it is.
+        verdict, row = await self.a8_public_nodes(unseen=(55, 1000))
+        self.assertEqual(verdict, "NOT DECIDED", row.checks)
+
+    async def test_messages_that_nobody_can_look_up_decide_nothing_and_it_ends(self):
+        async def fails(at: float):
+            if at >= 30:
+                raise ConnectionError("no validator answers")
+
+        async def hangs(at: float):
+            if at >= 30:
+                _ = await asyncio.Event().wait()
+
+        for look in (fails, hangs):
+            with self.subTest(look.__name__):
+                verdict, row = await self.a8_public_nodes(look=look)
+                self.assertEqual(verdict, "NOT DECIDED", row.checks)
+                # A failure that is known besides stays one.
+                verdict, row = await self.a8_public_nodes(look=look, stands=31)
+                self.assertEqual(verdict, "FAIL", row.checks)
+
+    async def test_a_message_without_an_answer_of_the_node_may_have_arrived(self):
+        async def hangs(at: float):
+            if 30 <= at < 32:
+                _ = await asyncio.Event().wait()
+
+        async def breaks(at: float):
+            if 30 <= at < 32:
+                raise RuntimeError("LITE_SERVER_NETWORKtimeout for adnl query query")
+
+        async def refuses(at: float):
+            if 30 <= at < 32:
+                raise RuntimeError("LITE_SERVER_NOTREADY: node not synced")
+
+        for answer, wanted in ((hangs, "PASS"), (breaks, "PASS"), (refuses, "FAIL")):
+            with self.subTest(answer.__name__):
+                verdict, row = await self.a8_public_nodes(answer=answer)
+                self.assertEqual(verdict, wanted, row.checks)
+
+    async def test_when_a_message_counts_as_lost(self):
+        """It is on chain after a time, or never; the chain cannot be asked in a time."""
+        cases: list[tuple[float, tuple[float, float], float | None]] = [
+            (59, (0, 0), 59),
+            (61, (0, 0), math.inf),
+            (math.inf, (0, 0), math.inf),
+            (math.inf, (30, 65), math.inf),
+            (math.inf, (30, 1000), None),
+            (10, (5, 1000), None),
+            (10, (5, 40), 40),
+            (10, (5, 65), None),
+        ]
+        for there, blind, wanted in cases:
+            clock = Clock()
+            begun = clock.now
+
+            async def on_chain(
+                _: object, clock: Clock = clock, there: float = there, blind: Any = blind
+            ) -> int:
+                past = clock.now - 1_000_000
+                if blind[0] <= past < blind[1]:
+                    raise ConnectionError("no validator answers")
+                return int(past >= there)
+
+            driver: Any = self.driver("a", {"v1": Node()})
+            with (
+                self.subTest(there=there, blind=blind),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
+                mock.patch.object(driver, "on_chain", on_chain),
+            ):
+                self.assertEqual(await driver.arrival(None, 0, begun, 60), wanted)
+                self.assertLessEqual(clock.now, begun + 60 + rehearsal.LOOK)
+
     async def test_a_round_does_not_count_an_answer_that_comes_too_late(self):
         for delay, wanted in ((59, 59), (61, None)):
             clock = Clock()
@@ -432,7 +574,8 @@ class Stages(unittest.IsolatedAsyncioTestCase):
     async def test_messages_that_were_lost_in_an_earlier_round(self):
         cases: list[tuple[list[float | None], str]] = [
             ([1.0, 2.0], "NOT DECIDED"),
-            ([1.0, None], "FAIL"),
+            ([1.0, None], "NOT DECIDED"),
+            ([1.0, None, math.inf], "FAIL"),
         ]
         for took, wanted in cases:
             driver = self.driver("a", {"v1": Node()})
@@ -460,7 +603,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             row = driver.rows_by_name["A6"] = evidence.Row("A6", "")
             wallets = [mock.Mock(send=mock.AsyncMock()) for _ in range(2)]
             if refused:
-                wallets[0].send.side_effect = ConnectionError("refused")
+                wallets[0].send.side_effect = RuntimeError("LITE_SERVER_NOTREADY: old")
             driver.users, driver.under_load, driver.refused = cast(Any, wallets), False, 0
             with (
                 self.subTest(refused),
