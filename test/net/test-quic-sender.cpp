@@ -7207,6 +7207,36 @@ TEST(QuicIpAllowlist, SenderAppliesItToEveryServer) {
   });
 }
 
+// A connection that this node ends itself, because the address is no longer listed or because the sender
+// stops, is no silent peer: its open queries fail at once, and not as timeouts.
+TEST(QuicIpAllowlist, OwnClosesAreNoResponseTimeouts) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    for (bool stop : {false, true}) {
+      std::string name = stop ? "own-close-stop" : "own-close-list";
+      auto a = co_await t.create_node(name + "-a", next_port());
+      auto b = co_await t.create_node(name + "-b", next_port());
+      t.add_peer(a, b);
+      t.add_peer(b, a);
+      t.set_slow_echo(b, 5.0);
+      ASSERT_EQ((co_await t.send_query(a, b, "open")).as_slice(), td::Slice("Qopen"));
+      auto pending = t.send_slow_query_ex(a, b, "slow", 50.0, 1024).start_immediate();
+      co_await td::actor::coro_sleep(td::Timestamp::in(0.2));
+      ASSERT_TRUE(!pending.await_ready());
+      td::Timer timer;
+      if (stop) {
+        a.quic_sender.reset();
+      } else {
+        co_await set_allowlist(a, 1, allow_only({}));
+      }
+      auto result = co_await std::move(pending).wrap();
+      ASSERT_TRUE(result.is_error());
+      ASSERT_TRUE(result.error().code() != tos::ErrorCode::timeout);
+      ASSERT_TRUE(timer.elapsed() < 3.0);
+    }
+    co_return td::Unit{};
+  });
+}
+
 // A confirmation that got lost comes with the next request of the same generation: a server confirms
 // what it has already done.
 TEST(QuicIpAllowlist, ALostConfirmationIsRepeated) {
