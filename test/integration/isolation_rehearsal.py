@@ -104,6 +104,7 @@ from isolation_evidence import (
     level_with,
     most_at_once,
     namespaces,
+    none_arrived,
     none_sent,
     outcome,
     pairs_to_add,
@@ -1750,6 +1751,8 @@ class IsolationRehearsal(Rehearsal):
                 self.note(f"no message through {name}, its number is not known: {error!r}")
                 free.append(wallet)
                 return
+            if time.time() >= node.until:
+                return
             node.sent.append(message := Sent(time.time()))
             if await self.handed_in(wallet.send_external(body=body)) is False:
                 message.took = math.inf
@@ -1826,9 +1829,11 @@ class IsolationRehearsal(Rehearsal):
             refused = self.refused
             took = await self.send_round(False, 35)
             inside_still = self.leavers(self.genesis_seats, begun).none
-            # A message that the public node did not take would prove nothing about the relays.
-            none = None if None in took else all(t == math.inf for t in took)
-            caught = None if self.refused > refused else inside_still and none
+            caught = none_arrived(took)
+            # A message that the public node did not take would prove nothing about the relays. One
+            # that arrived is enough, whatever became of the others.
+            if caught is not False:
+                caught = None if self.refused > refused else inside_still and caught
             a6.red("messages on chain without a relay", arrivals(took), caught)
         old = PublicNode("p, which ran all the time")
         watching = asyncio.create_task(self.through(old, "p", self.users[:12]))

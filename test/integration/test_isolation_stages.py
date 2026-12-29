@@ -471,6 +471,63 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(found, wanted)
                 self.assertLessEqual(clock.now, begun + limit + 10)
 
+    async def test_the_control_without_a_relay(self):
+        """What became of the messages, how many the public node did not take, and whether the
+        validators are still isolated."""
+        cases: list[tuple[list[float | None], int, bool, bool | None]] = [
+            ([math.inf, math.inf], 0, True, True),
+            ([math.inf, None], 0, True, None),
+            ([math.inf, math.inf], 1, True, None),
+            ([math.inf, math.inf], 0, False, False),
+            ([3.0, None], 0, True, False),
+            ([3.0, math.inf], 1, True, False),
+        ]
+        for took, refused, inside, wanted in cases:
+            clock = Clock()
+            back = None if inside else (clock.now + 1, "relay")
+            driver: Any = self.driver("a", {"v1": Node(back=back)})
+            driver.relays, driver.users, driver.refused = ["r1", "r2"], [], 0
+            driver.with_red = True
+            for name in ("A6", "A7", "A8"):
+                driver.rows_by_name[name] = evidence.Row(name, "")
+
+            async def halt(*_: object, clock: Clock = clock) -> float:
+                return clock.now
+
+            async def send(
+                *_: object, driver: Any = driver, took: Any = took, refused: int = refused
+            ) -> list[float | None]:
+                driver.refused += refused
+                return took
+
+            with (
+                self.subTest(took=took, refused=refused, inside=inside),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
+                mock.patch.multiple(driver, halt=halt, send_round=send),
+                mock.patch.object(driver, "through", mock.AsyncMock()),
+                mock.patch.object(driver, "returns_in_time", side_effect=evidence.NoRoom("")),
+                self.assertRaises(evidence.NoRoom),
+            ):
+                await driver.a8_no_relay()
+            self.assertEqual([c.good for c in driver.row("A6").checks], [wanted])
+
+    async def test_a_message_that_is_not_ready_in_time_does_not_go_out(self):
+        async def slow(at: float):
+            # The numbers of the last messages are only known after the end.
+            if at >= rehearsal.WAY_IN + rehearsal.LASTS - rehearsal.EVERY - 1:
+                await asyncio.sleep(9)
+
+        sent: list[int] = []
+        for look in (None, slow):
+            verdict, row = await self.a8_public_nodes(look=look)
+            # That none goes out after the end is checked there.
+            self.assertEqual(verdict, "PASS", row.checks)
+            what = "p: messages sent from"
+            shown = next(c.measured for c in row.checks if c.what.startswith(what))
+            sent.append(int(shown.split()[0]))
+        self.assertLess(sent[1], sent[0])
+
     async def test_a_message_that_is_refused_at_the_very_end_counts(self):
         async def answer(at: float):
             if at >= rehearsal.WAY_IN + rehearsal.LASTS - rehearsal.EVERY - 1:

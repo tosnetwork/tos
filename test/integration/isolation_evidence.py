@@ -201,6 +201,13 @@ def all_arrived(took: Sequence[float | None]) -> bool | None:
     return False if math.inf in took else None if None in took else True
 
 
+def none_arrived(took: Sequence[float | None]) -> bool | None:
+    """The same for messages that must not arrive: one that did is enough, whatever is not known."""
+    if any(t is not None and t < math.inf for t in took):
+        return False
+    return None if None in took else True
+
+
 def arrivals(took: Sequence[float | None]) -> str:
     arrived = [t for t in took if t is not None and t < math.inf]
     unknown = f", {took.count(None)} not known" if None in took else ""

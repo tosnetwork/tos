@@ -1199,6 +1199,16 @@ class TheWayInWithoutARelay(unittest.TestCase):
         # A lost one is one, whatever is not known of another.
         self.assertFalse(self.judge(self.node([*unknown, evidence.Sent(160, math.inf)]))[0])
 
+    def test_messages_that_must_not_arrive(self):
+        lost = math.inf
+        for took, wanted in (
+            ([lost, lost], True),
+            ([lost, None], None),
+            ([lost, 3.0], False),
+            ([None, 3.0], False),
+        ):
+            self.assertEqual(evidence.none_arrived(took), wanted, took)
+
     def test_a_node_that_stands_still(self):
         sent = self.messages(110)
         for first, wanted in ((130, True), (132, False)):
