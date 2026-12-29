@@ -106,13 +106,15 @@ impl Metadata {
 
     pub fn get_tag_blob_hex(&self, key: &str) -> anyhow::Result<Vec<u8>> {
         let str = self.tags.get(key).ok_or_else(|| anyhow::anyhow!("Tag `{}` not found", key))?;
-        let data = hex::decode(str)?;
+        let data =
+            hex::decode(str).map_err(|_| anyhow::anyhow!("Tag `{}` is not valid hex", key))?;
         Ok(data)
     }
 
     pub fn get_tag_blob_b64(&self, key: &str) -> anyhow::Result<Vec<u8>> {
         let str = self.tags.get(key).ok_or_else(|| anyhow::anyhow!("Tag `{}` not found", key))?;
-        let data = b64::decode(str)?;
+        let data =
+            b64::decode(str).map_err(|_| anyhow::anyhow!("Tag `{}` is not valid base64", key))?;
         Ok(data)
     }
 }

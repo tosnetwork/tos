@@ -9,8 +9,9 @@
 use crate::{
     errors::error::VaultError,
     memory::protected_memory::ProtectedMemory,
-    storage::utils,
+    storage::{server_address, utils},
     types::{metadata::Metadata, secret::Secret, store_mode::StoreMode},
+    utils::json,
 };
 use rand::RngCore;
 use rsa::pkcs8::DecodePublicKey;
@@ -151,6 +152,18 @@ pub struct KeyInfoData {
     pub latest_version: i32,
 }
 
+impl KeyInfoData {
+    /// The public key of the version that is used for signing.
+    pub fn latest_public_key(&self) -> anyhow::Result<Vec<u8>> {
+        let info = self
+            .keys
+            .get(&self.latest_version.to_string())
+            .ok_or_else(|| VaultError::empty_public_key("the latest key version is not listed"))?;
+        utils::b64::decode(&info.public_key)
+            .map_err(|reason| anyhow::anyhow!("public key of the stored key: {reason}"))
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct KeyInfoResponse {
     pub data: KeyInfoData,
@@ -196,15 +209,12 @@ pub struct Client {
 
 impl Client {
     pub fn new(addr: &str, token: ProtectedMemory) -> anyhow::Result<Self> {
-        let addr = if addr.starts_with("http://") || addr.starts_with("https://") {
-            addr.to_string()
-        } else {
-            format!("https://{}", addr)
-        };
+        let url = server_address::parse_server_address(addr)?;
+        let client = server_address::build_client(&url)?;
+        // Requests are built from the address that was checked, not from its text.
+        let addr = format!("{}/v1", url.as_str().trim_end_matches('/'));
 
-        let client = reqwest::Client::new();
-
-        Ok(Self { client, addr: format!("{addr}/v1"), token })
+        Ok(Self { client, addr, token })
     }
 
     pub fn with_namespace(self, namespace: &str) -> Self {
@@ -252,6 +262,12 @@ impl Client {
         let response_payload = response.text().await?;
 
         if res_status.is_success() {
+            // For a used name the server keeps the old key and only warns.
+            if response_payload.contains("already existed") {
+                anyhow::bail!(VaultError::already_exists(format!(
+                    "Key '{secret_name}' was stored by another call at the same time"
+                )));
+            }
             Ok(())
         } else if res_status.as_u16() == 400 {
             if response_payload.contains("already exists") {
@@ -285,7 +301,7 @@ impl Client {
         let result: ExportKeyResponse = self
             .do_request_no_body(reqwest::Method::GET, &url)
             .await?
-            .ok_or_else(|| VaultError::not_found(format!("URL '{}' not found (404)", url)))?;
+            .ok_or_else(|| VaultError::not_found(format!("Key '{}' not found", secret_name)))?;
 
         if result.data.keys.is_empty() {
             anyhow::bail!("No keys were found");
@@ -305,7 +321,8 @@ impl Client {
         })?;
 
         // TODO: make b64::decode implementation without allocation
-        let key_bytes = utils::b64::decode(key_b64)?;
+        let key_bytes = utils::b64::decode(key_b64)
+            .map_err(|reason| anyhow::anyhow!("exported key '{secret_name}': {reason}"))?;
 
         if key_bytes.len() != 64 {
             anyhow::bail!(VaultError::invalid_private_key(format!(
@@ -319,17 +336,13 @@ impl Client {
         Ok(key_pd)
     }
 
-    pub async fn get_key_info(&self, secret_name: &str) -> anyhow::Result<(KeyInfo, bool)> {
+    /// The transit key of this name, or `None` when the server says there is
+    /// none. Every other failure is an error.
+    pub async fn find_key(&self, secret_name: &str) -> anyhow::Result<Option<KeyInfoData>> {
         let url = format!("{}/transit/keys/{}", &self.addr, { Self::escape(secret_name) });
-        let mut response: KeyInfoResponse = self
-            .do_request_no_body(reqwest::Method::GET, &url)
-            .await?
-            .ok_or_else(|| VaultError::not_found(format!("URL '{}' not found (404)", url)))?;
-        let key_id = response.data.latest_version.to_string();
-        let key_info =
-            response.data.keys.remove(&key_id).ok_or(anyhow::anyhow!(VaultError::NOT_FOUND))?;
-
-        Ok((key_info, response.data.exportable))
+        let response: Option<KeyInfoResponse> =
+            self.do_request_no_body(reqwest::Method::GET, &url).await?;
+        Ok(response.map(|response| response.data))
     }
 
     pub async fn import_secret_ed25519(
@@ -347,7 +360,7 @@ impl Client {
         let result: WrappingKeyResponse = self
             .do_request_no_body(reqwest::Method::GET, &url)
             .await?
-            .ok_or_else(|| VaultError::not_found(format!("URL '{}' not found (404)", url)))?;
+            .ok_or_else(|| VaultError::not_found("The transit wrapping key was not found"))?;
         let wrapping_key = rsa::RsaPublicKey::from_public_key_pem(&result.data.public_key)?;
 
         // Generate ephemeral AES-256 key
@@ -426,7 +439,10 @@ impl Client {
             }
         };
 
-        let key_exists = self.get_key_info(secret_id.as_str()).await.is_ok();
+        // A new version would replace the key in use, so a new-only import
+        // always asks for a new key, which the server refuses for a used name.
+        let key_exists =
+            mode != StoreMode::NewOnly && self.find_key(secret_id.as_str()).await?.is_some();
         let url = if key_exists {
             format!(
                 "{}/transit/keys/{}/import_version",
@@ -465,7 +481,7 @@ impl Client {
         let result: SignDataResponse = self
             .do_request(reqwest::Method::POST, &url, Some(&rq))
             .await?
-            .ok_or_else(|| VaultError::not_found(format!("URL '{}' not found (404)", url)))?;
+            .ok_or_else(|| VaultError::not_found(format!("Key '{}' not found", secret_name)))?;
 
         let parts: Vec<&str> = result.data.signature.split(':').collect();
         let signature = utils::b64::decode(
@@ -495,7 +511,7 @@ impl Client {
         let result: VerifySignatureResponse = self
             .do_request(reqwest::Method::POST, &url, Some(&rq))
             .await?
-            .ok_or_else(|| VaultError::not_found(format!("URL '{}' not found (404)", url)))?;
+            .ok_or_else(|| VaultError::not_found(format!("Key '{}' not found", secret_name)))?;
 
         if !result.data.valid {
             anyhow::bail!("Signature invalid");
@@ -568,7 +584,8 @@ impl Client {
             let error_text = response.text().await?;
             if status.as_u16() == 400 && error_text.contains("check-and-set") {
                 anyhow::bail!(VaultError::already_exists(format!(
-                    "Metadata for '{}' already exists",
+                    "Metadata for '{}' was stored by another call, or the server still keeps a \
+                     deleted version of it",
                     secret_name
                 )));
             }
@@ -592,7 +609,8 @@ impl Client {
         }
 
         let response_text = response.text().await?;
-        let result: KVReadResponse<Metadata> = serde_json::from_str(&response_text)?;
+        let result: KVReadResponse<Metadata> =
+            json::parse("vault metadata response", response_text.as_bytes())?;
         Ok(Some(result.data.data))
     }
 
@@ -621,19 +639,7 @@ impl Client {
         secret_name: &str,
         data_b64: &str,
         mode: StoreMode,
-        exists: Option<bool>,
     ) -> anyhow::Result<()> {
-        // For ReplaceExists, we still need the existence check (non-critical race).
-        if mode == StoreMode::ReplaceExists {
-            let exists = match exists {
-                Some(e) => e,
-                None => self.get_metadata(secret_name).await?.is_some(),
-            };
-            if !exists {
-                anyhow::bail!(VaultError::not_found(format!("Secret '{}' not found", secret_name)));
-            }
-        }
-
         let url = format!("{}/secret/data/blobs/{}", &self.addr, Self::escape(secret_name));
 
         let blob_data =
@@ -664,24 +670,18 @@ impl Client {
         }
     }
 
-    pub async fn read_blob(&self, secret_name: &str) -> anyhow::Result<BlobData> {
+    /// The stored blob, or `None` when the server says there is none. Every
+    /// other failure is an error.
+    pub async fn find_blob(&self, secret_name: &str) -> anyhow::Result<Option<ProtectedMemory>> {
         let url = format!("{}/secret/data/blobs/{}", &self.addr, Self::escape(secret_name));
-
-        let response = self.do_request_raw_rs::<()>(reqwest::Method::GET, &url, None).await?;
-
-        let status = response.status();
-        if status.as_u16() == 404 {
-            anyhow::bail!(VaultError::not_found(format!("Blob '{}' not found", secret_name)));
-        }
-
-        if !status.is_success() {
-            let error_text = response.text().await?;
-            anyhow::bail!("Failed to read blob: {}", error_text);
-        }
-
-        let response_text = response.text().await?;
-        let result: KVReadResponse<BlobData> = serde_json::from_str(&response_text)?;
-        Ok(result.data.data)
+        let response: Option<KVReadResponse<BlobData>> =
+            self.do_request_no_body(reqwest::Method::GET, &url).await?;
+        let Some(response) = response else {
+            return Ok(None);
+        };
+        let bytes = utils::b64::decode(&response.data.data.data)
+            .map_err(|reason| anyhow::anyhow!("data of secret '{secret_name}': {reason}"))?;
+        Ok(Some(ProtectedMemory::from_slice(&bytes).await?))
     }
 
     pub async fn delete_blob(&self, secret_name: &str) -> anyhow::Result<()> {
@@ -743,7 +743,7 @@ impl Client {
             anyhow::bail!("Request failed: {rs_payload}");
         }
 
-        let result: Rs = serde_json::from_str(&rs_payload)?;
+        let result: Rs = json::parse("vault response", rs_payload.as_bytes())?;
 
         Ok(Some(result))
     }
@@ -766,9 +766,8 @@ impl Client {
             rq_builder = rq_builder.json(rq_payload);
         };
 
-        let rs = rq_builder.send().await?;
-
-        Ok(rs)
+        // The error names the requested URL unless it is taken out.
+        rq_builder.send().await.map_err(|error| error.without_url().into())
     }
 
     fn escape(s: &str) -> String {

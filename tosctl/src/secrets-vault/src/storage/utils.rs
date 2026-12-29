@@ -17,6 +17,7 @@ use crate::{
         algorithm::Algorithm, metadata::Metadata, payload::PayloadType, secret::Secret,
         secret_id::SecretId, secret_spec::SecretSpec, store_mode::StoreMode,
     },
+    utils::json,
 };
 
 pub async fn encrypt(
@@ -88,8 +89,7 @@ pub async fn decrypt(
     let (data_bytes, rest) = rest.split_at(data_len);
     let res_data = ProtectedMemory::from_slice(data_bytes).await?;
     let (meta_bytes, _) = rest.split_at(meta_len);
-    let meta = serde_json::from_slice::<Metadata>(meta_bytes)
-        .map_err(|e| VaultError::internal("Metadata deserialization failed").with_source(e))?;
+    let meta = json::parse::<Metadata>("vault record metadata", meta_bytes)?;
 
     Ok((res_data, meta))
 }
@@ -168,16 +168,17 @@ pub mod hex_string {
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        hex::decode(&s).map_err(serde::de::Error::custom)
+        hex::decode(&s).map_err(|_| serde::de::Error::custom("not valid hex"))
     }
 }
 
+/// The errors of `decode` never quote the refused input: it may be a key.
 pub mod b64 {
     use serde::{de::Error as _, Deserialize, Deserializer, Serializer};
 
     #[cfg(feature = "crypto-block")]
     pub fn decode(input: impl AsRef<[u8]>) -> anyhow::Result<Vec<u8>> {
-        chain_block::wrappers::base64_decode(input).map_err(|e| anyhow::anyhow!(e))
+        chain_block::wrappers::base64_decode(input).map_err(|_| anyhow::anyhow!("not valid base64"))
     }
 
     #[cfg(feature = "crypto-block")]
@@ -188,7 +189,7 @@ pub mod b64 {
     #[cfg(all(not(feature = "crypto-block"), feature = "with-base64"))]
     pub fn decode(input: impl AsRef<[u8]>) -> anyhow::Result<Vec<u8>> {
         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, input)
-            .map_err(|e| anyhow::anyhow!(e))
+            .map_err(|_| anyhow::anyhow!("not valid base64"))
     }
 
     #[cfg(all(not(feature = "crypto-block"), feature = "with-base64"))]

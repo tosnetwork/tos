@@ -22,6 +22,7 @@ use crate::{
         metadata::Metadata, secret::Secret, secret_id::SecretId, secret_spec::SecretSpec,
         store_mode::StoreMode,
     },
+    utils::json,
 };
 use std::{
     collections::HashMap,
@@ -165,7 +166,7 @@ impl FileJsonStorage {
         };
         let tree = if exists {
             let mut json = crate::private_file::read_regular(file_path)?;
-            let mut storage_file: StorageFile = serde_json::from_str(&json)?;
+            let mut storage_file: StorageFile = json::parse("vault file", json.as_bytes())?;
 
             if storage_file.version != Self::FORMAT_VERSION {
                 if !auto_migrate {
@@ -178,7 +179,7 @@ impl FileJsonStorage {
 
                 Self::migrate_locked(file_path, master_key.key_material(), crypto.as_ref()).await?;
                 json = crate::private_file::read_regular(file_path)?;
-                storage_file = serde_json::from_str(&json)?;
+                storage_file = json::parse("vault file", json.as_bytes())?;
             }
 
             storage_file.tree
@@ -445,7 +446,7 @@ impl FileJsonStorage {
         crypto: &dyn Crypto,
     ) -> anyhow::Result<()> {
         let json_str = crate::private_file::read_regular(file_path)?;
-        let mut json_value: serde_json::Value = serde_json::from_str(&json_str)?;
+        let mut json_value: serde_json::Value = json::parse("vault file", json_str.as_bytes())?;
         let format_version: u32 = json_value
             .get("version")
             .ok_or_else(|| anyhow::anyhow!("Missing 'version' field"))?

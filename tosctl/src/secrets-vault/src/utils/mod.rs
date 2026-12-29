@@ -7,4 +7,5 @@
  * This software is provided "AS IS", WITHOUT WARRANTY OF ANY KIND.
  */
 pub mod hex;
+pub(crate) mod json;
 pub(crate) mod process;

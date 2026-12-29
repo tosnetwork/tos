@@ -22,6 +22,13 @@ use std::{
     sync::Arc,
 };
 
+/// Refusal of a vault URL whose scheme names no backend of this build.
+pub const UNSUPPORTED_STORAGE: &str =
+    "the storage type before '://' is not supported by this build; use file:// or hashicorp://";
+
+/// A parsed vault URL. The URL carries the master key or the access token, and
+/// a mistyped one can carry it anywhere, so errors name the part and the
+/// reason and never repeat the text.
 pub struct VaultUrl<'a> {
     pub storage_name: String,
     pub path: &'a str,
@@ -41,11 +48,12 @@ impl<'a> VaultUrl<'a> {
         let query = split.next();
 
         if let Some(q) = query {
-            for seg in q.split('&') {
+            for (index, seg) in q.split('&').enumerate() {
                 let seg = seg.trim();
                 if !seg.is_empty() && !seg.contains('=') {
                     anyhow::bail!(VaultError::invalid_config_url(format!(
-                        "malformed query parameter: '{seg}'"
+                        "query parameter {} has no '='",
+                        index.saturating_add(1)
                     )));
                 }
             }
@@ -144,10 +152,7 @@ impl SecretVaultBuilder {
             }
         }
 
-        anyhow::bail!(VaultError::invalid_config_url(format!(
-            "unsupported storage '{}'",
-            parsed.storage_name
-        )));
+        anyhow::bail!(VaultError::invalid_config_url(UNSUPPORTED_STORAGE));
     }
 
     #[cfg(feature = "hashicorp-storage")]
@@ -223,7 +228,11 @@ impl SecretVaultBuilder {
         match std::env::var("VAULT_URL") {
             Ok(val) => Ok(Some(val)),
             Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(e) => Err(e.into()),
+            // The standard error quotes the whole value.
+            Err(std::env::VarError::NotUnicode(_)) => Err(VaultError::invalid_config_url(
+                "the VAULT_URL environment variable is not valid UTF-8",
+            )
+            .into()),
         }
     }
 
