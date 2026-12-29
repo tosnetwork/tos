@@ -38,12 +38,15 @@
 #include <vector>
 
 #include "adnl/adnl-ext-client.h"
+#include "adnl/adnl-network-manager.h"
+#include "adnl/adnl-peer-table.h"
 #include "adnl/adnl.h"
 #include "auto/tl/tos_api.hpp"
 #include "block/workchain-execution-dispatch.h"
 #include "common/checksum.h"
 #include "keyring/keyring.h"
 #include "overlay/overlays.h"
+#include "quic/quic-sender.h"
 #include "td/actor/actor.h"
 #include "td/utils/JsonBuilder.h"
 #include "td/utils/Time.h"
@@ -114,6 +117,8 @@ class Overlays final : public overlay::Overlays {
   std::function<td::Result<td::BufferSlice>(const Query &)> answer_download = [](const Query &) {
     return td::Status::Error("no network in this test");
   };
+  // Takes the downloads instead of `answer_download`.
+  std::function<void(td::Promise<td::BufferSlice>, td::Timestamp, td::BufferSlice)> transport;
   // Not answered until the test does it.
   bool hold_downloads = false;
   std::vector<std::function<void()>> held;
@@ -157,6 +162,10 @@ class Overlays final : public overlay::Overlays {
       return;
     }
     downloads.push_back(query);
+    if (transport) {
+      transport(std::move(promise), timeout, std::move(data));
+      return;
+    }
     auto answer = [this, query, promise = std::make_shared<td::Promise<td::BufferSlice>>(std::move(promise))] {
       promise->set_result(answer_download(query));
     };
@@ -738,6 +747,72 @@ class ExternalMaster final : public adnl::AdnlExtClient {
 
 // The production full node with its production masterchain shard. A worker
 // thread runs the actors, so the test looks at the stand-ins only on their own.
+// A node with real sockets on loopback, which answers no query but an empty one.
+class QuicNode {
+ public:
+  QuicNode(const std::string &directory, td::uint8 seed, td::uint16 port) : key_(privkeys::Ed25519{bits(seed)}) {
+    td::mkdir(directory).ensure();
+    td::IPAddress address;
+    address.init_ipv4_port("127.0.0.1", port).ensure();
+    addresses_.add_udp_adnl_address(address).ensure();
+    addresses_.set_version(static_cast<td::int32>(td::Clocks::system()));
+    addresses_.set_reinit_date(adnl::Adnl::adnl_start_time());
+    keyring_ = keyring::Keyring::create(directory);
+    ports_ = adnl::AdnlNetworkManager::create(port);
+    adnl_ = adnl::Adnl::create(directory, keyring_.get());
+    td::actor::send_closure(adnl_, &adnl::Adnl::register_network_manager, ports_.get());
+    adnl::AdnlCategoryMask category;
+    category[0] = true;
+    td::actor::send_closure(ports_, &adnl::AdnlNetworkManager::add_self_addr, address, category, 0);
+    td::actor::send_closure(keyring_, &keyring::Keyring::add_key, key_, true,
+                            [](td::Result<td::Unit> R) { R.ensure(); });
+    td::actor::send_closure(adnl_, &adnl::Adnl::add_id, full_id(), addresses_, td::uint8{0});
+    quic_ = td::actor::create_actor<quic::QuicSender>(
+        "quic", td::actor::actor_dynamic_cast<adnl::AdnlPeerTable>(adnl_.get()), keyring_.get());
+    td::actor::send_closure(quic_, &quic::QuicSender::add_id, full_id().compute_short_id());
+
+    class Silent final : public adnl::Adnl::Callback {
+     public:
+      void receive_message(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, td::BufferSlice) override {
+      }
+      void receive_query(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, td::BufferSlice data,
+                         td::Promise<td::BufferSlice> promise) override {
+        if (data.size() == 1) {
+          promise.set_value(td::BufferSlice("ready"));
+        } else {
+          unanswered_.push_back(std::move(promise));
+        }
+      }
+
+     private:
+      std::vector<td::Promise<td::BufferSlice>> unanswered_;
+    };
+    td::actor::send_closure(adnl_, &adnl::Adnl::subscribe, full_id().compute_short_id(), "Q",
+                            std::make_unique<Silent>());
+  }
+  void add_peer(const QuicNode &peer) {
+    td::actor::send_closure(adnl_, &adnl::Adnl::add_peer, full_id().compute_short_id(), peer.full_id(),
+                            peer.addresses_);
+  }
+  void ask(const QuicNode &peer, td::Slice data, td::Timestamp timeout, td::Promise<td::BufferSlice> promise) {
+    td::actor::send_closure(quic_, &quic::QuicSender::send_query_ex, full_id().compute_short_id(),
+                            peer.full_id().compute_short_id(), "test", std::move(promise), timeout,
+                            td::BufferSlice("Q" + data.str()), td::uint64{1 << 20});
+  }
+
+ private:
+  adnl::AdnlNodeIdFull full_id() const {
+    return adnl::AdnlNodeIdFull{key_.compute_public_key()};
+  }
+
+  PrivateKey key_;
+  adnl::AdnlAddressList addresses_;
+  td::actor::ActorOwn<keyring::Keyring> keyring_;
+  td::actor::ActorOwn<adnl::AdnlNetworkManager> ports_;
+  td::actor::ActorOwn<adnl::Adnl> adnl_;
+  td::actor::ActorOwn<quic::QuicSender> quic_;
+};
+
 class NodeHarness {
   // Runs the function on the actor and returns what it says.
   template <class A, class F>
@@ -913,6 +988,33 @@ class NodeHarness {
   void set_answer(std::function<td::Result<td::BufferSlice>(const Overlays::Query &)> answer) {
     on(overlays_, [&](Overlays &overlays) { return overlays.answer_download = std::move(answer), true; });
   }
+  // From now on every download goes over QUIC to a peer that takes the query and says nothing.
+  void ask_a_silent_peer_over_quic(td::uint16 port) {
+    scheduler_.run_in_context([&] {
+      quic_ = std::make_unique<QuicNode>(directory_ + "/quic", td::uint8{0x71}, port);
+      silent_ = std::make_unique<QuicNode>(directory_ + "/silent", td::uint8{0x72}, static_cast<td::uint16>(port + 1));
+      quic_->add_peer(*silent_);
+      silent_->add_peer(*quic_);
+    });
+    // Keys and ports are registered in the background.
+    for (std::atomic<bool> connected{false}; !connected;) {
+      std::atomic<bool> done{false};
+      scheduler_.run_in_context([&] {
+        quic_->ask(*silent_, "", td::Timestamp::in(2.0), [&](td::Result<td::BufferSlice> R) {
+          connected = R.is_ok();
+          done = true;
+        });
+      });
+      run_until([&] { return done.load(); });
+      run_for(0.05);
+    }
+    on(overlays_, [&](Overlays &overlays) {
+      overlays.transport = [this](td::Promise<td::BufferSlice> promise, td::Timestamp timeout, td::BufferSlice data) {
+        quic_->ask(*silent_, data.as_slice(), timeout, std::move(promise));
+      };
+      return true;
+    });
+  }
   // The sources of an identity in the masterchain's own overlay, with the time of
   // the last answer.
   std::map<adnl::AdnlNodeIdShort, double> last_answers(adnl::AdnlNodeIdShort local) {
@@ -1081,6 +1183,7 @@ class NodeHarness {
   td::actor::ActorOwn<Adnl> adnl_;
   td::actor::ActorOwn<ExternalMaster> external_master_;
   td::actor::ActorOwn<FullNodeImpl> node_;
+  std::unique_ptr<QuicNode> quic_, silent_;
 };
 
 template <class T, class... Args>
@@ -1715,6 +1818,32 @@ TEST(InternalDownloads, PingDecidesWhoIsAlive) {
   h.new_state(2, {kLocal, member(1), member(2), member(3), member(5)});
   ASSERT_EQ((std::vector{member(3)}), h.sources(kLocal));
   ASSERT_TRUE(h.sources(member(3)).empty());
+  h.finish();
+}
+
+// The same with the error that QUIC itself gives a query without an answer.
+TEST(InternalDownloads, NoAnswerOverQuicIsPingedAtOnce) {
+  auto &h = validator_node(kAllMembers);
+  h.leave_public_overlays();
+  h.ask_a_silent_peer_over_quic(37400);
+  auto [query, status] = h.download(block_request(kBlock));
+  ASSERT_TRUE(query.has_value() && query->internal);
+  LOG(INFO) << "the download ended with " << status;
+  h.run_for(0.05);
+  std::map<adnl::AdnlNodeIdShort, int> pinged;
+  for (auto &ping : h.pings()) {
+    if (ping.overlay == query->overlay) {
+      pinged[ping.to]++;
+    }
+  }
+  ASSERT_EQ(5u, pinged.size());
+  // Every member is pinged in turn, and this one once more.
+  auto asked = h.downloads().size();
+  for (auto id : kAllMembers) {
+    if (id != query->to) {
+      ASSERT_EQ(pinged.at(id) + static_cast<int>(asked), pinged.at(query->to));
+    }
+  }
   h.finish();
 }
 
