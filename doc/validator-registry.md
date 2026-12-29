@@ -635,9 +635,12 @@ no longer the old one, so another relay has to work meanwhile.
 2. Wait an hour. The last certificate of each validator holds for 3600 seconds from its issue, or
    until its signer is in none of the three validator sets. One that was made by hand with
    `sign-overlay-member-certificate` holds until the time given there.
-3. Let the validators remove it from the registry. They then sign no more certificates for the public
-   overlays for it; the last ones hold for an hour. This is separate from the membership and does
-   not end it. The allowlist of an isolated validator holds IPv4 addresses, not identities. The
+3. Let the validators remove it from the registry, and take its `--auto-sign` out of the start
+   command of every validator that has one, at the next restart. A validator goes on signing for
+   the public overlays as long as either of the two names the relay. Once neither does, its
+   certificates end one hour after it issued the last one. This is separate from the membership
+   and does not end it.
+   The allowlist of an isolated validator holds IPv4 addresses, not identities. The
    address is refused only once the transport has taken over the new list, and only if no member of
    the three validator sets and no other relay has registered the same address and no custom overlay
    names it.
