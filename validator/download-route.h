@@ -133,6 +133,12 @@ class DownloadRoute {
   static constexpr double fail_unreliability() {
     return 10.0;
   }
+  // No neighbour is counted worse than this. Without a limit, one that was away for an hour would
+  // stay behind a source that has just died for as long as the count takes to come down again. The
+  // limit is above fail_unreliability(), so that a dead one is not asked while a good one exists.
+  static constexpr double max_unreliability() {
+    return 20.0;
+  }
 
   struct ArchiveRequest {
     ShardIdFull shard;

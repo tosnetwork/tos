@@ -49,7 +49,7 @@ from datetime import datetime
 from ipaddress import IPv4Address
 from pathlib import Path
 from statistics import median
-from typing import TextIO, override
+from typing import Any, TextIO, override
 
 from contract import WalletV1, WalletV1Blueprint
 from isolation_evidence import (
@@ -61,6 +61,7 @@ from isolation_evidence import (
     SIGNATURE_LIMIT,
     SIGNATURE_PERIOD,
     SIGNATURE_SETTLE,
+    WAY_IN,
     Answer,
     Chain,
     Consensus,
@@ -75,16 +76,20 @@ from isolation_evidence import (
     NoRoom,
     Pair,
     Progress,
+    PublicNode,
     Returns,
     Row,
+    Sent,
     Stopped,
     Tail,
     Tally,
     Watch,
+    all_arrived,
     all_sent,
     announce_parent,
     answers_until_now,
     archive_problems,
+    arrivals,
     behind,
     block_ids,
     compare,
@@ -93,11 +98,13 @@ from isolation_evidence import (
     items,
     judge_signatures,
     judge_single,
+    judge_way_in,
     judge_window,
     keep_failures,
     level_with,
     most_at_once,
     namespaces,
+    none_arrived,
     none_sent,
     outcome,
     pairs_to_add,
@@ -177,6 +184,16 @@ ELECTION_OPENS = 1380
 ELECTION_CLOSES = 780
 # How long a message that is sent once may take.
 SINGLE = 60
+# The longest single question, to the public node or to the chain.
+LOOK = 10
+# Without a relay: a message through each public node every so many seconds, for a minute after the
+# moment from which on they have to arrive.
+EVERY = 5
+LASTS = 60
+# How long a public node that was away for some minutes may need to be in step again, and how many
+# blocks behind still is.
+CATCH_UP = 300
+IN_STEP = 10
 # After the key block with a new set, isolated validators were seen to refuse their relays from
 # 0.39 s to 0.68 s. A message that is sent later says nothing about that.
 GAP = 0.65
@@ -492,6 +509,13 @@ class Machine:
         return self.states[-1][1]
 
 
+async def ended(*tasks: asyncio.Task[Any]):
+    """Stops them and waits until they are gone."""
+    for task in tasks:
+        _ = task.cancel()
+    _ = await asyncio.gather(*tasks, return_exceptions=True)
+
+
 class IsolationRehearsal(Rehearsal):
     def __init__(
         self,
@@ -521,7 +545,11 @@ class IsolationRehearsal(Rehearsal):
             # Here v4 is the one that needs something.
             self.loaders = ["v2", "v3", "c1", "c2"]
         self.outsiders: list[str] = [*self.relays, *self.clients]
-        self.space: Namespaces = Namespaces(["d1", "d2", *self.seats, *self.outsiders, "p"])
+        # The public nodes. Row A8 stops the first and starts it again after the validators are back.
+        self.public: list[str] = ["p2", "p"] if run == "a" else ["p"]
+        self.space: Namespaces = Namespaces(
+            ["d1", "d2", *self.seats, *self.outsiders, *self.public]
+        )
         self.machines: dict[str, Machine] = {}
         self.dhts: dict[str, DHTNode] = {}
         self.chain: Chain = Chain()
@@ -1075,6 +1103,14 @@ class IsolationRehearsal(Rehearsal):
         names = list(names)
         return dict(zip(names, await asyncio.gather(*map(one, names)), strict=True))
 
+    async def found_again(self, names: Sequence[str], until: float) -> dict[str, bool | None]:
+        """The first answer in which all addresses are there, or the last one before `until`.
+        Empty if there was no time for any."""
+        found: dict[str, bool | None] = {}
+        while time.time() < until and not (found and all(found.values())):
+            found = await self.in_dht(names)
+        return found
+
     async def relayed(self, name: str) -> float:
         """User messages this validator got from relays since its start, not before now."""
 
@@ -1113,17 +1149,44 @@ class IsolationRehearsal(Rehearsal):
         client = await self.machines[self.reader()].node.toslib_client()
         return (await WalletV1(client, wallet.address, wallet.key).current).seqno
 
+    async def handed_in(self, sending: Awaitable[object]) -> bool | None:
+        """Whether the public node took a message. Without an answer nobody knows that, and it may
+        still arrive."""
+        try:
+            async with asyncio.timeout(LOOK):
+                _ = await sending
+            return True
+        except Exception as error:
+            said = str(error)
+            silent = ("NETWORK", "TIMEOUT", "CANCELLED", "UNKNOWN: timeout")
+            refused = said.startswith("LITE_SERVER_") and not said.startswith(
+                tuple(f"LITE_SERVER_{word}" for word in silent)
+            )
+            self.note(
+                f"a message {'is refused' if refused else 'gets no answer'}: {error!r} {said}"
+            )
+            return False if refused else None
+
     async def arrival(
         self, wallet: WalletV1, number: int, sent: float, timeout: float
     ) -> float | None:
-        """How long a message took to get on chain, if it is seen there in time. An answer that
-        comes later does not count, though it was asked for before."""
-        while time.time() < sent + timeout:
+        """How long a message took to get on chain, if it is seen there in time. Infinite if the
+        chain does not have it when that is over. None if nobody knows, because the chain could not
+        be asked then, or an answer that says it is there came too late. It ends `LOOK` seconds
+        after the time at the latest."""
+        limit = sent + timeout
+        while (asked := time.time()) < limit + LOOK:
+            there = None
             with suppress(Exception):
-                if await self.on_chain(wallet) > number:
-                    took = time.time() - sent
-                    return took if took <= timeout else None
-            await asyncio.sleep(1)
+                async with asyncio.timeout(min(LOOK, limit + LOOK - asked)):
+                    there = await self.on_chain(wallet) > number
+            if there:
+                took = time.time() - sent
+                return took if took <= timeout else None
+            if there is False and asked >= limit:
+                return math.inf
+            left = limit - time.time()
+            await asyncio.sleep(min(1, left) if left > 0 else 1)
         return None
 
     async def small_message(self, wallet: WalletV1) -> tuple[int, Cell]:
@@ -1135,8 +1198,8 @@ class IsolationRehearsal(Rehearsal):
     async def send_round(
         self, large: bool, timeout: float = 60, seen: list[float | None] | None = None
     ) -> list[float | None]:
-        """One message from every user, sent to the public node. How long each one took. `seen` gets
-        that as soon as it is known."""
+        """One message from every user, sent to the public node. How long each one took, as `arrival`
+        says it; infinite for a refused one. `seen` gets that as soon as it is known."""
         seen = [] if seen is None else seen
 
         async def one(wallet: WalletV1) -> float | None:
@@ -1157,12 +1220,11 @@ class IsolationRehearsal(Rehearsal):
                 body = whole.end_cell() if len(parts) > 1 else parts[0]
             seqno = await self.on_chain(wallet)
             sent = time.time()
-            try:
-                await wallet.send(transfer(wallet, wallet.address, body, TOS // 100), seqno)
-            except Exception as error:
-                self.refused += 1
-                self.note(f"a message is refused: {error}")
-                return None
+            message = transfer(wallet, wallet.address, body, TOS // 100)
+            taken = await self.handed_in(wallet.send(message, seqno))
+            self.refused += taken is not True
+            if taken is False:
+                return math.inf
             return await self.arrival(wallet, seqno, sent, timeout)
 
         async def told(wallet: WalletV1) -> float | None:
@@ -1177,12 +1239,11 @@ class IsolationRehearsal(Rehearsal):
             took: list[float | None] = []
 
             def judge(row: Row, large: bool = large, took: list[float | None] = took):
-                arrived = [t for t in took if t is not None]
                 row.check(
                     f"{'above 4096 bytes' if large else 'small'} messages on chain within 60 s",
-                    f"{len(arrived)} of {len(took)}, slowest {max(arrived, default=0):.0f} s",
+                    arrivals(took),
                     "all",
-                    len(arrived) == len(took),
+                    all_arrived(took),
                 )
 
             with self.if_stopped(row, judge):
@@ -1358,7 +1419,7 @@ class IsolationRehearsal(Rehearsal):
 
         for name in ("d1", "d2"):
             self.dhts[name] = net.create_dht_node()
-        for name in (*self.seats, *self.outsiders, "p"):
+        for name in (*self.seats, *self.outsiders, *self.public):
             node = net.create_full_node()
             for dht in self.dhts.values():
                 node.announce_to(dht)
@@ -1676,25 +1737,116 @@ class IsolationRehearsal(Rehearsal):
         row.at_most("longest time without a new block", interval, INTERVAL)
         await self.isolated(["v4"], emptied + 1, SETTLE + 300)
 
+    async def through(self, node: PublicNode, name: str, wallets: Sequence[WalletV1]):
+        """Sends a message through a public node every few seconds until `node.until`, and looks when
+        it has a new block, until all messages are decided."""
+        free = list(wallets)
+        machine = self.machines[name]
+        messages: set[asyncio.Task[None]] = set()
+
+        async def one(wallet: WalletV1):
+            try:
+                async with asyncio.timeout(LOOK):
+                    number, body = await self.small_message(wallet)
+            except Exception as error:
+                self.note(f"no message through {name}, its number is not known: {error!r}")
+                free.append(wallet)
+                return
+            if time.time() >= node.until:
+                return
+            node.sent.append(message := Sent(time.time()))
+            if await self.handed_in(wallet.send_external(body=body)) is False:
+                message.took = math.inf
+            else:
+                message.took = await self.arrival(wallet, number, message.at, SINGLE)
+            if message.took is not None:
+                free.append(wallet)
+
+        async def look():
+            height = 0
+            while True:
+                seen = machine.fresh_height()
+                if seen is not None and (not node.seen or seen[0] > node.seen[-1]):
+                    node.seen.append(seen[0])
+                    if seen[1] > height:
+                        height = seen[1]
+                        node.blocks.append(seen[0])
+                    node.in_step = seen[1] >= self.chain.best[-1] - IN_STEP
+                await asyncio.sleep(0.2)
+
+        looking = asyncio.create_task(look())
+        try:
+            while time.time() < node.until:
+                if free:
+                    messages.add(asyncio.create_task(one(free.pop(0))))
+                await asyncio.sleep(EVERY)
+            # Each one ends by itself in this time.
+            latest = time.time() + SINGLE + 2 * LOOK
+            while time.time() < latest and not all(task.done() for task in messages):
+                await asyncio.sleep(0.5)
+        finally:
+            node.watched = time.time()
+            await ended(looking, *messages)
+
+    async def way_in_without_a_relay(
+        self, row: Row, back: float, old: PublicNode, watching: asyncio.Task[None]
+    ):
+        """All validators are back in the public network, and there is still no relay. Users have to
+        get in, and to see the chain, through a node that was there all the time and through one that
+        is started now."""
+        old.ready = back
+        new = PublicNode("p2, started after the return")
+
+        def judge(trial: Row):
+            for node in (old, new):
+                judge_way_in(trial, node, back, time.time())
+
+        with self.if_stopped(row, judge):
+            started = await self.start("p2")
+            async with self.machines["p2"].client_lock:
+                client = await self.machines["p2"].node.toslib_client()
+            wallets = [WalletV1(client, w.address, w.key) for w in self.users[12:]]
+            also = asyncio.create_task(self.through(new, "p2", wallets))
+            try:
+                while not new.in_step and time.time() < started + CATCH_UP:
+                    await asyncio.sleep(0.2)
+                new.ready = time.time() if new.in_step else None
+                took = new.ready and new.ready - started
+                row.at_most("p2, from its start until it is in step", took or math.inf, CATCH_UP)
+                old.until = new.until = max(back, new.ready or 0) + WAY_IN + LASTS
+                _ = await asyncio.gather(watching, also)
+            finally:
+                await ended(watching, also)
+        judge(row)
+
     async def a8_no_relay(self):
         a6, a7, a8 = (self.row(name) for name in ("A6", "A7", "A8"))
         begun = time.time()
         _ = self.meanwhile(a8, (), begun)
+        await self.halt("p2")
         stopped = await self.halt(*self.relays)
         if self.with_red:
             await self.until(stopped + 5)
             refused = self.refused
             took = await self.send_round(False, 35)
             inside_still = self.leavers(self.genesis_seats, begun).none
-            arrived = sum(t is not None for t in took)
-            # A message that the public node refused would prove nothing about the relays.
-            caught = None if self.refused > refused else inside_still and arrived == 0
-            a6.red("messages on chain without a relay", arrived, caught)
-        backs = await self.returns_in_time(
-            *(a8, self.genesis_seats, begun, lambda: 120),
-            *("{}, from the stop to its return", lambda at: at - stopped, 50, 63),
-            *(lambda reason: reason.startswith("relay"), "relay"),
-        )
+            caught = none_arrived(took)
+            # A message that the public node did not take would prove nothing about the relays. One
+            # that arrived is enough, whatever became of the others.
+            if caught is not False:
+                caught = None if self.refused > refused else inside_still and caught
+            a6.red("messages on chain without a relay", arrivals(took), caught)
+        old = PublicNode("p, which ran all the time")
+        watching = asyncio.create_task(self.through(old, "p", self.users[:12]))
+        try:
+            backs = await self.returns_in_time(
+                *(a8, self.genesis_seats, begun, lambda: 120),
+                *("{}, from the stop to its return", lambda at: at - stopped, 50, 63),
+                *(lambda reason: reason.startswith("relay"), "relay"),
+            )
+        except BaseException:
+            await ended(watching)
+            raise
         reasons = {name: back[1] if back else "none" for name, back in backs.items()}
         a7.red("without the second relay nobody stays", reasons, all(backs.values()))
         a8.red(
@@ -1703,21 +1855,19 @@ class IsolationRehearsal(Rehearsal):
             any(c.what == "returns with one relay left" and c.good for c in a7.checks),
         )
         last = max((back[0] for back in backs.values() if back), default=time.time())
-        found: dict[str, bool | None] = {}
-        while time.time() < last + 120 and not (found and all(found.values())):
-            found = await self.in_dht(self.genesis_seats)
-        a8.check("addresses in the DHT within 2 min", found, "all", all(found.values()))
-        # A node hands on a message once. So these are new ones, with the numbers of the lost ones.
-        took = []
-
-        def judge(row: Row):
-            arrived = sum(t is not None for t in took)
-            what = "messages on chain now, still without a relay"
-            row.check(what, arrived, "24", arrived == len(took))
-
-        with self.if_stopped(a8, judge):
-            _ = await self.send_round(False, seen=took)
-        judge(a8)
+        # At the same time: the way in may take longer than the two minutes for the addresses.
+        looking = asyncio.create_task(self.found_again(self.genesis_seats, last + 120))
+        try:
+            await self.way_in_without_a_relay(a8, last, old, watching)
+            found = await looking
+        finally:
+            await ended(looking, watching)
+        a8.check(
+            "addresses in the DHT within 2 min",
+            found or "not looked up",
+            "all",
+            all(found.values()) if found else None,
+        )
         interval = self.chain.interval(begun, time.time())
         a8.at_most("longest time without a new block", interval, INTERVAL)
         started = await self.start(*self.relays)
@@ -2069,16 +2219,13 @@ class IsolationRehearsal(Rehearsal):
         async def single(wallet: WalletV1, number: int, body: Cell):
             nonlocal refused
             sent = time.time()
-            try:
-                async with asyncio.timeout(SINGLE):
-                    await wallet.send_external(body=body)
-            except Exception as error:
-                self.note(f"a message is refused: {error!r}")
+            taken = await self.handed_in(wallet.send_external(body=body))
+            if taken:
+                out.append(time.time())
+            else:
                 refused += 1
-                took.append(None)
-                return
-            out.append(time.time())
-            took.append(await self.arrival(wallet, number, sent, SINGLE))
+            result = math.inf if taken is False else None
+            took.append(result or await self.arrival(wallet, number, sent, SINGLE))
 
         operator = self.operators[seat]
         with self.if_stopped(row, judge):

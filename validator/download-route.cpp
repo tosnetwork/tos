@@ -126,7 +126,7 @@ void Neighbour::query_success(double t) {
 }
 
 void Neighbour::query_failed() {
-  unreliability++;
+  unreliability = std::min(unreliability + 1, DownloadRoute::max_unreliability());
 }
 
 void Neighbour::update_roundtrip(double t) {
