@@ -12,10 +12,11 @@ import random
 import re
 import stat
 import struct
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from statistics import fmean, stdev
@@ -352,7 +353,9 @@ class Chain:
 
     def __init__(self):
         self.best: dict[int, int] = {-1: 0, 0: 0}
+        # When each got a new best height, and which one.
         self.grew: dict[int, list[float]] = {-1: [], 0: []}
+        self.tops: dict[int, list[int]] = {-1: [], 0: []}
         self.asked: list[float] = []
         self.hashes: dict[int, bytes] = {}
 
@@ -365,6 +368,7 @@ class Chain:
             if height > self.best[chain]:
                 self.best[chain] = height
                 self.grew[chain].append(at)
+                self.tops[chain].append(height)
 
     @staticmethod
     def longest(times: list[float], start: float, end: float) -> float:
@@ -375,6 +379,22 @@ class Chain:
         """The longest time in which one of the chains did not grow; None if nobody looked."""
         worst = max(self.longest(self.grew[chain], start, end) for chain in (-1, 0))
         return None if self.longest(self.asked, start, end) > INTERVAL / 2 else worst
+
+    def watched(self, start: float, end: float) -> bool:
+        """Whether somebody read the heights all the time, also just before and at the end."""
+        first = bisect_right(self.asked, start)
+        inside = self.asked[max(0, first - 1) : bisect_right(self.asked, end)]
+        if not first or start - inside[0] > INTERVAL / 2:
+            return False
+        return self.longest(inside, start, end) <= INTERVAL / 2
+
+    def heights(self, chain: int, start: float, end: float) -> range | None:
+        """The blocks that the chain got in that time, from what the nodes answered and from no
+        log. None if nobody looked for a while, so that the first or the last is not known."""
+        first, last = (bisect_right(self.grew[chain], at) for at in (start, end))
+        if not first or not self.watched(start, end):
+            return None
+        return range(self.tops[chain][first - 1] + 1, self.tops[chain][last - 1] + 1)
 
 
 # How the consensus went, from the session logs of the validators.
@@ -465,17 +485,22 @@ class Consensus:
             if event["vote"]["@type"] == "consensus.simplex.finalizeVote":
                 first(self.final, event["vote"]["id"]["slot"])
 
-    def masterchain(self, start: float, end: float) -> dict[int, Slot | None]:
-        """The masterchain blocks of that time and where the consensus agreed on them. None if no
-        log says it: a height between two others was there all the same."""
+    def slots(self, chain: int) -> dict[int, Slot]:
+        """Where the consensus agreed on each block of the chain, as far as the logs say it."""
         found: dict[int, Slot] = {}
-        for slot, at in self.accepted.items():
+        for slot in self.accepted:
             block = self.blocks.get(slot)
-            if block and block[0] == -1 and start <= at <= end:
+            if block and block[0] == chain:
                 found.setdefault(block[1], slot)
-        if not found:
-            return {}
-        return {height: found.get(height) for height in range(min(found), max(found) + 1)}
+        return found
+
+    def holds(self, record: Mapping[int, range | None]) -> bool:
+        """Whether the logs have come to every block that the chains got in that time. What is
+        not in them yet would otherwise be left out unseen."""
+        return all(
+            heights is not None and self.slots(chain).keys() >= set(heights)
+            for chain, heights in record.items()
+        )
 
     def forget(self, before: float):
         """Drops what is older, for a run of many hours."""
@@ -529,8 +554,17 @@ class Consensus:
         slots = {slot for slot, at in self.accepted.items() if start <= at <= end}
         return all(len(slots & self.accepted_by[name]) >= 0.95 * len(slots) for name in names)
 
-    def period(self, name: str, others: Sequence[str], start: float, end: float) -> Period:
-        if not self.accepted or not others or not self.spoke(others, start, end):
+    def period(
+        self,
+        name: str,
+        others: Sequence[str],
+        start: float,
+        end: float,
+        record: Mapping[int, range | None],
+    ) -> Period:
+        """`record` has the blocks of both chains in that time, from another source."""
+        complete = self.accepted and others and self.spoke(others, start, end)
+        if not complete or not self.holds(record):
             nothing = {-1: None, 0: None}
             return Period(None, 0, 0, dict(nothing), dict(nothing), None)
         # A block that it did not receive or did not vote for took it longer than any other.
@@ -684,17 +718,19 @@ class Tally:
     late: int = 0
     # It did not vote.
     silent: int = 0
+    # Its signature is not in the certificate, and its log does not come to that block.
+    unlogged: int = 0
     # The certificate was not found in this store.
     unknown: int = 0
 
     @property
     def total(self) -> int:
-        return self.counted + self.late + self.silent + self.unknown
+        return self.counted + self.late + self.silent + self.unlogged + self.unknown
 
     @property
     def least(self) -> float:
         """The share without its signature, if every certificate that was not found has it."""
-        return (self.late + self.silent) / self.total
+        return (self.late + self.silent + self.unlogged) / self.total
 
     @property
     def most(self) -> float:
@@ -706,17 +742,21 @@ class Tally:
             self.counted + other.counted,
             self.late + other.late,
             self.silent + other.silent,
+            self.unlogged + other.unlogged,
             self.unknown + other.unknown,
         )
 
     def without_signatures(self, share: float) -> "Tally":
         """For the red control."""
         gone = min(self.counted, math.ceil(self.total * share))
-        return Tally(self.counted - gone, self.late, self.silent + gone, self.unknown)
+        return replace(self, counted=self.counted - gone, silent=self.silent + gone)
 
 
 def tally(
-    heights: Iterable[int], voted: Collection[int], stores: Iterable[Mapping[int, bool]]
+    heights: Iterable[int],
+    voted: Collection[int],
+    unlogged: Collection[int],
+    stores: Iterable[Mapping[int, bool]],
 ) -> Tally:
     """`stores` say of each certificate that was found whether its signature is in it. The stores
     hold different sets of signatures for one block. So what is missing in one of them is not
@@ -732,6 +772,8 @@ def tally(
                 result.counted += 1
             elif height in voted:
                 result.late += 1
+            elif height in unlogged:
+                result.unlogged += 1
             else:
                 result.silent += 1
     return result

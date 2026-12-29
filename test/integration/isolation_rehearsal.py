@@ -202,9 +202,11 @@ class Seen:
     end: float
     # Of the uplink of v1.
     sent: float
-    # The masterchain blocks, and for which of them v1 cast its final vote.
+    # The masterchain blocks, from what the nodes answered.
     heights: list[int]
+    # For which of them v1 cast its final vote, and to which its log has not come yet.
     voted: list[int]
+    unlogged: set[int]
     # How long after the first of the three others, in seconds.
     late: list[float]
 
@@ -1870,17 +1872,21 @@ class IsolationRehearsal(Rehearsal):
 
     async def look(self, start: float, end: float, sent: int) -> Look:
         """What happened to v1 and to the network in that time."""
-        # The validators write their session logs with a delay.
-        await self.until(end + 30)
+        record = {chain: self.chain.heights(chain, start, end) for chain in (-1, 0)}
         machines = [self.machines[name] for name in self.seats]
-        for machine in machines:
-            machine.read_logs()
+        # The validators write their session logs with a delay.
+        for delay in (30, 60, 90):
+            await self.until(end + delay)
+            for machine in machines:
+                machine.read_logs()
+            if self.consensus.holds(record):
+                break
         if self.consensus.unread or not all(machine.sessions.complete for machine in machines):
             raise Stopped("a session log has a hole")
         # What v1 is compared with comes from the three others only.
         others = self.others("v1")
         return Look(
-            self.consensus.period("v1", others, start, end),
+            self.consensus.period("v1", others, start, end, record),
             behind(self.looks, "v1", others, start, end),
             sent / (UPLINK * (end - start)),
         )
@@ -1963,6 +1969,7 @@ class IsolationRehearsal(Rehearsal):
             f"in the certificate {whole.counted / whole.total:.4f}, "
             f"cast but not among the three {whole.late / whole.total:.4f}, "
             f"not cast {whole.silent / whole.total:.4f}, "
+            f"not in its log {whole.unlogged / whole.total:.4f}, "
             f"certificate not found {whole.unknown / whole.total:.4f}"
         )
         if late:
@@ -1985,7 +1992,7 @@ class IsolationRehearsal(Rehearsal):
                 {height: "v1" in names for height, names in found.items()}
                 for found in self.certificates.values()
             )
-            return tally(seen.heights, seen.voted, stores)
+            return tally(seen.heights, set(seen.voted), seen.unlogged, stores)
 
         return [pair and (one(pair[0]), one(pair[1])) for pair in self.seen]
 
@@ -2035,21 +2042,18 @@ class IsolationRehearsal(Rehearsal):
         if self.consensus.unread or not all(machine.sessions.complete for machine in machines):
             return f"a session log has a hole in pair {number}"
         both: list[Seen] = []
+        problems: list[str] = []
         for loaded in (False, True):
             start, end, sent = found[loaded]
-            slots = self.consensus.masterchain(start, end)
-            decided = self.consensus.decided
-            voted: list[int] = []
-            late: list[float] = []
-            for height, slot in slots.items():
-                if slot is None or slot not in decided["v1"]:
-                    continue
-                voted.append(height)
-                if first := [decided[name][slot] for name in OTHER_THREE if slot in decided[name]]:
-                    late.append(decided["v1"][slot] - min(first))
             share = sent / (UPLINK * (end - start))
-            both.append(Seen(start, end, share, list(slots), voted, late))
-        problems = [] if both[0].heights and both[1].heights else ["no blocks"]
+            heights = self.chain.heights(-1, start, end)
+            if heights is None:
+                problems.append(f"nobody read the heights for {INTERVAL / 2} s")
+            elif not heights:
+                problems.append("no blocks")
+            known = list(heights or ())
+            both.append(Seen(start, end, share, known, [], set(known), []))
+        self.match_votes(both)
         start, end, _ = found[True]
         counts = await asyncio.to_thread(self.asked, start, end)
         for what, measured, limit, good in self.load_checks(both[1].sent, counts, start, end):
@@ -2058,20 +2062,37 @@ class IsolationRehearsal(Rehearsal):
         record = {
             "pair": number,
             "quiet_first": quiet,
-            "quiet": asdict(both[0]),
-            "loaded": asdict(both[1]),
+            "quiet": asdict(both[0]) | {"unlogged": sorted(both[0].unlogged)},
+            "loaded": asdict(both[1]) | {"unlogged": sorted(both[1].unlogged)},
             "load": counts,
             "problems": problems,
         }
         with (self.out / "pairs.jsonl").open("a") as file:
             _ = file.write(json.dumps(record) + "\n")
         await self.read_certificates()
-        # A minute, for what is in the logs only now.
-        self.consensus.forget(min(start, found[False][0]) - 60)
+        # What the logs of the last pair did not have may be there now.
+        last = self.seen[-2] if len(self.seen) > 1 else None
+        self.match_votes(last or ())
+        self.consensus.forget(min(seen.start for seen in both) - 60)
         if problems:
             return f"pair {number} was not measured: {'; '.join(problems)}"
         self.seen[-1] = (both[0], both[1])
         return ""
+
+    def match_votes(self, periods: Iterable[Seen]):
+        """Which blocks v1 voted for, as far as its log goes. The blocks are known without it."""
+        slots, decided = self.consensus.slots(-1), self.consensus.decided
+        for seen in periods:
+            for height in sorted(seen.unlogged):
+                slot = slots.get(height)
+                if slot is None or slot not in self.consensus.accepted_by["v1"]:
+                    continue
+                seen.unlogged.remove(height)
+                if slot not in decided["v1"]:
+                    continue
+                seen.voted.append(height)
+                if first := [decided[name][slot] for name in OTHER_THREE if slot in decided[name]]:
+                    seen.late.append(decided["v1"][slot] - min(first))
 
     async def read_certificates(self):
         """Whose signatures are in the certificates that the three others have stored since."""

@@ -20,6 +20,8 @@ import isolation_evidence as evidence
 
 HERE = Path(__file__).resolve().parent
 OTHERS = ["v2", "v3", "v4"]
+# Heights that every log of the sessions below has.
+RECORD = {-1: range(25, 100)}
 
 
 class Namespaces(unittest.TestCase):
@@ -373,7 +375,7 @@ class ConsensusOfFour(unittest.TestCase):
         return evidence.Look(period, [0, 0, 1], 0.9)
 
     def test_a_quiet_time(self):
-        period = self.session().period("v1", OTHERS, 10, 190)
+        period = self.session().period("v1", OTHERS, 10, 190, RECORD)
         self.assertAlmostEqual(period.receive_to_vote or 0, 0.1)
         self.assertAlmostEqual(period.received_to_final or 0, 0.3)
         self.assertAlmostEqual(period.interval[-1] or 0, 0.5)
@@ -384,20 +386,22 @@ class ConsensusOfFour(unittest.TestCase):
     def test_its_window_is_skipped(self):
         # Window 80 belongs to the first of the four.
         consensus = self.session(silent=range(160, 162))
-        self.assertEqual(consensus.period("v1", OTHERS, 10, 190).windows_skipped, 1)
-        self.assertEqual(consensus.period("v2", ["v1", "v3", "v4"], 10, 190).windows_skipped, 0)
+        self.assertEqual(consensus.period("v1", OTHERS, 10, 190, RECORD).windows_skipped, 1)
+        self.assertEqual(
+            consensus.period("v2", ["v1", "v3", "v4"], 10, 190, RECORD).windows_skipped, 0
+        )
 
     def test_what_the_load_may_cost(self):
-        quiet = self.session().period("v1", OTHERS, 10, 190)
+        quiet = self.session().period("v1", OTHERS, 10, 190, RECORD)
 
         def broken(look: evidence.Look) -> set[str]:
             lines = evidence.compare(self.look(quiet), look)
             return {what for what, _, _, good in lines if good is False}
 
         self.assertEqual(broken(self.look(quiet)), set())
-        slow = self.session(slow=0.05).period("v1", OTHERS, 10, 190)
+        slow = self.session(slow=0.05).period("v1", OTHERS, 10, 190, RECORD)
         self.assertEqual(broken(self.look(slow)), {"from a candidate to the vote, p95"})
-        halted = self.session(silent=range(160, 164)).period("v1", OTHERS, 10, 190)
+        halted = self.session(silent=range(160, 164)).period("v1", OTHERS, 10, 190, RECORD)
         self.assertIn("longest interval of chain -1", broken(self.look(halted)))
         self.assertIn("its windows without a block", broken(self.look(halted)))
 
@@ -406,7 +410,7 @@ class ConsensusOfFour(unittest.TestCase):
         whole = self.session()
         for silent in OTHERS:
             whole.accepted_by[silent].clear()
-            period = whole.period("v1", OTHERS, 10, 190)
+            period = whole.period("v1", OTHERS, 10, 190, RECORD)
             self.assertIsNone(period.receive_to_vote)
             self.assertIsNone(period.received_to_final)
             self.assertEqual((period.interval[-1], period.longest[-1]), (None, None))
@@ -418,9 +422,9 @@ class ConsensusOfFour(unittest.TestCase):
         consensus = self.session()
         for slot in range(100, 140):
             del consensus.voted["v1"]["s", slot]
-        quiet = self.session().period("v1", OTHERS, 10, 190)
+        quiet = self.session().period("v1", OTHERS, 10, 190, RECORD)
         lines = evidence.compare(
-            self.look(quiet), self.look(consensus.period("v1", OTHERS, 10, 190))
+            self.look(quiet), self.look(consensus.period("v1", OTHERS, 10, 190, RECORD))
         )
         broken = {what for what, _, _, good in lines if good is False}
         self.assertEqual(broken, {"from a candidate to the vote, p95"})
@@ -428,13 +432,13 @@ class ConsensusOfFour(unittest.TestCase):
     def test_it_never_spoke_in_a_session(self):
         consensus = self.session(silent=range(160, 162))
         del consensus.sessions["s"].places["v1"]
-        self.assertEqual(consensus.period("v1", OTHERS, 10, 190).windows_skipped, 1)
+        self.assertEqual(consensus.period("v1", OTHERS, 10, 190, RECORD).windows_skipped, 1)
         del consensus.sessions["s"].places["v2"]
-        self.assertIsNone(consensus.period("v1", OTHERS, 10, 190).skipped)
+        self.assertIsNone(consensus.period("v1", OTHERS, 10, 190, RECORD).skipped)
 
     def test_not_measured(self):
-        quiet = self.session().period("v1", OTHERS, 10, 190)
-        nothing = evidence.Consensus().period("v1", OTHERS, 10, 190)
+        quiet = self.session().period("v1", OTHERS, 10, 190, RECORD)
+        nothing = evidence.Consensus().period("v1", OTHERS, 10, 190, RECORD)
         lines = evidence.compare(self.look(quiet), evidence.Look(nothing, None, 0.0))
         self.assertEqual({good for *_, good in lines}, {None})
 
@@ -489,7 +493,7 @@ class Signatures(unittest.TestCase):
 
         def period(share: float) -> Tally:
             without = round(share * self.TOTAL)
-            return Tally(self.TOTAL - without - unknown, without, 0, unknown)
+            return Tally(self.TOTAL - without - unknown, without, unknown=unknown)
 
         return period(quiet), period(quiet + loss)
 
@@ -557,7 +561,7 @@ class Signatures(unittest.TestCase):
                     for height in without[: 24 if loaded else 0]:
                         _ = store.pop(height)
                     stores.append(store)
-                both.append(evidence.tally(heights, set(heights), stores))
+                both.append(evidence.tally(heights, set(heights), (), stores))
             pairs.append((both[0], both[1]))
         found = [
             (loaded.late / (loaded.total - loaded.unknown) - quiet.late / quiet.total)
@@ -580,16 +584,20 @@ class Signatures(unittest.TestCase):
         for number, pair in enumerate(pairs):
             assert pair is not None
             quiet, loaded = pair
-            pairs[number] = (Tally(quiet.counted - 75, quiet.late, 0, 75), loaded)
+            pairs[number] = (Tally(quiet.counted - 75, quiet.late, unknown=75), loaded)
         self.assertIsNone(evidence.judge_signatures(pairs))
 
     def test_what_became_of_each_vote(self):
         stores = [{1: True, 2: False, 3: False}, {1: True, 2: True}]
-        found = evidence.tally([1, 2, 3], {1, 2}, stores)
+        found = evidence.tally([1, 2, 3], {1, 2}, (), stores)
         self.assertEqual(found, Tally(counted=3, late=1, silent=1, unknown=1))
         self.assertAlmostEqual(found.least, 2 / 6)
         self.assertAlmostEqual(found.most, 3 / 6)
-        self.assertEqual(evidence.tally([1], set(), [{}, {}, {}]), Tally(unknown=3))
+        # A log that does not come to a block says nothing about the vote, and hides no loss.
+        found = evidence.tally([1, 2, 3], {2}, {3}, stores)
+        self.assertEqual(found, Tally(counted=3, late=1, unlogged=1, unknown=1))
+        self.assertAlmostEqual(found.least, 2 / 6)
+        self.assertEqual(evidence.tally([1], set(), {1}, [{}, {}, {}]), Tally(unknown=3))
 
     def test_a_pair_that_was_not_measured(self):
         good = self.look(0.0, 0.01)
@@ -656,35 +664,80 @@ class Signatures(unittest.TestCase):
 
 
 class HeightsAndVotes(unittest.TestCase):
-    @staticmethod
-    def consensus() -> evidence.Consensus:
+    def consensus(self) -> evidence.Consensus:
         found = evidence.Consensus()
+        self.log(found, range(1, 11))
+        return found
 
+    @staticmethod
+    def log(found: evidence.Consensus, slots: range):
         def event(name: str, at: float, kind: str, **more: Any):
             line = {"id": "s", "events": [{"ts": at, "event": {"@type": kind, **more}}]}
             found.read(name, json.dumps({"@type": "consensus.stats.events", **line}).encode())
 
-        for slot in range(1, 11):
+        for slot in slots:
             block = {"id": {"workchain": -1, "seqno": 100 + slot}}
             for name in ("v1", *OTHERS):
                 at = {"id": {"slot": slot}}
                 event(name, slot, "consensus.stats.candidateReceived", block=block, **at)
-                # Nobody says anything of the seventh block.
-                if slot != 7:
-                    event(name, slot + 0.2, "consensus.stats.blockAccepted", **at)
+                event(name, slot + 0.2, "consensus.stats.blockAccepted", **at)
                 if name != "v1" or slot % 2:
                     vote = {"@type": "consensus.simplex.finalizeVote", **at}
                 else:
                     vote = {"@type": "consensus.simplex.skipVote", "slot": slot}
                 event(name, slot + 0.1, "consensus.simplex.stats.voted", vote=vote)
-        return found
 
-    def test_no_height_is_left_out(self):
-        found = self.consensus().masterchain(0, 20)
-        self.assertEqual(list(found), list(range(101, 111)))
-        self.assertIsNone(found[107])
-        self.assertEqual(found[101], ("s", 1))
-        self.assertEqual(self.consensus().masterchain(50, 60), {})
+    @staticmethod
+    def chain() -> evidence.Chain:
+        """A look at the heights each second, and with each a new block until the tenth."""
+        chain = evidence.Chain()
+        for at in range(30):
+            height = min(100 + at, 110)
+            chain.seen(at + 0.5, height, bytes([height]), height)
+        return chain
+
+    def test_heights_come_from_the_chain(self):
+        chain = self.chain()
+        self.assertEqual(chain.heights(-1, 2.5, 8.6), range(103, 109))
+        self.assertEqual(chain.heights(-1, 15, 20), range(111, 111))
+
+    def test_an_edge_that_nobody_saw(self):
+        chain = self.chain()
+        self.assertIsNone(chain.heights(-1, 0.2, 8))
+        for late in (32.5, 40):
+            self.assertIsNone(chain.heights(-1, 5, late))
+        self.assertIsNone(evidence.Chain().heights(-1, 5, 8))
+        holed = evidence.Chain()
+        for at in range(30):
+            if at not in (3, 4, 5):
+                holed.seen(at, 100 + at, bytes([at]), at)
+        # The hole is within, just before the start, and just before the end.
+        for start, end in ((0, 20), (5.8, 20), (0, 5.8)):
+            with self.subTest((start, end)):
+                self.assertIsNone(holed.heights(-1, start, end))
+        self.assertEqual(holed.heights(-1, 7, 20), range(108, 121))
+
+    def test_late_lines_at_the_edges(self):
+        """The logs have only the middle at first. The blocks at both edges count all the same,
+        and the lines that come later change nothing about how many there are."""
+        heights = self.chain().heights(-1, 0.5, 20)
+        assert heights is not None
+        self.assertEqual(heights, range(101, 111))
+        store = {height: 103 <= height <= 108 for height in heights}
+        found = evidence.Consensus()
+        for part, unlogged in ((range(3, 9), {101, 102, 109, 110}), (range(1, 11), set[int]())):
+            self.log(found, part)
+            self.assertEqual(set(heights) - found.slots(-1).keys(), unlogged)
+            self.assertIs(found.holds({-1: heights}), not unlogged)
+            tally = evidence.tally(heights, (), unlogged, [store] * 3)
+            self.assertEqual((tally.total, tally.counted), (30, 18))
+            self.assertAlmostEqual(tally.least, 0.4)
+            period = found.period("v1", OTHERS, 0, 20, {-1: heights})
+            self.assertEqual(period.receive_to_vote is None, bool(unlogged))
+        self.assertFalse(found.holds({-1: None}))
+        # Certificates that nobody has at the edges are missing, not gone.
+        middle = {height: True for height in range(103, 109)}
+        self.assertEqual(evidence.tally(heights, (), (), [middle]).unknown, 4)
 
     def test_final_votes(self):
         found = self.consensus()
@@ -695,9 +748,8 @@ class HeightsAndVotes(unittest.TestCase):
 
     def test_forget(self):
         found = self.consensus()
-        before = found.masterchain(8, 20)
         found.forget(8)
-        self.assertEqual(found.masterchain(0, 20), before)
+        self.assertEqual(list(found.slots(-1)), [108, 109, 110])
         for left in (found.accepted, found.blocks, found.received["v1"], found.decided["v2"]):
             self.assertEqual(sorted(slot for _, slot in left), [8, 9, 10])
 
