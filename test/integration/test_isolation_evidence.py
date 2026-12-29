@@ -20,6 +20,7 @@ from typing import Any, override
 import isolation_evidence as evidence
 
 HERE = Path(__file__).resolve().parent
+OTHERS = ["v2", "v3", "v4"]
 
 
 class Namespaces(unittest.TestCase):
@@ -218,6 +219,26 @@ class Logs(unittest.TestCase):
         self.assertEqual(self.tail.lines(), [b"x"])
         self.assertIsNone(self.judged())
 
+    def test_cut_and_then_longer_than_before(self):
+        """With and without the same first lines, and for more than what is remembered."""
+        for keep, before in ((0, 1), (3, 1), (3, 4000), (3500, 4000)):
+            with self.subTest(keep=keep, before=before):
+                self.setUp()
+                self.write("".join(f"line {n}\n" for n in range(before + 3)))
+                self.tail.lines()
+                self.assertTrue(self.tail.complete)
+                start = "".join(f"line {n}\n" for n in range(keep))
+                self.path.write_text(start + "back to the public network\n" + "isolated\n" * 9000)
+                self.assertIn(b"back to the public network", self.tail.lines())
+                self.assertFalse(self.tail.complete)
+                self.assertIsNone(self.judged())
+
+    def test_a_long_log_that_only_grows(self):
+        for part in range(50):
+            self.write(f"line {part} " + "x" * 500 + "\n")
+            self.assertEqual(len(self.tail.lines()), 1)
+        self.assertTrue(self.tail.complete)
+
     def test_a_return_that_was_seen_counts_in_any_case(self):
         self.assertIs(evidence.Returns(["v1: relay"], False).none, False)
 
@@ -298,7 +319,7 @@ class ConsensusOfFour(unittest.TestCase):
         return evidence.Look(period, [0, 0, 1], 0.9)
 
     def test_a_quiet_time(self):
-        period = self.session().period("v1", 10, 190)
+        period = self.session().period("v1", OTHERS, 10, 190)
         self.assertAlmostEqual(period.receive_to_vote or 0, 0.1)
         self.assertAlmostEqual(period.received_to_final or 0, 0.3)
         self.assertAlmostEqual(period.interval[-1] or 0, 0.5)
@@ -309,26 +330,57 @@ class ConsensusOfFour(unittest.TestCase):
     def test_its_window_is_skipped(self):
         # Window 80 belongs to the first of the four.
         consensus = self.session(silent=range(160, 162))
-        self.assertEqual(consensus.period("v1", 10, 190).windows_skipped, 1)
-        self.assertEqual(consensus.period("v2", 10, 190).windows_skipped, 0)
+        self.assertEqual(consensus.period("v1", OTHERS, 10, 190).windows_skipped, 1)
+        self.assertEqual(consensus.period("v2", ["v1", "v3", "v4"], 10, 190).windows_skipped, 0)
 
     def test_what_the_load_may_cost(self):
-        quiet = self.session().period("v1", 10, 190)
+        quiet = self.session().period("v1", OTHERS, 10, 190)
 
         def broken(look: evidence.Look) -> set[str]:
             lines = evidence.compare(self.look(quiet), look)
             return {what for what, _, _, good in lines if good is False}
 
         self.assertEqual(broken(self.look(quiet)), set())
-        slow = self.session(slow=0.05).period("v1", 10, 190)
+        slow = self.session(slow=0.05).period("v1", OTHERS, 10, 190)
         self.assertEqual(broken(self.look(slow)), {"from a candidate to the vote, p95"})
-        halted = self.session(silent=range(160, 164)).period("v1", 10, 190)
+        halted = self.session(silent=range(160, 164)).period("v1", OTHERS, 10, 190)
         self.assertIn("longest interval of chain -1", broken(self.look(halted)))
         self.assertIn("its windows without a block", broken(self.look(halted)))
 
+    def test_the_others_are_silent(self):
+        """The network must not be judged by the loaded validator alone."""
+        whole = self.session()
+        for silent in OTHERS:
+            whole.accepted_by[silent].clear()
+            period = whole.period("v1", OTHERS, 10, 190)
+            self.assertIsNone(period.receive_to_vote)
+            self.assertIsNone(period.received_to_final)
+            self.assertEqual((period.interval[-1], period.longest[-1]), (None, None))
+            self.assertIsNone(period.skipped)
+            whole = self.session()
+
+    def test_it_did_not_vote(self):
+        """A vote that never came must not make the others look quick."""
+        consensus = self.session()
+        for slot in range(100, 140):
+            del consensus.voted["v1"]["s", slot]
+        quiet = self.session().period("v1", OTHERS, 10, 190)
+        lines = evidence.compare(
+            self.look(quiet), self.look(consensus.period("v1", OTHERS, 10, 190))
+        )
+        broken = {what for what, _, _, good in lines if good is False}
+        self.assertEqual(broken, {"from a candidate to the vote, p95"})
+
+    def test_it_never_spoke_in_a_session(self):
+        consensus = self.session(silent=range(160, 162))
+        del consensus.sessions["s"].places["v1"]
+        self.assertEqual(consensus.period("v1", OTHERS, 10, 190).windows_skipped, 1)
+        del consensus.sessions["s"].places["v2"]
+        self.assertIsNone(consensus.period("v1", OTHERS, 10, 190).skipped)
+
     def test_not_measured(self):
-        quiet = self.session().period("v1", 10, 190)
-        nothing = evidence.Consensus().period("v1", 10, 190)
+        quiet = self.session().period("v1", OTHERS, 10, 190)
+        nothing = evidence.Consensus().period("v1", OTHERS, 10, 190)
         lines = evidence.compare(self.look(quiet), evidence.Look(nothing, None, 0.0))
         self.assertEqual({good for *_, good in lines}, {None})
 
@@ -336,6 +388,37 @@ class ConsensusOfFour(unittest.TestCase):
         consensus = evidence.Consensus()
         consensus.read("v1", b'{"@type":"consensus.stats.events","id"')
         self.assertEqual(consensus.unread, 1)
+
+
+class BehindTheOthers(unittest.TestCase):
+    @staticmethod
+    def looks(*unread: str, since: int = 0, until: int = 100, late: int = 0):
+        """All at the height of the time in seconds, v1 `late` blocks behind."""
+        return [
+            (at + place / 10, name, at - (late if name == "v1" else 0))
+            for at in range(100)
+            for place, name in enumerate((*OTHERS, "v1"))
+            if name not in unread or not since <= at < until
+        ]
+
+    def behind(self, looks: list[tuple[float, str, int]]) -> list[int] | None:
+        return evidence.behind(looks, "v1", OTHERS, 10, 90)
+
+    def test_behind(self):
+        self.assertEqual(set(self.behind(self.looks()) or ()), {0})
+        self.assertEqual(set(self.behind(self.looks(late=7)) or ()), {7})
+
+    def test_only_the_loaded_one_can_be_read(self):
+        self.assertIsNone(self.behind(self.looks(*OTHERS, late=7)))
+        # Also from some moment on, when old heights of the others are still known.
+        self.assertIsNone(self.behind(self.looks(*OTHERS, since=30, late=7)))
+
+    def test_one_of_them_cannot_be_read(self):
+        for name in (*OTHERS, "v1"):
+            with self.subTest(name):
+                self.assertIsNone(self.behind(self.looks(name)))
+                self.assertIsNone(self.behind(self.looks(name, since=30, until=50)))
+                self.assertIsNotNone(self.behind(self.looks(name, since=30, until=35)))
 
 
 Pair = tuple[evidence.TimeBlocks, evidence.TimeBlocks]

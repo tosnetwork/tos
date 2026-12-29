@@ -23,6 +23,10 @@ from typing import Any, BinaryIO
 # which a counter or a state may go unread.
 INTERVAL = 5
 LONGEST_GAP = 10
+# Of a log, what is compared at each look to see that it is still the same.
+KNOWN_BYTES = 4096
+# Heights of two nodes are compared only if they were read within this time.
+TOGETHER = 3
 
 # The result.
 
@@ -184,6 +188,9 @@ class Tail:
         self.file: BinaryIO | None = None
         self.offset: int = 0
         self.rest: bytes = b""
+        # The first bytes, and those before the offset.
+        self.head: bytes = b""
+        self.last: bytes = b""
         # Something was written that this never saw.
         self.lost: bool = False
 
@@ -204,16 +211,34 @@ class Tail:
             self.file.close()
             self.file = None
 
+    def _same_so_far(self) -> bool:
+        """Whether what was read is still there. The log only grows; if it was cut in place, even
+        if it is longer again by now, its beginning or what is before the offset has changed."""
+        assert self.file is not None
+        for at, known in ((0, self.head), (self.offset - len(self.last), self.last)):
+            self.file.seek(at)
+            if self.file.read(len(known)) != known:
+                return False
+        return True
+
     def _read(self) -> bytes:
         assert self.file is not None
-        if os.fstat(self.file.fileno()).st_size < self.offset:
-            # It was cut short in place.
-            self.lost = True
-            self.offset = 0
         self.file.seek(self.offset)
         data = self.file.read()
+        # Checked after reading, so that these bytes are known to follow the earlier ones.
+        if not self._same_so_far():
+            self.lost = True
+            self._from_the_start()
+            self.file.seek(0)
+            data = self.file.read()
+        self.head += data[: KNOWN_BYTES - len(self.head)]
+        self.last = (self.last + data)[-KNOWN_BYTES:]
         self.offset += len(data)
         return data
+
+    def _from_the_start(self):
+        self.offset = 0
+        self.head = self.last = b""
 
     def lines(self) -> list[bytes]:
         if self.file is None:
@@ -231,7 +256,7 @@ class Tail:
                 self.lost = True
             self.file.close()
             self.file = self.path.open("rb")
-            self.offset = 0
+            self._from_the_start()
             data += self._read()
         whole, _, self.rest = (self.rest + data).rpartition(b"\n")
         return whole.splitlines()
@@ -365,6 +390,7 @@ class Consensus:
         self.voted: dict[str, dict[Slot, float]] = defaultdict(dict)
         # The first of all validators.
         self.accepted: dict[Slot, float] = {}
+        self.accepted_by: dict[str, set[Slot]] = defaultdict(set)
         self.final: dict[Slot, float] = {}
         self.blocks: dict[Slot, tuple[int, int]] = {}
         self.unread: int = 0
@@ -397,6 +423,7 @@ class Consensus:
                 self.blocks[session, slot] = (int(block["workchain"]), int(block["seqno"]))
         elif kind == "consensus.stats.blockAccepted":
             first(self.accepted, event["id"]["slot"])
+            self.accepted_by[name].add((session, event["id"]["slot"]))
         elif kind == "consensus.simplex.stats.voted":
             if event["vote"]["@type"] == "consensus.simplex.notarizeVote":
                 first(self.voted[name], event["vote"]["id"]["slot"])
@@ -404,9 +431,10 @@ class Consensus:
             if event["vote"]["@type"] == "consensus.simplex.finalizeVote":
                 first(self.final, event["vote"]["id"]["slot"])
 
-    def _windows(self, name: str, start: float, end: float) -> tuple[int, int]:
+    def _windows(self, name: str, start: float, end: float) -> tuple[int, int] | None:
         """The leader windows of this validator, and how many of them brought no block. Only
-        those between two blocks count: before and after them the session may not have run."""
+        those between two blocks count: before and after them the session may not have run. None if
+        its place in a session is not known."""
         slots: dict[str, set[int]] = defaultdict(set)
         for (session, slot), at in self.accepted.items():
             if start <= at <= end:
@@ -415,8 +443,12 @@ class Consensus:
         for session, found in slots.items():
             known = self.sessions[session]
             place = known.places.get(name, -1)
-            if place < 0 or not known.leaders or not known.slots_per_window:
-                continue
+            left = set(range(known.leaders)) - set(known.places.values())
+            if place < 0 and len(left) == 1:
+                # It never spoke in this session. The place is the one nobody else has.
+                place = left.pop()
+            if place < 0 or not known.slots_per_window:
+                return None
             fruitful = {slot // known.slots_per_window for slot in found}
             mine = [
                 window
@@ -427,11 +459,22 @@ class Consensus:
             skipped += sum(window not in fruitful for window in mine)
         return led, skipped
 
-    def period(self, name: str, start: float, end: float) -> Period:
+    def spoke(self, names: Iterable[str], start: float, end: float) -> bool:
+        """Whether the log of each of them has nearly all the blocks that any of them accepted. If
+        not, the times of the network would be those of the few that spoke."""
+        slots = {slot for slot, at in self.accepted.items() if start <= at <= end}
+        return all(len(slots & self.accepted_by[name]) >= 0.95 * len(slots) for name in names)
+
+    def period(self, name: str, others: Sequence[str], start: float, end: float) -> Period:
+        if not self.accepted or not others or not self.spoke(others, start, end):
+            nothing = {-1: None, 0: None}
+            return Period(None, 0, 0, dict(nothing), dict(nothing), None)
+        # A block that it did not receive or did not vote for took it longer than any other.
+        received, voted = self.received[name], self.voted[name]
         waits = [
-            at - self.received[name][slot]
-            for slot, at in self.voted[name].items()
-            if start <= at <= end and slot in self.received[name]
+            voted[slot] - received[slot] if slot in voted and slot in received else math.inf
+            for slot, at in self.accepted.items()
+            if start <= at <= end
         ]
         interval: dict[int, float | None] = {}
         longest: dict[int, float | None] = {}
@@ -454,18 +497,33 @@ class Consensus:
             for slot, at in self.final.items()
             if start <= at <= end and slot in firsts
         ]
-        led, skipped = self._windows(name, start, end)
+        led, skipped = self._windows(name, start, end) or (0, 0)
         return Period(share_of(waits), led, skipped, interval, longest, share_of(finals))
 
 
-def behind(heights: Sequence[tuple[float, str, int]], name: str, start: float, end: float):
-    """How far a validator was behind the best height seen by then, at each look at it."""
-    best, found = 0, []
+def behind(
+    heights: Sequence[tuple[float, str, int]],
+    name: str,
+    others: Sequence[str],
+    start: float,
+    end: float,
+) -> list[int] | None:
+    """How far a validator was behind the best of the others, at each look at it. Its own height
+    says nothing about that. None if there was a time without a look at it or at one of them."""
+    latest: dict[str, tuple[float, int]] = {}
+    times: list[float] = []
+    found: list[int] = []
     for at, who, height in heights:
-        best = max(best, height)
-        if who == name and start <= at <= end:
-            found.append(best - height)
-    return found
+        if at > end:
+            break
+        latest[who] = (at, height)
+        if who != name or at < start:
+            continue
+        fresh = [latest[o][1] for o in others if o in latest and at - latest[o][0] <= TOGETHER]
+        if others and len(fresh) == len(others):
+            times.append(at)
+            found.append(max(0, max(fresh) - height))
+    return found if Chain.longest(times, start, end) <= LONGEST_GAP else None
 
 
 @dataclass
@@ -485,7 +543,7 @@ def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
         return "not measured" if value is None else f"{value:.4g}"
 
     def line(what: str, a: float | None, b: float | None, limit: str, most: float | None):
-        good = None if a is None or b is None or most is None else b <= most
+        good = None if a is None or b is None or most in (None, math.inf) else b <= most
         return what, f"{shown(a)} without, {shown(b)} with load", limit, good
 
     def times(value: float | None, factor: float) -> float | None:

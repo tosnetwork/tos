@@ -377,6 +377,12 @@ class Machine:
     def log_complete(self) -> bool:
         return self.log.complete and not self.log_lost
 
+    def fresh_height(self) -> tuple[float, int, int] | None:
+        """The last height, if it was read not long ago."""
+        if self.height is None or time.time() - self.height[0] > LONGEST_GAP:
+            return None
+        return self.height
+
     def state(self) -> str | None:
         """What it said last, if that is not long ago."""
         if not self.states or time.time() - self.states[-1][0] > LONGEST_GAP:
@@ -756,7 +762,7 @@ class IsolationRehearsal(Rehearsal):
         """A validator that runs and has a height, to read the chain from."""
         best = self.chain.best[-1]
         for name in self.seats:
-            height = self.machines[name].height
+            height = self.machines[name].fresh_height()
             if name not in without and height and height[1] + 10 >= best:
                 return name
         raise Stopped("no validator to read the chain from")
@@ -1479,11 +1485,18 @@ class IsolationRehearsal(Rehearsal):
             self.machines[name].watch.is_back(time.time())
         return begun, time.time()
 
+    def best_without(self, name: str) -> int | None:
+        """The best height of the others that run. None if one of them was not read."""
+        others = [self.machines[n] for n in self.others(name) if self.machines[n].running]
+        heights = [machine.fresh_height() for machine in others]
+        known = [height[1] for height in heights if height]
+        return max(known) if known and len(known) == len(heights) else None
+
     async def level(self, name: str, since: float, timeout: float) -> float | None:
-        """When the node was within five masterchain blocks of the best."""
+        """When the node was within five masterchain blocks of the best of the others."""
         while time.time() < since + timeout:
-            height = self.machines[name].height
-            if height and height[0] > since and height[1] + 5 >= self.chain.best[-1]:
+            height, best = self.machines[name].fresh_height(), self.best_without(name)
+            if best and height and height[0] > since and height[1] + 5 >= best:
                 return height[0]
             await asyncio.sleep(0.3)
         return None
@@ -1526,9 +1539,9 @@ class IsolationRehearsal(Rehearsal):
             block_all_but(name, ())
             since = await self.start(name)
             await self.until(since + 30)
-            low = machine.height
+            low = machine.fresh_height()
             await self.until(since + 150)
-            high = machine.height
+            high = machine.fresh_height()
             still = None if low is None or high is None else low[1] == high[1]
             row.red("with everybody blocked the height stays", (low, high), still)
         if allowed is not None:
@@ -1540,13 +1553,16 @@ class IsolationRehearsal(Rehearsal):
             await self.start(name)
         level = await self.level(name, since, 600)
         row.at_most("until it is within 5 blocks", level and level - since, 600)
-        worst, looked = 0, time.time()
+        looked = time.time()
+        behind_by: list[int | None] = []
         while level is not None and time.time() < looked + 120:
-            height = machine.height
-            worst = max(worst, self.chain.best[-1] - (height[1] if height else 0))
+            height, best = machine.fresh_height(), self.best_without(name)
+            behind_by.append(None if height is None or best is None else best - height[1])
             await asyncio.sleep(1)
         if level is not None:
-            row.check("farthest behind in the 2 min after", worst, "at most 10 blocks", worst <= 10)
+            worst = max((n for n in behind_by if n is not None), default=0)
+            good = False if worst > 10 else None if None in behind_by else True
+            row.check("farthest behind in the 2 min after", worst, "at most 10 blocks", good)
         answers = (await self.sent("answers", {name: since}))[name]
         if allowed is not None:
             unblock(name)
@@ -1789,11 +1805,11 @@ class IsolationRehearsal(Rehearsal):
             machine.read_logs()
         if self.consensus.unread or not all(machine.sessions.complete for machine in machines):
             raise Stopped("a session log has a hole")
-        times = [at for at, name, _ in self.looks if name == "v1"]
-        covered = Chain.longest(times, start, end) <= LONGEST_GAP
+        # What v1 is compared with comes from the three others only.
+        others = self.others("v1")
         return Look(
-            self.consensus.period("v1", start, end),
-            behind(self.looks, "v1", start, end) if covered else None,
+            self.consensus.period("v1", others, start, end),
+            behind(self.looks, "v1", others, start, end),
             sent / (UPLINK * (end - start)),
         )
 
@@ -1902,6 +1918,8 @@ class IsolationRehearsal(Rehearsal):
         problems: list[str] = []
         for path, chain, n in there:
             right = block_ids(self.archive_of("p", chain, n).read_bytes())
+            if chain == -1 and len(right) != ARCHIVE:
+                raise Stopped("the public node itself has no whole archive")
             data = path.read_bytes()
             problems += [f"{path.name}: {problem}" for problem in archive_problems(data, right)]
             if self.with_red and path == there[0][0]:
