@@ -80,15 +80,17 @@ jobs:
 
       # The notes come from this workflow's commit on main, not from the tag:
       # they can then be reviewed after the commit to release is chosen. Notes
-      # written for another release are refused before anything is attested.
+      # written for another release, or naming another commit than the tag's,
+      # are refused before anything is attested.
       - name: Take the release notes for this tag from main
         env:
           TAG: ${{ inputs.tag }}
+          TAG_SHA: ${{ steps.tag.outputs.sha }}
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
           git show "$GITHUB_SHA:recent_changelog.md" > stage-notes.md
-          grep -qF "Tagged \`$TAG\`" stage-notes.md || { echo "recent_changelog.md on main is not for $TAG" >&2; exit 1; }
+          grep -qF "Tagged \`$TAG\` on commit \`$TAG_SHA\`" stage-notes.md || { echo "recent_changelog.md on main is not for $TAG at $TAG_SHA" >&2; exit 1; }
 
       - name: Hand the staged assets to the publishing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

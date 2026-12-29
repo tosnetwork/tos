@@ -675,7 +675,8 @@ requires of every new build input.
 
 The notes of a `v*` release are `recent_changelog.md` on `main`, not the copy
 in the tagged commit. Merge them there before step 3; the publisher refuses
-notes that do not contain ``Tagged `v<version>` ``.
+notes that do not contain ``Tagged `v<version>` on commit `<full commit id>` ``
+for the tag being released.
 
 1. Push the tag on the reviewed commit: `git tag v<version> <commit>` and
    `git push origin v<version>` (for Tol, `tol-v<version>`).

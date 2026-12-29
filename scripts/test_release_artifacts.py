@@ -1259,23 +1259,39 @@ class RepositoryConfigTest(unittest.TestCase):
             git(origin, "add", ".")
             git(origin, "commit", "-qm", "old")
             git(origin, "tag", "v1.1")
-            notes.write_text("Tagged `v1.1`. New.\n")
+            released = git(origin, "rev-parse", "HEAD")
+            expected = f"Tagged `v1.1` on commit `{released}`. New.\n"
+            notes.write_text(expected)
             git(origin, "commit", "-qam", "new")
-            main = git(origin, "rev-parse", "HEAD")
+            dispatched = git(origin, "rev-parse", "HEAD")
+            # main moves on after the dispatch; the run keeps its own commit.
+            notes.write_text("Tagged `v1.2`. Later.\n")
+            git(origin, "commit", "-qam", "later")
             url = origin.as_uri()
             clone = ["git", "clone", "-q", "--depth=1", "-b", "v1.1", url, str(checkout)]
             subprocess.run(clone, check=True, capture_output=True)
-            for tag, status in (("v1.1", 0), ("v1.0", 1), ("v1", 1), ("v1.1-1", 1)):
-                with self.subTest(tag=tag):
+            for tag, commit, status in (
+                ("v1.1", released, 0),
+                ("v1.1", dispatched, 1),
+                ("v1.0", released, 1),
+                ("v1", released, 1),
+                ("v1.1-1", released, 1),
+            ):
+                with self.subTest(tag=tag, commit=commit):
                     run = subprocess.run(
                         ["bash", "-c", script],
                         cwd=checkout,
-                        env={**os.environ, "TAG": tag, "GITHUB_SHA": main},
+                        env={
+                            **os.environ,
+                            "TAG": tag,
+                            "TAG_SHA": commit,
+                            "GITHUB_SHA": dispatched,
+                        },
                         capture_output=True,
                         text=True,
                     )
                     self.assertEqual(run.returncode, status, run.stderr)
-                    self.assertEqual((checkout / "stage-notes.md").read_text(), notes.read_text())
+                    self.assertEqual((checkout / "stage-notes.md").read_text(), expected)
 
     def test_release_workflows_write_into_directories_the_checkout_lacks(self) -> None:
         # collect and stage refuse an existing --out, and both run at the
