@@ -43,7 +43,7 @@ namespace tos {
 
 namespace overlay {
 
-enum class OverlayType { Public, FixedMemberList, CertificatedMembers };
+enum class OverlayType { Public, FixedMemberList, Semiprivate };
 
 class OverlayIdShort {
  public:
@@ -194,107 +194,6 @@ class Certificate {
   td::SharedSlice signature_;
 };
 
-class OverlayMemberCertificate {
- public:
-  OverlayMemberCertificate() {
-    expire_at_ = std::numeric_limits<td::int32>::max();
-  }
-  OverlayMemberCertificate(PublicKey signed_by, td::uint32 flags, td::int32 slot, td::int32 expire_at,
-                           td::BufferSlice signature)
-      : signed_by_(std::move(signed_by))
-      , flags_(flags)
-      , slot_(slot)
-      , expire_at_(expire_at)
-      , signature_(std::move(signature)) {
-  }
-  OverlayMemberCertificate(const OverlayMemberCertificate &other)
-      : signed_by_(other.signed_by_)
-      , flags_(other.flags_)
-      , slot_(other.slot_)
-      , expire_at_(other.expire_at_)
-      , signature_(other.signature_.clone()) {
-  }
-  OverlayMemberCertificate(OverlayMemberCertificate &&) = default;
-  OverlayMemberCertificate &operator=(OverlayMemberCertificate &&) = default;
-  OverlayMemberCertificate &operator=(const OverlayMemberCertificate &other) {
-    signed_by_ = other.signed_by_;
-    flags_ = other.flags_;
-    slot_ = other.slot_;
-    expire_at_ = other.expire_at_;
-    signature_ = other.signature_.clone();
-    return *this;
-  }
-  explicit OverlayMemberCertificate(const tos_api::overlay_MemberCertificate *cert);
-  td::Status check_signature(const adnl::AdnlNodeIdShort &node);
-
-  bool is_expired() const {
-    return expire_at_ < td::Clocks::system() - 3;
-  }
-
-  bool is_expired(double cur_time) const {
-    return expire_at_ < cur_time - 3;
-  }
-
-  tl_object_ptr<tos_api::overlay_MemberCertificate> tl() const {
-    if (empty()) {
-      return create_tl_object<tos_api::overlay_emptyMemberCertificate>();
-    }
-    return create_tl_object<tos_api::overlay_memberCertificate>(signed_by_.tl(), flags_, slot_, expire_at_,
-                                                                signature_.clone_as_buffer_slice());
-  }
-
-  const auto &issued_by() const {
-    return signed_by_;
-  }
-
-  td::Slice signature() const {
-    return signature_.as_slice();
-  }
-
-  td::BufferSlice to_sign_data(const adnl::AdnlNodeIdShort &node) const {
-    return tos::create_serialize_tl_object<tos::tos_api::overlay_memberCertificateId>(node.tl(), flags_, slot_,
-                                                                                      expire_at_);
-  }
-
-  bool empty() const {
-    return signed_by_.empty();
-  }
-
-  bool is_newer(const OverlayMemberCertificate &other) const {
-    return !empty() && expire_at_ > other.expire_at_;
-  }
-
-  auto slot() const {
-    return slot_;
-  }
-
-  auto expire_at() const {
-    return expire_at_;
-  }
-
-  void set_signature(td::Slice signature) {
-    signature_ = td::SharedSlice(signature);
-  }
-  void set_signature(td::SharedSlice signature) {
-    signature_ = std::move(signature);
-  }
-
-  bool operator==(const OverlayMemberCertificate &other) const {
-    if (empty() && other.empty()) {
-      return true;
-    }
-    return signed_by_ == other.signed_by_ && flags_ == other.flags_ && slot_ == other.slot_ &&
-           expire_at_ == other.expire_at_ && signature_ == other.signature_;
-  }
-
- private:
-  PublicKey signed_by_;
-  td::uint32 flags_;
-  td::int32 slot_;
-  td::int32 expire_at_ = std::numeric_limits<td::int32>::max();
-  td::SharedSlice signature_;
-};
-
 struct OverlayOptions {
   // The number of the actor this overlay is created for. An overlay with a
   // lower number does not take the place of this one, and a deletion or a
@@ -314,17 +213,10 @@ struct OverlayOptions {
 
   std::string name_ = "";
   bool announce_self_ = true;
-  // A message of this node carries its member certificate, as a query always does. Without it a message
-  // is lost whenever the receiver has not heard of the certificate yet: after a change of the root keys,
-  // after a restart, or when this node is new. The certificate has to fit into `peer_mtu_envelope()`
-  // together with the other framing. One signed with Ed25519 takes about 130 bytes. One signed with
-  // ML-DSA would take several thousand and would need a larger envelope first.
-  bool attach_member_certificate_ = false;
   bool probe_node_capabilities_ = true;  // Fast-sync and storage use overlay.ping.
   bool frequent_dht_lookup_ = false;
   td::uint32 local_overlay_member_flags_ = 0;
-  td::int32 max_slaves_in_semiprivate_overlay_ = 5;
-  // Members of a semiprivate overlay without a certificate, besides the permanent ones. They are known before
+  // Members of a semiprivate overlay besides the permanent ones. They are known before
   // the first message, also one that has waited for the overlay. Later changes come with
   // `update_semiprivate_authorized_nodes`.
   std::set<adnl::AdnlNodeIdShort> authorized_semiprivate_nodes_ = {};
@@ -478,9 +370,7 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
                                         std::unique_ptr<Callback> callback, OverlayPrivacyRules rules, td::string scope,
                                         OverlayOptions opts) = 0;
   virtual void create_semiprivate_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
-                                          std::vector<adnl::AdnlNodeIdShort> nodes,
-                                          std::vector<PublicKeyHash> root_public_keys,
-                                          OverlayMemberCertificate certificate, std::unique_ptr<Callback> callback,
+                                          std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
                                           OverlayPrivacyRules rules, td::string scope, OverlayOptions opts) = 0;
   virtual void create_private_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
                                       std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
@@ -535,14 +425,10 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
   // The last argument of these is `OverlayOptions::owner_number_` of the overlay that is meant.
   virtual void set_privacy_rules(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, OverlayPrivacyRules rules,
                                  td::uint64 owner_number) = 0;
-  virtual void update_member_certificate(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                         OverlayMemberCertificate certificate, td::uint64 owner_number) = 0;
   virtual void update_root_member_list(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                       std::vector<adnl::AdnlNodeIdShort> nodes,
-                                       std::vector<PublicKeyHash> root_public_keys,
-                                       OverlayMemberCertificate certificate, OverlayPrivacyRules rules,
+                                       std::vector<adnl::AdnlNodeIdShort> nodes, OverlayPrivacyRules rules,
                                        td::uint64 owner_number) = 0;
-  // Members of a semiprivate overlay besides the permanent ones. They need no certificate.
+  // Members of a semiprivate overlay besides the permanent ones.
   virtual void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                                    std::vector<adnl::AdnlNodeIdShort> add,
                                                    std::vector<adnl::AdnlNodeIdShort> remove,

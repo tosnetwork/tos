@@ -1463,13 +1463,6 @@ class IsolationRehearsal(Rehearsal):
         self.watchers = [asyncio.create_task(w) for w in (*watchers, self.watch_the_run())]
         for name in self.seats:
             await self.set_isolation(False, name)
-            console = self.machines[name].node.engine_console
-            for slot, member in enumerate(self.outsiders):
-                key = self.machines[member].node._fullnode_key.id
-                async with self.machines[name].console_lock:
-                    await console.request(
-                        tos_api.Engine_validator_addFastSyncClientRequest(adnl_id=key, slot=slot)
-                    )
 
         # The public node never stops, so the wallets keep their client.
         async with self.machines["p"].client_lock:

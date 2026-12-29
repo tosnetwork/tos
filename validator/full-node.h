@@ -154,12 +154,12 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
 
   virtual void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) = 0;
   virtual void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) = 0;
-  // `member` has shown a valid certificate, or is a validator, and has asked
+  // `member`, a validator or a listed relay, has asked
   // this node something in the internal masterchain overlay.
   virtual void internal_member_seen(PublicKeyHash member) = 0;
   // An internal overlay was given a user message before it was ready, and has not sent it.
   virtual void internal_overlay_not_ready() = 0;
-  // An internal overlay has dropped a message whose sender showed no valid certificate and is no validator.
+  // An internal overlay has dropped a message whose sender is neither a validator nor a listed relay.
   virtual void internal_message_not_admitted() = 0;
   // The shard actor of this number has stopped, and its public overlay is deleted.
   virtual void shard_actor_gone(td::uint64 number) = 0;
@@ -196,9 +196,6 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
   virtual void build_record_overlay_changed(td::uint64 generation, bool confirmed) {
   }
 
-  virtual void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
-                                                   overlay::OverlayMemberCertificate cert) = 0;
-
   static constexpr td::uint32 max_block_size() {
     return 4 << 20;
   }
@@ -213,8 +210,6 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
   static FullNodeRateLimits rate_limits(const FullNodeOptions& opts);
   static td::Status check_rate_limits(const FullNodeOptions& opts);
   enum { broadcast_mode_public = 1, broadcast_mode_fast_sync = 2, broadcast_mode_custom = 4 };
-
-  static constexpr td::int32 MAX_FAST_SYNC_OVERLAY_CLIENTS = 5;
 
   static td::actor::ActorOwn<FullNode> create(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash,
                                               FullNodeOptions opts, td::actor::ActorId<keyring::Keyring> keyring,

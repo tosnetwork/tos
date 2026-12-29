@@ -87,16 +87,13 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
   void tear_down() override;
   void alarm() override;
 
-  void set_validators(std::vector<PublicKeyHash> root_public_keys,
-                      std::vector<adnl::AdnlNodeIdShort> current_validators_adnl, td::uint32 max_user_message_size);
+  void set_validators(std::vector<adnl::AdnlNodeIdShort> current_validators_adnl, td::uint32 max_user_message_size);
   void update_relays(std::vector<adnl::AdnlNodeIdShort> added, std::vector<adnl::AdnlNodeIdShort> removed);
-  void set_member_certificate(overlay::OverlayMemberCertificate member_certificate);
   void set_params(bool receive_broadcasts, bool send_twostep_broadcasts, bool enable_plumtree_broadcast);
 
   FullNodeFastSyncOverlay(
       adnl::AdnlNodeIdShort local_id, ShardIdFull shard, FileHash zero_state_file_hash,
-      std::vector<PublicKeyHash> root_public_keys, std::vector<adnl::AdnlNodeIdShort> current_validators_adnl,
-      std::set<adnl::AdnlNodeIdShort> relays, overlay::OverlayMemberCertificate member_certificate,
+      std::vector<adnl::AdnlNodeIdShort> current_validators_adnl, std::set<adnl::AdnlNodeIdShort> relays,
       bool receive_broadcasts, bool send_twostep_broadcasts, bool enable_plumtree_broadcast,
       double broadcast_speed_multiplier, td::actor::ActorId<keyring::Keyring> keyring,
       td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
@@ -106,10 +103,8 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
       ArchiveBudget<adnl::AdnlNodeIdShort> archive_budget, std::shared_ptr<std::atomic<size_t>> source_count)
       : local_id_(local_id)
       , shard_(shard)
-      , root_public_keys_(std::move(root_public_keys))
       , current_validators_adnl_(std::move(current_validators_adnl))
       , relays_(std::move(relays))
-      , member_certificate_(std::move(member_certificate))
       , receive_broadcasts_(receive_broadcasts)
       , send_twostep_broadcasts_(send_twostep_broadcasts)
       , enable_plumtree_broadcast_(enable_plumtree_broadcast)
@@ -131,12 +126,10 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
  private:
   adnl::AdnlNodeIdShort local_id_;
   ShardIdFull shard_;
-  std::vector<PublicKeyHash> root_public_keys_;
   // In order.
   std::vector<adnl::AdnlNodeIdShort> current_validators_adnl_;
   // Members as well, by the registry.
   std::set<adnl::AdnlNodeIdShort> relays_;
-  overlay::OverlayMemberCertificate member_certificate_;
   bool receive_broadcasts_;
   bool send_twostep_broadcasts_;
   bool enable_plumtree_broadcast_;
@@ -224,7 +217,6 @@ class FullNodeFastSyncOverlays {
                        const std::shared_ptr<FullNodeRateLimiter>& limiter,
                        const std::shared_ptr<RefusalAnswerBudget>& refusal_answers,
                        const ArchiveBudget<adnl::AdnlNodeIdShort>& archive_budget);
-  void add_member_certificate(adnl::AdnlNodeIdShort local_id, overlay::OverlayMemberCertificate member_certificate);
   // Whether the key is the transport key of a validator of the previous, the
   // current or the next set. The overlays let these send without a check.
   bool is_validator(PublicKeyHash key) const;
@@ -241,15 +233,12 @@ class FullNodeFastSyncOverlays {
     std::map<ShardIdFull, td::actor::ActorOwn<FullNodeFastSyncOverlay>> overlays_;
     // How many sources each of them has.
     std::map<ShardIdFull, std::shared_ptr<std::atomic<size_t>>> source_counts_;
-    overlay::OverlayMemberCertificate current_certificate_;
     bool is_validator_{false};
   };
 
   std::map<adnl::AdnlNodeIdShort, Overlays> id_to_overlays_;  // local_id -> overlays
-  std::map<adnl::AdnlNodeIdShort, std::vector<overlay::OverlayMemberCertificate>> member_certificates_;
 
   td::optional<BlockSeqno> last_key_block_seqno_;
-  std::vector<PublicKeyHash> root_public_keys_;
   std::vector<adnl::AdnlNodeIdShort> current_validators_adnl_;
   // Of its own: a snapshot that is read elsewhere may be of another state.
   RegistryReader registry_{RegistryReadOptions{}};

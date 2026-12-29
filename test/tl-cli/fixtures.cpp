@@ -115,10 +115,6 @@ auto make_tos_api_engine_validator_extmessagepoolconfig(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_extMessagePoolConfig>;
 auto make_tos_api_engine_validator_extraconfig(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_extraConfig>;
-auto make_tos_api_engine_validator_fastsyncmembercertificate(std::size_t length)
-    -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_fastSyncMemberCertificate>;
-auto make_tos_api_engine_validator_fastsyncoverlayclient(std::size_t length)
-    -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_fastSyncOverlayClient>;
 auto make_tos_api_engine_validator_frozenstake(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_frozenStake>;
 auto make_tos_api_engine_validator_fullnodeconfig(std::size_t length)
@@ -195,8 +191,6 @@ auto make_tos_api_liteserver_desc(std::size_t length) -> tos::tos_api::object_pt
 auto make_tos_api_liteserver_descv2(std::size_t length) -> tos::tos_api::object_ptr<tos::tos_api::liteserver_descV2>;
 auto make_tos_api_liteserver_descv2_slicesimple(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::liteserver_descV2_sliceSimple>;
-auto make_tos_api_overlay_membercertificate(std::size_t length)
-    -> tos::tos_api::object_ptr<tos::tos_api::overlay_memberCertificate>;
 auto make_tos_api_pub_ed25519(std::size_t length) -> tos::tos_api::object_ptr<tos::tos_api::pub_ed25519>;
 auto make_tos_api_tosnode_blockidext(std::size_t length) -> tos::tos_api::object_ptr<tos::tos_api::tosNode_blockIdExt>;
 auto make_tos_api_tosnode_shardid(std::size_t length) -> tos::tos_api::object_ptr<tos::tos_api::tosNode_shardId>;
@@ -619,25 +613,9 @@ auto make_tos_api_engine_validator_extraconfig(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_extraConfig> {
   auto out = tos::tos_api::make_object<tos::tos_api::engine_validator_extraConfig>();
   out->state_serializer_enabled_ = true;
-  out->fast_sync_member_certificates_.push_back(make_tos_api_engine_validator_fastsyncmembercertificate(length));
   out->collator_node_whitelist_ = make_tos_api_engine_validator_collatornodewhitelist(length);
-  out->fast_sync_overlay_clients_.push_back(make_tos_api_engine_validator_fastsyncoverlayclient(length));
   out->ext_message_pool_config_ = make_tos_api_engine_validator_extmessagepoolconfig(length);
   out->pq_consensus_ = make_tos_api_engine_validator_pqconsensus(length);
-  return out;
-}
-auto make_tos_api_engine_validator_fastsyncmembercertificate(std::size_t length)
-    -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_fastSyncMemberCertificate> {
-  auto out = tos::tos_api::make_object<tos::tos_api::engine_validator_fastSyncMemberCertificate>();
-  out->adnl_id_ = bits(8);
-  out->certificate_ = make_tos_api_overlay_membercertificate(length);
-  return out;
-}
-auto make_tos_api_engine_validator_fastsyncoverlayclient(std::size_t length)
-    -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_fastSyncOverlayClient> {
-  auto out = tos::tos_api::make_object<tos::tos_api::engine_validator_fastSyncOverlayClient>();
-  out->adnl_id_ = bits(8);
-  out->slot_ = 3;
   return out;
 }
 auto make_tos_api_engine_validator_frozenstake(std::size_t length)
@@ -930,16 +908,6 @@ auto make_tos_api_liteserver_descv2_slicesimple(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::liteserver_descV2_sliceSimple> {
   auto out = tos::tos_api::make_object<tos::tos_api::liteserver_descV2_sliceSimple>();
   out->shards_.push_back(make_tos_api_tosnode_shardid(length));
-  return out;
-}
-auto make_tos_api_overlay_membercertificate(std::size_t length)
-    -> tos::tos_api::object_ptr<tos::tos_api::overlay_memberCertificate> {
-  auto out = tos::tos_api::make_object<tos::tos_api::overlay_memberCertificate>();
-  out->issued_by_ = make_tos_api_pub_ed25519(length);
-  out->flags_ = 1;
-  out->slot_ = 3;
-  out->expire_at_ = 3;
-  out->signature_ = td::BufferSlice(std::string(length, char(35)));
   return out;
 }
 auto make_tos_api_pub_ed25519(std::size_t length) -> tos::tos_api::object_ptr<tos::tos_api::pub_ed25519> {

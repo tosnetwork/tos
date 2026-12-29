@@ -492,7 +492,6 @@ tosNode.outMsgQueueProof queue_proofs:bytes block_state_proofs:bytes msg_counts:
 tosNode.outMsgQueueProofEmpty = tosNode.OutMsgQueueProof;
 
 tosNode.forgetPeer = tosNode.ForgetPeer;
-tosNode.newFastSyncMemberCertificate adnl_id:int256 certificate:overlay.MemberCertificate = tosNode.NewFastSyncMemberCertificate;
 
 
 ---functions---
@@ -700,8 +699,6 @@ engine.dht.config dht:(vector engine.dht) gc:engine.gc = engine.dht.Config;
 engine.validator.fullNodeMaster port:int adnl:int256 = engine.validator.FullNodeMaster;
 engine.validator.fullNodeSlave ip:int port:int adnl:PublicKey = engine.validator.FullNodeSlave;
 engine.validator.fullNodeConfig ext_messages_broadcast_disabled:Bool = engine.validator.FullNodeConfig;
-engine.validator.fastSyncMemberCertificate adnl_id:int256 certificate:overlay.MemberCertificate = engine.validator.FastSyncMemberCertificate;
-engine.validator.fastSyncOverlayClient adnl_id:int256 slot:int = engine.validator.FastSyncOverlayClient;
 engine.validator.collatorNodeWhitelist enabled:Bool adnl_ids:(vector int256) = engine.validator.CollatorNodeWhitelist;
 engine.validator.extMessagePoolConfig max_mempool_messages:int
     num_regular_checkers:int num_priority_checkers:int max_admission_waiters:int
@@ -727,9 +724,8 @@ engine.validator.pqConsensusKey consensus_key_file:string valid_from:int expire_
 engine.validator.pqConsensus validator_id:int256 consensus_key_file:string
     keys:(vector engine.validator.pqConsensusKey) = engine.validator.PqConsensus;
 
-engine.validator.extraConfig state_serializer_enabled:Bool fast_sync_member_certificates:(vector engine.validator.fastSyncMemberCertificate)
+engine.validator.extraConfig state_serializer_enabled:Bool
     collator_node_whitelist:engine.validator.collatorNodeWhitelist
-    fast_sync_overlay_clients:(vector engine.validator.fastSyncOverlayClient)
     ext_message_pool_config:engine.validator.extMessagePoolConfig
     pq_consensus:engine.validator.pqConsensus = engine.validator.ExtraConfig;
 engine.validator.config out_port:int addrs:(vector engine.Addr) adnl:(vector engine.adnl)
@@ -841,8 +837,8 @@ engine.validator.shardOverlayStats.neighbour id:string verison_major:int version
     roundtrip:double unreliability:double = engine.validator.shardOverlayStats.Neighbour;
 engine.validator.shardOverlayStats shard:string active:Bool
     neighbours:(vector engine.validator.shardOverlayStats.neighbour) = engine.validator.ShardOverlayStats;
-engine.validator.fastSyncOverlayStats shard:string validators_adnl:(vector int256) root_public_keys:(vector int256)
-    member_certificate:overlay.MemberCertificate receive_broadcasts:Bool = engine.validator.FastSyncOverlayStats;
+engine.validator.fastSyncOverlayStats shard:string validators_adnl:(vector int256)
+    receive_broadcasts:Bool = engine.validator.FastSyncOverlayStats;
 
 engine.validator.onePerfTimerStat time:int min:double avg:double max:double = engine.validator.OnePerfTimerStat;
 engine.validator.perfTimerStatsByName name:string stats:(vector engine.validator.OnePerfTimerStat) = engine.validator.PerfTimerStatsByName;
@@ -957,11 +953,6 @@ engine.validator.setCollatorsList list:engine.validator.collatorsList = engine.v
 engine.validator.clearCollatorsList = engine.validator.Success;
 engine.validator.showCollatorsList = engine.validator.CollatorsList;
 engine.validator.getCollationManagerStats = engine.validator.CollationManagerStats;
-
-engine.validator.signOverlayMemberCertificate sign_by:int256 adnl_id:int256 slot:int expire_at:int = overlay.MemberCertificate;
-engine.validator.importFastSyncMemberCertificate adnl_id:int256 certificate:overlay.MemberCertificate = engine.validator.Success;
-engine.validator.addFastSyncClient adnl_id:int256 slot:int = engine.validator.Success;
-engine.validator.delFastSyncClient adnl_id:int256 = engine.validator.Success;
 
 engine.validator.setShardBlockVerifierConfig config:engine.validator.shardBlockVerifierConfig = engine.validator.Success;
 engine.validator.showShardBlockVerifierConfig = engine.validator.ShardBlockVerifierConfig;

@@ -451,31 +451,9 @@ pub(crate) fn make_tos_api_engine_validator_extraconfig(
 ) -> tl_api::tos::engine::validator::extraconfig::ExtraConfig {
     tl_api::tos::engine::validator::extraconfig::ExtraConfig {
         state_serializer_enabled: tl_api::tos::Bool::BoolTrue,
-        fast_sync_member_certificates: vec![
-            make_tos_api_engine_validator_fastsyncmembercertificate(length),
-        ],
         collator_node_whitelist: make_tos_api_engine_validator_collatornodewhitelist(length),
-        fast_sync_overlay_clients: vec![make_tos_api_engine_validator_fastsyncoverlayclient(
-            length,
-        )],
         ext_message_pool_config: make_tos_api_engine_validator_extmessagepoolconfig(length),
         pq_consensus: make_tos_api_engine_validator_pqconsensus(length),
-    }
-}
-pub(crate) fn make_tos_api_engine_validator_fastsyncmembercertificate(
-    length: usize,
-) -> tl_api::tos::engine::validator::fastsyncmembercertificate::FastSyncMemberCertificate {
-    tl_api::tos::engine::validator::fastsyncmembercertificate::FastSyncMemberCertificate {
-        adnl_id: chain_block::UInt256::with_array([8; 32]),
-        certificate: make_tos_api_overlay_membercertificate(length).into_boxed(),
-    }
-}
-pub(crate) fn make_tos_api_engine_validator_fastsyncoverlayclient(
-    length: usize,
-) -> tl_api::tos::engine::validator::fastsyncoverlayclient::FastSyncOverlayClient {
-    tl_api::tos::engine::validator::fastsyncoverlayclient::FastSyncOverlayClient {
-        adnl_id: chain_block::UInt256::with_array([8; 32]),
-        slot: 3,
     }
 }
 pub(crate) fn make_tos_api_engine_validator_frozenstake(
@@ -779,17 +757,6 @@ pub(crate) fn make_tos_api_liteserver_descv2_slicesimple(
 ) -> tl_api::tos::liteserver::desc_v2::slice::SliceSimple {
     tl_api::tos::liteserver::desc_v2::slice::SliceSimple {
         shards: vec![make_tos_api_tosnode_shardid(length)],
-    }
-}
-pub(crate) fn make_tos_api_overlay_membercertificate(
-    length: usize,
-) -> tl_api::tos::overlay::membercertificate::MemberCertificate {
-    tl_api::tos::overlay::membercertificate::MemberCertificate {
-        issued_by: make_tos_api_pub_ed25519(length).into_boxed(),
-        flags: 1,
-        slot: 3,
-        expire_at: 3,
-        signature: vec![35; length],
     }
 }
 pub(crate) fn make_tos_api_pub_ed25519(length: usize) -> tl_api::tos::pub_::publickey::Ed25519 {

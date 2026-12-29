@@ -577,11 +577,10 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
             "overlay", keyring.get(), td::actor::actor_dynamic_cast<adnl::Adnl>(edge.get()), sender.get(),
             manager.get(), td::actor::ActorId<tos::dht::Dht>{}, members[i].id,
             overlay::OverlayIdFull{overlay_full.clone()}, overlay::OverlayType::FixedMemberList, ids,
-            std::vector<tos::PublicKeyHash>{}, overlay::OverlayMemberCertificate{},
             std::make_unique<MemberCallback>(record, checks, i),
             overlay::OverlayPrivacyRules{max_unauth_size, rule_flags, authorized}, "conformance", std::move(options));
         td::actor::send_closure(manager, &overlay::OverlayManager::register_overlay, members[i].id, overlay_id,
-                                overlay::OverlayMemberCertificate{}, std::move(actor), td::uint64{0});
+                                std::move(actor), td::uint64{0});
       }
     });
     bool started = false;

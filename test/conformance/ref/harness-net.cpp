@@ -6,7 +6,7 @@
 //               (keys/keys.cpp, keys/encryptor.cpp, the ADNL id text form)
 //   adnl        adnl_address_list, adnl_message, adnl_packet, adnl_datagram, adnl_channel, preauth_source,
 //               preauth_gate (net-adnl.cpp)
-//   overlay     overlay_id, overlay_node, overlay_certificate, overlay_member_certificate,
+//   overlay     overlay_id, overlay_node, overlay_certificate,
 //               overlay_member_flags, overlay_privacy_rules (net-overlay.cpp)
 //   transport   fec_type, fec_encode, fec_decode, rldp2_fec_helper, rldp2_budget, rldp2_receive,
 //               rldp2_send (net-transport.cpp)
@@ -420,7 +420,6 @@ constexpr OpEntry kOps[] = {
     {"overlay_id", op_overlay_id},
     {"overlay_node", op_overlay_node},
     {"overlay_certificate", op_overlay_certificate},
-    {"overlay_member_certificate", op_overlay_member_certificate},
     {"overlay_member_flags", op_overlay_member_flags},
     {"overlay_privacy_rules", op_overlay_privacy_rules},
     {"overlay_broadcast", op_overlay_broadcast},

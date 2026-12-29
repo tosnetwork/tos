@@ -231,11 +231,10 @@ class Overlays final : public overlay::Overlays {
           td::actor::ActorId<keyring::Keyring>{}, td::actor::ActorId<adnl::Adnl>{},
           td::actor::ActorId<adnl::AdnlSenderEx>{}, td::actor::ActorId<overlay::OverlayManager>{},
           td::actor::ActorId<dht::Dht>{}, kLocal, entry.full_id.clone(), overlay::OverlayType::Public,
-          std::vector<adnl::AdnlNodeIdShort>{}, std::vector<PublicKeyHash>{}, overlay::OverlayMemberCertificate{},
-          std::make_unique<Forward>(entry.callback.get()), entry.rules, "full-node-build-record-test",
-          std::move(options));
+          std::vector<adnl::AdnlNodeIdShort>{}, std::make_unique<Forward>(entry.callback.get()), entry.rules,
+          "full-node-build-record-test", std::move(options));
     }
-    entry.overlay->receive_message(kPeer, nullptr, std::move(data));
+    entry.overlay->receive_message(kPeer, std::move(data));
   }
 
   void create_public_overlay_ex(adnl::AdnlNodeIdShort, overlay::OverlayIdFull id, std::unique_ptr<Callback> callback,
@@ -314,7 +313,6 @@ class Overlays final : public overlay::Overlays {
     ++membership_updates;
   }
   void create_semiprivate_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
-                                  std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                   std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, td::string,
                                   overlay::OverlayOptions) override {
     ++membership_updates;
@@ -362,17 +360,12 @@ class Overlays final : public overlay::Overlays {
                           std::shared_ptr<overlay::Certificate>) override {
     ++membership_updates;
   }
-  void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, overlay::OverlayMemberCertificate,
-                                 td::uint64) override {
-    ++membership_updates;
-  }
   void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
                                            std::vector<adnl::AdnlNodeIdShort>, std::vector<adnl::AdnlNodeIdShort>,
                                            td::uint64) override {
     ++membership_updates;
   }
   void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                overlay::OverlayPrivacyRules, td::uint64) override {
     ++membership_updates;
   }
@@ -580,8 +573,6 @@ class HoldingFullNode final : public FullNode {
   void shard_actor_gone(td::uint64) override {
   }
   void set_validator_telemetry_filename(std::string) override {
-  }
-  void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayMemberCertificate) override {
   }
 };
 

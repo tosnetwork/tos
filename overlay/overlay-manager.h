@@ -58,8 +58,7 @@ class OverlayManager : public Overlays {
                                 std::unique_ptr<Callback> callback, OverlayPrivacyRules rules, td::string scope,
                                 OverlayOptions opts) override;
   void create_semiprivate_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
-                                  std::vector<adnl::AdnlNodeIdShort> nodes, std::vector<PublicKeyHash> root_public_keys,
-                                  OverlayMemberCertificate certificate, std::unique_ptr<Callback> callback,
+                                  std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
                                   OverlayPrivacyRules rules, td::string scope, OverlayOptions opts) override;
   void create_private_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
                               std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
@@ -96,11 +95,8 @@ class OverlayManager : public Overlays {
                          td::uint64 owner_number) override;
   void update_certificate(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, PublicKeyHash key,
                           std::shared_ptr<Certificate> cert) override;
-  void update_member_certificate(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                 OverlayMemberCertificate certificate, td::uint64 owner_number) override;
   void update_root_member_list(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                               std::vector<adnl::AdnlNodeIdShort> nodes, std::vector<PublicKeyHash> root_public_keys,
-                               OverlayMemberCertificate certificate, OverlayPrivacyRules rules,
+                               std::vector<adnl::AdnlNodeIdShort> nodes, OverlayPrivacyRules rules,
                                td::uint64 owner_number) override;
   void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                            std::vector<adnl::AdnlNodeIdShort> add,
@@ -119,8 +115,8 @@ class OverlayManager : public Overlays {
                         td::Promise<adnl::AdnlQueryAnswer> promise);
   void receive_message(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort dst, td::BufferSlice data);
 
-  void register_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, OverlayMemberCertificate cert,
-                        td::actor::ActorOwn<Overlay> overlay, td::uint64 owner_number = 0);
+  void register_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, td::actor::ActorOwn<Overlay> overlay,
+                        td::uint64 owner_number = 0);
   void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override;
 
   void forget_peer(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, adnl::AdnlNodeIdShort peer_id) override;
@@ -143,9 +139,7 @@ class OverlayManager : public Overlays {
  private:
   struct OverlayDescription {
     td::actor::ActorOwn<Overlay> overlay;
-    OverlayMemberCertificate member_certificate;
     td::uint64 owner_number = 0;
-    bool attach_member_certificate = false;
   };
   OverlayDescription *find_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id);
   // Nothing if another owner has the overlay by now.

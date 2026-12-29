@@ -265,11 +265,10 @@ class Fixture {
         auto actor = td::actor::create_actor<OverlayImpl>(
             "entry overlay", keyring_.get(), adnl_.get(), sender_.get(), manager_.get(), dht_.get(), ids_[i],
             OverlayIdFull{full_.clone()}, OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{},
-            std::vector<PublicKeyHash>{}, OverlayMemberCertificate{}, std::move(callback), rules,
-            "simple-broadcast-entry-test", overlay_options);
+            std::move(callback), rules, "simple-broadcast-entry-test", overlay_options);
         actors_.push_back(actor.get());
-        td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_[i], overlay_id_,
-                                OverlayMemberCertificate{}, std::move(actor), td::uint64{0});
+        td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_[i], overlay_id_, std::move(actor),
+                                td::uint64{0});
       }
     });
     pump_scheduler(scheduler_, 128);
@@ -386,10 +385,10 @@ class Fixture {
       auto actor = td::actor::create_actor<OverlayImpl>(
           "silent overlay", keyring_.get(), adnl_.get(), sender_.get(), manager_.get(), dht_.get(), ids_.at(node),
           OverlayIdFull{std::move(full)}, OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{},
-          std::vector<PublicKeyHash>{}, OverlayMemberCertificate{}, std::make_unique<SilentStatsCallback>(owed_),
-          OverlayPrivacyRules{}, "simple-broadcast-entry-test", overlay_options);
-      td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_.at(node), id,
-                              OverlayMemberCertificate{}, std::move(actor), td::uint64{0});
+          std::make_unique<SilentStatsCallback>(owed_), OverlayPrivacyRules{}, "simple-broadcast-entry-test",
+          overlay_options);
+      td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_.at(node), id, std::move(actor),
+                              td::uint64{0});
     });
     pump_scheduler(scheduler_, 128);
     return id;

@@ -524,8 +524,6 @@ def check_bind_node(tool: Path, work: Path, home: Path, shim: Path | None) -> No
         {
             "@type": "engine.validator.extraConfig",
             "state_serializer_enabled": True,
-            "fast_sync_member_certificates": [],
-            "fast_sync_overlay_clients": [],
             "pq_consensus": pq_consensus(VALIDATOR_HEX, key),
         }
     )
@@ -570,19 +568,11 @@ def check_bind_node(tool: Path, work: Path, home: Path, shim: Path | None) -> No
     extra = {
         "@type": "engine.validator.extraConfig",
         "state_serializer_enabled": False,
-        "fast_sync_member_certificates": [],
         "collator_node_whitelist": {
             "@type": "engine.validator.collatorNodeWhitelist",
             "enabled": True,
             "adnl_ids": [b64(bytes([8]) * 32)],
         },
-        "fast_sync_overlay_clients": [
-            {
-                "@type": "engine.validator.fastSyncOverlayClient",
-                "adnl_id": b64(bytes([9]) * 32),
-                "slot": 2,
-            }
-        ],
     }
     path2 = write_config(db2, node_config(extra))
     if run(tool, ["bind-node", str(db2), str(key), VALIDATOR_HEX]).returncode != 0:

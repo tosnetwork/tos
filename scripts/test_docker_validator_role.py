@@ -311,15 +311,20 @@ class RoleTest(unittest.TestCase):
         config["extraconfig"] = {
             "@type": "engine.validator.extraConfig",
             "state_serializer_enabled": False,
-            "fast_sync_member_certificates": [],
-            "fast_sync_overlay_clients": [],
+            "collator_node_whitelist": {
+                "@type": "engine.validator.collatorNodeWhitelist",
+                "enabled": True,
+                "adnl_ids": [],
+            },
         }
         self.config.write_text(json.dumps(config))
         result = self.apply()
         self.assertEqual(result.returncode, 0, result.stderr)
         extra = self.binding()
         self.assertIs(extra["state_serializer_enabled"], False)
-        self.assertEqual(extra["fast_sync_overlay_clients"], [])
+        self.assertEqual(
+            extra["collator_node_whitelist"], config["extraconfig"]["collator_node_whitelist"]
+        )
         self.assertIn("pq_consensus", extra)
 
     @requires_bind_node

@@ -546,24 +546,20 @@ void FullNodeFastSyncOverlay::init() {
   auto rules = fast_sync_privacy_rules(current_validators_adnl_, max_user_message_size_);
   std::string scope = PSTRING() << R"({ "type": "fast-sync", "shard_id": )" << shard_.shard
                                 << ", \"workchain_id\": " << shard_.workchain << " }";
-  bool is_original_sender = is_validator(local_id_);
   overlay::OverlayOptions options;
   // Older fast-sync callbacks reject node queries. The overlay itself answers ping on the QUIC stream.
   options.probe_node_capabilities_ = false;
   options.name_ = "fast-sync" + shard_.to_str();
   options.owner_number_ = overlay_owner_number_;
   options.authorized_semiprivate_nodes_ = relays_;
-  options.max_slaves_in_semiprivate_overlay_ = FullNode::MAX_FAST_SYNC_OVERLAY_CLIENTS;
   options.broadcast_speed_multiplier_ = broadcast_speed_multiplier_;
   options.send_twostep_broadcast_ = send_twostep_broadcasts_;
   options.enable_plumtree_broadcast_ = enable_plumtree_broadcast_;
-  options.is_original_sender_ = is_original_sender;
-  // Validators are members without a certificate. Their messages carry the blocks and stay as they are.
-  options.attach_member_certificate_ = !is_original_sender;
+  options.is_original_sender_ = is_validator(local_id_);
   options.max_unchecked_fec_broadcasts_per_peer_ = kMaxUncheckedUserMessagesPerPeer;
   set_fast_sync_broadcast_policy(options, receive_broadcasts_);
   td::actor::send_closure(overlays_, &overlay::Overlays::create_semiprivate_overlay, local_id_,
-                          overlay_id_full_.clone(), current_validators_adnl_, root_public_keys_, member_certificate_,
+                          overlay_id_full_.clone(), current_validators_adnl_,
                           std::make_unique<Callback>(actor_id(this)), rules, std::move(scope), options);
   query_handler_.start();
   route_.start_with_neighbours_of_owner(overlay_id_, [this](adnl::AdnlNodeIdShort id) { ping(id); });
@@ -599,16 +595,13 @@ void FullNodeFastSyncOverlay::tear_down() {
   }
 }
 
-void FullNodeFastSyncOverlay::set_validators(std::vector<PublicKeyHash> root_public_keys,
-                                             std::vector<adnl::AdnlNodeIdShort> current_validators_adnl,
+void FullNodeFastSyncOverlay::set_validators(std::vector<adnl::AdnlNodeIdShort> current_validators_adnl,
                                              td::uint32 max_user_message_size) {
   // Most key blocks leave the sets as they are.
-  if (root_public_keys == root_public_keys_ && current_validators_adnl == current_validators_adnl_ &&
-      max_user_message_size == max_user_message_size_) {
+  if (current_validators_adnl == current_validators_adnl_ && max_user_message_size == max_user_message_size_) {
     return;
   }
   const bool was_validator = is_validator(local_id_);
-  root_public_keys_ = std::move(root_public_keys);
   current_validators_adnl_ = std::move(current_validators_adnl);
   max_user_message_size_ = max_user_message_size;
   remove_former_sources();
@@ -623,10 +616,9 @@ void FullNodeFastSyncOverlay::set_validators(std::vector<PublicKeyHash> root_pub
     return;
   }
   // The overlay stays, with all it knows of the members who stay.
-  td::actor::send_closure(overlays_, &overlay::Overlays::update_root_member_list, local_id_, overlay_id_,
-                          current_validators_adnl_, root_public_keys_, member_certificate_,
-                          fast_sync_privacy_rules(current_validators_adnl_, max_user_message_size_),
-                          overlay_owner_number_);
+  td::actor::send_closure(
+      overlays_, &overlay::Overlays::update_root_member_list, local_id_, overlay_id_, current_validators_adnl_,
+      fast_sync_privacy_rules(current_validators_adnl_, max_user_message_size_), overlay_owner_number_);
 }
 
 void FullNodeFastSyncOverlay::update_relays(std::vector<adnl::AdnlNodeIdShort> added,
@@ -638,14 +630,6 @@ void FullNodeFastSyncOverlay::update_relays(std::vector<adnl::AdnlNodeIdShort> a
   if (inited_) {
     td::actor::send_closure(overlays_, &overlay::Overlays::update_semiprivate_authorized_nodes, local_id_, overlay_id_,
                             std::move(added), std::move(removed), overlay_owner_number_);
-  }
-}
-
-void FullNodeFastSyncOverlay::set_member_certificate(overlay::OverlayMemberCertificate member_certificate) {
-  member_certificate_ = std::move(member_certificate);
-  if (inited_) {
-    td::actor::send_closure(overlays_, &overlay::Overlays::update_member_certificate, local_id_, overlay_id_,
-                            member_certificate_, overlay_owner_number_);
   }
 }
 
@@ -670,12 +654,6 @@ void FullNodeFastSyncOverlay::get_stats_extra(td::Promise<std::string> promise) 
   res->shard_ = shard_.to_str();
   for (const auto &x : current_validators_adnl_) {
     res->validators_adnl_.push_back(x.bits256_value());
-  }
-  for (const auto &x : root_public_keys_) {
-    res->root_public_keys_.push_back(x.bits256_value());
-  }
-  if (!member_certificate_.empty()) {
-    res->member_certificate_ = member_certificate_.tl();
   }
   res->receive_broadcasts_ = receive_broadcasts_;
   promise.set_result(td::json_encode<std::string>(td::ToJson(*res), true));
@@ -830,9 +808,7 @@ void FullNodeFastSyncOverlays::update_overlays(
   }
 
   // On new keyblock - update validator set
-  bool updated_validators = false;
   if (!last_key_block_seqno_ || last_key_block_seqno_.value() != state->last_key_block_id().seqno()) {
-    updated_validators = true;
     last_key_block_seqno_ = state->last_key_block_id().seqno();
     std::vector<ValidatorDescr> validators;
     // Previous, current and next validator sets
@@ -844,17 +820,15 @@ void FullNodeFastSyncOverlays::update_overlays(
       auto set_validators = val_set->export_vector();
       validators.insert(validators.end(), set_validators.begin(), set_validators.end());
     }
-    auto authority = fast_sync_validator_transport_authority(validators);
-    root_public_keys_ = std::move(authority.roots);
-    current_validators_adnl_ = std::move(authority.validator_adnl_ids);
+    current_validators_adnl_ = fast_sync_validator_adnl_ids(validators);
     max_user_message_size_ = state->get_ext_msg_limits().max_size;
 
     for (auto &[local_id, overlays_info] : id_to_overlays_) {
       overlays_info.is_validator_ =
           std::binary_search(current_validators_adnl_.begin(), current_validators_adnl_.end(), local_id);
       for (auto &[shard, overlay] : overlays_info.overlays_) {
-        td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_validators, root_public_keys_,
-                                current_validators_adnl_, max_user_message_size_);
+        td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_validators, current_validators_adnl_,
+                                max_user_message_size_);
       }
     }
   }
@@ -868,52 +842,15 @@ void FullNodeFastSyncOverlays::update_overlays(
   }
   set_relays(std::move(relays), state->get_seqno());
 
-  // Cleanup outdated certificates
-  double now = td::Clocks::system();
-  for (auto &[_, certificates] : member_certificates_) {
-    certificates.erase(std::remove_if(certificates.begin(), certificates.end(),
-                                      [&](const overlay::OverlayMemberCertificate &certificate) {
-                                        return certificate.is_expired(now);
-                                      }),
-                       certificates.end());
-  }
-
   for (adnl::AdnlNodeIdShort local_id : my_adnl_ids) {
     bool is_new = !id_to_overlays_.count(local_id);
     auto &overlays_info = id_to_overlays_[local_id];
-    // Update is_validator and current_certificate
     if (is_new) {
       overlays_info.is_validator_ =
           std::binary_search(current_validators_adnl_.begin(), current_validators_adnl_.end(), local_id);
     }
-    bool changed_certificate = false;
-    // Check if certificate is outdated or no longer authorized by current root keys
-    if (!overlays_info.current_certificate_.empty() && overlays_info.current_certificate_.is_expired(now)) {
-      changed_certificate = true;
-      overlays_info.current_certificate_ = {};
-    }
-    if (!overlays_info.current_certificate_.empty() && updated_validators &&
-        !std::binary_search(root_public_keys_.begin(), root_public_keys_.end(),
-                            overlays_info.current_certificate_.issued_by().compute_short_id())) {
-      changed_certificate = true;
-      overlays_info.current_certificate_ = {};
-    }
-    if (overlays_info.current_certificate_.empty()) {
-      auto it = member_certificates_.find(local_id);
-      if (it != member_certificates_.end()) {
-        for (const overlay::OverlayMemberCertificate &certificate : it->second) {
-          if (std::binary_search(root_public_keys_.begin(), root_public_keys_.end(),
-                                 certificate.issued_by().compute_short_id())) {
-            changed_certificate = true;
-            overlays_info.current_certificate_ = certificate;
-            break;
-          }
-        }
-      }
-    }
-
     // Remove if it is not authorized
-    if (!overlays_info.is_validator_ && overlays_info.current_certificate_.empty() && !relays_.contains(local_id)) {
+    if (!overlays_info.is_validator_ && !relays_.contains(local_id)) {
       id_to_overlays_.erase(local_id);
       continue;
     }
@@ -932,41 +869,16 @@ void FullNodeFastSyncOverlays::update_overlays(
         auto &source_count = overlays_info.source_counts_[shard];
         source_count = std::make_shared<std::atomic<size_t>>(0);
         overlay = td::actor::create_actor<FullNodeFastSyncOverlay>(
-            PSTRING() << "FastSyncOv" << shard.to_str(), local_id, shard, zero_state_file_hash, root_public_keys_,
-            current_validators_adnl_, relays_, overlays_info.current_certificate_, receive_broadcasts,
-            send_twostep_broadcasts, enable_plumtree_broadcast, broadcast_speed_multiplier, keyring, adnl, overlays,
-            validator_manager, full_node, max_user_message_size_, ++last_actor_number_, limiter, refusal_answers,
-            local_ids_, archive_budget, source_count);
+            PSTRING() << "FastSyncOv" << shard.to_str(), local_id, shard, zero_state_file_hash,
+            current_validators_adnl_, relays_, receive_broadcasts, send_twostep_broadcasts, enable_plumtree_broadcast,
+            broadcast_speed_multiplier, keyring, adnl, overlays, validator_manager, full_node, max_user_message_size_,
+            ++last_actor_number_, limiter, refusal_answers, local_ids_, archive_budget, source_count);
       } else {
         td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_params, receive_broadcasts,
                                 send_twostep_broadcasts, enable_plumtree_broadcast);
-        if (changed_certificate) {
-          td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_member_certificate,
-                                  overlays_info.current_certificate_);
-        }
       }
     }
   }
-}
-
-void FullNodeFastSyncOverlays::add_member_certificate(adnl::AdnlNodeIdShort local_id,
-                                                      overlay::OverlayMemberCertificate member_certificate) {
-  if (member_certificate.empty() || member_certificate.is_expired()) {
-    return;
-  }
-  auto &certificates = member_certificates_[local_id];
-  auto issued_by = member_certificate.issued_by().compute_short_id();
-  for (auto &certificate : certificates) {
-    if (certificate.issued_by().compute_short_id() == issued_by) {
-      if (member_certificate.is_newer(certificate)) {
-        certificate = std::move(member_certificate);
-      }
-      return;
-    }
-  }
-
-  certificates.push_back(std::move(member_certificate));
-  // Overlays will be updated in the next update_overlays
 }
 
 }  // namespace tos::validator::fullnode
