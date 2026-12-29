@@ -90,7 +90,10 @@ jobs:
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
           git show "$GITHUB_SHA:recent_changelog.md" > stage-notes.md
-          grep -qF "Tagged \`$TAG\` on commit \`$TAG_SHA\`" stage-notes.md || { echo "recent_changelog.md on main is not for $TAG at $TAG_SHA" >&2; exit 1; }
+          # One section, whose first line after the heading names this release.
+          [ "$(grep -c '^## ' stage-notes.md)" -eq 1 ] || { echo "recent_changelog.md on main must have one section" >&2; exit 1; }
+          first="$(awk 'NR == 3' stage-notes.md)"
+          [[ "$first" == "Tagged \`$TAG\` on commit \`$TAG_SHA\`."* ]] || { echo "recent_changelog.md on main is not for $TAG at $TAG_SHA" >&2; exit 1; }
 
       - name: Hand the staged assets to the publishing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

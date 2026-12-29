@@ -1260,7 +1260,13 @@ class RepositoryConfigTest(unittest.TestCase):
             git(origin, "commit", "-qm", "old")
             git(origin, "tag", "v1.1")
             released = git(origin, "rev-parse", "HEAD")
-            expected = f"Tagged `v1.1` on commit `{released}`. New.\n"
+            expected = f"## 1.1\n\nTagged `v1.1` on commit `{released}`. New.\n"
+            notes.write_text(expected + "\n## 1.0\n\nTagged `v1.0`. Old.\n")
+            git(origin, "commit", "-qam", "two sections")
+            two_sections = git(origin, "rev-parse", "HEAD")
+            notes.write_text("## 1.1\n\nIntroduction.\n" + expected[8:])
+            git(origin, "commit", "-qam", "release not named first")
+            named_late = git(origin, "rev-parse", "HEAD")
             notes.write_text(expected)
             git(origin, "commit", "-qam", "new")
             dispatched = git(origin, "rev-parse", "HEAD")
@@ -1270,14 +1276,16 @@ class RepositoryConfigTest(unittest.TestCase):
             url = origin.as_uri()
             clone = ["git", "clone", "-q", "--depth=1", "-b", "v1.1", url, str(checkout)]
             subprocess.run(clone, check=True, capture_output=True)
-            for tag, commit, status in (
-                ("v1.1", released, 0),
-                ("v1.1", dispatched, 1),
-                ("v1.0", released, 1),
-                ("v1", released, 1),
-                ("v1.1-1", released, 1),
+            for tag, commit, run_at, status in (
+                ("v1.1", released, dispatched, 0),
+                ("v1.1", dispatched, dispatched, 1),
+                ("v1.0", released, dispatched, 1),
+                ("v1", released, dispatched, 1),
+                ("v1.1-1", released, dispatched, 1),
+                ("v1.1", released, two_sections, 1),
+                ("v1.1", released, named_late, 1),
             ):
-                with self.subTest(tag=tag, commit=commit):
+                with self.subTest(tag=tag, commit=commit, run_at=run_at):
                     run = subprocess.run(
                         ["bash", "-c", script],
                         cwd=checkout,
@@ -1285,13 +1293,14 @@ class RepositoryConfigTest(unittest.TestCase):
                             **os.environ,
                             "TAG": tag,
                             "TAG_SHA": commit,
-                            "GITHUB_SHA": dispatched,
+                            "GITHUB_SHA": run_at,
                         },
                         capture_output=True,
                         text=True,
                     )
                     self.assertEqual(run.returncode, status, run.stderr)
-                    self.assertEqual((checkout / "stage-notes.md").read_text(), expected)
+                    if status == 0:
+                        self.assertEqual((checkout / "stage-notes.md").read_text(), expected)
 
     def test_release_workflows_write_into_directories_the_checkout_lacks(self) -> None:
         # collect and stage refuse an existing --out, and both run at the
