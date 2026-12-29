@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -150,6 +151,8 @@ class SilentSender final : public adnl::AdnlSenderEx {
 class Node {
  public:
   Node() {
+    // An actor that never comes to rest ends the test here.
+    alarm(60);
     const BlockIdExt zero{masterchainId, shardIdAll, 0, bits(100), bits(101)};
     scheduler_.run_in_context([&] {
       keyring_ = keyring::Keyring::create(directory_);
@@ -166,6 +169,7 @@ class Node {
     settle();
   }
   ~Node() {
+    alarm(0);
     scheduler_.run_in_context([&] {
       node_.reset();
       master_.reset();

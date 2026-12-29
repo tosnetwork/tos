@@ -1037,6 +1037,50 @@ class ShowRegistryQuery : public Query {
   }
 };
 
+/// Whether the node has left the public network, and what keeps it there. Changes nothing.
+class IsolationStatusQuery : public Query {
+ public:
+  IsolationStatusQuery(td::actor::ActorId<ValidatorEngineConsole> console, Tokenizer tokenizer)
+      : Query(console, std::move(tokenizer)) {
+  }
+  td::Status run() override;
+  td::Status send() override;
+  td::Status receive(td::BufferSlice data) override;
+  static std::string get_name() {
+    return "isolation-status";
+  }
+  static std::string get_help() {
+    return "isolation-status\tshow whether this node has left the public network and every condition that is not met";
+  }
+  std::string name() const override {
+    return get_name();
+  }
+};
+
+/// Turns isolation off at once, or allows it again. Both hold after a restart.
+class SetIsolationQuery : public Query {
+ public:
+  SetIsolationQuery(td::actor::ActorId<ValidatorEngineConsole> console, Tokenizer tokenizer)
+      : Query(console, std::move(tokenizer)) {
+  }
+  td::Status run() override;
+  td::Status send() override;
+  td::Status receive(td::BufferSlice data) override;
+  static std::string get_name() {
+    return "set-isolation";
+  }
+  static std::string get_help() {
+    return "set-isolation off|auto\toff: return to the public network and stay there; auto: leave it once every "
+           "condition is met";
+  }
+  std::string name() const override {
+    return get_name();
+  }
+
+ private:
+  bool allowed_ = false;
+};
+
 /// Hold one more consensus key while running, for a rotation without downtime.
 class AddPqConsensusKeyQuery : public Query {
  public:

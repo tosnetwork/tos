@@ -34,6 +34,7 @@
 #include "validator/validator.h"
 
 #include "full-node-shard-admission.h"
+#include "isolation-policy.h"
 #include "types.h"
 
 namespace tos {
@@ -60,7 +61,27 @@ struct FullNodeConfig {
   bool ext_messages_broadcast_disabled_ = false;
 };
 
+// What the full node needs from the engine to decide whether it leaves the public network.
+struct IsolationOptions {
+  // The default of --archive-ttl.
+  static constexpr double kUsualArchiveTtl = 86400 * 7;
+  // The node keeps archived blocks for longer than that, so others may depend on it.
+  bool keeps_long_history_ = true;
+  // The records of the paths between one identity of this node and some peers.
+  std::function<void(adnl::AdnlNodeIdShort, std::vector<adnl::AdnlNodeIdShort>,
+                     td::Promise<std::vector<quic::QuicSender::PathRecord>>)>
+      get_path_records_;
+};
+
+struct IsolationStatus {
+  IsolationPolicy::State state;
+  std::vector<IsolationUnmet> unmet;
+};
+
+const char* isolation_state_name(IsolationPolicy::State state);
+
 struct FullNodeOptions {
+  IsolationOptions isolation_{};
   ArchiveBudget<adnl::AdnlNodeIdShort> archive_budget{};
   FullNodeConfig config_;
   bool public_rebroadcast_enabled_ = false;
@@ -141,6 +162,14 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
   // answer says whether it may be delivered and passed on.
   virtual void check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) {
     promise.set_error(td::Status::Error(ErrorCode::notready, "broadcasts of the internal overlays are not checked"));
+  }
+  // The operator allows the node to leave the public network, or forbids it, also after a restart. An
+  // error means that the choice is not stored.
+  virtual void set_isolation(bool allowed, td::Promise<td::Unit> promise) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "there is no isolation here"));
+  }
+  virtual void get_isolation_status(td::Promise<IsolationStatus> promise) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "there is no isolation here"));
   }
   virtual void set_validator_telemetry_filename(std::string value) = 0;
 

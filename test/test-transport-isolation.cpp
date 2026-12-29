@@ -536,6 +536,7 @@ TEST(TransportIsolation, NothingChangesWithoutACall) {
   ASSERT_EQ(0u, status.generation);
   ASSERT_TRUE(!status.enabled && status.dht_enabled);
   ASSERT_TRUE(status.adnl_ports[0].state == tos::adnl::AdnlNetworkManager::PortStatus::State::open);
+  ASSERT_EQ("open", describe(status));
   ASSERT_EQ(0u, status.quic_servers[0].confirmed_generation);
 }
 
@@ -552,6 +553,7 @@ TEST(TransportIsolation, ANodeIsolatesAndReturns) {
   ASSERT_EQ(1u, status.quic_servers.at(0).confirmed_generation);
   ASSERT_TRUE(status.adnl_ports.at(0).state == tos::adnl::AdnlNetworkManager::PortStatus::State::closed);
   ASSERT_TRUE(!status.dht_enabled);
+  ASSERT_EQ("limited", describe(status));
   ASSERT_EQ("DHT is disabled", test.find(a, b.identity.id).message());
 
   // The free native port goes to another program, and the node gets an identity nobody has heard of.
@@ -571,6 +573,11 @@ TEST(TransportIsolation, ANodeIsolatesAndReturns) {
   ASSERT_TRUE(status.adnl_ports.at(0).failed_attempts >= 2);
   ASSERT_TRUE(!status.dht_enabled);
   ASSERT_EQ(2u, status.quic_servers.at(0).confirmed_generation);
+  ASSERT_EQ(PSTRING() << "open, still outstanding: ADNL port " << a.port << ", DHT", describe(status));
+  status.quic_servers.at(0).confirmed_generation = 1;
+  ASSERT_EQ(PSTRING() << "open, still outstanding: QUIC port " << status.quic_servers.at(0).port << ", ADNL port "
+                      << a.port << ", DHT",
+            describe(status));
 
   other_program = nullptr;
   ASSERT_TRUE(test.wait_for([&] { return done->all(); }));

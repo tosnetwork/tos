@@ -51,6 +51,9 @@ struct TransportIsolationStatus {
   bool dht_enabled = true;
 };
 
+// In one line for the operator, naming what is still outstanding.
+std::string describe(const TransportIsolationStatus &status);
+
 // The parts the switch is made of. Each takes numbered requests and may take any time to confirm one,
 // or never do it.
 class TransportParts {

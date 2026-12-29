@@ -186,6 +186,8 @@ class McShardHashI : public td::CntObject {
   virtual tos::LogicalTime start_lt() const = 0;
   virtual tos::LogicalTime end_lt() const = 0;
   virtual tos::UnixTime fsm_utime() const = 0;
+  // When the top block was made.
+  virtual tos::UnixTime created_at() const = 0;
   virtual FsmState fsm_state() const = 0;
   virtual tos::ShardIdFull shard() const = 0;
   virtual bool before_split() const = 0;
@@ -257,7 +259,7 @@ struct McShardHash : public McShardHashI {
   tos::UnixTime fsm_utime_end() const {
     return fsm_utime_ + fsm_interval_;
   }
-  tos::UnixTime created_at() const {
+  tos::UnixTime created_at() const override final {
     return gen_utime_;
   }
   FsmState fsm_state() const override final {

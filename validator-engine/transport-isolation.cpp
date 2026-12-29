@@ -41,6 +41,27 @@ td::Status check_isolation(const TransportIsolation &want) {
 
 }  // namespace
 
+std::string describe(const TransportIsolationStatus &status) {
+  using Port = adnl::AdnlNetworkManager::PortStatus::State;
+  std::string outstanding;
+  auto wait_for = [&](std::string part) { outstanding += (outstanding.empty() ? "" : ", ") + part; };
+  for (const auto &server : status.quic_servers) {
+    if (server.confirmed_generation != status.generation) {
+      wait_for(PSTRING() << "QUIC port " << server.port);
+    }
+  }
+  for (const auto &port : status.adnl_ports) {
+    if (port.state != (status.enabled ? Port::closed : Port::open)) {
+      wait_for(PSTRING() << "ADNL port " << port.port);
+    }
+  }
+  if (status.dht_enabled == status.enabled) {
+    wait_for("DHT");
+  }
+  std::string state = status.enabled ? "limited" : "open";
+  return outstanding.empty() ? state : state + ", still outstanding: " + outstanding;
+}
+
 void TransportIsolationSwitch::set(TransportIsolation want, td::Promise<td::Unit> quic_done,
                                    td::Promise<td::Unit> all_done) {
   auto is_new = [&]() -> td::Result<bool> {

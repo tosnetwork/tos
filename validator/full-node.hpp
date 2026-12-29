@@ -166,6 +166,10 @@ class FullNodeImpl : public FullNode {
   const ExternalMessageStats& external_message_stats() const {
     return external_message_stats_;
   }
+  void set_isolation(bool allowed, td::Promise<td::Unit> promise) override;
+  void get_isolation_status(td::Promise<IsolationStatus> promise) override;
+  // When a member of each of this node's internal overlays last answered.
+  void got_internal_sources(std::map<ShardIdFull, std::optional<td::Timestamp>> last_answers);
   void set_validator_telemetry_filename(std::string value) override;
 
   void receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) override;
@@ -297,7 +301,7 @@ class FullNodeImpl : public FullNode {
                                    std::shared_ptr<void> question);
   void arm_build_record_timer();
   td::Timestamp build_record_wakeup_at_;
-  // The one alarm of this actor, for the earlier of its two timers.
+  // The one alarm of this actor, for the earliest of its timers.
   void arm_alarm();
   std::map<adnl::AdnlNodeIdShort, int> local_collator_nodes_;
 
@@ -337,16 +341,39 @@ class FullNodeImpl : public FullNode {
   std::map<adnl::AdnlNodeIdShort, td::IPAddress> quic_endpoints_;  // as handed over last
   td::uint64 quic_endpoints_generation_ = 0;
 
-  // The validator registry is asked for once a second, and the addresses of the registered validators
-  // are handed over for dialling. A node in the public overlays does so too: one that has left them
-  // cannot be found in the DHT.
+  // Once a second.
+  void isolation_tick();
+  td::Timestamp isolation_tick_at_;
+
+  // The addresses of the registered validators are handed over for dialling. A node in the public
+  // overlays does so too: one that has left them cannot be found in the DHT.
   void ask_registry();
   void got_registry_report(td::Result<RegistryReport> result);
+  void update_registry_endpoints();
   void erase_local_ids(std::map<adnl::AdnlNodeIdShort, td::IPAddress>& endpoints) const;
-  td::Timestamp ask_registry_at_;
   bool asking_registry_ = false;
   std::map<adnl::AdnlNodeIdShort, td::IPAddress> registry_endpoints_;  // as handed over last
   td::uint64 registry_endpoints_generation_ = 0;
+
+  // What is known for the decision to leave the public network. A question that is not answered leaves
+  // the last answer, which grows old, or none, which fulfils no condition.
+  void ask_shard_client();
+  void got_shard_client_time(td::Result<UnixTime> result);
+  void ask_paths();
+  void got_paths(td::Result<std::vector<quic::QuicSender::PathRecord>> result);
+  IsolationInputs isolation_inputs() const;
+  void update_isolation();
+  std::string isolation_off_file() const {
+    return db_root_ + "/validator-isolation-off";
+  }
+  RegistryReport registry_report_;
+  bool asking_shard_client_ = false;
+  UnixTime shard_client_time_ = 0;
+  bool asking_paths_ = false;
+  std::vector<quic::QuicSender::PathRecord> paths_;
+  std::map<ShardIdFull, UnixTime> shard_times_;
+  UnixTime current_set_until_ = 0;
+  IsolationPolicy isolation_;
   // What custom_overlays_relay_ decided to forward; nothing here decides.
   void send_block_finality_broadcast_to_custom_overlays(const BlockFinalityBroadcast& finality);
   void send_block_candidate_broadcast_to_custom_overlays(const BlockIdExt& block_id, CatchainSeqno cc_seqno,
