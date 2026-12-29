@@ -27,6 +27,9 @@
 #include "download-block-new.hpp"
 #include "download-deadline.h"
 #include "full-node-serializer.hpp"
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+#include "validator/test-downloads.h"
+#endif
 
 namespace tos {
 
@@ -297,6 +300,9 @@ void DownloadBlockNew::got_data_from_db(td::BufferSlice data) {
 }
 
 void DownloadBlockNew::checked_block_proof() {
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+  note_downloaded_for_test(block_id_, overlay_id_.bits256_value(), block_.data.as_slice());
+#endif
   finish_query();
 }
 

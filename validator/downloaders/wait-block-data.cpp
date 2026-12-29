@@ -28,6 +28,9 @@
 #include "block-parse.h"
 #include "fabric.h"
 #include "wait-block-data.hpp"
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+#include "validator/test-downloads.h"
+#endif
 
 namespace tos {
 
@@ -329,6 +332,9 @@ void WaitBlockData::checked_proof_link() {
       }
     });
 
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+    note_storing_for_test(handle_->id(), data_->data().as_slice());
+#endif
     td::actor::send_closure(manager_, &ValidatorManager::set_block_data, handle_, data_, std::move(P));
   } else {
     finish_query();

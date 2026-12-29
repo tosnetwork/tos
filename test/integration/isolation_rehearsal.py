@@ -62,11 +62,13 @@ from isolation_evidence import (
     Chain,
     Consensus,
     Counters,
+    Download,
     Growing,
     Lacking,
     Look,
     NoRoom,
     Pair,
+    Progress,
     Returns,
     Row,
     Stopped,
@@ -82,6 +84,7 @@ from isolation_evidence import (
     grown,
     items,
     judge_signatures,
+    level_with,
     most_at_once,
     namespaces,
     none_sent,
@@ -90,6 +93,7 @@ from isolation_evidence import (
     prove_own_world,
     quiet_first,
     read_answers,
+    read_downloads,
     read_parent,
     share_of,
     signature_loss,
@@ -397,6 +401,7 @@ class Machine:
         self.packets_lock: asyncio.Lock = asyncio.Lock()
         self.consensus: Consensus | None = None
         self.height: tuple[float, int, int] | None = None
+        self.progress: Progress | None = None
         self.starts: int = 0
 
     LINE: re.Pattern[bytes] = re.compile(
@@ -452,6 +457,12 @@ class Machine:
         if self.height is None or time.time() - self.height[0] > LONGEST_GAP:
             return None
         return self.height
+
+    def fresh_progress(self) -> Progress | None:
+        """What it had applied last, if that was read not long ago."""
+        if self.progress is None or time.time() - self.progress.at > LONGEST_GAP:
+            return None
+        return self.progress
 
     def state(self) -> str | None:
         """What it said last, if that is not long ago."""
@@ -509,6 +520,11 @@ class IsolationRehearsal(Rehearsal):
         self.nobody_returned: bool | None = None
         # Of the stage that is going on: each finds what has already broken a limit.
         self.so_far: list[Callable[[], None]] = []
+        # Of run E: what the members do to the answers, the last mark that was ordered, and the one
+        # from which on all of them are known to do so. No log has a mark 0.
+        self.faults: Mapping[str, Mapping[str, str]] = {}
+        self.marks: int = 0
+        self.in_force: int = 0
         # Of runs C and D.
         self.more_options: dict[str, list[str]] = {}
         self.consensus: Consensus = Consensus()
@@ -627,7 +643,7 @@ class IsolationRehearsal(Rehearsal):
         async def one(machine: Machine):
             async with machine.console_lock, machine.client_lock:
                 machine.running = False
-                machine.height = None
+                machine.height = machine.progress = None
                 machine.watch.leaves(time.time())
                 await machine.node.stop()
 
@@ -669,13 +685,33 @@ class IsolationRehearsal(Rehearsal):
                         shards = (await client.get_shards(head)).shards
                         shard = min((s.seqno for s in shards), default=0)
                     machine.height = (time.time(), head.seqno, shard)
-                    if self.kind == "c":
-                        self.looks.append((time.time(), name, head.seqno))
                     self.heights.write(f"{time.time():.3f} {name} {head.seqno} {shard}\n")
                     try:
                         self.chain.seen(time.time(), head.seqno, head.root_hash, shard)
                     except Stopped as stop:
                         self.stop_with(stop)
+            await asyncio.sleep(0.4)
+
+    async def watch_progress(self, name: str):
+        """What the lite server says of its height is neither the masterchain nor the shards: it
+        follows the shards, but if they stay behind it follows the masterchain. So ask the engine."""
+        machine = self.machines[name]
+        request = tos_api.Engine_validator_getStatsRequest()
+        while True:
+            if machine.running:
+                with suppress(Exception):
+                    async with machine.console_lock, asyncio.timeout(4):
+                        answer = await machine.node.engine_console.request(request)
+                    stats = {item.key: item.value for item in request.parse_result(answer).stats}
+                    if (progress := Progress.read(time.time(), stats)) is not None:
+                        machine.progress = progress
+                        if self.kind == "c":
+                            # The shards are never ahead of the masterchain, so this is both.
+                            self.looks.append((progress.at, name, progress.shards))
+                        self.heights.write(
+                            f"{progress.at:.3f} {name} applied {progress.masterchain} "
+                            f"{progress.shards}\n"
+                        )
             await asyncio.sleep(0.4)
 
     async def watch_states(self, name: str):
@@ -1141,6 +1177,7 @@ class IsolationRehearsal(Rehearsal):
         self.watching_since = time.time()
         watchers = [self.watch_heights(name) for name in self.machines]
         watchers += [self.watch_states(name) for name in self.seats]
+        watchers += [self.watch_progress(name) for name in self.seats]
         watchers += [self.watch_packets(name) for name in self.seats]
         self.watchers = [asyncio.create_task(w) for w in (*watchers, self.watch_the_run())]
         for name in self.seats:
@@ -1621,21 +1658,39 @@ class IsolationRehearsal(Rehearsal):
             self.machines[name].watch.is_back(time.time())
         return begun, time.time()
 
-    def best_without(self, name: str) -> int | None:
-        """The best height of the others that run. None if one of them was not read."""
-        others = [self.machines[n] for n in self.others(name) if self.machines[n].running]
-        heights = [machine.fresh_height() for machine in others]
-        known = [height[1] for height in heights if height]
-        return max(known) if known and len(known) == len(heights) else None
+    def running_others(self, name: str) -> list[Machine]:
+        return [self.machines[n] for n in self.others(name) if self.machines[n].running]
 
-    async def level(self, name: str, since: float, timeout: float) -> float | None:
-        """When the node was within five masterchain blocks of the best of the others."""
-        while time.time() < since + timeout:
-            height, best = self.machines[name].fresh_height(), self.best_without(name)
-            if best and height and height[0] > since and height[1] + 5 >= best:
-                return height[0]
+    async def level(
+        self, name: str, since: float, timeout: float
+    ) -> tuple[dict[str, float], dict[str, bool | None]]:
+        """When the node was level with the best of the others, in the masterchain and in the shards,
+        and what was seen last."""
+        reached: dict[str, float] = {}
+        last: dict[str, bool | None] = {}
+        while time.time() < since + timeout and len(reached) < 2:
+            own = self.machines[name].fresh_progress()
+            others = [machine.fresh_progress() for machine in self.running_others(name)]
+            last = level_with(own, others, since)
+            for part, good in last.items():
+                if good and own is not None:
+                    _ = reached.setdefault(part, own.at)
             await asyncio.sleep(0.3)
-        return None
+        return reached, last
+
+    async def check_level(
+        self, row: Row, what: str, name: str, since: float, limit: float
+    ) -> float | None:
+        """Whether it is level with the others in time, in each of the two. If it is not, although
+        that can be read of all, it is a failure and not a hole. The time when it was, in both."""
+        reached, last = await self.level(name, since, max(limit, 60))
+        for part in ("masterchain", "shards"):
+            if part not in reached and last.get(part) is False:
+                row.check(f"{what}, {part}", "still behind", f"at most {limit} s", False)
+            else:
+                took = reached[part] - since if part in reached else None
+                row.at_most(f"{what}, {part}", took, limit)
+        return max(reached.values()) if len(reached) == 2 else None
 
     async def b2_b3_pause(self):
         b2, b3, rest = self.row("B2"), self.row("B3"), self.others("v4")
@@ -1643,8 +1698,7 @@ class IsolationRehearsal(Rehearsal):
         _ = self.meanwhile(b2, ["v4"], before, interval=False)
         self.nothing_outside(b2, {"v4": before})
         begun, resumed = await self.paused("v4", 30)
-        level = await self.level("v4", resumed, 60)
-        b2.at_most("until v4 has the height of the others", level and level - resumed, 30)
+        _ = await self.check_level(b2, "until v4 is level with the others", "v4", resumed, 30)
         await self.until(resumed + 90)
         gone = self.leavers(["v4"], begun)
         b2.check("returns of v4", gone, "none", gone.none)
@@ -1682,11 +1736,13 @@ class IsolationRehearsal(Rehearsal):
             block_all_but(name, ())
             since = await self.start(name)
             await self.until(since + 30)
-            low = machine.fresh_height()
+            low = machine.fresh_progress()
             await self.until(since + 150)
-            high = machine.fresh_height()
-            still = None if low is None or high is None else low[1] == high[1]
-            row.red("with everybody blocked the height stays", (low, high), still)
+            high = machine.fresh_progress()
+            still = None
+            if low is not None and high is not None:
+                still = (low.masterchain, low.shards) == (high.masterchain, high.shards)
+            row.red("with everybody blocked nothing more is applied", (low, high), still)
         if allowed is not None:
             block_all_but(name, allowed)
         elif self.with_red:
@@ -1694,13 +1750,15 @@ class IsolationRehearsal(Rehearsal):
         since = await self.counted(name)
         if not self.with_red:
             await self.start(name)
-        level = await self.level(name, since, 600)
-        row.at_most("until it is within 5 blocks", level and level - since, 600)
+        level = await self.check_level(row, "until it is within 5 blocks", name, since, 600)
         looked = time.time()
         behind_by: list[int | None] = []
         while level is not None and time.time() < looked + 120:
-            height, best = machine.fresh_height(), self.best_without(name)
-            behind_by.append(None if height is None or best is None else best - height[1])
+            own = machine.fresh_progress()
+            others = [other.fresh_progress() for other in self.running_others(name)]
+            known = [other.masterchain for other in others if other is not None]
+            hole = own is None or not known or len(known) < len(others)
+            behind_by.append(None if hole or own is None else max(known) - own.shards)
             await asyncio.sleep(1)
         if level is not None:
             worst = max((n for n in behind_by if n is not None), default=0)
@@ -2254,28 +2312,61 @@ class IsolationRehearsal(Rehearsal):
         """What this validator is to do with the requests of one other, and what it got."""
         return self.out / f"answers-{name}"
 
-    def order_answers(self, asker: str, faults: Mapping[str, Mapping[str, str]]):
-        """All members write down what `asker` wants of them. Some also spoil the answers about
-        one chain or both."""
+    def write_orders(self, asker: str):
+        """All members write down what `asker` wants of them, and some also spoil the answers
+        about one chain or both. A new mark says that this is in force, and what came before it."""
+        self.marks += 1
         identity = self.machines[asker].node.adnl_identity.hex()
         for name in self.others(asker):
-            lines = [f"asker {identity}", *(f"{c} {f}" for c, f in faults.get(name, {}).items())]
+            faults = self.faults.get(name, {})
+            lines = [f"asker {identity}", *(f"{c} {f}" for c, f in faults.items())]
             path = self.answers_of(name)
             new = path.with_suffix(".new")
-            new.write_text("\n".join(lines) + "\n")
+            new.write_text("\n".join([*lines, f"mark {self.marks}"]) + "\n")
             new.replace(path)
         self.answers_of(asker).unlink(missing_ok=True)
 
-    def answers_to(self, asker: str, start: float, end: float = math.inf) -> list[Answer] | None:
-        """Everything the members were asked for by `asker` in that time, except pings."""
-        result: list[Answer] = []
-        for name in self.others(asker):
-            path = Path(f"{self.answers_of(name)}.log")
-            found = read_answers(name, path.read_text()) if path.exists() else []
-            if found is None:
+    def answer_log(self, name: str) -> str:
+        path = Path(f"{self.answers_of(name)}.log")
+        return path.read_text() if path.exists() else ""
+
+    async def order_answers(self, asker: str, faults: Mapping[str, Mapping[str, str]]):
+        """Returns when all members do so. Each looks at every query it gets, so also at each ping.
+        If one does not in time, nothing that is read from the logs later is known."""
+        self.faults = faults
+        self.write_orders(asker)
+        wanted = f'"mark":"{self.marks}"'
+        self.in_force = 0
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if all(wanted in self.answer_log(name) for name in self.others(asker)):
+                self.in_force = self.marks
+                return
+            await asyncio.sleep(0.3)
+
+    async def new_answers(self, asker: str) -> list[Answer] | None:
+        """Everything the members were asked for by `asker` since the orders came into force or
+        since the last look, except pings. None if the log of one of them is not whole."""
+        first = self.in_force
+        self.write_orders(asker)
+        self.in_force = 0
+        deadline = time.time() + 30
+        while True:
+            logs = [
+                read_answers(name, self.answer_log(name), str(first), str(self.marks))
+                for name in self.others(asker)
+            ]
+            if all(log is not None for log in logs):
+                self.in_force = self.marks
+                return [answer for log in logs for answer in log or ()]
+            if time.time() > deadline:
                 return None
-            result += [answer for answer in found if start <= answer.asked <= end]
-        return result
+            await asyncio.sleep(0.5)
+
+    def downloads_of(self, name: str) -> list[Download]:
+        """The blocks that it applied from its own downloads. One that is not here says nothing."""
+        path = Path(f"{self.answers_of(name)}.applied")
+        return (read_downloads(path.read_text()) or []) if path.exists() else []
 
     def forget_most_memory(self, name: str) -> int:
         """Bytes in memory now. The kernel begins anew to look for the most."""
@@ -2318,16 +2409,6 @@ class IsolationRehearsal(Rehearsal):
             memory <= MOST_MEMORY,
         )
 
-    async def check_level(self, row: Row, what: str, name: str, since: float, limit: float):
-        """Whether it is level with the others in time. If it is not, although all their heights can
-        be read, that is a failure and not a hole."""
-        level = await self.level(name, since, max(limit, 60))
-        if level is None and self.machines[name].fresh_height() and self.best_without(name):
-            row.check(what, "still behind", f"at most {limit} s", False)
-        else:
-            row.at_most(what, level and level - since, limit)
-        return level
-
     async def public_peers(self, name: str, since: float, timeout: float) -> dict[str, str]:
         """How long after `since` a validator first knew a living peer in the public overlay of each
         chain. Nothing in the node limits that time, so it is measured and not judged."""
@@ -2349,47 +2430,67 @@ class IsolationRehearsal(Rehearsal):
             for chain in ("masterchain", "shard")
         }
 
-    async def after_the_return(self, row: Row, what: str, name: str, since: float):
-        """It has to become level, and that takes peers in the public overlays."""
+    async def after_the_return(
+        self, row: Row, what: str, name: str, since: float, chains: Sequence[str] = ()
+    ) -> float | None:
+        """It has to become level. That it did so with downloads from the public network is a
+        second question, for the chains that nobody inside gave it."""
         level, peers = await asyncio.gather(
             self.check_level(row, f"{what}: from the return until it is level", name, since, 120),
             self.public_peers(name, since, 120),
         )
         row.tell(f"{what}: from the return to the first public peer", peers)
+        found = Counter(
+            d.chain
+            for d in self.downloads_of(name)
+            if d.route == "public" and d.downloaded >= since
+        )
+        shown = dict(sorted(found.items()))
+        for chain in chains:
+            # They may also have come in a broadcast. Then it caught up, but not in this way.
+            row.check(
+                f"{what}: public downloads that it applied, {chain}",
+                shown,
+                "above 0",
+                found[chain] > 0 or None,
+            )
+        if not chains:
+            row.tell(f"{what}: public downloads that it applied", shown)
         return level
 
-    async def miss_and_catch_up(self, row: Row, what: str) -> tuple[float, list[Answer] | None]:
+    async def miss_and_catch_up(self, row: Row, what: str) -> list[Answer] | None:
         """v4 stands for half a minute and gets what it missed from inside."""
         before = self.forget_most_memory("v4")
-        begun, resumed = await self.paused("v4", MISSED)
+        _, resumed = await self.paused("v4", MISSED)
         _ = await self.check_level(
             row, f"{what}: until v4 is level with the others", "v4", resumed, 30
         )
         await self.until(resumed + 60)
-        answers = self.answers_to("v4", begun)
+        answers = await self.new_answers("v4")
         self.check_cost(row, what, answers, self.most_memory("v4") - before)
-        served = Counter(
-            (answer.chain, answer.member)
-            for answer in answers or ()
-            if answer.outcome == "served" and not answer.fault
+        # What a member sent is not yet what v4 used: the blocks may also have come in a broadcast
+        # or through the consensus. Then this says nothing about downloads.
+        found = items(answers or (), self.downloads_of("v4"))
+        used = Counter(item.chain for item in found if item.applied is not None)
+        good = len(used) == 2 or None
+        row.check(
+            f"{what}: items from members that v4 applied",
+            dict(sorted(used.items())),
+            "some of each chain",
+            good,
         )
-        # The blocks may also have come in a broadcast or through the consensus. Then this says
-        # nothing about downloads.
-        good = {chain for chain, _ in served} == {"masterchain", "shard"} or None
-        shown = {f"{chain} by {member}": n for (chain, member), n in sorted(served.items())}
-        row.check(f"{what}: answers with data", shown, "some of each chain", good)
-        return begun, answers
+        return answers
 
     async def e1_served(self):
         row = self.row("E1")
         since = time.time()
         _ = self.meanwhile(row, self.seats, since, interval=False)
         self.nothing_outside(row, {"v4": since})
-        self.order_answers("v4", {})
-        begun, _ = await self.miss_and_catch_up(row, "all serve")
-        self.served_gone = gone = self.leavers(self.seats, begun)
+        await self.order_answers("v4", {})
+        _ = await self.miss_and_catch_up(row, "all serve")
+        self.served_gone = gone = self.leavers(self.seats, since)
         row.check("returns", gone, "none", gone.none)
-        packets = await self.sent("outside", {"v4": begun})
+        packets = await self.sent("outside", {"v4": since})
         row.check("packets of v4 to outside", packets, "0", none_sent(packets.values()))
 
     async def e2_overloaded(self):
@@ -2399,17 +2500,17 @@ class IsolationRehearsal(Rehearsal):
         _ = self.meanwhile(row, self.seats, since, interval=False)
         self.nothing_outside(row, {"v4": since})
         nothing = {"masterchain": "missing", "shard": "missing"}
-        self.order_answers("v4", {"v2": nothing, "v3": nothing})
-        found: list[Answer] = []
+        await self.order_answers("v4", {"v2": nothing, "v3": nothing})
+        answers: list[Answer] = []
         known = True
         self.begin_load()
         try:
             await self.until(time.time() + 60)
             start, before = time.time(), self.space.sent_bytes("v1")
             for i in range(1, 4):
-                _, answers = await self.miss_and_catch_up(row, f"pause {i}")
-                known &= answers is not None
-                found += answers or ()
+                more = await self.miss_and_catch_up(row, f"pause {i}")
+                known &= more is not None
+                answers += more or ()
             end, sent = time.time(), self.space.sent_bytes("v1") - before
         finally:
             self.end_load()
@@ -2417,13 +2518,16 @@ class IsolationRehearsal(Rehearsal):
             sent / (UPLINK * (end - start)), self.asked(start, end), start, end
         ):
             row.check(*check)
-        after = [i for i in items(found) if i.refused and i.took is not None]
+        found = items(answers, self.downloads_of("v4"))
+        after = [i for i in found if i.refused and i.applied is not None]
         chains = Counter(i.chain for i in after)
         good = known and len(chains) == 2 or None
-        row.check("items served after a refusal by the limits", dict(chains), "some of each", good)
-        slowest = max((i.took for i in after if i.took is not None), default=None)
+        row.check(
+            "items refused by the limits and then applied", dict(chains), "some of each", good
+        )
+        slowest = max((i.applied for i in after if i.applied is not None), default=None)
         row.at_most("the slowest of them", slowest, 30)
-        row.tell("items that no member served", sum(i.took is None for i in items(found)))
+        row.tell("items that no member served", sum(i.took is None for i in found))
         gone = self.leavers(self.seats, since)
         row.check("returns", gone, "none", gone.none)
         packets = await self.sent("outside", {"v4": since})
@@ -2444,20 +2548,28 @@ class IsolationRehearsal(Rehearsal):
             _ = await self.isolated([one], self.let_in.get(one, 0), SETTLE + 300)
             others_stay = self.meanwhile(row, rest, time.time(), interval=False)
             what = f"{one}, {fault}"
-            self.order_answers(one, {member: {chain: fault} for member in rest})
+            await self.order_answers(one, {member: {chain: fault} for member in rest})
             before = self.forget_most_memory(one)
             begun, resumed = await self.paused(one, MISSED)
             back = await self.return_of(one, begun, 90)
             # What the members do stays as it is: the rest has to come from the public network.
-            level = await self.after_the_return(row, what, one, back[0] if back else resumed)
-            await asyncio.sleep(5)
-            answers = self.answers_to(one, begun)
-            touched = sum(answer.fault == fault for answer in answers or ())
-            row.check(f"{what}: answers spoilt", touched, "above 0", touched > 0 or None)
+            since = back[0] if back else resumed
+            _ = await self.after_the_return(row, what, one, since, (chain,))
+            await self.until(since + 20)
+            answers = await self.new_answers(one)
+            about = [answer for answer in answers or () if answer.chain == chain]
+            touched = sum(answer.applied == fault for answer in about)
+            shown = None if answers is None else touched
+            row.check(f"{what}: answers spoilt", shown, "above 0", touched > 0 or None)
+            # An answer too short to be spoilt, or one that slipped through, was of use.
+            of_use = sum(a.usable and a.outcome == "served" and a.asked < since for a in about)
+            good = None if answers is None or of_use else True
+            shown = None if answers is None else of_use
+            row.check(f"{what}: answers of use before the return", shown, "0", good)
             if back is None:
-                # It may have got the blocks in another way. That would prove nothing.
-                good = False if level is None else None
-                row.check(f"{what}: the return", "none", "one", good)
+                # It may have got the blocks in another way. That would prove nothing. If it is still
+                # behind, the row has failed above.
+                row.check(f"{what}: the return", "none", "one", None)
             else:
                 took = back[0] - begun
                 row.within(f"{what}: from the pause to the return", took, FRESH - 5, FRESH + 10)
@@ -2465,14 +2577,15 @@ class IsolationRehearsal(Rehearsal):
                 row.check(f"{what}: reason", back[1], "in-step", good)
                 late = [a for a in answers or () if a.asked > back[0] + 5]
                 good = None if answers is None else not late
-                row.check(f"{what}: requests to members after it", len(late), "0", good)
+                shown = None if answers is None else len(late)
+                row.check(f"{what}: requests to members after it", shown, "0", good)
                 if self.with_red:
                     for other in ("E1", "E2"):
-                        self.row(other).red(f"{what} ({chain})", back[1], True)
+                        self.row(other).red(f"{what} ({chain})", back[1], touched > 0 or None)
             self.check_cost(row, what, answers, self.most_memory(one) - before)
             gone = self.leavers(rest, begun)
             row.check(f"{what}: returns of the others", gone, "none", gone.none)
-            self.order_answers(one, {})
+            await self.order_answers(one, {})
             await self.let_in_again(one)
             self.so_far.remove(others_stay)
         if self.with_red:
@@ -2483,7 +2596,7 @@ class IsolationRehearsal(Rehearsal):
         row, one = self.row("E5"), "v1"
         _ = await self.isolated([one], self.let_in.get(one, 0), SETTLE + 300)
         nothing = {"masterchain": "refused", "shard": "refused"}
-        self.order_answers(one, {member: nothing for member in self.others(one)})
+        await self.order_answers(one, {member: nothing for member in self.others(one)})
         begun, resumed = await self.paused(one, MISSED)
         await self.until(resumed + 5)
         state = (await self.isolation(one)).state
@@ -2496,7 +2609,16 @@ class IsolationRehearsal(Rehearsal):
         reason = back[1] if back else "none"
         row.check("reason", reason, "by command", reason.startswith("turned off by command"))
         _ = await self.after_the_return(row, one, one, told)
-        self.order_answers(one, {})
+        answers = await self.new_answers(one)
+        # It still asked for something and got nothing when the command came.
+        refused = sum(
+            answer.applied == "refused" and told - 5 <= answer.asked <= told
+            for answer in answers or ()
+        )
+        good = (state == "isolated" and refused > 0) or None
+        shown = None if answers is None else refused
+        row.check("refused in the 5 s before the command", shown, "above 0", good)
+        await self.order_answers(one, {})
 
     # The run.
 

@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <sstream>
 
@@ -44,7 +45,7 @@ constexpr std::size_t kWrongByte = 160;
 
 struct Orders {
   adnl::AdnlNodeIdShort asker = adnl::AdnlNodeIdShort::zero();
-  std::string masterchain, shard;
+  std::string masterchain, shard, mark;
 };
 
 td::Result<Orders> read_orders(const std::string &file) {
@@ -58,6 +59,8 @@ td::Result<Orders> read_orders(const std::string &file) {
         return td::Status::Error("the asker is no identity");
       }
       orders.asker = adnl::AdnlNodeIdShort{id};
+    } else if (word == "mark") {
+      orders.mark = value;
     } else if (value != "refused" && value != "missing" && value != "wrong" && value != "late") {
       return td::Status::Error("unknown fault " + value);
     } else if (word == "masterchain") {
@@ -71,14 +74,19 @@ td::Result<Orders> read_orders(const std::string &file) {
   return orders;
 }
 
-// The block a query is about; for the next blocks, the one before them.
-std::optional<BlockIdExt> block_of(tos_api::Function &query) {
-  std::optional<BlockIdExt> result;
+struct Subject {
+  BlockIdExt block;
+  // The query is about the blocks after it.
+  bool next;
+};
+
+std::optional<Subject> subject_of(tos_api::Function &query) {
+  std::optional<Subject> result;
   tos_api::downcast_call(query, [&](auto &q) {
     if constexpr (requires { create_block_id(q.block_); }) {
-      result = create_block_id(q.block_);
+      result = Subject{create_block_id(q.block_), false};
     } else if constexpr (requires { create_block_id(q.prev_block_); }) {
-      result = create_block_id(q.prev_block_);
+      result = Subject{create_block_id(q.prev_block_), true};
     }
   });
   return result;
@@ -106,7 +114,16 @@ const char *outcome_of(const td::Result<adnl::AdnlQueryAnswer> &answer) {
     case tos_api::tosNode_notFound::ID:
     case tos_api::tosNode_preparedProofEmpty::ID:
     case tos_api::tosNode_blockDescriptionEmpty::ID:
+    case tos_api::tosNode_notFoundState::ID:
       return "empty";
+    // It has the thing, or names it. That is no data yet.
+    case tos_api::tosNode_prepared::ID:
+    case tos_api::tosNode_preparedProof::ID:
+    case tos_api::tosNode_preparedProofLink::ID:
+    case tos_api::tosNode_preparedState::ID:
+    case tos_api::tosNode_blockDescription::ID:
+    case tos_api::tosNode_keyBlocks::ID:
+      return "announced";
     case tos_api::tosNode_nextBlocksFull::ID:
       return number_at(data, 4) == 0 ? "empty" : "served";
     default:
@@ -114,17 +131,28 @@ const char *outcome_of(const td::Result<adnl::AdnlQueryAnswer> &answer) {
   }
 }
 
+// What the file of orders asks for is read, numbered and written down in one step.
+std::mutex mutex;
+td::uint64 queries = 0;
+std::string last_mark;
+
+void write_line(const std::string &file, const std::string &line) {
+  std::ofstream log(file + ".log", std::ios::app);
+  log << line << std::endl;
+  LOG_IF(ERROR, !log) << "Answers of a test: cannot write to " << file << ".log";
+}
+
 struct Record {
   std::string file;
-  double asked;
-  td::int32 function;
-  std::string block, fault;
+  td::uint64 number;
+  std::string ordered;
 
-  void write(const char *outcome, std::size_t bytes) const {
-    std::ofstream log(file + ".log", std::ios::app);
-    log << PSTRING() << "{\"asked\":" << std::to_string(asked) << ",\"done\":" << std::to_string(td::Clocks::system())
-        << ",\"function\":" << function << ",\"block\":\"" << block << "\",\"fault\":\"" << fault << "\",\"outcome\":\""
-        << outcome << "\",\"bytes\":" << bytes << "}\n";
+  // `applied` is what was really done to the answer, or nothing.
+  void ends(const char *outcome, std::size_t bytes, const std::string &applied) const {
+    std::lock_guard lock{mutex};
+    write_line(file, PSTRING() << "{\"end\":" << number << ",\"at\":" << std::to_string(td::Clocks::system())
+                               << ",\"applied\":\"" << applied << "\",\"outcome\":\"" << outcome
+                               << "\",\"bytes\":" << bytes << "}");
   }
 };
 
@@ -136,49 +164,70 @@ bool touch_answer_for_test(adnl::AdnlNodeIdShort src, const td::BufferSlice &que
   if (file == nullptr) {
     return true;
   }
-  auto orders = read_orders(file);
-  if (orders.is_error()) {
-    LOG_IF(ERROR, orders.error().code() == 0) << "Answers of a test: " << file << ": " << orders.error();
-    return true;
-  }
-  if (src != orders.ok().asker) {
-    return true;
-  }
   auto function = fetch_tl_object<tos_api::Function>(query.clone(), true);
-  if (function.is_error() || function.ok()->get_id() == tos_api::tosNode_getCapabilities::ID) {
+  const bool counts = function.is_ok() && function.ok()->get_id() != tos_api::tosNode_getCapabilities::ID;
+  const auto id = counts ? function.ok()->get_id() : 0;
+  auto subject = counts ? subject_of(*function.ok()) : std::nullopt;
+
+  std::unique_lock lock{mutex};
+  auto r_orders = read_orders(file);
+  if (r_orders.is_error()) {
+    LOG_IF(ERROR, r_orders.error().code() == 0) << "Answers of a test: " << file << ": " << r_orders.error();
     return true;
   }
-  auto id = function.ok()->get_id();
-  auto block = block_of(*function.ok());
-  Record record{file, td::Clocks::system(), id, block ? block->to_str() : "", ""};
-  if (block) {
-    record.fault = block->is_masterchain() ? orders.ok().masterchain : orders.ok().shard;
+  auto orders = r_orders.move_as_ok();
+  if (orders.mark != last_mark) {
+    last_mark = orders.mark;
+    write_line(file, PSTRING() << "{\"mark\":\"" << last_mark << "\",\"at\":" << std::to_string(td::Clocks::system())
+                               << ",\"queries\":" << queries << "}");
   }
-  if (record.fault == "refused") {
-    record.write("refused", 0);
+  if (src != orders.asker || !counts) {
+    return true;
+  }
+  std::string ordered;
+  if (subject) {
+    ordered = subject->block.is_masterchain() ? orders.masterchain : orders.shard;
+  }
+  Record record{file, ++queries, ordered};
+  write_line(file, PSTRING() << "{\"query\":" << record.number << ",\"at\":" << std::to_string(td::Clocks::system())
+                             << ",\"function\":" << id << ",\"block\":\"" << (subject ? subject->block.to_str() : "")
+                             << "\",\"next\":" << (subject && subject->next ? "true" : "false") << ",\"ordered\":\""
+                             << ordered << "\"}");
+  lock.unlock();
+
+  if (ordered == "refused") {
+    record.ends("refused", 0, ordered);
     promise.set_error(td::Status::Error(ErrorCode::failure, "refused for a test"));
     return false;
   }
-  if (record.fault == "missing") {
-    record.write("empty", 0);
+  if (ordered == "missing") {
     if (auto nothing = capacity_refusal_answer(id)) {
+      record.ends("empty", nothing->size(), ordered);
       promise.set_value(adnl::AdnlQueryAnswer{std::move(*nothing), td::Timestamp{}});
     } else {
+      // What a node says that does not have it.
+      record.ends("failed", 0, ordered);
       promise.set_error(td::Status::Error(ErrorCode::protoviolation, "unknown block"));
     }
     return false;
   }
   promise = [record = std::move(record),
              promise = std::move(promise)](td::Result<adnl::AdnlQueryAnswer> answer) mutable {
-    if (record.fault == "wrong" && answer.is_ok() && answer.ok().data.size() > kWrongByte) {
+    std::string applied;
+    if (record.ordered == "wrong" && answer.is_ok() && answer.ok().data.size() > kWrongByte) {
       // A copy: the answer may share its bytes with the store of the node.
       td::BufferSlice wrong{answer.ok().data.as_slice()};
       wrong.as_slice()[kWrongByte] ^= 1;
       answer.ok_ref().data = std::move(wrong);
+      applied = "wrong";
     }
-    const bool late = record.fault == "late";
-    auto send = [record = std::move(record), promise = std::move(promise), answer = std::move(answer)]() mutable {
-      record.write(outcome_of(answer), answer.is_ok() ? answer.ok().data.size() : 0);
+    const bool late = record.ordered == "late" && answer.is_ok();
+    if (late) {
+      applied = "late";
+    }
+    auto send = [record = std::move(record), promise = std::move(promise), applied = std::move(applied),
+                 answer = std::move(answer)]() mutable {
+      record.ends(outcome_of(answer), answer.is_ok() ? answer.ok().data.size() : 0, applied);
       promise.set_result(std::move(answer));
     };
     if (late) {

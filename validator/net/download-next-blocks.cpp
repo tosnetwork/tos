@@ -25,6 +25,9 @@
 
 #include "download-next-blocks.hpp"
 #include "full-node-serializer.hpp"
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+#include "validator/test-downloads.h"
+#endif
 
 namespace tos {
 
@@ -227,6 +230,9 @@ td::actor::Task<> DownloadNextBlocks::process_block(tl_object_ptr<tos_api::tosNo
   }
   co_await td::actor::ask(validator_manager_, &ValidatorManagerInterface::validate_block_is_next_proof, handle_->id(),
                           id, std::move(proof));
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+  note_downloaded_for_test(id, overlay_id_.bits256_value(), block_data.as_slice());
+#endif
   ReceivedBlock result{.id = id, .data = std::move(block_data)};
   handle_ = co_await td::actor::ask(validator_manager_, &ValidatorManagerInterface::validate_block, std::move(result));
   success_ = true;

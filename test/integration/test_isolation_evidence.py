@@ -862,52 +862,147 @@ class CountsOfTheLoad(unittest.TestCase):
         self.assertIsNone(evidence.grown([self.line(at, at) for at in range(30)], 10, 50))
 
 
+class HowFar(unittest.TestCase):
+    STATS: dict[str, str] = {
+        "masterchainblock": "(-1,8000000000000000,120):AB:CD",
+        "shardclientmasterchainseqno": "90",
+    }
+
+    def test_both_are_read(self):
+        read = evidence.Progress.read
+        self.assertEqual(read(7, self.STATS), evidence.Progress(7, 120, 90))
+        for missing in self.STATS:
+            self.assertIsNone(read(7, {k: v for k, v in self.STATS.items() if k != missing}))
+        self.assertIsNone(read(7, self.STATS | {"masterchainblock": "(0,8000000000000000,9):A:B"}))
+
+    def test_a_shard_client_that_stands(self):
+        """The masterchain is level and the shards are not. One must not stand for the other."""
+        others = [evidence.Progress(10, 120, 119)] * 3
+        level = evidence.level_with(evidence.Progress(10, 120, 90), others, 5)
+        self.assertEqual(level, {"masterchain": True, "shards": False})
+        level = evidence.level_with(evidence.Progress(10, 90, 90), others, 5)
+        self.assertEqual(level, {"masterchain": False, "shards": False})
+        level = evidence.level_with(evidence.Progress(10, 115, 115), others, 5)
+        self.assertEqual(level, {"masterchain": True, "shards": True})
+
+    def test_what_was_not_read_at_that_time(self):
+        good = evidence.Progress(10, 120, 120)
+        unknown = {"masterchain": None, "shards": None}
+        for own, others, since in (
+            (None, [good], 5),
+            (good, [], 5),
+            (good, [good, None], 5),
+            (good, [good], 10),
+            (good, [good, evidence.Progress(6, 80, 80)], 5),
+        ):
+            self.assertEqual(evidence.level_with(own, others, since), unknown)
+
+
+MC = "(-1,8000000000000000,5):A:B"
+SHARD = "(0,8000000000000000,5):A:B"
+
+
 class AnswersOfMembers(unittest.TestCase):
     @staticmethod
-    def line(asked: float, done: float, outcome: str, **more: object) -> str:
+    def begin(number: int, at: float, **more: object) -> str:
         record: dict[str, object] = {
-            "asked": asked,
-            "done": done,
+            "query": number,
+            "at": at,
             "function": 7,
-            "block": "(-1,8000000000000000,5):A:B",
-            "fault": "",
-            "outcome": outcome,
-            "bytes": 1,
+            "block": MC,
+            "next": False,
+            "ordered": "",
         }
         return json.dumps(record | more)
 
-    def read(self, *lines: str) -> list[evidence.Answer]:
-        answers = evidence.read_answers("v1", "\n".join(lines))
-        assert answers is not None
-        return answers
+    @staticmethod
+    def end(number: int, at: float, outcome: str = "served", applied: str = "") -> str:
+        record = {"end": number, "at": at, "applied": applied, "outcome": outcome, "bytes": 1}
+        return json.dumps(record)
+
+    @staticmethod
+    def mark(name: str, queries: int) -> str:
+        return json.dumps({"mark": name, "at": 0, "queries": queries})
+
+    def whole(self) -> list[str]:
+        return [
+            self.begin(1, 1),
+            self.mark("a", 1),
+            self.end(1, 2),
+            self.begin(2, 3),
+            self.begin(3, 4),
+            self.end(3, 5),
+            self.end(2, 6, "refused"),
+            self.mark("b", 3),
+            self.begin(4, 7),
+        ]
+
+    @staticmethod
+    def read(lines: list[str], end: str = "\n") -> list[evidence.Answer] | None:
+        return evidence.read_answers("v1", "\n".join(lines) + end, "a", "b")
+
+    def test_between_two_marks(self):
+        found = self.read(self.whole())
+        assert found is not None
+        self.assertEqual([(a.asked, a.done) for a in found], [(3, 6), (4, 5)])
+        self.assertEqual(self.read([self.mark("a", 0), self.mark("b", 0)]), [])
+
+    def test_every_line_between_them_counts(self):
+        """Without any one of them nobody knows how many requests there were."""
+        whole = self.whole()
+        for i in (1, 3, 4, 5, 6, 7):
+            self.assertIsNone(self.read(whole[:i] + whole[i + 1 :]), whole[i])
+            self.assertIsNone(self.read(whole[:i] + [whole[i]] + whole[i:]), whole[i])
+        # The beginning of the last one is missing, and none came after it.
+        self.assertIsNone(self.read([*whole[:4], *whole[5:8]]))
+        self.assertIsNone(self.read([]))
+        self.assertIsNone(evidence.read_answers("v1", "", "a", "b"))
 
     def test_a_line_that_cannot_be_read(self):
-        good = self.line(1, 2, "served")
-        self.assertEqual(len(self.read(good, good)), 2)
-        self.assertEqual(evidence.read_answers("v1", ""), [])
-        self.assertIsNone(evidence.read_answers("v1", good + "\n" + good[:-5]))
-        self.assertIsNone(evidence.read_answers("v1", good + "\n{}"))
+        whole = self.whole()
+        self.assertIsNone(self.read(whole, end=""))
+        self.assertIsNone(self.read([*whole, whole[-1][:-5]]))
+        self.assertIsNone(self.read([*whole, "7"]))
+        without = json.loads(whole[5])
+        del without["applied"]
+        self.assertIsNone(self.read([*whole[:5], json.dumps(without), *whole[6:]]))
+
+    def test_a_member_that_began_anew(self):
+        self.assertIsNone(self.read([*self.whole()[:4], *self.whole()[:1], *self.whole()[4:]]))
+        # Started again before it was asked anything more: that is not "no requests".
+        self.assertIsNone(self.read([*self.whole()[:3], self.mark("b", 0)]))
+
+    @staticmethod
+    def answer(asked: float, done: float, outcome: str, **more: Any) -> evidence.Answer:
+        values: dict[str, Any] = {
+            "function": 7,
+            "block": MC,
+            "next": False,
+            "ordered": "",
+            "applied": "",
+        }
+        return evidence.Answer("v1", asked, done, outcome=outcome, **(values | more))
 
     def test_one_item(self):
         (item,) = evidence.items(
-            self.read(
-                self.line(10, 11, "refused"),
-                self.line(12, 13, "empty"),
-                self.line(14, 15.5, "served"),
-                self.line(16, 17, "refused"),
-                self.line(18, 19, "served"),
-            )
+            [
+                self.answer(10, 11, "refused"),
+                self.answer(12, 13, "empty"),
+                self.answer(14, 15.5, "served"),
+                self.answer(16, 17, "refused"),
+                self.answer(18, 19, "served"),
+            ]
         )
-        self.assertEqual(item, evidence.Item("masterchain", 5, 1, 1, 5.5))
+        self.assertEqual(item, evidence.Item("masterchain", 5, 1, 1, 5.5, None))
         self.assertTrue(item.not_at_once)
 
     def test_items_are_told_apart(self):
         found = evidence.items(
-            self.read(
-                self.line(1, 2, "served"),
-                self.line(1, 2, "served", function=8),
-                self.line(1, 2, "refused", block="(0,8000000000000000,5):A:B"),
-            )
+            [
+                self.answer(1, 2, "served"),
+                self.answer(1, 2, "announced", function=8),
+                self.answer(1, 2, "refused", block=SHARD),
+            ]
         )
         self.assertEqual([i.chain for i in found], ["masterchain", "masterchain", "shard"])
         self.assertEqual([i.took for i in found], [1, 1, None])
@@ -915,22 +1010,72 @@ class AnswersOfMembers(unittest.TestCase):
 
     def test_what_the_rehearsal_spoilt_was_not_served(self):
         for fault in ("wrong", "late"):
-            (item,) = evidence.items(self.read(self.line(1, 2, "served", fault=fault)))
+            (item,) = evidence.items([self.answer(1, 2, "served", ordered=fault, applied=fault)])
             self.assertIsNone(item.took)
             self.assertEqual((item.refused, item.not_at_once), (0, True))
 
+    def test_what_was_only_to_be_spoilt_was_served(self):
+        answer = self.answer(1, 2, "served", ordered="wrong")
+        self.assertTrue(answer.usable)
+        self.assertEqual(evidence.items([answer])[0].took, 1)
+
     def test_only_the_limits_count_as_refusal(self):
-        (item,) = evidence.items(self.read(self.line(1, 2, "refused", fault="refused")))
+        (item,) = evidence.items([self.answer(1, 2, "refused", applied="refused")])
         self.assertEqual(item.refused, 0)
 
     def test_at_once(self):
-        together = self.read(*(self.line(a, a + 2, "empty") for a in (1, 2, 3, 3.5, 9)))
+        together = [self.answer(a, a + 2, "empty") for a in (1, 2, 3, 3.5, 9)]
         self.assertEqual(evidence.most_at_once(together), 3)
-        after = self.read(self.line(1, 2, "empty"), self.line(2, 3, "empty"))
+        after = [self.answer(1, 2, "empty"), self.answer(2, 3, "empty")]
         self.assertEqual(evidence.most_at_once(after), 1)
-        refused = self.read(self.line(1, 3, "empty"), *[self.line(2, 2, "refused")] * 2)
+        refused = [self.answer(1, 3, "empty"), *[self.answer(2, 2, "refused")] * 2]
         self.assertEqual(evidence.most_at_once(refused), 3)
         self.assertEqual(evidence.most_at_once([]), 0)
+
+    @staticmethod
+    def download(block: str = SHARD, route: str = "internal", at: float = 4) -> evidence.Download:
+        return evidence.Download(block, route, at, at + 1)
+
+    def test_served_is_not_yet_applied(self):
+        """The node may have thrown the answer away and got the block in a broadcast."""
+        served = self.answer(1, 3, "served", block=SHARD)
+        (item,) = evidence.items([served])
+        self.assertEqual((item.took, item.applied), (2, None))
+        (item,) = evidence.items([served], [self.download()])
+        self.assertEqual(item.applied, 4)
+
+    def test_a_download_from_somewhere_else(self):
+        served = self.answer(1, 3, "served", block=SHARD)
+        for other in (
+            self.download(route="public"),
+            self.download(block=SHARD.replace(",5)", ",6)")),
+            self.download(block=MC),
+            self.download(at=0.5),
+            self.download(at=30),
+        ):
+            self.assertFalse(evidence.came_from(other, served), other)
+        for useless in (
+            self.answer(1, 3, "empty", block=SHARD),
+            self.answer(1, 3, "announced", block=SHARD),
+            self.answer(1, 3, "served", block=SHARD, applied="wrong"),
+        ):
+            self.assertFalse(evidence.came_from(self.download(), useless), useless)
+
+    def test_the_blocks_after_one(self):
+        served = self.answer(1, 3, "served", next=True)
+        for seqno, good in ((5, False), (6, True), (15, True), (16, False)):
+            block = MC.replace(",5)", f",{seqno})")
+            self.assertEqual(evidence.came_from(self.download(block), served), good)
+        self.assertFalse(evidence.came_from(self.download(SHARD.replace(",5)", ",6)")), served))
+
+    def test_the_downloads(self):
+        line = json.dumps(
+            {"block": SHARD, "route": "public", "downloaded": 4, "stored": 4.5, "applied": 5}
+        )
+        self.assertEqual(evidence.read_downloads(line + "\n"), [self.download(route="public")])
+        self.assertEqual(evidence.read_downloads(""), [])
+        self.assertIsNone(evidence.read_downloads(line))
+        self.assertIsNone(evidence.read_downloads(line + "\n{}\n"))
 
 
 if __name__ == "__main__":

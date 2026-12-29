@@ -38,6 +38,9 @@
 
 #include "download-route.h"
 #include "full-node-query-handler.h"
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+#include "validator/test-downloads.h"
+#endif
 
 namespace tos {
 
@@ -157,6 +160,9 @@ td::Timestamp DownloadRoute::alarm() {
 void DownloadRoute::log_download(td::Slice what, const std::string &id, adnl::AdnlNodeIdShort from) const {
   VLOG(FULL_NODE_DEBUG) << "asking for " << what << " " << id << " in the " << (on_timeout_ ? "internal" : "public")
                         << " network from " << from;
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+  note_download_route_for_test(overlay_id_.bits256_value(), static_cast<bool>(on_timeout_));
+#endif
 }
 
 void DownloadRoute::download_next_blocks(BlockHandle handle, td::Promise<BlockHandle> promise) {

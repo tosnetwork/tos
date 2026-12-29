@@ -994,7 +994,58 @@ def grown(lines: Iterable[str], start: float, end: float) -> dict[str, int] | No
     return dict(total)
 
 
-# What the members gave to one validator that is isolated.
+# How far a node has come.
+
+
+@dataclass(frozen=True)
+class Progress:
+    """What a node has applied, both as numbers of masterchain blocks: the masterchain itself, and
+    the last block of it of which all shard blocks are applied too. The second one is of the node's
+    own shard client; what a masterchain block names is not yet there."""
+
+    at: float
+    masterchain: int
+    shards: int
+
+    @classmethod
+    def read(cls, at: float, stats: Mapping[str, str]) -> "Progress | None":
+        """From the statistics of the engine. None if one of the two is not there."""
+        block = re.match(r"\(-1,8000000000000000,(\d+)\)", stats.get("masterchainblock", ""))
+        shards = stats.get("shardclientmasterchainseqno", "")
+        return cls(at, int(block[1]), int(shards)) if block and shards.isdecimal() else None
+
+
+# Two nodes that are this near to each other are level.
+NEAR = 5
+
+
+def level_with(
+    own: Progress | None, others: Sequence[Progress | None], since: float
+) -> dict[str, bool | None]:
+    """Whether a node has come as far as the best of the others, for the masterchain and for the
+    shards. None if it, or one of the others, was not read after `since` or not at the same time."""
+    known = [other for other in others if other is not None]
+    if own is None or own.at <= since or not known or len(known) < len(others):
+        return {"masterchain": None, "shards": None}
+    if any(abs(own.at - other.at) > TOGETHER for other in known):
+        return {"masterchain": None, "shards": None}
+    best = max(other.masterchain for other in known)
+    return {
+        "masterchain": own.masterchain + NEAR >= best,
+        "shards": own.shards + NEAR >= best,
+    }
+
+
+# What the members gave to one validator that is isolated, and what became of it.
+
+
+def seqno_of(block: str) -> int:
+    found = re.match(r"\(-?\d+,[0-9a-f]+,(\d+)\)", block)
+    return int(found[1]) if found else -1
+
+
+def chain_of(block: str) -> str:
+    return "masterchain" if block.startswith("(-1,") else "shard"
 
 
 @dataclass(frozen=True)
@@ -1006,36 +1057,124 @@ class Answer:
     done: float
     function: int
     block: str
-    # What the rehearsal did to it, or nothing.
-    fault: str
-    # served, empty, refused or failed
+    # It was about the blocks after that one.
+    next: bool
+    # What the rehearsal wanted to do to it, and what was really done. Nothing: an empty string.
+    ordered: str
+    applied: str
+    # served, announced (it is there, but these are no data), empty, refused or failed
     outcome: str
 
     @property
     def chain(self) -> str:
-        return "masterchain" if self.block.startswith("(-1,") else "shard"
+        return chain_of(self.block)
+
+    @property
+    def usable(self) -> bool:
+        """The member gave what was asked for, and the rehearsal did nothing to it."""
+        return self.outcome in ("served", "announced") and not self.applied
 
 
-def read_answers(member: str, text: str) -> list[Answer] | None:
-    """None if a line cannot be read: then nobody knows what it would have said."""
-    result: list[Answer] = []
+def lines_of(text: str) -> list[dict[str, Any]] | None:
+    """None if one cannot be read or the last one is cut: nobody knows what it would have said."""
+    if text and not text.endswith("\n"):
+        return None
+    result: list[dict[str, Any]] = []
     for line in text.splitlines():
         try:
             record = json.loads(line)
-            result.append(
-                Answer(
-                    member,
-                    float(record["asked"]),
-                    float(record["done"]),
-                    int(record["function"]),
-                    str(record["block"]),
-                    str(record["fault"]),
-                    str(record["outcome"]),
-                )
-            )
-        except (ValueError, KeyError, TypeError):
+        except ValueError:
             return None
+        if not isinstance(record, dict):
+            return None
+        result.append(record)
     return result
+
+
+def read_answers(member: str, text: str, first: str, last: str) -> list[Answer] | None:
+    """All requests between two marks. None if one of the marks is not there, or if a request
+    between them is missing, is there twice, or has no end."""
+    records = lines_of(text)
+    if records is None:
+        return None
+    try:
+        marks = {
+            name: [int(r["queries"]) for r in records if r.get("mark") == name]
+            for name in (first, last)
+        }
+        if any(len(found) != 1 for found in marks.values()):
+            return None
+        # A member that was started again counts anew. Then what it had not written yet is lost.
+        numbers = [int(r["query"]) for r in records if "query" in r]
+        if numbers != list(range(1, len(numbers) + 1)) or marks[last] < marks[first]:
+            return None
+        wanted = range(marks[first][0] + 1, marks[last][0] + 1)
+        begins = [r for r in records if "query" in r and int(r["query"]) in wanted]
+        ends = [r for r in records if "end" in r and int(r["end"]) in wanted]
+        if len(begins) != len(wanted):
+            return None
+        if sorted(int(r["end"]) for r in ends) != list(wanted):
+            return None
+        end_of = {int(r["end"]): r for r in ends}
+        return [
+            Answer(
+                member,
+                float(begin["at"]),
+                float(end["at"]),
+                int(begin["function"]),
+                str(begin["block"]),
+                bool(begin["next"]),
+                str(begin["ordered"]),
+                str(end["applied"]),
+                str(end["outcome"]),
+            )
+            for begin in begins
+            for end in (end_of[int(begin["query"])],)
+        ]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+@dataclass(frozen=True)
+class Download:
+    """A block that a node applied with the bytes that it had downloaded, as it wrote it down."""
+
+    block: str
+    # internal or public
+    route: str
+    downloaded: float
+    applied: float
+
+    @property
+    def chain(self) -> str:
+        return chain_of(self.block)
+
+
+def read_downloads(text: str) -> list[Download] | None:
+    """What is missing here was perhaps applied from a download. So only what is there counts."""
+    records = lines_of(text)
+    if records is None:
+        return None
+    try:
+        return [
+            Download(str(r["block"]), str(r["route"]), float(r["downloaded"]), float(r["applied"]))
+            for r in records
+        ]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def came_from(download: Download, answer: Answer) -> bool:
+    """Whether a member's answer can be what the node downloaded and applied."""
+    if not answer.usable or answer.outcome != "served" or download.route != "internal":
+        return False
+    if not answer.asked <= download.downloaded <= answer.done + LONGEST_GAP:
+        return False
+    if not answer.next:
+        return download.block == answer.block
+    # An answer has at most ten blocks.
+    ahead = seqno_of(download.block) - seqno_of(answer.block)
+    return download.chain == answer.chain and 1 <= ahead <= 10
 
 
 def most_at_once(answers: Iterable[Answer]) -> int:
@@ -1062,6 +1201,8 @@ class Item:
     refused: int
     # From the first request to the end of the first good answer. None: no member served it.
     took: float | None
+    # From the first request until the node had applied what a member gave it.
+    applied: float | None
 
     @property
     def not_at_once(self) -> bool:
@@ -1069,19 +1210,22 @@ class Item:
         return self.refused > 0 or self.took is None
 
 
-def items(answers: Iterable[Answer]) -> list[Item]:
+def items(answers: Iterable[Answer], downloads: Sequence[Download] = ()) -> list[Item]:
     by_item: dict[tuple[str, int], list[Answer]] = defaultdict(list)
     for answer in answers:
         by_item[answer.block, answer.function].append(answer)
     result: list[Item] = []
     for found in by_item.values():
         # A wrong answer and one that came too late were served, but nobody could use them.
-        served = min((a.done for a in found if a.outcome == "served" and not a.fault), default=None)
+        served = min((a.done for a in found if a.usable), default=None)
         refused = sum(
-            a.outcome == "refused" and not a.fault and (served is None or a.asked < served)
+            a.outcome == "refused" and not a.applied and (served is None or a.asked < served)
             for a in found
         )
         first = min(a.asked for a in found)
+        applied = min(
+            (d.applied for d in downloads for a in found if came_from(d, a)), default=None
+        )
         result.append(
             Item(
                 found[0].chain,
@@ -1089,6 +1233,7 @@ def items(answers: Iterable[Answer]) -> list[Item]:
                 most_at_once(found),
                 refused,
                 None if served is None else served - first,
+                None if applied is None else applied - first,
             )
         )
     return result

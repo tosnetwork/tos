@@ -47,7 +47,12 @@ SWITCHES = (
     Switch(
         "TOS_INTERNAL_ANSWER_FAULT_INJECTION",
         "TOS_TEST_INTERNAL_ANSWERS",
-        ("validator/test-internal-answers.cpp", "validator/test-internal-answers.h"),
+        (
+            "validator/test-internal-answers.cpp",
+            "validator/test-internal-answers.h",
+            "validator/test-downloads.cpp",
+            "validator/test-downloads.h",
+        ),
     ),
 )
 # Whatever may build something that is released, or tell somebody how to.

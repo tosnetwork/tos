@@ -330,7 +330,13 @@ option(TOS_INTERNAL_ANSWER_FAULT_INJECTION "Let a test spoil the answers to one 
 if (TOS_INTERNAL_ANSWER_FAULT_INJECTION)
   message(WARNING "TOS_INTERNAL_ANSWER_FAULT_INJECTION: this build is for tests only and must not be released")
   list(APPEND FULL_NODE_SOURCE test-internal-answers.cpp)
-  set_property(SOURCE full-node-fast-sync-overlays.cpp APPEND PROPERTY
+  # Which of its downloads the node applied. Noted in the downloads and where blocks are stored.
+  add_library(validator-test-downloads STATIC test-downloads.cpp)
+  target_include_directories(validator-test-downloads PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>)
+  target_link_libraries(validator-test-downloads PUBLIC tdutils tos_crypto)
+  target_link_libraries(validator-common PUBLIC validator-test-downloads)
+  set_property(SOURCE full-node-fast-sync-overlays.cpp download-route.cpp net/download-block-new.cpp
+               net/download-next-blocks.cpp apply-block.cpp downloaders/wait-block-data.cpp APPEND PROPERTY
                COMPILE_DEFINITIONS TOS_INTERNAL_ANSWER_FAULT_INJECTION)
 endif()
 add_library(validator-disk STATIC ${DISK_VALIDATOR_SOURCE})
@@ -410,3 +416,6 @@ target_link_libraries(full-node PUBLIC validator-nodeinfo-sender)
 target_link_libraries(full-node PUBLIC validator-measurement)
 target_link_libraries(full-node PUBLIC validator-isolation-policy)
 target_link_libraries(full-node PRIVATE tdactor adnl tl_api dht tdfec overlay tos_db)
+if (TOS_INTERNAL_ANSWER_FAULT_INJECTION)
+  target_link_libraries(full-node PUBLIC validator-test-downloads)
+endif()
