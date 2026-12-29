@@ -24,6 +24,9 @@
 // And how the production full node catches up with the masterchain: it takes
 // one block after another through its masterchain shard, and tells the manager
 // once that the first sync is complete.
+//
+// And which way a download takes: through the validators' own overlays, among
+// the members that answer, or through the public overlay.
 
 #include <atomic>
 #include <functional>
@@ -37,6 +40,7 @@
 #include "adnl/adnl.h"
 #include "auto/tl/tos_api.hpp"
 #include "block/workchain-execution-dispatch.h"
+#include "common/checksum.h"
 #include "keyring/keyring.h"
 #include "overlay/overlays.h"
 #include "td/actor/actor.h"
@@ -47,6 +51,7 @@
 #include "td/utils/tests.h"
 #include "tl-utils/tl-utils.hpp"
 #include "tos/tos-tl.hpp"
+#include "validator/download-memory.h"
 #include "validator/fabric.h"
 #include "validator/full-node-fast-sync-overlays.hpp"
 #include "validator/full-node-shard.hpp"
@@ -95,8 +100,26 @@ class Overlays final : public overlay::Overlays {
     adnl::AdnlNodeIdShort to;
     adnl::AdnlNodeIdShort from;
     td::int32 type;
+    overlay::OverlayIdShort overlay{};
+    // Whether that is an own overlay of the validators.
+    bool internal = false;
+    // The seconds the peer has to answer.
+    double time = 0;
+    std::string data{};
   };
   std::map<std::string, std::vector<Query>> queries;
+  // Everything but pings, in the order it was sent.
+  std::vector<Query> downloads;
+  // What a peer answers to such a query.
+  std::function<td::Result<td::BufferSlice>(const Query &)> answer_download = [](const Query &) {
+    return td::Status::Error("no network in this test");
+  };
+  // Not answered until the test does it.
+  bool hold_downloads = false;
+  std::vector<std::function<void()>> held;
+  // The pings of this peer are answered when the test says so.
+  std::optional<adnl::AdnlNodeIdShort> hold_pongs_of;
+  std::map<overlay::OverlayIdShort, std::vector<std::function<void()>>> held_pongs;
   // The peers that say what they support, and what each of them says.
   std::map<adnl::AdnlNodeIdShort, std::string> capabilities;
   std::map<overlay::OverlayIdShort, std::unique_ptr<Callback>> callbacks;
@@ -108,14 +131,37 @@ class Overlays final : public overlay::Overlays {
     single_lookups += count == 1;
     promise.set_value(std::vector<adnl::AdnlNodeIdShort>(peers));
   }
-  void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, overlay::OverlayIdShort, std::string name,
-                  td::Promise<td::BufferSlice> promise, td::Timestamp, td::BufferSlice query, td::uint64) override {
-    queries[name].push_back({dst, src, td::as<td::int32>(query.data())});
-    auto answer = capabilities.find(dst);
-    if (name == "get_prepare_block" && answer != capabilities.end()) {
-      promise.set_value(td::BufferSlice(answer->second));
+  void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, overlay::OverlayIdShort id, std::string name,
+                  td::Promise<td::BufferSlice> promise, td::Timestamp timeout, td::BufferSlice data,
+                  td::uint64) override {
+    Query query{dst,
+                src,
+                td::as<td::int32>(data.data()),
+                id,
+                own_callbacks.contains({src, id}),
+                timeout.at() - td::Timestamp::now().at(),
+                data.as_slice().str()};
+    queries[name].push_back(query);
+    if (name == "get_prepare_block" || name == "ping_member") {
+      auto answer = capabilities.find(dst);
+      if (hold_pongs_of == dst && answer != capabilities.end()) {
+        held_pongs[id].push_back([promise = std::make_shared<td::Promise<td::BufferSlice>>(std::move(promise)),
+                                  pong = answer->second] { promise->set_value(td::BufferSlice(pong)); });
+      } else if (answer != capabilities.end()) {
+        promise.set_value(td::BufferSlice(answer->second));
+      } else {
+        promise.set_error(td::Status::Error(ErrorCode::timeout, "no answer to a ping"));
+      }
+      return;
+    }
+    downloads.push_back(query);
+    auto answer = [this, query, promise = std::make_shared<td::Promise<td::BufferSlice>>(std::move(promise))] {
+      promise->set_result(answer_download(query));
+    };
+    if (hold_downloads) {
+      held.push_back(answer);
     } else {
-      promise.set_error(td::Status::Error("no network in this test"));
+      answer();
     }
   }
   void update_dht_node(td::actor::ActorId<dht::Dht>) override {
@@ -358,6 +404,11 @@ class Manager final : public ValidatorManagerImpl {
       promise.set_value(BlockHandle{it->second});
       return;
     }
+    if (force && answers == Answers::missing) {
+      // For a download the manager makes a handle of what it does not have.
+      promise.set_value(create_empty_block_handle(id));
+      return;
+    }
     answer("get_block_handle " + id.to_str() + (force ? " force" : ""), std::move(promise),
            [id] { return full_handle(id); });
   }
@@ -407,6 +458,18 @@ class Manager final : public ValidatorManagerImpl {
                          td::Promise<td::BufferSlice> promise) override {
     data("get_archive_slice " + std::to_string(id) + " " + std::to_string(offset) + " " + std::to_string(limit),
          std::move(promise));
+  }
+
+  void get_download_token(size_t, td::uint32, td::Timestamp,
+                          td::Promise<std::unique_ptr<ActionToken>> promise) override {
+    promise.set_value(std::make_unique<ActionToken>());
+  }
+  void get_persistent_state(BlockIdExt, BlockIdExt, PersistentStateType,
+                            td::Promise<td::BufferSlice> promise) override {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "not here"));
+  }
+  void validate_block_is_next_proof(BlockIdExt, BlockIdExt, td::BufferSlice, td::Promise<td::Unit> promise) override {
+    promise.set_value(td::Unit());
   }
 
   // Blocks a download finds in the database, and the order they were taken in.
@@ -498,7 +561,9 @@ class Harness {
             "own overlay", kLocal, ShardIdFull{basechainId}, bits(0x5a), std::vector<PublicKeyHash>{},
             std::vector<adnl::AdnlNodeIdShort>{kLocal, kPeer, kOtherPeer}, overlay::OverlayMemberCertificate{}, false,
             false, true, 1.0, td::actor::ActorId<keyring::Keyring>{}, adnl_.get(), overlays_.get(), manager_.get(),
-            td::actor::ActorId<FullNode>{}, 65535, 1, limiter, std::make_shared<RefusalAnswerBudget>());
+            td::actor::ActorId<FullNode>{}, 65535, 1, limiter, std::make_shared<RefusalAnswerBudget>(),
+            std::set<adnl::AdnlNodeIdShort>{kLocal}, ArchiveBudget<adnl::AdnlNodeIdShort>{},
+            std::make_shared<std::atomic<size_t>>(0));
         return;
       }
       shard_ = td::actor::create_actor<FullNodeShardImpl>(
@@ -561,8 +626,40 @@ class Harness {
     settle();
   }
   void release() {
-    scheduler_.run_in_context([&] { manager().release(); });
+    scheduler_.run_in_context([&] {
+      manager().release();
+      for (auto &answer : std::exchange(overlays().held, {})) {
+        answer();
+      }
+    });
     settle();
+  }
+  // Downloads a block with the route of the overlay the harness was made with,
+  // which may be gone by now.
+  Answer download(td::actor::ActorId<FullNodeFastSyncOverlay> overlay, BlockIdExt id) {
+    auto answer = std::make_shared<std::optional<std::string>>();
+    td::Promise<ReceivedBlock> promise = [answer](td::Result<ReceivedBlock> R) {
+      *answer = R.is_ok() ? "block" : "error: " + R.error().message().str();
+    };
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(
+          overlay, &FullNodeFastSyncOverlay::with_route,
+          td::PromiseCreator::lambda([id, promise = std::move(promise)](td::Result<DownloadRoute *> R) mutable {
+            TRY_RESULT_PROMISE(promise, route, std::move(R));
+            route->download_block(id, 1, td::Timestamp::in(10.0), std::move(promise));
+          }));
+    });
+    settle();
+    return answer;
+  }
+  td::actor::ActorId<FullNodeFastSyncOverlay> own_overlay() {
+    return own_.get();
+  }
+  void settle_for(double seconds) {
+    auto end = td::Timestamp::in(seconds);
+    while (!end.is_in_past(td::Timestamp::now())) {
+      scheduler_.run(0.01);
+    }
   }
   Manager &manager() {
     return manager_.get_actor_unsafe();
@@ -585,6 +682,19 @@ class Harness {
   td::actor::ActorOwn<Adnl> adnl_;
   td::actor::ActorOwn<FullNodeFastSyncOverlay> own_;
 };
+
+}  // namespace
+
+namespace tos::validator::fullnode {
+struct FullNodeDownloadTest {
+  // The node leaves the public overlays.
+  static void leave_public_overlays(FullNodeImpl &node) {
+    node.shards_.clear();
+  }
+};
+}  // namespace tos::validator::fullnode
+
+namespace {
 
 // The production full node with its production masterchain shard. A worker
 // thread runs the actors, so the test looks at the stand-ins only on their own.
@@ -701,6 +811,111 @@ class NodeHarness {
   }
   std::map<Overlays::OwnOverlay, size_t> own_overlays_created() {
     return on(overlays_, [](Overlays &overlays) { return overlays.own_created; });
+  }
+  void leave_public_overlays() {
+    on(node_, [](FullNodeImpl &node) { return FullNodeDownloadTest::leave_public_overlays(node), true; });
+  }
+  // The members that answer pings and say what they support.
+  void set_answering(std::vector<adnl::AdnlNodeIdShort> ids) {
+    const auto capabilities = create_serialize_tl_object<tos_api::tosNode_capabilities>(3, 2, 0);
+    on(overlays_, [&](Overlays &overlays) {
+      overlays.capabilities.clear();
+      for (auto id : ids) {
+        overlays.capabilities[id] = capabilities.as_slice().str();
+      }
+      return true;
+    });
+  }
+  // This member answers its pings with these bytes.
+  void set_pong(adnl::AdnlNodeIdShort id, std::string pong) {
+    on(overlays_, [&](Overlays &overlays) { return overlays.capabilities[id] = std::move(pong), true; });
+  }
+  void hold_pongs_of(adnl::AdnlNodeIdShort id) {
+    on(overlays_, [&](Overlays &overlays) { return overlays.hold_pongs_of = id, true; });
+  }
+  // In each own overlay the first or the last of the held pongs arrives.
+  void release_pong(bool first) {
+    on(overlays_, [&](Overlays &overlays) {
+      CHECK(!overlays.held_pongs.empty());
+      for (auto &[_, pongs] : overlays.held_pongs) {
+        auto it = first ? pongs.begin() : std::prev(pongs.end());
+        (*it)();
+        pongs.erase(it);
+      }
+      return true;
+    });
+    run_for(0.05);
+  }
+  void set_answer(std::function<td::Result<td::BufferSlice>(const Overlays::Query &)> answer) {
+    on(overlays_, [&](Overlays &overlays) { return overlays.answer_download = std::move(answer), true; });
+  }
+  // The sources of an identity in the masterchain's own overlay, with the time of
+  // the last answer.
+  std::map<adnl::AdnlNodeIdShort, double> last_answers(adnl::AdnlNodeIdShort local) {
+    std::atomic<bool> done{false};
+    std::map<adnl::AdnlNodeIdShort, double> answers;
+    on(node_, [&](FullNodeImpl &node) {
+      node.get_internal_sources(local, [&](td::Result<std::map<ShardIdFull, std::vector<InternalSource>>> R) {
+        auto by_shard = R.move_as_ok();
+        for (auto &source : by_shard[ShardIdFull{masterchainId}]) {
+          answers[source.id] = source.last_answer.at();
+        }
+        done = true;
+      });
+      return true;
+    });
+    run_until([&] { return done.load(); });
+    return answers;
+  }
+  std::vector<adnl::AdnlNodeIdShort> sources(adnl::AdnlNodeIdShort local) {
+    std::vector<adnl::AdnlNodeIdShort> ids;
+    for (auto [id, last_answer] : last_answers(local)) {
+      CHECK(last_answer > td::Timestamp::now().at() - 60.0);
+      ids.push_back(id);
+    }
+    return ids;
+  }
+  std::vector<Overlays::Query> downloads() {
+    return on(overlays_, [](Overlays &overlays) { return overlays.downloads; });
+  }
+  std::vector<Overlays::Query> pings() {
+    return queries("ping_member");
+  }
+  using Request = std::function<void(FullNodeImpl &, std::function<void(td::Status)>)>;
+  // Runs one download to its end and says what it asked first, and its result.
+  std::pair<std::optional<Overlays::Query>, td::Status> download(const Request &request) {
+    auto before = downloads().size();
+    std::atomic<bool> done{false};
+    td::Status result;
+    on(node_, [&](FullNodeImpl &node) {
+      request(node, [&](td::Status status) {
+        result = std::move(status);
+        done = true;
+      });
+      return true;
+    });
+    run_until([&] { return done.load(); });
+    auto all = downloads();
+    if (all.size() == before) {
+      return {std::nullopt, std::move(result)};
+    }
+    for (size_t i = before; i < all.size(); i++) {
+      CHECK(all[i].internal == all[before].internal);
+      CHECK(!all[i].to.is_zero());
+    }
+    return {all[before], std::move(result)};
+  }
+  // A block the manager can take when a peer sends it.
+  void know(BlockIdExt id) {
+    on(manager_, [&](Manager &manager) {
+      auto handle = create_empty_block_handle(id);
+      handle->set_received();
+      handle->set_proof();
+      handle->set_split(false);
+      handle->set_unix_time(1);
+      handle->flushed_upto(handle->version());
+      return manager.stored[id] = handle, true;
+    });
   }
   void serve_everything() {
     on(manager_, [](Manager &manager) { return manager.answers = Answers::found, true; });
@@ -1246,4 +1461,403 @@ TEST(FullNodeCatchUp, NeighboursAreKnownByTheirAnswers) {
   auto before = neighbours[kOtherPeer].unreliability;
   ASSERT_TRUE(h.neighbours()[kOtherPeer].unreliability > before);
   h.finish();
+}
+
+namespace {
+
+const adnl::AdnlNodeIdShort kPublicPeer{bits(0xd0)};
+adnl::AdnlNodeIdShort member(td::uint8 number) {
+  return adnl::AdnlNodeIdShort{bits(static_cast<td::uint8>(0x10 + number))};
+}
+constexpr double kFullTime = 50.0;
+
+template <class T>
+td::Promise<T> report(std::function<void(td::Status)> done) {
+  return [done = std::move(done)](td::Result<T> R) { done(R.is_ok() ? td::Status::OK() : R.move_as_error()); };
+}
+
+using Request = NodeHarness::Request;
+Request block_request(BlockIdExt id) {
+  return [id](FullNodeImpl &node, auto done) {
+    node.download_block(id, 1, td::Timestamp::in(kFullTime), report<ReceivedBlock>(done));
+  };
+}
+Request proof_request(BlockIdExt id) {
+  return [id](FullNodeImpl &node, auto done) {
+    node.download_block_proof(id, 1, td::Timestamp::in(kFullTime), report<td::BufferSlice>(done));
+  };
+}
+std::vector<Request> small_requests() {
+  return {block_request(kBlock), proof_request(kBlock),
+          [](FullNodeImpl &node, auto done) {
+            node.download_block_proof_link(kBlock, 1, td::Timestamp::in(kFullTime), report<td::BufferSlice>(done));
+          },
+          [](FullNodeImpl &node, auto done) {
+            node.get_next_key_blocks(kBlock, td::Timestamp::in(kFullTime), report<std::vector<BlockIdExt>>(done));
+          }};
+}
+std::vector<Request> bulk_requests() {
+  std::vector<Request> result;
+  // One provider at a time, on demand from several, and ahead of demand.
+  for (auto [window, speculative] : {std::pair{1u, false}, std::pair{3u, false}, std::pair{3u, true}}) {
+    result.push_back([window, speculative](FullNodeImpl &node, auto done) {
+      node.download_archive(31, ShardIdFull{masterchainId}, ArchiveDownloadDir{"unused"}, td::Timestamp::in(kFullTime),
+                            window, speculative, report<std::string>(done));
+    });
+  }
+  result.push_back([](FullNodeImpl &node, auto done) {
+    node.download_zero_state(kZeroState, 1, td::Timestamp::in(kFullTime), report<DownloadedPersistentState>(done));
+  });
+  for (PersistentStateType type :
+       {PersistentStateType{UnsplitStateType{}}, PersistentStateType{SplitAccountStateType{shardIdAll}},
+        PersistentStateType{SplitPersistentStateType{}}}) {
+    result.push_back([type](FullNodeImpl &node, auto done) {
+      node.download_persistent_state(kShardBlock, kBlock, type, 1, td::Timestamp::in(kFullTime),
+                                     report<DownloadedPersistentState>(done));
+    });
+  }
+  return result;
+}
+
+// A node that is one of six validators, in the public overlay with one peer.
+NodeHarness &validator_node(std::vector<adnl::AdnlNodeIdShort> answering) {
+  auto &h = NodeHarness::create(3600.0, {kPublicPeer});
+  h.set_answering(std::move(answering));
+  h.new_state(1, {kLocal, member(1), member(2), member(3), member(4), member(5)});
+  return h;
+}
+const std::vector<adnl::AdnlNodeIdShort> kAllMembers{member(1), member(2), member(3), member(4), member(5)};
+
+void expect_internal(NodeHarness &h, const Request &request, bool internal) {
+  auto [query, status] = h.download(request);
+  ASSERT_TRUE(query.has_value());
+  ASSERT_EQ(internal, query->internal);
+  ASSERT_TRUE(internal != (query->to == kPublicPeer));
+}
+
+}  // namespace
+
+// The identities of this node are no sources for one another, however many it
+// has: they are neither pinged nor asked. One that becomes its own is dropped.
+TEST(InternalDownloads, NeverSelectsLocalIdentity) {
+  auto &h = NodeHarness::create(3600.0, {kPublicPeer});
+  const std::set<adnl::AdnlNodeIdShort> own{kLocal, member(1), member(2)};
+  h.add_validator_identity(member(1));
+  h.add_validator_identity(member(2));
+  h.set_answering({kLocal, member(1), member(2), member(3), member(4)});
+  h.new_state(1, {kLocal, member(1), member(2), member(3), member(4)});
+  h.run_for(2.5);
+  // Two of five members answer: with its own identities they would be enough.
+  expect_internal(h, block_request(kBlock), false);
+  h.leave_public_overlays();
+  for (BlockSeqno seqno = 10; seqno < 30; seqno++) {
+    auto [query, status] = h.download(block_request(masterchain_block(seqno)));
+    ASSERT_TRUE(query.has_value() && query->internal && !own.contains(query->to));
+  }
+  for (auto id : own) {
+    ASSERT_EQ((std::vector{member(3), member(4)}), h.sources(id));
+  }
+  for (auto &ping : h.pings()) {
+    ASSERT_TRUE(!own.contains(ping.to));
+  }
+  h.add_validator_identity(member(3));
+  ASSERT_EQ((std::vector{member(4)}), h.sources(kLocal));
+  h.finish();
+}
+
+// A member is a source while it answers pings. The members are pinged in turn,
+// five at a time, and one that let a download time out at once.
+TEST(InternalDownloads, PingDecidesWhoIsAlive) {
+  auto &h = validator_node({member(1), member(2), member(3)});
+  ASSERT_EQ((std::vector{member(1), member(2), member(3)}), h.sources(kLocal));
+  h.set_answering({member(2), member(3), member(4)});
+  h.run_for(2.2);
+  ASSERT_EQ((std::vector{member(2), member(3), member(4)}), h.sources(kLocal));
+  // The shard has an overlay of its own, which pings for itself.
+  auto pinged = [&] {
+    std::map<std::pair<overlay::OverlayIdShort, adnl::AdnlNodeIdShort>, int> count;
+    for (auto &ping : h.pings()) {
+      count[{ping.overlay, ping.to}]++;
+    }
+    return count;
+  };
+  ASSERT_EQ(2u * 5u, pinged().size());
+
+  h.set_answering({member(3), member(4)});
+  h.set_answer([](const Overlays::Query &query) -> td::Result<td::BufferSlice> {
+    return query.to == member(2) ? td::Status::Error(ErrorCode::timeout, "no answer")
+                                 : td::Status::Error(ErrorCode::notready, "no block");
+  });
+  h.leave_public_overlays();
+  overlay::OverlayIdShort overlay;
+  for (BlockSeqno seqno = 10;; seqno++) {
+    auto [query, status] = h.download(block_request(masterchain_block(seqno)));
+    overlay = query->overlay;
+    if (query->to == member(2)) {
+      break;
+    }
+    ASSERT_TRUE(h.sources(kLocal).size() == 3);
+  }
+  h.run_for(0.05);
+  ASSERT_EQ((std::vector{member(3), member(4)}), h.sources(kLocal));
+  auto count = pinged();
+  // One more than the member next to it.
+  ASSERT_EQ(count.at({overlay, member(3)}) + 1, count.at({overlay, member(2)}));
+
+  // One that is no longer a member leaves at once.
+  h.new_state(2, {kLocal, member(1), member(2), member(3), member(5)});
+  ASSERT_EQ((std::vector{member(3)}), h.sources(kLocal));
+  ASSERT_TRUE(h.sources(member(3)).empty());
+  h.finish();
+}
+
+// A member that answers a ping with nonsense is no source, neither at first nor
+// when it was one before.
+TEST(InternalDownloads, NonsenseIsNoAnswer) {
+  auto &h = validator_node({member(1), member(2), member(3), member(4)});
+  const auto good = bytes<tos_api::tosNode_capabilities>(3, 2, 0);
+  BlockSeqno seqno = 10;
+  for (const auto &nonsense : {std::string{}, bytes<tos_api::tosNode_dataFullEmpty>(), good.substr(0, good.size() - 4),
+                               good + std::string(4, 'x')}) {
+    h.set_pong(member(4), good);
+    h.set_pong(member(5), nonsense);
+    h.run_for(2.2);
+    ASSERT_EQ((std::vector{member(1), member(2), member(3), member(4)}), h.sources(kLocal));
+    expect_internal(h, block_request(masterchain_block(seqno++)), true);
+    // Now one source is missing for the internal way.
+    h.set_pong(member(4), nonsense);
+    h.run_for(2.2);
+    ASSERT_EQ((std::vector{member(1), member(2), member(3)}), h.sources(kLocal));
+    expect_internal(h, block_request(masterchain_block(seqno++)), false);
+  }
+  h.finish();
+}
+
+// An answer is as old as the ping, however late the node gets to it, and one
+// that comes after a newer one changes nothing.
+TEST(InternalDownloads, ALateAnswerIsOld) {
+  auto &h = validator_node({member(2)});
+  h.hold_pongs_of(member(1));
+  h.set_answering({member(1), member(2)});
+  const double from = td::Timestamp::now().at();
+  h.run_for(2.2);
+  const double until = td::Timestamp::now().at();
+  td::Time::jump_in_future(until + 65.0);
+  h.run_for(2.2);
+  h.release_pong(true);
+  auto answers = h.last_answers(kLocal);
+  ASSERT_EQ(2u, answers.size());
+  ASSERT_TRUE(from <= answers.at(member(1)) && answers.at(member(1)) <= until);
+  ASSERT_TRUE(answers.at(member(2)) >= until + 65.0);
+  h.release_pong(false);
+  const auto newer = h.last_answers(kLocal).at(member(1));
+  ASSERT_TRUE(newer >= until + 65.0);
+  h.release_pong(true);
+  ASSERT_TRUE(h.last_answers(kLocal).at(member(1)) >= newer);
+  h.finish();
+}
+
+// Half of the members have to answer, and one more. A node that is not a member
+// has no such overlay.
+TEST(InternalDownloads, TooFewSourcesUsePublic) {
+  auto &h = validator_node({member(1), member(2), member(3)});
+  for (int i = 0; i < 3; i++) {
+    for (auto &request : small_requests()) {
+      expect_internal(h, request, false);
+    }
+  }
+  h.set_answering({member(1), member(2), member(3), member(4)});
+  h.run_for(2.2);
+  expect_internal(h, block_request(kBlock), true);
+  h.new_state(2, kAllMembers);
+  expect_internal(h, block_request(masterchain_block(8)), false);
+  h.finish();
+}
+
+TEST(InternalDownloads, BulkIsPublicWhilePublicExists) {
+  auto &h = validator_node(kAllMembers);
+  for (int i = 0; i < 3; i++) {
+    for (auto &request : bulk_requests()) {
+      expect_internal(h, request, false);
+    }
+  }
+  h.finish();
+}
+
+// Every kind of small download goes through the own overlay, through the public
+// one when it is asked for again, and then through the own one. Each attempt has
+// the whole time.
+TEST(InternalDownloads, AskingAgainGoesPublic) {
+  auto &h = validator_node(kAllMembers);
+  auto public_queries = [&](const Request &request) {
+    double time[3];
+    for (int i = 0; i < 3; i++) {
+      auto [query, status] = h.download(request);
+      ASSERT_TRUE(query.has_value() && status.is_error());
+      ASSERT_EQ(i != 1, query->internal);
+      time[i] = query->time;
+    }
+    ASSERT_TRUE(std::abs(time[0] - time[1]) < 0.5 && std::abs(time[2] - time[1]) < 0.5);
+  };
+  for (auto &request : small_requests()) {
+    public_queries(request);
+  }
+  // The next block is asked for again by the node itself.
+  auto before = h.downloads().size();
+  h.store(1, 100000);
+  h.start_from(1);
+  h.run_until([&] { return h.downloads().size() >= before + 6; });
+  auto all = h.downloads();
+  for (size_t i = 0; i < 6; i++) {
+    ASSERT_EQ(i % 2 == 0, all[before + i].internal);
+  }
+  ASSERT_TRUE(std::abs(all[before].time - all[before + 1].time) < 0.5);
+  h.finish();
+}
+
+// A proof that arrives is a success for the download. That it is worthless is
+// found by who asked, and who asks again gets it from the public overlay.
+TEST(InternalDownloads, DamagedProofGoesPublicNext) {
+  auto &h = validator_node(kAllMembers);
+  h.set_answer([](const Overlays::Query &query) -> td::Result<td::BufferSlice> {
+    if (query.type == tos_api::tosNode_prepareBlockProof::ID) {
+      return create_serialize_tl_object<tos_api::tosNode_preparedProof>();
+    }
+    return td::BufferSlice("damaged");
+  });
+  for (bool internal : {true, false, true}) {
+    auto [query, status] = h.download(proof_request(kBlock));
+    ASSERT_TRUE(status.is_ok());
+    ASSERT_EQ(internal, query->internal);
+  }
+  h.finish();
+}
+
+// What the memory holds stays for its lifetime. A download it has no room for
+// goes through the public overlay each time.
+TEST(InternalDownloads, AFullMemoryKeepsWhatItHolds) {
+  using Kind = DownloadMemory::Kind;
+  DownloadMemory memory;
+  auto id = [](size_t i) {
+    return BlockIdExt{masterchainId, shardIdAll, static_cast<BlockSeqno>(i), bits(1), bits(2)};
+  };
+  auto at = [](double seconds) { return td::Timestamp::at(1000.0 + seconds); };
+  const size_t half = DownloadMemory::kMaxEntries / 2;
+  for (size_t i = 0; i < half; i++) {
+    ASSERT_TRUE(memory.use_own_overlay(Kind::block, id(i), at(0)));
+  }
+  for (size_t i = 0; i < half; i++) {
+    ASSERT_TRUE(memory.use_own_overlay(Kind::proof, id(i), at(40)));
+  }
+  for (int i = 0; i < 3; i++) {
+    ASSERT_TRUE(!memory.use_own_overlay(Kind::proof_link, id(0), at(41)));
+  }
+  // It is still there, and what it leaves is room for one other.
+  ASSERT_TRUE(!memory.use_own_overlay(Kind::block, id(0), at(42)));
+  ASSERT_TRUE(memory.use_own_overlay(Kind::proof_link, id(0), at(42)));
+  ASSERT_TRUE(!memory.use_own_overlay(Kind::proof_link, id(1), at(42)));
+  for (size_t i = 0; i < half; i++) {
+    ASSERT_TRUE(!memory.use_own_overlay(Kind::proof, id(i), at(79)));
+  }
+  // After eighty seconds a download is as new. Only the oldest are gone.
+  ASSERT_TRUE(!memory.use_own_overlay(Kind::block, id(1), at(79)));
+  ASSERT_TRUE(memory.use_own_overlay(Kind::block, id(2), at(81)));
+  ASSERT_TRUE(!memory.use_own_overlay(Kind::proof_link, id(0), at(81)));
+}
+
+// Members that say that there is no next block cannot keep the node from it.
+TEST(InternalDownloads, LyingSourcesCannotHoldCatchUp) {
+  auto &h = validator_node(kAllMembers);
+  auto data = [](BlockSeqno seqno) { return "block " + std::to_string(seqno); };
+  auto id = [&](BlockSeqno seqno) {
+    return seqno == 1 ? masterchain_block(1)
+                      : BlockIdExt{masterchainId, shardIdAll, seqno, bits(3), td::sha256_bits256(data(seqno))};
+  };
+  constexpr BlockSeqno kLast = 6;
+  for (BlockSeqno seqno = 2; seqno <= kLast; seqno++) {
+    h.know(id(seqno));
+  }
+  h.set_answer([&](const Overlays::Query &query) -> td::Result<td::BufferSlice> {
+    BlockSeqno seqno = 0;
+    const bool many = query.type == tos_api::tosNode_downloadNextBlocksFull::ID;
+    if (many) {
+      auto f = fetch_tl_object<tos_api::tosNode_downloadNextBlocksFull>(td::BufferSlice(query.data), true).move_as_ok();
+      seqno = create_block_id(f->prev_block_).seqno() + 1;
+    } else {
+      auto f = fetch_tl_object<tos_api::tosNode_downloadNextBlockFull>(td::BufferSlice(query.data), true).move_as_ok();
+      seqno = create_block_id(f->prev_block_).seqno() + 1;
+    }
+    tl_object_ptr<tos_api::tosNode_DataFull> block;
+    if (!query.internal && seqno <= kLast) {
+      block = create_tl_object<tos_api::tosNode_dataFull>(create_tl_block_id(id(seqno)), td::BufferSlice("proof"),
+                                                          td::BufferSlice(data(seqno)), false);
+    }
+    if (!many) {
+      return block ? serialize_tl_object(block, true) : create_serialize_tl_object<tos_api::tosNode_dataFullEmpty>();
+    }
+    std::vector<tl_object_ptr<tos_api::tosNode_DataFull>> blocks;
+    if (block) {
+      blocks.push_back(std::move(block));
+    }
+    return create_serialize_tl_object<tos_api::tosNode_nextBlocksFull>(std::move(blocks));
+  });
+  h.store(1, 100000);
+  h.start_from(1);
+  auto passed = h.run_until([&] { return h.taken().size() == kLast - 1; });
+  ASSERT_EQ((std::vector<BlockSeqno>{2, 3, 4, 5, 6}), h.taken());
+  // One lie and its tenth of a second for each block.
+  ASSERT_TRUE(passed < 3.0);
+  h.finish();
+}
+
+// Without a public overlay every download goes to the own one, first time and
+// again, with the whole time, as long as one member answers.
+TEST(InternalDownloads, NoPublicRoute) {
+  auto &h = validator_node({member(1)});
+  std::vector<double> public_time;
+  auto requests = small_requests();
+  for (auto &request : bulk_requests()) {
+    requests.push_back(request);
+  }
+  for (auto &request : requests) {
+    auto [query, status] = h.download(request);
+    ASSERT_TRUE(query.has_value() && !query->internal);
+    public_time.push_back(query->time);
+  }
+  h.leave_public_overlays();
+  for (int i = 0; i < 3; i++) {
+    for (size_t j = 0; j < requests.size(); j++) {
+      auto [query, status] = h.download(requests[j]);
+      ASSERT_TRUE(query.has_value() && query->internal && query->to == member(1));
+      ASSERT_TRUE(std::abs(query->time - public_time[j]) < 0.5);
+    }
+  }
+  // And with none, every download fails without asking anybody.
+  h.set_answering({});
+  h.run_for(2.2);
+  for (auto &request : requests) {
+    auto [query, status] = h.download(request);
+    ASSERT_TRUE(!query.has_value() && status.code() == ErrorCode::notready);
+  }
+  h.finish();
+}
+
+// A download handed to an overlay that is gone fails. One that is under way
+// when the overlay goes is still answered.
+TEST(InternalDownloads, DeletedOverlayFailsTheRequest) {
+  Harness h{make_limiter(1), true, Route::own};
+  auto overlay = h.own_overlay();
+  ASSERT_TRUE(h.download(overlay, kBlock)->value().starts_with("error: no member"));
+  h.overlays().capabilities[kPeer] = bytes<tos_api::tosNode_capabilities>(3, 2, 0);
+  h.settle_for(2.2);
+  h.overlays().hold_downloads = true;
+  auto under_way = h.download(overlay, kBlock);
+  ASSERT_TRUE(!under_way->has_value());
+  ASSERT_EQ(1u, h.overlays().held.size());
+  h.drop_shard();
+  auto late = h.download(overlay, kBlock);
+  ASSERT_TRUE(late->has_value() && (*late)->starts_with("error"));
+  ASSERT_EQ(1u, h.overlays().held.size());
+  h.release();
+  ASSERT_EQ("error: no network in this test", under_way->value());
 }

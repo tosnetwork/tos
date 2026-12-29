@@ -296,6 +296,11 @@ option(TOS_ARCHIVE_IMPORT_FAULT_INJECTION "Inject archive import faults (test bu
 if (TOS_ARCHIVE_IMPORT_FAULT_INJECTION)
   set_source_files_properties(import-db-slice.cpp PROPERTIES COMPILE_DEFINITIONS TOS_ARCHIVE_IMPORT_FAULT_INJECTION)
 endif()
+# Test builds only: downloads find no public overlay while a file named by the test exists.
+option(TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION "Let a test take the public overlays away from downloads (test builds only)" OFF)
+if (TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION)
+  set_source_files_properties(full-node.cpp PROPERTIES COMPILE_DEFINITIONS TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION)
+endif()
 add_library(validator-disk STATIC ${DISK_VALIDATOR_SOURCE})
 add_library(validator-hardfork STATIC ${HARDFORK_VALIDATOR_SOURCE})
 add_library(full-node STATIC ${FULL_NODE_SOURCE})

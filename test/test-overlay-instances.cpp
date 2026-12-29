@@ -418,7 +418,8 @@ class Fixture {
           validator_manager_.get(), td::actor::ActorId<FullNode>{}, 65535, owner,
           make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
                                                             k_default_ratelimit_medium)),
-          std::make_shared<RefusalAnswerBudget>()));
+          std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},
+          ArchiveBudget<adnl::AdnlNodeIdShort>{}, std::make_shared<std::atomic<size_t>>(0)));
     });
     settle();
     return creates().size() - 1;
@@ -478,7 +479,7 @@ class Fixture {
           adnl_.get(), manager_.get(), validator_manager_.get(), td::actor::ActorId<FullNode>{},
           make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
                                                             k_default_ratelimit_medium)),
-          std::make_shared<RefusalAnswerBudget>());
+          std::make_shared<RefusalAnswerBudget>(), ArchiveBudget<adnl::AdnlNodeIdShort>{});
     });
     settle();
   }

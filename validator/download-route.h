@@ -19,6 +19,7 @@
 */
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -160,6 +161,18 @@ class DownloadRoute {
 
   // From here on neighbours are looked up in the overlay and pinged.
   void start(overlay::OverlayIdShort overlay_id);
+  // Instead of start(), for an owner that pings the peers itself: the neighbours
+  // are only those of which it says that they answered, until it removes them,
+  // and nothing is asked of any other peer. The owner downloads only while there
+  // is a neighbour. It is told of each one that let a download time out.
+  void start_with_neighbours_of_owner(overlay::OverlayIdShort overlay_id,
+                                      std::function<void(adnl::AdnlNodeIdShort)> on_timeout) {
+    overlay_id_ = overlay_id;
+    on_timeout_ = std::move(on_timeout);
+  }
+  void neighbour_answered(adnl::AdnlNodeIdShort id, double t, tos_api::tosNode_capabilities &capabilities) {
+    neighbours_.emplace(id, Neighbour{id}).first->second.got_capabilities(capabilities, t);
+  }
   void set_local_id(adnl::AdnlNodeIdShort local_id) {
     local_id_ = local_id;
   }
@@ -212,6 +225,9 @@ class DownloadRoute {
   void got_next_blocks_reply(adnl::AdnlNodeIdShort adnl_id, bool requested_many, NextBlocksReply reply);
   const Neighbour &choose_neighbour(td::uint32 required_version_major = 0, td::uint32 required_version_minor = 0) const;
 
+  // Names the network and the neighbour a download goes to.
+  void log_download(td::Slice what, const std::string &id, adnl::AdnlNodeIdShort from) const;
+
   template <typename T>
   td::Promise<T> create_neighbour_promise(const Neighbour &x, td::Promise<T> p, bool require_state = false) {
     return td::PromiseCreator::lambda(
@@ -219,7 +235,13 @@ class DownloadRoute {
           const double t = td::Time::now() - ts;
           const bool success =
               R.is_ok() || R.error().code() == ErrorCode::notready || R.error().code() == ErrorCode::cancelled;
-          td::actor::send_lambda_later(self, [this, id, t, success] { update_neighbour_stats(id, t, success); });
+          const bool timeout = R.is_error() && R.error().code() == ErrorCode::timeout;
+          td::actor::send_lambda_later(self, [this, id, t, success, timeout] {
+            update_neighbour_stats(id, t, success);
+            if (timeout && on_timeout_) {
+              on_timeout_(id);
+            }
+          });
           p.set_result(std::move(R));
         });
   }
@@ -227,6 +249,8 @@ class DownloadRoute {
   td::actor::Actor *owner_;
   adnl::AdnlNodeIdShort local_id_;
   overlay::OverlayIdShort overlay_id_;
+  // Set when the neighbours are those of the owner.
+  std::function<void(adnl::AdnlNodeIdShort)> on_timeout_;
   ArchiveBudget<adnl::AdnlNodeIdShort> archive_budget_;
 
   td::actor::ActorId<adnl::Adnl> adnl_;
