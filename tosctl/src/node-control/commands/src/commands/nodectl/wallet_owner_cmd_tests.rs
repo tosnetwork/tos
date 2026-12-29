@@ -6,8 +6,8 @@
 use super::super::{
     utils::test_vault::process_test_guard,
     wallet_self_pay_cmd::{
-        CreateOptions, OnlyKey, RestoreCmd, Restored, RestoredAs, enroll_fixture, role_id,
-        successor_fixture,
+        CreateOptions, OnlyKey, RestoreCmd, Restored, RestoredAs, check_network, enroll_fixture,
+        role_id, send_config_params, successor_fixture,
     },
 };
 use super::*;
@@ -3918,6 +3918,15 @@ async fn a_frozen_wallet_takes_no_order_and_is_restored_with_its_kept_state() {
         let error = format!("{:#}", setup.submit_for("deposit-1", 1).await.unwrap_err());
         assert!(error.contains("is frozen") && error.contains("restore-state"), "{error}");
         assert_eq!(setup.world().broadcasts.len(), sent);
+        // A read for an account that may be new does not take a frozen one for it.
+        {
+            let trusted = Trusted::load(&setup.files("online"), setup.clock()).unwrap();
+            let provider = trusted.online().unwrap();
+            let live = ReadPolicy::Live;
+            let read = provider.read_funded_account_with_config(&setup.wallet, &[], &live).await;
+            let error = format!("{:#}", read.err().unwrap());
+            assert!(error.contains("raw funded account is not uninitialized"), "{error}");
+        }
 
         // The chain itself takes no later state from an owner-signed message: it would
         // have to give the address, which only the first state does.
@@ -4180,6 +4189,20 @@ async fn the_rescue_key_changes_the_wallet_without_the_auth_policy() {
         let friend = setup.friend();
         let outcome = setup.run_rescue("pay-1", transfer(&friend, 3)).await;
         assert_result(&outcome, OrderResult::Confirmed, "received 3.0");
+        // `self-pay-send --rescue` proves the wallet without the parameter, and its check
+        // of the network asks for it for the daily key only.
+        {
+            let trusted = Trusted::load(&setup.files("online"), setup.clock()).unwrap();
+            let provider = trusted.online().unwrap();
+            let params = send_config_params(true, false);
+            let live = ReadPolicy::Live;
+            let read = provider.read_funded_account_with_config(&setup.wallet, &params, &live);
+            let state = read.await.unwrap();
+            let birth = trusted.wallet.birth();
+            let deadline = state.evidence().block_gen_utime + 600;
+            check_network(&state, birth, deadline, PaymentRole::Rescue).unwrap();
+            assert!(check_network(&state, birth, deadline, PaymentRole::Primary).is_err());
+        }
         // New keys with a working daily key need the parameter, and the contract would
         // refuse them; a rescue-only authority does not.
         let keys = setup.new_keys("keys-2", 0x48).await;

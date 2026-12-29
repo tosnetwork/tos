@@ -464,7 +464,7 @@ async fn store_keys(
 /// What a payment of `payment_role` needs from the network. The wallet contract reads
 /// the AUTH policy (ConfigParam 48) for the daily key only: the rescue key signs under
 /// the network tag in the wallet's own authority, with or without that parameter.
-fn check_network(
+pub(super) fn check_network(
     account: &ProvenAccountState,
     birth: &Birth,
     deadline_for_payment: u32,
@@ -480,7 +480,7 @@ fn check_network(
 /// The configuration parameters `self-pay-send` proves with the wallet. A proven read
 /// fails as a whole when one of them is absent, so the AUTH policy is asked for only
 /// when the signing key depends on it.
-fn send_config_params(rescue: bool, masterchain_recipient: bool) -> Vec<u32> {
+pub(super) fn send_config_params(rescue: bool, masterchain_recipient: bool) -> Vec<u32> {
     let mut params = vec![8, 18, 19, 21, 25];
     if !rescue {
         params.push(48);
