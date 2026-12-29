@@ -13,6 +13,9 @@ service, so these cases are decided on a node that has no chain yet:
     code 2 and never starts;
   - a slave with its full-node key gets past the check.
 
+A custom overlay the engine cannot use must not stop it either: of three in the
+file, the wrong one is skipped and named in the log, and the others are added.
+
 "Gets past the check" means the engine is still running, with no refusal in
 its output, after the refusal cases have all exited well within the same time.
 
@@ -146,7 +149,7 @@ class Node:
             fail(f"{case}: exit code 2 without the expected refusal '{refusal}': {output[-2000:]}")
         print(f"FULL_NODE_MASTER_STARTUP {case}=refused exit=2 seconds={elapsed:.1f}")
 
-    def expect_survival(self, extra: list[str], case: str) -> None:
+    def expect_survival(self, extra: list[str], case: str) -> str:
         log_path = os.path.join(self.root, f"{case}.log")
         with open(log_path, "w") as log:
             process = subprocess.Popen(self.command(extra), stdout=log, stderr=subprocess.STDOUT)
@@ -178,6 +181,24 @@ class Node:
                 f"first fatal lines: {causes!r}; stack trace:\n{stack}\nend of log: {output[-2000:]}"
             )
         print(f"FULL_NODE_MASTER_STARTUP {case}=started")
+        return output
+
+
+def custom_overlay(name: str, **node: object) -> dict:
+    member = {
+        "adnl_id": b64(os.urandom(32)),
+        "msg_sender": False,
+        "msg_sender_priority": 0,
+        "block_sender": False,
+        **node,
+    }
+    return {
+        "name": name,
+        "nodes": [member],
+        "sender_shards": [],
+        "skip_public_msg_send": False,
+        "use_quic": True,
+    }
 
 
 def adnl_hex(base64_id: str) -> str:
@@ -266,6 +287,21 @@ def main() -> None:
         # Slave with its key: past the check.
         node.write_config(with_slave)
         node.expect_survival([], "slave_with_key")
+
+        # The wrong one stands in the middle, so the one after it shows that the engine went on.
+        node.write_config(base)
+        overlays = [
+            custom_overlay("without-address"),
+            custom_overlay("wrong", quic_ip="192.0.2.1"),
+            custom_overlay("with-address", quic_ip="192.0.2.1", quic_port=1000),
+        ]
+        with open(os.path.join(node.db, "custom-overlays.json"), "w") as f:
+            json.dump({"overlays": overlays}, f)
+        output = node.expect_survival([], "wrong_custom_overlay")
+        added = re.findall(r'Adding custom overlay "([^"]+)"', output)
+        skipped = re.findall(r'Custom overlay "([^"]+)" of the config is skipped', output)
+        if added != ["without-address", "with-address"] or skipped != ["wrong"]:
+            fail(f"wrong_custom_overlay: added {added}, skipped {skipped}: {output[-2000:]}")
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("FULL_NODE_MASTER_STARTUP_OK")
