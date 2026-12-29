@@ -16,10 +16,10 @@
 
     Copyright 2025-2026 TOS Blockchain Teams
 */
-// How the production shard actor serves download queries: what each query asks
-// of the validator manager, what it is answered, and what admission refuses.
-// The overlay manager and the validator manager are stand-ins that record what
-// they are asked.
+// How the production shard actor and the production actor of the validators' own
+// overlay serve download queries: what each query asks of the validator
+// manager, what it is answered, and what admission refuses. The overlay manager
+// and the validator manager are stand-ins that record what they are asked.
 //
 // And how the production full node catches up with the masterchain: it takes
 // one block after another through its masterchain shard, and tells the manager
@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "adnl/adnl.h"
 #include "auto/tl/tos_api.hpp"
 #include "block/workchain-execution-dispatch.h"
 #include "keyring/keyring.h"
@@ -47,10 +48,12 @@
 #include "tl-utils/tl-utils.hpp"
 #include "tos/tos-tl.hpp"
 #include "validator/fabric.h"
+#include "validator/full-node-fast-sync-overlays.hpp"
 #include "validator/full-node-shard.hpp"
 #include "validator/full-node.hpp"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
 #include "validator/impl/ext-message-pool.hpp"
+#include "validator/impl/shard.hpp"
 #include "validator/manager.hpp"
 
 namespace {
@@ -124,10 +127,18 @@ class Overlays final : public overlay::Overlays {
                                 overlay::OverlayPrivacyRules, td::string, overlay::OverlayOptions) override {
     callbacks[id.compute_short_id()] = std::move(callback);
   }
-  void create_semiprivate_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
-                                  std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
-                                  std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, td::string,
-                                  overlay::OverlayOptions) override {
+  // The validators' own overlays: each local identity has one of every shard.
+  // Counts how often each was made.
+  using OwnOverlay = std::pair<adnl::AdnlNodeIdShort, overlay::OverlayIdShort>;
+  std::map<OwnOverlay, std::unique_ptr<Callback>> own_callbacks;
+  std::map<OwnOverlay, size_t> own_created;
+  void create_semiprivate_overlay(adnl::AdnlNodeIdShort local, overlay::OverlayIdFull id,
+                                  std::vector<adnl::AdnlNodeIdShort>, std::vector<PublicKeyHash>,
+                                  overlay::OverlayMemberCertificate, std::unique_ptr<Callback> callback,
+                                  overlay::OverlayPrivacyRules, td::string, overlay::OverlayOptions) override {
+    OwnOverlay key{local, id.compute_short_id()};
+    own_callbacks[key] = std::move(callback);
+    own_created[key]++;
   }
   void create_private_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
                               std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, std::string) override {
@@ -182,6 +193,115 @@ class Overlays final : public overlay::Overlays {
   }
   void forget_peer(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, adnl::AdnlNodeIdShort) override {
   }
+};
+
+// The network layer's stand-in, for which every local identity is there.
+class Adnl final : public adnl::Adnl {
+ public:
+  void check_id_exists(adnl::AdnlNodeIdShort, td::Promise<bool> promise) override {
+    promise.set_value(true);
+  }
+  void send_message(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, td::BufferSlice) override {
+  }
+  void send_message_ex(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, td::BufferSlice, td::uint32) override {
+  }
+  void send_query(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, std::string, td::Promise<td::BufferSlice> promise,
+                  td::Timestamp, td::BufferSlice) override {
+    promise.set_error(td::Status::Error("no network in this test"));
+  }
+  void send_query_ex(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, std::string, td::Promise<td::BufferSlice> promise,
+                     td::Timestamp, td::BufferSlice, td::uint64) override {
+    promise.set_error(td::Status::Error("no network in this test"));
+  }
+  void get_conn_ip_str(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, td::Promise<td::string> promise) override {
+    promise.set_error(td::Status::Error("no network in this test"));
+  }
+  void add_peer(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdFull, adnl::AdnlAddressList) override {
+  }
+  void add_static_nodes_from_config(adnl::AdnlNodesList) override {
+  }
+  void add_id_ex(adnl::AdnlNodeIdFull, adnl::AdnlAddressList, td::uint8, td::uint32) override {
+  }
+  void del_id(adnl::AdnlNodeIdShort, td::Promise<td::Unit> promise) override {
+    promise.set_value(td::Unit());
+  }
+  void subscribe(adnl::AdnlNodeIdShort, std::string, std::unique_ptr<Callback>) override {
+  }
+  void unsubscribe(adnl::AdnlNodeIdShort, std::string) override {
+  }
+  void register_dht_node(td::actor::ActorId<dht::Dht>) override {
+  }
+  void register_network_manager(td::actor::ActorId<adnl::AdnlNetworkManager>) override {
+  }
+  void get_addr_list(adnl::AdnlNodeIdShort, td::Promise<adnl::AdnlAddressList> promise) override {
+    promise.set_error(td::Status::Error("no network in this test"));
+  }
+  void get_self_node(adnl::AdnlNodeIdShort, td::Promise<adnl::AdnlNode> promise) override {
+    promise.set_error(td::Status::Error("no network in this test"));
+  }
+  void get_peer_node(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, td::Promise<adnl::AdnlNode> promise) override {
+    promise.set_error(td::Status::Error("no network in this test"));
+  }
+  void create_ext_server(std::vector<adnl::AdnlNodeIdShort>, std::vector<td::uint16>,
+                         td::Promise<td::actor::ActorOwn<adnl::AdnlExtServer>> promise) override {
+    promise.set_error(td::Status::Error("no network in this test"));
+  }
+  void create_tunnel(
+      adnl::AdnlNodeIdShort, td::uint32,
+      td::Promise<std::pair<td::actor::ActorOwn<adnl::AdnlTunnel>, adnl::AdnlAddress>> promise) override {
+    promise.set_error(td::Status::Error("no network in this test"));
+  }
+  void get_stats(bool, td::Promise<tl_object_ptr<tos_api::adnl_stats>> promise) override {
+    promise.set_error(td::Status::Error("no network in this test"));
+  }
+
+ protected:
+  void add_protected_peers(adnl::AdnlNodeIdShort, std::vector<adnl::AdnlNodeIdShort>) override {
+  }
+  void remove_protected_peers(adnl::AdnlNodeIdShort, std::vector<adnl::AdnlNodeIdShort>) override {
+  }
+};
+
+// A masterchain state, as far as the node reads it to know its overlays: one
+// shard, and the validators by their transport keys.
+class OverlayState final : public MasterchainStateQ {
+ public:
+  OverlayState(BlockSeqno key_block, std::vector<adnl::AdnlNodeIdShort> validators, td::uint32 max_user_message_size)
+      : MasterchainStateQ(masterchain_block(key_block), td::BufferSlice{})
+      , key_block_(key_block)
+      , validators_(std::move(validators))
+      , max_user_message_size_(max_user_message_size) {
+  }
+  block::SizeLimitsConfig::ExtMsgLimits get_ext_msg_limits() const override {
+    return {.max_size = max_user_message_size_};
+  }
+  std::vector<td::Ref<McShardHash>> get_shards() const override {
+    return {td::Ref<McShardHash>{td::make_ref<block::McShardHash>(kShardBlock, 0, 0)}};
+  }
+  td::uint32 monitor_min_split_depth(WorkchainId) const override {
+    return 0;
+  }
+  td::optional<NewConsensusConfig> get_new_consensus_config(WorkchainId) const override {
+    return {};
+  }
+  BlockIdExt last_key_block_id() const override {
+    return masterchain_block(key_block_);
+  }
+  td::Ref<block::ValidatorSet> get_total_validator_set(int next) const override {
+    if (next != 0) {
+      return {};
+    }
+    std::vector<ValidatorDescr> nodes;
+    for (auto &id : validators_) {
+      nodes.emplace_back(Ed25519_PublicKey{id.bits256_value()}, 1, id.bits256_value());
+    }
+    return td::Ref<block::ValidatorSet>{true, 0, ShardIdFull{}, std::move(nodes)};
+  }
+
+ private:
+  BlockSeqno key_block_;
+  std::vector<adnl::AdnlNodeIdShort> validators_;
+  td::uint32 max_user_message_size_;
 };
 
 // A stored block, as far as a download reads it.
@@ -360,14 +480,27 @@ Limiter make_limiter(size_t scale) {
                                                            k_default_ratelimit_medium * scale));
 }
 
-// One production shard actor between the two stand-ins.
+// The overlay on which the queries arrive: the public one of a shard, or the
+// validators' own of the same shard.
+enum class Route { open, own };
+
+// One production actor that serves queries, between the two stand-ins.
 class Harness {
  public:
-  explicit Harness(Limiter limiter, bool active = true)
+  explicit Harness(Limiter limiter, bool active = true, Route route = Route::open)
       : directory_(td::mkdtemp(td::get_temporary_dir(), "full-node-downloads").move_as_ok()), scheduler_({0}, true) {
     scheduler_.run_in_context([&] {
       overlays_ = td::actor::create_actor<Overlays>("overlays");
       manager_ = td::actor::create_actor<Manager>("manager", kZeroState, directory_ + "/db");
+      if (route == Route::own) {
+        adnl_ = td::actor::create_actor<Adnl>("adnl");
+        own_ = td::actor::create_actor<FullNodeFastSyncOverlay>(
+            "own overlay", kLocal, ShardIdFull{basechainId}, bits(0x5a), std::vector<PublicKeyHash>{},
+            std::vector<adnl::AdnlNodeIdShort>{kLocal, kPeer, kOtherPeer}, overlay::OverlayMemberCertificate{}, false,
+            false, true, 1.0, td::actor::ActorId<keyring::Keyring>{}, adnl_.get(), overlays_.get(), manager_.get(),
+            td::actor::ActorId<FullNode>{}, 65535, 1, limiter, std::make_shared<RefusalAnswerBudget>());
+        return;
+      }
       shard_ = td::actor::create_actor<FullNodeShardImpl>(
           "shard", ShardIdFull{basechainId}, PublicKeyHash{bits(0xc0)}, kLocal, bits(0x5a), FullNodeOptions{}, limiter,
           std::make_shared<RefusalAnswerBudget>(), td::actor::ActorId<keyring::Keyring>{},
@@ -379,8 +512,10 @@ class Harness {
   ~Harness() {
     scheduler_.run_in_context([&] {
       shard_.reset();
+      own_.reset();
       manager_.reset();
       overlays_.reset();
+      adnl_.reset();
     });
     settle();
     scheduler_.stop();
@@ -392,13 +527,18 @@ class Harness {
   // Sends the bytes of one query. The answer stays empty until one came.
   Answer send(td::BufferSlice query, adnl::AdnlNodeIdShort from = kPeer) {
     auto answer = std::make_shared<std::optional<std::string>>();
+    auto promise = td::PromiseCreator::lambda([answer](td::Result<adnl::AdnlQueryAnswer> R) {
+      CHECK(!answer->has_value());
+      *answer = R.is_ok() ? R.ok().data.as_slice().str() : "error: " + R.error().message().str();
+    });
     scheduler_.run_in_context([&] {
-      td::actor::send_closure(shard_, &FullNodeShardImpl::receive_query, from, std::move(query),
-                              td::PromiseCreator::lambda([answer](td::Result<adnl::AdnlQueryAnswer> R) {
-                                CHECK(!answer->has_value());
-                                *answer =
-                                    R.is_ok() ? R.ok().data.as_slice().str() : "error: " + R.error().message().str();
-                              }));
+      if (!own_.empty()) {
+        // By the way a query takes from the overlay.
+        auto &[id, callback] = *overlays().own_callbacks.begin();
+        callback->receive_query_ex(from, id.second, std::move(query), std::move(promise));
+        return;
+      }
+      td::actor::send_closure(shard_, &FullNodeShardImpl::receive_query, from, std::move(query), std::move(promise));
     });
     settle();
     return answer;
@@ -414,7 +554,10 @@ class Harness {
     return std::exchange(manager().calls, {});
   }
   void drop_shard() {
-    scheduler_.run_in_context([&] { shard_.reset(); });
+    scheduler_.run_in_context([&] {
+      shard_.reset();
+      own_.reset();
+    });
     settle();
   }
   void release() {
@@ -439,6 +582,8 @@ class Harness {
   td::actor::ActorOwn<Overlays> overlays_;
   td::actor::ActorOwn<Manager> manager_;
   td::actor::ActorOwn<FullNodeShardImpl> shard_;
+  td::actor::ActorOwn<Adnl> adnl_;
+  td::actor::ActorOwn<FullNodeFastSyncOverlay> own_;
 };
 
 // The production full node with its production masterchain shard. A worker
@@ -466,6 +611,8 @@ class NodeHarness {
       : directory_(td::mkdtemp(td::get_temporary_dir(), "full-node-catch-up").move_as_ok()), scheduler_({1}) {
     FullNodeOptions options;
     options.initial_sync_delay_ = initial_sync_delay;
+    // A window that does not pass during a test.
+    options.ratelimit_window_size_ = 3600.0;
     scheduler_.run_in_context([&] {
       keyring_ = keyring::Keyring::create(directory_ + "/keyring");
       overlays_ = td::actor::create_actor<Overlays>("overlays");
@@ -473,10 +620,11 @@ class NodeHarness {
       overlays_.get_actor_unsafe().peers = std::move(peers);
       overlays_.get_actor_unsafe().capabilities = std::move(capabilities);
       manager_ = td::actor::create_actor<Manager>("manager", kZeroState, directory_ + "/db");
-      node_ = td::actor::create_actor<FullNodeImpl>(
-          "full node", kLocal, bits(0x5a), options, keyring_.get(), td::actor::ActorId<adnl::Adnl>{},
-          td::actor::ActorId<dht::Dht>{}, overlays_.get(), manager_.get(), td::actor::ActorId<adnl::AdnlExtClient>{},
-          directory_, [](td::Result<td::Unit> R) { R.ensure(); });
+      adnl_ = td::actor::create_actor<Adnl>("adnl");
+      node_ = td::actor::create_actor<FullNodeImpl>("full node", kLocal, bits(0x5a), options, keyring_.get(),
+                                                    adnl_.get(), td::actor::ActorId<dht::Dht>{}, overlays_.get(),
+                                                    manager_.get(), td::actor::ActorId<adnl::AdnlExtClient>{},
+                                                    directory_, [](td::Result<td::Unit> R) { R.ensure(); });
     });
     run_until([&] { return on(manager_, [](Manager &manager) { return manager.callback != nullptr; }); });
   }
@@ -534,6 +682,51 @@ class NodeHarness {
   }
   std::vector<Overlays::Query> queries(const std::string &name) {
     return on(overlays_, [&](Overlays &overlays) { return overlays.queries[name]; });
+  }
+  // The node has one more validator identity.
+  void add_validator_identity(adnl::AdnlNodeIdShort id) {
+    scheduler_.run_in_context([&] { td::actor::send_closure(node_, &FullNodeImpl::add_validator_adnl_id, id); });
+    run_for(0.05);
+  }
+  // The masterchain goes on, with these validators.
+  void new_state(BlockSeqno key_block, std::vector<adnl::AdnlNodeIdShort> validators,
+                 td::uint32 max_user_message_size = 65535) {
+    on(manager_, [&](Manager &manager) {
+      manager.callback->on_new_masterchain_block(td::Ref<MasterchainState>{td::Ref<OverlayState>{
+                                                     true, key_block, std::move(validators), max_user_message_size}},
+                                                 {ShardIdFull{masterchainId}, ShardIdFull{basechainId}});
+      return true;
+    });
+    run_for(0.05);
+  }
+  std::map<Overlays::OwnOverlay, size_t> own_overlays_created() {
+    return on(overlays_, [](Overlays &overlays) { return overlays.own_created; });
+  }
+  void serve_everything() {
+    on(manager_, [](Manager &manager) { return manager.answers = Answers::found, true; });
+  }
+  // Sends the query, each time from another peer, once on every overlay the
+  // node is in. Says on how many overlays, and how often it was served.
+  std::pair<size_t, size_t> ask_everywhere(td::uint8 &peer, const std::string &query) {
+    std::atomic<size_t> served{0}, answered{0};
+    auto asked = on(overlays_, [&](Overlays &overlays) {
+      auto ask = [&](overlay::Overlays::Callback &callback, overlay::OverlayIdShort id) {
+        callback.receive_query_ex(adnl::AdnlNodeIdShort{bits(++peer)}, id, td::BufferSlice(query),
+                                  td::PromiseCreator::lambda([&](td::Result<adnl::AdnlQueryAnswer> R) {
+                                    served += R.is_ok();
+                                    answered++;
+                                  }));
+      };
+      for (auto &[key, callback] : overlays.own_callbacks) {
+        ask(*callback, key.second);
+      }
+      for (auto &[id, callback] : overlays.callbacks) {
+        ask(*callback, id);
+      }
+      return overlays.own_callbacks.size() + overlays.callbacks.size();
+    });
+    run_until([&] { return answered == asked; });
+    return {asked, served};
   }
   // The node goes on under another address.
   void change_local(adnl::AdnlNodeIdShort id) {
@@ -606,6 +799,7 @@ class NodeHarness {
   td::actor::ActorOwn<keyring::Keyring> keyring_;
   td::actor::ActorOwn<Overlays> overlays_;
   td::actor::ActorOwn<Manager> manager_;
+  td::actor::ActorOwn<Adnl> adnl_;
   td::actor::ActorOwn<FullNodeImpl> node_;
 };
 
@@ -636,8 +830,8 @@ constexpr int kLargestSlice = 1 << 24;
 }  // namespace
 
 // Every query the node serves, when the node has what is asked for.
-TEST(FullNodeDownloads, EveryQueryIsServed) {
-  Harness h{make_limiter(100)};
+void everyQueryIsServed(Route route) {
+  Harness h{make_limiter(100), true, route};
   h.manager().answers = Answers::found;
   const auto id = [](const BlockIdExt &block) { return create_tl_block_id(block); };
   const std::string block = kBlock.to_str(), zero = kZeroState.to_str(), shard_block = kShardBlock.to_str();
@@ -693,11 +887,17 @@ TEST(FullNodeDownloads, EveryQueryIsServed) {
                                                   block::default_workchain_execution_registry()))),
          {});
 }
+TEST(FullNodeDownloads, EveryQueryIsServed) {
+  everyQueryIsServed(Route::open);
+}
+TEST(InternalAnswers, EveryQueryIsServed) {
+  everyQueryIsServed(Route::own);
+}
 
 // The same queries when the node has nothing: some have an empty reply of
 // their own, the others are answered with an error.
-TEST(FullNodeDownloads, EveryQueryIsAnsweredWhenNothingIsStored) {
-  Harness h{make_limiter(100)};
+void everyQueryIsAnsweredWhenNothingIsStored(Route route) {
+  Harness h{make_limiter(100), true, route};
   const auto id = [](const BlockIdExt &block) { return create_tl_block_id(block); };
   const std::string block = kBlock.to_str(), zero = kZeroState.to_str(), shard_block = kShardBlock.to_str();
 
@@ -746,6 +946,12 @@ TEST(FullNodeDownloads, EveryQueryIsAnsweredWhenNothingIsStored) {
   expect(h, h.ask<tos_api::tosNode_getShardArchiveInfo>(31, create_tl_shard_id(ShardIdFull{basechainId})),
          bytes<tos_api::tosNode_archiveNotFound>(), {"get_archive_id 31 " + ShardIdFull{basechainId}.to_str()});
   expect(h, h.ask<tos_api::tosNode_getArchiveSlice>(3, 4, 5), "error: not here", {"get_archive_slice 3 4 5"});
+}
+TEST(FullNodeDownloads, EveryQueryIsAnsweredWhenNothingIsStored) {
+  everyQueryIsAnsweredWhenNothingIsStored(Route::open);
+}
+TEST(InternalAnswers, EveryQueryIsAnsweredWhenNothingIsStored) {
+  everyQueryIsAnsweredWhenNothingIsStored(Route::own);
 }
 
 // Queries refused before anything is read.
@@ -834,9 +1040,9 @@ TEST(FullNodeDownloads, AnInactiveShardServesNothing) {
 
 // The shard holds its part of the reservation from its start to its end, and
 // a read under way is answered although the shard is gone.
-TEST(FullNodeDownloads, AShardThatEndsLeavesTheLimiterAndItsAnswers) {
+void aShardThatEndsLeavesTheLimiterAndItsAnswers(Route route) {
   auto limiter = make_limiter(1);
-  Harness h{limiter};
+  Harness h{limiter, true, route};
   ASSERT_EQ(1u, limiter->tracked_shards());
   h.manager().answers = Answers::held;
   auto capabilities = h.send(create_serialize_tl_object<tos_api::tosNode_getCapabilities>());
@@ -844,7 +1050,7 @@ TEST(FullNodeDownloads, AShardThatEndsLeavesTheLimiterAndItsAnswers) {
   h.drop_shard();
   ASSERT_EQ(0u, limiter->tracked_shards());
 
-  Harness other{make_limiter(1)};
+  Harness other{make_limiter(1), true, route};
   other.manager().answers = Answers::held;
   auto size = other.send(create_serialize_tl_object<tos_api::tosNode_getArchiveInfo>(31));
   auto key_proof =
@@ -855,6 +1061,84 @@ TEST(FullNodeDownloads, AShardThatEndsLeavesTheLimiterAndItsAnswers) {
   ASSERT_TRUE(size->has_value() && key_proof->has_value());
   ASSERT_EQ(td::buffer_to_hex(bytes<tos_api::tosNode_archiveInfo>(99)), td::buffer_to_hex(**size));
   ASSERT_EQ("data", **key_proof);
+}
+TEST(FullNodeDownloads, AShardThatEndsLeavesTheLimiterAndItsAnswers) {
+  aShardThatEndsLeavesTheLimiterAndItsAnswers(Route::open);
+}
+TEST(InternalAnswers, AShardThatEndsLeavesTheLimiterAndItsAnswers) {
+  aShardThatEndsLeavesTheLimiterAndItsAnswers(Route::own);
+}
+
+// All overlays of the node spend one allowance: the public ones, and the
+// validators' own of every shard and of every local identity.
+TEST(InternalAnswers, AllOverlaysShareTheLimitOfTheNode) {
+  auto &h = NodeHarness::create(3600.0);
+  h.add_validator_identity(kPeer);
+  h.new_state(1, {kLocal, kPeer, kOtherPeer});
+  h.serve_everything();
+  // The largest slice takes eight units of the heavy allowance.
+  auto query = bytes<tos_api::tosNode_getArchiveSlice>(3, 4, kLargestSlice);
+  td::uint8 peer = 0;
+  size_t served = 0;
+  for (int i = 0; i < 4; i++) {
+    auto [overlays, now] = h.ask_everywhere(peer, query);
+    ASSERT_EQ(2u + 2u * 2u, overlays);
+    served += now;
+  }
+  ASSERT_EQ(k_default_ratelimit_heavy / 8, served);
+  h.finish();
+}
+
+// They also spend one budget for the empty answers that tell a peer that it was
+// refused.
+TEST(InternalAnswers, AllOverlaysShareTheRefusalAnswersOfTheNode) {
+  auto &h = NodeHarness::create(3600.0);
+  h.add_validator_identity(kPeer);
+  h.new_state(1, {kLocal, kPeer, kOtherPeer});
+  h.serve_everything();
+  td::uint8 peer = 0;
+  // A raw block has no empty answer: this spends the medium allowance only.
+  auto block = bytes<tos_api::tosNode_downloadBlock>(create_tl_block_id(kBlock));
+  while (h.ask_everywhere(peer, block).second != 0) {
+  }
+  const auto limits = default_refusal_answer_limits();
+  auto full_block = bytes<tos_api::tosNode_downloadBlockFull>(create_tl_block_id(kBlock));
+  auto start = td::Timestamp::now();
+  size_t asked = 0, answered = 0;
+  for (int i = 0; i < 60; i++) {
+    auto [overlays, now] = h.ask_everywhere(peer, full_block);
+    asked += overlays;
+    answered += now;
+  }
+  const double most = limits.global_burst + limits.global_rate * (td::Timestamp::now().at() - start.at());
+  ASSERT_EQ(60u * 6u, asked);
+  ASSERT_TRUE(static_cast<double>(answered) >= limits.global_burst);
+  ASSERT_TRUE(static_cast<double>(answered) <= most + 1);
+  h.finish();
+}
+
+// A key block that leaves the validators and the size of user messages as they
+// are leaves their overlays alone. One that changes them makes the overlays anew.
+TEST(InternalAnswers, UnchangedMembersKeepTheOverlay) {
+  auto &h = NodeHarness::create(3600.0);
+  auto created = [&](size_t times) {
+    auto overlays = h.own_overlays_created();
+    ASSERT_EQ(2u, overlays.size());
+    for (auto &[_, count] : overlays) {
+      ASSERT_EQ(times, count);
+    }
+  };
+  h.new_state(1, {kLocal, kPeer});
+  created(1);
+  h.new_state(2, {kLocal, kPeer});
+  created(1);
+  h.new_state(3, {kLocal, kPeer, kOtherPeer});
+  created(2);
+  h.new_state(4, {kLocal, kPeer, kOtherPeer}, 1000);
+  created(3);
+  h.new_state(5, {kLocal, kPeer, kOtherPeer}, 1000);
+  created(3);
+  h.finish();
 }
 
 // The node takes the blocks one after another, says that it is in sync as soon

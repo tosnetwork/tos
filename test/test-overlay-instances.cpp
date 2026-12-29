@@ -392,15 +392,20 @@ class Fixture {
       internal_.push_back(td::actor::create_actor<FullNodeFastSyncOverlay>(
           "internal", id(node), ShardIdFull{masterchainId}, kZeroStateFileHash, transport_keys(), ids_,
           OverlayMemberCertificate{}, false, false, true, 1.0, keyring_.get(), adnl_.get(), manager_.get(),
-          validator_manager_.get(), td::actor::ActorId<FullNode>{}, 65535, owner));
+          validator_manager_.get(), td::actor::ActorId<FullNode>{}, 65535, owner,
+          make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
+                                                            k_default_ratelimit_medium)),
+          std::make_shared<RefusalAnswerBudget>()));
     });
     settle();
     return creates().size() - 1;
   }
   void recreate_internal_overlay(std::size_t index) {
+    // The same members and the same size again would leave the overlay as it is.
+    max_user_message_size_--;
     scheduler_.run_in_context([&] {
       td::actor::send_closure(internal_.at(index), &FullNodeFastSyncOverlay::set_validators, transport_keys(), ids_,
-                              65535);
+                              max_user_message_size_);
     });
     settle();
   }
@@ -442,9 +447,12 @@ class Fixture {
   void update_internal(FullNodeFastSyncOverlays &overlays, td::Ref<MasterchainState> state,
                        std::set<adnl::AdnlNodeIdShort> local_ids) {
     scheduler_.run_in_context([&] {
-      overlays.update_overlays(std::move(state), std::move(local_ids), {ShardIdFull{masterchainId}}, kZeroStateFileHash,
-                               1.0, keyring_.get(), adnl_.get(), manager_.get(), validator_manager_.get(),
-                               td::actor::ActorId<FullNode>{});
+      overlays.update_overlays(
+          std::move(state), std::move(local_ids), {ShardIdFull{masterchainId}}, kZeroStateFileHash, 1.0, keyring_.get(),
+          adnl_.get(), manager_.get(), validator_manager_.get(), td::actor::ActorId<FullNode>{},
+          make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
+                                                            k_default_ratelimit_medium)),
+          std::make_shared<RefusalAnswerBudget>());
     });
     settle();
   }
@@ -538,6 +546,7 @@ class Fixture {
   td::actor::ActorOwn<FullNodeImpl> node_;
   std::vector<td::actor::ActorOwn<FullNodeShard>> shards_;
   std::vector<td::actor::ActorOwn<FullNodeFastSyncOverlay>> internal_;
+  td::uint32 max_user_message_size_ = 65535;
 };
 
 }  // namespace

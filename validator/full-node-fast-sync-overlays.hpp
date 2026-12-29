@@ -16,7 +16,7 @@
 */
 #pragma once
 
-
+#include "full-node-query-handler.h"
 #include "full-node.h"
 #include "validator-telemetry.hpp"
 
@@ -42,6 +42,7 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
     VLOG(FULL_NODE_WARNING) << "dropping unknown broadcast";
   }
   void receive_broadcast(PublicKeyHash src, td::BufferSlice query);
+  void receive_query(adnl::AdnlNodeIdShort src, td::BufferSlice query, td::Promise<adnl::AdnlQueryAnswer> promise);
   // Asked by the overlay about a broadcast of a sender that is no validator,
   // before it delivers it or passes it on.
   void check_broadcast(PublicKeyHash src, td::BufferSlice query, td::Promise<td::Unit> promise);
@@ -73,7 +74,8 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
                           td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
                           td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                           td::actor::ActorId<FullNode> full_node, td::uint32 max_user_message_size,
-                          td::uint64 overlay_owner_number)
+                          td::uint64 overlay_owner_number, std::shared_ptr<FullNodeRateLimiter> limiter,
+                          std::shared_ptr<RefusalAnswerBudget> refusal_answers)
       : local_id_(local_id)
       , shard_(shard)
       , root_public_keys_(std::move(root_public_keys))
@@ -90,7 +92,8 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
       , validator_manager_(validator_manager)
       , full_node_(full_node)
       , max_user_message_size_(max_user_message_size)
-      , overlay_owner_number_(overlay_owner_number) {
+      , overlay_owner_number_(overlay_owner_number)
+      , query_handler_(validator_manager, std::move(limiter), shard, std::move(refusal_answers)) {
   }
 
  private:
@@ -114,6 +117,7 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
   td::uint32 max_user_message_size_;
   // Higher than that of every actor `FullNodeFastSyncOverlays` made before.
   td::uint64 overlay_owner_number_;
+  FullNodeQueryHandler query_handler_;
 
   bool inited_ = false;
   overlay::OverlayIdFull overlay_id_full_;
@@ -153,7 +157,9 @@ class FullNodeFastSyncOverlays {
                        const td::actor::ActorId<adnl::Adnl>& adnl,
                        const td::actor::ActorId<overlay::Overlays>& overlays,
                        const td::actor::ActorId<ValidatorManagerInterface>& validator_manager,
-                       const td::actor::ActorId<FullNode>& full_node);
+                       const td::actor::ActorId<FullNode>& full_node,
+                       const std::shared_ptr<FullNodeRateLimiter>& limiter,
+                       const std::shared_ptr<RefusalAnswerBudget>& refusal_answers);
   void add_member_certificate(adnl::AdnlNodeIdShort local_id, overlay::OverlayMemberCertificate member_certificate);
   // Whether the key is the transport key of a validator of the previous, the
   // current or the next set. The overlays let these send without a check.
