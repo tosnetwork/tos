@@ -38,6 +38,7 @@ NO_RED = {
     "A2": "it is itself the red control of A5: the same measurements, and they have to find something",
     "C0": "it only prepares the load",
     "D0": "it only prepares the load",
+    "E0": "it only prepares the load",
 }
 
 
@@ -991,3 +992,103 @@ def grown(lines: Iterable[str], start: float, end: float) -> dict[str, int] | No
     if any(b - a > LONGEST_GAP for a, b in pairwise([*times, end])):
         return None
     return dict(total)
+
+
+# What the members gave to one validator that is isolated.
+
+
+@dataclass(frozen=True)
+class Answer:
+    """One request, as the member wrote it down that got it."""
+
+    member: str
+    asked: float
+    done: float
+    function: int
+    block: str
+    # What the rehearsal did to it, or nothing.
+    fault: str
+    # served, empty, refused or failed
+    outcome: str
+
+    @property
+    def chain(self) -> str:
+        return "masterchain" if self.block.startswith("(-1,") else "shard"
+
+
+def read_answers(member: str, text: str) -> list[Answer] | None:
+    """None if a line cannot be read: then nobody knows what it would have said."""
+    result: list[Answer] = []
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+            result.append(
+                Answer(
+                    member,
+                    float(record["asked"]),
+                    float(record["done"]),
+                    int(record["function"]),
+                    str(record["block"]),
+                    str(record["fault"]),
+                    str(record["outcome"]),
+                )
+            )
+        except (ValueError, KeyError, TypeError):
+            return None
+    return result
+
+
+def most_at_once(answers: Iterable[Answer]) -> int:
+    """How many of these requests were open at the same time. One that ends when the next one
+    begins is not open with it."""
+    # A refusal can end in the microsecond in which it began. It was open all the same.
+    ends = ((a.asked, max(a.done, a.asked + 1e-6)) for a in answers)
+    edges = sorted(edge for begin, end in ends for edge in ((begin, 1), (end, -1)))
+    now = most = 0
+    for _, change in edges:
+        now += change
+        most = max(most, now)
+    return most
+
+
+@dataclass(frozen=True)
+class Item:
+    """One block or proof, with everything it took to get it."""
+
+    chain: str
+    requests: int
+    at_once: int
+    # Before it was served, by the limits of the member and not by the rehearsal.
+    refused: int
+    # From the first request to the end of the first good answer. None: no member served it.
+    took: float | None
+
+    @property
+    def not_at_once(self) -> bool:
+        """It was refused by the limits first, or never served."""
+        return self.refused > 0 or self.took is None
+
+
+def items(answers: Iterable[Answer]) -> list[Item]:
+    by_item: dict[tuple[str, int], list[Answer]] = defaultdict(list)
+    for answer in answers:
+        by_item[answer.block, answer.function].append(answer)
+    result: list[Item] = []
+    for found in by_item.values():
+        # A wrong answer and one that came too late were served, but nobody could use them.
+        served = min((a.done for a in found if a.outcome == "served" and not a.fault), default=None)
+        refused = sum(
+            a.outcome == "refused" and not a.fault and (served is None or a.asked < served)
+            for a in found
+        )
+        first = min(a.asked for a in found)
+        result.append(
+            Item(
+                found[0].chain,
+                len(found),
+                most_at_once(found),
+                refused,
+                None if served is None else served - first,
+            )
+        )
+    return result

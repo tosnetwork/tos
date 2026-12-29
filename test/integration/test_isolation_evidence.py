@@ -862,5 +862,75 @@ class CountsOfTheLoad(unittest.TestCase):
         self.assertIsNone(evidence.grown([self.line(at, at) for at in range(30)], 10, 50))
 
 
+class AnswersOfMembers(unittest.TestCase):
+    @staticmethod
+    def line(asked: float, done: float, outcome: str, **more: object) -> str:
+        record: dict[str, object] = {
+            "asked": asked,
+            "done": done,
+            "function": 7,
+            "block": "(-1,8000000000000000,5):A:B",
+            "fault": "",
+            "outcome": outcome,
+            "bytes": 1,
+        }
+        return json.dumps(record | more)
+
+    def read(self, *lines: str) -> list[evidence.Answer]:
+        answers = evidence.read_answers("v1", "\n".join(lines))
+        assert answers is not None
+        return answers
+
+    def test_a_line_that_cannot_be_read(self):
+        good = self.line(1, 2, "served")
+        self.assertEqual(len(self.read(good, good)), 2)
+        self.assertEqual(evidence.read_answers("v1", ""), [])
+        self.assertIsNone(evidence.read_answers("v1", good + "\n" + good[:-5]))
+        self.assertIsNone(evidence.read_answers("v1", good + "\n{}"))
+
+    def test_one_item(self):
+        (item,) = evidence.items(
+            self.read(
+                self.line(10, 11, "refused"),
+                self.line(12, 13, "empty"),
+                self.line(14, 15.5, "served"),
+                self.line(16, 17, "refused"),
+                self.line(18, 19, "served"),
+            )
+        )
+        self.assertEqual(item, evidence.Item("masterchain", 5, 1, 1, 5.5))
+        self.assertTrue(item.not_at_once)
+
+    def test_items_are_told_apart(self):
+        found = evidence.items(
+            self.read(
+                self.line(1, 2, "served"),
+                self.line(1, 2, "served", function=8),
+                self.line(1, 2, "refused", block="(0,8000000000000000,5):A:B"),
+            )
+        )
+        self.assertEqual([i.chain for i in found], ["masterchain", "masterchain", "shard"])
+        self.assertEqual([i.took for i in found], [1, 1, None])
+        self.assertEqual([i.not_at_once for i in found], [False, False, True])
+
+    def test_what_the_rehearsal_spoilt_was_not_served(self):
+        for fault in ("wrong", "late"):
+            (item,) = evidence.items(self.read(self.line(1, 2, "served", fault=fault)))
+            self.assertIsNone(item.took)
+
+    def test_only_the_limits_count_as_refusal(self):
+        (item,) = evidence.items(self.read(self.line(1, 2, "refused", fault="refused")))
+        self.assertEqual(item.refused, 0)
+
+    def test_at_once(self):
+        together = self.read(*(self.line(a, a + 2, "empty") for a in (1, 2, 3, 3.5, 9)))
+        self.assertEqual(evidence.most_at_once(together), 3)
+        after = self.read(self.line(1, 2, "empty"), self.line(2, 3, "empty"))
+        self.assertEqual(evidence.most_at_once(after), 1)
+        refused = self.read(self.line(1, 3, "empty"), *[self.line(2, 2, "refused")] * 2)
+        self.assertEqual(evidence.most_at_once(refused), 3)
+        self.assertEqual(evidence.most_at_once([]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

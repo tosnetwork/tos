@@ -6,6 +6,8 @@ relays, the download sources and the majority. Run B restarts and pauses validat
 catch up from inside, and changes the validator set. Run C asks one isolated validator for as many
 archives as it gives, and looks whether it still takes its part in the consensus. Run D does the
 same in many short periods, and counts in how many final certificates its signature is missing.
+Run E lets isolated validators miss blocks, while the others are overloaded or answer nothing but
+pings.
 
 Every node has a network namespace. Nothing leads out of them, and nothing outside is touched:
 all of it, the processes included, is gone when the driver ends or is killed. Only the run
@@ -43,6 +45,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from ipaddress import IPv4Address
 from pathlib import Path
+from statistics import median
 from typing import TextIO, override
 
 from contract import WalletV1, WalletV1Blueprint
@@ -55,6 +58,7 @@ from isolation_evidence import (
     SIGNATURE_LIMIT,
     SIGNATURE_PERIOD,
     SIGNATURE_SETTLE,
+    Answer,
     Chain,
     Consensus,
     Counters,
@@ -76,13 +80,16 @@ from isolation_evidence import (
     block_ids,
     compare,
     grown,
+    items,
     judge_signatures,
+    most_at_once,
     namespaces,
     none_sent,
     outcome,
     pairs_to_add,
     prove_own_world,
     quiet_first,
+    read_answers,
     read_parent,
     share_of,
     signature_loss,
@@ -121,6 +128,9 @@ from tostester.process_backend import LocalProcessBackend
 PARENT = "TOS_ISOLATION_REHEARSAL_PARENT"
 SOURCES = "TOS_TEST_INTERNAL_SOURCES"
 LOAD = "TOS_TEST_ARCHIVE_LOAD"
+ANSWERS = "TOS_TEST_INTERNAL_ANSWERS"
+# What the engine for tests has to understand.
+SWITCHES = {"a": (SOURCES,), "b": (), "c": (LOAD,), "d": (LOAD,), "e": (LOAD, ANSWERS)}
 SUBNET = "10.77.0"
 DRIVER = f"{SUBNET}.254"
 MOVED = f"{SUBNET}.33"
@@ -134,7 +144,7 @@ FREE_TO_GO_ON = 50 * GIB
 GROWTH = 8 * GIB / 3600
 # Run D begins only if there is room for its first look, after half an hour of preparation.
 FREE_TO_START = {
-    **dict.fromkeys("abc", 70 * GIB),
+    **dict.fromkeys("abce", 70 * GIB),
     "d": space_needed(FREE_TO_GO_ON, 1800 + PAIRS_PER_LOOK * PAIR_SECONDS, GROWTH),
 }
 
@@ -144,7 +154,7 @@ FRESH = 60
 # Of the rehearsal, in seconds.
 RECORD_LIFETIME = 3600
 HALT = 300
-FIRST_SET = {"a": 5 * 3600, "b": 9000, "c": 5 * 3600, "d": 20 * 3600}
+FIRST_SET = {"a": 5 * 3600, "b": 9000, "c": 5 * 3600, "d": 20 * 3600, "e": 5 * 3600}
 LATER_SETS = 2700
 ELECTION_OPENS = 1380
 ELECTION_CLOSES = 780
@@ -162,6 +172,15 @@ ASKED = {"masterchain": 5, "shard": 13, "blocks": 5}
 ARCHIVE = 100
 ARCHIVES = 10
 SLICE = 2**21
+
+# Of run E. How long a validator stands, so that it misses blocks and has half a minute to get them.
+MISSED = 30
+FAULTS = ("refused", "missing", "wrong", "late")
+# It asks for a thing again a tenth of a second after a failure, until it returns after a minute.
+MOST_REQUESTS = 650
+# An attempt ends after ten seconds, and an answer that is late belongs to the one before.
+MOST_AT_ONCE = 2
+MOST_MEMORY = GIB
 
 # What a validator has to keep while it is isolated. The other two count only on the way in.
 NEEDED_TO_STAY = frozenset(
@@ -456,14 +475,19 @@ class IsolationRehearsal(Rehearsal):
         self.kind: str = run
         self.with_red: bool = with_red
         self.test_engine: Path | None = test_engine
-        self.seats: list[str] = [f"v{i + 1}" for i in range({"a": 6, "b": 7, "c": 4, "d": 4}[run])]
+        self.seats: list[str] = [
+            f"v{i + 1}" for i in range({"a": 6, "b": 7, "c": 4, "d": 4, "e": 4}[run])
+        ]
         self.genesis_seats: list[str] = self.seats[:6]
-        # Runs C and D: one validator under load, on a network with delay.
-        self.under_load: bool = run in ("c", "d")
+        # Runs C, D and E: one validator under load, on a network with delay.
+        self.under_load: bool = run in ("c", "d", "e")
         self.relays: list[str] = ["r1"] if self.under_load else ["r1", "r2"]
         # Nodes with a certificate for the internal overlays. The first one is a part of the load.
-        self.clients: list[str] = {"c": ["c1", "c2"], "d": ["c1"]}.get(run, [])
+        self.clients: list[str] = {"c": ["c1", "c2"], "d": ["c1"], "e": ["c1", "c2"]}.get(run, [])
         self.loaders: list[str] = [*OTHER_THREE, "c1"] if self.under_load else []
+        if run == "e":
+            # Here v4 is the one that needs something.
+            self.loaders = ["v2", "v3", "c1", "c2"]
         self.outsiders: list[str] = [*self.relays, *self.clients]
         self.space: Namespaces = Namespaces(["d1", "d2", *self.seats, *self.outsiders, "p"])
         self.machines: dict[str, Machine] = {}
@@ -496,6 +520,9 @@ class IsolationRehearsal(Rehearsal):
         # Quiet and loaded. None: that pair was not measured.
         self.seen: list[tuple[Seen, Seen] | None] = []
         self.stores: dict[str, Growing] = {}
+        # Of run E: when each validator was last let in again, and what the first pause did.
+        self.let_in: dict[str, float] = {}
+        self.served_gone: Returns | None = None
         # Of each of the others: the height, and whose signatures are in the certificate.
         self.certificates: dict[str, dict[int, list[str]]] = {name: {} for name in OTHER_THREE}
         # Of the event loop that runs the rehearsal, so made inside it.
@@ -552,6 +579,8 @@ class IsolationRehearsal(Rehearsal):
             args += ["--archive-ttl", "864000", "--json-rpc-address", f"127.0.0.1:{RPC_PORT}"]
         if name in (*self.loaders, *self.clients):
             env[LOAD] = str(self.orders_of(name))
+        if self.kind == "e" and name in self.seats:
+            env[ANSWERS] = str(self.answers_of(name))
         args += self.more_options.get(name, [])
         threads = 4 if self.under_load and name in self.seats else 1
         return StartOptions(threads=threads, verbosity=2, args=args, env=env)
@@ -1096,11 +1125,11 @@ class IsolationRehearsal(Rehearsal):
             self.space.engines["v4"] = self.test_engine
             self.write_sources(*self.seats)
         if self.under_load and self.test_engine is not None:
-            for name in (*self.loaders, *self.clients):
+            for name in (*(self.seats if self.kind == "e" else self.loaders), *self.clients):
                 self.space.engines[name] = self.test_engine
             for name in (*self.seats, *self.outsiders):
                 self.space.delay(name, *(("rate", "1gbit") if name in self.seats else ()))
-            for name in self.seats:
+            for name in self.seats if self.kind != "e" else ():
                 self.machines[name].consensus = self.consensus
             for name in OTHER_THREE:
                 self.stores[name] = Growing(self.machines[name].node.directory)
@@ -2219,6 +2248,256 @@ class IsolationRehearsal(Rehearsal):
             if name not in ("C0", "C4"):
                 row.red("ten times the allowance", broken or "no limit broken", bool(broken))
 
+    # Run E.
+
+    def answers_of(self, name: str) -> Path:
+        """What this validator is to do with the requests of one other, and what it got."""
+        return self.out / f"answers-{name}"
+
+    def order_answers(self, asker: str, faults: Mapping[str, Mapping[str, str]]):
+        """All members write down what `asker` wants of them. Some also spoil the answers about
+        one chain or both."""
+        identity = self.machines[asker].node.adnl_identity.hex()
+        for name in self.others(asker):
+            lines = [f"asker {identity}", *(f"{c} {f}" for c, f in faults.get(name, {}).items())]
+            path = self.answers_of(name)
+            new = path.with_suffix(".new")
+            new.write_text("\n".join(lines) + "\n")
+            new.replace(path)
+        self.answers_of(asker).unlink(missing_ok=True)
+
+    def answers_to(self, asker: str, start: float, end: float = math.inf) -> list[Answer] | None:
+        """Everything the members were asked for by `asker` in that time, except pings."""
+        result: list[Answer] = []
+        for name in self.others(asker):
+            path = Path(f"{self.answers_of(name)}.log")
+            found = read_answers(name, path.read_text()) if path.exists() else []
+            if found is None:
+                return None
+            result += [answer for answer in found if start <= answer.asked <= end]
+        return result
+
+    def forget_most_memory(self, name: str) -> int:
+        """Bytes in memory now. The kernel begins anew to look for the most."""
+        pid = self.machines[name].node.process_id
+        Path(f"/proc/{pid}/clear_refs").write_text("5")
+        return self.most_memory(name)
+
+    def most_memory(self, name: str) -> int:
+        status = Path(f"/proc/{self.machines[name].node.process_id}/status").read_text()
+        found = re.search(r"^VmHWM:\s+(\d+) kB$", status, re.MULTILINE)
+        if found is None:
+            raise Stopped(f"the memory of {name} cannot be read")
+        return int(found[1]) * 1024
+
+    def check_cost(self, row: Row, what: str, answers: Sequence[Answer] | None, memory: int):
+        """What the missing blocks cost the one that asked and those that were asked."""
+        found = None if answers is None else items(answers)
+        requests = max((i.requests for i in found), default=0) if found is not None else None
+        good = None if requests is None else requests <= MOST_REQUESTS
+        row.check(f"{what}: most requests for one item", requests, f"at most {MOST_REQUESTS}", good)
+        once = max((i.at_once for i in found), default=0) if found is not None else None
+        good = None if once is None else once <= MOST_AT_ONCE
+        row.check(f"{what}: most of them at once", once, f"at most {MOST_AT_ONCE}", good)
+        row.tell(
+            f"{what}: requests in all, items, most at once",
+            None if answers is None else (len(answers), len(found or ()), most_at_once(answers)),
+        )
+        # There is no growing pause between two attempts, so this is what a refusal costs.
+        again = sorted(i.requests for i in found or () if i.not_at_once)
+        row.tell(
+            f"{what}: requests for each item refused by the limits or never served",
+            f"{len(again)} items, median {median(again):.0f}, most {again[-1]}"
+            if again
+            else "none",
+        )
+        row.check(
+            f"{what}: more memory than before",
+            f"{memory / 2**20:.0f} MiB",
+            f"at most {MOST_MEMORY / 2**20:.0f} MiB",
+            memory <= MOST_MEMORY,
+        )
+
+    async def check_level(self, row: Row, what: str, name: str, since: float, limit: float):
+        """Whether it is level with the others in time. If it is not, although all their heights can
+        be read, that is a failure and not a hole."""
+        level = await self.level(name, since, max(limit, 60))
+        if level is None and self.machines[name].fresh_height() and self.best_without(name):
+            row.check(what, "still behind", f"at most {limit} s", False)
+        else:
+            row.at_most(what, level and level - since, limit)
+        return level
+
+    async def public_peers(self, name: str, since: float, timeout: float) -> dict[str, str]:
+        """How long after `since` a validator first knew a living peer in the public overlay of each
+        chain. Nothing in the node limits that time, so it is measured and not judged."""
+        machine = self.machines[name]
+        request = tos_api.Engine_validator_getOverlaysStatsRequest()
+        first: dict[str, float] = {}
+        while len(first) < 2 and time.time() < since + timeout:
+            with suppress(Exception):
+                async with machine.console_lock, asyncio.timeout(4):
+                    answer = await machine.node.engine_console.request(request)
+                for overlay in request.parse_result(answer).overlays:
+                    scope = json.loads(overlay.scope)
+                    if scope["type"] == "shard" and any(node.is_alive for node in overlay.nodes):
+                        chain = "masterchain" if scope["workchain_id"] == -1 else "shard"
+                        _ = first.setdefault(chain, time.time() - since)
+            await asyncio.sleep(0.3)
+        return {
+            chain: f"{first[chain]:.1f} s" if chain in first else f"none in {timeout:.0f} s"
+            for chain in ("masterchain", "shard")
+        }
+
+    async def after_the_return(self, row: Row, what: str, name: str, since: float):
+        """It has to become level, and that takes peers in the public overlays."""
+        level, peers = await asyncio.gather(
+            self.check_level(row, f"{what}: from the return until it is level", name, since, 120),
+            self.public_peers(name, since, 120),
+        )
+        row.tell(f"{what}: from the return to the first public peer", peers)
+        return level
+
+    async def miss_and_catch_up(self, row: Row, what: str) -> tuple[float, list[Answer] | None]:
+        """v4 stands for half a minute and gets what it missed from inside."""
+        before = self.forget_most_memory("v4")
+        begun, resumed = await self.paused("v4", MISSED)
+        _ = await self.check_level(
+            row, f"{what}: until v4 is level with the others", "v4", resumed, 30
+        )
+        await self.until(resumed + 60)
+        answers = self.answers_to("v4", begun)
+        self.check_cost(row, what, answers, self.most_memory("v4") - before)
+        served = Counter(
+            (answer.chain, answer.member)
+            for answer in answers or ()
+            if answer.outcome == "served" and not answer.fault
+        )
+        # The blocks may also have come in a broadcast or through the consensus. Then this says
+        # nothing about downloads.
+        good = {chain for chain, _ in served} == {"masterchain", "shard"} or None
+        shown = {f"{chain} by {member}": n for (chain, member), n in sorted(served.items())}
+        row.check(f"{what}: answers with data", shown, "some of each chain", good)
+        return begun, answers
+
+    async def e1_served(self):
+        row = self.row("E1")
+        since = time.time()
+        _ = self.meanwhile(row, self.seats, since, interval=False)
+        self.nothing_outside(row, {"v4": since})
+        self.order_answers("v4", {})
+        begun, _ = await self.miss_and_catch_up(row, "all serve")
+        self.served_gone = gone = self.leavers(self.seats, begun)
+        row.check("returns", gone, "none", gone.none)
+        packets = await self.sent("outside", {"v4": begun})
+        row.check("packets of v4 to outside", packets, "0", none_sent(packets.values()))
+
+    async def e2_overloaded(self):
+        """Only v1 has anything for v4, and four others ask v1 for all that its limits allow."""
+        row = self.row("E2")
+        since = time.time()
+        _ = self.meanwhile(row, self.seats, since, interval=False)
+        self.nothing_outside(row, {"v4": since})
+        nothing = {"masterchain": "missing", "shard": "missing"}
+        self.order_answers("v4", {"v2": nothing, "v3": nothing})
+        found: list[Answer] = []
+        known = True
+        self.begin_load()
+        try:
+            await self.until(time.time() + 60)
+            start, before = time.time(), self.space.sent_bytes("v1")
+            for i in range(1, 4):
+                _, answers = await self.miss_and_catch_up(row, f"pause {i}")
+                known &= answers is not None
+                found += answers or ()
+            end, sent = time.time(), self.space.sent_bytes("v1") - before
+        finally:
+            self.end_load()
+        for check in self.load_checks(
+            sent / (UPLINK * (end - start)), self.asked(start, end), start, end
+        ):
+            row.check(*check)
+        after = [i for i in items(found) if i.refused and i.took is not None]
+        chains = Counter(i.chain for i in after)
+        good = known and len(chains) == 2 or None
+        row.check("items served after a refusal by the limits", dict(chains), "some of each", good)
+        slowest = max((i.took for i in after if i.took is not None), default=None)
+        row.at_most("the slowest of them", slowest, 30)
+        row.tell("items that no member served", sum(i.took is None for i in items(found)))
+        gone = self.leavers(self.seats, since)
+        row.check("returns", gone, "none", gone.none)
+        packets = await self.sent("outside", {"v4": since})
+        row.check("packets of v4 to outside", packets, "0", none_sent(packets.values()))
+
+    async def let_in_again(self, name: str):
+        self.let_in[name] = await self.set_isolation(True, name)
+
+    async def e_pings_only(self, name: str, chain: str):
+        """The members answer pings and go on with the consensus, but one validator cannot use
+        what they say about one chain. Another one each time: each needs ten minutes to be let in
+        again."""
+        row = self.row(name)
+        turn = 0 if chain == "masterchain" else len(FAULTS)
+        for i, fault in enumerate(FAULTS, turn):
+            one = self.seats[i % len(self.seats)]
+            rest = self.others(one)
+            _ = await self.isolated([one], self.let_in.get(one, 0), SETTLE + 300)
+            others_stay = self.meanwhile(row, rest, time.time(), interval=False)
+            what = f"{one}, {fault}"
+            self.order_answers(one, {member: {chain: fault} for member in rest})
+            before = self.forget_most_memory(one)
+            begun, resumed = await self.paused(one, MISSED)
+            back = await self.return_of(one, begun, 90)
+            # What the members do stays as it is: the rest has to come from the public network.
+            level = await self.after_the_return(row, what, one, back[0] if back else resumed)
+            await asyncio.sleep(5)
+            answers = self.answers_to(one, begun)
+            touched = sum(answer.fault == fault for answer in answers or ())
+            row.check(f"{what}: answers spoilt", touched, "above 0", touched > 0 or None)
+            if back is None:
+                # It may have got the blocks in another way. That would prove nothing.
+                good = False if level is None else None
+                row.check(f"{what}: the return", "none", "one", good)
+            else:
+                took = back[0] - begun
+                row.within(f"{what}: from the pause to the return", took, FRESH - 5, FRESH + 10)
+                good = back[1].startswith("in-step")
+                row.check(f"{what}: reason", back[1], "in-step", good)
+                late = [a for a in answers or () if a.asked > back[0] + 5]
+                good = None if answers is None else not late
+                row.check(f"{what}: requests to members after it", len(late), "0", good)
+                if self.with_red:
+                    for other in ("E1", "E2"):
+                        self.row(other).red(f"{what} ({chain})", back[1], True)
+            self.check_cost(row, what, answers, self.most_memory(one) - before)
+            gone = self.leavers(rest, begun)
+            row.check(f"{what}: returns of the others", gone, "none", gone.none)
+            self.order_answers(one, {})
+            await self.let_in_again(one)
+            self.so_far.remove(others_stay)
+        if self.with_red:
+            gone = self.served_gone
+            row.red("the same pause while all serve", gone, None if gone is None else gone.none)
+
+    async def e5_off(self):
+        row, one = self.row("E5"), "v1"
+        _ = await self.isolated([one], self.let_in.get(one, 0), SETTLE + 300)
+        nothing = {"masterchain": "refused", "shard": "refused"}
+        self.order_answers(one, {member: nothing for member in self.others(one)})
+        begun, resumed = await self.paused(one, MISSED)
+        await self.until(resumed + 5)
+        state = (await self.isolation(one)).state
+        if self.with_red:
+            row.red("before the command", state, state == "isolated")
+        told = await self.set_isolation(False, one)
+        back = await self.return_of(one, begun, 30)
+        # The line may be written before the answer to the command is here.
+        row.within("from the command to the return", back and back[0] - told, -1, 1)
+        reason = back[1] if back else "none"
+        row.check("reason", reason, "by command", reason.startswith("turned off by command"))
+        _ = await self.after_the_return(row, one, one, told)
+        self.order_answers(one, {})
+
     # The run.
 
     def plan(self) -> list[tuple[Callable[[], Awaitable[None]], dict[str, str]]]:
@@ -2263,6 +2542,24 @@ class IsolationRehearsal(Rehearsal):
                     {"D0": "isolated, with full archives to give"},
                 ),
                 (self.d_signatures, {"D1": "its signatures under the load"}),
+            ]
+        if self.kind == "e":
+            return [
+                (
+                    functools.partial(self.c0_enter, "E0"),
+                    {"E0": "isolated, with full archives to give"},
+                ),
+                (self.e1_served, {"E1": "30 seconds missed, and all serve"}),
+                (self.e2_overloaded, {"E2": "the same from one overloaded member"}),
+                (
+                    functools.partial(self.e_pings_only, "E3", "masterchain"),
+                    {"E3": "pings only, for the masterchain"},
+                ),
+                (
+                    functools.partial(self.e_pings_only, "E4", "shard"),
+                    {"E4": "pings only, for the shard"},
+                ),
+                (self.e5_off, {"E5": "off while nobody serves"}),
             ]
         return [
             (self.b0_enter, {"B0": "entering together"}),
@@ -2435,7 +2732,7 @@ def contains(path: Path, text: bytes) -> bool:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", choices=("a", "b", "c", "d"), required=True)
+    parser.add_argument("--run", choices=tuple(SWITCHES), required=True)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--tosctl", type=Path, required=True)
     parser.add_argument("--stake-order-tool", type=Path, required=True)
@@ -2443,7 +2740,8 @@ def main():
         "--test-engine",
         type=Path,
         help="the validator engine built with TOS_INTERNAL_SOURCE_FAULT_INJECTION, for v4 of run a, "
-        "and with TOS_ARCHIVE_LOAD_CLIENT, for the nodes that make the load of runs c and d",
+        "with TOS_ARCHIVE_LOAD_CLIENT, for the nodes that make the load of runs c, d and e, and "
+        "with TOS_INTERNAL_ANSWER_FAULT_INJECTION, for the validators of run e",
     )
     parser.add_argument("--out", type=Path, required=True, help="a new directory")
     parser.add_argument("--red-controls", action="store_true", help="run the red controls too")
@@ -2452,13 +2750,13 @@ def main():
     engine = build / "validator-engine/validator-engine"
     test_engine = args.test_engine and args.test_engine.resolve()
     if (args.run != "b") != (test_engine is not None):
-        parser.error("runs a, c and d need --test-engine, and run b must not have it")
+        parser.error("every run but b needs --test-engine, and run b must not have it")
     enter_namespaces()
 
-    wanted = SOURCES if args.run == "a" else LOAD
-    if test_engine is not None and not contains(test_engine, wanted.encode()):
-        parser.error("the test engine was built without the switch for this run")
-    if contains(engine, SOURCES.encode()) or contains(engine, LOAD.encode()):
+    wanted = SWITCHES[args.run]
+    if test_engine is not None and not all(contains(test_engine, s.encode()) for s in wanted):
+        parser.error("the test engine was built without a switch for this run")
+    if any(contains(engine, s.encode()) for s in (SOURCES, LOAD, ANSWERS)):
         parser.error("the ordinary engine contains a switch for tests")
     out = args.out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
