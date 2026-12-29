@@ -245,6 +245,7 @@ class ValidatorEngine : public td::actor::Actor {
   std::shared_ptr<tos::dht::DhtGlobalConfig> dht_config_;
   td::Ref<tos::validator::ValidatorManagerOptions> validator_options_;
   Config config_;
+  // Empty if the file could not be read; then it is never written.
   tos::tl_object_ptr<tos::tos_api::engine_validator_customOverlaysConfig> custom_overlays_config_;
   tos::tl_object_ptr<tos::tos_api::engine_validator_collatorsList> collators_list_;
   tos::tl_object_ptr<tos::tos_api::engine_validator_shardBlockVerifierConfig> shard_block_verifier_config_;

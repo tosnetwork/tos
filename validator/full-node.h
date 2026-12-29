@@ -29,6 +29,7 @@
 #include "nodeinfo/build-record-receiver.h"
 #include "overlay/overlays.h"
 #include "td/actor/actor.h"
+#include "td/utils/port/IPAddress.h"
 #include "tos/tos-types.h"
 #include "validator/validator.h"
 
@@ -86,10 +87,12 @@ struct CustomOverlayParams {
   std::map<adnl::AdnlNodeIdShort, int> msg_senders_;
   std::set<adnl::AdnlNodeIdShort> block_senders_;
   std::vector<ShardIdFull> sender_shards_;
+  // Where members listen for QUIC, for those whose address is configured.
+  std::map<adnl::AdnlNodeIdShort, td::IPAddress> quic_endpoints_;
   bool skip_public_msg_send_ = false;
 
   bool send_shard(const ShardIdFull& shard) const;
-  static CustomOverlayParams fetch(const tos_api::engine_validator_customOverlay& f);
+  static td::Result<CustomOverlayParams> fetch(const tos_api::engine_validator_customOverlay& f);
 };
 
 class FullNode : public td::actor::Actor, public metrics::AsyncCollector {

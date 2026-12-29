@@ -59,6 +59,7 @@
 #include "td/utils/memory-tracker.h"
 #include "td/utils/misc.h"
 #include "td/utils/overloaded.h"
+#include "td/utils/port/Stat.h"
 #include "td/utils/port/path.h"
 #include "td/utils/port/rlimit.h"
 #include "td/utils/port/signals.h"
@@ -3889,29 +3890,53 @@ bool ValidatorEngine::is_validator_transport_root(tos::PublicKeyHash id,
   return false;
 }
 
+static constexpr char kUnreadableCustomOverlaysConfig[] =
+    "the custom overlays config could not be read at the start; correct the file and restart the node";
+
+// The whole file or nothing: a file read in part would lose the rest when it is written back.
+static td::Result<tos::tl_object_ptr<tos::tos_api::engine_validator_customOverlaysConfig>> read_custom_overlays_config(
+    const std::string &path) {
+  auto config = tos::create_tl_object<tos::tos_api::engine_validator_customOverlaysConfig>();
+  if (td::stat(path).is_error()) {
+    return std::move(config);  // there is none yet
+  }
+  TRY_RESULT(data, td::read_file(path));
+  TRY_RESULT(json, td::json_decode(data.as_slice()));
+  if (json.type() != td::JsonValue::Type::Object) {
+    return td::Status::Error("not a JSON object");
+  }
+  TRY_STATUS(tos::tos_api::from_json(*config, json.get_object()));
+  // The parser takes a JSON null for any object.
+  auto is_null = [](const auto &object) { return object == nullptr; };
+  for (const auto &overlay : config->overlays_) {
+    if (is_null(overlay) || std::ranges::any_of(overlay->nodes_, is_null) ||
+        std::ranges::any_of(overlay->sender_shards_, is_null)) {
+      return td::Status::Error("null in place of an object");
+    }
+  }
+  return std::move(config);
+}
+
 void ValidatorEngine::load_custom_overlays_config() {
-  custom_overlays_config_ = tos::create_tl_object<tos::tos_api::engine_validator_customOverlaysConfig>();
-  auto data_R = td::read_file(custom_overlays_config_file());
-  if (data_R.is_error()) {
+  auto config = read_custom_overlays_config(custom_overlays_config_file());
+  if (config.is_error()) {
+    LOG(ERROR) << "Failed to read custom overlays config, no custom overlay is used: " << config.error();
     return;
   }
-  auto data = data_R.move_as_ok();
-  auto json_R = td::json_decode(data.as_slice());
-  if (json_R.is_error()) {
-    LOG(ERROR) << "Failed to parse custom overlays config: " << json_R.move_as_error();
-    return;
-  }
-  auto json = json_R.move_as_ok();
-  auto S = tos::tos_api::from_json(*custom_overlays_config_, json.get_object());
-  if (S.is_error()) {
-    LOG(ERROR) << "Failed to parse custom overlays config: " << S;
-    return;
-  }
+  custom_overlays_config_ = config.move_as_ok();
 
   for (auto &overlay : custom_overlays_config_->overlays_) {
-    td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::add_custom_overlay,
-                            tos::validator::fullnode::CustomOverlayParams::fetch(*overlay),
-                            [](td::Result<> R) { R.ensure(); });
+    // One wrong entry must not keep the node from starting.
+    auto promise = td::PromiseCreator::lambda([name = overlay->name_](td::Result<> R) {
+      LOG_IF(ERROR, R.is_error()) << "Custom overlay \"" << name << "\" of the config is skipped: " << R.error();
+    });
+    auto params = tos::validator::fullnode::CustomOverlayParams::fetch(*overlay);
+    if (params.is_error()) {
+      promise.set_error(params.move_as_error());
+      continue;
+    }
+    td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::add_custom_overlay, params.move_as_ok(),
+                            std::move(promise));
   }
 }
 
@@ -3923,22 +3948,22 @@ td::Status ValidatorEngine::write_custom_overlays_config() {
 
 void ValidatorEngine::add_custom_overlay_to_config(
     tos::tl_object_ptr<tos::tos_api::engine_validator_customOverlay> overlay, td::Promise<> promise) {
-  custom_overlays_config_->overlays_.push_back(std::move(overlay));
+  // The full node has no overlay of this name, so one in the config was skipped at the start.
+  auto &overlays = custom_overlays_config_->overlays_;
+  std::erase_if(overlays, [&](const auto &other) { return other->name_ == overlay->name_; });
+  overlays.push_back(std::move(overlay));
   TRY_STATUS_PROMISE(promise, write_custom_overlays_config());
-  promise.set_result({});
+  promise.set_value(td::Unit());
 }
 
 void ValidatorEngine::del_custom_overlay_from_config(std::string name, td::Promise<> promise) {
-  auto &overlays = custom_overlays_config_->overlays_;
-  for (size_t i = 0; i < overlays.size(); ++i) {
-    if (overlays[i]->name_ == name) {
-      overlays.erase(overlays.begin() + i);
-      TRY_STATUS_PROMISE(promise, write_custom_overlays_config());
-      promise.set_result({});
-      return;
-    }
+  // All of the name: one that was skipped as a duplicate would come to life at the next start.
+  if (std::erase_if(custom_overlays_config_->overlays_, [&](const auto &other) { return other->name_ == name; }) == 0) {
+    promise.set_error(td::Status::Error(PSTRING() << "no overlay \"" << name << "\" in config"));
+    return;
   }
-  promise.set_error(td::Status::Error(PSTRING() << "no overlay \"" << name << "\" in config"));
+  TRY_STATUS_PROMISE(promise, write_custom_overlays_config());
+  promise.set_value(td::Unit());
 }
 
 static td::Result<td::Ref<tos::validator::CollatorOptions>> parse_collator_options(td::MutableSlice json_str) {
@@ -5643,6 +5668,10 @@ void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_addCustom
     promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
     return;
   }
+  if (!custom_overlays_config_) {
+    promise.set_value(create_control_query_error(td::Status::Error(kUnreadableCustomOverlaysConfig)));
+    return;
+  }
 
   auto &overlay = query.overlay_;
   std::vector<tos::adnl::AdnlNodeIdShort> nodes;
@@ -5654,8 +5683,12 @@ void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_addCustom
     }
   }
   auto params = tos::validator::fullnode::CustomOverlayParams::fetch(*query.overlay_);
+  if (params.is_error()) {
+    promise.set_value(create_control_query_error(params.move_as_error()));
+    return;
+  }
   td::actor::send_closure(
-      full_node_, &tos::validator::fullnode::FullNode::add_custom_overlay, std::move(params),
+      full_node_, &tos::validator::fullnode::FullNode::add_custom_overlay, params.move_as_ok(),
       [SelfId = actor_id(this), overlay = std::move(query.overlay_),
        promise = std::move(promise)](td::Result<> R) mutable {
         if (R.is_error()) {
@@ -5682,6 +5715,10 @@ void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_delCustom
   }
   if (!started_ || full_node_.empty()) {
     promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
+    return;
+  }
+  if (!custom_overlays_config_) {
+    promise.set_value(create_control_query_error(td::Status::Error(kUnreadableCustomOverlaysConfig)));
     return;
   }
   td::actor::send_closure(
@@ -5711,6 +5748,10 @@ void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_showCusto
   }
   if (!started_ || full_node_.empty()) {
     promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
+    return;
+  }
+  if (!custom_overlays_config_) {
+    promise.set_value(create_control_query_error(td::Status::Error(kUnreadableCustomOverlaysConfig)));
     return;
   }
 
