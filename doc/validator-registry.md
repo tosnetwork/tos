@@ -147,11 +147,11 @@ person has to decide:
 ### Moving nodes
 
 **Move one node at a time, and wait before the next one.** `Done` only means that the registry
-holds the new address. Nodes do not dial by the registry yet: the others may go on dialling
-the old address, and until they dial the new one they can only answer what the moved node asks
-them. On a test network they did not dial it for the fifteen minutes that were watched. Until
-then, count the moved node as missing, although it runs: when a second node of a set of four
-was stopped in that state, the chain stopped.
+holds the new address. The others dial it once they have applied that block, but one that
+lags, or runs a release that does not dial by the registry, may go on dialling the old address,
+and until it dials the new one it can only answer what the moved node asks it. Until the
+conditions below hold, count the moved node as missing, although it runs: when a second node of
+a set of four was stopped in that state, the chain stopped.
 
 **Restart the node after every change of its address**, also when the change itself needs no
 restart, and only once the old address no longer leads to it. A connection from before the
@@ -270,8 +270,8 @@ another one, for example without the first byte, the vote never takes effect.
 ## Reading
 
 A node reads the registry from every masterchain state it applies and keeps the result as one
-snapshot. It uses nothing from it yet, and it never writes: it signs nothing, sends nothing and
-pays for nothing.
+snapshot. It dials the members at the addresses of a usable snapshot, whether or not they can be
+found in another way. It never writes: it signs nothing, sends nothing and pays for nothing.
 
 The first condition that holds gives the status:
 
@@ -342,6 +342,53 @@ Two metrics, without labels, accounts or addresses, tell the operator to act:
 | --- | --- | --- |
 | `registry_own_mismatch` | 1 if `reason` is anything but `none`; 0 while the node is catching up and while parameter 46 is absent | See the table above. A registration takes a few minutes, so alert after ten |
 | `registry_contract_balance` | Nanotos; absent unless the status is `ok` | Top it up below 25 TOS |
+
+## Isolation
+
+A validator can leave the public network and talk only to the members of the three validator
+sets and to the relays of its custom overlays. Two commands of `validator-engine-console` belong
+to it:
+
+| Command | Effect |
+| --- | --- |
+| `isolation-status` | Shows the state and every condition that is not met. Changes nothing |
+| `set-isolation off` | The node returns to the public network at once and stays there, also after a restart. It needs neither the chain nor the registry |
+| `set-isolation auto` | Allows isolation again. It also ends the six hours below |
+
+```
+state=public
+transport=open
+unmet=option: not enabled at the start
+unmet=reachable: ...
+unmet=waiting: ...
+```
+
+`state` is `public`, `leaving` or `isolated`. `transport` is what the ports are set to, followed
+by the ones that have not taken it over yet: after `off`, `open, still outstanding: DHT` means
+that the node is public but others cannot look it up yet.
+
+An answer that is missing counts as a condition that is not met:
+
+| Condition | What has to hold |
+| --- | --- |
+| `option` | The node was started with isolation enabled |
+| `not-off` | `set-isolation off` is not in force |
+| `no-public-duty` | No public forwarding, no external masterchain nodes, and `--archive-ttl` not above its default |
+| `registry` | The snapshot is usable, and the node is not catching up |
+| `member` | The node is in the current set, and in the next one if the current one ends within ten minutes |
+| `registered` | Every member of the current set has a usable row, and the node's own row is as it is configured |
+| `in-step` | The newest masterchain block, the newest block of every shard and the block this node has fully applied are less than 60 seconds old |
+| `relay` | An approved relay with a configured address has been seen within 60 seconds |
+| `internal-sources` | In the internal overlay of the masterchain and of every shard, a member has answered a ping sent within the last 60 seconds |
+| `reachable` | This node and every other member of the current set have reached each other at the registered addresses within 60 seconds. Asked for only before the node leaves |
+| `waiting` | All of this has held for ten minutes, and for six hours after a node returned because it was not `in-step` |
+
+If a node in isolation no longer meets one of them, except `reachable` and `waiting`, it returns
+to the public network by itself.
+
+`off` is stored as the empty file `validator-isolation-off` in the database directory. If it
+cannot be written, the node is public all the same and the command says that a restart may
+isolate it again.
 
 ## Limits
 

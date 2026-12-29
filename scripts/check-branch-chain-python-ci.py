@@ -8,6 +8,13 @@ import re
 import sys
 from pathlib import Path
 
+# When a validator leaves the public network, and whom it dials meanwhile.
+ISOLATION_TESTS = (
+    "test-custom-overlay-addresses",
+    "test-isolation-policy",
+    "test-isolation-mode",
+)
+
 REQUIRED_NATIVE_TARGETS = {
     "gen_fif",
     "test-node-store-fixture",
@@ -68,6 +75,7 @@ REQUIRED_NATIVE_TARGETS = {
     "test-rldp2-refusal-lifetime",
     "test-overlay-instances",
     "test-relay-externals",
+    *ISOLATION_TESTS,
 }
 
 # The deterministic production-actor cases for a skip timeout that expires while finality
@@ -1244,6 +1252,13 @@ def main() -> int:
         and re.search(r"(?m)^tos_test\(test-relay-externals\)$", cmake) is not None,
         "the CTest for user messages in the internal overlays is absent",
     )
+    for test_name in ISOLATION_TESTS:
+        command = f"ctest --test-dir build --output-on-failure --no-tests=error -R '^{test_name}$'"
+        require(
+            re.search(rf"(?m)^\s*{re.escape(command)}\s*$", text) is not None
+            and re.search(rf"(?m)^tos_test\({test_name}\)$", cmake) is not None,
+            f"validator isolation CTest is absent: {test_name}",
+        )
     for registration, what in REFUSAL_AND_RETIREMENT_REGISTRATIONS:
         require(re.search(registration, cmake) is not None, f"{what} is absent from CMakeLists.txt")
     rust_job = re.search(

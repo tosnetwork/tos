@@ -830,6 +830,10 @@ engine.validator.addressStatus status:string contract:int256 balance:long mc_seq
     not_registered:(vector int256) validator_id:int256 operator:int256
     registered_ip:int registered_port:int configured_ip:int configured_port:int reason:string
     = engine.validator.AddressStatus;
+// Whether this node is in the public overlays, and every condition that keeps it there, in order.
+engine.validator.isolationUnmet condition:string detail:string = engine.validator.IsolationUnmet;
+engine.validator.isolationStatus state:string transport:string unmet:(vector engine.validator.isolationUnmet)
+    = engine.validator.IsolationStatus;
 engine.validator.overlaysStats overlays:(vector engine.validator.overlayStats) = engine.validator.OverlaysStats;
 
 engine.validator.shardOverlayStats.neighbour id:string verison_major:int version_minor:int flags:#
@@ -913,6 +917,8 @@ engine.validator.checkDhtServers id:int256 = engine.validator.DhtServersStatus;
 
 engine.validator.getOverlaysStats = engine.validator.OverlaysStats;
 engine.validator.getAddressStatus = engine.validator.AddressStatus;
+engine.validator.getIsolationStatus = engine.validator.IsolationStatus;
+engine.validator.setIsolation allowed:Bool = engine.validator.Success;
 
 engine.validator.controlQuery data:bytes = Object;
 

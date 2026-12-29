@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -99,6 +100,23 @@ class Manager final : public ValidatorManagerImpl {
   }
   void unregister_stats_provider(td::uint64) override {
   }
+  void get_registry_report(td::Promise<RegistryReport> promise) override {
+    questions++;
+    if (!answers) {
+      waiting = std::move(promise);
+    } else if (registry) {
+      RegistryReport report;
+      report.snapshot = registry;
+      promise.set_value(std::move(report));
+    } else {
+      promise.set_error(td::Status::Error("no state"));
+    }
+  }
+
+  std::shared_ptr<const RegistrySnapshot> registry;
+  bool answers = true;
+  int questions = 0;
+  td::Promise<RegistryReport> waiting;
 };
 
 // A node that downloads from a master needs no public overlay.
@@ -133,6 +151,8 @@ class SilentSender final : public adnl::AdnlSenderEx {
 class Node {
  public:
   Node() {
+    // An actor that never comes to rest ends the test here.
+    alarm(60);
     const BlockIdExt zero{masterchainId, shardIdAll, 0, bits(100), bits(101)};
     scheduler_.run_in_context([&] {
       keyring_ = keyring::Keyring::create(directory_);
@@ -149,6 +169,7 @@ class Node {
     settle();
   }
   ~Node() {
+    alarm(0);
     scheduler_.run_in_context([&] {
       node_.reset();
       master_.reset();
@@ -190,8 +211,51 @@ class Node {
     settle();
   }
 
+  // What the registry says from now on; nothing can be read without `members`.
+  void set_registry(std::optional<std::vector<Member>> members) {
+    std::shared_ptr<RegistrySnapshot> snapshot;
+    if (members) {
+      snapshot = std::make_shared<RegistrySnapshot>();
+      snapshot->status = RegistryTable::Status::ok;
+      for (const auto &member : *members) {
+        RegistryRow row;
+        row.validator_id = ValidatorId{bits(member.id)};
+        row.state = RegistryRow::State::ok;
+        row.endpoint.emplace();
+        row.endpoint->init_ipv4_port(member.ip, member.port).ensure();
+        row.seats[static_cast<size_t>(RegistrySet::current)] = RegistrySeat{id_of(member.id), 1};
+        snapshot->rows.push_back(std::move(row));
+      }
+    }
+    scheduler_.run_in_context([&] { manager_.get_actor_unsafe().registry = std::move(snapshot); });
+  }
+  void set_registry_answers(bool answers) {
+    scheduler_.run_in_context([&] {
+      auto &manager = manager_.get_actor_unsafe();
+      manager.answers = answers;
+      manager.waiting = {};
+    });
+  }
+  int registry_questions() {
+    int result = 0;
+    scheduler_.run_in_context([&] { result = manager_.get_actor_unsafe().questions; });
+    return result;
+  }
+  void pass(double seconds) {
+    td::Time::jump_in_future(td::Time::now() + seconds);
+    settle();
+  }
+
   // Where the peer table dials a member, empty if it has no configured address.
   std::string address(int id) {
+    return address(id, &adnl::QuicEndpoints::custom);
+  }
+  std::string registered_address(int id) {
+    return address(id, &adnl::QuicEndpoints::registry);
+  }
+
+ private:
+  std::string address(int id, std::optional<adnl::QuicEndpointEntry> adnl::QuicEndpoints::*source) {
     std::optional<adnl::QuicEndpoints> endpoints;
     scheduler_.run_in_context([&] {
       td::actor::send_closure(table_, &adnl::AdnlPeerTable::get_quic_endpoints, id_of(id),
@@ -199,14 +263,13 @@ class Node {
     });
     settle();
     CHECK(endpoints);
-    if (!endpoints->custom) {
+    const auto &entry = (*endpoints).*source;
+    if (!entry) {
       return "";
     }
-    const auto &address = endpoints->custom->current.address;
+    const auto &address = entry->current.address;
     return PSTRING() << address.get_ip_str() << ":" << address.get_port();
   }
-
- private:
   template <class F>
   td::Status ask(F &&send) {
     std::optional<td::Status> status;
@@ -330,4 +393,52 @@ TEST(CustomOverlayAddresses, TheNodeDoesNotDialItself) {
   node.set_full_node_id(10);
   ASSERT_EQ("192.0.2.1:1000", node.address(kLocal));
   ASSERT_EQ("", node.address(10));
+}
+
+TEST(RegistryAddresses, AreHandedOverForDialling) {
+  Node node;
+  node.pass(2);
+  ASSERT_EQ("", node.registered_address(10));
+  node.add_validator(kLocalValidator);
+  node.add("a", {{10, "192.0.2.9", 1000}}).ensure();
+  node.set_registry(
+      std::vector<Member>{{kLocalValidator, "192.0.2.1", 1000}, {10, "192.0.2.2", 1000}, {11, "192.0.2.3", 1000}});
+  node.pass(1.1);
+  ASSERT_EQ("", node.registered_address(kLocalValidator));
+  ASSERT_EQ("192.0.2.2:1000", node.registered_address(10));
+  ASSERT_EQ("192.0.2.3:1000", node.registered_address(11));
+  // The two sources stay apart.
+  ASSERT_EQ("192.0.2.9:1000", node.address(10));
+
+  node.set_registry(std::vector<Member>{{10, "192.0.2.4", 1000}});
+  node.pass(1.1);
+  ASSERT_EQ("192.0.2.4:1000", node.registered_address(10));
+  ASSERT_EQ("", node.registered_address(11));
+
+  // An error says nothing about the addresses.
+  node.set_registry(std::nullopt);
+  node.pass(1.1);
+  ASSERT_EQ("192.0.2.4:1000", node.registered_address(10));
+  // Parameter 46 is gone.
+  node.set_registry(std::vector<Member>{});
+  node.pass(1.1);
+  ASSERT_EQ("", node.registered_address(10));
+  ASSERT_EQ("192.0.2.9:1000", node.address(10));
+}
+
+TEST(RegistryAddresses, QuestionsDoNotPileUp) {
+  Node node;
+  node.set_registry_answers(false);
+  node.pass(1.1);
+  int asked = node.registry_questions();
+  for (int i = 0; i < 5; i++) {
+    node.pass(1.1);
+  }
+  ASSERT_EQ(asked, node.registry_questions());
+  // A question that is dropped is an answer too.
+  node.set_registry_answers(true);
+  node.set_registry(std::vector<Member>{{10, "192.0.2.2", 1000}});
+  node.pass(1.1);
+  node.pass(1.1);
+  ASSERT_EQ("192.0.2.2:1000", node.registered_address(10));
 }

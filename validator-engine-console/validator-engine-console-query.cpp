@@ -886,6 +886,50 @@ td::Status ShowRegistryQuery::receive(td::BufferSlice data) {
   return td::Status::OK();
 }
 
+td::Status IsolationStatusQuery::run() {
+  return tokenizer_.check_endl();
+}
+
+td::Status IsolationStatusQuery::send() {
+  auto b = tos::create_serialize_tl_object<tos::tos_api::engine_validator_getIsolationStatus>();
+  td::actor::send_closure(console_, &ValidatorEngineConsole::envelope_send_query, std::move(b), create_promise());
+  return td::Status::OK();
+}
+
+td::Status IsolationStatusQuery::receive(td::BufferSlice data) {
+  TRY_RESULT_PREFIX(f, tos::fetch_tl_object<tos::tos_api::engine_validator_isolationStatus>(data.as_slice(), true),
+                    "received incorrect answer: ");
+  auto out = td::TerminalIO::out();
+  out << "state=" << f->state_ << "\n";
+  out << "transport=" << f->transport_ << "\n";
+  for (const auto &unmet : f->unmet_) {
+    out << "unmet=" << unmet->condition_ << ": " << unmet->detail_ << "\n";
+  }
+  return td::Status::OK();
+}
+
+td::Status SetIsolationQuery::run() {
+  TRY_RESULT(mode, tokenizer_.get_token<std::string>());
+  if (mode != "off" && mode != "auto") {
+    return td::Status::Error("expected off or auto");
+  }
+  allowed_ = mode == "auto";
+  return tokenizer_.check_endl();
+}
+
+td::Status SetIsolationQuery::send() {
+  auto b = tos::create_serialize_tl_object<tos::tos_api::engine_validator_setIsolation>(allowed_);
+  td::actor::send_closure(console_, &ValidatorEngineConsole::envelope_send_query, std::move(b), create_promise());
+  return td::Status::OK();
+}
+
+td::Status SetIsolationQuery::receive(td::BufferSlice data) {
+  TRY_RESULT_PREFIX(f, tos::fetch_tl_object<tos::tos_api::engine_validator_success>(data.as_slice(), true),
+                    "received incorrect answer: ");
+  td::TerminalIO::out() << "success\n";
+  return td::Status::OK();
+}
+
 td::Status AddPqConsensusKeyQuery::run() {
   TRY_RESULT_ASSIGN(file_, tokenizer_.get_token<std::string>());
   TRY_RESULT_ASSIGN(valid_from_, tokenizer_.get_token<td::uint32>());

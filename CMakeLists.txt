@@ -884,6 +884,11 @@ target_include_directories(test-registry-snapshot PRIVATE ${CMAKE_CURRENT_SOURCE
 target_link_libraries(test-registry-snapshot PRIVATE validator-registry quic adnl smc-envelope tos_block tos_crypto tdactor tdutils)
 add_dependencies(test-registry-snapshot gen_fif)
 
+add_executable(test-isolation-policy test/test-td-main.cpp test/test-isolation-policy.cpp)
+target_include_directories(test-isolation-policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-isolation-policy PRIVATE validator-isolation-policy tos_block tos_crypto tdactor tdutils)
+
 add_executable(test-consensus-db-path test/test-td-main.cpp test/test-consensus-db-path.cpp)
 target_include_directories(test-consensus-db-path PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
@@ -1300,6 +1305,14 @@ target_include_directories(test-custom-overlay-addresses PRIVATE ${CMAKE_CURRENT
 target_link_libraries(test-custom-overlay-addresses PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-custom-overlay-addresses PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+# What the production full node knows when it decides to leave the public network, and what it does.
+add_executable(test-isolation-mode test/test-td-main.cpp test/test-isolation-mode.cpp)
+target_include_directories(test-isolation-mode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-isolation-mode PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
+target_compile_definitions(test-isolation-mode PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
 # The download queries the production shard actor serves: what each asks of the
 # validator manager, its answer, and what admission refuses.
@@ -2401,6 +2414,8 @@ tos_test(test-rate-limiter)
 tos_test(test-full-node-shard-admission)
 tos_test(test-config-transition)
 tos_test(test-registry-snapshot)
+tos_test(test-isolation-policy)
+tos_test(test-isolation-mode)
 tos_test(test-json-rpc-explorer)
 tos_test(test-json-rpc-parse)
 tos_test(test-json-rpc-contract)
@@ -2773,6 +2788,8 @@ set_tests_properties(
   test-adnl-network-manager
   test-quic-endpoints
   test-transport-isolation
+  test-isolation-policy
+  test-isolation-mode
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
   test-overlay-instances

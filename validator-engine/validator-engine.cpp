@@ -2773,6 +2773,12 @@ void ValidatorEngine::start_full_node() {
   });
   tos::validator::fullnode::FullNodeOptions full_node_options = full_node_options_;
   full_node_options.config_ = config_.full_node_config;
+  full_node_options.isolation_.keeps_long_history_ =
+      validator_options_->archive_ttl() > tos::validator::fullnode::IsolationOptions::kUsualArchiveTtl;
+  full_node_options.isolation_.get_path_records_ = [quic = quic_.get()](auto local, auto peers, auto promise) {
+    td::actor::send_closure(quic, &tos::quic::QuicSender::get_path_records, local, std::move(peers),
+                            std::move(promise));
+  };
   full_node_ = tos::validator::fullnode::FullNode::create(
       full_node_id_, validator_options_->zero_block_id().file_hash, full_node_options, keyring_.get(), adnl_.get(),
       default_dht_node_.is_zero() ? td::actor::ActorId<tos::dht::Dht>{} : dht_nodes_[default_dht_node_].get(),
@@ -5266,6 +5272,56 @@ void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_getAddres
           return;
         }
         promise.set_value(tos::serialize_tl_object(tos::validator::create_address_status(R.ok()), true));
+      });
+}
+
+void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_getIsolationStatus &query, td::BufferSlice data,
+                                        tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
+  if (!(perm & ValidatorEnginePermissions::vep_default)) {
+    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::error, "not authorized")));
+    return;
+  }
+  if (full_node_.empty()) {
+    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
+    return;
+  }
+  get_transport_isolation([full_node = full_node_.get(),
+                           promise = std::move(promise)](td::Result<tos::TransportIsolationStatus> transport) mutable {
+    td::actor::send_closure(
+        full_node, &tos::validator::fullnode::FullNode::get_isolation_status,
+        [transport = std::move(transport),
+         promise = std::move(promise)](td::Result<tos::validator::fullnode::IsolationStatus> R) mutable {
+          if (R.is_error()) {
+            promise.set_value(create_control_query_error(R.move_as_error()));
+            return;
+          }
+          auto status = tos::create_tl_object<tos::tos_api::engine_validator_isolationStatus>();
+          status->state_ = tos::validator::fullnode::isolation_state_name(R.ok().state);
+          status->transport_ = transport.is_ok() ? tos::describe(transport.ok()) : transport.error().to_string();
+          for (const auto &unmet : R.ok().unmet) {
+            status->unmet_.push_back(tos::create_tl_object<tos::tos_api::engine_validator_isolationUnmet>(
+                tos::validator::isolation_condition_name(unmet.condition), unmet.detail));
+          }
+          promise.set_value(tos::serialize_tl_object(status, true));
+        });
+  });
+}
+
+void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_setIsolation &query, td::BufferSlice data,
+                                        tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
+  if (!(perm & ValidatorEnginePermissions::vep_modify)) {
+    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::error, "not authorized")));
+    return;
+  }
+  if (full_node_.empty()) {
+    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
+    return;
+  }
+  td::actor::send_closure(
+      full_node_, &tos::validator::fullnode::FullNode::set_isolation, query.allowed_,
+      [promise = std::move(promise)](td::Result<td::Unit> R) mutable {
+        promise.set_value(R.is_ok() ? tos::create_serialize_tl_object<tos::tos_api::engine_validator_success>()
+                                    : create_control_query_error(R.move_as_error()));
       });
 }
 
