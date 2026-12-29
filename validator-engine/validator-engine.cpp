@@ -3666,7 +3666,7 @@ void ValidatorEngine::issue_fast_sync_overlay_certificates() {
   for (auto &client : config_.fast_sync_overlay_clients) {
     issue_fast_sync_overlay_certificate(
         issue_by, client.id, 0, client.slot, expire_at,
-        [src, dst = client.id, adnl = adnl_.get()](td::Result<tos::overlay::OverlayMemberCertificate> R) {
+        [src, dst = client.id, quic = quic_.get()](td::Result<tos::overlay::OverlayMemberCertificate> R) {
           if (R.is_error()) {
             LOG(WARNING) << "cannot issue fast sync overlay certificate for " << dst << ": " << R.move_as_error();
             return;
@@ -3674,7 +3674,7 @@ void ValidatorEngine::issue_fast_sync_overlay_certificates() {
           auto cert = R.move_as_ok();
           LOG(INFO) << "Sending fast sync overlay certificate issued by " << cert.issued_by().compute_short_id()
                     << " to " << dst << " slot " << cert.slot();
-          td::actor::send_closure(adnl, &tos::adnl::Adnl::send_message, src, dst,
+          td::actor::send_closure(quic, &tos::quic::QuicSender::send_message, src, dst,
                                   tos::create_serialize_tl_object<tos::tos_api::tosNode_newFastSyncMemberCertificate>(
                                       dst.bits256_value(), cert.tl()));
         });
@@ -3763,10 +3763,10 @@ void ValidatorEngine::issue_shard_overlay_certificates() {
     auto signed_key = target.pubkey_hash();
     for (auto shard : shards) {
       td::actor::send_closure(
-          full_node_, &tos::validator::fullnode::FullNode::sign_shard_overlay_certificate, shard, signed_key,
-          expire_at, max_size,
+          full_node_, &tos::validator::fullnode::FullNode::sign_shard_overlay_certificate, shard, signed_key, expire_at,
+          max_size,
           [src, target, shard, signed_key, issue_by, expire_at, max_size,
-           adnl = adnl_.get()](td::Result<td::BufferSlice> R) mutable {
+           quic = quic_.get()](td::Result<td::BufferSlice> R) mutable {
             if (R.is_error()) {
               LOG(WARNING) << "shard overlay cert issue failed target=" << target << " signed_key=" << signed_key
                            << " shard=" << shard.to_str() << " issuer=" << issue_by << " error=" << R.move_as_error();
@@ -3784,7 +3784,7 @@ void ValidatorEngine::issue_shard_overlay_certificates() {
                       << " shard=" << shard.to_str() << " issuer=" << issue_by << " expire_at=" << expire_at
                       << " max_size=" << max_size;
             td::actor::send_closure(
-                adnl, &tos::adnl::Adnl::send_message, src, target,
+                quic, &tos::quic::QuicSender::send_message, src, target,
                 tos::create_serialize_tl_object<tos::tos_api::engine_validator_importShardOverlayCertificate>(
                     shard.workchain, static_cast<td::int64>(shard.shard),
                     tos::create_tl_object<tos::tos_api::engine_validator_keyHash>(signed_key.bits256_value()),
