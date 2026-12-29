@@ -269,11 +269,10 @@ class Overlays final : public overlay::Overlays {
           td::actor::ActorId<keyring::Keyring>{}, td::actor::ActorId<adnl::Adnl>{},
           td::actor::ActorId<adnl::AdnlSenderEx>{}, td::actor::ActorId<overlay::OverlayManager>{},
           td::actor::ActorId<dht::Dht>{}, kLocal, entry.full_id.clone(), overlay::OverlayType::Public,
-          std::vector<adnl::AdnlNodeIdShort>{}, std::vector<PublicKeyHash>{}, overlay::OverlayMemberCertificate{},
-          std::make_unique<Forward>(entry.callback.get()), entry.rules, "full-node-build-record-send-test",
-          std::move(options));
+          std::vector<adnl::AdnlNodeIdShort>{}, std::make_unique<Forward>(entry.callback.get()), entry.rules,
+          "full-node-build-record-send-test", std::move(options));
     }
-    entry.overlay->receive_message(kPeer, nullptr, std::move(data));
+    entry.overlay->receive_message(kPeer, std::move(data));
   }
 
   void create_public_overlay_ex(adnl::AdnlNodeIdShort local, overlay::OverlayIdFull id,
@@ -287,8 +286,8 @@ class Overlays final : public overlay::Overlays {
   void delete_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id) override {
     registered_.erase(id);
   }
-  void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id,
-                         overlay::OverlayPrivacyRules rules) override {
+  void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id, overlay::OverlayPrivacyRules rules,
+                         td::uint64) override {
     auto it = registered_.find(id);
     if (it == registered_.end()) {
       return;
@@ -354,7 +353,6 @@ class Overlays final : public overlay::Overlays {
                              overlay::OverlayPrivacyRules, td::string) override {
   }
   void create_semiprivate_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
-                                  std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                   std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, td::string,
                                   overlay::OverlayOptions) override {
   }
@@ -391,16 +389,12 @@ class Overlays final : public overlay::Overlays {
   void update_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash,
                           std::shared_ptr<overlay::Certificate>) override {
   }
-  void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
-                                 overlay::OverlayMemberCertificate) override {
-  }
   void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
-                                           std::vector<adnl::AdnlNodeIdShort>,
-                                           std::vector<adnl::AdnlNodeIdShort>) override {
+                                           std::vector<adnl::AdnlNodeIdShort>, std::vector<adnl::AdnlNodeIdShort>,
+                                           td::uint64) override {
   }
   void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
-                               overlay::OverlayPrivacyRules) override {
+                               overlay::OverlayPrivacyRules, td::uint64) override {
   }
   void forget_peer(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, adnl::AdnlNodeIdShort) override {
   }

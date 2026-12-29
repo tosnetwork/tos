@@ -677,12 +677,9 @@ no longer the old one, so another relay has to work meanwhile.
    restart. A validator goes on signing for the public overlays as long as either of the two, the
    registry or the option, names the relay. Once neither does, its certificates end one hour after
    it issued the last one. This does not touch the internal overlays.
-3. If the relay was given member certificates before, with `add-fast-sync-overlay-client` or
-   `sign-overlay-member-certificate`, it can still come into the internal overlays with one, as any
-   other holder of one can: without places of its own for user messages, and without counting as a
-   relay. Give `del-fast-sync-overlay-client <relay id>` on every validator that issues them. The last
-   one of each validator holds for an hour from its issue, one made by hand until the time given
-   there, and none longer than its signer is in one of the three validator sets.
+
+Nothing else lets a relay into the internal overlays. The certificates that earlier releases gave out for
+them have no meaning any more.
 
 The allowlist of an isolated validator holds IPv4 addresses, not identities. The address is refused
 only once the transport has taken over the new list, and only if no member of the three validator
@@ -702,6 +699,14 @@ sets and no other relay has registered the same address and no custom overlay na
 >
 > The option `--public-relay` is gone, and a node does not start with it: take it out of the start
 > command. The relays are those in the registry.
+>
+> Only the validators and the relays in the registry are members of the internal overlays. The member
+> certificates of these overlays are gone, with the console commands `add-fast-sync-overlay-client`,
+> `del-fast-sync-overlay-client`, `import-fast-sync-member-certificate` and
+> `sign-overlay-member-certificate`. A node that had one needs a place in the registry.
+> The lists `fast_sync_member_certificates` and `fast_sync_overlay_clients` in `config.json` are read
+> without effect and are gone when the node or `tos-pq-consensus-key` next writes the file; the operator
+> has nothing to do.
 
 ## Limits
 

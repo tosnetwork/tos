@@ -274,22 +274,21 @@ class CountingOverlays final : public overlay::OverlayManager {
   }
 
   void create_semiprivate_overlay(AdnlNodeIdShort, overlay::OverlayIdFull id, std::vector<AdnlNodeIdShort> members,
-                                  std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                   std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, std::string scope,
-                                  overlay::OverlayOptions) override {
+                                  overlay::OverlayOptions options) override {
     const auto shard = scope.find("\"workchain_id\": -1 ") != std::string::npos ? kMasterchain : kBasechain;
     internal[id.compute_short_id()] = shard;
-    changes[shard].push_back(PSTRING() << "created with " << members.size());
-    relays[shard].clear();
+    changes[shard].push_back(PSTRING() << "created with " << members.size() << " and "
+                                       << options.authorized_semiprivate_nodes_.size());
+    relays[shard] = std::move(options.authorized_semiprivate_nodes_);
   }
   void update_root_member_list(AdnlNodeIdShort, overlay::OverlayIdShort id, std::vector<AdnlNodeIdShort> members,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
-                               overlay::OverlayPrivacyRules) override {
+                               overlay::OverlayPrivacyRules, td::uint64) override {
     changes[internal.at(id)].push_back(PSTRING() << "now " << members.size());
   }
   void update_semiprivate_authorized_nodes(AdnlNodeIdShort, overlay::OverlayIdShort id,
-                                           std::vector<AdnlNodeIdShort> add,
-                                           std::vector<AdnlNodeIdShort> remove) override {
+                                           std::vector<AdnlNodeIdShort> add, std::vector<AdnlNodeIdShort> remove,
+                                           td::uint64) override {
     const auto shard = internal.at(id);
     changes[shard].push_back(PSTRING() << "relays +" << add.size() << " -" << remove.size());
     relays[shard].insert(add.begin(), add.end());
@@ -1231,7 +1230,7 @@ TEST(IsolationMode, TheSnapshotIsOfAnotherBlock) {
   ASSERT_TRUE(net.changes(kMasterchain).empty());
 }
 
-// The internal overlays are created once. They have the list before anything else happens to them, and other
+// The internal overlays are created once, with the list, and other
 // members come and go in place. Only when the node itself stops being a validator, or becomes one, are they
 // created again.
 TEST(InternalOverlays, MembersChangeInPlace) {
@@ -1246,7 +1245,7 @@ TEST(InternalOverlays, MembersChangeInPlace) {
     ASSERT_TRUE(masterchain == changes);
     ASSERT_TRUE(basechain == changes);
   };
-  expect({"created with 4", "relays +1 -0"});
+  expect({"created with 4 and 1"});
   // A key block that changes nothing.
   net.key_block++;
   expect({});
@@ -1263,10 +1262,10 @@ TEST(InternalOverlays, MembersChangeInPlace) {
   expect({"relays +1 -0"});
   net.members = others;
   net.key_block++;
-  expect({"created with 4", "relays +3 -0"});
+  expect({"created with 4 and 3"});
   net.members = with_own;
   net.key_block++;
-  expect({"created with 5", "relays +3 -0"});
+  expect({"created with 5 and 3"});
 }
 
 // The registry cannot be read: there are no relays until it can, and the new validators do not wait for that.

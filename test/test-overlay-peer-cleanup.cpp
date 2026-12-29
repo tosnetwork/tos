@@ -54,14 +54,13 @@ class OverlayImplPeerCleanupTest {
 
   // Everything an overlay keeps about members and senders.
   struct Kept {
-    size_t peers, root_keys, limiters, listed, pending, bad;
+    size_t peers, limiters, listed, pending, bad;
     td::uint32 max_peers;
     bool operator==(const Kept &) const = default;
   };
   static Kept kept(const OverlayImpl &overlay) {
     const auto &list = overlay.peer_list_;
     return {list.peers_.size(),
-            list.root_public_keys_.size(),
             overlay.authorized_key_limiters_.size(),
             overlay.authorized_semiprivate_nodes_.size(),
             list.pending_peers_.size(),
@@ -109,7 +108,7 @@ TEST(Overlay, InactiveEagerPeerThatRefusesPlumtreeIsPruned) {
   // Not public: a public overlay also requires a fresh node version, which these bare peers lack.
   tos::overlay::OverlayImpl overlay({}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
                                     tos::overlay::OverlayIdFull{td::BufferSlice{"eager-prune-test"}},
-                                    tos::overlay::OverlayType::FixedMemberList, {}, {}, {},
+                                    tos::overlay::OverlayType::FixedMemberList, {},
                                     std::make_unique<tos::overlay::Overlays::Callback>(),
                                     tos::overlay::OverlayPrivacyRules{}, "eager-prune-test", std::move(options));
   td::Bits256 refusing_bits;
@@ -143,7 +142,7 @@ TEST(Overlay, DelPeerCleansPlumtreeState) {
   options.enable_plumtree_broadcast_ = false;
   tos::overlay::OverlayImpl overlay(
       {}, {}, {}, {}, {}, local_id, tos::overlay::OverlayIdFull{td::BufferSlice{"peer-cleanup-test"}},
-      tos::overlay::OverlayType::Public, {}, {}, {}, std::make_unique<tos::overlay::Overlays::Callback>(),
+      tos::overlay::OverlayType::Public, {}, std::make_unique<tos::overlay::Overlays::Callback>(),
       tos::overlay::OverlayPrivacyRules{}, "peer-cleanup-test", std::move(options));
 
   tos::overlay::OverlayImplPeerCleanupTest::add_deletable_peer_with_plumtree_state(overlay, peer_id);
@@ -230,7 +229,7 @@ TEST(Overlay, PublicPeersPerAddress) {
   options.max_peers_ = 100;
   options.enable_plumtree_broadcast_ = false;
   OverlayImpl overlay({}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits}, std::move(full), OverlayType::Public,
-                      {}, {}, {}, std::make_unique<Overlays::Callback>(), OverlayPrivacyRules{}, "per-address-test",
+                      {}, std::make_unique<Overlays::Callback>(), OverlayPrivacyRules{}, "per-address-test",
                       std::move(options));
   auto now = static_cast<td::int32>(td::Clocks::system());
   std::vector<tos::PrivateKey> keys;
@@ -281,7 +280,7 @@ TEST(Overlay, FastSyncExternalMessageNeighbours) {
   opts.is_original_sender_ = true;
   set_fast_sync_broadcast_policy(opts, false);
   OverlayImpl overlay({}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
-                      OverlayIdFull{td::BufferSlice{"fast-sync-policy"}}, OverlayType::CertificatedMembers, {}, {}, {},
+                      OverlayIdFull{td::BufferSlice{"fast-sync-policy"}}, OverlayType::Semiprivate, {},
                       std::make_unique<Overlays::Callback>(), OverlayPrivacyRules{}, "fast-sync-policy",
                       std::move(opts));
   OverlayImplPeerCleanupTest::add_permanent_peer(overlay, peer);
@@ -327,13 +326,6 @@ TEST(Overlay, ChangesOfMembersLeaveNothingBehind) {
     }
     return result;
   };
-  const auto keys_of = [](const std::vector<adnl::AdnlNodeIdShort> &members) {
-    std::vector<PublicKeyHash> result;
-    for (const auto &id : members) {
-      result.push_back(id.pubkey_hash());
-    }
-    return result;
-  };
   const auto rules_of = [](const std::vector<adnl::AdnlNodeIdShort> &members) {
     return validator::fullnode::fast_sync_privacy_rules(members, 65535);
   };
@@ -353,15 +345,13 @@ TEST(Overlay, ChangesOfMembersLeaveNothingBehind) {
     adnl = adnl::Adnl::create(directory, keyring.get());
     OverlayOptions options;
     options.enable_plumtree_broadcast_ = false;
-    options.max_slaves_in_semiprivate_overlay_ = 5;
     auto members = members_from(0);
     std::vector<PrivateKey> relays{PrivateKey{privkeys::Ed25519::random()}, PrivateKey{privkeys::Ed25519::random()}};
     overlay = std::make_unique<OverlayImpl>(
         td::actor::ActorId<keyring::Keyring>{}, adnl.get(), td::actor::ActorId<adnl::AdnlSenderEx>{},
         td::actor::ActorId<OverlayManager>{}, td::actor::ActorId<dht::Dht>{},
-        adnl::AdnlNodeIdShort{td::Bits256::ones()}, std::move(full), OverlayType::CertificatedMembers, members,
-        keys_of(members), OverlayMemberCertificate{}, std::make_unique<Overlays::Callback>(), rules_of(members),
-        "changing-members-test", std::move(options));
+        adnl::AdnlNodeIdShort{td::Bits256::ones()}, std::move(full), OverlayType::Semiprivate, members,
+        std::make_unique<Overlays::Callback>(), rules_of(members), "changing-members-test", std::move(options));
     overlay->update_semiprivate_authorized_nodes({id_of(relays[0]), id_of(relays[1])}, {});
     use(members, relays);
     const auto at_first = Access::kept(*overlay);
@@ -370,7 +360,7 @@ TEST(Overlay, ChangesOfMembersLeaveNothingBehind) {
 
     for (int change = 1; change <= 200; change++) {
       members = members_from(change * kMembers / 2);
-      overlay->update_root_member_list(members, keys_of(members), OverlayMemberCertificate{}, rules_of(members));
+      overlay->update_root_member_list(members, rules_of(members));
       const auto removed = id_of(relays[0]);
       relays.erase(relays.begin());
       relays.emplace_back(privkeys::Ed25519::random());
@@ -399,6 +389,49 @@ TEST(Overlay, ChangesOfMembersLeaveNothingBehind) {
   td::rmrf(directory).ensure();
 }
 
+// What a node says of itself does not make it a member, with the certificate of older nodes or without. The
+// certificate of one that is in the list is dropped.
+TEST(Overlay, ADescriptionWithACertificateAdmitsNobody) {
+  using namespace tos::overlay;
+  using Access = OverlayImplPeerCleanupTest;
+  const auto issuer = tos::PrivateKey{tos::privkeys::Ed25519::random()};
+  const auto listed = tos::PrivateKey{tos::privkeys::Ed25519::random()};
+  const auto removed = tos::PrivateKey{tos::privkeys::Ed25519::random()};
+  const auto id_of = [](const tos::PrivateKey &key) { return tos::adnl::AdnlNodeIdShort{key.compute_short_id()}; };
+  OverlayIdFull full{td::BufferSlice{"old-certificate-test"}};
+  const auto short_id = full.compute_short_id();
+  OverlayOptions options;
+  options.enable_plumtree_broadcast_ = false;
+  options.authorized_semiprivate_nodes_ = {id_of(listed), id_of(removed)};
+  OverlayImpl overlay({}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{td::Bits256::ones()}, std::move(full),
+                      OverlayType::Semiprivate, {}, std::make_unique<Overlays::Callback>(), OverlayPrivacyRules{},
+                      "old-certificate-test", std::move(options));
+  // The issuer is a validator.
+  Access::add_permanent_peer(overlay, id_of(issuer));
+  const auto now = static_cast<td::int32>(td::Clocks::system());
+  const auto describe = [&](const tos::PrivateKey &key, td::int32 version) {
+    auto node = signed_overlay_node(key, short_id, 0, version).tl();
+    const auto expire_at = now + 3600;
+    auto signature = issuer.create_decryptor().move_as_ok()->sign(
+        tos::create_serialize_tl_object<tos::tos_api::overlay_memberCertificateId>(id_of(key).tl(), 0, 0, expire_at)
+            .as_slice());
+    node->certificate_ = tos::create_tl_object<tos::tos_api::overlay_memberCertificate>(
+        issuer.compute_public_key().tl(), 0, 0, expire_at, signature.move_as_ok());
+    return OverlayNode::create(node).move_as_ok();
+  };
+  Access::admit(overlay, describe(listed, now - 1));
+  Access::admit(overlay, describe(removed, now - 1));
+  ASSERT_TRUE(Access::has_peer(overlay, id_of(listed)));
+  ASSERT_TRUE(Access::has_peer(overlay, id_of(removed)));
+  overlay.update_semiprivate_authorized_nodes({}, {id_of(removed)});
+  Access::admit(overlay, describe(listed, now));
+  Access::admit(overlay, describe(removed, now));
+  Access::admit(overlay, signed_overlay_node(removed, short_id, 0, now));
+  ASSERT_TRUE(Access::has_peer(overlay, id_of(listed)));
+  ASSERT_TRUE(!Access::has_peer(overlay, id_of(removed)));
+  ASSERT_EQ(tos::tos_api::overlay_emptyMemberCertificate::ID, describe(listed, now).tl()->certificate_->get_id());
+}
+
 TEST(Overlay, PlumtreePolicyPreservesOrdinaryBroadcasts) {
   ASSERT_TRUE(OverlayMemberFlags::receives_regular(0));
   ASSERT_TRUE(OverlayMemberFlags::receives_plumtree(0));
@@ -424,7 +457,7 @@ TEST(Overlay, PublicPeerPolicyAdmission) {
   tos::overlay::OverlayIdFull full{td::BufferSlice{"public-policy-test"}};
   auto short_id = full.compute_short_id();
   tos::overlay::OverlayImpl overlay({}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort::zero(), std::move(full),
-                                    tos::overlay::OverlayType::Public, {}, {}, {},
+                                    tos::overlay::OverlayType::Public, {},
                                     std::make_unique<tos::overlay::Overlays::Callback>(),
                                     tos::overlay::OverlayPrivacyRules{}, "public-policy-test", std::move(options));
   ASSERT_EQ(Access::local_flags(overlay), 2u);

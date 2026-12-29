@@ -786,7 +786,8 @@ void FullNodeShardImpl::update_validators(std::vector<PublicKeyHash> public_key_
                             overlay_owner_number_);
     create_overlay();
   } else {
-    td::actor::send_closure(overlays_, &overlay::Overlays::set_privacy_rules, adnl_id_, overlay_id_, rules_);
+    td::actor::send_closure(overlays_, &overlay::Overlays::set_privacy_rules, adnl_id_, overlay_id_, rules_,
+                            overlay_owner_number_);
   }
   build_record_rules_set_ = !public_key_hashes.empty();
   confirm_build_record_overlay();

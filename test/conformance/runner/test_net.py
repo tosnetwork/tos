@@ -67,10 +67,6 @@ class ValidatorTests(unittest.TestCase):
         )
         c.validate_context(
             "net",
-            {"op": "overlay_member_certificate", "certificate": "00", "node": ID, "now": -1},
-        )
-        c.validate_context(
-            "net",
             {"op": "rldp2_budget", "data_size": "0", "symbol_size": "1", "symbols_count": "2"},
         )
         c.validate_context("net", {"op": "rldp2_receive", "packets": []})
@@ -96,7 +92,6 @@ class ValidatorTests(unittest.TestCase):
             {"op": "adnl_id"},
             {"op": "adnl_id", "id": ID, "text": "X"},
             {"op": "adnl_id", "id": ID.upper()},
-            {"op": "overlay_member_certificate", "certificate": "00", "node": "00", "now": 0},
             {"op": "rldp2_budget", "data_size": 0, "symbol_size": "1", "symbols_count": "2"},
             {
                 "op": "rldp2_budget",

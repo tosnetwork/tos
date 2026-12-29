@@ -173,11 +173,6 @@ int main(int argc, char *argv[]) {
     tos::overlay::OverlayNode node(self_id, overlay_id_short, kFlags);
     node.update_signature("test-signature");
 
-    auto cert_pk = tos::PrivateKey{tos::privkeys::Ed25519::random()};
-    tos::overlay::OverlayMemberCertificate cert(cert_pk.compute_public_key(), 7, 42, 1000000,
-                                                td::BufferSlice("cert-signature"));
-    node.update_certificate(std::move(cert));
-
     auto cloned = node.clone();
 
     CHECK(cloned.overlay_id() == node.overlay_id());
@@ -186,11 +181,7 @@ int main(int argc, char *argv[]) {
     CHECK(cloned.version() == node.version());
     CHECK(cloned.signature().as_slice() == node.signature().as_slice());
 
-    auto orig_cert_tl = tos::serialize_tl_object(node.certificate()->tl(), true);
-    auto cloned_cert_tl = tos::serialize_tl_object(cloned.certificate()->tl(), true);
-    CHECK(orig_cert_tl.as_slice() == cloned_cert_tl.as_slice());
-
-    LOG(WARNING) << "OverlayNode::clone() flags/version/signature/certificate check passed";
+    LOG(WARNING) << "OverlayNode::clone() flags/version/signature check passed";
   }
 
   std::string db_root_ = "tmp-dir-test-catchain";
@@ -233,13 +224,11 @@ int main(int argc, char *argv[]) {
     // default of five a member is now and then chosen by nobody, and the delivery checks below
     // expect every member. Forward to all neighbours so that they do not depend on the draw.
     opts.propagate_broadcast_to_ = total_nodes * (1 + node_slaves_cnt);
-    opts.max_slaves_in_semiprivate_overlay_ = node_slaves_cnt;
     opts.default_permanent_members_flags_ = tos::overlay::OverlayMemberFlags::DoNotReceiveBroadcasts;
 
     tos::overlay::OverlayPrivacyRules rules(
         20 << 20, tos::overlay::CertificateFlags::AllowFec | tos::overlay::CertificateFlags::Trusted, {});
 
-    std::vector<tos::PublicKeyHash> root_keys;
     std::vector<tos::adnl::AdnlNodeIdShort> root_adnl;
 
     size_t real_members = 0;
@@ -274,7 +263,6 @@ int main(int argc, char *argv[]) {
         LOG(DEBUG) << "created node " << n.adnl_id << " " << n.id;
 
         all_nodes.push_back(&n);
-        root_keys.push_back(n.id);
         root_adnl.push_back(n.adnl_id);
       }
 
@@ -304,6 +292,7 @@ int main(int argc, char *argv[]) {
 
         LOG(DEBUG) << "created node " << n.adnl_id << " " << n.id;
         all_nodes.push_back(&n);
+        opts.authorized_semiprivate_nodes_.insert(n.adnl_id);
       }
 
       for (auto &n1 : all_nodes) {
@@ -316,26 +305,14 @@ int main(int argc, char *argv[]) {
         opts.local_overlay_member_flags_ =
             (n1.can_receive ? 0 : tos::overlay::OverlayMemberFlags::DoNotReceiveBroadcasts);
         td::actor::send_closure(overlay_manager, &tos::overlay::Overlays::create_semiprivate_overlay, n1.adnl_id,
-                                tos::overlay::OverlayIdFull(overlay_id_full.clone()), root_adnl, root_keys,
-                                tos::overlay::OverlayMemberCertificate{}, std::make_unique<Callback>(n1.can_receive),
-                                rules, "", opts);
+                                tos::overlay::OverlayIdFull(overlay_id_full.clone()), root_adnl,
+                                std::make_unique<Callback>(n1.can_receive), rules, "", opts);
       }
-      for (size_t i = 0; i < slave_nodes.size(); i++) {
-        auto &n1 = slave_nodes[i];
+      for (auto &n1 : slave_nodes) {
         opts.local_overlay_member_flags_ =
             (n1.can_receive ? 0 : tos::overlay::OverlayMemberFlags::DoNotReceiveBroadcasts);
-
-        tos::overlay::OverlayMemberCertificate cert(root_nodes[i / node_slaves_cnt].id_full, 0, i % node_slaves_cnt,
-                                                    2000000000, td::BufferSlice());
-        auto buf = cert.to_sign_data(n1.adnl_id);
-        auto dec = root_nodes[i / node_slaves_cnt].pk.create_decryptor().move_as_ok();
-        auto signature = dec->sign(buf.as_slice()).move_as_ok();
-        cert.set_signature(signature.as_slice());
-        auto enc = root_nodes[i / node_slaves_cnt].id_full.create_encryptor().move_as_ok();
-        enc->check_signature(cert.to_sign_data(n1.adnl_id), cert.signature()).ensure();
-
         td::actor::send_closure(overlay_manager, &tos::overlay::Overlays::create_semiprivate_overlay, n1.adnl_id,
-                                tos::overlay::OverlayIdFull(overlay_id_full.clone()), root_adnl, root_keys, cert,
+                                tos::overlay::OverlayIdFull(overlay_id_full.clone()), root_adnl,
                                 std::make_unique<Callback>(n1.can_receive), rules, "", opts);
       }
     });
@@ -435,7 +412,6 @@ int main(int argc, char *argv[]) {
     tos::overlay::OverlayPrivacyRules rules(
         20 << 20, tos::overlay::CertificateFlags::AllowFec | tos::overlay::CertificateFlags::Trusted, {});
 
-    std::vector<tos::PublicKeyHash> root_keys;
     std::vector<tos::adnl::AdnlNodeIdShort> root_adnl;
 
     size_t real_members = 0;
@@ -465,7 +441,6 @@ int main(int argc, char *argv[]) {
         LOG(DEBUG) << "created node " << n.adnl_id << " " << n.id;
 
         all_nodes.push_back(&n);
-        root_keys.push_back(n.id);
         root_adnl.push_back(n.adnl_id);
       }
 

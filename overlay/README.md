@@ -4,9 +4,10 @@
 
 `overlay.node` is the only node description used by peer exchange, public DHT
 discovery and the overlay discovery cache. It carries the public key, overlay
-ID, flags, timestamp, signature and membership certificate. Its signed preimage
-always includes flags, including when they are zero. Public nodes carry the
-empty membership certificate; semiprivate overlays validate their certificates.
+ID, flags, timestamp, signature and an empty membership certificate. Its signed
+preimage always includes flags, including when they are zero. Older nodes put a
+membership certificate there; a semiprivate overlay reads it and gives it no
+meaning. Its members are the validators and the relays in the validator registry.
 
 | Flag | Meaning |
 | --- | --- |
@@ -71,7 +72,8 @@ shard descriptions. Custom overlays keep their sender allowlists.
 ## Optional public relay
 
 Default nodes continue to publish their own candidates and certificates.
-An operator with fast-sync membership or an authorized custom feed may run
+The operator of a relay in the validator registry or with an authorized custom
+feed may run
 `tos-validator-engine --public-rebroadcast --public-rebroadcast-fanout 4`
 alongside the usual node arguments. The role is off by default. Fanout accepts
 1 through 50 and defaults to 50 when enabled. It controls the public eager
@@ -81,7 +83,7 @@ they have a working source feed before enabling this role.
 
 ### Authorize a dedicated non-validator relay
 
-Fast-sync membership or a custom feed authorizes input. Publishing to a
+A place in the validator registry or a custom feed authorizes input. Publishing to a
 public shard also requires an authorized sender key or a valid certificate
 from an authorized issuer for **each** target shard, including the masterchain.
 An unlisted relay without that certificate cannot publish candidates or
@@ -101,10 +103,10 @@ Candidates must match their file hash. Public relay of incoming finality waits
 for signature verification, including the proof-dependent PQ check. Public
 input is excluded from this route. A separate pair of bounded caches remembers
 candidate metadata and certificate evidence. Public external messages enter
-fast-sync only after local admission succeeds, when enabled and sent by an
-authorized fast-sync validator. Validators accept ordinary simple and FEC
+fast-sync only after local admission succeeds, when enabled and sent by a
+member of that overlay. Validators accept ordinary simple and FEC
 messages on that overlay while opting out of incoming Plumtree broadcasts.
-A public shard certificate does not grant fast-sync publishing rights.
+A public shard certificate does not admit its holder to the fast-sync overlays.
 
 ## Isolated acceptance
 
@@ -138,8 +140,7 @@ masterchain and shard, rejects publications by the disabled control and
 checks convergence across all eight nodes after removing the delay.
 
 `python test/integration/certificate_push_over_quic.py build /tmp/certificates` checks that shard
-and membership certificates reach their receivers over QUIC, also after the receivers have moved
-to another address. No workflow runs it.
+certificates reach their receiver over QUIC, also after the receiver has moved to another address. No workflow runs it.
 
 ## Node description compatibility
 
