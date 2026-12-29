@@ -1790,7 +1790,7 @@ TEST(DownloadSources, ADeadOneIsNotAskedWhileAGoodOneExists) {
 TEST(DownloadSources, SomebodyIsAskedWhenAllAreDead) {
   auto chosen = choices({source(1, kHour), source(2, kHour), source(3, 60)});
   LOG_CHECK(chosen.count(adnl::AdnlNodeIdShort::zero()) == 0) << "nobody was asked";
-  for (td::uint8 number : {1, 2, 3}) {
+  for (auto number : {td::uint8{1}, td::uint8{2}, td::uint8{3}}) {
     LOG_CHECK(chosen[source_id(number)] > 200) << int(number) << " " << chosen[source_id(number)];
   }
 }
