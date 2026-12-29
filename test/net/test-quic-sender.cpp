@@ -159,11 +159,37 @@ struct QuicSenderTest : QuicSender {
     connection->cid = QuicConnectionId::random();
     by_cid_.emplace(connection->cid, connection);
     (is_outbound ? outbound_ : inbound_)[path] = connection;
-    on_closed(connection->cid);
+    on_closed(connection->cid, false);
     if (by_cid_.contains(connection->cid) || outbound_.contains(path) || inbound_.contains(path)) {
       return td::Status::Error("closed connection still tracked");
     }
     return td::Status::OK();
+  }
+
+  // A pending query ends with the timeout code only if the peer went silent.
+  td::actor::Task<td::Unit> only_idle_close_is_a_timeout() {
+    for (bool idle : {true, false}) {
+      auto connection = std::make_shared<Connection>();
+      connection->path = dial_path(1);
+      connection->is_outbound = true;
+      connection->is_ready = true;
+      connection->init_started = true;
+      connection->cid = QuicConnectionId::random();
+      by_cid_.emplace(connection->cid, connection);
+      outbound_[connection->path] = connection;
+      std::optional<td::Status> error;
+      connection->responses.emplace(0, td::make_promise([&](td::Result<td::BufferSlice> result) {
+                                      ASSERT_TRUE(result.is_error());
+                                      error = result.move_as_error();
+                                    }));
+      auto cid = connection->cid;
+      connection = nullptr;
+      on_closed(cid, idle);
+      ASSERT_TRUE(error.has_value());
+      ASSERT_EQ(idle, error->code() == ErrorCode::timeout);
+      ASSERT_EQ(td::Slice("connection closed"), error->message());
+    }
+    co_return td::Unit{};
   }
 
   // Only an outbound connection that closes before it became ready arms the
@@ -223,8 +249,8 @@ struct QuicSenderTest : QuicSender {
     ASSERT_EQ(1u, sender.dial_backoff_.size());
     ASSERT_TRUE(sender.dial_backoff_.check(other, td::Time::now()).is_error());
 
-    sender.on_closed(cid);
-    sender.on_closed(connection->cid);
+    sender.on_closed(cid, false);
+    sender.on_closed(connection->cid, false);
     sender.dial_backoff_.on_success(other);
     co_return td::Unit{};
   }
@@ -917,7 +943,7 @@ class RawQuicCallback final : public tos::quic::QuicServer::Callback {
     return td::Status::OK();
   }
 
-  void on_closed(tos::quic::QuicConnectionId) override {
+  void on_closed(tos::quic::QuicConnectionId, bool) override {
   }
 
   void on_stream_closed(tos::quic::QuicConnectionId, tos::quic::QuicStreamID sid) override {
@@ -961,7 +987,7 @@ class PartialResponderCallback final : public tos::quic::QuicServer::Callback {
     return td::Status::OK();
   }
 
-  void on_closed(tos::quic::QuicConnectionId) override {
+  void on_closed(tos::quic::QuicConnectionId, bool) override {
   }
   void on_stream_closed(tos::quic::QuicConnectionId, tos::quic::QuicStreamID sid) override {
     state_->remember_closed_stream(sid);
@@ -1480,8 +1506,9 @@ TEST(QuicSender, RestartResponder) {
     auto no_resp2 = co_await t.send_query_ex(a, b, "after", 50.0, 1024).wrap();
     LOG(ERROR) << "=== RestartResponder: query result: " << (no_resp2.is_ok() ? "OK" : no_resp2.error().to_string())
                << " ===";
-    // The lost connection ends the query long before its deadline of 50 s.
+    // The connection expires as idle long before the query's deadline of 50 s.
     assert_timeout(no_resp2);
+    ASSERT_EQ(td::Slice("connection closed"), no_resp2.error().message());
     // should fail because connection is lost
 
     // check that connection will be restored
@@ -2548,6 +2575,14 @@ TEST(QuicDialBackoff, FullTableScansAreRateLimited) {
   ASSERT_TRUE(backoff.scanned_entries() <= 4u * kEntries);
   ASSERT_TRUE(backoff.scanned_entries() >= 1u * kEntries);
   ASSERT_EQ(static_cast<size_t>(kEntries), backoff.size());
+}
+
+TEST(QuicSender, ResponseTimeoutOnlyForAnIdleClose) {
+  run_test([](TestRunner&) -> td::actor::Task<td::Unit> {
+    auto sender = td::actor::create_actor<tos::quic::QuicSenderTest>("idle-close");
+    co_await td::actor::ask(sender, &tos::quic::QuicSenderTest::only_idle_close_is_a_timeout);
+    co_return td::Unit{};
+  });
 }
 
 TEST(QuicSender, DialBackoffFailsFastWithoutStartingAConnection) {

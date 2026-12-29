@@ -34,7 +34,7 @@ class QuicHttpServer : public td::actor::Actor {
       return td::Status::OK();
     }
 
-    void on_closed(tos::quic::QuicConnectionId cid) override {
+    void on_closed(tos::quic::QuicConnectionId cid, bool) override {
       td::actor::send_closure(server_, &QuicHttpServer::on_closed, cid);
     }
 
