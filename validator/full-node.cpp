@@ -564,6 +564,10 @@ void FullNodeImpl::send_external_message_to_fast_sync(ShardIdFull shard, td::Buf
   td::actor::send_closure(target, &FullNodeFastSyncOverlay::send_external_message, std::move(data));
 }
 
+void FullNodeImpl::internal_overlay_not_ready() {
+  external_message_stats_.refuse(ExternalMessageStats::Refusal::NoInternalOverlay);
+}
+
 td::Status FullNodeOptions::add_approved_relay(std::set<PublicKeyHash> &relays, td::Slice id) {
   td::Bits256 value;
   if (value.from_hex(id) != 256) {
@@ -1563,6 +1567,7 @@ IsolationInputs FullNodeImpl::isolation_inputs() const {
   in.public_forwarding = opts_.public_rebroadcast_enabled_;
   in.external_masterchain_nodes = !client_.empty();
   in.keeps_long_history = opts_.isolation_.keeps_long_history_;
+  in.follows_every_shard = opts_.isolation_.follows_every_shard_;
   in.registry = registry_report_;
   in.current_set_until = current_set_until_;
   in.shard_client_time = shard_client_time_;
@@ -1615,8 +1620,13 @@ void FullNodeImpl::carry_out(IsolationPolicy::Action action, std::string reason)
 }
 
 void FullNodeImpl::left_public_overlays(td::uint64 number, td::Result<td::Unit> result) {
-  auto reason = result.is_ok() ? std::string{} : "cannot leave it: " + result.error().to_string();
-  carry_out(isolation_.left(number, result.is_ok(), isolation_inputs()), std::move(reason));
+  auto action = isolation_.left(number, result.is_ok(), isolation_inputs());
+  // A condition that has failed by now is the reason, whether the overlays are gone or not.
+  std::string reason;
+  if (result.is_error() && isolation_.unmet().empty()) {
+    reason = "cannot leave it: " + result.error().to_string();
+  }
+  carry_out(action, std::move(reason));
 }
 
 void FullNodeImpl::transport_limited(td::uint64 number, td::Result<td::Unit> result) {
@@ -1660,8 +1670,10 @@ void FullNodeImpl::set_isolation(bool allowed, td::Promise<td::Unit> promise) {
   if (allowed) {
     TRY_STATUS_PROMISE(promise, store_isolation_on(db_root_, isolation_off_file()));
     isolation_.turn_on();
+    update_isolation();
   } else {
     carry_out(isolation_.turn_off(), "turned off by command");
+    update_isolation();
     TRY_STATUS_PROMISE_PREFIX(promise, store_isolation_off(db_root_, isolation_off_file()),
                               "the node is open, but a restart may isolate it again: ");
   }
@@ -1669,7 +1681,7 @@ void FullNodeImpl::set_isolation(bool allowed, td::Promise<td::Unit> promise) {
 }
 
 void FullNodeImpl::get_isolation_status(td::Promise<IsolationStatus> promise) {
-  update_isolation();
+  // As of the last tick or command. Asking must not make the node leave or return.
   promise.set_value(IsolationStatus{isolation_.state(), isolation_.unmet()});
 }
 

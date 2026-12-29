@@ -2362,6 +2362,12 @@ void ValidatorEngine::check_full_node_master_and_slave_config() {
     start_after_config_checks();
     return;
   }
+  // A slave is in no public overlay, so it has nowhere to forward to, and the first block would stop it.
+  if (full_node_options_.public_rebroadcast_enabled_) {
+    LOG(ERROR) << "refusing to start the full-node slave: it cannot forward to the public overlays; "
+                  "remove --public-rebroadcast or the full-node slaves of the configuration";
+    exit_validator(2);
+  }
   auto full_node_id = tos::adnl::AdnlNodeIdShort{config_.full_node};
   auto S = tos::validator::fullnode::check_full_node_slave_id(full_node_id);
   if (S.is_error()) {
@@ -2775,6 +2781,7 @@ void ValidatorEngine::start_full_node() {
   full_node_options.config_ = config_.full_node_config;
   full_node_options.isolation_.keeps_long_history_ =
       validator_options_->archive_ttl() > tos::validator::fullnode::IsolationOptions::kUsualArchiveTtl;
+  full_node_options.isolation_.follows_every_shard_ = !not_all_shards_;
   full_node_options.isolation_.get_path_records_ = [quic = quic_.get()](auto local, auto peers, auto promise) {
     td::actor::send_closure(quic, &tos::quic::QuicSender::get_path_records, local, std::move(peers),
                             std::move(promise));

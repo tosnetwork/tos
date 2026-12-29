@@ -205,6 +205,7 @@ NEEDED_TO_STAY = frozenset(
         "option",
         "not-off",
         "no-public-duty",
+        "every-shard",
         "registry",
         "member",
         "registered",

@@ -133,6 +133,8 @@ A slave must sign in with the key of its configured full-node ADNL id:
   master would refuse.
 - A slave whose full-node ADNL id changes must be restarted to sign in with the
   new key, and each of its masters must list the new id.
+- A slave is in no public overlay and cannot forward to it. With
+  `--public-rebroadcast` it **refuses to start** (exit code 2).
 
 ## Operational Checks
 

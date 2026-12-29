@@ -223,7 +223,8 @@ class Fixture {
       : directory_(td::mkdtemp(td::get_temporary_dir(), "relay-externals").move_as_ok())
       , network_(std::make_shared<SimNetwork>())
       , scheduler_({0}, true)
-      , certificate_lifetime_(certificate_lifetime) {
+      , certificate_lifetime_(certificate_lifetime)
+      , receiver_limit_(receiver_limit) {
     for (std::size_t i = 0; i < kNodes; ++i) {
       keys_.push_back(make_key(PSTRING() << "relay-externals-node-" << i));
       ids_.emplace_back(keys_.back().compute_public_key().compute_short_id());
@@ -260,19 +261,7 @@ class Fixture {
             [](td::Result<td::Unit> result) { result.ensure(); }));
       });
       settle();
-      // Two-step broadcasts are on, as in a network with the current consensus.
-      scheduler_.run_in_context([&] {
-        auto actor = td::actor::create_actor<FullNodeFastSyncOverlay>(
-            "internal", ids_[i], ShardIdFull{masterchainId}, kZeroStateFileHash, validator_keys(), validators(),
-            validator ? OverlayMemberCertificate{} : certificate(i), !validator, true, false, 1.0, keyring_.get(),
-            adnl_.get(), manager_.get(), checkers_[i].get(), nodes_[i].get(),
-            validator ? receiver_limit : kMaxUserMessage, i + 1,
-            make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global,
-                                                              k_default_ratelimit_heavy, k_default_ratelimit_medium)),
-            std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},
-            ArchiveBudget<adnl::AdnlNodeIdShort>{}, std::make_shared<std::atomic<size_t>>(0));
-        FastSyncSelectionTest::install(nodes_[i].get_actor_unsafe(), ids_[i], std::move(actor), validators());
-      });
+      scheduler_.run_in_context([&] { install_overlay(i); });
       settle();
     }
     introduce();
@@ -295,6 +284,31 @@ class Fixture {
     settle();
     scheduler_.stop();
     td::rmrf(directory_).ensure();
+  }
+
+  // Two-step broadcasts are on, as in a network with the current consensus.
+  void install_overlay(std::size_t i) {
+    const bool validator = i <= kOtherValidator;
+    auto actor = td::actor::create_actor<FullNodeFastSyncOverlay>(
+        "internal", ids_[i], ShardIdFull{masterchainId}, kZeroStateFileHash, validator_keys(), validators(),
+        validator ? OverlayMemberCertificate{} : certificate(i), !validator, true, false, 1.0, keyring_.get(),
+        adnl_.get(), manager_.get(), checkers_[i].get(), nodes_[i].get(), validator ? receiver_limit_ : kMaxUserMessage,
+        ++last_overlay_,
+        make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
+                                                          k_default_ratelimit_medium)),
+        std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},
+        ArchiveBudget<adnl::AdnlNodeIdShort>{}, std::make_shared<std::atomic<size_t>>(0));
+    FastSyncSelectionTest::install(nodes_[i].get_actor_unsafe(), ids_[i], std::move(actor), validators());
+  }
+  // The node gets a new overlay actor, and a client's message at the same moment.
+  void submit_to_new_overlay(std::size_t node, td::Slice message) {
+    scheduler_.run_in_context([&] {
+      install_overlay(node);
+      td::actor::send_closure(FastSyncSelectionTest::overlay(nodes_.at(node).get_actor_unsafe()),
+                              &FullNodeFastSyncOverlay::send_external_message, td::BufferSlice(message));
+    });
+    settle();
+    introduce();
   }
 
   static FullNodeOptions relay_defaults() {
@@ -521,6 +535,8 @@ class Fixture {
   std::shared_ptr<SimNetwork> network_;
   td::actor::Scheduler scheduler_;
   td::int32 certificate_lifetime_;
+  td::uint32 receiver_limit_;
+  td::uint64 last_overlay_ = 0;
   std::vector<PrivateKey> keys_;
   std::vector<adnl::AdnlNodeIdShort> ids_;
   std::set<std::pair<adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort>> held_back_;
@@ -857,6 +873,21 @@ TEST(RelayExternals, LocalMessageReachesFastSync) {
     ASSERT_EQ(1u, f.refused(kRelay, Refusal::Disabled));
     ASSERT_EQ(1u, f.times_checked(kOtherValidator, "of a validator"));
   }
+}
+
+// An overlay actor needs a moment before it can send. What it is given until then is lost, so it is
+// counted like a message without any overlay.
+TEST(RelayExternals, AMessageForAnOverlayThatIsNotReadyIsCounted) {
+  Fixture f;
+  f.submit(kRelay, "before");
+  ASSERT_EQ(1u, f.times_checked(kValidator, "before"));
+  ASSERT_EQ(0u, f.refused(kRelay, Refusal::NoInternalOverlay));
+  f.submit_to_new_overlay(kRelay, "too early");
+  ASSERT_EQ(0u, f.times_checked(kValidator, "too early"));
+  ASSERT_EQ(1u, f.refused(kRelay, Refusal::NoInternalOverlay));
+  f.submit(kRelay, "after");
+  ASSERT_EQ(1u, f.times_checked(kValidator, "after"));
+  ASSERT_EQ(1u, f.refused(kRelay, Refusal::NoInternalOverlay));
 }
 
 // One peer has no more than 64 larger messages in progress, complete or not.
