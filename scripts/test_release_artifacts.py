@@ -16,6 +16,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -1230,6 +1231,51 @@ class RepositoryConfigTest(unittest.TestCase):
             self.assertEqual(conditions, ['if [ "$status" -eq 3 ]; then'], workflow)
             self.assertNotIn("fi\n", checked[1], workflow)
             self.assertIn('if [ "$status" -ne 0 ]; then', after, workflow)
+
+    def test_full_release_refuses_notes_written_for_another_tag(self) -> None:
+        # Runs the step's own script in a repository whose tag carries old
+        # notes and whose main carries the notes of the release.
+        workflow = HERE.parent / ".github" / "workflows" / "create-release.yml"
+        text = workflow.read_text()
+        self.assertNotIn("cp recent_changelog.md", text)
+        step = text.split("- name: Take the release notes for this tag from main\n", 1)[1]
+        body = step.split("run: |\n", 1)[1].split("\n\n", 1)[0]
+        script = "\n".join(line.removeprefix(" " * 10) for line in body.splitlines())
+        with tempfile.TemporaryDirectory() as directory:
+            origin, checkout = Path(directory, "origin"), Path(directory, "checkout")
+
+            def git(where: Path, *arguments: str) -> str:
+                identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+                command = ["git", "-C", str(where), *identity, *arguments]
+                return subprocess.run(
+                    command, check=True, capture_output=True, text=True
+                ).stdout.strip()
+
+            origin.mkdir()
+            git(origin, "init", "-q", "-b", "main")
+            git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+            notes = origin / "recent_changelog.md"
+            notes.write_text("Tagged `v1.0`. Old.\n")
+            git(origin, "add", ".")
+            git(origin, "commit", "-qm", "old")
+            git(origin, "tag", "v1.1")
+            notes.write_text("Tagged `v1.1`. New.\n")
+            git(origin, "commit", "-qam", "new")
+            main = git(origin, "rev-parse", "HEAD")
+            url = origin.as_uri()
+            clone = ["git", "clone", "-q", "--depth=1", "-b", "v1.1", url, str(checkout)]
+            subprocess.run(clone, check=True, capture_output=True)
+            for tag, status in (("v1.1", 0), ("v1.0", 1), ("v1", 1), ("v1.1-1", 1)):
+                with self.subTest(tag=tag):
+                    run = subprocess.run(
+                        ["bash", "-c", script],
+                        cwd=checkout,
+                        env={**os.environ, "TAG": tag, "GITHUB_SHA": main},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(run.returncode, status, run.stderr)
+                    self.assertEqual((checkout / "stage-notes.md").read_text(), notes.read_text())
 
     def test_release_workflows_write_into_directories_the_checkout_lacks(self) -> None:
         # collect and stage refuse an existing --out, and both run at the
