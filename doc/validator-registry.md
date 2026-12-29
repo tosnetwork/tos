@@ -582,8 +582,11 @@ A change of the list concerns four roles. One person can have several of them.
 - **The id** is the full-node ADNL id, `fullnode` in the relay's `config.json`. The commands need it in
   hexadecimal: `echo '<fullnode>' | base64 -d | xxd -p -c 32`. The port is the QUIC port: the node's
   port plus 1000, unless `add-quic-addr` set another one.
-- **The issue** is the one place for the files of a change. GitHub does not take these file types, so pack
-  them into a `.zip`. The operators' Discord channel only gets the link. The files hold no secrets.
+- **The issue** is the one place for the files of a change; the operators' Discord channel only gets the
+  link. The files hold no secrets. They are binary, and GitHub takes them only as text: attach
+  `base64 <file> > <file>.txt`, one text for each file, no archive. To use one, save it into a new, empty
+  directory and turn it back with `base64 -di <file>.txt > <file>`. Use only your own `tosctl` and your own
+  configuration (`--config`), and nothing else from the issue.
 - With the block that has the change, every validator admits the relay, can dial it a second or so later,
   and signs the certificates with which it may publish in the
   [public overlays](../overlay/README.md#optional-public-relay). Nobody restarts anything.
