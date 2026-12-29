@@ -158,8 +158,10 @@ const OTHER_ATTRIBUTES: [&str; 4] = ["#[allow(", "#[expect(", "#[cfg(", "#[ignor
 /// whole, renamed, or reached for its other test and runtime forms; the names of the runtime
 /// types may not occur; and an asynchronous function may carry no attribute that could be
 /// another test macro. Still passing: a runtime started by a helper or a macro defined in
-/// another file, and the library re-exported under another crate name. The check reads this
-/// file only.
+/// another file, the library re-exported under another crate name, and a macro written in
+/// this file that takes the listed attribute and generates another one or assembles a path
+/// from fragments. The check reads this file only, and it is made against a slip, not
+/// against code written to pass it.
 fn other_runtimes(source: &str) -> Vec<String> {
     let (code, lines) = bare_code(source);
     let line = |at: usize| lines.get(at).copied().unwrap_or_default();
