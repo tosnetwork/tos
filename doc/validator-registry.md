@@ -484,17 +484,26 @@ six hours do not apply.
 other questions too and starts with the time at which the relay was noticed. So test each relay
 alone: start the validator with only that one in `--public-relay`, and wait until `unmet=relay` is
 gone. Then start it with the whole list. A validator is public after each start, so this has to
-be done before it is isolated, or costs its isolation for that time. It proves the relay for this
-validator and this moment; a relay that fails later while another one works is not reported.
+be done before it is isolated, or costs its isolation for that time. It shows that the relay reached
+this validator then, and nothing about later: the validator counts only the last 60 seconds, and a
+restart forgets what it has seen.
 
-**Replacing relay A by relay B without leaving isolation** works only if B is a spare that was
-prepared before:
+**Replacing relay A by relay B** needs B as a prepared spare:
 
 - the validator was started with `--public-relay` and `--auto-sign` for B as well as for A;
 - a custom overlay gives B its address, and B is a member of the internal overlays (steps 3 and 4);
-- B has passed the test above and has run without a break since, which its own monitoring has to show.
+- B has passed the test above once.
 
-Only then take A out of service. An identity that was not approved at the start needs a restart of
+This makes it likely that the validators stay isolated, but does not guarantee it. No command
+shows today whether B reaches a given validator now, so retiring A may mean a time in public. That
+is harmless if it is expected. A validator that has seen neither relay for 60 seconds returns to
+the public network by itself and goes on validating there. It leaves again by itself when all
+conditions, with B seen, have held for ten minutes. So stop A at a time when that is acceptable,
+and look at `isolation-status` on every validator more than a minute later. If it says
+`unmet=relay`, B does not reach that validator: start A again, or repair B. Keep A as it is, with
+its overlay entry and its membership, until every validator does without it.
+
+An identity that was not approved at the start needs a restart of
 the validator. It is public after that until all conditions have held for ten minutes again. So do
 steps 1, 3 and 4 for the new relay first, and restart one validator after the other, with the old
 relays still in the list.
@@ -511,8 +520,11 @@ between and returns to the public network. A relay that is in both has the same 
 2. Wait an hour. The last certificate of each validator holds for 3600 seconds from its issue, or
    until its signer is in none of the three validator sets. One that was made by hand with
    `sign-overlay-member-certificate` holds until the time given there.
-3. Replace the custom overlay by one without the relay, as above. An isolated validator then
-   accepts nothing from its address any more. This may also be done first.
+3. Replace the custom overlay by one without the relay, as above. This is separate from the
+   membership and does not end it. The allowlist of an isolated validator holds IPv4 addresses,
+   not identities. The address is refused only once the transport has taken over the new list, and
+   only if no member of the three validator sets has registered the same address and no other
+   custom overlay names it.
 4. Take its `--public-relay` and `--auto-sign` out at the next restart. Until then the validator goes
    on approving of it and signing its certificates for the public overlays, each for another hour.
 
