@@ -170,9 +170,8 @@ class DownloadRoute {
     overlay_id_ = overlay_id;
     on_timeout_ = std::move(on_timeout);
   }
-  void neighbour_answered(adnl::AdnlNodeIdShort id, double t, td::BufferSlice capabilities) {
-    neighbours_.emplace(id, Neighbour{id});
-    got_neighbour_capabilities(id, t, std::move(capabilities));
+  void neighbour_answered(adnl::AdnlNodeIdShort id, double t, tos_api::tosNode_capabilities &capabilities) {
+    neighbours_.emplace(id, Neighbour{id}).first->second.got_capabilities(capabilities, t);
   }
   void set_local_id(adnl::AdnlNodeIdShort local_id) {
     local_id_ = local_id;

@@ -29,7 +29,8 @@
 
 namespace tos::validator::fullnode {
 
-// A member of an own overlay that answers this node, and when it last did. This
+// A member of an own overlay that answers this node, and when it was sent the
+// latest ping that it answered, which is never later than the answer itself. This
 // node reached it; whether it reaches this node, or has any data, is not said.
 struct InternalSource {
   adnl::AdnlNodeIdShort id;

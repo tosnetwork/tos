@@ -117,6 +117,9 @@ class Overlays final : public overlay::Overlays {
   // Not answered until the test does it.
   bool hold_downloads = false;
   std::vector<std::function<void()>> held;
+  // The pings of this peer are answered when the test says so.
+  std::optional<adnl::AdnlNodeIdShort> hold_pongs_of;
+  std::map<overlay::OverlayIdShort, std::vector<std::function<void()>>> held_pongs;
   // The peers that say what they support, and what each of them says.
   std::map<adnl::AdnlNodeIdShort, std::string> capabilities;
   std::map<overlay::OverlayIdShort, std::unique_ptr<Callback>> callbacks;
@@ -141,7 +144,10 @@ class Overlays final : public overlay::Overlays {
     queries[name].push_back(query);
     if (name == "get_prepare_block" || name == "ping_member") {
       auto answer = capabilities.find(dst);
-      if (answer != capabilities.end()) {
+      if (hold_pongs_of == dst && answer != capabilities.end()) {
+        held_pongs[id].push_back([promise = std::make_shared<td::Promise<td::BufferSlice>>(std::move(promise)),
+                                  pong = answer->second] { promise->set_value(td::BufferSlice(pong)); });
+      } else if (answer != capabilities.end()) {
         promise.set_value(td::BufferSlice(answer->second));
       } else {
         promise.set_error(td::Status::Error(ErrorCode::timeout, "no answer to a ping"));
@@ -820,25 +826,53 @@ class NodeHarness {
       return true;
     });
   }
+  // This member answers its pings with these bytes.
+  void set_pong(adnl::AdnlNodeIdShort id, std::string pong) {
+    on(overlays_, [&](Overlays &overlays) { return overlays.capabilities[id] = std::move(pong), true; });
+  }
+  void hold_pongs_of(adnl::AdnlNodeIdShort id) {
+    on(overlays_, [&](Overlays &overlays) { return overlays.hold_pongs_of = id, true; });
+  }
+  // In each own overlay the first or the last of the held pongs arrives.
+  void release_pong(bool first) {
+    on(overlays_, [&](Overlays &overlays) {
+      CHECK(!overlays.held_pongs.empty());
+      for (auto &[_, pongs] : overlays.held_pongs) {
+        auto it = first ? pongs.begin() : std::prev(pongs.end());
+        (*it)();
+        pongs.erase(it);
+      }
+      return true;
+    });
+    run_for(0.05);
+  }
   void set_answer(std::function<td::Result<td::BufferSlice>(const Overlays::Query &)> answer) {
     on(overlays_, [&](Overlays &overlays) { return overlays.answer_download = std::move(answer), true; });
   }
-  // The sources of an identity in the masterchain's own overlay.
-  std::vector<adnl::AdnlNodeIdShort> sources(adnl::AdnlNodeIdShort local) {
+  // The sources of an identity in the masterchain's own overlay, with the time of
+  // the last answer.
+  std::map<adnl::AdnlNodeIdShort, double> last_answers(adnl::AdnlNodeIdShort local) {
     std::atomic<bool> done{false};
-    std::vector<adnl::AdnlNodeIdShort> ids;
+    std::map<adnl::AdnlNodeIdShort, double> answers;
     on(node_, [&](FullNodeImpl &node) {
       node.get_internal_sources(local, [&](td::Result<std::map<ShardIdFull, std::vector<InternalSource>>> R) {
         auto by_shard = R.move_as_ok();
         for (auto &source : by_shard[ShardIdFull{masterchainId}]) {
-          CHECK(!source.last_answer.is_in_past(td::Timestamp::in(-60.0)));
-          ids.push_back(source.id);
+          answers[source.id] = source.last_answer.at();
         }
         done = true;
       });
       return true;
     });
     run_until([&] { return done.load(); });
+    return answers;
+  }
+  std::vector<adnl::AdnlNodeIdShort> sources(adnl::AdnlNodeIdShort local) {
+    std::vector<adnl::AdnlNodeIdShort> ids;
+    for (auto [id, last_answer] : last_answers(local)) {
+      CHECK(last_answer > td::Timestamp::now().at() - 60.0);
+      ids.push_back(id);
+    }
     return ids;
   }
   std::vector<Overlays::Query> downloads() {
@@ -1574,6 +1608,52 @@ TEST(InternalDownloads, PingDecidesWhoIsAlive) {
   h.new_state(2, {kLocal, member(1), member(2), member(3), member(5)});
   ASSERT_EQ((std::vector{member(3)}), h.sources(kLocal));
   ASSERT_TRUE(h.sources(member(3)).empty());
+  h.finish();
+}
+
+// A member that answers a ping with nonsense is no source, neither at first nor
+// when it was one before.
+TEST(InternalDownloads, NonsenseIsNoAnswer) {
+  auto &h = validator_node({member(1), member(2), member(3), member(4)});
+  const auto good = bytes<tos_api::tosNode_capabilities>(3, 2, 0);
+  BlockSeqno seqno = 10;
+  for (const auto &nonsense : {std::string{}, bytes<tos_api::tosNode_dataFullEmpty>(), good.substr(0, good.size() - 4),
+                               good + std::string(4, 'x')}) {
+    h.set_pong(member(4), good);
+    h.set_pong(member(5), nonsense);
+    h.run_for(2.2);
+    ASSERT_EQ((std::vector{member(1), member(2), member(3), member(4)}), h.sources(kLocal));
+    expect_internal(h, block_request(masterchain_block(seqno++)), true);
+    // Now one source is missing for the internal way.
+    h.set_pong(member(4), nonsense);
+    h.run_for(2.2);
+    ASSERT_EQ((std::vector{member(1), member(2), member(3)}), h.sources(kLocal));
+    expect_internal(h, block_request(masterchain_block(seqno++)), false);
+  }
+  h.finish();
+}
+
+// An answer is as old as the ping, however late the node gets to it, and one
+// that comes after a newer one changes nothing.
+TEST(InternalDownloads, ALateAnswerIsOld) {
+  auto &h = validator_node({member(2)});
+  h.hold_pongs_of(member(1));
+  h.set_answering({member(1), member(2)});
+  const double from = td::Timestamp::now().at();
+  h.run_for(2.2);
+  const double until = td::Timestamp::now().at();
+  td::Time::jump_in_future(until + 65.0);
+  h.run_for(2.2);
+  h.release_pong(true);
+  auto answers = h.last_answers(kLocal);
+  ASSERT_EQ(2u, answers.size());
+  ASSERT_TRUE(from <= answers.at(member(1)) && answers.at(member(1)) <= until);
+  ASSERT_TRUE(answers.at(member(2)) >= until + 65.0);
+  h.release_pong(false);
+  const auto newer = h.last_answers(kLocal).at(member(1));
+  ASSERT_TRUE(newer >= until + 65.0);
+  h.release_pong(true);
+  ASSERT_TRUE(h.last_answers(kLocal).at(member(1)) >= newer);
   h.finish();
 }
 

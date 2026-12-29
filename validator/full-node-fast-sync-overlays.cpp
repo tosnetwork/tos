@@ -414,15 +414,19 @@ void FullNodeFastSyncOverlay::ping(adnl::AdnlNodeIdShort id) {
 
 void FullNodeFastSyncOverlay::got_pong(adnl::AdnlNodeIdShort id, td::Timestamp asked_at,
                                        td::Result<td::BufferSlice> answer) {
-  // While it was asked, it may have ceased to be a member, or become a local identity.
-  if (answer.is_error() || !may_be_source(id)) {
+  // An answer that says nothing is as good as none. And while it was asked, it
+  // may have ceased to be a member, or become a local identity.
+  auto capabilities = answer.is_ok() ? fetch_tl_object<tos_api::tosNode_capabilities>(answer.move_as_ok(), true)
+                                     : answer.move_as_error();
+  if (capabilities.is_error() || !may_be_source(id)) {
     remove_source(id);
     return;
   }
-  const auto now = td::Timestamp::now();
-  sources_[id] = now;
+  // The answer may have waited here for long. Two answers may come in any order.
+  auto &last_answer = sources_.emplace(id, asked_at).first->second;
+  last_answer = std::max(last_answer, asked_at);
   source_count_->store(sources_.size(), std::memory_order_relaxed);
-  route_.neighbour_answered(id, now.at() - asked_at.at(), answer.move_as_ok());
+  route_.neighbour_answered(id, td::Timestamp::now().at() - asked_at.at(), *capabilities.ok());
 }
 
 void FullNodeFastSyncOverlay::remove_source(adnl::AdnlNodeIdShort id) {
