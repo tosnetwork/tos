@@ -32,6 +32,7 @@ on:
       - 'scripts/keys/apt-llvm-org.asc'
       - 'adnl/**'
       - 'overlay/**'
+      - 'dht/**'
       - 'quic/**'
       - 'http/**'
       - 'rldp-http-proxy/**'
@@ -47,6 +48,9 @@ on:
       - 'scripts/run-boc-compression-tests.py'
       - 'test/test-adnl-peer-pair-cap.cpp'
       - 'test/test-adnl-peer-pair-hardening.cpp'
+      - 'test/test-adnl-network-manager.cpp'
+      - 'test/test-quic-endpoints.cpp'
+      - 'test/test-transport-isolation.cpp'
       - 'test/test-overlay-broadcast-capacity.cpp'
       - 'test/test-overlay-simple-broadcast-entry.cpp'
       - 'test/test-overlay-instances.cpp'
@@ -54,8 +58,13 @@ on:
       - 'test/test-isolation-policy.cpp'
       - 'test/test-isolation-mode.cpp'
       - 'validator/isolation-policy.*'
+      - 'validator/registry-*'
+      - 'validator/full-node-fast-sync-overlays.*'
+      - 'validator/external-message-dedup.h'
+      - 'common/numbered-setting.h'
       - 'test/plumtree/**'
       - 'test/net/test-quic-sender.cpp'
+      - 'test/net/scripted-dht.h'
       - 'test/net/quic-test-ports.py'
       - 'test/test-http-server-limits.cpp'
       - 'test/test-rldp-http-tunnel.cpp'
@@ -192,6 +201,8 @@ jobs:
             "quic-transport-budget",
             "quic-source-share",
             "quic-retry-first",
+            "quic-sender-known-peer-address",
+            "quic-sender-dialed-addresses",
             "quic-ip-allowlist",
             "quic-half-open-allowlist",
             "quic-retry-first-allowlist",

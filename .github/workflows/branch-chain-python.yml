@@ -146,6 +146,7 @@ jobs:
             test-download-refusal-answers test-archive-prefetch test-consensus-retry-backoff test-bridge-retirement \
             test-block-accepter test-rldp2-refusal-lifetime test-overlay-instances \
             test-relay-externals test-custom-overlay-addresses test-isolation-policy test-isolation-mode \
+            test-registry-snapshot test-dht \
             test-startup-catchup-policy test-startup-catchup-importer test-startup-catchup-driver \
             test-startup-catchup-probe test-startup-catchup-manager test-startup-orphan-reconcile \
             test-liteserver-cache test-tl-cli-fixtures test-signing-ledger test-decision-log-restart
@@ -178,12 +179,15 @@ jobs:
 
       # A validator leaves the public network only while every condition holds,
       # returns when one fails or at the operator's word, and is dialled at its
-      # registered address meanwhile.
+      # registered address meanwhile. The node's reader of the registry decides
+      # whether that address counts, and the DHT is off while the node is away.
       - name: Verify validator isolation
         run: |
           ctest --test-dir build --output-on-failure --no-tests=error -R '^test-custom-overlay-addresses$'
           ctest --test-dir build --output-on-failure --no-tests=error -R '^test-isolation-policy$'
           ctest --test-dir build --output-on-failure --no-tests=error -R '^test-isolation-mode$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-registry-snapshot$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-dht$'
 
       # The lite-server query cache bounds the memory it owns: entry count,
       # private copies instead of slab views, idle expiry, oversized bypass.
@@ -219,7 +223,7 @@ jobs:
           cargo test --manifest-path tosctl/src/Cargo.toml -p tl_codegen --lib --locked
           TL_CLI_REVERSE_OUTPUT="$RUNNER_TEMP/tl-reverse.tsv" cargo test --manifest-path tosctl/src/Cargo.toml -p tl_api --test cli_wire_parity --locked
           build/test-tl-cli-fixtures --verify "$RUNNER_TEMP/tl-reverse.tsv"
-          cargo test --manifest-path tosctl/src/Cargo.toml -p control-client --lib production_request_serializers_match_cpp_and_have_complete_coverage --locked
+          cargo test --manifest-path tosctl/src/Cargo.toml -p control-client --lib --locked
           python3 scripts/check-tl-single-source.py . --self-test
           python3 test/tl-cli/check_controls.py --checkout . --target-dir tosctl/src/target --native-tool build/test-tl-cli-fixtures --output-dir build/tl-controls
 
@@ -457,6 +461,12 @@ jobs:
         run: |
           uv sync --no-dev
           uv run test/tostester/generate_tl.py
+
+      # The file of custom overlays gives an isolated validator the address of
+      # its relays. Only a real node with its console shows what survives.
+      - name: Keep custom overlays over commands and restarts
+        timeout-minutes: 10
+        run: uv run python test/integration/test_custom_overlays_config.py --build-dir build
 
       - name: Exercise retained observer churn on seven validators
         timeout-minutes: 8

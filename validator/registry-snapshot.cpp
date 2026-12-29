@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "adnl/quic-endpoints.h"
 #include "block/block-auto.h"
 #include "block/block-parse.h"
 #include "block/block.h"
@@ -126,7 +127,7 @@ td::Status read_row(vm::Dictionary &rows, bool allow_private, RegistryRow &row) 
     return td::Status::OK();
   }
   row.endpoint = endpoint;
-  row.state = endpoint.is_reserved() && !allow_private ? RegistryRow::State::bad_address : RegistryRow::State::ok;
+  row.state = is_dialable(endpoint, allow_private) ? RegistryRow::State::ok : RegistryRow::State::bad_address;
   return td::Status::OK();
 }
 
@@ -135,6 +136,10 @@ td::Bits256 hash_of(const td::Ref<vm::Cell> &cell) {
 }
 
 }  // namespace
+
+bool is_dialable(const td::IPAddress &address, bool allow_private) {
+  return allow_private ? adnl::is_single_host_ipv4(address.get_ipv4()) : !address.is_reserved();
+}
 
 StdSmcAddress RegistryDeployment::address() const {
   auto data = empty_registry_data(salt);

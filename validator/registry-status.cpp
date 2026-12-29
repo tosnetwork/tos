@@ -35,8 +35,8 @@ std::optional<td::IPAddress> advertised_address(const std::vector<adnl::AdnlNode
     }
     const auto &address = it->second[0];
     // An address can be valid without a port: a UDP port plus the QUIC offset may wrap to zero.
-    if (!address.is_valid() || !address.is_ipv4() || address.get_port() == 0 ||
-        (address.is_reserved() && !allow_private) || (result && !(*result == address))) {
+    if (!address.is_valid() || !address.is_ipv4() || address.get_port() == 0 || !is_dialable(address, allow_private) ||
+        (result && !(*result == address))) {
       return std::nullopt;
     }
     result = address;

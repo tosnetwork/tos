@@ -121,9 +121,13 @@ struct RegistrySnapshot : RegistryTable {
 
 const char *registry_status_name(RegistryTable::Status status);
 
+// Whether others can dial an IPv4 address. With `allow_private` that is every address of a single
+// host, which is also what the transport takes when it is limited to the registered addresses.
+bool is_dialable(const td::IPAddress &address, bool allow_private);
+
 struct RegistryReadOptions {
   std::vector<RegistryDeployment> deployments = known_registries();
-  // Accept private and other reserved addresses: a local network has no others.
+  // Accept private and other reserved addresses of a single host: a local network has no others.
   bool allow_private = false;
 };
 

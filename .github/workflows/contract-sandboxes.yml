@@ -45,6 +45,8 @@ on:
       - "tosctl/src/Cargo.lock"
       - "tosctl/src/assembler/**"
       - "tosctl/src/block-json/**"
+      # Parameter 46 as the node judges it, for the decoder of that crate.
+      - "test/conformance/vectors/codec/fixtures/config-param-46.jsonl"
       - "tosctl/src/common/build/**"
       - "tosctl/src/block/**"
       # The token-bridge sandbox compiles these sources when it runs.
@@ -129,6 +131,8 @@ on:
       - "tosctl/src/Cargo.lock"
       - "tosctl/src/assembler/**"
       - "tosctl/src/block-json/**"
+      # Parameter 46 as the node judges it, for the decoder of that crate.
+      - "test/conformance/vectors/codec/fixtures/config-param-46.jsonl"
       - "tosctl/src/common/build/**"
       - "tosctl/src/block/**"
       # The token-bridge sandbox compiles these sources when it runs.
@@ -510,6 +514,11 @@ jobs:
       # so a test outside those filters went stale unnoticed when an opcode was allocated.
       - name: Assembler crate suites
         run: cargo test --manifest-path tosctl/src/Cargo.toml -p tos_assembler --locked --no-fail-fast
+
+      # No other workflow runs a test of this crate. One of them holds the decoder of
+      # configuration parameter 46 against the verdicts of the node.
+      - name: Block JSON crate suites
+        run: cargo test --manifest-path tosctl/src/Cargo.toml -p chain_block_json --locked --no-fail-fast
 
       - name: Service Actor solvency guard controls
         env:

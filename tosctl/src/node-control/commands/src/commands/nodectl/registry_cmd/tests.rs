@@ -370,9 +370,12 @@ async fn nothing_is_paid_to_an_address_the_chain_only_names() {
     let chain = FakeChain::new(row(WALLET, None)).with(|state| state.named = Some(id(OTHER)));
     let error = Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap_err().to_string();
     assert!(error.contains("not a validator registry"), "{error}");
-    chain.change(|state| state.named = None);
-    let error = Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap_err().to_string();
-    assert!(error.contains("no validator registry"), "{error}");
+    // The node reads zero like an absent parameter.
+    for unset in [None, Some([0; 32])] {
+        chain.change(|state| state.named = unset);
+        let error = Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap_err().to_string();
+        assert!(error.contains("no validator registry"), "{error}");
+    }
     assert!(chain.signed().is_empty());
 }
 
