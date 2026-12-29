@@ -210,6 +210,7 @@ pub struct ProvenGetterProvider {
     config: ProofVerifierConfig,
     anchor: AnchorRecord,
     clock: LocalClock,
+    save_material: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ProvenGetterProvider {
@@ -262,12 +263,24 @@ impl ProvenGetterProvider {
         let anchor: AnchorRecord =
             serde_json::from_slice(&text).context("proof anchor file is malformed")?;
         anchor.validate().context("proof anchor file is invalid")?;
-        Ok(Self { config: config.clone(), anchor, clock: Arc::new(system_clock) })
+        Ok(Self {
+            config: config.clone(),
+            anchor,
+            clock: Arc::new(system_clock),
+            save_material: None,
+        })
     }
 
     /// Replaces the local clock live reads are judged against.
     pub fn with_clock(mut self, clock: LocalClock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Keep the proof material of the next read in `directory`, which must not exist yet.
+    /// Another machine can then repeat the read at the same block without a network.
+    pub fn saving_material_to(mut self, directory: PathBuf) -> Self {
+        self.save_material = Some(directory);
         self
     }
 
@@ -440,6 +453,9 @@ impl ProvenGetterProvider {
                 .context("live proven reads need a configured live state file")?;
             command.arg("--state").arg(state);
         }
+        if let Some(directory) = &self.save_material {
+            command.arg("--save-material").arg(directory);
+        }
         command
             .arg("--min-interval-ms")
             .arg(self.config.min_interval_ms.to_string())
@@ -505,9 +521,24 @@ fn refusal_reason(output: &[u8]) -> String {
         reason: String,
     }
     match serde_json::from_slice::<Refusal>(output) {
-        Ok(refusal) => refusal.reason.chars().take(MAX_REFUSAL_REASON_CHARS).collect(),
+        Ok(refusal) => printable(refusal.reason.chars().take(MAX_REFUSAL_REASON_CHARS)),
         Err(_) => "no readable refusal".to_owned(),
     }
+}
+
+/// Text for a terminal. A refusal can quote a file name that another machine chose, and
+/// control or direction characters in it could change what a person sees.
+fn printable(text: impl Iterator<Item = char>) -> String {
+    let mut shown = String::new();
+    for character in text {
+        match character {
+            '"' | '\'' => shown.push(character),
+            // Escapes everything that is not visible: control, direction and other format
+            // characters, line separators and private or unassigned code points.
+            other => shown.extend(other.escape_debug()),
+        }
+    }
+    shown
 }
 
 /// `workchain:hex` for a standard address on a workchain the verifier serves.
@@ -1015,6 +1046,16 @@ fn stack_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_cannot_control_the_terminal() {
+        let reason = "entry \u{1b}[2J\u{9b}\u{7}\n\r\t\\ \u{202e}\u{2066}\u{200f}\u{feff}\u{2028} \"it's\" é";
+        let answer = serde_json::to_vec(&serde_json::json!({ "reason": reason })).unwrap();
+        assert_eq!(
+            refusal_reason(&answer),
+            r#"entry \u{1b}[2J\u{9b}\u{7}\n\r\t\\ \u{202e}\u{2066}\u{200f}\u{feff}\u{2028} "it's" é"#
+        );
+    }
 
     #[test]
     fn method_ids_match_the_vm() {

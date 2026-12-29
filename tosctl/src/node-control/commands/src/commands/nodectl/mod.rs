@@ -49,6 +49,8 @@ pub(crate) mod tx_cmd;
 mod utils;
 pub(crate) mod vote_cmd;
 pub(crate) mod wallet_cmd;
+#[cfg(all(unix, feature = "pq-wallet"))]
+mod wallet_owner_cmd;
 mod wallet_receipt_cmd;
 #[cfg(feature = "pq-wallet")]
 mod wallet_self_pay_cmd;

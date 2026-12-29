@@ -75,6 +75,8 @@ pub enum WalletAction {
     SelfPayRestore(super::wallet_self_pay_cmd::RestoreCmd),
     #[cfg(feature = "pq-wallet")]
     SelfPaySend(super::wallet_self_pay_cmd::SendCmd),
+    #[cfg(all(unix, feature = "pq-wallet"))]
+    Owner(super::wallet_owner_cmd::OwnerCmd),
     /// Restore one enrolled PQ key into an encrypted local Vault
     #[cfg(feature = "pq-wallet")]
     PqRestoreKey(super::wallet_pq_cmd::PqRestoreKeyCmd),
@@ -481,6 +483,8 @@ impl WalletCmd {
             WalletAction::SelfPayRestore(cmd) => cmd.run(&self.config).await,
             #[cfg(feature = "pq-wallet")]
             WalletAction::SelfPaySend(cmd) => cmd.run(&self.config).await,
+            #[cfg(all(unix, feature = "pq-wallet"))]
+            WalletAction::Owner(cmd) => cmd.run(&self.config).await,
             #[cfg(feature = "pq-wallet")]
             WalletAction::PqRestoreKey(cmd) => cmd.run().await,
             #[cfg(feature = "pq-wallet")]

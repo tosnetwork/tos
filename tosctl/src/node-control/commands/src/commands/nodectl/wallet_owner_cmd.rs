@@ -1,0 +1,1240 @@
+// Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
+//! Orders of a pool owner, signed on a machine without a network.
+//!
+//! `prepare` (online) reads proven state and writes a request with its proofs. `sign`
+//! (offline) checks the proofs, rebuilds the request from its own files, shows it, and
+//! signs. `submit` (online) sends the signed bytes and reads the result at the account the
+//! order was meant for.
+
+use super::wallet_self_pay_cmd::{
+    bind_submission_pin, check_auth_policy, check_chain, fixed_hex, payment_fee_reserve,
+    payment_state, primary_role, read_identity, require_payment_balance, role_id, unused_output,
+};
+use anyhow::{Context, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use chain_block::{
+    AccountStatus, Cell, Deserializable, Message, MsgAddressInt, SliceData, read_single_root_boc,
+    write_boc,
+};
+use chain_rpc_client::v2::{client_json_rpc::ClientJsonRpc, data_models::RelayNetworkDomainPin};
+use common::app_config::ProofVerifierConfig;
+use contracts::{
+    MasterchainCheckpoint,
+    agent_account_auth::read_byte_chain,
+    owner_order_receipts::{
+        TargetStep, Verdict, WalletStep, follow_step, target_step, wallet_step,
+    },
+    owner_orders::{
+        BuiltOrder, DEFAULT_CHANGE_ATTACH, DEFAULT_VALIDITY_SECONDS, DEFAULT_WITHDRAW_ATTACH,
+        OwnerOrder, OwnerWallet, PoolState, RequestTerms, check_against_pool, check_name,
+        check_signing_time, describe, new_deadline, pool_state, require_same_request, tos,
+    },
+    proven_getters::{LocalClock, ProvenAccountState, ProvenGetterProvider, ReadPolicy},
+    proven_transactions::ProvenTransaction,
+    signing_ledger::{Fate, LedgerWallet, SignedRecord, SigningLedger, WalletObservation, fate},
+    wallet_self_pay::{self, PaymentRole, Profile, WalletState},
+};
+use secrets_vault::{private_file::write_private_atomic, vault_builder::SecretVaultBuilder};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    fs::File,
+    io::{BufRead, IsTerminal, Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use wallet_pq_signer::{Purpose, Role, vault};
+use zeroize::Zeroizing;
+
+const CONFIG_SCHEMA: &str = "tos-owner-config-v1";
+const REQUEST_SCHEMA: &str = "tos-owner-request-v1";
+const SIGNED_SCHEMA: &str = "tos-owner-signed-v1";
+const REQUEST_FILE: &str = "request.json";
+const WALLET_PROOF: &str = "wallet-proof";
+const POOL_PROOF: &str = "pool-proof";
+/// A request and a signed message are a few kilobytes.
+const MAX_JSON_BYTES: u64 = 1 << 20;
+/// Network identity, version and every price an order depends on.
+const CONFIG_PARAMS: [u32; 6] = [8, 18, 19, 21, 24, 25];
+/// The same with the AUTH policy. The wallet contract reads it for the daily key only, so
+/// an order of the rescue key must not depend on its presence or content.
+const CONFIG_PARAMS_WITH_POLICY: [u32; 7] = [8, 18, 19, 21, 24, 25, 48];
+const EXPIRED: &str = "the deadline passed and the wallet never used the request; prepare it again";
+const HISTORY_LIMIT: u32 = 256;
+/// What the owner types to start a ledger. It is not a possible operation id.
+const NEW_LEDGER_ANSWER: &str = "new ledger";
+const NEW_LEDGER_WARNING: &str = "\
+This machine has no record of what was signed for this wallet. If its orders were signed on
+another machine, or with a ledger that is lost, stop and copy the current ledger to this
+machine. Without that ledger, wait until the deadline of every earlier signature has passed
+(at most 3600 s after it was made), and check on the chain what was executed. Otherwise one
+payment can be made twice.";
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, clap::Args)]
+#[command(about = "Pool orders of a Quantum self-pay wallet, signed offline")]
+pub struct OwnerCmd {
+    #[command(subcommand)]
+    action: OwnerAction,
+}
+
+#[derive(Clone, clap::Subcommand)]
+enum OwnerAction {
+    /// Online: write a signing request with the proofs it rests on
+    Prepare(PrepareCmd),
+    /// Offline: check a request, show it, and sign it
+    Sign(SignCmd),
+    /// Online: send a signed order and read its result at the target account
+    Submit(SubmitCmd),
+}
+
+#[derive(Clone, clap::Args)]
+struct TrustedFiles {
+    /// The wallet's enrolled identity with the list of its pools.
+    #[arg(long)]
+    quantum_identity: PathBuf,
+    /// This machine's own owner configuration.
+    #[arg(long)]
+    owner_config: PathBuf,
+}
+
+#[derive(Clone, clap::Args)]
+struct PrepareCmd {
+    #[command(flatten)]
+    files: TrustedFiles,
+    /// Your name for this piece of business. The signing ledger never pays one operation
+    /// twice; the name is bound by the ledger, not by the signature.
+    #[arg(long)]
+    operation: String,
+    /// New directory for the request.
+    #[arg(long)]
+    output: PathBuf,
+    /// Seconds the signature stays valid after the proven state.
+    #[arg(long, default_value_t = DEFAULT_VALIDITY_SECONDS)]
+    valid_for: u32,
+    /// Ask for the rescue key's signature instead of the daily key's.
+    #[arg(long)]
+    rescue: bool,
+    /// Start a signing ledger. Only when no earlier signature of this wallet, made on any
+    /// machine, can still be used.
+    #[arg(long)]
+    new_ledger: bool,
+    #[command(subcommand)]
+    order: OrderArgs,
+}
+
+#[derive(Clone, clap::Args)]
+struct SignCmd {
+    #[command(flatten)]
+    files: TrustedFiles,
+    /// The request directory written by `prepare`.
+    #[arg(long)]
+    request: PathBuf,
+    /// New file for the signed order.
+    #[arg(long)]
+    output: PathBuf,
+    /// Start a signing ledger. Only when no earlier signature of this wallet, made on any
+    /// machine, can still be used.
+    #[arg(long)]
+    new_ledger: bool,
+}
+
+#[derive(Clone, clap::Args)]
+struct SubmitCmd {
+    #[command(flatten)]
+    files: TrustedFiles,
+    /// The file written by `sign`.
+    #[arg(long)]
+    signed: PathBuf,
+    /// How long to wait for the result. Run the command again to continue.
+    #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..=7200))]
+    wait_seconds: u64,
+}
+
+const AMOUNT: std::ops::RangeFrom<u64> = 1..;
+
+#[derive(Clone, clap::Subcommand)]
+enum OrderArgs {
+    /// Deploy a pool of the identity file with its first deposit
+    DeployPool {
+        #[arg(long)]
+        pool: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(AMOUNT))]
+        amount_nanotos: u64,
+    },
+    /// Add principal to a pool
+    Deposit {
+        #[arg(long)]
+        pool: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(AMOUNT))]
+        amount_nanotos: u64,
+    },
+    /// Take principal back; the pool always pays this wallet
+    Withdraw {
+        #[arg(long)]
+        pool: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(AMOUNT))]
+        amount_nanotos: u64,
+        #[arg(long, default_value_t = DEFAULT_WITHDRAW_ATTACH)]
+        attach_nanotos: u64,
+    },
+    /// Name another operator in the pool
+    ChangeOperator {
+        #[arg(long)]
+        pool: String,
+        #[arg(long, allow_hyphen_values = true)]
+        new_operator: String,
+        #[arg(long, default_value_t = DEFAULT_CHANGE_ATTACH)]
+        attach_nanotos: u64,
+    },
+    /// Pay an account in workchain 0
+    Transfer {
+        #[arg(long)]
+        to: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(AMOUNT))]
+        amount_nanotos: u64,
+    },
+}
+
+impl From<&OrderArgs> for OwnerOrder {
+    fn from(args: &OrderArgs) -> Self {
+        match args.clone() {
+            OrderArgs::DeployPool { pool, amount_nanotos } => {
+                Self::DeployPool { pool, amount_nanotos }
+            }
+            OrderArgs::Deposit { pool, amount_nanotos } => Self::Deposit { pool, amount_nanotos },
+            OrderArgs::Withdraw { pool, amount_nanotos, attach_nanotos } => {
+                Self::Withdraw { pool, amount_nanotos, attach_nanotos }
+            }
+            OrderArgs::ChangeOperator { pool, new_operator, attach_nanotos } => {
+                Self::ChangeOperator { pool, new_operator, attach_nanotos }
+            }
+            OrderArgs::Transfer { to, amount_nanotos } => {
+                Self::Transfer { recipient: to, amount_nanotos }
+            }
+        }
+    }
+}
+
+/// What one machine trusts, provisioned by the owner. Nothing in it comes from a request.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerConfig {
+    schema: String,
+    global_id: i32,
+    namespace: String,
+    ledger: PathBuf,
+    proof: ProofSection,
+    /// Only on the online machine. Its presence makes `sign` refuse the configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    online: Option<OnlineSection>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProofSection {
+    executable: PathBuf,
+    anchor_file: PathBuf,
+    timeout_seconds: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OnlineSection {
+    liteserver_config: PathBuf,
+    live_state_file: PathBuf,
+    live_max_age_seconds: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    seqno: u32,
+    root_hash: String,
+    file_hash: String,
+}
+
+impl From<&Checkpoint> for MasterchainCheckpoint {
+    fn from(value: &Checkpoint) -> Self {
+        Self {
+            seqno: value.seqno,
+            root_hash: value.root_hash.clone(),
+            file_hash: value.file_hash.clone(),
+        }
+    }
+}
+
+/// Who signs, and for which point of the wallet's history.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Terms {
+    rescue: bool,
+    authority_hash: String,
+    epoch: u64,
+    nonce: u64,
+    deadline: u32,
+}
+
+impl Terms {
+    fn parse(&self) -> anyhow::Result<RequestTerms> {
+        let authority_hash = fixed_hex(&self.authority_hash, "authority hash")?;
+        // The ledger and the proven state compare this text: one hash has one spelling.
+        ensure!(
+            self.authority_hash == hex::encode(authority_hash),
+            "authority hash must be in lowercase hex"
+        );
+        Ok(RequestTerms {
+            role: payment_role(self.rescue),
+            authority_hash,
+            epoch: self.epoch,
+            nonce: self.nonce,
+            deadline: self.deadline,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RequestFile {
+    schema: String,
+    operation: String,
+    order: OwnerOrder,
+    terms: Terms,
+    checkpoint: Checkpoint,
+    request_boc: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SignedFile {
+    schema: String,
+    operation: String,
+    order: OwnerOrder,
+    terms: Terms,
+    message_boc: String,
+}
+
+fn payment_role(rescue: bool) -> PaymentRole {
+    if rescue { PaymentRole::Rescue } else { PaymentRole::Primary }
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+    // Without O_NONBLOCK, opening a pipe would wait for its other end.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot open {path:?}"))?;
+    ensure!(file.metadata()?.is_file(), "{path:?} is not a regular file");
+    let mut bytes = Vec::new();
+    file.take(MAX_JSON_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
+    ensure!(
+        u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_JSON_BYTES),
+        "{path:?} is too large"
+    );
+    serde_json::from_slice(&bytes)
+        .map_err(|error| anyhow::anyhow!("cannot read {path:?}: {}", place(&error)))
+}
+
+/// Where a file does not parse. The parser's own message can quote the file, and a file
+/// named by mistake may hold a secret.
+fn place(error: &serde_json::Error) -> String {
+    format!("unexpected content at line {} column {}", error.line(), error.column())
+}
+
+/// These orders take keys from a vault in a local file only. The URL holds the vault's
+/// password, so no message repeats any part of it.
+fn require_file_vault(url: &str) -> anyhow::Result<()> {
+    let paths = SecretVaultBuilder::file_persistence_paths(url).map_err(|_| {
+        anyhow::anyhow!(
+            "VAULT_URL is not a valid vault address, or the vault's directory or one above \
+                 it can be written by other users"
+        )
+    })?;
+    ensure!(
+        paths.is_some(),
+        "VAULT_URL must name a vault in a local file (file://) for owner orders"
+    );
+    Ok(())
+}
+
+fn vault_url() -> anyhow::Result<Option<Zeroizing<String>>> {
+    Ok(SecretVaultBuilder::read_url_from_env()
+        .map_err(|_| anyhow::anyhow!("VAULT_URL is not valid text"))?
+        .map(Zeroizing::new))
+}
+
+fn system_clock() -> LocalClock {
+    Arc::new(|| {
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .ok()
+            .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+            .unwrap_or(0)
+    })
+}
+
+fn seconds(clock: &LocalClock) -> anyhow::Result<u64> {
+    let now = u64::try_from(clock()).context("this machine's clock is wrong")?;
+    ensure!(now > 0, "this machine's clock cannot be read");
+    Ok(now)
+}
+
+/// The owner's own files, checked against each other.
+struct Trusted {
+    wallet: OwnerWallet,
+    config: OwnerConfig,
+    clock: LocalClock,
+}
+
+impl Trusted {
+    fn load(files: &TrustedFiles, clock: LocalClock) -> anyhow::Result<Self> {
+        let config: OwnerConfig = read_json(&files.owner_config)?;
+        ensure!(config.schema == CONFIG_SCHEMA, "unsupported owner configuration format");
+        let identity = read_identity(&files.quantum_identity).map_err(|error| {
+            match error.downcast_ref::<serde_json::Error>() {
+                Some(error) => anyhow::anyhow!("cannot read the identity file: {}", place(error)),
+                None => error,
+            }
+        })?;
+        let birth = identity.birth()?;
+        ensure!(
+            birth.global_id == config.global_id
+                && birth.namespace == fixed_hex(&config.namespace, "namespace")?,
+            "the identity file and the owner configuration name different networks"
+        );
+        let wallet = OwnerWallet::new(birth, identity.pools)?;
+        ensure!(
+            wallet.address().to_string() == identity.address,
+            "the identity file names another wallet"
+        );
+        Ok(Self { wallet, config, clock })
+    }
+
+    fn ledger(&self, create: bool) -> anyhow::Result<SigningLedger> {
+        let birth = self.wallet.birth();
+        let wallet = LedgerWallet {
+            address: self.wallet.address().to_string(),
+            global_id: birth.global_id,
+            namespace: hex::encode(birth.namespace),
+        };
+        SigningLedger::open(&self.config.ledger, &wallet, create)
+    }
+
+    fn online(&self) -> anyhow::Result<ProvenGetterProvider> {
+        let online = self
+            .config
+            .online
+            .as_ref()
+            .context("this command needs the 'online' section of the owner configuration")?;
+        self.provider(ProofVerifierConfig {
+            executable: self.config.proof.executable.clone(),
+            anchor_file: self.config.proof.anchor_file.clone(),
+            liteserver_config: Some(online.liteserver_config.clone()),
+            material_dir: None,
+            live_state_file: Some(online.live_state_file.clone()),
+            live_max_age_seconds: Some(online.live_max_age_seconds),
+            timeout_seconds: self.config.proof.timeout_seconds,
+            min_interval_ms: 200,
+        })
+    }
+
+    /// A verifier that only reads files. It has no lite server it could ask.
+    fn offline(&self, material: PathBuf) -> anyhow::Result<ProvenGetterProvider> {
+        self.provider(ProofVerifierConfig {
+            executable: self.config.proof.executable.clone(),
+            anchor_file: self.config.proof.anchor_file.clone(),
+            liteserver_config: None,
+            material_dir: Some(material),
+            live_state_file: None,
+            live_max_age_seconds: None,
+            timeout_seconds: self.config.proof.timeout_seconds,
+            min_interval_ms: 200,
+        })
+    }
+
+    fn provider(&self, config: ProofVerifierConfig) -> anyhow::Result<ProvenGetterProvider> {
+        Ok(ProvenGetterProvider::new(&config)?.with_clock(self.clock.clone()))
+    }
+
+    /// The wallet's proven state as the ledger keeps it.
+    fn observation(&self, state: &ProvenAccountState) -> anyhow::Result<WalletObservation> {
+        let evidence = state.evidence();
+        let birth_authority =
+            self.wallet.init().data().context("birth state has no data")?.reference(0)?;
+        let (active, authority, epoch, primary_nonce, rescue_nonce) = match state.account().status()
+        {
+            AccountStatus::AccStateUninit => (false, birth_authority, 0, 0, 0),
+            AccountStatus::AccStateActive => {
+                ensure!(
+                    state.account().get_code() == self.wallet.init().code().cloned(),
+                    "unexpected deployed Quantum wallet code"
+                );
+                let data = state.account().get_data().context("wallet data is missing")?;
+                let stored = WalletState::read(data)?;
+                (true, stored.authority, stored.epoch, stored.primary_nonce, stored.rescue_nonce)
+            }
+            AccountStatus::AccStateFrozen | AccountStatus::AccStateNonexist => {
+                bail!("the wallet is absent or frozen")
+            }
+        };
+        Ok(WalletObservation {
+            seqno: evidence.checkpoint.seqno,
+            root_hash: evidence.checkpoint.root_hash.clone(),
+            file_hash: evidence.checkpoint.file_hash.clone(),
+            account_utime: evidence.account.gen_utime,
+            active,
+            authority_hash: hex::encode(authority.repr_hash().as_array()),
+            epoch,
+            primary_nonce,
+            rescue_nonce,
+        })
+    }
+
+    /// Build the request an order needs in the proven state, and check everything about
+    /// it that the state can answer. `prepare` and `sign` both do exactly this.
+    fn evaluate(
+        &self,
+        operation: &str,
+        order: &OwnerOrder,
+        rescue: bool,
+        deadline: u32,
+        wallet: &ProvenAccountState,
+        pool: Option<&ProvenAccountState>,
+    ) -> anyhow::Result<Evaluated> {
+        let birth = self.wallet.birth();
+        let role = payment_role(rescue);
+        check_chain(wallet, birth, role)?;
+        match role {
+            PaymentRole::Primary => check_auth_policy(wallet, birth, deadline)?,
+            PaymentRole::Rescue => {}
+        }
+        let state = self.observation(wallet)?;
+        if state.active {
+            // The keys must still be the enrolled ones; an owner whose keys were replaced
+            // has a new authority, which this identity file does not describe.
+            let authority =
+                self.wallet.init().data().context("birth state has no data")?.reference(0)?;
+            payment_state(
+                wallet.account().get_data().context("wallet data is missing")?,
+                birth,
+                &authority,
+                role,
+            )?;
+        }
+        let slot = state.slot(role.into());
+        let terms = Terms {
+            rescue,
+            authority_hash: slot.authority_hash.clone(),
+            epoch: slot.epoch,
+            nonce: slot.nonce,
+            deadline,
+        };
+        let (built, request) = self.wallet.request(operation, order, &terms.parse()?)?;
+        let pool = if order.needs_deployed_pool() {
+            let pool = pool.context("this order needs a proof of the pool")?;
+            wallet.require_same_checkpoint(pool)?;
+            let pool = pool_state(pool.account(), &built.destination, self.wallet.address())?;
+            check_against_pool(order, &pool)?;
+            Some(pool)
+        } else {
+            None
+        };
+        let balance: u128 =
+            wallet.evidence().account.balance.parse().context("invalid proven wallet balance")?;
+        let (signer, _) = signing_keys(birth.profile, role)?;
+        let reserve = payment_fee_reserve(
+            wallet,
+            deadline,
+            &request,
+            (!state.active).then(|| self.wallet.init()),
+            &built.payment,
+            &built.destination,
+            u64::try_from(signer.signature_bytes())?,
+        )?;
+        require_payment_balance(balance, built.value, reserve)?;
+        Ok(Evaluated { built, request, terms, state, balance, pool })
+    }
+}
+
+struct Evaluated {
+    built: BuiltOrder,
+    request: Cell,
+    terms: Terms,
+    state: WalletObservation,
+    balance: u128,
+    pool: Option<PoolState>,
+}
+
+fn signing_keys(profile: Profile, role: PaymentRole) -> anyhow::Result<(Role, Purpose)> {
+    match (role, profile) {
+        (PaymentRole::Primary, profile) => Ok((primary_role(profile), Purpose::SelfPay)),
+        (PaymentRole::Rescue, Profile::MlDsa87) => Ok((Role::Rescue, Purpose::SelfPayV2Rescue)),
+        (PaymentRole::Rescue, Profile::MlDsa65) => Ok((Role::Rescue, Purpose::SelfPayV3Rescue)),
+        (PaymentRole::Rescue, Profile::MlDsa44) => {
+            bail!("this wallet version cannot sign an order with the rescue key")
+        }
+    }
+}
+
+/// The older of the two block times a wallet proof has.
+fn proof_time(state: &ProvenAccountState) -> u32 {
+    state.evidence().block_gen_utime.min(state.evidence().account.gen_utime)
+}
+
+fn hash_text(cell: &Cell) -> String {
+    hex::encode(cell.repr_hash().as_array())
+}
+
+impl OwnerCmd {
+    pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
+        self.run_with(config_path, vault_url()?).await
+    }
+
+    async fn run_with(
+        &self,
+        config_path: &str,
+        url: Option<Zeroizing<String>>,
+    ) -> anyhow::Result<()> {
+        if let Some(url) = &url {
+            require_file_vault(url)?;
+        }
+        match &self.action {
+            OwnerAction::Prepare(cmd) => prepare(cmd, system_clock()).await,
+            OwnerAction::Sign(cmd) => {
+                let url = url.context("VAULT_URL is not set")?;
+                sign(cmd, system_clock(), &url, confirm_at_terminal).await
+            }
+            OwnerAction::Submit(cmd) => {
+                let app = common::app_config::AppConfig::load(Path::new(config_path))?;
+                let rpc = super::utils::try_create_rpc_client(&app).await?;
+                let outcome = submit(cmd, system_clock(), &rpc, Duration::from_secs(5)).await?;
+                println!("{}", serde_json::to_string(&outcome)?);
+                ensure!(
+                    outcome.result == OrderResult::Confirmed,
+                    "the order is not confirmed: {}",
+                    outcome.detail
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
+    let trusted = Trusted::load(&cmd.files, clock)?;
+    let order = OwnerOrder::from(&cmd.order);
+    let planned = trusted.wallet.build(&cmd.operation, &order)?;
+    let output = unused_output(&cmd.output)?;
+    if cmd.new_ledger {
+        // Nothing is signed here, so this machine is only told what it does not know.
+        eprintln!("{NEW_LEDGER_WARNING}");
+    }
+    let mut ledger = trusted.ledger(cmd.new_ledger)?;
+    let address = trusted.wallet.address();
+
+    // The live read establishes the newest block; the second read keeps the proof of
+    // exactly that block for the machine that signs.
+    let live =
+        trusted.online()?.read_funded_account_with_config(address, &[], &ReadPolicy::Live).await?;
+    let checkpoint = live.evidence().checkpoint.clone();
+    let at = ReadPolicy::Historical(checkpoint.clone());
+    let parent = output.parent().context("the output names no directory")?;
+    // The rescue key works without the AUTH policy; its proof is added when there is one.
+    let params: &[u32] = if cmd.rescue
+        && trusted
+            .online()?
+            .read_funded_account_with_config(address, &CONFIG_PARAMS_WITH_POLICY, &at)
+            .await
+            .is_err()
+    {
+        &CONFIG_PARAMS
+    } else {
+        &CONFIG_PARAMS_WITH_POLICY
+    };
+    let bundle = tempfile::Builder::new().prefix(".owner-request-").tempdir_in(parent)?;
+    let wallet = trusted
+        .online()?
+        .saving_material_to(bundle.path().join(WALLET_PROOF))
+        .read_funded_account_with_config(address, params, &at)
+        .await?;
+    let pool = if order.needs_deployed_pool() {
+        let provider = trusted.online()?.saving_material_to(bundle.path().join(POOL_PROOF));
+        let pool = provider.read_account(&planned.destination, &at).await;
+        Some(pool.context("cannot prove that the pool is deployed")?)
+    } else {
+        None
+    };
+    check_destination(&trusted, &order, &planned, &at).await?;
+
+    let deadline = new_deadline(proof_time(&wallet), cmd.valid_for)?;
+    let evaluated =
+        trusted.evaluate(&cmd.operation, &order, cmd.rescue, deadline, &wallet, pool.as_ref())?;
+    ledger.observe(&evaluated.state)?;
+    let slot = evaluated.state.slot(payment_role(cmd.rescue).into());
+    ledger.admit(&cmd.operation, &order, &slot)?;
+
+    let request = RequestFile {
+        schema: REQUEST_SCHEMA.to_owned(),
+        operation: cmd.operation.clone(),
+        order,
+        terms: evaluated.terms.clone(),
+        checkpoint: Checkpoint {
+            seqno: checkpoint.seqno,
+            root_hash: checkpoint.root_hash,
+            file_hash: checkpoint.file_hash,
+        },
+        request_boc: STANDARD.encode(write_boc(&evaluated.request)?),
+    };
+    let mut file = File::create_new(bundle.path().join(REQUEST_FILE))?;
+    file.write_all(&serde_json::to_vec_pretty(&request)?)?;
+    file.sync_all()?;
+    unused_output(&output)?;
+    std::fs::rename(bundle.path(), &output).context("cannot place the request directory")?;
+    File::open(parent)?.sync_all()?;
+    println!("request {}", output.display());
+    println!("request_hash {}", hash_text(&evaluated.request));
+    println!("deadline {deadline}");
+    Ok(())
+}
+
+/// Questions about the target that only save a wasted order. The signing machine cannot
+/// ask them, and nothing depends on their answers.
+async fn check_destination(
+    trusted: &Trusted,
+    order: &OwnerOrder,
+    planned: &BuiltOrder,
+    at: &ReadPolicy,
+) -> anyhow::Result<()> {
+    match order {
+        OwnerOrder::Transfer { .. } => {
+            trusted.online()?.read_account(&planned.destination, at).await.context(
+                "the recipient is not proven to be an active account; the transfer would come back",
+            )?;
+        }
+        OwnerOrder::DeployPool { .. } => {
+            let read = trusted.online()?.read_account(&planned.destination, at).await;
+            ensure!(read.is_err(), "this pool is already deployed; use a deposit");
+        }
+        OwnerOrder::Deposit { .. }
+        | OwnerOrder::Withdraw { .. }
+        | OwnerOrder::ChangeOperator { .. } => {}
+    }
+    Ok(())
+}
+
+/// Read the expected answer from the terminal. There is no option that replaces this.
+fn confirm_at_terminal(expected: &str) -> anyhow::Result<()> {
+    let stdin = std::io::stdin();
+    ensure!(stdin.is_terminal(), "signing needs a person at a terminal");
+    print!("> ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    stdin.lock().take(256).read_line(&mut line)?;
+    ensure!(line.trim_end_matches(['\r', '\n']) == expected, "not confirmed; nothing was signed");
+    Ok(())
+}
+
+async fn sign(
+    cmd: &SignCmd,
+    clock: LocalClock,
+    vault_url: &str,
+    mut confirm: impl FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let trusted = Trusted::load(&cmd.files, clock)?;
+    ensure!(
+        trusted.config.online.is_none(),
+        "this owner configuration has an 'online' section; sign on the offline machine"
+    );
+    require_file_vault(vault_url)?;
+    let output = unused_output(&cmd.output)?;
+    // The verifier takes absolute paths only.
+    let directory = cmd.request.canonicalize().context("cannot open the request directory")?;
+    let request: RequestFile = read_json(&directory.join(REQUEST_FILE))?;
+    ensure!(request.schema == REQUEST_SCHEMA, "unsupported request format");
+    check_name(&request.operation, "the operation id")?;
+    let received = STANDARD.decode(&request.request_boc).context("invalid request encoding")?;
+    if cmd.new_ledger {
+        println!("\n{NEW_LEDGER_WARNING}\n");
+        println!("Type '{NEW_LEDGER_ANSWER}' to start a ledger, or anything else to stop.");
+        confirm(NEW_LEDGER_ANSWER)?;
+    }
+    let mut ledger = trusted.ledger(cmd.new_ledger)?;
+
+    let at = ReadPolicy::Historical((&request.checkpoint).into());
+    let read = async |params: &[u32]| {
+        trusted
+            .offline(directory.join(WALLET_PROOF))?
+            .read_funded_account_with_config(trusted.wallet.address(), params, &at)
+            .await
+            .context("the proof of the wallet does not hold")
+    };
+    let wallet = if request.terms.rescue {
+        // A missing or unproven AUTH policy is shown, and does not stop the rescue key.
+        match read(&CONFIG_PARAMS_WITH_POLICY).await {
+            Ok(wallet) => wallet,
+            Err(_) => read(&CONFIG_PARAMS).await?,
+        }
+    } else {
+        read(&CONFIG_PARAMS_WITH_POLICY).await?
+    };
+    let pool = if request.order.needs_deployed_pool() {
+        let address = trusted.wallet.build(&request.operation, &request.order)?.destination;
+        let provider = trusted.offline(directory.join(POOL_PROOF))?;
+        let pool = provider.read_account(&address, &at).await;
+        Some(pool.context("the proof of the pool does not hold")?)
+    } else {
+        None
+    };
+    let evaluated = trusted.evaluate(
+        &request.operation,
+        &request.order,
+        request.terms.rescue,
+        request.terms.deadline,
+        &wallet,
+        pool.as_ref(),
+    )?;
+    ensure!(
+        request.terms == evaluated.terms,
+        "the request is not for the wallet state its proof shows"
+    );
+    require_same_request(&received, &evaluated.request)?;
+
+    let request_hash = hash_text(&evaluated.request);
+    if let Some(record) = ledger.stored(&request_hash, &request.operation, &request.order)? {
+        // The same bytes again, whatever the clock says: they add no new authority.
+        let signed = signed_file(&request, record.message_boc.clone());
+        write_private_atomic(&output, &serde_json::to_vec_pretty(&signed)?)?;
+        println!("already signed; wrote the recorded message to {}", output.display());
+        return Ok(());
+    }
+    ledger.observe(&evaluated.state)?;
+    let role = payment_role(request.terms.rescue);
+    let slot = evaluated.state.slot(role.into());
+    ledger.admit(&request.operation, &request.order, &slot)?;
+
+    let time = proof_time(&wallet);
+    let now = seconds(&trusted.clock)?;
+    check_signing_time(request.terms.deadline, time, now)?;
+    print!("{}", screen(&trusted, &request.operation, &evaluated, &wallet, &request_hash, now));
+    println!("Type the operation id to sign, or anything else to stop.");
+    confirm(&request.operation)?;
+    // The person may have taken a while.
+    check_signing_time(request.terms.deadline, time, seconds(&trusted.clock)?)?;
+
+    let birth = trusted.wallet.birth();
+    let (signer_role, purpose) = signing_keys(birth.profile, role)?;
+    let key = match role {
+        PaymentRole::Primary => birth.primary_key.as_slice(),
+        PaymentRole::Rescue => birth.rescue_key.as_slice(),
+    };
+    let store = SecretVaultBuilder::from_url(vault_url).await.map_err(|_| {
+        anyhow::anyhow!("cannot open the vault: wrong password, damaged file, or in use")
+    })?;
+    let signature = {
+        let id = role_id(&trusted.wallet.address().to_string(), signer_role);
+        let mut signer = vault::load_bound(&store, &id, signer_role, key).await?;
+        signer.sign_bound(signer_role, key, purpose, evaluated.request.repr_hash().as_array())?
+    };
+    let message = wallet_self_pay::external(
+        birth.profile,
+        role,
+        trusted.wallet.address().clone(),
+        evaluated.request,
+        &signature,
+        (!evaluated.state.active).then(|| trusted.wallet.init().clone()),
+    )?;
+    let message_boc = STANDARD.encode(write_boc(&message)?);
+    ledger.record(SignedRecord {
+        operation: request.operation.clone(),
+        order: request.order.clone(),
+        slot,
+        deadline: request.terms.deadline,
+        request_hash,
+        message_boc: message_boc.clone(),
+        proven_expired: false,
+        adopted: false,
+    })?;
+    write_private_atomic(
+        &output,
+        &serde_json::to_vec_pretty(&signed_file(&request, message_boc))?,
+    )?;
+    println!("signed {}", output.display());
+    println!("message_hash {}", hash_text(&message));
+    Ok(())
+}
+
+fn signed_file(request: &RequestFile, message_boc: String) -> SignedFile {
+    SignedFile {
+        schema: SIGNED_SCHEMA.to_owned(),
+        operation: request.operation.clone(),
+        order: request.order.clone(),
+        terms: request.terms.clone(),
+        message_boc,
+    }
+}
+
+/// What the owner approves. Every value is rebuilt or proven; the only words taken from
+/// the request are the operation id and the pool name, which the identity file also has.
+fn screen(
+    trusted: &Trusted,
+    operation: &str,
+    evaluated: &Evaluated,
+    wallet: &ProvenAccountState,
+    request_hash: &str,
+    now: u64,
+) -> String {
+    let terms = &evaluated.terms;
+    let birth = trusted.wallet.birth();
+    let mut lines = vec![("operation", operation.to_owned())];
+    lines.extend(describe(&evaluated.built, trusted.wallet.address()));
+    lines.push(("wallet", trusted.wallet.address().to_string()));
+    lines.push(("network", format!("{} {}", birth.global_id, hex::encode(birth.namespace))));
+    lines.push(("key", if terms.rescue { "rescue" } else { "daily" }.to_owned()));
+    if terms.rescue
+        && let Some(note) = policy_note(wallet, &birth.namespace)
+    {
+        lines.push(("NOTE", note));
+    }
+    lines.push(("epoch and nonce", format!("{} {}", terms.epoch, terms.nonce)));
+    lines.push((
+        "deadline",
+        format!(
+            "{} (in {} s)",
+            utc(u64::from(terms.deadline)),
+            u64::from(terms.deadline).saturating_sub(now)
+        ),
+    ));
+    let evidence = wallet.evidence();
+    let time = u64::from(proof_time(wallet));
+    lines.push((
+        "state read at",
+        format!(
+            "{}, {} s ago, block {}; it may have changed since",
+            utc(time),
+            now.saturating_sub(time),
+            evidence.checkpoint.seqno
+        ),
+    ));
+    lines.push(("wallet balance then", tos(evaluated.balance)));
+    if !evaluated.state.active {
+        lines.push(("first use", "this order also activates the wallet".to_owned()));
+    }
+    match &evaluated.pool {
+        Some(pool) => {
+            lines.push(("pool balance then", tos(pool.balance)));
+            lines.push(("pool operator then", pool.operator.to_string()));
+            if let OwnerOrder::Withdraw { amount_nanotos, .. } = &evaluated.built.order {
+                lines.push(("pool can pay", tos(pool.available())));
+                if u128::from(*amount_nanotos) > pool.available() {
+                    lines.push(("NOTE", "the pool will pay less than requested".to_owned()));
+                }
+            }
+        }
+        None => {
+            if evaluated.built.pool.is_some() {
+                lines.push(("pool state", "not proven; expected before a deployment".to_owned()));
+            }
+        }
+    }
+    lines.push(("request hash", request_hash.to_owned()));
+    let mut text = String::from("\n");
+    for (name, value) in lines {
+        text.push_str(&format!("{name:>20}  {value}\n"));
+    }
+    text.push('\n');
+    text
+}
+
+/// What the owner should know about the AUTH policy when the rescue key signs without it.
+fn policy_note(wallet: &ProvenAccountState, namespace: &[u8; 32]) -> Option<String> {
+    let Some(cell) = wallet.config_param(48) else {
+        return Some("the network's AUTH policy is not proven; this key does not need it".into());
+    };
+    let tag = SliceData::load_cell(cell.clone()).and_then(|mut policy| {
+        policy.get_next_byte()?;
+        policy.get_next_u256()
+    });
+    match tag {
+        Ok(tag) if tag == *namespace => None,
+        Ok(tag) => Some(format!(
+            "the network's AUTH tag is {}, not this wallet's; this key does not depend on it",
+            hex::encode(tag)
+        )),
+        Err(_) => Some("the network's AUTH policy is unreadable; this key does not need it".into()),
+    }
+}
+
+/// Seconds since 1970 as a UTC date and time.
+fn utc(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let rest = seconds % 86_400;
+    // Civil date from a day count, with years that begin in March.
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let day_of_era = shifted % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OrderResult {
+    Confirmed,
+    Failed,
+    /// The deadline passed and the request was never used.
+    Expired,
+    /// The evidence does not decide it. Run `submit` again with the same file.
+    Unknown,
+}
+
+#[derive(Debug, Serialize)]
+struct Outcome {
+    operation: String,
+    message_hash: String,
+    result: OrderResult,
+    detail: String,
+}
+
+/// A signed order as this machine built it again.
+struct Rebuilt {
+    built: BuiltOrder,
+    request: Cell,
+    message: Cell,
+    /// The message as it is sent.
+    bytes: Vec<u8>,
+}
+
+/// Rebuild the complete signed message from the order and its signature, and refuse a
+/// file whose message is not exactly that.
+fn check_signed(trusted: &Trusted, signed: &SignedFile) -> anyhow::Result<Rebuilt> {
+    ensure!(signed.schema == SIGNED_SCHEMA, "unsupported signed order format");
+    let terms = signed.terms.parse()?;
+    let (built, request) = trusted.wallet.request(&signed.operation, &signed.order, &terms)?;
+    let bytes = STANDARD.decode(&signed.message_boc).context("invalid message encoding")?;
+    let root = read_single_root_boc(&bytes)?;
+    let message = Message::construct_from_cell(root)?;
+    let body = message.body().cloned().context("the signed message has no body")?;
+    let body: SliceData = SliceData::load_cell(body.into_cell()?)?;
+    ensure!(body.remaining_references() == 2, "the signed message has another layout");
+    let profile = trusted.wallet.birth().profile;
+    let (role, _) = signing_keys(profile, terms.role)?;
+    let signature = read_byte_chain(&body.reference(1)?, role.signature_bytes())?;
+    let rebuilt = wallet_self_pay::external(
+        profile,
+        terms.role,
+        trusted.wallet.address().clone(),
+        request.clone(),
+        &signature,
+        message.state_init().map(|_| trusted.wallet.init().clone()),
+    )?;
+    ensure!(
+        bytes == write_boc(&rebuilt)?,
+        "the signed message is not the one this order produces; nothing was sent"
+    );
+    Ok(Rebuilt { built, request, message: rebuilt, bytes })
+}
+
+async fn submit(
+    cmd: &SubmitCmd,
+    clock: LocalClock,
+    rpc: &ClientJsonRpc,
+    pause: Duration,
+) -> anyhow::Result<Outcome> {
+    let trusted = Trusted::load(&cmd.files, clock)?;
+    let signed: SignedFile = read_json(&cmd.signed)?;
+    let rebuilt = check_signed(&trusted, &signed)?;
+    let provider = trusted.online()?;
+    let pin = network_pin(&trusted, &provider)?;
+    let record = SignedRecord {
+        operation: signed.operation.clone(),
+        order: signed.order.clone(),
+        slot: contracts::signing_ledger::Slot {
+            authority_hash: signed.terms.authority_hash.clone(),
+            epoch: signed.terms.epoch,
+            role: payment_role(signed.terms.rescue).into(),
+            nonce: signed.terms.nonce,
+        },
+        deadline: signed.terms.deadline,
+        request_hash: hash_text(&rebuilt.request),
+        message_boc: signed.message_boc.clone(),
+        proven_expired: false,
+        adopted: false,
+    };
+    let outcome = |result, detail| Outcome {
+        operation: signed.operation.clone(),
+        message_hash: hash_text(&rebuilt.message),
+        result,
+        detail,
+    };
+    // The ledger is asked first. It refuses a file that gives a known payment another name,
+    // and it knows a request that expired, whose nonce another request may have used.
+    let known = trusted
+        .ledger(false)?
+        .stored(&record.request_hash, &record.operation, &record.order)?
+        .is_some_and(|stored| stored.proven_expired);
+    if known {
+        return Ok(outcome(OrderResult::Expired, EXPIRED.to_owned()));
+    }
+    let started = Instant::now();
+    let limit = Duration::from_secs(cmd.wait_seconds);
+    let mut sent = false;
+    loop {
+        let mut reason = "the wallet has not used the request yet".to_owned();
+        match step(&trusted, &provider, rpc, &pin, &rebuilt, &record, &mut sent).await {
+            Ok(Some((result, detail))) => return Ok(outcome(result, detail)),
+            Ok(None) => {}
+            // Before anything was sent an error means that this file must not be sent.
+            Err(error) if !sent => return Err(error),
+            Err(error) => reason = format!("{error:#}"),
+        }
+        if started.elapsed().saturating_add(pause) >= limit {
+            return Ok(outcome(
+                OrderResult::Unknown,
+                format!("{reason}; run this command again with the same signed file"),
+            ));
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
+fn network_pin(
+    trusted: &Trusted,
+    provider: &ProvenGetterProvider,
+) -> anyhow::Result<RelayNetworkDomainPin> {
+    let (root, file) = provider
+        .zerostate_hashes()
+        .context("submit needs a zerostate anchor to recognize the network")?;
+    let global_id = trusted.wallet.birth().global_id;
+    let pin = RelayNetworkDomainPin {
+        network_id: "owner-orders".to_owned(),
+        global_id,
+        zero_state_root_hash: format!("sha256:{root}"),
+        zero_state_file_hash: format!("sha256:{file}"),
+        workchain_id: 0,
+    };
+    bind_submission_pin(&pin, provider.zerostate_hashes(), global_id)?;
+    Ok(pin)
+}
+
+/// One look at the chain: send the message while the wallet's nonce is free, or read the
+/// result once it is used. `None` means that nothing is decided yet.
+async fn step(
+    trusted: &Trusted,
+    provider: &ProvenGetterProvider,
+    rpc: &ClientJsonRpc,
+    pin: &RelayNetworkDomainPin,
+    rebuilt: &Rebuilt,
+    record: &SignedRecord,
+    sent: &mut bool,
+) -> anyhow::Result<Option<(OrderResult, String)>> {
+    let address = trusted.wallet.address();
+    let wallet = provider.read_funded_account_with_config(address, &[], &ReadPolicy::Live).await?;
+    let state = trusted.observation(&wallet)?;
+    match fate(record, &state) {
+        Fate::Expired => {
+            // Lets the ledger release the operation for a new request. A request that is
+            // already recorded keeps this proof only through `observe`: its nonce may be
+            // used later, and would then say that it was executed.
+            let mut ledger = trusted.ledger(false)?;
+            ledger.adopt(record.clone(), &state)?;
+            ledger.observe(&state)?;
+            Ok(Some((OrderResult::Expired, EXPIRED.to_owned())))
+        }
+        Fate::Used | Fate::Superseded => {
+            // Before a result is given: a file with another name for it is refused from now
+            // on, and so is this file when its name belongs to another payment.
+            trusted.ledger(false)?.adopt(record.clone(), &state)?;
+            *sent = true;
+            let (result, detail) = match receipts(trusted, provider, rpc, rebuilt, &wallet).await? {
+                Verdict::Confirmed(detail) => (OrderResult::Confirmed, detail),
+                Verdict::Failed(detail) => (OrderResult::Failed, detail),
+                Verdict::Unknown(detail) => (OrderResult::Unknown, detail),
+            };
+            Ok(Some((result, detail)))
+        }
+        Fate::Open => {
+            if *sent {
+                return Ok(None);
+            }
+            let now = seconds(&trusted.clock)?;
+            let mut ledger = trusted.ledger(false)?;
+            ledger.observe(&state)?;
+            match ledger.admitted(&record.request_hash, &record.operation, &record.order)? {
+                Some(stored) => ensure!(
+                    stored.message_boc == record.message_boc,
+                    "this request was sent with another signature; send that signed file"
+                ),
+                None => ledger.record(record.clone())?,
+            }
+            drop(ledger);
+            if now < u64::from(record.deadline) {
+                // An error here means that nothing was sent. The endpoint's answer decides
+                // nothing: the wallet's state does.
+                let answer = rpc.submit_exact_boc_pinned(&rebuilt.bytes, pin).await?;
+                eprintln!("{}", serde_json::to_string(&answer)?);
+            }
+            // After the deadline the next blocks prove whether it was used.
+            *sent = true;
+            Ok(None)
+        }
+    }
+}
+
+async fn receipts(
+    trusted: &Trusted,
+    provider: &ProvenGetterProvider,
+    rpc: &ClientJsonRpc,
+    rebuilt: &Rebuilt,
+    wallet: &ProvenAccountState,
+) -> anyhow::Result<Verdict> {
+    let built = &rebuilt.built;
+    let find = async |state: &ProvenAccountState, message: &Cell, what: &str| {
+        ProvenTransaction::find_inbound_rpc(state, message, HISTORY_LIMIT, LOOKUP_TIMEOUT, rpc)
+            .await
+            .with_context(|| format!("the transaction of {what} is not found"))
+    };
+    let read = async |account: &MsgAddressInt| {
+        provider.read_funded_account_with_config(account, &[], &ReadPolicy::Live).await
+    };
+    let transaction = ProvenTransaction::find_request_rpc(
+        wallet,
+        &rebuilt.request,
+        HISTORY_LIMIT,
+        LOOKUP_TIMEOUT,
+        rpc,
+    )
+    .await
+    .context("the transaction of the wallet is not found")?;
+    let sent = match wallet_step(built, transaction.transaction())? {
+        WalletStep::Sent(cell) => cell,
+        WalletStep::NotSent(reason) => return Ok(Verdict::Failed(reason)),
+    };
+    let target = read(&built.destination).await?;
+    let arrival = find(&target, &sent, "the target account").await?;
+    let step =
+        target_step(built, trusted.wallet.address(), arrival.transaction(), target.account())?;
+    let payment = match step {
+        TargetStep::Done(verdict) => return Ok(verdict),
+        TargetStep::Follow(payment) => payment,
+    };
+    let wallet = read(trusted.wallet.address()).await?;
+    let end = find(&wallet, &payment, "the wallet's receipt").await?;
+    follow_step(built, arrival.transaction(), end.transaction())
+}
+
+#[cfg(all(test, feature = "owner-order-tests"))]
+#[path = "wallet_owner_cmd_tests.rs"]
+mod tests;
