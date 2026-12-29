@@ -78,6 +78,12 @@ fn native_cli_wire_fields_and_reverse_encoding() {
         &mut output,
     );
     check(
+        "engine.validator.createProposalVote",
+        make_tos_api_engine_validator_createproposalvote(16),
+        &fixtures,
+        &mut output,
+    );
+    check(
         "engine.validator.generateKeyPair",
         make_tos_api_engine_validator_generatekeypair(16),
         &fixtures,
@@ -444,6 +450,15 @@ fn native_cli_wire_fields_and_reverse_encoding() {
         &mut output,
     );
     check(
+        "control/engine.validator.createProposalVote",
+        tl_api::tos::rpc::engine::validator::ControlQuery {
+            data: tl_api::serialize_boxed(&make_tos_api_engine_validator_createproposalvote(16))
+                .expect("inner query"),
+        },
+        &fixtures,
+        &mut output,
+    );
+    check(
         "control/engine.validator.generateKeyPair",
         tl_api::tos::rpc::engine::validator::ControlQuery {
             data: tl_api::serialize_boxed(&make_tos_api_engine_validator_generatekeypair(16))
@@ -733,7 +748,7 @@ fn native_cli_wire_fields_and_reverse_encoding() {
         &fixtures,
         &mut output,
     );
-    assert_eq!(fixtures.len(), 100, "CLI_WIRE_CASE_COUNT");
+    assert_eq!(fixtures.len(), 102, "CLI_WIRE_CASE_COUNT");
     if let Ok(path) = std::env::var("TL_CLI_REVERSE_OUTPUT") {
         std::fs::write(path, output).expect("reverse bytes");
     }
