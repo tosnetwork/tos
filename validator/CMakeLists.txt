@@ -301,18 +301,29 @@ add_library(validator STATIC ${VALIDATOR_SOURCE})
 # Test builds only: deterministic archive download faults for import benchmarks.
 option(TOS_ARCHIVE_IMPORT_FAULT_INJECTION "Inject archive import faults (test builds only)" OFF)
 if (TOS_ARCHIVE_IMPORT_FAULT_INJECTION)
+  message(WARNING "TOS_ARCHIVE_IMPORT_FAULT_INJECTION: this build is for tests only and must not be released")
   set_source_files_properties(import-db-slice.cpp PROPERTIES COMPILE_DEFINITIONS TOS_ARCHIVE_IMPORT_FAULT_INJECTION)
 endif()
 # Test builds only: downloads find no public overlay while a file named by the test exists.
 option(TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION "Let a test take the public overlays away from downloads (test builds only)" OFF)
 if (TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION)
+  message(WARNING "TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION: this build is for tests only and must not be released")
   set_source_files_properties(full-node.cpp PROPERTIES COMPILE_DEFINITIONS TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION)
 endif()
 # Test builds only: while a file named by the test exists, only the members it lists count as sources.
 option(TOS_INTERNAL_SOURCE_FAULT_INJECTION "Let a test silence the internal download sources (test builds only)" OFF)
 if (TOS_INTERNAL_SOURCE_FAULT_INJECTION)
-  set_source_files_properties(full-node-fast-sync-overlays.cpp PROPERTIES
-                              COMPILE_DEFINITIONS TOS_INTERNAL_SOURCE_FAULT_INJECTION)
+  message(WARNING "TOS_INTERNAL_SOURCE_FAULT_INJECTION: this build is for tests only and must not be released")
+  set_property(SOURCE full-node-fast-sync-overlays.cpp APPEND PROPERTY
+               COMPILE_DEFINITIONS TOS_INTERNAL_SOURCE_FAULT_INJECTION)
+endif()
+# Test builds only: beside each internal overlay runs a client that asks one member for archives.
+option(TOS_ARCHIVE_LOAD_CLIENT "Let a test ask one validator for archives at a given rate (test builds only)" OFF)
+if (TOS_ARCHIVE_LOAD_CLIENT)
+  message(WARNING "TOS_ARCHIVE_LOAD_CLIENT: this build is for tests only and must not be released")
+  list(APPEND FULL_NODE_SOURCE test-archive-load.cpp)
+  set_property(SOURCE full-node-fast-sync-overlays.cpp APPEND PROPERTY
+               COMPILE_DEFINITIONS TOS_ARCHIVE_LOAD_CLIENT)
 endif()
 add_library(validator-disk STATIC ${DISK_VALIDATOR_SOURCE})
 add_library(validator-hardfork STATIC ${HARDFORK_VALIDATOR_SOURCE})

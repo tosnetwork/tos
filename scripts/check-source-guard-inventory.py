@@ -70,6 +70,8 @@ REQUIRED_SOURCE_GUARDS = frozenset(
         "sync-stall-wiring-source",
         "sync-stall-wiring-source-self-test",
         "test-quorum-static-grep",
+        "test-switches",
+        "test-switches-self-test",
         "tl-single-source",
         "tl-single-source-self-test",
         "tosctl-election-chain-reads-source",

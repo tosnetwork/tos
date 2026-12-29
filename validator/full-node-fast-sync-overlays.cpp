@@ -37,6 +37,9 @@
 #include "full-node-serializer.hpp"
 #include "full-node-shard.hpp"
 #include "validator-transport-authority.h"
+#ifdef TOS_ARCHIVE_LOAD_CLIENT
+#include "test-archive-load.h"
+#endif
 
 namespace tos::validator::fullnode {
 
@@ -545,6 +548,9 @@ void FullNodeFastSyncOverlay::init() {
   route_.start_with_neighbours_of_owner(overlay_id_, [this](adnl::AdnlNodeIdShort id) { ping(id); });
   ping_at_ = td::Timestamp::now();
   alarm_timestamp().relax(ping_at_);
+#ifdef TOS_ARCHIVE_LOAD_CLIENT
+  ArchiveLoad::run(actor_id(this), local_id_, shard_, overlay_id_, overlays_, adnl_, validator_manager_);
+#endif
 
   inited_ = true;
   if (shard_.is_masterchain()) {
