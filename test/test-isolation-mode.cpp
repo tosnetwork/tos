@@ -234,14 +234,18 @@ class CountingOverlays final : public overlay::OverlayManager {
       joined.erase(it);
     }
   }
-  // Somebody in the public overlay is asked, and does not answer yet.
+  // Somebody in the public overlay is asked, and does not answer yet. The members refuse every download,
+  // whether they answer pings or not.
   void get_overlay_random_peers(AdnlNodeIdShort, overlay::OverlayIdShort, td::uint32,
                                 td::Promise<std::vector<AdnlNodeIdShort>> promise) override {
     promise.set_value({id_of(200)});
   }
   void send_query(AdnlNodeIdShort to, AdnlNodeIdShort, overlay::OverlayIdShort id, std::string name,
                   td::Promise<td::BufferSlice> promise, td::Timestamp, td::BufferSlice, td::uint64) override {
-    if (name == "get_block_full") {
+    if (name == "get_block_full" && internal.contains(id)) {
+      refused_by_members++;
+      promise.set_error(td::Status::Error("refused"));
+    } else if (name == "get_block_full") {
       downloads.push_back(std::move(promise));
     } else if (name == "ping_member" && answering[internal.at(id)].contains(to)) {
       promise.set_value(create_serialize_tl_object<tos_api::tosNode_capabilities>(3, 2, 0));
@@ -270,6 +274,7 @@ class CountingOverlays final : public overlay::OverlayManager {
   std::vector<td::Promise<td::Unit>> held;
   std::map<overlay::OverlayIdShort, td::uint64> joined;
   std::vector<td::Promise<td::BufferSlice>> downloads;
+  std::size_t refused_by_members = 0;
   std::map<overlay::OverlayIdShort, ShardIdFull> internal;
   // The members that answer pings, by the shard of the overlay.
   std::map<ShardIdFull, std::set<AdnlNodeIdShort>> answering;
@@ -478,11 +483,11 @@ class Net {
     settle();
   }
   // Empty until the download ends.
-  std::shared_ptr<std::optional<td::Status>> download() {
+  std::shared_ptr<std::optional<td::Status>> download(ShardIdFull shard = kBasechain) {
     auto result = std::make_shared<std::optional<td::Status>>();
     scheduler_->run_in_context([&] {
       td::actor::send_closure(node_, &FullNodeImpl::download_block,
-                              BlockIdExt{basechainId, shardIdAll, 5, bits(5), bits(5)}, 0, td::Timestamp::in(10.0),
+                              BlockIdExt{shard.workchain, shard.shard, 5, bits(5), bits(5)}, 0, td::Timestamp::in(10.0),
                               [result](td::Result<ReceivedBlock> R) {
                                 CHECK(!*result);
                                 *result = R.is_ok() ? td::Status::OK() : R.move_as_error();
@@ -498,6 +503,15 @@ class Net {
   std::size_t overlays() {
     std::size_t result = 0;
     scheduler_->run_in_context([&] { result = overlays_.get_actor_unsafe().joined.size(); });
+    return result;
+  }
+  // Downloads that members have refused, and those that wait in the public overlays.
+  std::pair<std::size_t, std::size_t> downloads() {
+    std::pair<std::size_t, std::size_t> result;
+    scheduler_->run_in_context([&] {
+      const auto &overlays = overlays_.get_actor_unsafe();
+      result = {overlays.refused_by_members, overlays.downloads.size()};
+    });
     return result;
   }
   // The names of the conditions that are not met.
@@ -761,6 +775,54 @@ TEST(IsolationMode, AskedAgainInside) {
   net.run(15);
   ASSERT_EQ("public", net.state());
   ASSERT_EQ("internal-sources waiting", net.unmet());
+}
+
+// A member that answers pings need not give any data. What is missing then stops the chain or the shard
+// client, and that brings the node back to where it can be had.
+TEST(IsolationMode, ReturnsWhenMembersOnlyAnswerPings) {
+  for (auto [part, shard] : {std::pair{&Net::chain, kMasterchain}, {&Net::shard_client, kBasechain}}) {
+    Net net;
+    net.enable();
+    net.sources = false;
+    net.answering = {{kMasterchain, {id_of(1)}}, {kBasechain, {id_of(1)}}};
+    net.start();
+    net.run(610);
+    ASSERT_EQ("isolated", net.state());
+
+    net.*part = false;
+    for (std::size_t i = 1; i <= 55; i++) {
+      auto refused = net.download(shard);
+      ASSERT_TRUE(refused->has_value() && refused->value().is_error());
+      ASSERT_TRUE(net.downloads() == std::make_pair(i, std::size_t{0}));
+      net.second();
+    }
+    ASSERT_EQ("isolated", net.state());
+    net.run(10);
+    ASSERT_EQ("public", net.state());
+    // The pings are still answered.
+    ASSERT_EQ("in-step waiting", net.unmet());
+
+    // The next attempt asks the public network, and no member.
+    auto next = net.download(shard);
+    ASSERT_TRUE(!*next);
+    ASSERT_TRUE(net.downloads() == std::make_pair(std::size_t{55}, std::size_t{1}));
+  }
+}
+
+// The operator need not wait for that.
+TEST(IsolationMode, OffOpensWhileMembersRefuse) {
+  Net net;
+  net.enable();
+  net.sources = false;
+  net.answering = {{kMasterchain, {id_of(1)}}, {kBasechain, {id_of(1)}}};
+  net.start();
+  net.run(610);
+  ASSERT_EQ("isolated", net.state());
+  ASSERT_TRUE(net.download()->has_value());
+  net.set_isolation(false).ensure();
+  ASSERT_EQ("public", net.state());
+  ASSERT_TRUE(!*net.download());
+  ASSERT_TRUE(net.downloads() == std::make_pair(std::size_t{1}, std::size_t{1}));
 }
 
 TEST(IsolationMode, OffOpensAtOnce) {
