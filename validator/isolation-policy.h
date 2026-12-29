@@ -110,8 +110,8 @@ class IsolationPolicy {
   // The operator allows it again. This also ends the hold after a lag.
   void turn_on();
 
-  // The internal overlays of this node, by shard, and when a member of each last answered; empty for one
-  // in which nobody does. A query without an answer is simply not reported.
+  // The internal overlays of this node, by shard, and when it sent the latest ping that a member of each
+  // has answered; empty for one in which nobody does. A ping without an answer is simply not reported.
   void on_internal_sources(const std::map<ShardIdFull, std::optional<td::Timestamp>> &overlays);
 
   // As of the last `update`. The first one is the reason of an `open`.

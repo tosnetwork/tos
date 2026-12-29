@@ -5,8 +5,10 @@
  */
 // What the production full node knows when it decides whether to leave the public network. The other
 // parts of the node are stand-ins; the decision itself has a test of its own.
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -100,13 +102,15 @@ class Config final : public ConfigHolder {
   UnixTime until_;
 };
 
-// A masterchain state with one shard and no validator sets: the members are in the registry's snapshot.
+// A masterchain state with one shard. The full node takes the members of its internal overlays from it;
+// everything else about them is in the registry's snapshot.
 class State final : public MasterchainStateQ {
  public:
-  State(UnixTime time, UnixTime shard_time, UnixTime set_until)
+  State(UnixTime time, UnixTime shard_time, UnixTime set_until, std::vector<AdnlNodeIdShort> members)
       : MasterchainStateQ(BlockIdExt{masterchainId, shardIdAll, 1, bits(1), bits(1)}, vm::CellBuilder{}.finalize_novm())
       , time_(time)
-      , set_until_(set_until) {
+      , set_until_(set_until)
+      , members_(std::move(members)) {
     shard_ = td::make_ref<block::McShardHash>(BlockId{basechainId, shardIdAll, 1}, 0, 0, shard_time, bits(2), bits(2),
                                               block::CurrencyCollection{td::zero_refint()},
                                               block::CurrencyCollection{td::zero_refint()}, 0, 0, 0);
@@ -123,7 +127,17 @@ class State final : public MasterchainStateQ {
   td::Result<td::optional<StdSmcAddress>> get_validator_registry_address() const override {
     return td::optional<StdSmcAddress>{bits(46)};
   }
-  td::Ref<block::ValidatorSet> get_total_validator_set(int) const override {
+  td::Ref<block::ValidatorSet> get_total_validator_set(int next) const override {
+    if (next != 0 || members_.empty()) {
+      return {};
+    }
+    std::vector<ValidatorDescr> nodes;
+    for (const auto &id : members_) {
+      nodes.emplace_back(Ed25519_PublicKey{id.bits256_value()}, 1, id.bits256_value());
+    }
+    return td::Ref<block::ValidatorSet>{true, 0, ShardIdFull{}, std::move(nodes)};
+  }
+  td::optional<NewConsensusConfig> get_new_consensus_config(WorkchainId) const override {
     return {};
   }
   block::WorkchainSet get_workchain_list() const override {
@@ -141,6 +155,7 @@ class State final : public MasterchainStateQ {
 
  private:
   UnixTime time_, set_until_;
+  std::vector<AdnlNodeIdShort> members_;
   td::Ref<block::McShardHash> shard_;
 };
 
@@ -199,7 +214,7 @@ class SilentSender final : public adnl::AdnlSenderEx {
   }
 };
 
-// The public overlays are only counted. The other overlays are real.
+// The public overlays and the internal ones are only counted. The other overlays are real.
 class CountingOverlays final : public overlay::OverlayManager {
  public:
   using OverlayManager::OverlayManager;
@@ -214,7 +229,26 @@ class CountingOverlays final : public overlay::OverlayManager {
     }
   }
 
+  void create_semiprivate_overlay(AdnlNodeIdShort, overlay::OverlayIdFull id, std::vector<AdnlNodeIdShort>,
+                                  std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
+                                  std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, std::string scope,
+                                  overlay::OverlayOptions) override {
+    internal[id.compute_short_id()] =
+        scope.find("\"workchain_id\": -1 ") != std::string::npos ? kMasterchain : kBasechain;
+  }
+  void send_query(AdnlNodeIdShort to, AdnlNodeIdShort, overlay::OverlayIdShort id, std::string name,
+                  td::Promise<td::BufferSlice> promise, td::Timestamp, td::BufferSlice, td::uint64) override {
+    if (name == "ping_member" && answering[internal.at(id)].contains(to)) {
+      promise.set_value(create_serialize_tl_object<tos_api::tosNode_capabilities>(3, 2, 0));
+    } else {
+      promise.set_error(td::Status::Error("not here"));
+    }
+  }
+
   std::map<overlay::OverlayIdShort, td::uint64> joined;
+  std::map<overlay::OverlayIdShort, ShardIdFull> internal;
+  // The members that answer pings, by the shard of the overlay.
+  std::map<ShardIdFull, std::set<AdnlNodeIdShort>> answering;
 };
 
 class Net {
@@ -225,6 +259,8 @@ class Net {
   FullNodeOptions options;
   bool chain = true, shard_client = true, shard = true, sources = true, relay = true, paths = true;
   UnixTime set_until;
+  // The members that answer in the internal overlays. The node is in none unless this is set at the start.
+  std::map<ShardIdFull, std::set<AdnlNodeIdShort>> answering;
 
   Net() {
     // An actor that never comes to rest ends the test here.
@@ -278,10 +314,21 @@ class Net {
       adnl::AdnlNodeIdFull full{key.compute_public_key()};
       td::actor::send_closure(keyring_, &keyring::Keyring::add_key, key, true, [](td::Result<td::Unit>) {});
       td::actor::send_closure(table_, &adnl::Adnl::add_id, full, adnl::AdnlAddressList{}, td::uint8{0});
+      if (!answering.empty()) {
+        // As a member it is known by an identity it has the key of.
+        PrivateKey own_key{privkeys::Ed25519{bits(1001)}};
+        adnl::AdnlNodeIdFull own{own_key.compute_public_key()};
+        td::actor::send_closure(keyring_, &keyring::Keyring::add_key, own_key, true, [](td::Result<td::Unit>) {});
+        td::actor::send_closure(table_, &adnl::Adnl::add_id, own, adnl::AdnlAddressList{}, td::uint8{0});
+        table.rows[0].seats[kCurrent]->adnl_id = own.compute_short_id();
+      }
       node_ = td::actor::create_actor<FullNodeImpl>("full node", full.compute_short_id(), bits(101), options,
                                                     keyring_.get(), table_.get(), dht_.get(), overlays_.get(),
                                                     manager_.get(), td::actor::ActorId<adnl::AdnlExtClient>{},
                                                     directory_, [](td::Result<td::Unit>) {});
+      if (!answering.empty()) {
+        td::actor::send_closure(node_, &FullNodeImpl::add_validator_adnl_id, table.rows[0].seats[kCurrent]->adnl_id);
+      }
       CustomOverlayParams relays;
       relays.name_ = "relays";
       relays.nodes_ = {id_of(kRelay)};
@@ -318,21 +365,28 @@ class Net {
     if (shard) {
       shard_time_ = time();
     }
+    std::vector<AdnlNodeIdShort> members;
+    for (const auto &row : table.rows) {
+      if (!answering.empty() && row.seats[kCurrent]) {
+        members.push_back(row.seats[kCurrent]->adnl_id);
+      }
+    }
     scheduler_->run_in_context([&] {
+      overlays_.get_actor_unsafe().answering = answering;
       auto &manager = manager_.get_actor_unsafe();
       manager.report.snapshot = std::make_shared<RegistrySnapshot>(table);
       manager.report.validator_id = table.rows[0].validator_id;
       manager.report.row = table.rows[0];
       manager.report.reason = reason;
       if (shard_client) {
-        manager.shard_client = td::make_ref<State>(time(), time(), set_until);
+        manager.shard_client = td::make_ref<State>(time(), time(), set_until, members);
         for (auto &promise : std::exchange(manager.waiting, {})) {
           manager.get_shard_client_state_block(std::move(promise));
         }
       } else {
         manager.shard_client = {};
       }
-      td::Ref<MasterchainState> state = td::make_ref<State>(table.mc_time, shard_time_, set_until);
+      td::Ref<MasterchainState> state = td::make_ref<State>(table.mc_time, shard_time_, set_until, members);
       td::actor::send_closure(node_, &FullNodeImpl::on_new_masterchain_block, std::move(state),
                               std::set<ShardIdFull>{kMasterchain, kBasechain});
       if (relay) {
@@ -451,6 +505,29 @@ TEST(IsolationMode, EveryInputArrives) {
     net.run(3);
     ASSERT_EQ(unmet, net.unmet());
   }
+}
+
+// The internal overlays themselves say who answers in them.
+TEST(IsolationMode, TheInternalOverlaysAreAsked) {
+  Net net;
+  net.sources = false;
+  net.answering = {{kMasterchain, {id_of(1), id_of(2)}}, {kBasechain, {id_of(1), id_of(2)}}};
+  net.start();
+  net.run(5);
+  ASSERT_EQ("option waiting", net.unmet());
+  // One in each is enough.
+  net.answering = {{kMasterchain, {id_of(1)}}, {kBasechain, {id_of(2)}}};
+  net.run(100);
+  ASSERT_EQ("option waiting", net.unmet());
+  // Each overlay counts for itself, and its last answer for sixty seconds.
+  net.answering[kBasechain].clear();
+  net.run(50);
+  ASSERT_EQ("option waiting", net.unmet());
+  net.run(15);
+  auto unmet = net.status().unmet;
+  ASSERT_EQ(3u, unmet.size());
+  ASSERT_TRUE(unmet[1].condition == IsolationCondition::internal_sources);
+  ASSERT_EQ(kBasechain.to_str(), unmet[1].detail);
 }
 
 // What stops later leaves its last answer, which grows old.

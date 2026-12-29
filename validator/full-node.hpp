@@ -359,6 +359,7 @@ class FullNodeImpl : public FullNode {
   // the last answer, which grows old, or none, which fulfils no condition.
   void ask_shard_client();
   void got_shard_client_time(td::Result<UnixTime> result);
+  void ask_internal_sources();
   void ask_paths();
   void got_paths(td::Result<std::vector<quic::QuicSender::PathRecord>> result);
   IsolationInputs isolation_inputs() const;
@@ -370,6 +371,7 @@ class FullNodeImpl : public FullNode {
   bool asking_shard_client_ = false;
   UnixTime shard_client_time_ = 0;
   bool asking_paths_ = false;
+  bool asking_internal_sources_ = false;
   std::vector<quic::QuicSender::PathRecord> paths_;
   std::map<ShardIdFull, UnixTime> shard_times_;
   UnixTime current_set_until_ = 0;

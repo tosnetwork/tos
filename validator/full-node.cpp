@@ -1462,6 +1462,7 @@ void FullNodeImpl::isolation_tick() {
   ask_registry();
   ask_shard_client();
   ask_paths();
+  ask_internal_sources();
   update_isolation();
 }
 
@@ -1547,7 +1548,32 @@ void FullNodeImpl::got_paths(td::Result<std::vector<quic::QuicSender::PathRecord
   }
 }
 
+void FullNodeImpl::ask_internal_sources() {
+  constexpr auto current = static_cast<std::size_t>(RegistrySet::current);
+  const auto &own = registry_report_.row;
+  if (!own || !own->seats[current] || std::exchange(asking_internal_sources_, true)) {
+    return;
+  }
+  fast_sync_overlays_.get_sources(
+      own->seats[current]->adnl_id,
+      [SelfId = actor_id(this)](td::Result<std::map<ShardIdFull, std::vector<InternalSource>>> R) {
+        std::map<ShardIdFull, std::optional<td::Timestamp>> last_answers;
+        if (R.is_ok()) {
+          for (const auto &[shard, sources] : R.ok()) {
+            auto &last = last_answers[shard];
+            for (const auto &source : sources) {
+              if (source.last_answer && (!last || *last < source.last_answer)) {
+                last = source.last_answer;
+              }
+            }
+          }
+        }
+        td::actor::send_closure(SelfId, &FullNodeImpl::got_internal_sources, std::move(last_answers));
+      });
+}
+
 void FullNodeImpl::got_internal_sources(std::map<ShardIdFull, std::optional<td::Timestamp>> last_answers) {
+  asking_internal_sources_ = false;
   isolation_.on_internal_sources(last_answers);
 }
 

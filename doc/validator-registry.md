@@ -379,7 +379,7 @@ An answer that is missing counts as a condition that is not met:
 | `registered` | Every member of the current set has a usable row, and the node's own row is as it is configured |
 | `in-step` | The newest masterchain block, the newest block of every shard and the block this node has fully applied are less than 60 seconds old |
 | `relay` | An approved relay with a configured address has been seen within 60 seconds |
-| `internal-sources` | In the internal overlay of the masterchain and of every shard, a member has answered within 60 seconds |
+| `internal-sources` | In the internal overlay of the masterchain and of every shard, a member has answered a ping sent within the last 60 seconds |
 | `reachable` | This node and every other member of the current set have reached each other at the registered addresses within 60 seconds. Asked for only before the node leaves |
 | `waiting` | All of this has held for ten minutes, and for six hours after a node returned because it was not `in-step` |
 
