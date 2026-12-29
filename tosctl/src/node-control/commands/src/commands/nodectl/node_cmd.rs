@@ -1092,6 +1092,10 @@ mod status_tests {
                 .block_on(command.node.run())?;
             std::process::exit(0);
         }
+        // Taken before the endpoint starts: its deadline must not run while this test waits
+        // for the tests that hold the guard.
+        #[cfg(unix)]
+        let _guard = super::super::utils::test_vault::process_test_guard();
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let url = format!("http://{}", listener.local_addr()?);
@@ -1160,8 +1164,6 @@ mod status_tests {
                 &serde_json::json!({"nodes":{},"chain_rpc":{"urls":[url],"api_key":null},"http":{}}),
             )?,
         )?;
-        #[cfg(unix)]
-        let _guard = super::super::utils::test_vault::process_test_guard();
         let child=std::process::Command::new(std::env::current_exe()?)
             .args(["--exact","commands::nodectl::node_cmd::status_tests::standalone_status_keeps_rpc_only_contract_without_control_or_references","--nocapture"])
             .env("NODE_SYNC_STANDALONE_STATUS_CONFIG",&config).output()?;
