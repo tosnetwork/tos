@@ -250,9 +250,10 @@ class QuicSender::ServerCallback final : public QuicServer::Callback {
     }
 
     td::Status timeout_error() const {
-      return td::Status::Error(PSLICE() << "stream timeout exceeded: " << options_.timeout_seconds
-                                        << "s query_size=" << options_.query_size << " query_magic="
-                                        << td::format::as_hex(options_.query_magic) << " received=" << builder_.size());
+      return td::Status::Error(ErrorCode::timeout, PSLICE() << "stream timeout exceeded: " << options_.timeout_seconds
+                                                            << "s query_size=" << options_.query_size << " query_magic="
+                                                            << td::format::as_hex(options_.query_magic)
+                                                            << " received=" << builder_.size());
     }
 
     td::BufferSlice extract() {
@@ -622,8 +623,11 @@ void QuicSender::on_mtu_updated(td::optional<adnl::AdnlNodeIdShort> local_id,
 }
 
 QuicSender::Connection::~Connection() {
+  // The query was sent and no answer came: the same outcome for its caller as
+  // an expired stream. A peer that stops answering is often seen here first,
+  // because the idle timeout is shorter than the deadline of a long query.
   for (auto &[_, P] : responses) {
-    P.set_error(td::Status::Error("connection closed"));
+    P.set_error(td::Status::Error(ErrorCode::timeout, "connection closed"));
   }
 }
 

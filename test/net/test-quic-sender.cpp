@@ -1480,7 +1480,8 @@ TEST(QuicSender, RestartResponder) {
     auto no_resp2 = co_await t.send_query_ex(a, b, "after", 50.0, 1024).wrap();
     LOG(ERROR) << "=== RestartResponder: query result: " << (no_resp2.is_ok() ? "OK" : no_resp2.error().to_string())
                << " ===";
-    ASSERT_TRUE(no_resp2.is_error());
+    // The lost connection ends the query long before its deadline of 50 s.
+    assert_timeout(no_resp2);
     // should fail because connection is lost
 
     // check that connection will be restored
@@ -2063,6 +2064,8 @@ TEST(QuicSender, ResponseSizeLimit) {
 
     LOG(INFO) << "ResponseSizeLimit result: " << (result.is_ok() ? "OK (unexpected)" : result.error().to_string());
     ASSERT_TRUE(result.is_error());
+    // An answer over the limit is over it again on a retry: not a timeout.
+    ASSERT_TRUE(result.error().code() != tos::ErrorCode::timeout);
 
     // Verify connection still works after the failed query
     for (int i = 0; i < 5; i++) {
@@ -2209,7 +2212,9 @@ TEST(QuicSender, ResponseTimeout) {
     auto result = co_await t.send_slow_query_ex(a, b, "slow", 1.0, 1 << 20).wrap();
 
     LOG(INFO) << "ResponseTimeout result: " << (result.is_ok() ? "OK (unexpected)" : result.error().to_string());
-    ASSERT_TRUE(result.is_error());
+    // Callers choose between a retry and giving up by the code: a snapshot
+    // download keeps what it has and asks again only after a timeout.
+    assert_timeout(result);
 
     // Wait for the slow response to complete on server side
     co_await td::actor::coro_sleep(td::Timestamp::in(5.0));
