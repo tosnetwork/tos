@@ -596,7 +596,7 @@ echo '<fullnode>' | base64 -d | xxd -p -c 32
    No custom overlay is needed.
 
 The log of each node names the relays that come and go: `Relays in the internal network by
-masterchain block <number>: added [...], removed [...]`. If the registry cannot be read, there are no
+masterchain block <number>: added {...}, removed {...}`. If the registry cannot be read, there are no
 relays until it can. The validators stay in the internal overlays all the same.
 
 A relay asks the validators in turn whether they answer, a few of them every one

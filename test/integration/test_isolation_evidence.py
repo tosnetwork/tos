@@ -1248,39 +1248,44 @@ class TheWayInWithoutARelay(unittest.TestCase):
 
 
 class AStream(unittest.TestCase):
-    def test_all_arrive_and_the_relay_is_never_silent(self):
-        cases: list[tuple[list[tuple[float, float | None]], list[bool | None]]] = [
-            ([(0, 1), (0.5, 60), (1.5, 3)], [True, True]),
-            ([(0, 1), (0.5, math.inf), (1.5, 3)], [False, True]),
-            ([(0, 1), (0.5, None), (1.5, 3)], [None, True]),
-            ([(0, 1), (1.1, 3)], [True, None]),
-            ([(0, 1)], [True, None]),
-            ([], [None, None]),
-        ]
-        for sent, wanted in cases:
-            row = evidence.Row("A16", "")
-            with self.subTest(sent):
-                evidence.judge_stream(row, "r2", [evidence.Sent(*m) for m in sent], 60, 1)
-                self.assertEqual([check.good for check in row.checks], wanted)
+    def judged(
+        self, sent: list[tuple[float, float | None]], changes: list[float | None]
+    ) -> list[bool | None]:
+        row = evidence.Row("A16", "")
+        messages = [evidence.Sent(*message) for message in sent]
+        evidence.judge_stream(row, "r2", messages, 60, 1, changes, 10)
+        return [check.good for check in row.checks]
 
-    def test_each_validator_got_as_many(self):
-        cases: list[tuple[tuple[float, float], list[float | None], bool | None]] = [
-            ((3, 3), [1, 1, 1], True),
-            # The relay handed on something else as well.
-            ((4, 4), [1, 1, 1], True),
-            ((4, 3), [1, 1, 1], False),
-            ((2, 2), [1, 1, 1], False),
-            ((3, 3), [1, 1, None], None),
-            ((4, 3), [1, 1, None], False),
-            ((0, 0), [], None),
+    @staticmethod
+    def every_half_second(begin: float, end: float) -> list[tuple[float, float | None]]:
+        return [(begin + i / 2, 1) for i in range(int((end - begin) * 2) + 1)]
+
+    def test_all_have_to_arrive(self):
+        sent = self.every_half_second(0, 40)
+        for took, wanted in ((60, True), (math.inf, False), (None, None)):
+            with self.subTest(took):
+                self.assertEqual(self.judged([*sent, (40.5, took)], [15, 25]), [wanted, True])
+        self.assertEqual(self.judged([], [15, 25]), [None, None])
+
+    def test_it_has_to_send_across_every_change(self):
+        cases: list[tuple[str, list[tuple[float, float]], list[float | None], bool | None]] = [
+            ("from before to after", [(0, 40)], [15, 25], True),
+            ("just long enough", [(5, 35)], [15, 25], True),
+            ("it ends before the change", [(0, 14)], [15], None),
+            ("it begins after the change", [(16, 40)], [15], None),
+            ("it ends between two changes", [(0, 20)], [15, 25], None),
+            ("it begins between two changes", [(20, 40)], [15, 25], None),
+            ("it ends too soon after the last one", [(0, 30)], [15, 25], None),
+            ("it begins too late before the first one", [(10, 40)], [15, 25], None),
+            ("it is silent over the change", [(0, 14), (16, 40)], [15], None),
+            ("a silence that does not matter", [(0, 40), (60, 70)], [15, 25], True),
+            ("one change is not known", [(0, 40)], [15, None], None),
+            ("none is", [(0, 40)], [], None),
         ]
-        for grew, took, wanted in cases:
-            row = evidence.Row("A14", "")
-            with self.subTest(grew=grew, took=took):
-                sent = [evidence.Sent(0, t) for t in took]
-                counts: dict[str, float] = dict(zip(("v1", "v2"), grew, strict=True))
-                evidence.judge_each_got(row, counts, sent)
-                self.assertEqual([check.good for check in row.checks], [wanted])
+        for name, parts, changes, wanted in cases:
+            with self.subTest(name):
+                sent = [message for part in parts for message in self.every_half_second(*part)]
+                self.assertEqual(self.judged(sent, changes), [True, wanted])
 
 
 class HowLong(unittest.TestCase):

@@ -110,7 +110,6 @@ from isolation_evidence import (
     how_long,
     in_time,
     items,
-    judge_each_got,
     judge_signatures,
     judge_single,
     judge_stream,
@@ -224,6 +223,8 @@ NOBODY_LEFT = TAKEN_OVER + FRESH
 STEADY = 0.2
 AROUND = 30
 MOST_SILENCE = 1
+# So long before the first change and after the last one it has to have been sending.
+COVERED = 10
 STREAMERS = 48
 # How often a relay is removed and added again while another one sends.
 CHANGES = 3
@@ -2074,11 +2075,13 @@ class IsolationRehearsal(Rehearsal):
         row: Row,
         relay: str,
         names: Iterable[str],
+        changes: Callable[[], Sequence[float | None]],
         known: Callable[[str], float | None] | None = None,
     ) -> AsyncGenerator[PublicNode]:
         """Gives one relay a message every fifth of a second, from a while before what is done
         meanwhile until a while after it. All have to arrive, and none of these validators may refuse
-        a packet of this relay, from the moment on at which it has it in its list."""
+        a packet of this relay, from the moment on at which it has it in its list. `changes` says
+        when the changes were that it has to have sent across."""
         names, begun, node = list(names), time.time(), PublicNode(relay)
 
         def refused() -> dict[str, int | None]:
@@ -2093,7 +2096,7 @@ class IsolationRehearsal(Rehearsal):
             }
 
         def judge(row: Row):
-            judge_stream(row, relay, node.sent, SINGLE, MOST_SILENCE)
+            judge_stream(row, relay, node.sent, SINGLE, MOST_SILENCE, changes(), COVERED)
             counts = refused()
             what = f"packets of {relay} that the internal overlays refused while it is in the list"
             row.check(what, counts, "0 for each", none_sent(counts.values()))
@@ -2111,6 +2114,18 @@ class IsolationRehearsal(Rehearsal):
             finally:
                 await ended(streaming)
         judge(row)
+
+    def moments(
+        self, names: Iterable[str], relay: str, since: float, removed: int, added: int
+    ) -> list[float | None]:
+        """When the internal network of each validator put this relay out and let it in. None for
+        each time that its log does not have."""
+        found: list[float | None] = []
+        for name in names:
+            for there, count in ((False, removed), (True, added)):
+                times = self.machines[name].changed(self.relay_id(relay), since, there)
+                found += [*times, *[None] * (count - len(times))]
+        return found
 
     async def only_through(
         self, relay: str, wallets: Sequence[WalletV1], seen: list[float | None]
@@ -2147,7 +2162,10 @@ class IsolationRehearsal(Rehearsal):
         _ = self.meanwhile(row, names, begun)
         address = self.relay_address(REMOVED)
 
-        async with self.steady(row, relay, names):
+        def changes() -> list[float | None]:
+            return self.moments(names, REMOVED, begun, CHANGES, CHANGES)
+
+        async with self.steady(row, relay, names, changes):
             for number in range(1, CHANGES + 1):
                 for what, at in (("removed", None), ("added again", address)):
                     await self.sign_and_submit(REMOVED, at)
@@ -2193,14 +2211,19 @@ class IsolationRehearsal(Rehearsal):
         with self.standing(REMOVED):
             before = await self.relayed_to_all(names)
             written = time.time()
-            async with self.steady(row, other, names) as node:
+
+            def changes() -> list[float | None]:
+                return self.moments(names, REMOVED, written, 1, 0)
+
+            async with self.steady(row, other, names, changes):
                 await self.sign_and_submit(REMOVED, None)
                 done = time.time()
                 await self.check_the_list(row, "until it is in the list of none", done)
                 what = "until all let in only the addresses of a new list"
                 last = await self.check_new_lists(row, what, names, written, done)
             after = await self.relayed_to_all(names)
-            judge_each_got(row, {name: after[name] - before[name] for name in names}, node.sent)
+            grew = {name: after[name] - before[name] for name in names}
+            row.tell("messages from relays that each counted, duplicates and others too", grew)
             await self.until(last + LAST_PACKETS)
         since = await self.counted(*names)
         took: list[float | None] = []
@@ -2876,21 +2899,15 @@ class IsolationRehearsal(Rehearsal):
         await self.until(ends - AROUND - SINGLE)
         before = await self.relayed_to_all(stay)
         await self.until(ends - AROUND)
-        async with self.steady(steady, relay, stay) as node:
-            first = node.sent[0].at if node.sent else math.inf
+        switched: float | None = None
+        async with self.steady(steady, relay, stay, lambda: [ends, switched]):
             await eventually(
                 "the new set is active", active, max(1, math.ceil(ends + 180 - time.time()))
             )
             switched = time.time()
         after = await self.relayed_to_all(stay)
-        judge_each_got(steady, {name: after[name] - before[name] for name in stay}, node.sent)
-        good = first < ends or None
-        steady.check(
-            "the first of them, before the end of the old set",
-            f"{ends - first:.0f} s",
-            "above 0 s",
-            good,
-        )
+        grew = {name: after[name] - before[name] for name in stay}
+        steady.tell("messages from relays that each counted, duplicates and others too", grew)
         what = "from the new set to the first block of v7"
         await self.first_block(row, what, "v7", ends, 300, 300)
         _ = await self.entered_in_time(
@@ -2945,7 +2962,13 @@ class IsolationRehearsal(Rehearsal):
 
         # It sends from before the submission on. Until a validator has it in its list, its messages
         # arrive by way of the other relays.
-        async with self.steady(row, THIRD, names, known):
+        submitted: float | None = None
+
+        def changes() -> list[float | None]:
+            return [submitted, *self.moments(names, THIRD, begun, 0, 1)]
+
+        async with self.steady(row, THIRD, names, changes, known):
+            submitted = time.time()
             await self.submit_signed(THIRD, self.relay_address(THIRD), change, signatures)
             await self.check_the_list(row, "until all have it in their list", time.time())
         took_over = {name: known(name) for name in names}

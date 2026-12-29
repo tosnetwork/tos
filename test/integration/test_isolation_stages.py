@@ -530,9 +530,9 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             done.append(f"{relay} goes on")
 
         @asynccontextmanager
-        async def steady(_: evidence.Row, relay: str, __: object) -> AsyncGenerator[Any]:
+        async def steady(_: evidence.Row, relay: str, *__: object) -> AsyncGenerator[None]:
             done.append(f"{relay} sends")
-            yield evidence.PublicNode(relay, sent=[evidence.Sent(clock.now, 1)] * 3)
+            yield
 
         async def change(what: str) -> str:
             nonlocal changed
@@ -628,8 +628,8 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("nor before", {"packets": only_before, "alone": (None, math.inf)}, "NOT DECIDED"),
             ("it never arrived", {"packets": only_before, "alone": (math.inf, math.inf)}, "FAIL"),
             ("it is silent", {"packets": only_before, "came": 0}, "NOT DECIDED"),
-            ("one got less", {"packets": only_before, "grew": (4, 3)}, "FAIL"),
-            ("both got less", {"packets": only_before, "grew": (2, 2)}, "FAIL"),
+            # The counters have duplicates and other messages in them, so they decide nothing.
+            ("one counted less", {"packets": only_before, "grew": (4, 3)}, "PASS"),
         ]
         for name, case, wanted in cases:
             with self.subTest(name):
@@ -763,9 +763,11 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
         @asynccontextmanager
         async def steady(*of: Any) -> AsyncGenerator[None]:
-            knows.append(of[3]("v2"))
+            knows.append(of[4]("v2"))
+            self.assertEqual(of[3](), [None, None])
             yield
-            knows.append(of[3]("v2"))
+            knows.append(of[4]("v2"))
+            self.assertEqual(of[3](), [knows[1] - 10, knows[1]])
             at = knows[1] + rehearsal.HANDED_OVER
             of[0].check("refused", "", "", node.refused("r3", at) == 0)
 
@@ -817,9 +819,10 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         refused: float | None = None,
         whole: bool = True,
         known: float | None = 0,
-        stop: bool = False,
+        fails: tuple[float, float] = (math.inf, math.inf),
     ) -> tuple[str, evidence.Row, evidence.PublicNode]:
-        """Two minutes of one relay. One wallet loses its first `lost` messages, the relay takes
+        """One minute of one relay, with a change after 32 s. No message gets ready in the time
+        `fails`. One wallet loses its first `lost` messages, the relay takes
         `slow` seconds for each, and one validator refuses a packet of it `refused` seconds after
         the start."""
         clock = SharedClock()
@@ -842,23 +845,27 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         def wallet(_: object, address: int, __: object) -> UserWallet:
             return Sender(clock, 0 if address else lost)
 
+        async def on_chain(wallet: UserWallet) -> int:
+            if fails[0] <= clock.now - begun < fails[1] and not wallet.sent:
+                raise ConnectionError("no validator answers")
+            return await wallet.number()
+
         with (
             mock.patch.object(rehearsal, "time", clock),
             mock.patch.object(asyncio, "sleep", clock.sleep),
             mock.patch.object(asyncio, "timeout", clock.timeout),
             mock.patch.object(rehearsal, "transfer"),
             mock.patch.object(rehearsal, "WalletV1", wallet),
-            mock.patch.multiple(driver, relay_id=str, on_chain=lambda wallet: wallet.number()),
+            mock.patch.multiple(driver, relay_id=str, on_chain=on_chain),
         ):
             since = None if known is None else begun + known
-            async with driver.steady(row, "r2", ["v1"], lambda _: since) as node:
+            changes = [begun + 32]
+            async with driver.steady(row, "r2", ["v1"], lambda: changes, lambda _: since) as node:
                 self.assertGreaterEqual(clock.now, begun + rehearsal.AROUND)
                 await clock.sleep(5)
                 ended = clock.now
-                if stop:
-                    driver.judge_so_far()
-                    return row.verdict(with_red=False), row, node
-            self.assertGreaterEqual(node.sent[-1].at, ended + rehearsal.AROUND - 1)
+            if fails[0] == math.inf:
+                self.assertGreaterEqual(node.sent[-1].at, ended + rehearsal.AROUND - 1)
         row.finished = True
         return row.verdict(with_red=False), row, node
 
@@ -872,6 +879,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("while it was handed over", {"refused": 40.5, "known": 40}, "PASS"),
             ("nobody knows since when", {"known": None}, "NOT DECIDED"),
             ("a cut log", {"whole": False}, "NOT DECIDED"),
+            ("it begins after the change", {"fails": (0, 34)}, "NOT DECIDED"),
         ]
         for name, case, wanted in cases:
             with self.subTest(name):
@@ -879,6 +887,15 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(verdict, wanted, row.checks)
                 if name == "as it has to be":
                     self.assertGreater(len(node.sent), 250)
+
+    async def test_when_the_validators_took_over_a_change(self):
+        one, two = Node(), Node()
+        one.lists = {("r1", False): [3, 7], ("r1", True): [5]}
+        two.lists = {("r1", False): [4], ("r2", False): [6]}
+        driver: Any = self.driver("a", {"v1": one, "v2": two})
+        with mock.patch.multiple(driver, relay_id=str):
+            self.assertEqual(driver.moments(["v1", "v2"], "r1", 0, 1, 0), [3, 7, 5, 4])
+            self.assertEqual(driver.moments(["v1", "v2"], "r1", 4, 1, 1), [7, 5, 4, None])
 
     async def test_a_message_that_only_one_relay_was_given(self):
         for taken, arrives, wanted in (
