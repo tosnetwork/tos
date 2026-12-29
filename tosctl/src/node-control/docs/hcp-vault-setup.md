@@ -118,9 +118,9 @@ vault namespace list
 
 ---
 
-## Step 6: Enable Transit Secrets Engine for tosctl Namespace
+## Step 6: Enable the Secrets Engines for tosctl Namespace
 
-Switch to the `tosctl` namespace and enable the transit secrets engine:
+Switch to the `tosctl` namespace and enable the transit secrets engine, which holds the keys:
 
 ```bash
 export VAULT_NAMESPACE="admin/tosctl"
@@ -132,13 +132,19 @@ vault secrets enable transit
 Success! Enabled the transit secrets engine at: transit/
 ```
 
-Verify the secrets engine is enabled:
+Enable the key-value engine, version 2, at `secret/`. It holds the metadata of every key, and the secrets that are not keys:
+
+```bash
+vault secrets enable -path=secret kv-v2
+```
+
+Verify the secrets engines are enabled:
 
 ```bash
 vault secrets list
 ```
 
-You should see `transit/` in the list.
+You should see `transit/` and `secret/` in the list.
 
 ---
 
@@ -181,6 +187,20 @@ path "transit/wrapping_key" {
 path "secret/data/transit-metadata/*" {
   capabilities = [ "read" ]
 }
+
+# The service creates its token signing key on the first start.
+path "secret/data/blobs/auth.jwt-signing-key" {
+  capabilities = [ "create", "read" ]
+}
+
+path "secret/data/transit-metadata/auth.jwt-signing-key" {
+  capabilities = [ "create", "read" ]
+}
+
+# Password hashes of the API users.
+path "secret/data/blobs/auth.users.*" {
+  capabilities = [ "read" ]
+}
 EOF
 ```
 
@@ -194,6 +214,8 @@ vault policy write tosctl-service-policy tosctl-policy.hcl
 ```
 Success! Uploaded policy: tosctl-service-policy
 ```
+
+This policy is for the service. With it, the service reads wallet keys and password hashes but cannot create them. Create the master wallet key, the wallets and the users with `tosctl` and a token that may write, before you start the service. If a user's `password_name` in the configuration does not start with `auth.users.`, add a `read` rule for that name.
 
 Verify the policy was created:
 
@@ -372,8 +394,9 @@ vault namespace create tosctl
 # Switch to tosctl namespace
 export VAULT_NAMESPACE="admin/tosctl"
 
-# Enable transit engine
+# Enable the transit and key-value engines
 vault secrets enable transit
+vault secrets enable -path=secret kv-v2
 
 # Create policy
 vault policy write tosctl-service-policy tosctl-policy.hcl

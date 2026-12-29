@@ -11,7 +11,7 @@
 //! the real server does, including success for a second create request.
 use aes_kw::Kek;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ed25519_dalek::{pkcs8::DecodePrivateKey, SigningKey};
+use ed25519_dalek::{pkcs8::DecodePrivateKey, Signer, SigningKey};
 use rsa::{
     pkcs8::{EncodePublicKey, LineEnding},
     RsaPrivateKey,
@@ -275,6 +275,16 @@ impl State {
             ("DELETE", ["keys", name]) => match keys.remove(*name) {
                 Some(_) => (204, String::new(), String::new()),
                 None => error(400, "could not delete key; not found"),
+            },
+            ("POST", ["sign", name]) => match keys.get(*name).and_then(|key| key.seeds.last()) {
+                Some(seed) => {
+                    let input = body["input"].as_str().expect("input");
+                    let message = STANDARD.decode(input).expect("input encoding");
+                    let signature = SigningKey::from_bytes(seed).sign(&message).to_bytes();
+                    let signature = format!("vault:v1:{}", STANDARD.encode(signature));
+                    ok(json!({ "signature": signature }))
+                }
+                None => error(400, "signing key not found"),
             },
             ("GET", ["export", "signing-key", name]) => match keys.get(*name) {
                 Some(key) if key.exportable => ok(json!({ "keys": versions(key, |seed| {
