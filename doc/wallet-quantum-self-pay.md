@@ -527,15 +527,20 @@ A migration touches both, in this order.
    key and the new one; it signs with the new one. This step may also be done before
    `submit`, with the identity file of the rescue machine, which has the change as a
    `candidate`; the daily machine's file then follows at its first request.
-4. **Check.** Sign and submit one small order with the new daily key. Only then is the new
-   daily key known to work where it will be used.
-5. **What may go, and when.** Nothing before `submit` has answered `confirmed` and step 4
-   has worked. After that: the old words and the old identity copies give no power over the
+4. **Check, with the key that signs from now on.** After `migrate --policy 1`: sign and
+   submit one small order with the new daily key on the daily machine. After
+   `migrate --policy 2` the new daily key is switched off and `prepare` refuses an order
+   without `--rescue`; sign and submit one small order with `--rescue` on the rescue
+   machine instead, and skip step 3 or do it later, since the daily machine signs nothing
+   for such a wallet. Only then is the new key known to work where it will be used.
+5. **What may go, and when.** Nothing before `submit` has answered `confirmed` and the
+   check of step 4 for the policy used has worked. After that: the old words and the old identity copies give no power over the
    wallet any more, and may be destroyed, together with the vault records of the old keys
    (the commands leave them where they are; they do no harm). The rescue machine's vault
    holds the new daily key beside the new rescue key. To return to one key per machine,
    destroy that vault file after step 4 and restore the rescue key from the new words with
-   `--only rescue` when it is next needed. Never destroy the new words: they are then the
+   `--only rescue` when it is next needed; after policy 2 that is at the next order, so the
+   vault may as well be restored with `--only rescue` at once. Never destroy the new words: they are then the
    only backup of both keys.
 
 If the migration fails or expires, the old keys remain the wallet's keys. Destroy nothing;
