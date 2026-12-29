@@ -584,8 +584,7 @@ class ValidatorEngine : public td::actor::Actor {
   }
   // Limits the node to a list of addresses, or opens it again; see TransportIsolationSwitch::set.
   // A node starts open, and nothing but a call of this changes that.
-  void set_transport_isolation(tos::TransportIsolation want, td::Promise<td::Unit> quic_done,
-                               td::Promise<td::Unit> all_done);
+  void set_transport_isolation(tos::TransportIsolation want, td::Promise<td::Unit> done);
   void get_transport_isolation(td::Promise<tos::TransportIsolationStatus> promise);
 
   void start_up() override;

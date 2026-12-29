@@ -14,7 +14,6 @@
 #include "adnl/adnl-node-id.hpp"
 #include "block/mc-config.h"
 #include "td/utils/Slice.h"
-#include "td/utils/Time.h"
 #include "td/utils/optional.h"
 #include "td/utils/port/IPAddress.h"
 #include "tos/tos-types.h"
@@ -45,7 +44,6 @@ inline constexpr std::size_t kRegistrySets = 3;
 
 struct RegistrySeat {
   adnl::AdnlNodeIdShort adnl_id;
-  ValidatorWeight weight;
 };
 
 struct RegistryRow {
@@ -65,10 +63,7 @@ struct RegistryRow {
 };
 
 struct RegistryTotals {
-  ValidatorWeight total = 0;
-  ValidatorWeight registered = 0;
   td::uint32 members = 0;
-  td::uint32 registered_members = 0;
 };
 
 // What the chain says. It stays the same while the parameters it is read from and the account of the
@@ -103,8 +98,6 @@ struct RegistryTable {
 struct RegistrySnapshot : RegistryTable {
   BlockIdExt mc_block;
   UnixTime mc_time = 0;
-  // When this node read mc_block, on its monotonic clock. It does not move while the chain stands.
-  td::Timestamp confirmed_at;
   // The node has not caught up with the chain, so the addresses may be old.
   bool dial_only = true;
 
@@ -139,11 +132,10 @@ class RegistryReader {
   }
 
   // `state_root` is the root cell of the masterchain state of `block`.
-  RegistrySnapshot read(td::Ref<vm::Cell> state_root, const BlockIdExt &block, UnixTime time, bool dial_only,
-                        td::Timestamp now);
+  RegistrySnapshot read(td::Ref<vm::Cell> state_root, const BlockIdExt &block, UnixTime time, bool dial_only);
   // The same from the parts of the state.
   RegistrySnapshot read(const block::Config &config, vm::AugmentedDictionary &accounts, const BlockIdExt &block,
-                        UnixTime time, bool dial_only, td::Timestamp now);
+                        UnixTime time, bool dial_only);
 
   // How many times a state was decoded in full.
   td::uint64 decoded() const {
@@ -159,7 +151,7 @@ class RegistryReader {
 
   void refresh(const block::Config &config, vm::AugmentedDictionary &accounts);
   RegistryTable decode(const Source &source) const;
-  RegistrySnapshot publish(const BlockIdExt &block, UnixTime time, bool dial_only, td::Timestamp now);
+  RegistrySnapshot publish(const BlockIdExt &block, UnixTime time, bool dial_only) const;
 
   const RegistryReadOptions options_;
   std::optional<Inputs> inputs_;
@@ -167,8 +159,6 @@ class RegistryReader {
   td::optional<StdSmcAddress> named_;
   RegistryTable table_;
   td::uint64 decoded_ = 0;
-  BlockIdExt block_;
-  td::Timestamp confirmed_at_;
 };
 
 }  // namespace tos::validator

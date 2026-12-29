@@ -230,7 +230,7 @@ void AdnlNetworkManagerImpl::get_port_status(td::Promise<std::vector<PortStatus>
     } else if (enabled_.value()) {
       state = PortStatus::State::retrying;
     }
-    result.push_back(PortStatus{socket.port, state, socket.failed_attempts});
+    result.push_back(PortStatus{socket.port, state});
   }
   promise.set_value(std::move(result));
 }

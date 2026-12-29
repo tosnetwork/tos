@@ -2527,21 +2527,11 @@ void ValidatorEngine::start_quic() {
   started_quic();
 }
 
-void ValidatorEngine::set_transport_isolation(tos::TransportIsolation want, td::Promise<td::Unit> quic_done,
-                                              td::Promise<td::Unit> all_done) {
-  if (!transport_parts_.is_started()) {
-    quic_done.set_error(td::Status::Error(tos::ErrorCode::notready, "not started"));
-    all_done.set_error(td::Status::Error(tos::ErrorCode::notready, "not started"));
-    return;
-  }
-  transport_isolation_.set(std::move(want), std::move(quic_done), std::move(all_done));
+void ValidatorEngine::set_transport_isolation(tos::TransportIsolation want, td::Promise<td::Unit> done) {
+  transport_isolation_.set(std::move(want), std::move(done));
 }
 
 void ValidatorEngine::get_transport_isolation(td::Promise<tos::TransportIsolationStatus> promise) {
-  if (!transport_parts_.is_started()) {
-    promise.set_error(td::Status::Error(tos::ErrorCode::notready, "not started"));
-    return;
-  }
   transport_parts_.get_status(tos::TransportIsolationStatus{.generation = transport_isolation_.generation(),
                                                             .enabled = transport_isolation_.enabled(),
                                                             .quic_servers = {},
@@ -2787,12 +2777,11 @@ void ValidatorEngine::start_full_node() {
                             std::move(promise));
   };
   full_node_options.isolation_.set_transport_ = [SelfId = actor_id(this)](auto number, auto only, auto promise) {
-    td::actor::send_closure(
-        SelfId, &ValidatorEngine::set_transport_isolation,
-        tos::TransportIsolation{.generation = number,
-                                .enabled = only.has_value(),
-                                .ipv4 = std::move(only).value_or(std::set<td::uint32>{})},
-        [](td::Result<td::Unit>) {}, std::move(promise));
+    td::actor::send_closure(SelfId, &ValidatorEngine::set_transport_isolation,
+                            tos::TransportIsolation{.generation = number,
+                                                    .enabled = only.has_value(),
+                                                    .ipv4 = std::move(only).value_or(std::set<td::uint32>{})},
+                            std::move(promise));
   };
   full_node_ = tos::validator::fullnode::FullNode::create(
       full_node_id_, validator_options_->zero_block_id().file_hash, full_node_options, keyring_.get(), adnl_.get(),

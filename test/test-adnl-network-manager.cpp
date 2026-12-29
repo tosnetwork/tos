@@ -415,21 +415,23 @@ TEST(AdnlNetworkManager, ATakenPortIsRetried) {
   ASSERT_TRUE(holder >= 0);
   auto on = test.request(b, ++b.generation, true);
   test.send(b, a);
-  ASSERT_TRUE(test.wait([&] { return test.status(b)[0].failed_attempts >= 2; }));
+  test.run_for(1.5);
   ASSERT_TRUE(PortState::retrying == test.status(b)[0].state);
   ASSERT_TRUE(!on->has_value());
 
   // Turned off while it retries: confirmed at once, and it does not take the port later.
   test.set_enabled(b, false);
   ASSERT_EQ(tos::ErrorCode::cancelled, (*on)->code());
-  ASSERT_EQ(0u, test.status(b)[0].failed_attempts);
+  ASSERT_TRUE(PortState::closed == test.status(b)[0].state);
   ::close(holder);
   test.run_for(1.5);
   ASSERT_TRUE(is_port_free(b.port));
 
   holder = bind_exclusive(b.port);
   on = test.request(b, ++b.generation, true);
-  test.run_for(0.2);
+  // Longer than a second, so an attempt that fails is followed by another one.
+  test.run_for(1.5);
+  ASSERT_TRUE(!on->has_value());
   ::close(holder);
   ASSERT_TRUE(test.wait([&] { return on->has_value(); }, 2.0));
   ASSERT_TRUE((*on)->is_ok());
