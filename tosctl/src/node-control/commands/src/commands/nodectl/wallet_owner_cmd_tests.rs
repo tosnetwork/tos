@@ -6829,6 +6829,153 @@ fn hex_in_capitals_reads_as_the_same_bytes_and_is_printed_in_small_letters() {
 }
 
 #[test]
+fn a_wrong_address_has_its_own_status_only_when_nothing_else_is_wrong() {
+    let checked = Checked::new(Profile::MlDsa87, 0x91);
+    let other = Checked::new(Profile::MlDsa87, 0x92);
+    let valid_authority = serde_json::json!({
+        "primary_key": hex::encode(&other.birth.primary_key),
+        "rescue_key": hex::encode(other.birth.rescue_key),
+        "policy": 2,
+    });
+    let candidate = |operation: &str, hash: String, authority: &serde_json::Value| {
+        serde_json::json!({
+            "operation": operation, "request_hash": hash, "epoch": 1, "authority": authority,
+        })
+    };
+    let mut bad_authority = valid_authority.clone();
+    bad_authority["policy"] = 3.into();
+    type Change = Box<dyn Fn(&mut serde_json::Value)>;
+    let set = |field: &'static str, value: serde_json::Value| -> Change {
+        Box::new(move |identity| identity[field] = value.clone())
+    };
+    let operator = |text: String| serde_json::json!([{ "name": "main", "initial_operator": text }]);
+    let defects: [(Change, &str); 9] = [
+        (
+            set("pools", operator(format!("0:{}", "0a".repeat(32)))),
+            "the initial operator must be written as -1:",
+        ),
+        (set("pools", operator(format!("-1:{}", "00".repeat(32)))), "is the zero account"),
+        (
+            set("pools", serde_json::json!([{ "name": "a b", "initial_operator": "x" }])),
+            "the pool name must have",
+        ),
+        (
+            set(
+                "pools",
+                serde_json::json!([
+                    { "name": "main", "initial_operator": format!("-1:{}", "0a".repeat(32)) },
+                    { "name": "main", "initial_operator": format!("-1:{}", "0b".repeat(32)) },
+                ]),
+            ),
+            "names the pool main twice",
+        ),
+        (set("current", bad_authority.clone()), "the current authority of the identity file"),
+        (
+            set("candidate", candidate("migrate-1", "ab".repeat(32), &bad_authority)),
+            "the candidate authority of the identity file",
+        ),
+        (
+            set("candidate", candidate("migrate 1", "ab".repeat(32), &valid_authority)),
+            "the candidate's operation id must have",
+        ),
+        (
+            set("candidate", candidate("migrate-1", "AB".repeat(32), &valid_authority)),
+            "the candidate's request hash must be 64 lowercase hex digits",
+        ),
+        (set("rescue_key", "00".repeat(32).into()), "empty SLH-DSA recovery key"),
+    ];
+    for (defect, reason) in &defects {
+        // The same refusal with the true address and with a wrong one.
+        for address in [&checked.address, &other.address] {
+            checked.write(|identity| {
+                identity["address"] = address.clone().into();
+                defect(identity);
+            });
+            let (status, text) = checked.refusal();
+            assert!(status == 1 && text.contains(reason), "{reason}: {status} {text}");
+        }
+    }
+    // With valid pools, a valid current authority and a valid candidate, the wrong address
+    // alone is what is left, and with the true address such a file passes.
+    let full = |identity: &mut serde_json::Value| {
+        identity["current"] = valid_authority.clone();
+        identity["candidate"] = candidate("migrate-1", "ab".repeat(32), &valid_authority);
+    };
+    checked.write(|identity| {
+        identity["address"] = other.address.clone().into();
+        full(identity);
+    });
+    assert_eq!(checked.not_derived(&other.address), checked.address);
+    checked.write(full);
+    let report = checked.check().unwrap();
+    assert!(report.candidate && !report.initial_authority && report.pools.len() == 1);
+    // The orders refuse a wrong address first, as they always did, whatever else is wrong.
+    let scratch = tempfile::tempdir().unwrap();
+    let config = scratch.path().join("owner.json");
+    let value = serde_json::json!({
+        "schema": CONFIG_SCHEMA,
+        "global_id": GLOBAL_ID + 1,
+        "namespace": hex::encode(NAMESPACE),
+        "ledger": scratch.path().join("ledger.json"),
+        "proof": { "executable": "/nonexistent", "anchor_file": "/nonexistent",
+                   "timeout_seconds": 60 },
+    });
+    std::fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
+    let files = TrustedFiles { quantum_identity: checked.file.clone(), owner_config: config };
+    let load = || Trusted::load(&files, system_clock()).map(|_| ()).unwrap_err().to_string();
+    assert_eq!(load(), "the identity file and the owner configuration name different networks");
+    checked.write(|identity| {
+        identity["address"] = other.address.clone().into();
+        (defects[0].0)(identity);
+    });
+    assert_eq!(load(), "Quantum identity address mismatch");
+    checked.lock(false);
+    other.lock(false);
+}
+
+/// A reader that has gone away.
+struct Closed;
+
+impl Write for Closed {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+/// A reader that takes everything and fails only when the line is flushed.
+struct Full(Vec<u8>);
+
+impl Write for Full {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::StorageFull.into())
+    }
+}
+
+#[test]
+fn a_result_line_that_cannot_be_written_is_an_ordinary_failure() {
+    let mut written = Vec::new();
+    write_line(&mut written, "{\"result\":\"ok\"}").unwrap();
+    assert_eq!(written, b"{\"result\":\"ok\"}\n");
+    let error = write_line(Closed, "line").unwrap_err().context("command failed");
+    let text = format!("{error:#}");
+    assert!(text.starts_with("command failed: cannot write the result line: "), "{text}");
+    assert_eq!(crate::exit_code(&error), 1);
+    let mut full = Full(Vec::new());
+    let error = write_line(&mut full, "line").unwrap_err();
+    assert!(format!("{error:#}").starts_with("cannot write the result line: "), "{error:#}");
+    assert_eq!(full.0, b"line\n");
+}
+
+#[test]
 fn the_check_reads_a_regular_file_only_and_never_waits_for_one() {
     let dir = tempfile::tempdir().unwrap();
     let pipe = dir.path().join("identity.json");

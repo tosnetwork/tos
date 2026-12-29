@@ -390,15 +390,11 @@ fn identity_address(birth: &Birth) -> anyhow::Result<String> {
 }
 
 impl Identity {
-    pub(super) fn birth(&self) -> anyhow::Result<Birth> {
-        let profile = match self.schema.as_str() {
-            SCHEMA_V1 => Profile::MlDsa44,
-            SCHEMA_V2 => Profile::MlDsa87,
-            SCHEMA_V3 => Profile::MlDsa65,
-            _ => anyhow::bail!("unsupported Quantum identity format"),
-        };
+    /// The birth identity as the file gives it, and the address it produces. Whether the
+    /// file states that address is not looked at here.
+    pub(super) fn derivation(&self) -> anyhow::Result<(Birth, String)> {
         let birth = Birth {
-            profile,
+            profile: schema_profile(&self.schema)?,
             global_id: self.global_id,
             namespace: fixed_hex(&self.namespace, "AUTH namespace")?,
             wallet_id: self.wallet_id,
@@ -406,10 +402,20 @@ impl Identity {
             rescue_key: fixed_hex(&self.rescue_key, "rescue key")?,
         };
         let derived = identity_address(&birth)?;
-        if derived != self.address {
-            return Err(AddressMismatch { derived, stated: self.address.clone() }.into());
+        Ok((birth, derived))
+    }
+
+    /// The refusal for a file that states another address than `derived`.
+    pub(super) fn address_mismatch(&self, derived: String) -> Option<AddressMismatch> {
+        (derived != self.address).then(|| AddressMismatch { derived, stated: self.address.clone() })
+    }
+
+    pub(super) fn birth(&self) -> anyhow::Result<Birth> {
+        let (birth, derived) = self.derivation()?;
+        match self.address_mismatch(derived) {
+            Some(mismatch) => Err(mismatch.into()),
+            None => Ok(birth),
         }
-        Ok(birth)
     }
 }
 

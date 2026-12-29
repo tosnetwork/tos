@@ -302,9 +302,13 @@ owner configuration, and it proves nothing about the chain or about who holds th
 | Exit status | Meaning | Output |
 | --- | --- | --- |
 | 0 | Every check passed, and the stated address is the derived one | One line of JSON on standard output |
-| 3 | The file is well formed, but states another address than its birth identity gives | One line on standard error with both addresses |
-| 1 | Any other refusal: no file, not a regular file, an empty, cut or oversized file (more than 32,768 bytes), not JSON, missing or unknown fields, an unsupported format, a key or namespace of the wrong size, an invalid pool or authority | One line on standard error with the reason |
+| 3 | Every other check passed, and the stated address alone is wrong: it is not the one the birth identity gives | One line on standard error with both addresses |
+| 1 | Any other refusal, whatever the stated address is: the line cannot be written (its reader has gone), no file, not a regular file, an empty, cut or oversized file (more than 32,768 bytes), not JSON, missing or unknown fields, an unsupported format, a key or namespace of the wrong size, an invalid pool or authority | One line on standard error with the reason |
 | 2 | The command line is wrong | The usage text on standard error |
+
+Status 3 is given only after the pools and the `current` and `candidate` sections have
+passed as well, so it says that nothing but the stated address is wrong. A file with a
+wrong address and another defect is refused with status 1 for that defect.
 
 Pay only after status 0, and pay the `derived_address` of the line:
 

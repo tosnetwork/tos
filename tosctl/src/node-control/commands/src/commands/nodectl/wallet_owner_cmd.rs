@@ -787,6 +787,18 @@ struct LoadedIdentity {
     candidate: Option<Candidate>,
 }
 
+/// When a file that states another address than its birth identity produces is refused
+/// for it. The file is refused either way.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AddressRefusal {
+    /// As soon as the address is derived, before the pools and the authorities are read.
+    /// The orders stop here: they have no use for the rest of such a file.
+    First,
+    /// After every other check has passed, so that this refusal says that nothing else
+    /// is wrong with the file.
+    Last,
+}
+
 /// Read an identity file and check everything that it says about itself: its format, the
 /// sizes of its keys, its pools, its authorities, and that its address is the one its
 /// birth identity produces. `check_birth` sees the birth identity before anything is
@@ -795,19 +807,26 @@ struct LoadedIdentity {
 fn load_identity(
     path: &Path,
     check_birth: impl FnOnce(&wallet_self_pay::Birth) -> anyhow::Result<()>,
+    address_refusal: AddressRefusal,
 ) -> anyhow::Result<LoadedIdentity> {
     let mut identity =
         read_identity(path).map_err(|error| match error.downcast_ref::<serde_json::Error>() {
             Some(error) => identity_parse_error(error),
             None => error,
         })?;
-    let birth = identity.birth()?;
+    let (birth, derived) = identity.derivation()?;
+    let mismatch = identity.address_mismatch(derived);
+    if address_refusal == AddressRefusal::First
+        && let Some(mismatch) = mismatch
+    {
+        return Err(mismatch.into());
+    }
     check_birth(&birth)?;
     let wallet = OwnerWallet::new(birth, std::mem::take(&mut identity.pools))?;
     identity.pools = wallet.pools().to_vec();
     // The address follows from the initial authority alone, whatever the current one is.
     ensure!(
-        wallet.address().to_string() == identity.address,
+        mismatch.is_some() || wallet.address().to_string() == identity.address,
         "the identity file names another wallet"
     );
     let read = |record: &AuthorityRecord, what: &str| {
@@ -831,13 +850,23 @@ fn load_identity(
         }
         None => None,
     };
-    Ok(LoadedIdentity { identity, wallet, current, candidate })
+    match mismatch {
+        Some(mismatch) => Err(mismatch.into()),
+        None => Ok(LoadedIdentity { identity, wallet, current, candidate }),
+    }
+}
+
+/// Write one line of a result for a program to read. A reader that has gone away is an
+/// ordinary failure of the command.
+fn write_line(mut output: impl Write, line: &str) -> anyhow::Result<()> {
+    writeln!(output, "{line}").and_then(|()| output.flush()).context("cannot write the result line")
 }
 
 /// The format of the line that `check-identity` prints.
 const CHECK_SCHEMA: &str = "tos-owner-identity-check-v1";
-/// The exit status of `check-identity` for a well-formed file whose stated address is not
-/// the one its birth identity produces. Every other refusal has the ordinary status 1.
+/// The exit status of `check-identity` for a file in which every other check has passed
+/// and whose stated address is not the one its birth identity produces. Every other
+/// refusal has the ordinary status 1, whatever the stated address is.
 pub(crate) const ADDRESS_NOT_DERIVED_EXIT: u8 = 3;
 /// How much of a stated address a refusal repeats.
 const SHOWN_ADDRESS_CHARS: usize = 128;
@@ -937,15 +966,14 @@ fn algorithm_name(profile: Profile) -> &'static str {
 /// Nothing but that file is read, and nothing is written.
 fn check_identity(cmd: &CheckIdentityCmd) -> anyhow::Result<IdentityReport> {
     let path = &cmd.quantum_identity;
-    let LoadedIdentity { identity, wallet, current, candidate } = load_identity(path, |_| Ok(()))
-        .map_err(|error| {
-        match error.downcast::<AddressMismatch>() {
+    let loaded = load_identity(path, |_| Ok(()), AddressRefusal::Last);
+    let LoadedIdentity { identity, wallet, current, candidate } =
+        loaded.map_err(|error| match error.downcast::<AddressMismatch>() {
             Ok(AddressMismatch { derived, stated }) => {
                 anyhow::Error::new(AddressNotDerived { derived, stated })
             }
             Err(error) => error.context(format!("the identity file {path:?} is refused")),
-        }
-    })?;
+        })?;
     let birth = wallet.birth();
     let pools = wallet
         .pools()
@@ -984,15 +1012,18 @@ impl Trusted {
     fn load(files: &TrustedFiles, clock: LocalClock) -> anyhow::Result<Self> {
         let config: OwnerConfig = read_json(&files.owner_config)?;
         ensure!(config.schema == CONFIG_SCHEMA, "unsupported owner configuration format");
-        let LoadedIdentity { identity, wallet, current, candidate } =
-            load_identity(&files.quantum_identity, |birth| {
+        let LoadedIdentity { identity, wallet, current, candidate } = load_identity(
+            &files.quantum_identity,
+            |birth| {
                 ensure!(
                     birth.global_id == config.global_id
                         && birth.namespace == fixed_hex(&config.namespace, "namespace")?,
                     "the identity file and the owner configuration name different networks"
                 );
                 Ok(())
-            })?;
+            },
+            AddressRefusal::First,
+        )?;
         let identity_path = files.quantum_identity.clone();
         Ok(Self { wallet, config, clock, identity_path, identity, current, candidate })
     }
@@ -1511,8 +1542,8 @@ impl OwnerCmd {
         }
         match &self.action {
             OwnerAction::CheckIdentity(cmd) => {
-                println!("{}", serde_json::to_string(&check_identity(cmd)?)?);
-                Ok(())
+                let line = serde_json::to_string(&check_identity(cmd)?)?;
+                write_line(std::io::stdout().lock(), &line)
             }
             OwnerAction::Prepare(cmd) => prepare(cmd, system_clock()).await,
             OwnerAction::Sign(cmd) => {
@@ -1523,7 +1554,7 @@ impl OwnerCmd {
                 let app = common::app_config::AppConfig::load(Path::new(config_path))?;
                 let rpc = super::utils::try_create_rpc_client(&app).await?;
                 let outcome = submit(cmd, system_clock(), &rpc, Duration::from_secs(5)).await?;
-                println!("{}", serde_json::to_string(&outcome)?);
+                write_line(std::io::stdout().lock(), &serde_json::to_string(&outcome)?)?;
                 ensure!(
                     outcome.result == OrderResult::Confirmed,
                     "the order is not confirmed: {}",
