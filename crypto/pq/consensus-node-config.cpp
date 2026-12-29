@@ -218,7 +218,7 @@ bool is_retired_list(const std::string& at, td::Slice name) {
 // first stops. Fields the encoder adds with their default values are not a loss; a field
 // it drops, or a value it changes, is. An integer the engine accepts either as a number
 // or as a string is the same value in both forms.
-// `retired` gets the names of the retired lists that are dropped and not empty.
+// `retired` gets the names of the retired lists that have something in them.
 bool says_everything(const td::JsonValue& original, const td::JsonValue& rewritten, const std::string& at,
                      std::string& lost, std::vector<std::string>& retired) {
   using Type = td::JsonValue::Type;
@@ -319,7 +319,7 @@ bool schema_keeps_everything(const std::string& original, const tos::tos_api::en
     for (const auto& name : retired) {
       names += (names.empty() ? "" : " and ") + name;
     }
-    std::fprintf(stderr, "note: the configuration's %s has no meaning any more and is dropped\n", names.c_str());
+    std::fprintf(stderr, "ignored: %s; left out at the next write of the configuration\n", names.c_str());
   }
   return true;
 }
