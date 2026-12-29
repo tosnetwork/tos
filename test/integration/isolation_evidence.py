@@ -44,6 +44,20 @@ class Stopped(Exception):
     """The run must not go on."""
 
 
+class NoRoom(Stopped):
+    """The disk is too full to go on. That says nothing about the nodes."""
+
+
+def outcome(verdicts: Collection[str], stopped: Exception | None) -> str:
+    """Of the whole run. What was a failure before the room ended stays one."""
+    no_room = isinstance(stopped, NoRoom)
+    if "FAIL" in verdicts or (stopped is not None and not no_room):
+        return "FAIL"
+    if no_room or not verdicts or "NOT DECIDED" in verdicts:
+        return "NOT DECIDED"
+    return "PASS"
+
+
 @dataclass
 class Check:
     what: str
@@ -63,6 +77,8 @@ class Row:
         # Why no red control is possible, if none is.
         self.no_red: str = NO_RED.get(name, "")
         self.finished: bool = False
+        # It did not end, or did not begin, only because the disk was too full.
+        self.no_room: bool = False
         self.checks: list[Check] = []
 
     def check(self, what: str, measured: object, limit: str, good: bool | None):
@@ -88,8 +104,10 @@ class Row:
         self.check(what, shown, f"{low} to {high} s", good)
 
     def verdict(self, with_red: bool) -> str:
-        if not self.finished or any(check.good is False for check in self.checks):
+        if any(check.good is False for check in self.checks):
             return "FAIL"
+        if not self.finished:
+            return "NOT DECIDED" if self.no_room else "FAIL"
         controls = [check for check in self.checks if check.red]
         if (
             len(controls) == len(self.checks)
@@ -182,6 +200,11 @@ class Counters:
         if len(known) != len(values) or any(b < a for a, b in pairwise(known)):
             return None
         return known[-1] - known[0]
+
+    def at_least(self, counter: str, start: float) -> int:
+        """How much it grew for certain since then, whatever may be missing."""
+        known = [r[2][counter] for r in self.readings if r[0] >= start and counter in r[2]]
+        return sum(max(0, b - a) for a, b in pairwise(known))
 
 
 class Tail:

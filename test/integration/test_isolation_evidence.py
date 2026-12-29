@@ -259,6 +259,61 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(self.verdict(True, False), "FAIL")
 
 
+class NoRoomOnTheDisk(unittest.TestCase):
+    """The end of the room says nothing about the nodes, and takes nothing back."""
+
+    FULL = evidence.NoRoom("less than 50 GiB free")
+
+    @staticmethod
+    def row(good: bool | None, finished: bool) -> evidence.Row:
+        row = evidence.Row("A5", "")
+        row.finished, row.no_room = finished, True
+        row.check("what", 0, "0", good)
+        return row
+
+    def test_a_row_that_was_cut_short(self):
+        for good in (True, None):
+            self.assertEqual(self.row(good, False).verdict(with_red=False), "NOT DECIDED")
+        self.assertEqual(self.row(False, False).verdict(with_red=False), "FAIL")
+        # One that had ended before keeps its verdict, and one that never began has none.
+        self.assertEqual(self.row(True, True).verdict(with_red=False), "PASS")
+        never = evidence.Row("A6", "")
+        never.no_room = True
+        self.assertEqual(never.verdict(with_red=True), "NOT DECIDED")
+
+    def test_a_row_that_did_not_end_for_another_reason(self):
+        row = self.row(True, False)
+        row.no_room = False
+        self.assertEqual(row.verdict(with_red=False), "FAIL")
+
+    def test_the_run(self):
+        good, open_, bad = ["PASS"] * 3, ["PASS", "NOT DECIDED"], ["PASS", "NOT DECIDED", "FAIL"]
+        other = evidence.Stopped("a node ended by itself")
+        for verdicts, stopped, wanted in (
+            (good, None, "PASS"),
+            (open_, None, "NOT DECIDED"),
+            (bad, None, "FAIL"),
+            (good, self.FULL, "NOT DECIDED"),
+            (open_, self.FULL, "NOT DECIDED"),
+            (bad, self.FULL, "FAIL"),
+            (good, other, "FAIL"),
+            (open_, other, "FAIL"),
+            (good, ValueError("in the driver"), "FAIL"),
+            ([], None, "NOT DECIDED"),
+        ):
+            with self.subTest((verdicts, stopped)):
+                self.assertEqual(evidence.outcome(verdicts, stopped), wanted)
+
+    def test_packets_that_were_seen_for_certain(self):
+        counters = evidence.Counters()
+        for at, count in ((0, 3), (1, 3), (60, 5), (61, 0), (62, 1)):
+            counters.add(at, at, {"outside": count})
+        counters.add(63, 63, {})
+        self.assertIsNone(counters.grew("outside", 0, 62))
+        self.assertEqual(counters.at_least("outside", 0), 3)
+        self.assertEqual(counters.at_least("outside", 62), 0)
+
+
 class ConsensusOfFour(unittest.TestCase):
     """A session of four leaders with windows of two slots and a block each half second."""
 

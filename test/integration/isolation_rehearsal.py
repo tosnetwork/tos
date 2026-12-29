@@ -12,7 +12,8 @@ all of it, the processes included, is gone when the driver ends or is killed. On
 directory stays.
 
 Each row of the result compares what was measured with a limit and is PASS, FAIL or NOT DECIDED.
-A row that was not reached is a FAIL. The exit status is 0 only if every row is PASS and the red
+A row that was not reached is a FAIL. If the run was stopped for lack of space, it is NOT DECIDED,
+and so is the run, unless something had failed before. The exit status is 0 only if every row is PASS and the red
 controls were run too.
 """
 
@@ -60,6 +61,7 @@ from isolation_evidence import (
     Growing,
     Lacking,
     Look,
+    NoRoom,
     Pair,
     Returns,
     Row,
@@ -77,6 +79,7 @@ from isolation_evidence import (
     judge_signatures,
     namespaces,
     none_sent,
+    outcome,
     pairs_to_add,
     prove_own_world,
     quiet_first,
@@ -478,6 +481,8 @@ class IsolationRehearsal(Rehearsal):
         self.last_unmet: dict[str, list[str]] = {}
         self.entered: dict[str, float] = {}
         self.nobody_returned: bool | None = None
+        # Of the stage that is going on: each finds what has already broken a limit.
+        self.so_far: list[Callable[[], None]] = []
         # Of runs C and D.
         self.more_options: dict[str, list[str]] = {}
         self.consensus: Consensus = Consensus()
@@ -731,13 +736,16 @@ class IsolationRehearsal(Rehearsal):
                 pid = machine.node.process_id
                 if machine.running and pid is not None and not Path(f"/proc/{pid}").exists():
                     self.stop_with(Stopped(f"{machine.name} ended by itself"))
-            if free_space(self.out) < FREE_TO_GO_ON:
-                self.stop_with(Stopped("less than 50 GB free"))
             for chain in (-1, 0):
                 grew = self.chain.grew[chain]
                 last = max(self.watching_since, grew[-1] if grew else 0)
                 if now - last > self.halt_limit:
                     self.stop_with(Stopped(f"chain {chain} stands for {now - last:.0f} s"))
+            # The last one, because the first reason counts.
+            if free_space(self.out) < FREE_TO_GO_ON:
+                self.stop_with(
+                    NoRoom("no room on the disk: less than 50 GiB free. The data are kept")
+                )
 
     def stop_with(self, reason: Stopped):
         if not self.stopped.done():
@@ -784,6 +792,39 @@ class IsolationRehearsal(Rehearsal):
             [f"{name}: {back[1]}" for name, back in found if back and back[0] <= until],
             all(self.machines[name].log_complete for name in names),
         )
+
+    def meanwhile(
+        self,
+        row: Row,
+        names: Iterable[str],
+        since: float,
+        until: float = math.inf,
+        interval: bool = True,
+    ) -> Callable[[], None]:
+        """Lays down that these do not go back and that the chains go on. A stage judges that at
+        its end. If the room on the disk ends before, what has already happened still counts."""
+        names = list(names)
+
+        def broken():
+            gone = self.leavers(names, since, until)
+            if gone.found:
+                row.check("returns before the run was stopped", gone, "none", False)
+            longest = self.chain.interval(since, time.time()) if interval else None
+            if longest is not None and longest > INTERVAL:
+                row.at_most("longest time without a new block before the stop", longest, INTERVAL)
+
+        self.so_far.append(broken)
+        return broken
+
+    def nothing_outside(self, row: Row, since: Mapping[str, float]):
+        """The same for packets to outside."""
+
+        def broken():
+            sent = {n: self.machines[n].packets.at_least("outside", t) for n, t in since.items()}
+            if any(sent.values()):
+                row.check("packets to outside before the run was stopped", sent, "0", False)
+
+        self.so_far.append(broken)
 
     async def own_block(self, name: str, since: float, timeout: float = 60) -> float | None:
         """When this validator first made a block that is in the chain."""
@@ -1170,6 +1211,7 @@ class IsolationRehearsal(Rehearsal):
     async def a3_enter(self):
         row = self.row("A3")
         start = time.time()
+        _ = self.meanwhile(row, self.genesis_seats, start)
         allowed: dict[str, float] = {}
         for i, name in enumerate(self.others("v6")):
             await self.until(start + 120 * i)
@@ -1194,17 +1236,22 @@ class IsolationRehearsal(Rehearsal):
         """More than an hour without a return, so that every old record is gone."""
         a4, a5, a6, a7 = (self.row(name) for name in ("A4", "A5", "A6", "A7"))
         start = max(self.entered.values())
+        since = {n: self.entered[n] + 1 for n in self.genesis_seats}
+        _ = self.meanwhile(a4, self.genesis_seats, start)
+        self.nothing_outside(a5, since)
         await self.until(start + 120)
         await self.check_messages(a6, 4)
         await self.check_public_reader(a6)
 
         await self.until(start + 600)
         stopped = await self.halt("r1")
+        one_relay = self.meanwhile(a7, self.genesis_seats, stopped, interval=False)
         await self.until(stopped + 90)
         await self.check_messages(a7, 1)
         await self.until(stopped + 300)
         gone = self.leavers(self.genesis_seats, stopped)
         a7.check("returns with one relay left", gone, "none", gone.none)
+        self.so_far.remove(one_relay)
         await self.start("r1")
 
         await self.until(start + RECORD_LIFETIME + 90)
@@ -1213,12 +1260,11 @@ class IsolationRehearsal(Rehearsal):
         a4.check("returns in 61 min", gone, "none", gone.none)
         interval = self.chain.interval(start, end)
         a4.at_most("longest time without a new block", interval, INTERVAL)
-        for since, when in ((start, "first"), (end - 300, "last")):
-            blocks = [await self.own_block(name, since, 60) for name in self.genesis_seats]
-            made = sum(block is not None and block < since + 300 for block in blocks)
+        for begun, when in ((start, "first"), (end - 300, "last")):
+            blocks = [await self.own_block(name, begun, 60) for name in self.genesis_seats]
+            made = sum(block is not None and block < begun + 300 for block in blocks)
             a4.check(f"validators with blocks in the {when} 5 min", made, "6", made == 6)
 
-        since = {n: self.entered[n] + 1 for n in self.genesis_seats}
         packets = await self.sent("outside", since)
         a5.check(
             "packets to outside since the first count after the entry",
@@ -1254,6 +1300,7 @@ class IsolationRehearsal(Rehearsal):
     async def a11_move(self):
         row, others, seat = self.row("A11"), self.others(MOVER), self.seat(MOVER)
         begun = await self.halt(MOVER)
+        _ = self.meanwhile(row, others, begun)
         self.move()
         await self.start(MOVER)
 
@@ -1299,6 +1346,7 @@ class IsolationRehearsal(Rehearsal):
         row.check("packets to its new address", dialled, "above 0 for each", good)
         times = await self.isolated([MOVER], written, SETTLE + 300)
         self.entered[MOVER] = times[MOVER][1]
+        self.nothing_outside(row, {MOVER: times[MOVER][1] + 1})
         await self.until(times[MOVER][1] + 120)
         sent = await self.sent("outside", {MOVER: times[MOVER][1] + 1})
         what = "packets of v3 to outside since the first count after its entry"
@@ -1311,6 +1359,7 @@ class IsolationRehearsal(Rehearsal):
     async def a12_sources(self):
         row, others = self.row("A12"), self.others("v4")
         begun = time.time()
+        _ = self.meanwhile(row, others, begun)
         if self.with_red:
             self.write_sources("v1")
             await self.until(begun + 150)
@@ -1504,6 +1553,7 @@ class IsolationRehearsal(Rehearsal):
     async def b1_restart(self):
         row, rest = self.row("B1"), self.others("v2")
         begun = time.time()
+        _ = self.meanwhile(row, rest, begun)
         if self.with_red:
             await self.halt("v2")
             peers = [self.space.ip(name) for name in self.seats if name != "v2"]
@@ -1558,6 +1608,9 @@ class IsolationRehearsal(Rehearsal):
 
     async def b2_b3_pause(self):
         b2, b3, rest = self.row("B2"), self.row("B3"), self.others("v4")
+        before = time.time()
+        _ = self.meanwhile(b2, ["v4"], before, interval=False)
+        self.nothing_outside(b2, {"v4": before})
         begun, resumed = await self.paused("v4", 30)
         level = await self.level("v4", resumed, 60)
         b2.at_most("until v4 has the height of the others", level and level - resumed, 30)
@@ -1566,7 +1619,10 @@ class IsolationRehearsal(Rehearsal):
         b2.check("returns of v4", gone, "none", gone.none)
         packets = await self.sent("outside", {"v4": begun})
         b2.check("packets to outside", packets, "0", none_sent(packets.values()))
+        # From here on it is to go back.
+        self.so_far.clear()
 
+        _ = self.meanwhile(b3, rest, time.time(), interval=False)
         begun, resumed = await self.paused("v4", 90)
         back = await self.return_of("v4", begun, 120)
         b3.at_most("from the end of the pause to the return", back and back[0] - resumed, 10)
@@ -1587,6 +1643,7 @@ class IsolationRehearsal(Rehearsal):
     async def catch_up(self, row: Row, name: str, allowed: Sequence[str] | None):
         """Stops a validator for 15 minutes and lets it catch up, from `allowed` or from all."""
         begun, rest = time.time(), self.others(name)
+        others_stay = self.meanwhile(row, rest, begun)
         stopped = await self.halt(name)
         await self.until(stopped + 900)
         machine = self.machines[name]
@@ -1625,6 +1682,7 @@ class IsolationRehearsal(Rehearsal):
         row.check("returns of the others", gone, "none", gone.none)
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
+        self.so_far.remove(others_stay)
         return answers
 
     async def b4_b5_catch_up(self):
@@ -1656,6 +1714,7 @@ class IsolationRehearsal(Rehearsal):
         row, stay = self.row("B6"), self.others("v1")
         await self.isolated(self.genesis_seats, 0, 900)
         begun = time.time()
+        _ = self.meanwhile(row, stay, begun)
         election, ends = await self.change_the_set(range(1, 7))
         back = await self.return_of("v1", begun, ends + 60 - time.time())
         early = back and ends - back[0]
@@ -1687,6 +1746,7 @@ class IsolationRehearsal(Rehearsal):
         row, members = self.row("B7"), self.seats[1:]
         await self.set_address(0, None)
         begun = time.time()
+        _ = self.meanwhile(row, members, begun, (await self.active_set())["until"] - 2)
         election, ends = await self.change_the_set(range(7))
         backs = {
             name: await self.return_of(name, begun, max(1, ends + 90 - time.time()))
@@ -1833,6 +1893,7 @@ class IsolationRehearsal(Rehearsal):
     async def c_pair(self, name: str):
         row = self.row(name)
         begun = time.time()
+        _ = self.meanwhile(row, self.seats, begun, interval=False)
         await self.until(begun + 60)
         quiet = await self.measure(PERIOD)
         self.begin_load()
@@ -1855,6 +1916,7 @@ class IsolationRehearsal(Rehearsal):
         were laid down, or the disk has no room for more."""
         row = self.row("D1")
         begun, before = time.time(), size_of(self.out)
+        _ = self.meanwhile(row, self.seats, begun, interval=False)
         order = quiet_first()
         (self.out / "order.json").write_text(json.dumps({"seed": ORDER_SEED, "quiet": order}))
         growth, why = GROWTH, ""
@@ -2196,13 +2258,17 @@ class IsolationRehearsal(Rehearsal):
 
     async def guarded(self, stage: Awaitable[None]):
         """Runs a stage until it ends or something says that the run must not go on."""
+        self.so_far.clear()
         task = asyncio.ensure_future(stage)
         await asyncio.wait(
             {task, self.stopped, *self.watchers}, return_when=asyncio.FIRST_COMPLETED
         )
         crashed = [w for w in self.watchers if w.done()]
-        if not self.stopped.done() and not crashed:
+        if not crashed and (task.done() or not self.stopped.done()):
             return await task
+        if self.stopped.done() and isinstance(self.stopped.result(), NoRoom):
+            for broken in self.so_far:
+                broken()
         task.cancel()
         with suppress(asyncio.CancelledError, Exception):
             await task
@@ -2216,7 +2282,7 @@ class IsolationRehearsal(Rehearsal):
         plan = self.plan()
         for _, rows in plan:
             self.rows_by_name |= {name: Row(name, title) for name, title in rows.items()}
-        why = ""
+        cause: Exception | None = None
         try:
             self.space.create()
             self.space.prove_separation()
@@ -2236,17 +2302,26 @@ class IsolationRehearsal(Rehearsal):
                         self.judge_the_watch(rows, begun, time.time())
                         for name in rows:
                             self.row(name).finished = True
+                    if self.stopped.done():
+                        raise self.stopped.result()
+                except Exception as error:
+                    # What the end of the network may add is not the reason.
+                    cause = error
+                    raise
                 finally:
                     for watcher in self.watchers:
                         watcher.cancel()
                     await asyncio.gather(*self.watchers, return_exceptions=True)
         except Exception as error:
-            why = f"{type(error).__name__}: {error}"
+            cause = cause or error
             self.log.write(traceback.format_exc())
-        return self.report(why)
+        return self.report(cause)
 
-    def report(self, why: str) -> bool:
+    def report(self, cause: Exception | None) -> bool:
+        why = f"{type(cause).__name__}: {cause}" if cause else ""
         rows = list(self.rows_by_name.values())
+        for row in rows:
+            row.no_room = isinstance(cause, NoRoom)
         verdicts = {row.name: row.verdict(self.with_red) for row in rows}
         lines = [f"run {self.kind}, red controls {'on' if self.with_red else 'OFF'}"]
         for row in rows:
@@ -2263,11 +2338,14 @@ class IsolationRehearsal(Rehearsal):
                 )
         if why:
             lines.append(f"the run stopped: {why}")
-        passed = not why and all(verdict == "PASS" for verdict in verdicts.values())
+        result = outcome(verdicts.values(), cause)
+        passed = result == "PASS"
         if passed and self.with_red:
             lines.append("ISOLATION_REHEARSAL_OK")
         elif passed:
             lines.append("not an acceptance: the red controls were not run")
+        elif result == "NOT DECIDED":
+            lines.append("ISOLATION_REHEARSAL_NOT_DECIDED")
         else:
             lines.append("ISOLATION_REHEARSAL_FAILED")
         if self.kind == "c":
@@ -2278,6 +2356,7 @@ class IsolationRehearsal(Rehearsal):
             "run": self.kind,
             "red_controls": self.with_red,
             "stopped": why,
+            "result": result,
             "rows": [
                 {
                     "row": r.name,
