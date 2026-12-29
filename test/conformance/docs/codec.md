@@ -80,6 +80,7 @@ fills tl families with a blob threshold above the line limit, so they stay inlin
 | `codec` | `varuint-codec` | 330 | `test/executor-parity/varuint_codec.py` |
 | `codec` | `storage-encoding` | 284 | `tosctl/src/block/src/tests/data/storage_stat/storage-encoding{,-rejected}.tsv` (282 accepted, 2 rejected) |
 | `codec` | `codec-negative` | 56 | authored: malformed bags, wrong tags, trailing data, non-minimal integers, budgets, write range |
+| `codec` | `config-param-46` | 14 | authored: the validator registry address; good values, wrong size, tag or reference count, special cells |
 | `codec` | `codec-corpus` | 1,267 | authored over real data: `tosctl/src/block/src/tests/{data,test_data}` BOCs through every applicable type, REL-02 blocks, accounts, and every transaction, message, shard account (40) and configuration of the `test-epoch-replay` export |
 | `codec` | `rtos-varuint-reference-verdicts` | 348 | RTOS `block/tests/data/varuint-reference-verdicts.tsv` |
 | `codec` | `rtos-boc-repeated-roots` | 36 | RTOS `block/src/tests/data/boc-repeated-roots.tsv` |
@@ -93,7 +94,7 @@ fills tl families with a blob threshold above the line limit, so they stay inlin
 | `fee` | `gas-purchase` | 6,602 | `test/executor-parity/gas_purchase.py` |
 | `fee` | `storage-fee-vectors` | 21 | `crypto/block/storage-fee-vectors.tsv` |
 | `fee` | `fee-edges` | 100 | authored: storage boundaries, forward fees (with prices that leave a remainder at every rounding step), 128-bit balances |
-| `tl` | `tl-cli-fixtures` | 98 | `test/tl-cli/fixtures.tsv` |
+| `tl` | `tl-cli-fixtures` | 100 | `test/tl-cli/fixtures.tsv` |
 | `tl` | `tl-proven-reads` | 18 | `test/tl-cli/binary-fixtures.json` |
 | `tl` | `tl-negative` | 58 | authored mutations of the tl-cli fixtures |
 

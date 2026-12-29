@@ -22,6 +22,7 @@
   - [Key Management Commands](#key-management-commands)
   - [Authentication Commands](#authentication-commands)
   - [Deploy Commands](#deploy-commands)
+  - [Validator Registry Command](#validator-registry-command)
   - [Service Command](#service-command)
   - [Service API Commands](#service-api-commands)
   - [RPC API](#chain-rpc-api)
@@ -864,6 +865,28 @@ tosctl deploy pool \
 The command calculates the pool address from the owner wallet and the validator wallet, sends a deploy message with the specified amount, and waits for the contract to become active. Both are part of the contract's storage, so the address is fixed by them. The pool's address is the validator id the elector registers, so the node must be configured with it. The result is printed as JSON with the pool address and deployment status.
 
 > **Note**: The validator wallet must be in the `Active` state and have enough balance to cover the transfer amount. If the pool is already deployed, the command exits without sending a transaction.
+
+---
+
+### Validator Registry Command
+
+#### `registry set-address`
+
+Register, change or clear the address at which the other validators reach a node. The wallet
+of the node's binding sends the message and must be the operator the pool's owner has named.
+See [the validator registry](../../../doc/validator-registry.md#changing-ones-own-address).
+
+| Flag | Short form | Description |
+|------|------------|-------------|
+| `--node <NAME>` | `-n` | Node whose binding names the wallet and the pool |
+| `--address <IP:PORT>` | | Public IPv4 address and QUIC port |
+| `--clear` | | Remove the address instead |
+| `--yes` | | Do not ask before sending |
+| `--forget-earlier` | | Give up on an earlier message whose result cannot be read any more. Always asks; not with `--yes` |
+
+```bash
+tosctl registry set-address --node node0 --address 203.0.113.7:31303
+```
 
 ---
 

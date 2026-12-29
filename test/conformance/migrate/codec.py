@@ -13,7 +13,7 @@ codec.py check --vectors VECTORS --varuint-driver BIN --gas-driver BIN
                --storage-encoding-driver BIN --tl-driver BIN --work-dir DIR
     Require each migrated family's frozen effects to equal, row for row, both the original driver's
     output and the frozen file or authored rows it was checked against: varuint-codec (330),
-    storage-encoding (284), gas-purchase (6,602), storage-fee-vectors and tl-cli-fixtures (98).
+    storage-encoding (284), gas-purchase (6,602), storage-fee-vectors and tl-cli-fixtures (100).
 codec.py rtos-compare --vectors VECTORS --rtos-git REPO --rtos-commit SHA
     Informational: count where the refilled rtos-* effects agree with the verdicts recorded in the
     RTOS files. Those verdicts are not expectations here; disagreements are listed for review.
@@ -537,6 +537,42 @@ def codec_negative() -> Family:
         )
     )
     add(entry("account-storage-none", {"type": "account_storage", "bits": "0", "now": 1}))
+    return out
+
+
+def config_param_46() -> Family:
+    """val_registry_config_v1#01 contract_address:bits256: accepted values, and values that differ in one place."""
+    out = Family("codec", "config-param-46", "authored")
+
+    def add(name: str, boc: bytes, **extra: Any) -> None:
+        context = {"type": "ConfigParam", "n": 46, "boc": b64(boc), "max_cells": 1024, **extra}
+        out.entries.append(entry(name, context))
+
+    def value(tag: int = 1, address: str = "01011010" * 32) -> CellT:
+        return Cell(f"{tag:08b}{address}")
+
+    def bag(*cells: bytes) -> bytes:
+        """A bag with one root; written by hand because Cell holds ordinary cells only."""
+        size = sum(map(len, cells))
+        return bytes.fromhex("b5ee9c720101") + bytes([len(cells), 1, 0, size, 0]) + b"".join(cells)
+
+    good = value()
+    add("address", good.boc())
+    add("address-zero", value(address="0" * 256).boc())
+    add("address-ones", value(address="1" * 256).boc())
+    add("budget-one-cell", good.boc(), max_cells=1)
+    add("one-bit-more", value(address="01011010" * 32 + "0").boc())
+    add("one-bit-less", value(address=("01011010" * 32)[:-1]).boc())
+    add("tag-only", value(address="").boc())
+    add("empty-cell", Cell().boc())
+    add("extra-reference", value().ref(Cell()).boc())
+    for tag in (0, 2, 0x81):
+        add(f"tag-{tag}", value(tag).boc())
+    # A library cell has the size of the value; a pruned branch stands for a good value.
+    add("library-cell", bag(bytes([0x08, 66, 2]) + good.hash))
+    proof = bytes([0x09, 70, 3]) + good.hash + bytes(2) + bytes([1])
+    pruned = bytes([0x28, 72, 1, 1]) + good.hash + bytes(2)
+    add("pruned-branch", bag(proof, pruned), proof_child=True)
     return out
 
 
@@ -1221,6 +1257,7 @@ def command_contexts(args: argparse.Namespace) -> int:
         storage_fee_vectors(),
         fee_edges(),
         codec_negative(),
+        config_param_46(),
     ]
     tl_fixtures = tl_cli_fixtures()
     families += [tl_fixtures, tl_proven_reads(), tl_negative(tl_fixtures)]

@@ -269,7 +269,7 @@ class Fixture {
             "simple-broadcast-entry-test", overlay_options);
         actors_.push_back(actor.get());
         td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_[i], overlay_id_,
-                                OverlayMemberCertificate{}, std::move(actor));
+                                OverlayMemberCertificate{}, std::move(actor), td::uint64{0});
       }
     });
     pump_scheduler(scheduler_, 128);
@@ -389,7 +389,7 @@ class Fixture {
           std::vector<PublicKeyHash>{}, OverlayMemberCertificate{}, std::make_unique<SilentStatsCallback>(owed_),
           OverlayPrivacyRules{}, "simple-broadcast-entry-test", overlay_options);
       td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_.at(node), id,
-                              OverlayMemberCertificate{}, std::move(actor));
+                              OverlayMemberCertificate{}, std::move(actor), td::uint64{0});
     });
     pump_scheduler(scheduler_, 128);
     return id;

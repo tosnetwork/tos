@@ -470,7 +470,7 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
             std::make_unique<MemberCallback>(record, i),
             overlay::OverlayPrivacyRules{max_unauth_size, rule_flags, authorized}, "conformance", std::move(options));
         td::actor::send_closure(manager, &overlay::OverlayManager::register_overlay, members[i].id, overlay_id,
-                                overlay::OverlayMemberCertificate{}, std::move(actor));
+                                overlay::OverlayMemberCertificate{}, std::move(actor), td::uint64{0});
       }
     });
     bool started = false;

@@ -1460,6 +1460,26 @@ void jump_time_by(double dt) {
 
 }  // namespace
 
+// The rule by which a node is dialed. The registry status compares it with the registered address.
+TEST(QuicSender, DialedAddresses) {
+  using namespace tos;
+  using quic::QuicSender;
+  auto ip = [](int port) {
+    td::IPAddress address;
+    address.init_ipv4_port("8.8.8.8", port).ensure();
+    return address;
+  };
+  adnl::AdnlAddressList list;
+  ASSERT_TRUE(QuicSender::dialed_addresses(list).empty());
+  list.add_udp_adnl_address(ip(30001)).ensure();
+  ASSERT_TRUE(QuicSender::dialed_addresses(list) == std::vector<td::IPAddress>{ip(31001)});
+  list.add_udp_adnl_address(ip(30002)).ensure();
+  ASSERT_TRUE((QuicSender::dialed_addresses(list) == std::vector<td::IPAddress>{ip(31001), ip(31002)}));
+  // An explicit address replaces the computed ones.
+  list.add_quic_addr(ip(5)).ensure();
+  ASSERT_TRUE(QuicSender::dialed_addresses(list) == std::vector<td::IPAddress>{ip(5)});
+}
+
 TEST(QuicSender, BasicQuery) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     auto a = co_await t.create_node("a", next_port());
@@ -1486,6 +1506,33 @@ TEST(QuicSender, BasicQuery) {
     co_await t.wait_until([&] { return !b.received_messages->empty(); }, 3.0);
     ASSERT_EQ(b.received_messages->front().as_slice(), td::Slice("M" + part));
 
+    co_return td::Unit{};
+  });
+}
+
+// The address of a peer that the node knows is available before any connection exists, asking for it starts
+// neither a connection nor a search, and a live connection takes precedence over the known address.
+TEST(QuicSender, KnownPeerAddress) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await t.create_node("a", next_port());
+    auto b = co_await t.create_node("b", next_port());
+    auto known = [&]() {
+      return td::actor::ask(a.quic_sender, &tos::quic::QuicSender::get_known_peer_ip_str, a.id, b.id).wrap();
+    };
+    ASSERT_TRUE((co_await known()).is_error());
+
+    // First an address that is not the peer's, so that the source of the answer can be told.
+    auto old_addr_list = make_addr_list(b.ip, static_cast<td::uint16>(b.port + 1));
+    td::actor::send_closure(a.adnl, &tos::adnl::Adnl::add_peer, a.id,
+                            tos::adnl::AdnlNodeIdFull{b.key.compute_public_key()}, old_addr_list);
+    co_await td::actor::ask(a.adnl, &tos::adnl::Adnl::get_peer_node, a.id, b.id);
+    ASSERT_EQ((co_await known()).move_as_ok(), PSTRING() << b.ip << ":" << b.port + 1 + kQuicPortOffset);
+    auto live = co_await td::actor::ask(a.quic_sender, &tos::quic::QuicSender::get_conn_ip_str, a.id, b.id);
+    ASSERT_EQ(live, "undefined");
+
+    t.add_peer(b, a);
+    co_await t.send_query(b, a, "b-to-a");
+    ASSERT_EQ((co_await known()).move_as_ok(), PSTRING() << b.ip << ":" << b.port + kQuicPortOffset);
     co_return td::Unit{};
   });
 }

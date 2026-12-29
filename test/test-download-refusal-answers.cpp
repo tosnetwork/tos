@@ -712,11 +712,11 @@ class ArchiveShard : public FullNodeShardImpl {
 
   void start_up() override {
     const auto alternate = node_id(0x33);
-    got_neighbours({k_server, alternate});
+    download_route().got_neighbours({k_server, alternate});
     // Only k_server can win the normal weighted draw, even on the second
     // call: a notready answer is a transport success, not a rank penalty.
     for (int i = 0; i < 100; ++i) {
-      update_neighbour_stats(alternate, 0, false);
+      download_route().update_neighbour_stats(alternate, 0, false);
     }
   }
 };
@@ -1077,8 +1077,8 @@ void archive_retry_selection() {
   // deterministically selects the peer that just reported the gap.
   archive.unreliability = 100;
   auto pick = [&](BlockSeqno seq, ShardIdFull prefix, td::Timestamp when) {
-    FullNodeShardImpl::ArchiveRequest request{prefix, seq, when};
-    return FullNodeShardImpl::select_neighbour(peers, 0, 0, &request).adnl_id;
+    DownloadRoute::ArchiveRequest request{prefix, seq, when};
+    return DownloadRoute::select_neighbour(peers, 0, 0, &request).adnl_id;
   };
   require(pick(100, shard, now) == other, "archive retry chose the peer reporting a missing package");
   require(pick(101, shard, now) == other, "next legacy slice forgot the recent retention gap");
@@ -1086,7 +1086,7 @@ void archive_retry_selection() {
   require(pick(4196, shard, now) == k_server, "distant archives must be selectable");
   require(pick(100, ShardIdFull{0}, now) == k_server, "unrelated shard suppressed");
   require(pick(100, shard, until) == k_server, "expired gap still suppressed");
-  require(FullNodeShardImpl::select_neighbour(peers, 0, 0, nullptr).adnl_id == k_server,
+  require(DownloadRoute::select_neighbour(peers, 0, 0, nullptr).adnl_id == k_server,
           "archive miss affects live traffic");
   archive.archive_miss = short_lived.archive_miss;
   require(pick(100, shard, now) == k_server, "all-missing fallback lost the normal peer set");

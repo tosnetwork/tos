@@ -58,6 +58,7 @@
 #include "node-consensus-status.h"
 #include "pending-finality-ingress.h"
 #include "queue-size-counter.hpp"
+#include "registry-watcher.hpp"
 #include "shard-block-retainer.hpp"
 #include "shard-block-verifier.hpp"
 #include "shard-client.hpp"
@@ -439,6 +440,22 @@ class ValidatorManagerImpl : public ValidatorManager {
   BlockSeqno last_masterchain_seqno_ = 0;
   BlockSeqno last_init_masterchain_seqno_ = 0;
   td::Ref<MasterchainState> last_masterchain_state_;
+
+  // Reads the validator registry from the applied states. Nothing in this actor depends on it.
+  td::actor::ActorOwn<RegistryWatcher> registry_watcher_;
+  std::shared_ptr<RegistryWatcher::States> registry_states_;
+  RegistryCatchUp registry_catch_up_;
+  // Empty until the watcher has been given a state.
+  std::optional<bool> registry_dial_only_;
+  // Gives the watcher the last masterchain state. A state it had no time for is dropped.
+  void update_registry_watcher();
+  void get_registry_snapshot(td::Promise<std::shared_ptr<const RegistrySnapshot>> promise) override;
+  void get_registry_report(td::Promise<RegistryReport> promise) override;
+  void set_registry_local(RegistryLocal local) override;
+  void create_registry_watcher();
+  // Tells the watcher when the node has caught up, or fallen behind, without a new block.
+  void check_registry_catch_up();
+  bool registry_catching_up();
   BlockIdExt last_masterchain_block_id_;
   BlockHandle last_masterchain_block_handle_;
 

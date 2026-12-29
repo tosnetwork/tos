@@ -824,6 +824,12 @@ engine.validator.overlayStats overlay_id:int256 overlay_id_full:PublicKey adnl_i
     total_traffic:engine.validator.overlayStatsTraffic total_traffic_responses:engine.validator.overlayStatsTraffic
     broadcasts:(vector engine.validator.overlayStatsBroadcasts)
     extra:string = engine.validator.OverlayStats;
+// The validator registry as this node reads it (doc/validator-registry.md), and what is wrong with
+// the node's own row: `reason` is empty when nothing is.
+engine.validator.addressStatus status:string contract:int256 balance:long mc_seqno:int dial_only:Bool
+    not_registered:(vector int256) validator_id:int256 operator:int256
+    registered_ip:int registered_port:int configured_ip:int configured_port:int reason:string
+    = engine.validator.AddressStatus;
 engine.validator.overlaysStats overlays:(vector engine.validator.overlayStats) = engine.validator.OverlaysStats;
 
 engine.validator.shardOverlayStats.neighbour id:string verison_major:int version_minor:int flags:#
@@ -906,6 +912,7 @@ engine.validator.createComplaintVote election_id:int vote:bytes = engine.validat
 engine.validator.checkDhtServers id:int256 = engine.validator.DhtServersStatus;
 
 engine.validator.getOverlaysStats = engine.validator.OverlaysStats;
+engine.validator.getAddressStatus = engine.validator.AddressStatus;
 
 engine.validator.controlQuery data:bytes = Object;
 

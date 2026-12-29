@@ -24,7 +24,7 @@ name: Network safety ASAN
 
 on:
   pull_request:
-    branches: [master, testnet, main]
+    branches: [master, testnet, main, feat/validator-isolation]
     types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - '.github/scripts/ubuntu-install.sh'
@@ -49,6 +49,8 @@ on:
       - 'test/test-adnl-peer-pair-hardening.cpp'
       - 'test/test-overlay-broadcast-capacity.cpp'
       - 'test/test-overlay-simple-broadcast-entry.cpp'
+      - 'test/test-overlay-instances.cpp'
+      - 'test/test-relay-externals.cpp'
       - 'test/plumtree/**'
       - 'test/net/test-quic-sender.cpp'
       - 'test/net/quic-test-ports.py'
@@ -64,8 +66,11 @@ on:
       - 'common/global-version.h'
       - 'test/test-node-build-record-receive.cpp'
       - 'test/test-full-node-build-record.cpp'
+      - 'test/test-full-node-downloads.cpp'
       - 'validator/full-node.*'
       - 'validator/full-node-shard.*'
+      - 'validator/full-node-query-handler.*'
+      - 'validator/download-route.*'
       - 'validator/manager.*'
       - 'metrics/metrics-types.*'
       - 'keys/keys.*'
@@ -141,6 +146,8 @@ jobs:
           test-transport-isolation \
           test-overlay-broadcast-capacity \
           test-overlay-simple-broadcast-entry \
+          test-overlay-instances \
+          test-relay-externals \
           test-http-server-limits \
           test-json-rpc-transport \
           test-adnl-ext-output-backpressure \
@@ -150,7 +157,8 @@ jobs:
           test-node-build-record-send \
           test-full-node-build-record-send \
           test-node-build-record-receive \
-          test-full-node-build-record
+          test-full-node-build-record \
+          test-full-node-downloads
 
     - name: Verify the expected network-safety tests are registered
       working-directory: build-asan
@@ -185,6 +193,8 @@ jobs:
             "test-transport-isolation",
             "test-overlay-broadcast-capacity",
             "test-overlay-simple-broadcast-entry",
+            "test-overlay-instances",
+            "test-relay-externals",
             "test-http-server-limits",
             "test-json-rpc-transport",
             "test-adnl-ext-output-backpressure",
@@ -195,6 +205,7 @@ jobs:
             "test-full-node-build-record-send",
             "test-node-build-record-receive",
             "test-full-node-build-record",
+            "test-full-node-downloads",
         }
         tests = {t["name"]: t for t in json.load(open("network-safety-tests.json"))["tests"]}
         missing = expected - tests.keys()

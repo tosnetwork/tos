@@ -3,7 +3,7 @@ name: Source hygiene
 on:
   pull_request:
     # feature/** keeps stacked PRs covered; see contract-sandboxes.yml.
-    branches: [master, testnet, main, 'feature/**']
+    branches: [master, testnet, main, 'feature/**', feat/validator-isolation]
   push:
     branches: [master, testnet, main]
   workflow_dispatch:

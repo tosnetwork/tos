@@ -39,6 +39,7 @@ mod poll_clock;
 pub(crate) mod pool_cmd;
 pub(crate) mod prediction_cmd;
 pub(crate) mod proof_attestation_cmd;
+pub(crate) mod registry_cmd;
 pub(crate) mod service_actor_cmd;
 pub(crate) mod service_actor_token_cmd;
 pub(crate) mod service_api_cmd;

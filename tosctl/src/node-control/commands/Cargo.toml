@@ -25,11 +25,13 @@ serde = { features = ["derive", "rc"], version = "1.0" }
 serde_json = "1.0"
 ciborium = "0.2"
 anyhow = "1.0"
+async-trait = "0.1"
 clap = { version = "4.4", features = ["derive", "env"] }
 tracing = "0.1"
 base64 = "0.22.1"
 colored = "2.0"
 hex = "0.4"
+fs2 = "0.4"
 libc = "0.2"
 reqwest = { version = "0.12.24", default-features = false, features = [
     "json",
@@ -47,6 +49,7 @@ node-data-sync = { path = "../node-data-sync" }
 chain-rpc-client = { path = "../chain-rpc-client" }
 adnl = { features = ["client"], path = "../../adnl" }
 chain_block = { path = "../../block" }
+tl_api = { path = "../../tl/api" }
 elections = { path = "../elections" }
 contracts = { path = "../contracts" }
 chain_block_json = { version = "0.9.41", path = "../../block-json" }
@@ -67,6 +70,4 @@ tokio = { version = "1.48.0", features = ["full"] }
 [dev-dependencies]
 tokio = { version = "1.48.0", features = ["test-util"] }
 fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "default-rng"] }
-tl_api = { path = "../../tl/api" }
 adnl = { path = "../../adnl", features = ["server"] }
-async-trait = "0.1"

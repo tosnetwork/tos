@@ -185,6 +185,7 @@ fn production_request_serializers_match_cpp_and_have_complete_coverage() {
         tl_to_bool(&q.enabled)
     );
     unit!(GetStatsRqRs, "engine.validator.getStats");
+    unit!(GetAddressStatusRqRs, "engine.validator.getAddressStatus");
     case!(
         AddQuicAddrRqRs,
         "engine.validator.addQuicAddr",
