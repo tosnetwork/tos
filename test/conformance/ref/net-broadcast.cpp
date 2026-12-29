@@ -249,10 +249,11 @@ class MemberCallback final : public overlay::Overlays::Callback {
   MemberCallback(std::shared_ptr<Record> record, std::shared_ptr<Checks> checks, std::size_t member)
       : record_(std::move(record)), checks_(std::move(checks)), member_(member) {
   }
-  void check_broadcast(tos::PublicKeyHash src, overlay::OverlayIdShort, td::BufferSlice data,
+  void check_broadcast(tos::PublicKeyHash src, overlay::OverlayIdShort overlay_id, td::BufferSlice data,
                        td::Promise<td::Unit> promise) override {
     if (!checks_) {
-      promise.set_value(td::Unit());
+      // The callback's own answer: every broadcast is accepted.
+      Callback::check_broadcast(src, overlay_id, std::move(data), std::move(promise));
       return;
     }
     record_->delivered.push_back(Delivered{member_, "check", src.bits256_value(), data.as_slice().str(), {}});
