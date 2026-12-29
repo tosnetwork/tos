@@ -1326,7 +1326,7 @@ add_executable(test-full-node-downloads test/test-td-main.cpp test/test-full-nod
 target_include_directories(test-full-node-downloads PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
 target_link_libraries(test-full-node-downloads PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
-                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git quic)
 target_compile_definitions(test-full-node-downloads PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
 # Numbered creation and deletion of overlays: the production overlay manager
@@ -1422,7 +1422,7 @@ add_executable(test-download-refusal-answers test/test-download-refusal-answers.
 target_include_directories(test-download-refusal-answers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
 target_link_libraries(test-download-refusal-answers PRIVATE validator full-node tos_block tos_crypto tos_mldsa44
-                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common)
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common quic)
 target_compile_definitions(test-download-refusal-answers PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
 # How long an RLDP answer with its own delivery deadline is kept: over RLDP
@@ -2754,6 +2754,8 @@ add_test(NAME quic-sender-tls-key-mismatch COMMAND test-quic-sender
   -p 7000 -d tmp-dir-test-quic-tls-mismatch -f TlsKeyMismatchDoesNotPoisonOutboundPath)
 add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
   -p 9000 -d tmp-dir-test-quic-response-timeouts -f ResponseTimeout)
+add_test(NAME quic-sender-response-size-limit COMMAND test-quic-sender
+  -p 17000 -d tmp-dir-test-quic-response-size-limit -f ResponseSizeLimitIsNotATimeout)
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
 add_test(NAME quic-sender-known-peer-address COMMAND test-quic-sender
@@ -2763,10 +2765,10 @@ add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
 add_test(NAME quic-sender-dialed-addresses COMMAND test-quic-sender
   -p 13500 -d tmp-dir-test-quic-dialed-addresses -f DialedAddresses)
 add_test(NAME quic-ip-allowlist COMMAND test-quic-sender
-  -p 17000 -d tmp-dir-test-quic-ip-allowlist -f QuicIpAllowlist)
+  -p 39000 -d tmp-dir-test-quic-ip-allowlist -f QuicIpAllowlist)
 # The admission limits hold for listed addresses too: the same cases again with an allowlist in force.
 add_test(NAME quic-half-open-allowlist COMMAND test-quic-sender
-  -p 19000 -d tmp-dir-test-quic-half-open-allowlist --with-allowlist -f QuicHalfOpen)
+  -p 39500 -d tmp-dir-test-quic-half-open-allowlist --with-allowlist -f QuicHalfOpen)
 add_test(NAME quic-retry-first-allowlist COMMAND test-quic-sender
   -p 23000 -d tmp-dir-test-quic-retry-first-allowlist --with-allowlist -f QuicRetryFirst)
 add_test(NAME quic-source-share-allowlist COMMAND test-quic-sender
@@ -2802,6 +2804,7 @@ set_tests_properties(
   quic-sender-default-mtu
   quic-sender-tls-key-mismatch
   quic-sender-response-timeouts
+  quic-sender-response-size-limit
   quic-sender-restart
   quic-sender-dial-backoff
   quic-sender-dialed-addresses

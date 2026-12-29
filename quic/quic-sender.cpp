@@ -137,9 +137,9 @@ class QuicSender::ServerCallback final : public QuicServer::Callback {
     return td::Status::OK();
   }
 
-  void on_closed(QuicConnectionId cid) override {
+  void on_closed(QuicConnectionId cid, bool idle) override {
     erase_connection(cid);
-    td::actor::send_closure(sender_, &QuicSender::on_closed, cid);
+    td::actor::send_closure(sender_, &QuicSender::on_closed, cid, idle);
   }
   void on_stream_closed(QuicConnectionId cid, QuicStreamID sid) override {
     erase_stream(cid, sid);
@@ -253,9 +253,10 @@ class QuicSender::ServerCallback final : public QuicServer::Callback {
     }
 
     td::Status timeout_error() const {
-      return td::Status::Error(PSLICE() << "stream timeout exceeded: " << options_.timeout_seconds
-                                        << "s query_size=" << options_.query_size << " query_magic="
-                                        << td::format::as_hex(options_.query_magic) << " received=" << builder_.size());
+      return td::Status::Error(ErrorCode::timeout, PSLICE() << "stream timeout exceeded: " << options_.timeout_seconds
+                                                            << "s query_size=" << options_.query_size << " query_magic="
+                                                            << td::format::as_hex(options_.query_magic)
+                                                            << " received=" << builder_.size());
     }
 
     td::BufferSlice extract() {
@@ -704,8 +705,12 @@ void QuicSender::on_mtu_updated(td::optional<adnl::AdnlNodeIdShort> local_id,
 }
 
 QuicSender::Connection::~Connection() {
+  // A peer that goes silent ends a long query here, before the query's own
+  // deadline, and the caller sees the same timeout. A close with a cause of its
+  // own is not a timeout: asking the same peer again may only repeat it.
   for (auto &[_, P] : responses) {
-    P.set_error(td::Status::Error("connection closed"));
+    P.set_error(idle_expired ? td::Status::Error(ErrorCode::timeout, "connection closed")
+                             : td::Status::Error("connection closed"));
   }
 }
 
@@ -1472,7 +1477,7 @@ void QuicSender::on_stream_closed(QuicConnectionId cid, QuicStreamID stream_id) 
   connection->responses.erase(resp_it);
 }
 
-void QuicSender::on_closed(QuicConnectionId cid) {
+void QuicSender::on_closed(QuicConnectionId cid, bool idle) {
   auto it = by_cid_.find(cid);
   if (it == by_cid_.end()) {
     return;
@@ -1490,6 +1495,8 @@ void QuicSender::on_closed(QuicConnectionId cid) {
     }
     return;
   }
+  // Not for one address of a dial round: the connection may yet be made to another one.
+  connection->idle_expired = idle;
 
   // Only erase from outbound_/inbound_ if cid matches (avoid race with newer connection)
   if (auto out_it = outbound_.find(path); out_it != outbound_.end() && out_it->second->cid == cid) {

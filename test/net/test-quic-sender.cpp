@@ -162,7 +162,7 @@ struct QuicSenderTest : QuicSender {
     connection->cid = QuicConnectionId::random();
     by_cid_.emplace(connection->cid, connection);
     (is_outbound ? outbound_ : inbound_)[path] = connection;
-    on_closed(connection->cid);
+    on_closed(connection->cid, false);
     if (is_outbound && !is_ready) {
       // Its dial round ends once no address is left.
       on_dial_round_failed(path, connection, td::Status::Error("connection closed"));
@@ -171,6 +171,53 @@ struct QuicSenderTest : QuicSender {
       return td::Status::Error("closed connection still tracked");
     }
     return td::Status::OK();
+  }
+
+  // A pending query ends with the timeout code only if the peer went silent.
+  td::actor::Task<td::Unit> only_idle_close_is_a_timeout() {
+    for (bool idle : {true, false}) {
+      auto connection = std::make_shared<Connection>();
+      connection->path = dial_path(1);
+      connection->is_outbound = true;
+      connection->is_ready = true;
+      connection->init_started = true;
+      connection->cid = QuicConnectionId::random();
+      by_cid_.emplace(connection->cid, connection);
+      outbound_[connection->path] = connection;
+      std::optional<td::Status> error;
+      connection->responses.emplace(0, td::make_promise([&](td::Result<td::BufferSlice> result) {
+                                      ASSERT_TRUE(result.is_error());
+                                      error = result.move_as_error();
+                                    }));
+      auto cid = connection->cid;
+      connection = nullptr;
+      on_closed(cid, idle);
+      ASSERT_TRUE(error.has_value());
+      ASSERT_EQ(idle, error->code() == ErrorCode::timeout);
+      ASSERT_EQ(td::Slice("connection closed"), error->message());
+    }
+    co_return td::Unit{};
+  }
+
+  // One address of a dial round goes silent, and another one connects. A query on that connection then ends
+  // with the sender, which is no timeout.
+  td::actor::Task<td::Unit> a_silent_dial_leaves_no_idle_mark() {
+    auto connection = std::make_shared<Connection>();
+    connection->path = dial_path(2);
+    connection->is_outbound = true;
+    connection->init_started = true;
+    connection->cid = QuicConnectionId::random();
+    by_cid_.emplace(connection->cid, connection);
+    outbound_[connection->path] = connection;
+    on_closed(connection->cid, true);
+    td::Status error;
+    connection->responses.emplace(
+        0, td::make_promise([&](td::Result<td::BufferSlice> result) { error = result.move_as_error(); }));
+    outbound_.erase(connection->path);
+    connection = nullptr;
+    ASSERT_TRUE(error.is_error());
+    ASSERT_TRUE(error.code() != ErrorCode::timeout);
+    co_return td::Unit{};
   }
 
   // Only an outbound connection that closes before it became ready arms the
@@ -230,8 +277,8 @@ struct QuicSenderTest : QuicSender {
     ASSERT_EQ(1u, sender.dial_backoff_.size());
     ASSERT_TRUE(sender.dial_backoff_.check(other, td::Time::now()).is_error());
 
-    sender.on_closed(cid);
-    sender.on_closed(connection->cid);
+    sender.on_closed(cid, false);
+    sender.on_closed(connection->cid, false);
     sender.dial_backoff_.on_success(other);
     co_return td::Unit{};
   }
@@ -255,7 +302,7 @@ struct QuicSenderTest : QuicSender {
       td::Status on_stream(QuicConnectionId, QuicStreamID, td::BufferSlice, bool, const td::IPAddress&) override {
         return td::Status::OK();
       }
-      void on_closed(QuicConnectionId) override {
+      void on_closed(QuicConnectionId, bool) override {
       }
       void on_stream_closed(QuicConnectionId, QuicStreamID) override {
       }
@@ -1045,7 +1092,7 @@ class RawQuicCallback final : public tos::quic::QuicServer::Callback {
     return td::Status::OK();
   }
 
-  void on_closed(tos::quic::QuicConnectionId) override {
+  void on_closed(tos::quic::QuicConnectionId, bool) override {
   }
 
   void on_stream_closed(tos::quic::QuicConnectionId, tos::quic::QuicStreamID sid) override {
@@ -1089,7 +1136,7 @@ class PartialResponderCallback final : public tos::quic::QuicServer::Callback {
     return td::Status::OK();
   }
 
-  void on_closed(tos::quic::QuicConnectionId) override {
+  void on_closed(tos::quic::QuicConnectionId, bool) override {
   }
   void on_stream_closed(tos::quic::QuicConnectionId, tos::quic::QuicStreamID sid) override {
     state_->remember_closed_stream(sid);
@@ -1655,7 +1702,9 @@ TEST(QuicSender, RestartResponder) {
     auto no_resp2 = co_await t.send_query_ex(a, b, "after", 50.0, 1024).wrap();
     LOG(ERROR) << "=== RestartResponder: query result: " << (no_resp2.is_ok() ? "OK" : no_resp2.error().to_string())
                << " ===";
-    ASSERT_TRUE(no_resp2.is_error());
+    // The connection expires as idle long before the query's deadline of 50 s.
+    assert_timeout(no_resp2);
+    ASSERT_EQ(td::Slice("connection closed"), no_resp2.error().message());
     // should fail because connection is lost
 
     // check that connection will be restored
@@ -2219,7 +2268,7 @@ TEST(QuicSender, EmptyMessage) {
   });
 }
 
-TEST(QuicSender, ResponseSizeLimit) {
+TEST(QuicSender, ResponseSizeLimitIsNotATimeout) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     auto a = co_await t.create_node("lim-a", next_port());
     auto b = co_await t.create_node("lim-b", next_port());
@@ -2238,6 +2287,8 @@ TEST(QuicSender, ResponseSizeLimit) {
 
     LOG(INFO) << "ResponseSizeLimit result: " << (result.is_ok() ? "OK (unexpected)" : result.error().to_string());
     ASSERT_TRUE(result.is_error());
+    // An answer over the limit is over it again on a retry: not a timeout.
+    ASSERT_TRUE(result.error().code() != tos::ErrorCode::timeout);
 
     // Verify connection still works after the failed query
     for (int i = 0; i < 5; i++) {
@@ -2384,7 +2435,9 @@ TEST(QuicSender, ResponseTimeout) {
     auto result = co_await t.send_slow_query_ex(a, b, "slow", 1.0, 1 << 20).wrap();
 
     LOG(INFO) << "ResponseTimeout result: " << (result.is_ok() ? "OK (unexpected)" : result.error().to_string());
-    ASSERT_TRUE(result.is_error());
+    // Callers choose between a retry and giving up by the code: a snapshot
+    // download keeps what it has and asks again only after a timeout.
+    assert_timeout(result);
 
     // Wait for the slow response to complete on server side
     co_await td::actor::coro_sleep(td::Timestamp::in(5.0));
@@ -2729,6 +2782,22 @@ TEST(QuicDialBackoff, FullTableScansAreRateLimited) {
   ASSERT_TRUE(backoff.scanned_entries() <= 4u * kEntries);
   ASSERT_TRUE(backoff.scanned_entries() >= 1u * kEntries);
   ASSERT_EQ(static_cast<size_t>(kEntries), backoff.size());
+}
+
+TEST(QuicSender, ResponseTimeoutOnlyForAnIdleClose) {
+  run_test([](TestRunner&) -> td::actor::Task<td::Unit> {
+    auto sender = td::actor::create_actor<tos::quic::QuicSenderTest>("idle-close");
+    co_await td::actor::ask(sender, &tos::quic::QuicSenderTest::only_idle_close_is_a_timeout);
+    co_return td::Unit{};
+  });
+}
+
+TEST(QuicSender, ResponseTimeoutNotAfterASilentDial) {
+  run_test([](TestRunner&) -> td::actor::Task<td::Unit> {
+    auto sender = td::actor::create_actor<tos::quic::QuicSenderTest>("silent-dial");
+    co_await td::actor::ask(sender, &tos::quic::QuicSenderTest::a_silent_dial_leaves_no_idle_mark);
+    co_return td::Unit{};
+  });
 }
 
 TEST(QuicSender, DialBackoffFailsFastWithoutStartingAConnection) {
