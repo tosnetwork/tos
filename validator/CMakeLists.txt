@@ -308,6 +308,12 @@ option(TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION "Let a test take the public overlays 
 if (TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION)
   set_source_files_properties(full-node.cpp PROPERTIES COMPILE_DEFINITIONS TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION)
 endif()
+# Test builds only: while a file named by the test exists, only the members it lists count as sources.
+option(TOS_INTERNAL_SOURCE_FAULT_INJECTION "Let a test silence the internal download sources (test builds only)" OFF)
+if (TOS_INTERNAL_SOURCE_FAULT_INJECTION)
+  set_source_files_properties(full-node-fast-sync-overlays.cpp PROPERTIES
+                              COMPILE_DEFINITIONS TOS_INTERNAL_SOURCE_FAULT_INJECTION)
+endif()
 add_library(validator-disk STATIC ${DISK_VALIDATOR_SOURCE})
 add_library(validator-hardfork STATIC ${HARDFORK_VALIDATOR_SOURCE})
 add_library(full-node STATIC ${FULL_NODE_SOURCE})

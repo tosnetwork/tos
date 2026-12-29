@@ -15,6 +15,7 @@
     along with TOS Blockchain Library.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <cstdlib>
 #include <fstream>
 #include <type_traits>
 
@@ -24,6 +25,7 @@
 #include "td/actor/coro_utils.h"
 #include "td/utils/JsonBuilder.h"
 #include "td/utils/Random.h"
+#include "td/utils/filesystem.h"
 #include "td/utils/port/Stat.h"
 #include "td/utils/port/path.h"
 #include "tl/tl_json.h"
@@ -375,6 +377,17 @@ void FullNodeFastSyncOverlay::set_local_ids(std::set<adnl::AdnlNodeIdShort> loca
 }
 
 bool FullNodeFastSyncOverlay::may_be_source(adnl::AdnlNodeIdShort id) const {
+#ifdef TOS_INTERNAL_SOURCE_FAULT_INJECTION
+  // Test builds only: while the named file exists, only the members whose identities it lists, in
+  // hexadecimal, are pinged and asked. Consensus goes on, which a cut in the network would not allow:
+  // it uses the same connections.
+  if (const char *file = std::getenv("TOS_TEST_INTERNAL_SOURCES"); file != nullptr) {
+    auto listed = td::read_file_str(td::CSlice(file));
+    if (listed.is_ok() && listed.ok().find(id.bits256_value().to_hex()) == std::string::npos) {
+      return false;
+    }
+  }
+#endif
   return std::binary_search(current_validators_adnl_.begin(), current_validators_adnl_.end(), id) &&
          !local_ids_.contains(id);
 }
@@ -388,6 +401,9 @@ void FullNodeFastSyncOverlay::alarm() {
 }
 
 void FullNodeFastSyncOverlay::ping_members() {
+#ifdef TOS_INTERNAL_SOURCE_FAULT_INJECTION
+  remove_former_sources();
+#endif
   // The members are in order. Not at random: how long ago each one answered is
   // to say something about it, not about its luck.
   const auto &members = current_validators_adnl_;
