@@ -563,3 +563,81 @@ pub(super) async fn submit(
     };
     entry.write(chain, &lines, submission.yes, &journal, ui).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chain_block::{UInt256, consensus_suite_lengths};
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    /// The choice goes by an estimate of the length: how far off that is, and that no other choice
+    /// of the numbers makes a shorter message.
+    #[test]
+    fn no_other_numbers_of_signatures_make_a_shorter_message() {
+        let change = RelayChange {
+            registry: [1; 32],
+            created_at: 1,
+            adnl_id: [2; 32],
+            operator: Some([3; 32]),
+            address: Some("203.0.113.7:30303".parse().unwrap()),
+        };
+        let mut random = StdRng::seed_from_u64(1);
+        let length = |suites: &[Suite; 3], counts: [usize; 3]| {
+            let signatures = suites
+                .iter()
+                .zip(counts)
+                .flat_map(|(suite, count)| suite.signatures[..count].iter().cloned())
+                .collect();
+            write_boc(&relay_submission_body(0, &change, &signatures).unwrap()).unwrap().len()
+        };
+        let empty = length(&suites_of(&change, &mut random, 0).0, [0; 3]);
+        let (mut off, mut lost) = (0, 0);
+        for _ in 0..300 {
+            let validators = random.gen_range(2..=21);
+            let (suites, total) = suites_of(&change, &mut random, validators);
+            let needed = total * 2 / 3 + 1;
+            let [a, b, c] = &suites;
+            let counts = numbers_to_send([a, b, c], needed).unwrap();
+            let estimate = |counts: [usize; 3]| {
+                suites.iter().zip(counts).map(|(suite, count)| suite.size * count).sum::<usize>()
+            };
+            let real = length(&suites, counts);
+            off = off.max(real.abs_diff(empty + estimate(counts)));
+            // Every other choice that could be shorter after all.
+            for i in 0..a.sums.len() {
+                for j in 0..b.sums.len() {
+                    for k in 0..c.sums.len() {
+                        let near = estimate([i, j, k]) < estimate(counts) + 1000;
+                        if a.sums[i] + b.sums[j] + c.sums[k] >= needed && near {
+                            lost = lost.max(real.saturating_sub(length(&suites, [i, j, k])));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(off <= 450, "the estimate is {off} bytes off");
+        assert_eq!(lost, 0, "another choice is shorter by so many bytes");
+    }
+
+    fn suites_of(change: &RelayChange, random: &mut StdRng, count: u16) -> ([Suite; 3], u128) {
+        let mut suites = [0; 3].map(|size| Suite { size, sums: vec![0], signatures: Vec::new() });
+        let mut weights = (0..count).map(|_| random.gen_range(80..=120)).collect::<Vec<u64>>();
+        weights.sort_by_key(|weight| std::cmp::Reverse(*weight));
+        for (position, weight) in weights.iter().enumerate() {
+            let suite = random.gen_range(0..3);
+            let algorithm =
+                [MLDSA44_ALGORITHM_ID, MLDSA65_ALGORITHM_ID, MLDSA87_ALGORITHM_ID][suite];
+            let mut signature = vec![0; consensus_suite_lengths(algorithm).unwrap().1];
+            random.fill(&mut signature[..]);
+            let signature = RelaySignature {
+                change: change.hash().unwrap(),
+                validator_id: UInt256::from(random.r#gen::<[u8; 32]>()),
+                signed_set: UInt256::from([4; 32]),
+                signed_idx: position as u16,
+                signature,
+            };
+            suites[suite].add(change, position as u16, *weight, signature).unwrap();
+        }
+        (suites, weights.iter().map(|weight| u128::from(*weight)).sum())
+    }
+}
