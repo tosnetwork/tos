@@ -117,6 +117,8 @@ class Overlays final : public overlay::Overlays {
   // Not answered until the test does it.
   bool hold_downloads = false;
   std::vector<std::function<void()>> held;
+  // The pings of this local identity reach nobody.
+  std::optional<adnl::AdnlNodeIdShort> cut_off;
   // The pings of this peer are answered when the test says so.
   std::optional<adnl::AdnlNodeIdShort> hold_pongs_of;
   std::map<overlay::OverlayIdShort, std::vector<std::function<void()>>> held_pongs;
@@ -143,7 +145,7 @@ class Overlays final : public overlay::Overlays {
                 data.as_slice().str()};
     queries[name].push_back(query);
     if (name == "get_prepare_block" || name == "ping_member") {
-      auto answer = capabilities.find(dst);
+      auto answer = cut_off == src ? capabilities.end() : capabilities.find(dst);
       if (hold_pongs_of == dst && answer != capabilities.end()) {
         held_pongs[id].push_back([promise = std::make_shared<td::Promise<td::BufferSlice>>(std::move(promise)),
                                   pong = answer->second] { promise->set_value(td::BufferSlice(pong)); });
@@ -888,6 +890,9 @@ class NodeHarness {
   // This member answers its pings with these bytes.
   void set_pong(adnl::AdnlNodeIdShort id, std::string pong) {
     on(overlays_, [&](Overlays &overlays) { return overlays.capabilities[id] = std::move(pong), true; });
+  }
+  void cut_off(adnl::AdnlNodeIdShort local) {
+    on(overlays_, [&](Overlays &overlays) { return overlays.cut_off = local, true; });
   }
   void hold_pongs_of(adnl::AdnlNodeIdShort id) {
     on(overlays_, [&](Overlays &overlays) { return overlays.hold_pongs_of = id, true; });
@@ -1649,6 +1654,22 @@ TEST(InternalDownloads, NeverSelectsLocalIdentity) {
   h.add_validator_identity(member(3));
   ASSERT_EQ((std::vector{member(4)}), h.sources(kLocal));
   h.finish();
+}
+
+// An identity that nobody answers is passed over: another one of the node asks.
+TEST(InternalDownloads, AnIdentityWithoutAnswersIsPassedOver) {
+  for (auto cut_off : {member(1), kLocal}) {
+    auto &h = NodeHarness::create(3600.0, {kPublicPeer});
+    h.add_validator_identity(member(1));
+    h.cut_off(cut_off);
+    h.set_answering({member(2), member(3)});
+    h.new_state(1, {kLocal, member(1), member(2), member(3)});
+    h.leave_public_overlays();
+    ASSERT_TRUE(h.sources(cut_off).empty());
+    auto [query, status] = h.download(block_request(kBlock));
+    ASSERT_TRUE(query.has_value() && query->internal && query->from == (cut_off == kLocal ? member(1) : kLocal));
+    h.finish();
+  }
 }
 
 // A member is a source while it answers pings. The members are pinged in turn,
