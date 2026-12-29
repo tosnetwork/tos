@@ -59,6 +59,12 @@ target_include_directories(json-rpc-explorer PRIVATE ${CMAKE_BINARY_DIR}/generat
 target_link_libraries(json-rpc-explorer PUBLIC control-getter tos_block tos_crypto tdutils tl_lite_api json-rpc-parse lite-client-common)
 target_include_directories(json-rpc-explorer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
+# The switch that limits a node to a list of addresses, apart from the engine so
+# that a test can run it (see test/test-transport-isolation.cpp).
+add_library(transport-isolation STATIC transport-isolation.h transport-isolation.cpp)
+target_include_directories(transport-isolation PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(transport-isolation PUBLIC quic dht adnl tdactor tdutils)
+
 set(VALIDATOR_ENGINE_JSON_RPC_SOURCE
   json-rpc-server.h
   json-rpc-server-internal.h
@@ -123,7 +129,7 @@ target_link_libraries(validator-engine validator-engine-json-rpc metrics overlay
   quic full-node validator tos_validator validator
   fift-lib memprof git tos_pq_consensus_signer tos_pq_consensus_key_lock ${JEMALLOC_LIBRARIES})
 
-target_link_libraries(validator-engine smc-envelope json-rpc-parse json-rpc-account-model control-getter)
+target_link_libraries(validator-engine smc-envelope json-rpc-parse json-rpc-account-model control-getter transport-isolation)
 if (JEMALLOC_FOUND)
   # Name the jemalloc header by full path instead of adding JEMALLOC_INCLUDE_DIR to the
   # search path: that directory is often a shared prefix (e.g. /opt/homebrew/include)

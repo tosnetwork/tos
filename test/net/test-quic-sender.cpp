@@ -7519,6 +7519,104 @@ TEST(QuicDial, NoSearchWhileItIsOff) {
   });
 }
 
+// The error is the one that a round without a search ends with: that of the last dial, or, if there was
+// none, that nobody states an address.
+td::actor::Task<td::Unit> expect_no_search_error(td::actor::StartedTask<td::BufferSlice> query, bool dialled) {
+  auto result = co_await std::move(query).wrap();
+  ASSERT_TRUE(result.is_error());
+  ASSERT_EQ(!dialled, td::ends_with(result.error().message(), tos::quic::kNoConfiguredEndpoint));
+  ASSERT_TRUE(result.error().message().str().find("not allowed") == std::string::npos);
+  co_return td::Unit{};
+}
+
+// Searching is switched off while a stated address is dialled. The round ends with that dial: the DHT is
+// not asked, and an address the node remembers is not dialled.
+TEST(QuicDial, SearchSwitchedOffDuringTheHandshake) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    for (bool remembered : {false, true}) {
+      std::string name = remembered ? "off-dial-remembered" : "off-dial";
+      auto a = co_await create_dht_node(t, name + "-a");
+      auto b = co_await t.create_node(name + "-b", next_free_port());
+      if (remembered) {
+        t.add_peer(a.node, b);
+      }
+      a.publish(b, b.port);
+      DeadEnd dead(next_free_port());
+      co_await set_endpoints(a.node, EndpointSource::registry, 1, {{b.id, dead.address()}});
+      auto lookups = a.dht->total_lookups();
+      auto query = t.send_query_ex(a.node, b, "dial", 100.0, 1024).start_immediate();
+      co_await poll_until([&] { return dead.datagrams() > 0; }, 10.0, "a dial of the stated address");
+      co_await allow_search(a.node, 1, false);
+      jump_time_by(5.1);
+      co_await expect_no_search_error(std::move(query), true);
+      ASSERT_EQ(lookups, a.dht->total_lookups());
+      ASSERT_TRUE(!co_await connected(b, a.node));
+    }
+    co_return td::Unit{};
+  });
+}
+
+// Searching is switched off while the DHT looks for the peer, whose stated address is dead or missing.
+// What the DHT answers is dialled only if a statement names it by then.
+TEST(QuicDial, SearchSwitchedOffDuringTheLookup) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    int round = 0;
+    for (auto [has_stated, stated_later] : {std::pair{true, false}, {false, false}, {true, true}}) {
+      auto name = "off-lookup-" + std::to_string(++round);
+      auto a = co_await create_dht_node(t, name + "-a");
+      auto b = co_await t.create_node(name + "-b", next_free_port());
+      a.publish(b, b.port);
+      a.dht->set_hold(true);
+      DeadEnd dead(next_free_port());
+      if (has_stated) {
+        co_await set_endpoints(a.node, EndpointSource::registry, 1, {{b.id, dead.address()}});
+      }
+      auto lookups = a.dht->lookups_of(b.id);
+      auto query = t.send_query_ex(a.node, b, "look", 100.0, 1024).start_immediate();
+      if (has_stated) {
+        co_await expect_dial_and_skip(dead, {});
+      }
+      co_await poll_until([&] { return a.dht->lookups_of(b.id) > lookups; }, 10.0, "the lookup");
+      if (stated_later) {
+        co_await set_endpoints(a.node, EndpointSource::custom, 1, {{b.id, quic_address(b)}});
+      }
+      co_await allow_search(a.node, 1, false);
+      a.dht->set_hold(false);
+      if (stated_later) {
+        ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qlook"));
+      } else {
+        co_await expect_no_search_error(std::move(query), has_stated);
+        ASSERT_TRUE(!co_await connected(b, a.node));
+      }
+    }
+    co_return td::Unit{};
+  });
+}
+
+// The same during the last search of a round, after every known address has failed.
+TEST(QuicDial, SearchSwitchedOffDuringTheForcedSearch) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto a = co_await create_dht_node(t, "off-search-a");
+    auto b = co_await t.create_node("off-search-b", next_free_port());
+    TestNode old;
+    old.key = b.key;
+    old.port = next_free_port();
+    DeadEnd remembered(old.port + kQuicPortOffset);
+    t.add_peer(a.node, old);
+    a.publish(b, b.port);
+    a.dht->set_hold(true);
+    auto lookups = a.dht->lookups_of(b.id);
+    auto query = t.send_query_ex(a.node, b, "last", 100.0, 1024).start_immediate();
+    co_await expect_dial_and_skip(remembered, {});
+    co_await poll_until([&] { return a.dht->lookups_of(b.id) > lookups; }, 10.0, "the forced search");
+    co_await allow_search(a.node, 1, false);
+    a.dht->set_hold(false);
+    co_await expect_no_search_error(std::move(query), true);
+    ASSERT_TRUE(!co_await connected(b, a.node));
+    co_return td::Unit{};
+  });
+}
+
 // The DHT does not answer. The address stated now is dialled at once: nothing waits for a search first,
 // whichever address worked before.
 TEST(QuicDial, AStatedAddressDoesNotWaitForTheSearch) {
