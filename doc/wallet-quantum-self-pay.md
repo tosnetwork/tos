@@ -303,7 +303,7 @@ owner configuration, and it proves nothing about the chain or about who holds th
 | --- | --- | --- |
 | 0 | Every check passed, and the stated address is the derived one | One line of JSON on standard output |
 | 3 | The file is well formed, but states another address than its birth identity gives | One line on standard error with both addresses |
-| 1 | Any other refusal: no file, an empty, cut or oversized file (more than 32,768 bytes), not JSON, missing or unknown fields, an unsupported format, a key or namespace of the wrong size, an invalid pool or authority | One line on standard error with the reason |
+| 1 | Any other refusal: no file, not a regular file, an empty, cut or oversized file (more than 32,768 bytes), not JSON, missing or unknown fields, an unsupported format, a key or namespace of the wrong size, an invalid pool or authority | One line on standard error with the reason |
 | 2 | The command line is wrong | The usage text on standard error |
 
 Pay only after status 0, and pay the `derived_address` of the line:
@@ -355,9 +355,9 @@ out here for reading. The example is a throw-away test identity of no network.
 | `derived_address` | The address computed from the birth identity |
 | `stated_address` | The `address` of the file, equal to `derived_address` on this line |
 | `primary_key_sha256`, `rescue_key_sha256` | SHA-256 of the first daily key and of the first rescue key, in lowercase hex |
-| `initial_authority` | `true` while the file has no `current` section |
-| `current_authority` | The fingerprints and the policy of the keys the file says the wallet obeys now. Nothing proves them here |
-| `candidate` | `true` when the file holds the authority of a change that is not decided |
+| `initial_authority` | `true` when the keys the file names as obeyed now are the birth keys with policy 1: the file has no `current` section, or one that repeats exactly those. `false` when its `current` section names other keys or policy 2, that is, the file records a pause or a migration |
+| `current_authority` | The fingerprints and the policy of the keys the file says the wallet obeys now; with `initial_authority` `true` they are the birth fingerprints and policy 1. Nothing proves them here |
+| `candidate` | `true` when the file has a `candidate` section: a pause or a migration was signed or sent from a machine with this file and no proof has decided it yet. `false` when there is none |
 | `pools` | Each pool of the file with its `name`, its `initial_operator` and the pool `address` computed from the pool code, the derived wallet address and that operator |
 
 The refusal with status 3 reads, on one line:
@@ -367,7 +367,23 @@ command failed: the identity file states the address "<as in the file>" but its 
 ```
 
 It repeats at most 128 characters of the stated address. `name`, `pools`, `current` and
-`candidate` do not enter the address; every other field of the file does. The two keys
+`candidate` do not enter the address; every other field of the file does.
+
+The command makes no decision about `initial_authority` and `candidate`; both only repeat
+what the file holds. The file of a wallet that was never used has `initial_authority`
+`true` and `candidate` `false`. Any other pair means that this copy of the file has been
+through a pause or a migration, or was written by hand; the address is the same either
+way, and whoever pays decides what to make of it.
+
+Hex in the file is read by its bytes. The birth keys and the namespace may be written with
+capital letters, and the file then passes with the same address; the line prints
+`namespace`, the addresses and every fingerprint in lowercase whatever the file's
+spelling, so they can be compared as text. The stated `address` and the keys of the
+`current` and `candidate` sections have one spelling, lowercase, and are refused otherwise
+(a stated address in capitals with status 3).
+
+Only a regular file is read, directly or through a symbolic link. A pipe, a directory or a
+device is refused with status 1 at once, and the command never waits for one. The two keys
 have different sizes, so a file with the keys in each other's place is refused with
 status 1 for the size of a key, not with status 3.
 

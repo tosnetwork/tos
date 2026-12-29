@@ -241,8 +241,16 @@ pub(super) fn fixed_hex<const N: usize>(value: &str, field: &str) -> anyhow::Res
 }
 
 pub(super) fn read_identity(path: &Path) -> anyhow::Result<Identity> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Without O_NONBLOCK, opening a pipe would wait for its other end.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    // Only a regular file has an end that the size limit below can rely on.
+    ensure!(file.metadata()?.is_file(), "Quantum identity file is not a regular file");
     let mut bytes = Vec::new();
-    File::open(path)?.take(MAX_IDENTITY_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
+    file.take(MAX_IDENTITY_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
     ensure!(
         u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_IDENTITY_BYTES),
         "Quantum identity file exceeds {MAX_IDENTITY_BYTES} bytes"

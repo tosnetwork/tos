@@ -6758,6 +6758,106 @@ fn a_file_that_is_no_identity_is_refused_with_its_own_reason() {
     assert!(status == 1 && text.contains("is refused: No such file"), "{status} {text}");
 }
 
+#[test]
+fn hex_in_capitals_reads_as_the_same_bytes_and_is_printed_in_small_letters() {
+    for profile in [Profile::MlDsa44, Profile::MlDsa87, Profile::MlDsa65] {
+        // Keys and a network whose bytes have letters in their hex form.
+        let checked = Checked::new(profile, 0xab);
+        let namespace = "ab".repeat(32);
+        let birth = wallet_self_pay::Birth {
+            profile,
+            global_id: GLOBAL_ID,
+            namespace: [0xab; 32],
+            wallet_id: checked.birth.wallet_id,
+            primary_key: checked.birth.primary_key.clone(),
+            rescue_key: checked.birth.rescue_key,
+        };
+        let address = RecipientBirth::of(&birth).address().unwrap().to_string();
+        let mixed = |text: &str| {
+            let mut upper = false;
+            text.chars()
+                .map(|digit| {
+                    upper ^= digit.is_ascii_alphabetic();
+                    if upper { digit.to_ascii_uppercase() } else { digit }
+                })
+                .collect::<String>()
+        };
+        let same = |text: &str| text.to_owned();
+        let mut lines = HashSet::new();
+        for spell in [&same as &dyn Fn(&str) -> String, &str::to_uppercase, &mixed] {
+            let mut spelled = Vec::new();
+            checked.write(|identity| {
+                identity["namespace"] = namespace.clone().into();
+                identity["address"] = address.clone().into();
+                for field in ["primary_key", "rescue_key", "namespace"] {
+                    let text = spell(identity[field].as_str().unwrap());
+                    spelled.push(text.clone());
+                    identity[field] = text.into();
+                }
+            });
+            // The same keys and network, so the same address and the same line: what is
+            // printed comes from the bytes, never from the spelling in the file.
+            let report = checked.check().unwrap();
+            assert_eq!(report.derived_address, address);
+            assert_eq!(report.namespace, namespace);
+            let line = serde_json::to_string(&report).unwrap();
+            let lower = line
+                .replace("ML-DSA", "")
+                .replace("SLH-DSA-SHA2", "")
+                .bytes()
+                .all(|byte| !byte.is_ascii_uppercase());
+            assert!(lower, "{line}");
+            lines.insert(line);
+            lines.extend(spelled);
+        }
+        // One line for three spellings of each of the three fields.
+        assert_eq!(lines.len(), 1 + 3 * 3);
+        // The stated address has one spelling, and so has every key of a later authority.
+        checked.write(|identity| identity["address"] = checked.address.to_uppercase().into());
+        assert_eq!(checked.not_derived(&checked.address.to_uppercase()), checked.address);
+        checked.write(|identity| {
+            identity["current"] = serde_json::json!({
+                "primary_key": hex::encode_upper(&checked.birth.primary_key),
+                "rescue_key": hex::encode(checked.birth.rescue_key),
+                "policy": 1,
+            });
+        });
+        let (status, text) = checked.refusal();
+        assert!(status == 1 && text.contains("must be written in lowercase hex"), "{text}");
+        checked.lock(false);
+    }
+}
+
+#[test]
+fn the_check_reads_a_regular_file_only_and_never_waits_for_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("identity.json");
+    let status = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(status.success());
+    let checked = Checked::new(Profile::MlDsa87, 0x81);
+    let link = dir.path().join("link.json");
+    std::os::unix::fs::symlink(&checked.file, &link).unwrap();
+    let to_pipe = dir.path().join("link-to-pipe.json");
+    std::os::unix::fs::symlink(&pipe, &to_pipe).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut answer = |path: PathBuf| {
+        let send = send.clone();
+        std::thread::spawn(move || {
+            send.send(check_identity(&CheckIdentityCmd { quantum_identity: path }))
+        });
+        receive.recv_timeout(Duration::from_secs(20)).expect("the check is blocked")
+    };
+    for path in [pipe, to_pipe, dir.path().to_owned(), PathBuf::from("/dev/zero")] {
+        let error = answer(path).unwrap_err().context("command failed");
+        let text = format!("{error:#}");
+        assert!(text.contains("is refused: Quantum identity file is not a regular file"), "{text}");
+        assert_eq!(crate::exit_code(&error), 1);
+    }
+    // A link to a regular file is that file.
+    assert_eq!(answer(link).unwrap().derived_address, checked.address);
+    checked.lock(false);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_check_of_an_identity_asks_for_no_vault_configuration_or_ledger() {
     let checked = Checked::new(Profile::MlDsa65, 0x71);
