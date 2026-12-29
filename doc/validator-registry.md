@@ -463,7 +463,8 @@ A relay that is a member asks the validators in turn whether they answer, a few 
 or two seconds. Each such question in the masterchain overlay counts as seeing it.
 
 `isolation-status` on the validator shows whether that works, before the node is isolated too. The
-condition is met when there is no line `unmet=relay` any more. Otherwise the line says what is missing:
+condition is met when there is no line `unmet=relay` any more. That says that some approved relay
+works, not which one. Otherwise the line says what is missing:
 
 | `unmet=relay:` | What to do |
 | --- | --- |
@@ -477,11 +478,43 @@ public network by itself, and its log says `Isolation: back to the public networ
 goes on validating there. Once a relay is seen again, the ten minutes of `waiting` start anew. The
 six hours do not apply.
 
-To change the relays of a running validator, first add a custom overlay with another name and the
-new list, and then delete the old one with `del-custom-overlay <name>`. The other way round the
-validator has no relay in between and returns to the public network. A relay keeps its address in
-both. `del-fast-sync-overlay-client <relay id>` ends the membership of a relay that goes, and
-`--public-relay` changes only with a restart.
+**Is one particular relay ready?** Nothing shows that while another one works: no line of
+`isolation-status`, no metric and no other command names a relay that is well.
+`get-overlays-stats` is no proof either: a relay can be missing there, and `last_in_query` counts
+other questions too and starts with the time at which the relay was noticed. So test each relay
+alone: start the validator with only that one in `--public-relay`, and wait until `unmet=relay` is
+gone. Then start it with the whole list. A validator is public after each start, so this has to
+be done before it is isolated, or costs its isolation for that time. It proves the relay for this
+validator and this moment; a relay that fails later while another one works is not reported.
+
+**Replacing relay A by relay B without leaving isolation** works only if B is a spare that was
+prepared before:
+
+- the validator was started with `--public-relay` and `--auto-sign` for B as well as for A;
+- a custom overlay gives B its address, and B is a member of the internal overlays (steps 3 and 4);
+- B has passed the test above and has run without a break since, which its own monitoring has to show.
+
+Only then take A out of service. An identity that was not approved at the start needs a restart of
+the validator. It is public after that until all conditions have held for ten minutes again. So do
+steps 1, 3 and 4 for the new relay first, and restart one validator after the other, with the old
+relays still in the list.
+
+To change the custom overlay, first add one with another name and the new list, and then delete
+the old one with `del-custom-overlay <name>`. The other way round the validator has no relay in
+between and returns to the public network. A relay that is in both has the same address in both.
+
+**Removing a relay for good.** No command revokes a certificate. `del-fast-sync-overlay-client
+<relay id>` only stops this validator from issuing further ones:
+
+1. Give that command on every validator that was given `add-fast-sync-overlay-client` for the
+   relay. One that is left out goes on renewing the membership.
+2. Wait an hour. The last certificate of each validator holds for 3600 seconds from its issue, or
+   until its signer is in none of the three validator sets. One that was made by hand with
+   `sign-overlay-member-certificate` holds until the time given there.
+3. Replace the custom overlay by one without the relay, as above. An isolated validator then
+   accepts nothing from its address any more. This may also be done first.
+4. Take its `--public-relay` and `--auto-sign` out at the next restart. Until then the validator goes
+   on approving of it and signing its certificates for the public overlays, each for another hour.
 
 ## Release note (for the release that adds the registry)
 
