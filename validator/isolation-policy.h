@@ -28,6 +28,7 @@ enum class IsolationCondition {
   option,            // --validator-isolation is set
   not_off,           // the operator has not turned it off
   no_public_duty,    // no public forwarding, no external masterchain nodes, no more history than usual
+  every_shard,       // the node follows every shard, not only some
   registry,          // a usable snapshot of the validator registry
   member,            // a member of the current set, and of the next one when that is about to begin
   registered,        // the whole current set is registered, this node as it is configured
@@ -55,6 +56,7 @@ struct IsolationInputs {
   bool public_forwarding = false;
   bool external_masterchain_nodes = false;
   bool keeps_long_history = false;
+  bool follows_every_shard = false;
 
   // The snapshot may be absent.
   RegistryReport registry;

@@ -104,11 +104,12 @@ class Config final : public ConfigHolder {
 // everything else about them is in the registry's snapshot.
 class State final : public MasterchainStateQ {
  public:
-  State(UnixTime time, UnixTime shard_time, UnixTime set_until, std::vector<AdnlNodeIdShort> members)
+  State(UnixTime time, UnixTime shard_time, UnixTime set_until, std::vector<AdnlNodeIdShort> members, bool parameter46)
       : MasterchainStateQ(BlockIdExt{masterchainId, shardIdAll, 1, bits(1), bits(1)}, vm::CellBuilder{}.finalize_novm())
       , time_(time)
       , set_until_(set_until)
-      , members_(std::move(members)) {
+      , members_(std::move(members))
+      , parameter46_(parameter46) {
     shard_ = td::make_ref<block::McShardHash>(BlockId{basechainId, shardIdAll, 1}, 0, 0, shard_time, bits(2), bits(2),
                                               block::CurrencyCollection{td::zero_refint()},
                                               block::CurrencyCollection{td::zero_refint()}, 0, 0, 0);
@@ -123,7 +124,7 @@ class State final : public MasterchainStateQ {
     return td::Ref<ConfigHolder>{td::make_ref<Config>(set_until_)};
   }
   td::Result<td::optional<StdSmcAddress>> get_validator_registry_address() const override {
-    return td::optional<StdSmcAddress>{bits(46)};
+    return parameter46_ ? td::optional<StdSmcAddress>{bits(46)} : td::optional<StdSmcAddress>{};
   }
   td::Ref<block::ValidatorSet> get_total_validator_set(int next) const override {
     if (next != 0 || members_.empty()) {
@@ -154,6 +155,7 @@ class State final : public MasterchainStateQ {
  private:
   UnixTime time_, set_until_;
   std::vector<AdnlNodeIdShort> members_;
+  bool parameter46_;
   td::Ref<block::McShardHash> shard_;
 };
 
@@ -307,12 +309,13 @@ class Net {
     table.totals[kCurrent].members = kMembers;
     set_until = time() + 1000000;
     options.isolation_.keeps_long_history_ = false;
+    options.isolation_.follows_every_shard_ = true;
     options.isolation_.get_path_records_ = [this](AdnlNodeIdShort local, std::vector<AdnlNodeIdShort> peers,
                                                   td::Promise<std::vector<quic::QuicSender::PathRecord>> promise) {
       std::vector<quic::QuicSender::PathRecord> records;
       for (const auto &row : table.rows) {
         auto peer = row.seats[kCurrent] ? row.seats[kCurrent]->adnl_id : AdnlNodeIdShort::zero();
-        if (paths && std::ranges::find(peers, peer) != peers.end()) {
+        if (paths && row.endpoint && std::ranges::find(peers, peer) != peers.end()) {
           quic::QuicSender::PathProof proof{1, *row.endpoint, td::Timestamp::now()};
           records.push_back({local, peer, 1, proof, proof});
         }
@@ -334,7 +337,9 @@ class Net {
         });
       }
       transport.push_back({number, std::move(only)});
-      if (refused) {
+      if (hold_transport) {
+        held_transport.push_back(std::move(promise));
+      } else if (refused) {
         promise.set_error(td::Status::Error("refused"));
       } else {
         promise.set_value(td::Unit());
@@ -347,6 +352,13 @@ class Net {
   };
   std::vector<Transport> transport;
   bool refused = false;
+  // The transport takes its time, and the test answers in its place.
+  bool hold_transport = false;
+  std::vector<td::Promise<td::Unit>> held_transport;
+  void answer_transport(std::size_t call, td::Result<td::Unit> answer) {
+    scheduler_->run_in_context([&] { held_transport.at(call).set_result(std::move(answer)); });
+    settle();
+  }
 
   ~Net() {
     alarm(0);
@@ -435,14 +447,15 @@ class Net {
       manager.report.row = table.rows[0];
       manager.report.reason = reason;
       if (shard_client) {
-        manager.shard_client = td::make_ref<State>(time(), time(), set_until, members);
+        manager.shard_client = td::make_ref<State>(time(), time(), set_until, members, parameter46());
         for (auto &promise : std::exchange(manager.waiting, {})) {
           manager.get_shard_client_state_block(std::move(promise));
         }
       } else {
         manager.shard_client = {};
       }
-      td::Ref<MasterchainState> state = td::make_ref<State>(table.mc_time, shard_time_, set_until, members);
+      td::Ref<MasterchainState> state =
+          td::make_ref<State>(table.mc_time, shard_time_, set_until, members, parameter46());
       td::actor::send_closure(node_, &FullNodeImpl::on_new_masterchain_block, std::move(state),
                               std::set<ShardIdFull>{kMasterchain, kBasechain});
       if (relay) {
@@ -496,6 +509,29 @@ class Net {
     settle();
     return result;
   }
+  // Somebody else leaves in the place of the node, whose own attempt fails with that.
+  void replace_leaving() {
+    scheduler_->run_in_context(
+        [&] { td::actor::send_closure(node_, &FullNodeImpl::leave_public_overlays, [](td::Result<td::Unit>) {}); });
+    settle();
+  }
+  // The relay has no address any more.
+  void remove_relay() {
+    scheduler_->run_in_context([&] {
+      td::actor::send_closure(node_, &FullNode::del_custom_overlay, "relays",
+                              [](td::Result<td::Unit> R) { R.ensure(); });
+    });
+    settle();
+  }
+  // The members stay, but nobody has a row.
+  void remove_registry() {
+    table.status = RegistryTable::Status::unset;
+    reason = RegistryReport::Reason::table;
+    for (auto &row : table.rows) {
+      row.state = RegistryRow::State::missing;
+      row.endpoint = {};
+    }
+  }
   std::string state() {
     return isolation_state_name(status().state);
   }
@@ -539,6 +575,9 @@ class Net {
   }
 
  private:
+  bool parameter46() const {
+    return table.status != RegistryTable::Status::unset;
+  }
   static UnixTime time() {
     return static_cast<UnixTime>(td::Clocks::system() + td::Time::now() - kStart);
   }
@@ -579,6 +618,7 @@ TEST(IsolationMode, EveryInputArrives) {
       {"option waiting", [](Net &) {}},
       {"option no-public-duty waiting", [](Net &net) { net.options.public_rebroadcast_enabled_ = true; }},
       {"option no-public-duty waiting", [](Net &net) { net.options.isolation_.keeps_long_history_ = true; }},
+      {"option every-shard waiting", [](Net &net) { net.options.isolation_.follows_every_shard_ = false; }},
       {"option registry waiting", [](Net &net) { net.table.dial_only = true; }},
       {"option registered waiting", [](Net &net) { net.reason = RegistryReport::Reason::mismatch; }},
       {"option member waiting",
@@ -886,6 +926,145 @@ TEST(IsolationMode, GivesUpLeaving) {
   ASSERT_EQ(0u, net.overlays());
   ASSERT_EQ(2u, net.transport.size());
   ASSERT_TRUE(net.transport[1].only == members_and_relay());
+}
+
+namespace {
+
+class CapturingLog final : public td::LogInterface {
+ public:
+  CapturingLog() : previous_(td::log_interface) {
+    td::log_interface = this;
+  }
+  ~CapturingLog() override {
+    td::log_interface = previous_;
+  }
+  void append(td::CSlice message, int level) override {
+    previous_->append(message, level);
+    text += message.str();
+  }
+  std::string text;
+
+ private:
+  td::LogInterface *previous_;
+};
+
+}  // namespace
+
+// The log names the condition that has failed, and the failure to leave only if nothing else is wrong.
+TEST(IsolationMode, TheLogNamesTheReasonNotToLeave) {
+  for (bool relay_is_lost : {false, true}) {
+    Net net;
+    net.enable();
+    net.start();
+    net.run(3);
+    net.hold_confirmations(true);
+    net.run(605);
+    ASSERT_EQ("leaving", net.state());
+    if (relay_is_lost) {
+      net.remove_relay();
+    }
+    CapturingLog log;
+    net.replace_leaving();
+    ASSERT_EQ("public", net.state());
+    ASSERT_EQ(relay_is_lost, log.text.find("back to the public network, relay: ") != std::string::npos);
+    ASSERT_EQ(!relay_is_lost, log.text.find("back to the public network, cannot leave it: ") != std::string::npos);
+  }
+}
+
+// Turned off while the transport has not said yet whether it is limited. Whatever it says afterwards, and
+// in whatever order, does not touch the next isolation.
+TEST(IsolationMode, OffWhileTheTransportHasNotAnswered) {
+  for (bool limited : {true, false}) {
+    for (std::size_t first : {0, 1}) {
+      Net net;
+      net.enable();
+      net.hold_transport = true;
+      net.start();
+      net.run(3);
+      auto overlays = net.overlays();
+      net.run(605);
+      ASSERT_EQ("isolated", net.state());
+      ASSERT_EQ(1u, net.transport.size());
+      ASSERT_EQ(0u, net.overlays());
+
+      // The node is public at once, and does not wait for the transport.
+      net.set_isolation(false).ensure();
+      ASSERT_EQ("public", net.state());
+      ASSERT_EQ(overlays, net.overlays());
+      ASSERT_EQ(2u, net.transport.size());
+      ASSERT_TRUE(!net.transport[1].only && net.transport[1].number > net.transport[0].number);
+
+      net.set_isolation(true).ensure();
+      net.run(605);
+      ASSERT_EQ("isolated", net.state());
+      ASSERT_EQ(3u, net.transport.size());
+      auto answer = [&](std::size_t call) {
+        net.answer_transport(call, limited ? td::Result<td::Unit>{td::Unit()} : td::Status::Error("cancelled"));
+      };
+      answer(first);
+      answer(1 - first);
+      net.run(3);
+      ASSERT_EQ("isolated", net.state());
+      ASSERT_EQ(0u, net.overlays());
+      ASSERT_EQ(3u, net.transport.size());
+
+      // Only the answer to the latest call counts.
+      answer(2);
+      ASSERT_EQ(limited ? "isolated" : "public", net.state());
+      ASSERT_EQ(limited ? 0u : overlays, net.overlays());
+      ASSERT_EQ(limited ? 3u : 4u, net.transport.size());
+    }
+  }
+}
+
+// The network gives its registry up while the node is isolated.
+TEST(IsolationMode, ReturnsWhenParameter46IsRemoved) {
+  Net net;
+  net.enable();
+  net.start();
+  net.run(3);
+  auto overlays = net.overlays();
+  net.run(605);
+  ASSERT_EQ("isolated", net.state());
+
+  auto table = net.table;
+  net.remove_registry();
+  net.run(2);
+  ASSERT_EQ("public", net.state());
+  ASSERT_EQ("registry waiting", net.unmet());
+  ASSERT_EQ(overlays, net.overlays());
+  ASSERT_EQ(2u, net.transport.size());
+  ASSERT_TRUE(!net.transport[1].only);
+  net.run(1300);
+  ASSERT_EQ("public", net.state());
+  ASSERT_EQ(overlays, net.overlays());
+  ASSERT_EQ(2u, net.transport.size());
+
+  // There is one again.
+  net.table = table;
+  net.reason = RegistryReport::Reason::none;
+  net.run(610);
+  ASSERT_EQ("isolated", net.state());
+  ASSERT_EQ(0u, net.overlays());
+  ASSERT_TRUE(net.transport.back().only == members_and_relay());
+}
+
+// Who asks for the status changes nothing, even if the node has a reason to return.
+TEST(IsolationMode, TheStatusDoesNotAct) {
+  Net net;
+  net.enable();
+  net.start();
+  net.run(608);
+  ASSERT_EQ("isolated", net.state());
+  net.remove_relay();
+  ASSERT_EQ("isolated", net.state());
+  ASSERT_EQ("", net.unmet());
+  ASSERT_EQ(1u, net.transport.size());
+  ASSERT_EQ(0u, net.overlays());
+  net.second();
+  ASSERT_EQ("public", net.state());
+  ASSERT_EQ("relay waiting", net.unmet());
+  ASSERT_EQ(2u, net.transport.size());
 }
 
 TEST(IsolationMode, ARefusedTransportOpensAgain) {

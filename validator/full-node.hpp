@@ -143,6 +143,7 @@ class FullNodeImpl : public FullNode {
   void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) override;
   void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) override;
   void internal_member_seen(PublicKeyHash member) override;
+  void internal_overlay_not_ready() override;
   // Every approved relay with the seconds since it was last seen in the
   // internal masterchain overlay, or nothing if it never was. That it was seen
   // means that it runs, that its member certificate is valid and that it

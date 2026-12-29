@@ -73,6 +73,8 @@ struct IsolationOptions {
   static constexpr double kUsualArchiveTtl = 86400 * 7;
   // The node keeps archived blocks for longer than that, so others may depend on it.
   bool keeps_long_history_ = true;
+  // --not-all-shards is not set.
+  bool follows_every_shard_ = false;
   // The records of the paths between one identity of this node and some peers.
   std::function<void(adnl::AdnlNodeIdShort, std::vector<adnl::AdnlNodeIdShort>,
                      td::Promise<std::vector<quic::QuicSender::PathRecord>>)>
@@ -162,6 +164,8 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
   // `member` has shown a valid certificate, or is a validator, and has asked
   // this node something in the internal masterchain overlay.
   virtual void internal_member_seen(PublicKeyHash member) = 0;
+  // An internal overlay was given a user message before it was ready, and has not sent it.
+  virtual void internal_overlay_not_ready() = 0;
   // The shard actor of this number has stopped, and its public overlay is deleted.
   virtual void shard_actor_gone(td::uint64 number) = 0;
   // A whole broadcast in an internal overlay whose sender is no validator. The

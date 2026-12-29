@@ -11,7 +11,8 @@ service, so these cases are decided on a node that has no chain yet:
   - a node configured as a slave without a full-node ADNL id exits with code 2;
   - a slave whose full-node ADNL key is missing from its keyring exits with
     code 2 and never starts;
-  - a slave with its full-node key gets past the check.
+  - a slave with its full-node key gets past the check;
+  - the same slave with --public-rebroadcast exits with code 2 and names the option.
 
 A custom overlay the engine cannot use must not stop it either: of three in the
 file, the wrong one is skipped and named in the log, and the others are added.
@@ -287,6 +288,15 @@ def main() -> None:
         # Slave with its key: past the check.
         node.write_config(with_slave)
         node.expect_survival([], "slave_with_key")
+
+        # A slave has no public overlay to forward to. Forwarding alone is no reason to refuse.
+        node.expect_refusal(
+            ["--public-rebroadcast"],
+            f"{SLAVE_REFUSAL}: it cannot forward to the public overlays; remove --public-rebroadcast",
+            "slave_with_public_rebroadcast",
+        )
+        node.write_config(base)
+        node.expect_survival(["--public-rebroadcast"], "public_rebroadcast_without_slave")
 
         # The wrong one stands in the middle, so the one after it shows that the engine went on.
         node.write_config(base)
