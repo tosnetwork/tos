@@ -161,8 +161,12 @@ class Wire final : public SimulatedSender {
   }
 
   // How members get to know each other's certificates.
-  void send_query(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort dst, std::string,
+  void send_query(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort dst, std::string name,
                   td::Promise<td::BufferSlice> promise, td::Timestamp, td::BufferSlice data) override {
+    if (!pings && name == "ping_member") {
+      promise.set_error(td::Status::Error("no pings in this test"));
+      return;
+    }
     td::actor::send_closure(manager, &OverlayManager::receive_query, src, dst, std::move(data), std::move(promise));
   }
   void send_query_ex(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort dst, std::string name,
@@ -173,6 +177,9 @@ class Wire final : public SimulatedSender {
 
   td::actor::ActorId<OverlayManager> manager;
   Filter passes;
+  // Members ping each other of their own accord, and a ping is a query like any
+  // other. Without them only the test asks.
+  bool pings = true;
 };
 
 // The production validator manager with its start-up suppressed and the check
@@ -212,7 +219,7 @@ using Mode = CheckingManager::Mode;
 class Fixture {
  public:
   explicit Fixture(FullNodeOptions relay_options = relay_defaults(), td::uint32 receiver_limit = kMaxUserMessage,
-                   td::int32 certificate_lifetime = 3600)
+                   td::int32 certificate_lifetime = 3600, bool pings = true)
       : directory_(td::mkdtemp(td::get_temporary_dir(), "relay-externals").move_as_ok())
       , network_(std::make_shared<SimNetwork>())
       , scheduler_({0}, true)
@@ -237,6 +244,7 @@ class Fixture {
       manager_ =
           td::actor::create_actor<OverlayManager>("overlays", "", keyring_.get(), adnl_.get(), wire_.get(), dht_.get());
       wire_.get_actor_unsafe().manager = manager_.get();
+      wire_.get_actor_unsafe().pings = pings;
     });
     settle();
     for (std::size_t i = 0; i < kNodes; ++i) {
@@ -891,7 +899,7 @@ TEST(RelayExternals, UncheckedPartsAreBounded) {
 // A validator notes when each relay it approves of last asked it something.
 // Nobody else leaves a trace, and a relay that stops grows older.
 TEST(Relays, OnlyListedMembersAreSeen) {
-  Fixture f;
+  Fixture f{Fixture::relay_defaults(), kMaxUserMessage, 3600, /*pings=*/false};
   const auto relay = f.source(kRelay);
   auto status = f.relay_status(kValidator);
   ASSERT_EQ(1u, status.size());

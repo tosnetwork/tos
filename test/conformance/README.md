@@ -144,7 +144,7 @@ All vectors live in this tree, under `vectors/<harness>/fixtures/`:
 | `crypto` | 20 | 9,508 | 10.0 MB |
 | `fee` | 3 | 6,723 | 3.6 MB |
 | `get_method` | 5 | 2,740 | 6.2 MB |
-| `net` | 25 | 1,290 | 5.5 MB |
+| `net` | 25 | 1,299 | 5.5 MB |
 | `tl` | 3 | 174 | 1.2 MB |
 | `txn` | 56 | 62,054 | 177.9 MB |
 | `validate` | 4 | 643 | 14.9 MB |

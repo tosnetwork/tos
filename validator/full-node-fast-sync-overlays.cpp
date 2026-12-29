@@ -674,16 +674,14 @@ bool FullNodeFastSyncOverlays::is_validator(PublicKeyHash key) const {
                             adnl::AdnlNodeIdShort{key});
 }
 
-td::actor::ActorId<FullNodeFastSyncOverlay> FullNodeFastSyncOverlays::choose_download_overlay(ShardIdFull shard,
-                                                                                              bool one_is_enough) {
-  const size_t too_few = one_is_enough ? 0 : std::min(current_validators_adnl_.size() / 2, kManySources);
+td::actor::ActorId<FullNodeFastSyncOverlay> FullNodeFastSyncOverlays::choose_download_overlay(ShardIdFull shard) {
   for (auto &[_, overlays] : id_to_overlays_) {
     ShardIdFull cur_shard = shard;
     while (!overlays.overlays_.contains(cur_shard) && cur_shard.pfx_len() != 0) {
       cur_shard = shard_parent(cur_shard);
     }
     auto count = overlays.source_counts_.find(cur_shard);
-    if (count != overlays.source_counts_.end() && count->second->load(std::memory_order_relaxed) > too_few) {
+    if (count != overlays.source_counts_.end() && count->second->load(std::memory_order_relaxed) > 0) {
       return overlays.overlays_.at(cur_shard).get();
     }
   }
