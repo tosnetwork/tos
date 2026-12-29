@@ -1247,6 +1247,42 @@ class TheWayInWithoutARelay(unittest.TestCase):
         self.assertEqual(self.judge(never), [None] * 3)
 
 
+class AStream(unittest.TestCase):
+    def test_all_arrive_and_the_relay_is_never_silent(self):
+        cases: list[tuple[list[tuple[float, float | None]], list[bool | None]]] = [
+            ([(0, 1), (0.5, 60), (1.5, 3)], [True, True]),
+            ([(0, 1), (0.5, math.inf), (1.5, 3)], [False, True]),
+            ([(0, 1), (0.5, None), (1.5, 3)], [None, True]),
+            ([(0, 1), (1.1, 3)], [True, None]),
+            ([(0, 1)], [True, None]),
+            ([], [None, None]),
+        ]
+        for sent, wanted in cases:
+            row = evidence.Row("A16", "")
+            with self.subTest(sent):
+                evidence.judge_stream(row, "r2", [evidence.Sent(*m) for m in sent], 60, 1)
+                self.assertEqual([check.good for check in row.checks], wanted)
+
+    def test_each_validator_got_as_many(self):
+        cases: list[tuple[tuple[float, float], list[float | None], bool | None]] = [
+            ((3, 3), [1, 1, 1], True),
+            # The relay handed on something else as well.
+            ((4, 4), [1, 1, 1], True),
+            ((4, 3), [1, 1, 1], False),
+            ((2, 2), [1, 1, 1], False),
+            ((3, 3), [1, 1, None], None),
+            ((4, 3), [1, 1, None], False),
+            ((0, 0), [], None),
+        ]
+        for grew, took, wanted in cases:
+            row = evidence.Row("A14", "")
+            with self.subTest(grew=grew, took=took):
+                sent = [evidence.Sent(0, t) for t in took]
+                counts: dict[str, float] = dict(zip(("v1", "v2"), grew, strict=True))
+                evidence.judge_each_got(row, counts, sent)
+                self.assertEqual([check.good for check in row.checks], [wanted])
+
+
 class HowLong(unittest.TestCase):
     def test_only_what_was_missing_at_the_limit_is_too_late(self):
         for came, missing, wanted in (

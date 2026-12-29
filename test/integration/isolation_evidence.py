@@ -316,6 +316,39 @@ def judge_way_in(row: Row, node: PublicNode, back: float, now: float):
     row.check(f"{node.name}: in step with the chain at the end", shown, "yes", in_step)
 
 
+def judge_stream(row: Row, relay: str, sent: Sequence[Sent], limit: float, silence: float):
+    """Messages that only one relay was given, each of them once, one after the other all the time.
+    If it was silent for longer in between, one could have got lost there unseen."""
+    took = [message.took for message in sent]
+    row.check(
+        f"messages given only to {relay}, on chain within {limit} s",
+        arrivals(took),
+        "all",
+        all_arrived(took) if took else None,
+    )
+    longest = max((b.at - a.at for a, b in pairwise(sent)), default=math.inf)
+    row.check(
+        "longest time between two of them",
+        f"{longest:.1f} s",
+        f"at most {silence} s",
+        True if longest <= silence else None,
+    )
+
+
+def judge_each_got(row: Row, grew: Mapping[str, float], sent: Sequence[Sent]):
+    """Whether every validator got every message from the relays. What else the relays handed on in
+    that time went to all of them alike. So one that has fewer than another did not get them all."""
+    took = [message.took for message in sent]
+    given = sum(t is not None and t < math.inf for t in took)
+    few = min(grew.values()) < max(max(grew.values()), given)
+    row.check(
+        "messages from relays, by validator",
+        dict(grew),
+        f"as many for each, and at least the {given} on chain",
+        False if few else None if None in took or not given else True,
+    )
+
+
 def judge_single(row: Row, took: Sequence[float | None], limit: float):
     """Messages that went out once each. `took` has those that are known by now."""
     took = [math.inf if t is not None and t > limit else t for t in took]

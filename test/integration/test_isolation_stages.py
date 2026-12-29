@@ -10,8 +10,8 @@ import tempfile
 import time
 import unittest
 from collections import Counter
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast, override
@@ -36,12 +36,22 @@ class Node:
         self.log_complete: bool = log_complete
         self.left: float | None = left
         self.back: tuple[float, str] | None = back
+        # When its internal overlays let a relay in or put it out, and refused a packet of one.
+        self.lists: dict[tuple[str, bool], list[float]] = {}
+        self.refusals: dict[str, list[float]] = {}
 
     def left_for_isolation(self, since: float) -> float | None:
         return self.left if self.left is not None and self.left >= since else None
 
     def returned(self, since: float) -> tuple[float, str] | None:
         return self.back if self.back and self.back[0] >= since else None
+
+    def changed(self, relay: str, since: float, there: bool) -> list[float]:
+        return [at for at in self.lists.get((relay, there), []) if at >= since]
+
+    def refused(self, relay: str, since: float, until: float = math.inf) -> int | None:
+        count = sum(since <= at < until for at in self.refusals.get(relay, ()))
+        return count or (0 if self.log_complete else None)
 
 
 class Clock:
@@ -475,10 +485,15 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         back: float | None = None,
         new_list: float | None = 5,
         whole: bool = True,
+        alone: tuple[float | None, float | None] = (3, math.inf),
+        came: int | None = 7,
+        grew: tuple[int, int] = (3, 3),
     ) -> tuple[str, evidence.Row, list[str]]:
         """Row A13 or A14 with two validators. `packets` says what one of them sent to the relay,
         before and after the change of the registry. v2 goes back `back` seconds after the start,
-        and both limit their transport again `new_list` seconds after the change."""
+        and both limit their transport again `new_list` seconds after the change. In A14, how long a
+        message took that only r1 was given, before and after the change, how many packets came from
+        it afterwards, and how many messages of relays each validator got."""
         clock = SharedClock()
         begun = clock.now
         changed = math.inf
@@ -493,11 +508,31 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         nodes = {"v1": Validator(), "v2": Validator(back=returned, log_complete=whole)}
         driver: Any = self.driver("a", nodes)
         driver.with_red, driver.relays = True, ["r1", "r2"]
-        driver.listed = {"r1": "one", "r2": "old"}
+        driver.listed, driver.users = {"r1": "one", "r2": "old"}, list(range(8))
         row = driver.rows_by_name[name] = evidence.Row(name, "")
+        driver.rows_by_name["A16"] = evidence.Row("A16", "")
+        counts = iter([{"v1": 0, "v2": 0}, dict(zip(("v1", "v2"), grew, strict=True))])
 
-        async def sent(_: str, start: Mapping[str, float]) -> dict[str, int | None]:
+        async def sent(counter: str, start: Mapping[str, float]) -> dict[str, int | None]:
+            if counter == "from_removed":
+                return dict.fromkeys(start, came)
             return {seat: packets(seat, clock.now > changed) for seat in start}
+
+        async def only_through(relay: str, users: list[int], seen: list[Any]) -> list[Any]:
+            done.append(f"{len(users)} through {relay}")
+            seen.append(alone[clock.now > changed])
+            return seen
+
+        @contextmanager
+        def standing(relay: str) -> Generator[None]:
+            done.append(f"{relay} stands")
+            yield
+            done.append(f"{relay} goes on")
+
+        @asynccontextmanager
+        async def steady(_: evidence.Row, relay: str, __: object) -> AsyncGenerator[Any]:
+            done.append(f"{relay} sends")
+            yield evidence.PublicNode(relay, sent=[evidence.Sent(clock.now, 1)] * 3)
 
         async def change(what: str) -> str:
             nonlocal changed
@@ -540,6 +575,14 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 counted=counted,
                 check_the_list=mock.AsyncMock(),
                 check_messages=messages,
+                only_through=only_through,
+                standing=standing,
+                steady=steady,
+                relayed_to_all=mock.AsyncMock(side_effect=lambda *_: next(counts)),
+                ip=str,
+            ),
+            mock.patch.object(
+                rehearsal, "block_all_but", lambda name, who: done.append(f"{name} has only {who}")
             ),
         ):
             stage = driver.a13_relay_moves if name == "A13" else driver.a14_relay_removed
@@ -580,12 +623,326 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("no new list of addresses", {"packets": only_before, "new_list": None}, "FAIL"),
             ("it came too late", {"packets": only_before, "new_list": 61}, "FAIL"),
             ("one returns", {"packets": only_before, "back": 100}, "FAIL"),
+            ("its message arrives", {"packets": only_before, "alone": (3, 5)}, "FAIL"),
+            ("it did not take one", {"packets": only_before, "alone": (3, None)}, "NOT DECIDED"),
+            ("nor before", {"packets": only_before, "alone": (None, math.inf)}, "NOT DECIDED"),
+            ("it never arrived", {"packets": only_before, "alone": (math.inf, math.inf)}, "FAIL"),
+            ("it is silent", {"packets": only_before, "came": 0}, "NOT DECIDED"),
+            ("one got less", {"packets": only_before, "grew": (4, 3)}, "FAIL"),
+            ("both got less", {"packets": only_before, "grew": (2, 2)}, "FAIL"),
         ]
         for name, case, wanted in cases:
             with self.subTest(name):
                 verdict, row, done = await self.relay_stage("A14", **case)
                 self.assertEqual(verdict, wanted, row.checks)
-                self.assertEqual(done, ["r1 is at None", "messages"])
+                self.assertEqual(
+                    done,
+                    [
+                        *("r1 has only ['v1', 'v2']", "4 through r1", "r1 stands", "r2 sends"),
+                        *("r1 is at None", "r1 goes on", "4 through r1", "messages"),
+                    ],
+                )
+
+    async def test_the_last_relay_is_removed(self):
+        """When both return after the submission, and when r1 is refused after that."""
+        cases: list[tuple[str, tuple[float | None, float | None], str, float | None, str]] = [
+            ("as it has to be", (8, 9), "relay: none in the registry", 20, "PASS"),
+            ("just in time", (8, 119), "relay: x not seen", 130, "PASS"),
+            ("too late", (8, 121), "relay: none in the registry", 130, "FAIL"),
+            ("one stays", (8, None), "relay: none in the registry", 20, "FAIL"),
+            ("for another reason", (8, 9), "in-step: 60 s", 20, "FAIL"),
+            ("nothing is refused", (8, 9), "relay: none in the registry", None, "NOT DECIDED"),
+            ("only before", (8, 9), "relay: none in the registry", 5, "NOT DECIDED"),
+        ]
+        for name, backs, why, refused, wanted in cases:
+            clock = SharedClock()
+            begun = clock.now
+            nodes = {
+                seat: Node(back=None if at is None else (begun + at, why))
+                for seat, at in zip(("v1", "v2"), backs, strict=True)
+            }
+            for node in nodes.values():
+                node.refusals = {"r1": [] if refused is None else [begun + refused]}
+            driver: Any = self.driver("a", nodes)
+            driver.relays, driver.listed = ["r1", "r2"], {"r2": "there"}
+            row = driver.rows_by_name["A15"] = evidence.Row("A15", "")
+            earlier = driver.rows_by_name["A14"] = evidence.Row("A14", "")
+            earlier.check("returns with the other relay", "none", "none", True)
+            driver.chain = mock.Mock(interval=lambda *_: 1.0)
+            changes: list[tuple[str, str | None]] = []
+
+            async def submit(relay: str, at: str | None, *_: object, changes: Any = changes):
+                changes.append((relay, at))
+
+            with (
+                self.subTest(name),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
+                mock.patch.object(rehearsal, "unblock"),
+                mock.patch.multiple(
+                    driver,
+                    relay_id=str,
+                    relay_address=lambda _: "there",
+                    signed=mock.AsyncMock(return_value=("change", [])),
+                    submit_signed=submit,
+                    sign_and_submit=submit,
+                    until_all_know=mock.AsyncMock(),
+                    check_the_list=mock.AsyncMock(),
+                    isolated=mock.AsyncMock(),
+                ),
+            ):
+                await asyncio.wait_for(driver.a15_last_relay_removed(), 20)
+                row.finished = True
+                self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
+                # In the end there is one again.
+                self.assertEqual(changes, [("r2", None), ("r2", "there")])
+
+    async def test_a_relay_comes_and_goes(self):
+        for name, times, whole, wanted in (
+            ("each time", 3, True, "PASS"),
+            ("one is not taken over", 2, True, "FAIL"),
+            ("or only not in the log", 2, False, "NOT DECIDED"),
+        ):
+            clock = SharedClock()
+            node = Node(log_complete=whole)
+            changes = [clock.now + 1] * 3
+            node.lists = {("r1", True): changes, ("r1", False): changes[:times]}
+            driver: Any = self.driver("a", {"v1": node})
+            driver.relays = ["r1", "r2"]
+            row = driver.rows_by_name["A16"] = evidence.Row("A16", "")
+            row.red("see A14", "", True)
+            driver.chain = mock.Mock(interval=lambda *_: 1.0)
+            asked: list[str | None] = []
+
+            async def submit(_: str, at: str | None, asked: Any = asked):
+                asked.append(at)
+
+            @asynccontextmanager
+            async def steady(*_: object) -> AsyncGenerator[None]:
+                yield
+
+            with (
+                self.subTest(name),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.multiple(
+                    driver,
+                    relay_id=str,
+                    relay_address=lambda _: "there",
+                    sign_and_submit=submit,
+                    check_the_list=mock.AsyncMock(),
+                    steady=steady,
+                ),
+            ):
+                await driver.a16_steady()
+            row.finished = True
+            self.assertEqual(asked, [None, "there"] * 3)
+            self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
+
+    async def third_relay(self, two_sets: bool, refused: float, arrives: bool) -> str:
+        """Row B10. The validators have the third relay 10 s after the submission."""
+        clock = SharedClock()
+        node = Node()
+        driver: Any = self.driver("b", {"v1": Node(), "v2": node})
+        driver.with_red, driver.relays, driver.users = True, ["r1", "r2", "r3"], [0] * 4
+        driver.machines["r3"] = mock.Mock(fresh_height=lambda: (clock.now, 5, 5))
+        row = driver.rows_by_name["B10"] = evidence.Row("B10", "")
+        driver.rows_by_name["B11"] = evidence.Row("B11", "")
+        driver.chain = mock.Mock(interval=lambda *_: 1.0, best={-1: 5})
+        driver.third = "change", ["2", "3", "4"], 1
+        submitted: list[Any] = []
+        knows: list[Any] = []
+
+        async def submit(*change: Any):
+            submitted.append(change)
+            node.lists = {("r3", True): [clock.now + 10]}
+            node.refusals = {"r3": [clock.now + 2, clock.now + 10 + refused]}
+            await clock.sleep(20)
+
+        async def when(*_: str) -> float:
+            return clock.now
+
+        @asynccontextmanager
+        async def steady(*of: Any) -> AsyncGenerator[None]:
+            knows.append(of[3]("v2"))
+            yield
+            knows.append(of[3]("v2"))
+            at = knows[1] + rehearsal.HANDED_OVER
+            of[0].check("refused", "", "", node.refused("r3", at) == 0)
+
+        with (
+            mock.patch.object(rehearsal, "time", clock),
+            mock.patch.object(asyncio, "sleep", clock.sleep),
+            mock.patch.multiple(rehearsal, block_all_but=mock.Mock(), unblock=mock.Mock()),
+            mock.patch.multiple(
+                driver,
+                seat=lambda name: int(name[1:]),
+                ip=str,
+                relay_id=str,
+                relay_address=lambda _: "there",
+                isolated=mock.AsyncMock(),
+                only_through=mock.AsyncMock(return_value=[1.0 if arrives else math.inf]),
+                sign=mock.AsyncMock(side_effect=lambda _, seat: str(seat)),
+                active_set=mock.AsyncMock(return_value={"since": 1 + two_sets}),
+                until_all_know=mock.AsyncMock(),
+                submit_signed=submit,
+                check_the_list=mock.AsyncMock(),
+                check_messages=mock.AsyncMock(),
+                halt=when,
+                start=when,
+                steady=steady,
+            ),
+        ):
+            await driver.b10_third_relay()
+        self.assertEqual(submitted, [("r3", "there", "change", ["2", "3", "4", "5", "6"])])
+        self.assertIsNone(knows[0])
+        early = next(c.measured for c in row.checks if "refused before that" in c.what)
+        self.assertEqual(early, "{'v2': 1}" if refused > 1 else "{'v2': 2}")
+        row.finished = True
+        return row.verdict(with_red=True)
+
+    async def test_a_third_relay_signed_for_in_two_sets(self):
+        for two_sets, refused, arrives, wanted in (
+            (True, 0.1, False, "PASS"),
+            (True, 3, False, "FAIL"),
+            (False, 0.1, False, "NOT DECIDED"),
+            (True, 0.1, True, "FAIL"),
+        ):
+            with self.subTest(two_sets=two_sets, refused=refused, arrives=arrives):
+                self.assertEqual(await self.third_relay(two_sets, refused, arrives), wanted)
+
+    async def sends_all_the_time(
+        self,
+        lost: int = 0,
+        slow: float = 0,
+        refused: float | None = None,
+        whole: bool = True,
+        known: float | None = 0,
+        stop: bool = False,
+    ) -> tuple[str, evidence.Row, evidence.PublicNode]:
+        """Two minutes of one relay. One wallet loses its first `lost` messages, the relay takes
+        `slow` seconds for each, and one validator refuses a packet of it `refused` seconds after
+        the start."""
+        clock = SharedClock()
+        begun = clock.now
+        relay: Any = Node()
+        relay.client_lock = asyncio.Lock()
+        relay.node = mock.Mock(toslib_client=mock.AsyncMock())
+        relay.fresh_height = lambda: (clock.now, 1, 1)
+        validator = Node(log_complete=whole)
+        validator.refusals = {"r2": [] if refused is None else [begun + refused]}
+        driver: Any = self.driver("a", {"v1": validator, "r2": relay})
+        row = driver.rows_by_name["A16"] = evidence.Row("A16", "")
+        driver.streamers = [mock.Mock(address=i) for i in range(10)]
+
+        class Sender(UserWallet):
+            @override
+            async def answer(self):
+                await clock.sleep(slow)
+
+        def wallet(_: object, address: int, __: object) -> UserWallet:
+            return Sender(clock, 0 if address else lost)
+
+        with (
+            mock.patch.object(rehearsal, "time", clock),
+            mock.patch.object(asyncio, "sleep", clock.sleep),
+            mock.patch.object(asyncio, "timeout", clock.timeout),
+            mock.patch.object(rehearsal, "transfer"),
+            mock.patch.object(rehearsal, "WalletV1", wallet),
+            mock.patch.multiple(driver, relay_id=str, on_chain=lambda wallet: wallet.number()),
+        ):
+            since = None if known is None else begun + known
+            async with driver.steady(row, "r2", ["v1"], lambda _: since) as node:
+                self.assertGreaterEqual(clock.now, begun + rehearsal.AROUND)
+                await clock.sleep(5)
+                ended = clock.now
+                if stop:
+                    driver.judge_so_far()
+                    return row.verdict(with_red=False), row, node
+            self.assertGreaterEqual(node.sent[-1].at, ended + rehearsal.AROUND - 1)
+        row.finished = True
+        return row.verdict(with_red=False), row, node
+
+    async def test_a_relay_that_sends_all_the_time(self):
+        cases: list[tuple[str, dict[str, Any], str]] = [
+            ("as it has to be", {}, "PASS"),
+            ("one is lost", {"lost": 1}, "FAIL"),
+            ("too few at a time", {"slow": 9}, "NOT DECIDED"),
+            ("a packet is refused", {"refused": 40}, "FAIL"),
+            ("before it was in the list", {"refused": 40, "known": 50}, "PASS"),
+            ("while it was handed over", {"refused": 40.5, "known": 40}, "PASS"),
+            ("nobody knows since when", {"known": None}, "NOT DECIDED"),
+            ("a cut log", {"whole": False}, "NOT DECIDED"),
+        ]
+        for name, case, wanted in cases:
+            with self.subTest(name):
+                verdict, row, node = await self.sends_all_the_time(**case)
+                self.assertEqual(verdict, wanted, row.checks)
+                if name == "as it has to be":
+                    self.assertGreater(len(node.sent), 250)
+
+    async def test_a_message_that_only_one_relay_was_given(self):
+        for taken, arrives, wanted in (
+            (True, 3.0, 3.0),
+            (True, math.inf, math.inf),
+            (True, None, None),
+            (None, 3.0, 3.0),
+            (None, math.inf, None),
+            (False, math.inf, None),
+        ):
+            driver: Any = self.driver("a", {"r1": Node()})
+            relay = driver.machines["r1"]
+            relay.client_lock = asyncio.Lock()
+            relay.node = mock.Mock(toslib_client=mock.AsyncMock())
+            with (
+                self.subTest(taken=taken, arrives=arrives),
+                mock.patch.object(rehearsal, "WalletV1", mock.Mock()),
+                mock.patch.multiple(
+                    driver,
+                    small_message=mock.AsyncMock(return_value=(0, None)),
+                    handed_in=mock.AsyncMock(return_value=taken),
+                    arrival=mock.AsyncMock(return_value=arrives),
+                ),
+            ):
+                self.assertEqual(await driver.only_through("r1", [mock.Mock()], []), [wanted])
+
+    def test_what_a_validator_says_of_the_relays(self):
+        path = self.out / "log"
+        one, two = "0A" * 32, "0B" * 32
+        head = "[ 2][t 1][2026-12-29 10:00:0{}.250000000][full-node.cpp:1][!x]\t{}\n"
+        overlay = f"[overlay {two}@{two}]"
+        refused = "{}: received {} in private overlay from unknown source {}"
+        lines = [
+            (
+                0,
+                "Relays in the internal network by masterchain block 7: added {{{}, {}}}, removed {{}}",
+            ),
+            (1, refused.format(overlay, "query", one)),
+            (
+                2,
+                "Relays in the internal network by masterchain block 9: added {{}}, removed {{{}}}",
+            ),
+            (3, refused.format(overlay, "message", one)),
+            (4, "Isolation: back to the public network, relay: none in the registry"),
+            (5, refused.format(overlay, "query", two)),
+        ]
+        text = "".join(head.format(at, line.format(one, two)) for at, line in lines)
+        _ = path.write_text(text)
+        node: Any = mock.Mock(log_path=path, session_log_path=self.out / "session")
+        machine = rehearsal.Machine("v1", node)
+        self.addCleanup(machine.log.close)
+        zero = 1798538400.25
+        relay = one.lower()
+        self.assertEqual(machine.changed(relay, 0, True), [zero])
+        self.assertEqual(machine.changed(two.lower(), 0, True), [zero])
+        self.assertEqual(machine.changed(relay, 0, False), [zero + 2])
+        self.assertEqual(machine.changed(relay, zero + 3, False), [])
+        self.assertEqual(machine.refused(relay, 0), 2)
+        self.assertEqual(machine.refused(relay, zero + 2), 1)
+        self.assertEqual(machine.refused(relay, 0, zero + 2), 1)
+        self.assertEqual(machine.refused(relay, zero + 4), 0)
+        self.assertEqual(machine.returned(0), (zero + 4, "relay: none in the registry"))
+        machine.log_lost = True
+        self.assertIsNone(machine.refused(relay, zero + 4))
 
     async def test_a_new_list_that_only_a_cut_log_does_not_show(self):
         """Both logs lack the line, and one of them is cut."""
