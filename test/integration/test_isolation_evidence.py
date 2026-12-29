@@ -7,11 +7,13 @@ Needs no node, no right and no package.
 import hashlib
 import json
 import os
+import random
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, override
 
@@ -292,8 +294,8 @@ class ConsensusOfFour(unittest.TestCase):
         return consensus
 
     @staticmethod
-    def look(period: evidence.Period, signed: float | None = 1.0) -> evidence.Look:
-        return evidence.Look(period, signed, [0, 0, 1], 0.9)
+    def look(period: evidence.Period) -> evidence.Look:
+        return evidence.Look(period, [0, 0, 1], 0.9)
 
     def test_a_quiet_time(self):
         period = self.session().period("v1", 10, 190)
@@ -320,9 +322,6 @@ class ConsensusOfFour(unittest.TestCase):
         self.assertEqual(broken(self.look(quiet)), set())
         slow = self.session(slow=0.05).period("v1", 10, 190)
         self.assertEqual(broken(self.look(slow)), {"from a candidate to the vote, p95"})
-        self.assertEqual(
-            broken(self.look(quiet, signed=0.98)), {"final blocks without its signature"}
-        )
         halted = self.session(silent=range(160, 164)).period("v1", 10, 190)
         self.assertIn("longest interval of chain -1", broken(self.look(halted)))
         self.assertIn("its windows without a block", broken(self.look(halted)))
@@ -330,13 +329,105 @@ class ConsensusOfFour(unittest.TestCase):
     def test_not_measured(self):
         quiet = self.session().period("v1", 10, 190)
         nothing = evidence.Consensus().period("v1", 10, 190)
-        lines = evidence.compare(self.look(quiet), evidence.Look(nothing, None, None, 0.0))
+        lines = evidence.compare(self.look(quiet), evidence.Look(nothing, None, 0.0))
         self.assertEqual({good for *_, good in lines}, {None})
 
     def test_a_broken_line(self):
         consensus = evidence.Consensus()
         consensus.read("v1", b'{"@type":"consensus.stats.events","id"')
         self.assertEqual(consensus.unread, 1)
+
+
+Pair = tuple[evidence.TimeBlocks, evidence.TimeBlocks]
+
+
+class Signatures(unittest.TestCase):
+    """A period of 1200 s has four time blocks of about 750 final blocks each."""
+
+    @staticmethod
+    def pair(quiet: Sequence[float], loaded: Sequence[float]) -> Pair:
+        return [(750 * s, 750) for s in quiet], [(750 * s, 750) for s in loaded]
+
+    def test_the_t_distribution(self):
+        for freedom, known in ((3, 3.182), (6, 2.447), (18, 2.101), (1000, 1.962)):
+            self.assertAlmostEqual(evidence.student(freedom), known, delta=0.02)
+
+    def test_time_blocks(self):
+        signed = [(100 + at, 1.0 if at < 300 else 2 / 3) for at in range(1200)]
+        blocks = evidence.in_time_blocks(signed, 100, 1300)
+        self.assertEqual([n for _, n in blocks], [300] * 4)
+        for (missing, _), wanted in zip(blocks, (0, 100, 100, 100), strict=True):
+            self.assertAlmostEqual(missing, wanted)
+
+    def test_by_hand(self):
+        # The shares of one side are 0.1 and 0.3: variance 0.01 for their mean, one degree each.
+        loss = evidence.signature_loss([([(10, 100), (30, 100)], [(20, 100), (40, 100)])])
+        assert loss is not None
+        self.assertAlmostEqual(loss.mean, 0.1)
+        self.assertAlmostEqual(loss.high - loss.mean, evidence.student(2) * 0.02**0.5)
+
+    def test_within_beyond_and_neither(self):
+        quiet = (0.20, 0.21, 0.20, 0.21)
+        for loaded, verdict in (
+            ((0.201, 0.211, 0.201, 0.211), True),
+            ((0.10, 0.11, 0.10, 0.11), True),
+            ((0.24, 0.25, 0.24, 0.25), False),
+            ((0.21, 0.22, 0.21, 0.22), None),
+            ((0.10, 0.31, 0.12, 0.30), None),
+        ):
+            loss = evidence.signature_loss([self.pair(quiet, loaded)] * 3)
+            with self.subTest(loaded):
+                self.assertIs(evidence.judge_signatures(loss), verdict)
+
+    def test_the_mean_counts_and_not_one_pair(self):
+        quiet = (0.200, 0.201, 0.200, 0.201)
+        worse, better = tuple(s + 0.02 for s in quiet), tuple(s - 0.02 for s in quiet)
+        pairs = [self.pair(quiet, loaded) for loaded in (worse, better, quiet)]
+        self.assertIs(evidence.judge_signatures(evidence.signature_loss(pairs[:1])), False)
+        self.assertIs(evidence.judge_signatures(evidence.signature_loss(pairs)), True)
+
+    def test_a_pair_that_was_not_measured(self):
+        good = self.pair((0.2, 0.2), (0.2, 0.2))
+        empty: Pair = ([(0, 0), (1, 5)], [(1, 5), (1, 5)])
+        for pairs in ([], [good, None, good], [good, empty], [self.pair((0.2,), (0.2,))]):
+            loss = evidence.signature_loss(pairs)
+            self.assertIsNone(loss)
+            self.assertIsNone(evidence.judge_signatures(loss))
+            self.assertEqual(evidence.pairs_to_add(3, loss), 0)
+
+    def test_more_pairs(self):
+        # Neither decided; one leans to each side. Both get the same.
+        for undecided in (evidence.Interval(0.0, -0.02, 0.02), evidence.Interval(0.02, 0.0, 0.04)):
+            self.assertEqual(
+                [evidence.pairs_to_add(done, undecided) for done in (3, 6, 9)], [3, 3, 0]
+            )
+        for decided in (evidence.Interval(0.0, 0.0, 0.0), evidence.Interval(0.05, 0.04, 0.06)):
+            self.assertEqual(evidence.pairs_to_add(3, decided), 0)
+
+    def test_blocks_that_hang_together(self):
+        """The share changes from session to session. In 95 of 100 runs the interval still has to
+        hold the truth; if each final block counted by itself it would be far too small."""
+        chance = random.Random(1)
+        truth, runs = 0.02, 400
+
+        def signed(share: float) -> list[tuple[float, float]]:
+            found: list[tuple[float, float]] = []
+            for session in range(5):
+                here = share + chance.gauss(0, 0.03)
+                times = range(session * 250, min(1200, (session + 1) * 250))
+                found += [(at, float(chance.random() >= here)) for at in times]
+            return found
+
+        def blocks(share: float) -> evidence.TimeBlocks:
+            return evidence.in_time_blocks(signed(share), 0, 1200)
+
+        held = 0
+        for _ in range(runs):
+            loss = evidence.signature_loss([(blocks(0.2), blocks(0.2 + truth)) for _ in range(3)])
+            assert loss is not None
+            held += loss.low <= truth <= loss.high
+        self.assertGreater(held / runs, 0.91)
+        self.assertLess(held / runs, 0.985)
 
 
 class Archives(unittest.TestCase):

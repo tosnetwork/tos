@@ -47,6 +47,9 @@ from contract import WalletV1, WalletV1Blueprint
 from isolation_evidence import (
     INTERVAL,
     LONGEST_GAP,
+    MOST_PAIRS,
+    PAIRS,
+    SIGNATURE_LIMIT,
     Chain,
     Consensus,
     Counters,
@@ -56,6 +59,7 @@ from isolation_evidence import (
     Row,
     Stopped,
     Tail,
+    TimeBlocks,
     Watch,
     all_sent,
     announce_parent,
@@ -64,11 +68,15 @@ from isolation_evidence import (
     block_ids,
     compare,
     grown,
+    in_time_blocks,
+    judge_signatures,
     namespaces,
     none_sent,
     package,
+    pairs_to_add,
     prove_own_world,
     read_parent,
+    signature_loss,
 )
 from pq_mixed_election_rehearsal import (
     ROOT,
@@ -119,7 +127,7 @@ FRESH = 60
 # Of the rehearsal, in seconds.
 RECORD_LIFETIME = 3600
 HALT = 300
-FIRST_SET = {"a": 5 * 3600, "b": 9000, "c": 5 * 3600}
+FIRST_SET = {"a": 5 * 3600, "b": 9000, "c": 12 * 3600}
 LATER_SETS = 2700
 ELECTION_OPENS = 1380
 ELECTION_CLOSES = 780
@@ -422,6 +430,7 @@ class IsolationRehearsal(Rehearsal):
         self.looks: list[tuple[float, str, int]] = []
         self.full: list[int] = []
         self.quiet_look: Look | None = None
+        self.pairs: list[tuple[TimeBlocks, TimeBlocks] | None] = []
         # Of the event loop that runs the rehearsal, so made inside it.
         self.stopped: asyncio.Future[Stopped] = asyncio.get_running_loop().create_future()
         self.heights: TextIO = (out / "heights.log").open("w", buffering=1)
@@ -1730,10 +1739,17 @@ class IsolationRehearsal(Rehearsal):
         )
         return sent and heavy and medium
 
-    def signed_share(self, heights: set[int]) -> float | None:
-        """How many of these masterchain blocks carry the signature of v1, according to the
-        proofs that the others stored. Its own store always has its signature."""
-        wanted, found, signed = self.pools[0].hash_part, 0, 0
+    def signed(self, start: float, end: float) -> list[tuple[float, float]] | None:
+        """When each final masterchain block of that time was accepted, and in how many of the
+        stores of the others its proof carries the signature of v1. The store of v1 itself always
+        has it."""
+        heights: dict[int, float] = {}
+        for slot, at in self.consensus.accepted.items():
+            block = self.consensus.blocks.get(slot)
+            if block and block[0] == -1 and start <= at <= end:
+                heights[block[1]] = min(at, heights.get(block[1], at))
+        stores: dict[int, list[bool]] = {}
+        wanted = self.pools[0].hash_part
         for name in self.others("v1"):
             seen: set[int] = set()
             for path in sorted(self.machines[name].node.directory.rglob("*.pack")):
@@ -1744,9 +1760,10 @@ class IsolationRehearsal(Rehearsal):
                     if not match or int(match[1]) not in heights or int(match[1]) in seen:
                         continue
                     seen.add(int(match[1]))
-                    signed += wanted in self.signers(content)
-            found += len(seen)
-        return signed / found if heights and found >= 0.95 * 3 * len(heights) else None
+                    stores.setdefault(int(match[1]), []).append(wanted in self.signers(content))
+        if sum(map(len, stores.values())) < 0.95 * 3 * len(heights):
+            return None
+        return [(heights[n], sum(signed) / len(signed)) for n, signed in stores.items()]
 
     @staticmethod
     def entries_so_far(path: Path) -> Iterable[tuple[str, bytes]]:
@@ -1772,14 +1789,10 @@ class IsolationRehearsal(Rehearsal):
             machine.read_logs()
         if self.consensus.unread or not all(machine.sessions.complete for machine in machines):
             raise Stopped("a session log has a hole")
-        slots = self.consensus.accepted.items()
-        blocks = (self.consensus.blocks.get(slot) for slot, at in slots if start <= at <= end)
-        heights = {block[1] for block in blocks if block and block[0] == -1}
         times = [at for at, name, _ in self.looks if name == "v1"]
         covered = Chain.longest(times, start, end) <= LONGEST_GAP
         return Look(
             self.consensus.period("v1", start, end),
-            await asyncio.to_thread(self.signed_share, heights),
             behind(self.looks, "v1", start, end) if covered else None,
             sent / (UPLINK * (end - start)),
         )
@@ -1802,11 +1815,50 @@ class IsolationRehearsal(Rehearsal):
             self.end_load()
         look = await self.look(*loaded)
         self.quiet_look = await self.look(*quiet)
-        self.reached(row, look, *loaded[:2])
+        reached = self.reached(row, look, *loaded[:2])
         for what, measured, limit, good in compare(self.quiet_look, look):
             row.check(what, measured, limit, good)
         gone = self.leavers(self.seats, begun)
         row.check("returns", gone, "none", gone.none)
+        # The signatures are judged for all pairs together, see c5_signatures.
+        signed = [
+            None if found is None else in_time_blocks(found, start, end)
+            for start, end, _ in (quiet, loaded)
+            for found in [self.signed(start, end)]
+        ]
+        without, under = signed
+        if reached and without is not None and under is not None:
+            self.pairs.append((without, under))
+        else:
+            self.pairs.append(None)
+        self.note(f"{name}: time blocks (missing signatures, blocks): {signed}")
+
+    async def c5_signatures(self):
+        """More pairs until it is decided or there are as many as were allowed beforehand."""
+        row = self.row("C5")
+        while more := pairs_to_add(len(self.pairs), signature_loss(self.pairs)):
+            self.note(f"not decided after {len(self.pairs)} pairs: {signature_loss(self.pairs)}")
+            for number in range(len(self.pairs) + 1, len(self.pairs) + more + 1):
+                name = f"C{number + 2}"
+                title = f"20 minutes of load, pair {number} of at most {MOST_PAIRS}"
+                self.rows_by_name[name] = Row(name, title)
+                begun = time.time()
+                await self.c_pair(name)
+                self.judge_the_watch([name], begun, time.time())
+                self.row(name).finished = True
+        loss = signature_loss(self.pairs)
+        limit = f"95 % interval within +{SIGNATURE_LIMIT}; beyond it is a failure"
+        what = (
+            f"final blocks without its signature, more with load, mean of {len(self.pairs)} pairs"
+        )
+        row.check(what, loss or "a pair was not measured", limit, judge_signatures(loss))
+        # The same data, but without its signature in one block out of twenty.
+        worse = [
+            pair and (pair[0], [(min(m + n / 20, n), n) for m, n in pair[1]]) for pair in self.pairs
+        ]
+        loss = signature_loss(worse)
+        caught = None if loss is None else judge_signatures(loss) is False
+        row.red("5 % of the blocks without its signature in addition", loss or "nothing", caught)
 
     async def c4_archives(self):
         row = self.row("C4")
@@ -1888,8 +1940,9 @@ class IsolationRehearsal(Rehearsal):
             for what, measured, _, good in compare(self.quiet_look, look)
             if good is False
         ]
-        for name in ("C1", "C2", "C3"):
-            self.row(name).red("ten times the allowance", broken or "no limit broken", bool(broken))
+        for name, row in self.rows_by_name.items():
+            if name not in ("C0", "C4", "C5"):
+                row.red("ten times the allowance", broken or "no limit broken", bool(broken))
 
     # The run.
 
@@ -1918,13 +1971,14 @@ class IsolationRehearsal(Rehearsal):
             pairs = [
                 (
                     functools.partial(self.c_pair, f"C{i}"),
-                    {f"C{i}": f"20 minutes of load, {i} of 3"},
+                    {f"C{i}": f"20 minutes of load, pair {i}"},
                 )
-                for i in (1, 2, 3)
+                for i in range(1, PAIRS + 1)
             ]
             return [
                 (self.c0_enter, {"C0": "isolated, with full archives to give"}),
                 *pairs,
+                (self.c5_signatures, {"C5": "its signatures, over all pairs"}),
                 (self.c4_archives, {"C4": "whole archives under the load"}),
                 *([(self.c_too_much, {})] if self.with_red else []),
             ]

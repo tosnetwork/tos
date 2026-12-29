@@ -16,6 +16,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any, BinaryIO
 
 # Of the rehearsal, in seconds: the longest time without a new block, and the longest time in
@@ -472,8 +473,6 @@ class Look:
     """The loaded validator and the network in one period."""
 
     period: Period
-    # The share of the final blocks that carry its signature, in the stores of the others.
-    signed: float | None
     behind: list[int] | None
     # Of its uplink.
     sent: float
@@ -497,21 +496,11 @@ def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
 
     a, b = base.period, load.period
 
-    def unsigned(look: Look) -> float | None:
-        return None if look.signed is None else 1 - look.signed
-
     def far(look: Look, share: float) -> float | None:
         return share_of(look.behind, share) if look.behind else None
 
-    without, p95, most = unsigned(base), far(base, 0.95), far(base, 1)
+    p95, most = far(base, 0.95), far(base, 1)
     result = [
-        line(
-            "final blocks without its signature",
-            without,
-            unsigned(load),
-            "+0.01",
-            plus(without, 0.01),
-        ),
         line("blocks behind, p95", p95, far(load, 0.95), "+1", plus(p95, 1)),
         line("blocks behind, most", most, far(load, 1), "+1", plus(most, 1)),
         line(
@@ -536,6 +525,98 @@ def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
         one, two = a.longest[chain], b.longest[chain]
         result.append(line(f"longest interval of chain {chain}", one, two, "+1 s", plus(one, 1)))
     return result
+
+
+# The signatures of the loaded validator, from all pairs together. Fixed before there were data.
+
+SIGNATURE_LIMIT = 0.01
+# Neighbouring blocks are not independent: the validators keep their places for a masterchain
+# session, which is 250 s. So what counts as one observation is a longer time than that.
+TIME_BLOCK = 300
+PAIRS = 3
+MORE_PAIRS = 3
+MOST_PAIRS = 9
+
+# Of each time block, the final blocks without the signature, and all.
+TimeBlocks = list[tuple[float, int]]
+
+
+def in_time_blocks(signed: Iterable[tuple[float, float]], start: float, end: float) -> TimeBlocks:
+    """From the time of each final block and the share of the stores that have the signature."""
+    count = max(1, int((end - start) // TIME_BLOCK))
+    missing, total = [0.0] * count, [0] * count
+    for at, share in signed:
+        place = min(count - 1, max(0, int((at - start) / (end - start) * count)))
+        missing[place] += 1 - share
+        total[place] += 1
+    return list(zip(missing, total, strict=True))
+
+
+@dataclass
+class Interval:
+    """A mean and where it lies with a probability of 95 %."""
+
+    mean: float
+    low: float
+    high: float
+
+    def __str__(self) -> str:
+        return f"{self.mean:+.4f}, 95 % between {self.low:+.4f} and {self.high:+.4f}"
+
+
+def student(freedom: float) -> float:
+    """The 97.5 % point of the t distribution, by its expansion around the normal one."""
+    z = NormalDist().inv_cdf(0.975)
+    return (
+        z
+        + (z**3 + z) / (4 * freedom)
+        + (5 * z**5 + 16 * z**3 + 3 * z) / (96 * freedom**2)
+        + (3 * z**7 + 19 * z**5 + 17 * z**3 - 15 * z) / (384 * freedom**3)
+        + (79 * z**9 + 776 * z**7 + 1482 * z**5 - 1920 * z**3 - 945 * z) / (92160 * freedom**4)
+    )
+
+
+def missing_share(blocks: TimeBlocks) -> tuple[float, float]:
+    """The share without the signature, and the variance of it that the time blocks show."""
+    total, count = sum(n for _, n in blocks), len(blocks)
+    share = sum(m for m, _ in blocks) / total
+    spread = sum((m - share * n) ** 2 for m, n in blocks)
+    return share, spread / total**2 * count / (count - 1)
+
+
+def signature_loss(pairs: Sequence[tuple[TimeBlocks, TimeBlocks] | None]) -> Interval | None:
+    """The mean, over all pairs, of how much larger the share without its signature is with the
+    load. None if one of them was not measured: no pair is left out."""
+    differences: list[float] = []
+    variances: list[tuple[float, int]] = []
+    for pair in pairs:
+        if pair is None or any(len(b) < 2 or not all(n for _, n in b) for b in pair):
+            return None
+        (quiet, quiet_variance), (loaded, loaded_variance) = map(missing_share, pair)
+        differences.append(loaded - quiet)
+        variances += [(quiet_variance, len(pair[0]) - 1), (loaded_variance, len(pair[1]) - 1)]
+    if not differences:
+        return None
+    mean, whole = sum(differences) / len(pairs), sum(v for v, _ in variances)
+    if whole == 0:
+        return Interval(mean, mean, mean)
+    freedom = whole**2 / sum(v**2 / f for v, f in variances)
+    half = student(freedom) * math.sqrt(whole) / len(pairs)
+    return Interval(mean, mean - half, mean + half)
+
+
+def judge_signatures(loss: Interval | None) -> bool | None:
+    if loss is None or loss.low <= SIGNATURE_LIMIT < loss.high:
+        return None
+    return loss.high <= SIGNATURE_LIMIT
+
+
+def pairs_to_add(done: int, loss: Interval | None) -> int:
+    """More pairs only because it is not decided, always as many, whichever way it leans. A pair
+    that was not measured does not get better by others."""
+    if loss is None or judge_signatures(loss) is not None:
+        return 0
+    return min(MORE_PAIRS, MOST_PAIRS - done)
 
 
 # The archives.
