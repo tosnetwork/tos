@@ -494,19 +494,17 @@ restart forgets what it has seen.
 - a custom overlay gives B its address, and B is a member of the internal overlays (steps 3 and 4);
 - B has passed the test above once.
 
-This makes it likely that the validators stay isolated, but does not guarantee it. No command
-shows today whether B reaches a given validator now, so retiring A may mean a time in public. That
-is harmless if it is expected. A validator that has seen neither relay for 60 seconds returns to
-the public network by itself and goes on validating there. It leaves again by itself when all
-conditions, with B seen, have held for ten minutes. So stop A at a time when that is acceptable,
+This does not guarantee that the validators stay isolated. No command shows today whether B reaches
+a given validator now, so retiring A may mean a time in public. A validator that has seen neither
+relay for 60 seconds returns to the public network by itself and goes on validating there. It
+leaves again by itself when all conditions, with B seen, have held for ten minutes. So stop A at a time when that is acceptable,
 and look at `isolation-status` on every validator more than a minute later. If it says
 `unmet=relay`, B does not reach that validator: start A again, or repair B. Keep A as it is, with
 its overlay entry and its membership, until every validator does without it.
 
-An identity that was not approved at the start needs a restart of
-the validator. It is public after that until all conditions have held for ten minutes again. So do
-steps 1, 3 and 4 for the new relay first, and restart one validator after the other, with the old
-relays still in the list.
+An identity that was not approved at the start needs a restart of the validator. It is public after
+that until all conditions have held for ten minutes again. So do steps 1, 3 and 4 for the new relay
+first, and restart one validator after the other, with the old relays still in the list.
 
 To change the custom overlay, first add one with another name and the new list, and then delete
 the old one with `del-custom-overlay <name>`. The other way round the validator has no relay in
