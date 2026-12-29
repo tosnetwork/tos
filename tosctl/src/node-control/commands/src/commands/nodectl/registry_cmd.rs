@@ -522,10 +522,9 @@ async fn set_address(
 ) -> anyhow::Result<Outcome> {
     // Refuses an address the contract would refuse, before anything is read.
     registration_body(0, &account.validator_id, &account.wallet, order.address)?;
-    let named = chain
-        .named_registry()
-        .await?
-        .context("this network has no validator registry: configuration parameter 46 is absent")?;
+    let named = chain.named_registry().await?.filter(|named| named != &[0; 32]).context(
+        "this network has no validator registry: configuration parameter 46 is absent or zero",
+    )?;
     let registry = known_registry(&named)?;
     // Kept until this function returns: over reading, signing, sending and the record.
     let journal = Journal::open(config, &account.validator_id)?;

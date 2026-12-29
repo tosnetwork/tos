@@ -4,10 +4,12 @@
 Needs no node, no right and no package.
 """
 
+import asyncio
 import hashlib
 import json
 import os
 import random
+import signal
 import struct
 import subprocess
 import sys
@@ -80,6 +82,40 @@ class Namespaces(unittest.TestCase):
         )
         os.close(reader)
         self.assertEqual(done.stdout, "refused\n")
+
+
+class Ending(unittest.TestCase):
+    CHILD = (
+        "import signal, subprocess, sys\n"
+        "import isolation_evidence as e\n"
+        "if sys.argv[1] == 'repaired':\n    e.end_by_signals_again()\n"
+        "for number in (signal.SIGTERM, signal.SIGINT):\n"
+        "    child = subprocess.Popen(['sleep', '0.5'])\n"
+        "    child.send_signal(number)\n"
+        "    print(child.wait())\n"
+    )
+
+    def ended(self, inherited: str, how: str) -> list[str]:
+        """How two children end, started from a process that inherited this."""
+
+        def inherit():
+            for number in (signal.SIGTERM, signal.SIGINT):
+                if inherited == "ignored":
+                    signal.signal(number, signal.SIG_IGN)
+                else:
+                    signal.pthread_sigmask(signal.SIG_BLOCK, (number,))
+
+        command = [sys.executable, "-B", "-c", self.CHILD, how]
+        done = subprocess.run(
+            command, cwd=HERE, check=True, capture_output=True, text=True, preexec_fn=inherit
+        )
+        return done.stdout.split()
+
+    def test_nodes_end_when_they_are_told_to(self):
+        for inherited in ("ignored", "blocked"):
+            with self.subTest(inherited):
+                self.assertEqual(self.ended(inherited, "repaired"), ["-15", "-2"])
+                self.assertEqual(self.ended(inherited, "as it is"), ["0", "0"])
 
 
 class CountersOfPackets(unittest.TestCase):
@@ -301,7 +337,7 @@ class NoRoomOnTheDisk(unittest.TestCase):
     @staticmethod
     def row(good: bool | None, finished: bool) -> evidence.Row:
         row = evidence.Row("A5", "")
-        row.finished, row.no_room = finished, True
+        row.finished, row.no_evidence = finished, True
         row.check("what", 0, "0", good)
         return row
 
@@ -312,12 +348,12 @@ class NoRoomOnTheDisk(unittest.TestCase):
         # One that had ended before keeps its verdict, and one that never began has none.
         self.assertEqual(self.row(True, True).verdict(with_red=False), "PASS")
         never = evidence.Row("A6", "")
-        never.no_room = True
+        never.no_evidence = True
         self.assertEqual(never.verdict(with_red=True), "NOT DECIDED")
 
     def test_a_row_that_did_not_end_for_another_reason(self):
         row = self.row(True, False)
-        row.no_room = False
+        row.no_evidence = False
         self.assertEqual(row.verdict(with_red=False), "FAIL")
 
     def test_the_run(self):
@@ -813,6 +849,43 @@ class PackagesThatGrow(unittest.TestCase):
 
 
 class Archives(unittest.TestCase):
+    def test_whole_ones_begin_where_a_key_block_was(self):
+        starts = (0, 100, 146, 246, 346, 446)
+        names = [f"archive.{n:05}{of}.pack" for n in starts for of in ("", ".0_8000000000000000")]
+        whole = evidence.whole_archives([*names[::-1], "archive.00546.index", "key.pack"], 0, 100)
+        # The one from 100 has only 46 blocks, and the last one may still grow.
+        self.assertEqual(whole, [146, 246, 346])
+        self.assertEqual(evidence.whole_archives(names, 146, 100), [246, 346])
+        self.assertEqual(evidence.whole_archives([], 0, 100), [])
+
+    def test_a_chain_that_goes_on_without_new_packages_ends_the_wait(self):
+        height = 300
+
+        async def more():
+            nonlocal height
+            height += 1
+            await asyncio.sleep(0)
+
+        def made() -> list[int]:
+            names = [f"archive.{n:05}.pack" for n in (0, 100, 200)]
+            return evidence.whole_archives(names, -1, 100)
+
+        async def run(wanted: int, seconds: float, more: Any):
+            # Without a limit of its own this would hang and not fail.
+            await asyncio.wait_for(evidence.until_enough(made, more, wanted, seconds), 10)
+
+        with self.assertRaises(evidence.NoArchives) as caught:
+            asyncio.run(run(10, 0.2, more))
+        self.assertGreater(height, 310)
+        self.assertIn("2 of 10 archives", str(caught.exception))
+        # Also if what makes them never comes back.
+        with self.assertRaises(evidence.NoArchives):
+            asyncio.run(run(10, 0.2, asyncio.Event().wait))
+        # That is no verdict, and never a good one.
+        for verdicts, wanted in ((["PASS"], "NOT DECIDED"), (["PASS", "FAIL"], "FAIL")):
+            self.assertEqual(evidence.outcome(verdicts, caught.exception), wanted)
+        asyncio.run(run(2, 0.2, more))
+
     @staticmethod
     def packed(*contents: bytes) -> tuple[bytes, list[str]]:
         data, names = struct.pack("<I", evidence.PACKAGE), []
@@ -940,6 +1013,15 @@ class AnswersOfMembers(unittest.TestCase):
     @staticmethod
     def read(lines: list[str], end: str = "\n") -> list[evidence.Answer] | None:
         return evidence.read_answers("v1", "\n".join(lines) + end, "a", "b")
+
+    def test_what_is_known_before_the_last_mark(self):
+        lines = self.whole()
+        known = evidence.answers_until_now("v1", "\n".join(lines[:-2]) + "\n", "a")
+        self.assertEqual([a.outcome for a in known], ["refused", "served"])
+        # The end of the second is not there yet, and the last line is not whole.
+        for text in ("\n".join(lines[:6]) + "\n", "\n".join(lines[:7])[:-5]):
+            self.assertEqual(evidence.answers_until_now("v1", text, "a"), [])
+        self.assertEqual(evidence.answers_until_now("v1", "", "a"), [])
 
     def test_between_two_marks(self):
         found = self.read(self.whole())

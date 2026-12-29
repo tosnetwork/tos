@@ -137,6 +137,8 @@ const char *isolation_condition_name(IsolationCondition condition) {
       return "not-off";
     case IsolationCondition::no_public_duty:
       return "no-public-duty";
+    case IsolationCondition::every_shard:
+      return "every-shard";
     case IsolationCondition::registry:
       return "registry";
     case IsolationCondition::member:
@@ -250,6 +252,10 @@ void IsolationPolicy::examine(const IsolationInputs &in) {
   check(IsolationCondition::option, unless(in.option, "not enabled at the start"));
   check(IsolationCondition::not_off, unless(!off_, "turned off by command"));
   check(IsolationCondition::no_public_duty, public_duty(in));
+  // To make a block, a node that follows only some shards has to ask others for the outgoing messages of
+  // the neighbouring ones, and no member answers that.
+  check(IsolationCondition::every_shard,
+        unless(in.follows_every_shard, "follows only some of the shards (--not-all-shards)"));
   bool registry = check(IsolationCondition::registry, unusable_registry(in.registry));
   bool member = registry && check(IsolationCondition::member, no_member(in));
   if (registry) {

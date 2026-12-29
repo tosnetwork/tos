@@ -13,6 +13,8 @@ ISOLATION_TESTS = (
     "test-custom-overlay-addresses",
     "test-isolation-policy",
     "test-isolation-mode",
+    "test-registry-snapshot",
+    "test-dht",
 )
 
 REQUIRED_NATIVE_TARGETS = {
@@ -385,6 +387,36 @@ def validate_triggers(text: str) -> None:
         match.group(0).rstrip("\n") + "\n" == TRIGGERS,
         "triggers are not exactly: every pull request, pushes to main, and dispatch",
     )
+
+
+def validate_block_json_suites(text: str) -> None:
+    # The other test workflow, and the only one that runs the tests of this crate. They hold
+    # tosctl's decoder of configuration parameter 46 against the verdicts of the node.
+    require(
+        re.search(
+            r"(?m)^        run: cargo test --manifest-path tosctl/src/Cargo\.toml -p chain_block_json "
+            r"--locked --no-fail-fast$",
+            text,
+        )
+        is not None,
+        "contract-sandboxes.yml does not run the tests of the block JSON crate",
+    )
+    events = {
+        name: re.search(rf"(?ms)^  {name}:\n(?P<body>.*?)(?=^  \S|^\S)", text)
+        for name in ("pull_request", "push")
+    }
+    for name, event in events.items():
+        for path in (
+            "tosctl/src/block-json/**",
+            "tosctl/src/block/**",
+            "test/conformance/vectors/codec/fixtures/config-param-46.jsonl",
+        ):
+            require(
+                event is not None
+                and re.search(rf'(?m)^      - "{re.escape(path)}"$', event.group("body"))
+                is not None,
+                f"contract-sandboxes.yml does not start on {name} for {path}",
+            )
 
 
 def validate_node_store_proof(text: str) -> None:
@@ -895,6 +927,9 @@ def main() -> int:
     text = workflow.read_text(encoding="utf-8")
     validate_checkout_trust(text)
     validate_node_store_proof(text)
+    validate_block_json_suites(
+        (root / ".github/workflows/contract-sandboxes.yml").read_text(encoding="utf-8")
+    )
     validate_node_data_sync_callers(root)
     validate_node_data_sync_modes(root)
     validate_wallet_index_acceptance(text)
@@ -1258,6 +1293,19 @@ def main() -> int:
             re.search(rf"(?m)^\s*{re.escape(command)}\s*$", text) is not None
             and re.search(rf"(?m)^tos_test\({test_name}\)$", cmake) is not None,
             f"validator isolation CTest is absent: {test_name}",
+        )
+    for command, what in (
+        (
+            "run: uv run python test/integration/test_custom_overlays_config.py --build-dir build",
+            "the check of the custom overlays file with a real node",
+        ),
+        (
+            "cargo test --manifest-path tosctl/src/Cargo.toml -p control-client --lib --locked",
+            "the whole control client library, not one test of it,",
+        ),
+    ):
+        require(
+            re.search(rf"(?m)^\s*{re.escape(command)}\s*$", text) is not None, f"{what} is absent"
         )
     for registration, what in REFUSAL_AND_RETIREMENT_REGISTRATIONS:
         require(re.search(registration, cmake) is not None, f"{what} is absent from CMakeLists.txt")

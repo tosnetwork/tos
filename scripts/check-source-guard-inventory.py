@@ -20,6 +20,7 @@ REQUIRED_SOURCE_GUARDS = frozenset(
         "config-genesis-data-layout-source",
         "config-validator-set-parity-source",
         "consensus-no-fallback",
+        "console-queries-source",
         "dns-pq-vote-source",
         "docker-validator-role",
         "execution-stack-callers",

@@ -4,17 +4,19 @@ Nothing here needs a node, a right or a package, so test_isolation_evidence.py r
 What was not seen is never good: a counter, a log or a state with a hole in it decides nothing.
 """
 
+import asyncio
 import hashlib
 import json
 import math
 import os
 import random
 import re
+import signal
 import stat
 import struct
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
@@ -46,16 +48,24 @@ class Stopped(Exception):
     """The run must not go on."""
 
 
-class NoRoom(Stopped):
-    """The disk is too full to go on. That says nothing about the nodes."""
+class NoEvidence(Stopped):
+    """The run cannot go on, and why says nothing about the isolation."""
+
+
+class NoRoom(NoEvidence):
+    """The disk is too full to go on."""
+
+
+class NoArchives(NoEvidence):
+    """There is nothing to make the load with."""
 
 
 def outcome(verdicts: Collection[str], stopped: Exception | None) -> str:
     """Of the whole run. What was a failure before the room ended stays one."""
-    no_room = isinstance(stopped, NoRoom)
-    if "FAIL" in verdicts or (stopped is not None and not no_room):
+    no_evidence = isinstance(stopped, NoEvidence)
+    if "FAIL" in verdicts or (stopped is not None and not no_evidence):
         return "FAIL"
-    if no_room or not verdicts or "NOT DECIDED" in verdicts:
+    if no_evidence or not verdicts or "NOT DECIDED" in verdicts:
         return "NOT DECIDED"
     return "PASS"
 
@@ -79,8 +89,8 @@ class Row:
         # Why no red control is possible, if none is.
         self.no_red: str = NO_RED.get(name, "")
         self.finished: bool = False
-        # It did not end, or did not begin, only because the disk was too full.
-        self.no_room: bool = False
+        # It did not end, or did not begin, only because the run had no evidence to go on with.
+        self.no_evidence: bool = False
         self.checks: list[Check] = []
 
     def check(self, what: str, measured: object, limit: str, good: bool | None):
@@ -109,7 +119,7 @@ class Row:
         if any(check.good is False for check in self.checks):
             return "FAIL"
         if not self.finished:
-            return "NOT DECIDED" if self.no_room else "FAIL"
+            return "NOT DECIDED" if self.no_evidence else "FAIL"
         controls = [check for check in self.checks if check.red]
         if (
             len(controls) == len(self.checks)
@@ -120,6 +130,21 @@ class Row:
         return "PASS"
 
 
+def keep_failures(row: Row, judge: Callable[[Row], object]):
+    """Judges by what is known when the run has to end. What has already broken a limit stays a
+    failure. All the rest was not looked at to its end, and says nothing."""
+    trial = Row(row.name, row.title)
+    try:
+        judge(trial)
+    except Exception as error:
+        row.check("what happened before the stop", repr(error), "readable", None)
+    row.checks += [
+        replace(check, what=f"before the stop: {check.what}")
+        for check in trial.checks
+        if check.good is False and not check.red
+    ]
+
+
 # Where this process is.
 
 NAMESPACES = ("user", "net", "mnt", "pid")
@@ -127,6 +152,14 @@ NAMESPACES = ("user", "net", "mnt", "pid")
 
 def namespaces() -> dict[str, str]:
     return {kind: os.readlink(f"/proc/self/ns/{kind}") for kind in NAMESPACES}
+
+
+def end_by_signals_again():
+    """`unshare` ignores or blocks these two while it waits, and what it starts inherits that. A
+    node would then not end when it is told to, but be killed half a minute later."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGTERM, signal.SIGINT))
 
 
 def announce_parent() -> int:
@@ -939,6 +972,30 @@ class Growing:
                     yield name, content
 
 
+def whole_archives(names: Iterable[str], after: int, blocks: int) -> list[int]:
+    """The first blocks of the packages that begin after this one and hold so many blocks of the
+    masterchain. Each key block begins a new package, so they do not begin at round numbers."""
+    found = (re.fullmatch(r"archive\.(\d+)\.pack", name) for name in names)
+    starts = sorted(int(match[1]) for match in found if match)
+    return [a for a, b in pairwise(starts) if a > after and b - a == blocks]
+
+
+async def until_enough(
+    made: Callable[[], Collection[int]],
+    more: Callable[[], Awaitable[object]],
+    wanted: int,
+    seconds: float,
+):
+    """Does more until so many archives are made, whether or not the chain goes on without them."""
+    try:
+        async with asyncio.timeout(seconds):
+            while len(made()) < wanted:
+                await more()
+    except TimeoutError as error:
+        found = f"{len(made())} of {wanted} archives after {seconds:g} s"
+        raise NoArchives(f"{found}: there is no load without them") from error
+
+
 def block_ids(data: bytes) -> list[str]:
     found = (BLOCK_NAME.fullmatch(name) for name, _ in package(data))
     return [match[1] for match in found if match]
@@ -1208,6 +1265,17 @@ class Item:
     def not_at_once(self) -> bool:
         """It was refused by the limits first, or never served."""
         return self.refused > 0 or self.took is None
+
+
+def answers_until_now(member: str, text: str, first: str) -> list[Answer]:
+    """The requests since a mark that have ended, up to the first one that has not. What they show
+    can only grow."""
+    records = lines_of("".join(text.rpartition("\n")[:2])) or []
+    ended = {int(r["end"]) for r in records if "end" in r}
+    begun = sorted(int(r["query"]) for r in records if "query" in r)
+    last = next((n - 1 for n in begun if n not in ended), begun[-1] if begun else 0)
+    now = json.dumps({"mark": "now", "queries": last})
+    return read_answers(member, "\n".join([*map(json.dumps, records), now, ""]), first, "now") or []
 
 
 def items(answers: Iterable[Answer], downloads: Sequence[Download] = ()) -> list[Item]:

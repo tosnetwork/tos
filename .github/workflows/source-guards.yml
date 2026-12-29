@@ -105,6 +105,9 @@ jobs:
           test/pq-native/test_f01_finalized_ids.py
           test/pq-native/test_x02_config34_proof.py
 
+      - name: Run the stages of the isolation rehearsal with made-up nodes
+        run: uv run --frozen pytest -q -p no:cacheprovider test/integration/test_isolation_stages.py
+
       - name: Check routed N6 config without starting nodes
         run: uv run --frozen pytest -q -p no:cacheprovider test/pq-native/test_n6_routed_config.py
 

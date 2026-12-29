@@ -263,6 +263,7 @@ void FullNodeFastSyncOverlay::process_broadcast(PublicKeyHash src, tos_api::tosN
 
 void FullNodeFastSyncOverlay::send_external_message(td::BufferSlice data) {
   if (!inited_) {
+    td::actor::send_closure(full_node_, &FullNode::internal_overlay_not_ready);
     return;
   }
   auto bytes = create_serialize_tl_object<tos_api::tosNode_externalMessageBroadcast>(

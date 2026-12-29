@@ -2184,6 +2184,15 @@ set_tests_properties(test-switches-self-test PROPERTIES LABELS "source-guard")
 add_test(NAME isolation-evidence
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test/integration/test_isolation_evidence.py)
 set_tests_properties(isolation-evidence PROPERTIES LABELS "source-guard")
+# The Python clients may ask a node only what the console client lets through.
+add_test(NAME console-queries-source
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-console-queries.py --self-test)
+set_tests_properties(console-queries-source PROPERTIES LABELS "source-guard")
+if (NOT TOSLIBJSON_STATIC)
+  add_test(NAME console-queries-library
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-console-queries.py
+            --library $<TARGET_FILE:toslibjson>)
+endif()
 # A bin or example that runs contract code must run it on a thread with the
 # contract execution stack.
 add_test(NAME execution-stack-callers
