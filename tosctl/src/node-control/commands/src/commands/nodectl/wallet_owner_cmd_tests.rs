@@ -5112,6 +5112,28 @@ impl Setup {
         });
     }
 
+    /// `sign --new-ledger --recipient-identity` on a machine without a ledger, refused:
+    /// the refusal comes before a ledger is started, and the stop after opening one is
+    /// not reached.
+    async fn refused_before_the_ledger(&self, operation: &str, reference: &Path) -> String {
+        let ledger = self.path("offline-ledger.json");
+        std::fs::rename(&ledger, self.path("aside.json")).unwrap();
+        let cmd = SignCmd {
+            new_ledger: true,
+            recipient_identity: Some(reference.to_owned()),
+            ..self.sign_cmd(operation, &format!("{operation}.signed"))
+        };
+        crash::arm("sign-ledger-opened");
+        let refusal = sign(&cmd, self.clock(), &self.vault_url, |_| Ok(())).await;
+        let reached = !crash::armed();
+        crash::reset();
+        let refusal = format!("{:#}", refusal.expect_err("it was signed"));
+        assert!(!reached, "the ledger was opened before the refusal: {refusal}");
+        assert!(!ledger.exists(), "{refusal}");
+        std::fs::rename(self.path("aside.json"), &ledger).unwrap();
+        refusal
+    }
+
     async fn sign_with(&self, operation: &str, reference: Option<&Path>) -> anyhow::Result<()> {
         let cmd = SignCmd {
             recipient_identity: reference.map(Path::to_owned),
@@ -5701,23 +5723,9 @@ async fn the_signing_machine_pays_only_the_wallet_it_computed_with(payer: Profil
     assert_eq!(setup.records("offline"), before);
     keep_sample("refused-another-wallet-than-the-trusted-file.stderr", &error);
     // The refusal comes before the ledger is opened: with `--new-ledger` it leaves no
-    // empty ledger behind, and the stop after opening is not reached.
-    let ledger = setup.path("offline-ledger.json");
-    std::fs::rename(&ledger, setup.path("aside.json")).unwrap();
-    let cmd = SignCmd {
-        new_ledger: true,
-        recipient_identity: Some(meant.file.clone()),
-        ..setup.sign_cmd("swapped", "swapped.signed")
-    };
-    crash::arm("sign-ledger-opened");
-    let refusal = sign(&cmd, setup.clock(), &setup.vault_url, |_| Ok(())).await;
-    let reached = !crash::armed();
-    crash::reset();
-    let refusal = format!("{:#}", refusal.expect_err("it was signed"));
+    // empty ledger behind.
+    let refusal = setup.refused_before_the_ledger("swapped", &meant.file).await;
     assert!(refusal.contains("pays another wallet than the trusted recipient"), "{refusal}");
-    assert!(!reached, "the ledger was opened before the refusal");
-    assert!(!ledger.exists());
-    std::fs::rename(setup.path("aside.json"), &ledger).unwrap();
     // Without the trusted file the screen shows the other address, and says what to do.
     let text = setup.shown("swapped", None).await.unwrap();
     assert!(text.contains(&format!("           recipient  {}", other.address)), "{text}");
@@ -5770,6 +5778,8 @@ async fn the_signing_machine_pays_only_the_wallet_it_computed_with(payer: Profil
     );
     assert!(!setup.path("typed.signed").exists());
     keep_sample("refused-recipient-identity-for-a-typed-transfer.stderr", &format!("{error:#}"));
+    let refusal = setup.refused_before_the_ledger("typed", &meant.file).await;
+    assert!(refusal.contains("--recipient-identity belongs to a transfer made with"), "{refusal}");
     setup.edit_request("typed", |r| r["recipient_reported"] = "active".into());
     let error = setup.refused("typed").await;
     assert!(error.contains("it is not a payment to an identity"), "{error}");
