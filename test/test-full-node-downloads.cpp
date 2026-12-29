@@ -1737,7 +1737,109 @@ void expect_internal(NodeHarness &h, const Request &request, bool internal) {
   ASSERT_TRUE(internal != (query->to == kPublicPeer));
 }
 
+// The choice of a source by how it has answered. About one ping a second is counted.
+
+adnl::AdnlNodeIdShort source_id(td::uint8 number) {
+  return adnl::AdnlNodeIdShort{bits(number)};
+}
+
+Neighbour source(td::uint8 number, int failed, int answered = 0) {
+  Neighbour source{source_id(number)};
+  source.version_major = 3;
+  source.version_minor = 2;
+  for (int i = 0; i < failed; i++) {
+    source.query_failed();
+  }
+  for (int i = 0; i < answered; i++) {
+    source.query_success(0.1);
+  }
+  return source;
+}
+
+// How often each source is chosen in a thousand downloads.
+std::map<adnl::AdnlNodeIdShort, int> choices(const std::vector<Neighbour> &sources) {
+  std::map<adnl::AdnlNodeIdShort, Neighbour> known;
+  for (auto &source : sources) {
+    known.emplace(source.adnl_id, source);
+  }
+  std::map<adnl::AdnlNodeIdShort, int> chosen;
+  for (int i = 0; i < 1000; i++) {
+    chosen[DownloadRoute::select_neighbour(known, 3, 0, nullptr).adnl_id]++;
+  }
+  return chosen;
+}
+
+constexpr int kHour = 3600;
+
 }  // namespace
+
+TEST(DownloadSources, OneThatWasAwayIsAskedAgainSoon) {
+  // Two sources died a minute ago. Another one was away for an hour and has answered ten pings.
+  auto chosen = choices({source(1, 60), source(2, 60), source(3, kHour, 10)});
+  LOG_CHECK(chosen[source_id(3)] > 900) << chosen[source_id(3)];
+  // Beside a source that always answered it is as good again after twenty.
+  chosen = choices({source(1, 0), source(3, kHour, 20)});
+  LOG_CHECK(chosen[source_id(3)] > 300) << chosen[source_id(3)];
+}
+
+TEST(DownloadSources, ADeadOneIsNotAskedWhileAGoodOneExists) {
+  auto chosen = choices({source(1, 0), source(2, kHour), source(3, 60), source(4, kHour)});
+  LOG_CHECK(chosen[source_id(1)] == 1000) << chosen[source_id(1)];
+}
+
+TEST(DownloadSources, SomebodyIsAskedWhenAllAreDead) {
+  auto chosen = choices({source(1, kHour), source(2, kHour), source(3, 60)});
+  LOG_CHECK(chosen.count(adnl::AdnlNodeIdShort::zero()) == 0) << "nobody was asked";
+  for (td::uint8 number : {1, 2, 3}) {
+    LOG_CHECK(chosen[source_id(number)] > 200) << int(number) << " " << chosen[source_id(number)];
+  }
+}
+
+TEST(DownloadSources, DeadOnesMakeRoomOneAfterTheOther) {
+  DownloadRoute route{nullptr, kLocal, {}, {}, {}, {}, {}};
+  const auto count = static_cast<td::uint8>(DownloadRoute::max_neighbours());
+  auto fails = [&](adnl::AdnlNodeIdShort id) {
+    for (int i = 0; i < 60; i++) {
+      route.update_neighbour_stats(id, 1.0, false);
+    }
+  };
+  std::vector<adnl::AdnlNodeIdShort> dead;
+  for (td::uint8 i = 0; i < count; i++) {
+    dead.push_back(source_id(static_cast<td::uint8>(2 * i + 2)));
+  }
+  route.got_neighbours(dead);
+  for (auto id : dead) {
+    fails(id);
+  }
+  auto missing = [&] {
+    std::vector<adnl::AdnlNodeIdShort> missing;
+    for (auto id : dead) {
+      if (!route.neighbours().count(id)) {
+        missing.push_back(id);
+      }
+    }
+    return missing;
+  };
+  // One that has lost its place and is named again does not lose it again at once, though it
+  // fails like the others: another one goes.
+  route.got_neighbours({source_id(1)});
+  auto first = missing();
+  CHECK(first.size() == 1);
+  route.got_neighbours({first[0]});
+  auto second = missing();
+  CHECK(second.size() == 1);
+  CHECK(second[0] != first[0]);
+  fails(first[0]);
+  // New ones take the place of every dead one, and never that of each other.
+  for (td::uint8 i = 1; i < count; i++) {
+    route.got_neighbours({source_id(static_cast<td::uint8>(2 * i + 1))});
+    CHECK(route.neighbours().size() == count);
+    for (td::uint8 j = 0; j <= i; j++) {
+      LOG_CHECK(route.neighbours().count(source_id(static_cast<td::uint8>(2 * j + 1))))
+          << "the new source " << int(j) << " was dropped for the new source " << int(i);
+    }
+  }
+}
 
 // The identities of this node are no sources for one another, however many it
 // has: they are neither pinged nor asked. One that becomes its own is dropped.
