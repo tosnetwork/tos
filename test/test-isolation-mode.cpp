@@ -551,7 +551,8 @@ class Net {
   // The newest block of the shard is an old one. The node knows, but has not looked at its conditions since.
   void stop_shard() {
     shard = false;
-    shard_time_ = time() - 100;
+    // The node compares it with the clock of the system, which no jump of the test moves.
+    shard_time_ = static_cast<UnixTime>(td::Clocks::system()) - 100;
     scheduler_->run_in_context([&] {
       manager_.get_actor_unsafe().silent = true;
       auto state = make_state(table.mc_time, shard_time_, {});
