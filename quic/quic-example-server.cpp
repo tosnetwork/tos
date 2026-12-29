@@ -26,7 +26,7 @@ class QuicHttpServer : public td::actor::Actor {
     }
 
     td::Status on_stream(tos::quic::QuicConnectionId cid, tos::quic::QuicStreamID sid, td::BufferSlice data,
-                         bool is_end) override {
+                         bool is_end, const td::IPAddress &) override {
       td::actor::send_closure(server_, &QuicHttpServer::on_stream_data, cid, sid, std::move(data));
       if (is_end) {
         td::actor::send_closure(server_, &QuicHttpServer::on_stream_end, cid, sid);

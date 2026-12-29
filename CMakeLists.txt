@@ -2717,6 +2717,10 @@ add_test(NAME quic-source-share-allowlist COMMAND test-quic-sender
   -p 25000 -d tmp-dir-test-quic-source-share-allowlist --with-allowlist -f QuicSourceShare)
 add_test(NAME quic-dial COMMAND test-quic-sender
   -p 27000 -d tmp-dir-test-quic-dial -f Test_QuicDial_)
+add_test(NAME quic-replace COMMAND test-quic-sender
+  -p 29000 -d tmp-dir-test-quic-replace -f QuicReplace)
+add_test(NAME quic-path-record COMMAND test-quic-sender
+  -p 33000 -d tmp-dir-test-quic-path-record -f QuicPathRecord)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
 set_tests_properties(
   quic-test-ports
@@ -2750,6 +2754,8 @@ set_tests_properties(
   quic-retry-first-allowlist
   quic-source-share-allowlist
   quic-dial
+  quic-replace
+  quic-path-record
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
   test-adnl-network-manager

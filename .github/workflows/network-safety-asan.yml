@@ -183,6 +183,8 @@ jobs:
             "quic-retry-first-allowlist",
             "quic-source-share-allowlist",
             "quic-dial",
+            "quic-replace",
+            "quic-path-record",
             "test-adnl-peer-pair-cap",
             "test-adnl-peer-pair-hardening",
             "test-adnl-network-manager",

@@ -217,7 +217,9 @@ class QuicServer : public td::actor::Actor, public td::ObserverBase {
     // connection's life (see network_source_key and QuicBudgetSource).
     virtual td::Status on_connected(QuicConnectionId cid, td::SecureString local_public_key,
                                     td::SecureString peer_public_key, bool is_outbound, const std::string &source) = 0;
-    virtual td::Status on_stream(QuicConnectionId cid, QuicStreamID sid, td::BufferSlice data, bool is_end) = 0;
+    // `from` is where the datagram that brought the data came from.
+    virtual td::Status on_stream(QuicConnectionId cid, QuicStreamID sid, td::BufferSlice data, bool is_end,
+                                 const td::IPAddress &from) = 0;
     virtual void on_closed(QuicConnectionId cid) = 0;
     virtual void on_stream_closed(QuicConnectionId cid, QuicStreamID sid) = 0;
     virtual void set_stream_options(QuicConnectionId cid, QuicStreamID sid, StreamOptions options) {
