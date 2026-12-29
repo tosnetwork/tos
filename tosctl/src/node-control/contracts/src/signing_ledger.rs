@@ -222,9 +222,19 @@ struct LedgerFile {
 /// A place in the history of one key: the epoch, and the next nonce of the key in it.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Mark {
-    epoch: u64,
-    nonce: u64,
+pub struct Mark {
+    pub epoch: u64,
+    pub nonce: u64,
+}
+
+/// One key's part in a decision of the owner: the place up to which this ledger answered
+/// for the key before, if it did at all, and the place it answers from since.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Accepted {
+    pub role: SlotRole,
+    pub before: Option<Mark>,
+    pub after: Mark,
 }
 
 /// For each key, the place up to which every use of the wallet is explained: by requests
@@ -329,6 +339,9 @@ pub struct Adoption {
     pub before: Option<WalletObservation>,
     pub after: WalletObservation,
     pub gaps: Vec<Gap>,
+    /// The keys the decision was made for: those in the vault of the signing run. The
+    /// history of another key was not accepted by it.
+    pub roles: Vec<Accepted>,
 }
 
 /// A request that was prepared here under a name. It is no signature: it takes no slot
@@ -660,12 +673,22 @@ impl SigningLedger {
              Leave out --adopt-chain-state"
         );
         let mut next = self.answered(state, held)?;
+        // Written with the marks it moves: the file has both or neither.
+        let roles = held
+            .iter()
+            .map(|role| Accepted {
+                role: *role,
+                before: self.mark(*role),
+                after: Mark { epoch: state.epoch, nonce: state.nonce(*role) },
+            })
+            .collect();
         next.adoptions.push(Adoption {
             at,
             new_ledger,
             before: self.contents.latest.clone(),
             after: state.clone(),
             gaps,
+            roles,
         });
         self.store(&next)?;
         self.contents = next;

@@ -658,17 +658,23 @@ This has one of two causes, and you must find out which before you go on:
   with whichever key still works.
 
 Only in the first case, run the same `sign` command again with `--adopt-chain-state`. It
-lists what the ledger cannot account for and asks you to type `adopt chain state`, then the
-operation name as usual. The ledger then starts again from the state the chain shows, and
-keeps a record of the decision: the time, the state before and after, and the list. The
+lists what the ledger cannot account for, says for which keys your answer is recorded (those
+in this machine's vault), and asks you to type `adopt chain state`, then the operation name
+as usual. The ledger then starts again from the state the chain shows, and keeps a record
+of the decision: the time, the state before and after, the list, and for each of those keys
+the place the ledger answered from before and answers from now. A decision made on a
+machine with one key says nothing about the other key. The
 option is refused when there is nothing to adopt, so it cannot become a habit. No option
 skips the question.
 
 The place up to which a ledger answers moves in two ways only: a `sign` run that found
 nothing missing for a key in its vault, and your typed decision. Looking does not move it.
-`prepare` and `submit` store the newest state they see, and so does a `sign` run that ends
-in a refusal or cannot load its key, but what they saw stays unexplained until one of the
-two happens. In particular:
+`prepare` and `submit` store the newest state they see, and so does a `sign` run that is
+refused before this comparison or that cannot load its key; what they saw stays unexplained
+until one of the two happens. A `sign` run that found nothing missing has moved the place
+when it shows you the order, also when you then decline to sign: everything up to there was
+explained by requests of this ledger, so nothing is lost by it. A decision that you decline
+by not typing the words moves nothing. In particular:
 
 - Running `prepare` or `submit` with the signing machine's ledger does not make `sign` forget
   what was missing.

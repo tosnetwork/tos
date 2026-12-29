@@ -53,7 +53,8 @@ use contracts::{
     },
     proven_transactions::ProvenTransaction,
     signing_ledger::{
-        Fate, KeptState, LedgerWallet, SignedRecord, SigningLedger, WalletObservation, fate,
+        Fate, KeptState, LedgerWallet, SignedRecord, SigningLedger, SlotRole, WalletObservation,
+        fate,
     },
     wallet_self_pay::{
         self, Authority, Control, PaymentRole, Policy, Profile, WalletState, key_fingerprint,
@@ -1697,14 +1698,18 @@ async fn sign(
         for gap in &gaps {
             println!("NOTE  {gap}");
         }
-        println!("The new ledger starts from this state; your answer is recorded with it.\n");
+        println!(
+            "The new ledger starts from this state; your answer is recorded with it, for {}.\n",
+            held_text(&held)
+        );
         ledger.adopt_state(&evaluated.state, now, true, &held)?;
     } else if cmd.adopt_chain_state {
         println!("\n{ADOPT_WARNING}\n");
         for gap in &gaps {
             println!("  - {gap}");
         }
-        println!("\nType '{ADOPT_ANSWER}' to go on from this state, or anything else to stop.");
+        println!("\nYour answer is recorded for {}.", held_text(&held));
+        println!("Type '{ADOPT_ANSWER}' to go on from this state, or anything else to stop.");
         confirm(ADOPT_ANSWER)?;
         ledger.adopt_state(&evaluated.state, now, false, &held)?;
     } else {
@@ -1939,6 +1944,16 @@ fn screen(
 /// What the owner is told before a pause, a lock or a migration when the daily key has a
 /// request out whose result this machine does not know. The change is not refused: an
 /// emergency pause must stay possible.
+/// The keys a decision at `sign` is recorded for, as the owner reads them.
+fn held_text(held: &[SlotRole]) -> &'static str {
+    match (held.contains(&SlotRole::Daily), held.contains(&SlotRole::Rescue)) {
+        (true, true) => "the daily and the rescue key, which this vault holds",
+        (true, false) => "the daily key only: this vault does not hold the rescue key",
+        (false, true) => "the rescue key only: this vault does not hold the daily key",
+        (false, false) => "no key: this vault holds none of this wallet",
+    }
+}
+
 fn open_request_warnings(ledger: &SigningLedger, order: &OwnerOrder) -> Vec<String> {
     if !order.is_control() {
         return Vec::new();

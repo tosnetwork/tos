@@ -5,8 +5,8 @@
 use contracts::{
     owner_orders::OwnerOrder,
     signing_ledger::{
-        Fate, Gap, KeptState, LedgerWallet, SignedRecord, SigningLedger, Slot, SlotRole,
-        WalletObservation, fate,
+        Accepted, Fate, Gap, KeptState, LedgerWallet, Mark, SignedRecord, SigningLedger, Slot,
+        SlotRole, WalletObservation, fate,
     },
 };
 use std::{
@@ -1099,6 +1099,55 @@ fn a_request_from_a_signed_file_explains_nothing() {
     ledger.observe(&start).unwrap();
     ledger.record(SignedRecord { relayed: true, ..payment() }).unwrap();
     assert_eq!(ledger.unaccounted(&used, &[SlotRole::Daily]), [history]);
+}
+
+/// A decision says for which keys it was made, and from where to where: two decisions
+/// about the same state with different keys are told apart in the file.
+#[test]
+fn a_decision_names_the_keys_it_was_made_for() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let start = state(10, 1_000, (3, 1));
+    ledger.adopt_state(&start, 100, true, &[SlotRole::Daily]).unwrap();
+    ledger.adopt_state(&start, 200, false, &[SlotRole::Rescue]).unwrap();
+    // Later the daily key is used elsewhere, and a machine with both keys decides.
+    let used = state(11, 1_100, (5, 1));
+    ledger.adopt_state(&used, 300, false, &BOTH).unwrap();
+    drop(ledger);
+    let ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    let [first, second, third] = ledger.adoptions() else { panic!("three decisions") };
+    let at_start = |role: SlotRole, nonce: u64| Accepted {
+        role,
+        before: None,
+        after: Mark { epoch: 0, nonce },
+    };
+    assert_eq!(first.roles, [at_start(SlotRole::Daily, 3)]);
+    assert_eq!(second.roles, [at_start(SlotRole::Rescue, 1)]);
+    // The states of the first two are the same; the keys are not.
+    assert_eq!((&first.after, &first.gaps), (&second.after, &second.gaps));
+    assert_eq!(second.before.as_ref(), Some(&second.after));
+    assert_eq!(
+        third.roles,
+        [
+            Accepted {
+                role: SlotRole::Daily,
+                before: Some(Mark { epoch: 0, nonce: 3 }),
+                after: Mark { epoch: 0, nonce: 5 },
+            },
+            Accepted {
+                role: SlotRole::Rescue,
+                before: Some(Mark { epoch: 0, nonce: 1 }),
+                after: Mark { epoch: 0, nonce: 1 },
+            },
+        ]
+    );
+    // What the file says is what the ledger goes by.
+    let text = std::fs::read_to_string(&at.path).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(file["accounted"]["daily"]["nonce"], 5, "{text}");
+    assert_eq!(file["accounted"]["rescue"]["nonce"], 1, "{text}");
+    assert_eq!(file["adoptions"][0]["roles"][0]["role"], "daily", "{text}");
+    assert_eq!(file["adoptions"][1]["roles"][0]["role"], "rescue", "{text}");
 }
 
 /// A ledger answers for a key only from the first signing run that held it.

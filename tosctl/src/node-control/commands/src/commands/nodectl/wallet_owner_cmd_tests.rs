@@ -4269,6 +4269,14 @@ async fn a_request_signed_elsewhere_stops_the_signer_until_the_owner_decides() {
     assert_eq!(adoption["before"]["primary_nonce"], 0, "{adoption}");
     assert_eq!(adoption["after"]["primary_nonce"], 2, "{adoption}");
     assert_eq!(adoption["gaps"][0]["nonces"]["unsigned"], 1, "{adoption}");
+    // For both keys of this vault, each from where the ledger answered before.
+    let roles = adoption["roles"].as_array().unwrap();
+    assert_eq!(roles.len(), 2, "{adoption}");
+    assert_eq!(roles[0]["role"], "daily", "{adoption}");
+    assert_eq!(roles[0]["before"]["nonce"], 0, "{adoption}");
+    assert_eq!(roles[0]["after"]["nonce"], 2, "{adoption}");
+    assert_eq!(roles[1]["role"], "rescue", "{adoption}");
+    assert_eq!(roles[1]["after"]["nonce"], 0, "{adoption}");
     assert_eq!(recorded["adoptions"].as_array().unwrap().len(), 1);
     assert_result(&setup.submit("deposit-2").await, OrderResult::Confirmed, "received 5.0");
 
@@ -4461,6 +4469,13 @@ async fn a_signing_run_without_the_key_answers_nothing_for_it() {
     let error = setup.refused("deposit-3").await;
     assert!(error.contains("the daily key's nonce went from 0 to 2"), "{error}");
     setup.sign_adopting("deposit-3").await.unwrap();
+    // The decision was made with both keys at hand, and says so for each.
+    let recorded = setup.ledger_json("offline");
+    let roles = recorded["adoptions"][0]["roles"].as_array().unwrap().clone();
+    assert_eq!(roles.len(), 2, "{recorded}");
+    assert_eq!(roles[0]["before"]["nonce"], 0, "{recorded}");
+    assert_eq!(roles[0]["after"]["nonce"], 2, "{recorded}");
+    assert_eq!(roles[1]["before"], roles[1]["after"], "{recorded}");
     assert_result(&setup.submit("deposit-3").await, OrderResult::Confirmed, "received 5.0");
 }
 
