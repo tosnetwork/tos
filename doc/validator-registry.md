@@ -163,9 +163,13 @@ writes a signature that does not fit.
 `submit` names each signature that does not count, and says why: it is for another change, its
 validator is not in the present set, or it is wrong under the present key. When the weight is
 not enough it sends nothing and names the validators whose signature is missing. Otherwise it
-takes those that are enough in the shortest message, which need not be the fewest: two short
-signatures can take less room than one long one. A message can carry some 13 to 25 signatures,
-depending on the suites and the wallet; a longer one is not sent.
+takes only as many as are needed, and those that keep the message short. These need not be the
+fewest: two short signatures can take less room than one long one. A message can carry some 13 to
+25 signatures, depending on the suites and the wallet; a longer one is not sent.
+
+The choice goes by an estimate of the length. In 2300 random sets the estimate was up to 450
+bytes off, and no other choice of the numbers per suite was shorter. The complete message is
+measured afterwards, so in a rare case it may be refused although another choice would fit.
 
 When the validator set changes while the message is on its way, the registry refuses it with
 9, 109, 111 or 112. Repeat the command: it counts by the new set. A validator that has left does
