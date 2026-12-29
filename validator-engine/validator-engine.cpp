@@ -3750,17 +3750,34 @@ std::vector<tos::ShardIdFull> ValidatorEngine::get_shards_for_overlay_certificat
 }
 
 void ValidatorEngine::issue_shard_overlay_certificates() {
-  if (state_.is_null() || auto_sign_adnls_.empty() || full_node_.empty() || full_node_id_.is_zero()) {
+  if (validator_manager_.empty()) {
+    return;
+  }
+  // For the relays of the registry, and for those that are configured whatever the registry says.
+  td::actor::send_closure(
+      validator_manager_, &tos::validator::ValidatorManagerInterface::get_registry_report,
+      [SelfId = actor_id(this), targets = auto_sign_adnls_](td::Result<tos::validator::RegistryReport> R) mutable {
+        if (R.is_ok()) {
+          for (const auto &relay : R.ok().snapshot->relays) {
+            targets.insert(relay.adnl_id);
+          }
+        }
+        td::actor::send_closure(SelfId, &ValidatorEngine::issue_shard_overlay_certificates_to, std::move(targets));
+      });
+}
+
+void ValidatorEngine::issue_shard_overlay_certificates_to(std::set<tos::adnl::AdnlNodeIdShort> targets) {
+  if (state_.is_null() || targets.empty() || full_node_.empty() || full_node_id_.is_zero()) {
     return;
   }
   auto issue_by = find_local_validator_for_cert_issuing();
   if (issue_by.is_zero()) {
-    LOG(INFO) << "shard overlay cert issue skipped reason=no-local-validator targets=" << auto_sign_adnls_.size();
+    LOG(INFO) << "shard overlay cert issue skipped reason=no-local-validator targets=" << targets.size();
     return;
   }
   auto shards = get_shards_for_overlay_certificates();
   if (shards.empty()) {
-    LOG(INFO) << "shard overlay cert issue skipped reason=no-shards targets=" << auto_sign_adnls_.size();
+    LOG(INFO) << "shard overlay cert issue skipped reason=no-shards targets=" << targets.size();
     return;
   }
   // Sent from this validator's transport identity, which receivers in accept-from-any-validator
@@ -3768,9 +3785,9 @@ void ValidatorEngine::issue_shard_overlay_certificates() {
   auto src = tos::adnl::AdnlNodeIdShort{issue_by};
   auto expire_at = static_cast<td::uint32>(td::Clocks::system() + 3600);
   auto max_size = tos::overlay::Overlays::max_fec_broadcast_size();
-  LOG(INFO) << "shard overlay cert issue scan issuer=" << issue_by << " targets=" << auto_sign_adnls_.size()
+  LOG(INFO) << "shard overlay cert issue scan issuer=" << issue_by << " targets=" << targets.size()
             << " shards=" << shards.size() << " expire_at=" << expire_at << " max_size=" << max_size;
-  for (auto target : auto_sign_adnls_) {
+  for (auto target : targets) {
     auto signed_key = target.pubkey_hash();
     for (auto shard : shards) {
       td::actor::send_closure(
@@ -7384,7 +7401,9 @@ int main(int argc, char *argv[]) {
         return td::Status::OK();
       });
   p.add_checked_option(
-      '\0', "auto-sign", "ADNL id (hex) to receive automatically issued shard overlay certificates",
+      '\0', "auto-sign",
+      "ADNL id (hex) to receive automatically issued shard overlay certificates, besides the relays of the "
+      "validator registry",
       [&](td::Slice s) -> td::Status {
         TRY_RESULT(id, parse_adnl_id_hex(s));
         acts.push_back([&x, id]() { td::actor::send_closure(x, &ValidatorEngine::add_auto_sign_adnl, id); });

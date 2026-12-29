@@ -385,8 +385,8 @@ another one, for example without the first byte, the vote never takes effect.
 ## Reading
 
 A node reads the registry from every masterchain state it applies and keeps the result as one
-snapshot. It dials the members at the addresses of a usable snapshot, whether or not they can be
-found in another way. It never writes: it signs nothing, sends nothing and pays for nothing.
+snapshot. It dials the members and the relays at the addresses of a usable snapshot, whether or not
+they can be found in another way. It never writes: it signs nothing, sends nothing and pays for nothing.
 
 The first condition that holds gives the status:
 
@@ -396,14 +396,15 @@ The first condition that holds gives the status:
 | `unset` | Parameter 46 is absent or zero |
 | `wrong_contract` | Parameter 46 is not the address of a deployment this node knows |
 | `not_active` | There is no such account, or it is not deployed or frozen |
-| `unreadable` | The code, the data or the row of a member cannot be read |
-| `ok` | The rows of the members were read |
+| `unreadable` | The code, the data, the row of a member or the list of relays cannot be read, or more than 16 relays or 32 rows of relays are there |
+| `ok` | The rows of the members and of the relays were read |
 
 A node computes the addresses it accepts from the code hash, the code depth and the salts
 compiled into it, so parameter 46 alone cannot make it trust another contract. A replacement
 with a new salt needs a release that knows the salt first.
 
-Only the rows of the members of parameters 32, 34 and 36 are read. A row counts as registered
+The rows of the members of parameters 32, 34 and 36 are read, and those of all relays that are not
+removed. If a relay has the ADNL id of a member, the address of the member counts. A row counts as registered
 when it holds a public IPv4 address and a port. The snapshot also says:
 
 - the block it was read at, and the value of parameter 46 there;
@@ -431,6 +432,7 @@ for the node itself. It needs no right to change the node.
 status=ok block=1234 dial_only=no
 contract=-1:2E234BC2454284B725A7CB54CA8CB0A42431EB113726CD05B268FD207B341DD3 balance=99000000000
 not_registered=5500000000000000000000000000000000000000000000000000000000000000
+relay=7700000000000000000000000000000000000000000000000000000000000000 address=203.0.113.7:30303 usable=yes
 validator=5500000000000000000000000000000000000000000000000000000000000000 operator=-1:6600000000000000000000000000000000000000000000000000000000000000
 registered=none configured=8.8.8.8:30303 reason=no_address
 ```
@@ -450,7 +452,9 @@ others dial the node's transport identities in parameters 34 and 36. That is the
 | `alternate_set` | Wait: parameter 35 or 37 is present, so no node relies on the registry until it is gone |
 | another status | The registry itself is not usable, whether or not the account has a row. `unset`: this network has none |
 
-`not_registered` lists every member of the three sets without a usable address.
+`not_registered` lists every member of the three sets without a usable address. There is a line
+`relay` for each relay of the registry; one that is not usable has no address, or one that nobody
+can dial.
 
 Two metrics, without labels, accounts or addresses, tell the operator to act:
 
@@ -462,7 +466,7 @@ Two metrics, without labels, accounts or addresses, tell the operator to act:
 ## Isolation
 
 A validator that is started with `--validator-isolation` can leave the public network and talk only to the members of the three validator
-sets and to the relays of its custom overlays. Two commands of `validator-engine-console` belong
+sets, to the relays of the registry and to the members of its custom overlays. Two commands of `validator-engine-console` belong
 to it:
 
 | Command | Effect |
@@ -495,7 +499,7 @@ An answer that is missing counts as a condition that is not met:
 | `member` | The node is in the current set, and in the next one if the current one ends within ten minutes |
 | `registered` | Every member of the current set has a usable row, and the node's own row is as it is configured |
 | `in-step` | The newest masterchain block, the newest block of every shard and the block this node has fully applied are less than 60 seconds old |
-| `relay` | An [approved relay](#setting-up-a-relay) with a configured address has been seen within 60 seconds |
+| `relay` | An [approved relay](#setting-up-a-relay) with a usable address in the registry has been seen within 60 seconds |
 | `internal-sources` | In the internal overlay of the masterchain and of every shard, a member has answered a ping sent within the last 60 seconds |
 | `reachable` | This node and every other member of the current set have reached each other at the registered addresses within 60 seconds. Asked for only before the node leaves |
 | `waiting` | All of this has held for ten minutes, and for six hours after a node returned because it was not `in-step` |
@@ -538,33 +542,14 @@ echo '<fullnode>' | base64 -d | xxd -p -c 32
    the ADNL id of one validator, but that id changes with every election. The relay needs a fixed
    public IPv4 address, from which its own connections must come too: an isolated validator
    accepts that address and no other.
-2. Start each validator with `--public-relay <relay id>` and `--auto-sign <relay id>`, once for
-   each relay, 16 at most. The first approves of the relay. The second lets it publish in the
-   public overlays, see [overlay/README.md](../overlay/README.md#optional-public-relay).
-3. Tell each validator where to dial the relay, because it can no longer look that up. That needs a
-   custom overlay that names the relay with `quic_ip` and `quic_port`:
-
-   ```json
-   {
-     "name": "relays",
-     "nodes": [
-       {"adnl_id": "<validator, base64>", "msg_sender": false, "msg_sender_priority": 0,
-        "block_sender": true, "quic_ip": "", "quic_port": 0},
-       {"adnl_id": "<relay, base64>", "msg_sender": false, "msg_sender_priority": 0,
-        "block_sender": false, "quic_ip": "192.0.2.7", "quic_port": 31303}
-     ],
-     "sender_shards": [],
-     "skip_public_msg_send": false,
-     "use_quic": true
-   }
-   ```
-
-   Here `192.0.2.7` stands for the relay's address. `quic_port` is the relay's own port plus 1000,
-   unless `add-quic-addr` set another one there. List every validator and every relay, and give the
-   same file to all of them with `add-custom-overlay <file>` in `validator-engine-console`. The
-   validators need no address in it: theirs come from the registry. An entry with only one of the
-   two fields, or with an address that cannot be the one of a single host, is refused.
-   `show-custom-overlays` then ends the line of the relay with `(QUIC 192.0.2.7:31303)`.
+2. Start each validator with `--public-relay <relay id>`, once for each relay, 16 at most. That
+   approves of the relay.
+3. Let the validators add the relay to the registry, with its address: `tosctl registry relay
+   propose`, `sign` and `submit`. The address is the relay's IPv4 address and its QUIC port, which
+   is its own port plus 1000 unless `add-quic-addr` set another one there. From then on each
+   validator can dial it, and signs the certificates with which it may publish in the public
+   overlays, see [overlay/README.md](../overlay/README.md#optional-public-relay). `show-registry`
+   shows the relay. No option and no custom overlay is needed for that.
 4. Make the relay a member of the internal overlays: on a validator,
    `add-fast-sync-overlay-client <relay id> <slot>`. A validator has five slots, 0 to 4, and each
    relay needs one of its own there. From then on, also after a restart, the validator sends the
@@ -582,11 +567,11 @@ works, not which one. Otherwise the line says what is missing:
 | `unmet=relay:` | What to do |
 | --- | --- |
 | `none configured` | Step 2: the validator was started without `--public-relay` |
-| `<id> without an address` | Step 3: no custom overlay of this validator gives that id an address |
+| `<id> without a registered address` | Step 3: the relay is not in the registry, or its operator has not set a usable address |
 | `<id> not seen` | Step 4, or the relay is down, has not caught up, or cannot reach this validator |
 
 One relay that meets both conditions is enough, so have at least two, on different hosts. When the
-last one has not been seen for 60 seconds, or its overlay is deleted, the validator returns to the
+last one has not been seen for 60 seconds, or is removed from the registry, the validator returns to the
 public network by itself, and its log says `Isolation: back to the public network, relay: ...`. It
 goes on validating there. Once a relay is seen again, the ten minutes of `waiting` start anew. The
 six hours do not apply.
@@ -621,8 +606,8 @@ restart forgets what it has seen.
 
 **Replacing relay A by relay B** needs B as a prepared spare:
 
-- the validator was started with `--public-relay` and `--auto-sign` for B as well as for A;
-- a custom overlay gives B its address, and B is a member of the internal overlays (steps 3 and 4);
+- the validator was started with `--public-relay` for B as well as for A;
+- B is in the registry and is a member of the internal overlays (steps 3 and 4);
 - B has passed the test above once.
 
 This does not guarantee that the validators stay isolated. No command shows today whether B reaches
@@ -631,15 +616,15 @@ relay for 60 seconds returns to the public network by itself and goes on validat
 leaves again by itself when all conditions, with B seen, have held for ten minutes. So stop A at a time when that is acceptable,
 and look at `isolation-status` on every validator more than a minute later. If it says
 `unmet=relay`, B does not reach that validator: start A again, or repair B. Keep A as it is, with
-its overlay entry and its membership, until every validator does without it.
+its row in the registry and its membership, until every validator does without it.
 
 An identity that was not approved at the start needs a restart of the validator. It is public after
 that until all conditions have held for ten minutes again. So do steps 1, 3 and 4 for the new relay
 first, and restart one validator after the other, with the old relays still in the list.
 
-To change the custom overlay, first add one with another name and the new list, and then delete
-the old one with `del-custom-overlay <name>`. The other way round the validator has no relay in
-between and returns to the public network. A relay that is in both has the same address in both.
+To move a relay to another address, its operator sets the new one with `tosctl registry set-address
+--relay`. It needs no signature of a validator. An isolated validator then lets in the new address and
+no longer the old one, so another relay has to work meanwhile.
 
 **Removing a relay for good.** No command revokes a certificate. `del-fast-sync-overlay-client
 <relay id>` only stops this validator from issuing further ones:
@@ -649,13 +634,13 @@ between and returns to the public network. A relay that is in both has the same 
 2. Wait an hour. The last certificate of each validator holds for 3600 seconds from its issue, or
    until its signer is in none of the three validator sets. One that was made by hand with
    `sign-overlay-member-certificate` holds until the time given there.
-3. Replace the custom overlay by one without the relay, as above. This is separate from the
-   membership and does not end it. The allowlist of an isolated validator holds IPv4 addresses,
-   not identities. The address is refused only once the transport has taken over the new list, and
-   only if no member of the three validator sets has registered the same address and no other
-   custom overlay names it.
-4. Take its `--public-relay` and `--auto-sign` out at the next restart. Until then the validator goes
-   on approving of it and signing its certificates for the public overlays, each for another hour.
+3. Let the validators remove it from the registry. They then sign no more certificates for the public
+   overlays for it; the last ones hold for an hour. This is separate from the membership and does
+   not end it. The allowlist of an isolated validator holds IPv4 addresses, not identities. The
+   address is refused only once the transport has taken over the new list, and only if no member of
+   the three validator sets and no other relay has registered the same address and no custom overlay
+   names it.
+4. Take its `--public-relay` out at the next restart.
 
 ## Release note (for the release that adds the registry)
 

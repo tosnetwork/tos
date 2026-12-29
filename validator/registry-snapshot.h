@@ -21,8 +21,9 @@
 namespace tos::validator {
 
 // The validator registry (doc/validator-registry.md) as one masterchain state shows it: which members
-// of the validator sets have registered an address, and where they say they can be reached. A
-// registered address is only a claim: nothing here says that anybody answers there.
+// of the validator sets have registered an address, which relays the validators have approved, and
+// where all of them say they can be reached. A registered address is only a claim: nothing here says
+// that anybody answers there.
 
 // Where a registry may be. The address follows from the code and from an empty table with this salt,
 // so a contract that was deployed with rows already in it is at another address.
@@ -62,6 +63,17 @@ struct RegistryRow {
   std::array<std::optional<RegistrySeat>, kRegistrySets> seats;
 };
 
+// The contract accepts no more. Removed relays stay as rows for a while.
+inline constexpr std::size_t kMaxRelays = 16;
+inline constexpr std::size_t kMaxRelayRows = 32;
+
+struct RegistryRelay {
+  adnl::AdnlNodeIdShort adnl_id;
+  // Never `missing`.
+  RegistryRow::State state = RegistryRow::State::no_address;
+  std::optional<td::IPAddress> endpoint;
+};
+
 struct RegistryTotals {
   td::uint32 members = 0;
 };
@@ -87,6 +99,8 @@ struct RegistryTable {
   td::uint64 balance = 0;
   // Every member of the three sets, by validator_id, registered or not.
   std::vector<RegistryRow> rows;
+  // By identity, without the removed ones.
+  std::vector<RegistryRelay> relays;
   std::array<RegistryTotals, kRegistrySets> totals;
 
   const RegistryTotals &totals_of(RegistrySet set) const {
@@ -108,7 +122,7 @@ struct RegistrySnapshot : RegistryTable {
   }
 
   // Where to dial each transport identity. An identity that different validators use in different sets
-  // goes to the holder in the current set, then the next, then the previous.
+  // goes to the holder in the current set, then the next, then the previous, and last to a relay.
   std::map<adnl::AdnlNodeIdShort, td::IPAddress> addresses() const;
 };
 

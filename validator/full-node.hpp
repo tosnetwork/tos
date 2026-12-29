@@ -342,7 +342,7 @@ class FullNodeImpl : public FullNode {
   void isolation_tick();
   td::Timestamp isolation_tick_at_;
 
-  // The addresses of the registered validators are handed over for dialling. A node in the public
+  // The addresses of the registered validators and relays are handed over for dialling. A node in the public
   // overlays does so too: one that has left them cannot be found in the DHT.
   void ask_registry();
   void got_registry_report(td::Result<RegistryReport> result);

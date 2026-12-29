@@ -826,10 +826,11 @@ engine.validator.overlayStats overlay_id:int256 overlay_id_full:PublicKey adnl_i
     extra:string = engine.validator.OverlayStats;
 // The validator registry as this node reads it (doc/validator-registry.md), and what is wrong with
 // the node's own row: `reason` is empty when nothing is.
+engine.validator.registryRelay adnl_id:int256 ip:int port:int usable:Bool = engine.validator.RegistryRelay;
 engine.validator.addressStatus status:string contract:int256 balance:long mc_seqno:int dial_only:Bool
     not_registered:(vector int256) validator_id:int256 operator:int256
     registered_ip:int registered_port:int configured_ip:int configured_port:int reason:string
-    = engine.validator.AddressStatus;
+    relays:(vector engine.validator.registryRelay) = engine.validator.AddressStatus;
 // Whether this node is in the public overlays, and every condition that keeps it there, in order.
 engine.validator.isolationUnmet condition:string detail:string = engine.validator.IsolationUnmet;
 engine.validator.isolationStatus state:string transport:string unmet:(vector engine.validator.isolationUnmet)

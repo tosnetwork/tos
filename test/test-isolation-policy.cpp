@@ -68,9 +68,8 @@ struct Net {
     in.option = true;
     in.follows_every_shard = true;
     in.current_set_until = kChainStart + 1000000;
-    PublicKeyHash relay{number(500)};
-    in.relays[relay] = 0;
-    in.custom_addresses[adnl::AdnlNodeIdShort{relay}] = address(100);
+    add_relay(500, 100);
+    in.relays[PublicKeyHash{number(500)}] = 0;
     step();  // the first one makes the shards known, and only then do their sources count
   }
 
@@ -84,6 +83,9 @@ struct Net {
       table.totals[set].members++;
     }
     table.rows.push_back(row);
+  }
+  void add_relay(td::uint32 n, td::uint32 ip) {
+    table.relays.push_back({adnl::AdnlNodeIdShort{number(n)}, RegistryRow::State::ok, address(ip)});
   }
   void set_next(std::set<size_t> members) {
     table.totals[kNext].members = static_cast<td::uint32>(members.size());
@@ -204,7 +206,14 @@ const std::vector<Case> kCases = {
     {"relay never seen", Condition::relay, [](Net &net) { net.in.relays.begin()->second = std::nullopt; }},
     {"no relay", Condition::relay, [](Net &net) { net.in.relays.clear(); }},
     // It would be cut off by the isolation, and then seen again after the return.
-    {"relay without an address", Condition::relay, [](Net &net) { net.in.custom_addresses.clear(); }},
+    {"relay without an address", Condition::relay,
+     [](Net &net) { net.table.relays[0].state = RegistryRow::State::no_address; }},
+    {"relay not registered", Condition::relay, [](Net &net) { net.table.relays.clear(); }},
+    {"relay of a custom overlay only", Condition::relay,
+     [](Net &net) {
+       net.table.relays.clear();
+       net.in.custom_addresses[adnl::AdnlNodeIdShort{number(500)}] = address(100);
+     }},
 };
 
 }  // namespace
@@ -643,6 +652,70 @@ TEST(IsolationPolicy, TheAllowlistFollows) {
   ASSERT_EQ(100.0, net.run(100));
 }
 
+// The snapshot of the registry and what the internal overlay says about a relay can be of different
+// blocks. Another relay works all the time.
+TEST(IsolationPolicy, ASnapshotThatIsLateOrEarly) {
+  const PublicKeyHash relay{number(501)}, other{number(500)};
+  auto lets_in = [](Net &net, td::uint32 n) { return net.policy.allowed().contains(address(n).get_ipv4()); };
+  auto alone = [&](Net &net) {
+    net.in.relays.erase(other);
+    net.run(5);
+    return net.policy.state() == State::isolated;
+  };
+  {  // New, and the snapshot is late: seen, but not let in yet.
+    Net net;
+    net.isolate();
+    net.in.relays[relay] = 0;
+    net.run(5);
+    ASSERT_TRUE(net.policy.state() == State::isolated && !lets_in(net, 101));
+    ASSERT_TRUE(!alone(net));
+  }
+  {  // New, and the snapshot is early: let in, but not seen yet.
+    Net net;
+    net.isolate();
+    net.add_relay(501, 101);
+    net.run(5);
+    ASSERT_TRUE(net.policy.state() == State::isolated && lets_in(net, 101));
+    ASSERT_TRUE(!alone(net));
+  }
+  for (bool late : {true, false}) {  // Removed.
+    Net net;
+    net.add_relay(501, 101);
+    net.in.relays[relay] = 0;
+    net.isolate();
+    ASSERT_TRUE(lets_in(net, 101));
+    if (late) {
+      net.in.relays.erase(relay);
+    } else {
+      net.table.relays.pop_back();
+    }
+    net.run(5);
+    ASSERT_TRUE(net.policy.state() == State::isolated);
+    ASSERT_EQ(late, lets_in(net, 101));
+    ASSERT_TRUE(!alone(net));
+  }
+  {  // Another address. Until the snapshot has it only the old one is let in, and nobody returns for it.
+    Net net;
+    net.isolate();
+    ASSERT_TRUE(lets_in(net, 100) && !lets_in(net, 101));
+    net.table.relays[0].endpoint = address(101);
+    ASSERT_EQ(1.0, net.run(5));
+    ASSERT_TRUE(net.last() == Action::restrict);
+    ASSERT_TRUE(!lets_in(net, 100) && lets_in(net, 101));
+  }
+}
+
+// A relay on the host of a member. Without it the member is let in as before.
+TEST(IsolationPolicy, ARelayAndAMemberWithOneAddress) {
+  Net net;
+  net.add_relay(501, 3);
+  net.isolate();
+  auto allowed = net.policy.allowed();
+  net.table.relays.pop_back();
+  ASSERT_EQ(100.0, net.run(100));
+  ASSERT_TRUE(net.policy.allowed() == allowed && allowed.contains(address(3).get_ipv4()));
+}
+
 // Members of all three sets, and no row that cannot be dialled.
 TEST(IsolationPolicy, Allowlist) {
   Net net;
@@ -650,8 +723,12 @@ TEST(IsolationPolicy, Allowlist) {
   net.add_member(21, {kNext});
   net.add_member(22, {kPrevious});
   net.table.rows.back().state = RegistryRow::State::bad_address;
+  net.add_relay(501, 101);
+  net.table.relays.back().state = RegistryRow::State::bad_address;
   auto allowed = isolation_allowlist(net.table, {});
-  ASSERT_EQ(kMembers + 2, allowed.size());
+  ASSERT_EQ(kMembers + 3, allowed.size());
+  ASSERT_TRUE(allowed.contains(address(100).get_ipv4()));
+  ASSERT_TRUE(!allowed.contains(address(101).get_ipv4()));
   ASSERT_TRUE(allowed.contains(address(21).get_ipv4()));
   ASSERT_TRUE(allowed.contains(address(22).get_ipv4()));
   ASSERT_TRUE(!allowed.contains(address(23).get_ipv4()));

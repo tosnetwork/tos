@@ -101,7 +101,7 @@ TEST(QuicEndpointTable, BadTablesAreRefusedWhole) {
   ipv6.init_ipv6_port("::1", 1).ensure();
 
   QuicEndpointTable table;
-  for (auto [source, limit] : {std::pair{registry, size_t{63}}, std::pair{custom, size_t{1024}}}) {
+  for (auto [source, limit] : {std::pair{registry, size_t{79}}, std::pair{custom, size_t{1024}}}) {
     table.set(source, 1, many(limit)).ensure();
     table.set(source, 2, many(limit + 1)).ensure_error();
     for (auto bad : {no_port, ipv6, td::IPAddress{}}) {

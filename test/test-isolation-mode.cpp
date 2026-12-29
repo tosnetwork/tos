@@ -176,7 +176,9 @@ class Manager final : public ValidatorManagerImpl {
   void unregister_stats_provider(td::uint64) override {
   }
   void get_registry_report(td::Promise<RegistryReport> promise) override {
-    if (report.snapshot) {
+    if (silent) {
+      asked = std::move(promise);
+    } else if (report.snapshot) {
       promise.set_value(RegistryReport{report});
     } else {
       promise.set_error(td::Status::Error("no state"));
@@ -199,6 +201,9 @@ class Manager final : public ValidatorManagerImpl {
   }
 
   RegistryReport report;
+  // The full node looks at its conditions when it gets an answer.
+  bool silent = false;
+  td::Promise<RegistryReport> asked;
   td::Ref<MasterchainState> shard_client;
   std::vector<td::Promise<std::pair<td::Ref<MasterchainState>, BlockIdExt>>> waiting;
 };
@@ -307,6 +312,7 @@ class Net {
       table.rows.push_back(row);
     }
     table.totals[kCurrent].members = kMembers;
+    table.relays.push_back({id_of(kRelay), RegistryRow::State::ok, address(kRelay)});
     set_until = time() + 1000000;
     options.isolation_.keeps_long_history_ = false;
     options.isolation_.follows_every_shard_ = true;
@@ -397,11 +403,6 @@ class Net {
       if (!answering.empty()) {
         td::actor::send_closure(node_, &FullNodeImpl::add_validator_adnl_id, table.rows[0].seats[kCurrent]->adnl_id);
       }
-      CustomOverlayParams relays;
-      relays.name_ = "relays";
-      relays.nodes_ = {id_of(kRelay)};
-      relays.quic_endpoints_[id_of(kRelay)] = address(kRelay);
-      td::actor::send_closure(node_, &FullNode::add_custom_overlay, relays, [](td::Result<td::Unit>) {});
     });
     settle();
   }
@@ -446,6 +447,9 @@ class Net {
       manager.report.validator_id = table.rows[0].validator_id;
       manager.report.row = table.rows[0];
       manager.report.reason = reason;
+      if (std::exchange(manager.silent, false) && manager.asked) {
+        manager.get_registry_report(std::move(manager.asked));
+      }
       if (shard_client) {
         manager.shard_client = td::make_ref<State>(time(), time(), set_until, members, parameter46());
         for (auto &promise : std::exchange(manager.waiting, {})) {
@@ -515,11 +519,16 @@ class Net {
         [&] { td::actor::send_closure(node_, &FullNodeImpl::leave_public_overlays, [](td::Result<td::Unit>) {}); });
     settle();
   }
-  // The relay has no address any more.
-  void remove_relay() {
+  // The newest block of the shard is an old one. The node knows, but has not looked at its conditions since.
+  void stop_shard() {
+    shard = false;
+    shard_time_ = time() - 100;
     scheduler_->run_in_context([&] {
-      td::actor::send_closure(node_, &FullNode::del_custom_overlay, "relays",
-                              [](td::Result<td::Unit> R) { R.ensure(); });
+      manager_.get_actor_unsafe().silent = true;
+      td::Ref<MasterchainState> state =
+          td::make_ref<State>(table.mc_time, shard_time_, set_until, std::vector<AdnlNodeIdShort>{}, parameter46());
+      td::actor::send_closure(node_, &FullNodeImpl::on_new_masterchain_block, std::move(state),
+                              std::set<ShardIdFull>{kMasterchain, kBasechain});
     });
     settle();
   }
@@ -956,7 +965,7 @@ class CapturingLog final : public td::LogInterface {
 
 // The log names the condition that has failed, and the failure to leave only if nothing else is wrong.
 TEST(IsolationMode, TheLogNamesTheReasonNotToLeave) {
-  for (bool relay_is_lost : {false, true}) {
+  for (bool shard_stops : {false, true}) {
     Net net;
     net.enable();
     net.start();
@@ -964,14 +973,14 @@ TEST(IsolationMode, TheLogNamesTheReasonNotToLeave) {
     net.hold_confirmations(true);
     net.run(605);
     ASSERT_EQ("leaving", net.state());
-    if (relay_is_lost) {
-      net.remove_relay();
+    if (shard_stops) {
+      net.stop_shard();
     }
     CapturingLog log;
     net.replace_leaving();
     ASSERT_EQ("public", net.state());
-    ASSERT_EQ(relay_is_lost, log.text.find("back to the public network, relay: ") != std::string::npos);
-    ASSERT_EQ(!relay_is_lost, log.text.find("back to the public network, cannot leave it: ") != std::string::npos);
+    ASSERT_EQ(shard_stops, log.text.find("back to the public network, in-step: ") != std::string::npos);
+    ASSERT_EQ(!shard_stops, log.text.find("back to the public network, cannot leave it: ") != std::string::npos);
   }
 }
 
@@ -1060,15 +1069,36 @@ TEST(IsolationMode, TheStatusDoesNotAct) {
   net.start();
   net.run(608);
   ASSERT_EQ("isolated", net.state());
-  net.remove_relay();
+  net.stop_shard();
   ASSERT_EQ("isolated", net.state());
   ASSERT_EQ("", net.unmet());
   ASSERT_EQ(1u, net.transport.size());
   ASSERT_EQ(0u, net.overlays());
   net.second();
   ASSERT_EQ("public", net.state());
-  ASSERT_EQ("relay waiting", net.unmet());
+  ASSERT_EQ("in-step waiting", net.unmet());
   ASSERT_EQ(2u, net.transport.size());
+}
+
+// The validators remove the last relay from the registry, and later add it again.
+TEST(IsolationMode, WithoutARelayInTheRegistryItReturns) {
+  Net net;
+  net.enable();
+  net.start();
+  net.run(3);
+  auto overlays = net.overlays();
+  net.run(605);
+  ASSERT_EQ("isolated", net.state());
+  auto relays = std::exchange(net.table.relays, {});
+  net.run(2);
+  ASSERT_EQ("public", net.state());
+  ASSERT_EQ("relay waiting", net.unmet());
+  ASSERT_EQ(overlays, net.overlays());
+  ASSERT_TRUE(!net.transport.back().only);
+  net.table.relays = relays;
+  net.run(610);
+  ASSERT_EQ("isolated", net.state());
+  ASSERT_TRUE(net.transport.back().only == members_and_relay());
 }
 
 TEST(IsolationMode, ARefusedTransportOpensAgain) {

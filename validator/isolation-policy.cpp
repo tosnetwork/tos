@@ -90,13 +90,21 @@ std::optional<std::string> not_registered(const RegistryReport &report) {
 }
 
 std::optional<std::string> no_relay(const IsolationInputs &in) {
+  std::set<PublicKeyHash> registered;
+  if (in.registry.snapshot) {
+    for (const auto &relay : in.registry.snapshot->relays) {
+      if (relay.state == RegistryRow::State::ok) {
+        registered.insert(relay.adnl_id.pubkey_hash());
+      }
+    }
+  }
   std::vector<std::string> names;
   for (const auto &[id, seen_ago] : in.relays) {
-    bool can_be_dialled = in.custom_addresses.contains(adnl::AdnlNodeIdShort{id});
+    bool can_be_dialled = registered.contains(id);
     if (can_be_dialled && seen_ago && *seen_ago < IsolationPolicy::kFreshSeconds) {
       return std::nullopt;
     }
-    names.push_back(id.bits256_value().to_hex() + (can_be_dialled ? " not seen" : " without an address"));
+    names.push_back(id.bits256_value().to_hex() + (can_be_dialled ? " not seen" : " without a registered address"));
   }
   return names.empty() ? "none configured" : list(names);
 }
@@ -165,6 +173,11 @@ std::set<td::uint32> isolation_allowlist(const RegistryTable &registry,
   for (const auto &row : registry.rows) {
     if (row.state == RegistryRow::State::ok && row.endpoint) {
       result.insert(row.endpoint->get_ipv4());
+    }
+  }
+  for (const auto &relay : registry.relays) {
+    if (relay.state == RegistryRow::State::ok && relay.endpoint) {
+      result.insert(relay.endpoint->get_ipv4());
     }
   }
   for (const auto &[_, address] : custom_addresses) {

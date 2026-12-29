@@ -773,6 +773,7 @@ class ValidatorEngine : public td::actor::Actor {
                                            td::uint32 flags, td::int32 slot, td::int32 expire_at,
                                            td::Promise<tos::overlay::OverlayMemberCertificate> promise);
   void issue_shard_overlay_certificates();
+  void issue_shard_overlay_certificates_to(std::set<tos::adnl::AdnlNodeIdShort> targets);
   std::vector<tos::ShardIdFull> get_shards_for_overlay_certificates();
   tos::PublicKeyHash find_local_validator_for_cert_issuing();
   void update_local_pq_validator_adnl_ids();

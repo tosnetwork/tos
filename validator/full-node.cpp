@@ -22,6 +22,7 @@
 #include "common/checksum.h"
 #include "common/delay.h"
 #include "common/global-version.h"
+#include "crypto/pq/pq-launch-limits.h"
 #include "impl/out-msg-queue-proof.hpp"
 #include "td/actor/MultiPromise.h"
 #include "td/actor/coro_utils.h"
@@ -1476,6 +1477,8 @@ void FullNodeImpl::got_registry_report(td::Result<RegistryReport> result) {
 }
 
 void FullNodeImpl::update_registry_endpoints() {
+  static_assert(kRegistrySets * pq::launch_limits::max_total_validators + kMaxRelays <=
+                adnl::QuicEndpointTable::MAX_REGISTRY_ENTRIES);
   auto endpoints = registry_report_.snapshot->addresses();
   erase_local_ids(endpoints);
   if (endpoints == registry_endpoints_) {
