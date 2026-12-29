@@ -343,15 +343,18 @@ TEST(Overlay, ChangesOfMembersLeaveNothingBehind) {
   scheduler.run_in_context([&] {
     keyring = keyring::Keyring::create(directory);
     adnl = adnl::Adnl::create(directory, keyring.get());
+    // The transport protects the members for an identity that it knows.
+    const adnl::AdnlNodeIdFull own{PrivateKey{privkeys::Ed25519::random()}.compute_public_key()};
+    td::actor::send_closure(adnl, &adnl::Adnl::add_id, own, adnl::AdnlAddressList{}, td::uint8{0});
     OverlayOptions options;
     options.enable_plumtree_broadcast_ = false;
     auto members = members_from(0);
     std::vector<PrivateKey> relays{PrivateKey{privkeys::Ed25519::random()}, PrivateKey{privkeys::Ed25519::random()}};
     overlay = std::make_unique<OverlayImpl>(
         td::actor::ActorId<keyring::Keyring>{}, adnl.get(), td::actor::ActorId<adnl::AdnlSenderEx>{},
-        td::actor::ActorId<OverlayManager>{}, td::actor::ActorId<dht::Dht>{},
-        adnl::AdnlNodeIdShort{td::Bits256::ones()}, std::move(full), OverlayType::Semiprivate, members,
-        std::make_unique<Overlays::Callback>(), rules_of(members), "changing-members-test", std::move(options));
+        td::actor::ActorId<OverlayManager>{}, td::actor::ActorId<dht::Dht>{}, own.compute_short_id(), std::move(full),
+        OverlayType::Semiprivate, members, std::make_unique<Overlays::Callback>(), rules_of(members),
+        "changing-members-test", std::move(options));
     overlay->update_semiprivate_authorized_nodes({id_of(relays[0]), id_of(relays[1])}, {});
     use(members, relays);
     const auto at_first = Access::kept(*overlay);
