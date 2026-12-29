@@ -917,7 +917,7 @@ class IsolationRehearsal(Rehearsal):
         limit: float,
         judge: Callable[[Row, float | None], None] | None = None,
     ) -> float | None:
-        """Asks all of them at once, again and again, until all are as they should be. `look` says
+        """Asks all of them at once, again and again, until all say yes in one round. `look` says
         None, or fails, when it could not look, and gives a time when it saw something earlier. How
         long it took is judged once, also if the run is stopped before, by what was seen until then.
         After the limit one more no is enough; without any answer it goes on asking for a while."""
@@ -929,21 +929,23 @@ class IsolationRehearsal(Rehearsal):
             else:
                 judge(row, looks.took())
 
-        async def one(name: str):
+        async def one(name: str) -> bool:
             asked = time.time()
             with suppress(Exception):
                 seen = await look(name)
-                if isinstance(seen, tuple):
+                if isinstance(seen, bool):
+                    seen = (time.time() if seen else asked, seen)
+                if seen is not None:
                     looks.add(name, *seen)
-                elif seen is not None:
-                    looks.add(name, time.time() if seen else asked, seen)
+                    return seen[1]
+            return False
 
         with self.if_stopped(row, judge_it):
             while True:
                 asked = time.time()
-                _ = await asyncio.gather(*map(one, looks.seen))
+                all_now = all(await asyncio.gather(*map(one, looks.seen)))
                 late = in_time(looks.took(), limit) is False
-                if looks.complete or late or asked >= since + limit + min(limit, SINGLE):
+                if all_now or late or asked >= since + limit + min(limit, SINGLE):
                     break
                 await asyncio.sleep(0.5)
         judge_it(row)
@@ -1016,11 +1018,16 @@ class IsolationRehearsal(Rehearsal):
                 return at, False
             if first is None or last is None:
                 return (at, False) if machine.log_complete else None
+            if machine.state() is None:
+                # It may have gone back since then.
+                return None
             times[name] = (first, last)
             return at, True
 
         what = f"until the isolation of {', '.join(names)}"
         await self.needed(row, what, names, entered, time.time(), timeout)
+        if any(self.machines[name].state() is None for name in names):
+            raise NoEvidence(f"nobody knows whether all are still isolated: {', '.join(names)}")
         self.note(f"isolated: {', '.join(names)}")
         return times
 

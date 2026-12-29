@@ -779,6 +779,8 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 times: Any = answers
                 clock: Any = None
 
+                state: Any = rehearsal.Machine.state
+
                 @property
                 def states(self) -> list[Any]:
                     past = self.clock.now - begun
@@ -805,6 +807,51 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(raised, [wanted] if wanted else [])
                 good = {None: True, Stopped: False, NoEvidence: None}[wanted]
                 self.assertEqual([check.good for check in row.checks], [good])
+
+    async def test_an_old_isolation_is_not_one_of_now(self):
+        """The log has the lines of all. v1 said last that it is isolated at a certain time, and v2
+        becomes isolated after 50 s and goes on saying so."""
+        for v1_says, wanted in (
+            ((0, 200), True),
+            # Silent for some seconds, and then back.
+            ((0, 30, 60, 200), True),
+            ((0, 30), False),
+            ((0, 0), False),
+        ):
+            clock = Clock()
+            begun = clock.now
+
+            class Answers(Node):
+                limited: Any = lambda self, since: since + 2
+                state: Any = rehearsal.Machine.state
+
+                def __init__(self, times: tuple[int, ...], clock: Clock = clock):
+                    super().__init__(begun + 1)
+                    self.times: Any = times
+                    self.clock: Clock = clock
+
+                @property
+                def states(self) -> Any:
+                    past = self.clock.now - begun
+                    spans = zip(self.times[::2], self.times[1::2], strict=True)
+                    said = [min(past, last) for first, last in spans if first <= past]
+                    return [(begun + at, "isolated", "limited", frozenset[str]()) for at in said]
+
+            nodes: Any = {"v1": Answers(v1_says), "v2": Answers((50, 200))}
+            driver = self.driver("a", nodes)
+            row = evidence.Row("A8", "")
+            with (
+                self.subTest(v1_says),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
+            ):
+                try:
+                    _ = await driver.isolated(row, ["v1", "v2"], begun, 100)
+                    went_on = True
+                except NoEvidence:
+                    went_on = False
+                self.assertIs(went_on, wanted)
+                self.assertNotIn(False, [check.good for check in row.checks])
 
     async def test_a_wait_that_is_broken_off_keeps_what_was_seen_of_each(self):
         """v1 has answered, and the disk is full while v2 is still asked."""
