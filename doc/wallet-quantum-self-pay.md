@@ -383,7 +383,11 @@ refused.
 `prepare` proves the state of the recipient's account at the block of the request. It
 accepts an active account, an account that is not initialized, and proven absence of any
 account. It refuses a frozen account: the payment would be credited to it and stay out of
-reach.
+reach. When the proven account owes storage fees, it also refuses an amount below that
+debt plus 1 TOS, and names the debt and the least amount: `the recipient owes <d> nanotos
+of storage; a payment of <a> nanotos would be consumed by that debt and the account could be
+deleted. Send at least <m> nanotos`. A smaller payment would go to the debt, and the
+network deletes an account that is not initialized and left empty.
 
 The request carries the six items and no address. The signing machine computes the address
 again from them and shows:
@@ -458,7 +462,8 @@ the fee since it last paid and any earlier debt. The payment is credited in full
 charge is reported beside it; the recipient keeps `credited_nanotos` less
 `storage_charged_nanotos`. Read both numbers. When an old debt consumes the whole payment,
 the network deletes the empty account in the same transaction; such an account has no
-history to read, and the result stays `unknown` (see [Limits](#limits)).
+history to read, and the result stays `unknown`. `prepare` refuses the payments it can
+foresee this for (see [Limits](#limits)).
 
 An ordinary transfer (`--to`) is judged as before: the recipient's transaction must have
 executed completely.
@@ -800,9 +805,10 @@ the same. Neither is a confirmation of a change.
 - A payment made with `--to-identity` cannot come back, whatever the recipient's state.
   The signing machine cannot verify that state, and without `--recipient-identity` it
   cannot verify that the identity in the request is the wallet you mean.
-- When the recipient's account is deleted in the transaction that credits it (an old
-  storage debt that the payment does not cover), or later, the account has no history to
-  read and the result stays `unknown`. The payment is gone all the same. Look at the paying
+- `prepare` refuses a payment that a proven storage debt would consume. It cannot see a
+  debt that arises between `prepare` and the execution. When the recipient's account is
+  deleted in the transaction that credits it (such a debt that the payment does not
+  cover), or later, the account has no history to read and the result stays `unknown`. The payment is gone all the same. Look at the paying
   wallet's transaction in a block explorer, and do not pay again before you know why.
 - The proof of the recipient's state at `prepare` is not carried to the signing machine.
   A recipient can be frozen between `prepare` and `submit`; the result is then `failed`.

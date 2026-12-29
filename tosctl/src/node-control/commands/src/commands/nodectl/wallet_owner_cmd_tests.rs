@@ -4138,20 +4138,71 @@ async fn a_storage_debt_is_reported_apart_from_the_credit() {
     keep_line("credit-only-confirmed-storage-debt", &outcome);
     look_both_ways(&setup, "covered").await;
 
-    // A debt above the payment: everything credited goes to the debt, and an account
-    // that is not initialized and holds nothing is deleted in the same transaction. An
-    // account that does not exist has no history to start from, so nothing is concluded.
+    // A payment that a proven debt would consume is not prepared: it must exceed the
+    // debt by 1 TOS. The refusal names the debt and the least amount.
     let payee = setup.payee("deep.json", Profile::MlDsa65, 0x52);
     setup.owe(&payee.address, debt);
-    let outcome = setup.pay("swallowed", &payee, debt / 2).await;
+    let least = debt + TOS;
+    for amount in [1, debt / 2, debt, least - 1] {
+        let error = setup.not_prepared("consumed", pay_identity(&payee.file, amount), false).await;
+        let text = format!(
+            "the recipient owes {debt} nanotos of storage; a payment of {amount} nanotos would \
+             be consumed by that debt and the account could be deleted. Send at least {least} \
+             nanotos"
+        );
+        assert!(error.contains(&text), "{error}");
+        assert!(!setup.path("consumed").exists());
+        if amount == debt / 2 {
+            keep_sample("refused-payment-below-storage-debt.stderr", &error);
+        }
+    }
+    let outcome = setup.pay("least", &payee, least).await;
+    assert_result(&outcome, OrderResult::Confirmed, "storage charges took");
+    assert_credit_only(&outcome, "uninit", false);
+    let storage = nanotos(&outcome, "storage_charged_nanotos");
+    assert_eq!(setup.world().balance(&payee.address), u128::from(least) - storage);
+    assert!(setup.world().balance(&payee.address) > u128::from(TOS - TOS / 1_000));
+    // The same holds for an active account that owes storage.
+    let active = setup.payee("active-owing.json", Profile::MlDsa65, 0x54);
+    setup.world().fund(&active.address, TOS);
+    let init = active.birth.build().unwrap();
+    setup.replace(&active.address, |_, now| {
+        let value = CurrencyCollection::with_coins(0);
+        let mut account =
+            Account::active(active.address.clone(), value, 0, now, init.clone(), 0).unwrap();
+        account.set_due_payment(Some(debt.into()));
+        account
+    });
+    let error = setup.not_prepared("consumed", pay_identity(&active.file, debt), false).await;
+    assert!(error.contains(&format!("Send at least {least} nanotos")), "{error}");
+    // An account without a debt, and no account at all, take any amount.
+    let fresh = setup.payee("fresh.json", Profile::MlDsa65, 0x55);
+    setup.world().advance(60);
+    setup.prepare("absent-small", pay_identity(&fresh.file, 1)).await.unwrap();
+    setup.world().fund(&fresh.address, TOS);
+    setup.world().advance(60);
+    setup.prepare("uninit-small", pay_identity(&fresh.file, 1)).await.unwrap();
+
+    // A debt that arises after the request was prepared is not seen. When it consumes the
+    // payment, the account, not initialized and empty, is deleted in the same transaction.
+    // An account that does not exist has no history to start from: nothing is concluded.
+    let payee = setup.payee("later.json", Profile::MlDsa65, 0x56);
+    setup.world().advance(60);
+    setup.prepare("swallowed", pay_identity(&payee.file, debt / 2)).await.unwrap();
+    setup.sign_with("swallowed", Some(&payee.file)).await.unwrap();
+    setup.owe(&payee.address, debt);
+    let outcome = setup.submit("swallowed").await;
     assert_result(&outcome, OrderResult::Unknown, "the recipient has no account now");
     assert_eq!(setup.status(&payee.address), AccountStatus::AccStateNonexist);
     keep_line("credit-only-unknown-all-taken-by-debt", &outcome);
 
     // The same with a debt above the limit of the network.
     let payee = setup.payee("gone.json", Profile::MlDsa65, 0x53);
+    setup.world().advance(60);
+    setup.prepare("deleted", pay_identity(&payee.file, limit / 2)).await.unwrap();
+    setup.sign_with("deleted", Some(&payee.file)).await.unwrap();
     setup.owe(&payee.address, limit.checked_mul(3).unwrap());
-    let outcome = setup.pay("deleted", &payee, limit / 2).await;
+    let outcome = setup.submit("deleted").await;
     assert_result(&outcome, OrderResult::Unknown, "the recipient has no account now");
     assert_eq!(setup.status(&payee.address), AccountStatus::AccStateNonexist);
     for field in CREDIT_FIELDS {

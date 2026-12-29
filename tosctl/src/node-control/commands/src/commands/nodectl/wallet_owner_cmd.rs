@@ -2278,8 +2278,8 @@ async fn recipient_report(
     planned: &BuiltOrder,
     at: &ReadPolicy,
 ) -> anyhow::Result<Option<RecipientReport>> {
-    match order {
-        OwnerOrder::TransferToIdentity { .. } => {}
+    let amount = match order {
+        OwnerOrder::TransferToIdentity { amount_nanotos, .. } => *amount_nanotos,
         OwnerOrder::DeployPool { .. }
         | OwnerOrder::Deposit { .. }
         | OwnerOrder::Withdraw { .. }
@@ -2288,7 +2288,7 @@ async fn recipient_report(
         | OwnerOrder::Pause
         | OwnerOrder::Lock
         | OwnerOrder::Migrate { .. } => return Ok(None),
-    }
+    };
     let presence = trusted
         .online()?
         .read_account_presence(&planned.destination, at)
@@ -2299,8 +2299,14 @@ async fn recipient_report(
         ProvenPresence::Present(state) => state,
     };
     match state.account().status() {
-        AccountStatus::AccStateActive => Ok(Some(RecipientReport::Active)),
-        AccountStatus::AccStateUninit => Ok(Some(RecipientReport::NotActive)),
+        AccountStatus::AccStateActive => {
+            require_above_storage_debt(state.account(), amount)?;
+            Ok(Some(RecipientReport::Active))
+        }
+        AccountStatus::AccStateUninit => {
+            require_above_storage_debt(state.account(), amount)?;
+            Ok(Some(RecipientReport::NotActive))
+        }
         AccountStatus::AccStateFrozen => bail!(
             "the recipient's account is frozen: a payment would be credited to it and stay \
              out of reach. Nothing was prepared; have the recipient's owner restore the account"
@@ -2309,6 +2315,32 @@ async fn recipient_report(
             bail!("the proof of the recipient's account describes no account")
         }
     }
+}
+
+/// What a payment to an account with a storage debt must exceed that debt by. The same
+/// 1 TOS that a pool keeps: it leaves the account a balance after the debt and after the
+/// storage fee that has accrued since the account last paid, which the proven state does
+/// not state as a debt yet.
+const STORAGE_DEBT_MARGIN_NANOTOS: u64 = contracts::owner_orders::POOL_RESERVE_NANOTOS;
+
+/// Refuse a payment that the recipient's proven storage debt would consume. The storage
+/// phase takes the debt right after the credit; an account that is left empty is deleted
+/// in that transaction, and a deleted account has no history that could show the receipt.
+fn require_above_storage_debt(recipient: &chain_block::Account, amount: u64) -> anyhow::Result<()> {
+    let debt = recipient.due_payment().map_or(0, |debt| debt.as_u128());
+    if debt == 0 {
+        return Ok(());
+    }
+    let least = debt
+        .checked_add(u128::from(STORAGE_DEBT_MARGIN_NANOTOS))
+        .context("the recipient's storage debt is out of range")?;
+    ensure!(
+        u128::from(amount) >= least,
+        "the recipient owes {debt} nanotos of storage; a payment of {amount} nanotos would be \
+         consumed by that debt and the account could be deleted. Send at least {least} \
+         nanotos. Nothing was prepared"
+    );
+    Ok(())
 }
 
 /// The lines about the recipient that follow the screen of a payment to an identity, and
