@@ -8,15 +8,17 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import stat
 import struct
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
-from statistics import NormalDist
+from statistics import fmean, stdev
 from typing import Any, BinaryIO
 
 # Of the rehearsal, in seconds: the longest time without a new block, and the longest time in
@@ -34,6 +36,7 @@ TOGETHER = 3
 NO_RED = {
     "A2": "it is itself the red control of A5: the same measurements, and they have to find something",
     "C0": "it only prepares the load",
+    "D0": "it only prepares the load",
 }
 
 
@@ -69,6 +72,10 @@ class Row:
         """A red control. `caught` says that the check failed, as it has to."""
         limit = "the check has to fail"
         self.checks.append(Check(what, str(measured), limit, caught, red=True))
+
+    def tell(self, what: str, measured: object):
+        """Something to know that decides nothing."""
+        self.check(what, measured, "reported, without a limit", True)
 
     def at_most(self, what: str, measured: float | None, limit: float):
         shown = "not measured" if measured is None else f"{measured:.1f} s"
@@ -392,6 +399,8 @@ class Consensus:
         self.accepted: dict[Slot, float] = {}
         self.accepted_by: dict[str, set[Slot]] = defaultdict(set)
         self.final: dict[Slot, float] = {}
+        # The final votes of each.
+        self.decided: dict[str, dict[Slot, float]] = defaultdict(dict)
         self.blocks: dict[Slot, tuple[int, int]] = {}
         self.unread: int = 0
 
@@ -427,9 +436,41 @@ class Consensus:
         elif kind == "consensus.simplex.stats.voted":
             if event["vote"]["@type"] == "consensus.simplex.notarizeVote":
                 first(self.voted[name], event["vote"]["id"]["slot"])
+            elif event["vote"]["@type"] == "consensus.simplex.finalizeVote":
+                first(self.decided[name], event["vote"]["id"]["slot"])
         elif kind == "consensus.simplex.stats.certObserved":
             if event["vote"]["@type"] == "consensus.simplex.finalizeVote":
                 first(self.final, event["vote"]["id"]["slot"])
+
+    def masterchain(self, start: float, end: float) -> dict[int, Slot | None]:
+        """The masterchain blocks of that time and where the consensus agreed on them. None if no
+        log says it: a height between two others was there all the same."""
+        found: dict[int, Slot] = {}
+        for slot, at in self.accepted.items():
+            block = self.blocks.get(slot)
+            if block and block[0] == -1 and start <= at <= end:
+                found.setdefault(block[1], slot)
+        if not found:
+            return {}
+        return {height: found.get(height) for height in range(min(found), max(found) + 1)}
+
+    def forget(self, before: float):
+        """Drops what is older, for a run of many hours."""
+        old = {slot for slot, at in self.accepted.items() if at < before}
+        for times in (*self.received.values(), *self.voted.values(), *self.decided.values()):
+            old |= {slot for slot, at in times.items() if at < before and slot not in self.accepted}
+        for by_slot in (
+            *(self.received.values()),
+            *(self.voted.values()),
+            *(self.decided.values()),
+            self.accepted,
+            self.final,
+            self.blocks,
+        ):
+            for slot in old:
+                by_slot.pop(slot, None)
+        for slots in self.accepted_by.values():
+            slots -= old
 
     def _windows(self, name: str, start: float, end: float) -> tuple[int, int] | None:
         """The leader windows of this validator, and how many of them brought no block. Only
@@ -585,96 +626,181 @@ def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
     return result
 
 
-# The signatures of the loaded validator, from all pairs together. Fixed before there were data.
+# Run D: the signatures of the loaded validator, from all pairs together. Fixed before there were
+# data. The estimate is the mean, over repeated pairs, of how much larger the share of final
+# certificates without its signature is with the load than without.
 
 SIGNATURE_LIMIT = 0.01
-# Neighbouring blocks are not independent: the validators keep their places for a masterchain
-# session, which is 250 s. So what counts as one observation is a longer time than that.
-TIME_BLOCK = 300
-PAIRS = 3
-MORE_PAIRS = 3
-MOST_PAIRS = 9
+# How often the interval may be looked at. Each time it gets its part of the 5 % for being wrong.
+LOOKS = 3
+CONFIDENCE = 1 - 0.05 / LOOKS
+PAIRS_PER_LOOK = 28
+MOST_PAIRS = LOOKS * PAIRS_PER_LOOK
+# A masterchain session. The validators change their places with each.
+SIGNATURE_PERIOD = 250
+# After each change of the load; not counted.
+SIGNATURE_SETTLE = 45
+PAIR_SECONDS = 2 * (SIGNATURE_SETTLE + SIGNATURE_PERIOD)
+# What decides, for every pair, whether the quiet or the loaded period comes first.
+ORDER_SEED = 20261229
 
-# Of each time block, the final blocks without the signature, and all.
-TimeBlocks = list[tuple[float, int]]
+
+def quiet_first(pairs: int = MOST_PAIRS) -> list[bool]:
+    chance = random.Random(ORDER_SEED)
+    return [chance.random() < 0.5 for _ in range(pairs)]
 
 
-def in_time_blocks(signed: Iterable[tuple[float, float]], start: float, end: float) -> TimeBlocks:
-    """From the time of each final block and the share of the stores that have the signature."""
-    count = max(1, int((end - start) // TIME_BLOCK))
-    missing, total = [0.0] * count, [0] * count
-    for at, share in signed:
-        place = min(count - 1, max(0, int((at - start) / (end - start) * count)))
-        missing[place] += 1 - share
-        total[place] += 1
-    return list(zip(missing, total, strict=True))
+@dataclass
+class Tally:
+    """The certificates of one period in the stores of the others, by what became of the final
+    vote of the loaded validator."""
+
+    # Its signature is in the certificate.
+    counted: int = 0
+    # It voted, but the certificate was complete without it. A vote that was lost looks the same.
+    late: int = 0
+    # It did not vote.
+    silent: int = 0
+    # The certificate was not found in this store.
+    unknown: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.counted + self.late + self.silent + self.unknown
+
+    @property
+    def least(self) -> float:
+        """The share without its signature, if every certificate that was not found has it."""
+        return (self.late + self.silent) / self.total
+
+    @property
+    def most(self) -> float:
+        """The same, if none of them has it."""
+        return self.least + self.unknown / self.total
+
+    def __add__(self, other: "Tally") -> "Tally":
+        return Tally(
+            self.counted + other.counted,
+            self.late + other.late,
+            self.silent + other.silent,
+            self.unknown + other.unknown,
+        )
+
+    def without_signatures(self, share: float) -> "Tally":
+        """For the red control."""
+        gone = min(self.counted, math.ceil(self.total * share))
+        return Tally(self.counted - gone, self.late, self.silent + gone, self.unknown)
+
+
+def tally(
+    heights: Iterable[int], voted: Collection[int], stores: Iterable[Mapping[int, bool]]
+) -> Tally:
+    """`stores` say of each certificate that was found whether its signature is in it. The stores
+    hold different sets of signatures for one block. So what is missing in one of them is not
+    taken from another, but stays unknown."""
+    result = Tally()
+    every = list(heights)
+    for store in stores:
+        for height in every:
+            signed = store.get(height)
+            if signed is None:
+                result.unknown += 1
+            elif signed:
+                result.counted += 1
+            elif height in voted:
+                result.late += 1
+            else:
+                result.silent += 1
+    return result
+
+
+def student(freedom: int, share: float) -> float:
+    """What a value of the t distribution does not exceed, up or down, with this probability.
+    From the closed form for whole degrees of freedom."""
+
+    def within(angle: float) -> float:
+        sine, square = math.sin(angle), math.cos(angle) ** 2
+        odd = freedom % 2
+        term = math.cos(angle) if odd else 1.0
+        total = 0.0 if freedom == 1 else term
+        for k in range(3 if odd else 2, freedom - 1, 2):
+            term *= square * (k - 1) / k
+            total += term
+        return 2 / math.pi * (angle + sine * total) if odd else sine * total
+
+    low, high = 0.0, math.pi / 2
+    for _ in range(60):
+        middle = (low + high) / 2
+        low, high = (middle, high) if within(middle) < share else (low, middle)
+    return math.tan(low) * math.sqrt(freedom)
 
 
 @dataclass
 class Interval:
-    """A mean and where it lies with a probability of 95 %."""
+    """A mean and where the true one lies."""
 
     mean: float
     low: float
     high: float
 
-    def __str__(self) -> str:
-        return f"{self.mean:+.4f}, 95 % between {self.low:+.4f} and {self.high:+.4f}"
-
-
-def student(freedom: float) -> float:
-    """The 97.5 % point of the t distribution, by its expansion around the normal one."""
-    z = NormalDist().inv_cdf(0.975)
-    return (
-        z
-        + (z**3 + z) / (4 * freedom)
-        + (5 * z**5 + 16 * z**3 + 3 * z) / (96 * freedom**2)
-        + (3 * z**7 + 19 * z**5 + 17 * z**3 - 15 * z) / (384 * freedom**3)
-        + (79 * z**9 + 776 * z**7 + 1482 * z**5 - 1920 * z**3 - 945 * z) / (92160 * freedom**4)
-    )
-
-
-def missing_share(blocks: TimeBlocks) -> tuple[float, float]:
-    """The share without the signature, and the variance of it that the time blocks show."""
-    total, count = sum(n for _, n in blocks), len(blocks)
-    share = sum(m for m, _ in blocks) / total
-    spread = sum((m - share * n) ** 2 for m, n in blocks)
-    return share, spread / total**2 * count / (count - 1)
-
-
-def signature_loss(pairs: Sequence[tuple[TimeBlocks, TimeBlocks] | None]) -> Interval | None:
-    """The mean, over all pairs, of how much larger the share without its signature is with the
-    load. None if one of them was not measured: no pair is left out."""
-    differences: list[float] = []
-    variances: list[tuple[float, int]] = []
-    for pair in pairs:
-        if pair is None or any(len(b) < 2 or not all(n for _, n in b) for b in pair):
+    @staticmethod
+    def of(differences: Sequence[float]) -> "Interval | None":
+        """From the differences of the pairs and nothing else: only they show how much one pair
+        differs from the next. None if they show nothing."""
+        if len(differences) < 2 or (spread := stdev(differences)) == 0:
             return None
-        (quiet, quiet_variance), (loaded, loaded_variance) = map(missing_share, pair)
-        differences.append(loaded - quiet)
-        variances += [(quiet_variance, len(pair[0]) - 1), (loaded_variance, len(pair[1]) - 1)]
-    if not differences:
+        mean = fmean(differences)
+        half = student(len(differences) - 1, CONFIDENCE) * spread / math.sqrt(len(differences))
+        return Interval(mean, mean - half, mean + half)
+
+    def good(self) -> bool | None:
+        if self.low <= SIGNATURE_LIMIT < self.high:
+            return None
+        return self.high <= SIGNATURE_LIMIT
+
+    def __str__(self) -> str:
+        return f"{self.mean:+.4f}, {CONFIDENCE:.1%} between {self.low:+.4f} and {self.high:+.4f}"
+
+
+# The quiet and the loaded period. None: not measured, or the load was none.
+Pair = tuple[Tally, Tally] | None
+
+
+def signature_loss(pairs: Sequence[Pair]) -> tuple[Interval, Interval] | None:
+    """The loss if what was not found speaks for the validator, and if it speaks against it. None
+    if one of the pairs was not measured: no pair is left out."""
+    lowest: list[float] = []
+    highest: list[float] = []
+    for pair in pairs:
+        if pair is None or not pair[0].total or not pair[1].total:
+            return None
+        quiet, loaded = pair
+        lowest.append(loaded.least - quiet.most)
+        highest.append(loaded.most - quiet.least)
+    low, high = Interval.of(lowest), Interval.of(highest)
+    return None if low is None or high is None else (low, high)
+
+
+def judge_signatures(pairs: Sequence[Pair]) -> bool | None:
+    """Only after as many pairs as were laid down for a look, and only if both bounds agree."""
+    loss = signature_loss(pairs)
+    if loss is None or len(pairs) % PAIRS_PER_LOOK or len(pairs) > MOST_PAIRS:
         return None
-    mean, whole = sum(differences) / len(pairs), sum(v for v, _ in variances)
-    if whole == 0:
-        return Interval(mean, mean, mean)
-    freedom = whole**2 / sum(v**2 / f for v, f in variances)
-    half = student(freedom) * math.sqrt(whole) / len(pairs)
-    return Interval(mean, mean - half, mean + half)
+    low, high = (interval.good() for interval in loss)
+    return low if low is high else None
 
 
-def judge_signatures(loss: Interval | None) -> bool | None:
-    if loss is None or loss.low <= SIGNATURE_LIMIT < loss.high:
-        return None
-    return loss.high <= SIGNATURE_LIMIT
-
-
-def pairs_to_add(done: int, loss: Interval | None) -> int:
+def pairs_to_add(pairs: Sequence[Pair]) -> int:
     """More pairs only because it is not decided, always as many, whichever way it leans. A pair
     that was not measured does not get better by others."""
-    if loss is None or judge_signatures(loss) is not None:
+    if pairs and (signature_loss(pairs) is None or judge_signatures(pairs) is not None):
         return 0
-    return min(MORE_PAIRS, MOST_PAIRS - done)
+    return max(0, min(PAIRS_PER_LOOK, MOST_PAIRS - len(pairs)))
+
+
+def space_needed(kept_free: float, seconds: float, per_second: float) -> float:
+    """Free space for that much time to go, with a fifth more than it took so far."""
+    return kept_free + 1.2 * seconds * max(0.0, per_second)
 
 
 # The archives.
@@ -684,20 +810,54 @@ ENTRY = 0x1E8B
 BLOCK_NAME = re.compile(r"block_(\((-?\d+),[0-9a-f]+,\d+\):[0-9A-F]{64}:([0-9A-F]{64}))")
 
 
-def package(data: bytes) -> Iterator[tuple[str, bytes]]:
-    """The names and contents of a package of the node. It must be whole."""
-    if len(data) < 4 or struct.unpack_from("<I", data)[0] != PACKAGE:
-        raise ValueError("not a package")
-    at = 4
-    while at < len(data):
-        if at + 8 > len(data):
-            raise ValueError("the package ends in an entry")
+def whole_entries(data: bytes, first_one: bool) -> Iterator[tuple[str, bytes, int]]:
+    """Each entry that is whole, and where it ends. Before the first one is the head."""
+    at = 0
+    if first_one:
+        if len(data) < 4 or struct.unpack_from("<I", data)[0] != PACKAGE:
+            raise ValueError("not a package")
+        at = 4
+    while at + 8 <= len(data):
         first, size = struct.unpack_from("<II", data, at)
         name_end = at + 8 + (first >> 16)
-        if first & 0xFFFF != ENTRY or name_end + size > len(data):
-            raise ValueError("the package ends in an entry")
-        yield data[at + 8 : name_end].decode(), data[name_end : name_end + size]
+        if first & 0xFFFF != ENTRY:
+            raise ValueError("no entry where one has to begin")
+        if name_end + size > len(data):
+            return
+        yield data[at + 8 : name_end].decode(), data[name_end : name_end + size], name_end + size
         at = name_end + size
+
+
+def package(data: bytes) -> Iterator[tuple[str, bytes]]:
+    """The names and contents of a package of the node. It must be whole."""
+    end = 4
+    for name, content, end in whole_entries(data, True):
+        yield name, content
+    if end != len(data):
+        raise ValueError("the package ends in an entry")
+
+
+class Growing:
+    """The packages of one node while it writes them. Each entry is read once."""
+
+    def __init__(self, directory: Path):
+        self.directory: Path = directory
+        self.read_to: dict[Path, int] = {}
+
+    def entries(self) -> Iterator[tuple[str, bytes]]:
+        """What is new. What cannot be read now is tried again the next time."""
+        for path in sorted(self.directory.rglob("*.pack")):
+            at = self.read_to.get(path, 0)
+            # A temporary package may go away at any moment.
+            with suppress(OSError, ValueError):
+                if path.stat().st_size < at + 8:
+                    continue
+                with path.open("rb") as file:
+                    _ = file.seek(at)
+                    data = file.read()
+                for name, content, end in whole_entries(data, at == 0):
+                    self.read_to[path] = at + end
+                    yield name, content
 
 
 def block_ids(data: bytes) -> list[str]:

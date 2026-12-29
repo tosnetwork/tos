@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, override
 
@@ -421,96 +420,257 @@ class BehindTheOthers(unittest.TestCase):
                 self.assertIsNotNone(self.behind(self.looks(name, since=30, until=35)))
 
 
-Pair = tuple[evidence.TimeBlocks, evidence.TimeBlocks]
+Pair = evidence.Pair
+Tally = evidence.Tally
 
 
 class Signatures(unittest.TestCase):
-    """A period of 1200 s has four time blocks of about 750 final blocks each."""
+    """A period of 250 s has about 625 final blocks, so 1875 certificates in three stores."""
 
-    @staticmethod
-    def pair(quiet: Sequence[float], loaded: Sequence[float]) -> Pair:
-        return [(750 * s, 750) for s in quiet], [(750 * s, 750) for s in loaded]
+    TOTAL = 1875
+
+    def pair(self, loss: float, unknown: int = 0, quiet: float = 1 / 3) -> tuple[Tally, Tally]:
+        """The loaded period has that much more without its signature, in points of a share."""
+
+        def period(share: float) -> Tally:
+            without = round(share * self.TOTAL)
+            return Tally(self.TOTAL - without - unknown, without, 0, unknown)
+
+        return period(quiet), period(quiet + loss)
+
+    def look(self, middle: float, spread: float) -> list[Pair]:
+        """As many pairs as a look needs, half of them above the middle and half below."""
+        half = evidence.PAIRS_PER_LOOK // 2
+        return [self.pair(middle + sign * spread) for sign in (-1, 1) for _ in range(half)]
 
     def test_the_t_distribution(self):
-        for freedom, known in ((3, 3.182), (6, 2.447), (18, 2.101), (1000, 1.962)):
-            self.assertAlmostEqual(evidence.student(freedom), known, delta=0.02)
-
-    def test_time_blocks(self):
-        signed = [(100 + at, 1.0 if at < 300 else 2 / 3) for at in range(1200)]
-        blocks = evidence.in_time_blocks(signed, 100, 1300)
-        self.assertEqual([n for _, n in blocks], [300] * 4)
-        for (missing, _), wanted in zip(blocks, (0, 100, 100, 100), strict=True):
-            self.assertAlmostEqual(missing, wanted)
+        for freedom, share, known in (
+            (1, 0.95, 12.706),
+            (2, 0.95, 4.303),
+            (3, 0.95, 3.182),
+            (4, 0.95, 2.776),
+            (5, 0.99, 4.032),
+            (27, 0.95, 2.052),
+            (83, 0.95, 1.989),
+        ):
+            with self.subTest(freedom):
+                self.assertAlmostEqual(evidence.student(freedom, share), known, places=3)
 
     def test_by_hand(self):
-        # The shares of one side are 0.1 and 0.3: variance 0.01 for their mean, one degree each.
-        loss = evidence.signature_loss([([(10, 100), (30, 100)], [(20, 100), (40, 100)])])
+        interval = evidence.Interval.of([0.01, 0.03])
+        assert interval is not None
+        self.assertAlmostEqual(interval.mean, 0.02)
+        self.assertAlmostEqual(
+            interval.high - 0.02, evidence.student(1, 1 - 0.05 / 3) * 0.02 / 2**0.5 / 2**0.5
+        )
+
+    def test_the_difference_from_pair_to_pair_counts(self):
+        # Inside each period nothing varies; from pair to pair the loss does.
+        some = [self.pair(loss) for loss in (0, 0, 0.029)]
+        loss = evidence.signature_loss(some)
         assert loss is not None
-        self.assertAlmostEqual(loss.mean, 0.1)
-        self.assertAlmostEqual(loss.high - loss.mean, evidence.student(2) * 0.02**0.5)
+        self.assertLess(loss[0].mean, evidence.SIGNATURE_LIMIT)
+        self.assertGreater(loss[0].high, evidence.SIGNATURE_LIMIT)
+        self.assertIsNone(loss[0].good())
+        self.assertIsNone(evidence.judge_signatures(some))
 
     def test_within_beyond_and_neither(self):
-        quiet = (0.20, 0.21, 0.20, 0.21)
-        for loaded, verdict in (
-            ((0.201, 0.211, 0.201, 0.211), True),
-            ((0.10, 0.11, 0.10, 0.11), True),
-            ((0.24, 0.25, 0.24, 0.25), False),
-            ((0.21, 0.22, 0.21, 0.22), None),
-            ((0.10, 0.31, 0.12, 0.30), None),
+        for middle, spread, verdict in (
+            (0.0, 0.01, True),
+            (-0.05, 0.03, True),
+            (0.03, 0.01, False),
+            (0.01, 0.01, None),
+            (0.0, 0.05, None),
         ):
-            loss = evidence.signature_loss([self.pair(quiet, loaded)] * 3)
-            with self.subTest(loaded):
-                self.assertIs(evidence.judge_signatures(loss), verdict)
+            with self.subTest((middle, spread)):
+                self.assertIs(evidence.judge_signatures(self.look(middle, spread)), verdict)
 
-    def test_the_mean_counts_and_not_one_pair(self):
-        quiet = (0.200, 0.201, 0.200, 0.201)
-        worse, better = tuple(s + 0.02 for s in quiet), tuple(s - 0.02 for s in quiet)
-        pairs = [self.pair(quiet, loaded) for loaded in (worse, better, quiet)]
-        self.assertIs(evidence.judge_signatures(evidence.signature_loss(pairs[:1])), False)
-        self.assertIs(evidence.judge_signatures(evidence.signature_loss(pairs)), True)
+    def test_only_those_without_its_signature_are_missing(self):
+        """With the load 2.5 points more are without it, and one certificate in 26 is not found,
+        each of them one of those. What is left looks as if nothing had been lost."""
+        heights = range(625)
+        chance = random.Random(3)
+        pairs: list[Pair] = []
+        for _ in range(evidence.PAIRS_PER_LOOK):
+            both: list[Tally] = []
+            for loaded in (False, True):
+                stores: list[dict[int, bool]] = []
+                for _ in OTHERS:
+                    count = 208 + chance.randint(-4, 4) + (16 if loaded else 0)
+                    without = chance.sample(heights, count)
+                    store = {height: height not in without for height in heights}
+                    for height in without[: 24 if loaded else 0]:
+                        _ = store.pop(height)
+                    stores.append(store)
+                both.append(evidence.tally(heights, set(heights), stores))
+            pairs.append((both[0], both[1]))
+        found = [
+            (loaded.late / (loaded.total - loaded.unknown) - quiet.late / quiet.total)
+            for quiet, loaded in filter(None, pairs)
+        ]
+        left = evidence.Interval.of(found)
+        assert left is not None
+        self.assertIs(left.good(), True)
+        self.assertIsNone(evidence.judge_signatures(pairs))
+
+    def test_a_few_missing_ones_do_not_matter(self):
+        pairs = self.look(0.0, 0.01)
+        pairs[0] = self.pair(-0.01, unknown=2)
+        self.assertIs(evidence.judge_signatures(pairs), True)
+
+    def test_missing_ones_in_the_quiet_period_count_too(self):
+        # A loss of 3 points is certain, unless what is missing had no signature before either.
+        pairs = self.look(0.03, 0.01)
+        self.assertIs(evidence.judge_signatures(pairs), False)
+        for number, pair in enumerate(pairs):
+            assert pair is not None
+            quiet, loaded = pair
+            pairs[number] = (Tally(quiet.counted - 75, quiet.late, 0, 75), loaded)
+        self.assertIsNone(evidence.judge_signatures(pairs))
+
+    def test_what_became_of_each_vote(self):
+        stores = [{1: True, 2: False, 3: False}, {1: True, 2: True}]
+        found = evidence.tally([1, 2, 3], {1, 2}, stores)
+        self.assertEqual(found, Tally(counted=3, late=1, silent=1, unknown=1))
+        self.assertAlmostEqual(found.least, 2 / 6)
+        self.assertAlmostEqual(found.most, 3 / 6)
+        self.assertEqual(evidence.tally([1], set(), [{}, {}, {}]), Tally(unknown=3))
 
     def test_a_pair_that_was_not_measured(self):
-        good = self.pair((0.2, 0.2), (0.2, 0.2))
-        empty: Pair = ([(0, 0), (1, 5)], [(1, 5), (1, 5)])
-        for pairs in ([], [good, None, good], [good, empty], [self.pair((0.2,), (0.2,))]):
-            loss = evidence.signature_loss(pairs)
-            self.assertIsNone(loss)
-            self.assertIsNone(evidence.judge_signatures(loss))
-            self.assertEqual(evidence.pairs_to_add(3, loss), 0)
+        good = self.look(0.0, 0.01)
+        empty: Pair = (Tally(), Tally(counted=1))
+        for pairs in ([None, *good[1:]], [*good[1:], empty], [good[0]] * len(good)):
+            self.assertIsNone(evidence.signature_loss(pairs))
+            self.assertIsNone(evidence.judge_signatures(pairs))
+            self.assertEqual(evidence.pairs_to_add(pairs), 0)
 
-    def test_more_pairs(self):
+    def test_the_looks(self):
+        step = evidence.PAIRS_PER_LOOK
+        self.assertEqual(evidence.pairs_to_add([]), step)
         # Neither decided; one leans to each side. Both get the same.
-        for undecided in (evidence.Interval(0.0, -0.02, 0.02), evidence.Interval(0.02, 0.0, 0.04)):
-            self.assertEqual(
-                [evidence.pairs_to_add(done, undecided) for done in (3, 6, 9)], [3, 3, 0]
-            )
-        for decided in (evidence.Interval(0.0, 0.0, 0.0), evidence.Interval(0.05, 0.04, 0.06)):
-            self.assertEqual(evidence.pairs_to_add(3, decided), 0)
+        for middle in (0.008, 0.012):
+            undecided = self.look(middle, 0.03)
+            added = [evidence.pairs_to_add(undecided * looks) for looks in (1, 2, 3)]
+            self.assertEqual(added, [step, step, 0])
+        for middle in (0.0, 0.05):
+            self.assertEqual(evidence.pairs_to_add(self.look(middle, 0.01)), 0)
 
-    def test_blocks_that_hang_together(self):
-        """The share changes from session to session. In 95 of 100 runs the interval still has to
-        hold the truth; if each final block counted by itself it would be far too small."""
+    def test_no_look_in_between(self):
+        pairs = self.look(0.0, 0.01)
+        self.assertIsNone(evidence.judge_signatures(pairs[:-1]))
+        self.assertIsNone(evidence.judge_signatures([*pairs, pairs[0]]))
+        self.assertIsNone(evidence.judge_signatures(pairs * 4))
+
+    def test_the_order_is_laid_down(self):
+        order = evidence.quiet_first()
+        self.assertEqual(len(order), evidence.MOST_PAIRS)
+        self.assertEqual(order, evidence.quiet_first())
+        self.assertEqual("".join("LQ"[quiet] for quiet in order[:12]), "LLLQLQLLQLLQ")
+        for start in range(0, len(order), evidence.PAIRS_PER_LOOK):
+            self.assertIn(sum(order[start : start + evidence.PAIRS_PER_LOOK]), range(9, 20))
+
+    def test_coverage(self):
+        """The share changes from session to session, and by chance. In 95 of 100 runs all three
+        intervals have to hold the truth. A loss at the limit may pass in at most 5 of 100."""
         chance = random.Random(1)
-        truth, runs = 0.02, 400
-
-        def signed(share: float) -> list[tuple[float, float]]:
-            found: list[tuple[float, float]] = []
-            for session in range(5):
-                here = share + chance.gauss(0, 0.03)
-                times = range(session * 250, min(1200, (session + 1) * 250))
-                found += [(at, float(chance.random() >= here)) for at in times]
-            return found
-
-        def blocks(share: float) -> evidence.TimeBlocks:
-            return evidence.in_time_blocks(signed(share), 0, 1200)
-
-        held = 0
+        runs = 1500
+        by_chance = (2 / 9 / 625) ** 0.5
+        held = passed = 0
         for _ in range(runs):
-            loss = evidence.signature_loss([(blocks(0.2), blocks(0.2 + truth)) for _ in range(3)])
-            assert loss is not None
-            held += loss.low <= truth <= loss.high
-        self.assertGreater(held / runs, 0.91)
+            losses: list[float] = []
+            truth, good, decided = evidence.SIGNATURE_LIMIT + 1e-9, True, False
+            for _ in range(evidence.LOOKS):
+                for _ in range(evidence.PAIRS_PER_LOOK):
+                    quiet, loaded = (
+                        chance.gauss(0, 0.013) + chance.gauss(0, by_chance) for _ in range(2)
+                    )
+                    losses.append(truth + loaded - quiet)
+                interval = evidence.Interval.of(losses)
+                assert interval is not None
+                good = good and interval.low <= truth <= interval.high
+                decided = decided or interval.good() is True
+            held += good
+            passed += decided
+        self.assertGreater(held / runs, 0.945)
         self.assertLess(held / runs, 0.985)
+        self.assertLess(passed / runs, 0.05)
+
+    def test_room_on_the_disk(self):
+        self.assertAlmostEqual(evidence.space_needed(50, 100, 2), 290)
+        self.assertEqual(evidence.space_needed(50, 100, -1), 50)
+
+
+class HeightsAndVotes(unittest.TestCase):
+    @staticmethod
+    def consensus() -> evidence.Consensus:
+        found = evidence.Consensus()
+
+        def event(name: str, at: float, kind: str, **more: Any):
+            line = {"id": "s", "events": [{"ts": at, "event": {"@type": kind, **more}}]}
+            found.read(name, json.dumps({"@type": "consensus.stats.events", **line}).encode())
+
+        for slot in range(1, 11):
+            block = {"id": {"workchain": -1, "seqno": 100 + slot}}
+            for name in ("v1", *OTHERS):
+                at = {"id": {"slot": slot}}
+                event(name, slot, "consensus.stats.candidateReceived", block=block, **at)
+                # Nobody says anything of the seventh block.
+                if slot != 7:
+                    event(name, slot + 0.2, "consensus.stats.blockAccepted", **at)
+                if name != "v1" or slot % 2:
+                    vote = {"@type": "consensus.simplex.finalizeVote", **at}
+                else:
+                    vote = {"@type": "consensus.simplex.skipVote", "slot": slot}
+                event(name, slot + 0.1, "consensus.simplex.stats.voted", vote=vote)
+        return found
+
+    def test_no_height_is_left_out(self):
+        found = self.consensus().masterchain(0, 20)
+        self.assertEqual(list(found), list(range(101, 111)))
+        self.assertIsNone(found[107])
+        self.assertEqual(found[101], ("s", 1))
+        self.assertEqual(self.consensus().masterchain(50, 60), {})
+
+    def test_final_votes(self):
+        found = self.consensus()
+        self.assertEqual(sorted(slot for _, slot in found.decided["v1"]), [1, 3, 5, 7, 9])
+        self.assertEqual(len(found.decided["v2"]), 10)
+        self.assertFalse(found.voted["v1"])
+        self.assertEqual(found.unread, 0)
+
+    def test_forget(self):
+        found = self.consensus()
+        before = found.masterchain(8, 20)
+        found.forget(8)
+        self.assertEqual(found.masterchain(0, 20), before)
+        for left in (found.accepted, found.blocks, found.received["v1"], found.decided["v2"]):
+            self.assertEqual(sorted(slot for _, slot in left), [8, 9, 10])
+
+
+class PackagesThatGrow(unittest.TestCase):
+    def test_each_entry_once(self):
+        data, _ = Archives.packed(b"one", b"two", b"three")
+        every = [name for name, _ in evidence.package(data)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "archive" / "a.pack"
+            path.parent.mkdir()
+            growing = evidence.Growing(Path(directory))
+            found: list[str] = []
+            for end in (0, 3, 4, 10, 200, len(data) - 1, len(data), len(data)):
+                _ = path.write_bytes(data[:end])
+                new = [name for name, _ in growing.entries()]
+                self.assertEqual(new, every[len(found) : len(found) + len(new)])
+                found += new
+            self.assertEqual(found, every)
+            # It is removed by the node, and another one comes.
+            path.unlink()
+            _ = path.with_name("b.pack").write_bytes(data)
+            self.assertEqual([name for name, _ in growing.entries()], every)
+
+    def test_what_is_no_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _ = (Path(directory) / "a.pack").write_bytes(b"something else")
+            self.assertEqual(list(evidence.Growing(Path(directory)).entries()), [])
 
 
 class Archives(unittest.TestCase):

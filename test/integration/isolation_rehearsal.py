@@ -4,7 +4,8 @@
 Run A enters the isolation, keeps it for over an hour, moves a validator, and takes away the
 relays, the download sources and the majority. Run B restarts and pauses validators, lets them
 catch up from inside, and changes the validator set. Run C asks one isolated validator for as many
-archives as it gives, and looks whether it still takes its part in the consensus.
+archives as it gives, and looks whether it still takes its part in the consensus. Run D does the
+same in many short periods, and counts in how many final certificates its signature is missing.
 
 Every node has a network namespace. Nothing leads out of them, and nothing outside is touched:
 all of it, the processes included, is gone when the driver ends or is killed. Only the run
@@ -37,7 +38,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -47,19 +48,24 @@ from contract import WalletV1, WalletV1Blueprint
 from isolation_evidence import (
     INTERVAL,
     LONGEST_GAP,
-    MOST_PAIRS,
-    PAIRS,
+    ORDER_SEED,
+    PAIR_SECONDS,
+    PAIRS_PER_LOOK,
     SIGNATURE_LIMIT,
+    SIGNATURE_PERIOD,
+    SIGNATURE_SETTLE,
     Chain,
     Consensus,
     Counters,
+    Growing,
     Lacking,
     Look,
+    Pair,
     Returns,
     Row,
     Stopped,
     Tail,
-    TimeBlocks,
+    Tally,
     Watch,
     all_sent,
     announce_parent,
@@ -68,15 +74,17 @@ from isolation_evidence import (
     block_ids,
     compare,
     grown,
-    in_time_blocks,
     judge_signatures,
     namespaces,
     none_sent,
-    package,
     pairs_to_add,
     prove_own_world,
+    quiet_first,
     read_parent,
+    share_of,
     signature_loss,
+    space_needed,
+    tally,
 )
 from pq_mixed_election_rehearsal import (
     ROOT,
@@ -118,8 +126,14 @@ METRICS_PORT = 9100
 RPC_PORT = 9200
 
 GIB = 2**30
-FREE_TO_START = 70 * GIB
 FREE_TO_GO_ON = 50 * GIB
+# What a network with load writes in a second, at most, until a run has measured it.
+GROWTH = 8 * GIB / 3600
+# Run D begins only if there is room for its first look, after half an hour of preparation.
+FREE_TO_START = {
+    **dict.fromkeys("abc", 70 * GIB),
+    "d": space_needed(FREE_TO_GO_ON, 1800 + PAIRS_PER_LOOK * PAIR_SECONDS, GROWTH),
+}
 
 # Of the node.
 SETTLE = 600
@@ -127,16 +141,18 @@ FRESH = 60
 # Of the rehearsal, in seconds.
 RECORD_LIFETIME = 3600
 HALT = 300
-FIRST_SET = {"a": 5 * 3600, "b": 9000, "c": 12 * 3600}
+FIRST_SET = {"a": 5 * 3600, "b": 9000, "c": 5 * 3600, "d": 20 * 3600}
 LATER_SETS = 2700
 ELECTION_OPENS = 1380
 ELECTION_CLOSES = 780
 
-# Of run C. The way of a validator to the others, and what the default limits let it send of it.
+# Of runs C and D. The way of a validator to the others, and what the default limits let it send of it.
 UPLINK = 1_000_000_000 / 8
 DELAY = ("limit", "20000", "delay", "20ms")
 HEAVY_ALLOWANCE = 64
 PERIOD = 1200
+PAIRS = 3
+OTHER_THREE = ("v2", "v3", "v4")
 # What each of the four asks for in a second. A quarter of the allowance is 16 slices, and 24 of
 # all kinds; so some of each kind have to be refused.
 ASKED = {"masterchain": 5, "shard": 13, "blocks": 5}
@@ -158,6 +174,36 @@ NEEDED_TO_STAY = frozenset(
         "internal-sources",
     )
 )
+
+
+def free_space(path: Path) -> int:
+    disk = os.statvfs(path)
+    return disk.f_bavail * disk.f_frsize
+
+
+def size_of(directory: Path) -> int:
+    total = 0
+    for at, _, names in os.walk(directory):
+        for name in names:
+            # The nodes remove files of their own.
+            with suppress(OSError):
+                total += os.lstat(os.path.join(at, name)).st_blocks * 512
+    return total
+
+
+@dataclass
+class Seen:
+    """What the logs say of one period of run D."""
+
+    start: float
+    end: float
+    # Of the uplink of v1.
+    sent: float
+    # The masterchain blocks, and for which of them v1 cast its final vote.
+    heights: list[int]
+    voted: list[int]
+    # How long after the first of the three others, in seconds.
+    late: list[float]
 
 
 # The network.
@@ -405,12 +451,14 @@ class IsolationRehearsal(Rehearsal):
         self.kind: str = run
         self.with_red: bool = with_red
         self.test_engine: Path | None = test_engine
-        self.seats: list[str] = [f"v{i + 1}" for i in range({"a": 6, "b": 7, "c": 4}[run])]
+        self.seats: list[str] = [f"v{i + 1}" for i in range({"a": 6, "b": 7, "c": 4, "d": 4}[run])]
         self.genesis_seats: list[str] = self.seats[:6]
-        self.relays: list[str] = ["r1"] if run == "c" else ["r1", "r2"]
+        # Runs C and D: one validator under load, on a network with delay.
+        self.under_load: bool = run in ("c", "d")
+        self.relays: list[str] = ["r1"] if self.under_load else ["r1", "r2"]
         # Nodes with a certificate for the internal overlays. The first one is a part of the load.
-        self.clients: list[str] = ["c1", "c2"] if run == "c" else []
-        self.loaders: list[str] = ["v2", "v3", "v4", "c1"] if run == "c" else []
+        self.clients: list[str] = {"c": ["c1", "c2"], "d": ["c1"]}.get(run, [])
+        self.loaders: list[str] = [*OTHER_THREE, "c1"] if self.under_load else []
         self.outsiders: list[str] = [*self.relays, *self.clients]
         self.space: Namespaces = Namespaces(["d1", "d2", *self.seats, *self.outsiders, "p"])
         self.machines: dict[str, Machine] = {}
@@ -430,13 +478,19 @@ class IsolationRehearsal(Rehearsal):
         self.last_unmet: dict[str, list[str]] = {}
         self.entered: dict[str, float] = {}
         self.nobody_returned: bool | None = None
-        # Of run C.
+        # Of runs C and D.
         self.more_options: dict[str, list[str]] = {}
         self.consensus: Consensus = Consensus()
         self.looks: list[tuple[float, str, int]] = []
         self.full: list[int] = []
         self.quiet_look: Look | None = None
-        self.pairs: list[tuple[TimeBlocks, TimeBlocks] | None] = []
+        self.loading: bool = False
+        self.load_changed: float = 0
+        # Quiet and loaded. None: that pair was not measured.
+        self.seen: list[tuple[Seen, Seen] | None] = []
+        self.stores: dict[str, Growing] = {}
+        # Of each of the others: the height, and whose signatures are in the certificate.
+        self.certificates: dict[str, dict[int, list[str]]] = {name: {} for name in OTHER_THREE}
         # Of the event loop that runs the rehearsal, so made inside it.
         self.stopped: asyncio.Future[Stopped] = asyncio.get_running_loop().create_future()
         self.heights: TextIO = (out / "heights.log").open("w", buffering=1)
@@ -492,7 +546,7 @@ class IsolationRehearsal(Rehearsal):
         if name in (*self.loaders, *self.clients):
             env[LOAD] = str(self.orders_of(name))
         args += self.more_options.get(name, [])
-        threads = 4 if self.kind == "c" and name in self.seats else 1
+        threads = 4 if self.under_load and name in self.seats else 1
         return StartOptions(threads=threads, verbosity=2, args=args, env=env)
 
     def orders_of(self, name: str) -> Path:
@@ -677,8 +731,7 @@ class IsolationRehearsal(Rehearsal):
                 pid = machine.node.process_id
                 if machine.running and pid is not None and not Path(f"/proc/{pid}").exists():
                     self.stop_with(Stopped(f"{machine.name} ended by itself"))
-            free = os.statvfs(self.out)
-            if free.f_bavail * free.f_frsize < FREE_TO_GO_ON:
+            if free_space(self.out) < FREE_TO_GO_ON:
                 self.stop_with(Stopped("less than 50 GB free"))
             for chain in (-1, 0):
                 grew = self.chain.grew[chain]
@@ -830,7 +883,7 @@ class IsolationRehearsal(Rehearsal):
         async def one(wallet: WalletV1) -> float | None:
             body = begin_cell().store_bytes(secrets.token_bytes(8)).end_cell()
             if large:
-                parts = [body] * (4 if self.kind == "c" else 1)
+                parts = [body] * (4 if self.under_load else 1)
                 for _ in range(40):
                     parts = [
                         begin_cell()
@@ -999,13 +1052,15 @@ class IsolationRehearsal(Rehearsal):
         if self.kind == "a" and self.test_engine is not None:
             self.space.engines["v4"] = self.test_engine
             self.write_sources(*self.seats)
-        if self.kind == "c" and self.test_engine is not None:
+        if self.under_load and self.test_engine is not None:
             for name in (*self.loaders, *self.clients):
                 self.space.engines[name] = self.test_engine
             for name in (*self.seats, *self.outsiders):
                 self.space.delay(name, *(("rate", "1gbit") if name in self.seats else ()))
             for name in self.seats:
                 self.machines[name].consensus = self.consensus
+            for name in OTHER_THREE:
+                self.stores[name] = Growing(self.machines[name].node.directory)
 
         for dht in self.dhts.values():
             await dht.run(StartOptions(threads=1, verbosity=1))
@@ -1038,7 +1093,7 @@ class IsolationRehearsal(Rehearsal):
         for pool in pools:
             await self.deploy(pool.state_init, POOL_FUNDS)
         for blueprint in [WalletV1Blueprint(0) for _ in range(0 if self.kind == "b" else 24)]:
-            await self.fund(blueprint, (100 if self.kind == "c" else 5) * TOS)
+            await self.fund(blueprint, (100 if self.under_load else 5) * TOS)
             self.users.append(blueprint.materialize(self.client))
 
         self.configure(make_private_dir("isolation-rehearsal"), RPC_PORT)
@@ -1658,11 +1713,11 @@ class IsolationRehearsal(Rehearsal):
         await self.isolated(self.seats, written, SETTLE + 400)
         await self.all_off(self.row("B8"), [n for n in self.seats if n != "v2"], "v2")
 
-    # Run C.
+    # Runs C and D.
 
-    async def c0_enter(self):
+    async def c0_enter(self, name: str = "C0"):
         """Isolates all, and meanwhile fills the chain: an empty block gives no full slices."""
-        row = self.row("C0")
+        row = self.row(name)
         for seat in range(len(self.seats)):
             await self.set_address(seat, self.address(seat))
         first = self.chain.best[-1] // ARCHIVE + 1
@@ -1680,8 +1735,8 @@ class IsolationRehearsal(Rehearsal):
             await filling
         finally:
             filling.cancel()
-        for name, (left, _) in times.items():
-            row.within(f"{name}, from auto to leaving", left - since, SETTLE - 5, SETTLE + 60)
+        for seat_name, (left, _) in times.items():
+            row.within(f"{seat_name}, from auto to leaving", left - since, SETTLE - 5, SETTLE + 60)
         self.full = [n * ARCHIVE for n in range(first, first + ARCHIVES)]
 
         async def stored():
@@ -1736,65 +1791,22 @@ class IsolationRehearsal(Rehearsal):
                 total.update(counts)
         return dict(total)
 
-    def reached(self, row: Row, look: Look, start: float, end: float) -> bool:
+    @staticmethod
+    def load_checks(
+        sent: float, counts: Mapping[str, int] | None, start: float, end: float
+    ) -> list[tuple[str, str, str, bool | None]]:
         """Whether the load was one. If not, nothing follows from the rest."""
-        counts = self.asked(start, end)
-        sent = look.sent >= 0.8
-        row.check("share of the uplink used", f"{look.sent:.3f}", "at least 0.8", sent or None)
         # A refused slice is not answered. More than the allowance was asked for, so some were.
         heavy = medium = False
         if counts is not None:
             most = HEAVY_ALLOWANCE * (end - start)
             heavy = counts["slices asked"] > most and counts["slices failed"] > 0
             medium = counts["blocks empty"] > 0
-        row.check(
-            "slices and blocks refused",
-            counts or "not known",
-            "some of each",
-            (heavy and medium) or None,
-        )
-        return sent and heavy and medium
-
-    def signed(self, start: float, end: float) -> list[tuple[float, float]] | None:
-        """When each final masterchain block of that time was accepted, and in how many of the
-        stores of the others its proof carries the signature of v1. The store of v1 itself always
-        has it."""
-        heights: dict[int, float] = {}
-        for slot, at in self.consensus.accepted.items():
-            block = self.consensus.blocks.get(slot)
-            if block and block[0] == -1 and start <= at <= end:
-                heights[block[1]] = min(at, heights.get(block[1], at))
-        stores: dict[int, list[bool]] = {}
-        wanted = self.pools[0].hash_part
-        for name in self.others("v1"):
-            seen: set[int] = set()
-            for path in sorted(self.machines[name].node.directory.rglob("*.pack")):
-                if path.stat().st_size < 8 or "_8000000000000000" in path.name:
-                    continue
-                for entry, content in self.entries_so_far(path):
-                    match = re.match(r"proof_\(-1,[0-9a-f]+,(\d+)\)", entry)
-                    if not match or int(match[1]) not in heights or int(match[1]) in seen:
-                        continue
-                    seen.add(int(match[1]))
-                    stores.setdefault(int(match[1]), []).append(wanted in self.signers(content))
-        if sum(map(len, stores.values())) < 0.95 * 3 * len(heights):
-            return None
-        return [(heights[n], sum(signed) / len(signed)) for n, signed in stores.items()]
-
-    @staticmethod
-    def entries_so_far(path: Path) -> Iterable[tuple[str, bytes]]:
-        """The node may still be writing the last entry."""
-        with suppress(ValueError):
-            yield from package(path.read_bytes())
-
-    @staticmethod
-    def signers(proof: bytes) -> set[bytes]:
-        """The last reference of a proof is the set of signatures, by the ids of the validators."""
-        signatures = Cell.one_from_boc(proof).refs[-1].begin_parse()
-        if signatures.load_uint(8) != 0x13:
-            raise Stopped("a proof has another kind of signatures")
-        signatures.load_bits(32 + 32 + 32 + 64)
-        return {value.load_bytes(32) for value in (signatures.load_dict(16) or {}).values()}
+        shown = str(counts) if counts else "not known"
+        return [
+            ("share of the uplink used", f"{sent:.3f}", "at least 0.8", sent >= 0.8 or None),
+            ("slices and blocks refused", shown, "some of each", (heavy and medium) or None),
+        ]
 
     async def look(self, start: float, end: float, sent: int) -> Look:
         """What happened to v1 and to the network in that time."""
@@ -1831,50 +1843,212 @@ class IsolationRehearsal(Rehearsal):
             self.end_load()
         look = await self.look(*loaded)
         self.quiet_look = await self.look(*quiet)
-        reached = self.reached(row, look, *loaded[:2])
+        for check in self.load_checks(look.sent, self.asked(*loaded[:2]), *loaded[:2]):
+            row.check(*check)
         for what, measured, limit, good in compare(self.quiet_look, look):
             row.check(what, measured, limit, good)
         gone = self.leavers(self.seats, begun)
         row.check("returns", gone, "none", gone.none)
-        # The signatures are judged for all pairs together, see c5_signatures.
-        signed = [
-            None if found is None else in_time_blocks(found, start, end)
-            for start, end, _ in (quiet, loaded)
-            for found in [self.signed(start, end)]
-        ]
-        without, under = signed
-        if reached and without is not None and under is not None:
-            self.pairs.append((without, under))
-        else:
-            self.pairs.append(None)
-        self.note(f"{name}: time blocks (missing signatures, blocks): {signed}")
 
-    async def c5_signatures(self):
-        """More pairs until it is decided or there are as many as were allowed beforehand."""
-        row = self.row("C5")
-        while more := pairs_to_add(len(self.pairs), signature_loss(self.pairs)):
-            self.note(f"not decided after {len(self.pairs)} pairs: {signature_loss(self.pairs)}")
-            for number in range(len(self.pairs) + 1, len(self.pairs) + more + 1):
-                name = f"C{number + 2}"
-                title = f"20 minutes of load, pair {number} of at most {MOST_PAIRS}"
-                self.rows_by_name[name] = Row(name, title)
-                begun = time.time()
-                await self.c_pair(name)
-                self.judge_the_watch([name], begun, time.time())
-                self.row(name).finished = True
-        loss = signature_loss(self.pairs)
-        limit = f"95 % interval within +{SIGNATURE_LIMIT}; beyond it is a failure"
-        what = (
-            f"final blocks without its signature, more with load, mean of {len(self.pairs)} pairs"
+    async def d_signatures(self):
+        """Pairs of short periods until the loss of signatures is decided, or there are as many as
+        were laid down, or the disk has no room for more."""
+        row = self.row("D1")
+        begun, before = time.time(), size_of(self.out)
+        order = quiet_first()
+        (self.out / "order.json").write_text(json.dumps({"seed": ORDER_SEED, "quiet": order}))
+        growth, why = GROWTH, ""
+        while not why and (more := pairs_to_add(self.pairs())):
+            done = len(self.seen)
+            if done:
+                self.note(f"not decided after {done} pairs: {self.loss()}")
+                growth = (size_of(self.out) - before) / (time.time() - begun)
+            why = self.no_room(more) if not self.room_for(more, growth) else ""
+            if not why:
+                self.note(f"pairs {done + 1} to {done + more} begin")
+                why = await self.d_pairs(order[done : done + more])
+                await self.find_the_rest()
+        self.write_look()
+        if why:
+            row.check("the pairs that were laid down", why, "all of them", None)
+        gone = self.leavers(self.seats, begun)
+        row.check("returns", gone, "none", gone.none)
+        pairs = self.pairs()
+        row.check(
+            f"final certificates without its signature, more with load, mean of {len(pairs)} pairs",
+            self.loss(),
+            f"the interval within +{SIGNATURE_LIMIT}; beyond it is a failure",
+            judge_signatures(pairs),
         )
-        row.check(what, loss or "a pair was not measured", limit, judge_signatures(loss))
-        # The same data, but without its signature in one block out of twenty.
-        worse = [
-            pair and (pair[0], [(min(m + n / 20, n), n) for m, n in pair[1]]) for pair in self.pairs
-        ]
-        loss = signature_loss(worse)
-        caught = None if loss is None else judge_signatures(loss) is False
-        row.red("5 % of the blocks without its signature in addition", loss or "nothing", caught)
+        for number, what in enumerate(("without load", "with load")):
+            whole = sum((pair[number] for pair in pairs if pair), Tally())
+            late = [late for pair in self.seen if pair for late in pair[number].late]
+            row.tell(f"its final votes {what}", self.votes(whole, late))
+        # The same data, but without its signature in one certificate out of twenty.
+        worse = [pair and (pair[0], pair[1].without_signatures(0.05)) for pair in pairs]
+        verdict = judge_signatures(worse)
+        row.red(
+            "5 % of the certificates without its signature in addition",
+            self.loss(worse),
+            None if verdict is None else not verdict,
+        )
+
+    @staticmethod
+    def votes(whole: Tally, late: Sequence[float]) -> str:
+        if not whole.total:
+            return "not known"
+        text = (
+            f"in the certificate {whole.counted / whole.total:.4f}, "
+            f"cast but not among the three {whole.late / whole.total:.4f}, "
+            f"not cast {whole.silent / whole.total:.4f}, "
+            f"certificate not found {whole.unknown / whole.total:.4f}"
+        )
+        if late:
+            middle, most = share_of(late, 0.5) or 0, share_of(late) or 0
+            text += f"; after the first vote of the others: {middle:.4f} s, p95 {most:.4f} s"
+        return text
+
+    def loss(self, pairs: Sequence[Pair] | None = None) -> str:
+        found = signature_loss(self.pairs() if pairs is None else pairs)
+        if found is None:
+            return "not measured"
+        low, high = map(str, found)
+        return low if low == high else f"{low} or {high}, by what the missing certificates hold"
+
+    def pairs(self) -> list[Pair]:
+        """From what the stores have shown until now."""
+
+        def one(seen: Seen) -> Tally:
+            stores = (
+                {height: "v1" in names for height, names in found.items()}
+                for found in self.certificates.values()
+            )
+            return tally(seen.heights, seen.voted, stores)
+
+        return [pair and (one(pair[0]), one(pair[1])) for pair in self.seen]
+
+    def room_for(self, pairs: int, growth: float) -> bool:
+        needed = space_needed(FREE_TO_GO_ON, pairs * PAIR_SECONDS, growth)
+        free = free_space(self.out)
+        self.note(f"{free / GIB:.1f} GiB free, {needed / GIB:.1f} needed for {pairs} pairs")
+        return free >= needed
+
+    def no_room(self, pairs: int) -> str:
+        return f"no room on the disk for {pairs} more after {len(self.seen)}; the data are kept"
+
+    def switch_load(self, on: bool):
+        if on != self.loading:
+            self.begin_load() if on else self.end_load()
+            self.loading, self.load_changed = on, time.time()
+
+    async def d_pairs(self, order: Sequence[bool]) -> str:
+        """Why it ended early, if it did. What a pair has shown is read while the next settles."""
+        ended = time.time()
+        try:
+            for place, quiet in enumerate(order):
+                if not self.room_for(1, GROWTH):
+                    return self.no_room(1)
+                found: dict[bool, tuple[float, float, int]] = {}
+                for loaded in (not quiet, quiet):
+                    self.switch_load(loaded)
+                    await self.until(max(ended, self.load_changed) + SIGNATURE_SETTLE)
+                    found[loaded] = await self.measure(SIGNATURE_PERIOD)
+                    ended = found[loaded][1]
+                self.switch_load(place + 1 < len(order) and not order[place + 1])
+                # The validators write their session logs with a delay.
+                await self.until(ended + 30)
+                if problem := await self.d_seen(quiet, found):
+                    return problem
+        finally:
+            self.switch_load(False)
+        return ""
+
+    async def d_seen(self, quiet: bool, found: Mapping[bool, tuple[float, float, int]]) -> str:
+        """Takes down one pair. What is kept of it is all that the verdict needs."""
+        number = len(self.seen) + 1
+        self.seen.append(None)
+        machines = [self.machines[name] for name in self.seats]
+        for machine in machines:
+            machine.read_logs()
+        if self.consensus.unread or not all(machine.sessions.complete for machine in machines):
+            return f"a session log has a hole in pair {number}"
+        both: list[Seen] = []
+        for loaded in (False, True):
+            start, end, sent = found[loaded]
+            slots = self.consensus.masterchain(start, end)
+            decided = self.consensus.decided
+            voted: list[int] = []
+            late: list[float] = []
+            for height, slot in slots.items():
+                if slot is None or slot not in decided["v1"]:
+                    continue
+                voted.append(height)
+                if first := [decided[name][slot] for name in OTHER_THREE if slot in decided[name]]:
+                    late.append(decided["v1"][slot] - min(first))
+            share = sent / (UPLINK * (end - start))
+            both.append(Seen(start, end, share, list(slots), voted, late))
+        problems = [] if both[0].heights and both[1].heights else ["no blocks"]
+        start, end, _ = found[True]
+        counts = await asyncio.to_thread(self.asked, start, end)
+        for what, measured, limit, good in self.load_checks(both[1].sent, counts, start, end):
+            if not good:
+                problems.append(f"{what}: {measured} ({limit})")
+        record = {
+            "pair": number,
+            "quiet_first": quiet,
+            "quiet": asdict(both[0]),
+            "loaded": asdict(both[1]),
+            "load": counts,
+            "problems": problems,
+        }
+        with (self.out / "pairs.jsonl").open("a") as file:
+            _ = file.write(json.dumps(record) + "\n")
+        await self.read_certificates()
+        # A minute, for what is in the logs only now.
+        self.consensus.forget(min(start, found[False][0]) - 60)
+        if problems:
+            return f"pair {number} was not measured: {'; '.join(problems)}"
+        self.seen[-1] = (both[0], both[1])
+        return ""
+
+    async def read_certificates(self):
+        """Whose signatures are in the certificates that the three others have stored since."""
+        members = {pool.hash_part: name for pool, name in zip(self.pools, self.seats, strict=True)}
+
+        def new(name: str) -> dict[int, list[str]]:
+            found: dict[int, list[str]] = {}
+            for entry, content in self.stores[name].entries():
+                if match := re.match(r"proof_\(-1,[0-9a-f]+,(\d+)\)", entry):
+                    if int(match[1]) not in self.certificates[name]:
+                        found[int(match[1])] = sorted(members[v] for v in self.signers(content))
+            return found
+
+        for name in OTHER_THREE:
+            found = await asyncio.to_thread(new, name)
+            self.certificates[name].update(found)
+            with (self.out / "certificates.jsonl").open("a") as file:
+                for height, names in found.items():
+                    _ = file.write(json.dumps([name, height, names]) + "\n")
+
+    async def find_the_rest(self):
+        """Certificates that were not there yet are looked for once more. What is still missing
+        goes into the bounds."""
+        if any(pair and any(tally.unknown for tally in pair) for pair in self.pairs()):
+            await self.until(time.time() + 60)
+            await self.read_certificates()
+
+    def write_look(self):
+        pairs = [pair and [asdict(tally) for tally in pair] for pair in self.pairs()]
+        (self.out / "tallies.json").write_text(json.dumps(pairs, indent=1) + "\n")
+
+    @staticmethod
+    def signers(proof: bytes) -> set[bytes]:
+        """The last reference of a proof is the set of signatures, by the ids of the validators."""
+        signatures = Cell.one_from_boc(proof).refs[-1].begin_parse()
+        if signatures.load_uint(8) != 0x13:
+            raise Stopped("a proof has another kind of signatures")
+        signatures.load_bits(32 + 32 + 32 + 64)
+        return {value.load_bytes(32) for value in (signatures.load_dict(16) or {}).values()}
 
     async def c4_archives(self):
         row = self.row("C4")
@@ -1959,7 +2133,7 @@ class IsolationRehearsal(Rehearsal):
             if good is False
         ]
         for name, row in self.rows_by_name.items():
-            if name not in ("C0", "C4", "C5"):
+            if name not in ("C0", "C4"):
                 row.red("ten times the allowance", broken or "no limit broken", bool(broken))
 
     # The run.
@@ -1996,9 +2170,16 @@ class IsolationRehearsal(Rehearsal):
             return [
                 (self.c0_enter, {"C0": "isolated, with full archives to give"}),
                 *pairs,
-                (self.c5_signatures, {"C5": "its signatures, over all pairs"}),
                 (self.c4_archives, {"C4": "whole archives under the load"}),
                 *([(self.c_too_much, {})] if self.with_red else []),
+            ]
+        if self.kind == "d":
+            return [
+                (
+                    functools.partial(self.c0_enter, "D0"),
+                    {"D0": "isolated, with full archives to give"},
+                ),
+                (self.d_signatures, {"D1": "its signatures under the load"}),
             ]
         return [
             (self.b0_enter, {"B0": "entering together"}),
@@ -2089,6 +2270,8 @@ class IsolationRehearsal(Rehearsal):
             lines.append("not an acceptance: the red controls were not run")
         else:
             lines.append("ISOLATION_REHEARSAL_FAILED")
+        if self.kind == "c":
+            lines.append("not an acceptance under load: run D decides on the signatures")
         text = "\n".join(lines)
         (self.out / "result.txt").write_text(text + "\n")
         document = {
@@ -2152,7 +2335,7 @@ def contains(path: Path, text: bytes) -> bool:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", choices=("a", "b", "c"), required=True)
+    parser.add_argument("--run", choices=("a", "b", "c", "d"), required=True)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--tosctl", type=Path, required=True)
     parser.add_argument("--stake-order-tool", type=Path, required=True)
@@ -2160,7 +2343,7 @@ def main():
         "--test-engine",
         type=Path,
         help="the validator engine built with TOS_INTERNAL_SOURCE_FAULT_INJECTION, for v4 of run a, "
-        "and with TOS_ARCHIVE_LOAD_CLIENT, for the nodes that make the load of run c",
+        "and with TOS_ARCHIVE_LOAD_CLIENT, for the nodes that make the load of runs c and d",
     )
     parser.add_argument("--out", type=Path, required=True, help="a new directory")
     parser.add_argument("--red-controls", action="store_true", help="run the red controls too")
@@ -2169,10 +2352,10 @@ def main():
     engine = build / "validator-engine/validator-engine"
     test_engine = args.test_engine and args.test_engine.resolve()
     if (args.run != "b") != (test_engine is not None):
-        parser.error("runs a and c need --test-engine, and run b must not have it")
+        parser.error("runs a, c and d need --test-engine, and run b must not have it")
     enter_namespaces()
 
-    wanted = LOAD if args.run == "c" else SOURCES
+    wanted = SOURCES if args.run == "a" else LOAD
     if test_engine is not None and not contains(test_engine, wanted.encode()):
         parser.error("the test engine was built without the switch for this run")
     if contains(engine, SOURCES.encode()) or contains(engine, LOAD.encode()):
@@ -2185,9 +2368,8 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         parser.error("another run is going on")
-    free = os.statvfs(out.parent)
-    if free.f_bavail * free.f_frsize < FREE_TO_START:
-        parser.error("less than 70 GB free")
+    if free_space(out.parent) < FREE_TO_START[args.run]:
+        parser.error(f"less than {FREE_TO_START[args.run] / GIB:.0f} GiB free")
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     out.mkdir()
