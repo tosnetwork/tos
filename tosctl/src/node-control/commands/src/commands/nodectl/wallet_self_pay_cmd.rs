@@ -180,7 +180,7 @@ fn identity_schema(profile: Profile) -> &'static str {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Identity {
-    schema: String,
+    pub(super) schema: String,
     name: String,
     pub(super) address: String,
     global_id: i32,
@@ -247,6 +247,7 @@ pub(super) fn read_identity(path: &Path) -> anyhow::Result<Identity> {
         u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_IDENTITY_BYTES),
         "Quantum identity file exceeds {MAX_IDENTITY_BYTES} bytes"
     );
+    ensure!(!bytes.is_empty(), "Quantum identity file is empty");
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -359,6 +360,23 @@ fn birth_from_master(
     })
 }
 
+/// An identity file whose stated address is not the one its birth identity produces.
+#[derive(Debug)]
+pub(super) struct AddressMismatch {
+    /// The address that the wallet id, the network and the two birth keys produce.
+    pub(super) derived: String,
+    /// The address as the file states it. Nothing has checked its form.
+    pub(super) stated: String,
+}
+
+impl std::fmt::Display for AddressMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Quantum identity address mismatch")
+    }
+}
+
+impl std::error::Error for AddressMismatch {}
+
 fn identity_address(birth: &Birth) -> anyhow::Result<String> {
     Ok(wallet_self_pay::address(&birth.build()?)?.to_string())
 }
@@ -379,7 +397,10 @@ impl Identity {
             primary_key: hex::decode(&self.primary_key).context("invalid PRIMARY key hex")?,
             rescue_key: fixed_hex(&self.rescue_key, "rescue key")?,
         };
-        ensure!(identity_address(&birth)? == self.address, "Quantum identity address mismatch");
+        let derived = identity_address(&birth)?;
+        if derived != self.address {
+            return Err(AddressMismatch { derived, stated: self.address.clone() }.into());
+        }
         Ok(birth)
     }
 }

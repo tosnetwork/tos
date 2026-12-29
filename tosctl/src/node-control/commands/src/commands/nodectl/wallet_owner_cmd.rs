@@ -21,11 +21,16 @@
 //! uninitialized after this machine knew other keys for it, is never deployed. And a
 //! proven state that shows requests which the signing ledger did not sign stops `sign`
 //! until the owner has decided, in words that the ledger records.
+//!
+//! `check-identity` reads one public identity file and nothing else, and prints the
+//! address that the file's birth identity produces. It is the check to make before a
+//! wallet is funded at the address its identity file states.
 
 use super::wallet_self_pay_cmd::{
-    AuthorityRecord, CandidateRecord, Identity, SUCCESSOR_SCHEMA, Successor, bind_submission_pin,
-    check_auth_policy, check_chain, create_successor, fixed_hex, key_id, payment_fee_reserve,
-    primary_role, read_identity, replace_identity, require_payment_balance, unused_output,
+    AddressMismatch, AuthorityRecord, CandidateRecord, Identity, SUCCESSOR_SCHEMA, Successor,
+    bind_submission_pin, check_auth_policy, check_chain, create_successor, fixed_hex, key_id,
+    payment_fee_reserve, primary_role, read_identity, replace_identity, require_payment_balance,
+    unused_output,
 };
 use anyhow::{Context, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -165,6 +170,16 @@ enum OwnerAction {
     /// Online: for a frozen wallet, check a kept state against the frozen hash and write
     /// the file that a transfer from any funded wallet carries to restore the account
     RestoreState(RestoreStateCmd),
+    /// Anywhere: check a public identity file in itself and print the address its keys
+    /// give. Reads that one file; needs no configuration, vault, ledger or network
+    CheckIdentity(CheckIdentityCmd),
+}
+
+#[derive(Clone, clap::Args)]
+struct CheckIdentityCmd {
+    /// The wallet's public identity file.
+    #[arg(long)]
+    quantum_identity: PathBuf,
 }
 
 #[derive(Clone, clap::Args)]
@@ -751,50 +766,233 @@ fn canonical_hash(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Why an identity file does not parse, without the parser's own message: that message
+/// can quote the file, and a file named by mistake may hold a secret.
+fn identity_parse_error(error: &serde_json::Error) -> anyhow::Error {
+    use serde_json::error::Category;
+    let what = match error.classify() {
+        Category::Eof => "it ends before the identity does",
+        Category::Syntax => "it is not JSON",
+        Category::Data => "it does not have the fields of an identity file",
+        Category::Io => "it cannot be read",
+    };
+    anyhow::anyhow!("cannot read the identity file: {what}: {}", place(error))
+}
+
+/// An identity file that was checked in itself.
+struct LoadedIdentity {
+    identity: Identity,
+    wallet: OwnerWallet,
+    current: Authority,
+    candidate: Option<Candidate>,
+}
+
+/// Read an identity file and check everything that it says about itself: its format, the
+/// sizes of its keys, its pools, its authorities, and that its address is the one its
+/// birth identity produces. `check_birth` sees the birth identity before anything is
+/// built from it. `prepare`, `sign`, `submit`, `keep-state` and `restore-state` read their
+/// identity file here, and so does `check-identity`.
+fn load_identity(
+    path: &Path,
+    check_birth: impl FnOnce(&wallet_self_pay::Birth) -> anyhow::Result<()>,
+) -> anyhow::Result<LoadedIdentity> {
+    let mut identity =
+        read_identity(path).map_err(|error| match error.downcast_ref::<serde_json::Error>() {
+            Some(error) => identity_parse_error(error),
+            None => error,
+        })?;
+    let birth = identity.birth()?;
+    check_birth(&birth)?;
+    let wallet = OwnerWallet::new(birth, std::mem::take(&mut identity.pools))?;
+    identity.pools = wallet.pools().to_vec();
+    // The address follows from the initial authority alone, whatever the current one is.
+    ensure!(
+        wallet.address().to_string() == identity.address,
+        "the identity file names another wallet"
+    );
+    let read = |record: &AuthorityRecord, what: &str| {
+        wallet
+            .authority(&record.primary_key, &record.rescue_key, record.policy)
+            .with_context(|| format!("the {what} authority of the identity file is not valid"))
+    };
+    let current = match &identity.current {
+        Some(record) => read(record, "current")?,
+        None => wallet.birth().authority(),
+    };
+    let candidate = match &identity.candidate {
+        Some(record) => {
+            check_name(&record.operation, "the candidate's operation id")?;
+            ensure!(
+                canonical_hash(&record.request_hash),
+                "the candidate's request hash must be 64 lowercase hex digits"
+            );
+            let authority = read(&record.authority, "candidate")?;
+            Some(Candidate { record: record.clone(), authority })
+        }
+        None => None,
+    };
+    Ok(LoadedIdentity { identity, wallet, current, candidate })
+}
+
+/// The format of the line that `check-identity` prints.
+const CHECK_SCHEMA: &str = "tos-owner-identity-check-v1";
+/// The exit status of `check-identity` for a well-formed file whose stated address is not
+/// the one its birth identity produces. Every other refusal has the ordinary status 1.
+pub(crate) const ADDRESS_NOT_DERIVED_EXIT: u8 = 3;
+/// How much of a stated address a refusal repeats.
+const SHOWN_ADDRESS_CHARS: usize = 128;
+
+/// The refusal of `check-identity` for a file that states another address than its birth
+/// identity produces.
+#[derive(Debug)]
+pub(crate) struct AddressNotDerived {
+    derived: String,
+    stated: String,
+}
+
+impl std::fmt::Display for AddressNotDerived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The stated address is whatever the file holds, of any length.
+        let shown: String = self.stated.chars().take(SHOWN_ADDRESS_CHARS).collect();
+        let cut = if shown.len() < self.stated.len() { "..." } else { "" };
+        write!(
+            f,
+            "the identity file states the address \"{}{cut}\" but its wallet id, network and \
+             birth keys give {}",
+            plain(&shown),
+            self.derived
+        )
+    }
+}
+
+impl std::error::Error for AddressNotDerived {}
+
+/// One authority, by the fingerprints of its keys.
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct AuthorityReport {
+    primary_key_sha256: String,
+    rescue_key_sha256: String,
+    policy: u8,
+}
+
+impl AuthorityReport {
+    fn of(authority: &Authority) -> Self {
+        Self {
+            primary_key_sha256: key_fingerprint(&authority.primary_key),
+            rescue_key_sha256: key_fingerprint(&authority.rescue_key),
+            policy: authority.policy as u8,
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct PoolReport {
+    name: String,
+    initial_operator: String,
+    /// Computed from the pool code, the wallet's derived address and the initial operator.
+    address: String,
+}
+
+/// What `check-identity` prints for a file that passed, as one line of JSON. Fields are
+/// only ever added.
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct IdentityReport {
+    report: &'static str,
+    result: &'static str,
+    /// The format of the identity file. It fixes the wallet version and the algorithms.
+    schema: String,
+    wallet_version: u8,
+    algorithm: &'static str,
+    rescue_algorithm: &'static str,
+    global_id: i32,
+    /// The network tag, 32 bytes in lowercase hex.
+    namespace: String,
+    workchain: i32,
+    wallet_id: u32,
+    /// The address that the fields above and the two birth keys produce.
+    derived_address: String,
+    /// The address as the file states it. On this line it equals `derived_address`.
+    stated_address: String,
+    /// SHA-256 of the first daily key and of the first rescue key, in lowercase hex.
+    primary_key_sha256: String,
+    rescue_key_sha256: String,
+    /// Whether the file says that the wallet still obeys the keys it was created with.
+    initial_authority: bool,
+    /// The keys the file says the wallet obeys now. No proof stands behind them here.
+    current_authority: AuthorityReport,
+    /// Whether the file holds the authority of a change that is not decided.
+    candidate: bool,
+    pools: Vec<PoolReport>,
+}
+
+fn algorithm_name(profile: Profile) -> &'static str {
+    match profile {
+        Profile::MlDsa44 => "ML-DSA-44",
+        Profile::MlDsa87 => "ML-DSA-87",
+        Profile::MlDsa65 => "ML-DSA-65",
+    }
+}
+
+/// Check a public identity file in itself, with the loader that every owner order trusts.
+/// Nothing but that file is read, and nothing is written.
+fn check_identity(cmd: &CheckIdentityCmd) -> anyhow::Result<IdentityReport> {
+    let path = &cmd.quantum_identity;
+    let LoadedIdentity { identity, wallet, current, candidate } = load_identity(path, |_| Ok(()))
+        .map_err(|error| {
+        match error.downcast::<AddressMismatch>() {
+            Ok(AddressMismatch { derived, stated }) => {
+                anyhow::Error::new(AddressNotDerived { derived, stated })
+            }
+            Err(error) => error.context(format!("the identity file {path:?} is refused")),
+        }
+    })?;
+    let birth = wallet.birth();
+    let pools = wallet
+        .pools()
+        .iter()
+        .map(|pool| {
+            Ok(PoolReport {
+                name: pool.name.clone(),
+                initial_operator: pool.initial_operator.clone(),
+                address: wallet.pool_address(&pool.name)?.to_string(),
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(IdentityReport {
+        report: CHECK_SCHEMA,
+        result: "ok",
+        schema: identity.schema.clone(),
+        wallet_version: birth.profile.state_version(),
+        algorithm: algorithm_name(birth.profile),
+        rescue_algorithm: "SLH-DSA-SHA2-128s",
+        global_id: birth.global_id,
+        namespace: hex::encode(birth.namespace),
+        workchain: wallet.address().workchain_id(),
+        wallet_id: birth.wallet_id,
+        derived_address: wallet.address().to_string(),
+        stated_address: identity.address.clone(),
+        primary_key_sha256: key_fingerprint(&birth.primary_key),
+        rescue_key_sha256: key_fingerprint(&birth.rescue_key),
+        initial_authority: current == birth.authority(),
+        current_authority: AuthorityReport::of(&current),
+        candidate: candidate.is_some(),
+        pools,
+    })
+}
+
 impl Trusted {
     fn load(files: &TrustedFiles, clock: LocalClock) -> anyhow::Result<Self> {
         let config: OwnerConfig = read_json(&files.owner_config)?;
         ensure!(config.schema == CONFIG_SCHEMA, "unsupported owner configuration format");
-        let mut identity = read_identity(&files.quantum_identity).map_err(|error| {
-            match error.downcast_ref::<serde_json::Error>() {
-                Some(error) => anyhow::anyhow!("cannot read the identity file: {}", place(error)),
-                None => error,
-            }
-        })?;
-        let birth = identity.birth()?;
-        ensure!(
-            birth.global_id == config.global_id
-                && birth.namespace == fixed_hex(&config.namespace, "namespace")?,
-            "the identity file and the owner configuration name different networks"
-        );
-        let wallet = OwnerWallet::new(birth, std::mem::take(&mut identity.pools))?;
-        identity.pools = wallet.pools().to_vec();
-        // The address follows from the initial authority alone, whatever the current one is.
-        ensure!(
-            wallet.address().to_string() == identity.address,
-            "the identity file names another wallet"
-        );
-        let read = |record: &AuthorityRecord, what: &str| {
-            wallet
-                .authority(&record.primary_key, &record.rescue_key, record.policy)
-                .with_context(|| format!("the {what} authority of the identity file is not valid"))
-        };
-        let current = match &identity.current {
-            Some(record) => read(record, "current")?,
-            None => wallet.birth().authority(),
-        };
-        let candidate = match &identity.candidate {
-            Some(record) => {
-                check_name(&record.operation, "the candidate's operation id")?;
+        let LoadedIdentity { identity, wallet, current, candidate } =
+            load_identity(&files.quantum_identity, |birth| {
                 ensure!(
-                    canonical_hash(&record.request_hash),
-                    "the candidate's request hash must be 64 lowercase hex digits"
+                    birth.global_id == config.global_id
+                        && birth.namespace == fixed_hex(&config.namespace, "namespace")?,
+                    "the identity file and the owner configuration name different networks"
                 );
-                let authority = read(&record.authority, "candidate")?;
-                Some(Candidate { record: record.clone(), authority })
-            }
-            None => None,
-        };
+                Ok(())
+            })?;
         let identity_path = files.quantum_identity.clone();
         Ok(Self { wallet, config, clock, identity_path, identity, current, candidate })
     }
@@ -1285,7 +1483,22 @@ fn hash_text(cell: &Cell) -> String {
 
 impl OwnerCmd {
     pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
-        self.run_with(config_path, vault_url()?).await
+        let url = if self.reads_public_files_only() { None } else { vault_url()? };
+        self.run_with(config_path, url).await
+    }
+
+    /// Whether the command reads public files only, so that the place of the vault is
+    /// none of its business.
+    fn reads_public_files_only(&self) -> bool {
+        match &self.action {
+            OwnerAction::CheckIdentity(_) => true,
+            OwnerAction::Prepare(_)
+            | OwnerAction::Sign(_)
+            | OwnerAction::Submit(_)
+            | OwnerAction::NewKeys(_)
+            | OwnerAction::KeepState(_)
+            | OwnerAction::RestoreState(_) => false,
+        }
     }
 
     async fn run_with(
@@ -1293,10 +1506,14 @@ impl OwnerCmd {
         config_path: &str,
         url: Option<Zeroizing<String>>,
     ) -> anyhow::Result<()> {
-        if let Some(url) = &url {
+        if let Some(url) = url.as_ref().filter(|_| !self.reads_public_files_only()) {
             require_file_vault(url)?;
         }
         match &self.action {
+            OwnerAction::CheckIdentity(cmd) => {
+                println!("{}", serde_json::to_string(&check_identity(cmd)?)?);
+                Ok(())
+            }
             OwnerAction::Prepare(cmd) => prepare(cmd, system_clock()).await,
             OwnerAction::Sign(cmd) => {
                 let url = url.context("VAULT_URL is not set")?;

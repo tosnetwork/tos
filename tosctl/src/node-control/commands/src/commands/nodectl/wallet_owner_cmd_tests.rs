@@ -1974,6 +1974,13 @@ fn the_commands_parse_as_documented() {
     assert!(Cli::try_parse_from(keys.split_whitespace()).is_ok());
     let keep = "owner keep-state --quantum-identity i --owner-config c --output s";
     assert!(Cli::try_parse_from(keep.split_whitespace()).is_ok());
+    let check = "owner check-identity --quantum-identity i";
+    assert!(Cli::try_parse_from(check.split_whitespace()).is_ok());
+    // The check takes one public file and has no use for anything else.
+    for more in ["--owner-config c", "--output o", "--pool-info p"] {
+        assert!(Cli::try_parse_from(format!("{check} {more}").split_whitespace()).is_err());
+    }
+    assert!(Cli::try_parse_from("owner check-identity".split_whitespace()).is_err());
     let restore = "owner restore-state --quantum-identity i --owner-config c --output s";
     assert!(Cli::try_parse_from(restore.split_whitespace()).is_ok());
     let with = format!("{restore} --wallet-state kept.json");
@@ -6281,4 +6288,492 @@ async fn a_change_of_the_wallet_warns_about_an_open_daily_request_and_is_not_ref
     drop(ledger);
     // The pause is signed and executes all the same.
     assert_eq!(setup.run("pause-1", OrderArgs::Pause).await.result, OrderResult::Confirmed);
+}
+
+/// A throw-away identity for `check-identity`: nobody holds its keys. The file is in a
+/// directory of its own that nothing can be written to.
+struct Checked {
+    birth: wallet_self_pay::Birth,
+    address: String,
+    file: PathBuf,
+    dir: tempfile::TempDir,
+}
+
+impl Checked {
+    fn new(profile: Profile, seed: u8) -> Self {
+        let birth = wallet_self_pay::Birth {
+            profile,
+            global_id: GLOBAL_ID,
+            namespace: NAMESPACE,
+            wallet_id: u32::from(seed),
+            primary_key: vec![seed; profile.primary_key_bytes()],
+            rescue_key: [seed.wrapping_add(1); 32],
+        };
+        let address = RecipientBirth::of(&birth).address().unwrap().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.json");
+        let checked = Self { birth, address, file, dir };
+        checked.write(|_| ());
+        checked
+    }
+
+    /// The identity file as it was made, with one change.
+    fn write(&self, change: impl FnOnce(&mut serde_json::Value)) {
+        let mut identity = serde_json::json!({
+            "schema":
+                format!("tos-quantum-self-pay-identity-v{}", self.birth.profile.state_version()),
+            "name": "throw-away",
+            "address": self.address,
+            "global_id": GLOBAL_ID,
+            "namespace": hex::encode(NAMESPACE),
+            "wallet_id": self.birth.wallet_id,
+            "primary_key": hex::encode(&self.birth.primary_key),
+            "rescue_key": hex::encode(self.birth.rescue_key),
+            "pools": [{ "name": "main", "initial_operator": account(-1, OPERATOR).to_string() }],
+        });
+        change(&mut identity);
+        self.write_bytes(&serde_json::to_vec_pretty(&identity).unwrap());
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) {
+        self.lock(false);
+        std::fs::write(&self.file, bytes).unwrap();
+        self.lock(true);
+    }
+
+    /// With the lock on, neither the file nor its directory takes a write.
+    fn lock(&self, on: bool) {
+        let (file, directory) = if on { (0o400, 0o500) } else { (0o600, 0o700) };
+        if self.file.exists() {
+            std::fs::set_permissions(&self.file, std::fs::Permissions::from_mode(file)).unwrap();
+        }
+        std::fs::set_permissions(self.dir.path(), std::fs::Permissions::from_mode(directory))
+            .unwrap();
+    }
+
+    fn check(&self) -> anyhow::Result<IdentityReport> {
+        check_identity(&CheckIdentityCmd { quantum_identity: self.file.clone() })
+    }
+
+    /// The refusal as the process reports it: its exit status and its one line.
+    fn refusal(&self) -> (u8, String) {
+        let error = self.check().expect_err("the identity file passed").context("command failed");
+        let text = format!("{error:#}");
+        assert!(!text.contains('\n'), "{text}");
+        (crate::exit_code(&error), text)
+    }
+
+    /// The refusal of a file whose address does not follow: the address its content gives.
+    fn not_derived(&self, stated: &str) -> String {
+        let (status, text) = self.refusal();
+        assert_eq!(status, ADDRESS_NOT_DERIVED_EXIT, "{text}");
+        let (said, derived) = text
+            .strip_prefix("command failed: the identity file states the address \"")
+            .and_then(|rest| rest.split_once("\" but its wallet id, network and birth keys give "))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(said, stated, "{text}");
+        derived.to_owned()
+    }
+}
+
+const CHECK_FIELDS: [&str; 18] = [
+    "report",
+    "result",
+    "schema",
+    "wallet_version",
+    "algorithm",
+    "rescue_algorithm",
+    "global_id",
+    "namespace",
+    "workchain",
+    "wallet_id",
+    "derived_address",
+    "stated_address",
+    "primary_key_sha256",
+    "rescue_key_sha256",
+    "initial_authority",
+    "current_authority",
+    "candidate",
+    "pools",
+];
+
+#[test]
+fn an_identity_whose_address_follows_from_its_keys_passes() {
+    for (profile, algorithm) in [
+        (Profile::MlDsa44, "ML-DSA-44"),
+        (Profile::MlDsa87, "ML-DSA-87"),
+        (Profile::MlDsa65, "ML-DSA-65"),
+    ] {
+        let checked = Checked::new(profile, 0x31);
+        let before = std::fs::read(&checked.file).unwrap();
+        let report = checked.check().unwrap();
+        let line = serde_json::to_string(&report).unwrap();
+        assert!(!line.contains('\n'), "{line}");
+        if profile == Profile::MlDsa87 {
+            keep_sample("check-identity.json", &line);
+        }
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        // The fields and their order are what a program reads.
+        let names: Vec<&str> = CHECK_FIELDS
+            .into_iter()
+            .filter(|name| line.contains(&format!("\"{name}\":")))
+            .collect();
+        assert_eq!(names, CHECK_FIELDS, "{line}");
+        assert_eq!(value.as_object().unwrap().len(), CHECK_FIELDS.len(), "{line}");
+        let places: Vec<usize> = CHECK_FIELDS
+            .into_iter()
+            .map(|name| line.find(&format!("\"{name}\":")).unwrap())
+            .collect();
+        assert!(places.windows(2).all(|pair| pair[0] < pair[1]), "{line}");
+        let primary = key_fingerprint(&checked.birth.primary_key);
+        let rescue = key_fingerprint(&checked.birth.rescue_key);
+        let pool = NominatorWrapperImpl::calculate_address(
+            -1,
+            &checked.address.parse::<MsgAddressInt>().unwrap(),
+            &account(-1, OPERATOR),
+        )
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "report": "tos-owner-identity-check-v1",
+                "result": "ok",
+                "schema": format!("tos-quantum-self-pay-identity-v{}", profile.state_version()),
+                "wallet_version": profile.state_version(),
+                "algorithm": algorithm,
+                "rescue_algorithm": "SLH-DSA-SHA2-128s",
+                "global_id": GLOBAL_ID,
+                "namespace": hex::encode(NAMESPACE),
+                "workchain": 0,
+                "wallet_id": 0x31,
+                "derived_address": checked.address,
+                "stated_address": checked.address,
+                "primary_key_sha256": primary,
+                "rescue_key_sha256": rescue,
+                "initial_authority": true,
+                "current_authority": {
+                    "primary_key_sha256": primary,
+                    "rescue_key_sha256": rescue,
+                    "policy": 1,
+                },
+                "candidate": false,
+                "pools": [{
+                    "name": "main",
+                    "initial_operator": account(-1, OPERATOR).to_string(),
+                    "address": pool.to_string(),
+                }],
+            })
+        );
+        // The line holds fingerprints and no key.
+        assert!(!line.contains(&hex::encode(&checked.birth.primary_key)), "{line}");
+        assert!(!line.contains(&hex::encode(checked.birth.rescue_key)), "{line}");
+        // Nothing was written: the file is the same, and it is alone in its directory.
+        assert_eq!(std::fs::read(&checked.file).unwrap(), before);
+        let entries: Vec<_> =
+            std::fs::read_dir(checked.dir.path()).unwrap().map(|entry| entry.unwrap()).collect();
+        assert_eq!(entries.len(), 1);
+        // It is the address that the signing path computes from the same file.
+        let trusted = Checked::trusted_by_the_signing_path(&checked);
+        assert_eq!(trusted, checked.address);
+        checked.lock(false);
+    }
+}
+
+impl Checked {
+    /// The address `Trusted::load` gives for this file, with a configuration of its network.
+    fn trusted_by_the_signing_path(&self) -> String {
+        let scratch = tempfile::tempdir().unwrap();
+        let config = scratch.path().join("owner.json");
+        let value = serde_json::json!({
+            "schema": CONFIG_SCHEMA,
+            "global_id": GLOBAL_ID,
+            "namespace": hex::encode(NAMESPACE),
+            "ledger": scratch.path().join("ledger.json"),
+            "proof": { "executable": "/nonexistent", "anchor_file": "/nonexistent",
+                       "timeout_seconds": 60 },
+        });
+        std::fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
+        let files = TrustedFiles { quantum_identity: self.file.clone(), owner_config: config };
+        Trusted::load(&files, system_clock()).unwrap().wallet.address().to_string()
+    }
+}
+
+#[test]
+fn a_file_without_pools_or_with_a_changed_authority_is_reported_as_it_is() {
+    let checked = Checked::new(Profile::MlDsa87, 0x32);
+    let other = Checked::new(Profile::MlDsa87, 0x33);
+    checked.write(|identity| {
+        identity.as_object_mut().unwrap().remove("pools");
+        identity["current"] = serde_json::json!({
+            "primary_key": hex::encode(&other.birth.primary_key),
+            "rescue_key": hex::encode(other.birth.rescue_key),
+            "policy": 2,
+        });
+        identity["candidate"] = serde_json::json!({
+            "operation": "migrate-1",
+            "request_hash": "ab".repeat(32),
+            "epoch": 1,
+            "authority": {
+                "primary_key": hex::encode(&checked.birth.primary_key),
+                "rescue_key": hex::encode(checked.birth.rescue_key),
+                "policy": 1,
+            },
+        });
+    });
+    let report = checked.check().unwrap();
+    // The address and the birth fingerprints stay those of the first keys.
+    assert_eq!(report.derived_address, checked.address);
+    assert_eq!(report.primary_key_sha256, key_fingerprint(&checked.birth.primary_key));
+    assert_eq!(report.rescue_key_sha256, key_fingerprint(&checked.birth.rescue_key));
+    assert!(!report.initial_authority && report.candidate && report.pools.is_empty());
+    assert_eq!(
+        report.current_authority,
+        AuthorityReport {
+            primary_key_sha256: key_fingerprint(&other.birth.primary_key),
+            rescue_key_sha256: key_fingerprint(&other.birth.rescue_key),
+            policy: 2,
+        }
+    );
+    // Authorities and pools are checked as the orders check them.
+    for (change, reason) in [
+        (
+            Box::new(|identity: &mut serde_json::Value| identity["current"]["policy"] = 3.into())
+                as Box<dyn Fn(&mut serde_json::Value)>,
+            "the current authority of the identity file is not valid",
+        ),
+        (
+            Box::new(|identity| identity["current"]["rescue_key"] = "00".repeat(32).into()),
+            "the current authority of the identity file is not valid",
+        ),
+        (
+            Box::new(|identity| {
+                identity["pools"] = serde_json::json!([
+                    { "name": "main", "initial_operator": format!("-1:{}", "0a".repeat(32)) },
+                    { "name": "main", "initial_operator": format!("-1:{}", "0b".repeat(32)) },
+                ]);
+            }),
+            "names the pool main twice",
+        ),
+        (
+            Box::new(|identity| {
+                identity["pools"] = serde_json::json!([
+                    { "name": "main", "initial_operator": format!("0:{}", "0a".repeat(32)) },
+                ]);
+            }),
+            "the initial operator must be written as -1:",
+        ),
+    ] {
+        checked.write(|identity| {
+            identity["current"] = serde_json::json!({
+                "primary_key": hex::encode(&other.birth.primary_key),
+                "rescue_key": hex::encode(other.birth.rescue_key),
+                "policy": 2,
+            });
+            change(identity);
+        });
+        let (status, text) = checked.refusal();
+        assert!(status == 1 && text.contains(reason), "{status} {text}");
+    }
+    checked.lock(false);
+    other.lock(false);
+}
+
+#[test]
+fn an_address_that_does_not_follow_from_the_identity_is_refused_with_both_addresses() {
+    for profile in [Profile::MlDsa44, Profile::MlDsa87, Profile::MlDsa65] {
+        let checked = Checked::new(profile, 0x41);
+        let other = Checked::new(profile, 0x42);
+        // Another address over the same keys: the keys still give their own.
+        checked.write(|identity| identity["address"] = other.address.clone().into());
+        assert_eq!(checked.not_derived(&other.address), checked.address);
+        // Each item of the birth identity enters the address: with any one of them
+        // changed, the content gives a new address, and the stated one is refused.
+        let mut seen = HashSet::from([checked.address.clone()]);
+        let mut flipped = checked.birth.primary_key.clone();
+        flipped[0] ^= 1;
+        let mut last = checked.birth.primary_key.clone();
+        *last.last_mut().unwrap() ^= 0x80;
+        let mut rescue = checked.birth.rescue_key;
+        rescue[31] ^= 1;
+        let changes: [(&str, serde_json::Value); 7] = [
+            ("primary_key", hex::encode(&flipped).into()),
+            ("primary_key", hex::encode(&last).into()),
+            ("primary_key", hex::encode(&other.birth.primary_key).into()),
+            ("rescue_key", hex::encode(rescue).into()),
+            ("wallet_id", 0x43.into()),
+            ("global_id", (GLOBAL_ID + 1).into()),
+            ("namespace", "43".repeat(32).into()),
+        ];
+        for (field, value) in changes {
+            checked.write(|identity| identity[field] = value.clone());
+            let derived = checked.not_derived(&checked.address);
+            assert!(seen.insert(derived.clone()), "{field} {value}: {derived}");
+            // With the address its content gives, the changed file is an identity again.
+            checked.write(|identity| {
+                identity[field] = value.clone();
+                identity["address"] = derived.clone().into();
+            });
+            assert_eq!(checked.check().unwrap().derived_address, derived, "{field}");
+        }
+        // What does not enter the address: the name, the pools, and the later authorities.
+        checked.write(|identity| {
+            identity["name"] = "another name".into();
+            identity["pools"] = serde_json::json!([]);
+            identity["current"] = serde_json::json!({
+                "primary_key": hex::encode(&other.birth.primary_key),
+                "rescue_key": hex::encode(other.birth.rescue_key),
+                "policy": 1,
+            });
+        });
+        assert_eq!(checked.check().unwrap().derived_address, checked.address);
+        // An address has one spelling.
+        for stated in [
+            checked.address.to_uppercase(),
+            checked.address.replacen("0:", "-1:", 1),
+            checked.address.replacen("0:", "", 1),
+            format!("{} ", checked.address),
+            String::new(),
+        ] {
+            checked.write(|identity| identity["address"] = stated.clone().into());
+            assert_eq!(checked.not_derived(&stated), checked.address);
+        }
+        checked.lock(false);
+        other.lock(false);
+    }
+}
+
+#[test]
+fn keys_in_the_place_of_each_other_or_of_another_size_are_refused_by_name() {
+    let checked = Checked::new(Profile::MlDsa87, 0x51);
+    let primary = hex::encode(&checked.birth.primary_key);
+    let rescue = hex::encode(checked.birth.rescue_key);
+    let both = |first: &str, second: &str| {
+        let (first, second) = (first.to_owned(), second.to_owned());
+        move |identity: &mut serde_json::Value| {
+            identity["primary_key"] = first.into();
+            identity["rescue_key"] = second.into();
+        }
+    };
+    let cases: [(Box<dyn FnOnce(&mut serde_json::Value)>, &str); 12] = [
+        // The two keys have different sizes, so neither stands in the place of the other.
+        (Box::new(both(&rescue, &primary)), "rescue key must be 32 bytes in hex"),
+        (Box::new(both(&rescue, &rescue)), "invalid PRIMARY key for the Quantum self-pay profile"),
+        (Box::new(both(&primary, &primary)), "rescue key must be 32 bytes in hex"),
+        (
+            Box::new(both(&primary[2..], &rescue)),
+            "invalid PRIMARY key for the Quantum self-pay profile",
+        ),
+        (
+            Box::new(both(&format!("{primary}00"), &rescue)),
+            "invalid PRIMARY key for the Quantum self-pay profile",
+        ),
+        (Box::new(both("", &rescue)), "invalid PRIMARY key for the Quantum self-pay profile"),
+        (Box::new(both(&primary[1..], &rescue)), "invalid PRIMARY key hex"),
+        (Box::new(both(&primary.replacen('5', "g", 1), &rescue)), "invalid PRIMARY key hex"),
+        (Box::new(both(&primary, &rescue[2..])), "rescue key must be 32 bytes in hex"),
+        (Box::new(both(&primary, &format!("{rescue}00"))), "rescue key must be 32 bytes in hex"),
+        (Box::new(both(&primary, &"00".repeat(32))), "empty SLH-DSA recovery key"),
+        // The keys of another algorithm under this format.
+        (
+            Box::new(both(&"51".repeat(Profile::MlDsa65.primary_key_bytes()), &rescue)),
+            "invalid PRIMARY key for the Quantum self-pay profile",
+        ),
+    ];
+    for (change, reason) in cases {
+        checked.write(change);
+        let (status, text) = checked.refusal();
+        assert!(status == 1 && text.contains(reason), "{reason}: {status} {text}");
+        assert!(text.contains("identity.json\" is refused"), "{text}");
+    }
+    // A format names its algorithm; there is no other way to name one.
+    for (schema, reason) in [
+        ("tos-quantum-self-pay-identity-v3", "invalid PRIMARY key for the Quantum self-pay"),
+        ("tos-quantum-self-pay-identity-v4", "unsupported Quantum identity format"),
+        ("tos-owner-successor-v1", "unsupported Quantum identity format"),
+        ("", "unsupported Quantum identity format"),
+    ] {
+        checked.write(|identity| identity["schema"] = schema.into());
+        let (status, text) = checked.refusal();
+        assert!(status == 1 && text.contains(reason), "{schema}: {status} {text}");
+    }
+    for (field, value, reason) in [
+        ("namespace", "42".repeat(31), "AUTH namespace must be 32 bytes in hex"),
+        ("namespace", "00".repeat(32), "an explicit AUTH namespace is required"),
+    ] {
+        checked.write(|identity| identity[field] = value.clone().into());
+        let (status, text) = checked.refusal();
+        assert!(status == 1 && text.contains(reason), "{field}: {status} {text}");
+    }
+    checked.lock(false);
+}
+
+#[test]
+fn a_file_that_is_no_identity_is_refused_with_its_own_reason() {
+    let checked = Checked::new(Profile::MlDsa87, 0x61);
+    let whole = std::fs::read(&checked.file).unwrap();
+    let mut long = whole.clone();
+    long.resize(32 << 10, b' ');
+    checked.write_bytes(&long);
+    assert_eq!(checked.check().unwrap().derived_address, checked.address);
+    long.push(b' ');
+    let half = &whole[..whole.len() / 2];
+    let mut without_key: serde_json::Value = serde_json::from_slice(&whole).unwrap();
+    without_key.as_object_mut().unwrap().remove("rescue_key");
+    let mut with_more: serde_json::Value = serde_json::from_slice(&whole).unwrap();
+    with_more["secret"] = "secret words".into();
+    let mut wrong_type: serde_json::Value = serde_json::from_slice(&whole).unwrap();
+    wrong_type["wallet_id"] = "secret words".into();
+    let cases: [(&[u8], &str); 9] = [
+        (b"", "Quantum identity file is empty"),
+        (b"\n", "it ends before the identity does"),
+        (half, "it ends before the identity does"),
+        (&whole[..whole.len() - 2], "it ends before the identity does"),
+        (&long, "Quantum identity file exceeds 32768 bytes"),
+        (b"secret words", "it is not JSON"),
+        (&serde_json::to_vec(&without_key).unwrap(), "it does not have the fields of an identity"),
+        (&serde_json::to_vec(&with_more).unwrap(), "it does not have the fields of an identity"),
+        (&serde_json::to_vec(&wrong_type).unwrap(), "it does not have the fields of an identity"),
+    ];
+    let mut reasons = HashSet::new();
+    for (bytes, reason) in cases {
+        checked.write_bytes(bytes);
+        let (status, text) = checked.refusal();
+        assert!(status == 1 && text.contains(reason), "{reason}: {status} {text}");
+        // No refusal repeats what the file holds.
+        assert!(!text.contains("secret"), "{text}");
+        reasons.insert(reason);
+    }
+    assert_eq!(reasons.len(), 5);
+    // A stated address of any length and content stays one short line.
+    let stated = format!("0:\u{1b}[2J{}", "f".repeat(4000));
+    checked.write(|identity| identity["address"] = stated.clone().into());
+    let (status, text) = checked.refusal();
+    assert_eq!(status, ADDRESS_NOT_DERIVED_EXIT, "{text}");
+    assert!(text.len() < 400 && !text.contains('\u{1b}') && text.contains("ffff...\""), "{text}");
+    assert!(text.ends_with(&checked.address), "{text}");
+    // A file that is not there.
+    checked.lock(false);
+    std::fs::remove_file(&checked.file).unwrap();
+    let (status, text) = checked.refusal();
+    assert!(status == 1 && text.contains("is refused: No such file"), "{status} {text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_check_of_an_identity_asks_for_no_vault_configuration_or_ledger() {
+    let checked = Checked::new(Profile::MlDsa65, 0x71);
+    let action =
+        || OwnerAction::CheckIdentity(CheckIdentityCmd { quantum_identity: checked.file.clone() });
+    // No vault, a vault on the network, and a vault address that is none: all the same
+    // to a command that reads one public file. The configuration file does not exist.
+    for url in [None, Some("hashicorp://127.0.0.1:1?api_token=secret"), Some("secret")] {
+        let url = url.map(|url| Zeroizing::new(url.to_owned()));
+        OwnerCmd { action: action() }.run_with("/nonexistent", url).await.unwrap();
+    }
+    assert!(OwnerCmd { action: action() }.reads_public_files_only());
+    // A refusal comes the same way, with its status.
+    checked.write(|identity| identity["wallet_id"] = 0x72.into());
+    let error = OwnerCmd { action: action() }.run_with("/nonexistent", None).await.unwrap_err();
+    assert_eq!(crate::exit_code(&error.context("command failed")), ADDRESS_NOT_DERIVED_EXIT);
+    assert_eq!(crate::exit_code(&anyhow::anyhow!("another failure")), 1);
+    checked.lock(false);
 }
