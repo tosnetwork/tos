@@ -55,6 +55,7 @@
 #include "control-getter-service.h"
 #include "json-rpc-server.h"
 #include "overlays.h"
+#include "transport-isolation.h"
 
 enum ValidatorEnginePermissions : td::uint32 { vep_default = 1, vep_modify = 2, vep_unsafe = 4 };
 
@@ -197,6 +198,9 @@ class ValidatorEngine : public td::actor::Actor {
   td::actor::ActorOwn<tos::quic::QuicSender> quic_;
   std::map<tos::PublicKeyHash, td::actor::ActorOwn<tos::dht::Dht>> dht_nodes_;
   tos::PublicKeyHash default_dht_node_ = tos::PublicKeyHash::zero();
+  tos::NodeTransportParts transport_parts_;
+  tos::TransportIsolationSwitch transport_isolation_{transport_parts_};
+  void transport_part_confirmed(tos::TransportParts::Part part, td::uint64 generation);
   td::actor::ActorOwn<tos::overlay::Overlays> overlay_manager_;
   td::actor::ActorOwn<tos::validator::ValidatorManagerInterface> validator_manager_;
   td::actor::ActorOwn<tos::control_getter::Service> control_getters_;
@@ -574,6 +578,11 @@ class ValidatorEngine : public td::actor::Actor {
   void set_quic_options(tos::quic::QuicServer::Options options) {
     quic_options_ = std::move(options);
   }
+  // Limits the node to a list of addresses, or opens it again; see TransportIsolationSwitch::set.
+  // A node starts open, and nothing but a call of this changes that.
+  void set_transport_isolation(tos::TransportIsolation want, td::Promise<td::Unit> quic_done,
+                               td::Promise<td::Unit> all_done);
+  void get_transport_isolation(td::Promise<tos::TransportIsolationStatus> promise);
 
   void start_up() override;
   ValidatorEngine() = default;

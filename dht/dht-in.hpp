@@ -103,7 +103,12 @@ class DhtMemberImpl : public DhtMember {
   td::actor::ActorId<keyring::Keyring> keyring_;
   td::actor::ActorId<adnl::Adnl> adnl_;
 
+  static td::Status disabled_error() {
+    return td::Status::Error(ErrorCode::notready, "DHT is disabled");
+  }
+
   bool client_only_{false};
+  NumberedSetting<bool> enabled_{true};
 
   td::uint64 ping_queries_{0};
   td::uint64 find_node_queries_{0};
@@ -141,7 +146,7 @@ class DhtMemberImpl : public DhtMember {
  public:
   DhtMemberImpl(adnl::AdnlNodeIdShort id, std::string db_root, td::actor::ActorId<keyring::Keyring> keyring,
                 td::actor::ActorId<adnl::Adnl> adnl, td::int32 network_id, td::uint32 k, td::uint32 a = 3,
-                bool client_only = false)
+                bool client_only = false, NumberedSetting<bool> enabled = NumberedSetting<bool>(true))
       : id_(id)
       , key_{id_}
       , k_(k)
@@ -150,7 +155,8 @@ class DhtMemberImpl : public DhtMember {
       , db_root_(db_root)
       , keyring_(keyring)
       , adnl_(adnl)
-      , client_only_(client_only) {
+      , client_only_(client_only)
+      , enabled_(std::move(enabled)) {
     for (size_t i = 0; i < 256; i++) {
       buckets_.emplace_back(k_);
     }
@@ -161,6 +167,7 @@ class DhtMemberImpl : public DhtMember {
   adnl::AdnlNodeIdShort get_id() const override {
     return id_;
   }
+  void set_enabled(td::uint64 generation, bool enabled, td::Promise<td::Unit> done) override;
 
   void receive_ping(DhtKeyId id, DhtNode result) override;
 
@@ -183,8 +190,10 @@ class DhtMemberImpl : public DhtMember {
   void get_value_many(DhtKey key, std::function<void(DhtValue)> callback, td::Promise<td::Unit> promise) override;
 
   void alarm() override {
-    alarm_timestamp() = td::Timestamp::in(1.0);
-    check();
+    if (enabled_.value()) {
+      alarm_timestamp() = td::Timestamp::in(1.0);
+      check();
+    }
   }
   void start_up() override;
   void tear_down() override;
